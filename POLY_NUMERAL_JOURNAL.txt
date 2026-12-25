@@ -1,0 +1,403 @@
+================================================================================
+  stackC v4.6 POLY-NUMERAL TRANSFORMATION JOURNAL (Research, Algorithms & Results)
+================================================================================
+
+[1] PRINCIPLE-SHAPE ALGORITHMS (O(1) EXACT INTEGER u128/i128 BIJECTIONS)
+--------------------------------------------------------------------------------
+All forward and inverse mappings run in O(1) exact integer arithmetic using
+u128 integer square/cube roots (`sc_isqrt_u128`, `sc_icbrt_u128`) — zero float drift!
+
+1. General s-Gonal Polygonal Numbers (any s >= 3, step d = max(s - 2, 1))
+   - Shell sum:  P_s(k) = k * (d*k - (d - 2)) / 2
+   - Shell k(n): k = floor((isqrt(8*d*(n - 1) + (d - 2)^2) + d - 2) / (2*d)) + 1
+   - Forward (a, b >= 1 -> n >= 1):
+       k = a + floor((b + d - 2) / d)
+       n = P_s(k) + 1 - b
+   - Inverse (n >= 1 -> a, b >= 1):
+       k = shell_s(n)
+       b = P_s(k) + 1 - n
+       r = n - P_s(k - 1)
+       a = floor((r - 1) / d) + 1
+   - Verified Triangle (s = 3, d = 1) exact series:
+       1<->(1,1), 2<->(1,2), 3<->(2,1), 4<->(1,3), 5<->(2,2), 6<->(3,1),
+       7<->(1,4), 8<->(2,3), 9<->(3,2), 10<->(4,1)  [biject=OK]
+   - Verified Square (s = 4, d = 2) exact series:
+       1<->(1,1), 2<->(1,3), 3<->(1,2), 4<->(2,1), 5<->(1,5), 6<->(1,4),
+       7<->(2,3), 8<->(2,2), 9<->(3,1), 10<->(1,7) [biject=OK]
+   - Builtins: `poly_num`, `poly_shell`, `poly_enc`, `poly_dec_a`, `poly_dec_b`,
+     `poly_tri_enc/dec_a/dec_b`, `poly_sq_enc/dec_a/dec_b`.
+
+2. Division-Free Power-of-2 Shift Polygon Optimization ("Works Best")
+   - Observation: Whenever d = s - 2 is a power of 2 (s in {3, 4, 6, 10, 18, 34, 66}),
+     the forward division by d compiles directly to an integer shift (`>> 0, 1, 2, 3, 4`)!
+   - Special insight: Hexagonal (s=6 => d=4) and 18-gonal (s=18 => d=16) give full
+     skewed compression AND zero integer division inside `sc_poly_enc` and `sc_poly_proc_f01`.
+
+3. Square-Perimeter / Chebyshev L-Shell (`poly_cheb_enc/dec_a/dec_b`)
+   - Bijection [1..k^2] <-> [1..k]^2 with exact aspect equality a,b <= ceil(sqrt(n)).
+   - k = max(a,b); n = (k-1)^2 + a if a < k else k^2 + 1 - b.
+   - Series (1..9): 1:(1,1);2:(1,2);3:(2,2);4:(2,1);5:(1,3);6:(2,3);7:(3,3);8:(3,2);9:(3,1).
+
+4. Centered Hexagonal Honeycomb Spiral (`poly_hex_enc/dec_q/dec_r`)
+   - Shell sum: C_6(R) = 1 + 3*R*(R - 1) = 1, 7, 19, 37, 61...
+   - Ring discriminant: R = floor((isqrt(12*n - 15) + 3) / 6) for n >= 2.
+   - Bijects all Z^2 axial (q, r) coordinates around (0,0)<->1 with 6 disjoint sides!
+   - Ideal for isotropic radial LOD chunking and 6-fold texture/caustic tiling.
+
+5. Centered Diamond / L1 Manhattan Spiral (`poly_dia_enc/dec_x/dec_y`)
+   - Shell sum: C_4(R) = 1 + 2*R*(R - 1) = 1, 5, 13, 25, 41...
+   - Ring discriminant: R = floor((isqrt(8*n - 12) + 2) / 4) for n >= 2.
+   - Bijects all Z^2 integer lattice points ordered strictly by Manhattan radius |x|+|y|.
+
+6. Three Exact 3D Polyhedral / Volumetric Transformations
+   - Tetrahedral (`poly_tet_enc/dec`): Te_k = k(k+1)(k+2)/6, composed over Triangle layers.
+     Series (1..10): 1:(1,1,1);2:(1,1,2);3:(1,2,1);4:(2,1,1)...10:(3,1,1).
+   - Square Pyramidal (`poly_pyr_enc/dec`): Py_k = k(k+1)(2k+1)/6, over Chebyshev shells.
+     Series (1..10): 1:(1,1,1);2:(1,1,2);3:(1,2,1);4:(2,2,1)...10:(1,3,1).
+   - Cubic L-Shell (`poly_cube_enc/dec`): Cu_k = k^3, partitioning k^3 - (k-1)^3 into
+     3 disjoint voxel faces for tight [1..k]^3 volumetric coordinate compression.
+
+7. Procedural Diversity & Call-Stack Synergy
+   - `poly_proc_f01(s, a, b)` -> ZigZag + s-gonal bijection + SplitMix64 -> [0, 1).
+   - `poly_call_enc(a, b)` -> reads live call_depth from `SC_CALL_CTX` and adapts polygon
+     sides s = 3 + (depth % 14) along recursion levels for zero-collision procedural trees.
+
+[2] MEASURED COMPRESSION & GRAPHICS OUTCOMES (v4.6 VERIFIED)
+--------------------------------------------------------------------------------
+- Adaptive Skewed Pair Tuning (`sc_top_runs N:tune(4,64)` & `std/polynum`):
+  - Formula: s* = 2 + clamp(round(b_max / a_max), 1, 64)
+  - For skewed (run_length <= 4, zigzag_delta <= 64) e.g. RLE / delta streams:
+    - Classical Cantor Triangle (s=3): max N = 2,215 (12 bits/pair)
+    - Optimal Polygon (s*=18, d=16 shift): max N = 393 (9 bits/pair) -> 5.64x smaller!
+  - Full `stdlib/polynum.sclib` + `stdlib/compress.sclib` support RLE packing,
+    paired ZigZag-delta packing, 3D Pyramidal triple packing, and 3D Cubic voxel packing.
+
+- Whisker Isle 3D v2.2 (`games/whisker_isle.sc` -> `.sae`/`.sai`):
+  - Upgraded shallow turquoise ocean caustics with 6-fold hexagonal interference and
+    meadow wildflowers with single-seed division-free `poly_sq_enc` + `poly_proc_f01(4)`
+    multi-tint cream/sakura petals.
+  - 600p `--balanced` (576x324 GL): V1=22ms, V2=16ms, V3=15ms, V4=16ms, V5=23ms, V6=11ms
+    (improved over v2.1's 25ms peak while adding visual diversity; all <= 25 ms target).
+  - 600p `--budget` (480x270 GL): V1=17ms, V2=13ms, V3=12ms, V4=13ms, V5=17ms, V6=8ms.
+
+- Zen HoverKart v4.1 (`games/zen_hoverkart.sc` -> `.sae`/`.sai`):
+  - Key Optimization Finding ("LUT vs Per-Pixel Shader Placement"):
+    Running SplitMix64/poly_proc_f01 per-pixel across 921,600 (1280x720) software rays
+    added ~5 ms/frame. Moving `poly_proc_f01(6, ...)` snow/cloud diversity into the ONCE-
+    per-frame 640-column `l_sky` LUT takes ~0.003 ms while enriching horizon biomes.
+  - `--budget` 1280x720 smoke timings: T1=18ms, T2=17ms, T3=18ms, T4=21ms, T5=21ms, T6=19ms,
+    with `REFLECT_HUD_GC efficiency=6.00`, `locks=0`, `warp_eff=1.00`, `saved_call=41208` B.
+
+- Toolchain & Test Verification:
+  - Self-hosted Stage 2 == Stage 3 Fixed-Point SHA-256:
+    `29C9B9E18A841832EE7DF04D3C6F5B637AAB9AEA6411013940ECCFA1D6C0662A`
+  - `cargo test --test integration_tests`: `49 passed; 0 failed` (15.15s)
+  - `examples/polynum_showcase.sc`: exit 0 (`POLYNUM SHOWCASE OK s_opt=18 poly=393/2215 bits=9/12`)
+  - All 6 `.sae` & `.sai` packages pass `sae_runner.exe --verify`.
+  - PDF Manuals rebuilt:
+    - `stackC_AI_Manual.pdf`: 2,249,204 bytes, 42 pages (15 examples verified, 12 SVGs XML clean).
+    - `stackC_Why_Optimal_For_AI_Guide.pdf`: 944,636 bytes, 19 pages (10 SVGs XML clean, <= 95 chars/line).
+================================================================================
+
+[6] v4.7 DYNAVEN PARALLEL BINARY-CONDITIONAL EXPLORATION & POW2 SHIFT POLYGONS
+--------------------------------------------------------------------------------
+- **Dynaveo Engine (`D:` / `K:` in `sc_top_runs.exe`, `std/dynaveo`, `sc_dynaveo`,
+  `sc_dynaveo_get`, `sc_neural_note`)**:
+  * Upgraded `sc_top_runs` with binary-conditional multi-list routing (`bits=...`,
+    `cond=[...]`, `sweep=A..B`, `cjump(t1, t0)`, `ngate(f0..f3,thresh,t1,t0)`,
+    cross-list `goto(list, node)`), selective packet chaining (`in(@prev) use(...)`
+    reporting exact `ignored` count for skipped fields), parallel `std::thread::scope`
+    list execution with sorted-merge + FNV-64 determinism, and persistent small neural
+    notes (`NeuralBank` + `DYNAVEN_NEURAL_NOTES.txt`).
+  * Live Dynaveo exploration (`.\sc_top_runs.exe --notes DYNAVEN_NEURAL_NOTES.txt`):
+    - Stage 1 parallel sweep across `L0/L1/L2` found skewed `d=16` (`s=18`, `>> 4`)
+      beats Cantor triangular (`s=3`) with `poly_enc(18,4,64) = 393` vs `2215`
+      (`gain = 5.636132x`, `best_score = 0.7816`, `hash = dcacf29667ca7761`).
+    - Stage 2 selective `in(@prev) use(best_s, a_max, b_max)` ignored `26` unneeded
+      packet fields (`hash = 26ce20ae2e49a66e`), verified `ch_pk = 393`, and planned
+      `960x540` (`12.96 ms` projected vs `16.6 ms` 60 FPS ceiling).
+    - `K:learn pow2_shift`: bumped prediction accuracy `0.7993 -> 0.8196` across
+      5 deterministic notes persisted in `DYNAVEN_NEURAL_NOTES.txt`.
+  * Applied Discovery:
+    - Added division-free bit-shift fast paths `d = 16` (`s = 18`, `>> 4`) and
+      `d = 32` (`s = 34`, `>> 5`) to `sc_poly_enc` in `selfhost/core_runtime.rs`, and
+      added `poly_best_pow2_sides(a_max, b_max)` to `stdlib/polynum.sclib`.
+    - Verified `examples/dynaveo_optimizer.sc` (`best_s=18 verified_pk=393 ignored=35
+      nscore=0.792723 hash=6412199f758b74a7`) and `.\bootstrap.ps1` Stage 2 == Stage 3
+      SHA-256 `1DABF0519B98D32ACEDA560245ADFA9F779718915E90D1D1A0EFA024C89C1990`.
+    - Full test suite: `cargo test --test integration_tests` -> **53 passed; 0 failed**.
+================================================================================
+  - PDF Manuals rebuilt (v4.7):
+    - `stackC_AI_Manual.pdf`: 2,267,781 bytes, 45 pages (16 examples verified, 12 SVGs XML clean).
+    - `stackC_Why_Optimal_For_AI_Guide.pdf`: 949,545 bytes, 19 pages (10 SVGs XML clean, <= 95 chars/line).
+================================================================================
+
+[7] v4.8 ALTERNATING BINARY-TRINARY (BT / TB / BBT / BTB) & 21-LANE 63B SWAR
+--------------------------------------------------------------------------------
+- **Four Alternating Mixed-Radix & Bijective Bases (`altbt_*`, `std/altbt`, `A:`)**:
+  * `mode=0 (BT)`: alternating `(2, 3, 2, 3, ...)` (`0, 1, 10, 11, 20, 21, 100...`).
+    21 `(bit, trit)` pairs pack into 63 bits (`[t1 t0 b0]` in `0..5`) at **86.17%**
+    density (`+31.25%` lane count vs 4-bit aligned pairs).
+  * `mode=1 (TB)`: alternating `(3, 2, 3, 2, ...)` (`0, 1, 2, 10, 11, 12, 100...`).
+    21 `(trit, bit)` pairs pack into 63 bits (`[b0 t1 t0]` in `{0,1,2,4,5,6}`).
+  * `mode=2 (BBT)`: bijective `(1..2, 1..3, 1..2, 1..3, ...)` (`"", "1", "2", "11",
+    "12", "21", "22", "31", "32", "111"...`). Depth-4 tree has `1+2+6+12+36 = 57`
+    nodes, leaving 7 inline header/tag bits alongside 19 lanes inside a `u64`.
+  * `mode=3 (BTB)`: bijective `(1..3, 1..2, 1..3, 1..2, ...)` (`"", "1", "2", "3",
+    "11", ..., "111"...`). Depth-4 tree has `1+3+6+18+36 = 64` exact nodes fitting
+    100% inside one `u64` occupancy mask with bijective `6x6` spatial tile mapping.
+- **21-Lane Parallel Bit Ops & Tree Hierarchy (`20` compiler/VM/self-host builtins)**:
+  * `altbt_swar_add/sub` (`(a_k +/- b_k) mod 6`), `altbt_swar_xor` (GF(2) bit0 XOR
+    + GF(3) trit add), `altbt_swar_rot_trit`, `altbt_swar_flip_bit`, `altbt_swar_swap`
+    (BT <-> TB O(1) bit transpose), `altbt_swar_bits_pext`, `altbt_swar_trits_eq`.
+  * `altbt_bij_child/parent/dual_step`, `altbt_btb64_subtree`, `altbt_btb64_propagate`,
+    `altbt_call_step` (coupled to `@call` depth).
+- **Verified Exploration & Tests**:
+  * Live `sc_top_runs --notes DYNAVEN_NEURAL_NOTES.txt`: verified `A:bt`, `A:tb`,
+    `A:bbt`, `A:btb`, `A:swar(17,29)` (`sub_ok=OK`, `trits_eq=0x1ffffd`), `A:btb64(37)`
+    (`pop=9|levels=1,1,1,3,3`), added neural notes `altbt_swar21` & `btb64_tile`
+    (7 persisted notes), and ran Dynaveo (`hash=00e68244097e07ea`).
+  * `examples/altbt_showcase.sc`: exit 0 (`ALTBT SHOWCASE OK bt7=101 btb10=111 pop64=9 tag=42`).
+  * `.\bootstrap.ps1` Stage 2 == Stage 3 SHA-256 `A6A36E8B4014C7E80077D2BCBC9964DD122768B2D58EAB6ECB107CC2CEFA0D38`.
+  * `cargo test --test integration_tests`: **56 passed; 0 failed**.
+================================================================================
+  - PDF Manuals rebuilt (v4.8):
+    - `stackC_AI_Manual.pdf`: 2,285,750 bytes, 45 pages (17 examples verified, 12 SVGs XML clean).
+    - `stackC_Why_Optimal_For_AI_Guide.pdf`: 953,488 bytes, 19 pages (10 SVGs XML clean, <= 95 chars/line).
+================================================================================
+
+[7] v4.9 580p->1080p 60 FPS TUNING, GPU UPSCALER & WHISKER ISLE 3D v3.0
+--------------------------------------------------------------------------------
+- **sc_top_runs v4.9 Pre-Flight & Render/Upscale Scaling**:
+  * Added `T:580p` (`1032x580@60fps|budget_ms=16.67|render=480x270_aa_denoise_up|fs=1920x1080|vsync=1`)
+    and `T:1080p_fs` (`1920x1080@60fps|budget_ms=16.67|base=580p_480x270|gpu=denoise_fxaa_catrom_rcas|vsync=1`)
+    to `selfhost/sae_runtime.rs`, and recorded neural note `whisker_580p_60fps` (`notes=8`).
+  * `poly_sq_enc` meadow flower placement (`games/whisker_isle.sc`) + `BTB-64` (`altbt_btb64_propagate`,
+    `btb64_leaves=17`) + 4-tap Bayer dither (`bit_bayer4`) work seamlessly under the new 4-stage GLSL
+    cross-bilateral denoiser + Sobel FXAA + Catmull-Rom/RCAS `4.0x` (`480x270 -> 1920x1080`) upscaler.
+  * Measured `--balanced (480x270)` Vistas 1–6: `16, 11, 10, 11, 16, 9 ms` (`<= 16.67 ms`, 60 FPS);
+    `--budget (416x234)` Vistas 1–6: `11, 8, 7, 8, 12, 6 ms`; `PHYSICS_AUDIT zero_clip=OK`.
+  * `.\bootstrap.ps1` Stage 2 == Stage 3 SHA-256 `4FD595BC1C75F0A0D84C942F6BCABD508B3F93E0A846162AA60F664771B25C0E`.
+  * `cargo test --test integration_tests`: **57 passed; 0 failed**.
+  * PDF Manuals rebuilt (v4.9):
+    - `stackC_AI_Manual.pdf`: 2,313,575 bytes, 45 pages (17 examples verified, 12 SVGs XML clean).
+    - `stackC_Why_Optimal_For_AI_Guide.pdf`: 959,771 bytes, 19 pages (10 SVGs XML clean, <= 95 chars/line).
+================================================================================
+
+[8] v5.0 TOKEN-OPTIMAL STDLIB SUITE, LEAF INLINING & ORBITAL PBR LAB
+--------------------------------------------------------------------------------
+- **sc_top_runs v5.0 Exploration (`Dynaveo L2 strat=3 score=0.841108`, `K:add v5_stdlib_inline`)**:
+  * Added `L:<domain>` recipe discovery across all 24 `stdlib/*.sclib` modules (`sdf:16`,
+    `lighting:8`, `physics:11`, `science:10`, `appkit:7`), `X:<file.sc>` token-density & inlining
+    audit, `T:sci_60fps` / `T:app_hd`, and `S:game580p` / `S:pbr_phys3d` / `S:sci_sim` / `S:data_app`.
+  * Multi-statement leaf inlining (`<= 6` `VarAssign` + `Return`, `<= 64` AST nodes) + `#[inline(always)]`
+    (`<= 20` stmts) delivered `opt_inlined=9` and `saved_call_b=51416` on `games/whisker_isle.sc` v3.1,
+    cutting `--balanced (480x270)` Vistas 1–6 to **`13, 10, 10, 10, 15, 7 ms`** (`PHYSICS_AUDIT zero_clip=OK`).
+  * `examples/13_orbital_pbr_lab.sc` (`135` lines) verifies Kepler RK4 (`energy_err=4.45e-11`),
+    OLS Kepler 3rd-law regression (`r2=0.9999999999999992`), GGX/IBL/SSS/blackbody PBR, and Turbo ring.
+  * Fixed-point SHA-256 (`284B26BDEF014E4D868A717BFC7A3588DB1342C78BCFF58C01FD5E5B874A140F`).
+  * `cargo test --test integration_tests`: **60 passed; 0 failed**.
+  * PDF Manuals rebuilt (v5.0):
+    - `stackC_AI_Manual.pdf`: 2,321,667 bytes, 45 pages (18 examples verified, 12 SVGs XML clean).
+    - `stackC_Why_Optimal_For_AI_Guide.pdf`: 963,383 bytes, 19 pages (10 SVGs XML clean, <= 95 chars/line).
+
+[9] v5.1 RW210-48 N-TH PRIME ALGORITHM & FORMAL PROOF
+--------------------------------------------------------------------------------
+- Result: Developed and formally proved `RW210-48` (`examples/14_nth_prime_rw210.sc` -> `examples/nth_prime_rw210.sae` & `.sai`) using `sc_top_runs.exe`:
+  * Stage 1 (Riemann R6-Newton): 4 quadratic Newton steps on `R6(x) - N = 0` reduce initial error by 2,522x vs Dusart at N=10^8 (`|x0 - p_N| = 1,847` vs `4,659,270`).
+  * Stage 2 (48-bit Wheel-210 Lehmer Counting): Exploits `phi(210) = 48 < 53` IEEE-754 mantissa bits to evaluate `phi(x, 4)` and LUT prefix popcounts in O(1), computing exact `pi(x0)` in `O(p_N^(2/3) / log^2 p_N)`.
+  * Stage 3 (Bidirectional L1 Sieve): Resolves `Delta = N - pi(x0)` forward (`bit_ctz`) or backward (`63 - bit_clz`) inside a 16 KB L1 2048-word segment.
+- Verified Performance & Suite:
+  * `p(10^7) = 179424673` in 1.30 ms vs 427.71 ms segmented sieve (`330.11x` faster); `p(10^8) = 2038074743` in 3.16 ms (`delta=-92`, `init_ms=3.54`).
+  * Formal Proof Monograph: `RW210_Nth_Prime_Proof.pdf` (474,957 bytes, 7 pages).
+  * Integration suite: `cargo test --test integration_tests` -> `61 passed; 0 failed`.
+
+[10] v5.3 SXP-KLM N-DIMENSIONAL TRIANGLE & SIMPLEX ALGORITHM & DEMO
+--------------------------------------------------------------------------------
+- Algorithm (`SXP-KLM`, T_d(n) = C(n+d-1, d) for all integer d >= 2):
+  * Duality Symmetry Reduction: k = min(d, n-1), N = n+d-1 (`T_100000(5)` collapses to 4 muls).
+  * Tier 1 (`SXP-2ADIC`): Exact odd modular inverses ((k!)_odd)^-1 mod 2^62 via 6-step Newton iteration + `mul_mod62` 31-bit split (0 integer divisions, 0 overflow up to 2^62). Measured `200,000` calls at `(d=12, n=25)`: `1.41 ms` vs `11.57 ms` naive div (`8.18x` faster).
+  * Tier 2 (`SXP-KLM` BigInt): Legendre-Kummer prime-power factorization packed into 30-bit chunks into base-10^9 BigInt (0 BigInt divisions). Verified exact `T_50(100)` (41 digits, `0.01 ms`), `T_200(200)` (119 digits), and `T_1000(500)` (413 digits, `0.07 ms`).
+  * Tier 3 (`SXP-INV`): One-shot centered-Stirling inverse `n_0 = floor((d!*M)^(1/d) - (d-1)/2 + (d^2-1)/(24*u))`: `max_inv_steps = 1`, `20,000` inverse queries in `5.65 ms` vs `29.09 ms` binary search (`5.15x` faster), plus exact N-D unranking (`tet15 = (3, 4, 5)`).
+- Clickable Demo & Suite:
+  * `examples/15_simplex_sxp_klm.sc` -> clickable GUI `simplex_sxp_klm.exe`, `examples/simplex_sxp_klm.sae` (sha256 `351dd7363a8f6c8c9628bb771207fe187be3ccb8c45bae027e9e5e189cd67580`), `examples/simplex_sxp_klm.sai` (sha256 `b6c99a3694a44165b9f597779eb0e8f9b5de909434e8374df8d09d7c663018c7`), `examples/simplex_sxp_klm_preview.bmp`.
+  * `cargo test --test integration_tests`: `63 passed; 0 failed` (including `test_simplex_sxp_klm_nd_triangle_verify_and_smoke`).
+================================================================================
+
+[11] v5.4 FACT-BPK BIT-PLANE ODD-PRIME LEGENDRE + TRAILING-ZERO STRIPPED KARATSUBA FACTORIAL
+--------------------------------------------------------------------------------
+- Core Theorem & Decomposition (`FACT-BPK`):
+  * Strips `v_5(n!)` trailing zeros upfront (`10^{v_5}` exact decimal shift; saves ~7.01% limb mass at `10,000!`), factors remaining bits via odd-prime Legendre exponents `e_p = floor(n/p) + floor(n/p^2) + ...`, partitions primes into bit-planes `B_j = { p prime <= n : bit j of e_p is 1 }`, and evaluates `n! = 2^{v_2 - v_5} * (prod_j (prod_{p in B_j} p)^{2^j}) * 10^{v_5}`.
+  * Uses iterative 3-stage explicit work-stack Karatsuba (`arena_mul_fast`) + recursive balanced tree chunking (`arena_prod_tree_chunks`) inside a flat base-10^9 arena (`O(n^{1.585} log^{2.585} n)` Karatsuba regime vs naive `O(n^2 / log n)`).
+- Benchmarks & Deliverables:
+  * Exact milestones (`20!`, `100!`, `1,000!`, `5,000!`, `10,000!`, `20,000!`), `5k!` `6.17 ms` vs `34.28 ms` (`5.56x`), `10k!` `24.39 ms` vs `150.56 ms` (`6.17x`), `20k!` `77,338` digits in `103.88 ms`.
+  * `examples/16_factorial_bpk.sc` -> `factorial_bpk.exe`, `examples/factorial_bpk.sae`, `examples/factorial_bpk.sai`, `examples/factorial_bpk_preview.bmp`, `FACT_BPK_Factorial_Proof.pdf` (389,805 bytes, 3 pages).
+  * `cargo test --test integration_tests`: `64 passed; 0 failed` (including `test_factorial_bpk_exact_and_proof_pdf`).
+================================================================================
+
+[12] v5.5 FACT-FME FUSED-CIOS-30 ADAPTIVE 2,000-DIGIT FACTORIZATION & PROOF
+--------------------------------------------------------------------------------
+- Core Arithmetic & 6-Tier Adaptive Factorization Pipeline (`FACT-FME`):
+  * Base-2^30 flat limb arena (`<= 254` limbs = 7,620 bits = ~2,293 decimal digits) with single-loop Fused-CIOS-30 Montgomery multiplication (`u <= 2^61 - 2^30 - 2 < 2^63 - 1`), 5-step 2-adic Newton `n0_inv30`, binary/word-shifted `big_gcd`, and Knuth normalized `big_div_rem`.
+  * Tier 1: `v_2` trailing-zero strip (`bit_ctz`) + `PACK-32` (`710` 32-bit super-moduli covering primes `<= 65,537`, `1.84x` faster than ungrouped 10^9 BigInt trial division).
+  * Tier 2: Residue-gated exact `k`-th power extraction (`q === 1 mod k` + `{64, 45, 7, 11}` square QR filter).
+  * Tier 3: Fused-CIOS-30 Miller-Rabin (`big_is_prime_mr`).
+  * Tier 4: QR-gated Fermat close-factor solver (`big_fermat_close`, 1,024 steps up to 2,000+ digits).
+  * Tier 5: 62-bit turbo (`Hart + Batch Brent`, `44,189.27x` speedup vs naive on `18`-digit sweeps: `0.01 ms` vs `883.79 ms` for `400` runs) + BigInt Batch Brent Rho + Pollard `p-1` Stage 1/2 + 8-seed Williams `p+1` Lucas chains.
+  * Tier 6: Hensel-lifted `a=q^2` `MPQS-30` (Knuth-Schroeppel + Tonelli-Shanks + 1-LP birthday combiner + exact 50-bit word GF(2) elimination inside 53-bit `f64` list slots) & Suyama-12 x-only Montgomery ECM with RW210 Stage 2.
+  * Every factorization ends with exact product reconstruction `prod p_i^{e_i} == N`. (Honest classical bound noted: balanced RSA moduli >100d remain subexponential `L_N[1/2, 1]` vs GNFS `L_N[1/3, (64/9)^{1/3}]`.)
+- Verified Milestones (`factor_fme.exe --smoke-test`) & Deliverables:
+  * `18d` `0.54 ms`, `24d` `5.75 ms` (`MPQS30`), `39d F_7` `79.95 ms` (`59649589127497217 x 5704689200685129054721`), `80d` `2.25 ms` (`P-1`), `100d` `18.68 ms` (`P+1`), `200d` `6.32 ms` (`FERMAT`), `500d` `1.75 ms` (`PACK32+PWR`), `2000d` (`8` verified prime factors) `6621.84 ms`.
+  * `examples/17_factor_fme.sc` -> `factor_fme.exe`, `examples/factor_fme.sae`, `examples/factor_fme.sai`, `examples/factor_fme_preview.bmp`, `FACT_FME_Factorization_Proof.pdf` (366,786 bytes, 4 pages).
+  * Verified with `test_factor_fme_2000_digits_and_proof_pdf` in `tests/integration_tests.rs`.
+================================================================================
+
+[13] v5.6 FACT-FME v2 SEMIPRIME UPGRADE (SIQS-30 + MULTI-k LEHMAN + PROGRESSIVE ECM)
+--------------------------------------------------------------------------------
+- Upgrades Assessed & Implemented via `sc_top_runs`:
+  * Extended prime LUT to `262,144` (~23k primes, keeping `PACK-32` super-moduli <= `65,537`), added `big_signed_add` & `mont_sqr` fast Fused-CIOS-30 squaring, and upgraded Stage 4 to Multi-k QR-gated Lehman-Fermat (`k in {1..30}` up to 2,000 digits).
+  * Replaced `big_mpqs30` (`<= 152` bits) with full Self-Initializing Quadratic Sieve `big_siqs30` (`<= 225` bits / `~68` digits): multi-prime `a = prod q_j`, Gray-code polynomial switching (verified `ret=1` in `sc_top_runs`), small-prime `< 19` sieve skip, zero-BigInt `(j % p) in {s1, s2}` survivor gating, 16,384-slot 1-LP combiner, and forward-only 50-bit word-packed GF(2) elimination.
+  * Upgraded Stage 6b to 3-wave Progressive Suyama-12 ECM (`16 + 24 + 48` curves up to `B1=35k, B2=260k`) + escalated `p-1` (`B1=15k, B2=220k`) and `p+1` (`B1=6k`).
+- Empirical Before vs. After 2-Factor Semiprime Benchmarks (`factor_fme.exe`):
+  * `39d_bal` (`20d x 20d`): `116.44 ms` -> `56.25 ms` | `43d_bal`: `355.15 ms` -> `151.94 ms`
+  * `45d_bal`: FAILED -> `333.54 ms` (`SIQS30`) | `49d_bal`: FAILED -> `633.22 ms` (`SIQS30`)
+  * `51d_bal`: FAILED -> `2,442.20 ms` (`SIQS30`) | `55d_bal`: FAILED -> `19,857.27 ms` (`SIQS30`)
+  * `99d_unbal (18d x 82d)`: FAILED -> `9,272.12 ms` (`ECM210`) | `199d_unbal (15d x 185d)`: FAILED -> `1,426.22 ms` (`ECM210`)
+  * `199d_ratio3 (100d x 100d, q~3p)`: FAILED -> `6.23 ms` (`FERMAT`) | `499d_ratio5 (250d x 250d, q~5p)`: FAILED -> `55.93 ms` (`FERMAT`)
+- Verification: `--smoke-test` (`SEMI_EXTRA 45d_bal=true 199d_ratio3=true`, `COPY_DOC_OK=true chars=6485`, `PRODUCT_VERIFIED=true`) + `cargo test --test integration_tests`.
+================================================================================
+
+[14] v5.7 D2C-1 DEFECTIVE 2-COLORING GRAPH & OPTIMIZER SUITE
+--------------------------------------------------------------------------------
+- Mathematical Foundation (`graph_d2c_rt` + `src/graph_opt.rs`):
+  * Exploits `(d0, d1) in {0, 1}^2` defective 2-coloring (with single-color repeat caps `<= 1` and single-color unit deductions): graphs non-bipartite under `(0,0)` (such as `K4`, `K4_bridge`, Petersen `n=10,m=15`, `prism`, and compiler interference/call graphs) partition into monomial matching clusters (`<= 1` same-color repeat) whose quotient graph `G / M` is strictly bipartite (`bipartite_ok=true`) and decomposes into `<= 4` strictly conflict-free parallel execution waves (`wave_conflicts=0`).
+  * Fixed-point single-color deduction engine closes saturated neighborhoods (`same_deg == cap`) and domain-pruned vertices (`nb_cnt > cap`), solving `k4_bridge` (`8n, 13e`) with `deductions=4, backtracks=0`, Petersen (`10n, 15e`) via `lovasz_linear` (`3` waves, `backtracks=0`), and rejecting `K5` (`conflict_core=k5_pigeonhole`).
+  * Compiler AST graph analyzer + `optimizer.rs` DSE & algebraic/bitwise pass verified across `tests/integration_tests.rs` (`test_graph_d2c_defective_2color_deductions_and_optimizer`).
+================================================================================
+
+[15] v5.9 HYPERBOLIC-EUCLIDEAN FOCAL-TRANSITION DIMENSIONALITY & I-CACHE LAYOUT
+--------------------------------------------------------------------------------
+- Mathematical Foundation (`hyp_focal_rt` + `stdlib/hyperbolic.sclib` + `src/graph_opt.rs`):
+  * Unified conic focal parameter `r(theta) = p / (1 + e*cos(theta))` across `e < 1` (elliptic), `e = 1` (parabolic transition `a_semi = 0`, `c_foc = p/2`), and `e > 1` (hyperbolic), alongside focal-scaled `D`-dimensional curvature bridge `s_k(r)` connecting Euclidean space (`kappa -> 0`) continuously into Poincaré ball `B^D_k` and upper-sheet Lorentz hyperboloid `H^D_k` (`t^2 - ||y||^2 = 1`, `lorentz_err=0.00e0`, `roundtrip_err=0.00e0`).
+  * Orthogonal confocal elliptical-hyperbolic coordinates `(c*cosh(mu)*cos(nu), c*sinh(mu)*sin(nu))` share common foci `(+/- c, 0)` with `ell_focus_err=0.00e0` and `hyp_focus_err=0.00e0`, while hyperbolic circumference growth `(sinh(r)/r)^(D-1)` yields exponential boundary capacity (`bridge(4,...) cap_gain=3.329862`, `embed(3,6,3) cap_gain=1.540325`) used by `graph_opt::hyperbolic_focal_fn_order` to pack call-graph hubs in `src/codegen.rs`.
+  * Interactive HD workbench `examples/21_hyperbolic_focal_lab.sc` (`hyperbolic_focal_lab.exe`, `HYPERBOLIC_FOCAL_LAB OK lor_inv=1.0000`) and `sc_top_runs Y:` / `T:hyp_focal` / `S:hyp_focal` verified cleanly alongside `cargo test --test integration_tests`.
+================================================================================
+
+[16] v6.0 WHOLE-CODEBASE OPTIMIZATION PASS (SIFTING I-CACHE + COMPILER + RUNTIME)
+--------------------------------------------------------------------------------
+- Graph & Algebraic Improvements (`src/graph_opt.rs`, `src/optimizer.rs`, `src/codegen.rs`, `selfhost/`):
+  * Focal-weighted barycenter + greedy neighbor-median sifting on hyperbolic-embedded call graphs boosted I-cache locality gains to `48.4%` (`sunset_interceptor.sc`), `60.6%` (`whisker_isle.sc`), `61.7%` (`17_factor_fme.sc`), `64.4%` (`zen_hoverkart.sc`), and `68.2%` (`selfhost/stackc_self.sc`), up from `6.3%..47.5%`.
+  * Sound straight-line constant propagation, trig/exp/sqrt/clamp constant folding, `pow3`/`pow4` strength reduction, multi-OR `||` switch promotion, branchless `select` leaf inlining, pure-math DSE, zero-alloc AST traversal, `var_types` block-scope isolation in Rust codegen, vectorized `ScImg` + std Two-Way `sc_str_find`, `polynum`/`extmath` pow reductions, and `stackc_self.sc` `bitframe` mode (`var_pack=161`).
+  * Audited with `sc_top_runs O:all` (`34/34` files, `fold=787, fma=871, str=140, dse=7, inl=67, sw=80, mean_icache=26.7%`) and `cargo test --test integration_tests`.
+================================================================================
+
+[17] v6.2 PNT-BNK POLY-NUMERIC + BIG NOISY KEY SYMMETRIC ENCRYPTION SUITE
+--------------------------------------------------------------------------------
+- Scheme & Cryptographic App (`examples/22_pnt_bnk_txt_vault.sc` -> `pnt_bnk_vault.exe` + `.sae` + `.sai`):
+  * Dual-key cipher combining 64-bit bijective Polyhedral S-boxes (`poly_cheb` 16b + `2x poly_cube` 24b), 4-round division-free `s`-gonal Feistel (`s_r in {4,6,10,18}`, `sc_top_runs D:` score `0.9600`), exact Radix-2 NTT Toeplitz Universal Extractor over `F_p` (`p = 998,244,353`, `g = 3`), and Dual Wegman-Carter polynomial + SHA-256 Encrypt-then-MAC authentication.
+  * Certified IT & Hybrid Modes (`--smoke-test`): `NTT_EXACT=OK`, `IT_CERTIFIED=OK` (`32 KB K2`, `Hinf=5.89 b/B`, `k=192624.90 b`, `ell=2062.74 b`, `log2_eps=-95282.08`), `HYBRID_256=OK`, `TAMPER_REJECT=OK`, `WRONG_KEY_REJECT=OK`, `AVALANCHE_OK` (`50.59%`, `ct=7.92 b/B`), plus CLI `--gen-noisy/--encrypt/--decrypt` and interactive 1280x720 TXT Vault GUI.
+- Proofs & Verification:
+  * Formal pure-Lean-4 proof (`proofs/PNT_BNK_Proof.lean`, `Init`-only, 35 theorems, zero placeholders) + publication PDF (`PNT_BNK_Encryption_Proof.pdf`, generated via `build_pnt_bnk_proof.py`) + integration test `test_pnt_bnk_encryption_app_proof_and_lean`.
+================================================================================
+
+[18] v6.3 LATTICE ENCRYPTION WEAKNESS ANALYSIS & LEAN 4 PROOF
+--------------------------------------------------------------------------------
+- Cryptanalysis Lab (`examples/23_lattice_weakness_lab.sc` -> `lattice_weakness_lab.exe` + `.sae` + `.sai`):
+  * Executes and empirically verifies 6 lattice weaknesses cleanly in VM & native binary:
+    1. Arora-Ge Linearization (`D=1`: `12/12` exact, `D=2` binary noise `e in {0,1}`: `4/4` exact mod `3329`, `ARORA_GE_LINEAR=OK`).
+    2. Decryption Failure Half-Space Oracle (`fails=160`, cosine `1.00`, `16/16` signs, `DEC_FAIL_ORACLE=OK`).
+    3. Ring-LWE `ev_1` Root Homomorphism Collapse (`true_s1=1249`, `48/48` hits, `RLWE_EVAL_COLLAPSE=OK`).
+    4. Real LLL (`delta=3/4`) + Kannan Embedding uSVP (`d=11`, `swaps=135`, `66.36x` shrink, `4/4` secret, `LLL_KANNAN_USVP=OK`).
+    5. Dual-Lattice LLL Short Vector & Fourier Bias (`|w|^2=1937`, `bias=0.99` vs uniform `0.04`, `DUAL_FOURIER_ADV=OK`).
+    6. DDGR Linear Side-Channel Hint Collapse (`n=8->4`, `8/8` recovered via reduced Kannan, `HINT_COLLAPSE=OK`).
+- Proofs & Verification:
+  * Pure `Init`-only Lean 4 proof (`proofs/Lattice_Weakness_Proof.lean`, `503` lines, `29` theorems, zero placeholders) + 3-page PDF (`Lattice_Encryption_Weakness_Proof.pdf`, `build_lattice_weakness_proof.py`) + `test_lattice_weakness_lab_proof_and_lean`.
+================================================================================
+
+[19] v6.4 SUDOKU BS9-HYPER BAND-SWAR SOLVER & APP
+--------------------------------------------------------------------------------
+- Algorithm (`BS9-HYPER`, designed & tuned via `sc_top_runs` Dynaveo 4-lane sweep, note `sudoku_bs9_hyper`):
+  * 27-bit Band-SWAR State Representation: packs an entire 9x9 candidate state into 30 scalars (`3 x 27-bit` band bitmasks per digit `1..9` + `3 x 27-bit` assigned masks, `240 B/depth`, `19.2 KB` stack for 80 search depths inside L1 cache).
+  * Two-Tier Dirty-Flag Propagation (`bs9_propagate`): Tier 1 runs parallel `seen1/seen2` 27-cell Naked Singles + solved-band fast-skip (`unass == 0 && popcnt == 3`) + Row/Box/Parallel-All-9-Col Hidden Singles until quiescence; Tier 2 runs deferred `O(1)` Line-Box Claiming & Box-Row/Col Pointing only when cheap singles settle.
+  * Zero-Recursion Bivalue-Cluster MRV Search: computes `seen1/seen2/seen3` across 27 cells at once (`s2 & ~s3 & ~A[b]`) and scores bivalue cells by peer bivalue/assigned density.
+- Interactive App & Benchmarks (`examples/24_sudoku_bs9_hyper.sc` -> `sudoku_bs9_hyper.exe` + `.sae` + `.sai`):
+  * `1280x720` clickable GUI with 9x9 grid, keyboard/numpad entry, `Ctrl+V` 81-char paste, `SOLVE NOW` with microsecond timer, `BENCH x500` speedup chart, and 6 canonical puzzles (`ALL_6_VALID=OK`):
+    - `CLASSIC EASY`: `4.75 us` (`2.99x` vs baseline `14.18 us`, `0` guesses, `0` BLR)
+    - `17-CLUE MINIMAL`: `6.04 us` (`181.54x` vs baseline `1097.19 us`, `0` guesses, `0` BLR)
+    - `AI ESCARGOT`: `38.50 us` (`40` guesses vs `219` nodes, `10` BLR)
+    - `WORLD'S HARDEST`: `239.24 us` (`9.16x` vs baseline `2191.54 us`, `174` guesses vs `13810` nodes; `--solve` CLI `324.95 us`)
+    - `PLATINUM BLONDE`: `31.61 us` (`11.83x` vs baseline `373.96 us`, `23` guesses vs `2885` nodes)
+    - `GOLDEN NUGGET`: `552.24 us` (`3.72x` vs baseline `2054.69 us`, `326` guesses vs `14712` nodes)
+    - Combined across all 6: `872.39 us` vs `5765.74 us` (`6.61x` avg speedup, `563` guesses vs `37713` nodes).
+  * Verified via `test_sudoku_bs9_hyper_verify_and_smoke` + `examples/sudoku_bs9_hyper_preview.bmp`.
+================================================================================
+
+[20] v6.5 SUDOKU BS9-OMEGA HARD-PUZZLE TURBO SOLVER & HTML COMPANION
+--------------------------------------------------------------------------------
+- Algorithm (`BS9-OMEGA`, engineered via `sc_top_runs` `W:/P:/G:/Y:/D:/K:` + 8-puzzle hard-Sudoku ablation, note `sudoku_bs9_omega`):
+  * 512-Entry Precomputed Triplet Box-Line Fixed-Point LUTs (`l_bl_keep9[512]`, `l_bl_keep27[512]`, `l_bl_sing27[512]`) + Hardware SWAR `bit_morton3_dec` + 1-cycle triplet Hidden Singles (`omega_propagate`) across 27-bit horizontal bands and vertical stacks.
+  * Cross-Band Strong-Link Chain Degree (`omega_fanout`) + `dom/wdeg` conflict weighting (`l_w_cell[81]`, `l_w_dig[9]`) + Bilocal-House Binary Fallback in unified zero-recursion 32-word trail frames (`solve_bs9_omega`).
+- Native Benchmarks & Head-to-Head Race (`examples/25_sudoku_bs9_omega.sc` -> `sudoku_bs9_omega.exe` + `.sae` + `.sai`):
+  * `CLASSIC EASY`: `4.71 us` (`0` g), `17-CLUE MINIMAL`: `5.57 us` (`193.84x` vs Base, `0` g), `AI ESCARGOT`: `14.98 us` (`2.43x` vs v1, `5` vs `40` g).
+  * `WORLD'S HARDEST`: `24.01 us` (`9.68x` vs `BS9-v1` `232.35 us`, `89.96x` vs Base `2160.14 us`; `33` vs `174` g; CLI `--solve 65.67 us`).
+  * `PLATINUM BLONDE`: `40.08 us` (`11.52x` vs Base, `59` g), `GOLDEN NUGGET`: `24.03 us` (`22.71x` vs `BS9-v1` `545.67 us`, `80.96x` vs Base `1945.26 us`; `27` vs `326` g).
+  * `EASTER MONSTER`: `13.84 us` (`8.25x` vs `BS9-v1` `114.13 us`, `67.46x` vs Base `933.39 us`; `13` vs `97` g), `INKALA 2010`: `15.96 us` (`5.84x` vs Base, `10` g).
+  * Combined across all 8: `TOTAL_OMEGA_us=143.16` (`0.143 ms`) vs `TOTAL_V1_us=977.30` (**`6.83x` faster than `BS9-v1`**) vs `TOTAL_BASE_us=6723.62` (**`46.97x` faster than Baseline MRV**); `147` guesses vs `666` (`BS9-v1`) vs `44639` nodes (`ALL_8_VALID=OK`).
+- Single-File Offline HTML App (`examples/sudoku_bs9_omega.html`, `64,552 B`, `0` external URLs):
+  * Verified in headless Chrome (`CHROME_OMEGA_DOM_PARITY=OK`): `237.50 us` total vs `2036.15 us` (`BS9-v1`, **`8.57x`**) vs `12515.46 us` (`Base MRV`, **`52.70x`**), `142` vs `666` guesses (`43.33 us` World's Hardest, `55.67 us` Golden Nugget).
+  * Verified via `test_sudoku_bs9_omega_verify_and_smoke` + `examples/sudoku_bs9_omega_preview.bmp` + `Y: icache_gain=62.1%`.
+================================================================================
+
+
+[21] v12.1 PARALLEL 4-BIT <-> 2x2-BIT SWAR TOWER & ALGORITHMIC OPTIMALITY AUDIT
+--------------------------------------------------------------------------------
+- Core Module & Builtins (`src/poly_swar.rs`, `selfhost/core_runtime.rs`,
+  `src/vm.rs`, `src/codegen.rs`, `src/verifier.rs`, `src/optimizer.rs`, `stdlib/polynum.sclib`):
+  * Added 12 compiler/VM/runtime builtins (`poly4_cheb_enc16`, `poly4_cheb_dec16`,
+    `poly4_snake_enc16`, `poly4_snake_dec16`, `poly4_split_a16`, `poly4_split_b16`,
+    `poly4_fuse16`, `poly4_conflict_mask16`, `poly2_cheb_enc32`, `poly2_cheb_dec32`,
+    `poly8_snake_enc8`, `poly8_snake_dec8`) and 10 `std/polynum` wrapper components.
+  * Implemented `N:poly4`, `N:snake4`, `N:split4` in `selfhost/sae_runtime.rs` and
+    `Y:poly4_opt(audit|bench)` in `src/bin/sc_top_runs.rs`.
+
+- Exact Bit-Level Identities & Theorems Discovered:
+  1. Rosenberg-Chebyshev Zero-Carry SWAR Packing (`poly4_cheb_enc16`/`dec16`):
+     `n = k^2 + k + a - b` (`k = max(a,b) in 0..3`, `k^2 = ((k1&k0)<<3)|((k1&!k0)<<2)|k0`).
+     Max `k^2 + k + a = 15` fits natively in 4 bits with zero multiplies, zero branches,
+     and zero cross-nibble carries across all 16 lanes in `u64`.
+  2. Tight 8-Bit Extension (`poly8_snake_enc8`/`dec8`):
+     For 4-bit inputs `a,b in 0..15`, `max(k^2 + k + a) = 225 + 15 + 15 = 255 == u8::MAX`,
+     allowing 8 parallel 8-bit `(4b,4b)` transforms in one `u64` with zero inter-byte carry,
+     and composing into an exact 65,536-value 3-level recursive tower (`16b <-> 8x2b`).
+  3. Parity Invariant `n0 == a0 ^ b0`:
+     Because `k^2 + k = k*(k+1)` is always even, the LSB of every Chebyshev nibble equals
+     `a0 ^ b0`. Non-zero diagonals (`a == b != 0`) therefore map strictly to even nibbles
+     `{2, 6, 12}` (`poly4_conflict_mask16 = !n0 & ((n1 & !n3) | (n3 & n2 & !n1))`)
+     with zero decoding, while `n` gains algebraic degree `3` (`cheb ddt=8`, `snake ddt=12`)
+     alongside a single linear LSB parity mask (`lat=16`).
+  4. Hamiltonian Snake-Chebyshev (`poly4_snake_enc16`, `poly6_snake`, `poly8_snake_enc8`):
+     Swapping `(a, b)` on odd shells `k & 1 == 1` reduces `max L1` step distance to `1`
+     (`l1_snake4 = 1.00 (max1)` vs `cheb4 = 1.40 (max5)` vs `morton4 = 1.60 (max4)`, and
+     `l1_snake8 = 1.00 (max1)` vs `morton8 = 1.88 (max16)`).
+
+- Measured Optimality Assessment (`sc_top_runs Y:poly4_opt(bench)`):
+  * 16-lane SWAR vs scalar `isqrt` (`swar16_x`): **28.2x** faster (`id_errs=0`)
+  * Zero-decode conflict mask vs scalar decode (`conflict16_x`): **37.5x** faster
+  * 8-lane 8b Snake SWAR vs scalar `isqrt` (`swar8_x`): **4.4x** faster (`65,536/65,536` tower16)
+  * Direct positional add vs poly4 decode-add-encode (`arith_overhead_x`): **8.9x** overhead —
+    proving poly4 SWAR is optimal for shell symmetry, Hamiltonian locality, zero-decode
+    predicates, 2-bit channel split/fuse, and nonlinear S-boxes, while positional binary
+    remains optimal for carry-propagating arithmetic.
+
+- Math HTML Apps, Demos & Tests:
+  * Updated `examples/math_calculators_suite.html` (Tab 4 `4. Poly-Numeral 4b<->2x2b SWAR`,
+    interactive 4x4 canvas, `ALL 4 VERIFIED (23/23)`) and `examples/big_calc_pro.html`
+    (`ALL 21 TESTS PASSED`, `poly4*`/`snake4*`/`poly8snake` functions): both scored
+    `Y:html_audit = 100 | notes=clean` and verified in Chromium with `0` console errors.
+  * Updated `examples/polynum_showcase.sc` (`POLYNUM SHOWCASE OK ... swar_conf=3`) and
+    `examples/19_sci_math_workbench.sc` (`SCI_MATH_WORKBENCH OK ... poly4_conf=3`).
+  * `Q:all` `44/44`, `O:all` `44/44 (saved_call=721576)`, `A:audit(all)` `23/23 (stray_exe_pdb=0)`,
+    `Y:sync_audit(all)` `23/23`, and filtered `--test-threads=1` tests (`poly_swar` `3`,
+    `poly4` `1`, `polynum` `2`, `big_calc_pro` `1`, `altbt` `4`, `all_games` `1`, `solis_drift` `1`)
+    all passed with `0` failed.
+================================================================================

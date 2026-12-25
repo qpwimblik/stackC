@@ -1,0 +1,23 @@
+[package]
+name = "stackc-dos"
+version = "1.0.0"
+edition = "2021"
+
+[lib]
+name = "stackc_dos"
+path = "src/lib.rs"
+
+[dependencies]
+stackc = { path = "../.." }
+
+[[bin]]
+name = "hyperdos4"
+path = "src/bin/hyperdos4.rs"
+
+[[bin]]
+name = "zpt_studio"
+path = "src/bin/zpt_studio.rs"
+
+[[bin]]
+name = "zpt_tool"
+path = "src/bin/zpt_tool.rs"

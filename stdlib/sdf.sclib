@@ -1,0 +1,153 @@
+module "std/sdf";
+// stackC v5.0 High-Detail 3D Signed Distance Primitives, Domain Ops & Procedural Noise
+
+export component sd_capsule {
+  @budget(mem: 256B, cache: 64B, call: 256B)
+  fn sd_capsule(in w_p, in w_a, in w_b, in f_r) -> f64 {
+    w_pa = w_p - w_a;
+    w_ba = w_b - w_a;
+    f_h = clamp(dot(w_pa, w_ba) / max(dot(w_ba, w_ba), 1e-9), 0.0, 1.0);
+    return length(w_pa - w_ba * f_h) - f_r;
+  }
+}
+
+export component sd_round_cone {
+  @budget(mem: 256B, cache: 64B, call: 256B)
+  fn sd_round_cone(in w_p, in f_r1, in f_r2, in f_h) -> f64 {
+    f_b = clamp((f_r1 - f_r2) / max(f_h, 1e-6), -0.999999, 0.999999);
+    f_a = sqrt(max(1.0 - f_b * f_b, 1e-6));
+    p_q = vec2(length(vec2(w_p.x, w_p.z)), w_p.y);
+    f_k = dot(p_q, vec2(-f_b, f_a));
+    f_d_bot = length(p_q) - f_r1;
+    f_d_top = length(p_q - vec2(0.0, f_h)) - f_r2;
+    f_d_mid = dot(p_q, vec2(f_a, f_b)) - f_r1;
+    return select(f_k < 0.0, f_d_bot, select(f_k > f_a * f_h, f_d_top, f_d_mid));
+  }
+}
+
+export component sd_ellipsoid {
+  @budget(mem: 256B, cache: 64B, call: 256B)
+  fn sd_ellipsoid(in w_p, in w_r) -> f64 {
+    w_sr = max(abs(w_r), vec3(1e-6, 1e-6, 1e-6));
+    w_inv = vec3(1.0 / w_sr.x, 1.0 / w_sr.y, 1.0 / w_sr.z);
+    f_k0 = length(w_p * w_inv);
+    if f_k0 < 1e-6 {
+      return -min(w_sr.x, min(w_sr.y, w_sr.z));
+    }
+    f_k1 = length(w_p * (w_inv * w_inv));
+    return f_k0 * (f_k0 - 1.0) / max(f_k1, 1e-6);
+  }
+}
+
+export component sd_capped_cyl {
+  @budget(mem: 256B, cache: 64B, call: 256B)
+  fn sd_capped_cyl(in w_p, in f_r, in f_h) -> f64 {
+    p_d = abs(vec2(length(vec2(w_p.x, w_p.z)), w_p.y)) - vec2(f_r, f_h);
+    return min(max(p_d.x, p_d.y), 0.0) + length(max(p_d, vec2(0.0, 0.0)));
+  }
+}
+
+export component sd_round_box {
+  @budget(mem: 256B, cache: 64B, call: 256B)
+  fn sd_round_box(in w_p, in w_b, in f_r) -> f64 {
+    w_q = abs(w_p) - w_b;
+    return length(max(w_q, vec3(0.0, 0.0, 0.0))) + min(max(w_q.x, max(w_q.y, w_q.z)), 0.0) - f_r;
+  }
+}
+
+export component sd_hex_prism {
+  @budget(mem: 256B, cache: 64B, call: 256B)
+  fn sd_hex_prism(in w_p, in p_h) -> f64 {
+    w_q = abs(w_p);
+    f_d1 = max(w_q.x * 0.8660254 + w_q.z * 0.5, w_q.z) - p_h.x;
+    f_d2 = w_q.y - p_h.y;
+    return min(max(f_d1, f_d2), 0.0) + length(max(vec2(f_d1, f_d2), vec2(0.0, 0.0)));
+  }
+}
+
+export component smin_poly {
+  @budget(mem: 128B, cache: 32B, call: 192B)
+  fn smin_poly(in f_a, in f_b, in f_k) -> f64 {
+    f_h = clamp(0.5 + 0.5 * (f_b - f_a) / max(f_k, 1e-6), 0.0, 1.0);
+    return mix(f_b, f_a, f_h) - f_k * f_h * (1.0 - f_h);
+  }
+}
+
+export component smax_poly {
+  @budget(mem: 128B, cache: 32B, call: 192B)
+  fn smax_poly(in f_a, in f_b, in f_k) -> f64 {
+    f_h = clamp(0.5 - 0.5 * (f_b - f_a) / max(f_k, 1e-6), 0.0, 1.0);
+    return mix(f_b, f_a, f_h) + f_k * f_h * (1.0 - f_h);
+  }
+}
+
+export component sd_shell {
+  @budget(mem: 128B, cache: 32B, call: 192B)
+  fn sd_shell(in f_d, in f_thick) -> f64 => abs(f_d) - f_thick;
+}
+
+export component op_rot_y {
+  @budget(mem: 128B, cache: 32B, call: 192B)
+  fn op_rot_y(in w_p, in f_ang) -> vec3 {
+    f_c = cos(f_ang);
+    f_s = sin(f_ang);
+    return vec3(w_p.x * f_c - w_p.z * f_s, w_p.y, w_p.x * f_s + w_p.z * f_c);
+  }
+}
+
+export component op_twist_y {
+  @budget(mem: 128B, cache: 32B, call: 192B)
+  fn op_twist_y(in w_p, in f_k) -> vec3 {
+    f_a = f_k * w_p.y;
+    f_c = cos(f_a);
+    f_s = sin(f_a);
+    return vec3(w_p.x * f_c - w_p.z * f_s, w_p.y, w_p.x * f_s + w_p.z * f_c);
+  }
+}
+
+export component op_rep_lim {
+  @budget(mem: 128B, cache: 32B, call: 192B)
+  fn op_rep_lim(in f_x, in f_s, in f_lim) -> f64 {
+    return f_x - f_s * clamp(floor(f_x / max(f_s, 1e-6) + 0.5), -f_lim, f_lim);
+  }
+}
+
+export component fbm2_detail {
+  @budget(mem: 256B, cache: 64B, call: 256B)
+  fn fbm2_detail(in p_uv) -> f64 {
+    f_v0 = sin(p_uv.x * 1.7 + cos(p_uv.y * 1.9));
+    f_v1 = sin(p_uv.x * 3.9 - p_uv.y * 3.1 + f_v0 * 0.65);
+    f_v2 = cos(p_uv.x * 7.8 + p_uv.y * 6.7 - f_v1 * 0.45);
+    return 0.5 + 0.28 * f_v0 + 0.14 * f_v1 + 0.07 * f_v2;
+  }
+}
+
+export component ridged2_detail {
+  @budget(mem: 256B, cache: 64B, call: 256B)
+  fn ridged2_detail(in p_uv) -> f64 {
+    f_a = 1.0 - abs(sin(p_uv.x * 1.4 + sin(p_uv.y * 1.6)));
+    f_b = 1.0 - abs(cos(p_uv.x * 3.1 - p_uv.y * 2.7));
+    return f_a * f_a * 0.65 + f_b * f_b * 0.35;
+  }
+}
+
+export component voronoi2_edge {
+  @budget(mem: 256B, cache: 64B, call: 256B)
+  fn voronoi2_edge(in p_uv) -> f64 {
+    p_g = floor(p_uv);
+    p_f = fract(p_uv) - vec2(0.5, 0.5);
+    f_j1 = sin(p_g.x * 17.3 + p_g.y * 43.1) * 0.32;
+    f_j2 = cos(p_g.x * 29.7 - p_g.y * 19.3) * 0.32;
+    return length(p_f - vec2(f_j1, f_j2));
+  }
+}
+
+export component triplanar_bump {
+  @budget(mem: 256B, cache: 64B, call: 256B)
+  fn triplanar_bump(in w_p, in f_freq) -> f64 {
+    f_nx = sin(w_p.y * f_freq) * cos(w_p.z * f_freq);
+    f_ny = sin(w_p.x * f_freq * 1.15) * sin(w_p.z * f_freq * 0.95);
+    f_nz = cos(w_p.x * f_freq) * sin(w_p.y * f_freq);
+    return (f_nx + f_ny + f_nz) * 0.333333;
+  }
+}

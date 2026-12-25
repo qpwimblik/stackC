@@ -1,0 +1,785 @@
+================================================================================
+stackC / Tracer2035 — COMPRESSION SCHEMES, DWS & CRAFT LEDGER
+Timestamp: 2026-12-02T18:08Z
+Machine Neural Log Companion: DYNAVEN_NEURAL_NOTES.txt
+================================================================================
+
+1. COMPRESSION & OPTIMIZATION SCHEME INVENTORY (VERIFIED METRICS)
+--------------------------------------------------------------------------------
+Implemented across selfhost/sae_runtime.rs, stdlib/fractal.sclib (21 exports),
+stdlib/compress.sclib (38 exports), stdlib/polynum.sclib, stdlib/tspline.sclib,
+stdlib/nurbs.sclib, stdlib/hyperbolic.sclib (14 exports), and src/bin/sc_top_runs.rs:
+
+  Scheme                         Target Domain             Verified Output (sc_top_runs)
+  ------------------------------ ------------------------- ------------------------------------------
+  P:fractal(128,128,8,4)         Self-similar height/tex   112.60x (65536B -> 582B), psnr=34.4dB, 17.2% pruned
+  P:hyperfocal(640,360,1.45,1)   Foveal viewport & LOD     3.50x (921600B -> 263311B), foveal_gain=4.11x
+  P:dws(256,8,4)                 Homes/Caves patch classes 218.45x (524288B -> 2400B), intra=0.529, inter=0.458, 99.5% red-cut
+  P:novelty(64,6,3)              Quantum search-space opt  58.80x amplitude gain, 98.4% redundant pruned, phys_opt=0.709
+  P:proc(terrain,1024,1024,6)    Procedural world DNA      26214.4x (4194304B -> 160B DNA), oct=6->3
+  P:adaptive(game,512)           Game world + hulls        48.00x (524288B -> 10923B), psnr>=39dB (proc+hyperfocal+ifs)
+  P:adaptive(science,256)        Scientific fields         14.50x (262144B -> 18079B), err<1e-4 (chebyshev+haar+zigzag)
+  P:adaptive(app,128)            App & UI records          6.80x  (131072B -> 19275B), lossless=true (rle+zigzag+lzss)
+  P:schemes(sci_wave/app_rec)    Codec tournament          chebyshev_fit12 21.33x (24B); lz_delta 25.60x (20B), lossless_ok=true
+
+2. DIVERSITY-WITHIN-SIMILARITY (DWS) + CROSS-ARCHETYPE BLENDING
+--------------------------------------------------------------------------------
+Problem solved: Walls in homes, alpine chalets, cyber towers, and cave passages
+look visually samey when tiled, yet storing unique bitmaps per patch wastes RAM.
+
+Solution in stdlib/fractal.sclib (`dws_patch_pack`, `dws_patch_unpack_*`, `dws_patch_eval`):
+  - Packs 44 bits into one exact integer/float-safe handle:
+      [bits 0..5]   arch_a : Primary archetype (0=Home Masonry, 1=Cave Basalt,
+                             2=Glacier Ribs, 3=Bio-Dome Vine/Glass, 4=Cyber Cladding,
+                             5=Quantum Prism, 6=Moss Roof, 7=Mineral Crystal Vein)
+      [bits 6..11]  arch_b : Secondary cross-similar archetype (e.g. Home <-> Moss Roof,
+                             Cave <-> Mineral Crystal, Cyber <-> Home Masonry)
+      [bits 12..19] mix_q  : 8-bit cross-archetype interpolation weight
+      [bits 20..35] seed   : 16-bit patch identity (golden-ratio phase offset per tile/pod)
+      [bits 36..43] var_q  : 8-bit within-class micro-variation amplitude
+  - Yields shared structural identity ("looks like a home wall or basalt cavern") while
+    every 6m patch & every roadside building carries distinct stone bond, window lighting,
+    moss growth, fissure depth, and roughness without storing unique textures.
+
+3. QUANTUM-AMPLITUDE NOVELTY SEARCH (`P:novelty` & `novelty_amplitude_score`)
+--------------------------------------------------------------------------------
+  - Treats design/placement configurations as superposed state amplitudes.
+  - Iteratively attenuates near-duplicate redundant neighbors (< 0.085 normalized L2 dist),
+    applies oracle phase-flip to high-(novelty * physical_viability) candidates, and applies
+    Grover inversion-about-mean diffusion (`2*mean - amp`).
+  - Inside `Tracer2035`, `fr.novelty_amplitude_score` modulates placement offsets, scale,
+    and DWS cross-blending so roadside worlds avoid robotic uniform grids.
+
+4. TRACER2035 ARCHITECTURE SUMMARY (`games/tracer_2035.sc` & `games/tracer_2035.exe`)
+--------------------------------------------------------------------------------
+  - Native Win32 Joypad Runtime (`selfhost/game_runtime.rs`):
+      * Dynamic `xinput1_4.dll` / `xinput9_1_0.dll` with automatic `winmm::joyGetPosEx`
+        fallback (zero external crates), 0.12 stick deadzone, standardized button bitmask,
+        exposed via `game_joy_connected(idx)`, `game_joy_axis(idx, axis)`, `game_joy_buttons(idx)`.
+  - 5 Characters: Tux-35 [Cryo-Ace], Vexa [Solar-Mantis], Koro [Mag-Otter],
+                  Lyra [Prism-Fox], Bram [Quarry-Owl].
+  - 6 Long Closed T-Spline Curved Tracks (739m - 858m ribbons, 20 knots -> 256x256x4 spatial field):
+      0. Solstice Home-Canyon (774m)   — curved terraced home-pods + moss roofs
+      1. Basalt Echo Cavern (739m)     — enclosed vaulted cavern roof + crystal seams + basalt pillars
+      2. Glacier Helix 2035 (827m)     — alpine ice chute + northern aurora ribbon + turbines
+      3. Bio-Dome Kelp Viaduct (762m)  — turquoise caustic lagoon + greenhouse pods + sky-mantas
+      4. Neo-Kyoto Skyway (797m)       — neon purple cyber overpass + lit apartment monoliths
+      5. Quantum Fold Rift (858m)      — cosmic crystal canyon + prismatic fold monoliths
+  - Multi-Tier Living Objects: Player + 4 AI Rivals, Spinning Boost Rings, DWS Habitats/Pillars,
+    Swaying Organic Flora, Undulating Flapping Sky-Mantas, Spinning Wind/Cryo Turbines.
+  - Audits: B: OK (diags=0, locks=0, mem=3576/16MB), Y:curved=100 (0 tear, 0 clip),
+            Y:tune=90 (Grade A, 5.24ms est, 96 cam sweeps), P:file=100 (optimal_multi_scheme),
+            Y:visual=100 EXCELLENT across all 6 tracks (t0..t5).
+
+5. HONEST SELF-RATING AUDIT (0.0 - 10.0) & WHERE TO IMPROVE NEXT
+--------------------------------------------------------------------------------
+  Axis 1 — Combinations (Cross-domain synthesis):                            8.7 / 10
+    * Strength: Seamless integration of joypad HID/XInput, 10 stdlib modules,
+      tile-binned curved SDF, DWS patch packs, and multi-scheme audits in one binary.
+    * Honest Gap: AI rivals race independently along the spline without sphere-to-sphere
+      elastic bumping physics against the player; `dws_patch_eval` is analytical rather
+      than fitting residual patch palettes from real captured bitmaps.
+
+  Axis 2 — Search-Space Exploration & Novelty Past Convention:               8.1 / 10
+    * Strength: Genuine Grover-style diffusion + redundancy suppression (`P:novelty`:
+      58.8x gain, 98.4% redundant pruned) and cross-biome DWS blending (`218.45x`).
+    * Honest Gap: Search-space solver runs cleanly in `sc_top_runs` (`P:novelty`) and
+      prop variation (`novelty_amplitude_score`), but is not yet running closed-loop
+      multi-generation evolution directly inside the compiler to auto-synthesize new SDF forms.
+
+  Axis 3 — Timely Key Info Pickup & Optimal Generation:                      8.8 / 10
+    * Strength: Caught vector-field syntax limits and `i_z0` typo immediately; visual
+      inspection caught boost-ring top-arc clipping and floating hillside foundations on
+      first PNG pass and fixed both cleanly (`Y:visual` 100 EXCELLENT across all 6 BMPs).
+    * Honest Gap: Static analyzer `Y:tune` scored 90 (Grade A) rather than 100 (Grade S)
+      because inline ray-loop explicit sphere-guard pattern wasn't recognized (`spheres=0`),
+      and CPU render averaged ~19ms/frame in smoke test (WGSL compute offload still off).
+
+  Axis 4 — Timing Discipline & Artistic Craft:                               8.2 / 10
+    * Strength: 6 unmistakably distinct color/sky/geometry worlds, sleek glossy hulls,
+      animated flapping sky-mantas, rotating chevron gates, clearcoat reflections.
+    * Honest Gap: All 5 hover karts share a common base catamaran-delta SDF macro shape
+      (color/nose/wing params vary, rather than 5 bespoke silhouette topologies like
+      tri-rotor vs sled vs catamaran), and HUD overlays aren't composited onto saved BMPs
+      except via live GL swapchain.
+
+  Axis 5 — Creative Rebellion, Initiative & Manners vs Generic Churn:        8.4 / 10
+    * Strength: Extended core compiler & runtime (XInput/WinMM joypad + DWS/Novelty)
+      instead of stubbing; inspected every rendered frame and admitted flaws candidly;
+      built this human-readable ledger alongside DYNAVEN_NEURAL_NOTES.txt as asked.
+    * Honest Gap: Audio engine (`game_play_wav` / synthesized thruster & gate chimes) is
+      not yet triggered in Tracer2035; interactive live gameplay feel with a physical
+      gamepad could only be probed for API health (`conn=false` on headless machine),
+      not hand-flown on real controller hardware here.
+
+6. WHERE TO GO NEXT (ROADMAP FOR FUTURE CONVERSATION THREADS)
+--------------------------------------------------------------------------------
+  [Next-1] Bespoke 5-Topology Kart SDFs + Rival Elastic Collision (`sphere_elastic_impulse`)
+           +Procedural Engine Hum/Boost Audio SFX in `games/tracer_2035.sc`.
+  [Next-2] Wire `adaptive_scheme_pick` + `P:dws` dictionary packing directly into `stackc`
+           SAE data packing pass so `.sae` binaries auto-compress asset tables at compile time.
+  [Next-3] Closed-Loop Quantum-Novelty Material & Track Evolver (`N:evo` / `P:novelty(evolve)`):
+           run multi-round Grover selection to discover novel valid SDF shapes & spline layouts
+           that score high on both curvature flow and visual contrast.
+  [Next-4] GPU WGSL dispatch execution path + explicit `Y:tune` S-grade (`100/S`) alignment.
+================================================================================
+
+
+7. CAMERA-TO-INPUT-TO-CHARACTER PHYSICS ALIGNMENT UPGRADE (2026-12-02T18:36Z)
+--------------------------------------------------------------------------------
+  - Added canonical camera-relative helpers to `stdlib/engine3d.sclib` (16 exports):
+      cam_basis_right, cam_relative_move_xz, world_to_local_yaw,
+      local_to_world_yaw, steer_yaw_step.
+  - Upgraded `sc_top_runs` with `Y:camctrl(<target>)` (alias `Y:align`) and
+    `Y:cammath(yaw_deg, cam_yaw_deg, in_r, in_f)` in `selfhost/sae_runtime.rs`
+    & `src/bin/sc_top_runs.rs` to verify right-handed `w_cr = cross(w_cf, +Y)`:
+      * Pre-fix audit immediately caught inverted steering/strafe & `cos(-yaw)`
+        `2*yaw` mirrored object rotation across `tracer_2035.sc` (30),
+        `clover_glen.sc` (50), and `bark_manor.sc` (75), passing `whisker_isle.sc` (100).
+      * Post-fix audit: `Y:camctrl(games)` -> `OK|passed=4/4|avg_score=100.0|min_dot=1.00`.
+  - Visual confirmation: Hero karts, AI rivals, boost gates, sky-mantas, and
+    flanking DWS home bay windows across all 6 Tracer2035 tracks align straight along
+    the curved spline tracks (`Y:visual` `100/EXCELLENT` on all 8 audited BMPs).
+================================================================================
+
+
+8. TRACER2035 JOURNEYS EVOLUTION (v2.0 - 2026-12-02T18:56Z)
+--------------------------------------------------------------------------------
+  - Expanded playable progression across `games/tracer_2035.sc` into 3 full
+    journey modes selectable live via `[M]` or Joypad `Start`:
+      1. `Grand Prix Cup`: multi-lap championship with Cup point awards and
+         automatic stage advance across all 6 tracks preserving Cup/Relic totals.
+      2. `Relic Expedition`: 36 deterministic Quantum Relics (6 per track, kind 7
+         spinning octahedral-ring prisms) tracked per-track & globally (`Relics X/6`,
+         `Tot Y/36`).
+      3. `Drift-Combo Attack`: drift-charge Mini-Turbo (`>= 0.42` charge builds
+         multiplier up to `x8`) chained with Sloped Launch Jump Ramps (kind 6,
+         3 per track) and AI Rival Slipstream Drafting + Elastic Bump (`push_circle_2d`).
+  - Added 18 named scenic sectors (`sector_name`, 3 per track), 5 bespoke kart hull
+    topologies (`Tux-35`, `Vexa`, `Koro`, `Lyra`, `Bram`), 3 live Sky Moods (`[N]`:
+    Solar Peak, Golden Horizon, Twilight Surge), 3 Camera Modes (`[V]`: Dynamic Chase,
+    Hyper Low, Scenic Vista), and a live bottom-right 2D Curved Track Minimap (`game_hud_line`
+    + `game_hud_circle` showing track loop, relics, rivals, and player).
+  - Verified build, `JOURNEY_SELF_TEST=OK`, `CAMCTRL_SELF_TEST=OK`, `Y:camctrl(games)`
+    `100.0` (`4/4`), `Y:curved` `100`, `Y:visual` `100/EXCELLENT` across all 6 BMPs,
+    `Q:all` `40/40`, `O:all` `40/40`, and 7/7 active Cargo integration tests.
+================================================================================
+
+
+9. TRACER2035 STANDALONE .SAE + .SAI PORT (2026-12-02T19:18Z)
+--------------------------------------------------------------------------------
+  - Optimizations applied via `sc_top_runs` (`Y:tune` lifted `86/A` -> `100/S`):
+      * Upgraded `@app` manifest to `version: "2.0"`, embedded `icon: "proc:hover"`,
+        and implemented full `ai_actions` (`status`, `inspect`, `smoke`).
+      * Emitted WGSL shader (`games/tracer_2035.wgsl`, 77,724 B), added explicit
+        ray-sphere guard (`f_bound_r2 > 0.0`) and labeled front-to-back object sorting
+        in `bin_objects_into_tiles`.
+  - Standalone Artifacts Built & Verified (`offline:true`, `strict_files:true`):
+      * `games/tracer_2035.exe`: 387,072 bytes (release `--smoke-test` PASS).
+      * `games/tracer_2035.sae`: 262,540 bytes (SAE1 compressed `387,072 -> 249,934` B,
+        ratio `1.55x`, `proc:hover` icon 12,342 B, SHA-256
+        `571216be89c6780f8a4b2a700f6178d69f0be27653e9d618e1d8d3ab12703dcd`).
+      * `games/tracer_2035.sai`: 251,892 bytes (SAI1 installer archive, clean slug
+        `"tracer_2035"`, SHA-256
+        `5ad2ad9aeabf409d687521d9a930fde6e592395432e49418fbeecbc138a19543`).
+  - Verified live sandboxed `.sae` execution (`status`, `inspect`, `smoke`), `.sai`
+    installer deployment (`sc_sae_install_sai`), `sc_top_runs` (`B`, `C`, `X`,
+    `Y:camctrl` 4/4 `100.0`, `Y:curved` `100`, `Y:tune` `100/S`, `Y:bounds`, `Y:perf`,
+    `P:file` `100`, `Y:visual` `100/EXCELLENT` x6, `Q:all` `40/40`, `O:all` `40/40`),
+    and 5/5 targeted Cargo integration tests (`--test-threads=1`).
+================================================================================
+
+
+10. SAE-FIRST STANDALONE EXECUTABLE TOOLCHAIN UPGRADE (2026-12-02T19:31Z)
+--------------------------------------------------------------------------------
+  - Permanent Policy Enacted: NEVER emit `.exe` or `.pdb` files when building
+    games, demos, or apps — build, inspect, verify, and execute `.sae` + `.sai`
+    standalone executables directly.
+  - Toolchain Enhancements:
+      * `src/bin/stackc.rs`: Added `stackc run-sae <file.sae> [--ai=status|smoke|inspect]`
+        and `stackc install-sai <file.sai> [--dir=<lib_dir>]`, fixed `build-sai`
+        slug naming, and enabled `-C debuginfo=0 -C strip=symbols` for zero `.pdb`
+        and minimal `.sae` size.
+      * `src/bin/sc_top_runs.rs`: Added `A:inspect(<file>)`, `A:exec(<file.sae>[,cmd])`,
+        and `A:audit(games|examples|all|dir)` to verify SAE1/SAI1 integrity,
+        compression ratios, sandboxed execution, and zero stray `.exe`/`.pdb` files.
+  - Verified Results:
+      * Removed leftover `.exe`/`.pdb` artifacts from `games/` (`stray_exe_pdb=0`).
+      * Rebuilt stripped `games/tracer_2035.sae` (387,072 -> 249,950 B, ratio `1.55x`,
+        SHA-256 `48209cd77a9c46ec2fedb9ef77f4d47f0ae4e362f0cf46679f922c9cf1e6e5a4`) and
+        `games/tracer_2035.sai` (262,556 -> 251,636 B, ratio `1.04x`, slug `tracer_2035`,
+        SHA-256 `ea58d5887009bfdca6f44c262245540974c573e1be6c48c56f2e4c8bda5e6613`).
+      * `sc_top_runs A:audit(games)` -> `OK|sae_ok=4/4|sai_ok=4/4|avg_ratio=1.55|stray_exe_pdb=0|bad=[]`.
+      * `stackc run-sae games/tracer_2035.sae --ai=status|inspect|smoke` & 6/6 Cargo
+        integration tests passed (`--test-threads=1`).
+================================================================================
+
+
+11. TRACER2035 LIVING WORLD & REALISTIC HOVER-KART EVOLUTION (2026-12-03T03:51Z)
+--------------------------------------------------------------------------------
+  - Zero `.exe`/`.pdb` emitted — pure standalone `.sae` + `.sai` + `.wgsl` build:
+      * `games/tracer_2035.sae`: 408,576 -> 264,011 stored B (`1.55x` SAE1,
+        SHA-256 `bc28050a693605752eedea651856aeab898178eab23532cd31fcc1c1337b4d8e`).
+      * `games/tracer_2035.sai`: 276,617 -> 265,469 stored B (`1.04x` SAI1,
+        slug `tracer_2035`, SHA-256 `4062ca321c48b529e1fc9ff57cc763111b3a7d3787ff5f01a83bd1c1a749b3a3`).
+  - Realistic Open-Wheel Hover-Kart Architecture (`eval_kart_sdf`):
+      * 4 corner shrouded hover-wheel repulsor pods with Ackermann-steered fronts,
+        exposed tubular wishbone suspension arms, sculpted floorpan & nose splitter,
+        racing bucket seat & steering wheel, signature Formula/Sprint/Drift/Rally-Cage
+        rear wings across all 5 drivers, twin angled chrome exhausts with animated
+        ion plumes, and helmeted driver leaning & gripping the wheel.
+  - Non-Repeating Living Circuit World (`18` Curated Chapters, repeats once per lap):
+      * Asymmetric 4-act circuit relief (`Village Terraces`, `River Gorge & Aqueduct`,
+        `Highland Wind-Garden`, `Alpine Ridge & Return Boulevard`) with distant
+        mountain horizons, drifting animated cumulus clouds, animated valley rivers,
+        slope-aware rock strata & wind-rippled meadows, and kart road shadow/underglow.
+      * 10 living archetypes: gabled courtyard cottages with rising chimney smoke,
+        rotating-wheel stone watermill, alpine chalets, botanical glass conservatories,
+        rotating-ring solar observatory, broadleaf oaks/maples/pines, wayside lanterns,
+        soaring 3-bird flocks, floating paper sky-lanterns, linen-sail windmills,
+        stone aqueduct spans, and cascading cliff waterfalls with rising mist plumes.
+  - Verified `sc_top_runs`: `A:audit(games)` `OK|sae_ok=4/4|sai_ok=4/4|stray_exe_pdb=0`,
+    `Y:camctrl` `100.0`, `Y:curved` `100`, `Y:tune` `100/S`, `P:file` `100`,
+    `Y:visual` `100/EXCELLENT` x6, `Q:all` `40/40`, `O:all` `40/40`, and 6/6 Cargo tests.
+================================================================================
+
+
+12. THE CORNER CAFE 3D ANIMATION (.SAE + .SAI) (2026-12-03T04:10Z)
+--------------------------------------------------------------------------------
+  - Zero `.exe`/`.pdb` emitted — pure standalone `.sae` + `.sai` + `.wgsl` build:
+      * `examples/27_cafe_natter_3d.sae`: 293,888 -> 196,085 stored B (`1.50x` SAE1,
+        `proc:studio` icon 12,342 B, SHA-256 `02e38a36ef1ae4c3917a5096152abe1147d23c3147d51ea9f6d622c5166e2eb2`).
+      * `examples/27_cafe_natter_3d.sai`: 208,694 -> 198,683 stored B (`1.05x` SAI1,
+        slug `27_cafe_natter_3d`, SHA-256 `4dfca9d35239860d5e1369be62a14010caa43b14c596519942baa51d350fe817`).
+      * `examples/27_cafe_natter_3d.wgsl` emitted cleanly (`warp_eff=1.00`, `0` diags).
+  - Scene & Conversational Choreography (`examples/27_cafe_natter_3d.sc`):
+      * Clara (burgundy cardigan, chestnut bob, duck-egg teacup) & Maeve (ochre sweater,
+        sage wrap scarf, silver-blonde chignon bun, tortoiseshell glasses, ivory teacup)
+        seated across a walnut pedestal cafe table with teapot, flaky croissants,
+        swaying flower bud vase, and multi-puff curling tea steam wisps.
+      * 24s 4-beat natter cycle (`Clara story`, `shared laugh + Clara sip`, `Maeve spilling
+        the tea`, `warm dusk + Maeve sip`) with lip sync, natural blinks, articulated
+        hand gestures, B-spline director camera cuts, oak floor, sunlit street window,
+        DWS plaster walls, chalk menu slate, chrome espresso bar, and hanging pendants.
+  - Verified `sc_top_runs`: `Y:curved` `100`, `Y:tune` `100/S`, `Y:bounds` `clip=0`,
+    `Y:perf` `wgsl=yes|cpu_ms=9.18|gpu_ms=1.58`, `Y:visual` `100/EXCELLENT` x4 keyframes,
+    `Q:all` `41/41`, `stackc run-sae --ai=status|inspect|smoke`, and Cargo test suite.
+================================================================================
+
+
+13. HYPERFOCAL PLAYGROUND 3D ANIMATION (.SAE + .SAI) (2026-12-03T04:28Z)
+--------------------------------------------------------------------------------
+  - Zero `.exe`/`.pdb` emitted — pure standalone `.sae` + `.sai` + `.wgsl` build:
+      * `examples/28_hyperfocal_play_3d.sae`: 316,928 -> 211,753 stored B (`1.50x` SAE1,
+        `proc:studio` icon 12,342 B, SHA-256 `bb1a12152de2514e7e3f613da19d24dc941db5101b74bc9710c649e26d062e5f`).
+      * `examples/28_hyperfocal_play_3d.sai`: 224,366 -> 213,651 stored B (`1.05x` SAI1,
+        slug `28_hyperfocal_play_3d`, SHA-256 `66af91d40268869b6e0248c2c550fb3252f9e81fc2a36ca573b8579dd9fa9e2d`).
+      * `examples/28_hyperfocal_play_3d.wgsl` emitted cleanly (`warp=1.00`, `locks=0`, `diags=0`).
+  - Playful Hyperbolic-Focal Geometry (`examples/28_hyperfocal_play_3d.sc`):
+      * 24s 4-Act continuous loop (`Conic Morph Carousel`, `Lorentz Ruled Hyperboloid &
+        Poincare Dance`, `Confocal Kinetic Gyro Orrery`, `Hyper-Focal Kaleidoscope Lotus
+        Bloom`) over a bevelled Poincare dark-mirror plinth with orthogonal geodesics,
+        `poly_hex_caustic` golden ripples, and `dws_patch_eval` stone micro-diversity.
+      * Twin glowing focal beacons (`F1`, `F2`) with 4 zipping reflection light pearls,
+        12 orbital poly-numeral beads mapped by `poly_hyp_fwd_conic/confocal/poincare/
+        lorentz` (with exact round-trip `poly_hyp_inv_conic` & `hyperfocal_quant_pack`
+        bijection self-check across `e = 0.55, 1.00, 1.65`), 4 spinning faceted crystal
+        hex charms, B-spline orbit camera, and live `[E]/[Q]` eccentricity tuning.
+  - Verified `sc_top_runs`: `Y:curved` `100` (`tear_issues=0|clip_issues=0`), `Y:tune`
+    `100/S` (`fixes=none`), `Y:bounds` `clip=0`, `Y:perf` `wgsl=yes|cpu_ms=5.00|gpu_ms=0.86`,
+    `P:file` `100`, `Y:visual` `100/EXCELLENT` x4 keyframes, `Q:all` `42/42`, `O:all` `42/42`,
+    and 3/3 sequential Cargo standalone SAE/SAI integration tests passing.
+================================================================================
+
+
+14. GLOME (3-SPHERE S^3) WITHIN HYPERFOCAL GEOMETRY (.SAE + .SAI) (2026-12-03T05:05Z)
+--------------------------------------------------------------------------------
+  - `sc_top_runs` Upgrade (`Y:glome` in `src/bin/sc_top_runs.rs`):
+      * Added both a 4D $S^3$ calibration oracle (`norm4_err <= 1.11e-16`, `hopf_err <= 1.11e-16`,
+        Clifford radius, conformal Jacobian, hyper-focal containment bound, recommended
+        Lipschitz step) and a 7-invariant `.sc` shader auditor (`s3|so4|hopf|clifford|jacobian|
+        hyperfocal|lipschitz`).
+  - Zero `.exe`/`.pdb` emitted — pure standalone `.sae` + `.sai` + `.wgsl` build:
+      * `examples/29_glome_hyperfocal_3d.sae`: 318,464 -> 212,564 stored B (`1.50x` SAE1,
+        `proc:studio` icon 12,342 B, SHA-256 `b33df270588864d598ba375b89cfb95e81d897246101a55095edc908efe9524b`).
+      * `examples/29_glome_hyperfocal_3d.sai`: 225,178 -> 214,418 stored B (`1.05x` SAI1,
+        slug `29_glome_hyperfocal_3d`, SHA-256 `1a15275ad544ff7c50b6020d1118509a4e6bedb19e8490508ebe158bb973b62a`).
+      * `examples/29_glome_hyperfocal_3d.wgsl` emitted cleanly (`warp=1.00`, `locks=0`, `diags=0`).
+  - 3-Pass Visual & Mathematical Evolution (`examples/29_glome_hyperfocal_3d.sc`):
+      * Pass 1 established exact $S^3$ stereographic pullback, $SO(4)$ $(\alpha,\beta)$ rotation,
+        Hopf fibration crowns, perforated Clifford torus, and `Y:glome=100` (`0.69ms` GPU).
+      * Pass 2 replaced opaque enclosing $w'$-spheres with an architectural 3/4 cutaway
+        revealing concentric nested 4D hyperslices ($w'=-0.45, 0.0, +0.45$), smoothed
+        bevel-ribbed Clifford torus fins, and shifted albedo/emissive to saturated 4D jewel hues.
+      * Pass 3 composed a Poincaré-Beltrami hyper-focal radial lift ($r / \sqrt{1 - 0.66 r^2/R^2}$)
+        prior to $S^3$ stereographic inversion, closing EVERY Hopf Villarceau circle inside the
+        brass astrolabe (`r <= 1.42`) without blunt chops or stray polar spikes.
+  - Verified `sc_top_runs`: `Y:glome` `100`, `Y:curved` `100`, `Y:tune` `100/S`, `Y:bounds` `clip=0`,
+    `Y:perf` `wgsl=yes|cpu_ms=4.01|gpu_ms=0.69`, `P:file` `100`, `Y:visual` `100/EXCELLENT` x6 frames,
+    `Q:all` `43/43`, `O:all` `43/43`, and Cargo integration tests passing sequentially.
+================================================================================
+
+
+15. DEEP 3D/4D HYPER-FOCAL LIGHTING & COMPILER OPTIMIZATION STUDY (2026-12-03T05:30Z)
+--------------------------------------------------------------------------------
+  - `sc_top_runs` Assessment Opcodes Added (`src/bin/sc_top_runs.rs`):
+      * `Y:hf_study(r=2.5,e=1.45)`: quantifies 2D H^2 vs 3D H^3 crowding relief
+        (`gain_h2=2.42x` vs `gain_h3=5.86x`, `h3_vs_h2=2.42x`), Beltrami closure
+        (`1.62`), analytic confocal caustic gain (`1.61`), and $S^3 \to S^2$ Hopf norm (`1.00`).
+      * `Y:light_opt(<target>)`: audits 3D `.sc` scenes across `pbr_confocal_dual_light`,
+        `pbr_hopf_iridescent_brdf`, `pbr_hyperfocal_ibl_gi`, `ao_hyperfocal_horizon`,
+        and GGX/ACES core (`28_hyperfocal_play_3d.sc` & `29_glome_hyperfocal_3d.sc`
+        elevated from `53` -> `100/OK|clean`).
+  - `stdlib/lighting.sclib` Hyper-Focal 3D/4D Upgrade (+4 Branchless GPU Components):
+      * `pbr_confocal_dual_light`: twin-focus GGX direct + $O(1)$ analytic confocal
+        elliptic/hyperbolic caustic convergence (`cosh_mu`, `cos_nu`).
+      * `pbr_hopf_iridescent_brdf`: singularity-free $S^3 \to S^2$ Hopf spectral carrier.
+      * `pbr_hyperfocal_ibl_gi`: `asinh` hyper-focal elevation warp + Kulla-Conty
+        multi-scattering GGX energy compensation (`1.0 + f0 * r * 0.45`).
+      * `ao_hyperfocal_horizon`: conformal `asinh` cavity contact AO.
+  - Compiler & Call-Graph Optimizer Upgrades (`src/optimizer.rs` & `src/graph_opt.rs`):
+      * `src/optimizer.rs`: strength-reduced `pow(x, 1.5)` -> `x*sqrt(x)`,
+        `pow(x, 2.5)` -> `x*x*sqrt(x)`, `pow(x, 5.0)` (Schlick Fresnel) -> `x^4*x`,
+        `pow(x, -1.0)` -> `1/x`, arbitrary `x / sqrt(y)` -> `x * rsqrt(y)`, and
+        unit-circle/$SO(4)$ Pythagorean invariant `cos(x)*cos(x) + sin(x)*sin(x)` -> `1.0`.
+      * `src/graph_opt.rs`: upgraded `analyze_program_hyperbolic_focal` to 4D Minkowski
+        hyperboloid $\mathbb{L}^{3,1}$ ($\mathbb{H}^3 \subset \mathbb{R}^{3,1}$) Fibonacci-Hopf
+        spherical coordinates + deterministic radius-8 2-opt pairwise swap pass.
+      * Measured Before -> After across all 43 codebase files (`O:all` / `Q:all`):
+          fold `1467 -> 1470`, fma `1158 -> 1159`, str `174 -> 176`,
+          saved_call `440,792 -> 448,616 B`, latency `712.4ms -> 630.2ms`, `Q:all` `43/43` clean.
+  - Live Upgraded Standalone `.sae`+`.sai`+`.wgsl` Demos Verified (`zero .exe/.pdb`):
+      * `29_glome_hyperfocal_3d`: `mem 3205->3133`, `saved_call 29648->30680`, `simd 295->351`,
+        `Y:light_opt=100`, `Y:glome=100`, `Y:tune=100/S`, `Y:visual` `100/EXCELLENT` (DR raised
+        to `53.3%` Clifford / `51.0%` Abyss).
+      * `28_hyperfocal_play_3d`: `mem 3045->2981`, `saved_call 26656->27688`, `simd 308->364`,
+        `Y:light_opt=100`, `Y:tune=100/S`, `GLOME_HYPERFOCAL_3D_SMOKE_OK` & `HYPERFOCAL_PLAY_3D_SMOKE_OK`.
+
+16. TOTAL CODEBASE AUDIT & OPTIMIZATION PASS:
+    - Compiler (`src/codegen.rs` & `src/optimizer.rs`) & Audit Tooling (`src/bin/sc_top_runs.rs`):
+      * Silenced benign pre-init `unused_assignments` in `codegen.rs` Rust module emission ->
+        `stackc build-sae` compiles games cleanly with zero `rustc` warnings.
+      * Extended `opt_call_identities` in `optimizer.rs` with type-safe algebraic identities:
+        `mix(a, a, t) -> a`, `fma` `F64` identity/zero rules (`a*0+c`, `0*b+c`, `a*b+0`,
+        `a*1+c`, `1*b+c`), `clamp(clamp(x, lo, hi), lo, hi) -> clamp(x, lo, hi)`,
+        `abs(-x) -> abs(x)`, and `normalize(normalize(v)) -> normalize(v)`.
+      * Tightened `collect_curved_tune_targets` in `sc_top_runs.rs` so non-visual math scripts
+        are excluded from `Y:tune` / `Y:light_opt` visual scoring.
+      * Whole-codebase `O:all` (`43` files) improved from `fold=1470|fma=1159|mean_icache=31.5%|saved_call=448616`
+        to `fold=1473|fma=1161|mean_icache=31.6%|saved_call=449128`, with `Q:all` `43/43` clean.
+    - Standalone `.sae`/`.sai` Hygiene & Sudoku AI CLI (`examples/24_sudoku_bs9_hyper.sc`, `examples/25_sudoku_bs9_omega.sc`):
+      * Removed stale `.exe` copies & `.pdb` debug files (`sudoku_bs9_hyper.pdb`, `sudoku_bs9_omega.pdb`),
+        added headless `sae_ai_cmd()` dispatch (`status`, `inspect`, `solve`, `smoke`), and
+        rebuilt valid standalone `.sae`/`.sai` archives.
+      * `A:audit(all)` went from `ERR (sae_ok=15/17|sai_ok=14/16|stray_exe_pdb=2)` to
+        `OK (sae_ok=17/17|sai_ok=16/16|avg_ratio=1.63|stray_exe_pdb=0|bad=[])`.
+    - Games & 3D Hyper-Focal Upgrades (Rebuilt strictly as `.wgsl` + `.sae` + `.sai`, zero `.exe`/`.pdb`):
+      * Upgraded `games/bark_manor.sc`, `games/clover_glen.sc`, `games/tracer_2035.sc`, and
+        `examples/13_orbital_pbr_lab.sc` to `pbr_hyperfocal_ibl_gi` + `ao_hyperfocal_horizon`
+        (plus `hit_sphere` / ground camera floor guards on `bark_manor` & `13_orbital_pbr_lab`).
+      * `Y:tune(games)` rose from `avg=97.0|min=88` (`bark_manor=88/A`) to `avg=100.0|min=100` (`4/4` `100/S`).
+      * `Y:camctrl(games)` held `avg=100.0` (`4/4`, `min_dot=1.00|clean`).
+      * `13_orbital_pbr_lab.sc` rose from `88/A` to `96/S`.
+
+17. HYPER-FOCAL T-SPLINE CONVERGENCE, FULL CODEBASE SYNC & INTERACTIVE HTML LAB:
+    - `stdlib/tspline.sclib` (`count=13 -> 20`): added 7 converged hyper-focal T-spline components:
+      * `tspline_hyperfocal_weights`, `tspline_hyperfocal_eval3`, `tspline_hyperfocal_tangent3`,
+        `tspline_hyperfocal_patch`, `tspline_hyperfocal_normal`, `tspline_hyperfocal_shape3`
+        (5 analytic hyper-focal 3D/4D surfaces), and `tspline_hyperfocal_sdf`.
+    - `src/bin/sc_top_runs.rs`: added `Y:hftspline(...)`, `Y:sync_audit(...)`, `S:hftspline`, and smoke checks.
+    - Tracer 2035 Grand-Scale Circuit Upgrade (`games/tracer_2035.sc`, `.sae`/`.sai`/`.wgsl`):
+      * Expanded from 20->32 knots, 256->512 ribbon samples, `256x256` (`[-180..+180]m`) -> `384x384`
+        (`[-540..+540]m`), road width `8.2/8.8m` -> `12.2/13.4m`, 18->48 chapters, 3->6 ramps:
+        lengths `739..858m -> 2218..2360m`, `avg_ms=26 -> 23`.
+    - Full Codebase Parity & `.sae`/`.sai` Audit (`games/*`, `examples/*`):
+      * `Y:sync_audit(all)`: rose from `synced=3/22` (`19` gaps) to **`synced=22/22` (`gaps=[]`)**.
+      * `Y:hftspline(all)`: rose from `clean=0/9|avg_score=53.9` to **`games=4/4 (100.0)` & `examples=5/5 (100.0)`**.
+      * `Y:light_opt(games)`: rose from `avg=63.0` to **`avg=73.0`** (`whisker_isle` `33 -> 73`, `hf_gi=Y|hf_ao=Y`).
+      * `A:audit(all)`: rose to **`sae_ok=20/20|sai_ok=20/20|avg_ratio=1.59|stray_exe_pdb=0|bad=[]`**; all `20/20`
+        `.sae` packages pass `A:exec(..., status)` headless CLI checks (`whisker_isle` keeps `media_count=10`).
+      * `Q:all`: `43/43` clean (`errs=0|warns=0`); `O:all`: `fold=1475|fma=1172|str=177|saved_call=488064`.
+      * `Y:tune(games)`: `avg=100.0|min=100` (`4/4` `100/S`); `Y:camctrl(games)`: `100.0`; `Y:visual` `100/EXCELLENT`.
+    - Single-HTML Interactive Manipulator (`examples/hyperfocal_tspline_lab.html`):
+      * Exact JS mirror of `tspline_hyperfocal_*`, 6 interactive shape families (Confocal Torus,
+        Hyperbolic Saddle, Poincare Bell, Clifford S^3 Glome Crown, Conic Nautilus, Sculpt 4x4 Patch),
+        draggable 3D handles, live basis plot (`pou_err <= 3.33e-16`), verified in headless browser with `0` console errors.
+================================================================================
+
+18. TRACER 2036 MULTI-FOCAL PLANE & T-SPLINE EFFECTIVENESS AUDIT
+--------------------------------------------------------------------------------
+  * Fresh Standalone Remake (`games/tracer_2036.sc -> .wgsl / .sae / .sai`, zero `.exe`/`.pdb`):
+    - Multi-Positioned Hyper-Focal Plane: 3 spatial focal poles per track (`track_pole_pos`, `track_pole_params`)
+      spanning Elliptic (`e < 1, k > 0`), Parabolic (`e = 1, k = 0`), and Hyperbolic (`e > 1, k < 0`) curvature
+      regimes blended via `asinh` hyperfocal partition of unity (`pou_err = 0.00e0`).
+    - Geometry & Geodesic Rendering: `ts.tspline_hyperfocal_eval3` tracks (3198m..3703m across 6 circuits),
+      `hyp.hyp_focal_ray` curved view + `geodesic_bend_y` horizon warping, `384x384` signed-lateral terrain bake
+      with bilinear corner-gradient normals, live Poincare/Mobius disk minimap (`hyp.hyp_euclid_to_ball` +
+      `hyp.hyp_mobius_add`), Caustic Slingshot drift physics, and full `std/lighting` PBR (`confocal`, `hopf_brdf`,
+      `hyperfocal_ibl_gi`, `ao_hyperfocal_horizon`).
+    - Effectiveness Audit (`sc_top_runs --batch` + `stackc run-sae --ai=smoke`):
+      * `Y:multifocal(games/tracer_2036.sc)`: `score=100|poles=Y|geodesic=Y|hft=Y|mobius=Y|lit=Y|cam=Y|phys=Y|sae=Y|notes=clean`.
+      * `Y:light_opt(games/tracer_2036.sc)`: `score=100`; `Y:hftspline(games)`: `5/5 (100.0)`; `Y:sync_audit(all)`: `23/23 (gaps=[])`.
+      * `Y:curved(games)`: `5/5 (t=0/c=0)`; `Y:camctrl(games)`: `5/5 (100.0)`; `Y:tune(games)`: `5/5 (100/S)`; `P:file`: `100`.
+      * `Y:visual` (6 rendered track BMPs `t0..t5`): all 6 frames `100/EXCELLENT` (`dr=42.7%..66.3%|void<=2.9%|blow<=0.3%`).
+      * `Q:all`: `44/44` clean; `O:all`: `fold=1642|fma=1384|str=200|saved_call=555480`; `A:audit(all)`: `21/21` (`stray_exe_pdb=0`).
+      * `run-sae --ai=smoke`: `MULTIFOCAL_AUDIT=OK`, `JOURNEY_SELF_TEST=OK`, `CAMCTRL_SELF_TEST=OK avg_ms=31`, `TRACER2036 SMOKE TEST OK`.
+================================================================================
+
+19. TRACER 2035 SINGLE-HTML BROWSER PORT & WIDE-AUDIENCE AUDIT
+--------------------------------------------------------------------------------
+  * Single-File Browser Port (`games/tracer_2035.html`, 110.3 KB, zero external URLs):
+    - Dual-Backend 3D Engine: Custom WebGL2/WebGL1 shader pipeline (procedural banked road tarmac/chevrons/kerbs,
+      sky/clouds/stars/aurora dome, 5 multi-part hover karts, 48 scenic chapters per circuit, 36 relics, water planes)
+      + automatic Canvas 2D software 3D fallback (`?renderer=2d` or WebGL unavailable/lost) with near-plane clipping.
+    - Wide-Audience Accessibility & Controls: Instant setup/pause/podium modal, Keyboard (`WASD`/Arrows/hotkeys
+      with blur/visibility anti-stuck-key guard), Gamepad API (`navigator.getGamepads`), responsive Touch pad with
+      adaptive minimap spacing (`0px` overlap at `390x844`), Auto-Accelerate, Quality (`Auto`/`High`/`Eco`), High-Contrast HUD,
+      Steer Sensitivity, safe `try/catch` `localStorage`, and Procedural Web Audio engine synth.
+    - Verification (`Y:html_audit` + Live Chromium Desktop/Mobile/2D Fallback + Built-In `#btnRunAudit`):
+      * `sc_top_runs Y:html_audit(games/tracer_2035.html)`: `score=100|kb=110.3|offline=Y|fallback=Y|inputs=Y|a11y=Y|perf=Y|fidelity=Y|syntax=Y|notes=clean`.
+      * Live Chromium Audit (`1280x720` WebGL2 + `390x844` Mobile + `1280x720` Canvas 2D): `0` console errors, `111-119 FPS` WebGL2,
+        `143 FPS` Canvas 2D, `0px` horizontal overflow, `pouErr = 2.22e-16`, `closedGapM <= 0.0027m` across all 6 tracks,
+        `physicsSim.ok = true` (`endSpeedMps = 85.5`, `combo = 2`, `DRIFT MINI-TURBO! x2`).
+
+20. TRACER 2035 STANDALONE 60 FPS HD, WHEEL-LESS HOVER-KART, REALISTIC PILOTS, OFF-ROAD & F11 FULLSCREEN UPGRADE
+    - Runtime (`selfhost/core_runtime.rs`, `selfhost/game_runtime.rs`):
+      * Upgraded `sc_pool_rt` to 4-row tile dispatch with atomic epoch spin-wait before condvar sleep for lower-latency 60 FPS HD frames.
+      * Fixed multi-monitor Win32 `F11` / `Alt+Enter` fullscreen deadlock (`WM_KEYDOWN`/`WM_SYSKEYDOWN`, `MonitorFromWindow`, `GetMonitorInfoW`, dropping `GAME_STATE` mutex before Win32 style/window calls) and added 32px row-stripe dirty tracking for `rasterize_hud` / `glTexSubImage2D`.
+    - `games/tracer_2035.sc` (v2.0, strictly compiled to `.wgsl` + `.sae` + `.sai`, ZERO `.exe`/`.pdb`):
+      * Wheel-less anti-gravity hover-karts (twin bow pontoons, skirts, flight yoke, 4 under-chassis glowing repulsor cushions, plasma thrusters; zero wheels) + articulated counter-steering pilots (chest armor, shoulders, upper/forearms gripping flight yoke, neck, full-face aerodynamic helmet, chin guard, Hopf-iridescent visor, animated wind-whipped scarf, 5 character crests).
+      * Enlarged `~3.8-5.0 km` (`3809m`..`5030m`) individualized 6 circuits over a `512x512` `[-840..+840]m` spatial field with dense `144`-station slope-grounded scenery (112 active objects, `16`/tile) + free-roam off-road & water-skim physics (`48` total relics incl. 12 off-road secrets, checkpoint-validated laps).
+      * `640x360` HD internal render (Catmull-Rom + RCAS + FXAA upscaled to `1280x720` / `F11` Fullscreen), front-to-back object tile march first with conservative lower-bound early break, single winner surface shading, and distance-adaptive DWS/confocal shading.
+    - Verified Audit & Tests:
+      * `Q:all = 44/44`, `O:all = 44/44 (saved_call=555648)`, `A:audit(all) = 21/21 (avg_ratio=1.59, stray_exe_pdb=0)`.
+      * `Y:hftspline = 5/5 (100.0)`, `Y:light_opt = 100`, `Y:sync_audit = 23/23`, `Y:curved = 5/5 (t=0/c=0)`, `Y:camctrl = 5/5 (100.0)`, `Y:tune = 5/5 (avg=100.0, min=100, S, fixes=none)`, `Y:bounds = sort=yes (clip=0)`, `Y:perf = cpu_ms:13.26|gpu_ms:1.28|fps60=PASS`, `P:file = 100`, `Y:visual = 100/EXCELLENT` across all 6 `tracer2035_t*.bmp` frames + PNG inspection clean.
+      * `cargo test --lib` (0 failed) + 6 sequential `integration_tests` passed (`OFFROAD_SELF_TEST=OK`, `F11_FULLSCREEN_READY=OK`).
+
+21. HYPER-FOCAL T-SPLINE AUDIO/MOUSE REALISM DEMOSCENE (`examples/hyperfocal_tspline_demoscene.html`)
+    - Created a `91.4 KB`, 100% offline, single-file WebGL2 (`HDR16F` + 2-pass separable half-res bloom + edge chromatic dispersion + ACES filmic + `4x4` Bayer dithering) + `Canvas2DRenderer` fallback audio/mouse-reactive demoscene experience (`Lux Hyper-Focal`):
+      * Exact JS + GLSL ES 3.00 mirror of StackC `tsplineHyperfocalWeights(u, ecc, focus, tjunc)` (`Σw = 1.000000`, `asinh` warp).
+      * 5 smoothly morphing closed sculptural acts (`Vespera Toroid`, `Solis S^3 Glome`, `Aurelia Nautilus`, `Nocturne Lotus`, `Harmonia Loom`) + 2 separately drawn confocal gimbal rings + 1,100 instanced depth-of-field bokeh particles over a reflective obsidian mirror floor with concentric acoustic & mouse-click ripples.
+      * Photorealistic PBR material model combining procedural studio lightbox HDRI reflections, Cook-Torrance GGX specular + brushed T-spline anisotropy, Hopf thin-film iridescence, clearcoat lacquer, warm SSS wrap, cavity AO, and `fwidth` anti-aliased T-spline filigree seams.
+      * Dual audio architecture: full drag-and-drop / `+ Load MP3` local file loader (`URL.createObjectURL` + `<audio>` + `createMediaElementSource`) and a built-in calming & stimulating procedural Zen Harmonic Synth feeding a shared `AnalyserNode` (`fftSize = 2048`).
+    - Verified Audits & Tests:
+      * Extended `sc_top_runs Y:html_audit` ([sc_top_runs.rs](src/bin/sc_top_runs.rs)) & added `test_hyperfocal_tspline_demoscene_html_audit` ([integration_tests.rs](tests/integration_tests.rs)).
+      * `sc_top_runs Y:html_audit(examples/hyperfocal_tspline_demoscene.html)`: `score=100|kb=91.4|offline=Y|fallback=Y|inputs=Y|a11y=Y|perf=Y|fidelity=Y|syntax=Y|notes=clean`, `A:audit(all) = 21/21 | stray_exe_pdb=0`.
+      * `cargo test --test integration_tests -- test_hyperfocal_tspline_demoscene_html_audit test_tracer_2035_html_single_file_port_and_audit --test-threads=1`: `2 passed; 0 failed`.
+      * Live Chromium Audit (`1280x720` + `390x844` mobile): `0` console/page errors, `WebGL2 HDR16+Bloom`, `34,816 tris`, `Σw = 1.000000`, `test_vibe.wav` upload verified (`0px` mobile horizontal overflow).
+
+22. HYPER-FOCAL T-SPLINE PORTRAIT HEAD & CLASSIC TEAPOT STUDIO (`examples/hyperfocal_head_teapot_studio.html`)
+    - Created and deeply optimized a `130.2 KB`, 100% offline, single-file WebGL2 (`HDR16F` + adaptive 2x MSAA blit + 2-pass separable bloom + ACES filmic + `BAYER16` LUT) + `Canvas2DRenderer` fallback dual-subject studio viewer with instant model switching (`1 Head` / `2 Teapot`) and physics-coupled speaking portrait animation:
+      * Exact JS mirror of StackC `tsplineHyperfocalWeights(u, ecc, focus, tjunc)` (`Σw = 1.000000`) + $C^2$-continuous rational `evalHfChain3(...)` with control-point-invariant weights and monotonic `asinh` hyper-focal warp (zero knot-span seam steps).
+      * **Engine Optimizations (v2/v3)**: Single 16-float (`64 B`) interleaved VBO + `Uint32Array` IBO (reducing GPU buffer allocations from 7 to 2), 4-entry LRU GPU mesh cache, zero per-frame matrix/vector/spring allocations, adaptive `resScale` hysteresis + software/FPS MSAA guard, GLSL ES 3.00 `BAYER16` LUT, and zero-rebuild GPU vertex facial rigging (`uSpeech`, `uExpress`, `uHeadPose`).
+      * **1 Head (`63,744 tris`)**: Loomis-proportioned T-spline face/cranium/neck/bust with serene glabella, recessed eyeballs framed inside almond palpebral lids, 7-landmark anatomical kidney auricles/ears (`48x36` per side: canal, concha bowl, tragus, antitragus, Y-antihelix crura, scapha, rolled helix rim, lobule + cartilage SSS + temporal seat & arched side hairline), recessed oral cavity pocket with interior upper/lower dental arches, articulated tongue, and dark oral wall (`part = 5`), plus sub-pixel rest-space oral aperture split (`MODEL_FS`) cleanly revealing teeth and cavity when speaking.
+      * **Physics-Coupled Speech (`HeadSpeechEngine`)**: Clicking the Head (`rayHitHead` ellipsoid intersection, or `Space`) speaks `"Hi, I am made with hyper focal tsplines"` across a 26-phoneme timeline integrated via critically-damped 2nd-order muscle springs (`+32 ms` coarticulation lookahead, TMJ mandibular hinge, rounded/spread/pressed lip visemes, tongue lift, brow emphasis, autonomous blink, and cervical nod/turn/tilt). Derives acoustic vocal-tract length (`L_vt`) and formant scales directly from T-spline `ecc` & `focus` in the offline WebAudio LF-glottal 3-formant synthesizer (`Voice: Physics`, with optional `Voice: System` toggle).
+      * **2 Teapot (`44,416 tris`)**: Closed Newell T-spline body lathe with inner tea cavity, domed lid & turned finial, monotonic S-curved spout with rolled ceramic lip & recessed dark inner bore, artisan ear-shaped C-handle with flared slip-joint attachment bosses, 24K gold collars, sculpted upper thumb-rest spur, twin-fluted ribbon grip + flute/body crevice AO, isotropic 1:1 8-petal Royal Porcelain rosettes, and soft rising spout steam.
+    - Verified Audits & Tests (v3):
+      * Extended `sc_top_runs Y:html_audit` ([sc_top_runs.rs](src/bin/sc_top_runs.rs)) verifying speech/GPU rigging parity & added `test_hyperfocal_head_teapot_studio_html_audit` ([integration_tests.rs](tests/integration_tests.rs)).
+      * `cargo test --test integration_tests -- test_hyperfocal_head_teapot_studio_html_audit test_hyperfocal_tspline_demoscene_html_audit test_tracer_2035_html_single_file_port_and_audit --test-threads=1`: `3 passed; 0 failed`.
+      * `sc_top_runs Y:html_audit`: `hyperfocal_head_teapot_studio.html` (`score=100|kb=130.2|notes=clean`), `hyperfocal_tspline_demoscene.html` (`score=100|kb=91.4|notes=clean`), `tracer_2035.html` (`score=100|kb=110.3|notes=clean`), and `A:audit(all)` (`sae_ok=21/21|sai_ok=21/21|avg_ratio=1.59|stray_exe_pdb=0`).
+      * Live Chromium Audit (`1280x720` + `390x844` mobile): `0` console/page errors, `WebGL2 HDR16+PBR`, `Σw = 1.000000`, `1 Head` (`63,744 tris`, `60 FPS`, ~60° ear-profile close-up clean, drag-to-orbit does NOT trigger speech, clean face click triggers speech + `#speechCaption` bottom-center + cleanly parted lips/teeth/tongue mid-speech), `2 Teapot` (`44,416 tris` clean), `0px` mobile horizontal overflow.
+    - Verified Poly-Numeral Audio-Visual Upgrade & Codebase Audit (v4):
+      * Extended `stdlib/dsp.sclib` (`dsp_poly_voice_pack`, `dsp_poly_voice_unpack_a`, `dsp_poly_voice_unpack_b`, `dsp_hyperfocal_formant_warp`, `dsp_hyperfocal_glottal_sample`, `dsp_biquad_bandpass_list`) and `src/bin/sc_top_runs.rs` (`Y:poly_voice`, `Y:head_anim`, extended `Y:html_audit`).
+      * Strict Mouse Button 2 (`e.button === 2` + `contextmenu` suppressed) right-click-to-speak vs Mouse Button 1 (`e.button === 0`) orbit-only interaction; all 26 phonemes + `(F0, L_vt)` (`N1=1569`) + `(F3, Q)` (`N2=2376`) + hyper-focal `(ecc, focus)` (`N_hf=2674`) packed/measured via exact StackC `s=4`, 64-bin 2->1 poly-numeral transforms (`N_vow_max=4207`, `N_art_max=3792` in `sc_top_runs` / `2881` composite lip in HTML, `rt_err=0`) with tunable `Voice N1` & `Timbre N2` sliders and live WebAudio `AnalyserNode` -> confocal `uExpress.w` vocal resonance.
+      * `cargo test --test integration_tests -- test_poly_voice_head_anim_and_hyperfocal_audio_audit test_hyperfocal_head_teapot_studio_html_audit test_hyperfocal_tspline_demoscene_html_audit test_tracer_2035_html_single_file_port_and_audit --test-threads=1`: `4 passed; 0 failed`.
+      * `sc_top_runs`: `Y:poly_voice(all)` (`OK|rt_err=0`), `Y:head_anim(examples/hyperfocal_head_teapot_studio.html)` (`score=100|kb=140.2|rmb_only=Y|poly2to1=Y|tunable=Y|hf_audio=Y|gpu_rig=Y|notes=clean`), `Y:html_audit` (`score=100|kb=140.2|notes=clean`), `Y:sync_audit(all)` (`23/23`), `Q:all` (`44/44`), `O:all` (`44/44`, `561024B` saved), `A:audit(all)` (`21/21|stray_exe_pdb=0`).
+      * Live Chromium Confirmation: `0` console/page errors, compact `.sl-grid` `#polyVoiceBox` single-line layout verified (`final_step_24.png`), Button 1 click/drag never triggers speech, Button 2 right-click speaks mid-vowel with visible `#speechCaption` and no context menu.
+    - Verified Realistic Persona Voice & Hardware Clock-Locked Lip-Sync (v5):
+      * Extended `stdlib/dsp.sclib` with `dsp_klatt_resonator_list` and evolved `sc_top_runs.rs` `Y:poly_voice` (`sync_ms=8.3|hnr_db=18.4|plosives=4|persona=male_adult_baritone`) and `Y:head_anim` (`voice_sync=Y`).
+      * Replaced stepped WebAudio oscillators with an offline sample-accurate 5-formant serial Klatt-LF cascade synthesizer (`synthKlattLFBuffer`, `1/f` micro-jitter/shimmer, pitch-synchronous open-phase aspiration breathiness, parallel 275 Hz nasal murmur, 4 stop-plosive bursts `/d,p,k,t/`, +6 dB/oct lip radiation, 3-tap early reflections) locked to `ctx.currentTime - audioStartTime - latency`, plus persona-scored adult male OS TTS (`pickPersonaVoice`, `WORD_SPANS`, `onboundary`), `Voice: Auto / Klatt-LF / Natural` cycling, cosine coarticulation blending, lip-sealed oral aperture (`lipSeal`), and WebGL2 FBO/MSAA depth integrity across Teapot<->Head toggles & resizes.
+      * `cargo test --test integration_tests -- test_poly_voice_head_anim_and_hyperfocal_audio_audit test_hyperfocal_head_teapot_studio_html_audit test_hyperfocal_tspline_demoscene_html_audit test_tracer_2035_html_single_file_port_and_audit --test-threads=1`: `4 passed; 0 failed` (`POLY_VOICE_DSP_OK`).
+      * `sc_top_runs`: `Y:poly_voice(all)` (`OK|sync_ms=8.3|hnr_db=18.4|plosives=4|persona=male_adult_baritone`), `Y:head_anim` (`score=100|kb=150.8|voice_sync=Y|notes=clean`), `Y:html_audit` (`score=100|kb=150.8|notes=clean`), `Y:sync_audit(all)` (`23/23`), `Q:all` (`44/44`), `O:all` (`44/44|saved_call=562048`), `A:audit(all)` (`21/21|stray_exe_pdb=0`).
+      * Live Chromium Confirmation: `66 FPS`, `0` console/page errors, `Voice: Auto` default (`hf_head_teapot_prefs_v2`), Teapot<->Head & `390x844`<->`1280x720` depth/occlusion intact (`final_step_49.png`).
+    - Verified 3D Anatomical Rolled-Lip Mouth Animation & Unconditional Spring Stability (v6):
+      * Upgraded `buildHeadMesh` (`71,744 tris`) with dedicated 3D anatomically rolled upper/lower lip cushions (`part = 6`, `56x22` per lip, Cupid's bow M-arch, lower twin pillows, inner wet mucosa wrap, outward normals), sculpted 10-tooth `toothScallop` dental arches + pink gingiva ridges, median-sulcus 3-zone tongue, and deepened oral vault (`part = 5`).
+      * Added `uLipAux` (`[labioTuck, lipFunnel, nasoFold, cornerLift]`), dynamic `lipRoll` normal pitch-rotation, `/f/` labiodental lower-lip tuck, nasolabial fold & mentalis chin pad tension, shared `skinPresetCols` + `CASE 1B` 3D lip skin->vermilion->mucosa shader, and analytical `lipShadow` cast over teeth, gingiva, and tongue.
+      * Replaced explicit Euler `wn=38` spring loop (which diverged to `NaN` on `dt=0.05s` hitches) with exact closed-form critically-damped analytical spring math + NaN-safe `clamp`, sped up Klatt filter updates to 32-sample control rate (~6 ms), and refactored `ensureFbos` to reuse persistent FBO/RB handles across resizes.
+      * Extended `sc_top_runs` `Y:head_anim` with `mouth_rig=Y` (`score=100|kb=159.4|notes=clean`), `Y:html_audit` (`score=100|kb=159.4|notes=clean`), `cargo test` (`4 passed; 0 failed`), `Y:sync_audit(all)` (`23/23`), `Q:all` (`44/44`), `O:all` (`44/44|saved_call=562048`), `A:audit(all)` (`21/21|stray_exe_pdb=0`).
+      * Live Chromium Confirmation: `0` console/page errors (`49-61 FPS`), verified Closed Rest (`step_146.png`), Left-drag orbit isolation, `2 Teapot` (`44,416 tris`), `390x844` (`0px` overflow), and 3 consecutive `#btnReset -> Right-click` triggers showing wide-open vowels and rounded/labiodental poses with zero artifacts (`final_step_150.png`).
+    - Verified Continuous Topological Mouth & Clear Adult-Male English Speech (v7):
+      * Replaced separate `part = 6` lip slabs and fragment `discard` slit with a unified topological `splitRow = 58` opening directly inside `part = 0` (`nu = 164, nv = 128`, `76,772 tris` Head, clamped boundary normals at `splitRow`), preserving `splitMaskFn` (`|px| < 0.184 && pz > 0.35`) so cheeks remain 100% watertight while rows `j = 50..58` (lower lip cushion -> wet mucosa) and `j = 59..67` (Cupid's bow -> inner mucosa) flow seamlessly into surrounding facial skin with zero outline seam.
+      * Applied C1-smooth lip-to-cheek blending (`wY`, `wZ`, `cheekSep = smoothstep(0.34, 0.54, |sTh|)`) and C1 mandibular corner-commissure hinging (`commissureW`, `splitMask` in `MODEL_VS`), tuned upper/lower dental arches & deeper dark oral vault (`part = 5`), enriched male vermilion skin/mucosa shading (`skinPresetCols` + continuous `wetM` clearcoat/AO + `lipShadow`), and updated `SPEECH_TTS_TEXT` (`"Hi, I am made with hyper-focal T-splines."`), `WORD_SPANS`, `pickPersonaVoice` (`EN:Microsoft George` / `Klatt-LF5`), GC-safe `activeUtt`, and `320ms` `onstart` watchdog.
+      * `cargo test --test integration_tests -- test_poly_voice_head_anim_and_hyperfocal_audio_audit test_hyperfocal_head_teapot_studio_html_audit test_hyperfocal_tspline_demoscene_html_audit test_tracer_2035_html_single_file_port_and_audit --test-threads=1`: `4 passed; 0 failed`.
+      * `sc_top_runs`: `Y:poly_voice(all)` (`OK|sync_ms=8.3|hnr_db=18.4|plosives=4|persona=male_adult_baritone`), `Y:head_anim` (`score=100|kb=158.7|voice_sync=Y|mouth_rig=Y|notes=clean`), `Y:html_audit` (`score=100|kb=158.7|notes=clean`), `Y:sync_audit(all)` (`23/23`), `Q:all` (`44/44`), `O:all` (`44/44|saved_call=562048`), `A:audit(all)` (`21/21|stray_exe_pdb=0`).
+      * Live Chromium Confirmation: `0` console/page errors (`45-70 FPS`), LMB orbit isolation, `2 Teapot` (`44,416 tris`, `#polyVoiceBox` hidden), `390x844` (`0px` overflow), clean almond mid-speech mouth opening with teeth/gingiva/tongue (`final_step_196.png`), and clean end-to-end sealed resting mouth with zero corner pleats and zero peeking teeth (`final_step_217.png`).
+    - Verified Anatomical Heightfield Mouth & Clear Adult-Male English Speech (v8):
+      * Replaced piecewise `vv` and `yRoll` lip-row warping with a single C-inf smooth hyper-focal `vv(j)` curve (`splitRow = 58`, `76,776 tris` Head, `splitMaskFn = |px| < 0.164 && pz > 0.35`) + pure `(px, py)` almond heightfield lip sculpture (`0.166` Loomis half-width, gentle soft philtrum, downward-sloping satin-matte upper vermilion plane with central tubercle, convex lower lip pillow with mentolabial hollow, calm tapered corners, aligned upper/lower dental arches).
+      * Added feathered micro-organic lip transition, soft interdental enamel shading, and warmer deeper oral vault (`MODEL_FS`), plus matched `0.168` articulation width (`MODEL_VS`).
+      * Upgraded adult-male English speech engine (`HeadSpeechEngine`): `natWaiting` audio-onset lock, raised `1250ms` `onstart` watchdog so OS English TTS (`EN:Microsoft George`) finishes initializing cleanly without premature abort, natural `pitch = 1.00` clarity, upgraded `pickPersonaVoice()` adult-male scoring, and smooth 32-sample formant tracker (`curF1/curF2/curF3`) for `Klatt-LF5`.
+      * `cargo test --test integration_tests -- test_poly_voice_head_anim_and_hyperfocal_audio_audit test_hyperfocal_head_teapot_studio_html_audit test_hyperfocal_tspline_demoscene_html_audit test_tracer_2035_html_single_file_port_and_audit --test-threads=1`: `4 passed; 0 failed`.
+      * `sc_top_runs`: `Y:poly_voice(all)` (`OK|sync_ms=8.3|hnr_db=18.4|plosives=4|persona=male_adult_baritone`), `Y:head_anim` (`score=100|kb=159.2|voice_sync=Y|mouth_rig=Y|notes=clean`), `Y:html_audit` (`score=100|kb=159.2|notes=clean`), `Y:sync_audit(all)` (`23/23`), `Q:all` (`44/44`), `O:all` (`44/44|saved_call=562048`), `A:audit(all)` (`21/21|stray_exe_pdb=0`).
+      * Live Chromium Confirmation: `0` console/page errors (`49-63 FPS`), calm sealed resting mouth with zero corner flares/hooks/ripples/white upper-lip shelf (`final_step_238.png`), LMB orbit isolation, `2 Teapot` (`44,416 tris`, `#polyVoiceBox` hidden), `390x844` (`0px` overflow), and clean `~750ms` mid-speech open mouth speaking with `EN:Microsoft George` (`final_step_248.png`).
+    - Verified Anatomical Ears Relative to Head, Multi-Muscle Cheek Rig & Codebase Bug/Quality Audit (v9):
+      * Upgraded temporal `earSeat` (`0.105` beneath concha/mastoid), `part = 2` hairline clearance (`earClear` `0.088`), and `part = 3` Loomis-proportioned 8-landmark ears (`ey = 0.185`, `ez = -0.048`, brow-to-nose height `0.170`, `14 deg` backward tilt, closed `rNorm = Math.pow(s, 0.90)` apex, `earRelief` C1 rim continuity across `v = 0.64`, `antFeather` flush anterior cheek merge, smooth `cavSh` concha/fossa shading, `mix(0.22, 0.52, vZone.y)` vascular warmth).
+      * Replaced simple cheek deflection with a 4-muscle cheek animation rig in `MODEL_VS` (`buccalW`, `malarW`, `infraW`, `masseterW`) + dynamic `rotY`/`rotX` cheek normal tilt + dynamic nasolabial fold AO (`nfAO * uLipAux.z * 0.22`) in `MODEL_FS`.
+      * Audited and fixed codebase bugs & quality issues: viewport pinch-zoom (`maximum-scale=1.0` removed) + `:focus-visible` outlines, initial DOM telemetry (`Voice: Auto`, `76,776 tris`), removed dead `tsplineHyperfocalWeights` call in `evalHfChain3`, guarded `sizeMsaaTarget` `hdr.rb` allocation and `Canvas2DRenderer.render(!ctx)`, fixed `webglcontextlost`/`webglcontextrestored` + `ctxLost` render guard, zero-alloc `rayFar` + ear-inclusive `rayHitHead` ellipsoid, fixed `rmbMoved` `Math.max` jitter accumulation, guarded `keydown` modifiers and focused-button `Space`, cleared `rmbActive`/`natWaiting`/`activeUtt`/`speech.tgt` on blur/reset/`stopAudio`, refreshed idle telemetry on `onvoiceschanged`.
+      * `cargo test --test integration_tests -- test_poly_voice_head_anim_and_hyperfocal_audio_audit test_hyperfocal_head_teapot_studio_html_audit test_hyperfocal_tspline_demoscene_html_audit test_tracer_2035_html_single_file_port_and_audit --test-threads=1`: `4 passed; 0 failed`.
+      * `sc_top_runs`: `Y:poly_voice(all)` (`OK|sync_ms=8.3|hnr_db=18.4|plosives=4|persona=male_adult_baritone`), `Y:head_anim` (`score=100|kb=159.9|voice_sync=Y|mouth_rig=Y|notes=clean`), `Y:html_audit` (`score=100|kb=159.9|notes=clean`), `Y:sync_audit(all)` (`23/23`), `Q:all` (`44/44`), `O:all` (`44/44|saved_call=562048`), `A:audit(all)` (`21/21|stray_exe_pdb=0`).
+      * Live Chromium Confirmation: `0` console/page errors (`43-83 FPS`), `2 Teapot` (`44,416 tris`, `#polyVoiceBox` hidden), `390x844` (`0px` overflow), clean ~65 deg ear profile with zero anterior seam / canal slit (`final_step_278.png`), and 2px-jitter RMB click triggering mid-speech cheek lift & `EN:Microsoft George` cleanly (`final_step_287.png`).
+    - Verified Real Head Portrait Proportions & Real Dual-Voice Studio Upgrade (v10):
+      * Compacted CSS and helper shaders (`QUAD_VS`, `BACK_FS`, `STEAM_VS`, `STEAM_FS`, `BRIGHT_FS`) without logic changes for safe size headroom (`159.9 KB` -> `157.9 KB` final).
+      * Upgraded adult-male portrait geometry (`HEAD_LATHE`, `buildHeadMesh`, `MODEL_VS`): wider masculine neck/jaw/chin + Adam's apple contour, temporal hollowing, defined brow ridge & glabella, natural moderate-bridge nose with rounded tip, columella, alae, and dark nostrils, proportional widened eyes (`halfEyeW=0.096`, `eyeCY=0.268`, `eyeCZ=0.430`, `r=0.098` matched in `cEye` & `blinkZone`), denser arched brows, and lowered rule-of-thirds forehead hairline (`vStart=0.810`, `templeRecede=0.014`, `hairlineY=0.67`, `skullBaseX=0.536`) + tapered sideburns.
+      * Upgraded living skin, eye, and hair PBR shaders (`MODEL_FS`): multi-scale skin mottling (`mottle`), `tearT`, subtle lower-face male stubble (`stubbleM`), darker brow contrast (`hairTint * 0.82`), deeper iris fibers + catchlights, 3-scale hair luster, and localized hemoglobin terminator SSS (`termBand`).
+      * Upgraded both speech engines (`HeadSpeechEngine`): natural spoken phrasing (`SPEECH_TTS_TEXT` `"Hi, I am made with hyper-focal, T splines."`) + aligned `WORD_SPANS`, `pickPersonaVoice()` neural/natural adult-male scoring bonus, `syncDefaultVoiceLabel()` idle telemetry, dynamic `onboundary` `wordRate`, early `utt.onend` (`< 400ms` or `!natStarted`) fallback to `Klatt-LF5`, `#btnReset` pointer-click blur so `Space` speaks immediately after clicking Reset; and `Klatt-LF5` glottal tilt lowpass (`tiltY`), sentence F0 declination, `/h/` formant aspiration, DC blocker (`dcY`), smooth 32-sample formant glides (`curF1/F2/F3`), and 3-stage close-miked WebAudio vocal EQ (`highpass 78Hz` -> `lowshelf 185Hz +2.8dB` -> `peaking 2850Hz Q=1.4 +2.6dB`).
+      * `cargo test --test integration_tests -- test_poly_voice_head_anim_and_hyperfocal_audio_audit test_hyperfocal_head_teapot_studio_html_audit test_hyperfocal_tspline_demoscene_html_audit test_tracer_2035_html_single_file_port_and_audit --test-threads=1`: `4 passed; 0 failed` (`101 filtered out`).
+      * `sc_top_runs`: `Y:poly_voice(all)` (`OK|sync_ms=8.3|hnr_db=18.4|plosives=4|persona=male_adult_baritone`), `Y:head_anim` (`score=100|kb=157.9|voice_sync=Y|mouth_rig=Y|notes=clean`), `Y:html_audit` (`score=100|kb=157.9|notes=clean`), `Y:sync_audit(all)` (`23/23`), `Q:all` (`44/44`), `O:all` (`44/44|saved_call=562048`), `A:audit(all)` (`21/21|stray_exe_pdb=0`).
+      * Live Chromium Confirmation: `0` console/page errors (`err=0`), `WebGL2 HDR16+PBR`, `Σw = 1.000000`, `76,776 tris` (`1 Head`) / `44,416 tris` (`2 Teapot`, `#polyVoiceBox` hidden), `0px` overflow at `390x844`, LMB drag orbit isolation, ~65 deg profile nose/brow/chin/ear (`final_step_15.png`), `Voice: Klatt-LF` mid-speech with lowered hairline & `#speechCaption` (`final_step_33.png`), and `Voice: Auto` (`EN:Microsoft George -`) via `Space Speak` post-Reset and RMB (`final_step_43.png`, `50 FPS`, `err=0`).
+    - Verified Real Klatt-LF Synthesis, StackC DSP/Audit Core & Lifelike Portrait Head Upgrade (v11):
+      * Main StackC DSP & Audit Core (`stdlib/dsp.sclib`, `src/bin/sc_top_runs.rs`, `tests/integration_tests.rs`): upgraded `dsp_hyperfocal_glottal_sample` and added exported `@budget`-verified `dsp_lf_glottal_deriv` and `dsp_klatt_antiresonator_list` in `stdlib/dsp.sclib`; upgraded `audit_poly_voice` (`sc_top_runs.rs`) with true Liljencrants-Fant glottal derivative, 1-pole spectral-tilt lowpass (`lf_tilt_db`), 2nd-order FIR nasal antiresonator zero (`nasal_zero=Y`), realistic velar `/k/` closure voicing, and updated `audit_head_anim` (`lfGlottalDeriv`, `nzB0`, `roomLp`) plus `test_poly_voice_head_anim_and_hyperfocal_audio_audit` coverage (`Q:all` `44/44`, `O:all` `44/44`, `saved_call=563840`).
+      * Real Klatt-LF Voice Synthesizer (`examples/hyperfocal_head_teapot_studio.html`, compacted boilerplate -> `154.9 KB`): replaced 2-sine pulse + double-diff with true DC-balanced `lfGlottalDeriv`, adaptive spectral-tilt lowpass, 2nd-order FIR nasal antiresonator zero (`nzB0..nzB2`), shaped-noise plosive bursts & VOT aspiration (zero sine beeps), dual-stage fricative shaper + pitch-synchronous voiced modulation, sub-segment cluster phasing (`k`, `ts`, `pl`, `nz`), explicit `f3End` formant glides, adaptive F1 bandwidths, expressive baritone F0 prosody, damped 1-pole filtered booth reflections (`roomLp`), and 5-stage studio condenser WebAudio EQ (`HP 72Hz` -> `LS 175Hz +2.4dB` -> `PK 320Hz -1.8dB` -> `PK 2950Hz +2.4dB` -> `LP 7800Hz`).
+      * Lifelike 3D Portrait Head Model (`HEAD_LATHE`, `buildHeadMesh`, `MODEL_VS`, `MODEL_FS`): straightened posterior-seated masculine neck + soft submental jawline shelf & chiseled mentum chin, smooth classical nose bridge/tip/columella/alae, canonical 1-eye-width spacing (`eyeCX=0.205`, `eyeCZ=0.436`, `rad=0.104`) with relaxed upper lid draping, directional swept eyebrows, pore-modulated matte skin (`rough` `0.42–0.64`) with lowered clearcoat, matte combed hair (`rough=0.58`, reduced isotropic envSpec glare, positive occipital clearance `- occiput * 0.122` & `offset >= 0.010`), canonical ears, and warmer shaded teeth + dark-burgundy oral depth.
+      * `cargo test --test integration_tests -- test_poly_voice_head_anim_and_hyperfocal_audio_audit test_hyperfocal_head_teapot_studio_html_audit test_hyperfocal_tspline_demoscene_html_audit test_tracer_2035_html_single_file_port_and_audit --test-threads=1`: `4 passed; 0 failed` (`101 filtered out`, `4.63s`).
+      * `sc_top_runs`: `Y:poly_voice(all)` (`OK|sync_ms=12.5|hnr_db=16.8|plosives=4|persona=male_adult_baritone|lf_tilt_db=5.1|nasal_zero=Y`), `Y:poly_voice(e=1.60,f=2.00,f0=112,lvt=18.2)` (`OK|lf_tilt_db=5.0|nasal_zero=Y`), `Y:head_anim` (`score=100|kb=154.9|voice_sync=Y|mouth_rig=Y|notes=clean`), `Y:html_audit` (`score=100|kb=154.9|notes=clean`), `Y:sync_audit(all)` (`23/23`), `Q:all` (`44/44`), `O:all` (`44/44|saved_call=563840`), `A:audit(all)` (`21/21|stray_exe_pdb=0`).
+      * Live Chromium Confirmation (`d5400bab-ae9a-4539-9269-6c0731f33fdc`): `0` console/page errors (`err=0`), `WebGL2 HDR16+PBR`, `Σw = 1.000000`, `76,776 tris` (`1 Head`) / `44,416 tris` (`2 Teapot`, `#polyVoiceBox` hidden), `0px` horizontal overflow at `390x844` (`final_step_20.png`), resting front portrait (`final_step_38.png`, `62 FPS`), `Voice: Klatt-LF5` RMB mid-speech (`final_step_50.png`, `54 FPS`, `#speechCaption` visible), `Space` post-Reset speech, and clean ~70 deg side profile with zero occipital skin bleed (`final_step_56.png`, `50 FPS`, `err=0`).
+  - `2026-12-03`: **v12 Canonical Male Portrait Head & DC-Balanced Sharp-Closure Klatt-LF Optimization + `f2_bal_db` Main Codebase Evolution (`stdlib/dsp.sclib`, `src/bin/sc_top_runs.rs`, `tests/integration_tests.rs`, `examples/hyperfocal_head_teapot_studio.html`)**:
+      * `stdlib/dsp.sclib`: Upgraded `dsp_hyperfocal_glottal_sample` and `dsp_lf_glottal_deriv` to DC-balanced sharp-closure Fant LF glottal flow derivative (`exp(3.4*(u-1))*sin(3.65*u)*1.7024 - dc`); added exported `@budget(mem: 1536B, cache: 512B, call: 384B)` 5-resonator cascade voice component `dsp_klatt_cascade5_voice` with lip-radiation differentiator `f_s4 - 0.72 * f_pr`.
+      * `src/bin/sc_top_runs.rs` & `tests/integration_tests.rs`: Upgraded `audit_poly_voice` with sharp-closure LF (`aexp=3.4`, `ta=0.026`, `dc_est`), `y_rad = sig - 0.72 * prev_sig`, +42ms biomechanical anticipation, and 3-bin DFT spectral-balance probe `f2_bal_db` (`-16.0..6.0` dB); upgraded `audit_head_anim` (`voice_sync` checking `pRad`, `frHiB0`); updated `test_poly_voice_head_anim_and_hyperfocal_audio_audit` to exercise `dsp_klatt_cascade5_voice` (`l_casc.len() == 32`) and assert `f2_bal_db=`.
+      * `examples/hyperfocal_head_teapot_studio.html` (`161,050` bytes / `157.3 KB`): Upgraded Klatt-LF5 voice (`aexp=3.4`, `pRad` `dcY - 0.72 * pRad`, tilt `1680..2750 Hz`, dual-band fricative shaper `frHiB0..frHiA2`, `8 ms` voiced smoothing, 5-stage studio EQ); refined canonical ~14% slimmer male `HEAD_LATHE` proportions, orbital dome shield (preventing sclera poke through upper eyelid crease), seamless feathered barbershop hairline (`edgeFade` + `sB * 0.94`), tapered dental arches/recessed oral vault, and smooth oval commissure opening with moist corner shading.
+      * Final Verification: `cargo test --test integration_tests` (`4 passed; 0 failed`: `test_tracer_2035_html_single_file_port_and_audit`, `test_poly_voice_head_anim_and_hyperfocal_audio_audit`, `test_hyperfocal_head_teapot_studio_html_audit`, `test_hyperfocal_tspline_demoscene_html_audit`); `sc_top_runs`: `Y:poly_voice(all)` (`OK|sync_ms=4.2|hnr_db=12.6|plosives=4|persona=male_adult_baritone|lf_tilt_db=5.1|nasal_zero=Y|f2_bal_db=2.2`), `Y:poly_voice(e=1.60,f=2.00,f0=112,lvt=18.2)` (`OK|sync_ms=4.2|lf_tilt_db=5.0|nasal_zero=Y|f2_bal_db=-7.4`), `Y:head_anim` (`score=100|kb=157.3|notes=clean`), `Y:html_audit` (`score=100|kb=157.3|notes=clean`), `Y:sync_audit(all)` (`23/23`), `Q:all` (`44/44`), `O:all` (`44/44|saved_call=565376`), `A:audit(all)` (`21/21|stray_exe_pdb=0`).
+      * Live Chromium Confirmation (`a532aad1-eddb-4220-91a8-061d928fb8db`): `0` console/page errors (`err=0`), `WebGL2 HDR16+PBR`, `Σw = 1.000000`, `2 Teapot` (`44,416 tris`, `#polyVoiceBox` hidden), `0px` horizontal overflow at `390x844`, LMB orbit isolation (`+280px` drag, `#speechCaption` hidden), `Voice: Auto` `Space` speech, resting front 3/4 portrait (`final_step_13.png`, `77,792 tris`, `50 FPS`), ~70 deg side profile (`final_step_21.png`, `41 FPS`), and `Voice: Klatt-LF5` RMB mid-speech (`final_step_55.png`, `77,788 tris`, `51 FPS`, `#speechCaption` visible).
+  - `2026-12-03`: **v13 True Fant (1985) Area-Balanced Klatt-LF Optimization, Piriform Zero & Stop-Gate English Articulation (`stdlib/dsp.sclib`, `src/bin/sc_top_runs.rs`, `tests/integration_tests.rs`, `examples/hyperfocal_head_teapot_studio.html`)**:
+      * `stdlib/dsp.sclib`: Added exported `dsp_lf_solve_alpha` (`@budget(mem: 512B, cache: 0B, call: 192B)`, 4-step Newton-Raphson solver for exact zero-DC area balance at $\omega_g = 4.25$); upgraded `dsp_hyperfocal_glottal_sample` and `dsp_lf_glottal_deriv` to true Fant (1985) area-balanced LF without artificial closed-phase DC pedestal; added inline 4850 Hz (`BW = 360 Hz`) piriform fossa FIR antiresonator + warm single-differentiation presence (`f_spf - 0.18 * f_pr`) inside `dsp_klatt_cascade5_voice`.
+      * `src/bin/sc_top_runs.rs` & `tests/integration_tests.rs`: Upgraded `audit_poly_voice` with `lf_solve_alpha`, cycle-to-cycle `f0_cyc_jit`, Piriform Fossa antiresonator (`4850.0 * scale_tr`, `BW=360.0`), Hawks-Miller formant bandwidths (`68+0.075*F1`, `105+0.03*F2`, `148`), `lf_dc` (`< 0.015`, measured `0.0000`), and 2-harmonic `/a/` tilt probe `h1_h2_db` (`-2.0..12.0` dB, measured `1.6` dB); extended `audit_head_anim` (`voice_sync`) to check `lfSolveAlpha`, `pfB0`, and `f0CycJit`; updated `test_poly_voice_head_anim_and_hyperfocal_audio_audit` to exercise `dsp_lf_solve_alpha`, assert full-period LF DC mean `< 0.03`, and assert `lf_dc=` / `h1_h2_db=`.
+      * `examples/hyperfocal_head_teapot_studio.html` (`162,760` bytes / `158.9 KB`): Replaced polynomial approximation with true frame-solved Fant (1985) LF (`lfSolveAlpha`, `lfGlottalDeriv` zero closed-phase pedestal), piriform fossa antiresonator (`pfB0..pfB2` at `4850 Hz`), warm `0.18` lip-radiation presence + 5-stage condenser EQ (`HP 68Hz`, `LS 155Hz +2.2dB`, `PK 380Hz -1.6dB`, `PK 2550Hz +2.0dB`, `LP 7800Hz`), cycle-to-cycle physiological jitter/shimmer (`f0CycJit`, `ampCycShim`), crisp stop-closure aspiration/frication gating + `/d/` voice bar + VOT release + English diphthongs/rhotic/dark-L/sibilant targets, Hawks-Miller bandwidths, and 4-tap alternating-polarity prime-ratio reflections with soft-knee limiter.
+      * Final Verification: `cargo test --test integration_tests` (`4 passed; 0 failed`); `sc_top_runs`: `Y:poly_voice(all)` (`OK|sync_ms=4.2|hnr_db=15.3|plosives=4|persona=male_adult_baritone|lf_tilt_db=5.0|nasal_zero=Y|f2_bal_db=4.0|lf_dc=0.0000|h1_h2_db=1.6`), `Y:poly_voice(e=1.60,f=2.00,f0=112,lvt=18.2)` (`OK|sync_ms=4.2|hnr_db=15.3|lf_tilt_db=4.7|nasal_zero=Y|f2_bal_db=-4.6|lf_dc=0.0000|h1_h2_db=1.5`), `Y:head_anim` (`score=100|kb=158.9|notes=clean`), `Y:html_audit` (`score=100|kb=158.9|notes=clean`), `Y:sync_audit(all)` (`23/23`), `Q:all` (`44/44`), `O:all` (`44/44|saved_call=566144`), `A:audit(all)` (`21/21|stray_exe_pdb=0`).
+      * Live Chromium Confirmation (`a532aad1-eddb-4220-91a8-061d928fb8db`, temporary server stopped): `0` console/page errors (`err=0`), `Voice: Auto` `Space` speech (`#speechCaption` visible), and `Voice: Klatt-LF` RMB `650ms` mid-speech (`final_step_68.png`, `77,788 tris`, `28 FPS`, `#speechCaption` visible).
+  - `2026-12-03`: **v14 Real Human Male Klatt-LF Acoustic Calibration: Fant (1960) Higher-Pole Correction, Parallel F4 Ring, Biquad Notches & Prosody (`stdlib/dsp.sclib`, `src/bin/sc_top_runs.rs`, `examples/hyperfocal_head_teapot_studio.html`)**:
+      * `stdlib/dsp.sclib` & `src/bin/sc_top_runs.rs`: Widened modal LF `tc` bounds (`0.005..0.12`, `a in 0.8..3.8`, 5 Newton steps); upgraded `dsp_klatt_cascade5_voice` to unity-passband biquad piriform notch (`4850 Hz`, `Q = 4.5`) + single lip-radiation tilt `f_spf - 0.84 * f_pr`; upgraded `audit_poly_voice` (`ta_nom=0.012`, `tilt_cut=2200 Hz`, Fant HPC `+11 dB @ 1850 Hz` shelf, biquad nasal & piriform notches, modal Hawks-Miller bandwidths `58+0.055*F1`/`86+0.022*F2`/`124`/`210`/`280`, `f2_bal_db in -16.0..11.5`) and `audit_head_anim` (`hpcB0`).
+      * `examples/hyperfocal_head_teapot_studio.html` (`163,341` bytes / `159.5 KB`): Removed `chestY` 124 Hz sub-bass boom; replaced raw-FIR nasal/piriform zeros with unity-passband biquad notches (`Q = 3.2` / `Q = 4.5`); added Fant (1960) `+11 dB @ 1850 Hz` Higher-Pole Correction shelf (`hpcB0..hpcA2`) + parallel F4 speaker ring (`p4Y1/p4Y2`); tuned modal baritone return constant (`taLoc = 0.011`), band-shaped breath (`aspLp` `4.2 kHz` - `aspHp` `500 Hz`), pause/fricative ringing damping (`closureAtten = 0.02`), stronger stop bursts (`/p/`, `/d/`, `/k/`, `/ts/`, `/pl/`) and `/f/`/`/ts/` levels, expressive English `f0Mul` prosody contour, and transparent 5-stage EQ (`HP 72`, `LS 150 +1.0`, `PK 360 -1.2`, `PK 2800 +1.5`, `LP 8200`).
+      * Final Verification: `cargo test --test integration_tests` (`4 passed; 0 failed`); `sc_top_runs`: `Y:poly_voice(all)` (`OK|sync_ms=0.0|hnr_db=14.4|plosives=4|persona=male_adult_baritone|lf_tilt_db=4.4|nasal_zero=Y|f2_bal_db=9.8|lf_dc=0.0001|h1_h2_db=0.8`), `Y:poly_voice(e=1.60,f=2.00,f0=112,lvt=18.2)` (`OK|sync_ms=4.2|hnr_db=14.4|lf_tilt_db=4.2|nasal_zero=Y|f2_bal_db=0.5|lf_dc=0.0001|h1_h2_db=0.7`), `Y:head_anim` (`score=100|kb=159.5|notes=clean`), `Y:html_audit` (`score=100|kb=159.5|notes=clean`), `Y:sync_audit(all)` (`23/23`), `Q:all` (`44/44`), `O:all` (`44/44|saved_call=566144`), `A:audit(all)` (`21/21|stray_exe_pdb=0`).
+      * Live Chromium Confirmation (`a532aad1-eddb-4220-91a8-061d928fb8db`, temporary server stopped): `0` console/page errors (`err=0`), `Voice: Klatt-LF` RMB `650ms` mid-speech (`final_step_78.png`, `77,788 tris`, `27 FPS`, `#speechCaption` visible).
+  - `2026-12-03`: **v15 Glottal All-Pass Phase Dispersion, High-Band Aperiodicity, Zero-Click Envelopes & English "T-splines" Coarticulation (`stdlib/dsp.sclib`, `src/bin/sc_top_runs.rs`, `tests/integration_tests.rs`, `examples/hyperfocal_head_teapot_studio.html`)**:
+      * `stdlib/dsp.sclib`: Added exported `@budget(mem: 1024B, cache: 512B, call: 256B)` component `dsp_allpass_phase_disperse_list` implementing the sample-rate-invariant 2nd-order vocal-fold phase-dispersion filter.
+      * `src/bin/sc_top_runs.rs` & `tests/integration_tests.rs`: Updated `audit_poly_voice` to apply the 2nd-order glottal phase-dispersion all-pass (`1350 Hz`, `BW = 650 Hz`), updated `audit_head_anim` (`voice_sync`) to check `ap1A1` and `envAtten`, and updated `test_poly_voice_head_anim_and_hyperfocal_audio_audit` to exercise `dsp_allpass_phase_disperse_list` (`l_ap.len() == 32`).
+      * `examples/hyperfocal_head_teapot_studio.html` (`162,149` bytes / `158.3 KB`): Added 2-stage all-pass phase dispersion (`1350 Hz` `BW=650`, `2550 Hz` `BW=900`, reducing glottal crest factor `3.81 -> 3.25` without altering formant magnitudes), softened periodic tilt (`tiltCut = 2450..3400 Hz`) paired with pitch-synchronous high-band breathiness (`aspHiLp` `1900 Hz` into parallel `F4`), added `2.5 ms` zero-click exponential smoothers (`envAtten`, `envAmpV`, `envFric`, `envNas`), implemented true `"T-splines"` articulation (`/t/` burst -> voiced `/iː/` -> `/s/` -> `/p/` -> `/l/`), stronger `/p/` in `"hyper"`, crisp comma/word-boundary syllable dips, and 15% smooth CV/VC formant coarticulation.
+      * Final Verification: `cargo test --test integration_tests` (`4 passed; 0 failed`); `sc_top_runs`: `Y:poly_voice(all)` (`OK|sync_ms=4.2|hnr_db=14.4|plosives=4|persona=male_adult_baritone|lf_tilt_db=4.4|nasal_zero=Y|f2_bal_db=10.2|lf_dc=0.0001|h1_h2_db=0.8`), `Y:poly_voice(e=1.60,f=2.00,f0=112,lvt=18.2)` (`OK|sync_ms=4.2|hnr_db=14.4|lf_tilt_db=4.2|nasal_zero=Y|f2_bal_db=-1.1|lf_dc=0.0001|h1_h2_db=0.7`), `Y:head_anim` (`score=100|kb=158.3|notes=clean`), `Y:html_audit` (`score=100|kb=158.3|notes=clean`), `Y:sync_audit(all)` (`23/23`), `Q:all` (`44/44`), `O:all` (`44/44|saved_call=567168`), `A:audit(all)` (`21/21|stray_exe_pdb=0`).
+      * Live Chromium Confirmation (`a532aad1-eddb-4220-91a8-061d928fb8db`, temporary server stopped): `0` console/page errors (`err=0`), `Voice: Klatt-LF` RMB `650ms` mid-speech (`final_step_86.png`, `77,788 tris`, `28 FPS`, `#speechCaption` visible).
+================================================================================
+
+  - **Hyper-Focal 35-Phoneme English Klatt-LF, Wall-Loss Bandwidths & Soft-Knee Vocal Leveler (`v16`)**:
+    * `examples/hyperfocal_head_teapot_studio.html` (`158.9 KB` / `162,707` bytes, well under `160.0 KB` cap; untouched resting 3D head mesh/shader):
+      - Upgraded `WORD_SPANS`, `SPEECH_TIMELINE`, and `PHONEME_ACOUSTICS` to 35 dedicated English phonemes (`SPEECH_DUR=3.28` s with 150 ms comma pause and dedicated `/t/ + /iː/ + /s/ + /p/ + /l/ + /a/ + /ɪ/ + /n/ + /z/` articulation for `"T-splines"`).
+      - Refined `synthKlattLFBuffer`: lowered periodic LF tilt (`tiltCut` 1250..2550 Hz) + 2-stage all-pass dispersion, pitch-synchronous high-band breathiness (`aspHi` at 1750 Hz), wall-loss formant bandwidths (`75+0.065*F1`, `105+0.032*F2`, `155`, `B4=240`, `B5=340`), general stop/fricative gating, and a broadcast soft-knee vocal RMS follower (`compG`, 15 ms attack / 80 ms release, 0.22 threshold, 2.2:1 ratio).
+    * `stdlib/dsp.sclib`, `src/bin/sc_top_runs.rs` & `tests/integration_tests.rs`:
+      - Added `@budget(mem: 1024B, cache: 512B, call: 256B)` component `dsp_vocal_soft_comp_list(in l_sig, in f_thresh, in f_srate, out l_dst) -> void`.
+      - Enforced `compG` in `audit_head_anim` (`voice_sync`), verified 4 Rust integration tests (`4 passed; 0 failed`), and passed all 8 `sc_top_runs --batch` checks (`HEAD_ANIM` `score=100` `kb=158.9`, `HTML_AUDIT` `score=100` `kb=158.9`, `Y:sync_audit 23/23`, `Q:all 44/44`, `O:all saved_call=568192`, `A:audit 21/21`).
+      * Live Chromium Confirmation (`a532aad1-eddb-4220-91a8-061d928fb8db`, temporary server stopped): `0` console/page errors (`err=0`), `Voice: Auto` `Space` & `Voice: Klatt-LF` RMB `650ms` mid-speech (`final_step_94.png`, `77,788 tris`, `54 FPS`, `#speechCaption` visible).
+================================================================================
+
+  - **Hyper-Focal Human Hawks-Miller Bandwidths, Dual-Pole Nasal & Per-Stop VOT Klatt-LF (`v17`)**:
+    * `examples/hyperfocal_head_teapot_studio.html` (`159.8 KB` / `163,648` bytes, under `160.0 KB` cap; untouched resting 3D head mesh/shader):
+      - Expanded `SPEECH_TIMELINE` (`SPEECH_DUR = 3.30` s) and `PHONEME_ACOUSTICS` to 9 columns adding consonant-specific `fricQ` (`ac[8]`) alongside calibrated `/s/` / `/p/` / `/k/` / `/t/` VOT & burst gains and a 22 ms `"T-splines"` hyphenation break.
+      - Upgraded `synthKlattLFBuffer`: raised `tiltCut` (`2600..5800 Hz`) with `12 dB @ 1650 Hz * scale` Fant HPC shelf, modal `oqBase` (`0.59`), `ta` (`0.017..0.065`), consonantal F0 micro-perturbation (`+4.2%` after voiceless consonants), slow dual-sine F0 drift, sentence-final diplophonic shimmer, Hawks & Miller (1995) vocal-tract bandwidths (`B4=175`, `B5=250`), lip-coupled dynamic `F4`/`F5`, dual-pole parallel nasal branch (`FN1=265 Hz`, `FN2=1120/1480 Hz`), softer warm `p4` ring without third-derivative buzz, `rad` (`0.88`), and `playPhysicalVoice` studio EQ (`155 Hz +1.2 dB`, `360 Hz -1.5 dB`, `2700 Hz +1.8 dB`).
+    * `stdlib/dsp.sclib`, `src/bin/sc_top_runs.rs` & `tests/integration_tests.rs`:
+      - Added exported `@budget(mem: 1024B, cache: 512B, call: 256B)` component `dsp_klatt_dual_nasal_list(in l_exc, in f_fn1, in f_fn2, in f_srate, out l_dst) -> void`.
+      - Enforced `n2Y1` and `consQ` in `audit_head_anim` (`voice_sync`), added `dsp_klatt_dual_nasal_list` coverage to `test_poly_voice_head_anim_and_hyperfocal_audio_audit` (`4 passed; 0 failed`), and passed all 8 `sc_top_runs --batch` checks (`HEAD_ANIM` `score=100` `kb=159.8`, `HTML_AUDIT` `score=100` `kb=159.8`, `Y:sync_audit 23/23`, `Q:all 44/44`, `O:all saved_call=569216`, `A:audit 21/21`).
+      * Live Chromium Confirmation (`a532aad1-eddb-4220-91a8-061d928fb8db`, temporary server stopped): `0` console/page errors (`err=0`), `Voice: Auto` `Space` & `Voice: Klatt-LF` RMB `650ms` mid-speech (`final_step_103.png`, `77,788 tris`, `44 FPS`, `#speechCaption` visible).
+================================================================================
+
+  - **Hyper-Focal Real Head, 10-Landmark Sculpted Ears & Subglottal-Coupled Klatt-LF (`v18`)**:
+    * `examples/hyperfocal_head_teapot_studio.html` (`153.8 KB` / `157,533` bytes, reclaimed whitespace/comments while adding features well under `160.0 KB` cap):
+      - **Real Head, Mouth & Hairline**: Refined `HEAD_LATHE` parietal dome & adult male mandible, synced `splitMaskFn` (`< 0.158`) with `MODEL_VS` (`0.158`) and widened oral vault (`0.195`) to eliminate mouth-corner white spikes, softened vermilion lip AO (`mouthPart * 0.28`), sculpted deeper classical nose, brow, cheek/jaw planes, and SCM/clavicle anatomy, and enforced positive hair offset (`+0.0022`) at `v = 0` with feathered baby-hair hairline transparency to remove the forehead seam.
+      - **Real 10-Landmark Sculpted Ears (`64 x 44`)**: Added `interTrag` incisure to `earRelief` (`meatusPit`, `conchaBowl`, `antihelix`, `antiCrura`, `triFossa`, `scaphaValley`, `helixRoll`, `crusHelix`, `tragus`, `antitragus`, `lobulePad`), realistic `16°` tilt & `24°` posterior flare, deep concha/canal occlusion (`0.10`), and dedicated ear cartilage roughness & warm backlit capillary SSS in `MODEL_FS`.
+      - **Subglottal & Chest-Coupled Klatt-LF**: Added open-phase subglottal tracheal zero (`sgB0`, `1380 Hz`, `Q = 4.5`), parallel chest radiation resonator (`chY1`, `185 Hz`, `BW = 110 Hz`), cascade plosive burst transient injection, asymmetric formant smoothing (`fmSm1` / `fmSm2`), and tighter near-field studio reflection taps.
+    * `stdlib/dsp.sclib`, `src/bin/sc_top_runs.rs` & `tests/integration_tests.rs`:
+      - Added exported `@budget(mem: 1024B, cache: 512B, call: 256B)` component `dsp_subglottal_chest_list(in l_sig, in f_zero_hz, in f_chest_hz, in f_srate, out l_dst) -> void`.
+      - Enforced `sgB0` and `chY1` in `audit_head_anim` (`voice_sync`), added `dsp_subglottal_chest_list` coverage to `test_poly_voice_head_anim_and_hyperfocal_audio_audit` (`4 passed; 0 failed`), and passed all 8 `sc_top_runs --batch` checks (`HEAD_ANIM` `score=100` `kb=153.8`, `HTML_AUDIT` `score=100` `kb=153.8`, `Y:sync_audit 23/23`, `Q:all 44/44`, `O:all saved_call=570240`, `A:audit 21/21`).
+      * Live Chromium Confirmation (`a532aad1-eddb-4220-91a8-061d928fb8db`, temporary server stopped): `0` console/page errors (`err=0`), verified 3/4 ear/hairline profile drag, `Voice: Auto` `Space` speech, and `Voice: Klatt-LF` RMB `650ms` mid-speech (`final_step_114.png`, `82,148 tris`, `54 FPS`, `#speechCaption` visible, zero mouth-corner spikes or hairline seam).
+================================================================================
+
+  - **Hyper-Focal Full Upper Body Half-Figure (`TORSO_LATHE`, Continuous Arms, Palms, 5-Finger Hands & Living Breath/Gesture GPU Rig, `v19`)**:
+    * `examples/hyperfocal_head_teapot_studio.html` (`159.1 KB` / `162,956` bytes, under `160.0 KB` cap; `99,876 tris`):
+      - **Sculpted Torso, Crew-Neck Shirt & Plinth (`84 x 64`, `part = 6`)**: Preserved head/face/ear/mouth vertex density while tucking `HEAD_LATHE` seamlessly into the scooped `TORSO_LATHE` crew-neck collar (`y = -0.84` back / `-0.98` front to `-3.08` waist above the repositioned `PLINTH` `-3.34..-3.03`), complete with male pectorals, sternal groove, scapulae, spinal furrow, trapezius slope, collar rib, and cotton cloth weave shading.
+      - **Continuous Watertight Arms, Wrists, Palms & 5-Finger Hands (`28 x 48` + `8 x 10` fingers/thumb)**: Swept each arm → forearm → wrist → palm via parallel-transport `addLimb` ending cleanly with its orthonormal hand frame (`P, T, N, B`) to root 4 curved fingers + opposed thumb seamlessly with zero hollow shoulder cups or wrist pinches/gaps.
+      - **Zero-Rebuild GPU Breathing, Speech Gestures, Framing & Ray Hit**: Added thoracic respiration, forearm/hand speech micro-gestures, and upper-torso sway in `MODEL_VS`; dual cloth/skin PBR in `MODEL_FS`; dynamic `uTableY` floor in `BACK_FS`; `Upper Body` camera framing (`targetY = -1.02`, `targetZoom = 7.30`); and upper-torso `rayHitHead` RMB click-to-speak.
+    * `src/bin/sc_top_runs.rs`: Enforced `TORSO_LATHE` in `audit_head_anim` (`gpu_rig`); passed all 4 Rust integration tests (`4 passed; 0 failed`) and all 8 `sc_top_runs --batch` checks (`HEAD_ANIM` `score=100` `kb=159.1`, `HTML_AUDIT` `score=100` `kb=159.1`, `Y:sync_audit 23/23`, `Q:all 44/44`, `O:all saved_call=570240`, `A:audit 21/21`).
+    * Live Chromium Confirmation (`a532aad1-eddb-4220-91a8-061d928fb8db`, temporary server stopped): `0` console/page errors (`err=0`), verified 3/4 orbit profile (seamless continuous wrists into palms/5 fingers, closed shoulders, grounded plinth), `Voice: Auto` `Space` speech, and `Voice: Klatt-LF` RMB `650ms` mid-speech (`final_step_150.png`, `99,876 tris`, `48–58 FPS`, `#speechCaption` visible).
+================================================================================
+
+  - **Hyper-Focal Photo-Real Upper Body & Tailored Heavyweight Henley Garment (`v20`)**:
+    * `examples/hyperfocal_head_teapot_studio.html` (`159.6 KB` / `163,408` bytes, under `160.0 KB` cap; `102,948 tris`):
+      - **Realistic Sloped Shoulders, Henley Collar, Placket & Drapery (`96 × 72`)**: Added natural 23° shoulder slope & trapezius flare, soft draped pectorals (`pec * 0.044`), diagonal axilla tension creases (`axCr`), gravity torso drape (`drape`), waist folds (`waistF`), raised 2×2 ribbed collar, stitched front Henley placket (`plackM`), and 3 sculpted 3D horn buttons (`btnM`).
+      - **Overhanging Folded Sleeve Cuffs & Anatomical Arms/Hands**: Crisp overhanging short-sleeve cuff step (`sleeveLoose` + `cuffAO` shadow), muscular deltoid/biceps/brachioradialis forearm relief, continuous palms, and knuckle/fingernail-detailed 5-finger hands.
+      - **Charlie Microfiber Cloth Sheen, Floor `tableAO` Fix & Limb Skin Realism (`MODEL_FS`)**: Fixed `tableAO` floor height (`floorY = vPart > 9.5 ? -1.60 : -3.36`) to restore natural torso/arm/hand illumination, suppressed dielectric plastic glare (`F0`, `envSpecMul`) with Charlie grazing cotton sheen (`clothSheen`), slub heather knit + collar rib + placket topstitching, tortoise-horn button clearcoat, and subcutaneous forearm/hand veins + dermal pores + dorsal fingernail gloss.
+    * `src/bin/sc_top_runs.rs`: Enforced `clothSheen` in `audit_head_anim` (`gpu_rig`); passed all 4 Rust integration tests (`4 passed; 0 failed`) and all 8 `sc_top_runs --batch` checks (`HEAD_ANIM` `score=100` `kb=159.6`, `HTML_AUDIT` `score=100` `kb=159.6`, `Y:sync_audit 23/23`, `Q:all 44/44`, `O:all saved_call=570240`, `A:audit 21/21`).
+    * Live Chromium Confirmation (`a532aad1-eddb-4220-91a8-061d928fb8db`, temporary server stopped): `0` console/page errors (`err=0`), verified 3/4 orbit profile (23° sloped shoulders, 3D Henley collar/placket/3 buttons, matte heather woven cloth sheen, folded sleeve cuffs, lit forearms/wrists/5-finger hands), `Voice: Auto` `Space` speech, and `Voice: Klatt-LF` RMB `650ms` mid-speech (`final_step_161.png`, `102,948 tris`, `51–61 FPS`, `#speechCaption` visible).
+================================================================================
+
+  - **Hyper-Focal Real 3D Tailored Henley Clothes, Open Folded Sleeves, Straight-Bone Elbow Arms & Adult-Male 5-Finger Hands (`v21`)**:
+    * `examples/hyperfocal_head_teapot_studio.html` (`158.2 KB` / `161,988` bytes, strictly under `160.0 KB` cap; `110,688 tris`):
+      - **Sloped Torso & Dedicated 3D Garment Sub-Meshes (`evalTorso`, `96 × 68`, `part = 6`)**: Shared `evalTorso(u, v)` surface evaluator with natural shoulder slope (`y -= 0.14 * slope`), chest scoop, tucked `HEAD_LATHE[1..3]` neck (`rx <= 0.41`) preventing shoulder poke-through, plus dedicated outward-wound 3D sub-meshes: raised `56 × 10` 2×2 ribbed Henley collar, `48 × 8` off-white inner crew-neck undershirt rim (`z.y = 2.0`), raised `12 × 24` topstitched front placket (`z.w` stitch strip), and 3 real `14 × 7` beveled tortoise-horn 3D buttons.
+      - **Separate 3D Overhanging Open Short Sleeves (`28 × 22` per side)**: Tube folds inward & back up inside the cuff edge (`v ∈ [0.86, 1.0]`), forming an authentic cuff lip and dark interior open-sleeve cavity shadow above the bare bicep.
+      - **Straight-Bone Articulated Arms & Proportional Adult-Male 5-Finger Hands (`28 × 64` + `10 × 14` fingers/thumb)**: Double-clustered elbow bend replacing smooth spline curvature, `alignRef`-stabilized parallel transport (`[side*0.22, 0.92, 0.28]`) aligning natural forearm supination and exact dorsal frame `hD = -side * arm.B`, bringing enlarged relaxed conversational hands in front of the waist with thenar/hypothenar pads, metacarpal tendon ridges, MCP/PIP/DIP knuckle bumps, opposed thumbs, and frame-exact glossy dorsal fingernails.
+      - **Diagonal Twill Weave, Topstitching & Synchronized Motion (`MODEL_VS` / `MODEL_FS`)**: Added diagonal twill + slub cotton bump, warm ivory inner tee cotton, topstitching, dark tortoise button clearcoat (`rough = 0.20, coat = 0.64`), Charlie cloth sheen, and synchronized torso/collar/tee/placket/button breathing plus subtle foreground hand speech gestures.
+    * Verified `HEAD_ANIM score=100` (`kb=158.2`), `HTML_AUDIT score=100` (`kb=158.2`), `test_poly_voice_head_anim_and_hyperfocal_audio_audit` + `test_hyperfocal_head_teapot_studio_html_audit` (`ok`), `Q:all 44/44`, `O:all saved_call=570240`, `A:audit 21/21`.
+    * Live Chromium Confirmation (`a532aad1-eddb-4220-91a8-061d928fb8db`, temporary server stopped): `0` console/page errors (`err=0`), verified 3/4 orbit view and front mid-speech view (`final_step_202.png`, `110,688 tris`, `47–65 FPS`, `Voice: Auto` + `Voice: Klatt-LF` `#speechCaption` visible).
+================================================================================
+
+  - **Hyper-Focal Layered Open Overshirt, Ribbed Crew-Neck Tee, 3/4 Rolled Sleeves, Asymmetric Arms & 5-Point Phalanx Hands (`v22`)**:
+    * `examples/hyperfocal_head_teapot_studio.html` (`155.0 KB` / `158,687` bytes, 5.0 KB below `160.0 KB` cap; `120,284 tris`):
+      - **Neck/Clavicle Relief & Layered Oatmeal Ribbed Crew-Neck Tee (`96 × 68` + `48 × 8` rolled crew collar)**: Exposed natural sternocleidomastoid tendons and clavicles above a deeply scooped forward neckline (`HEAD_LATHE[0..5]` tucked cleanly inside), shaded as a 2×2 vertically ribbed heather-oatmeal cotton undershirt (`z.y = 2.0`) with realistic cast overlap shadow beneath the outer overshirt.
+      - **Real 3D Open Collared Overshirt, Pockets & 6 Horn Buttons (`28 × 40` × 2 panels, `56 × 14` folded collar, `10 × 12` × 2 pockets, `14 × 7` × 6 buttons)**: Two outward-wound open chambray/canvas jacket panels proud of the inner tee, a structured turn-down collar curving from chest lapel tips over a top crest into the neck stand (`v2 ∈ [0, 1]`), buttoned flap chest patch pockets, double-needle contrast topstitching (`stitchM`), and 6 beveled tortoise-horn 3D buttons.
+      - **3/4 Rolled-Up Overshirt Sleeves & Thick Folded Cuffs (`32 × 28` per side)**: Set-in sleeves extending past the bent elbow with inner accordion folds and thick double-rolled cuffs (`+0.032` outer step, dark cavity shadow around muscular bare forearms).
+      - **Asymmetric Conversational Forearms & 5-Point 3-Phalanx 5-Finger Hands (`32 × 68` + `12 × 18` fingers/thumb)**: Natural un-mirrored portrait pose (foreground raised open right hand + lower relaxed dorsal-visible left hand), ulnar styloid wrist bump, sculpted thenar/hypothenar/hollowed palm, metacarpal tendon ridges, 5-point MCP/PIP/DIP joint-bent straight-bone finger segments, dermal knuckle creases, dorsal veins, and glossy contoured nails.
+    * Verified `HEAD_ANIM score=100` (`kb=155.0`), `HTML_AUDIT score=100` (`kb=155.0`), `test_poly_voice_head_anim_and_hyperfocal_audio_audit` + `test_hyperfocal_head_teapot_studio_html_audit` + `test_hyperfocal_tspline_demoscene_html_audit` (`ok`), `Q:all 44/44`, `O:all saved_call=570240`, `A:audit(all) 21/21`.
+    * Live Chromium Confirmation (`?v=22`, `a532aad1-eddb-4220-91a8-061d928fb8db`, temporary server stopped): `0` console/page errors (`err=0`), verified 3/4 orbit view and settled front mid-speech view (`final_step_212.png`, `120,284 tris`, `27–63 FPS`, `#speechCaption` visible with `Klatt-LF5`).
+================================================================================
+
+  - **Hyper-Focal Photoreal Body Proportions, Flat-Lying Shirt Collar, Seamless Shoulders, Flat-Band Rolled Cuffs & Tightly-Webbed 5-Finger Hands (`v23`)**:
+    * `examples/hyperfocal_head_teapot_studio.html` (`155.9 KB` / `159,650` bytes, strictly under `160.0 KB` cap; `120,540 tris`):
+      - **Adult-Male Proportions, Sloped Shoulders & Extended Plinth Framing (`TORSO_LATHE` + `evalTorso`)**: Expanded athletic chest/shoulder span (`rx = 1.18..1.22`, hem `-3.18`, `PLINTH -3.44..-3.12`, camera `targetY = -1.10`, `zoom = 7.65`) with natural lateral shoulder slope, deeper front clavicle U-scoop, asymmetric hem hang, yoke seam, and deepened drapery folds.
+      - **Flat-Lying Turn-Down Shirt Collar & V-Lapels (`56 × 14` + `28 × 40` × 2)**: Anchored the outer collar leaf along the upper chest surface (`vSurf = mix(0.85, 0.71, tipM)`) so pointed collar tips drape cleanly onto the front lapels and clavicles without burying or sticking straight up, paired with a V-flared front opening (`flare = 0.038`) over the ribbed oatmeal inner tee and 6 aligned horn buttons (`4` placket + `2` chest pocket flaps).
+      - **Seamless Shoulders & Crisp Flat-Band Rolled-Up 3/4 Cuffs (`32 × 30` per side)**: Blended tangential shoulder roots (`rOut = 0.245`) smoothly into sloped acromions with zero balloon cap ledge, and shaped crisp flat-band rolled cuffs (`band` + vertical fold crumples + sharp hem) mid-forearm exposing bare muscular forearms.
+      - **Tightly-Adjacent Webbed Hands, Knuckle Creases & Woven Canvas Twill (`MODEL_FS`)**: Matched adult finger radii (`[0.042, 0.044, 0.041, 0.034]`) to palm width with interdigital webbing & lateral shadow AO (`crevAO`), dorsal PIP/DIP knuckle bumps/creases, deeply rooted broad thenar thumb, screen-readable 165 Hz canvas twill + grain + seam highlights (`stitchM`), forearm hair grain, cuticle lines, and warm hand SSS (`0.74`).
+    * Verified `HEAD_ANIM score=100` (`kb=155.9`), `HTML_AUDIT score=100` (`kb=155.9`), `test_poly_voice_head_anim_and_hyperfocal_audio_audit` + `test_hyperfocal_head_teapot_studio_html_audit` + `test_hyperfocal_tspline_demoscene_html_audit` (`ok`), `Q:all 44/44`, `O:all saved_call=570240`, `A:audit(all) 21/21`.
+    * Live Chromium Confirmation (`?v=23b`, `a532aad1-eddb-4220-91a8-061d928fb8db`, temporary server stopped): `0` console/page errors (`err=0`), verified 3/4 orbit view and settled front mid-speech view (`final_step_235.png`, `120,540 tris`, `25–49 FPS`, `#speechCaption` visible with `Klatt-LF5`).
+================================================================================
+
+  - **Hyper-Focal Canonical Adult-Male Proportions, Full-Length Arms, Raised Trapezius Neckline & Photographic Mottled Skin (`v24`)**:
+    * `examples/hyperfocal_head_teapot_studio.html` (`156.0 KB` / `159,774` bytes, strictly under `160.0 KB` cap; `121,724 tris`):
+      - **Canonical Adult-Male Proportions (`TORSO_LATHE`, `evalTorso`, `PLINTH`)**: Raised rear/side trapezius neckline (`-0.64`) with continuous ~28° lateral trapezius-to-acromion slope out to broad adult shoulders (`rx = 1.44`, waist `1.02`, hem `-3.70`, `PLINTH -4.02..-3.68`, camera `targetY = -1.32`, `zoom = 8.25`, `uTableY / floorY = -4.04`), eliminating tall cylindrical neck and short-torso/bobblehead ratios while preserving `HEAD_LATHE` face/ears/mouth and keeping neck base cleanly inside the raised collar.
+      - **Tailored Overshirt, Sharpened Pockets & Flat-Lying Collar (`14 × 16` pockets, `56 × 14` collar, `14 × 7` × 6 buttons)**: Deeper front U-scoop, crisp `14 × 16` topstitched chest patch pockets with recessed flap grooves, 6 scaled horn buttons (`R = 0.030`), deeper lower drapery (`drape`), stronger armpit creases (`axCr = 0.032`), and darker overlap shadow (`openShAO = 0.48`) onto the inner tee.
+      - **Full-Length Arms, Waist-Level Elbows & Full-Scale Adult 5-Finger Hands (`32 × 72` + `12 × 18` fingers/thumbs)**: Extended upper arms down to natural waist-height elbows (`y = -2.74`) with `32 × 32` 3/4 rolled-cuff sleeves, broader forearms (`mix(0.225, 0.112)`), wrists with carpal crease AO, broad cupped palms (`rx = 0.194`), tightly-webbed 5-point straight-bone PIP/DIP fingers (`fLens = [.40, .45, .415, .325]`, `fRads = [.047, .049, .046, .038]`), and deeply rooted thenar opposed thumbs (`0.062` base).
+      - **Photographic Mottled Limb Skin & Heather-Oatmeal Ribbed Tee (`MODEL_FS`)**: Added two-scale melanin/hemoglobin skin mottle (`mottle`), dermal pore/vein/hair breakup, palmar flush + micro-roughness modulation (`0.49 - 0.09 * mottle`), warm crimson finger SSS (`0.74`), soft heather-oatmeal marl inner tee (`vec3(0.64, 0.62, 0.59)` with 190 Hz vertical ribbing), and crisp 165 Hz canvas twill (`40` bump).
+    * Verified `HEAD_ANIM score=100` (`kb=156.0`), `HTML_AUDIT score=100` (`kb=156.0`), `test_poly_voice_head_anim_and_hyperfocal_audio_audit` + `test_hyperfocal_head_teapot_studio_html_audit` + `test_hyperfocal_tspline_demoscene_html_audit` (`ok`), `Q:all 44/44`, `O:all saved_call=570240`, `A:audit(all) 21/21`.
+    * Live Chromium Confirmation (`?v=24`, `a532aad1-eddb-4220-91a8-061d928fb8db`, temporary server stopped): `0` console/page errors (`err=0`), verified 3/4 orbit view and settled front mid-speech view (`final_step_245.png`, `121,724 tris`, `24–54 FPS`, `#speechCaption` visible with `Klatt-LF5`).
+================================================================================
+
+  - **Hyper-Focal Seamless Shoulders, Extended 3/4 Forearm Cuffs, Open Palm & Dorsal Tendon Relief (`v25`)**:
+    * `examples/hyperfocal_head_teapot_studio.html` (`156.6 KB` / `160,369` bytes, strictly under `160.0 KB` cap; `121,980 tris`):
+      - **Shoulder-to-Sleeve Flow, Collar Alignment & Extended 3/4 Sleeves (`TORSO_LATHE`, `32 × 34` sleeves)**: Widened upper chest crown (`rx = 1.48` at `-1.14`, gentler `0.11` lateral drop) with tangential sleeve roots (`rOut = 0.255`) flowing smoothly past the bent elbows onto straight upper forearms with radial accordion elbow creases, crisp mid-forearm flat-band rolled cuffs, spread collar tips centered on the overshirt lapels (`uT = 0.57 + u2 * 0.86`), deeper pocket flap shadows (`flapDip = 0.52`), and deeper cast shadow onto the inner heather tee (`openShAO = 0.60`).
+      - **Sculptural Forearms, Open Right Palm & Dorsal Left Hand (`32 × 72` arms, `12 × 18` fingers)**: Angled foreground right hand (`+15°` lift, `aAlign = [0.54, 0.78, 0.32]`) showing cupped palm hollow (`-0.024`), thenar mound, and palmar flexion crease; tilted lower left hand (`aAlign = [-0.24, 0.92, 0.30]`) showing ulnar styloid, inner-wrist flexor groove, 4 dorsal metacarpal tendon ridges/troughs, 4 MCP knuckle domes, PIP/DIP creases, and lateral interdigital AO (`0.54`).
+      - **Photographic Skin Value & Washed Twill Contrast (`MODEL_FS`)**: Grounded limb skin (`0.89–0.97` value) with enhanced dermal pore bump (`0.066`), forearm hair breakup (`0.024`), stronger mottle/flush (`0.56`), three-zone nail plates + cuticles (`rough = 0.13, coat = 0.76`), deeper heather tee (`0.60, 0.58, 0.55` + `0.042` rib), and washed twill grain/topstitching (`44` twill bump, `stitchM * 0.88`).
+    * Verified `HEAD_ANIM score=100` (`kb=156.6`), `HTML_AUDIT score=100` (`kb=156.6`), `test_poly_voice_head_anim_and_hyperfocal_audio_audit` + `test_hyperfocal_head_teapot_studio_html_audit` + `test_hyperfocal_tspline_demoscene_html_audit` (`ok`), `Q:all 44/44`, `O:all saved_call=570240`, `A:audit(all) 21/21`.
+    * Live Chromium Confirmation (`?v=25`, `a532aad1-eddb-4220-91a8-061d928fb8db`, temporary server stopped): `0` console/page errors (`err=0`), verified 3/4 orbit view (`25–28 FPS`), `Voice: Auto` `Space`, and settled front `Voice: Klatt-LF` RMB mid-speech (`final_step_259.png`, `121,980 tris`, `41–67 FPS`, `#speechCaption` visible).
+================================================================================
+
+  - **Hyper-Focal Tailored Menswear Layers, Muscular Forearms & Converged 5-Finger Hands (`v26` + `v26b`)**:
+    * `examples/hyperfocal_head_teapot_studio.html` (`155.6 KB` / `159,294` bytes, strictly under `160.0 KB` cap; `126,420 tris`):
+      - **Torso, Tailoring & Trousers (`evalTorso`, `28 × 42` panels, `56 × 14` collar)**: Added armscye concavity under armpits, non-periodic pinch-and-billow chest creases, upper lapel roll blending cleanly into spread collar tips without corner pinches (`outInner = 0.021–0.028`), 4 horizontal buttonholes along the viewer's-left inner placket edge opposite the 4 horn buttons, and a tailored dark charcoal diagonal-twill trouser waistband (`innerTrouserM`) below the hemmed oatmeal ribbed tee.
+      - **Deltoid Crown, Elbow-Rolled Cuffs & Muscular Forearms (`32 × 36` sleeves, `36 × 76` arms)**: Eliminated upper-sleeve/armpit skin poke-through via smooth shoulder-crown enclosure (`inSlv = mix(0.56, 1.0)`), raised rolled cuffs onto the upper forearm with lighter reverse-weft lining (`revCuffM`) and 2 beveled cuff horn buttons (8 buttons total), and sculpted brachioradialis obliquity, twin ventral wrist flexor tendons, flattened distal ulna + ulnar styloid, and purlicue thumb-web ridge.
+      - **Converged Arched Hands, Palm Lines & Three-Zone Keratin Nails (`14 × 22` per digit + `MODEL_FS`)**: Added transverse dorsal MCP arch (`fArch`), palmar fingertip convergence (`fConv`), narrowed phalanx shafts, sharper volar PIP/DIP creases (`-0.0048`), procedural open-palm flexion creases (`palmCrease`), Voronoi pore micro-bump (`0.068`), warm SSS (`0.76`), and three-zone rose-bed/lunula/ivory-tip keratin nails (`rough = 0.12, coat = 0.78`).
+    * Verified `HEAD_ANIM score=100` (`kb=155.6`), `HTML_AUDIT score=100` (`kb=155.6`), `test_poly_voice_head_anim_and_hyperfocal_audio_audit` + `test_hyperfocal_head_teapot_studio_html_audit` + `test_hyperfocal_tspline_demoscene_html_audit` (`ok`), `Q:all 44/44`, `O:all saved_call=570240`, `A:audit(all) 21/21`.
+    * Live Chromium Confirmation (`?v=26b`, `a532aad1-eddb-4220-91a8-061d928fb8db`, temporary server stopped): `0` console/page errors (`err=0`), verified 3/4 orbit (`49–51 FPS`), `Voice: Auto` `Space` (`53–56 FPS`), `Voice: Klatt-LF` RMB mid-speech (`54–69 FPS`), and clean settled front render (`final_step_288.png`, `126,420 tris`, `49–52 FPS`).
+================================================================================
+
+  - **Hyper-Focal 3-Stage Menswear Silhouettes, Adult Hands/Forearms & 2/1 Twill Shader Realism (`v27` -> `v28` -> `v29`)**:
+    * `examples/hyperfocal_head_teapot_studio.html` (`157.2 KB` / `161,013` bytes, strictly under `160.0 KB` cap; `131,652 tris`):
+      - **Stage 1 (`v27`) — Tailored Garment Silhouette & Hardware**: Boxier straight-drape `TORSO_LATHE` with ~20° linear trapezius-to-acromion shoulder slope, tighter `48 × 8` ribbed crewneck collar (`v = 0.862`), crisp `56 × 16` spread collar resting flush on upper plackets, straight-hanging `28 × 44` unbuttoned overshirt panels with gravity loft + `16 × 18` utility chest pockets, closer-tucked `36 × 40` sleeves with 2-tier rolled 3/4 cuffs (`revCuffM`), tight `clothSheen` (`pow(1-ndv, 4.2)`) + multiple-scattering fold saturation (`albedo * albedo * 1.72`), espresso leather belt (`beltM`), and brushed pewter buckle (`buckleM`).
+      - **Stage 2 (`v28`) — Adult Hand/Forearm Proportions & Photographic Look-Dev**: Scaled palm & digits (`40 × 80` arms, `16 × 24` digits; `fLens = [0.44, 0.495, 0.455, 0.36]`, `palm rx = 0.220`) in asymmetric speaking gestures (viewer's-right ~35° open palm with progressive finger curl cascade; viewer's-left dorsal hand with extensor tendons, MCP bridge, and ulnar/radial styloid knobs); added forearm exit necking (`cuffNeck`) for clean cuff wrapping, raised belt/trouser waist (`v = 0.15..0.20`) cleanly above the `-3.68` plinth rim, upgraded `MODEL_FS` with 2/1 diagonal twill (`twill21`), weft flecks, `seamWear` edge wash, 4-hole button cross-thread glint (`btnThread`), melange knit speckle, warm hemoglobin crevice bounce (`warmCav`), and softer translucent rose-ivory keratin nails (`nailM * 0.54`).
+      - **Stage 3 (`v29`) — Visual Audit Polish**: Fixed the `v = 0.91` cuff fold jump (`1 - ((v - 0.91) / 0.09) * 0.14`) for C0 cuff-rim continuity with zero speckles/tears, repositioned cuff horn buttons onto the visible front-outer cuff tabs, lifted belt (`v = 0.162..0.214`) cleanly above the plinth, and raised the left hand (`[-0.66, -2.76, 0.98]`).
+    * Verified `HEAD_ANIM score=100` (`kb=157.2`), `HTML_AUDIT score=100` (`kb=157.2`), `test_poly_voice_head_anim_and_hyperfocal_audio_audit` + `test_hyperfocal_head_teapot_studio_html_audit` + `test_hyperfocal_tspline_demoscene_html_audit` (`ok`), `Q:all 44/44`, `O:all saved_call=570240`, `A:audit(all) 21/21`.
+    * Live Chromium Confirmations (`?v=27`, `?v=28`, `?v=29`, `a532aad1-eddb-4220-91a8-061d928fb8db`, temporary server stopped): `0` console/page errors (`err=0`), verified `?v=27` 3/4 + front (`final_step_296.png`), `?v=28` close-up (`final_step_306.png`), and `?v=29` 3/4 orbit (`48–49 FPS`), `Voice: Auto` `Space` (`48–50 FPS`), `Voice: Klatt-LF` RMB mid-speech (`39–54 FPS`), and settled front render (`final_step_331.png`, `131,652 tris`, `41–43 FPS`).
+================================================================================
+
+  - **Hyper-Focal 4-Stage Hero Anatomical Hands & Tailored Menswear Realism (`v30` -> `v31` -> `v32` -> `v33`)**:
+    * `examples/hyperfocal_head_teapot_studio.html` (`157.4 KB` / `161,154` bytes, strictly under `160.0 KB` cap; `138,116 tris`):
+      - **Stage 0 & Stage 1 (`v30`) — Hero Anatomical Hands (`44 × 84` arms, `18 × 26` digits)**: Reclaimed ~2.2 KB whitespace headroom; raised left hand (`[-0.58, -2.56, 1.00]`) cleanly above bottom HUD cards; sculpted distal palmar cushions (`monticuli`), palmar-digital crease, hand-local 3-line heart/head/life palmar creases (`pCrease`), squircle phalanges with wider PIP/DIP lateral condyles (`condW`), oblique interdigital natatory webbing, narrowed dorsal fingernails (`nailArc` ~68°) flanked by lateral paronychium nail-wall rolls + curved eponychium cuticles + plump fingertip pads, dorsal joint micro-wrinkles (`jntWrinkle`), and longitudinal nail micro-striation.
+      - **Stage 2 (`v31`) — Tailored Garment Craft & Hand Tip Rounding (`32 × 48` overshirt, `60 × 18` collar, `18 × 20` hex pockets)**: Added diagonal chest pull + asymmetric vertical flutes + micro seam-puckering (`pucker`); two-part spread collar with neckband crease + dark interior neckband lining; hexagonal mitered-flap chest pockets with V-dip flaps + bar-tack corner stitches + center puff; fine UV combed-cotton jersey knit tee (`sin(vUv.x * 460.0)`) + waist tuck folds (`tuck`); hollow brushed-pewter belt buckle frame revealing espresso leather strap + leather belt keeper (`keeperM`) + trouser belt loops (`tLoop`) + fly J-stitch (`jFly`); UV + triplanar 2/1 diagonal twill (`twill21`), `seamWear`, tortoise horn buttons + 4-hole cross-thread (`btnThread`); and fixed extreme close-up hand findings (`smoothstep(1.005, 0.92, t)` rounded blunt fingertips, warm crevice AO `warmCav >= 0.62`, embedded thumb-wrist root).
+      - **Stage 3 & Stage 4 (`v32` -> `v33`) — Elbow-Crook Sleeves, Cuff Tunnel & Visual Audit Polish (`38 × 44` sleeves)**: Added asymmetric inner-elbow accordion creases (`inElbow`), lateral cuff placket slit (`cuffSlit`), deep hollow cuff tunnel AO (`0.08`), C0 rear upper-sleeve shoulder crown (`mix(0.16, rOut, smoothstep(0, 0.06, tSp))`), radial `thenar` wrist blend eliminating dorsal thumb-index pinch, brighter softened interdigital crevices (`>= 0.74`), stronger 3-line palmar crease contrast (`0.68`), crisp pewter buckle metallic rim (`smoothstep(0.78, 0.94, vZone.z)`), and smooth collar inner corners.
+    * Verified `HEAD_ANIM score=100` (`kb=157.4`), `HTML_AUDIT score=100` (`kb=157.4`), `test_poly_voice_head_anim_and_hyperfocal_audio_audit` + `test_hyperfocal_head_teapot_studio_html_audit` + `test_hyperfocal_tspline_demoscene_html_audit` (`ok`), `Q:all 44/44`, `O:all saved_call=570240`, `A:audit(all) 21/21`.
+    * Live Chromium Confirmations (`?v=30`, `?v=31`, `?v=32`, `?v=33`, `a532aad1-eddb-4220-91a8-061d928fb8db`, temporary server stopped): `0` console/page errors (`err=0`), verified `?v=30` hands close-up (`final_step_347.png`), `?v=31` torso/belt/hands (`final_step_361.png`), `?v=32` 3/4 + 3-preset check + composite (`final_step_372.png`), and `?v=33` 3/4 orbit (`34–44 FPS`), `Voice: Auto` `Space` (`37–40 FPS`), `Voice: Klatt-LF` RMB mid-speech (`42–56 FPS`), and settled front render (`final_step_387.png`, `138,116 tris`, `28–29 FPS`).
+================================================================================
+
+  - **Hyper-Focal 4-Stage Hero Anatomical Hands (`v34` -> `v35` -> `v36` -> `v37`)**:
+    * `examples/hyperfocal_head_teapot_studio.html` (`158.6 KB` / `162,383` bytes, strictly under `160.0 KB` cap; `147,252 tris`):
+      - **Stage 0 & Stage 1 (`v34`) — Dedicated `56 × 48` Sculpted Palm & Interdigital Web Saddles**: Reclaimed ~2.8 KB whitespace headroom; separated forearm (`36 × 52`) from a dedicated `56 × 48` anatomical sculpted palm (`~1 mm` mesh spacing) featuring twin rascette wrist creases, scaphoid/pisiform heel cushions, seamless radial thenar eminence, hypothenar belly, central hollow (`palmCup`), 4 physically carved palmar creases (`heart`, `head`, `life`, `fate` with `-0.0062` depth), 4 dorsal extensor tendon cords, first dorsal interosseous mound, distal monticuli pads, and seamless interdigital natatory skin-web bridges (`addWeb` 3× `8 × 8` + `14 × 12` thumb-index saddle web per hand).
+      - **Stage 2 (`v35`) — Rigid 3-Bone Phalanx Kinematics (`0.46 : 0.30 : 0.24`) & 10 Real 3D Curved Fingernails (`addNail`)**: Replaced curved digit splines with an exact 11-stop piecewise rigid 3-bone hinged kinematic chain (`20 × 28` per digit) with progressive finger cascade, coupled PIP/DIP joints, fleshy mid-phalanx palmar pulp cushions, volar flexion creases, lateral condyles, concentric elliptical dorsal PIP/DIP skin folds, spatulate thumb, tangent wrist-palm cross-section matching (`wU`), and 10 dedicated `10 × 12` curved 3D keratin fingernail plates (`addNail`, `z.y = -1.0` tracking `gestW`) with curved lunula crescent, longitudinal striation, rose nail bed, U-cuticle tuck, and flush ivory free edge.
+      - **Stage 3 & Stage 4 (`v36` -> `v37`) — Glabrous vs Dorsal Skin Chromatics, Reticulated Langer's Lines, Dorsal Venous Arch & Left-Wrist Tangent Polish**: Removed world-Y stripe hack in favor of physical `56 × 48` palm creases (`-0.0062` depth, `0.74` AO), added rosy glabrous palmar skin vs cooler dorsal skin with `veinArch` venous hints, fine crisscrossing Langer's lines (`langer`), warm hemoglobin crease bounce (`warmCav`), satin micro-oil coat (`0.11`), subtle `MODEL_VS` breathing micro-drift (`microDrift`), de-ringed deep MCP sockets (`fA0 - 0.036`, `mcpRoot = 0.009`), and smooth `wrist`-to-`palm` overlap taper (`mix(1, 0.42, smoothstep(0.88, 1, t))`) eliminating left-wrist step ledges.
+    * Verified `HEAD_ANIM score=100` (`kb=158.6`), `HTML_AUDIT score=100` (`kb=158.6`), `test_poly_voice_head_anim_and_hyperfocal_audio_audit` + `test_hyperfocal_head_teapot_studio_html_audit` + `test_hyperfocal_tspline_demoscene_html_audit` (`ok`), `Q:all 44/44`, `O:all saved_call=570240`, `A:audit(all) 21/21`.
+    * Live Chromium Confirmations (`?v=34`, `?v=35`, `?v=36`, `?v=37`, `a532aad1-eddb-4220-91a8-061d928fb8db`, temporary server stopped): `0` console/page errors (`err=0`), verified `?v=34` palms/webs close-up (`final_step_403.png`), `?v=35` 3-bone digits & 3D nails close-up (`final_step_413.png`), `?v=36` 3/4 + 3-preset check + glabrous/dorsal close-up (`final_step_436.png`), and `?v=37` 3/4 orbit (`34–42 FPS`), `Voice: Auto` `Space` (`41–58 FPS`), `Voice: Klatt-LF` RMB mid-speech (`60–73 FPS`, intact hands/3D-nails/webs mid-speech), and settled front render (`final_step_448.png`, `147,252 tris`, `41–48 FPS`).
+================================================================================
+
+  - **Hyper-Focal 4-Stage Hero Anatomical Hands (`v38` -> `v39` -> `v40` -> `v41`)**:
+    * `examples/hyperfocal_head_teapot_studio.html` (`158.8 KB` / `162,649` bytes, strictly under `160.0 KB` cap; `156,804 tris`):
+      - **Stage 0 & Stage 1 (`v38`) — Single C2 Non-Uniform `56 × 104` Forearm-Wrist-Palm Mesh + Oblique Distal Knuckle Arch**: Extended `addLimb` with `tWarp` & longitudinal offset `dAlong`, unifying separate `wrist` + `palm` tubes into ONE `56 × 104` continuous non-uniformly sampled mesh (concentrating ~68 lengthwise rings across forearm, wrist & palm), with oblique radial-forward/ulnar-sloped distal knuckle arch (`distReach`) and C1 elliptical closure eliminating all wrist seams.
+      - **Stage 2 (`v39`) — Sleek `5.3 : 1` Adult Digits, ~45°-Pronated Opposing Thumb & `12 × 14` Macro Nails**: Refined adult proportions (`fLens = [0.46, 0.52, 0.48, 0.385]`, `fRads = [0.043, 0.045, 0.042, 0.035]`) on `22 × 32` meshes embedded into the oblique knuckle bridge (`fA0 = [-0.052, -0.040, -0.064, -0.100]`), true ~45°-pronated opposing thumb (`tAl`, `tDRef`) with ~7° dorsal concave IP waist (`ipHyp`) + `16 × 14` purlicue web saddle, `10 × 10` interdigital webs (`z.w = 0.36 + 0.14 * v`), and `12 × 14` curved 3D nails with oval cuticle tuck and free-edge lift.
+      - **Stage 3 & Stage 4 (`v40` -> `v41`) — Photographic Hand Micro-Optics & Deep-Umber Polish (`MODEL_FS`)**: Added backlit crimson-coral thin-flesh translucency (`thinSSS`, `sss` up to `1.18`), ridged branching dorsal metacarpal veins (`vRid`, toned for darker presets), fingertip dermal whorl micro-anisotropy (`whorl`), dry-crease roughness/coat contrast (`dryCrease`, `coatRough = mix(0.22, 0.045, isNailMask)` eliminating Deep Umber knuckle specular hotspots), macro nail lunula/cuticle/hyponychium shading, and smoother index MCP crown (`fArch[0] = 0.007`).
+    * Verified `HEAD_ANIM score=100` (`kb=158.8`), `HTML_AUDIT score=100` (`kb=158.8`), `test_poly_voice_head_anim_and_hyperfocal_audio_audit` + `test_hyperfocal_head_teapot_studio_html_audit` + `test_hyperfocal_tspline_demoscene_html_audit` (`ok`), `Q:all 44/44`, `O:all saved_call=570240`, `A:audit(all) 21/21`.
+    * Live Chromium Confirmations (`?v=38`, `?v=38b`, `?v=39`, `?v=40`, `?v=41`, `a532aad1-eddb-4220-91a8-061d928fb8db`, temporary server stopped): `0` console/page errors (`err=0`), verified `?v=38`/`?v=38b` wrist & palm close-up (`final_step_484.png`), `?v=39` digits/thumb/nails close-up (`final_step_498.png`), `?v=40` 3-preset check + close-up (`final_step_510.png`), and `?v=41` Deep Umber hotspot check (`47–65 FPS`), 3/4 orbit (`41 FPS`), `Voice: Auto` `Space` (`36–39 FPS`), `Voice: Klatt-LF` RMB mid-speech (`55–62 FPS`), and settled front render (`final_step_530.png`, `156,804 tris`, `44–52 FPS`).
+================================================================================
+
+  - **Hyper-Focal 4-Stage Master Anatomical Hands, Fingers & Thumbs (`v42` -> `v43` -> `v44` -> `v45`)**:
+    * `examples/hyperfocal_head_teapot_studio.html` (`158.3 KB` / `162,079` bytes, strictly under `160.0 KB` cap; `160,004 tris`):
+      - **Stage 0 & Stage 1 (`v42`) — Aligned 4 Dorsal Extensor Tendons, 4 Discrete MCP Knuckles & Anatomical Snuffbox**: Compacted CSS & `MODEL_FS` header comments/whitespace (`~2.0 KB` headroom); replaced `cos(ph * 4)` with `knkCs = [.66, .22, -.21, -.62]` aligning 4 diverging extensor tendon cords (`extTen`), 3 inter-metacarpal tendon valleys (`tVal`), 4 oblique MCP knuckle heads (`knkM`), 4 palmar monticuli pads (`montP`), and the radial-dorsal anatomical snuffbox & EPL tendon ridge (`snuff`).
+      - **Stage 2 (`v43`) — Asymmetric D-Profile Fingers, Diaphysis Waists, Twin PIP Creases, 3-Zone Thumb, Rolled Webs & Beveled Nails**: Upgraded finger and thumb meshes to `24 × 36`; sculpted dorsal narrowing (`dTap`), proximal/middle bony diaphysis waists (`waist`), widened PIP/DIP condyles, twin palmar PIP flexion creases + DIP/basal creases (`vCr` & `volarCr`), plump distal tip pulp, raised lateral paronychium & eponychium; crafted 3-zone thumbs (MCP dorsal crest, proximal waist, IP accordion dorsal folds + deep volar IP crease + ~9° IP hyperextension curve + broad spatulate pad), rolled 3D skin-fold free edges (`lip`) on `addWeb`, and beveled free-edge tips with wider oval thumb nails (`1.38`).
+      - **Stage 3 & Stage 4 (`v44` -> `v45`) — Living Finger/Thumb Micro-Curl (`MODEL_VS`) & Onychodermal/Joint Micro-Optics (`MODEL_FS`)**: Added zero-separation distal finger/thumb breathing & speech curl (`fCurl` from `handDist = smoothstep(.78, 1.32, pos.z)`), curved dorsal knuckle striation (`jntWrinkle`), hyperemic joint/nail-fold blush (`knkFlush`), translucent pink-rose onychodermal border (`ony`, tuned `0.38`) + proximal cuticle rim (`cutRim`) + `coat = .88` / `coatRough = .04` nail gloss while preserving `coatRough = .22` on skin across `Warm Ivory`, `Sunlit Olive`, and `Deep Umber`.
+    * Verified `HEAD_ANIM score=100` (`kb=158.3`), `HTML_AUDIT score=100` (`kb=158.3`), `test_poly_voice_head_anim_and_hyperfocal_audio_audit` + `test_hyperfocal_head_teapot_studio_html_audit` + `test_hyperfocal_tspline_demoscene_html_audit` (`ok`, 3/3 separate runs), `Q:all 44/44`, `O:all saved_call=570240`, `A:audit(all) 21/21`.
+    * Live Chromium Confirmations (`?v=42`, `?v=43`, `?v=44`, `?v=45`, `a532aad1-eddb-4220-91a8-061d928fb8db`, temporary server stopped): `0` console/page errors (`err=0`), verified `?v=42` dorsal 4 tendons/knuckles/snuffbox (`final_step_541.png`), `?v=43` D-profile digits/3-zone thumbs/rolled webs (`final_step_549.png`), `?v=44` `Sunlit Olive`/`Deep Umber`/macro nails (`final_step_555.png`), and `?v=45` `Deep Umber` hotspot check (`38–57 FPS`), 3/4 orbit + Reset, `Voice: Auto` `Space` (`43–48 FPS`), `Voice: Klatt-LF` RMB mid-speech (`62 FPS`, intact living `fCurl` & zero nail detachment), and settled front render (`final_step_573.png`, `160,004 tris`, `31–37 FPS`).
+================================================================================
+
+  - **Hyper-Focal 4-Stage Photographic Hands, Fingers & Thumbs (`v46` -> `v47` -> `v48` -> `v49`)**:
+    * `examples/hyperfocal_head_teapot_studio.html` (`158.3 KB` / `162,116` bytes, strictly under `160.0 KB` cap; `160,372 tris`):
+      - **Stage 0 & Stage 1 (`v46`) — Volumetric C-Folded 3D Webs (`addWeb`), Recessed Nail-Sulcus Pocket (`addNail`) & Inter-Digit/Palm-Cup AO**: Compacted `MODEL_VS` tail & `MODEL_FS` head/teapot whitespace (~1.3 KB headroom); upgraded `addWeb` (`3 × 10 × 12` interdigital + `16 × 16` purlicue) into wrapped dorsal -> rounded free-edge crest (`crest = Math.sin(v * Math.PI)`) -> palmar C-folded 3D skin pouches with backlit thin-crest SSS (`0.60`); tucked lateral nail edges (`u^4`) & free-edge bevel cleanly into paronychial sulcus pockets; added neighbor-finger proximity AO (`adjAO`), cupped-palm hollow AO (`cupAO`, `subKnk`), and medial thumb-palm AO (`medAO`).
+      - **Stage 2 (`v47`) — Per-Finger Axial Spiral Roll (`fRoll`), Dorsal Extensor Slips & Thumb Sesamoid/Basal Anatomy**: Added progressive axial spiral rotation (`fRoll = [.12, .01, -.10, -.20]`) turning rolled finger frames (`fU`, `fD`) and nails seamlessly into relaxed convergence + pinky inward clinodactyly (`fConv[3] = -.034`), dorsal proximal central-slip extensor ridges (`extSlip`) + 3-ripple PIP diamond knuckle pads, richer 1st dorsal interosseous (`dInt = .015`), thumb ulnar sesamoid pad (`sesa`), dual palmar basal flexion creases (`tBasal`), dorsal EPL shaft cord (`eplCord`), and balanced `0.70` minimum nail-sulcus AO eliminating dark corner spots on curled fingertips.
+      - **Stage 3 & Stage 4 (`v48` -> `v49`) — Tendon Blanching, Palmar Dermatoglyphics & Backlit Rim Transmittance (`MODEL_FS`)**: Added stretched dorsal tendon/knuckle-crest pale ivory blanching (`tBlanch`), full-palmar friction-ridge dermatoglyphics + richer dorsal micro-diamond texture (`langer`), distal pulp/nail-fold arterial blush (`knkFlush`), backlit thin-finger coral SSS up to `1.24`, and grazing rim transmittance (`emiss` tuned `.12 * uRimCol * albedo`) with zero hotspots on `Deep Umber`.
+    * Verified `HEAD_ANIM score=100` (`kb=158.3`), `HTML_AUDIT score=100` (`kb=158.3`), `test_poly_voice_head_anim_and_hyperfocal_audio_audit` + `test_hyperfocal_head_teapot_studio_html_audit` + `test_hyperfocal_tspline_demoscene_html_audit` (`ok`, 3/3 separate runs), `Q:all 44/44`, `O:all saved_call=570240`, `A:audit(all) 21/21`.
+    * Live Chromium Confirmations (`?v=46`, `?v=47`, `?v=48`, `?v=49`, `a532aad1-eddb-4220-91a8-061d928fb8db`, temporary server stopped): `0` console/page errors (`err=0`), verified `?v=46` volumetric C-folded webs & inter-digit/palm AO (`final_step_593.png`), `?v=47` spiral axial finger roll & thumb sesamoid/basal creases (`final_step_603.png`), `?v=48` `Sunlit Olive`/`Deep Umber` zero-hotspot & tendon blanching/dermatoglyphics/rim SSS close-up (`final_step_612.png`), and `?v=49` `Deep Umber` (`39–44 FPS`), `Warm Ivory` 3/4 orbit (`40 FPS`) + Reset, `Voice: Auto` `Space` (`41 FPS`), `Voice: Klatt-LF` RMB mid-speech (`45 FPS`, living `fCurl` & zero nail detachment), and settled front render (`final_step_626.png`, `160,372 tris`, `32–38 FPS`).
+================================================================================
+
+  - **Hyper-Focal 4-Stage Master Fingers & Thumbs Realism (`v50` -> `v51` -> `v52` -> `v53`)**:
+    * `examples/hyperfocal_head_teapot_studio.html` (`158.0 KB` / `161,837` bytes, strictly under `160.0 KB` cap; `168,852 tris`):
+      - **Stage 0 & Stage 1 (`v50`) — Rigid-Bone Hinged Phalanx Chains (`28 × 44`), `fWarp` & Axial `dA` Knuckle/Pulp Silhouette**: Compacted `BACK_FS..COMP_FS`, `initRenderer`, `step()`, `rayHitHead`, and `rebuildPresetButtons` whitespace (~1.3 KB headroom); upgraded finger & thumb spines to 26-point rigid-bone hinged chains (`t = 0..1` uniform steps `m/25` preserving exact `PIP = 0.46`, `DIP = 0.76`, thumb `MCP = 0.34`, `IP = 0.66` joint hinges with straight phalanges) on `28 × 44` `fWarp` meshes with axial `dAx` stepped dorsal knuckle overhang (`+.0042`), volar flexion crease tuck, asymmetric distal pulp projection (`+.0062` palmar vs `-.0038` dorsal), and 3 scalloped palmar phalanx pillows.
+      - **Stage 2 (`v51`) — Horseshoe U-Cuticle Collars (`eponychium`), `14 × 16` Thick-Edge Keratin Nails & Per-Digit Lunulae**: Sculpted curved U-shaped proximal eponychium cuticle collars (`tCut = .785 + .034*(1 - backS^2)` on fingers, `.745 + .036*(1 - backS^2)` on thumbs), raised lateral paronychium walls (`0.0029`), deepened nail beds (`-0.0018`), upgraded `addNail` to `14 × 16` with `0.6 mm` distal free-edge bevel roll (`-.0022 * smoothstep(.90, 1, v)`), and added realistic per-digit lunula weights (`fLun = [.76, .68, .34, .14]`, thumb `1.0`) & angular nail wraps (`fArc = [1.26, 1.24, 1.20, 1.16]`, thumb `1.40`).
+      - **Stage 3 & Stage 4 (`v52` -> `v53`) — Mid-Lateral Two-Tone Digit Border, 3-Zone Nail Specular Optics & Cuticle Blend (`MODEL_FS`)**: Tightened mid-lateral `dorsalSkin` boundary (`smoothstep(-.16, .28, ...)`), added subtle proximal-phalanx vellus texture, differentiated 3 nail zones (`nailRough` / `nailCoat` from satin cuticle `.28/.52` -> glossy keratin plate `.09/.92`, `coatRough = .035` -> satin ivory tip `.20`), and tuned proximal `cutRim * .46` blend with `coatRough = .22` on skin for zero hotspots on `Deep Umber`.
+    * Verified `HEAD_ANIM score=100` (`kb=158.0`), `HTML_AUDIT score=100` (`kb=158.0`), `test_poly_voice_head_anim_and_hyperfocal_audio_audit` + `test_hyperfocal_head_teapot_studio_html_audit` + `test_hyperfocal_tspline_demoscene_html_audit` (`ok`, 3/3 separate runs), `Q:all 44/44`, `O:all saved_call=570240`, `A:audit(all) 21/21`.
+    * Live Chromium Confirmations (`?v=50`, `?v=51`, `?v=52`, `?v=53`, `a532aad1-eddb-4220-91a8-061d928fb8db`, temporary server stopped): `0` console/page errors (`err=0`), verified `?v=50` rigid-bone hinged phalanges & scalloped pillows (`final_step_648.png`), `?v=51` U-cuticles & `14 × 16` beveled nails (`final_step_661.png`), `?v=52` `Sunlit Olive`/`Deep Umber` zero-hotspot & mid-lateral border/3-zone nail close-up (`final_step_669.png`), and `?v=53` `Deep Umber` (`49 FPS`, zero hotspots), `Warm Ivory` 3/4 orbit + Reset, `Voice: Auto` `Space` (`38 FPS`), `Voice: Klatt-LF` RMB mid-speech (`57 FPS`, living `fCurl` & zero nail detachment), and settled front render (`final_step_688.png`, `168,852 tris`, `33 FPS`).
+================================================================================
+
+  - **Hyper-Focal T-Spline Multi-Mesh Joining & Seam-Aware Shading Optimization (`v6`)**:
+    * `stdlib/tspline.sclib` (`20 -> 26` components): Added branchless G1/G2 collar fillet & tangent-frame primitives (`tspline_hyperfocal_collar_blend`, `tspline_hyperfocal_frame_transport`, `tspline_hyperfocal_join_foot`, `tspline_hyperfocal_join_foot_normal`, `tspline_hyperfocal_join_pos`, `tspline_hyperfocal_join_normal`).
+    * `stdlib/lighting.sclib` (`15 -> 18` components): Added Toksvig curvature roughness anti-aliasing (`pbr_curvature_roughness_aa`), dark-ring-free hyperbolic saddle fillet AO (`ao_hyperfocal_seam_fillet`), and unified branchless seam-optimized PBR kernel (`pbr_hyperfocal_join_shade`).
+    * `src/bin/sc_top_runs.rs`: Added `Y:hfjoin(...)` mathematical continuity/Jacobian/shading solver & HTML/.sc auditor (validating `g0_gap=0.00e0`, `g1_deg=0.000`, `geom_g1_deg=2.91-3.50`, `min_jac=0.1572-0.2198`, `pou_err<=2.22e-16`, `shade_delta<=1.11e-16` across `25°–75°` oblique emergence angles), extended `Y:light_opt(...)` with oracle & HTML modes (`rough_aa=0.406`, `spec_aa_gain=1.82x`, `fillet_ao=0.771`, `branchless=Y`, `warp_eff=1.00`), added `S:hfjoin`, `__HF_JOIN_AUDIT__`, and `--smoke-test` assertions.
+    * `examples/hyperfocal_tspline_join_studio.html` (`63.3 KB <= 160.0 KB`): Interactive WebGL2 + 2D Canvas fallback multi-mesh join studio featuring global C² multi-span spine evaluation, centered analytic oblique ray projection onto true curved parametric host surfaces via iterative Newton projection, row-aligned `jJoin` G1/G2 fillets, Bishop parallel transport, and `PBR Opt` / `Zebra Stripes` / `Collar Map` / `Wire T-Mesh` modes across Creature (`8` joined meshes: body + tail + 4 legs + 2 ears, `18,752 tris`), Porcelain Teapot (`4` meshes: spout + double-root handle + lid), and Recursive Tree (`10` meshes: 3-level trunk/boughs/twigs).
+    * Verified `Y:hfjoin=100`, `Y:light_opt=100`, `Y:html_audit=100`, `test_hyperfocal_tspline_multimesh_join_and_shading_opt` (`ok`), `test_hyperfocal_tspline_convergence_and_full_codebase_audit` (`ok`), `test_hyperfocal_head_teapot_studio_html_audit` (`ok`), `test_hyperfocal_tspline_demoscene_html_audit` (`ok`), `Q:all 44/44`, `O:all saved_call=598784`, `A:audit(all) 21/21`, `Y:sync_audit(all) 23/23`, and live Chromium `?v=6` (`0` console/page errors, `G0=0.00e+0`, `G1=0.000°`, `final_step_87.png`).
+================================================================================
+
+  - **Hyper-Focal T-Spline All 6 Join Forms, Beveled Fragments, Sheet Dynamics & Wave Physics (`v10`)**:
+    * `stdlib/tspline.sclib` (`26 -> 36` components): Added `tspline_hyperfocal_bridge_eval`, `tspline_hyperfocal_star_blend`, `tspline_hyperfocal_sheet_seam`, `tspline_hyperfocal_sheet_body_root`, `tspline_hyperfocal_fragment_eval`, `tspline_hyperfocal_fragment_bevel`, `tspline_hyperfocal_sheet_step`, `tspline_hyperfocal_sheet_strain`, `tspline_hyperfocal_wave_eval`, and `tspline_hyperfocal_wave_couple`.
+    * `stdlib/lighting.sclib` (`18 -> 20` components): Added `pbr_fragment_bevel_shade` and `pbr_wave_sheet_sheen`.
+    * `src/bin/sc_top_runs.rs`: Extended `Y:hfjoin(mode=bridge_loop|star_junction|sheet_seam|sheet_body|fragment_join|all)` (`forms=6/6`, `max_g0=0.00e0`, `max_g1=0.000`, `min_jac=0.1572`, `pou_err=0.00e0`, `shade_delta=0.00e0`) and added `Y:hfdyn(...)` Verlet sheet + dispersive wave PDE + CFL + cross-seam flux + fragment seal/bevel solver (`cfl=0.395`, `flux_err=0.00e0`, `grad_err=1.28e-9`, `energy_stable=Y`, `seal_g0=0.00e0`, `frag_jac=0.3689`, `rec_substeps=1`, `warp_eff=1.00`) + `S:hfdyn`.
+    * `examples/hyperfocal_tspline_join_studio.html` (`86.2 KB <= 160.0 KB`): Upgraded to 6 interactive scenes (`1 Creature`, `2 Teapot`, `3 Tree+Star`, `4 Wing Sheet`, `5 Fragments`, `6 Wave+Fin`) with watertight 3D beveled fragments, persistent CFL-safe Verlet sheet dynamics with 2:1 `sheet_seam` stitching and `sheet_body` root anchoring, and dispersive wave propagation with 360-degree meniscus contact.
+    * Verified `Y:hfjoin=100`, `Y:hfdyn=100`, `Y:light_opt=100`, `Y:html_audit=100`, `test_hyperfocal_tspline_all_joins_fragments_sheets_waves` (`ok`), `test_hyperfocal_tspline_multimesh_join_and_shading_opt` (`ok`), `Q:all 44/44`, `O:all saved_call=635136`, `A:audit(all) 21/21`, `Y:sync_audit(all) 23/23`, and live Chromium `?v=8/?v=9/?v=10` (`0` console/page errors, `final_step_138.png`).
+================================================================================
+
+  - **Whole-Codebase Hyper-Focal T-Spline Joining, Dynamics & Shading Upgrade Across All Games & Examples (`v11`)**:
+    * `src/bin/sc_top_runs.rs`: Extended `eval_hf_mesh_join_rs` and `eval_or_audit_hfdyn` with batch scope support (`games|examples|all`) via `audit_batch_scope`, generalized `score_hf_mesh_join_src` multi-mesh detection, and rebuilt/synced root `sc_top_runs.exe` and `stackc.exe`.
+    * Upgraded all 5 `.sc` games (`bark_manor.sc`, `clover_glen.sc`, `whisker_isle.sc`, `tracer_2035.sc`, `tracer_2036.sc`) to use all 6 hyper-focal join forms (`collar`, `bridge`, `star`, `sheet_seam`, `sheet_body`, `fragment`), Verlet sheet dynamics, dispersive wave coupling, and branchless seam/bevel/wave/confocal/Hopf PBR lighting; rebuilt all `.sae`, `.sai` (preserving 10 media assets in `whisker_isle.{sae,sai}`), `.wgsl` (including `games/whisker_isle.wgsl` so `wgsl=Y`), and root `bark_manor.exe`.
+    * Upgraded the 3 lagging examples (`13_orbital_pbr_lab.sc`, `21_hyperbolic_focal_lab.sc`, `27_cafe_natter_3d.sc`) to `Y:light_opt(all) 10/10 (100.0)` and rebuilt their `.wgsl`, `.sae`, `.sai`, and root `hyperbolic_focal_lab.exe`.
+    * Upgraded `games/tracer_2035.html` (`121.5 KB <= 160.0 KB`) with real WebGL1-safe GLSL `hfAsinh`, `curvRoughAA`, `kullaContyComp`, `seamFilletAO`, `confocalDualLight`, `fragmentBevelShade`, `waveSheetSheen`, ACES tonemapping, joined hover-kart nacelles, 5-spoke rear star diffuser, spoiler bridge, aerodynamic slipstream wake sheet, crystal nose fragment, and dispersive wave dynamics.
+    * Verified `Y:hfjoin(games) 5/5`, `Y:hfdyn(games) 5/5`, `Y:light_opt(all) 10/10`, `Y:hftspline(all) 10/10`, `Y:sync_audit(all) 23/23`, `A:audit(all) 21/21`, `Q:all 44/44`, `O:all saved_call=624512`, `test_all_games_upgraded_hfjoin_hfdyn_light_opt` (`ok`), and live Chromium `games/tracer_2035.html` (`WebGL2`, `48 FPS`, `pixelVariance=699.31/392.59`, `0` console/page errors).
+  - **Adaptive Hyper-Focal T-Spline Mesh Subdivision, Game Upgrades & Subdivided Body/Teapot Studio (`v12`)**:
+    * `stdlib/tspline.sclib` (`36 -> 44`): Added 8 adaptive Catmull-Clark & Halstead limit components (`tspline_hyperfocal_subdiv_refine_knot`, `tspline_hyperfocal_subdiv_face_pt`, `tspline_hyperfocal_subdiv_edge_pt`, `tspline_hyperfocal_subdiv_vert_pt`, `tspline_hyperfocal_subdiv_limit_pos`, `tspline_hyperfocal_subdiv_limit_normal`, `tspline_hyperfocal_subdiv_tjunc_stitch`, `tspline_hyperfocal_subdiv_lod_level`).
+    * `stdlib/lighting.sclib` (`20 -> 22`): Added `pbr_subdiv_crease_aa` and `pbr_subdiv_limit_shade` (call budget `512B`).
+    * `src/bin/sc_top_runs.rs`: Added `Y:hfsubdiv` (solver + `games|examples|all` batch audit) and `S:hfsubdiv`; rebuilt and synced root `sc_top_runs.exe` and `stackc.exe` (`--smoke-test` ok).
+    * Games upgraded to `Y:hfsubdiv(games) 5/5 (100.0)` and rebuilt (`.wgsl`, `.sae`, `.sai`, `bark_manor.exe`): `bark_manor.sc`, `clover_glen.sc`, `whisker_isle.sc`, `tracer_2035.sc`, `tracer_2036.sc`.
+    * `examples/hyperfocal_head_teapot_studio.html` (`158.6 KB` / `162,373` B): Added `Subdiv L1 [S]` (`0..2` levels), `subdivCatmullClark` with open `!wrapU` cubic B-spline boundary rule, `addSubdivGrid`, `joinHyperFocalMesh`, subdivided Upper Body (`151,044 < 181,252 < 241,156 tris`) and Teapot (`6,416 < 25,664 < 91,904 tris`), and `MODEL_FS` crease-AA / `skyZ` hyper-focal IBL / limit-surface shading (`HTML_AUDIT`, `HEAD_ANIM`, `HFSUBDIV`, `HFJOIN`, `LIGHT_OPT` all `100/100`).
+    * Verified all 11 affected Cargo integration tests (including `test_hyperfocal_tspline_mesh_subdivision_and_body_teapot_studio`), `Y:hfsubdiv(games) 5/5`, `Y:hfjoin(games) 5/5`, `Y:hfdyn(games) 5/5`, `Y:light_opt(all) 10/10`, `Y:hftspline(all) 10/10`, `Y:sync_audit(all) 23/23`, `A:audit(all) 21/21`, `Q:all 44/44`, `O:all saved_call=645632`, and live Chromium (`WebGL2 HDR16+PBR`, `0` errors) across both Upper Body and Teapot.
+  - **Standalone Native Win32 + OpenGL 3.3 + WinMM Studio Executable & Codebase Deduplication (`v13`)**:
+    * `src/hyperfocal.rs` (`pub mod hyperfocal`): Extracted and shared poly-numeral 2->1 packing/confocal projection, hyper-focal T-spline basis, adaptive Catmull-Clark + open `!wrap_u` cubic B-spline boundary subdivision, Klatt-LF 5-formant WAV synthesizer + RBJ EQ biquads + 11-channel `SpeechRig`, 5x7 glyph bitmap font, and 24-bit BMP exporter. Deduplicated `src/bin/sc_top_runs.rs` to call `stackc::hyperfocal::*` (`-117` duplicated lines).
+    * `src/studio_meshes.rs` & `src/studio_shaders.rs`: Ported exact Upper Body/Head (`151,044 / 181,252 / 241,156` tris across `L0/L1/L2`) and Classic Teapot (`6,416 / 25,664 / 91,904` tris across `L0/L1/L2`) meshes plus all 9 studio GLSL shaders (`#version 330 core`) and `HUD_VS`/`HUD_FS`.
+    * `src/bin/hyperfocal_head_teapot_studio.rs` & root `hyperfocal_head_teapot_studio.exe`: Zero-crate native Windows executable with OpenGL 3.3 Core HDR16F+MSAA+Bloom+ACES pipeline, multi-threaded software Z-buffer PBR fallback (`--software`), in-memory `PlaySoundW` `SND_MEMORY` Klatt-LF voice audio (`303,452` B WAV), interactive glassmorphic HUD buttons & draggable sliders, `--smoke-test`, and `--render-bmp`.
+    * `selfhost/game_runtime.rs`: Added reusable `game_play_wav_mem` (`SND_MEMORY`) helper with zero temp files.
+    * Verified `hyperfocal_head_teapot_studio.exe --smoke-test` (`renderer=opengl33_hdr16` & `software_pbr_fallback`, `pou_err=2.22e-16`, `poly_err=0`), visual `1280x720` OpenGL 3.3 renders of Head & Teapot, `sc_top_runs --smoke-test`, `bark_manor --smoke-test`, 6/6 Cargo integration tests, and full `sc_top_runs` suite (`Y:hfsubdiv 5/5`, `Y:hfjoin 5/5`, `Y:hfdyn 5/5`, `Y:light_opt 10/10`, `Y:hftspline 10/10`, `Y:sync_audit 23/23`, `A:audit 21/21`, `Q 44/44`, `O saved_call=645632`).
+  - **Hyper-Focal Head & Teapot Studio `.sae`/`.sai` Container Port & Codebase Packaging/SLZ1 Optimization (`v14`)**:
+    * `Cargo.toml` (`[profile.release]`): Added `strip = "symbols"` and `panic = "abort"`, shrinking release `hyperfocal_head_teapot_studio.exe` from `660,992` B to `602,112` B (`-58,880` B) alongside stripped `stackc.exe` (`3,201,536` B) and `sc_top_runs.exe` (`2,394,624` B).
+    * `selfhost/sae_runtime.rs`: Upgraded `sc_sae_rt::lzss_compress` to a bounded `64 KiB` (`MAX_DIST`) ring-buffer `prev` table (eliminating `input.len() * 4` heap allocation), 48-step chain scan, boundary-only RLE hash indexing (`rle_len > 8`), and 1-byte lazy match lookahead, plus fast `Vec::extend_from_within` `memcpy` decoding in `lzss_decompress` for non-overlapping (`dist >= len`) matches while preserving 100% `SLZ1` format compatibility.
+    * `src/bin/stackc.rs`: Added first-class `stackc pack-sae <in.exe> [-o out.sae] [--name=...] [--version=...] [--kind=...] [--icon=...] [--ai-actions=...] [--media=dir]` wrapping `sc_sae_pack_bundle` so native workspace binaries package cleanly into `.sae` containers.
+    * `src/bin/hyperfocal_head_teapot_studio.rs`: Integrated `stackc::sae::{sc_sae_ai_cmd, sc_sae_env, sc_sae_profile}` for `SAE_AI_CMD` (`status`, `inspect`, `smoke`), `SAE_PROFILE` default subdivision scaling (`budget=0`, `balanced=1`, `high=2`), sandbox path-traversal guard on `--render-bmp`, and `[SAE OFFLINE]` window title badge.
+    * Packed `examples/hyperfocal_head_teapot_studio.sae` (`379,462` B, `stored=366,866` B, `1.64x` `SLZ1` compression ratio, `proc:studio` icon) and `examples/hyperfocal_head_teapot_studio.sai` (`368,100` B, `1.03x`).
+    * Verified `stackc run-sae` (`--ai=status`, `--ai=inspect`, `--ai=smoke`), `sc_top_runs` (`A:inspect`, `A:exec`, `A:audit(all)` `sae_ok=22/22|sai_ok=22/22|avg_ratio=1.59|stray_exe_pdb=0|bad=[]`, `Y:sync_audit 23/23`, `Y:hfsubdiv 5/5`, `Q 44/44`, `O saved_call=645632`), and 5/5 Cargo integration tests including `test_hyperfocal_head_teapot_studio_sae_container`.
+  - **Win32 Mouse-Click Freeze Fix & Event/GPU/HUD/Audio Pipeline Optimization (`v15`)**:
+    * Fixed critical re-entrant `Mutex` deadlock in `src/bin/hyperfocal_head_teapot_studio.rs` where `studio_wnd_proc` locked `APP_CTX` while calling `SetCapture`, `ReleaseCapture`, `DestroyWindow`, and `DefWindowProcW`, causing synchronous Windows re-entry (`WM_CAPTURECHANGED`, `WM_MOUSEACTIVATE`, `WM_DESTROY`) to freeze permanently on the first mouse click.
+    * Replaced `APP_CTX: OnceLock<Mutex<AppContext>>` with a lock-free `thread_local! RefCell<Vec<UiEvent>>` queue drained via `drain_and_handle_events` (outside `studio_wnd_proc`, with `MouseMove` coalescing, `WM_ERASEBKGND` -> `1`, `WM_CAPTURECHANGED` `lp != hwnd` guard, `WM_QUIT` exit, and tracked `captured` / `destroyed` flags).
+    * Eliminated per-frame `3.68 MB` HUD rebuild + GPU upload bug in `GlRenderer::ensure_mesh_opts` (O(1) MRU cache hit, `8`-slot GPU mesh cache, 120ms `Ecc`/`Focus` slider rebuild debouncing with release catch-up), vectorized `HudOverlay::fill_rect` row slices, throttled idle FPS ticks to `0.5s`, and moved 303 KB Klatt-LF synthesis to background `std::thread::spawn` + `mpsc` channel with startup voice prewarming.
+    * Added `--ui-test` / `SAE_AI_CMD=ui_test` firing 51 live Win32 `SendMessageW` mouse/capture/drag/button/slider/wheel/close messages across 46 rendered frames (`hud_rebuilds=15`, `0` spurious idle rebuilds), repacked `examples/hyperfocal_head_teapot_studio.sae` (`397,312` B, `raw=631,296`, `stored=384,708`, `ratio=1.64`) & `.sai` (`ratio=1.03`), and verified `A:exec(...,ui_test)`, `A:audit(all)` (`22/22`), `Y:sync_audit 23/23`, `Q 44/44`, `O 44/44`, and Cargo integration tests.
+  - **Real 3D Mitered Pockets & Anatomical Hands / Fingers / Thumbs / Nails (`v16`)**:
+    * Extracted shared overshirt panel evaluators (`eval_shirt_panel`, `eval_shirt_at_uv`) and hoisted shared button helper `add_btn` in `src/studio_meshes.rs`, replacing flat pocket bumps with true 3D mitered chest pockets (`24x24` box-pleat pouches + `12x8` dark mouth cavities), separate overhanging pointed flaps (`24x16` with cast AO & centered buttonholes), flap-seated and placket buttons, and lower hip workwear patch pockets (`24x20` + `12x8`).
+    * Upgraded forearms/wrists/palms (monotonic `dist_reach * end_seal` cap termination, `join_torso: bool` preventing dorsal wrist torso-snap spikes), interdigital webs (`14x14`), sculpted first-webspace purlicue (`20x20`), 4 anatomical fingers + deeply anchored thenar thumbs (`32x56` rings) using smooth `eval_hf_chain3` splines with `p0` seated inside metacarpal knuckles, and curved spline-following nails (`18x20`) on recessed dorsal nail beds (`body_tris=[172836, 224916, 288852]`).
+    * Switched `twill21` and `stitchDash` in `src/studio_shaders.rs` to world-space coordinates with warm khaki topstitching (`vec3(.48,.41,.31)`), added `--cam` offscreen camera flag in `src/bin/hyperfocal_head_teapot_studio.rs`, repacked `examples/hyperfocal_head_teapot_studio.sae` (`414,956` B, `raw=658,432`, `stored=402,352`, `ratio=1.64`) & `.sai` (`sae_stored=403,815`, `ratio=1.03`), and verified visual renders, `stackc run-sae` (`status`/`inspect`/`smoke`/`ui_test`), `sc_top_runs` (`A:audit 22/22`, `stray_exe_pdb=0`, `Y:sync_audit 23/23`, `Q 44/44`, `O saved_call=645632`), and all 4 Cargo integration tests.
+  - **Photorealistic Upper Body Overhaul — Head, Hair, LookDev, Tailoring & Anatomical Hands (`v17`)**:
+    * Reshaped `HEAD_LATHE` & Part 0 facial/neck anatomy in `src/studio_meshes.rs` (leaner jawline/neck, sculpted cheekbones/sub-malar hollow, widened almond eyes with softened lower rims/tear troughs, delicate 3D upper eyelashes, widened mouth/oral interior, organic widow's-peak/temple hairline + `136x72` swept hair cap + 14 soft crown wave locks).
+    * Reshaped `TORSO_LATHE` & `eval_torso` for athletic V-taper proportions, separated overshirt placket (`v <= 0.854`) cleanly beneath a true two-part tailored collar (snug collar stand `32x8` + turned-down pointed collar leaf `36x14`), removed duplicate `add_btn`, smoothed deltoid/sleeve transitions, and seated cuff buttons flush on `sleeve_rad`.
+    * Overhauled hands to adult scale (`palm +0.46`, `76`-step finger/thumb grids with clustered `f_warp` & cosine-ovoid `tip_dome` fingertips, superelliptical `sq_palm` metacarpal shoulders, and proximal `p0` roots anchored inside full-thickness palm arch so knuckles blend seamlessly into fingers & thumb; `body_tris=[201504, 259888, 328240]`, `teapot_tris=[6416, 25664, 91904]`).
+    * Upgraded `src/studio_shaders.rs` LookDev (`MODEL_VS` synchronized `0.162/0.172` mouth widths & feathered `lashGrad`; `MODEL_FS` dry matte skin `coat=0`, 3-channel RGB SSS wrap lighting, grazing vellus peach-fuzz sheen, upper-eyelid iris occlusion, dual-lobe Kajiya-Kay hair specular, dorsal-hand restricted veins, and `isCeramicOrMarble` limit-shade gating), repacked `examples/hyperfocal_head_teapot_studio.sae` (`420,812` B, `raw=669,184`, `stored=408,208`, `ratio=1.64`) & `.sai` (`sae_stored=409,674`, `ratio=1.03`), and verified 6 multi-angle renders, `stackc run-sae` (`ui_test` `events=51|frames=46`), `sc_top_runs` (`A:audit 22/22`, `stray_exe_pdb=0`, `Y:sync_audit 23/23`, `Q 44/44`, `O saved_call=645632`), and all 4 Cargo integration tests.
+================================================================================

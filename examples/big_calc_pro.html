@@ -1,0 +1,2949 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>BigCalc Pro — Arbitrary-Precision Calculator + Polygonal, Poly-Numeral &amp; Media Stage</title>
+  <style>
+    :root {
+      --bg: #070b17;
+      --panel: #0c1326;
+      --panel-2: #121c38;
+      --border: #22335e;
+      --cyan: #5ad4ff;
+      --emerald: #4ef0ae;
+      --amber: #f7b94b;
+      --violet: #c08cfc;
+      --rose: #f5697d;
+      --text: #edf4ff;
+      --muted: #8ea5cb;
+    }
+
+    * { box-sizing: border-box; }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      min-height: 100%;
+      background:
+        radial-gradient(1080px 620px at 12% 10%, rgba(56, 189, 248, 0.14), transparent 62%),
+        radial-gradient(920px 580px at 88% 85%, rgba(78, 240, 174, 0.10), transparent 60%),
+        var(--bg);
+      color: var(--text);
+      font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .topbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 13px 24px;
+      background: rgba(10, 15, 31, 0.92);
+      border-bottom: 1px solid var(--border);
+      backdrop-filter: blur(8px);
+    }
+
+    .brand { display: flex; flex-direction: column; gap: 2px; }
+    .brand-title { font-size: 18px; font-weight: 800; letter-spacing: 0.04em; color: #f2f8ff; }
+    .brand-sub { font-size: 12px; color: var(--muted); }
+
+    .top-right { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+
+    .prec-wrap {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      color: var(--muted);
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 4px 10px;
+    }
+    .prec-wrap select {
+      background: transparent;
+      border: none;
+      color: var(--cyan);
+      font-weight: 700;
+      font-family: inherit;
+      cursor: pointer;
+      outline: none;
+    }
+    .prec-wrap select option { background: #0c1326; color: #ffffff; }
+
+    .badge {
+      padding: 6px 13px;
+      border-radius: 999px;
+      font-size: 11.5px;
+      font-weight: 700;
+      letter-spacing: 0.05em;
+      text-transform: uppercase;
+      border: 1px solid rgba(78, 240, 174, 0.45);
+      background: rgba(78, 240, 174, 0.12);
+      color: var(--emerald);
+    }
+    .badge.warn {
+      border-color: rgba(245, 105, 125, 0.55);
+      background: rgba(245, 105, 125, 0.14);
+      color: var(--rose);
+    }
+
+    .layout {
+      max-width: 1320px;
+      margin: 0 auto;
+      padding: 18px 24px 28px;
+      display: grid;
+      grid-template-columns: 1.05fr 0.95fr;
+      gap: 20px;
+      align-items: start;
+    }
+    @media (max-width: 960px) { .layout { grid-template-columns: 1fr; } }
+
+    .col { display: flex; flex-direction: column; gap: 14px; }
+
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 14px 16px;
+      box-shadow: 0 12px 30px rgba(0, 0, 0, 0.28);
+    }
+
+    .section-title {
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.07em;
+      text-transform: uppercase;
+      color: var(--cyan);
+      margin-bottom: 8px;
+    }
+
+    /* LCD Calculator Display */
+    .lcd {
+      background: #070b16;
+      border: 1px solid #2b4275;
+      border-radius: 12px;
+      padding: 14px 15px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      box-shadow: inset 0 2px 12px rgba(0, 0, 0, 0.45);
+    }
+
+    .expr-input {
+      width: 100%;
+      background: transparent;
+      border: none;
+      color: #d9ecff;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 16px;
+      line-height: 1.45;
+      resize: vertical;
+      min-height: 46px;
+      max-height: 140px;
+      outline: none;
+    }
+
+    .result-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 10px;
+      border-top: 1px solid rgba(43, 66, 117, 0.6);
+      padding-top: 10px;
+    }
+
+    .result-main {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: clamp(18px, 2.5vw, 24px);
+      font-weight: 800;
+      color: var(--emerald);
+      word-break: break-all;
+      flex: 1;
+      min-width: 180px;
+    }
+    .result-main.err { color: var(--rose); font-size: 15px; }
+
+    .result-meta {
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 8px;
+      font-size: 11.5px;
+      color: var(--muted);
+    }
+
+    .full-drawer {
+      max-height: 180px;
+      overflow-y: auto;
+      padding: 10px;
+      border-radius: 8px;
+      background: #050811;
+      border: 1px solid var(--border);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      line-height: 1.5;
+      color: #b5f8de;
+      word-break: break-all;
+      display: none;
+    }
+    .full-drawer.open { display: block; }
+
+    button {
+      font-family: inherit;
+      cursor: pointer;
+      border-radius: 9px;
+      font-weight: 700;
+      font-size: 13.5px;
+      padding: 11px 10px;
+      border: 1px solid var(--border);
+      background: var(--panel-2);
+      color: var(--text);
+      transition: border-color 0.1s ease, background-color 0.1s ease, transform 0.05s ease;
+      user-select: none;
+    }
+    button:hover { border-color: var(--cyan); background: #192950; }
+    button:active { transform: translateY(1px); }
+
+    .fn-bar {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 8px;
+    }
+    .fn-bar button {
+      padding: 9px 6px;
+      font-size: 12.5px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      border-color: rgba(192, 140, 252, 0.42);
+      color: #eedbff;
+      background: rgba(192, 140, 252, 0.10);
+    }
+    .fn-bar button.spec-cyan {
+      border-color: rgba(90, 212, 255, 0.42);
+      color: #d6f3ff;
+      background: rgba(90, 212, 255, 0.10);
+    }
+
+    .keypad {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      gap: 8px;
+    }
+    .keypad button { padding: 13px 6px; font-size: 16px; }
+    .keypad button.op { color: var(--cyan); border-color: rgba(90, 212, 255, 0.35); }
+    .keypad button.ac { color: var(--rose); border-color: rgba(245, 105, 125, 0.45); background: rgba(245, 105, 125, 0.11); }
+    .keypad button.eq {
+      background: linear-gradient(135deg, rgba(78, 240, 174, 0.30), rgba(20, 118, 92, 0.40));
+      border-color: rgba(78, 240, 174, 0.7);
+      color: #e2fff5;
+      font-size: 18px;
+    }
+
+    .utility-bar { display: flex; flex-wrap: wrap; gap: 8px; }
+    .utility-bar button { padding: 7px 11px; font-size: 12px; }
+
+    /* Right column: 3 Special Function Launchers + Examples + History */
+    .helper-grid {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 10px;
+    }
+    .helper-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+      padding: 9px 11px;
+      border-radius: 10px;
+      background: #091021;
+      border: 1px solid rgba(34, 51, 94, 0.85);
+    }
+    .helper-tag {
+      font-size: 11px;
+      font-weight: 800;
+      color: var(--amber);
+      min-width: 118px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    .helper-row input, .helper-row select {
+      background: #060a15;
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      color: #ffffff;
+      padding: 6px 9px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 13px;
+      width: 108px;
+      outline: none;
+    }
+    .helper-row input.wide { width: 155px; flex: 1; min-width: 110px; }
+    .helper-row button { padding: 7px 10px; font-size: 12px; }
+
+    .chips { display: flex; flex-wrap: wrap; gap: 7px; }
+    .chips button {
+      padding: 6px 10px;
+      font-size: 11.5px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      border-color: rgba(247, 185, 75, 0.35);
+      color: #ffe6b8;
+    }
+
+    .history-list {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      max-height: 220px;
+      overflow-y: auto;
+    }
+    .hist-item {
+      background: #080e1d;
+      border: 1px solid rgba(34, 51, 94, 0.78);
+      border-radius: 8px;
+      padding: 8px 10px;
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+    .hist-item:hover { border-color: var(--cyan); }
+    .hist-expr { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; color: var(--muted); word-break: break-all; }
+    .hist-val { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; font-weight: 700; color: var(--emerald); word-break: break-all; }
+
+    .selftest-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 11.5px;
+      margin-top: 8px;
+      display: none;
+    }
+    .selftest-table.open { display: table; }
+    .selftest-table th, .selftest-table td {
+      text-align: left;
+      padding: 5px 6px;
+      border-bottom: 1px solid rgba(34, 51, 94, 0.65);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+    .ok { color: var(--emerald); font-weight: 800; }
+    .fail { color: var(--rose); font-weight: 800; }
+
+    /* Single Fixed-Size Mutually Exclusive Function Viewport (Graph / Picture / Sound) */
+    .media-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-bottom: 10px;
+    }
+    .mode-pill {
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 800;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      border: 1px solid rgba(142, 165, 203, 0.35);
+      color: var(--muted);
+      background: rgba(142, 165, 203, 0.08);
+    }
+    .mode-pill.graph { border-color: rgba(90, 212, 255, 0.55); color: var(--cyan); background: rgba(90, 212, 255, 0.12); }
+    .mode-pill.picture { border-color: rgba(192, 140, 252, 0.55); color: var(--violet); background: rgba(192, 140, 252, 0.12); }
+    .mode-pill.sound { border-color: rgba(78, 240, 174, 0.55); color: var(--emerald); background: rgba(78, 240, 174, 0.12); }
+
+    .media-stage-slot {
+      position: relative;
+      width: 100%;
+      max-width: 480px;
+      aspect-ratio: 480 / 300;
+      margin: 0 auto;
+      border-radius: 10px;
+      overflow: hidden;
+      border: 1px solid #2b4275;
+      background: #050914;
+      box-shadow: inset 0 2px 14px rgba(0, 0, 0, 0.55);
+    }
+    .media-stage-slot canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+    .media-idle-overlay {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      text-align: center;
+      padding: 18px;
+      gap: 8px;
+      background:
+        radial-gradient(320px 180px at 50% 45%, rgba(90, 212, 255, 0.08), transparent 70%),
+        #050914;
+    }
+    .media-idle-overlay[hidden],
+    .media-subcontrols[hidden] {
+      display: none !important;
+    }
+    .media-idle-title {
+      font-size: 13px;
+      font-weight: 800;
+      color: var(--cyan);
+      letter-spacing: 0.04em;
+    }
+    .media-idle-sub {
+      font-size: 11.5px;
+      color: var(--muted);
+      line-height: 1.5;
+      max-width: 390px;
+    }
+    .media-idle-code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11px;
+      color: #c8e6ff;
+      background: #0a1226;
+      border: 1px solid rgba(43, 66, 117, 0.8);
+      border-radius: 7px;
+      padding: 6px 10px;
+      line-height: 1.5;
+    }
+    .media-subcontrols {
+      margin-top: 9px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 11.5px;
+      color: var(--muted);
+    }
+    .media-subcontrols .btn-group {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .media-subcontrols button {
+      padding: 6px 10px;
+      font-size: 11.5px;
+    }
+    .media-readout {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11px;
+      color: #cbe5ff;
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-title">BIGCALC PRO — ARBITRARY-PRECISION + POLYGONAL · POLY-NUMERAL · GRAPH / PICTURE / SOUND</div>
+      <div class="brand-sub">Exact BigInt &amp; Decimal Math · Polygonal P(s,n) &amp; P^-1(s,M) · Hyperbolic Poly-Numeral Transforms · Exclusive Function-Gated Media Slot</div>
+    </div>
+    <div class="top-right">
+      <div class="prec-wrap">
+        <span>Decimal Precision:</span>
+        <select id="precSelect" aria-label="Decimal precision digits">
+          <option value="20">20 digits</option>
+          <option value="50" selected>50 digits</option>
+          <option value="100">100 digits</option>
+        </select>
+      </div>
+      <div id="selfTestStatus" class="badge">SELF-TEST...</div>
+    </div>
+  </header>
+
+  <main class="layout">
+    <!-- LEFT: LCD + SCIENTIFIC / 3-ENGINE BUTTONS + KEYPAD -->
+    <section class="col">
+      <div class="card">
+        <div class="lcd">
+          <textarea id="exprInput" class="expr-input" rows="2" spellcheck="false"
+                    aria-label="Calculator expression input">prime(1000) * poly(3, 100) + 10!</textarea>
+          <div class="result-row">
+            <div id="resultDisplay" class="result-main">--</div>
+          </div>
+          <div class="result-meta">
+            <span id="resultDetail">--</span>
+            <span id="resultTiming">--</span>
+          </div>
+          <div id="fullResultDrawer" class="full-drawer"></div>
+        </div>
+
+        <div class="utility-bar" style="margin-top: 10px;">
+          <button id="btnEval" type="button" style="border-color: rgba(78,240,174,0.6); color: #dcfff3;">EVALUATE (Enter)</button>
+          <button id="btnToggleFull" type="button">FULL DIGITS</button>
+          <button id="btnCopyRes" type="button">COPY ANSWER</button>
+          <button id="btnUseAns" type="button">USE ANS</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="section-title">Polygonal, Poly-Numeral, Big-Number &amp; Media Call Functions</div>
+        <div class="fn-bar" style="margin-bottom: 10px;">
+          <button type="button" data-insert="poly(">poly(s,n)</button>
+          <button type="button" data-insert="polyinv(">polyinv(s,M)</button>
+          <button type="button" data-insert="polyenc(">polyenc(s,a,b)</button>
+          <button type="button" data-insert="polyhyp_x(">polyhyp_x(..)</button>
+          <button type="button" data-insert="poly4enc(">poly4enc(a,b)</button>
+          <button type="button" data-insert="snake4enc(">snake4enc(a,b)</button>
+          <button type="button" data-insert="poly4conflict(">poly4conflict(w)</button>
+          <button class="spec-cyan" type="button" data-insert="graph(">graph(fx,a,b)</button>
+          <button class="spec-cyan" type="button" data-insert="picture(">picture(f,w,h)</button>
+          <button class="spec-cyan" type="button" data-insert="sound(">sound(ft,dur)</button>
+          <button type="button" data-insert="simplex(">simplex(d,n)</button>
+          <button type="button" data-insert="!">n!</button>
+          <button type="button" data-insert="prime(">prime(N)</button>
+          <button class="spec-cyan" type="button" data-insert="sqrt(">sqrt(x)</button>
+          <button class="spec-cyan" type="button" data-insert="ans">ans</button>
+        </div>
+
+        <div class="keypad">
+          <button type="button" data-insert="7">7</button>
+          <button type="button" data-insert="8">8</button>
+          <button type="button" data-insert="9">9</button>
+          <button class="op" type="button" data-insert=" / ">&divide;</button>
+          <button class="ac" id="btnAllClear" type="button">AC</button>
+
+          <button type="button" data-insert="4">4</button>
+          <button type="button" data-insert="5">5</button>
+          <button type="button" data-insert="6">6</button>
+          <button class="op" type="button" data-insert=" * ">&times;</button>
+          <button class="op" id="btnBackspace" type="button">&larr;</button>
+
+          <button type="button" data-insert="1">1</button>
+          <button type="button" data-insert="2">2</button>
+          <button type="button" data-insert="3">3</button>
+          <button class="op" type="button" data-insert=" - ">-</button>
+          <button class="op" type="button" data-insert=" ^ ">x^y</button>
+
+          <button type="button" data-insert="0">0</button>
+          <button type="button" data-insert=".">.</button>
+          <button class="op" type="button" data-insert=",">,</button>
+          <button class="op" type="button" data-insert=" + ">+</button>
+          <button class="op" type="button" data-insert=" % ">mod</button>
+
+          <button class="op" type="button" data-insert="(">(</button>
+          <button class="op" type="button" data-insert=")">)</button>
+          <button class="op" type="button" data-insert="abs(">abs(</button>
+          <button class="eq" id="btnEquals" type="button" style="grid-column: span 2;">=</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- RIGHT: SINGLE-SLOT MEDIA STAGE + QUICK LAUNCHERS + EXAMPLES + HISTORY + SELF-TESTS -->
+    <section class="col">
+      <div class="card" id="mediaSlotCard">
+        <div class="media-header">
+          <div class="section-title" style="margin: 0;">Single-Slot Media Output (Function-Call Gated)</div>
+          <span id="mediaModePill" class="mode-pill">IDLE · NO ACTIVE CALL</span>
+        </div>
+
+        <div id="mediaStageSlot" class="media-stage-slot">
+          <canvas id="mediaStageCanvas" width="480" height="300"></canvas>
+          <div id="mediaIdleOverlay" class="media-idle-overlay" data-media-view="none">
+            <div class="media-idle-title">Shared Fixed-Size Stage (480 &times; 300)</div>
+            <div class="media-idle-sub">
+              Only one output mode can occupy this slot at a time, and each mode opens strictly through its calculator function call:
+            </div>
+            <div class="media-idle-code">
+              graph(sin(x)*cos(2*x), -6.28, 6.28)<br/>
+              picture(sin(14*r - 4*th)*cos(8*x*y), 240, 150)<br/>
+              sound(sin(2*pi*440*t)*exp(-1.8*t), 1.5)
+            </div>
+          </div>
+        </div>
+
+        <div id="mediaGraphBar" class="media-subcontrols" data-media-view="graph" hidden>
+          <span id="graphReadout" class="media-readout">Hover plot to inspect (x, y)</span>
+          <div class="btn-group">
+            <button id="btnDownloadMediaPng" type="button">SAVE PNG</button>
+          </div>
+        </div>
+
+        <div id="mediaPictureBar" class="media-subcontrols" data-media-view="picture" hidden>
+          <span id="pictureReadout" class="media-readout">Picture buffer ready</span>
+          <div class="btn-group">
+            <button id="btnDownloadPicPng" type="button">SAVE PNG</button>
+          </div>
+        </div>
+
+        <div id="mediaSoundBar" class="media-subcontrols" data-media-view="sound" hidden>
+          <span id="soundReadout" class="media-readout">Synthesized waveform</span>
+          <div class="btn-group">
+            <button id="btnSoundPlay" type="button" style="border-color: rgba(78,240,174,0.55); color: #d8ffef;">PLAY</button>
+            <button id="btnSoundStop" type="button">STOP</button>
+            <button id="btnSoundLoop" type="button">LOOP: OFF</button>
+            <button id="btnDownloadWav" type="button">EXPORT WAV</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="section-title">Quick Launchers (Polygonal, Poly-Numeral, Simplex, Primes)</div>
+        <div class="helper-grid">
+          <div class="helper-row">
+            <span class="helper-tag">Polygonal P_s(n)</span>
+            <select id="qPolyOp" aria-label="Polygonal operation">
+              <option value="poly">poly(s, n)</option>
+              <option value="polyinv">polyinv(s, M)</option>
+              <option value="polyenc">polyenc(s, a, b)</option>
+              <option value="polydeca">polydeca(s, n)</option>
+              <option value="polydecb">polydecb(s, n)</option>
+              <option value="poly4enc">poly4enc(a, b)</option>
+              <option value="snake4enc">snake4enc(a, b)</option>
+              <option value="poly4conflict">poly4conflict(w)</option>
+            </select>
+            <input id="qPolyS" type="text" value="5" aria-label="Polygon sides s" placeholder="s" style="width: 64px;" />
+            <input id="qPolyN" class="wide" type="text" value="100" aria-label="n, M, or a,b" placeholder="n or a,b" />
+            <button id="btnQuickPoly" type="button">GO</button>
+          </div>
+
+          <div class="helper-row">
+            <span class="helper-tag">Simplex / Prime</span>
+            <select id="qSxpOp" aria-label="Simplex or Prime operation">
+              <option value="simplex">simplex(d, n)</option>
+              <option value="fact">n!</option>
+              <option value="prime">prime(N)</option>
+            </select>
+            <input id="qSxpD" type="text" value="8" aria-label="Simplex d (ignored for n!/prime)" placeholder="d" style="width: 64px;" />
+            <input id="qSxpN" class="wide" type="text" value="500" aria-label="n or N" placeholder="n / N" />
+            <button id="btnQuickSxp" type="button">GO</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="section-title">Try Big-Number &amp; Mixed Expressions</div>
+        <div id="exampleChips" class="chips"></div>
+      </div>
+
+      <div class="card">
+        <div class="section-title">Calculation History (Click to reload)</div>
+        <div id="historyList" class="history-list"></div>
+      </div>
+
+      <div class="card">
+        <div class="utility-bar" style="justify-content: space-between; align-items: center;">
+          <span class="section-title" style="margin: 0;">Built-In Parity Self-Tests</span>
+          <button id="btnToggleTests" type="button">SHOW SELF-TEST TABLE</button>
+        </div>
+        <table id="selfTestTable" class="selftest-table">
+          <thead>
+            <tr><th>Test</th><th>Got</th><th>Status</th></tr>
+          </thead>
+          <tbody id="selfTestRows"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    "use strict";
+
+    // =========================================================================
+    // 1. ARBITRARY-PRECISION BIGDEC ARITHMETIC (BigInt mantissa * 10^-scale)
+    // =========================================================================
+    function normalizeDec(d) {
+      let val = d.intVal;
+      let sc = d.scale | 0;
+      if (val === 0n) return { intVal: 0n, scale: 0 };
+      while (sc > 0 && val % 10n === 0n) {
+        val /= 10n;
+        sc--;
+      }
+      return { intVal: val, scale: sc };
+    }
+
+    function decFromInt(n) { return { intVal: BigInt(n), scale: 0 }; }
+
+    function decFromStr(str) {
+      const s = String(str).trim();
+      const neg = s.startsWith("-");
+      const body = (neg || s.startsWith("+")) ? s.slice(1) : s;
+      const parts = body.split(".");
+      if (parts.length > 2) throw new Error(`Invalid number literal "${str}"`);
+      const intPart = parts[0] || "0";
+      const fracPart = parts[1] || "";
+      const digits = intPart + fracPart;
+      if (!/^[0-9]+$/.test(digits)) throw new Error(`Invalid number literal "${str}"`);
+      const val = BigInt(digits);
+      return normalizeDec({ intVal: neg ? -val : val, scale: fracPart.length });
+    }
+
+    function decToString(d0) {
+      const d = normalizeDec(d0);
+      if (d.intVal === 0n) return "0";
+      if (d.scale === 0) return d.intVal.toString();
+      const neg = d.intVal < 0n;
+      let s = (neg ? -d.intVal : d.intVal).toString();
+      if (s.length <= d.scale) s = "0".repeat(d.scale - s.length + 1) + s;
+      const cut = s.length - d.scale;
+      let frac = s.slice(cut).replace(/0+$/, "");
+      const out = frac.length > 0 ? `${s.slice(0, cut)}.${frac}` : s.slice(0, cut);
+      return neg ? `-${out}` : out;
+    }
+
+    function decAdd(a, b) {
+      const sc = Math.max(a.scale, b.scale);
+      const av = a.intVal * (10n ** BigInt(sc - a.scale));
+      const bv = b.intVal * (10n ** BigInt(sc - b.scale));
+      return normalizeDec({ intVal: av + bv, scale: sc });
+    }
+
+    function decSub(a, b) {
+      return decAdd(a, { intVal: -b.intVal, scale: b.scale });
+    }
+
+    function decMul(a, b) {
+      return normalizeDec({ intVal: a.intVal * b.intVal, scale: a.scale + b.scale });
+    }
+
+    function decDiv(a, b, prec) {
+      if (b.intVal === 0n) throw new Error("Division by zero");
+      if (a.intVal === 0n) return { intVal: 0n, scale: 0 };
+      const shift = b.scale - a.scale + prec;
+      const num = shift >= 0 ? a.intVal * (10n ** BigInt(shift)) : a.intVal;
+      const den = shift >= 0 ? b.intVal : b.intVal * (10n ** BigInt(-shift));
+      let q = num / den;
+      const r = num % den;
+      const absR = r < 0n ? -r : r;
+      const absD = den < 0n ? -den : den;
+      if (absR * 2n >= absD) {
+        q += ((num >= 0n) === (den >= 0n)) ? 1n : -1n;
+      }
+      return normalizeDec({ intVal: q, scale: prec });
+    }
+
+    function decFloorDiv(a, b) {
+      if (b.intVal === 0n) throw new Error("Division by zero");
+      const sc = Math.max(a.scale, b.scale);
+      const A = a.intVal * (10n ** BigInt(sc - a.scale));
+      const B = b.intVal * (10n ** BigInt(sc - b.scale));
+      let q = A / B;
+      const r = A % B;
+      if (r !== 0n && ((r < 0n) !== (B < 0n))) q -= 1n;
+      return { intVal: q, scale: 0 };
+    }
+
+    function decMod(a, b) {
+      if (b.intVal === 0n) throw new Error("Modulo by zero");
+      const sc = Math.max(a.scale, b.scale);
+      const A = a.intVal * (10n ** BigInt(sc - a.scale));
+      const B = b.intVal * (10n ** BigInt(sc - b.scale));
+      let r = A % B;
+      return normalizeDec({ intVal: r, scale: sc });
+    }
+
+    function decPow(a, b, prec) {
+      const bn = normalizeDec(b);
+      if (bn.scale !== 0) throw new Error("Exponent ^ requires an integer exponent");
+      if (bn.intVal < 0n) {
+        const pos = decPow(a, { intVal: -bn.intVal, scale: 0 }, prec);
+        return decDiv(decFromInt(1), pos, prec);
+      }
+      if (bn.intVal === 0n) return decFromInt(1);
+      if (bn.intVal > 500000n) throw new Error("Exponent too large (max 500,000)");
+      const e = Number(bn.intVal);
+      const approxDig = e * Math.max(1, a.intVal.toString().length);
+      if (approxDig > 200000) throw new Error(`Power result exceeds 200,000 digits (~${approxDig})`);
+
+      const an = normalizeDec(a);
+      if (an.scale === 0) {
+        return { intVal: an.intVal ** bn.intVal, scale: 0 };
+      }
+      let res = decFromInt(1);
+      let base = an;
+      let exp = bn.intVal;
+      const keepScale = Math.max(prec + 8, an.scale);
+      while (exp > 0n) {
+        if (exp & 1n) {
+          res = decMul(res, base);
+          if (res.scale > keepScale) {
+            res = normalizeDec({ intVal: res.intVal / (10n ** BigInt(res.scale - keepScale)), scale: keepScale });
+          }
+        }
+        exp >>= 1n;
+        if (exp > 0n) {
+          base = decMul(base, base);
+          if (base.scale > keepScale) {
+            base = normalizeDec({ intVal: base.intVal / (10n ** BigInt(base.scale - keepScale)), scale: keepScale });
+          }
+        }
+      }
+      return res;
+    }
+
+    function bigIntSqrt(n) {
+      if (n < 0n) throw new Error("Square root of negative number");
+      if (n < 2n) return n;
+      const bitLen = n.toString(2).length;
+      let x = 1n << BigInt((bitLen + 1) >> 1);
+      while (true) {
+        const y = (x + n / x) >> 1n;
+        if (y >= x) return x;
+        x = y;
+      }
+    }
+
+    function decSqrt(a, prec) {
+      const an = normalizeDec(a);
+      if (an.intVal < 0n) throw new Error("Square root of negative number");
+      if (an.intVal === 0n) return { intVal: 0n, scale: 0 };
+      const shift = 2 * prec - an.scale;
+      const target = shift >= 0 ? an.intVal * (10n ** BigInt(shift)) : an.intVal / (10n ** BigInt(-shift));
+      return normalizeDec({ intVal: bigIntSqrt(target), scale: prec });
+    }
+
+    function asStrictNonNegInt(d, fnName, maxVal) {
+      const n = normalizeDec(d);
+      if (n.scale !== 0 || n.intVal < 0n) throw new Error(`${fnName}() requires a non-negative integer`);
+      if (maxVal !== undefined && n.intVal > maxVal) throw new Error(`${fnName}() input exceeds cap (${maxVal.toString()})`);
+      return n.intVal;
+    }
+
+    // =========================================================================
+    // 2. PORTED ENGINES: SXP-KLM, FACT-BPK, RW210-48
+    // =========================================================================
+    let cachedSieveLimit = 0;
+    let cachedPrimes = [];
+
+    function ensurePrimesUpTo(limit) {
+      if (limit <= cachedSieveLimit) return cachedPrimes;
+      const n = Math.max(limit, 25000);
+      const sv = new Uint8Array(n + 1);
+      sv.fill(1); sv[0] = 0; sv[1] = 0;
+      const sq = Math.floor(Math.sqrt(n));
+      for (let p = 2; p <= sq; p++) {
+        if (sv[p]) for (let m = p * p; m <= n; m += p) sv[m] = 0;
+      }
+      const out = [];
+      for (let p = 2; p <= n; p++) if (sv[p]) out.push(p);
+      cachedSieveLimit = n;
+      cachedPrimes = out;
+      return out;
+    }
+
+    function prodTreeBigInt(arr, lo, hi) {
+      if (lo >= hi) return 1n;
+      const c = hi - lo;
+      if (c === 1) return arr[lo];
+      if (c === 2) return arr[lo] * arr[lo + 1];
+      if (c === 3) return arr[lo] * arr[lo + 1] * arr[lo + 2];
+      const mid = (lo + hi) >>> 1;
+      return prodTreeBigInt(arr, lo, mid) * prodTreeBigInt(arr, mid, hi);
+    }
+
+    function popcnt32(x) {
+      x = x - ((x >>> 1) & 0x55555555);
+      x = (x & 0x33333333) + ((x >>> 2) & 0x33333333);
+      x = (x + (x >>> 4)) & 0x0f0f0f0f;
+      return Math.imul(x, 0x01010101) >>> 24;
+    }
+    function ctz32(x) { return 31 - Math.clz32(x & -x); }
+
+    // --- 2A. Triangle / r-Simplex (SXP-KLM) ---
+    const MASK62 = (1n << 62n) - 1n;
+    const SXP_INV_ODD62 = new BigUint64Array(65);
+    const SXP_V2 = new Int32Array(65);
+    (function initSxp() {
+      let of = 1n, vf = 0;
+      SXP_INV_ODD62[0] = 1n; SXP_V2[0] = 0;
+      for (let k = 1; k <= 64; k++) {
+        const tz = ctz32(k);
+        vf += tz;
+        of = (of * BigInt(k >>> tz)) & MASK62;
+        let x = 1n;
+        for (let it = 0; it < 6; it++) x = (x * ((2n - ((of * x) & MASK62)) & MASK62)) & MASK62;
+        SXP_INV_ODD62[k] = x;
+        SXP_V2[k] = vf;
+      }
+    })();
+
+    function lgammaApprox(z0) {
+      if (z0 <= 2.5) return 0.0;
+      let z = z0, shift = 0.0;
+      for (let s = 0; s < 12 && z < 14.0; s++) { shift += Math.log(z); z += 1.0; }
+      const inv = 1.0 / z, i2 = inv * inv;
+      return (z - 0.5) * Math.log(z) - z + 0.91893853320467274
+        + inv * (0.08333333333333333 - i2 * (0.002777777777777778 - i2 * (0.0007936507936507937 - i2 * 0.0005952380952380952)))
+        - shift;
+    }
+
+    function simplexLnBound(d, n) {
+      const N = n + d - 1, k = Math.min(d, n - 1);
+      if (k <= 0) return 0.0;
+      if (k === 1) return Math.log(Math.max(N, 1));
+      return lgammaApprox(N + 1) - lgammaApprox(k + 1) - lgammaApprox(N - k + 1);
+    }
+
+    function simplex2AdicU64(d, n) {
+      if (n <= 1 || d <= 0) return 1n;
+      const N = n + d - 1, k = Math.min(d, n - 1);
+      if (k === 1) return BigInt(N);
+      if (k > 64) return null;
+      let on = 1n, vn = 0;
+      for (let j = 0; j < k; j++) {
+        let v = BigInt(N - j), tz = 0;
+        while ((v & 1n) === 0n) { v >>= 1n; tz++; }
+        vn += tz;
+        on = (on * v) & MASK62;
+      }
+      return ((on * SXP_INV_ODD62[k]) & MASK62) << BigInt(vn - SXP_V2[k]);
+    }
+
+    function simplexKlmBigInt(d, n) {
+      if (n <= 1 || d <= 0) return 1n;
+      const N = n + d - 1, k = Math.min(d, n - 1);
+      if (k === 1) return BigInt(N);
+      const nk = N - k, primes = ensurePrimesUpTo(N);
+      const factors = [];
+      let chunk = 1n;
+      const LIM = 1000000000000000n;
+      for (let i = 0; i < primes.length; i++) {
+        const p = primes[i];
+        if (p > N) break;
+        let e = 0;
+        if (p > nk && p > k) e = ((N / p) | 0) - ((k / p) | 0) - ((nk / p) | 0);
+        else {
+          let q = p;
+          while (q <= N) {
+            e += ((N / q) | 0) - ((k / q) | 0) - ((nk / q) | 0);
+            if (q > ((N / p) | 0)) break;
+            q *= p;
+          }
+        }
+        if (e > 0) {
+          const pb = BigInt(p);
+          for (let r = 0; r < e; r++) {
+            const nxt = chunk * pb;
+            if (nxt > LIM) { factors.push(chunk); chunk = pb; } else chunk = nxt;
+          }
+        }
+      }
+      if (chunk > 1n) factors.push(chunk);
+      return prodTreeBigInt(factors, 0, factors.length);
+    }
+
+    function computeSimplexExact(dBig, nBig) {
+      if (dBig < 0n || nBig < 0n) throw new Error("simplex(d, n) requires d >= 0, n >= 0");
+      if (nBig === 0n) return 0n;
+      if (nBig === 1n || dBig === 0n) return 1n;
+      if (dBig === 1n) return nBig;
+      if (dBig === 2n) return (nBig * (nBig + 1n)) >> 1n;
+
+      if (dBig <= 200000n && nBig <= 200000n) {
+        const d = Number(dBig), n = Number(nBig);
+        if (simplexLnBound(d, n) < 42.90 && Math.min(d, n - 1) <= 64) {
+          const v = simplex2AdicU64(d, n);
+          if (v !== null) return v;
+        }
+        return simplexKlmBigInt(d, n);
+      }
+
+      // Asymmetric arbitrary BigInt case: k = min(d, n-1)
+      const N = nBig + dBig - 1n;
+      const kBig = dBig < (nBig - 1n) ? dBig : (nBig - 1n);
+      if (kBig === 1n) return N;
+      if (kBig <= 64n && N < (1n << 52n) && simplexLnBound(Number(dBig), Number(nBig)) < 42.9) {
+        const v = simplex2AdicU64(Number(dBig), Number(nBig));
+        if (v !== null) return v;
+      }
+      if (kBig > 100000n) throw new Error("Simplex min(d, n-1) exceeds 100,000");
+      const k = Number(kBig);
+      let num = 1n, den = 1n;
+      const numArr = [], denArr = [];
+      for (let j = 0; j < k; j++) { numArr.push(N - BigInt(j)); denArr.push(BigInt(j + 1)); }
+      num = prodTreeBigInt(numArr, 0, numArr.length);
+      den = prodTreeBigInt(denArr, 0, denArr.length);
+      return num / den;
+    }
+
+    function computeSimplexInverse(dNum, MBig) {
+      if (dNum < 1) throw new Error("Tinv(d, M) requires d >= 1");
+      if (MBig <= 1n) return { n: 1n, rem: 0n, note: "rem +0" };
+      if (dNum === 1) return { n: MBig, rem: 0n, note: "rem +0" };
+
+      const df = dNum;
+      const logM = MBig <= BigInt(Number.MAX_SAFE_INTEGER)
+        ? Math.log(Number(MBig))
+        : (MBig.toString(16).length * 4 * Math.LN2);
+      const u = Math.exp((lgammaApprox(df + 1.0) + logM) / df);
+      let n0 = BigInt(Math.max(1, Math.floor(u - 0.5 * (df - 1.0) + (df * df - 1.0) / (24.0 * Math.max(u, 1.0)) + 1e-9)));
+      let steps = 0;
+      const dBig = BigInt(dNum);
+      for (let i = 0; i < 40; i++) {
+        if (computeSimplexExact(dBig, n0 + 1n) > MBig) break;
+        n0 += 1n; steps++;
+      }
+      while (n0 > 1n && steps < 80) {
+        if (computeSimplexExact(dBig, n0) <= MBig) break;
+        n0 -= 1n; steps++;
+      }
+      const rem = MBig - computeSimplexExact(dBig, n0);
+      return { n: n0, rem, note: `T_${dNum}(${n0.toString()}) + ${rem.toString()} (${steps} steps)` };
+    }
+
+    // --- 2B. Factorial (FACT-BPK) ---
+    function popcntInt(n) {
+      let x = n, c = 0;
+      while (x > 0) { c += popcnt32(x & 0x7FFFFFFF); x = Math.floor(x / 2147483648); }
+      return c;
+    }
+
+    function factBpkBigInt(n) {
+      if (n < 0 || n > 100000) throw new Error("Factorial exact mode supports 0 <= n <= 100,000");
+      if (n <= 1) return 1n;
+      let z5 = 0, k5 = n;
+      while (k5 >= 5) { k5 = (k5 / 5) | 0; z5 += k5; }
+      const z2 = n - popcntInt(n);
+
+      const primes = ensurePrimesUpTo(n);
+      const oddPrimes = [], exps = [];
+      const sq = Math.floor(Math.sqrt(n));
+      let maxE = 0;
+      for (let i = 0; i < primes.length; i++) {
+        const p = primes[i];
+        if (p > n) break;
+        if (p === 2 || p === 5) continue;
+        let e = 0;
+        if (p > sq) e = (n / p) | 0;
+        else {
+          let q = p;
+          while (q <= n) { e += (n / q) | 0; if (q > ((n / p) | 0)) break; q *= p; }
+        }
+        if (e > 0) { oddPrimes.push(p); exps.push(e); if (e > maxE) maxE = e; }
+      }
+
+      const hib = maxE > 0 ? (31 - Math.clz32(maxE)) : 0;
+      let acc = 1n, started = false;
+      const LIM = 1000000000000000n;
+      for (let b = hib; b >= 0; b--) {
+        if (started) acc *= acc;
+        const chunks = [];
+        let chk = 1n;
+        for (let i = 0; i < oddPrimes.length; i++) {
+          if ((exps[i] >>> b) & 1) {
+            const pb = BigInt(oddPrimes[i]), nxt = chk * pb;
+            if (nxt > LIM) { chunks.push(chk); chk = pb; } else chk = nxt;
+          }
+        }
+        if (chk > 1n) chunks.push(chk);
+        if (chunks.length > 0) {
+          started = true;
+          acc *= prodTreeBigInt(chunks, 0, chunks.length);
+        }
+      }
+      const core = acc << BigInt(z2 - z5);
+      return core * (10n ** BigInt(z5));
+    }
+
+    // --- 2C. N-th Prime (RW210-48) ---
+    const FULL24 = 0xFFFFFF, W210_WORDS = 25000;
+    const W210_RES = new Int32Array(48);
+    const W210_BIT = new Int32Array(210);
+    const W210_CNT = new Int32Array(211);
+    const W210_BITS_LO = new Uint32Array(W210_WORDS);
+    const W210_BITS_HI = new Uint32Array(W210_WORDS);
+    const W210_PREF = new Int32Array(W210_WORDS + 1);
+    const W210_PRIMES = [];
+    const W210_PHI_MEMO = new Int32Array(37 * 4096);
+
+    (function initRw210() {
+      let bidx = 0;
+      for (let r = 0; r < 210; r++) {
+        W210_BIT[r] = -1;
+        if (r >= 1 && r % 2 !== 0 && r % 3 !== 0 && r % 5 !== 0 && r % 7 !== 0) {
+          W210_BIT[r] = bidx; W210_RES[bidx] = r; bidx++;
+        }
+        W210_CNT[r] = bidx;
+      }
+      W210_CNT[210] = bidx;
+      W210_BITS_LO.fill(FULL24); W210_BITS_HI.fill(FULL24); W210_BITS_LO[0] = FULL24 - 1;
+      for (let p = 11; p <= 2292; p++) {
+        const bp = W210_BIT[p % 210];
+        if (bp >= 0) {
+          const wp = (p / 210) | 0;
+          const alive = bp < 24 ? ((W210_BITS_LO[wp] >>> bp) & 1) : ((W210_BITS_HI[wp] >>> (bp - 24)) & 1);
+          if (alive) {
+            for (let m = p * p; m < 5250000; m += 2 * p) {
+              const wm = (m / 210) | 0, bm = W210_BIT[m - wm * 210];
+              if (bm >= 0) { if (bm < 24) W210_BITS_LO[wm] &= ~(1 << bm); else W210_BITS_HI[wm] &= ~(1 << (bm - 24)); }
+            }
+          }
+        }
+      }
+      let run = 0; W210_PRIMES.push(0, 2, 3, 5, 7);
+      for (let w = 0; w < W210_WORDS; w++) {
+        W210_PREF[w] = run;
+        let lo = W210_BITS_LO[w], hi = W210_BITS_HI[w];
+        run += popcnt32(lo) + popcnt32(hi);
+        if (w < 2620) {
+          const base = w * 210;
+          while (lo !== 0) { const tz = ctz32(lo); lo &= lo - 1; W210_PRIMES.push(base + W210_RES[tz]); }
+          while (hi !== 0) { const tz = 24 + ctz32(hi); hi &= hi - 1; W210_PRIMES.push(base + W210_RES[tz]); }
+        }
+      }
+      W210_PREF[W210_WORDS] = run; W210_PRIMES[0] = W210_PRIMES.length - 1;
+      for (let x = 0; x < 4096; x++) {
+        const wx = (x / 210) | 0;
+        W210_PHI_MEMO[4 * 4096 + x] = wx * 48 + W210_CNT[x - wx * 210];
+      }
+      for (let a = 5; a <= 36; a++) {
+        const pa = W210_PRIMES[a], row = a * 4096, prev = (a - 1) * 4096;
+        for (let x = 0; x < 4096; x++) W210_PHI_MEMO[row + x] = W210_PHI_MEMO[prev + x] - W210_PHI_MEMO[prev + ((x / pa) | 0)];
+      }
+    })();
+
+    function piLutO1(x) {
+      if (x < 2) return 0; if (x === 2) return 1; if (x < 5) return 2; if (x < 7) return 3; if (x < 11) return 4;
+      const w = (x / 210) | 0, k = W210_CNT[x - w * 210];
+      const low = k <= 24 ? popcnt32(W210_BITS_LO[w] & ((1 << k) - 1)) : popcnt32(W210_BITS_LO[w]) + popcnt32(W210_BITS_HI[w] & ((1 << (k - 24)) - 1));
+      return 4 + W210_PREF[w] + low;
+    }
+
+    function isqrtFloor(n) { let r = Math.floor(Math.sqrt(Math.max(n, 0))); while ((r + 1) * (r + 1) <= n) r++; while (r * r > n) r--; return r; }
+    function icbrtFloor(n) { let r = Math.floor(Math.cbrt(Math.max(n, 0))); while ((r + 1) * (r + 1) * (r + 1) <= n) r++; while (r * r * r > n) r--; return r; }
+    function iroot4Floor(n) { return isqrtFloor(isqrtFloor(n)); }
+
+    function liSeries(x) {
+      if (x <= 1.0001) return 0.0;
+      const u = Math.log(x);
+      if (u <= 18.0) {
+        let sum = 0.57721566490153286 + Math.log(u), term = 1.0;
+        for (let k = 1; k < 85; k++) { term = term * u / k; sum += term / k; }
+        return sum;
+      }
+      const inv = 1.0 / u; let asym = 1.0, tk = 1.0;
+      for (let k = 1; k < 16; k++) { tk = tk * k * inv; asym += tk; }
+      return x * inv * asym;
+    }
+
+    function r16Val(x) {
+      let s = liSeries(x) - 0.5 * liSeries(Math.sqrt(x)) - liSeries(Math.pow(x, 1 / 3)) / 3
+        - liSeries(Math.pow(x, 0.2)) / 5 + liSeries(Math.pow(x, 1 / 6)) / 6 - liSeries(Math.pow(x, 1 / 7)) / 7;
+      if (x >= 1024) s += liSeries(Math.pow(x, 0.1)) / 10 - liSeries(Math.pow(x, 1 / 11)) / 11
+        - liSeries(Math.pow(x, 1 / 13)) / 13 + liSeries(Math.pow(x, 1 / 14)) / 14 + liSeries(Math.pow(x, 1 / 15)) / 15;
+      return s;
+    }
+
+    function r16InvGuess(n) {
+      const fn = Number(n), l = Math.log(Math.max(fn, 2.0)), ll = Math.log(Math.max(l, 1.0));
+      let x = Math.max(fn * (l + ll - 1.0 + (ll - 2.0) / Math.max(l, 1.0)), 11.0);
+      for (let it = 0; it < 6; it++) x -= (r16Val(x) - fn) / Math.max((1.0 - 0.5 / Math.sqrt(x)) / Math.log(x), 1e-12);
+      return Math.floor(x + 0.5);
+    }
+
+    const phiSx = [], phiSa = [], phiSs = [];
+    function phiW210Base(x) { const w = Math.floor(x / 210); return w * 48 + W210_CNT[x - w * 210]; }
+    function phiW210(x0, a0) {
+      if (x0 <= 0) return 0; if (a0 === 4) return phiW210Base(x0);
+      if (a0 === 0) return x0; if (a0 === 1) return x0 - Math.floor(x0 / 2);
+      if (a0 === 2) return x0 - Math.floor(x0 / 2) - Math.floor(x0 / 3) + Math.floor(x0 / 6);
+      if (a0 === 3) return x0 - Math.floor(x0 / 2) - Math.floor(x0 / 3) - Math.floor(x0 / 5) + Math.floor(x0 / 6) + Math.floor(x0 / 10) + Math.floor(x0 / 15) - Math.floor(x0 / 30);
+      phiSx.length = 0; phiSa.length = 0; phiSs.length = 0;
+      phiSx.push(x0); phiSa.push(a0); phiSs.push(1);
+      let acc = 0;
+      while (phiSx.length > 0) {
+        const x = phiSx.pop(), a = phiSa.pop(), s = phiSs.pop();
+        if (x <= 0) continue;
+        if (a === 4) acc += s * phiW210Base(x);
+        else if (a <= 36 && x < 4096) acc += s * W210_PHI_MEMO[a * 4096 + x];
+        else {
+          const pa = W210_PRIMES[a];
+          if (x <= 5250000 && x < pa * pa) { acc += s * Math.max(1, piLutO1(x) - a + 1); }
+          else {
+            const q = Math.floor(x / pa);
+            phiSx.push(x); phiSa.push(a - 1); phiSs.push(s);
+            if (q > 0) { phiSx.push(q); phiSa.push(a - 1); phiSs.push(-s); }
+          }
+        }
+      }
+      return acc;
+    }
+
+    function piLehmerLvl2(x) {
+      if (x <= 5250000) return piLutO1(x);
+      let a = Math.max(4, piLutO1(iroot4Floor(x)));
+      const b = piLutO1(isqrtFloor(x)), c = piLutO1(icbrtFloor(x));
+      let res = phiW210(x, a) + Math.floor(((b + a - 2) * (b - a + 1)) / 2);
+      for (let i = a + 1; i <= b; i++) {
+        const w = Math.floor(x / W210_PRIMES[i]);
+        res -= piLutO1(w);
+        if (i <= c) {
+          const lim = piLutO1(isqrtFloor(w));
+          for (let j = i; j <= lim; j++) res -= piLutO1(Math.floor(w / W210_PRIMES[j])) - (j - 1);
+        }
+      }
+      return res;
+    }
+
+    function piRw210Exact(x) {
+      if (x <= 5250000) return piLutO1(x);
+      let a = Math.max(4, piLutO1(iroot4Floor(x)));
+      const b = piLutO1(isqrtFloor(x)), c = piLutO1(icbrtFloor(x));
+      let res = phiW210(x, a) + Math.floor(((b + a - 2) * (b - a + 1)) / 2);
+      for (let i = a + 1; i <= b; i++) {
+        const w = Math.floor(x / W210_PRIMES[i]);
+        res -= piLehmerLvl2(w);
+        if (i <= c) {
+          const lim = piLutO1(isqrtFloor(w));
+          for (let j = i; j <= lim; j++) res -= piLutO1(Math.floor(w / W210_PRIMES[j])) - (j - 1);
+        }
+      }
+      return res;
+    }
+
+    const segLo = new Uint32Array(2048), segHi = new Uint32Array(2048);
+    function sieveW210Seg(wLo, wc) {
+      for (let k = 0; k < wc; k++) { segLo[k] = FULL24; segHi[k] = FULL24; }
+      if (wLo === 0) segLo[0] = FULL24 - 1;
+      const xLo = wLo * 210, xHi = (wLo + wc) * 210 - 1, sLim = isqrtFloor(xHi), np = W210_PRIMES[0];
+      for (let idx = 5; idx <= np; idx++) {
+        const p = W210_PRIMES[idx];
+        if (p > sLim) break;
+        let st = p * p;
+        if (st < xLo) st = Math.floor((xLo + p - 1) / p) * p;
+        if (st % 2 === 0) st += p;
+        for (let m = st; m <= xHi; m += 2 * p) {
+          const w = Math.floor(m / 210), b = W210_BIT[m - w * 210];
+          if (b >= 0) { const wi = w - wLo; if (b < 24) segLo[wi] &= ~(1 << b); else segHi[wi] &= ~(1 << (b - 24)); }
+        }
+      }
+    }
+
+    function nthPrimeRw210(n) {
+      if (n <= 4) return [0, 2, 3, 5, 7][n];
+      const lutMax = 4 + W210_PREF[W210_WORDS];
+      if (n <= lutMax) {
+        const target = n - 4;
+        let lo = 0, hi = W210_WORDS - 1;
+        while (lo < hi) { const mid = (lo + hi + 1) >>> 1; if (W210_PREF[mid] < target) lo = mid; else hi = mid - 1; }
+        let rem = target - W210_PREF[lo], wL = W210_BITS_LO[lo], wH = W210_BITS_HI[lo], pcL = popcnt32(wL), bit = 0;
+        if (rem <= pcL) { for (let s = 1; s < rem; s++) wL &= wL - 1; bit = ctz32(wL); }
+        else { rem -= pcL; for (let s = 1; s < rem; s++) wH &= wH - 1; bit = 24 + ctz32(wH); }
+        return lo * 210 + W210_RES[bit];
+      }
+      const x0 = r16InvGuess(n), m = piRw210Exact(x0), delta = n - m;
+      const w0 = Math.floor(x0 / 210), k0 = W210_CNT[x0 - w0 * 210];
+      if (delta > 0) {
+        let rem = delta, curW = w0;
+        for (let it = 0; it < 512; it++) {
+          sieveW210Seg(curW, 2048);
+          if (it === 0) {
+            if (k0 <= 24) segLo[0] &= (~((1 << k0) - 1)) & FULL24;
+            else { segLo[0] = 0; segHi[0] &= (~((1 << (k0 - 24)) - 1)) & FULL24; }
+          }
+          for (let wi = 0; wi < 2048; wi++) {
+            let wL = segLo[wi], wH = segHi[wi], pcL = popcnt32(wL), pc = pcL + popcnt32(wH);
+            if (rem <= pc) {
+              let bit = 0;
+              if (rem <= pcL) { for (let s = 1; s < rem; s++) wL &= wL - 1; bit = ctz32(wL); }
+              else { rem -= pcL; for (let s = 1; s < rem; s++) wH &= wH - 1; bit = 24 + ctz32(wH); }
+              return (curW + wi) * 210 + W210_RES[bit];
+            }
+            rem -= pc;
+          }
+          curW += 2048;
+        }
+      } else {
+        let rem = 1 - delta, hiW = w0;
+        for (let it = 0; it < 512; it++) {
+          const loW = Math.max(0, hiW - 2047), wc = hiW - loW + 1;
+          sieveW210Seg(loW, wc);
+          if (it === 0) {
+            if (k0 <= 24) { segLo[wc - 1] &= ((1 << k0) - 1); segHi[wc - 1] = 0; }
+            else segHi[wc - 1] &= ((1 << (k0 - 24)) - 1);
+          }
+          for (let wi = wc - 1; wi >= 0; wi--) {
+            let wL = segLo[wi], wH = segHi[wi], pcH = popcnt32(wH), pc = popcnt32(wL) + pcH;
+            if (rem <= pc) {
+              let bit = 0;
+              if (rem <= pcH) { for (let s = 1; s < rem; s++) wH ^= 1 << (31 - Math.clz32(wH)); bit = 24 + (31 - Math.clz32(wH)); }
+              else { rem -= pcH; for (let s = 1; s < rem; s++) wL ^= 1 << (31 - Math.clz32(wL)); bit = 31 - Math.clz32(wL); }
+              return (loW + wi) * 210 + W210_RES[bit];
+            }
+            rem -= pc;
+          }
+          hiW = loW - 1;
+        }
+      }
+      return -1;
+    }
+
+    function powModBig(base, exp, mod) {
+      let res = 1n, b = base % mod, e = exp;
+      while (e > 0n) { if (e & 1n) res = (res * b) % mod; b = (b * b) % mod; e >>= 1n; }
+      return res;
+    }
+
+    function isPrimeU64(nBig) {
+      if (nBig < 2n) return false;
+      for (const p of [2n, 3n, 5n, 7n, 11n, 13n, 17n, 19n, 23n, 29n, 31n, 37n]) {
+        if (nBig === p) return true;
+        if (nBig % p === 0n) return false;
+      }
+      if (nBig < 1681n) return true;
+      let d = nBig - 1n, s = 0;
+      while ((d & 1n) === 0n) { d >>= 1n; s++; }
+      for (const a0 of [2n, 325n, 9375n, 28178n, 450775n, 9780504n, 1795265022n]) {
+        const a = a0 % nBig;
+        if (a === 0n) continue;
+        let x = powModBig(a, d, nBig);
+        if (x !== 1n && x !== nBig - 1n) {
+          let comp = true;
+          for (let r = 1; r < s; r++) { x = (x * x) % nBig; if (x === nBig - 1n) { comp = false; break; } }
+          if (comp) return false;
+        }
+      }
+      return true;
+    }
+
+    function computeNthPrimeBigInt(nBig) {
+      if (nBig < 1n || nBig > 10000000000000000n) throw new Error("prime(N) supports 1 <= N <= 10^16");
+      if (nBig <= 10000000000n) {
+        return { p: BigInt(nthPrimeRw210(Number(nBig))), note: "Exact RW210-48" };
+      }
+      let c = BigInt(r16InvGuess(Number(nBig)));
+      if ((c & 1n) === 0n) c += 1n;
+      let ans = c;
+      if (!isPrimeU64(c)) {
+        for (let d = 1n; d < 1000n; d++) {
+          if (isPrimeU64(c + 2n * d)) { ans = c + 2n * d; break; }
+          if (c - 2n * d >= 3n && isPrimeU64(c - 2n * d)) { ans = c - 2n * d; break; }
+        }
+      }
+      return { p: ans, note: "R16-Newton + MR64 Certified" };
+    }
+
+    function decFromFloat(num, maxFrac = 12) {
+      if (!Number.isFinite(num)) throw new Error("Non-finite floating result");
+      if (Object.is(num, -0) || num === 0) return { intVal: 0n, scale: 0 };
+      if (Number.isInteger(num) && Math.abs(num) <= 9007199254740991) {
+        return { intVal: BigInt(num), scale: 0 };
+      }
+      let s = num.toPrecision(15);
+      if (/[eE]/.test(s)) {
+        const [mant, expStr] = s.toLowerCase().split("e");
+        const exp = parseInt(expStr, 10);
+        const neg = mant.startsWith("-");
+        const body = neg ? mant.slice(1) : mant;
+        const parts = body.split(".");
+        const digits = (parts[0] || "") + (parts[1] || "");
+        const dotPos = (parts[0] || "").length + exp;
+        if (dotPos >= digits.length) {
+          s = (neg ? "-" : "") + digits + "0".repeat(dotPos - digits.length);
+        } else if (dotPos <= 0) {
+          s = (neg ? "-" : "") + "0." + "0".repeat(-dotPos) + digits;
+        } else {
+          s = (neg ? "-" : "") + digits.slice(0, dotPos) + "." + digits.slice(dotPos);
+        }
+      }
+      let d = decFromStr(s);
+      if (d.scale > maxFrac) {
+        const drop = 10n ** BigInt(d.scale - maxFrac);
+        d = normalizeDec({ intVal: d.intVal / drop, scale: maxFrac });
+      }
+      return d;
+    }
+
+    function decToNum(d0) {
+      const d = normalizeDec(d0);
+      if (d.intVal === 0n) return 0;
+      if (d.scale === 0 && d.intVal <= 9007199254740991n && d.intVal >= -9007199254740991n) {
+        return Number(d.intVal);
+      }
+      return Number(decToString(d));
+    }
+
+    // Polygonal & Poly-Numeral & Hyperbolic-Focal Engines (BigInt + Float parity with stackC)
+    function polyNumBig(s, n) {
+      if (s < 3n) throw new Error("poly(s, n) requires s >= 3");
+      if (n < 0n) throw new Error("poly(s, n) requires n >= 0");
+      const d = s - 2n;
+      return (n * (d * n - (d - 2n))) >> 1n;
+    }
+
+    function polyInvBig(s, M) {
+      if (s < 3n) throw new Error("polyinv(s, M) requires s >= 3");
+      if (M < 0n) throw new Error("polyinv(s, M) requires M >= 0");
+      if (M === 0n) return { n: 0n, rem: 0n, note: `exact: P_${s}(0)=0` };
+      const d = s - 2n;
+      const bCoef = d - 2n;
+      const disc = 8n * d * M + bCoef * bCoef;
+      const r = bigIntSqrt(disc);
+      let n = (r + bCoef) / (2n * d);
+      if (n < 0n) n = 0n;
+      while (polyNumBig(s, n + 1n) <= M) n += 1n;
+      while (n > 0n && polyNumBig(s, n) > M) n -= 1n;
+      const val = polyNumBig(s, n);
+      const rem = M - val;
+      const note = rem === 0n
+        ? `exact: P_${s.toString()}(${n.toString()})`
+        : `P_${s.toString()}(${n.toString()}) + ${rem.toString()}`;
+      return { n, rem, note };
+    }
+
+    function polyEncBig(s, a, b) {
+      if (s < 3n || a < 1n || b < 1n) throw new Error("polyenc(s, a, b) requires s >= 3, a >= 1, b >= 1");
+      const d = s - 2n;
+      const k = a + (b + d - 2n) / d;
+      return polyNumBig(s, k) + 1n - b;
+    }
+
+    function polyDecABBig(s, n) {
+      if (s < 3n || n < 1n) throw new Error("polydec(s, n) requires s >= 3, n >= 1");
+      const d = s - 2n;
+      const bCoef = d - 2n;
+      const disc = 8n * d * (n - 1n) + bCoef * bCoef;
+      const r = bigIntSqrt(disc);
+      let k = (r + bCoef) / (2n * d) + 1n;
+      if (k < 1n) k = 1n;
+      while (polyNumBig(s, k) < n) k += 1n;
+      while (k > 1n && polyNumBig(s, k - 1n) >= n) k -= 1n;
+      const pk = polyNumBig(s, k);
+      const b = pk + 1n - n;
+      const a = k - (b + d - 2n) / d;
+      return { a: a < 1n ? 1n : a, b: b < 1n ? 1n : b };
+    }
+
+    function polyBestSidesBig(aMax, bMax) {
+      const am = aMax < 1n ? 1n : aMax;
+      const bm = bMax < 1n ? 1n : bMax;
+      let d = (bm + (am >> 1n)) / am;
+      if (d < 1n) d = 1n;
+      if (d > 64n) d = 64n;
+      return 2n + d;
+    }
+
+    function polyHypThetaMax(e) {
+      const ee = Math.max(e, 0.0);
+      if (ee <= 1.0) return 3.140592653589793;
+      const c = Math.max(-1.0, Math.min(1.0, -1.0 / ee));
+      return Math.atan2(Math.sqrt(Math.max(1.0 - c * c, 0.0)), c) * 0.96;
+    }
+
+    function polyHypSides(am, bm, e) {
+      const a = Math.max(am, 1.0), b = Math.max(bm, 1.0), ee = Math.max(e, 0.0);
+      const w = (1.0 + 0.5 * ee * ee) / (1.0 + 0.25 * ee);
+      const d = Math.max(1, Math.min(64, Math.floor((b * w + a * 0.5) / a + 0.5)));
+      return 2 + d;
+    }
+
+    function polyHypConicFwd(s, n, e, p) {
+      const ss = BigInt(Math.max(3, Math.floor(s)));
+      const nn = BigInt(Math.max(1, Math.floor(n)));
+      const ee = Math.max(e, 0.0);
+      const pp = Math.max(Math.abs(p), 1e-6);
+      const { a, b } = polyDecABBig(ss, nn);
+      const thMax = polyHypThetaMax(ee);
+      const bf = Number(b - 1n);
+      const nu = thMax * (bf / (bf + Number(ss)));
+      const shMu = Number(a) / (1.0 + 0.5 * ee);
+      const rConic = pp / Math.max(1.0 + ee * Math.cos(nu), 1e-9);
+      const rs = rConic * shMu;
+      return { x: rs * Math.cos(nu), y: rs * Math.sin(nu), a: Number(a), b: Number(b) };
+    }
+
+    function polyHypConicInv(s, x, y, e, p) {
+      const ss = BigInt(Math.max(3, Math.floor(s)));
+      const ee = Math.max(e, 0.0);
+      const pp = Math.max(Math.abs(p), 1e-6);
+      const thMax = polyHypThetaMax(ee);
+      const nu = Math.max(0.0, Math.min(thMax * 0.999999999999, Math.atan2(y, x)));
+      const q = Math.max(0.0, Math.min(0.999999999999, nu / thMax));
+      const b = Math.max(1, Math.floor(1.0 + Math.floor((Number(ss) * q / (1.0 - q)) + 0.5)));
+      const rConic = pp / Math.max(1.0 + ee * Math.cos(nu), 1e-9);
+      const shMu = Math.hypot(x, y) / Math.max(rConic, 1e-12);
+      const a = Math.max(1, Math.floor(shMu * (1.0 + 0.5 * ee) + 0.5));
+      return polyEncBig(ss, BigInt(a), BigInt(b));
+    }
+
+    function polyHypPoincareFwd(s, n, e) {
+      const ss = BigInt(Math.max(3, Math.floor(s)));
+      const nn = BigInt(Math.max(1, Math.floor(n)));
+      const ee = Math.max(e, 0.0);
+      const { a, b } = polyDecABBig(ss, nn);
+      const thMax = polyHypThetaMax(ee);
+      const bf = Number(b - 1n);
+      const q = bf / (bf + Number(ss));
+      const nu = thMax * q;
+      const mu = Math.asinh(Number(a) / (1.0 + 0.5 * ee));
+      const rh = Math.min(mu + 0.5 * Math.log(1.0 + q), 40.0);
+      const br = Math.min(Math.tanh(0.5 * rh), 0.999999);
+      return { x: br * Math.cos(nu), y: br * Math.sin(nu) };
+    }
+
+    // 4-bit <-> (2b, 2b) & 8-bit <-> (4b, 4b) Zero-Carry SWAR Engines
+    const U64_M = 0xFFFFFFFFFFFFFFFFn;
+    const P4_M0 = 0x1111111111111111n;
+    const P4_M2 = 0x4444444444444444n;
+    const P4_M3 = 0x8888888888888888n;
+    const P4_LO2 = 0x3333333333333333n;
+
+    function p4ExpandBig(b0) { const m = b0 | (b0 << 1n); return m | (m << 2n); }
+    function poly4ChebEnc16Big(pairs) {
+      const p = BigInt.asUintN(64, pairs);
+      const a = (p >> 2n) & P4_LO2;
+      const b = p & P4_LO2;
+      const gm = p4ExpandBig((((a | P4_M2) - b) >> 2n) & P4_M0);
+      const k = (a & gm) | (b & (gm ^ U64_M));
+      const k0 = k & P4_M0, k1 = (k >> 1n) & P4_M0;
+      const k2 = ((k1 & k0) << 3n) | ((k1 & (k0 ^ P4_M0)) << 2n) | k0;
+      return ((k2 + k + a) - b) & U64_M;
+    }
+    function poly4ChebDec16Big(nVal) {
+      const n = BigInt.asUintN(64, nVal);
+      const n0 = n & P4_M0, n1 = (n >> 1n) & P4_M0, n2 = (n >> 2n) & P4_M0, n3 = (n >> 3n) & P4_M0;
+      const k1 = n3 | n2;
+      const k0 = (n3 & (n2 | n1 | n0)) | ((k1 ^ P4_M0) & (n1 | n0));
+      const k = (k1 << 1n) | k0;
+      const k2 = ((k1 & k0) << 3n) | ((k1 & (k0 ^ P4_M0)) << 2n) | k0;
+      const r = n - k2;
+      const gm = p4ExpandBig((((r | P4_M3) - k) >> 3n) & P4_M0);
+      const igm = gm ^ U64_M;
+      const a = (k & gm) | (r & igm);
+      const b = (((k & gm) << 1n) - (r & gm)) | (k & igm);
+      return ((a << 2n) | b) & U64_M;
+    }
+    function poly4SnakeEnc16Big(pairs) {
+      const p = BigInt.asUintN(64, pairs);
+      const a = (p >> 2n) & P4_LO2, b = p & P4_LO2;
+      const gm = p4ExpandBig((((a | P4_M2) - b) >> 2n) & P4_M0);
+      const k = (a & gm) | (b & (gm ^ U64_M));
+      const sm = p4ExpandBig(k & P4_M0);
+      const sw = ((p >> 2n) & P4_LO2) | ((p & P4_LO2) << 2n);
+      return poly4ChebEnc16Big((sw & sm) | (p & (sm ^ U64_M)));
+    }
+    function poly4SnakeDec16Big(nVal) {
+      const n = BigInt.asUintN(64, nVal);
+      const n0 = n & P4_M0, n1 = (n >> 1n) & P4_M0, n2 = (n >> 2n) & P4_M0, n3 = (n >> 3n) & P4_M0;
+      const k1 = n3 | n2;
+      const k0 = (n3 & (n2 | n1 | n0)) | ((k1 ^ P4_M0) & (n1 | n0));
+      const sm = p4ExpandBig(k0);
+      const c = poly4ChebDec16Big(n);
+      const sw = ((c >> 2n) & P4_LO2) | ((c & P4_LO2) << 2n);
+      return ((sw & sm) | (c & (sm ^ U64_M))) & U64_M;
+    }
+    function poly4Split16Big(pairs, shiftA) {
+      let x = (BigInt.asUintN(64, pairs) >> shiftA) & P4_LO2;
+      x = (x | (x >> 2n)) & 0x0F0F0F0F0F0F0F0Fn;
+      x = (x | (x >> 4n)) & 0x00FF00FF00FF00FFn;
+      x = (x | (x >> 8n)) & 0x0000FFFF0000FFFFn;
+      return (x | (x >> 16n)) & 0xFFFFFFFFn;
+    }
+    function poly4Fuse16Big(a32, b32) {
+      const scatter = (v) => {
+        let x = BigInt.asUintN(32, v);
+        x = (x | (x << 16n)) & 0x0000FFFF0000FFFFn;
+        x = (x | (x << 8n)) & 0x00FF00FF00FF00FFn;
+        x = (x | (x << 4n)) & 0x0F0F0F0F0F0F0F0Fn;
+        return (x | (x << 2n)) & P4_LO2;
+      };
+      return ((scatter(a32) << 2n) | scatter(b32)) & U64_M;
+    }
+    function poly4ConflictMask16Big(nVal) {
+      const n = BigInt.asUintN(64, nVal);
+      const n0 = n & P4_M0, n1 = (n >> 1n) & P4_M0, n2 = (n >> 2n) & P4_M0, n3 = (n >> 3n) & P4_M0;
+      return (n0 ^ P4_M0) & ((n1 & (n3 ^ P4_M0)) | (n3 & n2 & (n1 ^ P4_M0)));
+    }
+    function poly8SnakeScalarBig(a, b) {
+      const aa = a & 15n, bb = b & 15n;
+      const k = aa >= bb ? aa : bb;
+      const pa = (k & 1n) === 1n ? bb : aa;
+      const pb = (k & 1n) === 1n ? aa : bb;
+      return (k * k + k + pa) - pb;
+    }
+
+    function fastFact(n) {
+      const k = Math.max(0, Math.min(170, Math.floor(n)));
+      let f = 1.0;
+      for (let i = 2; i <= k; i++) f *= i;
+      return f;
+    }
+
+    function polyNumFloat(s, n) {
+      const ss = Math.max(3, Math.floor(s));
+      const nn = Math.max(0, Math.floor(n));
+      const d = ss - 2;
+      return 0.5 * nn * (d * nn - (d - 2));
+    }
+
+    function polyInvFloat(s, m) {
+      const ss = Math.max(3, Math.floor(s));
+      const mm = Math.max(0, m);
+      if (mm <= 0) return 0;
+      const d = ss - 2;
+      const b = d - 2;
+      let k = Math.floor((Math.sqrt(Math.max(0, 8 * d * mm + b * b)) + b) / (2 * d));
+      if (k < 0) k = 0;
+      while (polyNumFloat(ss, k + 1) <= mm) k++;
+      while (k > 0 && polyNumFloat(ss, k) > mm) k--;
+      return k;
+    }
+
+    function polyEncFloat(s, a, b) {
+      const ss = Math.max(3, Math.floor(s));
+      const aa = Math.max(1, Math.floor(a));
+      const bb = Math.max(1, Math.floor(b));
+      const d = ss - 2;
+      const k = aa + Math.floor((bb + d - 2) / d);
+      return polyNumFloat(ss, k) + 1 - bb;
+    }
+
+    function polyDecABFloat(s, n) {
+      const ss = Math.max(3, Math.floor(s));
+      const nn = Math.max(1, Math.floor(n));
+      const d = ss - 2;
+      const bCoef = d - 2;
+      let k = Math.floor((Math.sqrt(Math.max(0, 8 * d * (nn - 1) + bCoef * bCoef)) + bCoef) / (2 * d)) + 1;
+      if (k < 1) k = 1;
+      while (polyNumFloat(ss, k) < nn) k++;
+      while (k > 1 && polyNumFloat(ss, k - 1) >= nn) k--;
+      const bb = Math.max(1, polyNumFloat(ss, k) + 1 - nn);
+      const aa = Math.max(1, k - Math.floor((bb + d - 2) / d));
+      return [aa, bb];
+    }
+
+    // Fast non-eval AST compiler for graph(...), picture(...), and sound(...) expressions
+    function compileFastAst(tokens) {
+      let pos = 0;
+      const peek = () => tokens[pos] || null;
+      const next = () => tokens[pos++] || null;
+
+      function parseAddSub() {
+        let left = parseMulDiv();
+        while (peek() && peek().type === "OP" && (peek().val === "+" || peek().val === "-")) {
+          const op = next().val;
+          left = { k: "bin", op, l: left, r: parseMulDiv() };
+        }
+        return left;
+      }
+      function parseMulDiv() {
+        let left = parseUnary();
+        while (peek() && peek().type === "OP" && (peek().val === "*" || peek().val === "/" || peek().val === "//" || peek().val === "%")) {
+          const op = next().val;
+          left = { k: "bin", op, l: left, r: parseUnary() };
+        }
+        return left;
+      }
+      function parseUnary() {
+        if (peek() && peek().type === "OP" && (peek().val === "-" || peek().val === "+")) {
+          const op = next().val;
+          const v = parseUnary();
+          return op === "-" ? { k: "neg", v } : v;
+        }
+        return parsePow();
+      }
+      function parsePow() {
+        const base = parsePostfix();
+        if (peek() && peek().type === "OP" && peek().val === "^") {
+          next();
+          return { k: "bin", op: "^", l: base, r: parseUnary() };
+        }
+        return base;
+      }
+      function parsePostfix() {
+        let v = parsePrimary();
+        while (peek() && peek().type === "OP" && peek().val === "!") {
+          next();
+          v = { k: "fact", v };
+        }
+        return v;
+      }
+      function parsePrimary() {
+        const t = peek();
+        if (!t) throw new Error("Unexpected end in symbolic expression");
+        if (t.type === "NUM") { next(); return { k: "num", v: parseFloat(t.val) }; }
+        if (t.type === "ID") {
+          next();
+          const name = t.val.toLowerCase();
+          if (peek() && peek().type === "(") {
+            next();
+            const args = [];
+            if (peek() && peek().type !== ")") {
+              args.push(parseAddSub());
+              while (peek() && peek().type === ",") { next(); args.push(parseAddSub()); }
+            }
+            if (!peek() || peek().type !== ")") throw new Error(`Missing ')' after ${t.val}(`);
+            next();
+            if (name === "tri" || name === "triangle") throw new Error(`Unknown function '${t.val}'`);
+            return { k: "call", name, args };
+          }
+          if (name === "pi") return { k: "num", v: Math.PI };
+          if (name === "tau") return { k: "num", v: Math.PI * 2.0 };
+          if (name === "e") return { k: "num", v: Math.E };
+          return { k: "var", name };
+        }
+        if (t.type === "(") {
+          next();
+          const v = parseAddSub();
+          if (!peek() || peek().type !== ")") throw new Error("Missing ')' in expression");
+          next();
+          return v;
+        }
+        throw new Error(`Unexpected token '${t.val}' in formula`);
+      }
+      const root = parseAddSub();
+      if (pos < tokens.length) throw new Error(`Unexpected token '${tokens[pos].val}' in formula`);
+      return root;
+    }
+
+    function evalFastAst(node, env) {
+      switch (node.k) {
+        case "num": return node.v;
+        case "var": return node.name in env ? env[node.name] : 0.0;
+        case "neg": return -evalFastAst(node.v, env);
+        case "fact": return fastFact(evalFastAst(node.v, env));
+        case "bin": {
+          const a = evalFastAst(node.l, env);
+          const b = evalFastAst(node.r, env);
+          switch (node.op) {
+            case "+": return a + b;
+            case "-": return a - b;
+            case "*": return a * b;
+            case "/": return b === 0 ? NaN : a / b;
+            case "//": return b === 0 ? NaN : Math.floor(a / b);
+            case "%": return b === 0 ? NaN : a - b * Math.trunc(a / b);
+            case "^": return Math.pow(a, b);
+          }
+          return NaN;
+        }
+        case "call": {
+          const fn = node.name;
+          const a0 = node.args.length > 0 ? evalFastAst(node.args[0], env) : 0;
+          const a1 = node.args.length > 1 ? evalFastAst(node.args[1], env) : 0;
+          const a2 = node.args.length > 2 ? evalFastAst(node.args[2], env) : 0;
+          const a3 = node.args.length > 3 ? evalFastAst(node.args[3], env) : 0;
+          switch (fn) {
+            case "sin": return Math.sin(a0);
+            case "cos": return Math.cos(a0);
+            case "tan": return Math.tan(a0);
+            case "asin": return Math.asin(a0);
+            case "acos": return Math.acos(a0);
+            case "atan": return Math.atan(a0);
+            case "atan2": return Math.atan2(a0, a1);
+            case "sinh": return Math.sinh(a0);
+            case "cosh": return Math.cosh(a0);
+            case "tanh": return Math.tanh(a0);
+            case "asinh": return Math.asinh(a0);
+            case "acosh": return Math.acosh(a0);
+            case "atanh": return Math.atanh(a0);
+            case "exp": return Math.exp(a0);
+            case "ln":
+            case "log": return Math.log(a0);
+            case "log10": return Math.log10(a0);
+            case "sqrt": return Math.sqrt(Math.max(0, a0));
+            case "abs": return Math.abs(a0);
+            case "floor": return Math.floor(a0);
+            case "ceil": return Math.ceil(a0);
+            case "round": return Math.round(a0);
+            case "sign": return Math.sign(a0);
+            case "fract": return a0 - Math.floor(a0);
+            case "min": return Math.min(a0, a1);
+            case "max": return Math.max(a0, a1);
+            case "clamp": return Math.max(a1, Math.min(a2, a0));
+            case "mix": return a0 * (1 - a2) + a1 * a2;
+            case "hypot": return Math.hypot(a0, a1);
+            case "pow": return Math.pow(a0, a1);
+            case "fact":
+            case "factorial": return fastFact(a0);
+            case "poly":
+            case "polygonal": return polyNumFloat(a0, a1);
+            case "polyinv":
+            case "pinv": return polyInvFloat(a0, a1);
+            case "polyenc": return polyEncFloat(a0, a1, a2);
+            case "polydeca": return polyDecABFloat(a0, a1)[0];
+            case "polydecb": return polyDecABFloat(a0, a1)[1];
+            case "polybest": return 2 + Math.max(1, Math.min(64, Math.floor((Math.max(1, a1) + Math.max(1, a0) * 0.5) / Math.max(1, a0))));
+            case "polyhyp_sides": return polyHypSides(a0, a1, a2);
+            case "polyhyp_x": return polyHypConicFwd(a0, a1, a2, node.args.length > 3 ? a3 : 1.0).x;
+            case "polyhyp_y": return polyHypConicFwd(a0, a1, a2, node.args.length > 3 ? a3 : 1.0).y;
+            case "polyhyp_poin_x": return polyHypPoincareFwd(a0, a1, a2).x;
+            case "polyhyp_poin_y": return polyHypPoincareFwd(a0, a1, a2).y;
+            case "polyhyp_inv": return Number(polyHypConicInv(a0, a1, a2, node.args.length > 3 ? a3 : 1.4, node.args.length > 4 ? evalFastAst(node.args[4], env) : 1.0));
+            case "simplex":
+            case "rsimplex":
+            case "t": {
+              const d = Math.max(0, Math.min(32, Math.floor(a0)));
+              const n = Math.max(0, Math.min(1000, Math.floor(a1)));
+              return Number(computeSimplexExact(BigInt(d), BigInt(n)));
+            }
+            default: throw new Error(`Unknown function '${fn}' in symbolic expression`);
+          }
+        }
+      }
+      return NaN;
+    }
+
+    function tokensUseVar(tokens, varName) {
+      const target = varName.toLowerCase();
+      return tokens.some((t) => t.type === "ID" && t.val.toLowerCase() === target);
+    }
+
+    function tokensUseAnyPixelVar(tokens) {
+      const pvars = new Set(["x", "y", "r", "th", "theta", "u", "v", "px", "py"]);
+      return tokens.some((t) => t.type === "ID" && pvars.has(t.val.toLowerCase()));
+    }
+
+    function tokensToText(tokens) {
+      return tokens.map((t) => t.val).join(" ").replace(/\(\s+/g, "(").replace(/\s+\)/g, ")").replace(/\s+,/g, ",");
+    }
+
+    const mediaHooks = {
+      onGraph: null,
+      onPicture: null,
+      onSound: null,
+    };
+
+    // =========================================================================
+    // 3. RECURSIVE-DESCENT BIG-NUMBER EXPRESSION EVALUATOR
+    // =========================================================================
+    function tokenizeExpr(raw) {
+      const s = raw.replace(/×/g, "*").replace(/÷/g, "/").replace(/−/g, "-");
+      const tokens = [];
+      let i = 0;
+      while (i < s.length) {
+        const ch = s[i];
+        if (/\s/.test(ch)) { i++; continue; }
+        if (ch >= "0" && ch <= "9" || (ch === "." && i + 1 < s.length && s[i + 1] >= "0" && s[i + 1] <= "9")) {
+          let j = i;
+          while (j < s.length && ((s[j] >= "0" && s[j] <= "9") || s[j] === "." || s[j] === "_")) j++;
+          tokens.push({ type: "NUM", val: s.slice(i, j).replace(/_/g, "") });
+          i = j;
+          continue;
+        }
+        if ((ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z") || ch === "_") {
+          let j = i;
+          while (j < s.length && /[a-zA-Z0-9_]/.test(s[j])) j++;
+          tokens.push({ type: "ID", val: s.slice(i, j) });
+          i = j;
+          continue;
+        }
+        if (ch === "/" && s[i + 1] === "/") {
+          tokens.push({ type: "OP", val: "//" });
+          i += 2;
+          continue;
+        }
+        if ("+-*/%^!(),".includes(ch)) {
+          tokens.push({ type: ch === "(" || ch === ")" || ch === "," ? ch : "OP", val: ch });
+          i++;
+          continue;
+        }
+        throw new Error(`Unexpected character '${ch}'`);
+      }
+      return tokens;
+    }
+
+    function evaluateBigExpr(exprStr, ansDec, prec) {
+      const tokens = tokenizeExpr(exprStr);
+      if (tokens.length === 0) throw new Error("Enter an expression");
+      let pos = 0;
+      const usedNotes = [];
+      const peek = () => tokens[pos] || null;
+      const next = () => tokens[pos++] || null;
+
+      function parseAddSub() {
+        let left = parseMulDiv();
+        while (peek() && peek().type === "OP" && (peek().val === "+" || peek().val === "-")) {
+          const op = next().val;
+          const right = parseMulDiv();
+          left = op === "+" ? decAdd(left, right) : decSub(left, right);
+        }
+        return left;
+      }
+
+      function parseMulDiv() {
+        let left = parseUnary();
+        while (peek()) {
+          const t = peek();
+          if (t.type === "OP" && (t.val === "*" || t.val === "/" || t.val === "//" || t.val === "%")) {
+            next();
+            const right = parseUnary();
+            if (t.val === "*") left = decMul(left, right);
+            else if (t.val === "/") left = decDiv(left, right, prec);
+            else if (t.val === "//") left = decFloorDiv(left, right);
+            else left = decMod(left, right);
+          } else {
+            break;
+          }
+        }
+        return left;
+      }
+
+      function parseUnary() {
+        if (peek() && peek().type === "OP" && (peek().val === "-" || peek().val === "+")) {
+          const op = next().val;
+          const v = parseUnary();
+          return op === "-" ? normalizeDec({ intVal: -v.intVal, scale: v.scale }) : v;
+        }
+        return parsePow();
+      }
+
+      function parsePow() {
+        const base = parsePostfix();
+        if (peek() && peek().type === "OP" && peek().val === "^") {
+          next();
+          const exp = parseUnary(); // right-associative 2^3^2 = 2^9
+          return decPow(base, exp, prec);
+        }
+        return base;
+      }
+
+      function parsePostfix() {
+        let v = parsePrimary();
+        while (peek() && peek().type === "OP" && peek().val === "!") {
+          next();
+          const nBig = asStrictNonNegInt(v, "factorial", 100000n);
+          const f = factBpkBigInt(Number(nBig));
+          usedNotes.push(`FACT-BPK(${nBig.toString()}!)`);
+          v = { intVal: f, scale: 0 };
+        }
+        return v;
+      }
+
+      function collectCallArgTokenSlices() {
+        const slices = [];
+        let cur = [];
+        let depth = 0;
+        while (pos < tokens.length) {
+          const tk = tokens[pos];
+          if (tk.type === "(") {
+            depth++;
+            cur.push(tk);
+            pos++;
+          } else if (tk.type === ")") {
+            if (depth === 0) {
+              pos++;
+              if (cur.length > 0 || slices.length > 0) slices.push(cur);
+              return slices;
+            }
+            depth--;
+            cur.push(tk);
+            pos++;
+          } else if (tk.type === "," && depth === 0) {
+            slices.push(cur);
+            cur = [];
+            pos++;
+          } else {
+            cur.push(tk);
+            pos++;
+          }
+        }
+        throw new Error("Missing closing ')' in media function call");
+      }
+
+      function evalTokenSliceScalar(sl) {
+        if (!sl || sl.length === 0) throw new Error("Empty argument");
+        return evaluateBigExpr(tokensToText(sl), ansDec, prec, { allowMedia: false }).value;
+      }
+
+      function callBuiltin(name, args) {
+        const fn = name.toLowerCase();
+        if (fn === "poly" || fn === "polygonal") {
+          if (args.length !== 2) throw new Error("poly(s, n) takes 2 arguments: polygon sides s >= 3 and index n >= 0");
+          const s = asStrictNonNegInt(args[0], "poly s");
+          const n = asStrictNonNegInt(args[1], "poly n");
+          const res = polyNumBig(s, n);
+          const tag = s === 3n ? " [tri]" : s === 4n ? " [sq]" : s === 5n ? " [pent]" : s === 6n ? " [hex]" : "";
+          usedNotes.push(`P_${s.toString()}(${n.toString()})${tag}`);
+          return { intVal: res, scale: 0 };
+        }
+        if (fn === "polyinv" || fn === "pinv") {
+          if (args.length !== 2) throw new Error("polyinv(s, M) takes 2 arguments: polygon sides s >= 3 and target M >= 0");
+          const s = asStrictNonNegInt(args[0], "polyinv s");
+          const M = asStrictNonNegInt(args[1], "polyinv M");
+          const inv = polyInvBig(s, M);
+          usedNotes.push(inv.note);
+          return { intVal: inv.n, scale: 0 };
+        }
+        if (fn === "polyenc") {
+          if (args.length !== 3) throw new Error("polyenc(s, a, b) takes 3 arguments: s >= 3, a >= 1, b >= 1");
+          const s = asStrictNonNegInt(args[0], "polyenc s");
+          const a = asStrictNonNegInt(args[1], "polyenc a");
+          const b = asStrictNonNegInt(args[2], "polyenc b");
+          const n = polyEncBig(s, a, b);
+          usedNotes.push(`PolyEnc_${s.toString()}(${a.toString()},${b.toString()})`);
+          return { intVal: n, scale: 0 };
+        }
+        if (fn === "polydeca" || fn === "polydecb") {
+          if (args.length !== 2) throw new Error(`${fn}(s, n) takes 2 arguments: s >= 3 and code n >= 1`);
+          const s = asStrictNonNegInt(args[0], `${fn} s`);
+          const n = asStrictNonNegInt(args[1], `${fn} n`);
+          const ab = polyDecABBig(s, n);
+          usedNotes.push(`PolyDec_${s.toString()}(${n.toString()})=(${ab.a.toString()},${ab.b.toString()})`);
+          return { intVal: fn === "polydeca" ? ab.a : ab.b, scale: 0 };
+        }
+        if (fn === "polybest") {
+          if (args.length !== 2) throw new Error("polybest(a_max, b_max) takes 2 arguments");
+          const am = asStrictNonNegInt(args[0], "polybest a_max");
+          const bm = asStrictNonNegInt(args[1], "polybest b_max");
+          const sOpt = polyBestSidesBig(am, bm);
+          usedNotes.push(`PolyBest(${am.toString()},${bm.toString()})->s=${sOpt.toString()}`);
+          return { intVal: sOpt, scale: 0 };
+        }
+        if (fn === "polyhyp_sides") {
+          if (args.length !== 3) throw new Error("polyhyp_sides(a_max, b_max, e) takes 3 arguments");
+          const sOpt = polyHypSides(decToNum(args[0]), decToNum(args[1]), decToNum(args[2]));
+          usedNotes.push(`PolyHypSides->s=${sOpt}`);
+          return decFromInt(sOpt);
+        }
+        if (fn === "polyhyp_x" || fn === "polyhyp_y") {
+          if (args.length < 3 || args.length > 4) throw new Error(`${fn}(s, n, e[, p]) takes 3 or 4 arguments`);
+          const s = decToNum(args[0]);
+          const n = decToNum(args[1]);
+          const e = decToNum(args[2]);
+          const p = args.length === 4 ? decToNum(args[3]) : 1.0;
+          const pt = polyHypConicFwd(s, n, e, p);
+          usedNotes.push(`PolyHypConic(s=${Math.max(3, Math.floor(s))},a=${pt.a},b=${pt.b},e=${e})`);
+          return decFromFloat(fn === "polyhyp_x" ? pt.x : pt.y, Math.min(12, prec));
+        }
+        if (fn === "polyhyp_poin_x" || fn === "polyhyp_poin_y") {
+          if (args.length !== 3) throw new Error(`${fn}(s, n, e) takes 3 arguments`);
+          const pt = polyHypPoincareFwd(decToNum(args[0]), decToNum(args[1]), decToNum(args[2]));
+          usedNotes.push(`PolyHypPoincare`);
+          return decFromFloat(fn === "polyhyp_poin_x" ? pt.x : pt.y, Math.min(12, prec));
+        }
+        if (fn === "polyhyp_inv") {
+          if (args.length < 4 || args.length > 5) throw new Error("polyhyp_inv(s, x, y, e[, p]) takes 4 or 5 arguments");
+          const s = decToNum(args[0]);
+          const x = decToNum(args[1]);
+          const y = decToNum(args[2]);
+          const e = decToNum(args[3]);
+          const p = args.length === 5 ? decToNum(args[4]) : 1.0;
+          const n = polyHypConicInv(s, x, y, e, p);
+          usedNotes.push(`PolyHypInv->n=${n.toString()}`);
+          return { intVal: n, scale: 0 };
+        }
+        if (fn === "poly4enc" || fn === "snake4enc") {
+          if (args.length !== 2) throw new Error(`${fn}(a, b) takes 2 arguments (0..3)`);
+          const a = asStrictNonNegInt(args[0], fn + " a", 3);
+          const b = asStrictNonNegInt(args[1], fn + " b", 3);
+          const pair = ((a & 3n) << 2n) | (b & 3n);
+          const n = fn === "snake4enc" ? (poly4SnakeEnc16Big(pair) & 15n) : (poly4ChebEnc16Big(pair) & 15n);
+          usedNotes.push(`${fn}(${a},${b})=${n}`);
+          return { intVal: n, scale: 0 };
+        }
+        if (fn === "poly4deca" || fn === "poly4decb" || fn === "snake4deca" || fn === "snake4decb") {
+          if (args.length !== 1) throw new Error(`${fn}(n) takes 1 argument (0..15)`);
+          const nv = asStrictNonNegInt(args[0], fn + " n", 15);
+          const pair = fn.startsWith("snake") ? (poly4SnakeDec16Big(nv) & 15n) : (poly4ChebDec16Big(nv) & 15n);
+          const out = fn.endsWith("a") ? ((pair >> 2n) & 3n) : (pair & 3n);
+          usedNotes.push(`${fn}(${nv})=${out}`);
+          return { intVal: out, scale: 0 };
+        }
+        if (fn === "poly4split_a" || fn === "poly4split_b" || fn === "poly4conflict") {
+          if (args.length !== 1) throw new Error(`${fn}(word64) takes 1 integer argument`);
+          const w = asStrictNonNegInt(args[0], fn + " word");
+          const out = fn === "poly4conflict"
+            ? poly4ConflictMask16Big(w)
+            : poly4Split16Big(w, fn === "poly4split_a" ? 2n : 0n);
+          usedNotes.push(`${fn}=0x${out.toString(16)}`);
+          return { intVal: out, scale: 0 };
+        }
+        if (fn === "poly4fuse") {
+          if (args.length !== 2) throw new Error("poly4fuse(a32, b32) takes 2 arguments");
+          const a = asStrictNonNegInt(args[0], "poly4fuse a32");
+          const b = asStrictNonNegInt(args[1], "poly4fuse b32");
+          const out = poly4Fuse16Big(a, b);
+          usedNotes.push(`poly4fuse=0x${out.toString(16)}`);
+          return { intVal: out, scale: 0 };
+        }
+        if (fn === "poly8snake") {
+          if (args.length !== 2) throw new Error("poly8snake(a, b) takes 2 arguments (0..15)");
+          const a = asStrictNonNegInt(args[0], "poly8snake a", 15);
+          const b = asStrictNonNegInt(args[1], "poly8snake b", 15);
+          const out = poly8SnakeScalarBig(a, b);
+          usedNotes.push(`poly8snake(${a},${b})=${out}`);
+          return { intVal: out, scale: 0 };
+        }
+        if (fn === "simplex" || fn === "rsimplex" || fn === "t") {
+          if (args.length !== 2) throw new Error("simplex(d, n) takes 2 arguments: dimension d and index n");
+          const d = asStrictNonNegInt(args[0], "simplex d");
+          const n = asStrictNonNegInt(args[1], "simplex n");
+          usedNotes.push(`SXP-KLM(${d.toString()},${n.toString()})`);
+          return { intVal: computeSimplexExact(d, n), scale: 0 };
+        }
+        if (fn === "invsimplex" || fn === "tinv") {
+          if (args.length !== 2) throw new Error("Tinv(d, M) takes 2 arguments: dimension d and target M");
+          const d = Number(asStrictNonNegInt(args[0], "Tinv d", 10000n));
+          const M = asStrictNonNegInt(args[1], "Tinv M");
+          const inv = computeSimplexInverse(d, M);
+          usedNotes.push(inv.note);
+          return { intVal: inv.n, scale: 0 };
+        }
+        if (fn === "fact" || fn === "factorial") {
+          if (args.length !== 1) throw new Error("fact(n) takes 1 argument");
+          const n = asStrictNonNegInt(args[0], "fact", 100000n);
+          usedNotes.push(`FACT-BPK(${n.toString()}!)`);
+          return { intVal: factBpkBigInt(Number(n)), scale: 0 };
+        }
+        if (fn === "prime" || fn === "nthprime" || fn === "p") {
+          if (args.length !== 1) throw new Error("prime(N) takes 1 argument");
+          const n = asStrictNonNegInt(args[0], "prime", 10000000000000000n);
+          const pr = computeNthPrimeBigInt(n);
+          usedNotes.push(`${pr.note} p(${n.toString()})`);
+          return { intVal: pr.p, scale: 0 };
+        }
+        if (fn === "sqrt") {
+          if (args.length !== 1) throw new Error("sqrt(x) takes 1 argument");
+          return decSqrt(args[0], prec);
+        }
+        if (fn === "abs") {
+          if (args.length !== 1) throw new Error("abs(x) takes 1 argument");
+          return { intVal: args[0].intVal < 0n ? -args[0].intVal : args[0].intVal, scale: args[0].scale };
+        }
+        if (fn === "pow") {
+          if (args.length !== 2) throw new Error("pow(a, b) takes 2 arguments");
+          return decPow(args[0], args[1], prec);
+        }
+        // Standard scientific math functions (supporting real / trigonometric / transcendental evaluation)
+        const fArgs = args.map(decToNum);
+        switch (fn) {
+          case "sin": return decFromFloat(Math.sin(fArgs[0]), Math.min(12, prec));
+          case "cos": return decFromFloat(Math.cos(fArgs[0]), Math.min(12, prec));
+          case "tan": return decFromFloat(Math.tan(fArgs[0]), Math.min(12, prec));
+          case "asin": return decFromFloat(Math.asin(fArgs[0]), Math.min(12, prec));
+          case "acos": return decFromFloat(Math.acos(fArgs[0]), Math.min(12, prec));
+          case "atan": return decFromFloat(Math.atan(fArgs[0]), Math.min(12, prec));
+          case "atan2": return decFromFloat(Math.atan2(fArgs[0], fArgs[1]), Math.min(12, prec));
+          case "sinh": return decFromFloat(Math.sinh(fArgs[0]), Math.min(12, prec));
+          case "cosh": return decFromFloat(Math.cosh(fArgs[0]), Math.min(12, prec));
+          case "tanh": return decFromFloat(Math.tanh(fArgs[0]), Math.min(12, prec));
+          case "asinh": return decFromFloat(Math.asinh(fArgs[0]), Math.min(12, prec));
+          case "acosh": return decFromFloat(Math.acosh(fArgs[0]), Math.min(12, prec));
+          case "atanh": return decFromFloat(Math.atanh(fArgs[0]), Math.min(12, prec));
+          case "exp": return decFromFloat(Math.exp(fArgs[0]), Math.min(12, prec));
+          case "ln":
+          case "log": return decFromFloat(Math.log(fArgs[0]), Math.min(12, prec));
+          case "log10": return decFromFloat(Math.log10(fArgs[0]), Math.min(12, prec));
+          case "floor": return decFromFloat(Math.floor(fArgs[0]), 0);
+          case "ceil": return decFromFloat(Math.ceil(fArgs[0]), 0);
+          case "round": return decFromFloat(Math.round(fArgs[0]), 0);
+          case "sign": return decFromInt(Math.sign(fArgs[0]));
+          case "fract": return decFromFloat(fArgs[0] - Math.floor(fArgs[0]), Math.min(12, prec));
+          case "min": return decFromFloat(Math.min(...fArgs), Math.min(12, prec));
+          case "max": return decFromFloat(Math.max(...fArgs), Math.min(12, prec));
+          case "clamp": return decFromFloat(Math.max(fArgs[1], Math.min(fArgs[2], fArgs[0])), Math.min(12, prec));
+          case "mix": return decFromFloat(fArgs[0] * (1 - fArgs[2]) + fArgs[1] * fArgs[2], Math.min(12, prec));
+          case "hypot": return decFromFloat(Math.hypot(fArgs[0], fArgs[1]), Math.min(12, prec));
+        }
+        throw new Error(`Unknown function '${name}'`);
+      }
+
+      function parsePrimary() {
+        const t = peek();
+        if (!t) throw new Error("Unexpected end of expression");
+        if (t.type === "NUM") { next(); return decFromStr(t.val); }
+        if (t.type === "ID") {
+          next();
+          const low = t.val.toLowerCase();
+          if (peek() && peek().type === "(") {
+            next(); // '('
+            // Function-gated single-slot media calls (symbolic AST argument capture)
+            if (low === "graph" || low === "picture" || low === "pic" || low === "sound") {
+              const slices = collectCallArgTokenSlices();
+              if (slices.length === 0 || slices[0].length === 0) {
+                throw new Error(`${low}(...) requires a formula expression argument`);
+              }
+              const ansNum = decToNum(ansDec);
+              if (low === "graph") {
+                let expr1Tokens = slices[0], expr2Tokens = null;
+                let xmin = -10, xmax = 10;
+                if (slices.length >= 2 && (slices.length === 4 || (slices.length === 2 && tokensUseVar(slices[1], "x")))) {
+                  expr2Tokens = slices[1];
+                  if (slices.length >= 3) xmin = decToNum(evalTokenSliceScalar(slices[2]));
+                  if (slices.length >= 4) xmax = decToNum(evalTokenSliceScalar(slices[3]));
+                } else {
+                  if (slices.length >= 2) xmin = decToNum(evalTokenSliceScalar(slices[1]));
+                  if (slices.length >= 3) xmax = decToNum(evalTokenSliceScalar(slices[2]));
+                }
+                if (!(xmax > xmin)) throw new Error("graph() requires xmax > xmin");
+                const ast1 = compileFastAst(expr1Tokens);
+                const ast2 = expr2Tokens ? compileFastAst(expr2Tokens) : null;
+                const info = mediaHooks.onGraph
+                  ? mediaHooks.onGraph({
+                      ast1, ast2,
+                      expr1Text: tokensToText(expr1Tokens),
+                      expr2Text: expr2Tokens ? tokensToText(expr2Tokens) : "",
+                      xmin, xmax, ansNum,
+                    })
+                  : { rms: 0, note: "graph" };
+                usedNotes.push(info.note);
+                return decFromFloat(info.rms, 8);
+              }
+              if (low === "picture" || low === "pic") {
+                let rTokens = slices[0], gTokens = null, bTokens = null;
+                let w = 240, h = 150;
+                if (slices.length >= 4 || (slices.length === 3 && (tokensUseAnyPixelVar(slices[1]) || tokensUseAnyPixelVar(slices[2])))) {
+                  if (slices.length < 3) throw new Error("RGB picture requires at least 3 expressions (r, g, b)");
+                  gTokens = slices[1];
+                  bTokens = slices[2];
+                  if (slices.length >= 4) w = Math.round(decToNum(evalTokenSliceScalar(slices[3])));
+                  if (slices.length >= 5) h = Math.round(decToNum(evalTokenSliceScalar(slices[4])));
+                } else {
+                  if (slices.length >= 2) w = Math.round(decToNum(evalTokenSliceScalar(slices[1])));
+                  if (slices.length >= 3) h = Math.round(decToNum(evalTokenSliceScalar(slices[2])));
+                }
+                w = Math.max(16, Math.min(480, w));
+                h = Math.max(16, Math.min(300, h));
+                const astR = compileFastAst(rTokens);
+                const astG = gTokens ? compileFastAst(gTokens) : null;
+                const astB = bTokens ? compileFastAst(bTokens) : null;
+                const info = mediaHooks.onPicture
+                  ? mediaHooks.onPicture({
+                      astR, astG, astB, w, h, ansNum,
+                      exprText: gTokens ? `rgb(${tokensToText(rTokens)}, ...)` : tokensToText(rTokens),
+                    })
+                  : { pixels: w * h, note: `picture ${w}x${h}` };
+                usedNotes.push(info.note);
+                return decFromInt(info.pixels);
+              }
+              if (low === "sound") {
+                const dur = slices.length >= 2 ? Math.max(0.1, Math.min(5.0, decToNum(evalTokenSliceScalar(slices[1])))) : 1.5;
+                const sr = slices.length >= 3 ? Math.max(8000, Math.min(48000, Math.round(decToNum(evalTokenSliceScalar(slices[2]))))) : 22050;
+                const astT = compileFastAst(slices[0]);
+                const info = mediaHooks.onSound
+                  ? mediaHooks.onSound({ astT, dur, sr, ansNum, exprText: tokensToText(slices[0]) })
+                  : { samples: Math.round(dur * sr), note: "sound" };
+                usedNotes.push(info.note);
+                return decFromInt(info.samples);
+              }
+            }
+
+            const args = [];
+            if (peek() && peek().type !== ")") {
+              args.push(parseAddSub());
+              while (peek() && peek().type === ",") { next(); args.push(parseAddSub()); }
+            }
+            if (!peek() || peek().type !== ")") throw new Error(`Missing closing ')' after ${t.val}(`);
+            next(); // ')'
+            return callBuiltin(t.val, args);
+          }
+          if (low === "ans") return ansDec;
+          if (low === "pi") return decFromFloat(Math.PI, Math.min(12, prec));
+          if (low === "tau") return decFromFloat(Math.PI * 2.0, Math.min(12, prec));
+          if (low === "e") return decFromFloat(Math.E, Math.min(12, prec));
+          throw new Error(`Unknown identifier '${t.val}'`);
+        }
+        if (t.type === "(") {
+          next();
+          const v = parseAddSub();
+          if (!peek() || peek().type !== ")") throw new Error("Missing closing ')'");
+          next();
+          return v;
+        }
+        throw new Error(`Unexpected token '${t.val}'`);
+      }
+
+      const value = parseAddSub();
+      if (pos < tokens.length) throw new Error(`Unexpected token '${tokens[pos].val}'`);
+      return { value, notes: usedNotes };
+    }
+
+    // =========================================================================
+    // 4. INTERACTIVE UI WIRING & SELF-TEST SUITE
+    // =========================================================================
+    if (typeof document !== "undefined") {
+      let currentAns = decFromInt(0);
+      let fullAnswerText = "0";
+      const history = [];
+
+      const elExpr = document.getElementById("exprInput");
+      const elRes = document.getElementById("resultDisplay");
+      const elDet = document.getElementById("resultDetail");
+      const elTime = document.getElementById("resultTiming");
+      const elDrawer = document.getElementById("fullResultDrawer");
+      const elPrec = document.getElementById("precSelect");
+      const elHist = document.getElementById("historyList");
+
+      function getPrec() { return parseInt(elPrec.value, 10) || 50; }
+
+      function summarizeBigStr(s) {
+        if (s.length <= 68) return s;
+        return `${s.slice(0, 32)} ... ${s.slice(s.length - 20)}`;
+      }
+
+      function insertAtCursor(txt) {
+        const start = elExpr.selectionStart ?? elExpr.value.length;
+        const end = elExpr.selectionEnd ?? elExpr.value.length;
+        const val = elExpr.value;
+        elExpr.value = val.slice(0, start) + txt + val.slice(end);
+        const np = start + txt.length;
+        elExpr.focus();
+        elExpr.setSelectionRange(np, np);
+      }
+
+      function renderHistory() {
+        elHist.innerHTML = history.map((h, i) => `
+          <div class="hist-item" data-hidx="${i}">
+            <div class="hist-expr">${h.expr}</div>
+            <div class="hist-val">= ${summarizeBigStr(h.ansStr)}</div>
+          </div>
+        `).join("");
+        elHist.querySelectorAll(".hist-item").forEach((el) => {
+          el.addEventListener("click", () => {
+            const idx = Number(el.dataset.hidx);
+            elExpr.value = history[idx].expr;
+            runEval(false);
+          });
+        });
+      }
+
+      function runEval(recordHistory = true) {
+        const raw = elExpr.value.trim();
+        if (!raw) return;
+        const prec = getPrec();
+        const t0 = performance.now();
+        try {
+          const out = evaluateBigExpr(raw, currentAns, prec);
+          const ms = Math.max(0.001, performance.now() - t0);
+          currentAns = out.value;
+          fullAnswerText = decToString(out.value);
+          elRes.className = "result-main";
+          elRes.textContent = summarizeBigStr(fullAnswerText);
+          elDrawer.textContent = fullAnswerText;
+
+          const scaleTxt = out.value.scale === 0 ? "Exact Integer" : `${out.value.scale} frac digits`;
+          const noteTxt = out.notes.length ? ` · ${out.notes.join(" + ")}` : "";
+          elDet.textContent = `${fullAnswerText.replace(/[^0-9]/g, "").length.toLocaleString()} digits (${scaleTxt})${noteTxt}`;
+          elTime.textContent = ms < 1 ? `${(ms * 1000).toFixed(1)} us` : `${ms.toFixed(2)} ms`;
+
+          if (recordHistory) {
+            history.unshift({ expr: raw, ansStr: fullAnswerText });
+            if (history.length > 20) history.pop();
+            renderHistory();
+          }
+        } catch (err) {
+          elRes.className = "result-main err";
+          elRes.textContent = `Error: ${err.message}`;
+          elDet.textContent = "Check syntax or arguments";
+          elTime.textContent = "--";
+        }
+      }
+
+      document.querySelectorAll("button[data-insert]").forEach((btn) => {
+        btn.addEventListener("click", () => insertAtCursor(btn.dataset.insert));
+      });
+
+      document.getElementById("btnEval").addEventListener("click", () => runEval(true));
+      document.getElementById("btnEquals").addEventListener("click", () => runEval(true));
+      document.getElementById("btnAllClear").addEventListener("click", () => {
+        elExpr.value = "";
+        elRes.className = "result-main";
+        elRes.textContent = "0";
+        elDet.textContent = "Cleared";
+        elTime.textContent = "--";
+        elDrawer.textContent = "";
+        elExpr.focus();
+      });
+      document.getElementById("btnBackspace").addEventListener("click", () => {
+        const s = elExpr.selectionStart ?? elExpr.value.length;
+        const e = elExpr.selectionEnd ?? elExpr.value.length;
+        if (s !== e) {
+          elExpr.value = elExpr.value.slice(0, s) + elExpr.value.slice(e);
+          elExpr.setSelectionRange(s, s);
+        } else if (s > 0) {
+          elExpr.value = elExpr.value.slice(0, s - 1) + elExpr.value.slice(s);
+          elExpr.setSelectionRange(s - 1, s - 1);
+        }
+        elExpr.focus();
+      });
+      document.getElementById("btnToggleFull").addEventListener("click", () => elDrawer.classList.toggle("open"));
+      document.getElementById("btnUseAns").addEventListener("click", () => insertAtCursor("ans"));
+      document.getElementById("btnCopyRes").addEventListener("click", () => {
+        if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(fullAnswerText);
+      });
+
+      elExpr.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" && !e.shiftKey) {
+          e.preventDefault();
+          runEval(true);
+        }
+      });
+
+      // =======================================================================
+      // 4A. SINGLE-SLOT MUTUALLY EXCLUSIVE MEDIA ENGINE (Graph | Picture | Sound)
+      // =======================================================================
+      let activeMediaMode = "none";
+      const stageCanvas = document.getElementById("mediaStageCanvas");
+      const stageCtx = stageCanvas.getContext("2d");
+      const elModePill = document.getElementById("mediaModePill");
+      const elGraphReadout = document.getElementById("graphReadout");
+      const elPicReadout = document.getElementById("pictureReadout");
+      const elSoundReadout = document.getElementById("soundReadout");
+
+      let lastGraphState = null;
+      let lastPictureCanvas = null;
+      let audioCtx = null;
+      let activeAudioSrc = null;
+      let lastAudioBuf = null;
+      let lastAudioSr = 22050;
+      let soundLooping = false;
+
+      function stopSoundPlayback() {
+        if (activeAudioSrc) {
+          try { activeAudioSrc.stop(); } catch (_) {}
+          try { activeAudioSrc.disconnect(); } catch (_) {}
+          activeAudioSrc = null;
+        }
+      }
+
+      function setActiveMediaMode(mode) {
+        if (mode !== "sound") stopSoundPlayback();
+        activeMediaMode = mode;
+        document.querySelectorAll("[data-media-view]").forEach((el) => {
+          el.hidden = el.dataset.mediaView !== mode;
+        });
+        elModePill.className = "mode-pill" + (mode !== "none" ? ` ${mode}` : "");
+        elModePill.textContent =
+          mode === "graph" ? "ACTIVE · GRAPH PLOT" :
+          mode === "picture" ? "ACTIVE · PICTURE RENDER" :
+          mode === "sound" ? "ACTIVE · SOUND SYNTH" :
+          "IDLE · NO ACTIVE CALL";
+        if (mode === "none") {
+          stageCtx.fillStyle = "#050914";
+          stageCtx.fillRect(0, 0, stageCanvas.width, stageCanvas.height);
+        }
+      }
+
+      function turboColor(t0) {
+        const t = Math.max(0, Math.min(1, t0));
+        const r = Math.max(0, Math.min(255, Math.round(255 * (0.1357 + t * (4.6153 + t * (-42.6603 + t * (132.1310 + t * (-152.9423 + t * 59.2863))))))));
+        const g = Math.max(0, Math.min(255, Math.round(255 * (0.0914 + t * (2.1941 + t * (4.8429 + t * (-14.1850 + t * (4.2772 + t * 2.8295))))))));
+        const b = Math.max(0, Math.min(255, Math.round(255 * (0.1066 + t * (12.6419 + t * (-60.5820 + t * (110.3627 + t * (-89.9031 + t * 27.3482))))))));
+        return [r, g, b];
+      }
+
+      function drawGraphScene(st, hoverPx) {
+        const W = stageCanvas.width, H = stageCanvas.height;
+        const padL = 44, padR = 14, padT = 18, padB = 26;
+        const pw = W - padL - padR, ph = H - padT - padB;
+
+        stageCtx.fillStyle = "#060b18";
+        stageCtx.fillRect(0, 0, W, H);
+
+        // Subtle grid
+        stageCtx.strokeStyle = "rgba(42, 66, 118, 0.35)";
+        stageCtx.lineWidth = 1;
+        for (let i = 0; i <= 8; i++) {
+          const gx = padL + (pw * i) / 8;
+          stageCtx.beginPath(); stageCtx.moveTo(gx, padT); stageCtx.lineTo(gx, padT + ph); stageCtx.stroke();
+        }
+        for (let j = 0; j <= 5; j++) {
+          const gy = padT + (ph * j) / 5;
+          stageCtx.beginPath(); stageCtx.moveTo(padL, gy); stageCtx.lineTo(padL + pw, gy); stageCtx.stroke();
+        }
+
+        const toSx = (x) => padL + ((x - st.xmin) / (st.xmax - st.xmin)) * pw;
+        const toSy = (y) => padT + ph - ((y - st.ymin) / (st.ymax - st.ymin)) * ph;
+
+        // Zero axes if inside range
+        stageCtx.strokeStyle = "rgba(142, 165, 203, 0.55)";
+        stageCtx.lineWidth = 1.25;
+        if (st.xmin <= 0 && st.xmax >= 0) {
+          const ax = toSx(0);
+          stageCtx.beginPath(); stageCtx.moveTo(ax, padT); stageCtx.lineTo(ax, padT + ph); stageCtx.stroke();
+        }
+        if (st.ymin <= 0 && st.ymax >= 0) {
+          const ay = toSy(0);
+          stageCtx.beginPath(); stageCtx.moveTo(padL, ay); stageCtx.lineTo(padL + pw, ay); stageCtx.stroke();
+        }
+
+        // Axis labels
+        stageCtx.fillStyle = "#8ea5cb";
+        stageCtx.font = "10px ui-monospace, Menlo, Consolas, monospace";
+        stageCtx.fillText(st.ymax.toPrecision(4), 4, padT + 8);
+        stageCtx.fillText(((st.ymin + st.ymax) * 0.5).toPrecision(3), 4, padT + ph * 0.5 + 3);
+        stageCtx.fillText(st.ymin.toPrecision(4), 4, padT + ph);
+        stageCtx.fillText(st.xmin.toFixed(2), padL, H - 7);
+        stageCtx.fillText(((st.xmin + st.xmax) * 0.5).toFixed(2), padL + pw * 0.45, H - 7);
+        stageCtx.fillText(st.xmax.toFixed(2), W - 46, H - 7);
+
+        function strokeCurve(ys, color, glow) {
+          stageCtx.save();
+          stageCtx.strokeStyle = color;
+          stageCtx.shadowColor = glow;
+          stageCtx.shadowBlur = 7;
+          stageCtx.lineWidth = 2.0;
+          stageCtx.beginPath();
+          let open = false;
+          let prevSy = 0;
+          for (let i = 0; i < st.xs.length; i++) {
+            const yv = ys[i];
+            if (!Number.isFinite(yv)) { open = false; continue; }
+            const sx = toSx(st.xs[i]), sy = toSy(yv);
+            if (open && Math.abs(sy - prevSy) > ph * 0.85) open = false;
+            if (!open) { stageCtx.moveTo(sx, sy); open = true; }
+            else { stageCtx.lineTo(sx, sy); }
+            prevSy = sy;
+          }
+          stageCtx.stroke();
+          stageCtx.restore();
+        }
+
+        strokeCurve(st.y1s, "#5ad4ff", "rgba(90, 212, 255, 0.55)");
+        if (st.y2s) strokeCurve(st.y2s, "#f7b94b", "rgba(247, 185, 75, 0.55)");
+
+        if (hoverPx !== undefined && hoverPx >= padL && hoverPx <= padL + pw) {
+          const u = (hoverPx - padL) / pw;
+          const idx = Math.max(0, Math.min(st.xs.length - 1, Math.round(u * (st.xs.length - 1))));
+          const hx = toSx(st.xs[idx]), hy = toSy(st.y1s[idx]);
+          stageCtx.strokeStyle = "rgba(255,255,255,0.28)";
+          stageCtx.lineWidth = 1;
+          stageCtx.beginPath(); stageCtx.moveTo(hx, padT); stageCtx.lineTo(hx, padT + ph); stageCtx.stroke();
+          if (Number.isFinite(hy)) {
+            stageCtx.fillStyle = "#4ef0ae";
+            stageCtx.beginPath(); stageCtx.arc(hx, Math.max(padT, Math.min(padT + ph, hy)), 4, 0, Math.PI * 2); stageCtx.fill();
+            elGraphReadout.textContent = `x=${st.xs[idx].toFixed(4)}, y=${st.y1s[idx].toFixed(5)}`
+              + (st.y2s ? `, y2=${st.y2s[idx].toFixed(5)}` : "");
+          }
+        }
+      }
+
+      mediaHooks.onGraph = ({ ast1, ast2, expr1Text, expr2Text, xmin, xmax, ansNum }) => {
+        const N = 960;
+        const xs = new Float64Array(N);
+        const y1s = new Float64Array(N);
+        const y2s = ast2 ? new Float64Array(N) : null;
+        const env = { x: 0, ans: ansNum };
+        let ymin = Infinity, ymax = -Infinity, sumSq = 0, sumY = 0, cnt = 0;
+
+        for (let i = 0; i < N; i++) {
+          const x = xmin + (xmax - xmin) * (i / (N - 1));
+          xs[i] = x;
+          env.x = x;
+          const y1 = evalFastAst(ast1, env);
+          y1s[i] = y1;
+          if (Number.isFinite(y1)) {
+            if (y1 < ymin) ymin = y1;
+            if (y1 > ymax) ymax = y1;
+            sumSq += y1 * y1;
+            sumY += y1;
+            cnt++;
+          }
+          if (ast2 && y2s) {
+            const y2 = evalFastAst(ast2, env);
+            y2s[i] = y2;
+            if (Number.isFinite(y2)) {
+              if (y2 < ymin) ymin = y2;
+              if (y2 > ymax) ymax = y2;
+            }
+          }
+        }
+        if (cnt === 0) throw new Error("graph() produced no finite samples in domain");
+        if (Math.abs(ymax - ymin) < 1e-9) { ymin -= 1; ymax += 1; }
+        else { const pad = (ymax - ymin) * 0.08; ymin -= pad; ymax += pad; }
+
+        const st = { xs, y1s, y2s, xmin, xmax, ymin, ymax, expr1Text, expr2Text };
+        lastGraphState = st;
+        setActiveMediaMode("graph");
+        drawGraphScene(st);
+        const rms = Math.sqrt(sumSq / cnt);
+        const integral = (sumY / cnt) * (xmax - xmin);
+        elGraphReadout.textContent = `y∈[${(ymin).toFixed(3)}, ${(ymax).toFixed(3)}] · ∫≈${integral.toFixed(4)} · RMS=${rms.toFixed(4)}`;
+        return { rms, note: `Graph [${xmin}, ${xmax}] | ∫≈${integral.toFixed(4)}` };
+      };
+
+      mediaHooks.onPicture = ({ astR, astG, astB, w, h, ansNum, exprText }) => {
+        const t0 = performance.now();
+        const off = document.createElement("canvas");
+        off.width = w;
+        off.height = h;
+        const octx = off.getContext("2d");
+        const img = octx.createImageData(w, h);
+        const data = img.data;
+        const nPx = w * h;
+        const buf = (astG && astB) ? null : new Float64Array(nPx);
+        let vmin = Infinity, vmax = -Infinity;
+        const env = { x: 0, y: 0, u: 0, v: 0, px: 0, py: 0, w, h, r: 0, th: 0, theta: 0, ans: ansNum };
+
+        for (let py = 0; py < h; py++) {
+          const v = 1 - (py + 0.5) / h;
+          const ny = v * 2 - 1;
+          env.py = py; env.v = v; env.y = ny;
+          for (let px = 0; px < w; px++) {
+            const u = (px + 0.5) / w;
+            const nx = u * 2 - 1;
+            env.px = px; env.u = u; env.x = nx;
+            env.r = Math.hypot(nx, ny);
+            const ang = Math.atan2(ny, nx);
+            env.th = ang; env.theta = ang;
+            const idx = py * w + px;
+            if (buf) {
+              const val = evalFastAst(astR, env);
+              const fv = Number.isFinite(val) ? val : 0;
+              buf[idx] = fv;
+              if (fv < vmin) vmin = fv;
+              if (fv > vmax) vmax = fv;
+            } else {
+              const rr = Math.max(0, Math.min(255, Math.round(255 * evalFastAst(astR, env))));
+              const gg = Math.max(0, Math.min(255, Math.round(255 * evalFastAst(astG, env))));
+              const bb = Math.max(0, Math.min(255, Math.round(255 * evalFastAst(astB, env))));
+              const p = idx * 4;
+              data[p] = rr; data[p + 1] = gg; data[p + 2] = bb; data[p + 3] = 255;
+            }
+          }
+        }
+        if (buf) {
+          const span = Math.max(1e-12, vmax - vmin);
+          for (let i = 0; i < nPx; i++) {
+            const [r, g, b] = turboColor((buf[i] - vmin) / span);
+            const p = i * 4;
+            data[p] = r; data[p + 1] = g; data[p + 2] = b; data[p + 3] = 255;
+          }
+        }
+        octx.putImageData(img, 0, 0);
+        lastPictureCanvas = off;
+
+        setActiveMediaMode("picture");
+        stageCtx.save();
+        stageCtx.fillStyle = "#050914";
+        stageCtx.fillRect(0, 0, stageCanvas.width, stageCanvas.height);
+        stageCtx.imageSmoothingEnabled = w >= 240 && h >= 150;
+        stageCtx.drawImage(off, 0, 0, stageCanvas.width, stageCanvas.height);
+        stageCtx.restore();
+
+        const dt = (performance.now() - t0).toFixed(1);
+        elPicReadout.textContent = `${w}×${h} px (${nPx.toLocaleString()} px) computed in ${dt} ms`;
+        return { pixels: nPx, note: `Picture ${w}×${h} (${dt} ms) [${exprText.slice(0, 26)}]` };
+      };
+
+      mediaHooks.onSound = ({ astT, dur, sr, ansNum, exprText }) => {
+        const N = Math.max(256, Math.round(dur * sr));
+        const pcm = new Float32Array(N);
+        const env = { t: 0, u: 0, i: 0, sr, dur, ans: ansNum };
+        let peak = 0, sumSq = 0;
+
+        for (let i = 0; i < N; i++) {
+          const t = i / sr;
+          env.t = t; env.u = i / N; env.i = i;
+          let v = evalFastAst(astT, env);
+          if (!Number.isFinite(v)) v = 0;
+          pcm[i] = v;
+          const av = Math.abs(v);
+          if (av > peak) peak = av;
+        }
+        const scale = peak > 1e-6 ? 0.85 / Math.max(peak, 1.0) : 1.0;
+        const fadeN = Math.min(Math.floor(sr * 0.005), Math.floor(N / 4));
+        for (let i = 0; i < N; i++) {
+          let s = pcm[i] * scale;
+          if (i < fadeN) s *= i / fadeN;
+          if (i >= N - fadeN) s *= (N - 1 - i) / fadeN;
+          pcm[i] = Math.max(-1, Math.min(1, s));
+          sumSq += pcm[i] * pcm[i];
+        }
+        lastAudioBuf = pcm;
+        lastAudioSr = sr;
+
+        setActiveMediaMode("sound");
+        // Render waveform (top) + 96-bin DFT magnitude spectrum (bottom) into the exact same 480x300 stage
+        const W = stageCanvas.width, H = stageCanvas.height;
+        stageCtx.fillStyle = "#050914";
+        stageCtx.fillRect(0, 0, W, H);
+        stageCtx.strokeStyle = "rgba(42, 66, 118, 0.4)";
+        stageCtx.beginPath(); stageCtx.moveTo(0, H * 0.28); stageCtx.lineTo(W, H * 0.28); stageCtx.stroke();
+        stageCtx.beginPath(); stageCtx.moveTo(0, H * 0.56); stageCtx.lineTo(W, H * 0.56); stageCtx.stroke();
+
+        // Waveform min/max envelope per pixel column
+        stageCtx.strokeStyle = "#4ef0ae";
+        stageCtx.lineWidth = 1.25;
+        stageCtx.beginPath();
+        for (let x = 0; x < W; x++) {
+          const i0 = Math.floor((x / W) * N);
+          const i1 = Math.max(i0 + 1, Math.floor(((x + 1) / W) * N));
+          let lo = 1, hi = -1;
+          for (let i = i0; i < i1; i += Math.max(1, Math.floor((i1 - i0) / 8))) {
+            if (pcm[i] < lo) lo = pcm[i];
+            if (pcm[i] > hi) hi = pcm[i];
+          }
+          const yLo = H * 0.28 - lo * (H * 0.22);
+          const yHi = H * 0.28 - hi * (H * 0.22);
+          stageCtx.moveTo(x + 0.5, yLo);
+          stageCtx.lineTo(x + 0.5, yHi);
+        }
+        stageCtx.stroke();
+
+        // Compact magnitude spectrum (up to 4.5 kHz) on bottom panel
+        const bins = 96;
+        const dftLen = Math.min(N, 1024);
+        const mags = new Float64Array(bins);
+        let maxMag = 1e-6;
+        for (let b = 0; b < bins; b++) {
+          const freq = 40 + (b / (bins - 1)) * Math.min(4400, sr * 0.45);
+          const w = (2 * Math.PI * freq) / sr;
+          let re = 0, im = 0;
+          for (let n = 0; n < dftLen; n += 2) {
+            re += pcm[n] * Math.cos(w * n);
+            im -= pcm[n] * Math.sin(w * n);
+          }
+          const mag = Math.hypot(re, im);
+          mags[b] = mag;
+          if (mag > maxMag) maxMag = mag;
+        }
+        const barW = (W - 24) / bins;
+        for (let b = 0; b < bins; b++) {
+          const hNorm = mags[b] / maxMag;
+          const bh = hNorm * (H * 0.34);
+          stageCtx.fillStyle = `hsl(${185 - hNorm * 45}, 92%, ${45 + hNorm * 22}%)`;
+          stageCtx.fillRect(12 + b * barW, H - 20 - bh, Math.max(2, barW - 1), bh);
+        }
+        stageCtx.fillStyle = "#8ea5cb";
+        stageCtx.font = "10px ui-monospace, Menlo, Consolas, monospace";
+        stageCtx.fillText(`WAVEFORM (${dur.toFixed(2)}s · ${sr} Hz)`, 10, 14);
+        stageCtx.fillText(`SPECTRUM (40 Hz .. ${Math.min(4400, Math.round(sr * 0.45))} Hz)`, 10, H * 0.62);
+
+        const rms = Math.sqrt(sumSq / N);
+        elSoundReadout.textContent = `${dur.toFixed(2)}s @ ${sr} Hz (${N.toLocaleString()} samples) · RMS=${rms.toFixed(3)}`;
+        return { samples: N, note: `Sound ${dur.toFixed(2)}s @ ${sr}Hz [${exprText.slice(0, 22)}]` };
+      };
+
+      stageCanvas.addEventListener("mousemove", (ev) => {
+        if (activeMediaMode !== "graph" || !lastGraphState) return;
+        const rect = stageCanvas.getBoundingClientRect();
+        const sx = ((ev.clientX - rect.left) / Math.max(1, rect.width)) * stageCanvas.width;
+        drawGraphScene(lastGraphState, sx);
+      });
+
+      function downloadCanvasPng(canvas, filename) {
+        if (!canvas) return;
+        const a = document.createElement("a");
+        a.href = canvas.toDataURL("image/png");
+        a.download = filename;
+        a.click();
+      }
+      document.getElementById("btnDownloadMediaPng").addEventListener("click", () => downloadCanvasPng(stageCanvas, "bigcalc_graph.png"));
+      document.getElementById("btnDownloadPicPng").addEventListener("click", () => downloadCanvasPng(lastPictureCanvas || stageCanvas, "bigcalc_picture.png"));
+
+      document.getElementById("btnSoundPlay").addEventListener("click", () => {
+        if (!lastAudioBuf) return;
+        stopSoundPlayback();
+        const Ctx = window.AudioContext || window.webkitAudioContext;
+        if (!Ctx) return;
+        if (!audioCtx) audioCtx = new Ctx();
+        if (audioCtx.state === "suspended") audioCtx.resume();
+        const buf = audioCtx.createBuffer(1, lastAudioBuf.length, lastAudioSr);
+        buf.getChannelData(0).set(lastAudioBuf);
+        const src = audioCtx.createBufferSource();
+        src.buffer = buf;
+        src.loop = soundLooping;
+        src.connect(audioCtx.destination);
+        src.start();
+        activeAudioSrc = src;
+      });
+      document.getElementById("btnSoundStop").addEventListener("click", stopSoundPlayback);
+      document.getElementById("btnSoundLoop").addEventListener("click", (e) => {
+        soundLooping = !soundLooping;
+        e.currentTarget.textContent = `LOOP: ${soundLooping ? "ON" : "OFF"}`;
+        if (activeAudioSrc) activeAudioSrc.loop = soundLooping;
+      });
+      document.getElementById("btnDownloadWav").addEventListener("click", () => {
+        if (!lastAudioBuf) return;
+        const n = lastAudioBuf.length;
+        const ab = new ArrayBuffer(44 + n * 2);
+        const dv = new DataView(ab);
+        const ws = (o, s) => { for (let i = 0; i < s.length; i++) dv.setUint8(o + i, s.charCodeAt(i)); };
+        ws(0, "RIFF"); dv.setUint32(4, 36 + n * 2, true); ws(8, "WAVE");
+        ws(12, "fmt "); dv.setUint32(16, 16, true); dv.setUint16(20, 1, true); dv.setUint16(22, 1, true);
+        dv.setUint32(24, lastAudioSr, true); dv.setUint32(28, lastAudioSr * 2, true); dv.setUint16(32, 2, true); dv.setUint16(34, 16, true);
+        ws(36, "data"); dv.setUint32(40, n * 2, true);
+        for (let i = 0; i < n; i++) dv.setInt16(44 + i * 2, Math.max(-32767, Math.min(32767, Math.round(lastAudioBuf[i] * 32767))), true);
+        const blob = new Blob([ab], { type: "audio/wav" });
+        const a = document.createElement("a");
+        a.href = URL.createObjectURL(blob);
+        a.download = "bigcalc_sound.wav";
+        a.click();
+      });
+
+      // Quick launchers
+      document.getElementById("btnQuickPoly").addEventListener("click", () => {
+        const op = document.getElementById("qPolyOp").value;
+        const s = document.getElementById("qPolyS").value.trim() || "5";
+        const n = document.getElementById("qPolyN").value.trim() || "100";
+        elExpr.value = op === "poly4conflict" ? `poly4conflict(${n})` : `${op}(${s}, ${n})`;
+        runEval(true);
+      });
+      document.getElementById("btnQuickSxp").addEventListener("click", () => {
+        const op = document.getElementById("qSxpOp").value;
+        const d = document.getElementById("qSxpD").value.trim() || "8";
+        const n = document.getElementById("qSxpN").value.trim() || "500";
+        elExpr.value = op === "fact" ? `${n}!` : op === "prime" ? `prime(${n})` : `simplex(${d}, ${n})`;
+        runEval(true);
+      });
+
+      // Example chips
+      const examples = [
+        "poly(3, 100)",
+        "poly(5, 100)",
+        "polyinv(5, 14950)",
+        "polyenc(6, 3, 5)",
+        "polydeca(6, 24)",
+        "poly4enc(3, 1)",
+        "snake4enc(3, 1)",
+        "poly4conflict(81985529216486895)",
+        "poly8snake(11, 5)",
+        "polyhyp_x(6, 17, 1.4, 1)",
+        "polyhyp_inv(6, polyhyp_x(6, 17, 1.4, 1), polyhyp_y(6, 17, 1.4, 1), 1.4, 1)",
+        "simplex(8, 500)",
+        "prime(10000000)",
+        "graph(sin(x) * cos(2*x), -6.28, 6.28)",
+        "graph(poly(5, floor(abs(x))), -12, 12)",
+        "picture(sin(14*r - 4*th) * cos(8*x*y), 240, 150)",
+        "picture(0.5 + 0.5*sin(10*x), 0.5 + 0.5*cos(10*y), 0.5 + 0.5*sin(12*r), 240, 150)",
+        "sound(sin(2*pi*440*t)*exp(-1.8*t) + 0.35*sin(2*pi*880*t)*exp(-3*t), 1.5)",
+      ];
+      const elChips = document.getElementById("exampleChips");
+      examples.forEach((ex) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.textContent = ex.length > 34 ? ex.slice(0, 31) + "..." : ex;
+        btn.title = ex;
+        btn.addEventListener("click", () => {
+          elExpr.value = ex;
+          runEval(true);
+        });
+        elChips.appendChild(btn);
+      });
+
+      document.getElementById("btnToggleTests").addEventListener("click", () => {
+        document.getElementById("selfTestTable").classList.toggle("open");
+      });
+
+      // Built-in Self-Tests (20 exact math, inverse, poly-numeral & exclusive single-slot media assertions)
+      function runSelfTests() {
+        const cases = [
+          {
+            expr: "(10^50 + 7) * (10^50 - 7)",
+            check: (s) => s.length === 100 && s.startsWith("999999999999") && s.endsWith("9951"),
+          },
+          {
+            expr: "2^1000",
+            check: (s) => s.length === 302 && s.startsWith("107150860718626732") && s.endsWith("205668069376"),
+          },
+          {
+            expr: "sqrt(2)",
+            check: (s) => s.startsWith("1.4142135623730950488016887242096980785696718753769"),
+          },
+          {
+            expr: "tri(10)",
+            expectError: true,
+            check: (s) => s.includes("Unknown function"),
+          },
+          {
+            expr: "triangle(10)",
+            expectError: true,
+            check: (s) => s.includes("Unknown function"),
+          },
+          {
+            expr: "poly(3, 10^30)",
+            check: (s) => s === "500000000000000000000000000000500000000000000000000000000000",
+          },
+          {
+            expr: "poly(5, 100)",
+            check: (s) => s === "14950",
+          },
+          {
+            expr: "poly(6, 100)",
+            check: (s) => s === "19900",
+          },
+          {
+            expr: "polyinv(3, 5050)",
+            check: (s) => s === "100",
+          },
+          {
+            expr: "polyinv(5, 14950)",
+            check: (s) => s === "100",
+          },
+          {
+            expr: "polyinv(6, 120)",
+            check: (s) => s === "8",
+          },
+          {
+            expr: "polydeca(6, polyenc(6, 3, 5)) * 100 + polydecb(6, polyenc(6, 3, 5))",
+            check: (s) => s === "305",
+          },
+          {
+            expr: "polybest(4, 64)",
+            check: (s) => s === "18",
+          },
+          {
+            expr: "polyhyp_sides(4, 64, 1.5)",
+            check: (s) => s === "27",
+          },
+          {
+            expr: "polyhyp_inv(6, polyhyp_x(6, 17, 1.4, 1), polyhyp_y(6, 17, 1.4, 1), 1.4, 1)",
+            check: (s) => s === "17",
+          },
+          {
+            expr: "simplex(8, 500)",
+            check: (s) => s === "102432860235795375",
+          },
+          {
+            expr: "prime(10000000000000000)",
+            check: (s) => s === "394906913798505247",
+          },
+          {
+            expr: "prime(1000) * poly(3, 100) + 10!",
+            check: (s) => s === "43619750",
+          },
+          {
+            expr: "graph(sin(x), -3.14, 3.14)",
+            check: () => activeMediaMode === "graph"
+              && !document.getElementById("mediaGraphBar").hidden
+              && document.getElementById("mediaPictureBar").hidden
+              && document.getElementById("mediaSoundBar").hidden,
+          },
+          {
+            expr: "picture(sin(8*r), 160, 100)",
+            check: (s) => s === "16000" && activeMediaMode === "picture"
+              && document.getElementById("mediaGraphBar").hidden
+              && !document.getElementById("mediaPictureBar").hidden
+              && document.getElementById("mediaSoundBar").hidden,
+          },
+          {
+            expr: "sound(sin(2*pi*440*t), 0.25, 16000)",
+            check: (s) => s === "4000" && activeMediaMode === "sound"
+              && document.getElementById("mediaGraphBar").hidden
+              && document.getElementById("mediaPictureBar").hidden
+              && !document.getElementById("mediaSoundBar").hidden,
+          },
+        ];
+
+        let passed = 0;
+        const rows = [];
+        for (const c of cases) {
+          let got = "", ok = false;
+          try {
+            got = decToString(evaluateBigExpr(c.expr, decFromInt(0), 50).value);
+            if (!c.expectError) ok = c.check(got);
+          } catch (e) {
+            got = `ERR:${e.message}`;
+            if (c.expectError) ok = c.check(got);
+          }
+          if (ok) passed++;
+          rows.push(`<tr><td>${c.expr}</td><td>${summarizeBigStr(got)}</td><td class="${ok ? "ok" : "fail"}">${ok ? "PASS" : "FAIL"}</td></tr>`);
+        }
+
+        // Restore idle stage slot after self-test verification so initial stage remains strictly function-gated
+        setActiveMediaMode("none");
+
+        const badge = document.getElementById("selfTestStatus");
+        badge.textContent = passed === cases.length
+          ? `ALL ${passed} TESTS PASSED`
+          : `FAIL ${passed}/${cases.length}`;
+        badge.className = passed === cases.length ? "badge" : "badge warn";
+        document.getElementById("selfTestRows").innerHTML = rows.join("");
+      }
+
+      window.__bigCalcDebug = () => ({ mode: activeMediaMode });
+      setActiveMediaMode("none");
+      runSelfTests();
+      runEval(true);
+    }
+  </script>
+</body>
+</html>

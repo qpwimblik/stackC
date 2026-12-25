@@ -1,0 +1,158 @@
+module "std/hyperbolic";
+// stackC v5.9 Hyperbolic-Euclidean Focal Transition Dimensionality & Geometry Toolkit
+
+export component hyp_conic_r {
+  @budget(mem: 256B, cache: 32B, call: 192B)
+  fn hyp_conic_r(in f_p, in f_e, in f_theta) -> f64 {
+    f_den = 1.0 + max(f_e, 0.0) * cos(f_theta);
+    f_safe = select(abs(f_den) < 1e-6, select(f_den >= 0.0, 1e-6, -1e-6), f_den);
+    return f_p / f_safe;
+  }
+}
+
+export component hyp_sin_k {
+  @budget(mem: 256B, cache: 32B, call: 192B)
+  fn hyp_sin_k(in f_x, in f_k) -> f64 {
+    if abs(f_k) < 1e-5 { return f_x + f_k * (f_x * f_x * f_x) * -0.16666667; }
+    f_a = sqrt(abs(f_k));
+    if f_k < 0.0 { return sinh(clamp(f_a * f_x, -40.0, 40.0)) / f_a; }
+    return sin(f_a * f_x) / f_a;
+  }
+}
+
+export component hyp_cos_k {
+  @budget(mem: 256B, cache: 32B, call: 192B)
+  fn hyp_cos_k(in f_x, in f_k) -> f64 {
+    if abs(f_k) < 1e-5 { return 1.0 - 0.5 * f_k * f_x * f_x; }
+    f_a = sqrt(abs(f_k));
+    if f_k < 0.0 { return cosh(clamp(f_a * f_x, -40.0, 40.0)); }
+    return cos(f_a * f_x);
+  }
+}
+
+export component hyp_poincare_to_lorentz {
+  @budget(mem: 256B, cache: 32B, call: 192B)
+  fn hyp_poincare_to_lorentz(in p_u) -> vec3 {
+    f_u2 = min(dot(p_u, p_u), 0.999999);
+    f_inv = 1.0 / max(1.0 - f_u2, 1e-6);
+    return vec3(2.0 * p_u.x * f_inv, 2.0 * p_u.y * f_inv, (1.0 + f_u2) * f_inv);
+  }
+}
+
+export component hyp_lorentz_to_poincare {
+  @budget(mem: 256B, cache: 32B, call: 192B)
+  fn hyp_lorentz_to_poincare(in w_yt) -> vec2 {
+    f_den = max(1.0 + w_yt.z, 1e-6);
+    return vec2(w_yt.x / f_den, w_yt.y / f_den);
+  }
+}
+
+export component hyp_euclid_to_ball {
+  @budget(mem: 256B, cache: 64B, call: 192B)
+  fn hyp_euclid_to_ball(in p_x, in f_k, in f_focus) -> vec2 {
+    f_f = max(abs(f_focus), 1e-6);
+    if abs(f_k) < 1e-5 { return p_x * (0.5 / f_f); }
+    f_r = length(p_x);
+    if f_r <= 1e-9 { return p_x * (0.5 / f_f); }
+    f_s = f_r / (2.0 * f_f);
+    f_a = sqrt(abs(f_k));
+    if f_k < 0.0 {
+      return p_x * (tanh(f_a * f_s) / (f_a * f_r));
+    }
+    return p_x * (tan(min(f_a * f_s, 1.45)) / (f_a * f_r));
+  }
+}
+
+export component hyp_ball_to_euclid {
+  @budget(mem: 256B, cache: 64B, call: 192B)
+  fn hyp_ball_to_euclid(in p_u, in f_k, in f_focus) -> vec2 {
+    f_f = max(abs(f_focus), 1e-6);
+    if abs(f_k) < 1e-5 { return p_u * (2.0 * f_f); }
+    f_w = length(p_u);
+    if f_w <= 1e-9 { return p_u * (2.0 * f_f); }
+    f_a = sqrt(abs(f_k));
+    if f_k < 0.0 {
+      return p_u * (((2.0 * f_f / f_a) * atanh(clamp(f_a * f_w, 0.0, 0.999999))) / f_w);
+    }
+    return p_u * (((2.0 * f_f / f_a) * atan2(f_a * f_w, 1.0)) / f_w);
+  }
+}
+
+export component hyp_mobius_add {
+  @budget(mem: 384B, cache: 64B, call: 192B)
+  fn hyp_mobius_add(in p_u, in p_v, in f_c) -> vec2 {
+    f_cc = max(f_c, 0.0);
+    f_uv = dot(p_u, p_v);
+    f_u2 = dot(p_u, p_u);
+    f_v2 = dot(p_v, p_v);
+    f_den = max(1.0 + 2.0 * f_cc * f_uv + f_cc * f_cc * f_u2 * f_v2, 1e-9);
+    f_cu = 1.0 + 2.0 * f_cc * f_uv + f_cc * f_v2;
+    f_cv = 1.0 - f_cc * f_u2;
+    return (p_u * f_cu + p_v * f_cv) / f_den;
+  }
+}
+
+export component hyp_dist_ball {
+  @budget(mem: 384B, cache: 64B, call: 256B)
+  fn hyp_dist_ball(in p_u, in p_v, in f_c) -> f64 {
+    f_cc = max(f_c, 0.0);
+    if f_cc < 1e-9 { return distance(p_u, p_v); }
+    f_sc = sqrt(f_cc);
+    p_d = hyp_mobius_add(in -p_u, in p_v, in f_cc);
+    return (2.0 / f_sc) * atanh(clamp(f_sc * length(p_d), 0.0, 0.999999));
+  }
+}
+
+export component hyp_confocal_xy {
+  @budget(mem: 256B, cache: 32B, call: 192B)
+  fn hyp_confocal_xy(in f_c, in f_mu, in f_nu) -> vec2 {
+    f_mc = clamp(f_mu, -20.0, 20.0);
+    return vec2(f_c * cosh(f_mc) * cos(f_nu), f_c * sinh(f_mc) * sin(f_nu));
+  }
+}
+
+export component hyp_focal_depth {
+  @budget(mem: 192B, cache: 32B, call: 192B)
+  fn hyp_focal_depth(in f_z, in f_focus) -> f64 {
+    return asinh(f_z / max(abs(f_focus), 1e-6));
+  }
+}
+
+export component hyp_focal_ray {
+  @budget(mem: 256B, cache: 64B, call: 192B)
+  fn hyp_focal_ray(in p_uv, in f_fov_deg, in f_k) -> vec3 {
+    f_sc = tan(f_fov_deg * 0.008726646259971648);
+    p_q = p_uv * f_sc;
+    f_r = length(p_q);
+    f_warp = 1.0;
+    if f_r > 1e-7 && abs(f_k) > 1e-5 {
+      f_ang = f_r * sqrt(abs(f_k));
+      if f_k < 0.0 {
+        f_ang_c = min(f_ang, 12.0);
+        f_warp = sinh(f_ang_c) / f_ang_c;
+      } else {
+        f_ang_s = min(f_ang, 1.55);
+        f_warp = sin(f_ang_s) / max(f_ang_s, 1e-7);
+      }
+    }
+    return normalize(vec3(p_q.x * f_warp, p_q.y * f_warp, -1.0));
+  }
+}
+
+export component hyp_orbit_universal_r {
+  @budget(mem: 256B, cache: 32B, call: 192B)
+  fn hyp_orbit_universal_r(in f_p, in f_e, in f_mu, in f_theta) -> f64 {
+    f_r = hyp_conic_r(in f_p, in f_e, in f_theta);
+    return sqrt(max(f_mu / max(f_p, 1e-9), 0.0)) * f_r;
+  }
+}
+
+export component hyp_sd_poincare_tile {
+  @budget(mem: 256B, cache: 32B, call: 192B)
+  fn hyp_sd_poincare_tile(in p_u, in f_r_center) -> f64 {
+    f_rc = max(abs(f_r_center), 1.0001);
+    f_ri = sqrt(max(f_rc * f_rc - 1.0, 1e-6));
+    p_c = vec2(f_rc, 0.0);
+    return abs(length(p_u - p_c) - f_ri);
+  }
+}

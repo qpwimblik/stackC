@@ -1,0 +1,10 @@
+# sc_top_runs_deep_calc 8-Brain AlphaZero Co-Evolution Report
+DCBR1|brains=8x16.0MiB(129.1MiB)|cycles=132690|infer_o1=162.3us|train=13677sps|work_play=96+64|evolved=350821|gens=350821|elo=2006.4|conv_loss=1.355|now=[brain_optimization,brain_bug_hunter]|trit64=0109000840000048:00000c06bb140222
+BRAIN|role=eccentricity_creativity|work=brain_eccentricity|gen=67351|elo=2364.1|w_loss=0.6179|conv=conv_eccentricity|steps=132690|plast=1.44|c_loss=0.8165|win_rate=0.50|wins=67351/2123040|slots=256
+BRAIN|role=optimization_missions|work=brain_optimization|gen=82684|elo=1771.5|w_loss=1.3307|conv=conv_optimization|steps=132690|plast=1.44|c_loss=1.3941|win_rate=0.25|wins=82684/2123040|slots=443
+BRAIN|role=bug_hunting_fixes|work=brain_bug_hunter|gen=105690|elo=2222.5|w_loss=1.5439|conv=conv_bug_hunter|steps=132690|plast=1.44|c_loss=1.6722|win_rate=0.44|wins=105690/2123040|slots=492
+BRAIN|role=cooperative_strategy|work=brain_coordinator|gen=95096|elo=1667.5|w_loss=1.4427|conv=conv_coordinator|steps=132690|plast=1.44|c_loss=1.5390|win_rate=0.12|wins=95096/2123040|slots=256
+DIR|role=brain_eccentricity|action=advance_creative_stage|conf=1.000|val=0.704|dsl=U:campaign(step=3)|rationale=puct_v=0.70/work_elo=2364/gen=67351/health=96/bugs=3(0CH)
+DIR|role=brain_optimization|action=advance_opt_missions_burst|conf=0.688|val=0.683|dsl=U:results(step=4)|rationale=puct_v=0.68/work_elo=1772/gen=82684/health=96/bugs=3(0CH)
+DIR|role=brain_bug_hunter|action=full_codebase_bug_sweep|conf=0.750|val=0.687|dsl=U:deep(bug_hunt)|rationale=puct_v=0.69/work_elo=2222/gen=105690/health=96/bugs=3(0CH)
+DIR|role=brain_coordinator|action=synergy_creativity_and_opt|conf=0.500|val=0.674|dsl=U:campaign(step=2);; U:results(step=2)|rationale=puct_v=0.67/work_elo=1667/gen=95096/health=96/bugs=3(0CH)

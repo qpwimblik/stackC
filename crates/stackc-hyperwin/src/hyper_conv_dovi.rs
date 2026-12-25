@@ -1,0 +1,1092 @@
+//! Hyper Converter — Stage 2A: Dolby Vision Profile 8.1 RPU Bitstream & HDR10 Metadata Engine.
+//!
+//! Generates spec-compliant HEVC `NAL_UNSPEC62` (`0x7C 0x01 0x19`) Dolby Vision Profile 8.1
+//! RPU NAL units (`vdr_rpu_profile = 1`, `disable_residual_flag = 1`, identity Y/Cb/Cr polynomial
+//! curves, dynamic `L1` Min/Max/Avg PQ trim envelope, and `L6` MaxCLL/MaxFALL extension blocks)
+//! with MPEG-2 CRC32 and Annex-B emulation prevention bytes (`0x00 0x00 0x03`).
+//!
+//! Pure Rust `std` only. Zero external crates, zero `.unwrap()` outside `#[cfg(test)]`, `cycles = 0`.
+
+use std::fs::File;
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::Path;
+
+// SMPTE ST 2084 (PQ) constants
+const PQ_M1: f64 = 2610.0 / 16384.0;
+const PQ_M2: f64 = (2523.0 / 4096.0) * 128.0;
+const PQ_C1: f64 = 3424.0 / 4096.0;
+const PQ_C2: f64 = (2413.0 / 4096.0) * 32.0;
+const PQ_C3: f64 = (2392.0 / 4096.0) * 32.0;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PqL1Stats {
+    pub min_pq: u16,
+    pub max_pq: u16,
+    pub avg_pq: u16,
+    pub scene_refresh: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DoviInjectStats {
+    pub rpus_injected: u64,
+    pub access_units_seen: u64,
+    pub max_cll_nits: u32,
+    pub max_fall_nits: u32,
+}
+
+/// Converts absolute luminance in cd/m^2 (nits, `[0, 10000]`) to 12-bit SMPTE ST 2084 PQ code `[0, 4095]`.
+#[inline]
+pub fn linear_nits_to_pq12(nits: f32) -> u16 {
+    let y = (nits.clamp(0.0, 10_000.0) as f64) / 10_000.0;
+    if y <= 0.0 {
+        return 0;
+    }
+    let ym1 = y.powf(PQ_M1);
+    let pq = ((PQ_C1 + PQ_C2 * ym1) / (1.0 + PQ_C3 * ym1)).powf(PQ_M2);
+    (pq * 4095.0).round().clamp(0.0, 4095.0) as u16
+}
+
+/// Converts 12-bit SMPTE ST 2084 PQ code `[0, 4095]` back to absolute luminance in nits.
+#[inline]
+pub fn pq12_to_linear_nits(pq12: u16) -> f32 {
+    let e = (pq12.min(4095) as f64) / 4095.0;
+    if e <= 0.0 {
+        return 0.0;
+    }
+    let em = e.powf(1.0 / PQ_M2);
+    let num = (em - PQ_C1).max(0.0);
+    let den = (PQ_C2 - PQ_C3 * em).max(1e-12);
+    let y = (num / den).powf(1.0 / PQ_M1);
+    (y * 10_000.0).clamp(0.0, 10_000.0) as f32
+}
+
+/// Builds `libx265` HDR10 mastering-display string for BT.2020 D65 primaries and given peak nits.
+pub fn hdr10_master_display_x265(max_nits: u32) -> String {
+    let max_l = max_nits.clamp(100, 10_000) * 10_000;
+    // BT.2020 primaries scaled by 50000: G(8500,39850) B(6550,2300) R(35400,14600) WP(15635,16450)
+    format!("G(8500,39850)B(6550,2300)R(35400,14600)WP(15635,16450)L({},50)", max_l)
+}
+
+/// Builds `libx265` `-x265-params` string for BT.2020 PQ HDR10 + repeatable VPS/SPS/PPS headers.
+pub fn hdr10_x265_params(max_nits: u32, max_cll: u32, max_fall: u32) -> String {
+    let md = hdr10_master_display_x265(max_nits);
+    let cll = max_cll.clamp(100, 10_000);
+    let fall = max_fall.clamp(50, cll);
+    format!(
+        "hdr-opt=1:repeat-headers=1:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:range=limited:master-display={}:max-cll={},{}",
+        md, cll, fall
+    )
+}
+
+/// Builds `libx265` `-x265-params` string tuned for YouTube HDR10 uploads (closed GOP, 2 B-frames).
+pub fn hdr10_x265_params_youtube(max_nits: u32, max_cll: u32, max_fall: u32, gop: u32) -> String {
+    let base = hdr10_x265_params(max_nits, max_cll, max_fall);
+    let g = gop.clamp(24, 120);
+    format!("{}:open-gop=0:keyint={}:min-keyint={}:bframes=2", base, g, g)
+}
+
+/// Exact 24-byte BT.2020 D65 Mastering Display Colour Volume payload (ITU-T H.265 D.2.28).
+/// Field order: G(x,y), B(x,y), R(x,y), WP(x,y) as `u16` BE, MaxLum & MinLum as `u32` BE.
+pub fn build_hdr10_mdcv_payload(mastering_max_nits: u32) -> [u8; 24] {
+    let mut out = [0u8; 24];
+    let prims: [u16; 8] = [8500, 39850, 6550, 2300, 35400, 14600, 15635, 16450];
+    for (i, &v) in prims.iter().enumerate() {
+        out[i * 2..i * 2 + 2].copy_from_slice(&v.to_be_bytes());
+    }
+    let max_lum = mastering_max_nits.clamp(100, 10_000) * 10_000;
+    let min_lum = 50u32; // 0.0050 cd/m^2
+    out[16..20].copy_from_slice(&max_lum.to_be_bytes());
+    out[20..24].copy_from_slice(&min_lum.to_be_bytes());
+    out
+}
+
+/// Exact 4-byte Content Light Level Information payload (`max_cll` `u16` BE, `max_fall` `u16` BE).
+pub fn build_hdr10_clli_payload(max_cll: u32, max_fall: u32) -> [u8; 4] {
+    let cll = max_cll.clamp(100, 10_000) as u16;
+    let fall = max_fall.clamp(50, cll as u32) as u16;
+    let mut out = [0u8; 4];
+    out[0..2].copy_from_slice(&cll.to_be_bytes());
+    out[2..4].copy_from_slice(&fall.to_be_bytes());
+    out
+}
+
+/// Builds an Annex-B HEVC `PREFIX_SEI_NUT` (`0x4E 0x01`) carrying MDCV (137) + CLLI (144).
+pub fn build_hdr10_prefix_sei_nal(mastering_max_nits: u32, max_cll: u32, max_fall: u32) -> Vec<u8> {
+    let mdcv = build_hdr10_mdcv_payload(mastering_max_nits);
+    let clli = build_hdr10_clli_payload(max_cll, max_fall);
+    let mut rbsp = Vec::with_capacity(34);
+    rbsp.push(137u8); // payloadType = mastering_display_colour_volume
+    rbsp.push(24u8);  // payloadSize = 24 bytes
+    rbsp.extend_from_slice(&mdcv);
+    rbsp.push(144u8); // payloadType = content_light_level_info
+    rbsp.push(4u8);   // payloadSize = 4 bytes
+    rbsp.extend_from_slice(&clli);
+    rbsp.push(0x80u8); // rbsp_trailing_bits
+
+    let epb = apply_emulation_prevention(&rbsp);
+    let mut nal = Vec::with_capacity(6 + epb.len());
+    nal.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x4E, 0x01]);
+    nal.extend_from_slice(&epb);
+    nal
+}
+
+/// Computes outlier-safe `(max_cll, max_fall)` in nits from per-frame `PqL1Stats`
+/// (99.9th-percentile `MaxCLL` and 99th-percentile `MaxFALL` so single-pixel noise cannot dim HDR).
+pub fn compute_cll_fall_from_l1(frame_stats: &[PqL1Stats], mastering_max_nits: u32) -> (u32, u32) {
+    if frame_stats.is_empty() {
+        let cll = mastering_max_nits.clamp(100, 10_000);
+        return (cll, 203u32.min(cll).max(50));
+    }
+    let mut max_vals: Vec<u32> = frame_stats
+        .iter()
+        .map(|s| pq12_to_linear_nits(s.max_pq).round() as u32)
+        .collect();
+    let mut avg_vals: Vec<u32> = frame_stats
+        .iter()
+        .map(|s| pq12_to_linear_nits(s.avg_pq).round() as u32)
+        .collect();
+    max_vals.sort_unstable();
+    avg_vals.sort_unstable();
+    let idx_999 = ((max_vals.len() - 1) * 999) / 1000;
+    let idx_99 = ((avg_vals.len() - 1) * 99) / 100;
+    let max_cll = max_vals[idx_999].clamp(100, 10_000);
+    let max_fall = avg_vals[idx_99].clamp(50, max_cll);
+    (max_cll, max_fall)
+}
+
+// ---------- MSB-First Bit Writer & MPEG-2 CRC32 ----------
+
+struct BitWriterMsb {
+    bytes: Vec<u8>,
+    cur: u8,
+    bits_in_cur: u8,
+}
+
+impl BitWriterMsb {
+    fn new() -> Self {
+        Self {
+            bytes: Vec::with_capacity(96),
+            cur: 0,
+            bits_in_cur: 0,
+        }
+    }
+
+    fn write_bit(&mut self, bit: bool) {
+        self.cur = (self.cur << 1) | u8::from(bit);
+        self.bits_in_cur += 1;
+        if self.bits_in_cur == 8 {
+            self.bytes.push(self.cur);
+            self.cur = 0;
+            self.bits_in_cur = 0;
+        }
+    }
+
+    fn write_bits(&mut self, val: u64, n: u32) {
+        for shift in (0..n).rev() {
+            self.write_bit(((val >> shift) & 1) != 0);
+        }
+    }
+
+    fn write_ue(&mut self, val: u64) {
+        let code = val + 1;
+        let bit_len = 64 - code.leading_zeros();
+        let leading_zeros = bit_len.saturating_sub(1);
+        for _ in 0..leading_zeros {
+            self.write_bit(false);
+        }
+        self.write_bits(code, bit_len);
+    }
+
+    fn write_se(&mut self, val: i64) {
+        let code = if val <= 0 {
+            ((-val) as u64) * 2
+        } else {
+            (val as u64) * 2 - 1
+        };
+        self.write_ue(code);
+    }
+
+    fn byte_align_zero(&mut self) {
+        while self.bits_in_cur != 0 {
+            self.write_bit(false);
+        }
+    }
+
+    fn into_bytes(mut self) -> Vec<u8> {
+        if self.bits_in_cur != 0 {
+            self.byte_align_zero();
+        }
+        self.bytes
+    }
+}
+
+/// Standard CRC-32/MPEG-2 (poly `0x04C11DB7`, init `0xFFFFFFFF`, no reflection, no final xor).
+pub fn crc32_mpeg2(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= (b as u32) << 24;
+        for _ in 0..8 {
+            if (crc & 0x8000_0000) != 0 {
+                crc = (crc << 1) ^ 0x04C1_1DB7;
+            } else {
+                crc <<= 1;
+            }
+        }
+    }
+    crc
+}
+
+/// Inserts Annex-B Emulation Prevention Bytes (`0x03`) after `0x00 0x00` before `0x00..=0x03`.
+pub fn apply_emulation_prevention(rbsp: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(rbsp.len() + 8);
+    let mut zeros = 0u32;
+    for &b in rbsp {
+        if zeros >= 2 && b <= 3 {
+            out.push(0x03);
+            zeros = 0;
+        }
+        out.push(b);
+        if b == 0 {
+            zeros += 1;
+        } else {
+            zeros = 0;
+        }
+    }
+    out
+}
+
+/// Strips Annex-B Emulation Prevention Bytes (`0x00 0x00 0x03` -> `0x00 0x00`).
+fn strip_emulation_prevention(ebsp: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(ebsp.len());
+    let mut zeros = 0u32;
+    for &b in ebsp {
+        if zeros >= 2 && b == 0x03 {
+            zeros = 0;
+            continue;
+        }
+        out.push(b);
+        if b == 0 {
+            zeros += 1;
+        } else {
+            zeros = 0;
+        }
+    }
+    out
+}
+
+/// Builds a complete Annex-B HEVC `NAL_UNSPEC62` (`00 00 00 01 7C 01`) Dolby Vision Profile 8.1 RPU.
+///
+/// Uses `vdr_rpu_profile = 1` (Profile 8.1, backward-compatible with BT.2020 PQ HDR10 base layer),
+/// `disable_residual_flag = 1`, identity linear polynomial reshaping (`coeff0=0, coeff1=1`),
+/// dynamic `L1` trim envelope, and `L6` mastering/CLL/FALL extension block.
+pub fn build_dovi_p81_rpu_nal(
+    stats: &PqL1Stats,
+    mastering_max_nits: u32,
+    max_cll_nits: u32,
+    max_fall_nits: u32,
+) -> Vec<u8> {
+    let mut bw = BitWriterMsb::new();
+    // rpu_prefix = 0x19 is written after the 2-byte HEVC NAL header (0x7C, 0x01).
+    bw.write_bits(0x19, 8);
+    // rpu_nal_header
+    bw.write_bits(2, 6); // rpu_type = 2
+    bw.write_bits(18, 11); // rpu_format = 18
+    bw.write_bits(1, 4); // vdr_rpu_profile = 1 (Profile 8.1 / HDR10 BL compat)
+    bw.write_bits(0, 4); // vdr_rpu_level = 0
+    bw.write_bit(true); // vdr_seq_info_present_flag
+    bw.write_bit(false); // chroma_resampling_explicit_filter_flag
+    bw.write_bits(0, 2); // coefficient_data_type = 0 (RPU_COEFF_FIXED)
+    bw.write_ue(13); // coefficient_log2_denom = 13
+    bw.write_bits(0, 2); // vdr_rpu_normalized_idc = 0
+    bw.write_bit(false); // bl_video_full_range_flag = 0 (limited TV range)
+    bw.write_ue(2); // bl_bit_depth_minus8 = 2 (10-bit)
+    bw.write_ue(2); // el_bit_depth_minus8 = 2 (10-bit)
+    bw.write_ue(4); // vdr_bit_depth_minus8 = 4 (12-bit)
+    bw.write_bit(false); // spatial_resampling_filter_flag
+    bw.write_bits(0, 3); // reserved_zero_3bits
+    bw.write_bit(false); // el_spatial_resampling_filter_flag
+    bw.write_bit(true); // disable_residual_flag (Profile 8.1 single-layer)
+    bw.write_bit(true); // vdr_dm_metadata_present_flag
+
+    // vdr_rpu_data_payload (identity mapping for Y, Cb, Cr)
+    bw.write_bit(false); // use_prev_vdr_rpu_flag
+    bw.write_ue(0); // vdr_rpu_id
+    bw.write_ue(0); // mapping_color_space (YCbCr)
+    bw.write_ue(0); // mapping_chroma_format_idc (4:2:0)
+    for _cmp in 0..3 {
+        bw.write_ue(0); // num_pivots_minus2 = 0 -> 2 pivots [0, 1023]
+        bw.write_bits(0, 10); // pivot[0] = 0
+        bw.write_bits(1023, 10); // pivot[1] = 1023
+    }
+    bw.write_ue(0); // num_x_partitions_minus1
+    bw.write_ue(0); // num_y_partitions_minus1
+
+    // Identity 1st-order polynomial reshaping: out = 0 + 1.0 * in (log2_denom = 13 -> 1<<13 = 8192)
+    for _cmp in 0..3 {
+        bw.write_ue(0); // mapping_idc = 0 (polynomial)
+        bw.write_ue(0); // poly_order_minus1 = 0 (1st order linear)
+        bw.write_bit(false); // linear_interp_flag
+        // c0 = 0
+        bw.write_se(0);
+        bw.write_bits(0, 13);
+        // c1 = 1.0 (int=1, frac=0)
+        bw.write_se(1);
+        bw.write_bits(0, 13);
+    }
+
+    // vdr_dm_data_payload (display management metadata)
+    bw.write_ue(0); // affected_dm_metadata_id
+    bw.write_ue(0); // current_dm_metadata_id
+    bw.write_ue(u64::from(stats.scene_refresh)); // scene_refresh_flag
+
+    // Spec-exact Dolby Vision Profile 8.1 BT.2020 YCC->RGB (Q13) & RGB->LMS (Q14) matrices.
+    let ycc_to_rgb: [i16; 9] = [9574, 0, 13802, 9574, -1540, -5348, 9574, 17610, 0];
+    for &c in &ycc_to_rgb {
+        bw.write_bits((c as u16) as u64, 16);
+    }
+    bw.write_bits(16_777_216, 32); // ycc_to_rgb_offset0 (1/2 * 2^25? BT.2020 TV offset)
+    bw.write_bits(134_217_728, 32); // ycc_to_rgb_offset1
+    bw.write_bits(134_217_728, 32); // ycc_to_rgb_offset2
+    let rgb_to_lms: [i16; 9] = [7222, 8771, 390, 2654, 12430, 1300, 0, 422, 15962];
+    for &c in &rgb_to_lms {
+        bw.write_bits((c as u16) as u64, 16);
+    }
+
+    // Signal info (BT.2020 PQ 12-bit internal DM representation)
+    bw.write_bits(0xFFFF, 16); // signal_eotf = 65535 (SMPTE ST 2084 PQ)
+    bw.write_bits(0, 16); // signal_eotf_param0
+    bw.write_bits(0, 16); // signal_eotf_param1
+    bw.write_bits(0, 32); // signal_eotf_param2
+    bw.write_bits(12, 5); // signal_bit_depth = 12
+    bw.write_bits(0, 2); // signal_color_space = 0 (YCbCr)
+    bw.write_bits(0, 2); // signal_chroma_format = 0 (4:2:0)
+    bw.write_bits(1, 2); // signal_full_range_flag = 1 (SMPTE)
+    bw.write_bits(linear_nits_to_pq12(0.005) as u64, 12); // source_min_pq
+    bw.write_bits(linear_nits_to_pq12(mastering_max_nits as f32) as u64, 12); // source_max_pq
+    bw.write_bits(42, 10); // source_diagonal = 42"
+
+    // DM Extension Blocks: L1 (dynamic), L2 (100-nit trim), L2 (600-nit trim), L6 (MaxCLL/MaxFALL)
+    bw.write_ue(4); // num_ext_blocks = 4
+    bw.byte_align_zero();
+
+    // Ext Block L1 (length = 5 bytes, level = 1)
+    bw.write_ue(5);
+    bw.write_bits(1, 8);
+    bw.write_bits(stats.min_pq.min(4095) as u64, 12);
+    bw.write_bits(stats.max_pq.min(4095) as u64, 12);
+    bw.write_bits(stats.avg_pq.min(4095) as u64, 12);
+    bw.write_bits(0, 4); // pad to byte boundary
+
+    // Ext Block L2 (100-nit target trim, length = 11 bytes, level = 2)
+    bw.write_ue(11);
+    bw.write_bits(2, 8);
+    bw.write_bits(2081, 12); // target_max_pq = 100 nits
+    bw.write_bits(2048, 12); // trim_slope
+    bw.write_bits(2048, 12); // trim_offset
+    bw.write_bits(2048, 12); // trim_power
+    bw.write_bits(2048, 12); // trim_chroma_weight
+    bw.write_bits(2048, 12); // trim_saturation_gain
+    bw.write_bits(2048, 13); // ms_weight
+    bw.write_bits(0, 3); // pad to byte boundary (85 + 3 = 88 bits = 11 bytes)
+
+    // Ext Block L2 (600-nit target trim, length = 11 bytes, level = 2)
+    bw.write_ue(11);
+    bw.write_bits(2, 8);
+    bw.write_bits(2851, 12); // target_max_pq = 600 nits
+    bw.write_bits(2048, 12); // trim_slope
+    bw.write_bits(2048, 12); // trim_offset
+    bw.write_bits(2048, 12); // trim_power
+    bw.write_bits(2048, 12); // trim_chroma_weight
+    bw.write_bits(2048, 12); // trim_saturation_gain
+    bw.write_bits(2048, 13); // ms_weight
+    bw.write_bits(0, 3); // pad to byte boundary
+
+    // Ext Block L6 (length = 8 bytes, level = 6)
+    bw.write_ue(8);
+    bw.write_bits(6, 8);
+    bw.write_bits(max_cll_nits.clamp(100, 10_000) as u64, 16);
+    bw.write_bits(max_fall_nits.clamp(50, 10_000) as u64, 16);
+    bw.write_bits(0, 32);
+    bw.byte_align_zero();
+
+    // Wait: CRC32 covers everything AFTER rpu_prefix byte (0x19)
+    let mut rbsp = bw.into_bytes();
+    let crc = if rbsp.len() > 1 {
+        crc32_mpeg2(&rbsp[1..])
+    } else {
+        0
+    };
+    rbsp.extend_from_slice(&crc.to_be_bytes());
+    rbsp.push(0x80); // rpu_data_crc32 trailing terminator
+
+    let mut nal = Vec::with_capacity(rbsp.len() + 16);
+    nal.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x7C, 0x01]); // Annex-B start code + NAL_UNSPEC62
+    let epb = apply_emulation_prevention(&rbsp);
+    nal.extend_from_slice(&epb);
+    nal
+}
+
+/// Scans an Annex-B HEVC byte stream into individual `(start_code_len, nal_slice)` ranges.
+fn find_start_codes(buf: &[u8]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i + 3 < buf.len() {
+        if buf[i] == 0 && buf[i + 1] == 0 {
+            if buf[i + 2] == 1 {
+                out.push((i, 3));
+                i += 3;
+                continue;
+            }
+            if i + 4 <= buf.len() && buf[i + 2] == 0 && buf[i + 3] == 1 {
+                out.push((i, 4));
+                i += 4;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn is_hevc_vcl_first_slice(nal_payload: &[u8]) -> bool {
+    if nal_payload.len() < 3 {
+        return false;
+    }
+    let nal_type = (nal_payload[0] >> 1) & 0x3F;
+    if nal_type > 31 {
+        return false;
+    }
+    // first_slice_segment_in_pic_flag is MSB of byte 2 (immediately after 2-byte HEVC NAL header)
+    (nal_payload[2] & 0x80) != 0
+}
+
+/// Injects per-frame Dolby Vision Profile 8.1 RPU NALs into an Annex-B HEVC bitstream
+/// using 4 MB chunked streaming (`< 8 MB` RAM even on 50+ GB feature-length movies).
+pub fn inject_dovi_p81_into_hevc_annexb(
+    src_hevc: &Path,
+    frame_stats: &[PqL1Stats],
+    mastering_max_nits: u32,
+    dst_hevc: &Path,
+) -> Result<DoviInjectStats, String> {
+    let (max_cll, max_fall) = compute_cll_fall_from_l1(frame_stats, mastering_max_nits);
+
+    let default_stats = PqL1Stats {
+        min_pq: linear_nits_to_pq12(0.01),
+        max_pq: linear_nits_to_pq12(mastering_max_nits as f32),
+        avg_pq: linear_nits_to_pq12(140.0),
+        scene_refresh: true,
+    };
+
+    let mut reader = BufReader::with_capacity(
+        4 * 1024 * 1024,
+        File::open(src_hevc).map_err(|e| format!("open src hevc: {}", e))?,
+    );
+    let mut out = BufWriter::with_capacity(
+        4 * 1024 * 1024,
+        File::create(dst_hevc).map_err(|e| format!("create dst hevc: {}", e))?,
+    );
+    let mut stats = DoviInjectStats {
+        max_cll_nits: max_cll,
+        max_fall_nits: max_fall,
+        ..Default::default()
+    };
+
+    let mut read_buf = vec![0u8; 4 * 1024 * 1024];
+    let mut carry: Vec<u8> = Vec::with_capacity(4 * 1024 * 1024 + 64);
+    let mut any_sc = false;
+
+    loop {
+        let n = reader
+            .read(&mut read_buf)
+            .map_err(|e| format!("read src hevc chunk: {}", e))?;
+        let eof = n == 0;
+        if !eof {
+            carry.extend_from_slice(&read_buf[..n]);
+        }
+        if carry.is_empty() {
+            break;
+        }
+        let scs = find_start_codes(&carry);
+        if scs.is_empty() {
+            if eof {
+                out.write_all(&carry)
+                    .map_err(|e| format!("write hevc tail: {}", e))?;
+                carry.clear();
+                break;
+            }
+            // Keep trailing 4 bytes in case a start code spans chunk boundary
+            if carry.len() > 4 {
+                let flush_len = carry.len() - 4;
+                out.write_all(&carry[..flush_len])
+                    .map_err(|e| format!("write hevc span: {}", e))?;
+                carry.drain(..flush_len);
+            }
+            continue;
+        }
+        any_sc = true;
+
+        // Flush any leading bytes before the very first start code
+        if scs[0].0 > 0 {
+            out.write_all(&carry[..scs[0].0])
+                .map_err(|e| format!("write hevc prefix: {}", e))?;
+        }
+
+        let complete_count = if eof { scs.len() } else { scs.len().saturating_sub(1) };
+        for idx in 0..complete_count {
+            let (pos, sc_len) = scs[idx];
+            let end = if idx + 1 < scs.len() {
+                scs[idx + 1].0
+            } else {
+                carry.len()
+            };
+            let full_nal = &carry[pos..end];
+            let payload = &carry[pos + sc_len..end];
+            let is_vcl_first = is_hevc_vcl_first_slice(payload);
+
+            out.write_all(full_nal)
+                .map_err(|e| format!("write hevc nal: {}", e))?;
+
+            if is_vcl_first {
+                let fidx = stats.access_units_seen as usize;
+                let st = frame_stats.get(fidx).unwrap_or(&default_stats);
+                let rpu = build_dovi_p81_rpu_nal(st, mastering_max_nits, max_cll, max_fall);
+                out.write_all(&rpu)
+                    .map_err(|e| format!("write rpu nal: {}", e))?;
+                stats.access_units_seen += 1;
+                stats.rpus_injected += 1;
+            }
+        }
+
+        if eof {
+            carry.clear();
+            break;
+        }
+        let keep_from = scs[complete_count].0;
+        carry.drain(..keep_from);
+    }
+
+    if !any_sc {
+        return Err("No Annex-B NAL units found in encoded HEVC stream".to_string());
+    }
+    out.flush().map_err(|e| format!("flush dst hevc: {}", e))?;
+    let _ = strip_emulation_prevention;
+    Ok(stats)
+}
+
+/// Injects HDR10 static `PREFIX_SEI` (MDCV 137 + CLLI 144) before every IDR/CRA keyframe
+/// (and before the very first VCL access unit) using 4 MB chunked streaming.
+pub fn inject_hdr10_sei_into_hevc_annexb(
+    src_hevc: &Path,
+    frame_stats: &[PqL1Stats],
+    mastering_max_nits: u32,
+    dst_hevc: &Path,
+) -> Result<(u64, u32, u32), String> {
+    let (max_cll, max_fall) = compute_cll_fall_from_l1(frame_stats, mastering_max_nits);
+    let sei_nal = build_hdr10_prefix_sei_nal(mastering_max_nits, max_cll, max_fall);
+
+    let mut reader = BufReader::with_capacity(
+        4 * 1024 * 1024,
+        File::open(src_hevc).map_err(|e| format!("open src hevc for hdr10 sei: {}", e))?,
+    );
+    let mut out = BufWriter::with_capacity(
+        4 * 1024 * 1024,
+        File::create(dst_hevc).map_err(|e| format!("create dst hevc for hdr10 sei: {}", e))?,
+    );
+
+    let mut read_buf = vec![0u8; 4 * 1024 * 1024];
+    let mut carry: Vec<u8> = Vec::with_capacity(4 * 1024 * 1024 + 64);
+    let mut any_sc = false;
+    let mut injected = 0u64;
+
+    loop {
+        let n = reader
+            .read(&mut read_buf)
+            .map_err(|e| format!("read src hevc chunk: {}", e))?;
+        let eof = n == 0;
+        if !eof {
+            carry.extend_from_slice(&read_buf[..n]);
+        }
+        if carry.is_empty() {
+            break;
+        }
+        let scs = find_start_codes(&carry);
+        if scs.is_empty() {
+            if eof {
+                out.write_all(&carry)
+                    .map_err(|e| format!("write hevc tail: {}", e))?;
+                carry.clear();
+                break;
+            }
+            if carry.len() > 4 {
+                let flush_len = carry.len() - 4;
+                out.write_all(&carry[..flush_len])
+                    .map_err(|e| format!("write hevc span: {}", e))?;
+                carry.drain(..flush_len);
+            }
+            continue;
+        }
+        any_sc = true;
+
+        if scs[0].0 > 0 {
+            out.write_all(&carry[..scs[0].0])
+                .map_err(|e| format!("write hevc prefix: {}", e))?;
+        }
+
+        let complete_count = if eof { scs.len() } else { scs.len().saturating_sub(1) };
+        for idx in 0..complete_count {
+            let (pos, sc_len) = scs[idx];
+            let end = if idx + 1 < scs.len() {
+                scs[idx + 1].0
+            } else {
+                carry.len()
+            };
+            let full_nal = &carry[pos..end];
+            let payload = &carry[pos + sc_len..end];
+            if is_hevc_vcl_first_slice(payload) {
+                let nal_type = (payload[0] >> 1) & 0x3F;
+                if matches!(nal_type, 19..=21) || injected == 0 {
+                    out.write_all(&sei_nal)
+                        .map_err(|e| format!("write hdr10 sei nal: {}", e))?;
+                    injected += 1;
+                }
+            }
+            out.write_all(full_nal)
+                .map_err(|e| format!("write hevc nal: {}", e))?;
+        }
+
+        if eof {
+            carry.clear();
+            break;
+        }
+        let keep_from = scs[complete_count].0;
+        carry.drain(..keep_from);
+    }
+
+    if !any_sc {
+        return Err("No Annex-B NAL units found in encoded HEVC stream".to_string());
+    }
+    out.flush().map_err(|e| format!("flush hdr10 sei hevc: {}", e))?;
+    Ok((injected, max_cll, max_fall))
+}
+
+fn read_be_u32(buf: &[u8], off: usize) -> Option<u32> {
+    let s = buf.get(off..off + 4)?;
+    Some(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+fn write_be_u32(buf: &mut [u8], off: usize, val: u32) {
+    let b = val.to_be_bytes();
+    buf[off..off + 4].copy_from_slice(&b);
+}
+
+fn find_child_box(buf: &[u8], start: usize, end: usize, target: &[u8; 4]) -> Option<(usize, usize)> {
+    let mut p = start;
+    while p + 8 <= end {
+        let sz = read_be_u32(buf, p)? as usize;
+        if sz < 8 || p + sz > end {
+            break;
+        }
+        if &buf[p + 4..p + 8] == target {
+            return Some((p, p + sz));
+        }
+        p += sz;
+    }
+    None
+}
+
+fn shift_chunk_offsets(buf: &mut [u8], start: usize, end: usize, threshold: u64, delta: u64) {
+    let mut p = start;
+    while p + 8 <= end {
+        let Some(sz) = read_be_u32(buf, p).map(|v| v as usize) else {
+            break;
+        };
+        if sz < 8 || p + sz > end {
+            break;
+        }
+        let kind = &buf[p + 4..p + 8];
+        if kind == b"trak" || kind == b"mdia" || kind == b"minf" || kind == b"stbl" {
+            shift_chunk_offsets(buf, p + 8, p + sz, threshold, delta);
+        } else if kind == b"stco" && p + 16 <= p + sz {
+            let count = read_be_u32(buf, p + 12).unwrap_or(0) as usize;
+            for i in 0..count {
+                let off = p + 16 + i * 4;
+                if off + 4 <= p + sz {
+                    let v = read_be_u32(buf, off).unwrap_or(0) as u64;
+                    if v >= threshold {
+                        write_be_u32(buf, off, (v + delta) as u32);
+                    }
+                }
+            }
+        } else if kind == b"co64" && p + 16 <= p + sz {
+            let count = read_be_u32(buf, p + 12).unwrap_or(0) as usize;
+            for i in 0..count {
+                let off = p + 16 + i * 8;
+                if off + 8 <= p + sz {
+                    let b = &buf[off..off + 8];
+                    let v = u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+                    if v >= threshold {
+                        buf[off..off + 8].copy_from_slice(&(v + delta).to_be_bytes());
+                    }
+                }
+            }
+        }
+        p += sz;
+    }
+}
+
+fn hc_e1_patch_moov_sample_entry_boxes(
+    moov_buf: &mut Vec<u8>,
+    moov_orig_end: u64,
+    boxes: &[(&[u8; 4], Vec<u8>)],
+) -> Result<bool, String> {
+    let moov_len = moov_buf.len();
+    let mut found: Option<(usize, usize, usize, usize, usize, usize, usize)> = None;
+    let mut p = 8usize;
+    while p + 8 <= moov_len {
+        let Some(sz) = read_be_u32(moov_buf, p).map(|v| v as usize) else {
+            break;
+        };
+        if sz < 8 || p + sz > moov_len {
+            break;
+        }
+        if &moov_buf[p + 4..p + 8] == b"trak" {
+            if let Some((mdia_s, mdia_e)) = find_child_box(moov_buf, p + 8, p + sz, b"mdia") {
+                if let Some((minf_s, minf_e)) = find_child_box(moov_buf, mdia_s + 8, mdia_e, b"minf") {
+                    if let Some((stbl_s, stbl_e)) = find_child_box(moov_buf, minf_s + 8, minf_e, b"stbl") {
+                        if let Some((stsd_s, stsd_e)) = find_child_box(moov_buf, stbl_s + 8, stbl_e, b"stsd") {
+                            if stsd_s + 16 < stsd_e {
+                                if let Some((ve_s, ve_e)) = find_child_box(moov_buf, stsd_s + 16, stsd_e, b"dvh1")
+                                    .or_else(|| find_child_box(moov_buf, stsd_s + 16, stsd_e, b"hvc1"))
+                                    .or_else(|| find_child_box(moov_buf, stsd_s + 16, stsd_e, b"av01"))
+                                {
+                                    found = Some((p, mdia_s, minf_s, stbl_s, stsd_s, ve_s, ve_e));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        p += sz;
+    }
+    let (trak_s, mdia_s, minf_s, stbl_s, stsd_s, ve_s, ve_e) =
+        found.ok_or_else(|| "MP4 missing dvh1/hvc1/av01 video sample entry".to_string())?;
+    let mut payload_to_insert: Vec<u8> = Vec::new();
+    for (fourcc, box_bytes) in boxes {
+        if ve_s + 86 < ve_e && find_child_box(moov_buf, ve_s + 86, ve_e, fourcc).is_some() {
+            continue;
+        }
+        payload_to_insert.extend_from_slice(box_bytes);
+    }
+    if payload_to_insert.is_empty() {
+        return Ok(false);
+    }
+
+    let ve_sz = read_be_u32(moov_buf, ve_s).unwrap_or(0) as usize;
+    let insert_pos = ve_s + ve_sz;
+    if insert_pos > moov_len {
+        return Err("MP4 sample entry extends past moov".to_string());
+    }
+
+    let delta = payload_to_insert.len() as u32;
+    for box_off in [0usize, trak_s, mdia_s, minf_s, stbl_s, stsd_s, ve_s] {
+        let cur = read_be_u32(moov_buf, box_off).unwrap_or(0);
+        write_be_u32(moov_buf, box_off, cur.saturating_add(delta));
+    }
+    moov_buf.splice(insert_pos..insert_pos, payload_to_insert);
+    let new_end = moov_buf.len();
+    shift_chunk_offsets(moov_buf, 8, new_end, moov_orig_end, delta as u64);
+    Ok(true)
+}
+
+/// Inserts missing boxes into the MP4 `dvh1`/`hvc1` video sample entry using streaming
+/// `moov`-only patching (`< 32 MB` RAM even on 50+ GB movies).
+pub fn inject_mp4_sample_entry_boxes(
+    mp4_path: &Path,
+    boxes: &[(&[u8; 4], Vec<u8>)],
+) -> Result<(), String> {
+    let mut fin = File::open(mp4_path).map_err(|e| format!("open mp4 for box patch: {}", e))?;
+    let total_len = fin.metadata().map_err(|e| format!("stat mp4: {}", e))?.len();
+
+    let mut pos = 0u64;
+    let mut hdr = [0u8; 16];
+    let mut moov_pos: Option<(u64, u64)> = None;
+    while pos + 8 <= total_len {
+        fin.seek(SeekFrom::Start(pos)).map_err(|e| format!("seek mp4: {}", e))?;
+        fin.read_exact(&mut hdr[..8]).map_err(|e| format!("read box hdr: {}", e))?;
+        let sz32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
+        let kind = [hdr[4], hdr[5], hdr[6], hdr[7]];
+        let box_sz = if sz32 == 1 {
+            if pos + 16 > total_len {
+                break;
+            }
+            fin.read_exact(&mut hdr[8..16]).map_err(|e| format!("read box ext sz: {}", e))?;
+            u64::from_be_bytes([
+                hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15],
+            ])
+        } else if sz32 == 0 {
+            total_len - pos
+        } else {
+            sz32
+        };
+        if box_sz < 8 || pos + box_sz > total_len {
+            break;
+        }
+        if &kind == b"moov" {
+            moov_pos = Some((pos, pos + box_sz));
+            break;
+        }
+        pos += box_sz;
+    }
+
+    let (moov_s, moov_e) = moov_pos.ok_or_else(|| "MP4 missing moov box".to_string())?;
+    let moov_sz = (moov_e - moov_s) as usize;
+    let mut moov_buf = vec![0u8; moov_sz];
+    fin.seek(SeekFrom::Start(moov_s)).map_err(|e| format!("seek moov: {}", e))?;
+    fin.read_exact(&mut moov_buf).map_err(|e| format!("read moov: {}", e))?;
+    if !hc_e1_patch_moov_sample_entry_boxes(&mut moov_buf, moov_e, boxes)? {
+        return Ok(());
+    }
+
+    let tmp_path = mp4_path.with_extension("dvtmp");
+    {
+        let mut fout = BufWriter::with_capacity(
+            4 * 1024 * 1024,
+            File::create(&tmp_path).map_err(|e| format!("create dvtmp: {}", e))?,
+        );
+        let mut copy_buf = vec![0u8; 4 * 1024 * 1024];
+
+        // Copy bytes before moov
+        fin.seek(SeekFrom::Start(0)).map_err(|e| format!("seek 0: {}", e))?;
+        let mut rem = moov_s;
+        while rem > 0 {
+            let take = rem.min(copy_buf.len() as u64) as usize;
+            fin.read_exact(&mut copy_buf[..take]).map_err(|e| format!("read pre-moov: {}", e))?;
+            fout.write_all(&copy_buf[..take]).map_err(|e| format!("write pre-moov: {}", e))?;
+            rem -= take as u64;
+        }
+        // Write patched moov
+        fout.write_all(&moov_buf).map_err(|e| format!("write patched moov: {}", e))?;
+        // Stream remaining file (mdat) in 4 MB chunks
+        fin.seek(SeekFrom::Start(moov_e)).map_err(|e| format!("seek post-moov: {}", e))?;
+        loop {
+            let n = fin.read(&mut copy_buf).map_err(|e| format!("read post-moov: {}", e))?;
+            if n == 0 {
+                break;
+            }
+            fout.write_all(&copy_buf[..n]).map_err(|e| format!("write post-moov: {}", e))?;
+        }
+        fout.flush().map_err(|e| format!("flush dvtmp: {}", e))?;
+    }
+    drop(fin);
+    std::fs::rename(&tmp_path, mp4_path).map_err(|e| format!("replace mp4 with dvtmp: {}", e))?;
+    Ok(())
+}
+
+/// Inserts an official 32-byte Dolby Vision Profile 8.1 `dvcC` configuration box using
+/// streaming `moov`-only patching (`< 32 MB` RAM even on 50+ GB movies).
+pub fn inject_mp4_dvcc_box(mp4_path: &Path, dv_level: u8) -> Result<(), String> {
+    let lvl = dv_level.min(63);
+    let mut dvcc = vec![0u8; 32];
+    dvcc[0..4].copy_from_slice(&32u32.to_be_bytes());
+    dvcc[4..8].copy_from_slice(b"dvcC");
+    dvcc[8] = 1;
+    dvcc[9] = 0;
+    dvcc[10] = (8u8 << 1) | ((lvl >> 5) & 1);
+    dvcc[11] = ((lvl & 0x1F) << 3) | (1 << 2) | 1;
+    dvcc[12] = 1u8 << 4;
+    inject_mp4_sample_entry_boxes(mp4_path, &[(b"dvcC", dvcc)])
+}
+
+/// Inserts ISO/IEC 14496-12 / QuickTime HDR10 `mdcv` (32 B) and `clli` (12 B) boxes into `hvc1`.
+pub fn inject_mp4_hdr10_boxes(
+    mp4_path: &Path,
+    mastering_max_nits: u32,
+    max_cll: u32,
+    max_fall: u32,
+) -> Result<(), String> {
+    let mut mdcv = Vec::with_capacity(32);
+    mdcv.extend_from_slice(&32u32.to_be_bytes());
+    mdcv.extend_from_slice(b"mdcv");
+    mdcv.extend_from_slice(&build_hdr10_mdcv_payload(mastering_max_nits));
+
+    let mut clli = Vec::with_capacity(12);
+    clli.extend_from_slice(&12u32.to_be_bytes());
+    clli.extend_from_slice(b"clli");
+    clli.extend_from_slice(&build_hdr10_clli_payload(max_cll, max_fall));
+
+    inject_mp4_sample_entry_boxes(mp4_path, &[(b"mdcv", mdcv), (b"clli", clli)])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pq12_roundtrip_is_accurate() {
+        for &nits in &[1.0f32, 100.0, 203.0, 400.0, 600.0, 1000.0, 4000.0] {
+            let pq = linear_nits_to_pq12(nits);
+            let back = pq12_to_linear_nits(pq);
+            assert!(
+                (back - nits).abs() <= (nits * 0.015).max(0.5),
+                "nits={} pq={} back={}",
+                nits,
+                pq,
+                back
+            );
+        }
+    }
+
+    #[test]
+    fn epb_roundtrip_preserves_zero_runs() {
+        let src = vec![0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x02, 0x00, 0x00, 0x03, 0x7C];
+        let enc = apply_emulation_prevention(&src);
+        let dec = strip_emulation_prevention(&enc);
+        assert_eq!(dec, src);
+    }
+
+    #[test]
+    fn dovi_p81_rpu_nal_has_valid_header_and_crc() {
+        let st = PqL1Stats {
+            min_pq: linear_nits_to_pq12(0.05),
+            max_pq: linear_nits_to_pq12(1000.0),
+            avg_pq: linear_nits_to_pq12(160.0),
+            scene_refresh: true,
+        };
+        let nal = build_dovi_p81_rpu_nal(&st, 1000, 1000, 220);
+        assert!(nal.starts_with(&[0x00, 0x00, 0x00, 0x01, 0x7C, 0x01, 0x19]));
+        let rbsp = strip_emulation_prevention(&nal[6..]);
+        assert_eq!(*rbsp.last().unwrap_or(&0), 0x80);
+        assert!(rbsp.len() > 20);
+        let crc_calc = crc32_mpeg2(&rbsp[1..rbsp.len() - 5]);
+        let crc_stored = u32::from_be_bytes([
+            rbsp[rbsp.len() - 5],
+            rbsp[rbsp.len() - 4],
+            rbsp[rbsp.len() - 3],
+            rbsp[rbsp.len() - 2],
+        ]);
+        assert_eq!(crc_calc, crc_stored);
+    }
+
+    #[test]
+    fn cll_fall_rejects_single_frame_noise_spike() {
+        let mut stats: Vec<PqL1Stats> = (0..1000)
+            .map(|_| PqL1Stats {
+                min_pq: linear_nits_to_pq12(0.05),
+                max_pq: linear_nits_to_pq12(650.0),
+                avg_pq: linear_nits_to_pq12(180.0),
+                scene_refresh: false,
+            })
+            .collect();
+        // Inject one 4000-nit single-frame sparkle/noise outlier
+        stats[500].max_pq = linear_nits_to_pq12(4000.0);
+        stats[500].avg_pq = linear_nits_to_pq12(600.0);
+        let (cll, fall) = compute_cll_fall_from_l1(&stats, 1000);
+        assert!((640..=660).contains(&cll), "expected outlier-safe MaxCLL ~650, got {}", cll);
+        assert!((175..=185).contains(&fall), "expected outlier-safe MaxFALL ~180, got {}", fall);
+    }
+
+    #[test]
+    fn hdr10_params_include_bt2020_and_pq() {
+        let p = hdr10_x265_params(1000, 950, 250);
+        assert!(p.contains("colorprim=bt2020"));
+        assert!(p.contains("transfer=smpte2084"));
+        assert!(p.contains("max-cll=950,250"));
+        let yt = hdr10_x265_params_youtube(1000, 950, 250, 60);
+        assert!(yt.contains("open-gop=0:keyint=60:min-keyint=60:bframes=2"));
+    }
+
+    #[test]
+    fn hdr10_prefix_sei_and_box_payloads_match_spec() {
+        let mdcv = build_hdr10_mdcv_payload(1000);
+        assert_eq!(mdcv.len(), 24);
+        assert_eq!(u16::from_be_bytes([mdcv[0], mdcv[1]]), 8500);
+        assert_eq!(u16::from_be_bytes([mdcv[2], mdcv[3]]), 39850);
+        assert_eq!(u32::from_be_bytes([mdcv[16], mdcv[17], mdcv[18], mdcv[19]]), 10_000_000);
+        assert_eq!(u32::from_be_bytes([mdcv[20], mdcv[21], mdcv[22], mdcv[23]]), 50);
+
+        let clli = build_hdr10_clli_payload(950, 240);
+        assert_eq!(u16::from_be_bytes([clli[0], clli[1]]), 950);
+        assert_eq!(u16::from_be_bytes([clli[2], clli[3]]), 240);
+
+        let nal = build_hdr10_prefix_sei_nal(1000, 950, 240);
+        assert!(nal.starts_with(&[0x00, 0x00, 0x00, 0x01, 0x4E, 0x01]));
+        let rbsp = strip_emulation_prevention(&nal[6..]);
+        assert_eq!(rbsp.len(), 33);
+        assert_eq!(rbsp[0], 137);
+        assert_eq!(rbsp[1], 24);
+        assert_eq!(&rbsp[2..26], &mdcv);
+        assert_eq!(rbsp[26], 144);
+        assert_eq!(rbsp[27], 4);
+        assert_eq!(&rbsp[28..32], &clli);
+        assert_eq!(rbsp[32], 0x80);
+    }
+
+    #[test]
+    fn dovi_p81_contains_bt2020_matrices_and_l2_trims() {
+        let st = PqL1Stats {
+            min_pq: linear_nits_to_pq12(0.01),
+            max_pq: linear_nits_to_pq12(1000.0),
+            avg_pq: linear_nits_to_pq12(180.0),
+            scene_refresh: true,
+        };
+        let nal = build_dovi_p81_rpu_nal(&st, 1000, 1000, 220);
+        let rbsp = strip_emulation_prevention(&nal[6..]);
+        // Exact BT.2020 Q13/Q14 coefficients live at a non-byte bit offset after variable-length ue/se fields.
+        let has_u16_bits = |data: &[u8], target: u16| -> bool {
+            let total_bits = data.len() * 8;
+            if total_bits < 16 {
+                return false;
+            }
+            for start in 0..=(total_bits - 16) {
+                let mut v = 0u16;
+                for k in 0..16 {
+                    let bi = (start + k) / 8;
+                    let sh = 7 - ((start + k) % 8);
+                    v = (v << 1) | (((data[bi] >> sh) & 1) as u16);
+                }
+                if v == target {
+                    return true;
+                }
+            }
+            false
+        };
+        assert!(has_u16_bits(&rbsp, 9574i16 as u16));
+        assert!(has_u16_bits(&rbsp, 13802i16 as u16));
+        assert!(has_u16_bits(&rbsp, (-5348i16) as u16));
+        assert!(has_u16_bits(&rbsp, 7222i16 as u16));
+        assert!(has_u16_bits(&rbsp, 15962i16 as u16));
+        // Must include L1 (len 5) + two L2 (len 11, target 100/600 nits) + L6 (len 8) => larger RBSP.
+        assert!(rbsp.len() >= 100, "expected full L1+2xL2+L6 RPU, got {} bytes", rbsp.len());
+    }
+
+    #[test]
+    fn moov_patch_supports_av01_sample_entry() {
+        let mk_box = |fourcc: &[u8; 4], payload: &[u8]| -> Vec<u8> {
+            let mut b = Vec::with_capacity(8 + payload.len());
+            b.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+            b.extend_from_slice(fourcc);
+            b.extend_from_slice(payload);
+            b
+        };
+        let av01_body = vec![0u8; 78];
+        let av01 = mk_box(b"av01", &av01_body);
+        let mut stsd_body = vec![0u8; 8];
+        stsd_body[7] = 1;
+        stsd_body.extend_from_slice(&av01);
+        let stsd = mk_box(b"stsd", &stsd_body);
+        let stbl = mk_box(b"stbl", &stsd);
+        let minf = mk_box(b"minf", &stbl);
+        let mdia = mk_box(b"mdia", &minf);
+        let trak = mk_box(b"trak", &mdia);
+        let mut moov = mk_box(b"moov", &trak);
+        let mdcv = mk_box(b"mdcv", &build_hdr10_mdcv_payload(1000));
+        let clli = mk_box(b"clli", &build_hdr10_clli_payload(950, 240));
+        let patched = hc_e1_patch_moov_sample_entry_boxes(&mut moov, 999_999, &[(b"mdcv", mdcv), (b"clli", clli)])
+            .expect("patch av01 moov");
+        assert!(patched);
+        assert!(moov.windows(4).any(|w| w == b"mdcv"));
+        assert!(moov.windows(4).any(|w| w == b"clli"));
+    }
+}

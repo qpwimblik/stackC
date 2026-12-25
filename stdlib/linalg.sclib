@@ -1,0 +1,69 @@
+module "std/linalg";
+
+export component vec2_rot {
+  @budget(mem: 256B, cache: 64B, call: 256B)
+  fn vec2_rot(in p_v, in f_ang) -> vec2 {
+    f_c = cos(f_ang);
+    f_s = sin(f_ang);
+    return vec2(fma(p_v.x, f_c, -p_v.y * f_s), fma(p_v.x, f_s, p_v.y * f_c));
+  }
+}
+
+export component vec3_project {
+  @budget(mem: 512B, cache: 256B, call: 512B)
+  fn vec3_project(in w_a, in w_b) -> vec3 {
+    f_denom = max(dot(w_b, w_b), 1e-12);
+    return w_b * (dot(w_a, w_b) / f_denom);
+  }
+}
+
+export component barycentric2d {
+  @budget(mem: 512B, cache: 256B, call: 512B)
+  fn barycentric2d(in p_pt, in p_a, in p_b, in p_c) -> vec3 {
+    p_v0 = p_b - p_a;
+    p_v1 = p_c - p_a;
+    p_v2 = p_pt - p_a;
+    f_den = p_v0.x * p_v1.y - p_v1.x * p_v0.y;
+    f_inv = select(abs(f_den) > 1e-9, 1.0 / f_den, 0.0);
+    f_v = (p_v2.x * p_v1.y - p_v1.x * p_v2.y) * f_inv;
+    f_w = (p_v0.x * p_v2.y - p_v2.x * p_v0.y) * f_inv;
+    f_u = 1.0 - f_v - f_w;
+    return vec3(f_u, f_v, f_w);
+  }
+}
+
+export component mvp_matrix {
+  @budget(mem: 1KB, cache: 256B, call: 512B)
+  fn mvp_matrix(in m_model, in m_view, in m_proj) -> mat {
+    m_mv = mat4_mul(m_view, m_model);
+    return mat4_mul(m_proj, m_mv);
+  }
+}
+
+export component transform_point {
+  @budget(mem: 1KB, cache: 256B, call: 512B)
+  fn transform_point(in m_mvp, in w_p) -> vec3 {
+    v_h = vec(w_p.x, w_p.y, w_p.z, 1.0);
+    v_clip = mat4_mul_vec(m_mvp, v_h);
+    f_inv_w = 1.0 / select(abs(v_clip.w) > 1e-7, v_clip.w, 1e-7);
+    return vec3(v_clip.x * f_inv_w, v_clip.y * f_inv_w, v_clip.z * f_inv_w);
+  }
+}
+
+export component orbit_camera {
+  @budget(mem: 512B, cache: 256B, call: 512B)
+  fn orbit_camera(in f_yaw, in f_pitch, in f_dist) -> vec3 {
+    f_cp = cos(f_pitch);
+    return vec3(sin(f_yaw) * f_cp * f_dist, sin(f_pitch) * f_dist, cos(f_yaw) * f_cp * f_dist);
+  }
+}
+
+export component quat_from_euler {
+  @budget(mem: 512B, cache: 64B, call: 512B)
+  fn quat_from_euler(in f_yaw, in f_pitch, in f_roll) -> quat {
+    q_y = quat_axis_angle(vec3(0.0, 1.0, 0.0), f_yaw);
+    q_p = quat_axis_angle(vec3(1.0, 0.0, 0.0), f_pitch);
+    q_r = quat_axis_angle(vec3(0.0, 0.0, 1.0), f_roll);
+    return normalize(quat_mul(quat_mul(q_y, q_p), q_r));
+  }
+}

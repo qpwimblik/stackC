@@ -1,0 +1,58 @@
+module "std/simd";
+
+export component vsplat {
+  @budget(mem: 64B, cache: 64B, call: 128B)
+  fn vsplat(in f_val) -> vec4 {
+    return vec(f_val, f_val, f_val, f_val);
+  }
+}
+
+export component vadd {
+  @budget(mem: 128B, cache: 64B, call: 128B)
+  fn vadd(in v_a, in v_b) -> vec4 {
+    return v_a + v_b;
+  }
+}
+
+export component vsub {
+  @budget(mem: 128B, cache: 64B, call: 128B)
+  fn vsub(in v_a, in v_b) -> vec4 {
+    return v_a - v_b;
+  }
+}
+
+export component vmul {
+  @budget(mem: 128B, cache: 64B, call: 128B)
+  fn vmul(in v_a, in v_b) -> vec4 {
+    return v_a * v_b;
+  }
+}
+
+export component vscale {
+  @budget(mem: 128B, cache: 64B, call: 128B)
+  fn vscale(in v_a, in f_s) -> vec4 {
+    return vec(v_a[0] * f_s, v_a[1] * f_s, v_a[2] * f_s, v_a[3] * f_s);
+  }
+}
+
+export component vsum {
+  @budget(mem: 64B, cache: 64B, call: 128B)
+  fn vsum(in v_a) -> f64 {
+    return v_a[0] + v_a[1] + v_a[2] + v_a[3];
+  }
+}
+
+export component vdot {
+  @budget(mem: 128B, cache: 64B, call: 128B)
+  fn vdot(in v_a, in v_b) -> f64 {
+    v_tmp_p = v_a * v_b;
+    return v_tmp_p[0] + v_tmp_p[1] + v_tmp_p[2] + v_tmp_p[3];
+  }
+}
+
+export component vfma {
+  @budget(mem: 128B, cache: 64B, call: 128B)
+  fn vfma(in v_a, in v_b, in v_c) -> vec4 {
+    return v_a * v_b + v_c;
+  }
+}

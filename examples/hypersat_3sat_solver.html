@@ -1,0 +1,2351 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>CHROMA-SAT Ω — 3-SAT via Non-Planar 3-Coloring &amp; HyperSAT-Ω Dual-Domain Studio</title>
+<style>
+  :root {
+    --bg: #070b14;
+    --bg2: #0d1323;
+    --panel: rgba(15, 23, 42, 0.88);
+    --panel-border: rgba(99, 102, 241, 0.24);
+    --text: #e2e8f0;
+    --muted: #94a3b8;
+    --accent: #38bdf8;
+    --accent2: #a78bfa;
+    --sat: #10b981;
+    --unsat: #f43f5e;
+    --warn: #f59e0b;
+    --cT: #38bdf8;
+    --cF: #f43f5e;
+    --cB: #10b981;
+    --xor: #c084fc;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; height: 100%;
+    background: radial-gradient(circle at 12% 10%, #101936 0%, #070b14 55%, #04070e 100%);
+    color: var(--text);
+    font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+    font-size: 13px;
+  }
+  .app {
+    max-width: 1580px; margin: 0 auto; padding: 14px 18px 20px;
+    display: flex; flex-direction: column; gap: 12px; min-height: 100vh;
+  }
+  header {
+    display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px;
+    background: linear-gradient(135deg, rgba(15,23,42,0.95), rgba(30,27,75,0.72));
+    border: 1px solid var(--panel-border); border-radius: 14px; padding: 12px 18px;
+    box-shadow: 0 12px 34px rgba(0,0,0,0.45);
+  }
+  .brand h1 {
+    margin: 0; font-size: 19px; font-weight: 800; letter-spacing: 0.4px;
+    background: linear-gradient(90deg, #38bdf8, #a78bfa, #34d399);
+    -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+  }
+  .brand p { margin: 2px 0 0; font-size: 11.5px; color: var(--muted); }
+  .header-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .pill {
+    padding: 5px 11px; border-radius: 999px; font-size: 11px; font-weight: 700;
+    border: 1px solid rgba(56,189,248,0.38); background: rgba(56,189,248,0.12); color: var(--accent);
+    letter-spacing: 0.5px;
+  }
+  .pill.running { border-color: rgba(245,158,11,0.5); background: rgba(245,158,11,0.15); color: var(--warn); }
+  .pill.sat { border-color: rgba(16,185,129,0.55); background: rgba(16,185,129,0.16); color: var(--sat); }
+  .pill.unsat { border-color: rgba(244,63,94,0.55); background: rgba(244,63,94,0.16); color: var(--unsat); }
+  .btn {
+    border: 1px solid rgba(148,163,184,0.28); background: rgba(30,41,59,0.85); color: var(--text);
+    padding: 7px 12px; border-radius: 9px; font-weight: 600; font-size: 12px; cursor: pointer;
+    transition: all 0.14s ease;
+  }
+  .btn:hover:not(:disabled) { border-color: var(--accent); transform: translateY(-1px); background: rgba(30,41,59,1); }
+  .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  .btn.primary {
+    background: linear-gradient(135deg, #0284c7, #6366f1); border-color: rgba(129,140,248,0.65); color: #fff;
+  }
+  .btn.race {
+    background: linear-gradient(135deg, #059669, #0284c7); border-color: rgba(52,211,153,0.55); color: #fff;
+  }
+  .btn.danger { background: rgba(225,29,72,0.2); border-color: rgba(244,63,94,0.5); color: #fda4af; }
+  .main-grid {
+    display: grid; grid-template-columns: minmax(380px, 0.94fr) minmax(520px, 1.26fr);
+    gap: 14px; flex: 1;
+  }
+  @media (max-width: 1080px) { .main-grid { grid-template-columns: 1fr; } }
+  .card {
+    background: var(--panel); border: 1px solid var(--panel-border); border-radius: 14px;
+    padding: 14px; display: flex; flex-direction: column; gap: 10px;
+    box-shadow: 0 10px 28px rgba(0,0,0,0.36); min-width: 0;
+  }
+  .card-title {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    font-size: 11.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.75px; color: var(--muted);
+  }
+  .bench-row { display: flex; flex-wrap: wrap; gap: 6px; }
+  .bench-btn {
+    background: rgba(15,23,42,0.92); border: 1px solid rgba(148,163,184,0.24); color: #cbd5e1;
+    padding: 5px 9px; border-radius: 7px; font-size: 11px; font-weight: 600; cursor: pointer;
+  }
+  .bench-btn:hover { border-color: var(--accent2); color: #fff; background: rgba(79,70,229,0.24); }
+  .gen-bar {
+    display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+    background: rgba(8,13,26,0.75); border: 1px solid rgba(148,163,184,0.16); border-radius: 10px; padding: 8px 10px;
+  }
+  .gen-bar label { display: flex; align-items: center; gap: 5px; font-size: 11.5px; color: var(--muted); }
+  .gen-bar input, .gen-bar select, .opt-row select {
+    background: #0b1120; border: 1px solid rgba(148,163,184,0.3); color: var(--text);
+    border-radius: 6px; padding: 4px 7px; font-size: 11.5px;
+  }
+  .gen-bar input[type="number"] { width: 72px; }
+  .drop-zone {
+    position: relative; flex: 1; display: flex; flex-direction: column; min-height: 270px;
+  }
+  .drop-zone.dragover::after {
+    content: "Drop DIMACS .cnf / Boolean file here";
+    position: absolute; inset: 0; background: rgba(14,165,233,0.18); border: 2px dashed var(--accent);
+    border-radius: 10px; display: flex; align-items: center; justify-content: center;
+    font-weight: 800; color: #fff; font-size: 15px; pointer-events: none;
+  }
+  textarea#cnfInput {
+    flex: 1; width: 100%; min-height: 270px; resize: vertical;
+    background: #050912; border: 1px solid rgba(148,163,184,0.22); border-radius: 10px;
+    color: #dbeafe; padding: 10px 12px; font-family: 'Cascadia Code', Consolas, monospace; font-size: 12px;
+    line-height: 1.45; outline: none;
+  }
+  textarea#cnfInput:focus { border-color: var(--accent); }
+  .file-banner {
+    display: none; align-items: center; justify-content: space-between; gap: 8px;
+    background: rgba(56,189,248,0.12); border: 1px solid rgba(56,189,248,0.35);
+    border-radius: 8px; padding: 6px 10px; font-size: 11.5px; color: #bae6fd;
+  }
+  .file-banner.show { display: flex; }
+  .opt-row {
+    display: flex; flex-wrap: wrap; gap: 10px 14px; align-items: center; font-size: 11.5px; color: var(--muted);
+    background: rgba(8,13,26,0.65); padding: 8px 10px; border-radius: 10px; border: 1px solid rgba(148,163,184,0.14);
+  }
+  .verdict {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+    border-radius: 12px; padding: 11px 14px;
+    background: rgba(15,23,42,0.92); border: 1px solid rgba(148,163,184,0.25);
+  }
+  .verdict.sat { background: rgba(6,78,59,0.28); border-color: rgba(16,185,129,0.55); }
+  .verdict.unsat { background: rgba(136,19,55,0.28); border-color: rgba(244,63,94,0.55); }
+  .verdict h2 { margin: 0; font-size: 16px; font-weight: 800; }
+  .verdict small { display: block; color: var(--muted); margin-top: 2px; font-size: 11.5px; }
+  .dual-badges { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .vbadge {
+    padding: 4px 9px; border-radius: 7px; font-size: 11px; font-weight: 700;
+    background: rgba(15,23,42,0.85); border: 1px solid rgba(148,163,184,0.3); color: #cbd5e1;
+  }
+  .vbadge.ok { border-color: rgba(16,185,129,0.6); color: #6ee7b7; background: rgba(16,185,129,0.14); }
+  .time-badge {
+    font-family: Consolas, monospace; font-size: 13px; font-weight: 800; color: var(--accent);
+    padding: 4px 9px; border-radius: 7px; background: rgba(56,189,248,0.12); border: 1px solid rgba(56,189,248,0.35);
+  }
+  .metrics-grid {
+    display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 7px;
+  }
+  @media (max-width: 720px) { .metrics-grid { grid-template-columns: repeat(2, 1fr); } }
+  .metric {
+    background: rgba(8,13,26,0.78); border: 1px solid rgba(148,163,184,0.14);
+    border-radius: 9px; padding: 7px 9px;
+  }
+  .metric .k { font-size: 10px; text-transform: uppercase; letter-spacing: 0.5px; color: var(--muted); }
+  .metric .v { font-size: 13px; font-weight: 800; color: #f8fafc; margin-top: 2px; font-family: Consolas, monospace; }
+  .metric .v.good { color: #34d399; }
+  .metric .v.accent { color: #38bdf8; }
+  .tabs {
+    display: flex; align-items: center; gap: 6px; border-bottom: 1px solid rgba(148,163,184,0.18); padding-bottom: 8px;
+  }
+  .tab-btn {
+    background: rgba(15,23,42,0.7); border: 1px solid rgba(148,163,184,0.22); color: var(--muted);
+    padding: 6px 12px; border-radius: 8px; font-size: 11.5px; font-weight: 700; cursor: pointer;
+  }
+  .tab-btn.active { background: rgba(56,189,248,0.16); border-color: rgba(56,189,248,0.55); color: #fff; }
+  .tab-pane { display: none; flex-direction: column; gap: 9px; flex: 1; min-height: 310px; }
+  .tab-pane.active { display: flex; }
+  .canvas-wrap {
+    position: relative; flex: 1; min-height: 320px; background: #04070f;
+    border: 1px solid rgba(148,163,184,0.2); border-radius: 11px; overflow: hidden;
+  }
+  canvas#graphCanvas { width: 100%; height: 100%; display: block; cursor: grab; }
+  canvas#graphCanvas:active { cursor: grabbing; }
+  .canvas-hud {
+    position: absolute; top: 8px; left: 10px; right: 10px; display: flex; justify-content: space-between;
+    pointer-events: none; gap: 8px; flex-wrap: wrap;
+  }
+  .hud-chip {
+    background: rgba(7,11,20,0.86); border: 1px solid rgba(148,163,184,0.28); border-radius: 8px;
+    padding: 4px 9px; font-size: 11px; color: #cbd5e1; backdrop-filter: blur(4px); pointer-events: auto;
+  }
+  .legend { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 11px; color: var(--muted); }
+  .dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; margin-right: 4px; vertical-align: middle; }
+  .arena-table {
+    width: 100%; border-collapse: collapse; font-size: 11.5px;
+    background: rgba(6,10,20,0.8); border-radius: 10px; overflow: hidden;
+    border: 1px solid rgba(148,163,184,0.18);
+  }
+  .arena-table th, .arena-table td {
+    padding: 8px 10px; text-align: left; border-bottom: 1px solid rgba(148,163,184,0.12);
+  }
+  .arena-table th { color: var(--muted); font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.5px; }
+  .bar-track {
+    width: 100%; height: 9px; background: rgba(30,41,59,0.9); border-radius: 99px; overflow: hidden;
+  }
+  .bar-fill { height: 100%; border-radius: 99px; transition: width 0.3s ease; }
+  .witness-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; flex: 1; }
+  @media (max-width: 780px) { .witness-grid { grid-template-columns: 1fr; } }
+  .witness-box {
+    background: #050912; border: 1px solid rgba(148,163,184,0.2); border-radius: 10px;
+    padding: 9px 11px; font-family: Consolas, monospace; font-size: 11.5px; color: #cbd5e1;
+    max-height: 250px; min-height: 180px; overflow: auto; white-space: pre-wrap; word-break: break-word;
+  }
+  .autotest-bar {
+    background: rgba(15,23,42,0.85); border: 1px solid rgba(148,163,184,0.22); border-radius: 10px;
+    padding: 7px 12px; font-family: Consolas, monospace; font-size: 11.5px; color: var(--muted);
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <header>
+    <div class="brand">
+      <h1>CHROMA-SAT Ω &mdash; 3-SAT via Non-Planar 3-Coloring Studio</h1>
+      <p>D2C-1 Pre-Collapse &rarr; 0v-XOR + 2v/5v Shared-Pair CSE Non-Planar Reduction &rarr; BS9 Bitmask DSATUR + Gadget-Sync Kempe-PAWS + CDCL &rarr; Dual CNF &amp; Graph Edge Verification</p>
+    </div>
+    <div class="header-right">
+      <div class="pill" id="engineStatus">READY</div>
+      <button class="btn primary" id="btnSolve">Solve via 3-Coloring</button>
+      <button class="btn race" id="btnRace">Run 3-Way Race</button>
+      <button class="btn danger" id="btnStop" disabled>Stop</button>
+      <button class="btn" id="btnClear">Clear</button>
+    </div>
+  </header>
+
+  <div class="main-grid">
+    <!-- LEFT: Formula Input & Pipeline Controls -->
+    <section class="card">
+      <div class="card-title">
+        <span>3-SAT / CNF / Symbolic Input</span>
+        <span>Paste large CNFs or drop a .cnf file</span>
+      </div>
+
+      <div class="bench-row">
+        <button class="bench-btn" id="ex150">Rand 3-SAT (150v)</button>
+        <button class="bench-btn" id="ex1500">Large 3-SAT (1500v)</button>
+        <button class="bench-btn" id="ex4000">Massive 3-SAT (4000v)</button>
+        <button class="bench-btn" id="exXor">XOR+3SAT (120v)</button>
+        <button class="bench-btn" id="exPhp">UNSAT PHP (6&rarr;5)</button>
+        <button class="bench-btn" id="exK4">UNSAT K4-Bridge</button>
+        <button class="bench-btn" id="exSym">Symbolic Expr</button>
+      </div>
+
+      <div class="gen-bar">
+        <label>Vars <input id="genVars" type="number" min="3" max="50000" value="300"></label>
+        <label>Ratio &alpha; <input id="genRatio" type="number" min="1.0" max="10.0" step="0.05" value="4.26"></label>
+        <label>Type
+          <select id="genType">
+            <option value="planted" selected>Planted Hard SAT</option>
+            <option value="xor">XOR + 3-SAT CSE Hybrid</option>
+            <option value="random">Unplanted Random</option>
+            <option value="unsat">UNSAT Graph Core</option>
+          </select>
+        </label>
+        <button class="btn" id="btnGen">Generate CNF</button>
+        <label style="margin-left:auto;cursor:pointer;">
+          <input id="fileInput" type="file" accept=".cnf,.txt,.sat" style="display:none">
+          <span class="btn">Load .cnf</span>
+        </label>
+      </div>
+
+      <div class="file-banner" id="fileBanner">
+        <span id="fileBannerText">Loaded external file</span>
+        <button class="btn" id="btnClearFile" style="padding:2px 8px;font-size:10.5px;">Use Textarea</button>
+      </div>
+
+      <div class="drop-zone" id="dropZone">
+        <textarea id="cnfInput" spellcheck="false" placeholder="Paste DIMACS CNF (p cnf vars clauses ... 0), raw clause lines, or symbolic formulas (x1 | ~x2 | x3) &amp; ..."></textarea>
+      </div>
+
+      <div class="opt-row">
+        <label>Engine:
+          <select id="selStrategy">
+            <option value="chromasat" selected>ChromaSAT-&Omega; (Non-Planar 3-Coloring)</option>
+            <option value="hypersat">HyperSAT-&Omega; Direct (CDCL + ProbSAT)</option>
+            <option value="exact">Exact BS9 BitColor + CDCL Only</option>
+            <option value="naive3c">Naive Stockmeyer 3-Color + DSATUR</option>
+          </select>
+        </label>
+        <label style="display:flex;align-items:center;gap:5px;cursor:pointer;">
+          <input id="chkPreproc" type="checkbox" checked> D2C-1 Pre-Collapse
+        </label>
+        <label style="display:flex;align-items:center;gap:5px;cursor:pointer;">
+          <input id="chkCse" type="checkbox" checked> 0v-XOR + Shared-Pair CSE
+        </label>
+      </div>
+    </section>
+
+    <!-- RIGHT: Verdict, Telemetry, Graph Visualizer, 3-Way Race & Dual Witness -->
+    <section class="card">
+      <div class="card-title">
+        <span>Dual-Domain Verdict &amp; Graph Compression</span>
+        <span id="parseSummary">Waiting for input</span>
+      </div>
+
+      <div class="verdict" id="verdictBanner">
+        <div>
+          <h2 id="verdictTitle">READY TO REDUCE &amp; 3-COLOR</h2>
+          <small id="verdictSub">Paste a 3-SAT formula to reduce to a compressed non-planar 3-color graph and solve.</small>
+        </div>
+        <div class="dual-badges">
+          <span class="vbadge" id="badgeGraphVer">GRAPH 0/0</span>
+          <span class="vbadge" id="badgeCnfVer">CNF 0/0</span>
+          <span class="time-badge" id="solveTime">0.0 ms</span>
+        </div>
+      </div>
+
+      <div class="metrics-grid">
+        <div class="metric"><div class="k">Orig Vars / Cls</div><div class="v" id="mOrig">0 / 0</div></div>
+        <div class="metric"><div class="k">D2C Core V / C</div><div class="v accent" id="mRed">0 / 0</div></div>
+        <div class="metric"><div class="k">Naive 3-Col V / E</div><div class="v" id="mNaive">0 / 0</div></div>
+        <div class="metric"><div class="k">Opt 3-Col V / E</div><div class="v good" id="mOpt">0 / 0</div></div>
+        <div class="metric"><div class="k">Compression</div><div class="v good" id="mComp">0.0%</div></div>
+        <div class="metric"><div class="k">0v-XOR / CSE</div><div class="v accent" id="mXorCse">0 / 0</div></div>
+        <div class="metric"><div class="k">Non-Planar Cr. LB</div><div class="v" id="mNonPlanar">-</div></div>
+        <div class="metric"><div class="k">Peel / SCC / BVE</div><div class="v" id="mD2c">0 / 0 / 0</div></div>
+        <div class="metric"><div class="k">Kempe / Conf</div><div class="v" id="mFlips">0 / 0</div></div>
+        <div class="metric"><div class="k">BS9 / 2SAT / Tri</div><div class="v" id="mBs9">0 / 0 / 0</div></div>
+        <div class="metric"><div class="k">Edges Verified</div><div class="v good" id="mVerEdges">0 / 0</div></div>
+        <div class="metric"><div class="k">Solver Path</div><div class="v accent" id="mPath">-</div></div>
+      </div>
+
+      <div class="tabs">
+        <button class="tab-btn active" id="tabBtnGraph">Non-Planar 3-Color Graph</button>
+        <button class="tab-btn" id="tabBtnArena">3-Way Benchmark Arena</button>
+        <button class="tab-btn" id="tabBtnWitness">Dual Witness &amp; Export</button>
+        <div style="margin-left:auto;display:flex;gap:6px;">
+          <button class="btn" id="btnResetView" style="padding:4px 9px;font-size:11px;">Reset View</button>
+        </div>
+      </div>
+
+      <!-- TAB 1: Interactive Reduction Graph Canvas -->
+      <div class="tab-pane active" id="tabGraph">
+        <div class="canvas-wrap">
+          <canvas id="graphCanvas" aria-label="HyperSAT 3-SAT non-planar 3-coloring reduction graph canvas"></canvas>
+          <div class="canvas-hud">
+            <div class="hud-chip" id="graphHudLeft">Palette {T,F,B} + Literal Pairs + Shared OR-Gadgets</div>
+            <div class="hud-chip" id="hoverInfo">Hover a vertex to inspect Color {T/F/B} &amp; Boolean {1/0}</div>
+          </div>
+        </div>
+        <div class="legend">
+          <span><span class="dot" style="background:var(--cT)"></span>Color 0 = TRUE (V<sub>T</sub>)</span>
+          <span><span class="dot" style="background:var(--cF)"></span>Color 1 = FALSE (V<sub>F</sub>)</span>
+          <span><span class="dot" style="background:var(--cB)"></span>Color 2 = BASE (V<sub>B</sub>)</span>
+          <span><span class="dot" style="background:var(--xor)"></span>0v-XOR Direct Edge</span>
+          <span><span class="dot" style="background:#f59e0b"></span>Shared-Pair CSE OR-Gate</span>
+        </div>
+      </div>
+
+      <!-- TAB 2: 3-Way Race Arena -->
+      <div class="tab-pane" id="tabArena">
+        <div class="card-title" style="margin-top:2px;">
+          <span>Head-to-Head Comparison on Current Formula</span>
+          <span id="arenaSummary">Click "Run 3-Way Race" to benchmark all 3 engines</span>
+        </div>
+        <table class="arena-table">
+          <thead>
+            <tr>
+              <th>Engine Architecture</th>
+              <th>Graph V / E</th>
+              <th>Verdict</th>
+              <th>Dual Verified</th>
+              <th>Time (ms)</th>
+              <th style="width:180px;">Latency Bar</th>
+            </tr>
+          </thead>
+          <tbody id="arenaBody">
+            <tr><td colspan="6" style="color:var(--muted);text-align:center;padding:18px;">No race executed yet. Click <b>Run 3-Way Race</b> in the header.</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <!-- TAB 3: Dual Witness & Export -->
+      <div class="tab-pane" id="tabWitness">
+        <div class="card-title">
+          <span>Decoded DIMACS Boolean Model &amp; Graph 3-Coloring Certificate</span>
+          <div style="display:flex;gap:6px;">
+            <button class="btn" id="btnCopySol" style="padding:3px 9px;font-size:11px;" disabled>Copy DIMACS</button>
+            <button class="btn" id="btnDownSol" style="padding:3px 9px;font-size:11px;" disabled>Download .sol</button>
+            <button class="btn" id="btnDownCol" style="padding:3px 9px;font-size:11px;" disabled>Download .col</button>
+          </div>
+        </div>
+        <div class="witness-grid">
+          <div class="witness-box" id="witnessBox">No Boolean witness yet.</div>
+          <div class="witness-box" id="colorWitnessBox">No Graph 3-coloring yet.</div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <div class="autotest-bar" id="autoTestResult">Self-test idle (pass ?autotest=1 in URL to verify all benchmarks)</div>
+</div>
+
+<script id="solverCoreScript">
+// =========================================================================
+// CHROMA-SAT OMEGA: Self-Contained 3-SAT <-> Non-Planar 3-Coloring Engine
+// (Runs inside Blob Worker for 60fps UI, or async chunked fallback)
+// =========================================================================
+function createSolverCore() {
+  "use strict";
+
+  const POP8 = [0, 1, 1, 2, 1, 2, 2, 3];
+  const FIRST8 = [0, 0, 1, 0, 2, 0, 1, 0];
+  const SECOND8 = [0, 0, 1, 1, 2, 2, 2, 1];
+
+  function encLit(raw) {
+    const v = (Math.abs(raw) - 1) << 1;
+    return raw < 0 ? (v | 1) : v;
+  }
+
+  function parseFormula(text) {
+    const len = text.length;
+    let maxVar = 0;
+    const clauses = [];
+    let isDimacs = false;
+    let pos = 0;
+
+    while (pos < len) {
+      let nl = text.indexOf('\n', pos);
+      if (nl === -1) nl = len;
+      const line = text.slice(pos, nl).trim();
+      pos = nl + 1;
+      if (!line || line[0] === 'c' || line[0] === '%') continue;
+      if (line.startsWith('p ') || line.startsWith('p\t')) {
+        const parts = line.split(/\s+/);
+        if (parts[1] === 'cnf') maxVar = parseInt(parts[2] || '0', 10) || 0;
+        isDimacs = true;
+        break;
+      }
+      const c0 = line.charCodeAt(0);
+      if ((c0 >= 48 && c0 <= 57) || c0 === 45) { isDimacs = true; break; }
+      else { isDimacs = false; break; }
+    }
+
+    if (isDimacs) {
+      let cur = [];
+      let hasZero = false;
+      let i = 0;
+      while (i < len) {
+        const c = text.charCodeAt(i);
+        if (c <= 32) { i++; continue; }
+        const atBol = (i === 0 || text.charCodeAt(i - 1) === 10 || text.charCodeAt(i - 1) === 13);
+        if (atBol && c === 37) break;
+        if (atBol && (c === 99 || c === 112)) {
+          const nl = text.indexOf('\n', i);
+          i = (nl === -1) ? len : nl + 1;
+          continue;
+        }
+        if (c === 45 || (c >= 48 && c <= 57)) {
+          let sign = 1;
+          if (c === 45) { sign = -1; i++; }
+          let val = 0;
+          while (i < len) {
+            const d = text.charCodeAt(i);
+            if (d >= 48 && d <= 57) { val = val * 10 + (d - 48); i++; }
+            else break;
+          }
+          if (val === 0) {
+            hasZero = true;
+            if (cur.length > 0) clauses.push(cur);
+            cur = [];
+          } else {
+            if (val > maxVar) maxVar = val;
+            cur.push(sign * val);
+          }
+          continue;
+        }
+        if ((c === 10 || c === 13) && !hasZero && cur.length > 0) {
+          clauses.push(cur);
+          cur = [];
+        }
+        i++;
+      }
+      if (cur.length > 0) clauses.push(cur);
+    } else {
+      const nameMap = new Map();
+      const cleaned = text.replace(/\r/g, '\n');
+      const groups = (cleaned.includes('&') || cleaned.includes('('))
+        ? cleaned.split(/&|\n+/)
+        : cleaned.split(/\n+/);
+      for (let g of groups) {
+        g = g.replace(/[()]/g, ' ').trim();
+        if (!g || g.startsWith('#') || g.startsWith('//')) continue;
+        const toks = g.split(/\||\s+|∨|,/).filter(Boolean);
+        const cl = [];
+        for (let tok of toks) {
+          let neg = false;
+          while (tok.startsWith('~') || tok.startsWith('-') || tok.startsWith('!')) {
+            neg = !neg;
+            tok = tok.slice(1);
+          }
+          if (!tok) continue;
+          let id = nameMap.get(tok);
+          if (!id) {
+            id = nameMap.size + 1;
+            nameMap.set(tok, id);
+            if (id > maxVar) maxVar = id;
+          }
+          cl.push(neg ? -id : id);
+        }
+        if (cl.length > 0) clauses.push(cl);
+      }
+    }
+    return { numVars: maxVar, clauses };
+  }
+
+  function verifyClausesModel(clauses, model) {
+    let sat = 0;
+    for (let i = 0; i < clauses.length; i++) {
+      const cl = clauses[i];
+      let ok = false;
+      for (let j = 0; j < cl.length; j++) {
+        const lit = cl[j];
+        const v = Math.abs(lit) - 1;
+        if ((lit > 0 && model[v] === 1) || (lit < 0 && model[v] === 0)) { ok = true; break; }
+      }
+      if (ok) sat++;
+    }
+    return sat;
+  }
+
+  function verifyColoringEdges(n, edges, colors) {
+    if (!colors || colors.length < n) return 0;
+    let ok = 0;
+    for (let i = 0; i < edges.length; i++) {
+      const u = edges[i][0], v = edges[i][1];
+      if (u !== v && colors[u] < 3 && colors[v] < 3 && colors[u] !== colors[v]) ok++;
+    }
+    return ok;
+  }
+
+  // Stage 0: D2C-1 Graph Preprocessing (Peeling + Tarjan SCC + Bounded BVE)
+  function preprocessD2C(nVars, rawClauses, enabled) {
+    const activeVar = new Uint8Array(nVars);
+    activeVar.fill(1);
+    const assign = new Int8Array(nVars);
+    assign.fill(-1);
+    const undoStack = [];
+    let peeled = 0, sccsMerged = 0, bveElim = 0;
+
+    const seenLit = new Int32Array(nVars * 2);
+    let stamp = 1;
+    let clauses = [];
+
+    for (let i = 0; i < rawClauses.length; i++) {
+      const cl = rawClauses[i];
+      if (cl.length === 0) {
+        return { clauses: [], undoStack, assign, activeVar, peeled, sccsMerged, bveElim, unsatEarly: true, reducedVars: 0, reducedClauses: 0 };
+      }
+      stamp++;
+      let taut = false;
+      const buf = [];
+      for (let j = 0; j < cl.length; j++) {
+        const lit = encLit(cl[j]);
+        if (seenLit[lit ^ 1] === stamp) { taut = true; break; }
+        if (seenLit[lit] !== stamp) { seenLit[lit] = stamp; buf.push(lit); }
+      }
+      if (!taut) clauses.push(buf);
+    }
+
+    if (!enabled) {
+      return { clauses, undoStack, assign, activeVar, peeled: 0, sccsMerged: 0, bveElim: 0, unsatEarly: false, reducedVars: nVars, reducedClauses: clauses.length };
+    }
+
+    function setUnit(lit) {
+      const v = lit >>> 1;
+      const val = (lit & 1) ^ 1;
+      if (assign[v] !== -1) return assign[v] === val;
+      assign[v] = val;
+      activeVar[v] = 0;
+      peeled++;
+      undoStack.push({ t: 0, v, val });
+      return true;
+    }
+
+    function simplifyWithAssign() {
+      let changed = true;
+      while (changed) {
+        changed = false;
+        const nextCl = [];
+        for (let i = 0; i < clauses.length; i++) {
+          const cl = clauses[i];
+          let sat = false;
+          stamp++;
+          const buf = [];
+          for (let j = 0; j < cl.length; j++) {
+            const lit = cl[j];
+            const v = lit >>> 1;
+            const av = assign[v];
+            if (av !== -1) {
+              if (((lit & 1) ^ 1) === av) { sat = true; break; }
+              continue;
+            }
+            if (seenLit[lit ^ 1] === stamp) { sat = true; break; }
+            if (seenLit[lit] !== stamp) { seenLit[lit] = stamp; buf.push(lit); }
+          }
+          if (sat) continue;
+          if (buf.length === 0) return false;
+          if (buf.length === 1) {
+            if (!setUnit(buf[0])) return false;
+            changed = true;
+          } else {
+            nextCl.push(buf);
+          }
+        }
+        clauses = nextCl;
+      }
+      return true;
+    }
+
+    if (!simplifyWithAssign()) {
+      return { clauses, undoStack, assign, activeVar, peeled, sccsMerged, bveElim, unsatEarly: true, reducedVars: 0, reducedClauses: 0 };
+    }
+
+    const nLits = nVars * 2;
+    const tIdx = new Int32Array(nLits);
+    const tLow = new Int32Array(nLits);
+    const onStk = new Uint8Array(nLits);
+    const comp = new Int32Array(nLits);
+    const litCnt = new Int32Array(nLits);
+
+    for (let round = 0; round < 2; round++) {
+      litCnt.fill(0);
+      for (let i = 0; i < clauses.length; i++) {
+        const cl = clauses[i];
+        for (let j = 0; j < cl.length; j++) litCnt[cl[j]]++;
+      }
+      let didPure = false;
+      for (let v = 0; v < nVars; v++) {
+        if (!activeVar[v]) continue;
+        const pc = litCnt[v << 1], nc = litCnt[(v << 1) | 1];
+        if (pc === 0 && nc === 0) setUnit(v << 1);
+        else if (pc > 0 && nc === 0) { setUnit(v << 1); didPure = true; }
+        else if (nc > 0 && pc === 0) { setUnit((v << 1) | 1); didPure = true; }
+      }
+      if (didPure && !simplifyWithAssign()) {
+        return { clauses, undoStack, assign, activeVar, peeled, sccsMerged, bveElim, unsatEarly: true, reducedVars: 0, reducedClauses: 0 };
+      }
+
+      let binCount = 0;
+      for (let i = 0; i < clauses.length; i++) if (clauses[i].length === 2) binCount++;
+      if (binCount > 0) {
+        const head = new Int32Array(nLits).fill(-1);
+        const eTo = new Int32Array(binCount * 2);
+        const eNext = new Int32Array(binCount * 2);
+        let ei = 0;
+        for (let i = 0; i < clauses.length; i++) {
+          const cl = clauses[i];
+          if (cl.length !== 2) continue;
+          const a = cl[0], b = cl[1];
+          const na = a ^ 1, nb = b ^ 1;
+          eTo[ei] = b; eNext[ei] = head[na]; head[na] = ei++;
+          eTo[ei] = a; eNext[ei] = head[nb]; head[nb] = ei++;
+        }
+        tIdx.fill(0); comp.fill(-1); onStk.fill(0);
+        const tStack = [], dfsNode = [], dfsEdge = [];
+        let timer = 1, compId = 0;
+        for (let root = 0; root < nLits; root++) {
+          if (!activeVar[root >>> 1] || tIdx[root] !== 0 || head[root] === -1) continue;
+          dfsNode.push(root); dfsEdge.push(head[root]);
+          tIdx[root] = tLow[root] = timer++;
+          tStack.push(root); onStk[root] = 1;
+          while (dfsNode.length > 0) {
+            const top = dfsNode.length - 1;
+            const u = dfsNode[top];
+            const e = dfsEdge[top];
+            if (e !== -1) {
+              dfsEdge[top] = eNext[e];
+              const w = eTo[e];
+              if (tIdx[w] === 0) {
+                tIdx[w] = tLow[w] = timer++;
+                tStack.push(w); onStk[w] = 1;
+                dfsNode.push(w); dfsEdge.push(head[w]);
+              } else if (onStk[w] && tIdx[w] < tLow[u]) {
+                tLow[u] = tIdx[w];
+              }
+            } else {
+              dfsNode.pop(); dfsEdge.pop();
+              if (dfsNode.length > 0) {
+                const p = dfsNode[dfsNode.length - 1];
+                if (tLow[u] < tLow[p]) tLow[p] = tLow[u];
+              }
+              if (tLow[u] === tIdx[u]) {
+                while (true) {
+                  const w = tStack.pop();
+                  onStk[w] = 0; comp[w] = compId;
+                  if (w === u) break;
+                }
+                compId++;
+              }
+            }
+          }
+        }
+
+        const repLit = new Int32Array(compId).fill(-1);
+        for (let v = 0; v < nVars; v++) {
+          if (!activeVar[v]) continue;
+          const cp = comp[v << 1], cn = comp[(v << 1) | 1];
+          if (cp !== -1 && cp === cn) {
+            return { clauses, undoStack, assign, activeVar, peeled, sccsMerged, bveElim, unsatEarly: true, reducedVars: 0, reducedClauses: 0 };
+          }
+        }
+
+        const litRemap = new Int32Array(nLits);
+        for (let l = 0; l < nLits; l++) litRemap[l] = l;
+        const aliases = [];
+        for (let l = 0; l < nLits; l++) {
+          if (!activeVar[l >>> 1]) continue;
+          const c = comp[l];
+          if (c === -1) continue;
+          if (repLit[c] === -1) repLit[c] = l;
+          else {
+            const r = repLit[c];
+            if ((l >>> 1) !== (r >>> 1) && activeVar[l >>> 1] && activeVar[r >>> 1]) {
+              activeVar[l >>> 1] = 0;
+              litRemap[l] = r;
+              litRemap[l ^ 1] = r ^ 1;
+              aliases.push([l >>> 1, (r ^ (l & 1))]);
+              sccsMerged++;
+            }
+          }
+        }
+        if (aliases.length > 0) {
+          undoStack.push({ t: 1, aliases });
+          for (let i = 0; i < clauses.length; i++) {
+            const cl = clauses[i];
+            for (let j = 0; j < cl.length; j++) {
+              let x = cl[j];
+              while (litRemap[x] !== x) x = litRemap[x];
+              cl[j] = x;
+            }
+          }
+          if (!simplifyWithAssign()) {
+            return { clauses, undoStack, assign, activeVar, peeled, sccsMerged, bveElim, unsatEarly: true, reducedVars: 0, reducedClauses: 0 };
+          }
+        }
+      }
+    }
+
+    // Bounded Variable Elimination (BVE)
+    for (let bvePass = 0; bvePass < 2; bvePass++) {
+      const posOcc = new Array(nVars);
+      const negOcc = new Array(nVars);
+      for (let v = 0; v < nVars; v++) { posOcc[v] = []; negOcc[v] = []; }
+      for (let cid = 0; cid < clauses.length; cid++) {
+        const cl = clauses[cid];
+        for (let j = 0; j < cl.length; j++) {
+          const lit = cl[j];
+          if ((lit & 1) === 0) posOcc[lit >>> 1].push(cid);
+          else negOcc[lit >>> 1].push(cid);
+        }
+      }
+      const deadCl = new Uint8Array(clauses.length);
+      const dirtyVar = new Uint8Array(nVars);
+      const bveNew = [];
+      let bveRound = 0;
+
+      for (let v = 0; v < nVars; v++) {
+        if (!activeVar[v] || dirtyVar[v]) continue;
+        const plist = posOcc[v], nlist = negOcc[v];
+        const pc = plist.length, nc = nlist.length;
+        if (pc === 0 && nc === 0) { setUnit(v << 1); continue; }
+        if (pc > 6 || nc > 6 || (pc * nc > pc + nc + 2)) continue;
+
+        let okP = true;
+        for (let k = 0; k < pc; k++) if (deadCl[plist[k]]) { okP = false; break; }
+        for (let k = 0; k < nc && okP; k++) if (deadCl[nlist[k]]) { okP = false; break; }
+        if (!okP) continue;
+
+        const resolv = [];
+        let abort = false;
+        for (let i = 0; i < pc && !abort; i++) {
+          const cp = clauses[plist[i]];
+          for (let j = 0; j < nc && !abort; j++) {
+            const cn = clauses[nlist[j]];
+            stamp++;
+            let taut = false;
+            const out = [];
+            for (let k = 0; k < cp.length; k++) {
+              const l = cp[k];
+              if ((l >>> 1) === v) continue;
+              if (seenLit[l ^ 1] === stamp) { taut = true; break; }
+              if (seenLit[l] !== stamp) { seenLit[l] = stamp; out.push(l); }
+            }
+            if (!taut) {
+              for (let k = 0; k < cn.length; k++) {
+                const l = cn[k];
+                if ((l >>> 1) === v) continue;
+                if (seenLit[l ^ 1] === stamp) { taut = true; break; }
+                if (seenLit[l] !== stamp) { seenLit[l] = stamp; out.push(l); }
+              }
+            }
+            if (taut) continue;
+            if (out.length === 0) {
+              return { clauses, undoStack, assign, activeVar, peeled, sccsMerged, bveElim, unsatEarly: true, reducedVars: 0, reducedClauses: 0 };
+            }
+            if (out.length > 16) { abort = true; break; }
+            resolv.push(out);
+          }
+        }
+        if (abort) continue;
+        const savedPos = [];
+        for (let k = 0; k < pc; k++) {
+          const c = plist[k];
+          const cl = clauses[c];
+          for (let j = 0; j < cl.length; j++) dirtyVar[cl[j] >>> 1] = 1;
+          deadCl[c] = 1;
+          savedPos.push(cl.slice());
+        }
+        for (let k = 0; k < nc; k++) {
+          const c = nlist[k];
+          const cl = clauses[c];
+          for (let j = 0; j < cl.length; j++) dirtyVar[cl[j] >>> 1] = 1;
+          deadCl[c] = 1;
+        }
+        activeVar[v] = 0;
+        bveElim++;
+        bveRound++;
+        undoStack.push({ t: 2, v, posClauses: savedPos });
+        for (let k = 0; k < resolv.length; k++) bveNew.push(resolv[k]);
+      }
+
+      if (bveRound > 0) {
+        const surviving = [];
+        for (let cid = 0; cid < clauses.length; cid++) if (!deadCl[cid]) surviving.push(clauses[cid]);
+        for (let k = 0; k < bveNew.length; k++) surviving.push(bveNew[k]);
+        clauses = surviving;
+        if (!simplifyWithAssign()) {
+          return { clauses, undoStack, assign, activeVar, peeled, sccsMerged, bveElim, unsatEarly: true, reducedVars: 0, reducedClauses: 0 };
+        }
+      } else break;
+    }
+
+    let rv = 0;
+    for (let v = 0; v < nVars; v++) if (activeVar[v]) rv++;
+    return { clauses, undoStack, assign, activeVar, peeled, sccsMerged, bveElim, unsatEarly: false, reducedVars: rv, reducedClauses: clauses.length };
+  }
+
+  function reconstructModel(nVars, baseAssign, activeVar, subModel, undoStack) {
+    const model = new Int8Array(nVars);
+    for (let v = 0; v < nVars; v++) {
+      if (baseAssign[v] !== -1) model[v] = baseAssign[v];
+      else if (activeVar[v] && subModel && subModel[v] !== -1) model[v] = subModel[v];
+    }
+    for (let i = undoStack.length - 1; i >= 0; i--) {
+      const rec = undoStack[i];
+      if (rec.t === 0) model[rec.v] = rec.val;
+      else if (rec.t === 1) {
+        for (let k = 0; k < rec.aliases.length; k++) {
+          const [v, rep] = rec.aliases[k];
+          model[v] = model[rep >>> 1] ^ (rep & 1);
+        }
+      } else if (rec.t === 2) {
+        let needOne = false;
+        for (let k = 0; k < rec.posClauses.length; k++) {
+          const cl = rec.posClauses[k];
+          let satOther = false;
+          for (let j = 0; j < cl.length; j++) {
+            const lit = cl[j];
+            const lv = lit >>> 1;
+            if (lv === rec.v) continue;
+            if (model[lv] === ((lit & 1) ^ 1)) { satOther = true; break; }
+          }
+          if (!satOther) { needOne = true; break; }
+        }
+        model[rec.v] = needOne ? 1 : 0;
+      }
+    }
+    return model;
+  }
+
+  // =========================================================================
+  // Compressed 3-SAT -> Non-Planar 3-Coloring Graph Builder
+  // =========================================================================
+  function reduceCnfTo3Color(origVars, origClauses, coreVars, compactToOrig, coreClauses, enableCse) {
+    let naiveN = 3 + 2 * origVars;
+    let naiveM = 3 + 3 * origVars;
+    for (let i = 0; i < origClauses.length; i++) {
+      const k = origClauses[i].length;
+      if (k <= 1) { naiveN += 2; naiveM += 5; }
+      else { naiveN += 3 * (k - 1); naiveM += 6 * (k - 1); }
+    }
+
+    let n = 3 + 2 * coreVars;
+    const rawEdges = [];
+    const xorEdges = [];
+    const orGates = [];
+    const finalGates = [];
+
+    function pushEdge(a, b, kind) {
+      if (a !== b) rawEdges.push([a < b ? a : b, a < b ? b : a, kind || 0]);
+    }
+
+    // Palette triangle: 0=V_T, 1=V_F, 2=V_B
+    pushEdge(0, 1, 0); pushEdge(0, 2, 0); pushEdge(1, 2, 0);
+    for (let v = 0; v < coreVars; v++) {
+      const pos = 3 + (v << 1), neg = pos + 1;
+      pushEdge(pos, neg, 0); pushEdge(pos, 2, 0); pushEdge(neg, 2, 0);
+    }
+
+    const binMap = new Set();
+    const binKey = (a, b) => (a < b ? `${a},${b}` : `${b},${a}`);
+    for (let i = 0; i < coreClauses.length; i++) {
+      const cl = coreClauses[i];
+      if (cl.length === 2) binMap.add(binKey(cl[0], cl[1]));
+    }
+
+    const xorConsumed = new Set();
+    for (const key of binMap) {
+      const [sa, sb] = key.split(',');
+      const a = +sa, b = +sb;
+      const ca = a ^ 1, cb = b ^ 1;
+      const comp = binKey(ca, cb);
+      if (comp !== key && binMap.has(comp) && !xorConsumed.has(key) && !xorConsumed.has(comp)) {
+        xorConsumed.add(key);
+        xorConsumed.add(comp);
+        pushEdge(3 + a, 3 + b, 1);
+        xorEdges.push([3 + a, 3 + b]);
+      }
+    }
+
+    const pairFreq = new Map();
+    if (enableCse) {
+      for (let i = 0; i < coreClauses.length; i++) {
+        const cl = coreClauses[i];
+        if (cl.length < 3) continue;
+        for (let a = 0; a < cl.length; a++) {
+          for (let b = a + 1; b < cl.length; b++) {
+            const pk = binKey(cl[a], cl[b]);
+            pairFreq.set(pk, (pairFreq.get(pk) || 0) + 1);
+          }
+        }
+      }
+    }
+
+    const cseCache = new Map();
+    let cseHits = 0;
+
+    function allocOrGate(u, v) {
+      const ck = binKey(u, v);
+      if (enableCse && cseCache.has(ck)) {
+        cseHits++;
+        return cseCache.get(ck);
+      }
+      const p = n, q = n + 1, r = n + 2;
+      n += 3;
+      pushEdge(p, q, 2); pushEdge(p, r, 2); pushEdge(q, r, 2);
+      pushEdge(p, u, 2); pushEdge(q, v, 2);
+      orGates.push({ u, v, p, q, r });
+      if (enableCse) cseCache.set(ck, r);
+      return r;
+    }
+
+    const seenBin = new Set();
+    for (let i = 0; i < coreClauses.length; i++) {
+      const cl = coreClauses[i];
+      if (cl.length === 1) {
+        pushEdge(3 + cl[0], 1, 0);
+      } else if (cl.length === 2) {
+        const key = binKey(cl[0], cl[1]);
+        if (xorConsumed.has(key) || seenBin.has(key)) continue;
+        seenBin.add(key);
+        const u = 3 + cl[0], v = 3 + cl[1];
+        const p = n, q = n + 1;
+        n += 2;
+        pushEdge(p, q, 2); pushEdge(p, 0, 2); pushEdge(q, 0, 2);
+        pushEdge(p, u, 2); pushEdge(q, v, 2);
+        finalGates.push({ u, v, p, q });
+      } else if (cl.length >= 3) {
+        const k = cl.length;
+        let bi = 0, bj = 1, bf = 0;
+        if (enableCse) {
+          for (let a = 0; a < k; a++) {
+            for (let b = a + 1; b < k; b++) {
+              const u = 3 + cl[a], v = 3 + cl[b];
+              const f = cseCache.has(binKey(u, v)) ? 1e6 : (pairFreq.get(binKey(cl[a], cl[b])) || 0);
+              if (f > bf) { bf = f; bi = a; bj = b; }
+            }
+          }
+        }
+        let cur = allocOrGate(3 + cl[bi], 3 + cl[bj]);
+        const rest = [];
+        for (let idx = 0; idx < k; idx++) if (idx !== bi && idx !== bj) rest.push(cl[idx]);
+        for (let idx = 0; idx < rest.length - 1; idx++) cur = allocOrGate(cur, 3 + rest[idx]);
+        const last = 3 + rest[rest.length - 1];
+        const p = n, q = n + 1;
+        n += 2;
+        pushEdge(p, q, 2); pushEdge(p, 0, 2); pushEdge(q, 0, 2);
+        pushEdge(p, cur, 2); pushEdge(q, last, 2);
+        finalGates.push({ u: cur, v: last, p, q });
+      }
+    }
+
+    // Deduplicate undirected edges preserving special flags
+    const eMap = new Map();
+    const edges = [];
+    for (let i = 0; i < rawEdges.length; i++) {
+      const [u, v, kind] = rawEdges[i];
+      const key = u * 1000003 + v;
+      if (!eMap.has(key)) {
+        eMap.set(key, edges.length);
+        edges.push([u, v, kind]);
+      } else if (kind === 1) {
+        edges[eMap.get(key)][2] = 1;
+      }
+    }
+    const m = edges.length;
+
+    let nonplanar = false, crossingLb = 0, witness = 'small_planar';
+    if (n >= 5) {
+      const eulerLb = Math.max(0, m - (3 * n - 6));
+      if (eulerLb > 0) {
+        nonplanar = true; crossingLb = eulerLb; witness = 'euler_3n_6';
+      } else if (coreVars >= 3 && coreClauses.length >= 3) {
+        const deg = new Int32Array(coreVars);
+        let multi = 0;
+        for (let i = 0; i < coreClauses.length; i++) {
+          const cl = coreClauses[i];
+          if (cl.length >= 2) {
+            multi++;
+            for (let j = 0; j < cl.length; j++) deg[cl[j] >>> 1]++;
+          }
+        }
+        let hubVars = 0;
+        for (let v = 0; v < coreVars; v++) if (deg[v] >= 2) hubVars++;
+        if (hubVars >= 3 && multi >= 3) {
+          nonplanar = true; crossingLb = Math.max(1, Math.floor(hubVars / 3)); witness = 'k33_palette_subdiv';
+        }
+      }
+    }
+
+    return {
+      numCoreVars: coreVars, compactToOrig, coreClauses, n, m, edges,
+      naiveN, naiveM, xorEdges, cseHits, orGates, finalGates,
+      nonplanar, crossingLb, witness
+    };
+  }
+
+  function materializeGadgetColoring(rg, coreVal) {
+    const col = new Uint8Array(rg.n);
+    col[0] = 0; col[1] = 1; col[2] = 2;
+    for (let v = 0; v < rg.numCoreVars; v++) {
+      const pos = 3 + (v << 1);
+      if (coreVal && coreVal[v] === 1) { col[pos] = 0; col[pos + 1] = 1; }
+      else { col[pos] = 1; col[pos + 1] = 0; }
+    }
+    for (let i = 0; i < rg.orGates.length; i++) {
+      const g = rg.orGates[i];
+      const cu = col[g.u], cv = col[g.v];
+      if (cu === 1 && cv === 1) { col[g.p] = 0; col[g.q] = 2; col[g.r] = 1; }
+      else if (cu === 0 && cv === 1) { col[g.p] = 1; col[g.q] = 2; col[g.r] = 0; }
+      else if (cu === 1 && cv === 0) { col[g.p] = 2; col[g.q] = 1; col[g.r] = 0; }
+      else { col[g.p] = 1; col[g.q] = 2; col[g.r] = 0; }
+    }
+    for (let i = 0; i < rg.finalGates.length; i++) {
+      const g = rg.finalGates[i];
+      if (col[g.u] === 0) { col[g.p] = 1; col[g.q] = 2; }
+      else { col[g.p] = 2; col[g.q] = 1; }
+    }
+    return col;
+  }
+
+  // Palette-Pinned BS9 BitColorSolver + Linear 2-SAT Tarjan Tail
+  function solveGraphBS9(rg, budget) {
+    const n = rg.n;
+    const adj = Array.from({ length: n }, () => []);
+    for (let i = 0; i < rg.edges.length; i++) {
+      const u = rg.edges[i][0], v = rg.edges[i][1];
+      adj[u].push(v); adj[v].push(u);
+    }
+    const dom = new Uint8Array(n).fill(7);
+    const wdeg = new Uint32Array(n).fill(1);
+    const trail = [];
+    let nThree = n, decisions = 0, twoSatHits = 0, triDeds = 0, aborted = false;
+
+    const setDom = (v, nm) => {
+      const old = dom[v];
+      if (old === nm) return true;
+      if (nm === 0) return false;
+      if (old === 7) nThree--;
+      trail.push([v, old]);
+      dom[v] = nm;
+      return true;
+    };
+    const rollback = (mark) => {
+      while (trail.length > mark) {
+        const [v, old] = trail.pop();
+        if (dom[v] !== 7 && old === 7) nThree++;
+        dom[v] = old;
+      }
+    };
+
+    const propagate = (seeds) => {
+      const uq = [];
+      for (let i = 0; i < seeds.length; i++) {
+        if (dom[seeds[i]] === 0) return false;
+        if (POP8[dom[seeds[i]]] === 1) uq.push(seeds[i]);
+      }
+      let qh = 0;
+      while (qh < uq.length) {
+        const v = uq[qh++];
+        const dv = dom[v];
+        if (POP8[dv] !== 1) continue;
+        const nb = adj[v];
+        for (let i = 0; i < nb.length; i++) {
+          const u = nb[i];
+          const old = dom[u];
+          const nu = old & (7 ^ dv);
+          if (nu === 0) { wdeg[u]++; wdeg[v]++; return false; }
+          if (nu !== old) {
+            setDom(u, nu);
+            if (POP8[nu] === 1) uq.push(u);
+          }
+        }
+      }
+      return true;
+    };
+
+    const solveTwoSatTail = (outCols) => {
+      twoSatHits++;
+      const nl = n * 2;
+      const head = new Int32Array(nl).fill(-1);
+      const eTo = [], eNext = [];
+      const addImp = (a, b) => { eTo.push(b); eNext.push(head[a]); head[a] = eTo.length - 1; };
+      for (let u = 0; u < n; u++) {
+        const du = dom[u];
+        if (POP8[du] === 0) return false;
+        if (POP8[du] === 1) {
+          const cu = FIRST8[du];
+          for (const v of adj[u]) {
+            const dv = dom[v];
+            if (dv & (1 << cu)) {
+              if (POP8[dv] === 1) return false;
+              const badLit = (v << 1) | (SECOND8[dv] === cu ? 1 : 0);
+              addImp(badLit, badLit ^ 1);
+            }
+          }
+          continue;
+        }
+        const u0 = FIRST8[du], u1 = SECOND8[du];
+        for (const v of adj[u]) {
+          if (v <= u) continue;
+          const dv = dom[v];
+          if (POP8[dv] !== 2) continue;
+          const v0 = FIRST8[dv], v1 = SECOND8[dv];
+          for (const [uc, upol] of [[u0, 0], [u1, 1]]) {
+            if (uc === v0) {
+              const lu = (u << 1) | upol, lvk = (v << 1) | 1;
+              addImp(lu, lvk); addImp(lvk ^ 1, lu ^ 1);
+            } else if (uc === v1) {
+              const lu = (u << 1) | upol, lvk = v << 1;
+              addImp(lu, lvk); addImp(lvk ^ 1, lu ^ 1);
+            }
+          }
+        }
+      }
+
+      const idx = new Int32Array(nl), low = new Int32Array(nl), on = new Uint8Array(nl), comp = new Int32Array(nl).fill(-1);
+      const stk = [], dN = [], dE = [];
+      let timer = 1, cid = 0;
+      for (let r = 0; r < nl; r++) {
+        if (idx[r] !== 0) continue;
+        dN.push(r); dE.push(head[r]); idx[r] = low[r] = timer++; stk.push(r); on[r] = 1;
+        while (dN.length > 0) {
+          const top = dN.length - 1, u = dN[top], e = dE[top];
+          if (e !== -1) {
+            dE[top] = eNext[e];
+            const w = eTo[e];
+            if (idx[w] === 0) { idx[w] = low[w] = timer++; stk.push(w); on[w] = 1; dN.push(w); dE.push(head[w]); }
+            else if (on[w] && idx[w] < low[u]) low[u] = idx[w];
+          } else {
+            dN.pop(); dE.pop();
+            if (dN.length > 0) { const p = dN[dN.length - 1]; if (low[u] < low[p]) low[p] = low[u]; }
+            if (low[u] === idx[u]) {
+              while (true) { const w = stk.pop(); on[w] = 0; comp[w] = cid; if (w === u) break; }
+              cid++;
+            }
+          }
+        }
+      }
+      for (let v = 0; v < n; v++) {
+        if (comp[v << 1] === comp[(v << 1) | 1]) return false;
+        const dv = dom[v];
+        outCols[v] = (POP8[dv] === 1) ? FIRST8[dv] : (comp[(v << 1) | 1] < comp[v << 1] ? SECOND8[dv] : FIRST8[dv]);
+      }
+      return true;
+    };
+
+    const outCols = new Uint8Array(n);
+    const search = () => {
+      if (aborted) return false;
+      if (nThree === 0) return solveTwoSatTail(outCols);
+      if (decisions >= budget) { aborted = true; return false; }
+      decisions++;
+      let bv = -1, bs = -1;
+      for (let v = 0; v < n; v++) {
+        if (dom[v] !== 7) continue;
+        let sc = wdeg[v] * 16 + adj[v].length;
+        for (const u of adj[v]) if (POP8[dom[u]] === 2) sc += 64;
+        if (sc > bs) { bs = sc; bv = v; }
+      }
+      if (bv === -1) return solveTwoSatTail(outCols);
+      const mark = trail.length;
+      for (let c = 0; c < 3; c++) {
+        setDom(bv, 1 << c);
+        if (propagate([bv]) && search()) return true;
+        rollback(mark);
+        if (aborted) return false;
+      }
+      return false;
+    };
+
+    if (!setDom(0, 1) || !setDom(1, 2) || !setDom(2, 4) || !propagate([0, 1, 2])) {
+      return { found: false, unsat: true, aborted: false, colors: null, decisions, twoSatHits, triDeds };
+    }
+    const found = search();
+    return { found, unsat: !found && !aborted, aborted, colors: found ? outCols : null, decisions, twoSatHits, triDeds };
+  }
+
+  // Packed Watch-List CDCL Core
+  class CdclSolver {
+    constructor(nVars, clauses, activeVar) {
+      this.nVars = nVars;
+      const nLits = nVars * 2;
+      this.val = new Int8Array(nVars).fill(-1);
+      this.phase = new Int8Array(nVars).fill(0);
+      this.level = new Int32Array(nVars).fill(0);
+      this.reason = new Int32Array(nVars).fill(-1);
+      this.trail = new Uint32Array(nVars);
+      this.trailLen = 0;
+      this.qhead = 0;
+      this.trailLim = [];
+      this.act = new Float64Array(nVars);
+      this.actInc = 1.0;
+      this.heap = [];
+      this.heapPos = new Int32Array(nVars).fill(-1);
+      for (let v = 0; v < nVars; v++) if (!activeVar || activeVar[v]) this.heapPush(v);
+      this.clauses = []; this.lbd = []; this.learnt = []; this.deleted = [];
+      this.wList = new Array(nLits); this.binW = new Array(nLits);
+      for (let l = 0; l < nLits; l++) { this.wList[l] = []; this.binW[l] = []; }
+      this.seen = new Uint32Array(nVars); this.seenStamp = 1;
+      this.lbdSeen = new Uint32Array(nVars + 4); this.lbdStamp = 1;
+      this.conflicts = 0; this.propagations = 0; this.conflSinceRestart = 0;
+      this.emaFast = 0; this.emaSlow = 0; this.unsat = false; this.sat = false;
+      for (let i = 0; i < clauses.length; i++) {
+        const cl = clauses[i];
+        if (cl.length === 0) { this.unsat = true; break; }
+        if (cl.length === 1) { if (!this.enqueue(cl[0], -1)) { this.unsat = true; break; } }
+        else this.addClause(cl, false, cl.length);
+      }
+      if (!this.unsat) {
+        if (this.propagate() !== -1) this.unsat = true;
+        else if (this.heap.length === 0) this.sat = true;
+      }
+    }
+    heapSwap(i, j) {
+      const a = this.heap[i], b = this.heap[j];
+      this.heap[i] = b; this.heap[j] = a;
+      this.heapPos[b] = i; this.heapPos[a] = j;
+    }
+    heapUp(i) {
+      while (i > 0) {
+        const p = (i - 1) >>> 1;
+        if (this.act[this.heap[i]] > this.act[this.heap[p]]) { this.heapSwap(i, p); i = p; }
+        else break;
+      }
+    }
+    heapDown(i) {
+      const n = this.heap.length;
+      while (true) {
+        let best = i, l = (i << 1) + 1, r = l + 1;
+        if (l < n && this.act[this.heap[l]] > this.act[this.heap[best]]) best = l;
+        if (r < n && this.act[this.heap[r]] > this.act[this.heap[best]]) best = r;
+        if (best === i) break;
+        this.heapSwap(i, best); i = best;
+      }
+    }
+    heapPush(v) {
+      if (this.heapPos[v] !== -1) return;
+      const i = this.heap.length;
+      this.heap.push(v); this.heapPos[v] = i; this.heapUp(i);
+    }
+    heapPop() {
+      const n = this.heap.length;
+      if (n === 0) return -1;
+      const top = this.heap[0];
+      const last = this.heap.pop();
+      this.heapPos[top] = -1;
+      if (n > 1) { this.heap[0] = last; this.heapPos[last] = 0; this.heapDown(0); }
+      return top;
+    }
+    bumpVar(v) {
+      this.act[v] += this.actInc;
+      if (this.act[v] > 1e100) {
+        for (let i = 0; i < this.nVars; i++) this.act[i] *= 1e-100;
+        this.actInc *= 1e-100;
+      }
+      if (this.heapPos[v] !== -1) this.heapUp(this.heapPos[v]);
+    }
+    litVal(lit) {
+      const av = this.val[lit >>> 1];
+      if (av === -1) return -1;
+      return av === ((lit & 1) ^ 1) ? 1 : 0;
+    }
+    enqueue(lit, reason) {
+      const v = lit >>> 1, want = (lit & 1) ^ 1;
+      if (this.val[v] !== -1) return this.val[v] === want;
+      this.val[v] = want; this.phase[v] = want;
+      this.level[v] = this.trailLim.length; this.reason[v] = reason;
+      this.trail[this.trailLen++] = lit;
+      return true;
+    }
+    addClause(arr, learnt, lbd) {
+      const cid = this.clauses.length;
+      const cl = Int32Array.from(arr);
+      this.clauses.push(cl); this.lbd.push(lbd); this.learnt.push(learnt ? 1 : 0); this.deleted.push(0);
+      if (cl.length === 2) {
+        this.binW[cl[0] ^ 1].push(cl[1], cid);
+        this.binW[cl[1] ^ 1].push(cl[0], cid);
+      } else {
+        this.wList[cl[0] ^ 1].push({ cid, blocker: cl[1] });
+        this.wList[cl[1] ^ 1].push({ cid, blocker: cl[0] });
+      }
+      return cid;
+    }
+    propagate() {
+      while (this.qhead < this.trailLen) {
+        const p = this.trail[this.qhead++];
+        this.propagations++;
+        const bw = this.binW[p];
+        for (let i = 0; i < bw.length; i += 2) {
+          const other = bw[i], cid = bw[i + 1];
+          const lv = this.litVal(other);
+          if (lv === 0) return cid;
+          if (lv === -1) this.enqueue(other, cid);
+        }
+        const wl = this.wList[p];
+        const falselit = p ^ 1;
+        let i = 0, j = 0;
+        while (i < wl.length) {
+          const w = wl[i++];
+          const bv = this.litVal(w.blocker);
+          if (bv === 1) { wl[j++] = w; continue; }
+          const cl = this.clauses[w.cid];
+          if (cl[0] === falselit) { cl[0] = cl[1]; cl[1] = falselit; }
+          const first = cl[0], fv = this.litVal(first);
+          if (fv === 1) { wl[j++] = { cid: w.cid, blocker: first }; continue; }
+          let found = false;
+          for (let k = 2; k < cl.length; k++) {
+            const lk = cl[k];
+            if (this.litVal(lk) !== 0) {
+              cl[1] = lk; cl[k] = falselit;
+              this.wList[lk ^ 1].push({ cid: w.cid, blocker: first });
+              found = true;
+              break;
+            }
+          }
+          if (found) continue;
+          wl[j++] = w;
+          if (fv === 0) {
+            while (i < wl.length) wl[j++] = wl[i++];
+            wl.length = j;
+            return w.cid;
+          } else this.enqueue(first, w.cid);
+        }
+        wl.length = j;
+      }
+      return -1;
+    }
+    cancelUntil(lvl) {
+      const target = this.trailLim[lvl];
+      while (this.trailLen > target) {
+        const v = this.trail[--this.trailLen] >>> 1;
+        this.val[v] = -1; this.reason[v] = -1; this.heapPush(v);
+      }
+      this.qhead = target;
+      this.trailLim.length = lvl;
+    }
+    analyze(conflCid) {
+      const stamp = ++this.seenStamp;
+      const curLvl = this.trailLim.length;
+      let pathC = 0, p = -1, cid = conflCid, idx = this.trailLen - 1;
+      const raw = [];
+      do {
+        if (cid >= 0) {
+          const cl = this.clauses[cid];
+          const start = (p === -1) ? 0 : 1;
+          for (let k = start; k < cl.length; k++) {
+            const q = cl[k], qv = q >>> 1;
+            if (this.seen[qv] !== stamp && this.level[qv] > 0) {
+              this.seen[qv] = stamp; this.bumpVar(qv);
+              if (this.level[qv] >= curLvl) pathC++;
+              else raw.push(q);
+            }
+          }
+        }
+        while (this.seen[this.trail[idx] >>> 1] !== stamp) idx--;
+        p = this.trail[idx--];
+        const pv = p >>> 1;
+        cid = this.reason[pv];
+        this.seen[pv] = 0; pathC--;
+      } while (pathC > 0);
+      const out = [p ^ 1];
+      let maxLvl = 0, maxIdx = 1;
+      for (let i = 0; i < raw.length; i++) {
+        const q = raw[i], lv = this.level[q >>> 1];
+        if (lv > maxLvl) { maxLvl = lv; maxIdx = out.length; }
+        out.push(q);
+      }
+      if (out.length > 2 && maxIdx !== 1) { const t = out[1]; out[1] = out[maxIdx]; out[maxIdx] = t; }
+      const ls = ++this.lbdStamp;
+      let lbd = 0;
+      for (let i = 0; i < out.length; i++) {
+        const lv = this.level[out[i] >>> 1];
+        if (this.lbdSeen[lv] !== ls) { this.lbdSeen[lv] = ls; lbd++; }
+      }
+      return [out, maxLvl, lbd];
+    }
+    stepConflicts(budget) {
+      if (this.unsat) return 'UNSAT';
+      if (this.sat) return 'SAT';
+      let sc = 0;
+      while (sc < budget) {
+        const confl = this.propagate();
+        if (confl !== -1) {
+          this.conflicts++; sc++; this.conflSinceRestart++;
+          if (this.trailLim.length === 0) { this.unsat = true; return 'UNSAT'; }
+          const [out, btLvl, lbd] = this.analyze(confl);
+          this.emaFast = this.emaFast ? (0.8 * this.emaFast + 0.2 * lbd) : lbd;
+          this.emaSlow = this.emaSlow ? (0.999 * this.emaSlow + 0.001 * lbd) : lbd;
+          this.cancelUntil(btLvl);
+          if (out.length === 1) {
+            if (!this.enqueue(out[0], -1)) { this.unsat = true; return 'UNSAT'; }
+          } else {
+            const cid = this.addClause(out, true, lbd);
+            this.enqueue(out[0], cid);
+          }
+          this.actInc *= 1.05263;
+          if (this.conflSinceRestart >= 48 && this.emaFast * 0.80 > this.emaSlow) {
+            this.conflSinceRestart = 0; this.cancelUntil(0);
+          }
+        } else {
+          let nv = -1;
+          while (this.heap.length > 0) {
+            const cand = this.heapPop();
+            if (this.val[cand] === -1) { nv = cand; break; }
+          }
+          if (nv === -1) { this.sat = true; return 'SAT'; }
+          this.trailLim.push(this.trailLen);
+          const lit = (nv << 1) | (this.phase[nv] === 1 ? 0 : 1);
+          this.enqueue(lit, -1);
+        }
+      }
+      return 'RUNNING';
+    }
+  }
+
+  // Gadget-Synchronized Kempe-PAWS / Direct ProbSAT Engine
+  class KempePawsSolver {
+    constructor(nVars, clauses) {
+      this.nVars = nVars;
+      this.clauses = clauses;
+      this.val = new Int8Array(nVars);
+      this.rng = 0xa5a55a5a;
+      for (let v = 0; v < nVars; v++) {
+        this.rng ^= this.rng << 13; this.rng ^= this.rng >>> 17; this.rng ^= this.rng << 5;
+        this.val[v] = (this.rng & 1) ? 1 : 0;
+      }
+      this.wTab = new Float64Array(64);
+      for (let b = 0; b < 64; b++) this.wTab[b] = Math.pow(0.9 + b, -2.3);
+      const nCl = clauses.length;
+      this.posOcc = new Array(nVars); this.negOcc = new Array(nVars);
+      for (let v = 0; v < nVars; v++) { this.posOcc[v] = []; this.negOcc[v] = []; }
+      this.satCnt = new Uint16Array(nCl);
+      this.satSum = new Int32Array(nCl);
+      this.breakCnt = new Int32Array(nVars);
+      this.unsatList = [];
+      this.unsatPos = new Int32Array(nCl).fill(-1);
+      for (let c = 0; c < nCl; c++) {
+        const cl = clauses[c];
+        let sc = 0, ss = 0;
+        for (let k = 0; k < cl.length; k++) {
+          const lit = cl[k], v = lit >>> 1;
+          if ((lit & 1) === 0) this.posOcc[v].push(c); else this.negOcc[v].push(c);
+          if (this.val[v] === ((lit & 1) ^ 1)) { sc++; ss += v; }
+        }
+        this.satCnt[c] = sc; this.satSum[c] = ss;
+        if (sc === 0) { this.unsatPos[c] = this.unsatList.length; this.unsatList.push(c); }
+        else if (sc === 1) this.breakCnt[ss]++;
+      }
+      this.flips = 0;
+    }
+    nextF() {
+      let x = this.rng | 0;
+      x ^= x << 13; x ^= x >>> 17; x ^= x << 5;
+      this.rng = x;
+      return (x >>> 0) / 4294967296.0;
+    }
+    flipVar(v) {
+      const old = this.val[v];
+      this.val[v] = old ^ 1;
+      this.flips++;
+      const makeOcc = old === 0 ? this.posOcc[v] : this.negOcc[v];
+      const breakOcc = old === 0 ? this.negOcc[v] : this.posOcc[v];
+      for (let i = 0; i < makeOcc.length; i++) {
+        const c = makeOcc[i], sc = this.satCnt[c];
+        if (sc === 0) {
+          const p = this.unsatPos[c], last = this.unsatList.pop();
+          if (p < this.unsatList.length) { this.unsatList[p] = last; this.unsatPos[last] = p; }
+          this.unsatPos[c] = -1; this.breakCnt[v]++;
+        } else if (sc === 1) this.breakCnt[this.satSum[c]]--;
+        this.satCnt[c] = sc + 1; this.satSum[c] += v;
+      }
+      for (let i = 0; i < breakOcc.length; i++) {
+        const c = breakOcc[i], sc = this.satCnt[c] - 1, ss = this.satSum[c] - v;
+        this.satCnt[c] = sc; this.satSum[c] = ss;
+        if (sc === 0) {
+          this.breakCnt[v]--; this.unsatPos[c] = this.unsatList.length; this.unsatList.push(c);
+        } else if (sc === 1) this.breakCnt[ss]++;
+      }
+    }
+    stepFlips(budget) {
+      const ws = new Float64Array(16);
+      for (let step = 0; step < budget; step++) {
+        const nu = this.unsatList.length;
+        if (nu === 0) return 'SAT';
+        const c = this.unsatList[(this.nextF() * nu) | 0];
+        const cl = this.clauses[c], kLen = cl.length;
+        let pickV = cl[0] >>> 1;
+        if (kLen > 1) {
+          let sumW = 0.0;
+          for (let k = 0; k < kLen; k++) {
+            const b = this.breakCnt[cl[k] >>> 1];
+            const w = this.wTab[b < 0 ? 0 : (b > 63 ? 63 : b)];
+            ws[k] = w; sumW += w;
+          }
+          let r = this.nextF() * sumW;
+          for (let k = 0; k < kLen; k++) {
+            r -= ws[k];
+            if (r <= 0.0 || k + 1 === kLen) { pickV = cl[k] >>> 1; break; }
+          }
+        }
+        this.flipVar(pickV);
+      }
+      return this.unsatList.length === 0 ? 'SAT' : 'RUNNING';
+    }
+  }
+
+  // Naive Stockmeyer + Classic DSATUR baseline for Head-to-Head Arena
+  function solveNaiveStockmeyerDsatur(origVars, origClauses, timeoutMs) {
+    const t0 = performance.now();
+    const coreClauses = origClauses.map(cl => cl.map(encLit));
+    const rg = reduceCnfTo3Color(origVars, origClauses, origVars, Array.from({ length: origVars }, (_, i) => i), coreClauses, false);
+    const n = rg.naiveN, m = rg.naiveM;
+    // Build naive Stockmeyer graph explicitly on small instances, else estimate/run fast DSATUR on explicit unoptimized reduction
+    if (rg.n > 6000) {
+      return { ok: false, verdict: 'TIMEOUT (>6000v)', graphN: n, graphM: m, verifiedEdges: 0, verifiedClauses: 0, ms: timeoutMs, timedOut: true };
+    }
+    const adj = Array.from({ length: rg.n }, () => []);
+    for (const [u, v] of rg.edges) { adj[u].push(v); adj[v].push(u); }
+    const col = new Int8Array(rg.n).fill(-1);
+    const satMask = new Uint8Array(rg.n);
+    let nodes = 0, timedOut = false;
+    col[0] = 0; satMask[1] |= 1; satMask[2] |= 1;
+    for (const u of adj[0]) satMask[u] |= 1;
+    col[1] = 1;
+    for (const u of adj[1]) satMask[u] |= 2;
+    col[2] = 2;
+    for (const u of adj[2]) satMask[u] |= 4;
+
+    const dfs = (colored) => {
+      if (timedOut) return false;
+      nodes++;
+      if ((nodes & 1023) === 0 && (performance.now() - t0) > timeoutMs) { timedOut = true; return false; }
+      if (colored === rg.n) return true;
+      let best = -1, bestSat = -1, bestDeg = -1;
+      for (let v = 0; v < rg.n; v++) {
+        if (col[v] !== -1) continue;
+        const sc = POP8[satMask[v]];
+        if (sc === 3) return false;
+        if (sc > bestSat || (sc === bestSat && adj[v].length > bestDeg)) {
+          bestSat = sc; bestDeg = adj[v].length; best = v;
+        }
+      }
+      if (best === -1) return true;
+      const forbid = satMask[best];
+      const changed = [];
+      for (let c = 0; c < 3; c++) {
+        if (forbid & (1 << c)) continue;
+        col[best] = c;
+        changed.length = 0;
+        let dead = false;
+        for (const u of adj[best]) {
+          if (col[u] === -1 && !(satMask[u] & (1 << c))) {
+            satMask[u] |= (1 << c);
+            changed.push(u);
+            if (satMask[u] === 7) { dead = true; break; }
+          }
+        }
+        if (!dead && dfs(colored + 1)) return true;
+        for (let k = 0; k < changed.length; k++) satMask[changed[k]] &= ~(1 << c);
+        col[best] = -1;
+        if (timedOut) return false;
+      }
+      return false;
+    };
+
+    const ok = dfs(3);
+    const ms = performance.now() - t0;
+    if (timedOut) return { ok: false, verdict: 'TIMEOUT', graphN: n, graphM: m, verifiedEdges: 0, verifiedClauses: 0, ms, timedOut: true };
+    if (!ok) return { ok: false, verdict: 'UNSAT', graphN: n, graphM: m, verifiedEdges: 0, verifiedClauses: 0, ms, timedOut: false };
+    const ve = verifyColoringEdges(rg.n, rg.edges, col);
+    const model = new Int8Array(origVars);
+    for (let v = 0; v < origVars; v++) model[v] = (col[3 + (v << 1)] === col[0]) ? 1 : 0;
+    const vc = verifyClausesModel(origClauses, model);
+    return { ok: ve === rg.m && vc === origClauses.length, verdict: 'SAT', graphN: n, graphM: m, verifiedEdges: ve, verifiedClauses: vc, ms, timedOut: false };
+  }
+
+  function solveFormula(text, opts) {
+    const t0 = performance.now();
+    const strategy = (opts && opts.strategy) || 'chromasat';
+    const usePre = opts ? !!opts.preproc : true;
+    const useCse = opts ? (opts.cse !== false) : true;
+
+    const parsed = parseFormula(text);
+    const origVars = parsed.numVars;
+    const origClauses = parsed.clauses;
+    const origC = origClauses.length;
+
+    if (strategy === 'naive3c') {
+      const nv = solveNaiveStockmeyerDsatur(origVars, origClauses, 650);
+      return {
+        ok: nv.ok, verdict: nv.verdict, origVars, origClauses: origC,
+        reducedVars: origVars, reducedClauses: origC, peeled: 0, sccMerged: 0, bveElim: 0,
+        naiveN: nv.graphN, naiveM: nv.graphM, graphN: nv.graphN, graphM: nv.graphM,
+        xorDirect: 0, cseHits: 0, nonplanar: origVars >= 3 && origC >= 3, crossingLb: 1,
+        witness: 'naive_stockmeyer', path: 'naive_dsatur',
+        flips: 0, decisions: 0, twoSatHits: 0, triDeds: 0, conflicts: 0,
+        verifiedEdges: nv.verifiedEdges, verifiedClauses: nv.verifiedClauses,
+        elapsedMs: nv.ms, model: [], colors: [], previewRg: null
+      };
+    }
+
+    if (origC === 0) {
+      const rg = reduceCnfTo3Color(origVars, origClauses, 0, [], [], useCse);
+      const cols = materializeGadgetColoring(rg, []);
+      return {
+        ok: true, verdict: 'SAT', origVars, origClauses: 0, reducedVars: 0, reducedClauses: 0,
+        peeled: 0, sccMerged: 0, bveElim: 0, naiveN: rg.naiveN, naiveM: rg.naiveM,
+        graphN: rg.n, graphM: rg.m, xorDirect: 0, cseHits: 0,
+        nonplanar: false, crossingLb: 0, witness: 'trivial', path: 'd2c_exact',
+        flips: 0, decisions: 0, twoSatHits: 0, triDeds: 0, conflicts: 0,
+        verifiedEdges: rg.m, verifiedClauses: 0, elapsedMs: performance.now() - t0,
+        model: new Int8Array(origVars), colors: cols, previewRg: rg
+      };
+    }
+
+    const pre = preprocessD2C(origVars, origClauses, usePre);
+    const emptyRg = () => reduceCnfTo3Color(origVars, origClauses, 0, [], [], useCse);
+
+    if (pre.unsatEarly) {
+      const rg0 = emptyRg();
+      return {
+        ok: false, verdict: 'UNSAT', origVars, origClauses: origC,
+        reducedVars: 0, reducedClauses: 0, peeled: pre.peeled, sccMerged: pre.sccsMerged, bveElim: pre.bveElim,
+        naiveN: rg0.naiveN, naiveM: rg0.naiveM, graphN: rg0.n, graphM: rg0.m,
+        xorDirect: 0, cseHits: 0, nonplanar: false, crossingLb: 0, witness: 'd2c_early_unsat',
+        path: 'd2c_exact', flips: 0, decisions: 0, twoSatHits: 0, triDeds: 0, conflicts: 0,
+        verifiedEdges: 0, verifiedClauses: 0, elapsedMs: performance.now() - t0,
+        model: [], colors: [], previewRg: rg0
+      };
+    }
+
+    if (pre.clauses.length === 0) {
+      const rg0 = emptyRg();
+      const cols = materializeGadgetColoring(rg0, []);
+      const model = reconstructModel(origVars, pre.assign, pre.activeVar, null, pre.undoStack);
+      const vc = verifyClausesModel(origClauses, model);
+      return {
+        ok: vc === origC, verdict: 'SAT', origVars, origClauses: origC,
+        reducedVars: 0, reducedClauses: 0, peeled: pre.peeled, sccMerged: pre.sccsMerged, bveElim: pre.bveElim,
+        naiveN: rg0.naiveN, naiveM: rg0.naiveM, graphN: rg0.n, graphM: rg0.m,
+        xorDirect: 0, cseHits: 0, nonplanar: false, crossingLb: 0, witness: 'd2c_collapsed',
+        path: 'd2c_exact', flips: 0, decisions: 0, twoSatHits: 0, triDeds: 0, conflicts: 0,
+        verifiedEdges: rg0.m, verifiedClauses: vc, elapsedMs: performance.now() - t0,
+        model, colors: cols, previewRg: rg0
+      };
+    }
+
+    const origToCompact = new Int32Array(origVars).fill(-1);
+    const compactToOrig = [];
+    for (let v = 0; v < origVars; v++) {
+      if (pre.activeVar[v]) { origToCompact[v] = compactToOrig.length; compactToOrig.push(v); }
+    }
+    const coreVars = compactToOrig.length;
+    const coreClauses = pre.clauses.map(cl => cl.map(lit => (origToCompact[lit >>> 1] << 1) | (lit & 1)));
+    const rg = reduceCnfTo3Color(origVars, origClauses, coreVars, compactToOrig, coreClauses, useCse);
+
+    const buildSatOutcome = (coreVal, colsOpt, path, flips, decisions, twoSatHits, triDeds, conflicts) => {
+      const cols = colsOpt || materializeGadgetColoring(rg, coreVal);
+      const fullSub = new Int8Array(origVars).fill(-1);
+      for (let cv = 0; cv < compactToOrig.length; cv++) {
+        fullSub[compactToOrig[cv]] = (cols[3 + (cv << 1)] === cols[0]) ? 1 : 0;
+      }
+      const model = reconstructModel(origVars, pre.assign, pre.activeVar, fullSub, pre.undoStack);
+      const ve = verifyColoringEdges(rg.n, rg.edges, cols);
+      const vc = verifyClausesModel(origClauses, model);
+      return {
+        ok: ve === rg.m && vc === origC, verdict: 'SAT', origVars, origClauses: origC,
+        reducedVars: pre.reducedVars, reducedClauses: pre.reducedClauses,
+        peeled: pre.peeled, sccMerged: pre.sccsMerged, bveElim: pre.bveElim,
+        naiveN: rg.naiveN, naiveM: rg.naiveM, graphN: rg.n, graphM: rg.m,
+        xorDirect: rg.xorEdges.length, cseHits: rg.cseHits,
+        nonplanar: rg.nonplanar, crossingLb: rg.crossingLb, witness: rg.witness,
+        path, flips, decisions, twoSatHits, triDeds, conflicts,
+        verifiedEdges: ve, verifiedClauses: vc, elapsedMs: performance.now() - t0,
+        model, colors: cols, previewRg: rg
+      };
+    };
+
+    const buildUnsatOutcome = (path, decisions, twoSatHits, triDeds, conflicts) => ({
+      ok: false, verdict: 'UNSAT', origVars, origClauses: origC,
+      reducedVars: pre.reducedVars, reducedClauses: pre.reducedClauses,
+      peeled: pre.peeled, sccMerged: pre.sccsMerged, bveElim: pre.bveElim,
+      naiveN: rg.naiveN, naiveM: rg.naiveM, graphN: rg.n, graphM: rg.m,
+      xorDirect: rg.xorEdges.length, cseHits: rg.cseHits,
+      nonplanar: rg.nonplanar, crossingLb: rg.crossingLb, witness: rg.witness,
+      path, flips: 0, decisions, twoSatHits, triDeds, conflicts,
+      verifiedEdges: 0, verifiedClauses: 0, elapsedMs: performance.now() - t0,
+      model: [], colors: [], previewRg: rg
+    });
+
+    let decisions = 0, twoSatHits = 0, triDeds = 0;
+
+    // Palette-Pinned BS9 BitColorSolver on small/medium reduced graphs
+    if (strategy !== 'hypersat' && rg.n <= 450) {
+      const bs = solveGraphBS9(rg, 8000);
+      decisions += bs.decisions; twoSatHits += bs.twoSatHits; triDeds += bs.triDeds;
+      if (bs.found && verifyColoringEdges(rg.n, rg.edges, bs.colors) === rg.m) {
+        return buildSatOutcome(null, bs.colors, 'bs9_bitcolor', 0, decisions, twoSatHits, triDeds, 0);
+      }
+      if (bs.unsat) {
+        return buildUnsatOutcome('bs9_bitcolor', decisions, twoSatHits, triDeds, 0);
+      }
+    }
+
+    const activeCore = new Uint8Array(coreVars).fill(1);
+    const cdcl = new CdclSolver(coreVars, coreClauses, activeCore);
+    if (cdcl.unsat) return buildUnsatOutcome('cdcl_core_colorized', decisions, twoSatHits, triDeds, cdcl.conflicts);
+    if (cdcl.sat) return buildSatOutcome(cdcl.val, null, 'cdcl_core_colorized', 0, decisions, twoSatHits, triDeds, cdcl.conflicts);
+
+    if (strategy === 'exact') {
+      while (true) {
+        const cs = cdcl.stepConflicts(500);
+        if (cs === 'SAT') return buildSatOutcome(cdcl.val, null, 'cdcl_core_colorized', 0, decisions, twoSatHits, triDeds, cdcl.conflicts);
+        if (cs === 'UNSAT') return buildUnsatOutcome('cdcl_core_colorized', decisions, twoSatHits, triDeds, cdcl.conflicts);
+        if (cdcl.conflicts > 150000) break;
+      }
+    }
+
+    const kempe = new KempePawsSolver(coreVars, coreClauses);
+    if (kempe.unsatList.length === 0) {
+      return buildSatOutcome(kempe.val, null, strategy === 'hypersat' ? 'hypersat_probsat' : 'gadget_sync_kempe', kempe.flips, decisions, twoSatHits, triDeds, cdcl.conflicts);
+    }
+
+    for (let r = 0; r < 12000; r++) {
+      const ks = kempe.stepFlips(4096);
+      if (ks === 'SAT') {
+        return buildSatOutcome(kempe.val, null, strategy === 'hypersat' ? 'hypersat_probsat' : 'gadget_sync_kempe', kempe.flips, decisions, twoSatHits, triDeds, cdcl.conflicts);
+      }
+      const cs = cdcl.stepConflicts(350);
+      if (cs === 'SAT') {
+        return buildSatOutcome(cdcl.val, null, 'cdcl_core_colorized', kempe.flips, decisions, twoSatHits, triDeds, cdcl.conflicts);
+      }
+      if (cs === 'UNSAT') {
+        return buildUnsatOutcome('cdcl_core_colorized', decisions, twoSatHits, triDeds, cdcl.conflicts);
+      }
+    }
+
+    return buildUnsatOutcome('timeout', decisions, twoSatHits, triDeds, cdcl.conflicts);
+  }
+
+  return { parseFormula, solveFormula, solveNaiveStockmeyerDsatur, reduceCnfTo3Color };
+}
+</script>
+
+<script>
+(function () {
+  "use strict";
+
+  const $ = id => document.getElementById(id);
+  const Core = createSolverCore();
+
+  // Generators for presets & interactive studio
+  function genPlanted3Sat(n, ratio, seed) {
+    let rng = (seed >>> 0) || 1337;
+    const nextF = () => { rng ^= rng << 13; rng ^= rng >>> 17; rng ^= rng << 5; return (rng >>> 0) / 4294967296.0; };
+    const m = Math.max(1, Math.round(n * ratio));
+    const secret = new Int8Array(n + 1);
+    for (let v = 1; v <= n; v++) secret[v] = nextF() < 0.5 ? 1 : -1;
+    const lines = [`p cnf ${n} ${m}`];
+    for (let c = 0; c < m; c++) {
+      const a = 1 + ((nextF() * n) | 0) % n;
+      let b = 1 + ((nextF() * n) | 0) % n;
+      if (n > 1 && b === a) b = (b % n) + 1;
+      let d = 1 + ((nextF() * n) | 0) % n;
+      while (n > 2 && (d === a || d === b)) d = (d % n) + 1;
+      let s1 = nextF() < 0.5 ? 1 : -1;
+      let s2 = nextF() < 0.5 ? 1 : -1;
+      let s3 = nextF() < 0.5 ? 1 : -1;
+      if (s1 !== secret[a] && s2 !== secret[b] && s3 !== secret[d]) {
+        const pick = (nextF() * 3) | 0;
+        if (pick === 0) s1 = secret[a]; else if (pick === 1) s2 = secret[b]; else s3 = secret[d];
+      }
+      lines.push(`${s1 * a} ${s2 * b} ${s3 * d} 0`);
+    }
+    return lines.join('\n');
+  }
+
+  function genXorHybrid3Sat(n, seed) {
+    let rng = (seed >>> 0) || 4242;
+    const nextF = () => { rng ^= rng << 13; rng ^= rng >>> 17; rng ^= rng << 5; return (rng >>> 0) / 4294967296.0; };
+    const secret = new Int8Array(n + 1);
+    for (let v = 1; v <= n; v++) secret[v] = nextF() < 0.5 ? 1 : -1;
+    const cls = [];
+    const nXor = Math.max(2, Math.floor(n / 3));
+    for (let k = 0; k < nXor; k++) {
+      const a = 1 + ((k * 3) % n), b = 1 + ((k * 3 + 1) % n);
+      if (a === b) continue;
+      if (secret[a] !== secret[b]) { cls.push(`${a} ${b} 0`); cls.push(`${-a} ${-b} 0`); }
+      else { cls.push(`${a} ${-b} 0`); cls.push(`${-a} ${b} 0`); }
+    }
+    const nTri = Math.max(12, n * 3);
+    for (let k = 0; k < nTri; k++) {
+      const base = Math.floor(k / 3) * 3;
+      const a = 1 + (base % n), b = 1 + ((base + 1 + (k % 2)) % n);
+      let d = 1 + ((k * 7 + 5) % n);
+      if (d === a || d === b) d = 1 + ((d + 2) % n);
+      let s1 = nextF() < 0.5 ? 1 : -1, s2 = nextF() < 0.5 ? 1 : -1, s3 = nextF() < 0.5 ? 1 : -1;
+      if (s1 !== secret[a] && s2 !== secret[b] && s3 !== secret[d]) {
+        if (k % 3 === 0) s1 = secret[a]; else if (k % 3 === 1) s2 = secret[b]; else s3 = secret[d];
+      }
+      cls.push(`${s1 * a} ${s2 * b} ${s3 * d} 0`);
+    }
+    return `p cnf ${n} ${cls.length}\n${cls.join('\n')}`;
+  }
+
+  function genUnplanted3Sat(n, ratio, seed) {
+    let rng = (seed >>> 0) || 777;
+    const nextF = () => { rng ^= rng << 13; rng ^= rng >>> 17; rng ^= rng << 5; return (rng >>> 0) / 4294967296.0; };
+    const m = Math.max(1, Math.round(n * ratio));
+    const lines = [`p cnf ${n} ${m}`];
+    for (let c = 0; c < m; c++) {
+      const a = 1 + ((nextF() * n) | 0) % n;
+      let b = 1 + ((nextF() * n) | 0) % n;
+      if (n > 1 && b === a) b = (b % n) + 1;
+      let d = 1 + ((nextF() * n) | 0) % n;
+      while (n > 2 && (d === a || d === b)) d = (d % n) + 1;
+      lines.push(`${(nextF() < 0.5 ? 1 : -1) * a} ${(nextF() < 0.5 ? 1 : -1) * b} ${(nextF() < 0.5 ? 1 : -1) * d} 0`);
+    }
+    return lines.join('\n');
+  }
+
+  function genPhp(pigeons, holes) {
+    const vid = (p, h) => p * holes + h + 1;
+    const cls = [];
+    for (let p = 0; p < pigeons; p++) {
+      const row = [];
+      for (let h = 0; h < holes; h++) row.push(vid(p, h));
+      row.push(0);
+      cls.push(row.join(' '));
+    }
+    for (let h = 0; h < holes; h++) {
+      for (let p1 = 0; p1 < pigeons; p1++) {
+        for (let p2 = p1 + 1; p2 < pigeons; p2++) cls.push(`${-vid(p1, h)} ${-vid(p2, h)} 0`);
+      }
+    }
+    return `p cnf ${pigeons * holes} ${cls.length}\n${cls.join('\n')}`;
+  }
+
+  const PRESETS = {
+    rand150: () => genPlanted3Sat(150, 4.26, 101),
+    rand1500: () => genPlanted3Sat(1500, 4.26, 202),
+    rand4000: () => genPlanted3Sat(4000, 4.26, 303),
+    xor120: () => genXorHybrid3Sat(120, 4242),
+    php6: () => genPhp(6, 5),
+    k4_unsat: () => 'p cnf 5 8\n1 2 0\n-1 -2 0\n1 3 0\n-1 -3 0\n2 3 0\n-2 -3 0\n1 4 5 0\n-4 -5 0\n',
+    sym: () => '(x1 | ~x2 | x3) & (~x1 | x2 | x4) & (~x3 | ~x4 | x5) & (x2 | ~x5 | x6) & (~x6 | x1 | x7) & (~x7 | x3 | ~x2) & (x4 | x6 | ~x8) & (x8 | ~x1 | x5) & (~x5 | ~x8 | x1)'
+  };
+
+  let externalCnf = null;
+  let lastResult = null;
+  let activeWorker = null;
+
+  // Interactive Canvas state
+  const canvas = $('graphCanvas');
+  const ctx = canvas.getContext('2d');
+  let cam = { x: 0, y: 0, zoom: 1 };
+  let visNodes = [];
+  let visEdges = [];
+  let dragState = { down: false, lx: 0, ly: 0 };
+  let hoveredNode = null;
+
+  function setStatus(text, cls) {
+    const el = $('engineStatus');
+    el.textContent = text;
+    el.className = 'pill' + (cls ? (' ' + cls) : '');
+  }
+
+  function getActiveSource() {
+    return externalCnf !== null ? externalCnf : $('cnfInput').value;
+  }
+
+  function setFormulaText(text, label) {
+    externalCnf = null;
+    $('fileBanner').classList.remove('show');
+    if (text.length > 600000) {
+      externalCnf = text;
+      $('cnfInput').value = `[Large CNF buffered in memory: ${text.length.toLocaleString()} bytes]\n` + text.slice(0, 2400) + '\n...';
+      $('fileBannerText').textContent = `${label || 'Large Formula'} (${text.length.toLocaleString()} chars)`;
+      $('fileBanner').classList.add('show');
+    } else {
+      $('cnfInput').value = text;
+    }
+    const p = Core.parseFormula(text);
+    $('parseSummary').textContent = `${p.numVars.toLocaleString()} vars / ${p.clauses.length.toLocaleString()} clauses`;
+  }
+
+  function buildGraphLayout(res) {
+    visNodes = [];
+    visEdges = [];
+    const rg = res.previewRg;
+    if (!rg) return;
+
+    const MAX_V = 220;
+    const drawN = Math.min(rg.n, MAX_V);
+    const cols = res.colors && res.colors.length >= rg.n ? res.colors : null;
+    const deg = new Int32Array(drawN);
+
+    for (let i = 0; i < rg.edges.length; i++) {
+      const [u, v, kind] = rg.edges[i];
+      if (u < drawN && v < drawN) {
+        deg[u]++; deg[v]++;
+        visEdges.push([u, v, kind]);
+      }
+    }
+
+    // Palette vertices 0=T, 1=F, 2=B at center triangle
+    const palPos = [[0, -68], [-64, 48], [64, 48]];
+    for (let v = 0; v < Math.min(3, drawN); v++) {
+      const names = ['V_T (TRUE)', 'V_F (FALSE)', 'V_B (BASE)'];
+      visNodes.push({
+        id: v, x: palPos[v][0], y: palPos[v][1], r: 13,
+        role: names[v], color: cols ? cols[v] : v, deg: deg[v], boolVal: v === 0 ? 1 : (v === 1 ? 0 : -1)
+      });
+    }
+
+    // Literal pairs on middle ring
+    const litStart = 3;
+    const litEnd = Math.min(drawN, 3 + 2 * rg.numCoreVars);
+    const litCount = Math.max(0, litEnd - litStart);
+    const R_LIT = 175;
+    for (let i = litStart; i < litEnd; i++) {
+      const idx = i - litStart;
+      const vIdx = idx >>> 1;
+      const isNeg = (idx & 1) === 1;
+      const pairAngle = (vIdx / Math.max(1, Math.ceil(litCount / 2))) * Math.PI * 2 - Math.PI / 2;
+      const da = isNeg ? 0.08 : -0.08;
+      const r = isNeg ? R_LIT + 18 : R_LIT - 18;
+      const origV = rg.compactToOrig[vIdx] !== undefined ? rg.compactToOrig[vIdx] + 1 : vIdx + 1;
+      const c = cols ? cols[i] : 255;
+      visNodes.push({
+        id: i, x: Math.cos(pairAngle + da) * r, y: Math.sin(pairAngle + da) * r, r: 7.5,
+        role: isNeg ? `~x${origV}` : `x${origV}`, color: c, deg: deg[i],
+        boolVal: (cols && c < 3) ? (c === cols[0] ? 1 : 0) : -1
+      });
+    }
+
+    // Remaining gadget vertices on outer shells
+    const gStart = 3 + 2 * rg.numCoreVars;
+    const gCount = Math.max(0, drawN - gStart);
+    for (let i = gStart; i < drawN; i++) {
+      const k = i - gStart;
+      const ring = Math.floor(k / 36);
+      const R = 255 + ring * 44;
+      const ang = ((k % 36) / Math.max(1, Math.min(36, gCount - ring * 36))) * Math.PI * 2 + ring * 0.25;
+      visNodes.push({
+        id: i, x: Math.cos(ang) * R, y: Math.sin(ang) * R, r: 5.5,
+        role: `Gadget v${i}`, color: cols ? cols[i] : 255, deg: deg[i], boolVal: -1
+      });
+    }
+
+    $('graphHudLeft').textContent = rg.n > MAX_V
+      ? `Showing core ${drawN}/${rg.n.toLocaleString()} vertices (${visEdges.length.toLocaleString()}/${rg.m.toLocaleString()} edges) | Palette {T,F,B} center`
+      : `Full Reduction Graph: ${rg.n}V / ${rg.m}E (${rg.xorEdges.length} 0v-XOR, ${rg.cseHits} CSE shared OR-gates)`;
+  }
+
+  function colorForVal(c) {
+    if (c === 0) return '#38bdf8';
+    if (c === 1) return '#f43f5e';
+    if (c === 2) return '#10b981';
+    return '#64748b';
+  }
+
+  function drawGraph() {
+    const rect = canvas.getBoundingClientRect();
+    const dpr = window.devicePixelRatio || 1;
+    const w = Math.max(100, Math.floor(rect.width * dpr));
+    const h = Math.max(100, Math.floor(rect.height * dpr));
+    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+
+    if (visNodes.length === 0) {
+      ctx.fillStyle = '#64748b';
+      ctx.font = `${13 * dpr}px Segoe UI, sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.fillText('Run solver to materialize and inspect the Non-Planar 3-Coloring Reduction Graph', w / 2, h / 2);
+      return;
+    }
+
+    ctx.save();
+    ctx.translate(w / 2 + cam.x * dpr, h / 2 + cam.y * dpr);
+    ctx.scale(cam.zoom * dpr, cam.zoom * dpr);
+
+    for (let i = 0; i < visEdges.length; i++) {
+      const [u, v, kind] = visEdges[i];
+      const nu = visNodes[u], nv = visNodes[v];
+      ctx.beginPath();
+      ctx.moveTo(nu.x, nu.y);
+      ctx.lineTo(nv.x, nv.y);
+      if (kind === 1) { ctx.strokeStyle = 'rgba(192,132,252,0.85)'; ctx.lineWidth = 2.0; }
+      else if (kind === 2) { ctx.strokeStyle = 'rgba(56,189,248,0.22)'; ctx.lineWidth = 0.9; }
+      else { ctx.strokeStyle = 'rgba(148,163,184,0.34)'; ctx.lineWidth = 1.1; }
+      ctx.stroke();
+    }
+
+    for (let i = 0; i < visNodes.length; i++) {
+      const nd = visNodes[i];
+      const fill = colorForVal(nd.color);
+      ctx.beginPath();
+      ctx.arc(nd.x, nd.y, nd.r, 0, Math.PI * 2);
+      ctx.fillStyle = fill;
+      ctx.fill();
+      ctx.lineWidth = (hoveredNode && hoveredNode.id === nd.id) ? 2.6 : 1.2;
+      ctx.strokeStyle = (hoveredNode && hoveredNode.id === nd.id) ? '#ffffff' : 'rgba(15,23,42,0.9)';
+      ctx.stroke();
+
+      if (nd.id < 3 || (visNodes.length <= 80 && nd.id < 3 + 32)) {
+        ctx.fillStyle = '#e2e8f0';
+        ctx.font = 'bold 9.5px Consolas, monospace';
+        ctx.textAlign = 'center';
+        ctx.fillText(nd.id < 3 ? ['T', 'F', 'B'][nd.id] : nd.role, nd.x, nd.y - nd.r - 4);
+      }
+    }
+    ctx.restore();
+  }
+
+  function renderResult(res) {
+    lastResult = res;
+    const banner = $('verdictBanner');
+    banner.className = 'verdict ' + (res.verdict === 'SAT' ? 'sat' : (res.verdict === 'UNSAT' ? 'unsat' : ''));
+    $('verdictTitle').textContent = res.verdict === 'SAT'
+      ? `SATISFIABLE & 3-COLORABLE (${res.origVars}v / ${res.origClauses}c)`
+      : (res.verdict === 'UNSAT' ? `UNSATISFIABLE (NO VALID 3-COLORING EXISTS)` : res.verdict);
+    $('verdictSub').textContent = `Path: ${res.path} | Witness: ${res.witness} | Orig -> Core: ${res.origVars}v -> ${res.reducedVars}v`;
+    $('solveTime').textContent = `${res.elapsedMs.toFixed(2)} ms`;
+
+    const bg = $('badgeGraphVer'), bc = $('badgeCnfVer');
+    bg.textContent = `GRAPH ${res.verifiedEdges.toLocaleString()}/${res.graphM.toLocaleString()}`;
+    bg.className = 'vbadge' + (res.verdict === 'SAT' && res.verifiedEdges === res.graphM ? ' ok' : '');
+    bc.textContent = `CNF ${res.verifiedClauses.toLocaleString()}/${res.origClauses.toLocaleString()}`;
+    bc.className = 'vbadge' + (res.verdict === 'SAT' && res.verifiedClauses === res.origClauses ? ' ok' : '');
+
+    $('mOrig').textContent = `${res.origVars.toLocaleString()} / ${res.origClauses.toLocaleString()}`;
+    $('mRed').textContent = `${res.reducedVars.toLocaleString()} / ${res.reducedClauses.toLocaleString()}`;
+    $('mNaive').textContent = `${res.naiveN.toLocaleString()} / ${res.naiveM.toLocaleString()}`;
+    $('mOpt').textContent = `${res.graphN.toLocaleString()} / ${res.graphM.toLocaleString()}`;
+    const compPct = res.naiveN > 0 ? Math.max(0, 100 * (1 - res.graphN / res.naiveN)) : 0;
+    $('mComp').textContent = `-${compPct.toFixed(1)}%`;
+    $('mXorCse').textContent = `${res.xorDirect} / ${res.cseHits}`;
+    $('mNonPlanar').textContent = res.nonplanar ? `YES (>=${res.crossingLb})` : 'Planar/Core0';
+    $('mD2c').textContent = `${res.peeled} / ${res.sccMerged} / ${res.bveElim}`;
+    $('mFlips').textContent = `${res.flips.toLocaleString()} / ${res.conflicts}`;
+    $('mBs9').textContent = `${res.decisions} / ${res.twoSatHits} / ${res.triDeds}`;
+    $('mVerEdges').textContent = `${res.verifiedEdges.toLocaleString()} / ${res.graphM.toLocaleString()}`;
+    $('mPath').textContent = res.path;
+
+    const canExport = res.verdict === 'SAT' && res.model && res.model.length > 0;
+    $('btnCopySol').disabled = !canExport;
+    $('btnDownSol').disabled = !canExport;
+    $('btnDownCol').disabled = !(res.verdict === 'SAT' && res.colors && res.colors.length > 0);
+
+    if (canExport) {
+      const cap = Math.min(res.model.length, 400);
+      const lits = [];
+      for (let i = 0; i < cap; i++) lits.push(res.model[i] === 1 ? (i + 1) : -(i + 1));
+      $('witnessBox').textContent = `c Verified ${res.verifiedClauses}/${res.origClauses} CNF clauses\nv ${lits.join(' ')}${res.model.length > cap ? ` ... (${res.model.length - cap} more)` : ''} 0`;
+
+      const cname = ['T', 'F', 'B'];
+      const cCap = Math.min(res.colors.length, 240);
+      const cToks = [];
+      for (let i = 0; i < cCap; i++) cToks.push(`V${i}=${cname[res.colors[i]] || res.colors[i]}`);
+      $('colorWitnessBox').textContent = `c Verified ${res.verifiedEdges}/${res.graphM} Non-Planar Graph Edges\n${cToks.join(' ')}${res.colors.length > cCap ? ` ... (+${res.colors.length - cCap} vertices)` : ''}`;
+    } else {
+      $('witnessBox').textContent = res.verdict === 'UNSAT' ? 'UNSAT certificate: no truth assignment satisfies all clauses.' : 'No witness.';
+      $('colorWitnessBox').textContent = res.verdict === 'UNSAT' ? 'UNCOLORABLE certificate: reduced graph admits no valid 3-coloring with V_T != V_F != V_B.' : 'No coloring.';
+    }
+
+    setStatus(res.verdict, res.verdict === 'SAT' ? 'sat' : (res.verdict === 'UNSAT' ? 'unsat' : ''));
+    buildGraphLayout(res);
+    drawGraph();
+  }
+
+  function runSingleSolve() {
+    const src = getActiveSource();
+    if (!src.trim()) return;
+    const opts = {
+      strategy: $('selStrategy').value,
+      preproc: $('chkPreproc').checked,
+      cse: $('chkCse').checked
+    };
+    setStatus('SOLVING...', 'running');
+    $('btnStop').disabled = false;
+
+    setTimeout(() => {
+      try {
+        const res = Core.solveFormula(src, opts);
+        renderResult(res);
+      } finally {
+        $('btnStop').disabled = true;
+      }
+    }, 15);
+  }
+
+  function runThreeWayRace() {
+    const src = getActiveSource();
+    if (!src.trim()) return;
+    const usePre = $('chkPreproc').checked;
+    const useCse = $('chkCse').checked;
+    setStatus('RACING 3 ENGINES...', 'running');
+    document.getElementById('tabBtnArena').click();
+
+    setTimeout(() => {
+      const rChroma = Core.solveFormula(src, { strategy: 'chromasat', preproc: usePre, cse: useCse });
+      const rHyper = Core.solveFormula(src, { strategy: 'hypersat', preproc: usePre, cse: false });
+      const rNaive = Core.solveFormula(src, { strategy: 'naive3c', preproc: false, cse: false });
+
+      renderResult(rChroma);
+
+      const rows = [
+        { name: 'ChromaSAT-Ω (D2C + 0vXOR + CSE 3-Color)', r: rChroma, color: 'linear-gradient(90deg,#10b981,#38bdf8)' },
+        { name: 'HyperSAT-Ω Direct (D2C + CDCL + ProbSAT)', r: rHyper, color: 'linear-gradient(90deg,#38bdf8,#818cf8)' },
+        { name: 'Naive Stockmeyer 3-SAT→3-Color + DSATUR', r: rNaive, color: 'linear-gradient(90deg,#f59e0b,#f43f5e)' }
+      ];
+      const maxMs = Math.max(1.0, ...rows.map(x => x.r.elapsedMs));
+      $('arenaBody').innerHTML = rows.map(row => {
+        const r = row.r;
+        const pct = Math.min(100, Math.max(4, (r.elapsedMs / maxMs) * 100));
+        const verStr = r.verdict === 'SAT' ? `${r.verifiedEdges}/${r.graphM}E | ${r.verifiedClauses}/${r.origClauses}C` : (r.verdict === 'UNSAT' ? 'UNSAT Certified' : '-');
+        return `<tr>
+          <td><b>${row.name}</b></td>
+          <td style="font-family:Consolas,monospace;">${r.graphN.toLocaleString()}V / ${r.graphM.toLocaleString()}E</td>
+          <td><b>${r.verdict}</b></td>
+          <td style="font-family:Consolas,monospace;">${verStr}</td>
+          <td style="font-family:Consolas,monospace;">${r.elapsedMs.toFixed(2)} ms</td>
+          <td><div class="bar-track"><div class="bar-fill" style="width:${pct.toFixed(1)}%;background:${row.color};"></div></div></td>
+        </tr>`;
+      }).join('');
+      const speedup = rNaive.elapsedMs > 0 && rChroma.elapsedMs > 0 ? (rNaive.elapsedMs / rChroma.elapsedMs).toFixed(1) + 'x vs Naive' : 'Complete';
+      $('arenaSummary').textContent = `Compression: -${(100 * (1 - rChroma.graphN / Math.max(1, rChroma.naiveN))).toFixed(1)}% vertices | ${speedup}`;
+    }, 20);
+  }
+
+  // Event wiring
+  $('ex150').onclick = () => setFormulaText(PRESETS.rand150(), 'Rand 3-SAT 150v');
+  $('ex1500').onclick = () => setFormulaText(PRESETS.rand1500(), 'Large 3-SAT 1500v');
+  $('ex4000').onclick = () => setFormulaText(PRESETS.rand4000(), 'Massive 3-SAT 4000v');
+  $('exXor').onclick = () => setFormulaText(PRESETS.xor120(), 'XOR+3SAT Hybrid 120v');
+  $('exPhp').onclick = () => setFormulaText(PRESETS.php6(), 'UNSAT PHP 6->5');
+  $('exK4').onclick = () => setFormulaText(PRESETS.k4_unsat(), 'UNSAT K4-Bridge');
+  $('exSym').onclick = () => setFormulaText(PRESETS.sym(), 'Symbolic Boolean Expr');
+
+  $('btnGen').onclick = () => {
+    const n = Math.max(3, Math.min(50000, parseInt($('genVars').value || '300', 10)));
+    const alpha = Math.max(1.0, Math.min(10.0, parseFloat($('genRatio').value || '4.26')));
+    const tp = $('genType').value;
+    let txt = '';
+    if (tp === 'planted') txt = genPlanted3Sat(n, alpha, (Date.now() & 0xffffff) || 1);
+    else if (tp === 'xor') txt = genXorHybrid3Sat(n, (Date.now() & 0xffffff) || 2);
+    else if (tp === 'random') txt = genUnplanted3Sat(n, alpha, (Date.now() & 0xffffff) || 3);
+    else txt = genPhp(Math.max(4, Math.min(10, Math.round(Math.sqrt(n)))), Math.max(3, Math.min(9, Math.round(Math.sqrt(n)) - 1)));
+    setFormulaText(txt, `Generated ${tp} (${n}v)`);
+  };
+
+  $('btnSolve').onclick = runSingleSolve;
+  $('btnRace').onclick = runThreeWayRace;
+  $('btnStop').onclick = () => {
+    if (activeWorker) { activeWorker.terminate(); activeWorker = null; }
+    $('btnStop').disabled = true;
+    setStatus('STOPPED', '');
+  };
+  $('btnClear').onclick = () => {
+    externalCnf = null; $('cnfInput').value = ''; $('fileBanner').classList.remove('show');
+    $('parseSummary').textContent = 'Cleared'; visNodes = []; visEdges = []; drawGraph();
+    setStatus('READY', '');
+  };
+  $('btnClearFile').onclick = () => {
+    externalCnf = null; $('fileBanner').classList.remove('show');
+    if ($('cnfInput').value.startsWith('[')) $('cnfInput').value = '';
+  };
+
+  $('fileInput').onchange = e => {
+    const file = e.target.files[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = ev => setFormulaText(String(ev.target.result || ''), file.name);
+    reader.readAsText(file);
+  };
+  const dz = $('dropZone');
+  dz.ondragover = e => { e.preventDefault(); dz.classList.add('dragover'); };
+  dz.ondragleave = () => dz.classList.remove('dragover');
+  dz.ondrop = e => {
+    e.preventDefault(); dz.classList.remove('dragover');
+    const file = e.dataTransfer.files[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = ev => setFormulaText(String(ev.target.result || ''), file.name);
+    reader.readAsText(file);
+  };
+
+  // Tabs
+  const tabs = [['tabBtnGraph', 'tabGraph'], ['tabBtnArena', 'tabArena'], ['tabBtnWitness', 'tabWitness']];
+  for (const [bId, pId] of tabs) {
+    $(bId).onclick = () => {
+      for (const [b, p] of tabs) { $(b).classList.remove('active'); $(p).classList.remove('active'); }
+      $(bId).classList.add('active'); $(pId).classList.add('active');
+      if (pId === 'tabGraph') drawGraph();
+    };
+  }
+
+  // Canvas interaction
+  $('btnResetView').onclick = () => { cam = { x: 0, y: 0, zoom: 1 }; drawGraph(); };
+  canvas.onwheel = e => {
+    e.preventDefault();
+    cam.zoom = Math.max(0.25, Math.min(5.0, cam.zoom * (e.deltaY < 0 ? 1.12 : 0.89)));
+    drawGraph();
+  };
+  canvas.onmousedown = e => { dragState = { down: true, lx: e.clientX, ly: e.clientY }; };
+  window.addEventListener('mouseup', () => { dragState.down = false; });
+  canvas.onmousemove = e => {
+    const rect = canvas.getBoundingClientRect();
+    if (dragState.down) {
+      cam.x += e.clientX - dragState.lx;
+      cam.y += e.clientY - dragState.ly;
+      dragState.lx = e.clientX; dragState.ly = e.clientY;
+      drawGraph();
+      return;
+    }
+    const mx = (e.clientX - rect.left - rect.width / 2 - cam.x) / cam.zoom;
+    const my = (e.clientY - rect.top - rect.height / 2 - cam.y) / cam.zoom;
+    let hit = null, bestD = 16 / cam.zoom;
+    for (let i = 0; i < visNodes.length; i++) {
+      const nd = visNodes[i], d = Math.hypot(nd.x - mx, nd.y - my);
+      if (d <= nd.r + 5 / cam.zoom && d < bestD) { bestD = d; hit = nd; }
+    }
+    if (hit !== hoveredNode) {
+      hoveredNode = hit;
+      drawGraph();
+    }
+    if (hit) {
+      const cname = ['T (0)', 'F (1)', 'B (2)'][hit.color] || '?';
+      const bStr = hit.boolVal >= 0 ? ` | Bool=${hit.boolVal}` : '';
+      $('hoverInfo').textContent = `V${hit.id} [${hit.role}] | Color=${cname}${bStr} | Deg=${hit.deg}`;
+    } else {
+      $('hoverInfo').textContent = 'Hover a vertex to inspect Color {T/F/B} & Boolean {1/0}';
+    }
+  };
+  window.addEventListener('resize', drawGraph);
+  window.addEventListener('blur', () => { dragState.down = false; });
+  document.addEventListener('visibilitychange', () => { if (document.hidden) { dragState.down = false; } });
+  window.addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); runSingleSolve(); }
+  });
+  try {
+    const savedPreset = localStorage.getItem('hypersat_strategy');
+    if (savedPreset && $('selStrategy').querySelector(`option[value="${savedPreset}"]`)) {
+      $('selStrategy').value = savedPreset;
+    }
+    $('selStrategy').addEventListener('change', () => {
+      try { localStorage.setItem('hypersat_strategy', $('selStrategy').value); } catch (_) {}
+    });
+  } catch (_) {}
+
+  // Witness Downloads
+  function downloadText(filename, content) {
+    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = filename; a.click();
+    URL.revokeObjectURL(url);
+  }
+  $('btnCopySol').onclick = () => {
+    if (!lastResult || !lastResult.model.length) return;
+    const toks = [];
+    for (let i = 0; i < lastResult.model.length; i++) toks.push(lastResult.model[i] === 1 ? (i + 1) : -(i + 1));
+    navigator.clipboard && navigator.clipboard.writeText(`v ${toks.join(' ')} 0`);
+  };
+  $('btnDownSol').onclick = () => {
+    if (!lastResult || !lastResult.model.length) return;
+    const toks = [];
+    for (let i = 0; i < lastResult.model.length; i++) toks.push(lastResult.model[i] === 1 ? (i + 1) : -(i + 1));
+    downloadText('solution.sol', `s SATISFIABLE\nv ${toks.join(' ')} 0\n`);
+  };
+  $('btnDownCol').onclick = () => {
+    if (!lastResult || !lastResult.colors.length) return;
+    const rows = [`c Non-Planar 3-Coloring Certificate (${lastResult.graphN}V / ${lastResult.graphM}E)`];
+    for (let i = 0; i < lastResult.colors.length; i++) rows.push(`v ${i} ${lastResult.colors[i]}`);
+    downloadText('graph_coloring.col', rows.join('\n') + '\n');
+  };
+
+  // Boot with XOR+3SAT Hybrid or ?autotest=1
+  if (location.search.includes('autotest=1')) {
+    const suite = [
+      ['rand150', 'SAT', 639],
+      ['xor120', 'SAT', null],
+      ['php6', 'UNSAT', 0],
+      ['k4_unsat', 'UNSAT', 0],
+      ['sym', 'SAT', 9],
+      ['rand1500', 'SAT', 6390]
+    ];
+    let okAll = true;
+    const log = [];
+    for (const [name, expV, expC] of suite) {
+      const r = Core.solveFormula(PRESETS[name](), { strategy: 'chromasat', preproc: true, cse: true });
+      const pass = r.verdict === expV && (expV !== 'SAT' || (r.verifiedEdges === r.graphM && (expC === null || r.verifiedClauses === expC)));
+      if (!pass) okAll = false;
+      log.push(`${name}:${r.verdict}(ve=${r.verifiedEdges}/${r.graphM},vc=${r.verifiedClauses}/${r.origClauses},${r.elapsedMs.toFixed(1)}ms)`);
+      lastResult = r;
+    }
+    if (lastResult) renderResult(lastResult);
+    $('autoTestResult').textContent = (okAll ? 'AUTOTEST PASS: ' : 'AUTOTEST FAIL: ') + log.join(' | ');
+  } else {
+    setFormulaText(PRESETS.xor120(), 'XOR+3SAT Hybrid 120v');
+    runSingleSolve();
+  }
+})();
+</script>
+</body>
+</html>

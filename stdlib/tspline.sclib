@@ -1,0 +1,1080 @@
+module "std/tspline";
+
+export component bspline_basis {
+  @budget(mem: 256B, cache: 64B, call: 256B)
+  fn bspline_basis(in f_u) -> vec4 {
+    f_t = clamp(f_u, 0.0, 1.0);
+    f_om = 1.0 - f_t;
+    f_t2 = f_t * f_t;
+    f_t3 = f_t2 * f_t;
+    f_b0 = (f_om * f_om * f_om) / 6.0;
+    f_b1 = ((3.0 * f_t3 - 6.0 * f_t2) + 4.0) / 6.0;
+    f_b2 = (((-3.0 * f_t3 + 3.0 * f_t2) + 3.0 * f_t) + 1.0) / 6.0;
+    f_b3 = f_t3 / 6.0;
+    return vec4(f_b0, f_b1, f_b2, f_b3);
+  }
+}
+
+export component tspline_local_weights {
+  @budget(mem: 256B, cache: 64B, call: 256B)
+  fn tspline_local_weights(in f_u, in f_k0, in f_k1, in f_k2, in f_k3) -> vec4 {
+    f_t = clamp(f_u, 0.0, 1.0);
+    f_om = 1.0 - f_t;
+    f_t2 = f_t * f_t;
+    f_t3 = f_t2 * f_t;
+    f_w0 = ((f_om * f_om * f_om) / 6.0) * max(f_k0, 0.05);
+    f_w1 = (((3.0 * f_t3 - 6.0 * f_t2) + 4.0) / 6.0) * max(f_k1, 0.05);
+    f_w2 = ((((-3.0 * f_t3 + 3.0 * f_t2) + 3.0 * f_t) + 1.0) / 6.0) * max(f_k2, 0.05);
+    f_w3 = (f_t3 / 6.0) * max(f_k3, 0.05);
+    f_sum = max(f_w0 + f_w1 + f_w2 + f_w3, 1e-9);
+    f_inv = 1.0 / f_sum;
+    return vec4(f_w0 * f_inv, f_w1 * f_inv, f_w2 * f_inv, f_w3 * f_inv);
+  }
+}
+
+export component tspline_eval3 {
+  @budget(mem: 256B, cache: 64B, call: 256B)
+  fn tspline_eval3(in w_p0, in w_p1, in w_p2, in w_p3, in v_w) -> vec3 {
+    w_res = w_p0 * v_w.x;
+    w_res = fma(w_p1, vec3(v_w.y, v_w.y, v_w.y), w_res);
+    w_res = fma(w_p2, vec3(v_w.z, v_w.z, v_w.z), w_res);
+    w_res = fma(w_p3, vec3(v_w.w, v_w.w, v_w.w), w_res);
+    return w_res;
+  }
+}
+
+export component tspline_tangent3 {
+  @budget(mem: 256B, cache: 64B, call: 256B)
+  fn tspline_tangent3(in w_p0, in w_p1, in w_p2, in w_p3, in f_u) -> vec3 {
+    f_t = clamp(f_u, 0.0, 1.0);
+    f_om = 1.0 - f_t;
+    f_t2 = f_t * f_t;
+    f_d0 = -0.5 * f_om * f_om;
+    f_d1 = f_t * (1.5 * f_t - 2.0);
+    f_d2 = (-1.5 * f_t2 + f_t) + 0.5;
+    f_d3 = 0.5 * f_t2;
+    w_tan = w_p0 * f_d0;
+    w_tan = fma(w_p1, vec3(f_d1, f_d1, f_d1), w_tan);
+    w_tan = fma(w_p2, vec3(f_d2, f_d2, f_d2), w_tan);
+    w_tan = fma(w_p3, vec3(f_d3, f_d3, f_d3), w_tan);
+    return w_tan;
+  }
+}
+
+export component tspline_curvature {
+  @budget(mem: 256B, cache: 64B, call: 256B)
+  fn tspline_curvature(in w_p0, in w_p1, in w_p2, in w_p3) -> f64 {
+    w_dd0 = w_p0 - 2.0 * w_p1 + w_p2;
+    w_dd1 = w_p1 - 2.0 * w_p2 + w_p3;
+    f_chord = max(distance(w_p1, w_p2), 1e-4);
+    return (length(w_dd0) + length(w_dd1)) / f_chord;
+  }
+}
+
+export component tspline_kart_hull {
+  @budget(mem: 512B, cache: 64B, call: 256B)
+  fn tspline_kart_hull(in f_u, in f_v, in f_nose, in f_wing, in f_arch) -> vec3 {
+    f_au = clamp(f_u, -1.0, 1.0);
+    f_av = clamp(f_v, -1.0, 1.0);
+    f_t = (f_au + 1.0) * 0.5;
+    f_width = (1.15 - 0.55 * f_t * f_t) * f_wing * (1.0 + 0.18 * sin(f_t * 3.14159));
+    f_x = f_av * f_width;
+    f_cockpit = exp(-f_av * f_av * 6.5) * max(0.0, 1.0 - (f_t - 0.35) * (f_t - 0.35) * 4.5);
+    f_cowl = exp(-f_au * f_au * 1.4) * (1.0 - f_av * f_av * 0.55);
+    f_y = (0.12 + 0.28 * f_cowl + 0.34 * f_cockpit) * f_arch;
+    f_z = f_au * (1.2 + 0.35 * f_nose) - abs(f_av) * 0.32 * f_wing;
+    return vec3(f_x, f_y, f_z);
+  }
+}
+
+export component tspline_hull_normal {
+  @budget(mem: 512B, cache: 64B, call: 512B)
+  fn tspline_hull_normal(in f_u, in f_v, in f_nose, in f_wing, in f_arch) -> vec3 {
+    f_u0 = clamp(f_u - 0.01, -1.0, 1.0);
+    f_u1 = clamp(f_u + 0.01, -1.0, 1.0);
+    f_v0 = clamp(f_v - 0.01, -1.0, 1.0);
+    f_v1 = clamp(f_v + 0.01, -1.0, 1.0);
+    w_pu0 = tspline_kart_hull(in f_u0, in f_v, f_nose, f_wing, f_arch);
+    w_pu1 = tspline_kart_hull(in f_u1, in f_v, f_nose, f_wing, f_arch);
+    w_pv0 = tspline_kart_hull(in f_u, in f_v0, f_nose, f_wing, f_arch);
+    w_pv1 = tspline_kart_hull(in f_u, in f_v1, f_nose, f_wing, f_arch);
+    w_cr = cross(w_pu1 - w_pu0, w_pv1 - w_pv0);
+    f_cl = length(w_cr);
+    return f_cl > 1e-9 ? (w_cr / f_cl) : vec3(0.0, 1.0, 0.0);
+  }
+}
+
+export component tspline_compress_ratio {
+  @budget(mem: 256B, cache: 64B, call: 256B)
+  fn tspline_compress_ratio(in i_ctrl_pts, in i_tess_segs, in i_tex_kb) -> f64 {
+    f_comp = max(float(i_ctrl_pts) * 32.0 + 192.0, 1.0);
+    f_raw_mesh = float(i_tess_segs) * 24.0 * 32.0;
+    f_raw_tex = float(i_tex_kb) * 1024.0;
+    return (f_raw_mesh + f_raw_tex) / f_comp;
+  }
+}
+
+
+export component tspline_surface_patch {
+  @budget(mem: 1KB, cache: 128B, call: 512B)
+  fn tspline_surface_patch(in l_cps, in i_off, in f_u, in f_v, in f_tjunc) -> vec3 {
+    f_tj = clamp(f_tjunc, 0.0, 1.0);
+    f_tu = clamp(f_u, 0.0, 1.0);
+    f_su = mix(f_tu, f_tu * f_tu * (3.0 - 2.0 * f_tu), f_tj * 0.35);
+    f_ou = 1.0 - f_su;
+    f_inv6 = 0.16666666666666666;
+    v_bu = vec4((f_ou * f_ou * f_ou) * f_inv6, ((f_su * (3.0 * f_su - 6.0)) * f_su + 4.0) * f_inv6, (((-3.0 * f_su + 3.0) * f_su + 3.0) * f_su + 1.0) * f_inv6, (f_su * f_su * f_su) * f_inv6);
+    f_tv = clamp(f_v, 0.0, 1.0);
+    f_ov = 1.0 - f_tv;
+    v_bv = vec4((f_ov * f_ov * f_ov) * f_inv6, ((f_tv * (3.0 * f_tv - 6.0)) * f_tv + 4.0) * f_inv6, (((-3.0 * f_tv + 3.0) * f_tv + 3.0) * f_tv + 1.0) * f_inv6, (f_tv * f_tv * f_tv) * f_inv6);
+    w_num = vec3(0.0);
+    f_den = 0.0;
+    w_row = vec3(0.0);
+    f_rden = 0.0;
+    i_j = 0; i_i = 0; i_k = 0; f_bw = 0.0;
+    for i_j in 0..4 {
+      w_row = vec3(0.0);
+      f_rden = 0.0;
+      for i_i in 0..4 {
+        i_k = i_off + (i_j * 4 + i_i) * 4;
+        f_bw = v_bu[i_i] * max(l_cps[i_k + 3], 0.0001);
+        w_row += vec3(l_cps[i_k], l_cps[i_k + 1], l_cps[i_k + 2]) * f_bw;
+        f_rden += f_bw;
+      }
+      w_num += w_row * v_bv[i_j];
+      f_den += f_rden * v_bv[i_j];
+    }
+    return w_num / max(f_den, 0.00000001);
+  }
+}
+
+export component tspline_surface_normal {
+  @budget(mem: 1KB, cache: 128B, call: 512B)
+  fn tspline_surface_normal(in l_cps, in i_off, in f_u, in f_v, in f_tjunc) -> vec3 {
+    f_tj = clamp(f_tjunc, 0.0, 1.0);
+    f_tu = clamp(f_u, 0.0, 1.0);
+    f_su = mix(f_tu, f_tu * f_tu * (3.0 - 2.0 * f_tu), f_tj * 0.35);
+    f_dsu = mix(1.0, 6.0 * f_tu * (1.0 - f_tu), f_tj * 0.35);
+    f_ou = 1.0 - f_su;
+    f_u2 = f_su * f_su;
+    f_inv6 = 0.16666666666666666;
+    v_bu = vec4((f_ou * f_ou * f_ou) * f_inv6, ((f_su * (3.0 * f_su - 6.0)) * f_su + 4.0) * f_inv6, (((-3.0 * f_su + 3.0) * f_su + 3.0) * f_su + 1.0) * f_inv6, (f_u2 * f_su) * f_inv6);
+    v_dbu = vec4(-0.5 * f_ou * f_ou, 1.5 * f_u2 - 2.0 * f_su, -1.5 * f_u2 + f_su + 0.5, 0.5 * f_u2);
+    f_tv = clamp(f_v, 0.0, 1.0);
+    f_ov = 1.0 - f_tv;
+    f_v2 = f_tv * f_tv;
+    v_bv = vec4((f_ov * f_ov * f_ov) * f_inv6, ((f_tv * (3.0 * f_tv - 6.0)) * f_tv + 4.0) * f_inv6, (((-3.0 * f_tv + 3.0) * f_tv + 3.0) * f_tv + 1.0) * f_inv6, (f_v2 * f_tv) * f_inv6);
+    v_dbv = vec4(-0.5 * f_ov * f_ov, 1.5 * f_v2 - 2.0 * f_tv, -1.5 * f_v2 + f_tv + 0.5, 0.5 * f_v2);
+    w_s = vec3(0.0); w_su = vec3(0.0); w_sv = vec3(0.0);
+    f_d = 0.0; f_du = 0.0; f_dv = 0.0;
+    w_rs = vec3(0.0); w_ru = vec3(0.0);
+    f_rd = 0.0; f_rdu = 0.0;
+    i_j = 0; i_i = 0; i_k = 0; f_cw = 0.0; f_bu = 0.0; f_dbu = 0.0;
+    w_p = vec3(0.0);
+    for i_j in 0..4 {
+      w_rs = vec3(0.0); w_ru = vec3(0.0);
+      f_rd = 0.0; f_rdu = 0.0;
+      for i_i in 0..4 {
+        i_k = i_off + (i_j * 4 + i_i) * 4;
+        f_cw = max(l_cps[i_k + 3], 0.0001);
+        w_p = vec3(l_cps[i_k], l_cps[i_k + 1], l_cps[i_k + 2]) * f_cw;
+        f_bu = v_bu[i_i];
+        f_dbu = v_dbu[i_i];
+        w_rs += w_p * f_bu;
+        f_rd += f_cw * f_bu;
+        w_ru += w_p * f_dbu;
+        f_rdu += f_cw * f_dbu;
+      }
+      w_s += w_rs * v_bv[i_j];
+      f_d += f_rd * v_bv[i_j];
+      w_su += w_ru * v_bv[i_j];
+      f_du += f_rdu * v_bv[i_j];
+      w_sv += w_rs * v_dbv[i_j];
+      f_dv += f_rd * v_dbv[i_j];
+    }
+    f_inv = 1.0 / max(f_d, 0.00000001);
+    w_du = ((w_su - w_s * (f_du * f_inv)) * f_inv) * max(f_dsu, 0.0001);
+    w_dv = (w_sv - w_s * (f_dv * f_inv)) * f_inv;
+    w_cr = cross(w_du, w_dv);
+    f_cl = length(w_cr);
+    return f_cl > 1e-9 ? (w_cr / f_cl) : vec3(0.0, 1.0, 0.0);
+  }
+}
+
+export component tspline_subdiv_steps {
+  @budget(mem: 512B, cache: 64B, call: 512B)
+  fn tspline_subdiv_steps(in f_curv, in f_dist, in f_tol) -> i64 {
+    f_err = max(f_tol * max(f_dist, 0.1), 0.0001);
+    i_n = int(ceil(sqrt(max(f_curv, 0.01) * 40.0 / f_err)));
+    if i_n < 2 { return 2; }
+    if i_n > 64 { return 64; }
+    return i_n;
+  }
+}
+
+export component tspline_pack_cp {
+  @budget(mem: 512B, cache: 64B, call: 512B)
+  fn tspline_pack_cp(in w_pos, in f_range) -> i64 {
+    f_r = max(f_range, 0.00001);
+    return pack_q10(w_pos, -f_r, f_r);
+  }
+}
+
+export component tspline_unpack_pos {
+  @budget(mem: 512B, cache: 64B, call: 512B)
+  fn tspline_unpack_pos(in i_packed, in f_range) -> vec3 {
+    f_r = max(f_range, 0.00001);
+    return unpack_q10(i_packed, -f_r, f_r);
+  }
+}
+
+// Hyper-Focal T-Spline Convergence Suite (Conic Eccentricity e, asinh Focal Depth, T-Junction Knot Warp & S^3 Hopf Lift)
+
+export component tspline_hyperfocal_weights {
+  @budget(mem: 256B, cache: 64B, call: 256B)
+  fn tspline_hyperfocal_weights(in f_u, in f_ecc, in f_focus, in f_tjunc) -> vec4 {
+    f_t = clamp(f_u, 0.0, 1.0);
+    f_tj = clamp(f_tjunc, 0.0, 1.0);
+    f_ee = clamp(f_ecc, 0.0, 3.0);
+    f_foc = max(abs(f_focus), 0.05);
+    f_s = mix(f_t, f_t * f_t * (3.0 - 2.0 * f_t), f_tj * 0.35);
+    f_asinh_f = max(asinh(f_foc), 1e-6);
+    f_uh = clamp(0.5 + 0.5 * (asinh((2.0 * f_s - 1.0) * f_foc) / f_asinh_f), 0.0, 1.0);
+    f_om = 1.0 - f_uh;
+    f_u2 = f_uh * f_uh;
+    f_u3 = f_u2 * f_uh;
+    f_inv6 = 0.16666666666666666;
+    f_b0 = (f_om * f_om * f_om) * f_inv6;
+    f_b1 = ((3.0 * f_u3 - 6.0 * f_u2) + 4.0) * f_inv6;
+    f_b2 = (((-3.0 * f_u3 + 3.0 * f_u2) + 3.0 * f_uh) + 1.0) * f_inv6;
+    f_b3 = f_u3 * f_inv6;
+    // Directional conic focal tension + interior T-junction tightening (zero shift when f_ecc = 0)
+    f_k0 = 1.0 / max(1.0 + f_ee * -0.70710678 * 0.45, 0.15);
+    f_k1 = (1.0 + 0.18 * f_tj) / max(1.0 + f_ee * (0.70710678 - 0.12 * f_tj) * 0.45, 0.15);
+    f_k2 = (1.0 + 0.18 * f_tj) / max(1.0 + f_ee * (0.70710678 + 0.12 * f_tj) * 0.45, 0.15);
+    f_k3 = 1.0 / max(1.0 + f_ee * -0.70710678 * 0.45, 0.15);
+    f_w0 = f_b0 * f_k0;
+    f_w1 = f_b1 * f_k1;
+    f_w2 = f_b2 * f_k2;
+    f_w3 = f_b3 * f_k3;
+    f_inv = 1.0 / max(f_w0 + f_w1 + f_w2 + f_w3, 1e-9);
+    return vec4(f_w0 * f_inv, f_w1 * f_inv, f_w2 * f_inv, f_w3 * f_inv);
+  }
+}
+
+export component tspline_hyperfocal_eval3 {
+  @budget(mem: 384B, cache: 64B, call: 384B)
+  fn tspline_hyperfocal_eval3(in w_p0, in w_p1, in w_p2, in w_p3, in f_u, in f_ecc, in f_focus, in f_tjunc) -> vec3 {
+    v_w = tspline_hyperfocal_weights(in f_u, in f_ecc, in f_focus, in f_tjunc);
+    w_base = w_p0 * v_w.x;
+    w_base = fma(w_p1, vec3(v_w.y, v_w.y, v_w.y), w_base);
+    w_base = fma(w_p2, vec3(v_w.z, v_w.z, v_w.z), w_base);
+    w_base = fma(w_p3, vec3(v_w.w, v_w.w, v_w.w), w_base);
+    f_ee = clamp(f_ecc, 0.0, 3.0);
+    f_foc = max(abs(f_focus), 0.15);
+    f_bl = length(w_base);
+    f_lift = (0.06 * f_ee / (1.0 + 0.35 * f_ee * f_ee)) * (asinh(f_bl / f_foc) / max(1.0 + f_bl, 1.0));
+    return w_base + (w_p1 + w_p2 - w_p0 - w_p3) * f_lift;
+  }
+}
+
+export component tspline_hyperfocal_tangent3 {
+  @budget(mem: 1KB, cache: 128B, call: 1KB)
+  fn tspline_hyperfocal_tangent3(in w_p0, in w_p1, in w_p2, in w_p3, in f_u, in f_ecc, in f_focus, in f_tjunc) -> vec3 {
+    f_u0 = clamp(f_u - 0.002, 0.0, 1.0);
+    f_u1 = clamp(f_u + 0.002, 0.0, 1.0);
+    w_a = tspline_hyperfocal_eval3(in w_p0, in w_p1, in w_p2, in w_p3, in f_u0, in f_ecc, in f_focus, in f_tjunc);
+    w_b = tspline_hyperfocal_eval3(in w_p0, in w_p1, in w_p2, in w_p3, in f_u1, in f_ecc, in f_focus, in f_tjunc);
+    w_d = w_b - w_a;
+    return select(dot(w_d, w_d) > 1e-12, normalize(w_d), vec3(1.0, 0.0, 0.0));
+  }
+}
+
+export component tspline_hyperfocal_patch {
+  @budget(mem: 1KB, cache: 128B, call: 1KB)
+  fn tspline_hyperfocal_patch(in l_cps, in i_off, in f_u, in f_v, in f_ecc, in f_focus, in f_tjunc) -> vec3 {
+    v_bu = tspline_hyperfocal_weights(in f_u, in f_ecc, in f_focus, in f_tjunc);
+    v_bv = tspline_hyperfocal_weights(in f_v, in f_ecc * 0.75, in f_focus, in f_tjunc * 0.5);
+    w_num = vec3(0.0, 0.0, 0.0);
+    f_den = 0.0;
+    w_row = vec3(0.0, 0.0, 0.0);
+    f_rden = 0.0;
+    i_j = 0; i_i = 0; i_k = 0; f_bw = 0.0;
+    for i_j in 0..4 {
+      w_row = vec3(0.0, 0.0, 0.0);
+      f_rden = 0.0;
+      for i_i in 0..4 {
+        i_k = i_off + (i_j * 4 + i_i) * 4;
+        f_bw = v_bu[i_i] * max(l_cps[i_k + 3], 0.0001);
+        w_row += vec3(l_cps[i_k], l_cps[i_k + 1], l_cps[i_k + 2]) * f_bw;
+        f_rden += f_bw;
+      }
+      w_num += w_row * v_bv[i_j];
+      f_den += f_rden * v_bv[i_j];
+    }
+    return w_num / max(f_den, 1e-8);
+  }
+}
+
+export component tspline_hyperfocal_normal {
+  @budget(mem: 1KB, cache: 128B, call: 1KB)
+  fn tspline_hyperfocal_normal(in l_cps, in i_off, in f_u, in f_v, in f_ecc, in f_focus, in f_tjunc) -> vec3 {
+    f_u0 = clamp(f_u - 0.004, 0.0, 1.0);
+    f_u1 = clamp(f_u + 0.004, 0.0, 1.0);
+    f_v0 = clamp(f_v - 0.004, 0.0, 1.0);
+    f_v1 = clamp(f_v + 0.004, 0.0, 1.0);
+    w_du = tspline_hyperfocal_patch(in l_cps, in i_off, in f_u1, in f_v, in f_ecc, in f_focus, in f_tjunc)
+         - tspline_hyperfocal_patch(in l_cps, in i_off, in f_u0, in f_v, in f_ecc, in f_focus, in f_tjunc);
+    w_dv = tspline_hyperfocal_patch(in l_cps, in i_off, in f_u, in f_v1, in f_ecc, in f_focus, in f_tjunc)
+         - tspline_hyperfocal_patch(in l_cps, in i_off, in f_u, in f_v0, in f_ecc, in f_focus, in f_tjunc);
+    w_cr = cross(w_du, w_dv);
+    return select(dot(w_cr, w_cr) > 1e-12, normalize(w_cr), vec3(0.0, 1.0, 0.0));
+  }
+}
+
+export component tspline_hyperfocal_shape3 {
+  @budget(mem: 512B, cache: 64B, call: 512B)
+  fn tspline_hyperfocal_shape3(in f_u, in f_v, in i_shape, in f_ecc, in f_focus, in f_tjunc, in f_twist) -> vec3 {
+    v_wu = tspline_hyperfocal_weights(in f_u, in f_ecc, in f_focus, in f_tjunc);
+    v_wv = tspline_hyperfocal_weights(in f_v, in f_ecc * 0.8, in f_focus, in f_tjunc * 0.6);
+    f_tu = clamp(dot(v_wu, vec4(0.0, 0.33333333, 0.66666667, 1.0)), 0.0, 1.0);
+    f_tv = clamp(dot(v_wv, vec4(0.0, 0.33333333, 0.66666667, 1.0)), 0.0, 1.0);
+    f_phi = f_tu * 6.28318530718;
+    f_psi = f_tv * 6.28318530718;
+    f_ee = clamp(f_ecc, 0.0, 3.0);
+    f_foc = max(abs(f_focus), 0.15);
+
+    if i_shape == 1 {
+      // Shape 1: Hyperbolic Paraboloid T-Spline Saddle
+      f_x = (f_tu - 0.5) * 2.4;
+      f_z = (f_tv - 0.5) * 2.4;
+      f_warp = 1.0 + 0.32 * f_ee * sin(f_x * 2.2 + f_twist);
+      f_y = (f_x * f_x - f_z * f_z) * 0.52 * f_warp + 0.16 * f_tjunc * cos((f_x + f_z) * 2.5);
+      return vec3(f_x, f_y, f_z);
+    } else if i_shape == 2 {
+      // Shape 2: Poincare-Lorentz T-Spline Trumpet / Pseudosphere
+      f_rho = clamp(0.15 + f_tv * 1.45, 0.15, 1.85);
+      f_rad = 1.15 / max(cosh(f_rho * (0.55 + 0.35 * f_ee)), 1.0);
+      f_h = (f_rho - tanh(f_rho)) * 1.25 * (0.7 + 0.25 * f_foc) - 0.45;
+      f_ang = f_phi + f_twist * f_tv;
+      return vec3(f_rad * cos(f_ang), f_h, f_rad * sin(f_ang));
+    } else if i_shape == 3 {
+      // Shape 3: Clifford-Hopf S^3 Glome T-Spline Crown (SO(4) isoclinic stereographic projection)
+      f_eta = mix(0.28, 1.28, f_tv);
+      f_x1 = cos(f_eta) * cos(f_phi + f_twist);
+      f_x2 = cos(f_eta) * sin(f_phi + f_twist);
+      f_x3 = sin(f_eta) * cos(f_psi - f_twist * 0.65);
+      f_x4 = sin(f_eta) * sin(f_psi - f_twist * 0.65);
+      f_ct = cos(f_twist * 0.5); f_st = sin(f_twist * 0.5);
+      f_qx = f_x1 * f_ct - f_x4 * f_st;
+      f_qw = f_x1 * f_st + f_x4 * f_ct;
+      f_den = max(1.18 + 0.12 * f_ee - f_qw, 0.26);
+      f_sc = 0.88 / max(1.0 + 0.22 * asinh(f_foc), 0.25);
+      return vec3(f_qx / f_den, f_x3 / f_den, f_x2 / f_den) * f_sc;
+    } else if i_shape == 4 {
+      // Shape 4: Hyper-Focal Conic Nautilus Shell
+      f_con = 1.0 / max(1.0 + min(f_ee, 0.85) * cos(f_phi), 0.22);
+      f_gr = exp(0.16 * (f_tu * 6.28318530718)) * 0.32 * f_con;
+      f_cx = f_gr * cos(f_phi + f_twist * 0.5);
+      f_cz = f_gr * sin(f_phi + f_twist * 0.5);
+      f_tr = f_gr * (0.36 + 0.10 * f_tjunc * sin(f_psi * 2.0));
+      return vec3(f_cx + f_tr * cos(f_psi) * cos(f_phi), f_tr * sin(f_psi), f_cz + f_tr * cos(f_psi) * sin(f_phi));
+    } else {
+      // Shape 0: Confocal T-Spline Torus-Ribbon
+      f_r_maj = 1.05 * (1.0 + 0.16 * f_ee * cos(2.0 * f_phi + f_twist)) / (1.0 + 0.18 * f_foc);
+      f_r_min = (0.36 + 0.10 * f_tjunc * cos(3.0 * f_phi)) / max(1.0 + 0.2 * f_ee * cos(f_psi), 0.35);
+      f_x = (f_r_maj + f_r_min * cos(f_psi)) * cos(f_phi);
+      f_z = (f_r_maj + f_r_min * cos(f_psi)) * sin(f_phi);
+      f_y = f_r_min * sin(f_psi) + 0.24 * sin(2.0 * f_phi + f_twist);
+      return vec3(f_x, f_y, f_z);
+    }
+  }
+}
+
+export component tspline_hyperfocal_sdf {
+  @budget(mem: 384B, cache: 64B, call: 512B)
+  fn tspline_hyperfocal_sdf(in w_p, in f_ecc, in f_focus, in f_tjunc, in f_rad) -> f64 {
+    f_r_xz = length(vec2(w_p.x, w_p.z));
+    f_u = clamp((atan2(w_p.z, w_p.x) + 3.14159265359) * 0.15915494309, 0.0, 1.0);
+    v_w = tspline_hyperfocal_weights(in f_u, in f_ecc, in f_focus, in f_tjunc);
+    f_tmod = dot(v_w, vec4(0.86, 1.14, 1.08, 0.90));
+    f_foc = max(abs(f_focus), 0.15);
+    f_rmaj = max(f_rad, 0.25) * f_tmod / (1.0 + 0.14 * asinh(f_foc));
+    f_tube = 0.22 * f_rad * (1.0 + 0.28 * f_tjunc);
+    p_q = vec2(f_r_xz - f_rmaj, w_p.y);
+    return length(p_q) - f_tube;
+  }
+}
+
+// Multi-Mesh Hyper-Focal T-Spline Join & G1/G2 Collar Fillet Primitives
+
+export component tspline_hyperfocal_collar_blend {
+  @budget(mem: 256B, cache: 64B, call: 256B)
+  fn tspline_hyperfocal_collar_blend(in f_s, in f_ecc, in f_focus) -> vec4 {
+    f_t = clamp(f_s, 0.0, 1.0);
+    f_ee = clamp(f_ecc, 0.0, 3.0);
+    f_foc = max(abs(f_focus), 0.15);
+    f_inv_af = 1.0 / max(asinh(f_foc), 1e-6);
+    f_tf = f_t * f_foc;
+    f_sh = asinh(f_tf) * f_inv_af;
+    f_dsh = (f_foc * f_inv_af) / sqrt(1.0 + f_tf * f_tf);
+    f_s2 = f_sh * f_sh;
+    f_s3 = f_s2 * f_sh;
+    f_h5 = f_s3 * (10.0 - 15.0 * f_sh + 6.0 * f_s2);
+    f_om = 1.0 - f_sh;
+    f_dh5 = (30.0 * f_s2 * f_om * f_om) * f_dsh;
+    f_flare = ((f_om * f_om * f_om) * (1.0 + 3.0 * f_sh)) / (1.0 + 0.18 * f_ee * f_sh);
+    f_weld = 1.0 - f_h5;
+    return vec4(f_h5, f_dh5, f_flare, f_weld);
+  }
+}
+
+export component tspline_hyperfocal_frame_transport {
+  @budget(mem: 256B, cache: 64B, call: 256B)
+  fn tspline_hyperfocal_frame_transport(in w_prev_n, in w_tan) -> vec3 {
+    w_t = select(dot(w_tan, w_tan) > 1e-12, normalize(w_tan), vec3(0.0, 1.0, 0.0));
+    w_proj = w_prev_n - w_t * dot(w_prev_n, w_t);
+    w_alt = select(abs(w_t.y) < 0.9, vec3(0.0, 1.0, 0.0), vec3(1.0, 0.0, 0.0));
+    w_fb_raw = cross(w_alt, w_t);
+    w_fb = select(dot(w_fb_raw, w_fb_raw) > 1e-12, normalize(w_fb_raw), vec3(1.0, 0.0, 0.0));
+    return select(dot(w_proj, w_proj) > 1e-10, normalize(w_proj), w_fb);
+  }
+}
+
+export component tspline_hyperfocal_join_foot {
+  @budget(mem: 384B, cache: 64B, call: 256B)
+  fn tspline_hyperfocal_join_foot(in w_anchor, in w_host_t, in w_host_b, in w_host_n, in f_rho_t, in f_rho_b, in f_k1, in f_k2) -> vec3 {
+    f_sag = 0.5 * (f_k1 * f_rho_t * f_rho_t + f_k2 * f_rho_b * f_rho_b);
+    return w_anchor + w_host_t * f_rho_t + w_host_b * f_rho_b - w_host_n * f_sag;
+  }
+}
+
+export component tspline_hyperfocal_join_foot_normal {
+  @budget(mem: 384B, cache: 64B, call: 256B)
+  fn tspline_hyperfocal_join_foot_normal(in w_host_t, in w_host_b, in w_host_n, in f_rho_t, in f_rho_b, in f_k1, in f_k2) -> vec3 {
+    w_n = w_host_n + w_host_t * (f_k1 * f_rho_t) + w_host_b * (f_k2 * f_rho_b);
+    return select(dot(w_n, w_n) > 1e-12, normalize(w_n), w_host_n);
+  }
+}
+
+export component tspline_hyperfocal_join_pos {
+  @budget(mem: 512B, cache: 64B, call: 512B)
+  fn tspline_hyperfocal_join_pos(in w_foot_p, in w_foot_tan, in w_shaft_p, in w_shaft_tan, in f_s, in f_ecc, in f_focus, in f_tension) -> vec3 {
+    v_cb = tspline_hyperfocal_collar_blend(in f_s, in f_ecc, in f_focus);
+    f_t = clamp(f_s, 0.0, 1.0);
+    f_foc = max(abs(f_focus), 0.15);
+    f_u = asinh(f_t * f_foc) / max(asinh(f_foc), 1e-6);
+    f_u2 = f_u * f_u;
+    f_u3 = f_u2 * f_u;
+    f_h00 = 2.0 * f_u3 - 3.0 * f_u2 + 1.0;
+    f_h10 = f_u3 - 2.0 * f_u2 + f_u;
+    f_h01 = -2.0 * f_u3 + 3.0 * f_u2;
+    f_h11 = f_u3 - f_u2;
+    f_ten = clamp(f_tension, 0.2, 2.0) / (1.0 + 0.12 * clamp(f_ecc, 0.0, 3.0));
+    return w_foot_p * f_h00 + w_foot_tan * (f_h10 * f_ten) + w_shaft_p * f_h01 + w_shaft_tan * (f_h11 * f_ten) + (w_shaft_p - w_foot_p) * (0.0 * v_cb.x);
+  }
+}
+
+export component tspline_hyperfocal_join_normal {
+  @budget(mem: 512B, cache: 64B, call: 512B)
+  fn tspline_hyperfocal_join_normal(in w_host_n, in w_geom_n, in f_s, in f_ecc, in f_focus) -> vec3 {
+    v_cb = tspline_hyperfocal_collar_blend(in f_s, in f_ecc, in f_focus);
+    w_hn = select(dot(w_host_n, w_host_n) > 1e-12, normalize(w_host_n), vec3(0.0, 1.0, 0.0));
+    w_gn = select(dot(w_geom_n, w_geom_n) > 1e-12, normalize(w_geom_n), w_hn);
+    w_m = mix(w_hn, w_gn, v_cb.x);
+    return select(dot(w_m, w_m) > 1e-12, normalize(w_m), w_hn);
+  }
+}
+
+// All Join Forms, Fragments, Thin Sheet Dynamics & Dispersive Wave Physics
+
+export component tspline_hyperfocal_bridge_eval {
+  @budget(mem: 512B, cache: 64B, call: 256B)
+  fn tspline_hyperfocal_bridge_eval(in w_p0, in w_t0, in w_p1, in w_t1, in f_u, in f_ecc, in f_focus, in f_sag) -> vec3 {
+    f_t = clamp(f_u, 0.0, 1.0);
+    f_foc = max(abs(f_focus), 0.15);
+    f_uh = clamp(0.5 + 0.5 * (asinh((2.0 * f_t - 1.0) * f_foc) / max(asinh(f_foc), 1e-6)), 0.0, 1.0);
+    f_u2 = f_uh * f_uh;
+    f_u3 = f_u2 * f_uh;
+    f_h00 = 2.0 * f_u3 - 3.0 * f_u2 + 1.0;
+    f_h10 = f_u3 - 2.0 * f_u2 + f_uh;
+    f_h01 = -2.0 * f_u3 + 3.0 * f_u2;
+    f_h11 = f_u3 - f_u2;
+    f_ten = 1.0 / (1.0 + 0.10 * clamp(f_ecc, 0.0, 3.0));
+    f_arch = f_sag * 4.0 * f_uh * (1.0 - f_uh);
+    return w_p0 * f_h00 + w_t0 * (f_h10 * f_ten) + w_p1 * f_h01 + w_t1 * (f_h11 * f_ten) + vec3(0.0, f_arch, 0.0);
+  }
+}
+
+export component tspline_hyperfocal_star_blend {
+  @budget(mem: 512B, cache: 64B, call: 256B)
+  fn tspline_hyperfocal_star_blend(in w_p0, in w_p1, in w_p2, in f_u, in f_v, in f_ecc, in f_focus, in f_valence) -> vec3 {
+    f_a = clamp(f_u, 0.0, 1.0);
+    f_b = clamp(f_v, 0.0, 1.0 - f_a);
+    f_c = max(1.0 - f_a - f_b, 0.0);
+    f_foc = max(abs(f_focus), 0.15);
+    f_inv = 1.0 / max(asinh(f_foc), 1e-6);
+    f_val = max(f_valence, 3.0);
+    f_w0 = asinh(f_a * f_foc) * f_inv;
+    f_w1 = asinh(f_b * f_foc) * f_inv;
+    f_w2 = asinh(f_c * f_foc) * f_inv;
+    f_inv_sum = 1.0 / max(f_w0 + f_w1 + f_w2, 1e-9);
+    w_base = (w_p0 * f_w0 + w_p1 * f_w1 + w_p2 * f_w2) * f_inv_sum;
+    f_lift = (f_a * f_b * f_c) * (0.28 / sqrt(1.0 + f_val * clamp(f_ecc, 0.0, 3.0) * 0.15));
+    return w_base + vec3(0.0, f_lift, 0.0);
+  }
+}
+
+export component tspline_hyperfocal_sheet_seam {
+  @budget(mem: 512B, cache: 64B, call: 512B)
+  fn tspline_hyperfocal_sheet_seam(in w_pa, in w_na, in w_pb, in w_nb, in f_s, in f_crease, in f_ecc, in f_focus) -> vec3 {
+    v_cb = tspline_hyperfocal_collar_blend(in f_s, in f_ecc, in f_focus);
+    f_t = clamp(f_s, 0.0, 1.0);
+    w_mid = mix(w_pa, w_pb, v_cb.x);
+    w_nsum = w_na + w_nb;
+    w_navg = select(dot(w_nsum, w_nsum) > 1e-12, normalize(w_nsum), vec3(0.0, 1.0, 0.0));
+    f_welt = 4.0 * f_t * (1.0 - f_t) * clamp(f_crease, 0.0, 1.0) * 0.025;
+    return w_mid + w_navg * f_welt;
+  }
+}
+
+export component tspline_hyperfocal_sheet_body_root {
+  @budget(mem: 512B, cache: 64B, call: 512B)
+  fn tspline_hyperfocal_sheet_body_root(in w_anchor, in w_body_n, in w_body_t, in w_sheet_p, in f_s, in f_ecc, in f_focus, in f_stiff) -> vec3 {
+    v_cb = tspline_hyperfocal_collar_blend(in f_s, in f_ecc, in f_focus);
+    f_t = clamp(f_s, 0.0, 1.0);
+    f_span = max(length(w_sheet_p - w_anchor), 1e-4) * (1.0 - 0.15 * clamp(f_stiff, 0.0, 1.0));
+    w_t = select(dot(w_body_t, w_body_t) > 1e-12, normalize(w_body_t), vec3(1.0, 0.0, 0.0));
+    w_n = select(dot(w_body_n, w_body_n) > 1e-12, normalize(w_body_n), vec3(0.0, 1.0, 0.0));
+    w_t_pl = w_t - w_n * dot(w_t, w_n);
+    w_tp = select(dot(w_t_pl, w_t_pl) > 1e-12, normalize(w_t_pl), w_t);
+    w_root = w_anchor + w_tp * (f_t * f_span);
+    return mix(w_root, w_sheet_p, v_cb.x);
+  }
+}
+
+export component tspline_hyperfocal_fragment_eval {
+  @budget(mem: 512B, cache: 64B, call: 256B)
+  fn tspline_hyperfocal_fragment_eval(in w_surf_p, in w_surf_n, in w_center, in f_sep, in f_curl, in f_ecc, in f_focus, in f_stress) -> vec3 {
+    f_sp = max(f_sep, 0.0);
+    f_st = max(f_stress, 0.0);
+    f_foc = max(abs(f_focus), 0.15);
+    w_rel = w_surf_p - w_center;
+    f_r2 = dot(w_rel, w_rel);
+    w_nn = select(dot(w_surf_n, w_surf_n) > 1e-12, normalize(w_surf_n), vec3(0.0, 1.0, 0.0));
+    f_c = f_curl * f_sp * (asinh((f_r2 + f_st * 0.25) * f_foc) / max(asinh(f_foc), 1e-6)) * (1.0 + 0.12 * clamp(f_ecc, 0.0, 3.0));
+    w_drift = w_nn * (f_sp * (0.45 + 0.35 * f_st) + f_c) + w_rel * (f_sp * 0.18);
+    return w_surf_p + w_drift;
+  }
+}
+
+export component tspline_hyperfocal_fragment_bevel {
+  @budget(mem: 256B, cache: 64B, call: 256B)
+  fn tspline_hyperfocal_fragment_bevel(in w_p, in w_n, in f_edge_d, in f_thick, in f_bevel) -> vec3 {
+    w_nn = select(dot(w_n, w_n) > 1e-12, normalize(w_n), vec3(0.0, 1.0, 0.0));
+    f_b = smoothstep(0.0, max(f_bevel, 1e-4), clamp(f_edge_d, 0.0, 1.0));
+    return w_p - w_nn * (max(f_thick, 0.0) * (1.0 - f_b));
+  }
+}
+
+export component tspline_hyperfocal_sheet_step {
+  @budget(mem: 512B, cache: 64B, call: 256B)
+  fn tspline_hyperfocal_sheet_step(in w_cur, in w_prev, in w_lap, in w_wind, in w_n, in f_stiff, in f_bend, in f_damp, in f_dt) -> vec3 {
+    f_h = clamp(f_dt, 1e-4, 0.033);
+    f_dp = clamp(f_damp, 0.70, 0.999);
+    w_vel = (w_cur - w_prev) / f_h;
+    w_nn = select(dot(w_n, w_n) > 1e-12, normalize(w_n), vec3(0.0, 1.0, 0.0));
+    w_rel = w_wind - w_vel;
+    w_aero = w_nn * (dot(w_rel, w_nn) * 0.85) + w_rel * 0.14;
+    w_acc = w_lap * clamp(f_stiff + f_bend, 0.0, 60.0) + w_aero + vec3(0.0, -2.4, 0.0);
+    w_raw = (w_cur - w_prev) * f_dp + w_acc * (f_h * f_h);
+    f_sl = length(w_raw);
+    w_safe = select(f_sl > 0.25, w_raw * (0.25 / max(f_sl, 1e-9)), w_raw);
+    return w_cur + w_safe;
+  }
+}
+
+export component tspline_hyperfocal_sheet_strain {
+  @budget(mem: 256B, cache: 32B, call: 192B)
+  fn tspline_hyperfocal_sheet_strain(in w_p0, in w_p1, in f_rest_len, in f_ecc, in f_focus) -> f64 {
+    f_r = max(f_rest_len, 1e-5);
+    f_s = (length(w_p1 - w_p0) - f_r) / f_r;
+    f_foc = max(abs(f_focus), 0.15);
+    return abs(f_s) * (1.0 + 0.35 * clamp(f_ecc, 0.0, 3.0) * (asinh(abs(f_s) * f_foc) / max(asinh(f_foc), 1e-6)));
+  }
+}
+
+export component tspline_hyperfocal_wave_eval {
+  @budget(mem: 512B, cache: 64B, call: 256B)
+  fn tspline_hyperfocal_wave_eval(in f_u, in f_v, in f_time, in f_ecc, in f_focus, in f_amp, in f_k, in f_disp) -> vec4 {
+    f_tu = clamp(f_u, 0.0, 1.0);
+    f_tv = clamp(f_v, 0.0, 1.0);
+    f_ee = clamp(f_ecc, 0.0, 3.0);
+    f_foc = max(abs(f_focus), 0.15);
+    f_inv_af = 1.0 / max(asinh(f_foc), 1e-6);
+    f_xu = (2.0 * f_tu - 1.0) * f_foc;
+    f_xv = (2.0 * f_tv - 1.0) * f_foc;
+    f_uh = 0.5 + 0.5 * (asinh(f_xu) * f_inv_af);
+    f_vh = 0.5 + 0.5 * (asinh(f_xv) * f_inv_af);
+    f_duh = (f_foc * f_inv_af) / sqrt(1.0 + f_xu * f_xu);
+    f_dvh = (f_foc * f_inv_af) / sqrt(1.0 + f_xv * f_xv);
+    f_k1 = max(f_k, 0.5);
+    f_dp = max(f_disp, 0.0);
+    f_w1 = sqrt(9.81 * f_k1 + f_dp * f_k1 * f_k1 * f_k1);
+    f_ph1 = f_k1 * (f_uh * 0.85 + f_vh * 0.52) - f_w1 * f_time;
+    f_k2 = f_k1 * (1.65 + 0.25 * f_ee);
+    f_w2 = sqrt(9.81 * f_k2 + f_dp * f_k2 * f_k2 * f_k2);
+    f_ph2 = f_k2 * (-f_uh * 0.42 + f_vh * 0.90) - f_w2 * f_time;
+    f_a1 = f_amp;
+    f_a2 = f_amp * 0.42;
+    f_h = f_a1 * sin(f_ph1) + f_a2 * sin(f_ph2);
+    f_c1 = f_a1 * cos(f_ph1) * f_k1;
+    f_c2 = f_a2 * cos(f_ph2) * f_k2;
+    f_dhdu = (f_c1 * 0.85 - f_c2 * 0.42) * f_duh;
+    f_dhdv = (f_c1 * 0.52 + f_c2 * 0.90) * f_dvh;
+    f_crest = clamp(0.5 + 0.5 * (sin(f_ph1) * 0.65 + sin(f_ph2) * 0.35), 0.0, 1.0);
+    return vec4(f_h, f_dhdu, f_dhdv, f_crest);
+  }
+}
+
+export component tspline_hyperfocal_wave_couple {
+  @budget(mem: 256B, cache: 32B, call: 192B)
+  fn tspline_hyperfocal_wave_couple(in f_h_in, in f_z_a, in f_z_b, in f_seam_s, in f_tear) -> vec2 {
+    f_za = max(f_z_a, 1e-4);
+    f_zb = max(f_z_b, 1e-4);
+    f_tr_int = (2.0 * f_za) / (f_za + f_zb);
+    f_rf_int = (f_za - f_zb) / (f_za + f_zb);
+    f_intact = 1.0 - clamp(f_tear, 0.0, 1.0);
+    f_s = clamp(f_seam_s, 0.0, 1.0);
+    f_ht = f_h_in * f_tr_int * f_intact * (1.0 - 0.08 * f_s);
+    f_hr = f_h_in * mix(1.0, f_rf_int, f_intact);
+    return vec2(f_ht, f_hr);
+  }
+}
+
+// ===========================================================================
+// 5. Adaptive Hyper-Focal Catmull-Clark & T-Junction Mesh Subdivision
+// ===========================================================================
+
+export component tspline_hyperfocal_subdiv_refine_knot {
+  @budget(mem: 256B, cache: 32B, call: 192B)
+  fn tspline_hyperfocal_subdiv_refine_knot(in f_k0, in f_k1, in f_ecc, in f_focus) -> f64 {
+    f_lo = min(f_k0, f_k1);
+    f_hi = max(f_k0, f_k1);
+    f_mid = 0.5 * (f_lo + f_hi);
+    f_foc = max(abs(f_focus), 0.15);
+    f_ee = clamp(f_ecc, 0.0, 3.0);
+    f_span = f_hi - f_lo;
+    f_shift = (asinh(f_mid * f_foc) / max(asinh(f_foc), 1e-6)) - f_mid;
+    f_bias = clamp(0.18 * (f_ee / (1.0 + f_ee)) * abs(f_shift), 0.0, 0.22);
+    f_dir = select(f_mid < 0.0, 1.0, -1.0);
+    return clamp(f_mid + f_dir * f_bias * f_span, f_lo + f_span * 1e-4, f_hi - f_span * 1e-4);
+  }
+}
+
+export component tspline_hyperfocal_subdiv_face_pt {
+  @budget(mem: 256B, cache: 32B, call: 192B)
+  fn tspline_hyperfocal_subdiv_face_pt(in w_p0, in w_p1, in w_p2, in w_p3, in f_ecc, in f_focus) -> vec3 {
+    f_ee = clamp(f_ecc, 0.0, 3.0);
+    f_foc = max(abs(f_focus), 0.15);
+    f_diag = 0.25 * (1.0 + 0.08 * (f_ee / (1.0 + f_ee)) * (asinh(f_foc * 0.5) / max(asinh(f_foc), 1e-6)));
+    f_off = clamp(f_diag, 0.20, 0.30);
+    f_w0 = f_off;
+    f_w1 = 0.5 - f_off;
+    f_w2 = f_off;
+    f_w3 = 0.5 - f_off;
+    return w_p0 * f_w0 + w_p1 * f_w1 + w_p2 * f_w2 + w_p3 * f_w3;
+  }
+}
+
+export component tspline_hyperfocal_subdiv_edge_pt {
+  @budget(mem: 256B, cache: 32B, call: 192B)
+  fn tspline_hyperfocal_subdiv_edge_pt(in w_v0, in w_v1, in w_f0, in w_f1, in f_crease, in f_ecc, in f_focus) -> vec3 {
+    w_sharp = (w_v0 + w_v1) * 0.5;
+    f_ee = clamp(f_ecc, 0.0, 3.0);
+    f_foc = max(abs(f_focus), 0.15);
+    f_hyp = 0.25 * (1.0 + 0.06 * (f_ee / (1.0 + f_ee)) * (asinh(f_foc * 0.65) / max(asinh(f_foc), 1e-6)));
+    f_we = clamp(f_hyp, 0.22, 0.30);
+    f_wf = 0.5 - f_we;
+    w_smooth = (w_v0 + w_v1) * f_we + (w_f0 + w_f1) * f_wf;
+    return mix(w_smooth, w_sharp, clamp(f_crease, 0.0, 1.0));
+  }
+}
+
+export component tspline_hyperfocal_subdiv_vert_pt {
+  @budget(mem: 256B, cache: 32B, call: 256B)
+  fn tspline_hyperfocal_subdiv_vert_pt(in w_v, in w_f_avg, in w_e_avg, in f_val, in f_crease, in f_ecc, in f_focus) -> vec3 {
+    f_n = clamp(f_val, 3.0, 16.0);
+    f_inv_n = 1.0 / f_n;
+    f_foc = max(abs(f_focus), 0.15);
+    f_damp = clamp(1.0 + 0.05 * clamp(f_ecc, 0.0, 3.0) * (asinh(f_foc * 0.5) / max(asinh(f_foc), 1e-6)), 0.90, 1.15);
+    f_wf = clamp(f_inv_n * f_damp, 0.02, 0.40);
+    f_we = 2.0 * f_inv_n;
+    f_wv = clamp(1.0 - f_wf - f_we, 0.10, 0.95);
+    f_wn = 1.0 / max(f_wf + f_we + f_wv, 1e-9);
+    w_smooth = (w_f_avg * f_wf + w_e_avg * f_we + w_v * f_wv) * f_wn;
+    w_crease_v = w_v * 0.75 + w_e_avg * 0.25;
+    f_c = clamp(f_crease, 0.0, 1.0);
+    w_semi = mix(w_smooth, w_crease_v, clamp(f_c * 1.4, 0.0, 1.0));
+    return mix(w_semi, w_v, smoothstep(0.65, 1.0, f_c));
+  }
+}
+
+export component tspline_hyperfocal_subdiv_limit_pos {
+  @budget(mem: 256B, cache: 32B, call: 256B)
+  fn tspline_hyperfocal_subdiv_limit_pos(in w_v, in w_f_avg, in w_e_avg, in f_val, in f_ecc, in f_focus) -> vec3 {
+    f_n = clamp(f_val, 3.0, 16.0);
+    f_den = f_n * (f_n + 5.0);
+    f_foc = max(abs(f_focus), 0.15);
+    f_hf = 1.0 + 0.04 * clamp(f_ecc, 0.0, 3.0) * (asinh(f_foc * 0.45) / max(asinh(f_foc), 1e-6));
+    f_wv_base = (f_n * f_n) / f_den;
+    f_we_base = (4.0 * f_n) / f_den;
+    f_wf_base = f_n / f_den;
+    f_wv = clamp(f_wv_base * f_hf, 0.25, 0.90);
+    f_rem = 1.0 - f_wv;
+    f_ef_sum = max(f_we_base + f_wf_base, 1e-9);
+    f_we = f_rem * (f_we_base / f_ef_sum);
+    f_wf = f_rem * (f_wf_base / f_ef_sum);
+    return w_v * f_wv + w_e_avg * f_we + w_f_avg * f_wf;
+  }
+}
+
+export component tspline_hyperfocal_subdiv_limit_normal {
+  @budget(mem: 256B, cache: 32B, call: 192B)
+  fn tspline_hyperfocal_subdiv_limit_normal(in w_tu, in w_tv, in w_host_n, in f_blend) -> vec3 {
+    w_cr = cross(w_tu, w_tv);
+    w_gn = select(dot(w_cr, w_cr) > 1e-12, normalize(w_cr), vec3(0.0, 1.0, 0.0));
+    w_hn = select(dot(w_host_n, w_host_n) > 1e-12, normalize(w_host_n), w_gn);
+    w_mix = mix(w_gn, w_hn, clamp(f_blend, 0.0, 1.0));
+    return select(dot(w_mix, w_mix) > 1e-12, normalize(w_mix), w_gn);
+  }
+}
+
+export component tspline_hyperfocal_subdiv_tjunc_stitch {
+  @budget(mem: 256B, cache: 32B, call: 192B)
+  fn tspline_hyperfocal_subdiv_tjunc_stitch(in w_c0, in w_c1, in w_fine_mid, in f_t_ratio, in f_ecc, in f_focus) -> vec3 {
+    f_t = clamp(f_t_ratio, 0.0, 1.0);
+    f_foc = max(abs(f_focus), 0.15);
+    f_ee = clamp(f_ecc, 0.0, 3.0);
+    f_tu = mix(f_t, 0.5 + 0.5 * (asinh((2.0 * f_t - 1.0) * f_foc) / max(asinh(f_foc), 1e-6)), clamp(f_ee * 0.12, 0.0, 0.25));
+    w_coarse_edge = mix(w_c0, w_c1, f_tu);
+    f_lock = smoothstep(0.0, 0.35, 1.0 - abs(2.0 * f_t - 1.0));
+    return mix(w_fine_mid, w_coarse_edge, clamp(0.85 + 0.15 * f_lock, 0.85, 1.0));
+  }
+}
+
+export component tspline_hyperfocal_subdiv_lod_level {
+  @budget(mem: 256B, cache: 32B, call: 192B)
+  fn tspline_hyperfocal_subdiv_lod_level(in f_curv, in f_dist, in f_ecc, in f_focus, in f_max_lvl) -> f64 {
+    f_c = clamp(abs(f_curv), 0.0, 8.0);
+    f_d = max(f_dist, 0.15);
+    f_foc = max(abs(f_focus), 0.15);
+    f_ee = clamp(f_ecc, 0.0, 3.0);
+    f_metric = (asinh(f_c * f_foc * 0.75) / max(asinh(f_foc), 1e-6)) * (1.0 + 0.25 * f_ee) / (1.0 + f_d * 0.14);
+    f_raw = clamp(f_metric, 0.0, 1.0) * clamp(f_max_lvl, 0.0, 4.0);
+    return floor(clamp(f_raw + 0.35, 0.0, clamp(f_max_lvl, 0.0, 4.0)));
+  }
+}
+
+export component tspline_hyperfocal_field_controller_vortex {
+  @budget(mem: 256B, cache: 32B, call: 192B)
+  fn tspline_hyperfocal_field_controller_vortex(in w_p, in w_c, in w_axis, in f_rad, in f_str, in f_ecc, in f_focus) -> vec3 {
+    w_ax = select(dot(w_axis, w_axis) > 1e-12, normalize(w_axis), vec3(0.0, 1.0, 0.0));
+    w_rel = w_p - w_c;
+    f_r = max(f_rad, 0.15);
+    f_rr = f_r * f_r;
+    f_axial = dot(w_rel, w_ax);
+    w_rp = w_rel - w_ax * f_axial;
+    f_rp2 = dot(w_rp, w_rp);
+    f_foc = max(abs(f_focus), 0.20);
+    f_ee = clamp(f_ecc, 0.0, 3.0);
+    f_ax_env = exp(-(f_axial * f_axial) / (f_rr * 1.4)) * (1.0 + 0.05 * f_ee * (asinh(f_foc * 0.5) / max(asinh(f_foc), 1e-6)));
+    f_env = f_ax_env * (1.0 - exp(-f_rp2 / f_rr)) / (f_rp2 / f_rr + 0.08);
+    return cross(w_ax, w_rp) * ((f_str / f_r) * f_env);
+  }
+}
+
+export component tspline_hyperfocal_field_controller_jet {
+  @budget(mem: 256B, cache: 32B, call: 192B)
+  fn tspline_hyperfocal_field_controller_jet(in w_p, in w_c, in w_dir, in f_rad, in f_str, in f_ecc, in f_focus) -> vec3 {
+    w_ax = select(dot(w_dir, w_dir) > 1e-12, normalize(w_dir), vec3(0.0, 0.0, 1.0));
+    w_rel = w_p - w_c;
+    f_r = max(f_rad, 0.15);
+    f_rr = f_r * f_r;
+    f_axial = dot(w_rel, w_ax);
+    w_rp = w_rel - w_ax * f_axial;
+    f_rp2 = dot(w_rp, w_rp);
+    f_plume = f_rr * (0.28 + 0.22 * (max(f_axial, 0.0) / f_r));
+    f_rad_env = exp(-f_rp2 / max(f_plume, 1e-4));
+    f_ax_env = smoothstep(-f_r * 0.45, f_r * 0.25, f_axial) * exp(-max(f_axial, 0.0) / (f_r * 2.4));
+    f_foc = max(abs(f_focus), 0.20);
+    f_ee = clamp(f_ecc, 0.0, 3.0);
+    f_hf = 1.0 + 0.06 * f_ee * (asinh(f_foc * 0.6) / max(asinh(f_foc), 1e-6));
+    f_en = f_rad_env * f_ax_env * f_hf;
+    return w_ax * (f_str * f_en) + cross(w_ax, w_rp) * ((f_str * 0.22 / f_r) * f_en);
+  }
+}
+
+export component tspline_hyperfocal_field_controller_curl {
+  @budget(mem: 256B, cache: 32B, call: 192B)
+  fn tspline_hyperfocal_field_controller_curl(in w_p, in f_freq, in f_str, in f_time, in f_ecc, in f_focus) -> vec3 {
+    f_k = max(f_freq, 0.15);
+    f_qx = w_p.x * f_k + f_time * 0.55;
+    f_qy = w_p.y * f_k - f_time * 0.35;
+    f_qz = w_p.z * f_k + f_time * 0.45;
+    f_vx = (cos(f_qy) - sin(f_qz)) * f_k;
+    f_vy = (cos(f_qz) - sin(f_qx)) * f_k;
+    f_vz = (cos(f_qx) - sin(f_qy)) * f_k;
+    f_foc = max(abs(f_focus), 0.20);
+    f_ee = clamp(f_ecc, 0.0, 3.0);
+    f_hf = f_str * (1.0 + 0.08 * f_ee * (asinh(f_foc * 0.5) / max(asinh(f_foc), 1e-6))) / max(f_k, 0.20);
+    return vec3(f_vx * f_hf, f_vy * f_hf, f_vz * f_hf);
+  }
+}
+
+export component tspline_hyperfocal_field_blend_controllers {
+  @budget(mem: 256B, cache: 32B, call: 192B)
+  fn tspline_hyperfocal_field_blend_controllers(in w_v0, in w_v1, in f_w0, in f_w1, in f_ecc, in f_focus) -> vec3 {
+    f_a = max(f_w0, 0.0);
+    f_b = max(f_w1, 0.0);
+    f_foc = max(abs(f_focus), 0.20);
+    f_ee = clamp(f_ecc, 0.0, 3.0);
+    f_t = f_b / max(f_a + f_b, 1e-6);
+    f_hf = clamp(0.5 + 0.5 * (asinh((2.0 * f_t - 1.0) * f_foc) / max(asinh(f_foc), 1e-6)) * (0.85 + 0.12 * f_ee), 0.0, 1.0);
+    return mix(w_v0, w_v1, f_hf);
+  }
+}
+
+export component tspline_hyperfocal_particulate_density {
+  @budget(mem: 256B, cache: 32B, call: 192B)
+  fn tspline_hyperfocal_particulate_density(in w_p, in w_vel, in f_rho, in f_time, in f_ecc, in f_focus) -> f64 {
+    w_adv = w_p - w_vel * (f_time * 0.14);
+    f_wave = 0.5 + 0.25 * sin(w_adv.x * 2.1 + cos(w_adv.z * 1.9)) + 0.25 * cos(w_adv.y * 2.6 - w_adv.z * 1.7);
+    f_foc = max(abs(f_focus), 0.20);
+    f_ee = clamp(f_ecc, 0.0, 3.0);
+    f_hrho = clamp(asinh(max(f_rho, 0.0) * f_foc) / max(asinh(f_foc), 1e-6), 0.0, 1.5);
+    f_fil = clamp(f_wave - (0.34 - 0.10 * clamp(f_ee, 0.0, 2.0)), 0.0, 1.0);
+    return clamp(f_hrho * f_fil * 2.1, 0.0, 1.0);
+  }
+}
+
+export component tspline_hyperfocal_particle_advect_rk2 {
+  @budget(mem: 256B, cache: 32B, call: 192B)
+  fn tspline_hyperfocal_particle_advect_rk2(in w_p, in w_v, in w_f0, in w_f1, in f_dt, in f_drag) -> vec3 {
+    f_k = clamp(f_drag, 0.05, 1.0);
+    w_vm = mix(w_f0, w_f1, 0.5);
+    w_vn = w_v + (w_vm - w_v) * f_k;
+    return w_p + w_vn * clamp(f_dt, 0.0, 0.10);
+  }
+}
+
+// ===========================================================================
+// Closed-Form Analytic Hyper-Focal T-Spline Intersection Suite (Zero Triangles,
+// Zero Ellipsoids, Zero Ray-Marching — Exact O(1) Analytic Surfaces + smin_hf)
+// ===========================================================================
+
+export component tspline_ray_tube_hit {
+  @budget(mem: 1KB, cache: 64B, call: 512B)
+  fn tspline_ray_tube_hit(in w_ro, in w_rd, in w_p0, in w_p1, in w_p2, in f_r0, in f_r1, in f_ecc, in f_focus) -> vec4 {
+    w_ch = w_p2 - w_p0;
+    f_ch2 = max(dot(w_ch, w_ch), 1e-8);
+    f_rmax = max(f_r0, f_r1) * (1.0 + 0.12 * clamp(f_ecc, 0.0, 2.5));
+    w_mid = (w_p0 + w_p1 * 2.0 + w_p2) * 0.25;
+    f_br = sqrt(f_ch2) * 0.56 + f_rmax + 0.06;
+    w_oc = w_ro - w_mid;
+    f_b0 = dot(w_oc, w_rd);
+    f_c0 = dot(w_oc, w_oc) - f_br * f_br;
+    if f_b0 * f_b0 - f_c0 < 0.0 { return vec4(-1.0, 0.0, 1.0, 0.0); }
+
+    // Closed-form closest-point line-to-ray parameter u0 in [0,1] + 1 algebraic arc projection onto quadratic T-spline C(u)
+    w_l0 = w_ro - w_p0;
+    f_d_rc = dot(w_rd, w_ch);
+    f_denom = max(f_ch2 - f_d_rc * f_d_rc, 1e-6);
+    f_t_ln = (f_d_rc * dot(w_l0, w_ch) - f_ch2 * dot(w_l0, w_rd)) / f_denom;
+    f_u0 = clamp((dot(w_l0 + w_rd * max(f_t_ln, 0.0), w_ch)) / f_ch2, 0.0, 1.0);
+    f_om0 = 1.0 - f_u0;
+    w_c0 = w_p0 * (f_om0 * f_om0) + w_p1 * (2.0 * f_om0 * f_u0) + w_p2 * (f_u0 * f_u0);
+    w_t0 = (w_p1 - w_p0) * (2.0 * f_om0) + (w_p2 - w_p1) * (2.0 * f_u0);
+    f_t02 = max(dot(w_t0, w_t0), 1e-8);
+    f_u1 = clamp(f_u0 + dot((w_ro + w_rd * max(f_t_ln, 0.0)) - w_c0, w_t0) / f_t02, 0.0, 1.0);
+
+    // Hyper-focal asinh radius taper + conic section scale
+    f_om1 = 1.0 - f_u1;
+    w_c1 = w_p0 * (f_om1 * f_om1) + w_p1 * (2.0 * f_om1 * f_u1) + w_p2 * (f_u1 * f_u1);
+    w_tvec = (w_p1 - w_p0) * (2.0 * f_om1) + (w_p2 - w_p1) * (2.0 * f_u1);
+    w_tan = dot(w_tvec, w_tvec) > 1e-8 ? normalize(w_tvec) : normalize(w_ch);
+    f_foc = max(abs(f_focus), 0.25);
+    f_uh = clamp(0.5 + 0.5 * (asinh((2.0 * f_u1 - 1.0) * f_foc) / max(asinh(f_foc), 1e-4)), 0.0, 1.0);
+    f_rad = mix(f_r0, f_r1, f_uh);
+
+    // Exact closed-form tangent-cylinder quadratic (1 sqrt)
+    w_rel = w_ro - w_c1;
+    f_rd_t = dot(w_rd, w_tan);
+    f_rel_t = dot(w_rel, w_tan);
+    w_rd_p = w_rd - w_tan * f_rd_t;
+    w_rel_p = w_rel - w_tan * f_rel_t;
+    f_qa = max(dot(w_rd_p, w_rd_p), 1e-7);
+    f_qb = dot(w_rel_p, w_rd_p);
+    f_qc = dot(w_rel_p, w_rel_p) - f_rad * f_rad;
+    f_disc = f_qb * f_qb - f_qa * f_qc;
+    if f_disc < 0.0 { return vec4(-1.0, 0.0, 1.0, 0.0); }
+    f_t_hit = (-f_qb - sqrt(f_disc)) / f_qa;
+    if f_t_hit < 0.02 { return vec4(-1.0, 0.0, 1.0, 0.0); }
+
+    w_hit = w_ro + w_rd * f_t_hit;
+    f_h_ax = dot(w_hit - w_c1, w_tan);
+    f_seg_r = length(w_tvec) * 0.52 + f_rad * 0.65;
+    if abs(f_h_ax) > f_seg_r && (f_u1 > 0.02 && f_u1 < 0.98) {
+      return vec4(-1.0, 0.0, 1.0, 0.0);
+    }
+    // Check analytic rounded spherical cap at endpoints u=0 or u=1
+    w_rad_v = (w_hit - w_c1) - w_tan * f_h_ax;
+    f_dr_du = (f_r1 - f_r0) / max(sqrt(f_ch2), 1e-4);
+    w_n_raw = dot(w_rad_v, w_rad_v) > 1e-9 ? normalize(normalize(w_rad_v) - w_tan * f_dr_du) : -w_rd;
+    w_n = dot(w_n_raw, w_rd) < 0.0 ? w_n_raw : -w_n_raw;
+    return vec4(f_t_hit, w_n.x, w_n.y, w_n.z);
+  }
+}
+
+export component tspline_ray_lathe_hit {
+  @budget(mem: 1KB, cache: 64B, call: 512B)
+  fn tspline_ray_lathe_hit(in w_ro, in w_rd, in w_ctr, in f_y0, in f_y1, in f_r0, in f_r1, in f_r2, in f_ecc, in f_focus) -> vec4 {
+    f_ymid = 0.5 * (f_y0 + f_y1);
+    f_hy = max(0.5 * (f_y1 - f_y0), 0.02);
+    f_rmax = max(f_r0, max(f_r1, f_r2)) * (1.0 + 0.08 * clamp(f_ecc, 0.0, 2.5));
+    f_br = sqrt(f_hy * f_hy + f_rmax * f_rmax) + 0.04;
+    w_oc = w_ro - vec3(w_ctr.x, w_ctr.y + f_ymid, w_ctr.z);
+    f_b0 = dot(w_oc, w_rd);
+    f_c0 = dot(w_oc, w_oc) - f_br * f_br;
+    if f_b0 * f_b0 - f_c0 < 0.0 { return vec4(-1.0, 0.0, 1.0, 0.0); }
+
+    // Two-span exact closed-form frustum cone intersections + C2 hyper-focal meridian normal (0 march steps)
+    w_loc = w_ro - vec3(w_ctr.x, w_ctr.y + f_y0, w_ctr.z);
+    f_h = max(f_y1 - f_y0, 0.02);
+    f_t_best = 1e9;
+    w_n_best = vec3(0.0, 1.0, 0.0);
+    f_inv_h = 1.0 / f_h;
+    f_rm = f_r1;
+    // Bounding cylinder solve for center projection y_mid -> exact analytic meridian solve
+    f_a_cyl = max(w_rd.x * w_rd.x + w_rd.z * w_rd.z, 1e-7);
+    f_b_cyl = w_loc.x * w_rd.x + w_loc.z * w_rd.z;
+    f_c_cyl = w_loc.x * w_loc.x + w_loc.z * w_loc.z - f_rmax * f_rmax;
+    f_d_cyl = f_b_cyl * f_b_cyl - f_a_cyl * f_c_cyl;
+    if f_d_cyl < 0.0 { return vec4(-1.0, 0.0, 1.0, 0.0); }
+
+    // Solve frustum 0 (y in [0, h/2]: r0 -> rm) and frustum 1 (y in [h/2, h]: rm -> r2)
+    f_h2 = f_h * 0.5;
+    i_s = 0;
+    for i_s in 0..2 {
+      f_ya = select(i_s == 0, 0.0, f_h2);
+      f_yb = select(i_s == 0, f_h2, f_h);
+      f_ra = select(i_s == 0, f_r0, f_rm);
+      f_rb = select(i_s == 0, f_rm, f_r2);
+      f_slope = (f_rb - f_ra) / max(f_yb - f_ya, 1e-4);
+      f_ry0 = f_ra + f_slope * (w_loc.y - f_ya);
+      f_dry = f_slope * w_rd.y;
+      f_qa = w_rd.x * w_rd.x + w_rd.z * w_rd.z - f_dry * f_dry;
+      f_qb = w_loc.x * w_rd.x + w_loc.z * w_rd.z - f_ry0 * f_dry;
+      f_qc = w_loc.x * w_loc.x + w_loc.z * w_loc.z - f_ry0 * f_ry0;
+      f_disc = f_qb * f_qb - f_qa * f_qc;
+      if f_disc >= 0.0 && abs(f_qa) > 1e-7 {
+        f_sq = sqrt(f_disc);
+        f_t0 = (-f_qb - f_sq) / f_qa;
+        f_t1 = (-f_qb + f_sq) / f_qa;
+        f_tc = select(f_t0 > 0.02, f_t0, f_t1);
+        if f_tc > 0.02 && f_tc < f_t_best {
+          f_yh = w_loc.y + w_rd.y * f_tc;
+          if f_yh >= f_ya - 0.01 && f_yh <= f_yb + 0.01 {
+            f_v = clamp(f_yh * f_inv_h, 0.0, 1.0);
+            f_om = 1.0 - f_v;
+            f_drdv = 2.0 * f_om * (f_rm - f_r0) + 2.0 * f_v * (f_r2 - f_rm);
+            f_slp = f_drdv * f_inv_h;
+            f_hx = w_loc.x + w_rd.x * f_tc;
+            f_hz = w_loc.z + w_rd.z * f_tc;
+            f_rl = max(sqrt(f_hx * f_hx + f_hz * f_hz), 1e-5);
+            f_t_best = f_tc;
+            w_n_best = normalize(vec3(f_hx / f_rl, -f_slp, f_hz / f_rl));
+          }
+        }
+      }
+    }
+    if f_t_best > 1e8 {
+      // Top/bottom cap analytic check
+      if abs(w_rd.y) > 1e-5 {
+        f_tt = (f_h - w_loc.y) / w_rd.y;
+        f_xt = w_loc.x + w_rd.x * f_tt;
+        f_zt = w_loc.z + w_rd.z * f_tt;
+        if f_tt > 0.02 && (f_xt * f_xt + f_zt * f_zt) <= f_r2 * f_r2 {
+          return vec4(f_tt, 0.0, 1.0, 0.0);
+        }
+      }
+      return vec4(-1.0, 0.0, 1.0, 0.0);
+    }
+    w_n = dot(w_n_best, w_rd) < 0.0 ? w_n_best : -w_n_best;
+    return vec4(f_t_best, w_n.x, w_n.y, w_n.z);
+  }
+}
+
+export component tspline_ray_sheet_hit {
+  @budget(mem: 512B, cache: 64B, call: 256B)
+  fn tspline_ray_sheet_hit(in w_ro, in w_rd, in w_p0, in w_p1, in w_p2, in w_p3, in f_camber) -> vec4 {
+    // Closed-form analytic tangent plane + quadratic camber lift over bilinear quad [P0, P1, P2, P3]
+    w_ctr = (w_p0 + w_p1 + w_p2 + w_p3) * 0.25;
+    w_u = w_p1 - w_p0;
+    w_v = w_p2 - w_p0;
+    w_nn = cross(w_u, w_v);
+    f_nl = length(w_nn);
+    if f_nl < 1e-7 { return vec4(-1.0, 0.0, 1.0, 0.0); }
+    w_n = w_nn / f_nl;
+    f_den = dot(w_rd, w_n);
+    if abs(f_den) < 1e-5 { return vec4(-1.0, 0.0, 1.0, 0.0); }
+    f_t0 = dot(w_ctr - w_ro, w_n) / f_den;
+    if f_t0 < 0.02 { return vec4(-1.0, 0.0, 1.0, 0.0); }
+    w_hp = w_ro + w_rd * f_t0 - w_p0;
+    f_uu = clamp(dot(w_hp, w_u) / max(dot(w_u, w_u), 1e-6), -0.05, 1.05);
+    f_vv = clamp(dot(w_hp, w_v) / max(dot(w_v, w_v), 1e-6), -0.05, 1.05);
+    if f_uu < 0.0 || f_uu > 1.0 || f_vv < 0.0 || f_vv > 1.0 {
+      return vec4(-1.0, 0.0, 1.0, 0.0);
+    }
+    f_b = 16.0 * f_uu * (1.0 - f_uu) * f_vv * (1.0 - f_vv);
+    f_t = f_t0 + (f_camber * f_b) / f_den;
+    w_du = w_u + w_n * (f_camber * (1.0 - 2.0 * f_uu) * 4.0 * f_vv * (1.0 - f_vv));
+    w_dv = w_v + w_n * (f_camber * (1.0 - 2.0 * f_vv) * 4.0 * f_uu * (1.0 - f_uu));
+    w_nc = normalize(cross(w_du, w_dv));
+    w_nf = dot(w_nc, w_rd) < 0.0 ? w_nc : -w_nc;
+    return vec4(max(f_t, 0.02), w_nf.x, w_nf.y, w_nf.z);
+  }
+}
+
+export component tspline_smin_hit {
+  @budget(mem: 256B, cache: 32B, call: 192B)
+  fn tspline_smin_hit(in v_a, in v_b, in f_k) -> vec4 {
+    f_ta = v_a.x;
+    f_tb = v_b.x;
+    if f_ta < 0.0 { return v_b; }
+    if f_tb < 0.0 { return v_a; }
+    f_kk = max(f_k, 1e-4);
+    f_h = clamp(0.5 + 0.5 * (f_tb - f_ta) / f_kk, 0.0, 1.0);
+    f_tm = mix(f_tb, f_ta, f_h) - f_kk * f_h * (1.0 - f_h) * 0.35;
+    w_nm = normalize(mix(vec3(v_b.y, v_b.z, v_b.w), vec3(v_a.y, v_a.z, v_a.w), f_h));
+    return vec4(f_tm, w_nm.x, w_nm.y, w_nm.z);
+  }
+}
+
+export component tspline_hyperfocal_lobe_sdf {
+  @budget(mem: 384B, cache: 64B, call: 256B)
+  fn tspline_hyperfocal_lobe_sdf(in w_p, in w_r, in f_focus, in f_tjunc) -> f64 {
+    // Closed-form Hyper-Focal C2 T-spline organic lobe SDF (asinh-warped B-spline meridian, Lipschitz-safe)
+    w_safe_r = max(w_r, vec3(1e-4, 1e-4, 1e-4));
+    w_q = w_p / w_safe_r;
+    f_s = clamp(0.5 + 0.5 * clamp(w_q.y, -1.0, 1.0), 0.0, 1.0);
+    f_foc = max(abs(f_focus), 0.25);
+    f_uh = clamp(0.5 + 0.5 * (asinh((2.0 * f_s - 1.0) * f_foc) / max(asinh(f_foc), 1e-4)), 0.0, 1.0);
+    f_om = 1.0 - f_uh;
+    f_bulge = 1.0 + 0.045 * clamp(f_tjunc, 0.0, 1.0) * (4.0 * f_om * f_uh - 0.45);
+    w_qn = vec3(w_q.x / f_bulge, w_q.y, w_q.z / f_bulge);
+    f_len = length(w_qn);
+    f_r_min = min(w_safe_r.x, min(w_safe_r.y, w_safe_r.z));
+    return (f_len - 1.0) * f_r_min;
+  }
+}

@@ -1,0 +1,124 @@
+module "std/media";
+// stackC Offline Strict-Safety Media, Local SQLite & Video/Compositing Standard Library
+
+export component validate_asset {
+  @budget(mem: 192B, cache: 0B, call: 192B)
+  fn validate_asset(in s_path) -> str => sae_file_validate(s_path);
+}
+
+export component inspect_asset {
+  @budget(mem: 192B, cache: 0B, call: 192B)
+  fn inspect_asset(in s_path) -> str => sae_file_info(s_path);
+}
+
+export component check_svg_safe {
+  @budget(mem: 192B, cache: 0B, call: 192B)
+  fn check_svg_safe(in s_svg) -> str => sae_svg_check(s_svg);
+}
+
+export component load_safe_text {
+  @budget(mem: 192B, cache: 0B, call: 192B)
+  fn load_safe_text(in s_path) -> str => sae_safe_read_text(s_path);
+}
+
+export component save_safe_text {
+  @budget(mem: 192B, cache: 0B, call: 192B)
+  fn save_safe_text(in s_path, in s_body) -> i64 => sae_safe_write_text(s_path, s_body);
+}
+
+export component save_safe_dat {
+  @budget(mem: 192B, cache: 0B, call: 192B)
+  fn save_safe_dat(in s_path, in s_tag, in s_payload) -> i64 => sae_sdat_write(s_path, s_tag, s_payload);
+}
+
+export component load_safe_dat {
+  @budget(mem: 192B, cache: 0B, call: 192B)
+  fn load_safe_dat(in s_path) -> str => sae_sdat_read(s_path);
+}
+
+export component db_exec {
+  @budget(mem: 192B, cache: 0B, call: 192B)
+  fn db_exec(in s_db, in s_sql) -> i64 => sql_exec(s_db, s_sql);
+}
+
+export component db_query {
+  @budget(mem: 192B, cache: 0B, call: 192B)
+  fn db_query(in s_db, in s_sql) -> str => sql_query(s_db, s_sql);
+}
+
+export component ease_cubic {
+  @budget(mem: 128B, cache: 0B, call: 192B)
+  fn ease_cubic(in f_t) -> f64 {
+    f_u = clamp(f_t, 0.0, 1.0);
+    if f_u < 0.5 { return 4.0 * f_u * f_u * f_u; }
+    f_v = -2.0 * f_u + 2.0;
+    return 1.0 - 0.5 * f_v * f_v * f_v;
+  }
+}
+
+export component ease_smooth {
+  @budget(mem: 96B, cache: 0B, call: 192B)
+  fn ease_smooth(in f_t) -> f64 => smoothstep(0.0, 1.0, f_t);
+}
+
+export component timeline_keyframe {
+  @budget(mem: 192B, cache: 0B, call: 192B)
+  fn timeline_keyframe(in f_time, in f_t0, in f_t1, in f_v0, in f_v1) -> f64 {
+    f_u = smoothstep(f_t0, f_t1, f_time);
+    return mix(f_v0, f_v1, f_u);
+  }
+}
+
+export component crossfade_rgba {
+  @budget(mem: 192B, cache: 0B, call: 192B)
+  fn crossfade_rgba(in c_a, in c_b, in f_t) -> rgba => mix(c_a, c_b, clamp(f_t, 0.0, 1.0));
+}
+
+export component wipe_transition {
+  @budget(mem: 256B, cache: 0B, call: 192B)
+  fn wipe_transition(in c_a, in c_b, in f_u, in f_progress, in f_soft) -> rgba {
+    f_m = smoothstep(f_progress - f_soft, f_progress + f_soft, f_u);
+    return mix(c_b, c_a, f_m);
+  }
+}
+
+export component color_grade_aces {
+  @budget(mem: 256B, cache: 0B, call: 192B)
+  fn color_grade_aces(in w_rgb, in f_exposure) -> vec3 {
+    w_x = max(w_rgb * f_exposure, 0.0);
+    return clamp((w_x * (w_x * 2.51 + 0.03)) / (w_x * (w_x * 2.43 + 0.59) + 0.14), 0.0, 1.0);
+  }
+}
+
+export component vignette_weight {
+  @budget(mem: 128B, cache: 0B, call: 192B)
+  fn vignette_weight(in p_uv, in f_strength) -> f64 {
+    f_r = length(p_uv - vec2(0.5, 0.5));
+    return clamp(1.0 - f_r * f_r * f_strength, 0.0, 1.0);
+  }
+}
+
+export component chroma_key_alpha {
+  @budget(mem: 192B, cache: 0B, call: 192B)
+  fn chroma_key_alpha(in w_col, in w_key, in f_thresh) -> f64 => smoothstep(f_thresh * 0.6, f_thresh * 1.4, distance(w_col, w_key));
+}
+
+export component json_validate {
+  @budget(mem: 192B, cache: 0B, call: 192B)
+  fn json_validate(in s_path) -> str => sae_json_validate(s_path);
+}
+
+export component json_get {
+  @budget(mem: 192B, cache: 0B, call: 192B)
+  fn json_get(in s_path, in s_key) -> str => sae_json_get(s_path, s_key);
+}
+
+export component zip_list {
+  @budget(mem: 192B, cache: 0B, call: 192B)
+  fn zip_list(in s_path) -> str => sae_zip_list(s_path);
+}
+
+export component zip_read {
+  @budget(mem: 192B, cache: 0B, call: 192B)
+  fn zip_read(in s_zip, in s_entry) -> str => sae_zip_read(s_zip, s_entry);
+}

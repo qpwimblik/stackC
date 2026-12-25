@@ -1,0 +1,57 @@
+module "std/color3";
+// stackC Standard Library: Chromatix-OMEGA Non-Planar 3-Coloring Engine
+// Pipeline: G2C-OMEGA (3-Core + K4 + K4-e Diamond + Subsumption + Tarjan BCC)
+//         -> Kempe-TabuCol + BS9 Bitmask DSATUR + Triangle Locked-Pair + Linear 2-SAT Tail + CDCL
+
+export component color3_solve {
+  @budget(mem: 512B, cache: 0B, call: 256B)
+  fn color3_solve(in s_spec) -> str => sc_color3_solve(s_spec);
+}
+
+export component color3_solve_opt {
+  @budget(mem: 512B, cache: 0B, call: 256B)
+  fn color3_solve_opt(in s_spec, in s_opts) -> str => sc_color3_solve_opt(s_spec, s_opts);
+}
+
+export component color3_verify {
+  @budget(mem: 256B, cache: 0B, call: 192B)
+  fn color3_verify(in s_spec, in s_colors_csv) -> i64 => sc_color3_verify(s_spec, s_colors_csv);
+}
+
+export component color3_get {
+  @budget(mem: 256B, cache: 0B, call: 192B)
+  fn color3_get(in s_pkt, in s_key) -> str => sc_color3_get(s_pkt, s_key);
+}
+
+export component color3_get_i64 {
+  @budget(mem: 256B, cache: 0B, call: 192B)
+  fn color3_get_i64(in s_pkt, in s_key) -> i64 {
+    s_v = sc_color3_get(s_pkt, s_key);
+    if str_len(s_v) == 0 { return 0; }
+    return str_to_int(s_v);
+  }
+}
+
+export component color3_is_ok {
+  @budget(mem: 256B, cache: 0B, call: 192B)
+  fn color3_is_ok(in s_pkt) -> bool {
+    return sc_color3_get(s_pkt, "verdict") == "COLORABLE" && sc_color3_get(s_pkt, "ok") == "true";
+  }
+}
+
+export component color3_is_nonplanar {
+  @budget(mem: 256B, cache: 0B, call: 192B)
+  fn color3_is_nonplanar(in s_pkt) -> bool {
+    return sc_color3_get(s_pkt, "nonplanar") == "true";
+  }
+}
+
+export component color3_preset {
+  @budget(mem: 512B, cache: 0B, call: 256B)
+  fn color3_preset(in s_name) -> str => sc_color3_solve("preset=" + s_name);
+}
+
+export component color3_solve_3sat {
+  @budget(mem: 512B, cache: 0B, call: 256B)
+  fn color3_solve_3sat(in s_spec) -> str => sc_sat_via_color3(s_spec);
+}

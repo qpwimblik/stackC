@@ -1,0 +1,396 @@
+module "std/fractal";
+// stackC Standard Library: Escape-Time Fractals, IFS Block Compression,
+// Hyper-Focal Adaptive Procedural Fields & Conformal Poincaré Quantization
+
+export component fractal_mandel_smooth {
+  @budget(mem: 192B, cache: 0B, call: 256B)
+  fn fractal_mandel_smooth(in f_cx, in f_cy, in i_max_iter) -> f64 {
+    f_zx = 0.0;
+    f_zy = 0.0;
+    i_n = 0;
+    i_lim = int(clamp(float(i_max_iter), 1.0, 256.0));
+    f_r2 = 0.0;
+    while @bound(256) (i_n < i_lim) {
+      f_r2 = f_zx * f_zx + f_zy * f_zy;
+      if f_r2 > 256.0 { break; }
+      f_nx = f_zx * f_zx - f_zy * f_zy + f_cx;
+      f_ny = 2.0 * f_zx * f_zy + f_cy;
+      f_zx = f_nx;
+      f_zy = f_ny;
+      i_n += 1;
+    }
+    if i_n >= i_lim { return float(i_lim); }
+    f_log_zn = 0.5 * log(max(f_r2, 1.0001));
+    f_nu = log(max(f_log_zn / 0.6931471805599453, 1.0001)) / 0.6931471805599453;
+    return max(float(i_n) + 1.0 - f_nu, 0.0);
+  }
+}
+
+export component fractal_julia_field {
+  @budget(mem: 192B, cache: 0B, call: 256B)
+  fn fractal_julia_field(in f_x, in f_y, in f_cr, in f_ci, in i_max_iter) -> f64 {
+    f_zx = f_x;
+    f_zy = f_y;
+    i_n = 0;
+    i_lim = int(clamp(float(i_max_iter), 1.0, 256.0));
+    f_r2 = 0.0;
+    while @bound(256) (i_n < i_lim) {
+      f_r2 = f_zx * f_zx + f_zy * f_zy;
+      if f_r2 > 64.0 { break; }
+      f_nx = f_zx * f_zx - f_zy * f_zy + f_cr;
+      f_ny = 2.0 * f_zx * f_zy + f_ci;
+      f_zx = f_nx;
+      f_zy = f_ny;
+      i_n += 1;
+    }
+    if i_n >= i_lim { return float(i_lim); }
+    f_log_zn = 0.5 * log(max(f_r2, 1.0001));
+    return max(float(i_n) + 1.0 - log(max(f_log_zn / 0.6931471805599453, 1.0001)) / 0.6931471805599453, 0.0);
+  }
+}
+
+export component fractal_ifs_affine_step {
+  @budget(mem: 128B, cache: 0B, call: 192B)
+  fn fractal_ifs_affine_step(in p_xy, in f_a, in f_b, in f_c, in f_d, in f_tx, in f_ty) -> vec2 {
+    return vec2(fma(f_a, p_xy.x, f_b * p_xy.y + f_tx), fma(f_c, p_xy.x, f_d * p_xy.y + f_ty));
+  }
+}
+
+export component hyperfocal_lod_octaves {
+  @budget(mem: 128B, cache: 0B, call: 192B)
+  fn hyperfocal_lod_octaves(in f_dist, in f_focus, in f_ecc, in i_max_oct) -> i64 {
+    f_ee = max(f_ecc, 0.0);
+    f_foc = max(f_focus, 0.05);
+    f_d = max(f_dist, 0.0);
+    f_rho = asinh((f_d * f_foc) / (1.0 + 0.5 * f_ee));
+    f_keep = clamp(1.0 - tanh(f_rho * 0.45), 0.125, 1.0);
+    return int(clamp(ceil(float(i_max_oct) * f_keep), 1.0, float(max(i_max_oct, 1))));
+  }
+}
+
+export component fractal_fbm_adaptive {
+  @budget(mem: 256B, cache: 32B, call: 256B)
+  fn fractal_fbm_adaptive(in p_xy, in f_dist, in f_focus, in i_max_oct) -> f64 {
+    f_rho = asinh((max(f_dist, 0.0) * max(f_focus, 0.05)) / 1.725);
+    i_oct = int(clamp(ceil(float(i_max_oct) * clamp(1.0 - tanh(f_rho * 0.45), 0.125, 1.0)), 1.0, 12.0));
+    f_sum = 0.0;
+    f_amp = 0.5;
+    f_freq = 1.0;
+    i_i = 0;
+    while @bound(12) (i_i < i_oct) {
+      f_n = sin(p_xy.x * f_freq * 1.37 + cos(p_xy.y * f_freq * 1.13)) * cos(p_xy.y * f_freq * 1.29);
+      f_sum += f_amp * f_n;
+      f_freq *= 2.03;
+      f_amp *= 0.5;
+      i_i += 1;
+    }
+    return f_sum;
+  }
+}
+
+export component fractal_ridged_multifractal {
+  @budget(mem: 256B, cache: 32B, call: 256B)
+  fn fractal_ridged_multifractal(in p_xy, in f_lac, in f_gain, in i_oct) -> f64 {
+    i_lim = int(clamp(float(i_oct), 1.0, 10.0));
+    f_sum = 0.0;
+    f_amp = 0.5;
+    f_freq = 1.0;
+    f_w = 1.0;
+    i_i = 0;
+    while @bound(10) (i_i < i_lim) {
+      f_n = sin(p_xy.x * f_freq + cos(p_xy.y * f_freq * 0.85)) * cos(p_xy.y * f_freq);
+      f_sig = 1.0 - abs(f_n);
+      f_sig = f_sig * f_sig * f_w;
+      f_w = clamp(f_sig * clamp(f_gain, 0.2, 2.5), 0.05, 1.0);
+      f_sum += f_sig * f_amp;
+      f_freq *= max(f_lac, 1.2);
+      f_amp *= 0.5;
+      i_i += 1;
+    }
+    return f_sum;
+  }
+}
+
+export component fractal_domain_warp {
+  @budget(mem: 256B, cache: 32B, call: 256B)
+  fn fractal_domain_warp(in p_xy, in f_amp, in i_oct) -> vec2 {
+    i_lim = int(clamp(float(i_oct), 1.0, 8.0));
+    f_wx = p_xy.x;
+    f_wy = p_xy.y;
+    f_a = f_amp;
+    f_fr = 1.0;
+    i_i = 0;
+    while @bound(8) (i_i < i_lim) {
+      f_dx = sin(f_wy * f_fr + 1.3) * cos(f_wx * f_fr * 0.7);
+      f_dy = cos(f_wx * f_fr - 0.8) * sin(f_wy * f_fr * 0.7);
+      f_wx += f_a * f_dx;
+      f_wy += f_a * f_dy;
+      f_fr *= 2.0;
+      f_a *= 0.5;
+      i_i += 1;
+    }
+    return vec2(f_wx, f_wy);
+  }
+}
+
+export component fractal_block_fit_scale {
+  @budget(mem: 256B, cache: 64B, call: 256B)
+  fn fractal_block_fit_scale(in l_dom, in l_rng) -> vec2 {
+    i_n = int(min(l_dom.len(), l_rng.len()));
+    if i_n <= 0 { return vec2(0.0, 0.0); }
+    f_dm = 0.0; f_rm = 0.0;
+    i_i = 0;
+    for i_i in 0..i_n {
+      f_dm += l_dom[i_i];
+      f_rm += l_rng[i_i];
+    }
+    f_dm /= float(i_n);
+    f_rm /= float(i_n);
+    f_num = 0.0; f_den = 0.0; f_dd = 0.0;
+    for i_i in 0..i_n {
+      f_dd = l_dom[i_i] - f_dm;
+      f_num += (l_rng[i_i] - f_rm) * f_dd;
+      f_den += f_dd * f_dd;
+    }
+    f_s = clamp(f_den > 1e-9 ? (f_num / f_den) : 0.0, -0.95, 0.95);
+    f_o = f_rm - f_s * f_dm;
+    return vec2(f_s, f_o);
+  }
+}
+
+export component fractal_block_pack {
+  @budget(mem: 128B, cache: 0B, call: 192B)
+  fn fractal_block_pack(in i_dom_idx, in i_sym, in f_scale, in f_off) -> i64 {
+    i_d = bit_and(i_dom_idx, 1023);
+    i_sy = bit_and(i_sym, 7);
+    i_sq = int(clamp(floor((f_scale + 1.0) * 127.5 + 0.5), 0.0, 255.0));
+    i_oq = int(clamp(floor((f_off + 1.0) * 1023.5 + 0.5), 0.0, 2047.0));
+    i_lo = bit_or(i_d, bit_shl(i_sy, 10));
+    return bit_or(i_lo, bit_or(bit_shl(i_sq, 13), bit_shl(i_oq, 21)));
+  }
+}
+
+export component fractal_block_unpack_dom {
+  @budget(mem: 128B, cache: 0B, call: 128B)
+  fn fractal_block_unpack_dom(in i_pk) -> i64 => bit_and(i_pk, 1023);
+}
+
+export component fractal_block_unpack_scale {
+  @budget(mem: 128B, cache: 0B, call: 128B)
+  fn fractal_block_unpack_scale(in i_pk) -> f64 => (float(bit_and(bit_shr(i_pk, 13), 255)) / 127.5) - 1.0;
+}
+
+export component fractal_block_unpack_off {
+  @budget(mem: 128B, cache: 0B, call: 128B)
+  fn fractal_block_unpack_off(in i_pk) -> f64 => (float(bit_and(bit_shr(i_pk, 21), 2047)) / 1023.5) - 1.0;
+}
+
+export component hyperfocal_quant_pack {
+  @budget(mem: 192B, cache: 0B, call: 192B)
+  fn hyperfocal_quant_pack(in p_xy, in f_ecc, in f_focus) -> i64 {
+    f_r = length(p_xy);
+    f_rho = asinh((f_r * max(f_focus, 0.05)) / (1.0 + 0.5 * max(f_ecc, 0.0)));
+    f_um = min(tanh(0.5 * f_rho), 0.99999);
+    f_ang = atan2(p_xy.y, p_xy.x);
+    f_ux = f_um * cos(f_ang);
+    f_uy = f_um * sin(f_ang);
+    i_qx = int(clamp(floor((f_ux * 0.5 + 0.5) * 65535.0 + 0.5), 0.0, 65535.0));
+    i_qy = int(clamp(floor((f_uy * 0.5 + 0.5) * 65535.0 + 0.5), 0.0, 65535.0));
+    return bit_or(i_qx, bit_shl(i_qy, 16));
+  }
+}
+
+export component hyperfocal_quant_unpack {
+  @budget(mem: 192B, cache: 0B, call: 192B)
+  fn hyperfocal_quant_unpack(in i_pk, in f_ecc, in f_focus) -> vec2 {
+    f_ux = (float(bit_and(i_pk, 65535)) / 65535.0) * 2.0 - 1.0;
+    f_uy = (float(bit_and(bit_shr(i_pk, 16), 65535)) / 65535.0) * 2.0 - 1.0;
+    f_um = min(sqrt(f_ux * f_ux + f_uy * f_uy), 0.99999);
+    if f_um < 1e-12 { return vec2(0.0, 0.0); }
+    f_rho = 2.0 * atanh(f_um);
+    f_r = (sinh(f_rho) * (1.0 + 0.5 * max(f_ecc, 0.0))) / max(f_focus, 0.05);
+    f_ang = atan2(f_uy, f_ux);
+    return vec2(f_r * cos(f_ang), f_r * sin(f_ang));
+  }
+}
+
+export component adaptive_scheme_pick {
+  @budget(mem: 128B, cache: 0B, call: 128B)
+  fn adaptive_scheme_pick(in f_entropy, in f_smoothness, in f_self_sim, in b_lossless) -> i64 {
+    // Returns optimal scheme id:
+    // 0=rle_delta_lz (lossless low-entropy), 1=polynum_zigzag_delta (lossless general),
+    // 2=proc_dna_hyperfocal (smooth game/field), 3=fractal_ifs (high self-similarity),
+    // 4=chebyshev_poly (smooth science/math), 5=haar_wavelet (piecewise/scientific signal)
+    if b_lossless {
+      if f_entropy < 0.42 { return 0; }
+      return 1;
+    }
+    if f_self_sim >= 0.72 { return 3; }
+    if f_smoothness >= 0.80 { return 4; }
+    if f_smoothness >= 0.45 && f_entropy < 0.55 { return 2; }
+    return 5;
+  }
+}
+
+
+// --- Diversity-Within-Similarity (DWS) Patch Compression & Quantum-Amplitude Novelty ---
+
+export component dws_patch_pack {
+  @budget(mem: 128B, cache: 0B, call: 192B)
+  fn dws_patch_pack(in i_arch_a, in i_arch_b, in f_mix, in i_seed, in f_var) -> i64 {
+    i_aa = bit_and(i_arch_a, 63);
+    i_ab = bit_and(i_arch_b, 63);
+    i_mq = int(clamp(floor(clamp(f_mix, 0.0, 1.0) * 255.0 + 0.5), 0.0, 255.0));
+    i_sd = bit_and(i_seed, 65535);
+    i_vq = int(clamp(floor(clamp(f_var, 0.0, 1.0) * 255.0 + 0.5), 0.0, 255.0));
+    i_lo = bit_or(i_aa, bit_or(bit_shl(i_ab, 6), bit_shl(i_mq, 12)));
+    return bit_or(i_lo, bit_or(bit_shl(i_sd, 20), bit_shl(i_vq, 36)));
+  }
+}
+
+export component dws_patch_unpack_arch {
+  @budget(mem: 128B, cache: 0B, call: 128B)
+  fn dws_patch_unpack_arch(in i_pk) -> i64 => bit_and(i_pk, 63);
+}
+
+export component dws_patch_unpack_cross {
+  @budget(mem: 128B, cache: 0B, call: 192B)
+  fn dws_patch_unpack_cross(in i_pk) -> vec2 {
+    i_ab = bit_and(bit_shr(i_pk, 6), 63);
+    f_mt = float(bit_and(bit_shr(i_pk, 12), 255)) / 255.0;
+    return vec2(float(i_ab), f_mt);
+  }
+}
+
+export component dws_patch_unpack_var {
+  @budget(mem: 128B, cache: 0B, call: 192B)
+  fn dws_patch_unpack_var(in i_pk) -> vec2 {
+    i_sd = bit_and(bit_shr(i_pk, 20), 65535);
+    f_va = float(bit_and(bit_shr(i_pk, 36), 255)) / 255.0;
+    return vec2(float(i_sd), f_va);
+  }
+}
+
+export component dws_patch_eval {
+  @budget(mem: 256B, cache: 32B, call: 256B)
+  fn dws_patch_eval(in p_uv, in i_pk, in f_detail) -> vec3 {
+    i_aa = bit_and(i_pk, 63) % 8;
+    i_ab = bit_and(bit_shr(i_pk, 6), 63) % 8;
+    f_mix = float(bit_and(bit_shr(i_pk, 12), 255)) / 255.0;
+    i_sd = bit_and(bit_shr(i_pk, 20), 65535);
+    f_var = float(bit_and(bit_shr(i_pk, 36), 255)) / 255.0;
+    f_det = clamp(f_detail, 0.25, 2.0);
+
+    // Seed-derived continuous diversity offsets within the same structural class
+    f_ph1 = fract(float(i_sd) * 0.61803398875) * 6.2831853;
+    f_ph2 = fract(float(i_sd * 37 + 11) * 0.38196601125) * 6.2831853;
+    f_u = p_uv.x * (1.0 + 0.14 * f_var * cos(f_ph1)) + 0.35 * sin(f_ph1);
+    f_v = p_uv.y * (1.0 + 0.14 * f_var * sin(f_ph2)) + 0.35 * cos(f_ph2);
+
+    // Archetype A structural basis: (height_delta, roughness_delta, accent_mask)
+    f_ha = 0.0; f_ra = 0.0; f_ga = 0.0;
+    if i_aa == 0 {
+      // Carved home stone/ashlar blocks + varied lit window recesses
+      f_row = floor(f_v * 3.0);
+      f_mu = abs(fract(f_u * 2.2 + 0.5 * f_row) - 0.5);
+      f_mv = abs(fract(f_v * 3.0) - 0.5);
+      f_ha = smoothstep(0.05, 0.14, min(f_mu, f_mv)) * 0.28 + 0.08 * sin(f_u * 5.0 + f_ph1);
+      f_ra = -0.10 * smoothstep(0.35, 0.48, f_mu);
+      f_ga = smoothstep(0.65, 0.92, sin(f_u * 1.9 + f_ph2) * cos(f_v * 1.7 + f_ph1));
+    } else if i_aa == 1 {
+      // Subterranean cave basalt fissures + mineral vein shimmer
+      f_w1 = sin(f_u * 3.4 * f_det + cos(f_v * 2.8 + f_ph1));
+      f_w2 = cos(f_v * 4.6 * f_det - sin(f_u * 3.1 + f_ph2));
+      f_ha = 0.35 * abs(f_w1) + 0.18 * f_w2 - 0.15;
+      f_ra = 0.16 * (1.0 - abs(f_w1));
+      f_ga = smoothstep(0.72, 0.95, f_w1 * f_w2);
+    } else if i_aa == 2 {
+      // Glacier ice-rib fracture ridges
+      f_cr = abs(sin((f_u + f_v * 0.7) * 4.2 + f_ph1) + 0.5 * cos((f_u - f_v) * 6.5 + f_ph2));
+      f_ha = (1.0 - clamp(f_cr * 0.7, 0.0, 1.0)) * 0.32;
+      f_ra = -0.28 + 0.18 * clamp(f_cr * 0.5, 0.0, 1.0);
+      f_ga = smoothstep(0.18, 0.02, f_cr) * 0.85;
+    } else if i_aa == 3 {
+      // Bio-dome greenhouse mullions & climbing vine veins
+      f_gx = abs(fract(f_u * 2.5) - 0.5);
+      f_gy = abs(fract(f_v * 2.5) - 0.5);
+      f_frame = 1.0 - smoothstep(0.03, 0.10, min(f_gx, f_gy));
+      f_vine = smoothstep(0.45, 0.88, sin(f_u * 3.8 + f_v * 2.4 + f_ph1));
+      f_ha = f_frame * 0.24 + f_vine * 0.12;
+      f_ra = mix(-0.34, 0.20, f_vine);
+      f_ga = f_vine * 0.75;
+    } else if i_aa == 4 {
+      // Cyber home cladding + bevel seam + neon window strip
+      f_bx = abs(fract(f_u * 1.8) - 0.5);
+      f_by = abs(fract(f_v * 2.6) - 0.5);
+      f_ha = smoothstep(0.04, 0.12, min(f_bx, f_by)) * 0.22;
+      f_ra = -0.18;
+      f_ga = (1.0 - smoothstep(0.01, 0.06, abs(f_by - 0.18))) * (0.5 + 0.5 * sin(f_ph1 + f_u));
+    } else if i_aa == 5 {
+      // Quantum phase prism facets
+      f_hx = fract(f_u * 2.6 + 0.5 * floor(f_v * 2.6)) - 0.5;
+      f_hy = fract(f_v * 2.6) - 0.5;
+      f_d = sqrt(f_hx * f_hx + f_hy * f_hy);
+      f_ha = 0.28 * cos(f_d * 9.0 + f_ph1);
+      f_ra = -0.24 * (1.0 - f_d);
+      f_ga = smoothstep(0.28, 0.06, f_d);
+    } else if i_aa == 6 {
+      // Cozy moss/sod living roof & stone hearth patch
+      f_tuft = sin(f_u * 5.5 + f_ph1) * cos(f_v * 5.2 + f_ph2);
+      f_ha = 0.16 * abs(f_tuft) + 0.08 * sin(f_u * 11.0 + f_v * 9.0);
+      f_ra = 0.24;
+      f_ga = smoothstep(0.55, 0.92, f_tuft);
+    } else {
+      // Geothermal mineral wall with glowing amber-emerald crystals
+      f_vein = abs(sin(f_u * 3.1 - f_v * 2.7 + f_ph2) + 0.4 * sin(f_v * 6.3 + f_ph1));
+      f_ha = 0.30 * (1.0 - clamp(f_vein * 0.8, 0.0, 1.0));
+      f_ra = 0.12;
+      f_ga = smoothstep(0.22, 0.02, f_vein);
+    }
+
+    // Archetype B cross-similar basis (lightweight blend so cross-biome patches share structural echoes)
+    f_hb = 0.0; f_rb = 0.0; f_gb = 0.0;
+    if i_ab == 0 || i_ab == 4 {
+      f_hb = 0.20 * smoothstep(0.06, 0.16, min(abs(fract(f_u * 2.1) - 0.5), abs(fract(f_v * 2.4) - 0.5)));
+      f_rb = -0.12;
+      f_gb = 0.45 * smoothstep(0.60, 0.90, sin(f_u * 2.2 + f_ph2));
+    } else if i_ab == 1 || i_ab == 7 {
+      f_hb = 0.24 * abs(sin(f_u * 3.8 + cos(f_v * 3.2 + f_ph2))) - 0.10;
+      f_rb = 0.14;
+      f_gb = smoothstep(0.68, 0.94, cos(f_u * 3.4 - f_v * 2.9 + f_ph1));
+    } else if i_ab == 2 || i_ab == 5 {
+      f_hb = 0.26 * cos((f_u * 3.0 - f_v * 2.5) + f_ph2);
+      f_rb = -0.22;
+      f_gb = smoothstep(0.55, 0.95, abs(sin(f_u * 4.5 + f_v * 4.5 + f_ph1)));
+    } else {
+      f_hb = 0.18 * sin(f_u * 4.4 + f_ph1) * cos(f_v * 4.4 + f_ph2);
+      f_rb = 0.06;
+      f_gb = smoothstep(0.50, 0.88, sin(f_v * 3.6 + f_ph2));
+    }
+
+    f_h = mix(f_ha, f_hb, f_mix * 0.48);
+    f_r = mix(f_ra, f_rb, f_mix * 0.48);
+    f_g = mix(f_ga, f_gb, f_mix * 0.48);
+
+    // Per-patch micro-variation (cracks, patina, individual quirks)
+    f_micro = sin(f_u * 9.7 * f_det + f_ph1) * cos(f_v * 8.9 * f_det - f_ph2);
+    f_h += f_var * 0.14 * f_micro;
+    f_r = clamp(f_r + f_var * 0.10 * cos(f_u * 7.0 + f_ph2), -0.45, 0.45);
+    f_g = clamp(f_g + f_var * 0.22 * smoothstep(0.62, 0.96, f_micro), 0.0, 1.0);
+    return vec3(f_h, f_r, f_g);
+  }
+}
+
+export component novelty_amplitude_score {
+  @budget(mem: 128B, cache: 0B, call: 192B)
+  fn novelty_amplitude_score(in f_feat_a, in f_feat_b, in f_ref_a, in f_ref_b, in f_phys_viability) -> f64 {
+    f_dx = f_feat_a - f_ref_a;
+    f_dy = f_feat_b - f_ref_b;
+    f_d2 = f_dx * f_dx + f_dy * f_dy;
+    f_d = min(sqrt(f_d2), 1.0);
+    f_nov = 1.0 - exp(-f_d2 * 4.5);
+    f_viable = 0.35 + 0.65 * clamp(f_phys_viability, 0.0, 1.0);
+    f_phase = 0.5 + 0.5 * cos(f_d * 1.5707963 - 1.5707963);
+    return clamp(f_nov * f_viable * f_phase, 0.0, 1.0);
+  }
+}

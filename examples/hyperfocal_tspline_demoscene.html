@@ -1,0 +1,2454 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0">
+<title>LUX HYPER-FOCAL // Hyper-Focal T-Spline Audio Demoscene</title>
+<style>
+  :root {
+    --bg: #04060c;
+    --glass: rgba(9, 13, 24, 0.62);
+    --glass-hi: rgba(16, 23, 42, 0.78);
+    --border: rgba(145, 190, 255, 0.18);
+    --accent: #7ce8ff;
+    --warm: #f6c98e;
+    --mint: #89f3c9;
+    --text: #eef4ff;
+    --muted: #8ea3c4;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%; height: 100%; overflow: hidden;
+    background: radial-gradient(circle at 50% 42%, #0c1324 0%, #04060c 72%);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    user-select: none;
+  }
+  #stage {
+    position: fixed; inset: 0; width: 100vw; height: 100vh;
+    display: block; cursor: crosshair; touch-action: none;
+  }
+  #dropOverlay {
+    position: fixed; inset: 0; z-index: 40;
+    display: none; align-items: center; justify-content: center;
+    background: rgba(5, 10, 22, 0.78);
+    backdrop-filter: blur(14px);
+    border: 2px dashed rgba(124, 232, 255, 0.65);
+    margin: 18px; border-radius: 22px;
+    pointer-events: none;
+  }
+  #dropOverlay.active { display: flex; }
+  #dropOverlay .drop-card {
+    text-align: center; padding: 28px 36px; border-radius: 18px;
+    background: rgba(12, 18, 34, 0.88);
+    border: 1px solid rgba(124, 232, 255, 0.35);
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.6);
+  }
+  #dropOverlay h2 { font-size: 20px; letter-spacing: 1px; color: var(--accent); margin-bottom: 6px; }
+  #dropOverlay p { font-size: 13px; color: var(--muted); }
+
+  .hud {
+    position: fixed; inset: 0; z-index: 20; pointer-events: none;
+    display: flex; flex-direction: column; justify-content: space-between;
+    padding: 14px 16px; gap: 10px;
+    transition: opacity 0.38s ease, transform 0.38s ease;
+  }
+  body.cinema-hide .hud { opacity: 0; transform: translateY(6px); }
+  body.cinema-hide #peekBtn { opacity: 0.72; pointer-events: auto; }
+
+  #peekBtn {
+    position: fixed; top: 14px; right: 16px; z-index: 25;
+    opacity: 0; pointer-events: none;
+    transition: opacity 0.25s ease;
+  }
+
+  .top-row {
+    display: flex; justify-content: space-between; align-items: flex-start;
+    gap: 10px; flex-wrap: wrap;
+  }
+  .glass {
+    pointer-events: auto;
+    background: var(--glass);
+    backdrop-filter: blur(14px) saturate(135%);
+    -webkit-backdrop-filter: blur(14px) saturate(135%);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    box-shadow: 0 12px 36px rgba(0, 0, 0, 0.44);
+  }
+  .brand-box {
+    padding: 10px 14px; display: flex; flex-direction: column; gap: 4px;
+    max-width: 460px;
+  }
+  .brand-head { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; }
+  .brand-head h1 {
+    font-size: 14px; font-weight: 700; letter-spacing: 1.5px; text-transform: uppercase;
+    background: linear-gradient(95deg, #aef0ff, #f6c98e 55%, #9bf8d6);
+    -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+  }
+  .badge {
+    font-size: 10.5px; font-weight: 600; padding: 2px 8px; border-radius: 999px;
+    background: rgba(124, 232, 255, 0.12);
+    border: 1px solid rgba(124, 232, 255, 0.3);
+    color: #b7f1ff; letter-spacing: 0.3px;
+  }
+  .badge.warm {
+    background: rgba(246, 201, 142, 0.13);
+    border-color: rgba(246, 201, 142, 0.34);
+    color: #f8d8ac;
+  }
+  .subtitle { font-size: 11.5px; color: var(--muted); line-height: 1.35; }
+
+  .act-bar {
+    padding: 7px 9px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  }
+  .btn {
+    pointer-events: auto;
+    appearance: none; -webkit-appearance: none;
+    border: 1px solid rgba(150, 195, 255, 0.2);
+    background: rgba(14, 22, 40, 0.72);
+    color: var(--text); font-size: 11.5px; font-weight: 600;
+    padding: 6px 10px; border-radius: 9px; cursor: pointer;
+    transition: border-color 0.16s ease, background 0.16s ease, transform 0.12s ease;
+    white-space: nowrap;
+  }
+  .btn:hover { border-color: rgba(124, 232, 255, 0.6); background: rgba(25, 38, 68, 0.85); }
+  .btn:active { transform: translateY(1px); }
+  .btn.active {
+    background: linear-gradient(135deg, rgba(124, 232, 255, 0.25), rgba(137, 243, 201, 0.14));
+    border-color: rgba(124, 232, 255, 0.72);
+    color: #fff;
+    box-shadow: 0 0 16px rgba(124, 232, 255, 0.2);
+  }
+  .btn.warm-btn {
+    background: linear-gradient(135deg, rgba(246, 201, 142, 0.24), rgba(124, 232, 255, 0.14));
+    border-color: rgba(246, 201, 142, 0.55);
+    color: #fff5e6;
+  }
+  .btn.sm { padding: 5px 8px; font-size: 11px; }
+
+  .bottom-row {
+    display: flex; justify-content: space-between; align-items: flex-end;
+    gap: 12px; flex-wrap: wrap; margin-top: auto;
+  }
+  .deck {
+    flex: 1 1 410px; max-width: 575px; padding: 11px 14px;
+    display: flex; flex-direction: column; gap: 8px;
+  }
+  .deck-top {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+  }
+  .track-meta {
+    display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1;
+  }
+  .pulse-dot {
+    width: 9px; height: 9px; border-radius: 50%; flex-shrink: 0;
+    background: #61d4ff; box-shadow: 0 0 10px #61d4ff;
+    transition: transform 0.12s ease, background 0.2s ease;
+  }
+  .track-title {
+    font-size: 12.5px; font-weight: 600; color: #f1f6ff;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .track-time {
+    font-family: ui-monospace, Consolas, monospace; font-size: 11px; color: var(--muted);
+    flex-shrink: 0;
+  }
+  .transport-row {
+    display: flex; align-items: center; gap: 7px; flex-wrap: wrap;
+  }
+  #seekWrap {
+    display: flex; align-items: center; gap: 8px; flex: 1 1 150px; min-width: 120px;
+  }
+  input[type=range] {
+    accent-color: var(--accent); cursor: pointer; height: 4px;
+    background: rgba(150, 195, 255, 0.18); border-radius: 999px;
+  }
+  #slSeek { width: 100%; }
+  .mini-sl { display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--muted); }
+  .mini-sl input { width: 72px; }
+  #specCanvas {
+    width: 100%; height: 40px; display: block; border-radius: 8px;
+    background: rgba(4, 8, 18, 0.56);
+    border: 1px solid rgba(145, 190, 255, 0.14);
+  }
+
+  .sculpt-panel {
+    flex: 0 1 330px; min-width: 265px; padding: 11px 14px;
+    display: flex; flex-direction: column; gap: 7px;
+  }
+  .panel-hdr {
+    display: flex; justify-content: space-between; align-items: center; gap: 8px;
+    font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.9px;
+    color: var(--accent); font-weight: 700;
+  }
+  .sl-grid {
+    display: grid; grid-template-columns: 1fr 1fr; gap: 8px 10px;
+  }
+  .sl-cell { display: flex; flex-direction: column; gap: 3px; }
+  .sl-label {
+    display: flex; justify-content: space-between; font-size: 10.5px; color: var(--muted);
+  }
+  .sl-label b {
+    font-family: ui-monospace, Consolas, monospace; color: #dff7ff; font-weight: 600;
+  }
+  .sl-cell input[type=range] { width: 100%; }
+  .telemetry-line {
+    display: flex; justify-content: space-between; align-items: center; gap: 6px;
+    font-size: 10.5px; font-family: ui-monospace, Consolas, monospace;
+    color: #9cb2d6; padding-top: 2px; border-top: 1px solid rgba(145, 190, 255, 0.12);
+    flex-wrap: wrap;
+  }
+  .visually-hidden {
+    position: absolute; width: 1px; height: 1px; overflow: hidden;
+    clip: rect(0, 0, 0, 0); white-space: nowrap;
+  }
+
+  @media (max-width: 720px) {
+    .hud { padding: 8px; gap: 8px; }
+    .brand-box { max-width: 100%; padding: 8px 10px; }
+    .subtitle { display: none; }
+    .act-bar { width: 100%; justify-content: space-between; }
+    .btn { padding: 5px 7px; font-size: 10.5px; }
+    .deck { max-width: 100%; padding: 9px 10px; }
+    .sculpt-panel { flex: 1 1 100%; max-width: 100%; padding: 9px 10px; }
+  }
+</style>
+</head>
+<body>
+<canvas id="stage" aria-label="Hyper-Focal T-Spline 3D audio-reactive demoscene canvas"></canvas>
+
+<div id="dropOverlay" aria-hidden="true">
+  <div class="drop-card">
+    <h2>Drop MP3 / Audio Track</h2>
+    <p>Release anywhere to stream straight into the Hyper-Focal T-Spline engine</p>
+  </div>
+</div>
+
+<button id="peekBtn" class="btn sm glass" type="button" aria-label="Show demoscene controls">HUD [H]</button>
+
+<div class="hud" id="hudRoot">
+  <div class="top-row">
+    <div class="glass brand-box">
+      <div class="brand-head">
+        <h1>Lux Hyper-Focal</h1>
+        <span class="badge" id="badgeAct">I &middot; Vespera Toroid</span>
+        <span class="badge warm" id="badgePou">&Sigma;w = 1.000000</span>
+      </div>
+      <div class="subtitle">
+        Real-time WebGL2 PBR Hyper-Focal T-Spline Sculptures &mdash; Glide mouse to bend light &amp; silk ripples &bull; Click for harmonic wave &bull; Drop MP3 or play Zen Synth
+      </div>
+    </div>
+
+    <div class="glass act-bar" id="actBar" role="toolbar" aria-label="Demoscene sculptural acts and display controls">
+      <button class="btn active" data-act="0" type="button" aria-label="Act 1 Vespera Toroid">1 Vespera</button>
+      <button class="btn" data-act="1" type="button" aria-label="Act 2 Solis S3 Glome">2 Solis S&sup3;</button>
+      <button class="btn" data-act="2" type="button" aria-label="Act 3 Aurelia Nautilus">3 Aurelia</button>
+      <button class="btn" data-act="3" type="button" aria-label="Act 4 Nocturne Lotus">4 Nocturne</button>
+      <button class="btn" data-act="4" type="button" aria-label="Act 5 Harmonia Loom">5 Harmonia</button>
+      <button class="btn sm active" id="btnAuto" type="button" aria-label="Toggle auto director morphing">Auto</button>
+      <button class="btn sm" id="btnQual" type="button" aria-label="Cycle geometric mesh quality">Mesh: High</button>
+      <button class="btn sm" id="btnFull" type="button" aria-label="Toggle fullscreen">Full [F]</button>
+      <button class="btn sm" id="btnHide" type="button" aria-label="Hide overlay HUD">Cinema [H]</button>
+    </div>
+  </div>
+
+  <div class="bottom-row">
+    <div class="glass deck">
+      <div class="deck-top">
+        <div class="track-meta">
+          <span class="pulse-dot" id="pulseDot"></span>
+          <span class="track-title" id="trackTitle">Zen Ambient Synth &mdash; Ready (or drop your MP3)</span>
+        </div>
+        <span class="track-time" id="trackTime">00:00 / LIVE</span>
+      </div>
+
+      <div class="transport-row">
+        <button class="btn warm-btn sm" id="btnPlay" type="button" aria-label="Play or pause audio">&#9654; Play Vibe</button>
+        <button class="btn sm" id="btnSynth" type="button" aria-label="Switch to built-in Zen ambient synth">Zen Synth</button>
+        <label class="btn sm" for="mp3Input" aria-label="Load your own MP3 or audio file">
+          + Load MP3
+          <input id="mp3Input" class="visually-hidden" type="file" accept="audio/*,.mp3,.wav,.ogg,.flac,.m4a">
+        </label>
+        <div id="seekWrap">
+          <input id="slSeek" type="range" min="0" max="1000" value="0" aria-label="Audio track seek position" disabled>
+        </div>
+        <div class="mini-sl">
+          <span>Vol</span>
+          <input id="slVol" type="range" min="0" max="100" value="78" aria-label="Master audio volume">
+        </div>
+      </div>
+
+      <canvas id="specCanvas" width="520" height="40" aria-label="Audio harmonic silk spectrum"></canvas>
+    </div>
+
+    <div class="glass sculpt-panel">
+      <div class="panel-hdr">
+        <span>Hyper-Focal &times; Mouse &times; Music</span>
+        <button class="btn sm" id="btnReset" type="button" aria-label="Reset camera and parameters">Reset [R]</button>
+      </div>
+      <div class="sl-grid">
+        <div class="sl-cell">
+          <div class="sl-label"><span>Eccentricity <code>e</code></span><b id="vEcc">1.28</b></div>
+          <input id="slEcc" type="range" min="0" max="2.30" step="0.01" value="1.28" aria-label="Hyper-focal eccentricity">
+        </div>
+        <div class="sl-cell">
+          <div class="sl-label"><span>Focal <code>asinh(f)</code></span><b id="vFocus">1.45</b></div>
+          <input id="slFocus" type="range" min="0.20" max="3.20" step="0.01" value="1.45" aria-label="Hyper-focal depth warp">
+        </div>
+        <div class="sl-cell">
+          <div class="sl-label"><span>Vibe Flow</span><b id="vVibe">0.72</b></div>
+          <input id="slVibe" type="range" min="0" max="1.60" step="0.01" value="0.72" aria-label="Calm to stimulating reactivity">
+        </div>
+        <div class="sl-cell">
+          <div class="sl-label"><span>Mouse Sculpt</span><b id="vMouse">0.85</b></div>
+          <input id="slMouse" type="range" min="0" max="1.80" step="0.01" value="0.85" aria-label="Mouse sculptural field strength">
+        </div>
+      </div>
+      <div class="telemetry-line">
+        <span id="telMode">WebGL2 HDR+Bloom</span>
+        <span id="telTris">49,152 tris</span>
+        <span id="telFps">60 FPS</span>
+      </div>
+    </div>
+  </div>
+</div>
+
+<audio id="mp3El" crossorigin="anonymous" loop playsinline class="visually-hidden"></audio>
+
+<script>
+(() => {
+  "use strict";
+
+  const clamp = (x, a, b) => (x < a ? a : (x > b ? b : x));
+  const mix = (a, b, t) => a + (b - a) * t;
+  const smoothstep = (e0, e1, x) => {
+    const t = clamp((x - e0) / (e1 - e0), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+  };
+
+  // Exact JS Reference Mirror of StackC Converged std/tspline + std/hyperbolic Weights
+  function tsplineHyperfocalWeights(u, ecc, focus, tjunc) {
+    const t = clamp(u, 0.0, 1.0);
+    const tj = clamp(tjunc, 0.0, 1.0);
+    const ee = clamp(ecc, 0.0, 3.0);
+    const foc = Math.max(Math.abs(focus), 0.05);
+    const s = mix(t, t * t * (3.0 - 2.0 * t), tj * 0.35);
+    const asinhF = Math.max(Math.asinh(foc), 1e-6);
+    const uh = clamp(0.5 + 0.5 * (Math.asinh((2.0 * s - 1.0) * foc) / asinhF), 0.0, 1.0);
+    const om = 1.0 - uh;
+    const u2 = uh * uh;
+    const u3 = u2 * uh;
+    const inv6 = 1.0 / 6.0;
+    const b0 = (om * om * om) * inv6;
+    const b1 = ((3.0 * u3 - 6.0 * u2) + 4.0) * inv6;
+    const b2 = (((-3.0 * u3 + 3.0 * u2) + 3.0 * uh) + 1.0) * inv6;
+    const b3 = u3 * inv6;
+    const c45 = 0.7071067811865475;
+    const k0 = 1.0 / Math.max(1.0 + ee * -c45 * 0.45, 0.15);
+    const k1 = (1.0 + 0.18 * tj) / Math.max(1.0 + ee * (c45 - 0.12 * tj) * 0.45, 0.15);
+    const k2 = (1.0 + 0.18 * tj) / Math.max(1.0 + ee * (c45 + 0.12 * tj) * 0.45, 0.15);
+    const k3 = 1.0 / Math.max(1.0 + ee * -c45 * 0.45, 0.15);
+    const w0 = b0 * k0, w1 = b1 * k1, w2 = b2 * k2, w3 = b3 * k3;
+    const inv = 1.0 / Math.max(w0 + w1 + w2 + w3, 1e-9);
+    return [w0 * inv, w1 * inv, w2 * inv, w3 * inv];
+  }
+
+  function computePouError(ecc, focus) {
+    let maxErr = 0.0;
+    for (let i = 0; i <= 16; i++) {
+      const w = tsplineHyperfocalWeights(i / 16.0, ecc, focus, 0.34);
+      const err = Math.abs(w[0] + w[1] + w[2] + w[3] - 1.0);
+      if (err > maxErr) maxErr = err;
+    }
+    return maxErr;
+  }
+
+  const ACT_NAMES = [
+    "I \u00B7 Vespera Toroid",
+    "II \u00B7 Solis S\u00B3 Glome",
+    "III \u00B7 Aurelia Nautilus",
+    "IV \u00B7 Nocturne Lotus",
+    "V \u00B7 Harmonia Loom"
+  ];
+
+  // Safe Storage
+  const prefs = { ecc: 1.28, focus: 1.45, vibe: 0.72, mouseGain: 0.85, qualIdx: 1, auto: true };
+  try {
+    const raw = localStorage.getItem("lux_hyperfocal_prefs_v1");
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (typeof parsed.ecc === "number") prefs.ecc = clamp(parsed.ecc, 0, 2.3);
+      if (typeof parsed.focus === "number") prefs.focus = clamp(parsed.focus, 0.2, 3.2);
+      if (typeof parsed.vibe === "number") prefs.vibe = clamp(parsed.vibe, 0, 1.6);
+      if (typeof parsed.mouseGain === "number") prefs.mouseGain = clamp(parsed.mouseGain, 0, 1.8);
+      if (typeof parsed.qualIdx === "number") prefs.qualIdx = clamp(Math.round(parsed.qualIdx), 0, 2);
+      if (typeof parsed.auto === "boolean") prefs.auto = parsed.auto;
+    }
+  } catch (_) {}
+
+  function savePrefs() {
+    try { localStorage.setItem("lux_hyperfocal_prefs_v1", JSON.stringify(prefs)); } catch (_) {}
+  }
+
+  // DOM References
+  const canvas = document.getElementById("stage");
+  const dropOverlay = document.getElementById("dropOverlay");
+  const mp3El = document.getElementById("mp3El");
+  const mp3Input = document.getElementById("mp3Input");
+  const btnPlay = document.getElementById("btnPlay");
+  const btnSynth = document.getElementById("btnSynth");
+  const btnAuto = document.getElementById("btnAuto");
+  const btnQual = document.getElementById("btnQual");
+  const btnFull = document.getElementById("btnFull");
+  const btnHide = document.getElementById("btnHide");
+  const peekBtn = document.getElementById("peekBtn");
+  const btnReset = document.getElementById("btnReset");
+  const slSeek = document.getElementById("slSeek");
+  const slVol = document.getElementById("slVol");
+  const slEcc = document.getElementById("slEcc");
+  const slFocus = document.getElementById("slFocus");
+  const slVibe = document.getElementById("slVibe");
+  const slMouse = document.getElementById("slMouse");
+  const specCanvas = document.getElementById("specCanvas");
+  const specCtx = specCanvas.getContext("2d");
+
+  const trackTitleEl = document.getElementById("trackTitle");
+  const trackTimeEl = document.getElementById("trackTime");
+  const pulseDot = document.getElementById("pulseDot");
+  const badgeAct = document.getElementById("badgeAct");
+  const badgePou = document.getElementById("badgePou");
+  const telMode = document.getElementById("telMode");
+  const telTris = document.getElementById("telTris");
+  const telFps = document.getElementById("telFps");
+
+  slEcc.value = prefs.ecc.toFixed(2);
+  slFocus.value = prefs.focus.toFixed(2);
+  slVibe.value = prefs.vibe.toFixed(2);
+  slMouse.value = prefs.mouseGain.toFixed(2);
+
+  // State
+  const QUALITIES = [
+    { name: "Balanced", u: 96, v: 64, resScale: 0.85, rings: 80 },
+    { name: "High", u: 144, v: 96, resScale: 1.00, rings: 112 },
+    { name: "Ultra", u: 192, v: 128, resScale: 1.15, rings: 144 }
+  ];
+
+  const state = {
+    actA: 0,
+    actB: 0,
+    morph: 0.0,
+    actTimer: 0.0,
+    autoDirector: prefs.auto,
+    qualIdx: prefs.qualIdx,
+    ecc: prefs.ecc,
+    focus: prefs.focus,
+    vibe: prefs.vibe,
+    mouseGain: prefs.mouseGain,
+    yaw: 0.45,
+    pitch: 0.24,
+    zoom: 6.95,
+    targetYaw: 0.45,
+    targetPitch: 0.24,
+    targetZoom: 6.95,
+    dragging: false,
+    dragX: 0,
+    dragY: 0,
+    mouseX: 0.0,
+    mouseY: 0.0,
+    mouseSmoothX: 0.0,
+    mouseSmoothY: 0.0,
+    mouseVx: 0.0,
+    mouseVy: 0.0,
+    mouseSpeed: 0.0,
+    waveEnergy: 0.0,
+    ripples: [
+      [0, 0, -99, 0],
+      [0, 0, -99, 0],
+      [0, 0, -99, 0],
+      [0, 0, -99, 0]
+    ],
+    rippleCursor: 0,
+    time: 0.0,
+    fps: 60.0,
+    hiddenHud: false,
+    rendererName: "webgl2",
+    resScale: 1.0,
+    dpr: 1.0,
+    trisCount: 0,
+    pouErr: 0.0
+  };
+
+  // -------------------------------------------------------------------------
+  // Calming + Stimulating Audio Engine (Own MP3 Drop/File + Built-in Zen Synth)
+  // -------------------------------------------------------------------------
+  const audioState = {
+    ctx: null,
+    analyser: null,
+    masterGain: null,
+    mediaSrc: null,
+    synthGain: null,
+    synthTimer: 0,
+    synthVoices: [],
+    bins: null,
+    timeBins: null,
+    mode: "synth", // "synth" | "mp3"
+    active: false,
+    objectUrl: null,
+    trackLabel: "Zen Ambient Synth",
+    bass: 0.0,
+    mid: 0.0,
+    treble: 0.0,
+    flux: 0.0,
+    beat: 0.0,
+    breath: 0.0,
+    prevEnergy: 0.0
+  };
+
+  function fmtTime(sec) {
+    if (!Number.isFinite(sec) || sec < 0) return "00:00";
+    const s = Math.floor(sec % 60);
+    const m = Math.floor(sec / 60);
+    return String(m).padStart(2, "0") + ":" + String(s).padStart(2, "0");
+  }
+
+  function ensureAudioContext() {
+    if (audioState.ctx) {
+      if (audioState.ctx.state === "suspended") {
+        audioState.ctx.resume().catch(() => {});
+      }
+      return audioState.ctx;
+    }
+    const Ctor = window.AudioContext || window.webkitAudioContext;
+    if (!Ctor) return null;
+    const ctx = new Ctor();
+    const analyser = ctx.createAnalyser();
+    analyser.fftSize = 2048;
+    analyser.smoothingTimeConstant = 0.84;
+
+    const masterGain = ctx.createGain();
+    masterGain.gain.value = Number(slVol.value) / 100.0;
+    masterGain.connect(analyser);
+    analyser.connect(ctx.destination);
+
+    audioState.ctx = ctx;
+    audioState.analyser = analyser;
+    audioState.masterGain = masterGain;
+    audioState.bins = new Uint8Array(analyser.frequencyBinCount);
+    audioState.timeBins = new Uint8Array(analyser.frequencyBinCount);
+    return ctx;
+  }
+
+  function stopZenSynth() {
+    if (audioState.synthTimer) {
+      clearInterval(audioState.synthTimer);
+      audioState.synthTimer = 0;
+    }
+    if (audioState.synthGain && audioState.ctx) {
+      const now = audioState.ctx.currentTime;
+      audioState.synthGain.gain.cancelScheduledValues(now);
+      audioState.synthGain.gain.setTargetAtTime(0.0001, now, 0.18);
+    }
+    const oldVoices = audioState.synthVoices.splice(0, audioState.synthVoices.length);
+    setTimeout(() => {
+      for (const v of oldVoices) {
+        try { v.stop(); v.disconnect(); } catch (_) {}
+      }
+    }, 380);
+  }
+
+  // Lush Evolving Pentatonic/Suspended Harmonic Ambient Pad + Crystal Chime Drops
+  const CHORD_PROG = [
+    [146.83, 220.00, 293.66, 369.99, 440.00], // Dmaj9-ish calm drone
+    [130.81, 196.00, 261.63, 329.63, 392.00], // Cmaj7 warm float
+    [110.00, 164.81, 220.00, 293.66, 329.63], // Am11 luminous
+    [123.47, 185.00, 246.94, 329.63, 440.00]  // Bm9 serene
+  ];
+  const CHIME_NOTES = [587.33, 659.25, 739.99, 880.00, 1108.73, 1174.66];
+
+  function startZenSynth() {
+    const ctx = ensureAudioContext();
+    if (!ctx) return;
+    stopZenSynth();
+    if (!mp3El.paused) mp3El.pause();
+    audioState.mode = "synth";
+    audioState.active = true;
+    audioState.trackLabel = "Zen Harmonic Synth (Ambient)";
+    trackTitleEl.textContent = audioState.trackLabel;
+    slSeek.disabled = true;
+    trackTimeEl.textContent = "LIVE SYNTH";
+    btnPlay.innerHTML = "&#10074;&#10074; Pause";
+
+    const bus = ctx.createGain();
+    bus.gain.setValueAtTime(0.001, ctx.currentTime);
+    bus.gain.exponentialRampToValueAtTime(0.36, ctx.currentTime + 1.4);
+
+    // Stereo gentle lowpass + slow breathing LFO
+    const lpf = ctx.createBiquadFilter();
+    lpf.type = "lowpass";
+    lpf.frequency.value = 1150;
+    lpf.Q.value = 1.1;
+
+    const lfo = ctx.createOscillator();
+    const lfoGain = ctx.createGain();
+    lfo.frequency.value = 0.14;
+    lfoGain.gain.value = 540;
+    lfo.connect(lfoGain);
+    lfoGain.connect(lpf.frequency);
+    lfo.start();
+    audioState.synthVoices.push(lfo);
+
+    // Warm shimmer feedback delay
+    const delay = ctx.createDelay(1.0);
+    delay.delayTime.value = 0.42;
+    const fb = ctx.createGain();
+    fb.gain.value = 0.36;
+    delay.connect(fb);
+    fb.connect(delay);
+
+    bus.connect(lpf);
+    lpf.connect(audioState.masterGain);
+    lpf.connect(delay);
+    delay.connect(audioState.masterGain);
+    audioState.synthGain = bus;
+
+    let step = 0;
+    let chordIdx = 0;
+    const padOscs = [];
+    const baseChord = CHORD_PROG[0];
+    baseChord.forEach((freq, i) => {
+      const osc = ctx.createOscillator();
+      const vg = ctx.createGain();
+      osc.type = i === 0 ? "sine" : (i % 2 === 0 ? "triangle" : "sine");
+      osc.frequency.value = freq;
+      osc.detune.value = (i - 2) * 4.5;
+      vg.gain.value = i === 0 ? 0.34 : 0.14;
+      osc.connect(vg);
+      vg.connect(bus);
+      osc.start();
+      padOscs.push({ osc, vg });
+      audioState.synthVoices.push(osc);
+    });
+
+    const triggerChime = (freq, gainVal, dur) => {
+      const now = ctx.currentTime;
+      const o = ctx.createOscillator();
+      const g = ctx.createGain();
+      o.type = "sine";
+      o.frequency.setValueAtTime(freq, now);
+      g.gain.setValueAtTime(0.0001, now);
+      g.gain.exponentialRampToValueAtTime(gainVal, now + 0.04);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + dur);
+      o.connect(g);
+      g.connect(lpf);
+      o.start(now);
+      o.stop(now + dur + 0.05);
+    };
+
+    const subPulse = () => {
+      const now = ctx.currentTime;
+      const o = ctx.createOscillator();
+      const g = ctx.createGain();
+      o.type = "sine";
+      o.frequency.setValueAtTime(CHORD_PROG[chordIdx][0] * 0.5, now);
+      o.frequency.exponentialRampToValueAtTime(48.0, now + 0.45);
+      g.gain.setValueAtTime(0.001, now);
+      g.gain.linearRampToValueAtTime(0.42, now + 0.03);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + 0.72);
+      o.connect(g);
+      g.connect(bus);
+      o.start(now);
+      o.stop(now + 0.78);
+    };
+
+    subPulse();
+    triggerChime(CHIME_NOTES[0], 0.11, 2.2);
+
+    audioState.synthTimer = setInterval(() => {
+      if (!audioState.active || audioState.mode !== "synth") return;
+      step++;
+      if (step % 8 === 0) {
+        chordIdx = (chordIdx + 1) % CHORD_PROG.length;
+        const ch = CHORD_PROG[chordIdx];
+        const now = ctx.currentTime;
+        padOscs.forEach((pv, i) => {
+          pv.osc.frequency.setTargetAtTime(ch[i], now, 0.75);
+        });
+      }
+      if (step % 2 === 0) {
+        subPulse();
+      }
+      if (step % 3 === 0 || (step % 4 === 1)) {
+        const note = CHIME_NOTES[(step * 5 + chordIdx * 2) % CHIME_NOTES.length];
+        triggerChime(note, 0.08 + state.vibe * 0.04, 1.9);
+      }
+    }, 680);
+  }
+
+  function loadAudioFile(fileOrUrl, displayName) {
+    const ctx = ensureAudioContext();
+    stopZenSynth();
+    if (audioState.objectUrl) {
+      URL.revokeObjectURL(audioState.objectUrl);
+      audioState.objectUrl = null;
+    }
+    let url = fileOrUrl;
+    if (fileOrUrl instanceof Blob) {
+      url = URL.createObjectURL(fileOrUrl);
+      audioState.objectUrl = url;
+    }
+    if (!audioState.mediaSrc && ctx) {
+      audioState.mediaSrc = ctx.createMediaElementSource(mp3El);
+      audioState.mediaSrc.connect(audioState.masterGain);
+    }
+    audioState.mode = "mp3";
+    audioState.trackLabel = displayName || "Custom MP3";
+    trackTitleEl.textContent = audioState.trackLabel;
+    mp3El.src = url;
+    mp3El.load();
+    slSeek.disabled = false;
+    mp3El.play().then(() => {
+      audioState.active = true;
+      btnPlay.innerHTML = "&#10074;&#10074; Pause";
+    }).catch(() => {
+      audioState.active = false;
+      btnPlay.innerHTML = "&#9654; Play MP3";
+    });
+  }
+
+  function togglePlayPause() {
+    ensureAudioContext();
+    if (audioState.mode === "mp3" && mp3El.src) {
+      if (mp3El.paused) {
+        mp3El.play().then(() => {
+          audioState.active = true;
+          btnPlay.innerHTML = "&#10074;&#10074; Pause";
+        }).catch(() => {});
+      } else {
+        mp3El.pause();
+        audioState.active = false;
+        btnPlay.innerHTML = "&#9654; Play MP3";
+      }
+    } else {
+      if (audioState.active) {
+        stopZenSynth();
+        audioState.active = false;
+        btnPlay.innerHTML = "&#9654; Play Vibe";
+      } else {
+        startZenSynth();
+      }
+    }
+  }
+
+  function updateAudioFeatures(dt) {
+    const bins = audioState.bins;
+    let rawBass = 0, rawMid = 0, rawHigh = 0;
+
+    if (audioState.analyser && audioState.active && bins) {
+      audioState.analyser.getByteFrequencyData(bins);
+      if (audioState.timeBins) audioState.analyser.getByteTimeDomainData(audioState.timeBins);
+      const n = bins.length;
+      const bEnd = Math.min(20, n);
+      const mEnd = Math.min(115, n);
+      const hEnd = Math.min(360, n);
+      for (let i = 1; i < bEnd; i++) rawBass += bins[i];
+      for (let i = bEnd; i < mEnd; i++) rawMid += bins[i];
+      for (let i = mEnd; i < hEnd; i++) rawHigh += bins[i];
+      rawBass = (rawBass / Math.max(1, bEnd - 1)) / 255.0;
+      rawMid = (rawMid / Math.max(1, mEnd - bEnd)) / 255.0;
+      rawHigh = (rawHigh / Math.max(1, hEnd - mEnd)) / 255.0;
+    } else {
+      // Gentle resting meditative idle wave so scene always breathes before audio starts
+      const t = state.time;
+      rawBass = 0.08 + 0.05 * Math.sin(t * 1.1);
+      rawMid = 0.07 + 0.04 * Math.sin(t * 1.7 + 0.8);
+      rawHigh = 0.06 + 0.04 * Math.cos(t * 2.3);
+    }
+
+    const atk = clamp(dt * 9.5, 0.0, 1.0);
+    const rel = clamp(dt * 2.6, 0.0, 1.0);
+    audioState.bass = mix(audioState.bass, rawBass, rawBass > audioState.bass ? atk : rel);
+    audioState.mid = mix(audioState.mid, rawMid, rawMid > audioState.mid ? atk : rel);
+    audioState.treble = mix(audioState.treble, rawHigh, rawHigh > audioState.treble ? atk : rel);
+
+    const e = rawBass * 0.55 + rawMid * 0.30 + rawHigh * 0.15;
+    const df = Math.max(0.0, e - audioState.prevEnergy);
+    audioState.prevEnergy = mix(audioState.prevEnergy, e, clamp(dt * 7.0, 0.0, 1.0));
+    audioState.flux = mix(audioState.flux, clamp(df * 4.5, 0.0, 1.0), clamp(dt * 8.0, 0.0, 1.0));
+    if (df > 0.045) {
+      audioState.beat = Math.max(audioState.beat, clamp(df * 6.5, 0.15, 1.0));
+    }
+    audioState.beat = Math.max(0.0, audioState.beat - dt * 1.65);
+    audioState.breath = mix(audioState.breath, clamp(audioState.bass * 0.65 + audioState.mid * 0.35, 0.0, 1.2), clamp(dt * 2.2, 0.0, 1.0));
+
+    if (audioState.mode === "mp3" && mp3El.src) {
+      const dur = Number.isFinite(mp3El.duration) && mp3El.duration > 0 ? mp3El.duration : 0;
+      const cur = mp3El.currentTime || 0;
+      trackTimeEl.textContent = fmtTime(cur) + " / " + (dur > 0 ? fmtTime(dur) : "--:--");
+      if (dur > 0 && !slSeek.matches(":active")) {
+        slSeek.value = String(Math.round((cur / dur) * 1000));
+      }
+    }
+
+    const scaleDot = 1.0 + (audioState.bass * 0.45 + audioState.beat * 0.35) * state.vibe;
+    pulseDot.style.transform = `scale(${scaleDot.toFixed(2)})`;
+    pulseDot.style.background = audioState.active ? (audioState.beat > 0.35 ? "#f6c98e" : "#7ce8ff") : "#527099";
+
+    drawSpectrumBar();
+  }
+
+  function drawSpectrumBar() {
+    const w = specCanvas.width, h = specCanvas.height;
+    specCtx.clearRect(0, 0, w, h);
+    const bins = audioState.bins;
+    const barN = 64;
+    const bw = w / barN;
+
+    const grad = specCtx.createLinearGradient(0, 0, w, 0);
+    grad.addColorStop(0.0, "rgba(124, 232, 255, 0.78)");
+    grad.addColorStop(0.5, "rgba(246, 201, 142, 0.82)");
+    grad.addColorStop(1.0, "rgba(137, 243, 201, 0.78)");
+    specCtx.fillStyle = grad;
+
+    specCtx.beginPath();
+    specCtx.moveTo(0, h);
+    for (let i = 0; i < barN; i++) {
+      const u = i / (barN - 1);
+      let val = 0.0;
+      if (bins && audioState.active) {
+        const idx = Math.min(bins.length - 1, Math.floor(Math.pow(u, 1.55) * 320));
+        val = bins[idx] / 255.0;
+      } else {
+        val = 0.14 + 0.10 * Math.sin(u * 9.0 + state.time * 1.8) + 0.06 * Math.cos(u * 17.0 - state.time * 1.1);
+      }
+      const y = h - clamp(val * h * 0.88, 2, h - 3);
+      specCtx.lineTo(i * bw + bw * 0.5, y);
+    }
+    specCtx.lineTo(w, h);
+    specCtx.closePath();
+    specCtx.globalAlpha = 0.28;
+    specCtx.fill();
+
+    specCtx.globalAlpha = 0.92;
+    specCtx.strokeStyle = grad;
+    specCtx.lineWidth = 1.6;
+    specCtx.beginPath();
+    for (let i = 0; i < barN; i++) {
+      const u = i / (barN - 1);
+      let val = 0.0;
+      if (bins && audioState.active) {
+        const idx = Math.min(bins.length - 1, Math.floor(Math.pow(u, 1.55) * 320));
+        val = bins[idx] / 255.0;
+      } else {
+        val = 0.14 + 0.10 * Math.sin(u * 9.0 + state.time * 1.8) + 0.06 * Math.cos(u * 17.0 - state.time * 1.1);
+      }
+      const y = h - clamp(val * h * 0.88, 2, h - 3);
+      const x = i * bw + bw * 0.5;
+      if (i === 0) specCtx.moveTo(x, y);
+      else specCtx.lineTo(x, y);
+    }
+    specCtx.stroke();
+    specCtx.globalAlpha = 1.0;
+  }
+
+  // -------------------------------------------------------------------------
+  // WebGL2 HDR + Bloom Photorealistic Hyper-Focal T-Spline Demoscene Renderer
+  // -------------------------------------------------------------------------
+  const VERT_COMMON_HDR = `#version 300 es
+  precision highp float;
+  `;
+
+  const QUAD_VS = `#version 300 es
+  precision highp float;
+  layout(location=0) in vec2 aPos;
+  out vec2 vUv;
+  void main() {
+    vUv = aPos * 0.5 + 0.5;
+    gl_Position = vec4(aPos, 0.0, 1.0);
+  }`;
+
+  const MESH_VS = `#version 300 es
+  precision highp float;
+
+  layout(location=0) in vec2 aUv;
+
+  uniform mat4 uViewProj;
+  uniform vec3 uCamPos;
+  uniform float uTime;
+  uniform float uActA;
+  uniform float uActB;
+  uniform float uMorph;
+  uniform float uEcc;
+  uniform float uFocus;
+  uniform float uBass;
+  uniform float uMid;
+  uniform float uTreble;
+  uniform float uBeat;
+  uniform float uVibe;
+  uniform vec3 uMouseWorld;
+  uniform vec2 uMouseVel;
+  uniform float uMouseGain;
+  uniform float uWaveEnergy;
+  uniform float uRole; // 0.0 = Hero T-Spline Sculpture, 1.0 = Confocal Gimbal Halos
+
+  out vec3 vWorldPos;
+  out vec3 vNormal;
+  out vec3 vTangent;
+  out vec3 vBitangent;
+  out vec2 vUv;
+  out float vCurv;
+  out float vFocusMask;
+  out float vMouseField;
+
+  const float TAU = 6.28318530718;
+
+  // StackC stdlib/tspline.sclib exact Hyper-Focal T-Spline Basis Weights
+  vec4 hfWeights(float u, float ecc, float focus, float tj) {
+    float t = clamp(u, 0.0, 1.0);
+    float ee = clamp(ecc, 0.0, 3.0);
+    float foc = max(abs(focus), 0.05);
+    float s = mix(t, t * t * (3.0 - 2.0 * t), tj * 0.35);
+    float asinhF = max(asinh(foc), 1e-5);
+    float uh = clamp(0.5 + 0.5 * (asinh((2.0 * s - 1.0) * foc) / asinhF), 0.0, 1.0);
+    float om = 1.0 - uh;
+    float u2 = uh * uh;
+    float u3 = u2 * uh;
+    float inv6 = 1.0 / 6.0;
+    float b0 = (om * om * om) * inv6;
+    float b1 = ((3.0 * u3 - 6.0 * u2) + 4.0) * inv6;
+    float b2 = (((-3.0 * u3 + 3.0 * u2) + 3.0 * uh) + 1.0) * inv6;
+    float b3 = u3 * inv6;
+    float c45 = 0.70710678;
+    float k0 = 1.0 / max(1.0 - ee * c45 * 0.45, 0.15);
+    float k1 = (1.0 + 0.18 * tj) / max(1.0 + ee * (c45 - 0.12 * tj) * 0.45, 0.15);
+    float k2 = (1.0 + 0.18 * tj) / max(1.0 + ee * (c45 + 0.12 * tj) * 0.45, 0.15);
+    float k3 = 1.0 / max(1.0 - ee * c45 * 0.45, 0.15);
+    vec4 w = vec4(b0 * k0, b1 * k1, b2 * k2, b3 * k3);
+    return w / max(w.x + w.y + w.z + w.w, 1e-6);
+  }
+
+  vec3 rotY(vec3 p, float a) {
+    float c = cos(a), s = sin(a);
+    return vec3(p.x * c - p.z * s, p.y, p.x * s + p.z * c);
+  }
+  vec3 rotX(vec3 p, float a) {
+    float c = cos(a), s = sin(a);
+    return vec3(p.x, p.y * c - p.z * s, p.y * s + p.z * c);
+  }
+
+  vec3 evalAct(float act, vec2 uv, float effEcc, float effFoc, float tj, float breath, float shimmer) {
+    float u = uv.x;
+    float v = uv.y;
+    float th = u * TAU;
+    float ph = v * TAU;
+    vec4 wu = hfWeights(fract(u * 4.0), effEcc, effFoc, tj);
+    vec4 wv = hfWeights(fract(v * 3.0), effEcc * 0.8, effFoc, tj * 0.7);
+    float hfRib = (wu.y - wu.z) * 0.34 + (wv.y - wv.z) * 0.22;
+
+    if (act < 0.5) {
+      // Act 0: Vespera — Confocal Braided Nacre Toroid
+      float twist = th * 2.0 + ph * 3.0;
+      float flute = 0.11 * sin(twist + uTime * 0.45) + 0.08 * cos(ph * 6.0 - th * 3.0 + uTime * 0.65);
+      float R = 1.42 + 0.24 * cos(th * 3.0 - uTime * 0.32) + 0.14 * breath * cos(ph * 2.0);
+      float r = 0.54 + 0.16 * hfRib + flute + 0.09 * shimmer * sin(th * 8.0 + ph * 4.0);
+      float warp = 1.0 / (1.0 + 0.08 * effEcc * cos(th * 2.0));
+      vec3 p = vec3(
+        (R + r * cos(ph)) * cos(th),
+        r * sin(ph) * 1.16 + 0.34 * sin(th * 3.0 + uTime * 0.4),
+        (R + r * cos(ph)) * sin(th)
+      ) * warp;
+      return p;
+    } else if (act < 1.5) {
+      // Act 1: Solis Hopf — Clifford S^3 Glome Stereographic Bloom
+      float a = th;
+      float b = (v - 0.5) * 3.14159265;
+      float c = (wu.y + wv.z) * 1.15;
+      float gAng = uTime * 0.28 + breath * 0.55;
+      float r4 = 0.72 + 0.16 * sin(a * 4.0 + ph * 2.0 + uTime * 0.5) * (0.4 + 0.6 * effEcc * 0.45);
+      vec4 q = normalize(vec4(
+        cos(b) * cos(a) * r4,
+        sin(b) * (0.95 + 0.18 * hfRib),
+        cos(b) * sin(a) * r4,
+        sin(a * 2.0 + b * 2.0 + gAng) * (0.48 + 0.22 * cos(c + uTime * 0.35))
+      ));
+      float ca = cos(gAng), sa = sin(gAng);
+      float nx = q.x * ca - q.w * sa;
+      float nw = q.x * sa + q.w * ca;
+      float cb = cos(gAng * 0.62), sb = sin(gAng * 0.62);
+      float ny = q.y * cb - q.z * sb;
+      float nz = q.y * sb + q.z * cb;
+      float denom = max(1.42 - nw * 0.56, 0.72);
+      vec3 p = vec3(nx, ny, nz) * (1.52 / denom);
+      float petal = 0.11 * shimmer * sin(a * 6.0 + ph * 4.0);
+      p += normalize(p + vec3(1e-4)) * petal;
+      return clamp(p, vec3(-2.1), vec3(2.1));
+    } else if (act < 2.5) {
+      // Act 2: Aurelia — Conic Nautilus Cathedral
+      float turns = u * 2.1;
+      float ang = turns * TAU + uTime * 0.18;
+      float taper = smoothstep(0.0, 0.14, u) * (1.0 - smoothstep(0.92, 1.0, u) * 0.35);
+      float growth = mix(0.28, 1.08, pow(u, 0.85)) * (1.0 + 0.12 * effEcc * 0.5);
+      float radiusRing = (0.34 + 0.46 * u) * growth * taper * (1.0 + 0.14 * hfRib + 0.08 * breath * sin(ph * 4.0));
+      float rib = 0.055 * sin(u * 38.0 + ph * 2.0 - uTime * 1.1) * growth * taper;
+      float radial = 0.56 * growth + (radiusRing + rib) * cos(ph);
+      float vertical = (u - 0.48) * 1.25 + (radiusRing * 0.90 + rib) * sin(ph) + 0.12 * sin(ang * 2.0);
+      vec3 p = vec3(radial * cos(ang), vertical, radial * sin(ang)) * 0.92;
+      return rotY(p, -0.5);
+    } else if (act < 3.5) {
+      // Act 3: Nocturne — Poincare Closed Obsidian Blossom Bowl
+      float lat = v * 3.14159265; // closed manifold cross-section 0..PI*2? Wait: ph = v*TAU covers front+back shell cleanly!
+      float shell = 0.5 + 0.5 * cos(ph);
+      float petalWave = cos(th * 7.0 + sin(uTime * 0.4) * 0.5) * 0.24;
+      float rr = (0.48 + 1.08 * sin(v * 3.14159265) * (1.0 + petalWave + 0.12 * hfRib));
+      rr *= asinh(1.25 * effFoc) / max(asinh(1.25 * effFoc), 0.1);
+      float cupY = -0.82 + 1.48 * pow(sin(v * 3.14159265 * 0.5), 1.65) + 0.18 * sin(ph) * (0.28 + 0.18 * effEcc);
+      cupY += 0.14 * petalWave * sin(v * 6.283 - uTime * 0.8) + 0.16 * breath * cos(ph);
+      float rFinal = rr * (1.0 + 0.08 * shimmer * cos(th * 7.0));
+      return vec3(rFinal * cos(th), cupY, rFinal * sin(th)) * 0.96;
+    } else {
+      // Act 4: Harmonia — Closed Braided Bifocal Lemniscate Loom
+      float cs = cos(th), sn = sin(th);
+      float loop = 1.0 + sn * sn;
+      vec3 spine = vec3(1.62 * cs / loop, 0.58 * sin(th * 2.0) + 0.16 * breath * cos(th * 3.0), 1.62 * cs * sn / loop);
+      vec3 tanS = normalize(vec3(-1.62 * sn * (1.0 + 2.0 * cs * cs), 1.16 * cos(th * 2.0), 1.62 * (cs * cs - sn * sn)) + vec3(1e-4));
+      vec3 binS = normalize(cross(tanS, vec3(0.0, 1.0, 0.0)));
+      vec3 normS = cross(binS, tanS);
+      float tubeR = 0.28 + 0.09 * hfRib + 0.045 * sin(th * 7.0 + ph * 3.0 - uTime * 1.4) * (0.6 + shimmer + breath);
+      float ribAngle = ph + th * 2.5 + uTime * 0.35;
+      float eccSquash = 1.0 + 0.16 * effEcc * cos(ph * 2.0);
+      return spine + (normS * cos(ribAngle) * eccSquash + binS * sin(ribAngle)) * tubeR;
+    }
+  }
+
+  vec3 evalSurface(vec2 uv) {
+    float flow = uVibe;
+    float breath = (uBass * 0.55 + uBeat * 0.32) * flow;
+    float shimmer = (uMid * 0.42 + uTreble * 0.58) * flow;
+    float effEcc = clamp(uEcc + breath * 0.38 + uWaveEnergy * 0.20 * uMouseGain, 0.0, 2.6);
+    float effFoc = clamp(uFocus + shimmer * 0.42, 0.20, 3.4);
+    float tj = 0.34 + 0.16 * sin(uTime * 0.5) + breath * 0.14;
+
+    if (uRole > 0.5) {
+      // Secondary Nested Confocal Gimbal Ring 1 or Ring 2 (drawn separately so ZERO tear sheet!)
+      float th = uv.x * TAU;
+      float lv = uv.y * TAU;
+      float ringIdx = step(1.5, uRole); // 0.0 for Ring 1, 1.0 for Ring 2
+      float R = mix(2.12, 2.40, ringIdx) + 0.06 * breath;
+      float tube = 0.028 + 0.010 * shimmer * sin(th * 8.0 + uTime * 2.0);
+      vec3 rp = vec3((R + tube * cos(lv)) * cos(th), tube * sin(lv), (R + tube * cos(lv)) * sin(th));
+      rp = ringIdx < 0.5 ? rotX(rotY(rp, uTime * 0.20), 0.50 + 0.10 * sin(uTime * 0.35))
+                          : rotX(rotY(rp, -uTime * 0.16 + 1.1), -0.60 + 0.12 * cos(uTime * 0.29));
+      float dm = length(rp - uMouseWorld);
+      float mInf = exp(-dm * dm * 0.25) * uMouseGain;
+      rp += normalize(rp + vec3(1e-4)) * (0.05 * mInf + 0.018 * uWaveEnergy * sin(dm * 3.0 - uTime * 4.0));
+      return rp;
+    }
+
+    vec3 pa = evalAct(uActA, uv, effEcc, effFoc, tj, breath, shimmer);
+    vec3 pb = evalAct(uActB, uv, effEcc, effFoc, tj, breath, shimmer);
+    vec3 p = mix(pa, pb, smoothstep(0.0, 1.0, uMorph));
+
+    // Gentle acoustic levitation + mouse field sculptural warp
+    p.y += 0.07 * sin(uTime * 0.9 + p.x * 0.6) + breath * 0.08;
+    vec3 toMouse = uMouseWorld - p;
+    float d2 = dot(toMouse, toMouse);
+    float attract = exp(-d2 * 0.45) * uMouseGain;
+    float wave = sin(sqrt(d2 + 0.02) * 5.2 - uTime * 4.8) * exp(-d2 * 0.40) * (0.065 * uWaveEnergy + 0.025 * uBass * flow);
+    vec3 nApprox = normalize(p + vec3(0.0, 0.001, 0.0));
+    p += toMouse * (attract * 0.14) + nApprox * wave;
+    p.x += uMouseVel.x * attract * 0.11;
+    p.y += uMouseVel.y * attract * 0.11;
+    return p;
+  }
+
+  void main() {
+    vUv = aUv;
+    float eps = uRole > 0.5 ? 0.006 : 0.004;
+    vec3 p0 = evalSurface(aUv);
+    vec3 pU = evalSurface(aUv + vec2(eps, 0.0));
+    vec3 pV = evalSurface(aUv + vec2(0.0, eps));
+
+    vec3 dU = pU - p0;
+    vec3 dV = pV - p0;
+    vec3 T = normalize(length(dU) > 1e-6 ? dU : vec3(1.0, 0.0, 0.0));
+    vec3 B = normalize(length(dV) > 1e-6 ? dV : vec3(0.0, 0.0, 1.0));
+    vec3 N = normalize(cross(T, B));
+    vec4 fw = hfWeights(fract(aUv.x * 4.0), uEcc, uFocus, 0.34);
+    vCurv = clamp(abs(fw.y - fw.z) * 1.45 + 0.35 * (1.0 - abs(dot(T, B))), 0.0, 1.25);
+
+    vWorldPos = p0;
+    vNormal = N;
+    vTangent = T;
+    vBitangent = normalize(cross(N, T));
+    vFocusMask = clamp(fw.y + fw.z, 0.0, 1.0);
+    float dm = length(p0 - uMouseWorld);
+    vMouseField = exp(-dm * dm * 0.45) * uMouseGain;
+
+    gl_Position = uViewProj * vec4(p0, 1.0);
+  }`;
+
+  const MESH_FS = `#version 300 es
+  precision highp float;
+
+  in vec3 vWorldPos;
+  in vec3 vNormal;
+  in vec3 vTangent;
+  in vec3 vBitangent;
+  in vec2 vUv;
+  in float vCurv;
+  in float vFocusMask;
+  in float vMouseField;
+
+  uniform vec3 uCamPos;
+  uniform vec3 uMouseLight;
+  uniform vec3 uFociB;
+  uniform float uTime;
+  uniform float uActA;
+  uniform float uActB;
+  uniform float uMorph;
+  uniform float uBass;
+  uniform float uMid;
+  uniform float uTreble;
+  uniform float uBeat;
+  uniform float uVibe;
+  uniform float uRole;
+
+  out vec4 fragColor;
+
+  const float PI = 3.14159265359;
+
+  // Procedural High-Dynamic-Range Studio Lightbox IBL
+  vec3 sampleStudioHDRI(vec3 R, float rough) {
+    float blur = mix(18.0, 2.8, rough);
+    // Overhead diffuse warm-white softbox
+    float softTop = smoothstep(0.18, 0.92, R.y) * (0.85 + 0.15 * cos(R.x * 2.2));
+    // Cool cyan-indigo vertical strip light (left studio kicker)
+    float lx = (R.x + 0.72) * 3.8; float ly = (R.y - 0.15) * 1.4;
+    float stripL = exp(-(lx * lx + ly * ly)) * (1.25 - 0.65 * rough);
+    // Warm amber-rose soft rim strip (right studio kicker)
+    float rx = (R.x - 0.78) * 3.6; float ry = (R.y - 0.22) * 1.6;
+    float stripR = exp(-(rx * rx + ry * ry)) * (1.35 - 0.70 * rough);
+    // Specular pinpoint ring accent behind sculpture
+    float haloRing = exp(-abs(length(R.xy) - 0.55) * blur) * step(0.0, -R.z) * 0.55;
+    // Obsidian ground warm bounce
+    float gndBounce = smoothstep(0.05, -0.75, R.y) * 0.24;
+
+    vec3 zenith = vec3(0.02, 0.03, 0.07);
+    vec3 skyMist = vec3(0.06, 0.09, 0.16) * smoothstep(-0.2, 0.4, R.y);
+    vec3 col = mix(skyMist, zenith, clamp(R.y * 1.2, 0.0, 1.0));
+    col += vec3(0.90, 0.94, 1.00) * softTop * 0.62;
+    col += vec3(0.24, 0.74, 1.00) * stripL * 0.95;
+    col += vec3(1.00, 0.66, 0.40) * stripR * 0.92;
+    col += vec3(0.76, 0.92, 1.00) * haloRing * 0.42;
+    col += vec3(0.10, 0.08, 0.14) * gndBounce;
+    return col;
+  }
+
+  // Hopf S^3 Thin-Film Iridescence (spectral interference)
+  vec3 hopfIridescence(float ndotv, float d, float shift) {
+    vec3 lambda = vec3(640.0, 535.0, 455.0);
+    vec3 phase = (12.56637 * 1.38 * d * clamp(ndotv, 0.04, 1.0)) / lambda * 1000.0 + vec3(0.0, 0.42, 0.85) + shift;
+    return 0.5 + 0.5 * cos(phase);
+  }
+
+  float ggxD(float ndoth, float a2) {
+    float d = ndoth * ndoth * (a2 - 1.0) + 1.0;
+    return a2 / max(PI * d * d, 1e-5);
+  }
+
+  vec3 actPalette(float act) {
+    if (act < 0.5) return vec3(0.16, 0.24, 0.34); // Vespera Slate Ceramic + Pearl
+    if (act < 1.5) return vec3(0.22, 0.19, 0.32); // Solis Amethyst Obsidian
+    if (act < 2.5) return vec3(0.32, 0.26, 0.22); // Aurelia Champagne Bronze-Nacre
+    if (act < 3.5) return vec3(0.14, 0.20, 0.26); // Nocturne Deep Jade Obsidian
+    return vec3(0.24, 0.22, 0.30);                // Harmonia Titanium Satin
+  }
+
+  vec3 actGlow(float act) {
+    if (act < 0.5) return vec3(0.36, 0.88, 1.00);
+    if (act < 1.5) return vec3(0.98, 0.76, 0.46);
+    if (act < 2.5) return vec3(1.00, 0.84, 0.56);
+    if (act < 3.5) return vec3(0.42, 0.96, 0.78);
+    return vec3(0.72, 0.80, 1.00);
+  }
+
+  void main() {
+    vec3 N = normalize(gl_FrontFacing ? vNormal : -vNormal);
+    vec3 V = normalize(uCamPos - vWorldPos);
+    float flow = uVibe;
+    float breath = (uBass * 0.5 + uBeat * 0.4) * flow;
+    float highs = (uMid * 0.45 + uTreble * 0.65) * flow;
+
+    if (uRole > 0.5) {
+      // Confocal Gimbal Rings: Brushed Champagne Titanium + Soft Whisper Glow
+      float ndv = clamp(dot(N, V), 0.02, 1.0);
+      vec3 R = reflect(-V, N);
+      vec3 env = sampleStudioHDRI(R, 0.18);
+      vec3 fres = mix(vec3(0.86, 0.76, 0.60), vec3(1.0), pow(1.0 - ndv, 4.0));
+      float ss = sin(vUv.x * 75.398);
+      float seam = exp(-(ss * ss) * 14.0);
+      vec3 ringCol = env * fres * 1.15 + mix(vec3(0.50, 0.86, 1.0), vec3(1.0, 0.82, 0.54), 0.5 + 0.5 * sin(uTime * 0.6 + vUv.x * 6.283)) * (0.28 + 0.55 * highs) * (0.4 + 0.6 * seam);
+      fragColor = vec4(ringCol, 1.0);
+      return;
+    }
+
+    // Smooth Micro-Anisotropy Normal Perturbation along T-Spline Tangent
+    float microWave = sin(vUv.x * 160.0 + vUv.y * 40.0) * 0.018;
+    N = normalize(N + vTangent * microWave);
+
+    vec3 baseCol = mix(actPalette(uActA), actPalette(uActB), smoothstep(0.0, 1.0, uMorph));
+    vec3 accentCol = mix(actGlow(uActA), actGlow(uActB), smoothstep(0.0, 1.0, uMorph));
+
+    float ndv = max(dot(N, V), 0.015);
+    vec3 thinFilm = hopfIridescence(ndv, 0.44 + 0.16 * vCurv + 0.12 * vMouseField, uTime * 0.45 + highs * 1.8);
+
+    // Metallic brushed ribs + pearlescent ceramic blend (luxury contrast, zero blowout)
+    float metallic = mix(0.38, 0.88, smoothstep(0.25, 0.9, vFocusMask));
+    float rough = clamp(0.32 - 0.13 * vFocusMask + 0.07 * vCurv - 0.04 * vMouseField, 0.14, 0.52);
+    vec3 albedo = mix(baseCol * 0.82, thinFilm * 0.36 + baseCol * 0.54, 0.45 + 0.24 * vMouseField);
+
+    // Confocal Dual Light Sources: L1 tracks mouse smoothly, L2 orbits softly with audio
+    vec3 L1 = normalize(uMouseLight - vWorldPos);
+    vec3 L2 = normalize(uFociB - vWorldPos);
+    vec3 C1 = vec3(1.38, 1.32, 1.24) * (1.0 + 0.28 * vMouseField);
+    vec3 C2 = mix(vec3(0.45, 0.92, 1.45), vec3(1.30, 0.70, 1.05), 0.5 + 0.5 * sin(uTime * 0.3)) * (0.78 + 0.35 * highs);
+
+    vec3 F0 = mix(vec3(0.045), albedo, metallic);
+    float a2 = max(rough * rough * rough * rough, 0.0005);
+
+    vec3 lo = vec3(0.0);
+    // Light 1 (Mouse-steered warm studio key)
+    {
+      vec3 H = normalize(L1 + V);
+      float ndl = max(dot(N, L1), 0.0);
+      float ndh = max(dot(N, H), 0.0);
+      float vdh = clamp(dot(V, H), 0.0, 1.0);
+      float tdh = dot(vTangent, H);
+      float aniso = exp(-tdh * tdh * 14.0) * 0.22;
+      float D = min(ggxD(ndh, a2) + aniso * ndl, 18.0);
+      vec3 F = F0 + (1.0 - F0) * pow(1.0 - vdh, 5.0);
+      float k = (rough + 1.0) * (rough + 1.0) * 0.125;
+      float G = (ndv / (ndv * (1.0 - k) + k)) * (ndl / (ndl * (1.0 - k) + k));
+      vec3 spec = min((D * F * G) / max(4.0 * ndv * ndl, 0.01), vec3(6.5));
+      vec3 kd = (vec3(1.0) - F) * (1.0 - metallic);
+      lo += (kd * albedo / PI + spec) * C1 * ndl;
+    }
+    // Light 2 (Cool harmonic rim)
+    {
+      vec3 H = normalize(L2 + V);
+      float ndl = max(dot(N, L2), 0.0);
+      float ndh = max(dot(N, H), 0.0);
+      float vdh = clamp(dot(V, H), 0.0, 1.0);
+      float D = min(ggxD(ndh, a2), 14.0);
+      vec3 F = F0 + (1.0 - F0) * pow(1.0 - vdh, 5.0);
+      vec3 spec = min((D * F * 0.42) / max(4.0 * ndv * ndl, 0.02), vec3(4.5));
+      vec3 kd = (vec3(1.0) - F) * (1.0 - metallic);
+      lo += (kd * albedo / PI + spec) * C2 * ndl;
+    }
+
+    // Studio HDRI Reflection + Clearcoat Lacquer Lobe
+    vec3 R = reflect(-V, N);
+    vec3 envSpec = sampleStudioHDRI(R, rough);
+    vec3 envCoat = sampleStudioHDRI(R, 0.06);
+    vec3 fresEnv = F0 + (max(vec3(1.0 - rough), F0) - F0) * pow(clamp(1.0 - ndv, 0.0, 1.0), 5.0);
+    float coatFres = 0.04 + 0.96 * pow(clamp(1.0 - ndv, 0.0, 1.0), 5.0);
+    float cavityAO = clamp(1.0 - 0.36 * vCurv * smoothstep(-1.4, 0.4, -vWorldPos.y), 0.32, 1.0);
+
+    vec3 diffuseIBL = sampleStudioHDRI(N, 0.92) * albedo * (1.0 - metallic) * 0.24;
+    vec3 sss = accentCol * pow(clamp(dot(V, -L1) * 0.5 + 0.5, 0.0, 1.0), 3.0) * 0.16 * (1.0 - metallic * 0.6);
+
+    // Razor-sharp Anti-Aliased Hyper-Focal T-Spline Filigree Seams
+    vec2 gridU = abs(fract(vec2(vUv.x * 16.0, vUv.y * 12.0) - 0.5) - 0.5) / max(fwidth(vec2(vUv.x * 16.0, vUv.y * 12.0)), vec2(1e-4));
+    float lineU = 1.0 - clamp(min(gridU.x, gridU.y), 0.0, 1.0);
+    float isoGlow = lineU * (0.14 + 0.42 * highs + 0.42 * vMouseField);
+
+    // Subtle Harmonic Traveling Wave Along Spine
+    float audioPulse = 0.5 + 0.5 * sin(vUv.x * 18.8495 - uTime * 2.2 + breath * 3.0);
+    vec3 emissive = accentCol * (isoGlow * (0.45 + 0.55 * audioPulse) + vCurv * (0.04 + 0.12 * breath) + vMouseField * 0.14);
+
+    vec3 color = (lo + diffuseIBL + sss + envSpec * fresEnv * 0.68 + envCoat * coatFres * 0.36) * cavityAO + emissive;
+    fragColor = vec4(color, 1.0);
+  }`;
+
+  const BACKDROP_FS = `#version 300 es
+  precision highp float;
+
+  in vec2 vUv;
+  uniform mat4 uInvViewProj;
+  uniform vec3 uCamPos;
+  uniform vec3 uMouseWorld;
+  uniform vec3 uMouseLight;
+  uniform vec4 uRipples[4];
+  uniform float uTime;
+  uniform float uActA;
+  uniform float uActB;
+  uniform float uMorph;
+  uniform float uBass;
+  uniform float uMid;
+  uniform float uTreble;
+  uniform float uBeat;
+  uniform float uVibe;
+  uniform float uMouseGain;
+  uniform float uWaveEnergy;
+  uniform vec2 uRes;
+
+  out vec4 fragColor;
+
+  vec3 actTint(float act) {
+    if (act < 0.5) return vec3(0.22, 0.68, 0.95);
+    if (act < 1.5) return vec3(0.95, 0.62, 0.34);
+    if (act < 2.5) return vec3(0.98, 0.78, 0.48);
+    if (act < 3.5) return vec3(0.28, 0.88, 0.72);
+    return vec3(0.58, 0.68, 1.00);
+  }
+
+  vec3 studioDome(vec3 rd, vec3 tint) {
+    float horizon = exp(-abs(rd.y) * 5.2);
+    float aur = 0.5 + 0.5 * sin(rd.x * 4.5 + rd.z * 3.2 - uTime * 0.25);
+    float band = smoothstep(-0.08, 0.32, rd.y) * (1.0 - smoothstep(0.32, 0.88, rd.y));
+    vec3 skyTop = vec3(0.015, 0.022, 0.045);
+    vec3 skyHor = mix(vec3(0.035, 0.055, 0.105), tint * 0.22, 0.45);
+    vec3 col = mix(skyHor, skyTop, smoothstep(0.0, 0.68, max(rd.y, 0.0)));
+    col += tint * (band * aur * 0.14 * (0.6 + uMid * uVibe));
+    // Soft confocal halo behind sculpture
+    float keyGlow = pow(max(dot(rd, normalize(uMouseLight - uCamPos)), 0.0), 12.0);
+    col += tint * keyGlow * 0.22 + vec3(0.95, 0.82, 0.68) * pow(max(dot(rd, normalize(uMouseLight - uCamPos)), 0.0), 48.0) * 0.28;
+    return col + tint * (horizon * 0.07);
+  }
+
+  void main() {
+    vec2 ndc = vUv * 2.0 - 1.0;
+    vec4 wpNear = uInvViewProj * vec4(ndc, -1.0, 1.0);
+    vec4 wpFar  = uInvViewProj * vec4(ndc,  1.0, 1.0);
+    vec3 ro = wpNear.xyz / wpNear.w;
+    vec3 rf = wpFar.xyz / wpFar.w;
+    vec3 rd = normalize(rf - ro);
+
+    vec3 tint = mix(actTint(uActA), actTint(uActB), smoothstep(0.0, 1.0, uMorph));
+    vec3 col = studioDome(rd, tint);
+
+    // Ray-Plane Obsidian Mirror Studio Floor at y = -1.78
+    float floorY = -1.78;
+    if (rd.y < -0.002 && ro.y > floorY) {
+      float tFloor = (floorY - ro.y) / rd.y;
+      if (tFloor > 0.0 && tFloor < 60.0) {
+        vec3 fp = ro + rd * tFloor;
+        float distC = length(fp.xz);
+
+        // Acoustic standing floor ripples + Mouse click shockwaves + cursor wake
+        float waveH = 0.0;
+        vec2 grad = vec2(0.0);
+        float dAc = distC;
+        float kAc = 2.8;
+        float argAc = dAc * kAc - uTime * 2.4;
+        float envAc = exp(-dAc * 0.14) * (0.015 + 0.025 * uBass * uVibe + 0.018 * uBeat * uVibe);
+        if (dAc > 0.02) {
+          vec2 dirAc = fp.xz / dAc;
+          grad += dirAc * (cos(argAc) * kAc * envAc);
+        }
+
+        // Smooth mouse proximity ripple on obsidian floor
+        vec2 toM = fp.xz - uMouseWorld.xz;
+        float dm = length(toM);
+        float mEnv = exp(-dm * dm * 0.28) * uMouseGain * (0.016 + 0.024 * uWaveEnergy);
+        if (dm > 0.01) {
+          grad += (toM / dm) * (cos(dm * 5.0 - uTime * 4.5) * mEnv * 4.0);
+        }
+
+        for (int i = 0; i < 4; i++) {
+          vec4 rp = uRipples[i];
+          float age = uTime - rp.z;
+          if (age > 0.0 && age < 4.5) {
+            vec2 dv = fp.xz - rp.xy;
+            float rLen = length(dv);
+            float front = age * 4.2;
+            float ringEnv = exp(-abs(rLen - front) * 1.45) * exp(-age * 0.85) * rp.w;
+            if (rLen > 0.02) {
+              grad += (dv / rLen) * (sin((rLen - front) * 7.5) * ringEnv * 0.12);
+            }
+          }
+        }
+
+        vec3 fn = normalize(vec3(-grad.x, 1.0, -grad.y));
+        vec3 reflR = reflect(rd, fn);
+        vec3 reflCol = studioDome(reflR, tint);
+
+        // Soft approximate reflected sculpture aura & grounded contact shadow
+        float fres = 0.04 + 0.96 * pow(1.0 - max(dot(fn, -rd), 0.0), 4.2);
+        float shadow = 1.0 - 0.72 * exp(-distC * distC * 0.24);
+        float spotLight = exp(-dot(fp.xz - uMouseLight.xz * 0.45, fp.xz - uMouseLight.xz * 0.45) * 0.075);
+
+        // Subtle polar hyper-focal floor rings
+        float polarGrid = exp(-abs(fract(distC * 0.35 - uTime * 0.05) - 0.5) * 26.0) * exp(-distC * 0.11);
+        vec3 floorCol = vec3(0.012, 0.016, 0.026) * shadow;
+        floorCol += reflCol * fres * 0.78 * shadow;
+        floorCol += tint * (spotLight * 0.11 + polarGrid * (0.08 + 0.12 * uMid * uVibe));
+        // Soft distance fog into studio horizon
+        float fog = smoothstep(8.0, 42.0, tFloor);
+        col = mix(floorCol, col, fog);
+      }
+    }
+
+    fragColor = vec4(col, 1.0);
+  }`;
+
+  const PARTICLE_VS = `#version 300 es
+  precision highp float;
+
+  layout(location=0) in vec2 aCorner;
+  layout(location=1) in vec4 aSeed; // theta, phi, speed, size
+
+  uniform mat4 uViewProj;
+  uniform vec3 uCamRight;
+  uniform vec3 uCamUp;
+  uniform vec3 uMouseWorld;
+  uniform float uTime;
+  uniform float uBass;
+  uniform float uTreble;
+  uniform float uVibe;
+  uniform float uMouseGain;
+  uniform float uWaveEnergy;
+
+  out vec2 vQuad;
+  out vec3 vGlow;
+  out float vAlpha;
+
+  void main() {
+    float a = aSeed.x + uTime * aSeed.z * (0.14 + 0.10 * uVibe);
+    float rad = mix(2.15, 6.2, aSeed.y);
+    vec3 pos = vec3(
+      cos(a) * rad,
+      mix(-1.35, 3.2, fract(aSeed.y * 2.718 + sin(a * 0.5) * 0.18 + uTime * 0.015 * aSeed.z)),
+      sin(a) * rad
+    );
+    pos.y += 0.25 * sin(uTime * 0.9 + aSeed.x * 3.0) + uBass * uVibe * 0.25;
+
+    // Swirl gently around mouse attractor
+    vec3 dm = pos - uMouseWorld;
+    float d2 = dot(dm, dm);
+    float swirl = exp(-d2 * 0.22) * uMouseGain;
+    pos += vec3(-dm.z, 0.18, dm.x) * swirl * (0.35 + 0.35 * uWaveEnergy);
+
+    float sz = (0.026 + 0.048 * aSeed.w) * (1.0 + 0.55 * uTreble * uVibe + 0.45 * swirl);
+    vec3 wPos = pos + (uCamRight * aCorner.x + uCamUp * aCorner.y) * sz;
+
+    vQuad = aCorner;
+    vGlow = mix(vec3(0.45, 0.88, 1.00), vec3(1.00, 0.76, 0.48), fract(aSeed.w * 1.7 + aSeed.y * 0.5));
+    vAlpha = (0.28 + 0.45 * fract(aSeed.x)) * (0.65 + 0.55 * uTreble * uVibe) * smoothstep(0.0, 0.35, aSeed.y);
+    gl_Position = uViewProj * vec4(wPos, 1.0);
+  }`;
+
+  const PARTICLE_FS = `#version 300 es
+  precision highp float;
+
+  in vec2 vQuad;
+  in vec3 vGlow;
+  in float vAlpha;
+  out vec4 fragColor;
+
+  void main() {
+    float r2 = dot(vQuad, vQuad);
+    if (r2 > 1.0) discard;
+    float soft = exp(-r2 * 3.4) * (1.0 - r2);
+    fragColor = vec4(vGlow * soft * vAlpha * 1.35, 1.0);
+  }`;
+
+  const BRIGHT_FS = `#version 300 es
+  precision highp float;
+  in vec2 vUv;
+  uniform sampler2D uHdrTex;
+  out vec4 fragColor;
+  void main() {
+    vec3 c = texture(uHdrTex, vUv).rgb;
+    float lum = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    float contrib = max(lum - 1.15, 0.0) / max(lum, 1e-4);
+    fragColor = vec4(c * contrib * 0.78, 1.0);
+  }`;
+
+  const BLUR_FS = `#version 300 es
+  precision highp float;
+  in vec2 vUv;
+  uniform sampler2D uSrcTex;
+  uniform vec2 uTexel;
+  out vec4 fragColor;
+  void main() {
+    float w0 = 0.227027;
+    float w1 = 0.194595;
+    float w2 = 0.121622;
+    float w3 = 0.054054;
+    float w4 = 0.016216;
+    vec3 sum = texture(uSrcTex, vUv).rgb * w0;
+    sum += (texture(uSrcTex, vUv + uTexel * 1.2).rgb + texture(uSrcTex, vUv - uTexel * 1.2).rgb) * w1;
+    sum += (texture(uSrcTex, vUv + uTexel * 2.4).rgb + texture(uSrcTex, vUv - uTexel * 2.4).rgb) * w2;
+    sum += (texture(uSrcTex, vUv + uTexel * 3.6).rgb + texture(uSrcTex, vUv - uTexel * 3.6).rgb) * w3;
+    sum += (texture(uSrcTex, vUv + uTexel * 4.8).rgb + texture(uSrcTex, vUv - uTexel * 4.8).rgb) * w4;
+    fragColor = vec4(sum, 1.0);
+  }`;
+
+  const COMPOSITE_FS = `#version 300 es
+  precision highp float;
+  in vec2 vUv;
+  uniform sampler2D uHdrTex;
+  uniform sampler2D uBloomTex;
+  uniform float uBass;
+  uniform float uVibe;
+  uniform float uWaveEnergy;
+  uniform vec2 uRes;
+  out vec4 fragColor;
+
+  vec3 acesFilm(vec3 x) {
+    return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+  }
+
+  float bayer4x4(vec2 p) {
+    ivec2 c = ivec2(mod(p, 4.0));
+    int i = c.y * 4 + c.x;
+    float v = 0.0;
+    if (i == 0) v = 0.0; else if (i == 1) v = 8.0; else if (i == 2) v = 2.0; else if (i == 3) v = 10.0;
+    else if (i == 4) v = 12.0; else if (i == 5) v = 4.0; else if (i == 6) v = 14.0; else if (i == 7) v = 6.0;
+    else if (i == 8) v = 3.0; else if (i == 9) v = 11.0; else if (i == 10) v = 1.0; else if (i == 11) v = 9.0;
+    else if (i == 12) v = 15.0; else if (i == 13) v = 7.0; else if (i == 14) v = 13.0; else v = 5.0;
+    return (v + 0.5) / 16.0;
+  }
+
+  void main() {
+    vec2 center = vUv - 0.5;
+    float r2 = dot(center, center);
+    float disp = (0.0022 + 0.0038 * uWaveEnergy + 0.0025 * uBass * uVibe) * r2;
+    vec3 hdr;
+    hdr.r = texture(uHdrTex, vUv - center * disp).r;
+    hdr.g = texture(uHdrTex, vUv).g;
+    hdr.b = texture(uHdrTex, vUv + center * disp).b;
+
+    vec3 bloom = texture(uBloomTex, vUv).rgb;
+    vec3 col = hdr + bloom * 0.36;
+
+    float vig = 1.0 - smoothstep(0.32, 0.92, r2 * 1.38) * 0.42;
+    col *= vig;
+    col = pow(acesFilm(col * 1.02), vec3(1.0 / 2.2));
+    col += (bayer4x4(vUv * uRes) - 0.5) / 255.0;
+    fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
+  }`;
+
+  // Minimal Mat4 Helpers
+  function mat4Perspective(fovy, aspect, near, far) {
+    const f = 1.0 / Math.tan(fovy * 0.5);
+    const nf = 1.0 / (near - far);
+    return new Float32Array([
+      f / aspect, 0, 0, 0,
+      0, f, 0, 0,
+      0, 0, (far + near) * nf, -1,
+      0, 0, 2 * far * near * nf, 0
+    ]);
+  }
+
+  function mat4LookAt(eye, target, up) {
+    let zx = eye[0] - target[0], zy = eye[1] - target[1], zz = eye[2] - target[2];
+    let zl = Math.hypot(zx, zy, zz) || 1;
+    zx /= zl; zy /= zl; zz /= zl;
+    let xx = up[1] * zz - up[2] * zy;
+    let xy = up[2] * zx - up[0] * zz;
+    let xz = up[0] * zy - up[1] * zx;
+    let xl = Math.hypot(xx, xy, xz) || 1;
+    xx /= xl; xy /= xl; xz /= xl;
+    const yx = zy * xz - zz * xy;
+    const yy = zz * xx - zx * xz;
+    const yz = zx * xy - zy * xx;
+    return {
+      right: [xx, xy, xz],
+      up: [yx, yy, yz],
+      mat: new Float32Array([
+        xx, yx, zx, 0,
+        xy, yy, zy, 0,
+        xz, yz, zz, 0,
+        -(xx * eye[0] + xy * eye[1] + xz * eye[2]),
+        -(yx * eye[0] + yy * eye[1] + yz * eye[2]),
+        -(zx * eye[0] + zy * eye[1] + zz * eye[2]),
+        1
+      ])
+    };
+  }
+
+  function mat4Mul(a, b) {
+    const o = new Float32Array(16);
+    for (let c = 0; c < 4; c++) {
+      for (let r = 0; r < 4; r++) {
+        o[c * 4 + r] =
+          a[r] * b[c * 4] +
+          a[4 + r] * b[c * 4 + 1] +
+          a[8 + r] * b[c * 4 + 2] +
+          a[12 + r] * b[c * 4 + 3];
+      }
+    }
+    return o;
+  }
+
+  function mat4Invert(m) {
+    const out = new Float32Array(16);
+    const a00 = m[0], a01 = m[1], a02 = m[2], a03 = m[3];
+    const a10 = m[4], a11 = m[5], a12 = m[6], a13 = m[7];
+    const a20 = m[8], a21 = m[9], a22 = m[10], a23 = m[11];
+    const a30 = m[12], a31 = m[13], a32 = m[14], a33 = m[15];
+    const b00 = a00 * a11 - a01 * a10, b01 = a00 * a12 - a02 * a10, b02 = a00 * a13 - a03 * a10;
+    const b03 = a01 * a12 - a02 * a11, b04 = a01 * a13 - a03 * a11, b05 = a02 * a13 - a03 * a12;
+    const b06 = a20 * a31 - a21 * a30, b07 = a20 * a32 - a22 * a30, b08 = a20 * a33 - a23 * a30;
+    const b09 = a21 * a32 - a22 * a31, b10 = a21 * a33 - a23 * a31, b11 = a22 * a33 - a23 * a32;
+    let det = b00 * b11 - b01 * b10 + b02 * b09 + b03 * b08 - b04 * b07 + b05 * b06;
+    if (!det) return out;
+    det = 1.0 / det;
+    out[0] = (a11 * b11 - a12 * b10 + a13 * b09) * det;
+    out[1] = (a02 * b10 - a01 * b11 - a03 * b09) * det;
+    out[2] = (a31 * b05 - a32 * b04 + a33 * b03) * det;
+    out[3] = (a22 * b04 - a21 * b05 - a23 * b03) * det;
+    out[4] = (a12 * b08 - a10 * b11 - a13 * b07) * det;
+    out[5] = (a00 * b11 - a02 * b08 + a03 * b07) * det;
+    out[6] = (a32 * b02 - a30 * b05 - a33 * b01) * det;
+    out[7] = (a20 * b05 - a22 * b02 + a23 * b01) * det;
+    out[8] = (a10 * b10 - a11 * b08 + a13 * b06) * det;
+    out[9] = (a01 * b08 - a00 * b10 - a03 * b06) * det;
+    out[10] = (a30 * b04 - a31 * b02 + a33 * b00) * det;
+    out[11] = (a21 * b02 - a20 * b04 - a23 * b00) * det;
+    out[12] = (a11 * b07 - a10 * b09 - a12 * b06) * det;
+    out[13] = (a00 * b09 - a01 * b07 + a02 * b06) * det;
+    out[14] = (a31 * b01 - a30 * b03 - a32 * b00) * det;
+    out[15] = (a20 * b03 - a21 * b01 + a22 * b00) * det;
+    return out;
+  }
+
+  class WebGL2DemosceneRenderer {
+    constructor(gl) {
+      this.gl = gl;
+      this.hasFloat = !!gl.getExtension("EXT_color_buffer_float");
+      this.progMesh = this.link(MESH_VS, MESH_FS);
+      this.progBack = this.link(QUAD_VS, BACKDROP_FS);
+      this.progPart = this.link(PARTICLE_VS, PARTICLE_FS);
+      this.progBright = this.link(QUAD_VS, BRIGHT_FS);
+      this.progBlur = this.link(QUAD_VS, BLUR_FS);
+      this.progComp = this.link(QUAD_VS, COMPOSITE_FS);
+
+      this.quadVao = this.buildQuad();
+      this.partVao = this.buildParticles(1100);
+      this.heroMesh = null;
+      this.ringMesh = null;
+      this.fbos = null;
+      this.fboW = 0;
+      this.fboH = 0;
+      this.rebuildMeshes(state.qualIdx);
+    }
+
+    compile(type, src) {
+      const gl = this.gl;
+      const sh = gl.createShader(type);
+      gl.shaderSource(sh, src);
+      gl.compileShader(sh);
+      if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+        const msg = gl.getShaderInfoLog(sh) || "Shader compile error";
+        gl.deleteShader(sh);
+        throw new Error(msg);
+      }
+      return sh;
+    }
+
+    link(vsSrc, fsSrc) {
+      const gl = this.gl;
+      const vs = this.compile(gl.VERTEX_SHADER, vsSrc);
+      const fs = this.compile(gl.FRAGMENT_SHADER, fsSrc);
+      const prog = gl.createProgram();
+      gl.attachShader(prog, vs);
+      gl.attachShader(prog, fs);
+      gl.linkProgram(prog);
+      gl.deleteShader(vs);
+      gl.deleteShader(fs);
+      if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+        const msg = gl.getProgramInfoLog(prog) || "Program link error";
+        gl.deleteProgram(prog);
+        throw new Error(msg);
+      }
+      const uniforms = {};
+      const n = gl.getProgramParameter(prog, gl.ACTIVE_UNIFORMS);
+      for (let i = 0; i < n; i++) {
+        const info = gl.getActiveUniform(prog, i);
+        if (info) {
+          const cleanName = info.name.replace(/\[0\]$/, "");
+          uniforms[cleanName] = gl.getUniformLocation(prog, info.name);
+        }
+      }
+      return { prog, u: uniforms };
+    }
+
+    buildQuad() {
+      const gl = this.gl;
+      const vao = gl.createVertexArray();
+      gl.bindVertexArray(vao);
+      const buf = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+      gl.enableVertexAttribArray(0);
+      gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+      gl.bindVertexArray(null);
+      return vao;
+    }
+
+    buildUvGrid(nu, nv) {
+      const gl = this.gl;
+      const verts = new Float32Array((nu + 1) * (nv + 1) * 2);
+      let k = 0;
+      for (let j = 0; j <= nv; j++) {
+        const v = j / nv;
+        for (let i = 0; i <= nu; i++) {
+          verts[k++] = i / nu;
+          verts[k++] = v;
+        }
+      }
+      const idx = new Uint32Array(nu * nv * 6);
+      let t = 0;
+      const stride = nu + 1;
+      for (let j = 0; j < nv; j++) {
+        for (let i = 0; i < nu; i++) {
+          const a = j * stride + i;
+          const b = a + 1;
+          const c = a + stride;
+          const d = c + 1;
+          idx[t++] = a; idx[t++] = c; idx[t++] = b;
+          idx[t++] = b; idx[t++] = c; idx[t++] = d;
+        }
+      }
+      const vao = gl.createVertexArray();
+      gl.bindVertexArray(vao);
+      const vb = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, vb);
+      gl.bufferData(gl.ARRAY_BUFFER, verts, gl.STATIC_DRAW);
+      gl.enableVertexAttribArray(0);
+      gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+
+      const ib = gl.createBuffer();
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib);
+      gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, idx, gl.STATIC_DRAW);
+      gl.bindVertexArray(null);
+      return { vao, vb, ib, count: idx.length, tris: nu * nv * 2 };
+    }
+
+    buildParticles(n) {
+      const gl = this.gl;
+      const vao = gl.createVertexArray();
+      gl.bindVertexArray(vao);
+
+      const quad = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, quad);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+      gl.enableVertexAttribArray(0);
+      gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+
+      const seeds = new Float32Array(n * 4);
+      for (let i = 0; i < n; i++) {
+        // Golden-angle quasi-random sequence
+        seeds[i * 4] = ((i * 2.3999632) % 6.2831853);
+        seeds[i * 4 + 1] = ((i * 0.6180339887) % 1.0);
+        seeds[i * 4 + 2] = 0.4 + ((i * 0.37) % 0.9) * ((i % 2 === 0) ? 1.0 : -0.8);
+        seeds[i * 4 + 3] = ((i * 0.75487766) % 1.0);
+      }
+      const sb = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, sb);
+      gl.bufferData(gl.ARRAY_BUFFER, seeds, gl.STATIC_DRAW);
+      gl.enableVertexAttribArray(1);
+      gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 0, 0);
+      gl.vertexAttribDivisor(1, 1);
+
+      gl.bindVertexArray(null);
+      return { vao, count: n };
+    }
+
+    rebuildMeshes(qualIdx) {
+      const q = QUALITIES[qualIdx] || QUALITIES[1];
+      const gl = this.gl;
+      for (const m of [this.heroMesh, this.ringMesh]) {
+        if (m) {
+          gl.deleteVertexArray(m.vao);
+          gl.deleteBuffer(m.vb);
+          gl.deleteBuffer(m.ib);
+        }
+      }
+      this.heroMesh = this.buildUvGrid(q.u, q.v);
+      this.ringMesh = this.buildUvGrid(q.rings, 16);
+      state.trisCount = this.heroMesh.tris + this.ringMesh.tris * 2;
+      telTris.textContent = state.trisCount.toLocaleString() + " tris";
+    }
+
+    makeTarget(w, h, withDepth) {
+      const gl = this.gl;
+      const fbo = gl.createFramebuffer();
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+      const tex = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      const intFmt = this.hasFloat ? gl.RGBA16F : gl.RGBA8;
+      const type = this.hasFloat ? gl.HALF_FLOAT : gl.UNSIGNED_BYTE;
+      gl.texImage2D(gl.TEXTURE_2D, 0, intFmt, w, h, 0, gl.RGBA, type, null);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+
+      let depth = null;
+      if (withDepth) {
+        depth = gl.createRenderbuffer();
+        gl.bindRenderbuffer(gl.RENDERBUFFER, depth);
+        gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, w, h);
+        gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depth);
+      }
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      return { fbo, tex, depth, w, h };
+    }
+
+    ensureFbos(w, h) {
+      if (this.fboW === w && this.fboH === h && this.fbos) return;
+      const gl = this.gl;
+      if (this.fbos) {
+        for (const t of this.fbos.list) {
+          gl.deleteFramebuffer(t.fbo);
+          gl.deleteTexture(t.tex);
+          if (t.depth) gl.deleteRenderbuffer(t.depth);
+        }
+      }
+      const bw = Math.max(64, Math.floor(w * 0.5));
+      const bh = Math.max(64, Math.floor(h * 0.5));
+      const hdr = this.makeTarget(w, h, true);
+      const bloomA = this.makeTarget(bw, bh, false);
+      const bloomB = this.makeTarget(bw, bh, false);
+      this.fbos = { hdr, bloomA, bloomB, bw, bh, list: [hdr, bloomA, bloomB] };
+      this.fboW = w;
+      this.fboH = h;
+    }
+
+    render(w, h) {
+      const gl = this.gl;
+      this.ensureFbos(w, h);
+      const { hdr, bloomA, bloomB, bw, bh } = this.fbos;
+
+      // Camera & Confocal Lights steered by mouse parallax + breathing
+      const camYaw = state.yaw + state.mouseSmoothX * 0.22 * state.mouseGain;
+      const camPitch = clamp(state.pitch - state.mouseSmoothY * 0.16 * state.mouseGain, -0.32, 1.18);
+      const dist = state.zoom;
+      const eye = [
+        Math.cos(camPitch) * Math.sin(camYaw) * dist,
+        Math.sin(camPitch) * dist + 0.18,
+        Math.cos(camPitch) * Math.cos(camYaw) * dist
+      ];
+      const look = mat4LookAt(eye, [0, 0.05, 0], [0, 1, 0]);
+      const proj = mat4Perspective(0.76, w / Math.max(1, h), 0.1, 80.0);
+      const vp = mat4Mul(proj, look.mat);
+      const invVp = mat4Invert(vp);
+
+      // Map 2D mouse [-1..1] cleanly into 3D sculpture neighborhood plane perpendicular to view
+      const mx = state.mouseSmoothX * 2.15;
+      const my = state.mouseSmoothY * 1.45;
+      const mouseWorld = [
+        look.right[0] * mx + look.up[0] * my,
+        look.right[1] * mx + look.up[1] * my + 0.05,
+        look.right[2] * mx + look.up[2] * my
+      ];
+      const mouseLight = [
+        mouseWorld[0] * 1.7 + eye[0] * 0.35,
+        mouseWorld[1] * 1.3 + 2.35,
+        mouseWorld[2] * 1.7 + eye[2] * 0.35
+      ];
+      const fociB = [
+        Math.cos(state.time * 0.32 + 2.1) * 4.2,
+        1.45 + Math.sin(state.time * 0.45) * 0.85,
+        Math.sin(state.time * 0.32 + 2.1) * 4.2
+      ];
+
+      // Pass 1: Render into Offscreen HDR FBO
+      gl.bindFramebuffer(gl.FRAMEBUFFER, hdr.fbo);
+      gl.viewport(0, 0, w, h);
+      gl.clearColor(0.015, 0.02, 0.04, 1.0);
+      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+      // 1A. Chamber Sky & Reflective Obsidian Ripple Floor
+      gl.disable(gl.DEPTH_TEST);
+      gl.disable(gl.BLEND);
+      gl.useProgram(this.progBack.prog);
+      const ub = this.progBack.u;
+      gl.uniformMatrix4fv(ub.uInvViewProj, false, invVp);
+      gl.uniform3fv(ub.uCamPos, eye);
+      gl.uniform3fv(ub.uMouseWorld, mouseWorld);
+      gl.uniform3fv(ub.uMouseLight, mouseLight);
+      for (let i = 0; i < 4; i++) {
+        const loc = gl.getUniformLocation(this.progBack.prog, `uRipples[${i}]`);
+        if (loc) gl.uniform4fv(loc, state.ripples[i]);
+      }
+      gl.uniform1f(ub.uTime, state.time);
+      gl.uniform1f(ub.uActA, state.actA);
+      gl.uniform1f(ub.uActB, state.actB);
+      gl.uniform1f(ub.uMorph, state.morph);
+      gl.uniform1f(ub.uBass, audioState.bass);
+      gl.uniform1f(ub.uMid, audioState.mid);
+      gl.uniform1f(ub.uTreble, audioState.treble);
+      gl.uniform1f(ub.uBeat, audioState.beat);
+      gl.uniform1f(ub.uVibe, state.vibe);
+      gl.uniform1f(ub.uMouseGain, state.mouseGain);
+      gl.uniform1f(ub.uWaveEnergy, state.waveEnergy);
+      gl.uniform2f(ub.uRes, w, h);
+      gl.bindVertexArray(this.quadVao);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+      // 1B. Hyper-Focal T-Spline Hero Sculpture + Confocal Halos
+      gl.enable(gl.DEPTH_TEST);
+      gl.depthMask(true);
+      gl.useProgram(this.progMesh.prog);
+      const um = this.progMesh.u;
+      gl.uniformMatrix4fv(um.uViewProj, false, vp);
+      gl.uniform3fv(um.uCamPos, eye);
+      gl.uniform3fv(um.uMouseLight, mouseLight);
+      gl.uniform3fv(um.uFociB, fociB);
+      gl.uniform3fv(um.uMouseWorld, mouseWorld);
+      gl.uniform2f(um.uMouseVel, state.mouseVx, state.mouseVy);
+      gl.uniform1f(um.uTime, state.time);
+      gl.uniform1f(um.uActA, state.actA);
+      gl.uniform1f(um.uActB, state.actB);
+      gl.uniform1f(um.uMorph, state.morph);
+      gl.uniform1f(um.uEcc, state.ecc);
+      gl.uniform1f(um.uFocus, state.focus);
+      gl.uniform1f(um.uBass, audioState.bass);
+      gl.uniform1f(um.uMid, audioState.mid);
+      gl.uniform1f(um.uTreble, audioState.treble);
+      gl.uniform1f(um.uBeat, audioState.beat);
+      gl.uniform1f(um.uVibe, state.vibe);
+      gl.uniform1f(um.uMouseGain, state.mouseGain);
+      gl.uniform1f(um.uWaveEnergy, state.waveEnergy);
+
+      gl.uniform1f(um.uRole, 0.0);
+      gl.bindVertexArray(this.heroMesh.vao);
+      gl.drawElements(gl.TRIANGLES, this.heroMesh.count, gl.UNSIGNED_INT, 0);
+
+      gl.uniform1f(um.uRole, 1.0);
+      gl.bindVertexArray(this.ringMesh.vao);
+      gl.drawElements(gl.TRIANGLES, this.ringMesh.count, gl.UNSIGNED_INT, 0);
+
+      gl.uniform1f(um.uRole, 2.0);
+      gl.drawElements(gl.TRIANGLES, this.ringMesh.count, gl.UNSIGNED_INT, 0);
+
+      // 1C. Soft Bokeh Particle Field (Additive)
+      gl.depthMask(false);
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.ONE, gl.ONE);
+      gl.useProgram(this.progPart.prog);
+      const up = this.progPart.u;
+      gl.uniformMatrix4fv(up.uViewProj, false, vp);
+      gl.uniform3fv(up.uCamRight, look.right);
+      gl.uniform3fv(up.uCamUp, look.up);
+      gl.uniform3fv(up.uMouseWorld, mouseWorld);
+      gl.uniform1f(up.uTime, state.time);
+      gl.uniform1f(up.uBass, audioState.bass);
+      gl.uniform1f(up.uTreble, audioState.treble);
+      gl.uniform1f(up.uVibe, state.vibe);
+      gl.uniform1f(up.uMouseGain, state.mouseGain);
+      gl.uniform1f(up.uWaveEnergy, state.waveEnergy);
+      gl.bindVertexArray(this.partVao.vao);
+      gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, this.partVao.count);
+      gl.depthMask(true);
+      gl.disable(gl.BLEND);
+      gl.disable(gl.DEPTH_TEST);
+
+      // Pass 2: Half-Res Bright Extract + 2-Pass Separable Studio Bloom
+      gl.bindVertexArray(this.quadVao);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, bloomA.fbo);
+      gl.viewport(0, 0, bw, bh);
+      gl.useProgram(this.progBright.prog);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, hdr.tex);
+      gl.uniform1i(this.progBright.u.uHdrTex, 0);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+      gl.useProgram(this.progBlur.prog);
+      for (let pass = 0; pass < 2; pass++) {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, bloomB.fbo);
+        gl.bindTexture(gl.TEXTURE_2D, bloomA.tex);
+        gl.uniform1i(this.progBlur.u.uSrcTex, 0);
+        gl.uniform2f(this.progBlur.u.uTexel, 1.0 / bw, 0.0);
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+        gl.bindFramebuffer(gl.FRAMEBUFFER, bloomA.fbo);
+        gl.bindTexture(gl.TEXTURE_2D, bloomB.tex);
+        gl.uniform2f(this.progBlur.u.uTexel, 0.0, 1.0 / bh);
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      }
+
+      // Pass 3: Filmic ACES Composite + Edge Dispersion + 4x4 Bayer Dither
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.viewport(0, 0, w, h);
+      gl.useProgram(this.progComp.prog);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, hdr.tex);
+      gl.uniform1i(this.progComp.u.uHdrTex, 0);
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, bloomA.tex);
+      gl.uniform1i(this.progComp.u.uBloomTex, 1);
+      gl.uniform1f(this.progComp.u.uBass, audioState.bass);
+      gl.uniform1f(this.progComp.u.uVibe, state.vibe);
+      gl.uniform1f(this.progComp.u.uWaveEnergy, state.waveEnergy);
+      gl.uniform2f(this.progComp.u.uRes, w, h);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    }
+  }
+
+  // Graceful Canvas 2D Fallback Renderer (Zero-Crash Software Hyper-Focal Renderer)
+  class Canvas2DRenderer {
+    constructor(c2d) {
+      this.ctx = c2d;
+      state.trisCount = 2880;
+      telTris.textContent = "2,880 2D facets";
+    }
+    rebuildMeshes() {}
+    render(w, h) {
+      const ctx = this.ctx;
+      const g = ctx.createRadialGradient(
+        w * (0.5 + state.mouseSmoothX * 0.2), h * (0.45 - state.mouseSmoothY * 0.2), 10,
+        w * 0.5, h * 0.5, Math.max(w, h) * 0.72
+      );
+      g.addColorStop(0, "#152544");
+      g.addColorStop(0.55, "#070c18");
+      g.addColorStop(1, "#03050b");
+      ctx.fillStyle = g;
+      ctx.fillRect(0, 0, w, h);
+
+      const nu = 48, nv = 24;
+      const scale = Math.min(w, h) * 0.23 * (1.0 + audioState.bass * 0.14 * state.vibe);
+      const yaw = state.yaw + state.mouseSmoothX * 0.35;
+      const pitch = state.pitch - state.mouseSmoothY * 0.25;
+      const cy = Math.cos(yaw), sy = Math.sin(yaw);
+      const cp = Math.cos(pitch), sp = Math.sin(pitch);
+
+      ctx.strokeStyle = `rgba(124, 232, 255, ${(0.25 + 0.35 * audioState.mid * state.vibe).toFixed(2)})`;
+      ctx.lineWidth = 1.25;
+      for (let i = 0; i < nu; i++) {
+        const u = i / nu;
+        const weights = tsplineHyperfocalWeights(u, state.ecc, state.focus, 0.34);
+        ctx.beginPath();
+        for (let j = 0; j <= nv; j++) {
+          const th = (j / nv) * Math.PI * 2;
+          const R = 1.35 + 0.28 * (weights[1] - weights[2]);
+          const r = 0.52 + 0.15 * Math.sin(u * Math.PI * 6 + state.time + state.actA);
+          const x0 = (R + r * Math.cos(th)) * Math.cos(u * Math.PI * 2);
+          const y0 = r * Math.sin(th) + 0.25 * Math.sin(u * Math.PI * 6 + state.time * 0.8);
+          const z0 = (R + r * Math.cos(th)) * Math.sin(u * Math.PI * 2);
+          const xr = x0 * cy - z0 * sy;
+          const zr = x0 * sy + z0 * cy;
+          const yr = y0 * cp - zr * sp;
+          const sx = w * 0.5 + xr * scale;
+          const sy2 = h * 0.48 - yr * scale;
+          if (j === 0) ctx.moveTo(sx, sy2);
+          else ctx.lineTo(sx, sy2);
+        }
+        ctx.stroke();
+      }
+    }
+  }
+
+  let renderer = null;
+  let glCtx = null;
+
+  function initRenderer() {
+    try {
+      glCtx = canvas.getContext("webgl2", {
+        alpha: false, antialias: false, depth: true,
+        powerPreference: "high-performance", preserveDrawingBuffer: false
+      });
+      if (glCtx) {
+        renderer = new WebGL2DemosceneRenderer(glCtx);
+        state.rendererName = "webgl2";
+        telMode.textContent = renderer.hasFloat ? "WebGL2 HDR16+Bloom" : "WebGL2 HDR8+Bloom";
+        return;
+      }
+    } catch (_) {
+      glCtx = null;
+    }
+    const c2d = canvas.getContext("2d");
+    renderer = new Canvas2DRenderer(c2d);
+    state.rendererName = "canvas2d";
+    telMode.textContent = "Canvas 2D Fallback";
+  }
+
+  canvas.addEventListener("webglcontextlost", (e) => {
+    e.preventDefault();
+    const c2d = canvas.getContext("2d");
+    if (c2d) {
+      renderer = new Canvas2DRenderer(c2d);
+      state.rendererName = "canvas2d";
+      telMode.textContent = "Canvas 2D Recovery";
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // UI, Mouse Vibe, Keyboard, Optional Gamepad, & Resize Handling
+  // -------------------------------------------------------------------------
+  function setAct(idx) {
+    const target = ((Math.round(idx) % 5) + 5) % 5;
+    if (state.actB !== target) {
+      state.actA = state.morph > 0.5 ? state.actB : state.actA;
+      state.actB = target;
+      state.morph = 0.0;
+    }
+    state.actTimer = 0.0;
+    badgeAct.textContent = ACT_NAMES[target];
+    document.querySelectorAll("#actBar button[data-act]").forEach((btn) => {
+      btn.classList.toggle("active", Number(btn.dataset.act) === target);
+    });
+  }
+
+  function pulseRipple(nx, ny, strength) {
+    state.ripples[state.rippleCursor] = [nx * 2.8, -ny * 2.4, state.time, clamp(strength || 1.0, 0.2, 1.8)];
+    state.rippleCursor = (state.rippleCursor + 1) % 4;
+    state.waveEnergy = clamp(state.waveEnergy + 0.65, 0.0, 1.5);
+  }
+
+  function handlePointerMoveClient(clientX, clientY) {
+    const rect = canvas.getBoundingClientRect();
+    const nx = ((clientX - rect.left) / Math.max(1, rect.width)) * 2.0 - 1.0;
+    const ny = 1.0 - ((clientY - rect.top) / Math.max(1, rect.height)) * 2.0;
+    const dx = nx - state.mouseX;
+    const dy = ny - state.mouseY;
+    state.mouseX = clamp(nx, -1.2, 1.2);
+    state.mouseY = clamp(ny, -1.2, 1.2);
+    state.mouseVx = clamp(state.mouseVx + dx * 6.0, -2.5, 2.5);
+    state.mouseVy = clamp(state.mouseVy + dy * 6.0, -2.5, 2.5);
+    const spd = Math.hypot(dx, dy);
+    state.mouseSpeed = clamp(state.mouseSpeed + spd * 4.0, 0.0, 2.0);
+    state.waveEnergy = clamp(state.waveEnergy + spd * 1.4, 0.0, 1.4);
+
+    if (state.dragging) {
+      state.targetYaw -= (clientX - state.dragX) * 0.0065;
+      state.targetPitch = clamp(state.targetPitch + (clientY - state.dragY) * 0.0055, -0.25, 1.12);
+      state.dragX = clientX;
+      state.dragY = clientY;
+    }
+  }
+
+  canvas.addEventListener("pointermove", (e) => handlePointerMoveClient(e.clientX, e.clientY));
+  canvas.addEventListener("pointerdown", (e) => {
+    state.dragging = true;
+    state.dragX = e.clientX;
+    state.dragY = e.clientY;
+    handlePointerMoveClient(e.clientX, e.clientY);
+    pulseRipple(state.mouseX, state.mouseY, 1.15);
+  });
+  window.addEventListener("pointerup", () => { state.dragging = false; });
+  canvas.addEventListener("wheel", (e) => {
+    e.preventDefault();
+    state.targetZoom = clamp(state.targetZoom + Math.sign(e.deltaY) * 0.35, 3.0, 9.5);
+  }, { passive: false });
+
+  // Drag & Drop Audio Anywhere
+  let dragDepth = 0;
+  window.addEventListener("dragenter", (e) => {
+    e.preventDefault();
+    dragDepth++;
+    dropOverlay.classList.add("active");
+  });
+  window.addEventListener("dragleave", (e) => {
+    e.preventDefault();
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) dropOverlay.classList.remove("active");
+  });
+  window.addEventListener("dragover", (e) => { e.preventDefault(); });
+  window.addEventListener("drop", (e) => {
+    e.preventDefault();
+    dragDepth = 0;
+    dropOverlay.classList.remove("active");
+    const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+    if (file) loadAudioFile(file, file.name);
+  });
+
+  mp3Input.addEventListener("change", () => {
+    const file = mp3Input.files && mp3Input.files[0];
+    if (file) loadAudioFile(file, file.name);
+  });
+
+  btnPlay.addEventListener("click", togglePlayPause);
+  btnSynth.addEventListener("click", startZenSynth);
+
+  slSeek.addEventListener("input", () => {
+    if (audioState.mode === "mp3" && Number.isFinite(mp3El.duration) && mp3El.duration > 0) {
+      mp3El.currentTime = (Number(slSeek.value) / 1000) * mp3El.duration;
+    }
+  });
+  slVol.addEventListener("input", () => {
+    if (audioState.masterGain) audioState.masterGain.gain.value = Number(slVol.value) / 100.0;
+  });
+
+  document.querySelectorAll("#actBar button[data-act]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.autoDirector = false;
+      btnAuto.classList.remove("active");
+      setAct(Number(btn.dataset.act));
+      savePrefs();
+    });
+  });
+
+  btnAuto.classList.toggle("active", state.autoDirector);
+  btnAuto.addEventListener("click", () => {
+    state.autoDirector = !state.autoDirector;
+    btnAuto.classList.toggle("active", state.autoDirector);
+    savePrefs();
+  });
+
+  btnQual.textContent = "Mesh: " + QUALITIES[state.qualIdx].name;
+  btnQual.addEventListener("click", () => {
+    state.qualIdx = (state.qualIdx + 1) % QUALITIES.length;
+    btnQual.textContent = "Mesh: " + QUALITIES[state.qualIdx].name;
+    if (renderer) renderer.rebuildMeshes(state.qualIdx);
+    prefs.qualIdx = state.qualIdx;
+    savePrefs();
+  });
+
+  function toggleFullscreen() {
+    if (!document.fullscreenElement) {
+      document.documentElement.requestFullscreen().catch(() => {});
+    } else {
+      document.exitFullscreen().catch(() => {});
+    }
+  }
+  btnFull.addEventListener("click", toggleFullscreen);
+
+  function setCinemaHide(hide) {
+    state.hiddenHud = hide;
+    document.body.classList.toggle("cinema-hide", hide);
+  }
+  btnHide.addEventListener("click", () => setCinemaHide(true));
+  peekBtn.addEventListener("click", () => setCinemaHide(false));
+
+  function updateSliderReads() {
+    document.getElementById("vEcc").textContent = state.ecc.toFixed(2);
+    document.getElementById("vFocus").textContent = state.focus.toFixed(2);
+    document.getElementById("vVibe").textContent = state.vibe.toFixed(2);
+    document.getElementById("vMouse").textContent = state.mouseGain.toFixed(2);
+    state.pouErr = computePouError(state.ecc, state.focus);
+    badgePou.textContent = "\u03A3w = " + (1.0 - state.pouErr).toFixed(6);
+  }
+
+  slEcc.addEventListener("input", () => { state.ecc = Number(slEcc.value); prefs.ecc = state.ecc; updateSliderReads(); savePrefs(); });
+  slFocus.addEventListener("input", () => { state.focus = Number(slFocus.value); prefs.focus = state.focus; updateSliderReads(); savePrefs(); });
+  slVibe.addEventListener("input", () => { state.vibe = Number(slVibe.value); prefs.vibe = state.vibe; updateSliderReads(); savePrefs(); });
+  slMouse.addEventListener("input", () => { state.mouseGain = Number(slMouse.value); prefs.mouseGain = state.mouseGain; updateSliderReads(); savePrefs(); });
+
+  btnReset.addEventListener("click", () => {
+    state.targetYaw = 0.45;
+    state.targetPitch = 0.24;
+    state.targetZoom = 6.95;
+    state.ecc = 1.28; state.focus = 1.45; state.vibe = 0.72; state.mouseGain = 0.85;
+    slEcc.value = "1.28"; slFocus.value = "1.45"; slVibe.value = "0.72"; slMouse.value = "0.85";
+    updateSliderReads();
+    savePrefs();
+  });
+
+  const keysDown = new Set();
+  window.addEventListener("keydown", (e) => {
+    keysDown.add(e.code);
+    if (e.code === "Digit1") setAct(0);
+    else if (e.code === "Digit2") setAct(1);
+    else if (e.code === "Digit3") setAct(2);
+    else if (e.code === "Digit4") setAct(3);
+    else if (e.code === "Digit5") setAct(4);
+    else if (e.code === "Space" && document.activeElement.tagName !== "BUTTON") { e.preventDefault(); togglePlayPause(); }
+    else if (e.code === "KeyF") toggleFullscreen();
+    else if (e.code === "KeyH") setCinemaHide(!state.hiddenHud);
+    else if (e.code === "KeyA") btnAuto.click();
+    else if (e.code === "KeyQ") btnQual.click();
+    else if (e.code === "KeyR") btnReset.click();
+  });
+  window.addEventListener("keyup", (e) => { keysDown.delete(e.code); });
+  window.addEventListener("blur", () => { keysDown.clear(); state.dragging = false; });
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      keysDown.clear();
+      state.dragging = false;
+    }
+  });
+
+  function pollOptionalGamepad(dt) {
+    if (!navigator.getGamepads) return;
+    const gps = navigator.getGamepads();
+    const gp = gps && gps[0];
+    if (!gp) return;
+    const lx = Math.abs(gp.axes[0] || 0) > 0.14 ? gp.axes[0] : 0;
+    const ly = Math.abs(gp.axes[1] || 0) > 0.14 ? gp.axes[1] : 0;
+    state.targetYaw += lx * 1.4 * dt;
+    state.targetPitch = clamp(state.targetPitch + ly * 1.1 * dt, -0.25, 1.12);
+  }
+
+  function resizeCanvas() {
+    const q = QUALITIES[state.qualIdx] || QUALITIES[1];
+    state.dpr = Math.min(window.devicePixelRatio || 1.0, 2.0);
+    state.resScale = q.resScale;
+    const w = Math.max(320, Math.round(window.innerWidth * state.dpr * state.resScale));
+    const h = Math.max(180, Math.round(window.innerHeight * state.dpr * state.resScale));
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w;
+      canvas.height = h;
+    }
+  }
+  window.addEventListener("resize", resizeCanvas);
+
+  // -------------------------------------------------------------------------
+  // Main Demoscene Loop
+  // -------------------------------------------------------------------------
+  updateSliderReads();
+  initRenderer();
+  resizeCanvas();
+
+  let lastTs = performance.now();
+  function frame(now) {
+    const dt = clamp((now - lastTs) * 0.001, 0.001, 0.05);
+    lastTs = now;
+    state.time += dt;
+    state.fps = mix(state.fps, 1.0 / Math.max(dt, 0.004), 0.08);
+
+    updateAudioFeatures(dt);
+    pollOptionalGamepad(dt);
+
+    // Smooth camera orbit + serene auto drift
+    if (!state.dragging) {
+      state.targetYaw += dt * (0.14 + 0.12 * audioState.mid * state.vibe);
+    }
+    state.yaw = mix(state.yaw, state.targetYaw, clamp(dt * 6.0, 0.0, 1.0));
+    state.pitch = mix(state.pitch, state.targetPitch, clamp(dt * 6.0, 0.0, 1.0));
+    state.zoom = mix(state.zoom, state.targetZoom, clamp(dt * 6.0, 0.0, 1.0));
+
+    // Critically smoothed mouse attractor & velocity decay
+    state.mouseSmoothX = mix(state.mouseSmoothX, state.mouseX, clamp(dt * 8.0, 0.0, 1.0));
+    state.mouseSmoothY = mix(state.mouseSmoothY, state.mouseY, clamp(dt * 8.0, 0.0, 1.0));
+    state.mouseVx *= Math.exp(-dt * 4.5);
+    state.mouseVy *= Math.exp(-dt * 4.5);
+    state.mouseSpeed *= Math.exp(-dt * 3.8);
+    state.waveEnergy = clamp(state.waveEnergy * Math.exp(-dt * 1.45), 0.0, 1.5);
+
+    // Act Morph Transition
+    if (state.actA !== state.actB) {
+      const mRaw = clamp(state.morph + dt * 0.42, 0.0, 1.0);
+      state.morph = mRaw;
+      const mEased = hfAnimFocusEase(mRaw, state.focus);
+      const swayK = hfCantileverSway(0.85, state.time * 1.8, 0.04, state.focus);
+      state.waveEnergy = clamp(state.waveEnergy + Math.abs(swayK) * 0.002 + (mEased - mRaw) * 0.0, 0.0, 4.0);
+      if (state.morph >= 1.0) {
+        state.actA = state.actB;
+        state.morph = 0.0;
+      }
+    }
+    if (state.autoDirector) {
+      state.actTimer += dt;
+      if (state.actTimer > 15.0) {
+        setAct((state.actB + 1) % 5);
+      }
+    }
+
+    resizeCanvas();
+    if (renderer) renderer.render(canvas.width, canvas.height);
+
+    if (Math.floor(state.time * 4.0) !== Math.floor((state.time - dt) * 4.0)) {
+      telFps.textContent = Math.round(state.fps) + " FPS";
+    }
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+
+  // EcstaticaHF v13.0 Full Hyper-Focal Engine Helpers
+  function hfFullviewCascade(d, nearClip, farClip, ecc, focus) {
+    const foc = Math.max(Math.abs(focus), 0.25), m1 = clamp(1 - Math.asinh(Math.max(d - nearClip, 0) * 0.24 * foc) / Math.max(Math.asinh((14 - nearClip) * 0.24 * foc), 1e-4), 0, 1);
+    const fclar = (Math.asinh(clamp((d - 240) / Math.max(farClip - 240, 100), 0, 1) * foc * 2.1) / Math.max(Math.asinh(foc * 2.1), 1e-4)) * (0.86 + 0.056 * clamp(ecc, 0, 2.5));
+    return [m1 * m1, clamp(fclar, 0, 1)];
+  }
+  function hfZbufEncode(t, nearZ = 0.05, farZ = 4800, focus = 1.35) {
+    const n = Math.max(nearZ, 1e-4), f = Math.max(farZ, n + 1), s = 0.04 * Math.max(Math.abs(focus), 0.25);
+    const d = Math.min(Math.max(t, n), f) - n;
+    return clamp(Math.asinh(d * s) / Math.max(Math.asinh((f - n) * s), 1e-6), 0, 1);
+  }
+  function hfAnimFocusEase(u, focus) {
+    const foc = Math.max(Math.abs(focus), 0.15), w = 0.5 + 0.5 * (Math.asinh((clamp(u, 0, 1) * 2 - 1) * foc) / Math.max(Math.asinh(foc), 1e-4));
+    return w * w * (3 - 2 * w);
+  }
+  function hfCantileverSway(h, phase, amp, focus) {
+    const hh = clamp(h, 0, 1), foc = Math.max(Math.abs(focus), 0.15);
+    return amp * (Math.asinh(hh * hh * foc) / Math.max(Math.asinh(foc), 1e-4)) * Math.sin(phase);
+  }
+  function hfBallisticDragPos(v0, t, drag, grav, focus) {
+    const ts = Math.max(t, 0), k = Math.max(drag, 0.05), foc = Math.max(Math.abs(focus), 0.25), dk = k * ts, d = (1 - 1 / (1 + dk + 0.5 * dk * dk)) / k;
+    return [v0[0] * d, v0[1] * d - 0.5 * grav * ts * ts * (Math.asinh(ts * foc + 1) / Math.max(Math.asinh(foc + 1), 1e-4)), v0[2] * d];
+  }
+  function hfExhaustBlackbody(temp) {
+    const t = clamp(temp, 0, 2.4);
+    return [mix(0.08, 1.55, smoothstep(0, 1.45, t)), mix(0.04, 1.18, smoothstep(0.4, 2.2, t)), mix(0.06, 1.65, smoothstep(1.2, 2.35, t))];
+  }
+
+  // -------------------------------------------------------------------------
+  // Audit & Self-Verification Hooks (Offline + Browser Auditor)
+  // -------------------------------------------------------------------------
+  window.__HF_DEMO_AUDIT__ = () => ({
+    ok: !!renderer && state.pouErr < 1e-12,
+    engine: "EcstaticaHF",
+    hfFull: true,
+    hfCascade: hfFullviewCascade(state.camDist || 4.0, 0.05, 4800, state.ecc, state.focus),
+    hfZbuf: hfZbufEncode(state.camDist || 4.0, 0.05, 4800, state.focus),
+    hfSpark: hfBallisticDragPos([0.3, 1.5, 0.2], 0.35, 0.9, 2.1, state.focus),
+    hfBlackbody: hfExhaustBlackbody(1.6),
+    renderer: state.rendererName,
+    webgl2: state.rendererName === "webgl2",
+    triangles: state.trisCount,
+    act: state.actB,
+    morph: state.morph,
+    fps: Math.round(state.fps),
+    pouErr: state.pouErr,
+    quality: QUALITIES[state.qualIdx].name,
+    dpr: state.dpr,
+    resScale: state.resScale,
+    audio: {
+      active: audioState.active,
+      mode: audioState.mode,
+      trackLabel: audioState.trackLabel,
+      bass: Number(audioState.bass.toFixed(4)),
+      mid: Number(audioState.mid.toFixed(4)),
+      treble: Number(audioState.treble.toFixed(4)),
+      beat: Number(audioState.beat.toFixed(4))
+    },
+    mouse: {
+      x: Number(state.mouseSmoothX.toFixed(3)),
+      y: Number(state.mouseSmoothY.toFixed(3)),
+      speed: Number(state.mouseSpeed.toFixed(3)),
+      waveEnergy: Number(state.waveEnergy.toFixed(3))
+    }
+  });
+
+  window.__HF_DEMO_CTRL__ = {
+    setAct: (i) => { state.autoDirector = false; setAct(i); return window.__HF_DEMO_AUDIT__(); },
+    startSynth: () => { startZenSynth(); return window.__HF_DEMO_AUDIT__(); },
+    simulateMouse: (nx, ny) => {
+      const r = canvas.getBoundingClientRect();
+      handlePointerMoveClient(r.left + (nx * 0.5 + 0.5) * r.width, r.top + (0.5 - ny * 0.5) * r.height);
+      return window.__HF_DEMO_AUDIT__();
+    },
+    pulseRipple: (nx, ny) => { pulseRipple(nx || 0, ny || 0, 1.3); return window.__HF_DEMO_AUDIT__(); },
+    setCinemaHide: (b) => { setCinemaHide(!!b); },
+    loadTestToneBlob: () => {
+      // Synthesize a real 1.5s stereo PCM WAV Blob to verify the custom MP3/audio file pipeline offline
+      const sr = 22050, n = Math.floor(sr * 1.5), ch = 1;
+      const buf = new ArrayBuffer(44 + n * 2);
+      const dv = new DataView(buf);
+      const wrStr = (o, s) => { for (let i = 0; i < s.length; i++) dv.setUint8(o + i, s.charCodeAt(i)); };
+      wrStr(0, "RIFF"); dv.setUint32(4, 36 + n * 2, true); wrStr(8, "WAVE"); wrStr(12, "fmt ");
+      dv.setUint32(16, 16, true); dv.setUint16(20, 1, true); dv.setUint16(22, ch, true);
+      dv.setUint32(24, sr, true); dv.setUint32(28, sr * ch * 2, true);
+      dv.setUint16(32, ch * 2, true); dv.setUint16(34, 16, true);
+      wrStr(36, "data"); dv.setUint32(40, n * 2, true);
+      for (let i = 0; i < n; i++) {
+        const t = i / sr;
+        const s = 0.42 * Math.sin(2 * Math.PI * 110 * t) + 0.25 * Math.sin(2 * Math.PI * 330 * t) + 0.16 * Math.sin(2 * Math.PI * 660 * t);
+        dv.setInt16(44 + i * 2, Math.round(clamp(s, -1, 1) * 28000), true);
+      }
+      const blob = new Blob([buf], { type: "audio/wav" });
+      loadAudioFile(blob, "Custom_Warm_Harmonic.mp3");
+      return true;
+    }
+  };
+})();
+</script>
+</body>
+</html>

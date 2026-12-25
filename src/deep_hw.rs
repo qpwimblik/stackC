@@ -1,0 +1,1133 @@
+//! Offline Hardware Telemetry, Power/Idle-Aware Thread Scheduling, and Autostart Helpers.
+//! Leaf module with zero internal crate dependencies (`cycles=0`).
+
+use std::path::Path;
+use std::thread;
+use std::time::Duration;
+
+pub const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+pub const IDLE_PRIORITY_CLASS: u32 = 0x0000_0040;
+
+#[cfg(windows)]
+mod win32_hw {
+    pub type HANDLE = *mut std::ffi::c_void;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct SystemPowerStatus {
+        pub ac_line_status: u8,
+        pub battery_flag: u8,
+        pub battery_life_percent: u8,
+        pub system_status_flag: u8,
+        pub battery_life_time: u32,
+        pub battery_full_life_time: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct FileTime {
+        pub low_date_time: u32,
+        pub high_date_time: u32,
+    }
+
+    impl FileTime {
+        pub fn to_u64(self) -> u64 {
+            ((self.high_date_time as u64) << 32) | (self.low_date_time as u64)
+        }
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct LastInputInfo {
+        pub cb_size: u32,
+        pub dw_time: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct MemoryStatusEx {
+        pub dw_length: u32,
+        pub dw_memory_load: u32,
+        pub ull_total_phys: u64,
+        pub ull_avail_phys: u64,
+        pub ull_total_page_file: u64,
+        pub ull_avail_page_file: u64,
+        pub ull_total_virtual: u64,
+        pub ull_avail_virtual: u64,
+        pub ull_avail_extended_virtual: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct ProcessEntry32W {
+        pub dw_size: u32,
+        pub cnt_usage: u32,
+        pub th32_process_id: u32,
+        pub th32_default_heap_id: usize,
+        pub th32_module_id: u32,
+        pub cnt_threads: u32,
+        pub th32_parent_process_id: u32,
+        pub pc_pri_class_base: i32,
+        pub dw_flags: u32,
+        pub sz_exe_file: [u16; 260],
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        pub fn GetSystemPowerStatus(lpSystemPowerStatus: *mut SystemPowerStatus) -> i32;
+        pub fn GetSystemTimes(
+            lpIdleTime: *mut FileTime,
+            lpKernelTime: *mut FileTime,
+            lpUserTime: *mut FileTime,
+        ) -> i32;
+        pub fn GetCurrentProcess() -> HANDLE;
+        pub fn SetPriorityClass(hProcess: HANDLE, dwPriorityClass: u32) -> i32;
+        pub fn GetTickCount() -> u32;
+        pub fn GlobalMemoryStatusEx(lpBuffer: *mut MemoryStatusEx) -> i32;
+        pub fn GetLogicalProcessorInformationEx(
+            relationship_type: u32,
+            buffer: *mut u8,
+            returned_length: *mut u32,
+        ) -> i32;
+        pub fn LoadLibraryA(lpLibFileName: *const u8) -> isize;
+        pub fn GetProcAddress(hModule: isize, lpProcName: *const u8) -> *const std::ffi::c_void;
+        pub fn FreeLibrary(hLibModule: isize) -> i32;
+        pub fn CreateToolhelp32Snapshot(dwFlags: u32, th32ProcessID: u32) -> HANDLE;
+        pub fn Process32FirstW(hSnapshot: HANDLE, lppe: *mut ProcessEntry32W) -> i32;
+        pub fn Process32NextW(hSnapshot: HANDLE, lppe: *mut ProcessEntry32W) -> i32;
+        pub fn CloseHandle(hObject: HANDLE) -> i32;
+        pub fn GetCurrentProcessId() -> u32;
+        pub fn OpenProcess(dwDesiredAccess: u32, bInheritHandle: i32, dwProcessId: u32) -> HANDLE;
+        pub fn QueryFullProcessImageNameW(
+            hProcess: HANDLE,
+            dwFlags: u32,
+            lpExeName: *mut u16,
+            lpdwSize: *mut u32,
+        ) -> i32;
+        pub fn TerminateProcess(hProcess: HANDLE, uExitCode: u32) -> i32;
+        pub fn WaitForSingleObject(hHandle: HANDLE, dwMilliseconds: u32) -> u32;
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        pub fn GetLastInputInfo(plii: *mut LastInputInfo) -> i32;
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        pub fn RegOpenKeyExW(
+            hKey: HANDLE,
+            lpSubKey: *const u16,
+            ulOptions: u32,
+            samDesired: u32,
+            phkResult: *mut HANDLE,
+        ) -> i32;
+        pub fn RegQueryValueExW(
+            hKey: HANDLE,
+            lpValueName: *const u16,
+            lpReserved: *mut u32,
+            lpType: *mut u32,
+            lpData: *mut u8,
+            lpcbData: *mut u32,
+        ) -> i32;
+        pub fn RegCreateKeyExW(
+            hKey: HANDLE,
+            lpSubKey: *const u16,
+            Reserved: u32,
+            lpClass: *const u16,
+            dwOptions: u32,
+            samDesired: u32,
+            lpSecurityAttributes: *mut std::ffi::c_void,
+            phkResult: *mut HANDLE,
+            lpdwDisposition: *mut u32,
+        ) -> i32;
+        pub fn RegSetValueExW(
+            hKey: HANDLE,
+            lpValueName: *const u16,
+            Reserved: u32,
+            dwType: u32,
+            lpData: *const u8,
+            cbData: u32,
+        ) -> i32;
+        pub fn RegCloseKey(hKey: HANDLE) -> i32;
+    }
+
+    pub const HKEY_CURRENT_USER: usize = 0x8000_0001;
+    pub const HKEY_LOCAL_MACHINE: usize = 0x8000_0002;
+    pub const KEY_SET_VALUE: u32 = 0x0002;
+    pub const KEY_READ: u32 = 0x20019;
+    pub const REG_SZ: u32 = 1;
+
+    pub fn to_wide(s: &str) -> Vec<u16> {
+        let mut w: Vec<u16> = s.encode_utf16().collect();
+        w.push(0);
+        w
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct GpuHardwareInfo {
+    pub nvidia_detected: bool,
+    pub cuda_ready: bool,
+    pub nvidia_name: String,
+    pub nvidia_driver: String,
+    pub nvidia_sm: String,
+    pub nvidia_sm_count: u32,
+    pub nvidia_vram_total_mb: u64,
+    pub nvidia_vram_free_mb: u64,
+    pub nvidia_temp_c: u32,
+    pub nvidia_util_pct: u32,
+    pub nvidia_state: String,
+    pub igpu_name: String,
+    pub vulkan_present: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CpuTopologyInfo {
+    pub cpu_brand: String,
+    pub physical_cores: usize,
+    pub p_core_threads: usize,
+    pub e_core_threads: usize,
+    pub p_core_mask: u64,
+    pub e_core_mask: u64,
+    pub is_hybrid: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct HardwareProfile {
+    pub logical_cpus: usize,
+    pub cpu_brand: String,
+    pub physical_cores: usize,
+    pub p_core_threads: usize,
+    pub e_core_threads: usize,
+    pub p_core_mask: u64,
+    pub simd_isa: String,
+    pub gpu: GpuHardwareInfo,
+    pub on_ac_power: bool,
+    pub battery_pct: u8,
+    pub cpu_busy_pct: f64,
+    pub user_idle_secs: u64,
+    pub ac_idle_boost: bool,
+    pub ram_used_pct: u32,
+    pub ram_avail_mb: u64,
+    pub ram_total_mb: u64,
+    pub target_threads: usize,
+    pub duty_cycle_pct: usize,
+    pub priority_class: u32,
+    pub paused_low_battery: bool,
+}
+
+pub fn detect_simd_isa() -> String {
+    let mut feats = Vec::new();
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            feats.push("avx2");
+        }
+        if std::arch::is_x86_feature_detected!("fma") {
+            feats.push("fma");
+        }
+        if std::arch::is_x86_feature_detected!("bmi2") {
+            feats.push("bmi2");
+        }
+        if std::arch::is_x86_feature_detected!("f16c") {
+            feats.push("f16c");
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            if (std::arch::x86_64::__cpuid_count(7, 1).eax & (1 << 4)) != 0 {
+                feats.push("avxvnni");
+            }
+            if std::arch::is_x86_feature_detected!("gfni") {
+                feats.push("gfni");
+            }
+        }
+        if std::arch::is_x86_feature_detected!("sse4.2") {
+            feats.push("sse4.2");
+        }
+    }
+    if feats.is_empty() {
+        "scalar".to_string()
+    } else {
+        feats.join("+")
+    }
+}
+
+#[cfg(windows)]
+fn read_hklm_string(subkey_path: &str, value_name: &str) -> Option<String> {
+    let wsub = win32_hw::to_wide(subkey_path);
+    let wval = win32_hw::to_wide(value_name);
+    let mut hkey: win32_hw::HANDLE = std::ptr::null_mut();
+    let rc_open = unsafe {
+        win32_hw::RegOpenKeyExW(
+            win32_hw::HKEY_LOCAL_MACHINE as win32_hw::HANDLE,
+            wsub.as_ptr(),
+            0,
+            win32_hw::KEY_READ,
+            &mut hkey,
+        )
+    };
+    if rc_open != 0 || hkey.is_null() {
+        return None;
+    }
+    let mut dtype: u32 = 0;
+    let mut buf = [0u8; 512];
+    let mut sz: u32 = buf.len() as u32;
+    let rc_q = unsafe {
+        win32_hw::RegQueryValueExW(
+            hkey,
+            wval.as_ptr(),
+            std::ptr::null_mut(),
+            &mut dtype,
+            buf.as_mut_ptr(),
+            &mut sz,
+        )
+    };
+    unsafe {
+        win32_hw::RegCloseKey(hkey);
+    }
+    if rc_q != 0 || sz < 2 || dtype != win32_hw::REG_SZ {
+        return None;
+    }
+    let n_u16 = (sz as usize / 2).min(buf.len() / 2);
+    let mut words = Vec::with_capacity(n_u16);
+    for i in 0..n_u16 {
+        let w = u16::from_le_bytes([buf[i * 2], buf[i * 2 + 1]]);
+        if w == 0 {
+            break;
+        }
+        words.push(w);
+    }
+    let s = String::from_utf16_lossy(&words).trim().to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+#[cfg(windows)]
+fn read_hklm_u64(subkey_path: &str, value_name: &str) -> Option<u64> {
+    let wsub = win32_hw::to_wide(subkey_path);
+    let wval = win32_hw::to_wide(value_name);
+    let mut hkey: win32_hw::HANDLE = std::ptr::null_mut();
+    let rc_open = unsafe {
+        win32_hw::RegOpenKeyExW(
+            win32_hw::HKEY_LOCAL_MACHINE as win32_hw::HANDLE,
+            wsub.as_ptr(),
+            0,
+            win32_hw::KEY_READ,
+            &mut hkey,
+        )
+    };
+    if rc_open != 0 || hkey.is_null() {
+        return None;
+    }
+    let mut dtype: u32 = 0;
+    let mut buf = [0u8; 16];
+    let mut sz: u32 = buf.len() as u32;
+    let rc_q = unsafe {
+        win32_hw::RegQueryValueExW(
+            hkey,
+            wval.as_ptr(),
+            std::ptr::null_mut(),
+            &mut dtype,
+            buf.as_mut_ptr(),
+            &mut sz,
+        )
+    };
+    unsafe {
+        win32_hw::RegCloseKey(hkey);
+    }
+    if rc_q != 0 {
+        return None;
+    }
+    if sz >= 8 {
+        Some(u64::from_le_bytes([
+            buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
+        ]))
+    } else if sz >= 4 {
+        Some(u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as u64)
+    } else {
+        None
+    }
+}
+
+#[cfg(windows)]
+fn probe_cuda_and_nvml(info: &mut GpuHardwareInfo) {
+    type CuInit = unsafe extern "system" fn(u32) -> i32;
+    type CuDeviceGetCount = unsafe extern "system" fn(*mut i32) -> i32;
+    type CuDeviceGet = unsafe extern "system" fn(*mut i32, i32) -> i32;
+    type CuDeviceGetName = unsafe extern "system" fn(*mut i8, i32, i32) -> i32;
+    type CuDeviceTotalMemV2 = unsafe extern "system" fn(*mut u64, i32) -> i32;
+    type CuDeviceGetAttribute = unsafe extern "system" fn(*mut i32, i32, i32) -> i32;
+
+    let h_cuda = unsafe { win32_hw::LoadLibraryA(b"nvcuda.dll\0".as_ptr()) };
+    if h_cuda != 0 {
+        unsafe {
+            let p_init = win32_hw::GetProcAddress(h_cuda, b"cuInit\0".as_ptr());
+            let p_cnt = win32_hw::GetProcAddress(h_cuda, b"cuDeviceGetCount\0".as_ptr());
+            let p_get = win32_hw::GetProcAddress(h_cuda, b"cuDeviceGet\0".as_ptr());
+            let p_name = win32_hw::GetProcAddress(h_cuda, b"cuDeviceGetName\0".as_ptr());
+            let p_mem = win32_hw::GetProcAddress(h_cuda, b"cuDeviceTotalMem_v2\0".as_ptr());
+            let p_attr = win32_hw::GetProcAddress(h_cuda, b"cuDeviceGetAttribute\0".as_ptr());
+            if !p_init.is_null() && !p_cnt.is_null() && !p_get.is_null() {
+                // SAFETY: non-null symbol address from GetProcAddress on loaded nvcuda.dll matches C ABI signature.
+                let cu_init: CuInit = std::mem::transmute(p_init);
+                // SAFETY: non-null symbol address from GetProcAddress on loaded nvcuda.dll matches C ABI signature.
+                let cu_cnt: CuDeviceGetCount = std::mem::transmute(p_cnt);
+                // SAFETY: non-null symbol address from GetProcAddress on loaded nvcuda.dll matches C ABI signature.
+                let cu_get: CuDeviceGet = std::mem::transmute(p_get);
+                if cu_init(0) == 0 {
+                    let mut cnt = 0i32;
+                    let mut dev = 0i32;
+                    if cu_cnt(&mut cnt) == 0 && cnt > 0 && cu_get(&mut dev, 0) == 0 {
+                        info.nvidia_detected = true;
+                        info.cuda_ready = true;
+                        info.nvidia_state = "CUDA_ACTIVE".to_string();
+                        if !p_name.is_null() {
+                            // SAFETY: non-null symbol address from GetProcAddress on loaded nvcuda.dll matches C ABI signature.
+                            let cu_name: CuDeviceGetName = std::mem::transmute(p_name);
+                            let mut name_buf = [0i8; 128];
+                            if cu_name(name_buf.as_mut_ptr(), 128, dev) == 0 {
+                                let bytes: Vec<u8> = name_buf
+                                    .iter()
+                                    .take_while(|&&c| c != 0)
+                                    .map(|&c| c as u8)
+                                    .collect();
+                                let s = String::from_utf8_lossy(&bytes).trim().to_string();
+                                if !s.is_empty() {
+                                    info.nvidia_name = s;
+                                }
+                            }
+                        }
+                        if !p_mem.is_null() {
+                            // SAFETY: non-null symbol address from GetProcAddress on loaded nvcuda.dll matches C ABI signature.
+                            let cu_mem: CuDeviceTotalMemV2 = std::mem::transmute(p_mem);
+                            let mut tot_b = 0u64;
+                            if cu_mem(&mut tot_b, dev) == 0 && tot_b > 0 {
+                                info.nvidia_vram_total_mb = tot_b / (1024 * 1024);
+                            }
+                        }
+                        if !p_attr.is_null() {
+                            // SAFETY: non-null symbol address from GetProcAddress on loaded nvcuda.dll matches C ABI signature.
+                            let cu_attr: CuDeviceGetAttribute = std::mem::transmute(p_attr);
+                            let (mut maj, mut min, mut sms) = (0i32, 0i32, 0i32);
+                            if cu_attr(&mut maj, 75, dev) == 0 && cu_attr(&mut min, 76, dev) == 0 {
+                                info.nvidia_sm = format!("sm_{}{}", maj, min);
+                            }
+                            if cu_attr(&mut sms, 16, dev) == 0 && sms > 0 {
+                                info.nvidia_sm_count = sms as u32;
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = win32_hw::FreeLibrary(h_cuda);
+        }
+    }
+
+    if !info.cuda_ready {
+        return;
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct NvmlMemory {
+        total: u64,
+        free: u64,
+        used: u64,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct NvmlUtil {
+        gpu: u32,
+        memory: u32,
+    }
+    type NvmlInitV2 = unsafe extern "system" fn() -> i32;
+    type NvmlShutdown = unsafe extern "system" fn() -> i32;
+    type NvmlHandleIdx = unsafe extern "system" fn(u32, *mut usize) -> i32;
+    type NvmlMemInfo = unsafe extern "system" fn(usize, *mut NvmlMemory) -> i32;
+    type NvmlTemp = unsafe extern "system" fn(usize, u32, *mut u32) -> i32;
+    type NvmlUtilFn = unsafe extern "system" fn(usize, *mut NvmlUtil) -> i32;
+
+    let h_nvml = unsafe { win32_hw::LoadLibraryA(b"nvml.dll\0".as_ptr()) };
+    if h_nvml != 0 {
+        unsafe {
+            let p_init = win32_hw::GetProcAddress(h_nvml, b"nvmlInit_v2\0".as_ptr());
+            let p_shut = win32_hw::GetProcAddress(h_nvml, b"nvmlShutdown\0".as_ptr());
+            let p_hdl = win32_hw::GetProcAddress(h_nvml, b"nvmlDeviceGetHandleByIndex_v2\0".as_ptr());
+            let p_mem = win32_hw::GetProcAddress(h_nvml, b"nvmlDeviceGetMemoryInfo\0".as_ptr());
+            let p_tmp = win32_hw::GetProcAddress(h_nvml, b"nvmlDeviceGetTemperature\0".as_ptr());
+            let p_utl = win32_hw::GetProcAddress(h_nvml, b"nvmlDeviceGetUtilizationRates\0".as_ptr());
+            if !p_init.is_null() && !p_hdl.is_null() {
+                // SAFETY: non-null symbol address from GetProcAddress on loaded nvml.dll matches C ABI signature.
+                let init_fn: NvmlInitV2 = std::mem::transmute(p_init);
+                // SAFETY: non-null symbol address from GetProcAddress on loaded nvml.dll matches C ABI signature.
+                let hdl_fn: NvmlHandleIdx = std::mem::transmute(p_hdl);
+                if init_fn() == 0 {
+                    let mut dev_hdl: usize = 0;
+                    if hdl_fn(0, &mut dev_hdl) == 0 && dev_hdl != 0 {
+                        if !p_mem.is_null() {
+                            // SAFETY: non-null symbol address from GetProcAddress on loaded nvml.dll matches C ABI signature.
+                            let mem_fn: NvmlMemInfo = std::mem::transmute(p_mem);
+                            let mut m = NvmlMemory::default();
+                            if mem_fn(dev_hdl, &mut m) == 0 {
+                                if info.nvidia_vram_total_mb == 0 {
+                                    info.nvidia_vram_total_mb = m.total / (1024 * 1024);
+                                }
+                                info.nvidia_vram_free_mb = m.free / (1024 * 1024);
+                            }
+                        }
+                        if !p_tmp.is_null() {
+                            // SAFETY: non-null symbol address from GetProcAddress on loaded nvml.dll matches C ABI signature.
+                            let tmp_fn: NvmlTemp = std::mem::transmute(p_tmp);
+                            let mut tc = 0u32;
+                            if tmp_fn(dev_hdl, 0, &mut tc) == 0 {
+                                info.nvidia_temp_c = tc;
+                            }
+                        }
+                        if !p_utl.is_null() {
+                            // SAFETY: non-null symbol address from GetProcAddress on loaded nvml.dll matches C ABI signature.
+                            let utl_fn: NvmlUtilFn = std::mem::transmute(p_utl);
+                            let mut u = NvmlUtil::default();
+                            if utl_fn(dev_hdl, &mut u) == 0 {
+                                info.nvidia_util_pct = u.gpu;
+                            }
+                        }
+                    }
+                    if !p_shut.is_null() {
+                        // SAFETY: non-null symbol address from GetProcAddress on loaded nvml.dll matches C ABI signature.
+                        let shut_fn: NvmlShutdown = std::mem::transmute(p_shut);
+                        let _ = shut_fn();
+                    }
+                }
+            }
+            let _ = win32_hw::FreeLibrary(h_nvml);
+        }
+    }
+}
+
+/// Probes NVIDIA CUDA/NVML runtime state plus installed Windows display drivers
+/// (recovering NVIDIA RTX model/VRAM/driver even when Optimus/Eco mode has powered it off).
+#[cfg(windows)]
+pub fn probe_gpu_hardware() -> GpuHardwareInfo {
+    let mut info = GpuHardwareInfo {
+        nvidia_sm: "unknown".to_string(),
+        nvidia_state: "NONE".to_string(),
+        vulkan_present: Path::new("C:\\Windows\\System32\\vulkan-1.dll").is_file(),
+        ..GpuHardwareInfo::default()
+    };
+    probe_cuda_and_nvml(&mut info);
+
+    let cls_base = "SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}";
+    for idx in 0..8usize {
+        let sk = format!("{}\\{:04}", cls_base, idx);
+        let Some(desc) = read_hklm_string(&sk, "DriverDesc") else {
+            continue;
+        };
+        let low = desc.to_ascii_lowercase();
+        if low.contains("nvidia") || low.contains("geforce") || low.contains("rtx") || low.contains("gtx") {
+            info.nvidia_detected = true;
+            if info.nvidia_name.is_empty() {
+                info.nvidia_name = desc;
+            }
+            if info.nvidia_driver.is_empty() {
+                info.nvidia_driver = read_hklm_string(&sk, "DriverVersion").unwrap_or_default();
+            }
+            if info.nvidia_vram_total_mb == 0 {
+                if let Some(mem_b) = read_hklm_u64(&sk, "HardwareInformation.qwMemorySize") {
+                    info.nvidia_vram_total_mb = mem_b / (1024 * 1024);
+                }
+            }
+            if !info.cuda_ready {
+                info.nvidia_state = "SLEEPING_OR_DISABLED".to_string();
+            }
+        } else if (low.contains("intel") || low.contains("amd") || low.contains("radeon")) && info.igpu_name.is_empty() {
+            info.igpu_name = desc;
+        }
+    }
+    info
+}
+
+#[cfg(not(windows))]
+pub fn probe_gpu_hardware() -> GpuHardwareInfo {
+    GpuHardwareInfo {
+        nvidia_sm: "unknown".to_string(),
+        nvidia_state: "NONE".to_string(),
+        ..GpuHardwareInfo::default()
+    }
+}
+
+/// Probes Alder Lake hybrid P-core / E-core logical topology via `GetLogicalProcessorInformationEx`.
+#[cfg(windows)]
+pub fn detect_cpu_topology() -> CpuTopologyInfo {
+    let brand = read_hklm_string(
+        "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0",
+        "ProcessorNameString",
+    )
+    .unwrap_or_else(|| "x86_64 CPU".to_string());
+    let mut len: u32 = 0;
+    unsafe {
+        let _ = win32_hw::GetLogicalProcessorInformationEx(0, std::ptr::null_mut(), &mut len);
+    }
+    if len == 0 || len > 128 * 1024 {
+        let lp = thread::available_parallelism().map_or(4, |n| n.get());
+        return CpuTopologyInfo {
+            cpu_brand: brand,
+            physical_cores: lp,
+            p_core_threads: lp,
+            e_core_threads: 0,
+            p_core_mask: if lp >= 64 { u64::MAX } else { (1u64 << lp) - 1 },
+            e_core_mask: 0,
+            is_hybrid: false,
+        };
+    }
+    let mut buf = vec![0u8; len as usize];
+    let ok = unsafe {
+        win32_hw::GetLogicalProcessorInformationEx(0, buf.as_mut_ptr(), &mut len) != 0
+    };
+    if !ok {
+        let lp = thread::available_parallelism().map_or(4, |n| n.get());
+        return CpuTopologyInfo {
+            cpu_brand: brand,
+            physical_cores: lp,
+            p_core_threads: lp,
+            e_core_threads: 0,
+            p_core_mask: if lp >= 64 { u64::MAX } else { (1u64 << lp) - 1 },
+            e_core_mask: 0,
+            is_hybrid: false,
+        };
+    }
+
+    let mut cores: Vec<(u8, u64)> = Vec::new();
+    let mut off = 0usize;
+    let total = (len as usize).min(buf.len());
+    while off + 48 <= total {
+        let rel = u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
+        let sz = u32::from_le_bytes([buf[off + 4], buf[off + 5], buf[off + 6], buf[off + 7]]) as usize;
+        if sz < 48 || off + sz > total {
+            break;
+        }
+        if rel == 0 {
+            let eff = buf[off + 9];
+            let mask = u64::from_le_bytes([
+                buf[off + 32],
+                buf[off + 33],
+                buf[off + 34],
+                buf[off + 35],
+                buf[off + 36],
+                buf[off + 37],
+                buf[off + 38],
+                buf[off + 39],
+            ]);
+            cores.push((eff, mask));
+        }
+        off += sz;
+    }
+
+    let max_eff = cores.iter().map(|(e, _)| *e).max().unwrap_or(0);
+    let min_eff = cores.iter().map(|(e, _)| *e).min().unwrap_or(0);
+    let is_hybrid = max_eff > min_eff;
+    let mut p_mask = 0u64;
+    let mut e_mask = 0u64;
+    for (eff, mask) in &cores {
+        if !is_hybrid || *eff == max_eff {
+            p_mask |= *mask;
+        } else {
+            e_mask |= *mask;
+        }
+    }
+    CpuTopologyInfo {
+        cpu_brand: brand,
+        physical_cores: cores.len().max(1),
+        p_core_threads: p_mask.count_ones() as usize,
+        e_core_threads: e_mask.count_ones() as usize,
+        p_core_mask: p_mask,
+        e_core_mask: e_mask,
+        is_hybrid,
+    }
+}
+
+#[cfg(not(windows))]
+pub fn detect_cpu_topology() -> CpuTopologyInfo {
+    let lp = thread::available_parallelism().map_or(4, |n| n.get());
+    CpuTopologyInfo {
+        cpu_brand: "x86_64 CPU".to_string(),
+        physical_cores: lp,
+        p_core_threads: lp,
+        e_core_threads: 0,
+        p_core_mask: if lp >= 64 { u64::MAX } else { (1u64 << lp) - 1 },
+        e_core_mask: 0,
+        is_hybrid: false,
+    }
+}
+
+/// Returns actionable wake/optimization status for the detected NVIDIA GPU.
+pub fn format_gpu_wake_hint(gpu: &GpuHardwareInfo) -> &'static str {
+    if gpu.cuda_ready {
+        "CUDA_ONLINE"
+    } else if gpu.nvidia_detected {
+        "RTX_OFF_PCIE_BUS:DeviceManager->ScanForHardwareChanges|MEDION_ControlCenter->Performance_MSHybrid|PowerPlan->HighPerf+PCIe_ASPM_Off|restart_ollama"
+    } else {
+        "NO_NVIDIA_GPU"
+    }
+}
+
+/// Formats compact multi-subsystem hardware telemetry (CPU topology + SIMD + NVIDIA/iGPU state).
+pub fn format_hw_audit_compact(hw: &HardwareProfile) -> String {
+    let gpu_str = if hw.gpu.nvidia_detected {
+        format!(
+            "{}[state={},vram={}MB,free={}MB,sm={},drv={}]",
+            hw.gpu.nvidia_name,
+            hw.gpu.nvidia_state,
+            hw.gpu.nvidia_vram_total_mb,
+            hw.gpu.nvidia_vram_free_mb,
+            hw.gpu.nvidia_sm,
+            hw.gpu.nvidia_driver
+        )
+    } else {
+        "none".to_string()
+    };
+    format!(
+        "cpu={}|phys={}(P={}/E={})|cpus={}|simd={}|ram={}MB/{}MB|gpu={}|igpu={}|vulkan={}",
+        hw.cpu_brand,
+        hw.physical_cores,
+        hw.p_core_threads,
+        hw.e_core_threads,
+        hw.logical_cpus,
+        hw.simd_isa,
+        hw.ram_avail_mb,
+        hw.ram_total_mb,
+        gpu_str,
+        if hw.gpu.igpu_name.is_empty() { "none" } else { hw.gpu.igpu_name.as_str() },
+        hw.gpu.vulkan_present
+    )
+}
+
+pub fn compute_target_threads(
+    logical_cpus: usize,
+    on_ac_power: bool,
+    battery_pct: u8,
+    cpu_busy_pct: f64,
+    ac_pct: usize,
+    batt_pct: usize,
+) -> (usize, usize, u32, bool) {
+    let cpus = logical_cpus.max(1);
+    if !on_ac_power {
+        let low = battery_pct != 255 && battery_pct < 25;
+        let pct = batt_pct.clamp(15, 70);
+        let t = ((cpus * pct + 50) / 100).clamp(1, cpus);
+        return (t, 40, IDLE_PRIORITY_CLASS, low);
+    }
+    let pct = ac_pct.clamp(25, 90);
+    let mut t = ((cpus * pct + 50) / 100).clamp(1, cpus);
+    if cpu_busy_pct > 35.0 {
+        t = (t / 2).max(2.min(cpus));
+    }
+    let duty = if cpu_busy_pct > 35.0 { 45 } else { 70 };
+    (t, duty, BELOW_NORMAL_PRIORITY_CLASS, false)
+}
+
+/// Adaptive thread/duty policy: boosts up to `ac_idle_pct` (default 90%, keeping 1 thread
+/// headroom on >=4-core machines) when plugged in on AC AND the user has been idle >= `idle_threshold_secs`.
+pub fn compute_target_threads_adaptive(
+    logical_cpus: usize,
+    on_ac_power: bool,
+    battery_pct: u8,
+    cpu_busy_pct: f64,
+    user_idle_secs: u64,
+    ac_pct: usize,
+    ac_idle_pct: usize,
+    batt_pct: usize,
+    idle_threshold_secs: u64,
+) -> (usize, usize, u32, bool, bool) {
+    let cpus = logical_cpus.max(1);
+    if on_ac_power && user_idle_secs >= idle_threshold_secs && cpu_busy_pct < 45.0 {
+        let pct = ac_idle_pct.clamp(50, 95);
+        let mut t = ((cpus * pct + 50) / 100).clamp(1, cpus);
+        if cpus >= 4 {
+            t = t.min(cpus - 1);
+        }
+        return (t, 90, BELOW_NORMAL_PRIORITY_CLASS, false, true);
+    }
+    let (t, duty, prio, low) =
+        compute_target_threads(logical_cpus, on_ac_power, battery_pct, cpu_busy_pct, ac_pct, batt_pct);
+    (t, duty, prio, low, false)
+}
+
+#[cfg(windows)]
+fn sample_power_and_cpu() -> (bool, u8, f64) {
+    let mut pwr = win32_hw::SystemPowerStatus::default();
+    let mut on_ac = true;
+    let mut batt_pct = 100u8;
+    unsafe {
+        if win32_hw::GetSystemPowerStatus(&mut pwr) != 0 {
+            on_ac = pwr.ac_line_status != 0;
+            batt_pct = pwr.battery_life_percent;
+        }
+    }
+    let read_times = || -> Option<(u64, u64)> {
+        let mut id = win32_hw::FileTime::default();
+        let mut ke = win32_hw::FileTime::default();
+        let mut us = win32_hw::FileTime::default();
+        unsafe {
+            if win32_hw::GetSystemTimes(&mut id, &mut ke, &mut us) == 0 {
+                return None;
+            }
+        }
+        Some((id.to_u64(), ke.to_u64() + us.to_u64()))
+    };
+    let busy = if let Some((id0, tot0)) = read_times() {
+        thread::sleep(Duration::from_millis(45));
+        if let Some((id1, tot1)) = read_times() {
+            let dtot = tot1.saturating_sub(tot0);
+            let did = id1.saturating_sub(id0);
+            if dtot > 0 {
+                (((dtot.saturating_sub(did)) as f64) * 100.0 / (dtot as f64)).clamp(0.0, 100.0)
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+    (on_ac, batt_pct, busy)
+}
+
+#[cfg(not(windows))]
+fn sample_power_and_cpu() -> (bool, u8, f64) {
+    (true, 100, 5.0)
+}
+
+#[cfg(windows)]
+pub fn sample_user_idle_secs() -> u64 {
+    let mut lii = win32_hw::LastInputInfo {
+        cb_size: std::mem::size_of::<win32_hw::LastInputInfo>() as u32,
+        dw_time: 0,
+    };
+    unsafe {
+        if win32_hw::GetLastInputInfo(&mut lii) != 0 {
+            let now_ms = win32_hw::GetTickCount();
+            return (now_ms.wrapping_sub(lii.dw_time) / 1000) as u64;
+        }
+    }
+    0
+}
+
+#[cfg(not(windows))]
+pub fn sample_user_idle_secs() -> u64 {
+    0
+}
+
+#[cfg(windows)]
+pub fn sample_memory_stats() -> (u32, u64, u64) {
+    let mut ms = win32_hw::MemoryStatusEx {
+        dw_length: std::mem::size_of::<win32_hw::MemoryStatusEx>() as u32,
+        ..win32_hw::MemoryStatusEx::default()
+    };
+    unsafe {
+        if win32_hw::GlobalMemoryStatusEx(&mut ms) != 0 {
+            return (
+                ms.dw_memory_load,
+                ms.ull_avail_phys / (1024 * 1024),
+                ms.ull_total_phys / (1024 * 1024),
+            );
+        }
+    }
+    (0, 0, 0)
+}
+
+#[cfg(not(windows))]
+pub fn sample_memory_stats() -> (u32, u64, u64) {
+    (0, 0, 0)
+}
+
+pub fn probe_hardware_with_policy(
+    ac_pct: usize,
+    ac_idle_pct: usize,
+    batt_pct: usize,
+    idle_boost_secs: u64,
+) -> HardwareProfile {
+    let logical_cpus = thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 64);
+    let topo = detect_cpu_topology();
+    let gpu = probe_gpu_hardware();
+    let simd_isa = detect_simd_isa();
+    let (on_ac_power, battery_pct, cpu_busy_pct) = sample_power_and_cpu();
+    let user_idle_secs = sample_user_idle_secs();
+    let (ram_used_pct, ram_avail_mb, ram_total_mb) = sample_memory_stats();
+    let (target_threads, duty_cycle_pct, priority_class, paused_low_battery, ac_idle_boost) =
+        compute_target_threads_adaptive(
+            logical_cpus,
+            on_ac_power,
+            battery_pct,
+            cpu_busy_pct,
+            user_idle_secs,
+            ac_pct,
+            ac_idle_pct,
+            batt_pct,
+            idle_boost_secs,
+        );
+    HardwareProfile {
+        logical_cpus,
+        cpu_brand: topo.cpu_brand,
+        physical_cores: topo.physical_cores,
+        p_core_threads: topo.p_core_threads,
+        e_core_threads: topo.e_core_threads,
+        p_core_mask: topo.p_core_mask,
+        simd_isa,
+        gpu,
+        on_ac_power,
+        battery_pct,
+        cpu_busy_pct,
+        user_idle_secs,
+        ac_idle_boost,
+        ram_used_pct,
+        ram_avail_mb,
+        ram_total_mb,
+        target_threads,
+        duty_cycle_pct,
+        priority_class,
+        paused_low_battery,
+    }
+}
+
+pub fn probe_hardware(ac_pct: usize, batt_pct: usize) -> HardwareProfile {
+    probe_hardware_with_policy(ac_pct, 90, batt_pct, 120)
+}
+
+/// Ensures `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\sc_top_runs_deep_calc`
+/// launches `<exe_path> --daemon` automatically at Windows login.
+#[cfg(windows)]
+pub fn ensure_windows_autostart(exe_path: &Path) -> Result<bool, String> {
+    let subkey = win32_hw::to_wide("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+    let vname = win32_hw::to_wide("sc_top_runs_deep_calc");
+    let cmd_str = format!("\"{}\" --daemon", exe_path.display());
+    let wcmd = win32_hw::to_wide(&cmd_str);
+    let mut hkey: win32_hw::HANDLE = std::ptr::null_mut();
+    let mut disp: u32 = 0;
+    let rc_open = unsafe {
+        win32_hw::RegCreateKeyExW(
+            win32_hw::HKEY_CURRENT_USER as win32_hw::HANDLE,
+            subkey.as_ptr(),
+            0,
+            std::ptr::null(),
+            0,
+            win32_hw::KEY_SET_VALUE,
+            std::ptr::null_mut(),
+            &mut hkey,
+            &mut disp,
+        )
+    };
+    if rc_open != 0 || hkey.is_null() {
+        return Err(format!("reg_open_err:{}", rc_open));
+    }
+    let byte_len = (wcmd.len() * 2) as u32;
+    let rc_set = unsafe {
+        win32_hw::RegSetValueExW(
+            hkey,
+            vname.as_ptr(),
+            0,
+            win32_hw::REG_SZ,
+            wcmd.as_ptr() as *const u8,
+            byte_len,
+        )
+    };
+    unsafe {
+        win32_hw::RegCloseKey(hkey);
+    }
+    if rc_set != 0 {
+        return Err(format!("reg_set_err:{}", rc_set));
+    }
+    Ok(true)
+}
+
+#[cfg(not(windows))]
+pub fn ensure_windows_autostart(_exe_path: &Path) -> Result<bool, String> {
+    Ok(false)
+}
+
+#[cfg(windows)]
+fn find_running_process_match(matcher: impl Fn(&str) -> Option<&'static str>) -> Option<&'static str> {
+    // SAFETY: Standard Win32 Toolhelp32 snapshot of running processes; handle closed before return.
+    let snap = unsafe { win32_hw::CreateToolhelp32Snapshot(0x0000_0002, 0) };
+    if snap.is_null() || snap == (-1isize as win32_hw::HANDLE) {
+        return None;
+    }
+    // SAFETY: Returns calling process ID with no side effects.
+    let self_pid = unsafe { win32_hw::GetCurrentProcessId() };
+    let mut entry = win32_hw::ProcessEntry32W {
+        dw_size: std::mem::size_of::<win32_hw::ProcessEntry32W>() as u32,
+        cnt_usage: 0,
+        th32_process_id: 0,
+        th32_default_heap_id: 0,
+        th32_module_id: 0,
+        cnt_threads: 0,
+        th32_parent_process_id: 0,
+        pc_pri_class_base: 0,
+        dw_flags: 0,
+        sz_exe_file: [0u16; 260],
+    };
+    let mut found: Option<&'static str> = None;
+    // SAFETY: `snap` is a valid Toolhelp32 snapshot and `entry.dw_size` matches struct size.
+    let mut ok = unsafe { win32_hw::Process32FirstW(snap, &mut entry) != 0 };
+    while ok {
+        if entry.th32_process_id != self_pid {
+            let end = entry.sz_exe_file.iter().position(|&c| c == 0).unwrap_or(entry.sz_exe_file.len());
+            let name = String::from_utf16_lossy(&entry.sz_exe_file[..end]).to_ascii_lowercase();
+            found = matcher(&name);
+            if found.is_some() {
+                break;
+            }
+        }
+        entry.dw_size = std::mem::size_of::<win32_hw::ProcessEntry32W>() as u32;
+        // SAFETY: `snap` is valid and `entry.dw_size` is reset before each call.
+        ok = unsafe { win32_hw::Process32NextW(snap, &mut entry) != 0 };
+    }
+    // SAFETY: Releases valid snapshot handle exactly once.
+    unsafe {
+        let _ = win32_hw::CloseHandle(snap);
+    }
+    found
+}
+
+#[cfg(windows)]
+pub fn detect_foreground_build_tool() -> Option<&'static str> {
+    find_running_process_match(|name| match name {
+        "cargo.exe" => Some("cargo.exe"),
+        "rustc.exe" => Some("rustc.exe"),
+        "link.exe" => Some("link.exe"),
+        "lld-link.exe" => Some("lld-link.exe"),
+        "cl.exe" => Some("cl.exe"),
+        _ => None,
+    })
+}
+
+#[cfg(not(windows))]
+pub fn detect_foreground_build_tool() -> Option<&'static str> {
+    None
+}
+
+/// Detects an active AAA / UE5 game process so background daemons immediately yield VRAM & CPU.
+#[cfg(windows)]
+pub fn detect_foreground_aaa_game() -> Option<&'static str> {
+    find_running_process_match(|name| match name {
+        "b1-win64-shipping.exe" | "b1.exe" => Some("wukong"),
+        "screamer.exe" | "screamer-win64-shipping.exe" => Some("screamer"),
+        "flatout2.exe" => Some("flatout2"),
+        "cyberpunk2077.exe" | "alanwake2.exe" | "eldenring.exe" | "rdr2.exe"
+        | "starfield.exe" | "witcher3.exe" | "forzahorizon5.exe" => Some("aaa_game"),
+        _ if name.ends_with("-win64-shipping.exe") || name.ends_with("-win64-test.exe") => {
+            Some("ue_game")
+        }
+        _ => None,
+    })
+}
+
+#[cfg(not(windows))]
+pub fn detect_foreground_aaa_game() -> Option<&'static str> {
+    None
+}
+
+#[cfg(windows)]
+pub fn apply_process_priority(priority_class: u32) -> bool {
+    unsafe { win32_hw::SetPriorityClass(win32_hw::GetCurrentProcess(), priority_class) != 0 }
+}
+
+#[cfg(not(windows))]
+pub fn apply_process_priority(_priority_class: u32) -> bool {
+    true
+}
+
+#[cfg(windows)]
+fn normalize_win_exe_cmp(p: &Path) -> String {
+    let raw = p.to_string_lossy();
+    raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_ascii_lowercase()
+}
+
+/// Terminates hung non-self processes whose image path matches `target_exe` so atomic `.exe` replacement can proceed.
+#[cfg(windows)]
+pub fn terminate_hung_exe_instances(target_exe: &Path) -> usize {
+    let tgt_raw = normalize_win_exe_cmp(target_exe);
+    let tgt_canon = std::fs::canonicalize(target_exe)
+        .map(|c| normalize_win_exe_cmp(&c))
+        .unwrap_or_else(|_| tgt_raw.clone());
+    if tgt_raw.is_empty() {
+        return 0;
+    }
+    let snap = unsafe { win32_hw::CreateToolhelp32Snapshot(0x0000_0002, 0) };
+    if snap.is_null() || snap == (-1isize as win32_hw::HANDLE) {
+        return 0;
+    }
+    let self_pid = unsafe { win32_hw::GetCurrentProcessId() };
+    let mut entry = win32_hw::ProcessEntry32W {
+        dw_size: std::mem::size_of::<win32_hw::ProcessEntry32W>() as u32,
+        cnt_usage: 0,
+        th32_process_id: 0,
+        th32_default_heap_id: 0,
+        th32_module_id: 0,
+        cnt_threads: 0,
+        th32_parent_process_id: 0,
+        pc_pri_class_base: 0,
+        dw_flags: 0,
+        sz_exe_file: [0u16; 260],
+    };
+    let mut killed = 0usize;
+    let access = 0x0001u32 | 0x1000u32 | 0x0010_0000u32; // PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE
+    let mut ok = unsafe { win32_hw::Process32FirstW(snap, &mut entry) != 0 };
+    while ok {
+        let pid = entry.th32_process_id;
+        if pid != 0 && pid != self_pid {
+            let hp = unsafe { win32_hw::OpenProcess(access, 0, pid) };
+            if !hp.is_null() {
+                let mut buf = [0u16; 1024];
+                let mut len = buf.len() as u32;
+                let got = unsafe { win32_hw::QueryFullProcessImageNameW(hp, 0, buf.as_mut_ptr(), &mut len) };
+                if got != 0 && len > 0 {
+                    let img = String::from_utf16_lossy(&buf[..len as usize]);
+                    let img_norm = img.strip_prefix(r"\\?\").unwrap_or(&img).to_ascii_lowercase();
+                    if img_norm == tgt_raw || img_norm == tgt_canon {
+                        if unsafe { win32_hw::TerminateProcess(hp, 0) } != 0 {
+                            unsafe {
+                                let _ = win32_hw::WaitForSingleObject(hp, 2000);
+                            }
+                            killed += 1;
+                        }
+                    }
+                }
+                unsafe {
+                    let _ = win32_hw::CloseHandle(hp);
+                }
+            }
+        }
+        entry.dw_size = std::mem::size_of::<win32_hw::ProcessEntry32W>() as u32;
+        ok = unsafe { win32_hw::Process32NextW(snap, &mut entry) != 0 };
+    }
+    unsafe {
+        let _ = win32_hw::CloseHandle(snap);
+    }
+    killed
+}
+
+#[cfg(not(windows))]
+pub fn terminate_hung_exe_instances(_target_exe: &Path) -> usize {
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{detect_cpu_topology, probe_gpu_hardware, probe_hardware};
+
+    #[test]
+    fn hw_topology_and_gpu_probe_are_safe() {
+        let topo = detect_cpu_topology();
+        assert!(topo.physical_cores >= 1);
+        assert!(topo.p_core_threads >= 1 || topo.e_core_threads >= 1);
+        let gpu = probe_gpu_hardware();
+        assert!(!gpu.nvidia_state.is_empty());
+        let hw = probe_hardware(75, 45);
+        assert!(hw.logical_cpus >= 1);
+    }
+}

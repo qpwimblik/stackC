@@ -1,0 +1,59 @@
+[package]
+name = "stackc-games"
+version = "1.0.0"
+edition = "2021"
+
+[lib]
+name = "stackc_games"
+path = "src/lib.rs"
+
+[dependencies]
+stackc = { path = "../.." }
+
+[[bin]]
+name = "bark_manor"
+path = "src/bin/bark_manor.rs"
+
+[[bin]]
+name = "cafe_natter_3d"
+path = "src/bin/cafe_natter_3d.rs"
+
+[[bin]]
+name = "clover_glen"
+path = "src/bin/clover_glen.rs"
+
+[[bin]]
+name = "glome_hyperfocal_3d"
+path = "src/bin/glome_hyperfocal_3d.rs"
+
+[[bin]]
+name = "hyperfocal_head_teapot_studio"
+path = "src/bin/hyperfocal_head_teapot_studio.rs"
+
+[[bin]]
+name = "hyperfocal_play_3d"
+path = "src/bin/hyperfocal_play_3d.rs"
+
+[[bin]]
+name = "lady_dancing"
+path = "src/bin/lady_dancing.rs"
+
+[[bin]]
+name = "real_garden"
+path = "src/bin/real_garden.rs"
+
+[[bin]]
+name = "solis_drift"
+path = "src/bin/solis_drift.rs"
+
+[[bin]]
+name = "tracer_2035"
+path = "src/bin/tracer_2035.rs"
+
+[[bin]]
+name = "tracer_2036"
+path = "src/bin/tracer_2036.rs"
+
+[[bin]]
+name = "whisker_isle"
+path = "src/bin/whisker_isle.rs"

@@ -1,0 +1,52 @@
+# Rust & compiled artifacts
+/target/
+*.exe
+*.pdb
+*.msi
+*.cab
+*.dll
+*.lib
+*.exp
+*.obj
+*.o
+*.rlib
+*.profraw
+*.profdata
+
+# Android Gradle outputs & signing keys
+hyperdroid_app/.gradle/
+hyperdroid_app/build/
+hyperdroid_app/app/build/
+hyperdroid_app/local.properties
+*.apk
+*.aab
+*.keystore
+*.jks
+
+# Backups, temp, logs, media & binary runtime states
+*.bak
+*.tmp
+*.log
+*.bmp
+*.mp4
+*.wav
+*.flac
+*.bin
+pnt_bnk_noisy_key.dat
+pnt_bnk_sample*.txt
+
+# Private / personal scratch logs
+conversation_transcript.txt
+correspondence.txt
+
+# Oversized non-build merch SVG (>50 MB)
+apps/hyperwin_sniffnet/resources/logos/merch/merch-inkscape.svg
+
+# OS / IDE / Python noise
+.DS_Store
+Thumbs.db
+desktop.ini
+__pycache__/
+*.pyc
+.vscode/
+.idea/

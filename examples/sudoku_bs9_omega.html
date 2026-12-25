@@ -1,0 +1,1540 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SUDOKU BS9-OMEGA — Hard-Puzzle Turbo Solver</title>
+  <style>
+    :root {
+      --bg: #070917;
+      --panel: #0c1226;
+      --panel-2: #121a34;
+      --border: #233058;
+      --border-hi: #4ef0ae;
+      --text: #eef5ff;
+      --muted: #93a7cb;
+      --emerald: #4ef0ae;
+      --cyan: #5ad4ff;
+      --amber: #f7b94b;
+      --rose: #f5697d;
+      --violet: #c08cfc;
+      --cell-a: #12162d;
+      --cell-b: #181f3c;
+      --cell-peer: #1d284b;
+      --cell-same: #1f3c5c;
+      --cell-sel: #1c5556;
+    }
+
+    * { box-sizing: border-box; }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      min-height: 100%;
+      background:
+        radial-gradient(1100px 640px at 14% 12%, rgba(78, 240, 174, 0.12), transparent 62%),
+        radial-gradient(920px 580px at 88% 85%, rgba(192, 140, 252, 0.11), transparent 60%),
+        var(--bg);
+      color: var(--text);
+      font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .topbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 14px 24px;
+      background: rgba(10, 13, 30, 0.92);
+      border-bottom: 1px solid var(--border);
+      backdrop-filter: blur(8px);
+    }
+
+    .brand { display: flex; flex-direction: column; gap: 2px; }
+    .brand-title { font-size: 18px; font-weight: 800; letter-spacing: 0.04em; color: #f2f9ff; }
+    .brand-sub { font-size: 12px; color: var(--muted); letter-spacing: 0.02em; }
+
+    .status-badge {
+      padding: 7px 14px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: 0.05em;
+      text-transform: uppercase;
+      border: 1px solid rgba(78, 240, 174, 0.45);
+      background: rgba(78, 240, 174, 0.12);
+      color: var(--emerald);
+      transition: all 0.15s ease;
+    }
+    .status-badge.editing {
+      border-color: rgba(90, 212, 255, 0.45);
+      background: rgba(90, 212, 255, 0.12);
+      color: var(--cyan);
+    }
+    .status-badge.error {
+      border-color: rgba(245, 105, 125, 0.55);
+      background: rgba(245, 105, 125, 0.14);
+      color: var(--rose);
+    }
+
+    .layout {
+      max-width: 1340px;
+      margin: 0 auto;
+      padding: 20px 24px 28px;
+      display: grid;
+      grid-template-columns: minmax(320px, 540px) 1fr;
+      gap: 24px;
+      align-items: start;
+    }
+    @media (max-width: 980px) { .layout { grid-template-columns: 1fr; } }
+
+    .board-column { display: flex; flex-direction: column; gap: 12px; }
+
+    .board-frame {
+      position: relative;
+      padding: 8px;
+      border-radius: 14px;
+      background: linear-gradient(155deg, rgba(78, 240, 174, 0.24), rgba(14, 18, 40, 0.96));
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.48), inset 0 0 0 1px rgba(78, 240, 174, 0.28);
+    }
+
+    .sudoku-grid {
+      display: grid;
+      grid-template-columns: repeat(9, 1fr);
+      aspect-ratio: 1 / 1;
+      width: 100%;
+      background: #0a0f22;
+      border: 2.5px solid var(--border-hi);
+      border-radius: 8px;
+      overflow: hidden;
+      user-select: none;
+    }
+
+    .cell {
+      position: relative;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      aspect-ratio: 1 / 1;
+      border-right: 1px solid rgba(120, 150, 215, 0.22);
+      border-bottom: 1px solid rgba(120, 150, 215, 0.22);
+      font-size: clamp(20px, 3vw, 29px);
+      font-weight: 700;
+      cursor: pointer;
+      outline: none;
+      transition: background-color 0.08s ease, box-shadow 0.08s ease;
+    }
+
+    .cell.box-alt-0 { background: var(--cell-a); }
+    .cell.box-alt-1 { background: var(--cell-b); }
+    .cell.peer { background: var(--cell-peer); }
+    .cell.same-val { background: var(--cell-same); }
+    .cell.selected {
+      background: var(--cell-sel);
+      box-shadow: inset 0 0 0 2.5px var(--emerald);
+      z-index: 2;
+    }
+
+    .cell.bx-right { border-right: 2.5px solid var(--border-hi); }
+    .cell.bx-bottom { border-bottom: 2.5px solid var(--border-hi); }
+    .cell.edge-right { border-right: none; }
+    .cell.edge-bottom { border-bottom: none; }
+    .cell.clue { color: #ffffff; }
+    .cell.solved { color: var(--emerald); }
+    .cell.conflict {
+      color: var(--rose);
+      box-shadow: inset 0 0 0 2px rgba(245, 105, 125, 0.85);
+      background: rgba(120, 22, 42, 0.44);
+    }
+
+    .clue-string-bar { display: flex; gap: 8px; align-items: center; }
+    .clue-input {
+      flex: 1;
+      min-width: 0;
+      padding: 9px 11px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--panel);
+      color: #d6e7ff;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      outline: none;
+    }
+    .clue-input:focus { border-color: var(--emerald); box-shadow: 0 0 0 2px rgba(78, 240, 174, 0.16); }
+
+    .speedup-wrap {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .speedup-meta { display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); }
+    .speedup-track {
+      height: 10px;
+      border-radius: 999px;
+      background: #090d1b;
+      border: 1px solid rgba(78, 240, 174, 0.25);
+      overflow: hidden;
+    }
+    .speedup-fill {
+      height: 100%;
+      width: 50%;
+      border-radius: 999px;
+      background: linear-gradient(90deg, #4ef0ae, #f7b94b);
+      transition: width 0.25s ease;
+    }
+
+    .hint-line { font-size: 12px; color: var(--muted); line-height: 1.45; }
+    .panel-column { display: flex; flex-direction: column; gap: 14px; }
+
+    .cards-row {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px;
+    }
+    @media (max-width: 600px) { .cards-row { grid-template-columns: 1fr; } }
+
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px 14px;
+      box-shadow: 0 8px 20px rgba(0, 0, 0, 0.24);
+    }
+    .card.full { grid-column: 1 / -1; }
+    .card-label {
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--muted);
+      margin-bottom: 4px;
+    }
+    .card-val { font-size: 17px; font-weight: 800; font-variant-numeric: tabular-nums; color: var(--text); }
+    .card-val.emerald { color: var(--emerald); }
+    .card-val.cyan { color: var(--cyan); font-size: 15px; }
+    .card-val.amber { color: var(--amber); font-size: 13.5px; }
+
+    .actions-row {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 10px;
+    }
+    @media (max-width: 680px) { .actions-row { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+
+    .clip-row { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+
+    button {
+      font-family: inherit;
+      cursor: pointer;
+      border-radius: 9px;
+      font-weight: 700;
+      font-size: 13px;
+      letter-spacing: 0.02em;
+      padding: 11px 12px;
+      border: 1px solid var(--border);
+      background: var(--panel-2);
+      color: var(--text);
+      transition: transform 0.06s ease, border-color 0.12s ease, background-color 0.12s ease;
+    }
+    button:hover { border-color: var(--emerald); background: #18274a; }
+    button:active { transform: translateY(1px); }
+
+    button.btn-solve {
+      background: linear-gradient(135deg, rgba(78, 240, 174, 0.28), rgba(20, 118, 92, 0.36));
+      border-color: rgba(78, 240, 174, 0.65);
+      color: #dcfff2;
+    }
+    button.btn-bench { background: rgba(90, 212, 255, 0.14); border-color: rgba(90, 212, 255, 0.5); color: #dff5ff; }
+    button.btn-all { background: rgba(192, 140, 252, 0.14); border-color: rgba(192, 140, 252, 0.5); color: #f3e8ff; }
+    button.btn-clear { background: rgba(245, 105, 125, 0.14); border-color: rgba(245, 105, 125, 0.5); color: #ffe3e8; }
+
+    .section-title {
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.07em;
+      text-transform: uppercase;
+      color: var(--emerald);
+      margin-bottom: 8px;
+    }
+
+    .keypad { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px; }
+    .keypad button { padding: 10px 6px; font-size: 15px; border-color: rgba(90, 212, 255, 0.32); }
+    .keypad button.clr-key { font-size: 13px; color: var(--rose); border-color: rgba(245, 105, 125, 0.42); }
+
+    .presets { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+    @media (max-width: 680px) { .presets { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    .presets button { padding: 10px 6px; font-size: 11.5px; border-color: rgba(247, 185, 75, 0.38); color: #ffe8bd; }
+    .presets button.active {
+      background: rgba(247, 185, 75, 0.22);
+      border-color: var(--amber);
+      color: #fff6e0;
+      box-shadow: 0 0 12px rgba(247, 185, 75, 0.2);
+    }
+
+    .status-log {
+      background: #090f20;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 11px 14px;
+      font-size: 13px;
+      color: var(--emerald);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      min-height: 42px;
+      display: flex;
+      align-items: center;
+    }
+    .status-log.error { color: var(--rose); border-color: rgba(245, 105, 125, 0.5); }
+
+    .bench-table { width: 100%; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; }
+    .bench-table th, .bench-table td { text-align: left; padding: 6px 8px; border-bottom: 1px solid rgba(35, 48, 88, 0.72); }
+    .bench-table th { color: var(--muted); font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.05em; }
+    .bench-table tr:last-child td { border-bottom: none; }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-title">SUDOKU BS9-OMEGA [512-LUT MORTON3 + STRONG-LINK + WDEG + BILOCAL]</div>
+      <div class="brand-sub">Hard-Puzzle Turbo Solver · Live 3-Engine Race vs. BS9-HYPER v1 &amp; Baseline MRV</div>
+    </div>
+    <div id="statusBadge" class="status-badge editing">READY</div>
+  </header>
+
+  <main class="layout">
+    <section class="board-column">
+      <div class="board-frame">
+        <div id="sudokuGrid" class="sudoku-grid" role="grid" aria-label="9 by 9 Sudoku board"></div>
+      </div>
+
+      <div class="clue-string-bar">
+        <input id="clueStringInput" class="clue-input" type="text" spellcheck="false" autocomplete="off"
+               aria-label="81-character Sudoku clue string"
+               placeholder="Enter or paste 81 clues (1-9, 0 or . for empty)" />
+        <button id="btnLoadString" type="button">LOAD</button>
+      </div>
+
+      <div class="speedup-wrap">
+        <div class="speedup-meta">
+          <span>OMEGA Speedup vs. BS9-HYPER v1 / Baseline MRV</span>
+          <strong id="speedupLabel" style="color: var(--emerald);">--</strong>
+        </div>
+        <div class="speedup-track">
+          <div id="speedupFill" class="speedup-fill"></div>
+        </div>
+      </div>
+
+      <div class="hint-line">
+        Click any cell + type <code>1..9</code> (<code>0</code> / <code>.</code> / <code>Backspace</code> to clear) ·
+        Arrow keys: move · <code>Enter</code>: Solve · <code>Ctrl+V</code>: paste 81-char grid
+      </div>
+    </section>
+
+    <section class="panel-column">
+      <div class="cards-row">
+        <div class="card">
+          <div class="card-label">BS9-OMEGA Solve Time</div>
+          <div id="cardOmegaTime" class="card-val emerald">--</div>
+        </div>
+        <div class="card">
+          <div class="card-label">Race: vs BS9-v1 &amp; Base MRV</div>
+          <div id="cardRaceComp" class="card-val cyan">--</div>
+        </div>
+        <div class="card full">
+          <div class="card-label">Search &amp; Conflict Telemetry</div>
+          <div id="cardTelemetry" class="card-val amber">--</div>
+        </div>
+      </div>
+
+      <div class="actions-row">
+        <button id="btnSolve" class="btn-solve" type="button">SOLVE OMEGA</button>
+        <button id="btnBench" class="btn-bench" type="button">RACE x500</button>
+        <button id="btnBenchAll" class="btn-all" type="button">RACE ALL 8</button>
+        <button id="btnClear" class="btn-clear" type="button">CLEAR BOARD</button>
+      </div>
+
+      <div class="clip-row">
+        <button id="btnPasteClip" type="button" style="border-color: rgba(192,140,252,0.45); color: #ecd8ff;">PASTE CLUES (Ctrl+V)</button>
+        <button id="btnCopySol" type="button" style="border-color: rgba(78,240,174,0.45); color: #d5ffef;">COPY SOLUTION</button>
+        <button id="btnCopyClues" type="button" style="border-color: rgba(90,212,255,0.45); color: #d7f3ff;">COPY CLUES</button>
+      </div>
+
+      <div class="card">
+        <div class="section-title">Input Keypad (Click cell &rarr; click digit or type 1..9)</div>
+        <div id="keypad" class="keypad"></div>
+      </div>
+
+      <div class="card">
+        <div class="section-title">Hard Puzzle Presets (Click to load)</div>
+        <div id="presets" class="presets"></div>
+      </div>
+
+      <div id="statusLog" class="status-log">Ready.</div>
+
+      <div class="card">
+        <div class="section-title">8-Puzzle Head-to-Head Verification (OMEGA vs BS9-v1 vs Baseline)</div>
+        <table class="bench-table">
+          <thead>
+            <tr>
+              <th>Preset</th>
+              <th>OMEGA</th>
+              <th>BS9-v1</th>
+              <th>Base MRV</th>
+              <th>vs v1 / Base</th>
+              <th>Guesses (O / v1 / Base)</th>
+            </tr>
+          </thead>
+          <tbody id="benchBody">
+            <tr><td colspan="6" style="color: var(--muted);">Click RACE ALL 8 to run full suite.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    "use strict";
+
+    // -------------------------------------------------------------------------
+    // 1. Canonical 8-Puzzle Suite & Strict 27-House Validator
+    // -------------------------------------------------------------------------
+    const PRESETS = [
+      { name: "CLASSIC EASY",    clues: "530070000600195000098000060800060003400803001700020006060000280000419005000080079" },
+      { name: "17-CLUE MINIMAL", clues: "000000010400000000020000000000050407008000300001090000300400200050100000000806000" },
+      { name: "AI ESCARGOT",     clues: "100007090030020008009600500005300900010080002600004000300000010040000007007000300" },
+      { name: "WORLD'S HARDEST", clues: "800000000003600000070090200050007000000045700000100030001000068008500010090000400" },
+      { name: "PLATINUM BLONDE", clues: "000000012000000003002300400001800005060070800000009000008500000900040500470006000" },
+      { name: "GOLDEN NUGGET",   clues: "000000039000001005003050800008090006070002000100400000009080050020000600400700000" },
+      { name: "EASTER MONSTER",  clues: "100000002090400050006000700050903000000070000000850040700000600030009080002000001" },
+      { name: "INKALA 2010",     clues: "005300000800000020070010500400005300010070006003200080060500009004000030000009700" },
+    ];
+
+    function parseClues(raw, out = new Uint8Array(81)) {
+      out.fill(0);
+      let idx = 0;
+      for (let i = 0; i < raw.length && idx < 81; i++) {
+        const ch = raw.charCodeAt(i);
+        if (ch >= 49 && ch <= 57) out[idx++] = ch - 48;
+        else if (ch === 48 || ch === 46 || ch === 95) out[idx++] = 0;
+      }
+      return out;
+    }
+
+    function gridToStr(grid) {
+      let s = "";
+      for (let i = 0; i < 81; i++) s += String(grid[i] | 0);
+      return s;
+    }
+
+    function validateSudokuSolution(clues, sol) {
+      if (!clues || !sol || clues.length !== 81 || sol.length !== 81) return false;
+      for (let i = 0; i < 81; i++) {
+        const v = sol[i] | 0;
+        if (v < 1 || v > 9) return false;
+        const cl = clues[i] | 0;
+        if (cl !== 0 && cl !== v) return false;
+      }
+      const rm = new Int32Array(9), cm = new Int32Array(9), bm = new Int32Array(9);
+      for (let r = 0; r < 9; r++) {
+        const rb = r * 9, br = (r / 3) | 0;
+        for (let c = 0; c < 9; c++) {
+          const bit = 1 << ((sol[rb + c] | 0) - 1);
+          rm[r] |= bit; cm[c] |= bit; bm[br * 3 + ((c / 3) | 0)] |= bit;
+        }
+      }
+      for (let k = 0; k < 9; k++) if (rm[k] !== 511 || cm[k] !== 511 || bm[k] !== 511) return false;
+      return true;
+    }
+
+    function findClueConflicts(clues) {
+      const conf = new Uint8Array(81);
+      for (let i = 0; i < 81; i++) {
+        const vi = clues[i];
+        if (!vi) continue;
+        const ri = (i / 9) | 0, ci = i - ri * 9, bi = ((ri / 3) | 0) * 3 + ((ci / 3) | 0);
+        for (let j = i + 1; j < 81; j++) {
+          if (clues[j] !== vi) continue;
+          const rj = (j / 9) | 0, cj = j - rj * 9, bj = ((rj / 3) | 0) * 3 + ((cj / 3) | 0);
+          if (ri === rj || ci === cj || bi === bj) { conf[i] = 1; conf[j] = 1; }
+        }
+      }
+      return conf;
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. Bit Helpers + 27-Bit Bitboard LUTs + 512-Entry Box-Line LUTs
+    // -------------------------------------------------------------------------
+    const ALL27 = 134217727;
+    const TRI0 = 19173961; // 0o111111111
+
+    function popcnt32(x) {
+      x = x - ((x >>> 1) & 0x55555555);
+      x = (x & 0x33333333) + ((x >>> 2) & 0x33333333);
+      x = (x + (x >>> 4)) & 0x0f0f0f0f;
+      return Math.imul(x, 0x01010101) >>> 24;
+    }
+    function ctz32(x) { return 31 - Math.clz32(x & -x); }
+
+    function occ9Of(mb) {
+      let x = (mb | (mb >>> 1) | (mb >>> 2)) & TRI0;
+      x = (x | (x >>> 2)) & 0x030c30c3;
+      x = (x | (x >>> 4)) & 0x0300f00f;
+      x = (x | (x >>> 8)) & 0x030000ff;
+      return (x | (x >>> 16)) & 0x3ff;
+    }
+
+    const ROW_MASK = new Int32Array([511, 511 << 9, 511 << 18]);
+    const BOX_MASK = new Int32Array([1838599, 14708792, 117670336]);
+    const HOUSE_MASK = new Int32Array([511, 511 << 9, 511 << 18, 1838599, 14708792, 117670336]);
+    const COL_MASK = new Int32Array(9);
+    for (let c = 0; c < 9; c++) COL_MASK[c] = 262657 << c;
+
+    const PEER_SAME = new Int32Array(27);
+    const PEER_SAME_INC = new Int32Array(27);
+    const PEER_OTHER = new Int32Array(27);
+    const P_COL = new Int32Array(27);
+    for (let p = 0; p < 27; p++) {
+      const lr = (p / 9) | 0, lc = p - lr * 9, lbx = (lc / 3) | 0;
+      const union = ROW_MASK[lr] | BOX_MASK[lbx];
+      PEER_SAME[p] = union ^ ALL27;
+      PEER_SAME_INC[p] = union ^ (1 << p);
+      PEER_OTHER[p] = COL_MASK[lc] ^ ALL27;
+      P_COL[p] = lc;
+    }
+
+    const BL_KEEP9 = new Int32Array(512);
+    const BL_KEEP27 = new Int32Array(512);
+    const BL_SING27 = new Int32Array(512);
+    for (let occ = 0; occ < 512; occ++) {
+      let m = occ, ok = true;
+      for (let pass = 0; pass < 4; pass++) {
+        const prev = m;
+        for (let r = 0; r < 3; r++) {
+          const rm = (m >>> (r * 3)) & 7;
+          if (rm === 0) { ok = false; break; }
+          if ((rm & (rm - 1)) === 0) {
+            const c = ctz32(rm);
+            for (let r2 = 0; r2 < 3; r2++) if (r2 !== r) m &= ~(1 << (r2 * 3 + c));
+          }
+        }
+        if (!ok) break;
+        for (let c = 0; c < 3; c++) {
+          const cm = ((m >>> c) & 1) | (((m >>> (3 + c)) & 1) << 1) | (((m >>> (6 + c)) & 1) << 2);
+          if (cm === 0) { ok = false; break; }
+          if ((cm & (cm - 1)) === 0) {
+            const r = ctz32(cm);
+            for (let c2 = 0; c2 < 3; c2++) if (c2 !== c) m &= ~(1 << (r * 3 + c2));
+          }
+        }
+        if (!ok || m === prev) break;
+      }
+      if (ok) {
+        BL_KEEP9[occ] = m;
+        let k27 = 0, s27 = 0;
+        for (let r = 0; r < 3; r++) {
+          const rm = (m >>> (r * 3)) & 7;
+          const rSing = (rm & (rm - 1)) === 0;
+          for (let c = 0; c < 3; c++) {
+            if ((m >>> (r * 3 + c)) & 1) {
+              const tri = 7 << (r * 9 + c * 3);
+              k27 |= tri;
+              const cm = ((m >>> c) & 1) | (((m >>> (3 + c)) & 1) << 1) | (((m >>> (6 + c)) & 1) << 2);
+              if (rSing || (cm & (cm - 1)) === 0) s27 |= tri;
+            }
+          }
+        }
+        BL_KEEP27[occ] = k27;
+        BL_SING27[occ] = s27;
+      }
+    }
+
+    // Preallocated solver buffers
+    const omCur = new Int32Array(32);
+    const omStk = new Int32Array(84 * 32);
+    const omWCell = new Int32Array(81);
+    const omWDig = new Int32Array(9);
+    const omBv = new Int32Array(3);
+
+    const v1Cur = new Int32Array(32);
+    const v1Stk = new Int32Array(84 * 32);
+
+    const baseCur = new Int32Array(110);
+    const baseStk = new Int32Array(84 * 110);
+
+    // -------------------------------------------------------------------------
+    // 3. BS9-OMEGA Engine
+    // -------------------------------------------------------------------------
+    function omegaAssign(cur, b, p, d, dirty) {
+      const bit = 1 << p, idx = d * 3 + b, cm = cur[idx];
+      if ((cm & bit) === 0) return false;
+      const ab = cur[27 + b];
+      if ((ab & bit) !== 0) return true;
+      cur[27 + b] = ab | bit;
+
+      const nm = (cm & PEER_SAME[p]) | bit;
+      if (nm !== cm) {
+        cur[idx] = nm;
+        dirty[0] |= 1 << idx; dirty[1] |= 1 << b; dirty[2] |= 1 << d;
+      }
+      const omask = PEER_OTHER[p], bd = d * 3;
+      for (let bo = 0; bo < 3; bo++) {
+        if (bo !== b) {
+          const oidx = bd + bo, om = cur[oidx], om2 = om & omask;
+          if (om2 !== om) {
+            cur[oidx] = om2;
+            dirty[0] |= 1 << oidx; dirty[1] |= 1 << bo; dirty[2] |= 1 << d;
+          }
+        }
+      }
+      for (let d2 = 0; d2 < 9; d2++) {
+        if (d2 !== d) {
+          const didx = d2 * 3 + b, dm = cur[didx];
+          if ((dm & bit) !== 0) {
+            cur[didx] = dm ^ bit;
+            dirty[0] |= 1 << didx; dirty[1] |= 1 << b; dirty[2] |= 1 << d2;
+          }
+        }
+      }
+      return true;
+    }
+
+    function omegaPropagate(cur, dirty, stats, fail) {
+      fail[0] = -1; fail[1] = -1; fail[2] = 0;
+      let iter = 0;
+      while (iter++ < 512 && (dirty[0] !== 0 || dirty[1] !== 0 || dirty[2] !== 0)) {
+        while (dirty[1] !== 0) {
+          const b = ctz32(dirty[1]);
+          dirty[1] ^= 1 << b;
+          let s1 = 0, s2 = 0;
+          for (let d = 0; d < 9; d++) {
+            const m = cur[d * 3 + b];
+            s2 |= s1 & m; s1 |= m;
+          }
+          if (s1 !== ALL27) {
+            fail[0] = b; fail[1] = -1; fail[2] = s1 ^ ALL27;
+            return false;
+          }
+          let ns = s1 & (s2 ^ ALL27) & (cur[27 + b] ^ ALL27);
+          while (ns !== 0) {
+            const p = ctz32(ns), pbit = 1 << p;
+            ns ^= pbit;
+            let fd = -1;
+            for (let d = 0; d < 9; d++) if ((cur[d * 3 + b] & pbit) !== 0) { fd = d; break; }
+            if (fd < 0 || !omegaAssign(cur, b, p, fd, dirty)) {
+              fail[0] = b; fail[1] = fd; fail[2] = pbit;
+              return false;
+            }
+          }
+        }
+
+        if (dirty[0] !== 0) {
+          let w = dirty[0];
+          dirty[0] = 0;
+          while (w !== 0) {
+            const db = ctz32(w);
+            w ^= 1 << db;
+            const d = (db / 3) | 0, b = db - d * 3;
+            let mb = cur[db];
+            const ab = cur[27 + b];
+            if ((mb & (ab ^ ALL27)) === 0) {
+              if (popcnt32(mb) !== 3) { fail[0] = b; fail[1] = d; return false; }
+            } else {
+              let occ = occ9Of(mb);
+              const keep = BL_KEEP27[occ];
+              if (keep === 0) { fail[0] = b; fail[1] = d; return false; }
+              const nmb = mb & keep;
+              if (nmb !== mb) {
+                cur[db] = nmb; mb = nmb;
+                dirty[1] |= 1 << b; dirty[2] |= 1 << d; stats.blr++;
+                occ = occ9Of(mb);
+                if (BL_KEEP27[occ] === 0) { fail[0] = b; fail[1] = d; return false; }
+              }
+              const sm = mb & BL_SING27[occ];
+              if (sm !== 0) {
+                const t0 = sm & TRI0, t1 = (sm >>> 1) & TRI0, t2 = (sm >>> 2) & TRI0;
+                const one = (t0 ^ t1 ^ t2) & ((t0 & t1 & t2) ^ TRI0);
+                let hs = sm & (one | (one << 1) | (one << 2)) & (ab ^ ALL27);
+                while (hs !== 0) {
+                  const p = ctz32(hs);
+                  hs ^= 1 << p;
+                  if (!omegaAssign(cur, b, p, d, dirty)) {
+                    fail[0] = b; fail[1] = d; fail[2] = 1 << p;
+                    return false;
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        if (dirty[0] === 0 && dirty[1] === 0 && dirty[2] !== 0) {
+          let wd = dirty[2];
+          dirty[2] = 0;
+          while (wd !== 0) {
+            const d = ctz32(wd);
+            wd ^= 1 << d;
+            const bd = d * 3;
+            const m0 = cur[bd], m1 = cur[bd + 1], m2 = cur[bd + 2];
+            const r0a = m0 & 511, r0b = (m0 >>> 9) & 511, r0c = (m0 >>> 18) & 511;
+            const or0 = r0a | r0b | r0c, dp0 = (r0a & r0b) | ((r0a | r0b) & r0c);
+            const r1a = m1 & 511, r1b = (m1 >>> 9) & 511, r1c = (m1 >>> 18) & 511;
+            const or1 = r1a | r1b | r1c, dp1 = (r1a & r1b) | ((r1a | r1b) & r1c);
+            const r2a = m2 & 511, r2b = (m2 >>> 9) & 511, r2c = (m2 >>> 18) & 511;
+            const or2 = r2a | r2b | r2c, dp2 = (r2a & r2b) | ((r2a | r2b) & r2c);
+            const cor = or0 | or1 | or2;
+            if (cor !== 511) { fail[1] = d; return false; }
+
+            for (let st = 0; st < 3; st++) {
+              const sh = st * 3;
+              const occv = ((or0 >>> sh) & 7) | (((or1 >>> sh) & 7) << 3) | (((or2 >>> sh) & 7) << 6);
+              const kv = BL_KEEP9[occv];
+              if (kv === 0) { fail[1] = d; return false; }
+              if (kv !== occv) {
+                const diff = occv ^ kv;
+                for (let b = 0; b < 3; b++) {
+                  const dm = (diff >>> (b * 3)) & 7;
+                  if (dm !== 0) {
+                    let cm = 0;
+                    if (dm & 1) cm |= COL_MASK[sh];
+                    if (dm & 2) cm |= COL_MASK[sh + 1];
+                    if (dm & 4) cm |= COL_MASK[sh + 2];
+                    const oidx = bd + b, omb = cur[oidx], nmb = omb & (cm ^ ALL27);
+                    if (nmb !== omb) {
+                      cur[oidx] = nmb;
+                      dirty[0] |= 1 << oidx; dirty[1] |= 1 << b; dirty[2] |= 1 << d;
+                      stats.blr++;
+                    }
+                  }
+                }
+              }
+            }
+
+            const cdup = dp0 | dp1 | dp2 | (or0 & or1) | ((or0 | or1) & or2);
+            let cs = cor & (cdup ^ 511);
+            while (cs !== 0) {
+              const c = ctz32(cs);
+              cs ^= 1 << c;
+              const cmk = COL_MASK[c];
+              let tb = 2, tp = 0;
+              const c0 = cur[bd] & cmk;
+              if (c0 !== 0) { tb = 0; tp = ctz32(c0); }
+              else {
+                const c1 = cur[bd + 1] & cmk;
+                if (c1 !== 0) { tb = 1; tp = ctz32(c1); }
+                else tp = ctz32(cur[bd + 2] & cmk);
+              }
+              if ((cur[27 + tb] & (1 << tp)) === 0) {
+                if (!omegaAssign(cur, tb, tp, d, dirty)) {
+                  fail[0] = tb; fail[1] = d; fail[2] = 1 << tp;
+                  return false;
+                }
+              }
+            }
+          }
+        }
+      }
+      return true;
+    }
+
+    function omegaFanout(cur, bv, b, p, d, out) {
+      const pm = PEER_SAME_INC[p], cm = COL_MASK[P_COL[p]], bd = d * 3;
+      const tsame = cur[bd + b] & pm;
+      let k = popcnt32(tsame & bv[b]);
+      let e = popcnt32(tsame);
+      for (let bo = 0; bo < 3; bo++) {
+        if (bo !== b) {
+          const to = cur[bd + bo] & cm;
+          k += popcnt32(to & bv[bo]);
+          e += popcnt32(to);
+        }
+      }
+      out[0] = k; out[1] = e;
+    }
+
+    function solveBs9Omega(clues, outSol = new Uint8Array(81)) {
+      const cur = omCur, stk = omStk, wCell = omWCell, wDig = omWDig, bv = omBv;
+      cur.fill(ALL27, 0, 27); cur.fill(0, 27, 32);
+      wCell.fill(0); wDig.fill(0);
+      const dirty = [0, 0, 0], fail = [-1, -1, 0], f1 = [0, 0], f2 = [0, 0];
+      const stats = { blr: 0, wdeg: 0 };
+      let guesses = 0;
+
+      for (let cell = 0; cell < 81; cell++) {
+        const cv = clues[cell] | 0;
+        if (cv >= 1 && cv <= 9) {
+          const b = cell >= 54 ? 2 : cell >= 27 ? 1 : 0;
+          if (!omegaAssign(cur, b, cell - b * 27, cv - 1, dirty)) {
+            outSol.fill(0);
+            return { solved: false, sol: outSol, guesses, blr: 0, wdeg: 0 };
+          }
+        }
+      }
+
+      let sp = 0, needProp = true, solved = false, guard = 0;
+      while (guard++ < 200000) {
+        let ok = true;
+        if (needProp) {
+          ok = omegaPropagate(cur, dirty, stats, fail);
+          if (!ok) {
+            stats.wdeg++;
+            if (fail[1] >= 0) wDig[fail[1]] += 2;
+            if (fail[0] >= 0 && fail[2] !== 0) wCell[fail[0] * 27 + ctz32(fail[2])] += 4;
+          }
+        }
+
+        if (ok) {
+          if (cur[27] === ALL27 && cur[28] === ALL27 && cur[29] === ALL27) { solved = true; break; }
+
+          for (let b = 0; b < 3; b++) {
+            const unass = cur[27 + b] ^ ALL27;
+            if (unass === 0) bv[b] = 0;
+            else {
+              let s1 = 0, s2 = 0, s3 = 0;
+              for (let d = 0; d < 9; d++) {
+                const m = cur[d * 3 + b];
+                s3 |= s2 & m; s2 |= s1 & m; s1 |= m;
+              }
+              bv[b] = s2 & (s3 ^ ALL27) & unass;
+            }
+          }
+
+          let bestType = 0, bestA = -1, bestB = -1, bestD1 = 0, bestD2 = 0, bestCnt = 10, bestScore = -1;
+
+          for (let b = 0; b < 3; b++) {
+            let scan = bv[b];
+            while (scan !== 0) {
+              const p = ctz32(scan), pbit = 1 << p;
+              scan ^= pbit;
+              let d1 = -1, d2 = -1;
+              for (let d = 0; d < 9; d++) {
+                if ((cur[d * 3 + b] & pbit) !== 0) { if (d1 < 0) d1 = d; else { d2 = d; break; } }
+              }
+              omegaFanout(cur, bv, b, p, d1, f1);
+              omegaFanout(cur, bv, b, p, d2, f2);
+              const k1 = f1[0], e1 = f1[1], k2 = f2[0], e2 = f2[1];
+              const km = k1 < k2 ? k1 : k2, em = e1 < e2 ? e1 : e2;
+              const cell = b * 27 + p;
+              const wd = (wDig[d1] + wDig[d2]) * 3 + wCell[cell] * 5;
+              const sc = km * 20 + (k1 + k2) * 5 + em * 3 + (e1 + e2) + wd * 2;
+              if (bestCnt > 2 || sc > bestScore) {
+                bestCnt = 2; bestScore = sc; bestType = 0; bestA = cell;
+                if ((k1 * 4 + e1) >= (k2 * 4 + e2)) { bestD1 = d1; bestD2 = d2; }
+                else { bestD1 = d2; bestD2 = d1; }
+              }
+            }
+          }
+
+          if (bestCnt > 2) {
+            for (let d = 0; d < 9; d++) {
+              const bd = d * 3;
+              for (let b = 0; b < 3; b++) {
+                const un = cur[bd + b] & (cur[27 + b] ^ ALL27);
+                if (un !== 0) {
+                  for (let h = 0; h < 6; h++) {
+                    const rm = un & HOUSE_MASK[h];
+                    if (rm !== 0) {
+                      const r1 = rm & (rm - 1);
+                      if (r1 !== 0 && (r1 & (r1 - 1)) === 0) {
+                        const p1 = ctz32(rm), p2 = ctz32(r1);
+                        omegaFanout(cur, bv, b, p1, d, f1);
+                        omegaFanout(cur, bv, b, p2, d, f2);
+                        const k1 = f1[0], e1 = f1[1], k2 = f2[0], e2 = f2[1];
+                        const km = k1 < k2 ? k1 : k2, em = e1 < e2 ? e1 : e2;
+                        const sc = km * 20 + (k1 + k2) * 5 + em * 3 + (e1 + e2) + wDig[d] * 12;
+                        if (bestCnt > 2 || sc > bestScore) {
+                          bestCnt = 2; bestScore = sc; bestType = 1; bestD1 = d;
+                          const c1 = b * 27 + p1, c2 = b * 27 + p2;
+                          if ((k1 * 4 + e1) >= (k2 * 4 + e2)) { bestA = c1; bestB = c2; }
+                          else { bestA = c2; bestB = c1; }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+
+          if (bestCnt > 2) {
+            for (let b = 0; b < 3; b++) {
+              let scan = cur[27 + b] ^ ALL27;
+              while (scan !== 0) {
+                const p = ctz32(scan), pbit = 1 << p;
+                scan ^= pbit;
+                let cnt = 0;
+                for (let d = 0; d < 9; d++) if ((cur[d * 3 + b] & pbit) !== 0) cnt++;
+                if (cnt < bestCnt) { bestCnt = cnt; bestType = 2; bestA = b * 27 + p; }
+              }
+            }
+          }
+
+          if (bestA >= 0 && bestCnt >= 2) {
+            const bb = bestA >= 54 ? 2 : bestA >= 27 ? 1 : 0;
+            const bp = bestA - bb * 27;
+            if (bestType === 0) {
+              if (sp < 83) {
+                const off = sp * 32;
+                for (let k = 0; k < 30; k++) stk[off + k] = cur[k];
+                stk[off + 30] = bestA; stk[off + 31] = 1 << bestD2; sp++;
+              }
+              guesses++; dirty[0] = 0; dirty[1] = 0; dirty[2] = 0;
+              ok = omegaAssign(cur, bb, bp, bestD1, dirty); needProp = ok;
+            } else if (bestType === 1) {
+              if (sp < 83) {
+                const off = sp * 32;
+                for (let k = 0; k < 30; k++) stk[off + k] = cur[k];
+                stk[off + 30] = -1 - bestB; stk[off + 31] = bestD1; sp++;
+              }
+              guesses++; dirty[0] = 0; dirty[1] = 0; dirty[2] = 0;
+              ok = omegaAssign(cur, bb, bp, bestD1, dirty); needProp = ok;
+            } else {
+              const bpbit = 1 << bp;
+              let dmask = 0;
+              for (let d = 0; d < 9; d++) if ((cur[d * 3 + bb] & bpbit) !== 0) dmask |= 1 << d;
+              const firstD = ctz32(dmask);
+              if (sp < 83) {
+                const off = sp * 32;
+                for (let k = 0; k < 30; k++) stk[off + k] = cur[k];
+                stk[off + 30] = bestA; stk[off + 31] = dmask ^ (1 << firstD); sp++;
+              }
+              guesses++; dirty[0] = 0; dirty[1] = 0; dirty[2] = 0;
+              ok = omegaAssign(cur, bb, bp, firstD, dirty); needProp = ok;
+            }
+          } else { ok = false; }
+        }
+
+        if (!ok) {
+          if (sp <= 0) break;
+          sp--;
+          const off = sp * 32;
+          for (let k = 0; k < 30; k++) cur[k] = stk[off + k];
+          const bcell = stk[off + 30], rm = stk[off + 31];
+          let rcell = bcell, nextD = rm;
+          if (bcell >= 0) {
+            nextD = ctz32(rm);
+            const rm2 = rm ^ (1 << nextD);
+            if (rm2 !== 0) { stk[off + 31] = rm2; sp++; }
+          } else {
+            rcell = -1 - bcell;
+          }
+          const bb = rcell >= 54 ? 2 : rcell >= 27 ? 1 : 0;
+          guesses++; dirty[0] = 0; dirty[1] = 0; dirty[2] = 0;
+          needProp = omegaAssign(cur, bb, rcell - bb * 27, nextD, dirty);
+        }
+      }
+
+      if (solved) {
+        for (let b = 0; b < 3; b++) {
+          const base = b * 27;
+          for (let p = 0; p < 27; p++) {
+            const pbit = 1 << p;
+            for (let d = 0; d < 9; d++) if ((cur[d * 3 + b] & pbit) !== 0) { outSol[base + p] = d + 1; break; }
+          }
+        }
+        return { solved: true, sol: outSol, guesses, blr: stats.blr, wdeg: stats.wdeg };
+      }
+      outSol.fill(0);
+      return { solved: false, sol: outSol, guesses, blr: stats.blr, wdeg: stats.wdeg };
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. Reference Solvers: BS9-HYPER v1 & Baseline MRV
+    // -------------------------------------------------------------------------
+    function v1Assign(cur, b, p, d, dirty) {
+      const bit = 1 << p, idx = d * 3 + b, cm = cur[idx];
+      if ((cm & bit) === 0) return false;
+      const ab = cur[27 + b];
+      if ((ab & bit) !== 0) return true;
+      cur[27 + b] = ab | bit;
+      const nm = (cm & PEER_SAME[p]) | bit;
+      if (nm !== cm) { cur[idx] = nm; dirty[1] |= 1 << b; dirty[0] |= 1 << d; }
+      const omask = PEER_OTHER[p], bd = d * 3;
+      for (let bo = 0; bo < 3; bo++) if (bo !== b) {
+        const oidx = bd + bo, om = cur[oidx], om2 = om & omask;
+        if (om2 !== om) { cur[oidx] = om2; dirty[1] |= 1 << bo; dirty[0] |= 1 << d; }
+      }
+      for (let d2 = 0; d2 < 9; d2++) if (d2 !== d) {
+        const didx = d2 * 3 + b, dm = cur[didx];
+        if ((dm & bit) !== 0) { cur[didx] = dm ^ bit; dirty[1] |= 1 << b; dirty[0] |= 1 << d2; }
+      }
+      return true;
+    }
+
+    function v1Propagate(cur, dirty) {
+      let blrDirty = 0, iter = 0;
+      while (iter++ < 512 && (dirty[1] !== 0 || dirty[0] !== 0 || blrDirty !== 0)) {
+        let t1 = 0;
+        while (t1++ < 512 && (dirty[1] !== 0 || dirty[0] !== 0)) {
+          if (dirty[1] !== 0) {
+            for (let b = 0; b < 3; b++) {
+              const bb = 1 << b;
+              if ((dirty[1] & bb) !== 0) {
+                dirty[1] ^= bb;
+                let s1 = 0, s2 = 0;
+                for (let d = 0; d < 9; d++) { const m = cur[d * 3 + b]; s2 |= s1 & m; s1 |= m; }
+                if (s1 !== ALL27) return false;
+                let ns = s1 & (s2 ^ ALL27) & (cur[27 + b] ^ ALL27);
+                while (ns !== 0) {
+                  const p = ctz32(ns), pbit = 1 << p; ns ^= pbit;
+                  let fd = -1;
+                  for (let d = 0; d < 9; d++) if ((cur[d * 3 + b] & pbit) !== 0) { fd = d; break; }
+                  if (fd < 0 || !v1Assign(cur, b, p, fd, dirty)) return false;
+                }
+              }
+            }
+          }
+          if (dirty[0] !== 0) {
+            blrDirty |= dirty[0];
+            let wd = dirty[0]; dirty[0] = 0;
+            while (wd !== 0) {
+              const d = ctz32(wd); wd ^= 1 << d;
+              const bd = d * 3;
+              let done = 0;
+              for (let b = 0; b < 3; b++) {
+                let mb = cur[bd + b], ab = cur[27 + b];
+                if ((mb & (ab ^ ALL27)) === 0) {
+                  if (popcnt32(mb) !== 3) return false;
+                  done++;
+                } else {
+                  for (let lr = 0; lr < 3; lr++) {
+                    const rm = (mb >>> (lr * 9)) & 511;
+                    if (rm === 0) return false;
+                    if ((rm & (rm - 1)) === 0) {
+                      const pr = lr * 9 + ctz32(rm);
+                      if ((ab & (1 << pr)) === 0) {
+                        if (!v1Assign(cur, b, pr, d, dirty)) return false;
+                        mb = cur[bd + b]; ab = cur[27 + b];
+                      }
+                    }
+                  }
+                  let r0 = mb & 511, r1 = (mb >>> 9) & 511, r2 = (mb >>> 18) & 511;
+                  for (let bx = 0; bx < 3; bx++) {
+                    const sh = bx * 3;
+                    const box9 = ((r0 >>> sh) & 7) | (((r1 >>> sh) & 7) << 3) | (((r2 >>> sh) & 7) << 6);
+                    if (box9 === 0) return false;
+                    if ((box9 & (box9 - 1)) === 0) {
+                      const id9 = ctz32(box9), lr = id9 >= 6 ? 2 : id9 >= 3 ? 1 : 0;
+                      const pb = lr * 9 + sh + (id9 - lr * 3);
+                      if ((ab & (1 << pb)) === 0) {
+                        if (!v1Assign(cur, b, pb, d, dirty)) return false;
+                        mb = cur[bd + b]; ab = cur[27 + b];
+                        r0 = mb & 511; r1 = (mb >>> 9) & 511; r2 = (mb >>> 18) & 511;
+                      }
+                    }
+                  }
+                }
+              }
+              if (done < 3) {
+                const m0 = cur[bd], m1 = cur[bd + 1], m2 = cur[bd + 2];
+                const r0a = m0 & 511, r0b = (m0 >>> 9) & 511, r0c = (m0 >>> 18) & 511;
+                const or0 = r0a | r0b | r0c, dp0 = (r0a & r0b) | ((r0a | r0b) & r0c);
+                const r1a = m1 & 511, r1b = (m1 >>> 9) & 511, r1c = (m1 >>> 18) & 511;
+                const or1 = r1a | r1b | r1c, dp1 = (r1a & r1b) | ((r1a | r1b) & r1c);
+                const r2a = m2 & 511, r2b = (m2 >>> 9) & 511, r2c = (m2 >>> 18) & 511;
+                const or2 = r2a | r2b | r2c, dp2 = (r2a & r2b) | ((r2a | r2b) & r2c);
+                const cor = or0 | or1 | or2;
+                if (cor !== 511) return false;
+                const cdup = dp0 | dp1 | dp2 | (or0 & or1) | ((or0 | or1) & or2);
+                let cs = cor & (cdup ^ 511);
+                while (cs !== 0) {
+                  const c = ctz32(cs); cs ^= 1 << c; const cmk = COL_MASK[c];
+                  let tb = 2, tp = 0; const c0 = cur[bd] & cmk;
+                  if (c0 !== 0) { tb = 0; tp = ctz32(c0); }
+                  else { const c1 = cur[bd + 1] & cmk; if (c1 !== 0) { tb = 1; tp = ctz32(c1); } else tp = ctz32(cur[bd + 2] & cmk); }
+                  if ((cur[27 + tb] & (1 << tp)) === 0 && !v1Assign(cur, tb, tp, d, dirty)) return false;
+                }
+              }
+            }
+          }
+        }
+        if (blrDirty !== 0) {
+          const d = ctz32(blrDirty), dbit = 1 << d; blrDirty ^= dbit; const bd = d * 3;
+          for (let b = 0; b < 3; b++) {
+            let mb = cur[bd + b], ab = cur[27 + b];
+            if ((mb & (ab ^ ALL27)) !== 0) {
+              for (let lr = 0; lr < 3; lr++) {
+                const rm = (mb >>> (lr * 9)) & 511;
+                if ((rm & (rm - 1)) !== 0) {
+                  const bm = ((rm & 7) ? 1 : 0) + ((rm & 56) ? 2 : 0) + ((rm & 448) ? 4 : 0);
+                  if (bm === 1 || bm === 2 || bm === 4) {
+                    const clr = BOX_MASK[ctz32(bm)] & (ROW_MASK[lr] ^ ALL27), nmb = mb & (clr ^ ALL27);
+                    if (nmb !== mb) { mb = nmb; cur[bd + b] = nmb; dirty[1] |= 1 << b; dirty[0] |= dbit; blrDirty |= dbit; }
+                  }
+                }
+              }
+              let r0 = mb & 511, r1 = (mb >>> 9) & 511, r2 = (mb >>> 18) & 511;
+              for (let bx = 0; bx < 3; bx++) {
+                const sh = bx * 3, mr0 = (r0 >>> sh) & 7, mr1 = (r1 >>> sh) & 7, mr2 = (r2 >>> sh) & 7;
+                const rml = (mr0 ? 1 : 0) + (mr1 ? 2 : 0) + (mr2 ? 4 : 0);
+                if (rml === 1 || rml === 2 || rml === 4) {
+                  const clr = ROW_MASK[ctz32(rml)] & (BOX_MASK[bx] ^ ALL27), cmb = cur[bd + b], nmb = cmb & (clr ^ ALL27);
+                  if (nmb !== cmb) { cur[bd + b] = nmb; r0 = nmb & 511; r1 = (nmb >>> 9) & 511; r2 = (nmb >>> 18) & 511; dirty[1] |= 1 << b; dirty[0] |= dbit; blrDirty |= dbit; }
+                }
+                const mc = mr0 | mr1 | mr2;
+                if (mc !== 0 && (mc & (mc - 1)) === 0) {
+                  const cinv = COL_MASK[sh + ctz32(mc)] ^ ALL27;
+                  for (let bo = 0; bo < 3; bo++) if (bo !== b) {
+                    const cmb = cur[bd + bo], nmb = cmb & cinv;
+                    if (nmb !== cmb) { cur[bd + bo] = nmb; dirty[1] |= 1 << bo; dirty[0] |= dbit; blrDirty |= dbit; }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      return true;
+    }
+
+    function solveBs9V1(clues, outSol = new Uint8Array(81)) {
+      const cur = v1Cur, stk = v1Stk;
+      cur.fill(ALL27, 0, 27); cur.fill(0, 27, 32);
+      const dirty = [0, 0]; let guesses = 0;
+      for (let cell = 0; cell < 81; cell++) {
+        const cv = clues[cell] | 0;
+        if (cv >= 1 && cv <= 9) {
+          const b = cell >= 54 ? 2 : cell >= 27 ? 1 : 0;
+          if (!v1Assign(cur, b, cell - b * 27, cv - 1, dirty)) { outSol.fill(0); return { solved: false, sol: outSol, guesses }; }
+        }
+      }
+      let sp = 0, needProp = true, solved = false, guard = 0;
+      while (guard++ < 200000) {
+        let ok = needProp ? v1Propagate(cur, dirty) : true;
+        if (ok) {
+          if (cur[27] === ALL27 && cur[28] === ALL27 && cur[29] === ALL27) { solved = true; break; }
+          let bestCell = -1, bestCnt = 10, bestScore = -1;
+          for (let b = 0; b < 3; b++) {
+            const unass = cur[27 + b] ^ ALL27;
+            if (unass !== 0) {
+              let s1 = 0, s2 = 0, s3 = 0;
+              for (let d = 0; d < 9; d++) { const m = cur[d * 3 + b]; s3 |= s2 & m; s2 |= s1 & m; s1 |= m; }
+              const bv = s2 & (s3 ^ ALL27) & unass;
+              if (bv !== 0) {
+                let scan = bv;
+                while (scan !== 0) {
+                  const p = ctz32(scan); scan ^= 1 << p;
+                  const lr = p >= 18 ? 2 : p >= 9 ? 1 : 0, lbx = ((p - lr * 9) / 3) | 0;
+                  const peers = ROW_MASK[lr] | BOX_MASK[lbx];
+                  const sc = popcnt32(peers & bv) * 4 + popcnt32(peers & cur[27 + b]);
+                  if (bestCnt > 2 || sc > bestScore) { bestCnt = 2; bestScore = sc; bestCell = b * 27 + p; }
+                }
+              } else if (bestCnt > 2) {
+                let scan = unass;
+                while (scan !== 0) {
+                  const p = ctz32(scan), pbit = 1 << p; scan ^= pbit;
+                  let cnt = 0; for (let d = 0; d < 9; d++) if ((cur[d * 3 + b] & pbit) !== 0) cnt++;
+                  if (cnt < bestCnt) { bestCnt = cnt; bestCell = b * 27 + p; }
+                }
+              }
+            }
+          }
+          if (bestCell >= 0 && bestCnt >= 2) {
+            const bb = bestCell >= 54 ? 2 : bestCell >= 27 ? 1 : 0, bp = bestCell - bb * 27, bpbit = 1 << bp;
+            let dmask = 0; for (let d = 0; d < 9; d++) if ((cur[d * 3 + bb] & bpbit) !== 0) dmask |= 1 << d;
+            const firstD = ctz32(dmask);
+            if (sp < 83) {
+              const off = sp * 32;
+              for (let k = 0; k < 30; k++) stk[off + k] = cur[k];
+              stk[off + 30] = bestCell; stk[off + 31] = dmask ^ (1 << firstD); sp++;
+            }
+            guesses++; dirty[0] = 0; dirty[1] = 0;
+            ok = v1Assign(cur, bb, bp, firstD, dirty); needProp = ok;
+          } else ok = false;
+        }
+        if (!ok) {
+          if (sp <= 0) break;
+          sp--; const off = sp * 32;
+          for (let k = 0; k < 30; k++) cur[k] = stk[off + k];
+          const bcell = stk[off + 30], rm = stk[off + 31], nextD = ctz32(rm), rm2 = rm ^ (1 << nextD);
+          if (rm2 !== 0) { stk[off + 31] = rm2; sp++; }
+          const bb = bcell >= 54 ? 2 : bcell >= 27 ? 1 : 0;
+          guesses++; dirty[0] = 0; dirty[1] = 0;
+          needProp = v1Assign(cur, bb, bcell - bb * 27, nextD, dirty);
+        }
+      }
+      if (solved) {
+        for (let b = 0; b < 3; b++) for (let p = 0; p < 27; p++) {
+          const pbit = 1 << p;
+          for (let d = 0; d < 9; d++) if ((cur[d * 3 + b] & pbit) !== 0) { outSol[b * 27 + p] = d + 1; break; }
+        }
+        return { solved: true, sol: outSol, guesses };
+      }
+      outSol.fill(0); return { solved: false, sol: outSol, guesses };
+    }
+
+    function solveBaselineMrv(clues, outSol = new Uint8Array(81)) {
+      const cur = baseCur, stk = baseStk;
+      cur.fill(0, 0, 81); cur.fill(511, 81, 108); cur[108] = 0; cur[109] = 0;
+      let nodes = 0;
+      for (let c = 0; c < 81; c++) {
+        const v = clues[c] | 0;
+        if (v >= 1 && v <= 9) {
+          const r = (c / 9) | 0, col = c - r * 9, bx = ((r / 3) | 0) * 3 + ((col / 3) | 0), bit = 1 << (v - 1);
+          if ((cur[81 + r] & cur[90 + col] & cur[99 + bx] & bit) === 0) { outSol.fill(0); return { solved: false, sol: outSol, nodes }; }
+          cur[c] = v; cur[81 + r] ^= bit; cur[90 + col] ^= bit; cur[99 + bx] ^= bit;
+        }
+      }
+      let sp = 0, solved = false, guard = 0;
+      while (guard++ < 800000) {
+        let bestC = -1, bestM = 0, bestCnt = 10;
+        for (let c = 0; c < 81; c++) if (cur[c] === 0) {
+          const r = (c / 9) | 0, col = c - r * 9, bx = ((r / 3) | 0) * 3 + ((col / 3) | 0);
+          const av = cur[81 + r] & cur[90 + col] & cur[99 + bx], cnt = popcnt32(av);
+          if (cnt < bestCnt) { bestCnt = cnt; bestC = c; bestM = av; if (cnt <= 1) break; }
+        }
+        if (bestC < 0) { solved = true; break; }
+        if (bestCnt === 0) {
+          if (sp <= 0) break;
+          sp--; const off = sp * 110;
+          for (let k = 0; k < 108; k++) cur[k] = stk[off + k];
+          const bc = stk[off + 108], rm = stk[off + 109], d = ctz32(rm), rm2 = rm ^ (1 << d);
+          if (rm2 !== 0) { stk[off + 109] = rm2; sp++; }
+          const r = (bc / 9) | 0, col = bc - r * 9, bx = ((r / 3) | 0) * 3 + ((col / 3) | 0), bit = 1 << d;
+          cur[bc] = d + 1; cur[81 + r] ^= bit; cur[90 + col] ^= bit; cur[99 + bx] ^= bit; nodes++;
+        } else {
+          const d = ctz32(bestM), rm = bestM ^ (1 << d);
+          if (rm !== 0 && sp < 83) {
+            const off = sp * 110; for (let k = 0; k < 108; k++) stk[off + k] = cur[k];
+            stk[off + 108] = bestC; stk[off + 109] = rm; sp++;
+          }
+          const r = (bestC / 9) | 0, col = bestC - r * 9, bx = ((r / 3) | 0) * 3 + ((col / 3) | 0), bit = 1 << d;
+          cur[bestC] = d + 1; cur[81 + r] ^= bit; cur[90 + col] ^= bit; cur[99 + bx] ^= bit; nodes++;
+        }
+      }
+      if (solved) { for (let k = 0; k < 81; k++) outSol[k] = cur[k]; return { solved: true, sol: outSol, nodes }; }
+      outSol.fill(0); return { solved: false, sol: outSol, nodes };
+    }
+
+    function measureSolve(fn, minMs = 15, maxReps = 500) {
+      const t0 = performance.now();
+      const first = fn();
+      const t1 = performance.now();
+      const singleMs = t1 - t0;
+      if (singleMs >= 2.0 || maxReps <= 1) {
+        return { res: first, us: singleMs * 1000.0, ms: singleMs, reps: 1 };
+      }
+      let reps = 0;
+      const b0 = performance.now();
+      while (reps < maxReps && (reps < 16 || performance.now() - b0 < minMs)) {
+        fn();
+        reps++;
+      }
+      const b1 = performance.now();
+      const avgMs = Math.max(0.0001, (b1 - b0) / reps);
+      return { res: first, us: avgMs * 1000.0, ms: avgMs, reps };
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. Interactive Browser UI
+    // -------------------------------------------------------------------------
+    if (typeof document !== "undefined") {
+      const state = {
+        clues: new Uint8Array(81),
+        sol: new Uint8Array(81),
+        selCell: 0,
+        curPreset: 3,
+        hasSol: false,
+        valid: false,
+        og: 0, ob: 0, ow: 0, v1g: 0, bn: 0,
+        oUs: 0, oMs: 0, v1Us: 0, bUs: 0,
+        vsV1: 1, vsB: 1,
+      };
+
+      const elGrid = document.getElementById("sudokuGrid");
+      const elClueInput = document.getElementById("clueStringInput");
+      const elStatusBadge = document.getElementById("statusBadge");
+      const elStatusLog = document.getElementById("statusLog");
+      const elCardOmega = document.getElementById("cardOmegaTime");
+      const elCardRace = document.getElementById("cardRaceComp");
+      const elCardTel = document.getElementById("cardTelemetry");
+      const elSpeedLabel = document.getElementById("speedupLabel");
+      const elSpeedFill = document.getElementById("speedupFill");
+      const elKeypad = document.getElementById("keypad");
+      const elPresets = document.getElementById("presets");
+      const elBenchBody = document.getElementById("benchBody");
+
+      const cellEls = [];
+      for (let r = 0; r < 9; r++) {
+        for (let c = 0; c < 9; c++) {
+          const idx = r * 9 + c;
+          const cell = document.createElement("div");
+          const alt = (((r / 3) | 0) + ((c / 3) | 0)) & 1;
+          let cls = `cell box-alt-${alt}`;
+          if (c === 2 || c === 5) cls += " bx-right";
+          if (r === 2 || r === 5) cls += " bx-bottom";
+          if (c === 8) cls += " edge-right";
+          if (r === 8) cls += " edge-bottom";
+          cell.className = cls;
+          cell.tabIndex = 0;
+          cell.dataset.idx = String(idx);
+          cell.setAttribute("role", "gridcell");
+          cell.addEventListener("mousedown", () => { state.selCell = idx; renderBoard(); });
+          elGrid.appendChild(cell);
+          cellEls.push(cell);
+        }
+      }
+
+      for (let d = 0; d < 10; d++) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.textContent = d < 9 ? String(d + 1) : "CLR";
+        if (d === 9) btn.className = "clr-key";
+        btn.addEventListener("click", () => setCellClue(d < 9 ? d + 1 : 0, d < 9));
+        elKeypad.appendChild(btn);
+      }
+
+      const presetBtns = [];
+      PRESETS.forEach((p, idx) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.textContent = p.name;
+        btn.addEventListener("click", () => loadPreset(idx));
+        elPresets.appendChild(btn);
+        presetBtns.push(btn);
+      });
+
+      function setStatus(text, kind = "ok") {
+        elStatusLog.textContent = text;
+        elStatusLog.className = kind === "error" ? "status-log error" : "status-log";
+      }
+
+      function renderBoard() {
+        const sr = (state.selCell / 9) | 0, sc = state.selCell - sr * 9;
+        const sb = ((sr / 3) | 0) * 3 + ((sc / 3) | 0);
+        const selVal = state.clues[state.selCell] || (state.hasSol ? state.sol[state.selCell] : 0);
+        const conflicts = findClueConflicts(state.clues);
+        let anyConflict = false;
+
+        for (let i = 0; i < 81; i++) {
+          const r = (i / 9) | 0, c = i - r * 9, bx = ((r / 3) | 0) * 3 + ((c / 3) | 0);
+          const el = cellEls[i], cl = state.clues[i], sv = state.sol[i];
+          const shown = cl || (state.hasSol ? sv : 0);
+          el.classList.remove("selected", "peer", "same-val", "clue", "solved", "conflict");
+          if (r === sr || c === sc || bx === sb) el.classList.add("peer");
+          if (selVal > 0 && shown === selVal) el.classList.add("same-val");
+          if (i === state.selCell) el.classList.add("selected");
+          if (cl > 0) {
+            el.textContent = String(cl);
+            el.classList.add("clue");
+            if (conflicts[i]) { el.classList.add("conflict"); anyConflict = true; }
+          } else if (state.hasSol && sv > 0) {
+            el.textContent = String(sv);
+            el.classList.add("solved");
+          } else el.textContent = "";
+        }
+
+        elClueInput.value = gridToStr(state.clues);
+        presetBtns.forEach((btn, i) => btn.classList.toggle("active", i === state.curPreset));
+
+        if (anyConflict) {
+          elStatusBadge.textContent = "CLUE CONFLICT"; elStatusBadge.className = "status-badge error";
+        } else if (state.valid) {
+          elStatusBadge.textContent = "VALID SOLUTION 81/81"; elStatusBadge.className = "status-badge";
+        } else {
+          elStatusBadge.textContent = "EDITING CLUES"; elStatusBadge.className = "status-badge editing";
+        }
+      }
+
+      function renderTelemetry() {
+        elCardOmega.textContent = state.oUs > 0 ? `${state.oUs.toFixed(2)} us (${state.oMs.toFixed(4)} ms)` : "--";
+        elCardRace.textContent = state.bUs > 0
+          ? `v1:${state.v1Us.toFixed(2)}us (${state.vsV1.toFixed(2)}x) | B:${state.vsB.toFixed(2)}x`
+          : "--";
+        elCardTel.textContent =
+          `OMEGA g=${state.og} (vs v1=${state.v1g}, Base=${state.bn}) | BLR=${state.ob} | wdeg=${state.ow}`;
+        elSpeedLabel.textContent = state.bUs > 0 ? `${state.vsV1.toFixed(2)}x vs v1 / ${state.vsB.toFixed(2)}x vs Base` : "--";
+        elSpeedFill.style.width = `${Math.max(5, Math.min(100, (state.vsB / 20.0) * 100)).toFixed(1)}%`;
+      }
+
+      function setCellClue(val, advance) {
+        state.clues[state.selCell] = val;
+        if (advance) state.selCell = (state.selCell + 1) % 81;
+        state.hasSol = false; state.valid = false; state.sol.fill(0);
+        renderBoard();
+      }
+
+      function runSolve(fixedReps = null) {
+        const om = fixedReps
+          ? measureSolve(() => solveBs9Omega(state.clues, state.sol), 1e9, fixedReps)
+          : measureSolve(() => solveBs9Omega(state.clues, state.sol), 18, 500);
+        state.hasSol = om.res.solved;
+        state.og = om.res.guesses; state.ob = om.res.blr; state.ow = om.res.wdeg;
+        state.oUs = om.us; state.oMs = om.ms;
+        state.valid = state.hasSol && validateSudokuSolution(state.clues, state.sol);
+
+        if (state.valid) {
+          const s1 = new Uint8Array(81), sb = new Uint8Array(81);
+          const v1 = fixedReps
+            ? measureSolve(() => solveBs9V1(state.clues, s1), 1e9, fixedReps)
+            : measureSolve(() => solveBs9V1(state.clues, s1), 18, 500);
+          const bs = fixedReps
+            ? measureSolve(() => solveBaselineMrv(state.clues, sb), 1e9, Math.min(fixedReps, 100))
+            : measureSolve(() => solveBaselineMrv(state.clues, sb), 18, 200);
+          state.v1g = v1.res.guesses; state.v1Us = v1.us;
+          state.bn = bs.res.nodes; state.bUs = bs.us;
+          state.vsV1 = state.v1Us / Math.max(state.oUs, 0.05);
+          state.vsB = state.bUs / Math.max(state.oUs, 0.05);
+          setStatus(
+            `Solved in ${state.oUs.toFixed(2)} us (${state.oMs.toFixed(4)} ms) [${om.reps}x] | OMEGA g=${state.og} vs v1=${state.v1g} | VALID 81/81`,
+            "ok"
+          );
+        } else {
+          state.v1g = 0; state.bn = 0; state.v1Us = 0; state.bUs = 0; state.vsV1 = 1; state.vsB = 1;
+          setStatus("No valid solution exists for the current clues!", "error");
+        }
+        renderBoard(); renderTelemetry();
+      }
+
+      function runRaceAllPresets() {
+        const cl = new Uint8Array(81), so = new Uint8Array(81), s1 = new Uint8Array(81), sb = new Uint8Array(81);
+        let totO = 0, totV1 = 0, totB = 0, totOg = 0, totV1g = 0, totBn = 0, allOk = true;
+        const rows = [];
+
+        for (let i = 0; i < PRESETS.length; i++) {
+          parseClues(PRESETS[i].clues, cl);
+          const o = measureSolve(() => solveBs9Omega(cl, so), 18, 300);
+          const v1 = measureSolve(() => solveBs9V1(cl, s1), 18, 300);
+          const bs = measureSolve(() => solveBaselineMrv(cl, sb), 18, i === 6 ? 60 : 200);
+          const ok = o.res.solved && validateSudokuSolution(cl, so) && validateSudokuSolution(cl, s1) && validateSudokuSolution(cl, sb);
+          if (!ok) allOk = false;
+
+          const spd1 = v1.us / Math.max(o.us, 0.05);
+          const spdb = bs.us / Math.max(o.us, 0.05);
+          totO += o.us; totV1 += v1.us; totB += bs.us;
+          totOg += o.res.guesses; totV1g += v1.res.guesses; totBn += bs.res.nodes;
+
+          rows.push(`
+            <tr>
+              <td><strong>${PRESETS[i].name}</strong></td>
+              <td style="color: var(--emerald);"><strong>${o.us.toFixed(2)} us</strong></td>
+              <td style="color: var(--cyan);">${v1.us.toFixed(2)} us</td>
+              <td>${bs.us.toFixed(2)} us</td>
+              <td><strong>${spd1.toFixed(2)}x</strong> / ${spdb.toFixed(2)}x</td>
+              <td><strong>${o.res.guesses}</strong> / ${v1.res.guesses} / ${bs.res.nodes}</td>
+            </tr>
+          `);
+        }
+        const avg1 = totV1 / Math.max(totO, 0.05), avgb = totB / Math.max(totO, 0.05);
+        rows.push(`
+          <tr style="background: rgba(78,240,174,0.08);">
+            <td><strong>ALL 8 TOTAL</strong></td>
+            <td style="color: var(--emerald);"><strong>${totO.toFixed(2)} us</strong></td>
+            <td style="color: var(--cyan);"><strong>${totV1.toFixed(2)} us</strong></td>
+            <td><strong>${totB.toFixed(2)} us</strong></td>
+            <td><strong>${avg1.toFixed(2)}x / ${avgb.toFixed(2)}x</strong></td>
+            <td><strong>${totOg} / ${totV1g} / ${totBn}</strong></td>
+          </tr>
+        `);
+        elBenchBody.innerHTML = rows.join("");
+        setStatus(
+          `8-Puzzle Suite ${allOk ? "8/8 VALID" : "ERROR"}: OMEGA=${totO.toFixed(2)} us vs v1=${totV1.toFixed(2)} us (${avg1.toFixed(2)}x faster, ${totOg} vs ${totV1g} guesses)`,
+          allOk ? "ok" : "error"
+        );
+      }
+
+      function loadPreset(idx) {
+        state.curPreset = idx;
+        parseClues(PRESETS[idx].clues, state.clues);
+        state.sol.fill(0); state.hasSol = false; state.valid = false;
+        setStatus(`Loaded preset: ${PRESETS[idx].name}. Click SOLVE OMEGA or RACE x500!`);
+        renderBoard();
+      }
+
+      function applyPastedText(text) {
+        const trimmed = (text || "").trim();
+        if (!trimmed) return;
+        state.curPreset = -1; parseClues(trimmed, state.clues);
+        state.sol.fill(0); state.hasSol = false; state.valid = false;
+        setStatus("Loaded 81-char clue string! Click SOLVE OMEGA.");
+        renderBoard();
+      }
+
+      document.getElementById("btnSolve").addEventListener("click", () => runSolve(null));
+      document.getElementById("btnBench").addEventListener("click", () => runSolve(500));
+      document.getElementById("btnBenchAll").addEventListener("click", runRaceAllPresets);
+      document.getElementById("btnClear").addEventListener("click", () => {
+        state.curPreset = -1; state.clues.fill(0); state.sol.fill(0);
+        state.hasSol = false; state.valid = false;
+        state.og = 0; state.ob = 0; state.ow = 0; state.v1g = 0; state.bn = 0;
+        state.oUs = 0; state.oMs = 0; state.v1Us = 0; state.bUs = 0; state.vsV1 = 1; state.vsB = 1;
+        setStatus("Cleared board. Enter clues via keyboard or keypad, then click SOLVE OMEGA.");
+        renderBoard(); renderTelemetry();
+      });
+
+      document.getElementById("btnLoadString").addEventListener("click", () => applyPastedText(elClueInput.value));
+      elClueInput.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") { e.preventDefault(); applyPastedText(elClueInput.value); runSolve(null); }
+      });
+
+      document.getElementById("btnPasteClip").addEventListener("click", async () => {
+        try {
+          if (navigator.clipboard && navigator.clipboard.readText) {
+            const txt = await navigator.clipboard.readText();
+            if (txt) { applyPastedText(txt); return; }
+          }
+        } catch (_) {}
+        elClueInput.focus(); elClueInput.select();
+        setStatus("Press Ctrl+V to paste into the clue bar above, then press Enter.");
+      });
+
+      async function copyText(str, label) {
+        try {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            await navigator.clipboard.writeText(str);
+            setStatus(`Copied ${label}: ${str.slice(0, 27)}...`);
+            return;
+          }
+        } catch (_) {}
+        elClueInput.value = str; elClueInput.focus(); elClueInput.select();
+        setStatus(`Selected ${label} in bar above (press Ctrl+C to copy).`);
+      }
+
+      document.getElementById("btnCopySol").addEventListener("click", () => copyText(state.hasSol ? gridToStr(state.sol) : gridToStr(state.clues), state.hasSol ? "solution" : "clues"));
+      document.getElementById("btnCopyClues").addEventListener("click", () => copyText(gridToStr(state.clues), "clues"));
+
+      document.addEventListener("paste", (e) => {
+        if (document.activeElement === elClueInput) return;
+        const txt = e.clipboardData ? e.clipboardData.getData("text") : "";
+        if (txt) { e.preventDefault(); applyPastedText(txt); }
+      });
+
+      document.addEventListener("keydown", (e) => {
+        if (document.activeElement === elClueInput || e.ctrlKey || e.metaKey || e.altKey) return;
+        if (e.key === "ArrowRight") { e.preventDefault(); state.selCell = (state.selCell + 1) % 81; renderBoard(); }
+        else if (e.key === "ArrowLeft") { e.preventDefault(); state.selCell = (state.selCell + 80) % 81; renderBoard(); }
+        else if (e.key === "ArrowDown") { e.preventDefault(); state.selCell = (state.selCell + 9) % 81; renderBoard(); }
+        else if (e.key === "ArrowUp") { e.preventDefault(); state.selCell = (state.selCell + 72) % 81; renderBoard(); }
+        else if (e.key === "Enter") { e.preventDefault(); runSolve(null); }
+        else if (e.key >= "1" && e.key <= "9") { e.preventDefault(); setCellClue(Number(e.key), true); }
+        else if (e.key === "0" || e.key === "." || e.key === " " || e.key === "Backspace" || e.key === "Delete") { e.preventDefault(); setCellClue(0, false); }
+      });
+
+      // Warm JIT briefly so startup solve reports representative speed, then solve World's Hardest & race all 8
+      window.addEventListener("blur", () => renderBoard());
+      document.addEventListener("visibilitychange", () => { if (!document.hidden) renderBoard(); });
+      try {
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const saved = localStorage.getItem("bs9_omega_preset");
+        const startIdx = saved !== null ? Math.max(0, Math.min(PRESETS.length - 1, parseInt(saved, 10) || 3)) : 3;
+        loadPreset(startIdx);
+        presetBtns.forEach((b, i) => b.addEventListener("click", () => {
+          try { localStorage.setItem("bs9_omega_preset", String(i)); } catch (_) {}
+        }));
+        elCardTel.dataset.dpr = String(dpr);
+      } catch (_) {
+        loadPreset(3);
+      }
+      solveBs9Omega(state.clues, state.sol);
+      solveBs9V1(state.clues, new Uint8Array(81));
+      runSolve(null);
+      runRaceAllPresets();
+      setStatus(`OMEGA solved ${PRESETS[3].name} in ${state.oUs.toFixed(2)} us | ${state.vsV1.toFixed(2)}x faster than BS9-v1!`);
+    }
+  </script>
+</body>
+</html>

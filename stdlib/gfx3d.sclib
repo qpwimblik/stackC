@@ -1,0 +1,93 @@
+module "std/gfx3d";
+
+export component sd_sphere {
+  @budget(mem: 256B, cache: 64B, call: 256B)
+  fn sd_sphere(in w_p, in f_r) -> f64 {
+    return length(w_p) - f_r;
+  }
+}
+
+export component sd_box3d {
+  @budget(mem: 256B, cache: 64B, call: 256B)
+  fn sd_box3d(in w_p, in w_b) -> f64 {
+    w_q = abs(w_p) - w_b;
+    w_pos = max(w_q, 0.0);
+    return length(w_pos) + min(max(w_q.x, max(w_q.y, w_q.z)), 0.0);
+  }
+}
+
+export component sd_torus {
+  @budget(mem: 256B, cache: 64B, call: 256B)
+  fn sd_torus(in w_p, in p_t) -> f64 {
+    p_xz = vec2(length(vec2(w_p.x, w_p.z)) - p_t.x, w_p.y);
+    return length(p_xz) - p_t.y;
+  }
+}
+
+export component sd_plane {
+  @budget(mem: 256B, cache: 64B, call: 256B)
+  fn sd_plane(in w_p, in f_h) -> f64 {
+    return w_p.y - f_h;
+  }
+}
+
+export component op_smooth_union {
+  @budget(mem: 256B, cache: 64B, call: 256B)
+  fn op_smooth_union(in f_d1, in f_d2, in f_k) -> f64 {
+    f_h = clamp(0.5 + 0.5 * (f_d2 - f_d1) / max(f_k, 1e-6), 0.0, 1.0);
+    return mix(f_d2, f_d1, f_h) - f_k * f_h * (1.0 - f_h);
+  }
+}
+
+export component fresnel_schlick {
+  @budget(mem: 256B, cache: 64B, call: 256B)
+  fn fresnel_schlick(in f_cos_theta, in w_f0) -> vec3 {
+    f_om = clamp(1.0 - f_cos_theta, 0.0, 1.0);
+    f_om2 = f_om * f_om;
+    f_m = f_om2 * f_om2 * f_om;
+    return w_f0 + (vec3(1.0, 1.0, 1.0) - w_f0) * f_m;
+  }
+}
+
+export component ggx_ndf {
+  @budget(mem: 256B, cache: 64B, call: 256B)
+  fn ggx_ndf(in f_ndh, in f_rough) -> f64 {
+    f_a = f_rough * f_rough;
+    f_a2 = f_a * f_a;
+    f_den = fma(f_ndh * f_ndh, f_a2 - 1.0, 1.0);
+    return f_a2 / max(3.14159265 * f_den * f_den, 1e-6);
+  }
+}
+
+export component pbr_shade {
+  @budget(mem: 1KB, cache: 256B, call: 512B)
+  fn pbr_shade(in w_n, in w_v, in w_l, in w_albedo, in f_rough, in f_metal) -> vec3 {
+    w_hl = w_v + w_l;
+    f_hl = length(w_hl);
+    w_h = f_hl > 1e-6 ? (w_hl / f_hl) : w_n;
+    f_ndl = saturate(dot(w_n, w_l));
+    f_ndv = max(dot(w_n, w_v), 0.001);
+    f_ndh = saturate(dot(w_n, w_h));
+    f_vdh = saturate(dot(w_v, w_h));
+    w_f0 = mix(vec3(0.04, 0.04, 0.04), w_albedo, f_metal);
+    w_f = fresnel_schlick(in f_vdh, in w_f0);
+    f_d = ggx_ndf(in f_ndh, in f_rough);
+    f_k = (f_rough + 1.0) * (f_rough + 1.0) * 0.125;
+    f_gv = f_ndv / fma(f_ndv, 1.0 - f_k, f_k);
+    f_gl = f_ndl / fma(f_ndl, 1.0 - f_k, f_k);
+    w_spec = (w_f * (f_d * f_gv * f_gl)) / max(4.0 * f_ndv * f_ndl, 0.001);
+    w_kd = (vec3(1.0, 1.0, 1.0) - w_f) * (1.0 - f_metal);
+    w_diff = w_kd * w_albedo * 0.318309886;
+    return (w_diff + w_spec) * f_ndl;
+  }
+}
+
+export component aces_tonemap {
+  @budget(mem: 256B, cache: 64B, call: 256B)
+  fn aces_tonemap(in w_hdr) -> rgba {
+    w_x = max(w_hdr, 0.0);
+    w_mapped = (w_x * (2.51 * w_x + 0.03)) / (w_x * (2.43 * w_x + 0.59) + 0.14);
+    w_gamma = pow(saturate(w_mapped), 0.4545);
+    return rgba(w_gamma.x, w_gamma.y, w_gamma.z, 1.0);
+  }
+}

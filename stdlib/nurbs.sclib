@@ -1,0 +1,194 @@
+module "std/nurbs";
+// stackC Standard Library: Problem-Free Rational NURBS Curve & Separable Bicubic Surface Evaluation
+
+export component nurbs_basis_deg2 {
+  @budget(mem: 256B, cache: 64B, call: 512B)
+  fn nurbs_basis_deg2(in f_u, in f_k0, in f_k1, in f_k2, in f_k3) -> vec3 {
+    f_uc = clamp(f_u, f_k1, f_k2);
+    f_inv1 = 1.0 / max(f_k2 - f_k1, 0.00000001);
+    f_n10 = (f_k2 - f_uc) * f_inv1;
+    f_n11 = (f_uc - f_k1) * f_inv1;
+    f_inv20 = 1.0 / max(f_k2 - f_k0, 0.00000001);
+    f_inv21 = 1.0 / max(f_k3 - f_k1, 0.00000001);
+    f_a0 = (f_k2 - f_uc) * f_inv20;
+    f_a1 = (f_uc - f_k0) * f_inv20;
+    f_c0 = (f_k3 - f_uc) * f_inv21;
+    f_c1 = (f_uc - f_k1) * f_inv21;
+    f_b0 = f_a0 * f_n10;
+    f_b2 = f_c1 * f_n11;
+    f_b1 = f_a1 * f_n10 + f_c0 * f_n11;
+    return vec3(f_b0, f_b1, f_b2);
+  }
+}
+
+export component nurbs_basis_deg3 {
+  @budget(mem: 192B, cache: 64B, call: 512B)
+  fn nurbs_basis_deg3(in f_u) -> vec4 {
+    f_t = clamp(f_u, 0.0, 1.0);
+    f_o = 1.0 - f_t;
+    f_inv6 = 0.16666666666666666;
+    f_b0 = (f_o * f_o * f_o) * f_inv6;
+    f_b1 = ((f_t * (3.0 * f_t - 6.0)) * f_t + 4.0) * f_inv6;
+    f_b2 = (((-3.0 * f_t + 3.0) * f_t + 3.0) * f_t + 1.0) * f_inv6;
+    f_b3 = (f_t * f_t * f_t) * f_inv6;
+    return vec4(f_b0, f_b1, f_b2, f_b3);
+  }
+}
+
+export component nurbs_eval_curve {
+  @budget(mem: 256B, cache: 64B, call: 512B)
+  fn nurbs_eval_curve(in w_p0, in w_p1, in w_p2, in f_w0, in f_w1, in f_w2, in f_u) -> vec3 {
+    f_t = clamp(f_u, 0.0, 1.0);
+    f_o = 1.0 - f_t;
+    f_b0 = f_o * f_o * max(f_w0, 0.000001);
+    f_b1 = 2.0 * f_o * f_t * max(f_w1, 0.000001);
+    f_b2 = f_t * f_t * max(f_w2, 0.000001);
+    f_inv = 1.0 / max(f_b0 + f_b1 + f_b2, 0.00000001);
+    return (w_p0 * f_b0 + w_p1 * f_b1 + w_p2 * f_b2) * f_inv;
+  }
+}
+
+export component nurbs_eval_tangent {
+  @budget(mem: 384B, cache: 64B, call: 512B)
+  fn nurbs_eval_tangent(in w_p0, in w_p1, in w_p2, in f_w0, in f_w1, in f_w2, in f_u) -> vec3 {
+    f_t = clamp(f_u, 0.0, 1.0);
+    f_o = 1.0 - f_t;
+    f_cw0 = max(f_w0, 0.000001);
+    f_cw1 = max(f_w1, 0.000001);
+    f_cw2 = max(f_w2, 0.000001);
+    f_b0 = f_o * f_o * f_cw0;
+    f_b1 = 2.0 * f_o * f_t * f_cw1;
+    f_b2 = f_t * f_t * f_cw2;
+    f_db0 = -2.0 * f_o * f_cw0;
+    f_db1 = 2.0 * (1.0 - 2.0 * f_t) * f_cw1;
+    f_db2 = 2.0 * f_t * f_cw2;
+    f_inv_w = 1.0 / max(f_b0 + f_b1 + f_b2, 0.00000001);
+    f_dw = f_db0 + f_db1 + f_db2;
+    w_a = w_p0 * f_b0 + w_p1 * f_b1 + w_p2 * f_b2;
+    w_da = w_p0 * f_db0 + w_p1 * f_db1 + w_p2 * f_db2;
+    return (w_da - w_a * (f_dw * f_inv_w)) * f_inv_w;
+  }
+}
+
+export component nurbs_eval_patch_list {
+  @budget(mem: 512B, cache: 128B, call: 512B)
+  fn nurbs_eval_patch_list(in l_cps, in i_off, in f_u, in f_v) -> vec3 {
+    f_tu = clamp(f_u, 0.0, 1.0);
+    f_ou = 1.0 - f_tu;
+    f_inv6 = 0.16666666666666666;
+    v_bu = vec4((f_ou * f_ou * f_ou) * f_inv6, ((f_tu * (3.0 * f_tu - 6.0)) * f_tu + 4.0) * f_inv6, (((-3.0 * f_tu + 3.0) * f_tu + 3.0) * f_tu + 1.0) * f_inv6, (f_tu * f_tu * f_tu) * f_inv6);
+    f_tv = clamp(f_v, 0.0, 1.0);
+    f_ov = 1.0 - f_tv;
+    v_bv = vec4((f_ov * f_ov * f_ov) * f_inv6, ((f_tv * (3.0 * f_tv - 6.0)) * f_tv + 4.0) * f_inv6, (((-3.0 * f_tv + 3.0) * f_tv + 3.0) * f_tv + 1.0) * f_inv6, (f_tv * f_tv * f_tv) * f_inv6);
+    w_num = vec3(0.0);
+    f_den = 0.0;
+    w_row = vec3(0.0);
+    f_rden = 0.0;
+    i_j = 0; i_i = 0; i_k = 0;
+    f_wi = 0.0; f_bw = 0.0;
+    for i_j in 0..4 {
+      w_row = vec3(0.0);
+      f_rden = 0.0;
+      for i_i in 0..4 {
+        i_k = i_off + (i_j * 4 + i_i) * 4;
+        f_wi = max(l_cps[i_k + 3], 0.0001);
+        f_bw = v_bu[i_i] * f_wi;
+        w_row += vec3(l_cps[i_k], l_cps[i_k + 1], l_cps[i_k + 2]) * f_bw;
+        f_rden += f_bw;
+      }
+      w_num += w_row * v_bv[i_j];
+      f_den += f_rden * v_bv[i_j];
+    }
+    return w_num / max(f_den, 0.00000001);
+  }
+}
+
+export component nurbs_patch_normal {
+  @budget(mem: 768B, cache: 128B, call: 512B)
+  fn nurbs_patch_normal(in l_cps, in i_off, in f_u, in f_v) -> vec3 {
+    f_tu = clamp(f_u, 0.0, 1.0);
+    f_ou = 1.0 - f_tu;
+    f_u2 = f_tu * f_tu;
+    f_inv6 = 0.16666666666666666;
+    v_bu = vec4((f_ou * f_ou * f_ou) * f_inv6, ((f_tu * (3.0 * f_tu - 6.0)) * f_tu + 4.0) * f_inv6, (((-3.0 * f_tu + 3.0) * f_tu + 3.0) * f_tu + 1.0) * f_inv6, (f_u2 * f_tu) * f_inv6);
+    v_dbu = vec4(-0.5 * f_ou * f_ou, 1.5 * f_u2 - 2.0 * f_tu, -1.5 * f_u2 + f_tu + 0.5, 0.5 * f_u2);
+    f_tv = clamp(f_v, 0.0, 1.0);
+    f_ov = 1.0 - f_tv;
+    f_v2 = f_tv * f_tv;
+    v_bv = vec4((f_ov * f_ov * f_ov) * f_inv6, ((f_tv * (3.0 * f_tv - 6.0)) * f_tv + 4.0) * f_inv6, (((-3.0 * f_tv + 3.0) * f_tv + 3.0) * f_tv + 1.0) * f_inv6, (f_v2 * f_tv) * f_inv6);
+    v_dbv = vec4(-0.5 * f_ov * f_ov, 1.5 * f_v2 - 2.0 * f_tv, -1.5 * f_v2 + f_tv + 0.5, 0.5 * f_v2);
+    w_s = vec3(0.0); w_su = vec3(0.0); w_sv = vec3(0.0);
+    f_d = 0.0; f_du = 0.0; f_dv = 0.0;
+    w_rs = vec3(0.0); w_ru = vec3(0.0);
+    f_rd = 0.0; f_rdu = 0.0;
+    i_j = 0; i_i = 0; i_k = 0;
+    f_cw = 0.0; f_bu = 0.0; f_dbu = 0.0;
+    w_p = vec3(0.0);
+    for i_j in 0..4 {
+      w_rs = vec3(0.0); w_ru = vec3(0.0);
+      f_rd = 0.0; f_rdu = 0.0;
+      for i_i in 0..4 {
+        i_k = i_off + (i_j * 4 + i_i) * 4;
+        f_cw = max(l_cps[i_k + 3], 0.0001);
+        w_p = vec3(l_cps[i_k], l_cps[i_k + 1], l_cps[i_k + 2]) * f_cw;
+        f_bu = v_bu[i_i];
+        f_dbu = v_dbu[i_i];
+        w_rs += w_p * f_bu;
+        f_rd += f_cw * f_bu;
+        w_ru += w_p * f_dbu;
+        f_rdu += f_cw * f_dbu;
+      }
+      w_s += w_rs * v_bv[i_j];
+      f_d += f_rd * v_bv[i_j];
+      w_su += w_ru * v_bv[i_j];
+      f_du += f_rdu * v_bv[i_j];
+      w_sv += w_rs * v_dbv[i_j];
+      f_dv += f_rd * v_dbv[i_j];
+    }
+    f_inv = 1.0 / max(f_d, 0.00000001);
+    w_du = (w_su - w_s * (f_du * f_inv)) * f_inv;
+    w_dv = (w_sv - w_s * (f_dv * f_inv)) * f_inv;
+    w_cr = cross(w_du, w_dv);
+    f_cl = length(w_cr);
+    return f_cl > 0.000000001 ? (w_cr / f_cl) : vec3(0.0, 1.0, 0.0);
+  }
+}
+
+export component nurbs_circle_cp {
+  @budget(mem: 128B, cache: 64B, call: 512B)
+  fn nurbs_circle_cp(in i_idx, in f_radius) -> vec4 {
+    if i_idx <= 0 { return vec4(f_radius, 0.0, 0.0, 1.0); }
+    if i_idx == 1 { return vec4(f_radius, f_radius, 0.0, 0.7071067811865476); }
+    return vec4(0.0, f_radius, 0.0, 1.0);
+  }
+}
+
+export component nurbs_tess_curve {
+  @budget(mem: 512B, cache: 64B, call: 512B)
+  fn nurbs_tess_curve(in w_p0, in w_p1, in w_p2, in f_w0, in f_w1, in f_w2, in i_steps, out l_out) -> void {
+    l_out.clear();
+    i_n = i_steps > 1 ? i_steps : 1;
+    f_inv_n = 1.0 / float(i_n);
+    f_cw0 = max(f_w0, 0.000001);
+    f_cw1 = 2.0 * max(f_w1, 0.000001);
+    f_cw2 = max(f_w2, 0.000001);
+    w_q0 = w_p0 * f_cw0;
+    w_q1 = w_p1 * f_cw1;
+    w_q2 = w_p2 * f_cw2;
+    i_k = 0;
+    f_t = 0.0; f_o = 0.0; f_b0 = 0.0; f_b1 = 0.0; f_b2 = 0.0; f_inv = 0.0;
+    w_pt = vec3(0.0);
+    for i_k in 0..(i_n + 1) {
+      f_t = float(i_k) * f_inv_n;
+      f_o = 1.0 - f_t;
+      f_b0 = f_o * f_o;
+      f_b1 = f_o * f_t;
+      f_b2 = f_t * f_t;
+      f_inv = 1.0 / max(f_b0 * f_cw0 + f_b1 * f_cw1 + f_b2 * f_cw2, 0.00000001);
+      w_pt = (w_q0 * f_b0 + w_q1 * f_b1 + w_q2 * f_b2) * f_inv;
+      l_out.push(w_pt.x);
+      l_out.push(w_pt.y);
+      l_out.push(w_pt.z);
+    }
+  }
+}

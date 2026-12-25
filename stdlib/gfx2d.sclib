@@ -1,0 +1,71 @@
+module "std/gfx2d";
+
+export component sd_circle {
+  @budget(mem: 256B, cache: 64B, call: 256B)
+  fn sd_circle(in p_p, in f_r) -> f64 {
+    return length(p_p) - f_r;
+  }
+}
+
+export component sd_box {
+  @budget(mem: 256B, cache: 64B, call: 256B)
+  fn sd_box(in p_p, in p_b) -> f64 {
+    p_d = abs(p_p) - p_b;
+    p_pos = max(p_d, 0.0);
+    return length(p_pos) + min(max(p_d.x, p_d.y), 0.0);
+  }
+}
+
+export component sd_segment {
+  @budget(mem: 256B, cache: 64B, call: 256B)
+  fn sd_segment(in p_p, in p_a, in p_b) -> f64 {
+    p_pa = p_p - p_a;
+    p_ba = p_b - p_a;
+    f_h = clamp(dot(p_pa, p_ba) / max(dot(p_ba, p_ba), 1e-9), 0.0, 1.0);
+    return length(p_pa - p_ba * f_h);
+  }
+}
+
+export component smin {
+  @budget(mem: 256B, cache: 64B, call: 256B)
+  fn smin(in f_a, in f_b, in f_k) -> f64 {
+    f_h = clamp(0.5 + 0.5 * (f_b - f_a) / max(f_k, 1e-6), 0.0, 1.0);
+    return mix(f_b, f_a, f_h) - f_k * f_h * (1.0 - f_h);
+  }
+}
+
+export component aa_fill {
+  @budget(mem: 256B, cache: 64B, call: 256B)
+  fn aa_fill(in f_d, in f_px) -> f64 {
+    f_e = max(abs(f_px), 1e-6);
+    return 1.0 - smoothstep(-f_e, f_e, f_d);
+  }
+}
+
+export component aa_stroke {
+  @budget(mem: 256B, cache: 64B, call: 256B)
+  fn aa_stroke(in f_d, in f_width, in f_px) -> f64 {
+    f_e = max(abs(f_px), 1e-6);
+    return 1.0 - smoothstep(f_width - f_e, f_width + f_e, abs(f_d));
+  }
+}
+
+export component blend_over {
+  @budget(mem: 256B, cache: 64B, call: 256B)
+  fn blend_over(in c_dst, in c_src) -> rgba {
+    f_a = saturate(c_src.a);
+    w_rgb = mix(c_dst.rgb, c_src.rgb, f_a);
+    f_out_a = saturate(fma(c_dst.a, 1.0 - f_a, f_a));
+    return rgba(w_rgb.x, w_rgb.y, w_rgb.z, f_out_a);
+  }
+}
+
+export component tonemap_gamma {
+  @budget(mem: 256B, cache: 64B, call: 256B)
+  fn tonemap_gamma(in w_rgb) -> rgba {
+    w_x = max(w_rgb, 0.0);
+    w_tm = (w_x * (2.51 * w_x + 0.03)) / (w_x * (2.43 * w_x + 0.59) + 0.14);
+    w_g = pow(saturate(w_tm), 0.4545);
+    return rgba(w_g.x, w_g.y, w_g.z, 1.0);
+  }
+}

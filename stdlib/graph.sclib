@@ -1,0 +1,61 @@
+module "std/graph";
+// stackC Standard Library: D2C-1 Defective 2-Coloring & Single-Color Unit Deduction Graph Toolkit
+
+export component graph_solve {
+  @budget(mem: 512B, cache: 0B, call: 256B)
+  fn graph_solve(in s_spec) -> str => sc_graph_solve(s_spec);
+}
+
+export component graph_assess {
+  @budget(mem: 512B, cache: 0B, call: 256B)
+  fn graph_assess(in s_spec) -> str => sc_graph_assess(s_spec);
+}
+
+export component graph_d2c_11 {
+  @budget(mem: 512B, cache: 0B, call: 256B)
+  fn graph_d2c_11(in i_n, in s_edges) -> str {
+    return sc_graph_solve("n=" + str(i_n) + "; d0=1; d1=1; edges=" + s_edges);
+  }
+}
+
+export component graph_d2c_10 {
+  @budget(mem: 512B, cache: 0B, call: 256B)
+  fn graph_d2c_10(in i_n, in s_edges) -> str {
+    return sc_graph_solve("n=" + str(i_n) + "; d0=1; d1=0; edges=" + s_edges);
+  }
+}
+
+export component graph_waves {
+  @budget(mem: 512B, cache: 0B, call: 256B)
+  fn graph_waves(in i_n, in s_edges) -> str {
+    return sc_graph_assess("n=" + str(i_n) + "; d0=1; d1=1; mode=waves; edges=" + s_edges);
+  }
+}
+
+export component graph_coarsen {
+  @budget(mem: 512B, cache: 0B, call: 256B)
+  fn graph_coarsen(in i_n, in s_edges) -> str {
+    return sc_graph_assess("n=" + str(i_n) + "; d0=1; d1=1; mode=coarsen; edges=" + s_edges);
+  }
+}
+
+export component graph_get {
+  @budget(mem: 256B, cache: 0B, call: 192B)
+  fn graph_get(in s_pkt, in s_key) -> str => sc_graph_get(s_pkt, s_key);
+}
+
+export component graph_get_i64 {
+  @budget(mem: 256B, cache: 0B, call: 192B)
+  fn graph_get_i64(in s_pkt, in s_key) -> i64 {
+    s_v = sc_graph_get(s_pkt, s_key);
+    if str_len(s_v) == 0 { return 0; }
+    return str_to_int(s_v);
+  }
+}
+
+export component graph_is_ok {
+  @budget(mem: 256B, cache: 0B, call: 192B)
+  fn graph_is_ok(in s_pkt) -> bool {
+    return sc_graph_get(s_pkt, "ok") == "true";
+  }
+}

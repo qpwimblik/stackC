@@ -1,0 +1,625 @@
+================================================================================
+  stackC & EcstaticaHF — DESIGN PHILOSOPHY OF THE CONVERSATION & CODEBASE
+  Synthesized from repo journals, neural notes (K:list=90), and sc_top_runs
+================================================================================
+
+1. CORE THESIS
+--------------------------------------------------------------------------------
+Replace brute-force data weight (megabyte triangle soups, bloated runtimes,
+noisy verbose tooling) with exact mathematics, bit-level density, unified
+continuous coordinates, and falsifiable low-token automated + visual audits.
+Every subsystem in stackC exists to do more real work per byte, per cycle,
+and per verification token.
+
+2. EVOLUTIONARY ARC ACROSS THE CONVERSATION
+--------------------------------------------------------------------------------
+- Phase I — Stack-Native Language & Compact Packaging:
+  Built a dual-stack compiled VM (bytecode + JIT/native Rust emission), a 30-
+  module standard library (526 exported functions, adding std/fiber:8), and offline
+  SLZ1-compressed .sae/.sai single-file bundles audited for 0 stray .exe/.pdb.
+- Phase II — Exact Combinatorial Kernels & Information Density:
+  Added O(1) u128/i128 bijections (Poly4, Cheb4, Snake4, Morton), balanced-
+  ternary SWAR21/BTB64 bit-planes, Chromatix-OMEGA (3-color via Lovasz/CDCL),
+  HyperSAT-OMEGA (3-SAT with BVE/SCC), and multi-scheme DWS/novelty compression.
+- Phase III — Hyper-Focal Curves, Splines & Continuum Realism:
+  Replaced naive polygons and disjoint parts with Hyper-Focal T-Splines, C2
+  multi-mesh seam joins (hfjoin), divergence-free curl/vortex particulates
+  (hfpart), multi-pole geodesic camera optics, and anatomical sculpting (hands,
+  faces, foliage, cloth, wood, ceramic) across both .sc/WebGL2 and native Rust.
+- Phase IV — EcstaticaHF Unified Z-Buffer Engine:
+  Standardized 22 applications (6 games, 8 .sc demos, 2 native studios, 6 HTML
+  demos) onto monotonic asinh hyper-focal depth encoding (hf_zbuf) so analytic
+  ellipsoids, parametric surfaces, triangle meshes, and volumetrics occlude and
+  smooth-blend (smin) within one shared pixel-exact Z-buffer.
+- Phase V — Zero-Triangle Photoreal Implicit SDFs:
+  Re-engineered ecstatica_hf_models.sae so the showcase models use 0 triangles:
+  photoreal smin/smax SDFs shaded in EcstaticaHF's unified hf_zbuf alongside
+  complementary environment EllipsoidSoA elements, verified under <45 ms/frame.
+- Phase VI — Anisotropic Particulate Lineiness & Closed-Loop Self-Auditing:
+  Unified isotropic mist/pollen/steam (lineiness = 0.0) with oriented 1D hair,
+  eyebrows, fur, whiskers, and streak filaments (0.45..0.95) in HfParticulateField,
+  parallel O(N) StrandSoA, unified hf_zbuf volumetrics, std/fiber (8 exports),
+  and continuous multi-sweep sc_top_runs self-auditing.
+
+3. EIGHT DESIGN PILLARS OF THE CODEBASE
+--------------------------------------------------------------------------------
+1) Math Over Megabytes:
+   Encode shape and motion as formulas (analytic intersections, rational profiles,
+   smin joints, cantilever sway, ballistic drag, asinh horizon compression) so
+   single-file bundles stay ~400-510 KB instead of shipping static mesh dumps.
+2) One Monotonic Coordinate Truth:
+   Unify all geometry passes behind monotonic asinh hyper-focal depth (0.05..4800)
+   so silhouettes, smooth joints, DOF, mist, and volumetrics never fight depth.
+3) Algebraic & Cache-Friendly Execution:
+   Favor branch-light SWAR bitmasks, 16x16 tile culling, 5x5 guide grids with
+   3x3 sparse base AO/shadow interpolation, SoA layouts, and pre-folded math.
+4) Offline-First, Strict-Sandbox Packaging:
+   All games, demos, and studios package into verifiable offline .sae/.sai
+   containers exposing standardized status/inspect/smoke JSON contracts.
+5) Smooth Continuity Across Scales:
+   Require C0/C2 continuity, partition of unity (pou ~ 2.22e-16), exact
+   analytic base normals, and 0-drift integer bijections rather than patching seams.
+6) Low-Token Self-Auditing via sc_top_runs:
+   One compact multi-opcode oracle (sc_top_runs.exe) measures code quality,
+   compiler passes, solver speed, compression, shaders, Z-buffer math, HTML
+   fidelity, animation kernels, and bundle integrity in a few kilobytes of I/O.
+7) Proof Means Quantitative + Visual Verification:
+   Optimizations only count after releasing, repacking, passing sc_top_runs and
+   filtered integration tests, AND visually inspecting rendered frames for real
+   defects (blocky shadows, floating shells, clipping, or broken silhouettes).
+8) Productive Eccentricity & Cross-Domain Unification:
+   Embrace measured cross-domain synthesis (53/134 creations weaving >=3 domains,
+   91.7% domain diversity, 54.7% domain jump rate across 96 neural notes) and
+   zero-crate self-sufficiency (14 raw Win32/MSI/GDI/XInput ABI files) when it
+   compresses truth or cuts I/O, while auditing & refactoring unproductive drag
+   (10 monoliths >2.2k LOC, 33/39 .sc examples lagging hfpart, 15 legacy SLZ1
+   bundles awaiting rANS, and >160KB HTML bloat) via continuous background campaigns.
+
+4. LIVE sc_top_runs DEEP ASSESSMENT SNAPSHOT (POST-v13.7 RESEARCH BASELINE)
+--------------------------------------------------------------------------------
+- Compiler, Stdlib & Code Quality:
+  * L:all -> 30 modules, 526 exported functions (including std/fiber:8;
+             preserving tspline:50, lighting:28, engine3d:31, compress:38)
+  * Q:all -> 44/44 files clean (0 warnings, 0 errors; 1 expected negative fixture)
+  * O:all -> 44/44 optimized (fold=1834, fma=1531, str=235, dse=29, inl=111,
+             sw=120, tco=1, mean_icache=32.7%, saved_call=783400; games 65.9%
+             icache, examples 25.1%, selfhost 46.8%)
+- Bundles & Ecosystem Sync:
+  * A:audit(all) -> sae_ok=24/24, sai_ok=24/24, avg_ratio=1.62x, stray_exe_pdb=0
+                    (summed SAE payloads: 10,592,768 B raw -> 6,538,284 B stored)
+  * Y:sync_audit(all) -> 23/23 synced, gaps=[]
+  * Y:ecstatica(all_apps) -> 22/22 (games=6/6, sc_demos=8/8, studios=2/2, html=6/6)
+- EcstaticaHF Engine & Zero-Triangle Showcase:
+  * Y:ecstatica(zbuf) -> rt_err=0.000000, mono=true, smin_ok=true, mutual_occ=true
+  * Y:ecstatica(models) -> ellips=[96,94,112], tris=[0,0,0], motes=[16,34,64],
+                           cull_pct=[45.9,44.9,59.6], 1280x720 ms=[30.0,41.1,41.5]
+  * Y:ecstatica(models_profile) -> ms=[29.6,39.1,39.9]ms, guide=[2.4,6.1,3.0]ms,
+                           fill=[0.4,0.2,0.1]ms, tile=[17.1,24.7,25.0]ms,
+                           max_tile=[2.19,2.67,1.73]ms, smooth=[78.0,80.9,89.6]%
+  * Y:ecstatica(profile/deep) -> 558 ellipsoids, far=4800, cull_save=49.0%,
+                           empty=45.9%, interp4=79.9%, max_tile=1.95..3.81ms,
+                           NT=13.5..14.1ms (6.26x..6.49x), vis=100(EXCELLENT)
+  * Y:ecstatica(hf_anim) -> ortho_err=8.94e-8, kernel speedup=5.49x (0.29 vs 1.58ms)
+  * K:list (auto-load) -> notes=90, w=[0.406,0.405,0.249,0.160], b=-0.290
+- Math, Continuum, Solver & Compression Subsystems:
+  * Y:camctrl(10/10)=100.0 | Y:bounds(5/5)=100.0 | Y:curved(5/5)=100.0(t=0/c=0)
+  * Y:hfjoin(5/5)=100.0 | Y:hfdyn(5/5)=100.0 | Y:light_opt(10/10)=100.0
+  * Y:hftspline(10/10)=100.0 | Y:perf(5/5)=100.0 | Y:tune(games=100.0, all=98.4/min88)
+  * Y:hfpart(all)=0/10 (0.0) & Y:hfsubdiv(all)=5/10 (50.0) — .sc adoption gap!
+  * Y:hfpart(bench) -> 65536 parts in 2.04ms (24.76x vs SPH, 32.15 M/s), pou=2.22e-16
+  * Y:hfpart(fiber) -> aniso=7.80x..17.00x, 4096 strands/32K verts=0.37ms (7.25x),
+                       8192 strands/65K verts=0.66ms (8.88x vs PBD, align=0.998)
+  * Y:multifocal -> regimes=3, pou_err=0.00e0, mobius_norm=0.1884, bend_gain=0.496
+  * Y:altbt_opt & Y:poly4_opt -> id_errs=0, bal64=367.5x, swar16=35.2x, l1_snake4/8=1.00
+  * P:bench -> game=48.0x, science=14.5x, math=12.0x, app=6.8x, dws=218.45x, proc=6553.6x
+  * C3:satbench -> rand150=0.448/0.790ms, rand1500=28.933/17.120ms | Z:HSAT1=0.418ms
+
+5. CODEBASE TOPOLOGY AT A GLANCE
+--------------------------------------------------------------------------------
+- Core Engine & Compiler (27 files in src/): dual-stack VM, optimizer, verifier,
+  codegen, EcstaticaHF renderer, implicit SDF models, particulate/world systems.
+- Binaries (6 files in src/bin/): stackc, stackide, sc_top_runs, solis_drift,
+  ecstatica_hf_models, hyperfocal_head_teapot_studio.
+
+6. sc_top_runs OPTIMAL RESEARCH FINDINGS (HIGH-LEVERAGE IMPROVEMENTS)
+--------------------------------------------------------------------------------
+Comprehensive sweeps across compiler, graph, SWAR, compression, SAT, and
+EcstaticaHF sc_top_runs opcodes reveal 6 concrete architectural upgrades that
+realize the seven design pillars far more deeply:
+
+(1) Closing the .sae Compression Paradox (Pillars 1 & 4)
+  - Observed: Across all 24 .sae bundles, SLZ1 achieves only 1.47x..1.82x
+    (avg 1.60x: ecstatica_hf_models.sae=442,677 B @ 1.47x, solis_drift.sae=
+    510,495 B @ 1.58x, factor_fme.sae=348,287 B @ 1.82x), whereas sc_top_runs
+    compression kernels reach P:adaptive(app)=6.80x, science=14.50x, math=12.00x,
+    game=48.0x, P:dws=218.45x (99.5% redundancy cut), and P:proc=6553.6x.
+    Moreover, whisker_isle.sae reaches 806,939 B (exceeding native Rust studios),
+    24 uncompressed 12,342 B icons consume 289.3 KB, and 3 example .sae/.sai
+    pairs (cafe_natter_3d, hyperfocal_play_3d, glome_hyperfocal_3d) duplicate
+    identical content.
+  - Optimal Design: Introduce an optional SAE2 container flag combining x86-64
+    BCJ (E8/E9 call/jump) pre-filtering + .rdata byte-plane split + rANS/Huffman
+    entropy coding, replace raw 12 KB icons with 64 B P:proc procedural DNA
+    icons, encode whisker_isle media via DWS/procedural synthesis, and symlink or
+    alias the 3 duplicated example bundles.
+
+(2) Closing the 2.75x Zero-Triangle SDF vs Solis Drift Gap (Pillars 2 & 3)
+  - Observed: Y:ecstatica(models) averages 37.4 ms at 1280x720 ([28.9, 40.0,
+    43.2] ms; 31.4..46.9 ns/px) vs Solis Drift Y:ecstatica(profile) at 13.6 ms
+    (14.8 ns/px; 1T=86.5 ms -> 6.35x / 53.0% 12T efficiency; max_tile=2.10 ms
+    = 17.8% of 11.8 ms shade time).
+  - Code-Verified Bottlenecks (src/ecstatica_engine.rs): Non-smooth 4x4 quads
+    fall back directly to 15 full bounding-sphere pre.march rays (no 4x4->2x2
+    sub-quad hierarchy or min(corner_t)-eps warm start); Pass A shoots all
+    321x181 = 58,101 guide rays (6.3% of pixels) without coarse 16x16 culling;
+    Pass C walks tiles in raster order rather than heavy-first priority; flat
+    analytic bases lack 8x8 promotion (Solis Drift gets interp4=80.2%); scalar
+    ray marching leaves .cargo/config.toml's AVX2/FMA (x86-64-v3) 4/8-wide
+    lanes idle; and P:hyperfocal proves 4.11x foveal gain (center_err=2.23e-5).
+  - Optimal Design: Add coarse 16x16 Pass-A culling + 8x8 analytic-base
+    coherency + 4x4->2x2 warm-started fallback + heavy-first tile scheduling,
+    hyper-focal adaptive guide density (step=2 on hero silhouettes, step=8 in
+    defocused fields), AVX2/FMA 4/8-ray SIMD packet marching, and 8x8 sub-tile
+    splitting on >=12-ellipsoid Solis Drift straggler tiles.
+
+(3) Unlocking 0% @cache(64KB) Usage, Live-Range Splitting & Compiler Passes (3 & 5)
+  - Observed (B:, C:, G:, X:, O:, P:file): All 5 .sc games declare @cache(64KB)
+    yet report cache=0/65536 (0%). Monolithic shaders suffer high register
+    interference (render_tracer_frame: 223v/7894e, render_tracer2036_frame:
+    210v/7119e, render_manor_frame: 129v/4329e; max_k_chromatic=56..77), pinning
+    D2C-1 bank_eff to 0.19..0.42. Meanwhile stackc_self.sc keeps 83 if_chains
+    (only 36 switches), bark_manor/whisker_isle promote 0 switches (6/7 chains),
+    O:all records tco=1 and sat_pruned=0 across 44 files, bark_manor/clover_glen
+    inline 0 of 6/3 leaf helpers, 13_orbital_pbr_lab.sc has icache=0.0%, X:
+    flags 560 saveable tokens (std/science, std/sdf), and P:file scores
+    stackc_self=75 and bark_manor=85 (missing DWS patch diversity).
+  - Optimal Design: Decompose monolithic render_*_frame functions with @region
+    lifetimes + D2C-1 bank-aware splitting; pin hot trig/palette/sky LUTs in
+    @cache (matching P:adaptive 8.3%..33.3% 64 KB footprints); add interval/bound
+    propagation to sat_prune_block, multi-statement leaf inlining, and
+    binary-search range/string switch promotion.
+
+(4) Bit-Level SWAR, Snake8 Locality & Split-4 Arithmetic Boundary (Pillar 3)
+  - Observed (Y:poly4_opt, Y:altbt_opt): Snake4 and Snake8 sustain strict
+    L1=1.00 (max 1) zero-jump adjacency vs Morton4 1.60 (max 4) and Morton8 1.88
+    (max 16). BalTrit64 hits 392.4x Avizienis add, 6.1x swar21 min/max, and
+    1.70x 64-sphere Kleene frustum culling; SWAR16/conflict16 reach 24.1x/37.1x,
+    while arith_overhead_x=9.6x proves general arithmetic in split-4 hurts.
+  - Optimal Design: Adopt Snake8 over morton23_tile_key inside TileGrid and
+    imp_guide tiers; apply frustum_cull_spheres_64 to hf_implicit_models.rs
+    foliage/SegCap bounding spheres and HfParticulate grid cells; restrict
+    Poly4/SWAR16 strictly to indexing, conflict bitmasks, and LUT packing.
+
+(5) Empirical Hybrid Solver Dispatch Law: C3 + HyperSAT + D2C-1 (Pillar 6)
+  - Observed (C3:satbench, G:preset=petersen): C3 gadget/XOR contraction shrinks
+    instances by 16.0%..92.5% (rand1500: 16.0%, php6: 22.5%, sym: 53.4%,
+    xor120: 78.2%, k4_unsat: 92.5%). On large sparse 3-SAT (rand1500, 6390c),
+    C3 gadget_sync_kempe wins 1.61x (17.808 vs 28.581 ms); on k4_unsat, d2c_exact
+    takes 0.002 ms; on smaller/dense/PHP instances (rand150, xor120, php6, sym),
+    HyperSAT CDCL wins 1.3x..3.4x (0.583 / 0.235 / 0.982 / 0.011 ms).
+  - Optimal Design: Wire a 3-stage pipeline: D2C-1 linear peel (0 backtracks)
+    -> C3 XOR/CSE contraction -> automatic crossover dispatch (<1000 clauses or
+    dense UNSAT core -> HyperSAT CDCL; >=1000 sparse clauses -> C3 Kempe), and
+    feed D2C-1 directly into src/graph_opt.rs register/bank allocation.
+
+(6) High-Dimensional Hyperbolic Packing & Closed-Loop Self-Audit (Pillars 1, 5, 6)
+  - Observed (Y:bridge d=2..8, P:novelty, K:list): Poincare capacity gain scales
+    exponentially (d=2: 1.33x, d=3: 1.85x, d=4: 3.33x, d=6: 7.43x, d=8: 16.56x)
+    at 0.00e0 Lorentz & roundtrip error, while P:novelty prunes 98.4% of 6D
+    candidates (58.80x gain). Without --notes, sc_top_runs starts at notes=0
+    despite 90 notes in DYNAVEN_NEURAL_NOTES.txt (w=[0.406, 0.405, 0.249, 0.160]),
+    and Y:ecstatica(models) omits per-stage timings (guide/fill/tile/max_tile/
+    smooth_quad%).
+  - Optimal Design: Encode 6D..8D material/LOD/pose vectors in P:novelty-pruned
+    hyperbolic balls; auto-load DYNAVEN_NEURAL_NOTES.txt by default and expose
+    Y:ecstatica(models_profile) stage counters inside sc_top_runs.
+
+(7) Anisotropic Particulate Lineiness: Isotropic Mist to Aligned Hair/Fur/Strands (Pillars 1, 2, 3)
+  - Observed (Y:hfpart(fiber), Y:ecstatica(models), L:fiber):
+    A single continuous scalar parameter lineiness in [0.0, 1.0] unifies
+    isotropic mist/pollen/tea-steam (lineiness = 0.0) with oriented 1D hair,
+    eyebrows, animal fur, whiskers, wake streaks, and glowing firework tails
+    (lineiness = 0.45..0.95) on the same C2 asinh Hyper-Focal T-spline field
+    (HfParticulateField) and unified hf_zbuf. Analytic tangent-plane fiber
+    controllers (HairComb, FurGroom, StrandCurl) populate unit tangent grids
+    (tx, ty, tz, tan_len = 1.0000) and lineiness_grid alongside velocity and
+    vorticity. Scaling spatial frequencies anisotropically in the tangent
+    frame (f_along = f*(1 - 0.86*lin), f_perp = f*(1 + 1.55*lin)) achieves
+    7.80x perpendicular-vs-parallel directional contrast at zero extra allocations
+    and 0.41 ms multi-threaded StrandSoA advection over 4,096 strands / 32,768
+    vertices (6.90x..7.04x vs naive Vec<Vec> PBD, stretch_err=8.28e-7, align=0.998).
+  - Optimal Design:
+    (a) Keep volumetric particulates unified in TileGrid::motes / VolParticulate:
+        lineiness <= 0.05 takes the zero-overhead isotropic sphere branch;
+        lineiness > 0.05 projects an oriented capsule ellipsoid in bin_scene and
+        evaluates analytic ray-segment closest approach + hf_hair_marschner_lobe
+        glints inside hf_zbuf depth culling in shade_volumetrics.
+    (b) Isolate reusable DSL fiber kernels into stdlib/fiber.sclib ("std/fiber",
+        8 exports: hf_fiber_aniso_frame, hf_fiber_comb_tangent,
+        hf_fiber_particulate_grain, hf_fiber_strand_id, hf_fiber_clump_ao,
+        hf_fiber_micro_normal, hf_fiber_fur_coat_shade, hf_fiber_wind_strand_pos)
+        rather than expanding existing modules, preserving hard export contracts
+        (tspline:50, lighting:28, engine3d:31) while upgrading fur/hair apps
+        (whisker_isle, bark_manor, 27_cafe_natter_3d) cleanly.
+
+(8) Fiber Anisotropy Saturation Saddle & Strand Thread-Dispatch Crossover (Pillars 1, 2, 3)
+  - Observed (Y:hfpart(fiber) & Y:hfpart(bench) parameter sweeps):
+    Varying (ecc, focus) across Y:hfpart(fiber,n=4096) reveals a non-monotonic
+    saddle in measured perpendicular-vs-parallel contrast: (0.0,0.5)=11.06x,
+    (0.4,0.8)=11.45x, (0.8,1.1)=9.40x, (1.2,1.5)=7.95x (min), (1.6,2.0)=10.32x,
+    (2.0,2.5)=13.73x, (0.0,2.5)=13.83x, and (2.0,0.5)=17.00x. The mid-range dip
+    comes from eval_particulate_fiber_grain hard-clamping hf_rho * (mix - thresh)
+    * 2.15 into [0.0, 1.0]: mid-focus saturation clips peaks along perpendicular
+    striations, flattening finite-difference contrast. Meanwhile thread scaling
+    follows a clean law: StrandSoA MT vs naive PBD climbs from 2.13x (512 strands,
+    0.14 ms) -> 4.69x (2048, 0.26 ms) -> 7.25x (4096, 0.37 ms) -> 8.88x (8192 /
+    65,536 verts, 0.66 vs 5.90 ms); ParticleSoA MT vs SPH climbs 6.01x (4096,
+    0.38 ms) -> 11.50x (16,384, 0.91 ms) -> 24.76x (65,536, 2.04 vs 50.47 ms).
+  - Optimal Design:
+    (a) Replace hard [0, 1] grain clipping in eval_particulate_fiber_grain and
+        std/fiber hf_fiber_particulate_grain with C1 soft-knee asinh/tanh
+        normalization so gradients remain unsaturated across all (ecc, focus).
+    (b) Dispatch StrandSoA::step_parallel serially below 256 strands (avoids ~0.10
+        ms barrier tax), keeping par_for for >= 512 strands (~100M verts/s scaled).
+
+(9) Eliminating the Hidden 20-33% Non-SDF Frame Tax & Straggler Tile Tail (Pillars 2, 3)
+  - Observed (Y:ecstatica(models_profile) & Y:ecstatica(profile)):
+    Subtracting SDF stage totals (guide_ms + fill_ms + tile_ms) from total frame
+    ms exposes a large hidden non-SDF cost:
+      Model 0: 29.6 - (2.4+0.4+17.1) = 9.7 ms (32.8% of frame)
+      Model 1: 39.1 - (6.1+0.2+24.7) = 8.1 ms (20.7% of frame)
+      Model 2: 39.9 - (3.0+0.1+25.0) = 11.8 ms (29.6% of frame; smooth_pct=89.6%)
+    Full-screen environment EllipsoidSoA + ocean/caustics/post run BEFORE
+    imp_guide proves which tiles are 100% occluded by opaque SDF interiors, and
+    Model 2 still runs 4x4 quads over 89.6% smooth tiles. On Solis Drift
+    (13.5..14.1 ms 12T), max_tile = 1.95..3.81 ms accounts for 17..31% of total
+    shade time (11.4..12.2 ms).
+  - Optimal Design:
+    (a) Execute SDF Pass-A guide BEFORE full-frame water/ellipsoid shading so
+        fully opaque interior SDF tiles skip background geometry (~5..8 ms gain).
+    (b) Promote smooth_pct >= 85% interior quads from 4x4 to 8x8 interpolation
+        on Model 2, vectorize AO/shadow loops with AVX2/FMA 4/8-ray packets, and
+        8x8-split >= 10-ellipsoid Solis Drift tiles to push 12T below 10.0 ms.
+
+(10) Closing the .sc Ecosystem Adoption Cliff & HTML Offline Parity (Pillars 4, 5, 7)
+  - Observed (Y:hfpart(all), Y:hfsubdiv(all), Y:tune(all), Y:html_audit):
+    Even though all 5 games pass Y:hfsubdiv=100, Y:hfjoin=100, Y:hfdyn=100, and
+    all 10 apps pass Y:light_opt=100 & Y:hftspline=100, Y:hfpart(all) scores 0/10
+    (0.0) across every .sc game and demo (none wire tspline controller/advect),
+    clover_glen.sc uses ecstatica_hf_hair_marschner without std/fiber,
+    Y:hfsubdiv(all) scores 0/5 on .sc demos (50.0 overall), and Y:tune(all) averages
+    98.4/100 due to 13_orbital_pbr_lab (96/S: add_front_to_back_object_sort) and
+    21_hyperbolic_focal_lab (88/A: add 32x18 tile_binner + cam_terrain_sweep>=8).
+    Across 20 repo HTML files, the 8 core interactive demos score 100/100 cleanly,
+    whereas 5 standalone solver/puzzle HTMLs score 37..62 (missing canvas/a11y/
+    blur guards; hypersat_3sat_solver.html fails syntax=N!) and 7 proof/manual
+    HTMLs fail offline=N (external URLs; stackC_AI_Manual.html is 198.4 KB > 160).
+  - Optimal Design:
+    (a) Wire tspline controller/advect (for wind-pollen/dust/splashes/embers)
+        into all 5 .sc games, wire std/fiber into clover_glen.sc, and add
+        32x18 tile binning + cam sweep to 21_hyperbolic_focal_lab (lifting
+        Y:hfpart(all) to 10/10 and Y:tune(all) to 100.0/100.0).
+    (b) Fix hypersat_3sat_solver.html syntax balance, strip external URLs from
+        the 7 proof/manual HTMLs (shrinking stackC_AI_Manual < 160 KB), and add
+        canonical offline 2D/input/a11y harnesses to the 5 solver/puzzle HTMLs.
+
+(11) Post-v13.7 Register Pressure Surge, Zero @cache & Optimizer Gaps (Pillars 3, 5)
+  - Observed (G:file, C3:file, C:, B:, O:):
+    High-realism fur/join shaders inflated monolithic live ranges:
+    render_island_frame=266v/11856e (max_k=72, eff=0.31), render_tracer_frame=
+    223v/7894e (eff=0.37), render_meadow_frame=216v/7379e (max_k=77, eff=0.19),
+    render_manor_frame=134v/4724e (max_k=82, eff=0.29). All 5 .sc games still
+    report cache=0/65536 (0%); O:all across 44 files leaves sat_pruned=0, tco=1,
+    and O:examples icache=25.1% (vs games 65.9%); bark_manor and clover_glen still
+    inline 0 of 6/3 leaf helpers; whisker_isle/bark_manor promote only 4/7 and
+    5/6 if-chains to switches; stackc_self.sc promotes only 8 of 83 if_chains;
+    and X: flags 560 saveable tokens (whisker_isle -180 std/sdf, tracer_2035 -190
+    std/science, tracer_2036 -190 std/science) plus bark_manor P:file=85/100.
+  - Optimal Design:
+    Decompose render_*_frame with explicit @region stages + D2C-1 rematerialization;
+    pin shared LUTs in @cache(64KB); expand multi-stmt leaf inlining & string/
+    range switch lowering (target >= 40 switches in stackc_self.sc); add float
+    interval narrowing in sat_prune_block; and adopt std/sdf + std/science where
+    X: flags redundant local helpers.
+
+(12) Exact 24-Bundle SAE2 Byte Budget & sc_top_runs Self-Oracle Fixes (Pillars 1, 4, 6)
+  - Observed (A:inspect 24-bundle sum, Y:bridge, P:hyperfocal, D:sweep, K:list):
+    Summing all 24 .sae bundles gives 10,592,768 B raw -> 6,538,284 B stored
+    (avg 1.62x). Three immediate deterministic wins remove >1.17 MB before
+    entropy upgrades:
+      * 3 SHA-identical duplicated demo bundles (cafe_natter_3d 204,432 B,
+        hyperfocal_play_3d 212,665 B, glome_hyperfocal_3d 213,733 B) = 630,830 B.
+      * 24 uncompressed 12,342 B icons = 296,208 B (replaceable by 64 B proc DNA).
+      * whisker_isle.sae raw embedded media = 249,279 B (P:dws/proc compress).
+    Adding SAE2 (.rdata byte-plane split + rANS/Huffman) cuts PE payloads from
+    ~62% stored down toward ~35%, saving ~3.2 MB (~49%) across the 24 bundles.
+    Additionally, live parameter sweeps exposed two parser quirks in sc_top_runs:
+    Y:bridge ignored both Y:bridge(d=...) and Y:bridge d=... r=... (always
+    returning dim=4, ball_r=0.527999) when passed via alternate arg shapes;
+    P:hyperfocal(e=...,f=...) ignored inline params and returned res=32x32
+    default; D: requires explicit L0[..]; and DYNAVEN_NEURAL_NOTES.txt still stops
+    at note #89 (v17) before milestones v13.5..v13.7.
+  - Optimal Design:
+    Deduplicate the 3 alias bundles, add SAE2 rANS + 64 B DNA icons, fix
+    Y:bridge & P:hyperfocal inline key=value parsing in src/bin/sc_top_runs.rs,
+    and append distilled v13.5..v13.7 entries to DYNAVEN_NEURAL_NOTES.txt.
+
+7. PRIORITIZED PHILOSOPHY-IMPLEMENTATION ROADMAP (FALSIFIABLE TARGETS)
+--------------------------------------------------------------------------------
+Rank | Initiative                  | Pillars | Current Baseline    | Target              | Oracle
+-----+-----------------------------+---------+---------------------+---------------------+--------------------
+  1  | SAE2 (rANS+DNA ico+3-dedup) | 1, 4    | BCJ+SLZ1 6.54MB/1.62| <=3.4MB / >=2.5x/0d | A:audit(all)
+  2  | Pass-A Mask+8x8+AVX2 SDF    | 2, 3    | [29.6..39.9]/13.5ms | <=[16,22,22]/<10ms  | Y:ecstatica(*)
+  3  | @cache LUTs+@region+D2C-1   | 3, 5    | cache=0 / eff 0.19  | >8% cache / eff>=0.6| B:*, G:*
+  4  | .sc std/fiber+hfpart+tune   | 4, 5, 7 | hfpart=0/10,sub=5/10| 10/10 all, tune=100 | Y:hfpart(all),Y:tune
+  5  | C1 Fiber Soft-Knee + MT Gate| 1, 2, 3 | dip 7.95x @ 1.2/1.5 | monotonic >=10x     | Y:hfpart(fiber)
+  6  | Compiler int-SAT+sw+inlining| 3, 5    | sat=0, sw8/83, -560t| sw>=40, inl>0, -560t| O:all, X:*, C:*
+  7  | Hybrid D2C-1 -> C3 -> HSAT  | 6       | separate oracles    | <15 ms rand1500     | C3:satbench
+  8  | HTML 20/20 Offline & Syntax | 4, 6, 7 | 8/20 clean,1 syn=N  | 20/20 >=90, 0 syn=N | Y:html_audit
+  9  | sc_top_runs Parsers + Notes | 6       | bridge/hf args,n=90 | param sweeps, n>=96 | Y:bridge,P:hyperfocal,K
+ 10  | Auto-notes + Fiber Fields   | 1, 2, 6 | DONE (v13.5..v13.7) | verified 43/43,7.8x | K:list, Y:hfpart(fiber)
+
+- Operating Maxim: Model analytically, pack cleanly, measure relentlessly via
+  sc_top_runs, and trust rendered pixels as much as unit assertions.
+================================================================================
+
+8. MILESTONE v13.8 OPTIMIZATION RESULTS (VERIFIED POST-EDIT)
+--------------------------------------------------------------------------------
+Implemented the top-ranked codebase optimizations directly targeting the
+Design Philosophy & Priority Roadmap:
+
+- Rank 1 (`SAE_FLAG_RANS` `0x0080` + `SMED` `cflag=2`): Added a pure-Rust
+  12-bit rANS (`b"SRN1"` + 4096-entry LUT decode) entropy stage over `SLZ1`/`BCJ`
+  and `SMED` media in `selfhost/sae_runtime.rs`, and repacked all 9 modified
+  native/game/example `.sae`/`.sai` bundles (`ecstatica_hf_models`: `1.49->1.68`,
+  `solis_drift`: `1.61->1.80`, `hyperfocal_head_teapot_studio`: `1.64->1.83`,
+  `whisker_isle`: `1.66->1.86` with `has_media=true`, `bark_manor`: `1.60->1.81`,
+  `clover_glen`: `1.53->1.78`, `tracer_2035`: `1.57->1.83`, `tracer_2036`:
+  `1.57->1.84`, `orbital_pbr_lab`: `1.59->1.79`). Whole-repo `A:audit(all)`
+  improved from `avg_ratio=1.62` to **`1.70`** (`24/24` SAE + `24/24` SAI,
+  `stray_exe_pdb=0`), with `A:exec(..., smoke)` verified across 8 repacked `.sae`s.
+- Rank 2 (Pass-A Opaque Tile Skip + `8x8` `prio==7` Splitting): Split Pass A
+  `prepass_hf_implicit_guide` ahead of ellipsoid Pass B in `src/ecstatica_engine.rs`
+  (`mesh_tile_full[t_id]=1` on full smooth interior ground tiles `y > 0.04`)
+  and subdivided `prio==7` full tiles into 4 `8x8` quadrants. `solis_drift --bench`
+  recorded **`max_tile=1.09ms`** (`12T=13.7ms`), `Y:ecstatica(deep)` hit `12T=13.6ms`
+  (`6.70x`), and all 7 rendered `1280x720` PNG screenshots passed visual inspection
+  with zero tile-skip or quadrant seams.
+- Rank 4 (.sc Parity & `Y:tune` 100/100): Wired the 5 `std/tspline` particulate
+  components into all 5 games (`Y:hfpart(games)` **`5/5, avg_score=100.0`**),
+  added `std/fiber` to `games/clover_glen.sc`, fixed `f_best_t` in
+  `examples/13_orbital_pbr_lab.sc`, and upgraded `examples/21_hyperbolic_focal_lab.sc`
+  (`l_tiles` + `i_sweep` + `f_min_d` + `f_cam_y`) to push `Y:tune(all)` to
+  **`10/10 (avg_score=100.0, min_score=100)`**.
+- Rank 5 (C1 Fiber Soft-Knee + `<256` Serial Gate): Replaced hard `[0,1]`
+  grain clipping with C1 `asinh(raw * 1.35) / asinh(3.6)` in both
+  `src/hf_particulate.rs` and `stdlib/fiber.sclib` (`count=8`), lifting
+  `Y:hfpart(fiber,e=1.22,f=1.55)` from `7.80x` to **`8.20x`** (`vs_pbd=7.53x`)
+  and gating `StrandSoA::step_parallel` below `256` strands.
+- Rank 6 (Inliner Widening + Float-SAT): Widened `src/optimizer.rs` leaf
+  inlining (`7->11` stmts, `40/96` nodes -> `O:all` **`inl=115`**, `fold=1869`,
+  `fma=1542`, `str=235`, `dse=29`, `sw=120`, `saved_call=786048`) and added
+  float interval tracking (`fbounds`) in SAT dead-branch pruning.
+- Ranks 8 & 9 (`Y:html_audit`, Parsers, `DYNAVEN_NEURAL_NOTES.txt`): Fixed
+  `<script ...>` counting and SAT Solver 2D classification in `audit_html_port`
+  (`examples/hypersat_3sat_solver.html`: **`score=100, syntax=Y`**), added
+  `k=v` parsing to `Y:bridge` and `P:hyperfocal`, and appended distilled notes
+  `#90..#93` (`notes=94` total).
+================================================================================
+
+9. MILESTONE v13.9 — MULTI-SUBSYSTEM OPTIMIZATION PLANNER (`U:` IN `sc_top_runs`)
+--------------------------------------------------------------------------------
+Upgraded `sc_top_runs` with a dedicated Multi-Subsystem Optimization Planning &
+Research Engine (`src/msop_planner.rs`, `U:` opcode, batch `.sc` compile cache,
+`has_rans` SAE telemetry, and `Y:html_audit(all)`):
+
+- Architecture:
+  - `U:scan(fast|full[,sub=a,b])`: Probes 8 subsystems (`engine`, `particulate`,
+    `compiler`, `sae`, `sc_scenes`, `html`, `math_solvers`, `knowledge`) using a
+    shared single-pass parallel `.sc` collector (`collect_sc_cache`) also reused
+    by `Q:all` and `O:all`.
+  - `U:graph(impact=sub1,sub2)`: Computes BFS transitive blast radius over an
+    11-node typed coupling graph, deduplicates required `.sae` repacks, `cargo test`
+    filters, and `sc_top_runs` oracles, sets `visual=Y|N`, and schedules topological
+    execution waves (Kahn's algorithm).
+  - `U:plan(budget=N,focus=all|sub,mode=fast|full)`: Derives live candidates from
+    measured gaps/headroom, scores by `ROI = (impact * urgency * confidence * focus_mult) /
+    (effort * (1 + 0.15 * blast_radius))`, and assigns conflict-free execution waves.
+  - `U:sweep(fiber|hyperfocal|tile|sae)`: Computes 2D parameter sweeps & non-dominated
+    Pareto frontiers (`fiber`, `hyperfocal`), Amdahl serial fraction `s_eff` & efficiency
+    `eta` (`tile`), and SHA-256 duplicate / legacy `SLZ1` headroom (`sae`).
+  - `U:snap(...)` + `U:diff(...)`: Persists `MSOP1` baselines and detects exact
+    improvements vs regressions (`verdict=IMPROVED|NEUTRAL|REGRESSED|MIXED`).
+- Live v13.9 Baseline Surfaced by `sc_top_runs` (`overall_health=87`, `scan_ms=200.9ms`):
+  - `U:plan` Rank 1 (`roi=8.10`, W1): Repack remaining `15/24` legacy `SLZ1` `.sae`
+    bundles with `SAE_FLAG_RANS` (`rans=9/24`, `avg_ratio=1.70`, `stored=6246856B`).
+  - `U:plan` Rank 2 (`roi=4.51`, W1): Deduplicate 3 exact SHA-256 alias bundle pairs
+    (`27_cafe_natter_3d`, `28_hyperfocal_play_3d`, `29_glome_hyperfocal_3d`: `~616.0KB` /
+    `630,830B` payload savings).
+  - `U:plan` Rank 3 (`roi=4.06`, W1): Upgrade the 4 below-100 HTML apps surfaced by
+    `Y:html_audit(all)` (`clean=9/13, avg=83.5, syn_bad=0, size_bad=0`).
+  - `U:plan` Rank 4..8: `examples` `hfpart` parity (`5/44`), `std/fiber` in
+    `tracer_2035`/`2036`, 4-wide SIMD SDF packet evaluation (`engine_avx2_sdf_4wide`),
+    compiler `@cache` region routing, and `>=10x` fiber anisotropy across `(e,f)`.
+  - `U:sweep(fiber)`: `pts=30, min=6.72x@(1.80,1.55), mean=8.11x, max=10.35x@(0.80,2.10)`.
+  - `U:sweep(hyperfocal)`: `pts=30, best_gain=4.49x@(2.20,2.00), best_ratio=3.55x`.
+  - `U:sweep(tile)`: `1280x720 1T=114.3ms, 4T=24.8ms, 12T=13.6ms, speedup=8.39x, eta=69.9%, s_eff=0.039, max_tile=2.28ms`.
+================================================================================
+
+10. MILESTONE v13.10 — `sc_top_runs_deep_calc` COMPANION & WINDOWS `.msi` INSTALLER
+--------------------------------------------------------------------------------
+Built an offline, hardware-aware background calculation companion (`sc_top_runs_deep_calc`)
+and packaged it as a native Windows Installer `.msi` (`installer/sc_top_runs_deep_calc.msi`)
+linked cleanly to `sc_top_runs`:
+
+- Architecture & Linkage (`src/deep_calc.rs`, `src/bin/sc_top_runs_deep_calc.rs`,
+  `src/bin/sc_top_runs.rs`):
+  - Laptop High-Medium Adaptive Scaling: Uses Win32 `GetSystemPowerStatus` +
+    `GetSystemTimes` + `is_x86_feature_detected!` (`avx2+fma+bmi2+sse4.2`). On AC
+    power targets ~70% logical threads (`8/12` on 12-core laptop, throttled to
+    `4/12` if busy `>35%`) at `BELOW_NORMAL_PRIORITY_CLASS` (`~70%` duty cycle);
+    on battery drops to `35%` (`4/12`) at `IDLE_PRIORITY_CLASS` and pauses below
+    `25%` battery.
+  - Foreground Yield Guard: `ScTopRunsActiveGuard` in `sc_top_runs` signals
+    `Local\SC_TOP_RUNS_ACTIVE_MUTEX` + `target/sc_top_runs.active.lock` so background
+    cycles yield immediately whenever `sc_top_runs` is called.
+  - 6 Background Deep Tasks (`DEEP_CALC_KB.txt`): `fiber_deep_grid` (`80` pts),
+    `hyperfocal_deep_pareto` (`120` pts + `bridge` dims `2..=8`), `msop_live_plan`
+    (`U:scan` + top 8 ROI plan), `engine_tile_deep` (`1T` vs `8T` Amdahl scaling
+    + 3 HF models), `sae_entropy_audit` (`24/24`), and `solver_deep_bench` (`D2C-1` +
+    `ChromaSAT` + `AltBT64` + `Poly4` sides `3..=18`). Read back in `<1ms` via `U:deep`.
+  - Offline Automatic Self-Updater: Compares local PE SHA-256 against
+    `target/release/sc_top_runs_deep_calc.exe`, stages `.new.exe`, gates on
+    `--self-check`, atomically swaps via `.prev.exe`, and restarts seamlessly —
+    zero network dependencies (works offline whenever the laptop is powered on).
+- Native Windows Installer `.msi` (`src/bin/build_deep_calc_msi.rs`):
+  - Pure-Rust MSI database builder (`msi.lib` + `makecab.exe` LZX cabinet) producing
+    `installer/sc_top_runs_deep_calc.msi` (`909,312` B; `882,801` B embedded `deepcalc.cab`;
+    per-user HKCU `%LocalAppData%\Programs\sc_top_runs_deep_calc`, HKCU Run autostart
+    `--daemon`, Start Menu shortcut, `StopDeepCalcDaemon` + `LaunchDeepCalcDaemon`
+    custom actions, `RemoveFile`/`RemoveFolder`, `MajorUpgrade` support, and
+    MSI 5.0 x64 SummaryInformation verified by `MsiInfo.exe` + `MsiDb.exe` + `expand.exe`).
+================================================================================
+
+### v1.3.13 System Tray & Live Host Installation Audit
+- Added `src/deep_calc_tray.rs` with 5-color procedural 32x32 hyper-focal orb
+  icons (`Active` cyan, `Idle` emerald, `YieldedOrBattery` amber, `Paused`
+  slate, `Updating` violet), Win32 `Shell_NotifyIconW` (`TaskbarCreated`
+  recovery), left-click status dialog, and right-click context menu (`Status
+  Summary`, `Run Deep Cycle Now`, `Pause / Resume`, `Check Offline Update`,
+  `Open DEEP_CALC_KB.txt`, `Open Workspace Folder`, `Exit`).
+- Audited & fixed 5 installer/daemon issues caught on real Windows testing:
+  1. Switched `sc_top_runs_deep_calc` to `windows_subsystem = "windows"` with
+     `AttachConsole(ATTACH_PARENT_PROCESS)` so background tray runs without a
+     console window while CLI commands stay printable.
+  2. Embedded `Icon` (`AppIcon.ico`) + `ARPPRODUCTICON` + 2 Start Menu shortcuts
+     and replaced `RemoveFolder` with standard `RemoveFile` (`FileName=NULL`).
+  3. Set `File_Exe` `Version=NULL` and SummaryInfo `Words=10` (`NoElevate`).
+  4. Re-sequenced `RemoveExistingProducts` from `6500` to `1525` (`afterInstallInitialize`,
+     resolving MSI Error `2613`), and moved `deep_calc_status.cmd` into `INSTALLDIR`.
+  5. Dropped `TRAY_RT` mutex lock before calling `DestroyWindow` in `WM_TIMER`
+     (eliminating reentrant `WM_DESTROY` deadlock during `--stop-daemon` / upgrades).
+- Verified live on host (`msiexec /i ... /qn` exit `0`): installed to
+  `%LOCALAPPDATA%\Programs\sc_top_runs_deep_calc\`, registered HKCU `Run` + 2
+  Start Menu shortcuts, tested clean `--stop-daemon` (`running=false`), and
+  verified live tray daemon (`tray_active=true`, `BelowNormal`, `update=up_to_date`,
+  `U:deep(status)` `daemon=RUNNING|tray=ACTIVE`).
+================================================================================
+
+11. MILESTONE v13.12 — CREATION ECCENTRICITY EXPLORER, CREATIVITY JOURNAL & 4-DAY CAMPAIGN
+--------------------------------------------------------------------------------
+Linked `sc_top_runs` (`U:eccentricity`, `U:journal`, `U:campaign`) and
+`sc_top_runs_deep_calc` (`v1.3.14` offline daemon + Win32 tray) around
+`src/eccentricity_journal.rs` to introspect creative eccentricities across
+code and conversation threads and schedule ~4 days (96h) of continuous
+philosophy optimization:
+
+- Measured Creation & Thread Eccentricity Baseline (Journal #1):
+  * Corpus: 134 creations, 141,720 non-empty LOC; mean_ecc=37.33, max_ecc=100.00,
+    creative_diversity=91.7%, philosophy_alignment=94.2%.
+  * Thread Arc: 32 user turns / 148 assistant turns in conversation_transcript.txt,
+    96 neural notes with 52/95 (54.7%) cross-domain jumps, and 9 persistent ledgers
+    totaling 710.8 KB.
+  * 8 Signature Motifs: Asinh_HyperFocal_Continuum (1608 hits / 53 files / 536 threads),
+    Polygonal_u128_SWAR_Bijections (1299 / 45 / 217), DWS_SLZ1_rANS_Entropy_Craft
+    (686 / 65 / 131), MSOP_Autonomous_SelfAudit (344 / 18 / 396),
+    D2C_3Color_HyperSAT_Reductions (295 / 25 / 48), ZeroCrate_Win32_MSI_Sorcery
+    (154 / 12 / 1), Anisotropic_Lineiness_Particulates (153 / 12 / 117),
+    Klatt_LF_Acoustic_Articulation (74 / 7 / 95).
+  * Concrete Philosophy Tensions Surfaced:
+    1. 10 Rust monoliths >2,200 LOC (up to 8,759 LOC ecstatica_engine.rs & 7,324 LOC
+       sc_top_runs.rs) -> Pillar 6 modular extraction targets.
+    2. 33/39 .sc files still omit hfpart/std_fiber (all 39/39 already use @cache()).
+    3. 1 HTML document (stackC_AI_Manual.html, 198.4 KB) > 160 KB target.
+    4. 54.7% domain-jump pace produces core primitives faster than downstream
+       examples absorb them.
+    5. Offline headroom: 15 legacy SLZ1->rANS bundles, 3 SHA-256 SAE alias pairs
+       (~616 KB reclaimable), and >=10.0x fiber anisotropy Pareto frontier.
+- 4-Day (96-Hour, 12-Stage, 28,800-Unit) Deep-Calc Campaign (`DEEP_CALC_CAMPAIGN.txt`):
+  * Day 1 (24h): Thread Eccentricity Atlas, Monolith Cohesion Decomp, Philosophy Tension Matrix.
+  * Day 2 (24h): Fiber Anisotropy >=10x Pareto, Hyperfocal Dim 2..=10 Metric, T-Spline C2 Seam Stability.
+  * Day 3 (24h): SAE rANS Entropy Frontier, PolyNum Power-of-2 Shift Search, Compiler @cache/Inline Frontier.
+  * Day 4 (24h): Solver Phase-Transition Map, Ecstatica Tile Amdahl Tail, Design Philosophy v2.0 Synthesis.
+  * Persists milestones & new-best discoveries to `DEEP_CALC_PHILOSOPHY_FINDINGS.txt` and
+    periodic checkpoints to `CREATIVITY_ECCENTRICITY_JOURNAL.txt`, both directly
+    accessible from the Win32 System Tray context menu and status dialog.
+================================================================================
+
+12. MILESTONE v13.13 (MSI v1.3.15) — MULTI-WEEK PARALLEL OPTIMIZATION MISSIONS & GOOD RESULTS FEED
+--------------------------------------------------------------------------------
+Extended `sc_top_runs_deep_calc` and `sc_top_runs` so the offline daemon executes
+8 concurrent multi-week (3-week / 21-day / 504-hour / 120,000-unit) real
+optimization missions in round-robin alongside its core sweeps (Tasks 1-6),
+4-day Design Philosophy campaign (Task 7), and Creativity Journal (Task 8):
+
+- Multi-Week Missions (`src/deep_opt_missions.rs` -> `DEEP_CALC_OPT_MISSIONS.txt`):
+  1. `opt_sae_rans_codec_tune` (Wk1, `sae`): delta/XOR stride Shannon entropy & rANS gain on `.sae` bundles.
+  2. `opt_fiber_aniso_envelope` (Wk1, `particulate`): dense Halton `(ecc, focus)` sweeps for `>=10.0x` fiber anisotropy.
+  3. `opt_ecstatica_tile_budget` (Wk2, `engine`): `160x90` Solis & `ModelSceneState` tile-tail & SIMD profiling.
+  4. `opt_hyperfocal_quant_lut` (Wk2, `hyperfocal`): `dim=2..=12`, `12..=16b` asinh/tanh quant distortion Pareto search.
+  5. `opt_compiler_inline_cache` (Wk2, `compiler`): real `.sc` AST constant-fold / FMA / leaf-inline & `@cache` pin scan.
+  6. `opt_polynum_swar_packing` (Wk3, `math_solvers`): `s=3..=66` × `{32,64,128,256}` division-free shift packing & cull.
+  7. `opt_solver_latency_landscape` (Wk3, `math_solvers`): ChromaSAT / D2C / HyperSAT latency & verification landscape.
+  8. `opt_html_monolith_trimmer` (Wk3, `html`): offline HTML score/size audits + >2.2k LOC Rust monolith seam finder.
+
+- Quality-Gated Good Results Delivery (`DEEP_CALC_GOOD_RESULTS.txt`):
+  * Emits verified `GOOD1|` entries only on first valid baseline or `>= +1.5%` breakthrough over mission best.
+  * Exposed via `sc_top_runs` `U:results(status|new|all|harvest|seed|reset|step=N)` and `U:deep(status)`
+    (`good_results=TOTAL(NEW)` + `opt3w=PCT%(REMd)`), `sc_top_runs_deep_calc --results`, and Win32
+    system tray rate-limited balloon notifications + `Open Good Results Inbox` menu entry.
+  * Initial 16-step warmup logged 13 verified Good Results across all 8 subsystems (including `aniso=9.39x`
+    `+21.6%` fiber LUT anchor, `MaleUpperBody` `max_tile=0.09ms`, `s=4` division-free SWAR packing `+7.8%`,
+    and `sc_top_runs.rs` 7,451 LOC seam finding).
+================================================================================
+
+--------------------------------------------------------------------------------
+SECTION 13: CLOSED-FORM ANALYTIC HYPER-FOCAL T-SPLINE GRAPHICS (ZERO TRIANGLES,
+ZERO ELLIPSOIDS, ZERO RAY-MARCHING) + HARVESTED DEEP_CALC OPTIMIZATIONS
+--------------------------------------------------------------------------------
+1. Architecture (`src/hf_tspline_analytic.rs`, `src/ecstatica_engine.rs`, `stdlib/tspline.sclib`):
+   - Generalizes Ecstatica's 1994 closed-form screen-space analytic projection to
+     multi-core modern CPUs using three O(1) analytic C2 Hyper-Focal T-Spline primitives:
+     `SweptTube` (cubic B-spline spine + hyperbolic meridian radii + dual-chord solve),
+     `RevolutionLathe` (8-span frustum cone + clamped 4-step silhouette Newton +
+     `tjunc >= 0.90` spheroidal sine-root dome meridian), and `SurfaceSheet`
+     (cambered/curled botanical & architectural surfaces with trim silhouettes).
+   - `TSplineTileGrid` bins patches into 16x16 tiles + 4x4 sub-quad bitmasks;
+     `shade_hf_tspline_pass` evaluates a shared 5x5 corner grid per tile (cutting
+     corner ray-traces and PBR evaluations from 64 down to <= 25 per tile) with
+     bilateral `smin_hf` joint blending (`blend_group` Z-buffer blend) and Full
+     Hyper-Focal Lighting (GGX + Kulla-Conty, Confocal Dual-Pole caustics,
+     S^3 Hopf thin-film iridescence, Marschner anisotropic fiber sheen, 3-zone
+     Skin/Foliage/Porcelain SSS, analytic cone shadows, and asinh IBL GI).
+2. Harvested `sc_top_runs_deep_calc` Optimizations Applied Across Codebase:
+   - `particulate` (`id=2,9,15,19,22,24`): `HF_FIBER_ANISO_LUT` + `hf_fiber_preset_by_lineiness`
+     in `src/hf_particulate.rs` & `stdlib/fiber.sclib` (`fiber_preset_aniso_lut`, up to 21.2x).
+   - `hyperfocal` (`id=4,21,25,32`): `HF_QUANT_PRESETS` & `hf_select_quant_preset` in `src/hyperfocal.rs`.
+   - `math_solvers` (`id=6,11,17,37`): division-free pow2 `POLY_SWAR_POW2_PRESETS` &
+     `poly_swar_quant_bin_pow2` in `src/poly_swar.rs`.
+   - `compiler` & `lighting` (`id=31,33..36`): `pbr_hyperfocal_full_shade` (`stdlib/lighting.sclib`),
+     `tspline_hyperfocal_lobe_sdf` + analytic ray-hit primitives (`stdlib/tspline.sclib`),
+     and loop-invariant hoisting across all 3D demo and game `.sc` kernels (0 `sd_ellipsoid`).
+================================================================================
+
+Section 14: EcstaticaHF v15.0 — Unified Whole-Stack Hyper-Focal Synergy
+-----------------------------------------------------------------------
+EcstaticaHF unifies every hyper-focal subsystem in stackC without inflating ray cost:
+1. Geometric & Spatial Scheduling (`src/hf_tspline_analytic.rs`, `src/altbt_swar.rs`, `src/poly_swar.rs`):
+   - `HfTSplineSoA` carries contiguous `bound_x/y/z` + `anchor_basis_w` via 4-lane `tspline_hyperfocal_weights_4x`.
+   - `TSplineTileGrid::bin_tsplines` executes 64-lane SWAR Balanced-Ternary frustum culling
+     (`frustum_cull_spheres_64` with `hf_frustum_clip_margin`), selects bit-budget quantization via
+     `hf_select_quant_preset` + `poly_swar_quant_bin_pow2`, classifies each patch into full-view cascade
+     tiers (`hf_fullview_cascade_f32`), and schedules tiles along `morton23_tile_key` + `snake8_key_u32`.
+   - `intersect_revolution_lathe_analytic` scales silhouette Newton steps via `hf_view_lod_f32` (`4/2/1`),
+     while `eval_tile_tspline_pixel` evaluates smooth seams in logarithmic `hf_z_encode_f32` /
+     `hf_z_smin_blend_f32` / `hf_z_decode_f32` space via the exact Jacobian.
+2. Material, Atmospheric, Optical & Simulation Unity:
+   - `shade_tspline_hyperfocal` and `solis_shaders::ECSTATICA_FS` pair `hf_macro_relief_f32`,
+     `eval_particulate_fiber_grain`, `hf_wet_asphalt_fresnel`, `hf_sky_scatter_transmittance`,
+     `pn_hyp_fwd_confocal`, `hf_embedded_particulate_weight`, and `hf_z_to_coc_f32`.
+   - `ModelSceneState` (`ecstatica_hf_models`) and `GameState` (`solis_drift`) couple live
+     `HfParticulateField` controllers (`CombAlign`, `ConvergingNozzle`, `Vortex`, `Updraft`,
+     `BoundaryDeflector`) and Verlet `StrandSoA` hair/vapor locks into interactive motion.
+   - `stdlib/engine3d.sclib` exports `ecstatica_hf_zbuf_coc` and `ecstatica_hf_confocal_caustic`
+     consumed across all 3 `.sc` 3D demos and all 5 `.sc` 3D games.
+================================================================================

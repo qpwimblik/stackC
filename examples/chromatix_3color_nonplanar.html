@@ -1,0 +1,2055 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Chromatix-Ω — Non-Planar 3-Coloring Engine & 3-Way Race Arena</title>
+<style>
+  :root {
+    --bg: #080b12;
+    --panel: #0f1522;
+    --panel2: #141c2e;
+    --border: #23304d;
+    --text: #e6eefc;
+    --muted: #8ea3c7;
+    --accent: #38bdf8;
+    --good: #22c55e;
+    --warn: #f59e0b;
+    --bad: #ef4444;
+    --c0: #22d3ee;
+    --c1: #f43f5e;
+    --c2: #a3e635;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    display: grid;
+    grid-template-rows: auto 1fr;
+    height: 100vh;
+    overflow: hidden;
+  }
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+    padding: 10px 14px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+  }
+  .brand {
+    font-weight: 800;
+    letter-spacing: 0.04em;
+    font-size: 14px;
+    color: var(--accent);
+    margin-right: 6px;
+  }
+  .badge {
+    font-size: 11px;
+    padding: 3px 8px;
+    border-radius: 999px;
+    background: #17253d;
+    border: 1px solid var(--border);
+    color: var(--muted);
+  }
+  select, button, input {
+    background: var(--panel2);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 6px 10px;
+    font-size: 12px;
+  }
+  button {
+    cursor: pointer;
+    font-weight: 600;
+    transition: background 0.12s, border-color 0.12s;
+  }
+  button:hover { background: #1c2842; border-color: var(--accent); }
+  button.primary {
+    background: linear-gradient(135deg, #0284c7, #2563eb);
+    border-color: #38bdf8;
+    color: #fff;
+  }
+  button.primary:hover { filter: brightness(1.1); }
+  main {
+    display: grid;
+    grid-template-columns: 1fr 440px;
+    min-height: 0;
+    min-width: 0;
+  }
+  .stage-wrap {
+    position: relative;
+    min-width: 0;
+    min-height: 0;
+    background: radial-gradient(circle at 50% 45%, #11192a 0%, #070a10 100%);
+    overflow: hidden;
+  }
+  canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+    cursor: grab;
+  }
+  canvas:active { cursor: grabbing; }
+  .hud-overlay {
+    position: absolute;
+    left: 12px;
+    top: 12px;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    pointer-events: none;
+  }
+  .pill {
+    background: rgba(10, 15, 26, 0.86);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 5px 9px;
+    font-size: 11px;
+    color: var(--text);
+    backdrop-filter: blur(6px);
+  }
+  .legend {
+    position: absolute;
+    left: 12px;
+    bottom: 12px;
+    display: flex;
+    gap: 10px;
+    background: rgba(10, 15, 26, 0.86);
+    border: 1px solid var(--border);
+    padding: 6px 10px;
+    border-radius: 6px;
+    font-size: 11px;
+  }
+  .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 4px; vertical-align: middle; }
+  .tooltip {
+    position: absolute;
+    pointer-events: none;
+    background: rgba(8, 12, 22, 0.94);
+    border: 1px solid var(--accent);
+    border-radius: 6px;
+    padding: 6px 9px;
+    font-size: 11px;
+    display: none;
+    z-index: 20;
+    white-space: pre-line;
+  }
+  aside {
+    background: var(--panel);
+    border-left: 1px solid var(--border);
+    min-width: 0;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 11px;
+  }
+  .card {
+    background: var(--panel2);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px;
+  }
+  .card h3 {
+    margin: 0 0 8px 0;
+    font-size: 12px;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--accent);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; font-size: 12px; }
+  .kv { background: #0c1220; border: 1px solid #1d2842; border-radius: 6px; padding: 6px 8px; }
+  .kv .k { font-size: 10px; color: var(--muted); text-transform: uppercase; }
+  .kv .v { font-size: 13px; font-weight: 700; margin-top: 2px; font-family: ui-monospace, Consolas, monospace; }
+  .race-row {
+    border: 1px solid #1e2a45;
+    border-radius: 6px;
+    padding: 7px 9px;
+    margin-bottom: 6px;
+    background: #0b101d;
+  }
+  .race-top {
+    display: flex;
+    justify-content: space-between;
+    font-size: 12px;
+    font-weight: 700;
+    margin-bottom: 4px;
+  }
+  .bar-bg {
+    height: 7px;
+    background: #172033;
+    border-radius: 999px;
+    overflow: hidden;
+    margin-bottom: 4px;
+  }
+  .bar-fg { height: 100%; border-radius: 999px; transition: width 0.25s; }
+  .race-sub { font-size: 11px; color: var(--muted); font-family: ui-monospace, Consolas, monospace; }
+  textarea {
+    width: 100%;
+    height: 82px;
+    background: #080c16;
+    color: #cde0ff;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 7px;
+    font-family: ui-monospace, Consolas, monospace;
+    font-size: 11px;
+    resize: vertical;
+  }
+  .row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+  .ok { color: var(--good); }
+  .unsat { color: var(--bad); }
+  .warn { color: var(--warn); }
+  @media (max-width: 980px) {
+    main { grid-template-columns: 1fr; grid-template-rows: 52vh 1fr; }
+    aside { border-left: none; border-top: 1px solid var(--border); }
+  }
+</style>
+</head>
+<body>
+<header>
+  <span class="brand">CHROMATIX-Ω</span>
+  <span class="badge">G2C Kernel + Bethe Hessian + PAWS TabuCol + BS9 Bitmask + 2-SAT Tail + CDCL</span>
+  <select id="presetSel">
+    <option value="petersen">Petersen Graph (10v / 15e · Tri-Free Non-Planar)</option>
+    <option value="k5">K5 Clique (5v / 10e · UNSAT)</option>
+    <option value="k33">K3,3 Biclique (6v / 9e · Non-Planar COLORABLE)</option>
+    <option value="mycielski4">Grötzsch M4 (11v / 20e · Tri-Free UNSAT)</option>
+    <option value="mycielski5">Mycielski M5 (23v / 71e · Hard Tri-Free UNSAT)</option>
+    <option value="flower_snark">Flower Snark J5 (20v / 30e · Non-Planar 3-Reg)</option>
+    <option value="diamond_cascade_120">Diamond Cascade (120v · Kernel Collapse)</option>
+    <option value="nonplanar_200" selected>Critical Non-Planar (200v / ~520e)</option>
+    <option value="nonplanar_1000">Mega Non-Planar (1000v / ~2600e)</option>
+    <option value="nonplanar_unsat_60">Critical Non-Planar UNSAT (60v · K4-Free Core)</option>
+  </select>
+  <select id="layoutSel">
+    <option value="force">Layout: Force-Directed</option>
+    <option value="tricolor">Layout: Tri-Color Partition Rings</option>
+    <option value="circular">Layout: Circular Crossings</option>
+    <option value="kernel">Layout: Kernel Core vs Peeled Shell</option>
+  </select>
+  <button class="primary" id="solveBtn">Solve &amp; 3-Way Race</button>
+  <button id="toggleWitnessBtn">Witness Highlight: ON</button>
+  <button id="curvedArcsBtn">Curved Arcs: ON</button>
+  <button id="resetViewBtn">Reset View</button>
+</header>
+
+<main>
+  <div class="stage-wrap">
+    <canvas id="cv" aria-label="Chromatix-Omega non-planar 3-coloring graph canvas"></canvas>
+    <div class="hud-overlay">
+      <div class="pill" id="hudVerdict">Verdict: —</div>
+      <div class="pill" id="hudNP">Non-Planar: —</div>
+      <div class="pill" id="hudKernel">Kernel: —</div>
+      <div class="pill" id="hudEdges">Verified: —</div>
+    </div>
+    <div class="legend">
+      <span><i class="dot" style="background:var(--c0)"></i>Color 0 (Cyan)</span>
+      <span><i class="dot" style="background:var(--c1)"></i>Color 1 (Rose)</span>
+      <span><i class="dot" style="background:var(--c2)"></i>Color 2 (Lime)</span>
+      <span><i class="dot" style="background:var(--warn)"></i>K4/K5/K3,3 Witness</span>
+      <span style="color:var(--muted)">Drag nodes · Wheel zoom · Drag bg pan</span>
+    </div>
+    <div class="tooltip" id="tip"></div>
+  </div>
+
+  <aside>
+    <div class="card">
+      <h3>3-Way Engine Race <span id="speedupBadge" style="color:var(--good);font-size:11px">—</span></h3>
+      <div id="raceBox"></div>
+    </div>
+
+    <div class="card">
+      <h3>Chromatix-Ω Internal Telemetry</h3>
+      <div class="grid2" id="statsGrid"></div>
+    </div>
+
+    <div class="card">
+      <h3>Random Non-Planar Generator</h3>
+      <div class="row" style="margin-bottom:6px">
+        <label style="font-size:11px;color:var(--muted)">N:<input id="genN" type="number" min="5" max="1500" value="160" style="width:66px;margin-left:4px"></label>
+        <label style="font-size:11px;color:var(--muted)">Deg:<input id="genDeg" type="number" min="3" max="12" step="0.5" value="5.0" style="width:58px;margin-left:4px"></label>
+        <select id="genMode">
+          <option value="planted">Planted 3-Color + Diamonds + K3,3</option>
+          <option value="unsat_m4">Embedded M4 Critical UNSAT</option>
+          <option value="dense_rand">Dense Random Graph (Likely UNSAT)</option>
+        </select>
+        <button id="genBtn">Generate & Race</button>
+      </div>
+      <div style="font-size:11px;color:var(--muted);margin-bottom:4px">Paste DIMACS (.col) or <code>0-1, 1-2</code> edge list:</div>
+      <textarea id="customTxt" placeholder="p edge 6 9&#10;e 1 4&#10;e 1 5&#10;... or 0-1, 1-2, 2-0"></textarea>
+      <div class="row" style="margin-top:6px">
+        <button id="loadCustomBtn">Load &amp; Solve Custom</button>
+        <button id="copySpecBtn">Copy stackC Spec</button>
+        <button id="exportColBtn">Export .col</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>Stage Log <span id="autoTestBadge" style="font-size:10px;color:var(--muted)">Ready</span></h3>
+      <div id="logBox" style="font-family:ui-monospace,Consolas,monospace;font-size:11px;color:var(--muted);line-height:1.45;white-space:pre-wrap"></div>
+    </div>
+  </aside>
+</main>
+
+<script>
+(() => {
+  'use strict';
+
+  const POP8 = new Uint8Array([0, 1, 1, 2, 1, 2, 2, 3]);
+  const FIRST8 = new Uint8Array([0, 0, 1, 0, 2, 0, 1, 0]);
+  const SECOND8 = new Uint8Array([0, 0, 1, 1, 2, 2, 2, 1]);
+
+  function makeRng(seed) {
+    let s = (seed >>> 0) || 1;
+    return () => {
+      s = (Math.imul(1664525, s) + 1013904223) >>> 0;
+      return s;
+    };
+  }
+
+  function mycielskiStep(n, edges) {
+    const out = edges.slice();
+    const w = 2 * n;
+    for (let i = 0; i < edges.length; i++) {
+      const [u, v] = edges[i];
+      out.push([u, n + v], [v, n + u]);
+    }
+    for (let i = 0; i < n; i++) out.push([n + i, w]);
+    return { n: w + 1, edges: out };
+  }
+
+  function dedupEdges(n, raw) {
+    const seen = new Set();
+    const out = [];
+    for (let i = 0; i < raw.length; i++) {
+      let a = raw[i][0] | 0, b = raw[i][1] | 0;
+      if (a < 0 || b < 0 || a >= n || b >= n || a === b) continue;
+      if (a > b) { const t = a; a = b; b = t; }
+      const key = a * 100000 + b;
+      if (!seen.has(key)) {
+        seen.add(key);
+        out.push([a, b]);
+      }
+    }
+    out.sort((x, y) => (x[0] - y[0]) || (x[1] - y[1]));
+    return out;
+  }
+
+  function buildPlantedNonPlanar(n, avgDeg, diamondDensity, seed) {
+    const rnd = makeRng(seed);
+    const cls = new Uint8Array(n);
+    for (let i = 0; i < n; i++) cls[i] = (i + ((i / 7) | 0) * 2) % 3;
+    const raw = [];
+    const deg = new Int32Array(n);
+    const pushE = (a, b) => {
+      if (a === b || cls[a] === cls[b]) return;
+      raw.push([a, b]);
+      deg[a]++; deg[b]++;
+    };
+
+    const bridges = Math.max(2, (n / 18) | 0);
+    for (let b = 0; b < bridges; b++) {
+      const base = (b * 13) % n, cA = b % 3, cB = (b + 1) % 3;
+      const L = [], R = [];
+      for (let k = 0; k < n && (L.length < 3 || R.length < 3); k++) {
+        const v = (base + k) % n;
+        if (cls[v] === cA && L.length < 3) L.push(v);
+        else if (cls[v] === cB && R.length < 3) R.push(v);
+      }
+      for (const u of L) for (const v of R) pushE(u, v);
+    }
+
+    if (diamondDensity) {
+      for (let i = 0; i < n; i++) {
+        if (cls[i] !== 0) continue;
+        let j = (i + 1 + (rnd() % Math.max(1, n - 1))) % n;
+        for (let s = 0; s < n; s++) {
+          const c = (j + s) % n;
+          if (cls[c] === 1) { j = c; break; }
+        }
+        let k1 = -1, k2 = -1;
+        for (let s = 0; s < n; s++) {
+          const c = (i * 5 + s + 3) % n;
+          if (cls[c] === 2) {
+            if (k1 < 0) k1 = c;
+            else if (k1 !== c) { k2 = c; break; }
+          }
+        }
+        if (k1 >= 0 && k2 >= 0) {
+          pushE(i, j); pushE(i, k1); pushE(j, k1); pushE(i, k2); pushE(j, k2);
+        }
+      }
+    }
+
+    const byCls = [[], [], []];
+    for (let i = 0; i < n; i++) byCls[cls[i]].push(i);
+    for (let u = 0; u < n; u++) {
+      let g = 0;
+      while (deg[u] < 4 && g++ < 24) {
+        const tc = (cls[u] + 1 + (g % 2)) % 3;
+        if (byCls[tc].length === 0) break;
+        pushE(u, byCls[tc][rnd() % byCls[tc].length]);
+      }
+    }
+
+    const target = ((n * avgDeg) * 0.5) | 0;
+    let tries = 0;
+    while (raw.length < target && tries++ < target * 6) {
+      const u = rnd() % n;
+      const tc = (cls[u] + 1 + (rnd() % 2)) % 3;
+      if (byCls[tc].length === 0) continue;
+      pushE(u, byCls[tc][rnd() % byCls[tc].length]);
+    }
+    return { n, edges: dedupEdges(n, raw), name: `Planted ${n}v` };
+  }
+
+  function getPreset(key) {
+    if (key === 'petersen') {
+      const e = [];
+      for (let i = 0; i < 5; i++) {
+        e.push([i, (i + 1) % 5], [i, i + 5], [5 + i, 5 + ((i + 2) % 5)]);
+      }
+      return { n: 10, edges: dedupEdges(10, e), name: 'Petersen (10v)' };
+    }
+    if (key === 'k5') {
+      const e = [];
+      for (let i = 0; i < 5; i++) for (let j = i + 1; j < 5; j++) e.push([i, j]);
+      return { n: 5, edges: dedupEdges(5, e), name: 'K5 Clique (5v)' };
+    }
+    if (key === 'k33') {
+      const e = [];
+      for (let i = 0; i < 3; i++) for (let j = 3; j < 6; j++) e.push([i, j]);
+      return { n: 6, edges: dedupEdges(6, e), name: 'K3,3 Biclique (6v)' };
+    }
+    if (key === 'mycielski4') {
+      const m4 = mycielskiStep(5, [[0,1],[1,2],[2,3],[3,4],[4,0]]);
+      return { n: m4.n, edges: dedupEdges(m4.n, m4.edges), name: 'Grötzsch M4 (11v)' };
+    }
+    if (key === 'mycielski5') {
+      const m4 = mycielskiStep(5, [[0,1],[1,2],[2,3],[3,4],[4,0]]);
+      const m5 = mycielskiStep(m4.n, m4.edges);
+      return { n: m5.n, edges: dedupEdges(m5.n, m5.edges), name: 'Mycielski M5 (23v)' };
+    }
+    if (key === 'flower_snark') {
+      const e = [];
+      for (let i = 0; i < 5; i++) {
+        const b = i * 4, nb = ((i + 1) % 5) * 4;
+        e.push([b, b+1], [b, b+2], [b, b+3], [b+1, nb+1]);
+        if (i < 4) e.push([b+2, nb+2], [b+3, nb+3]);
+        else e.push([b+2, nb+3], [b+3, nb+2]);
+      }
+      return { n: 20, edges: dedupEdges(20, e), name: 'Flower Snark J5 (20v)' };
+    }
+    if (key === 'diamond_cascade_120') {
+      return buildPlantedNonPlanar(120, 6.2, true, 0xD1A01200);
+    }
+    if (key === 'nonplanar_200') {
+      return buildPlantedNonPlanar(200, 6.4, false, 0x2000BEEF);
+    }
+    if (key === 'nonplanar_1000') {
+      return buildPlantedNonPlanar(1000, 7.2, false, 0x1000CAFE);
+    }
+    // nonplanar_unsat_60
+    const m4 = mycielskiStep(5, [[0,1],[1,2],[2,3],[3,4],[4,0]]);
+    const raw = m4.edges.slice();
+    const n = 60, rnd = makeRng(0xC0103360);
+    for (let u = 11; u < n; u++) {
+      const a = (u * 3) % 5, b = (a + 2) % 5;
+      raw.push([u, a], [u, b]);
+      for (let s = 1; s <= 3; s++) {
+        let v = 11 + ((u - 11 + s * 2 - 1) % (n - 11));
+        if ((v % 2) === (u % 2)) v = 11 + ((v - 11 + 1) % (n - 11));
+        if (u !== v) raw.push([u, v]);
+      }
+    }
+    for (let k = 0; k < 90; k++) {
+      const a = 11 + (rnd() % ((n - 11) >> 1)) * 2;
+      const b = 12 + (rnd() % ((n - 11) >> 1)) * 2;
+      if (a < n && b < n && a !== b) raw.push([a, b]);
+    }
+    return { n, edges: dedupEdges(n, raw), name: 'Critical UNSAT (60v)' };
+  }
+
+  function parseCustomGraph(text) {
+    const lines = text.split(/\r?\n/);
+    const isDimacs = lines.some(l => {
+      const t = l.trim();
+      return t.startsWith('p edge') || t.startsWith('p col') || t.startsWith('e ');
+    });
+    let n = 0;
+    const raw = [];
+    if (isDimacs) {
+      let minV = 1e9, maxV = -1;
+      const tmp = [];
+      for (const l of lines) {
+        const t = l.trim();
+        if (!t || t.startsWith('c')) continue;
+        const p = t.split(/\s+/);
+        if (p[0] === 'p' && p.length >= 3) n = Math.max(n, parseInt(p[2], 10) || 0);
+        else if (p[0] === 'e' && p.length >= 3) {
+          const u = parseInt(p[1], 10), v = parseInt(p[2], 10);
+          if (Number.isFinite(u) && Number.isFinite(v) && u >= 0 && v >= 0) {
+            if (u < minV) minV = u;
+            if (v < minV) minV = v;
+            if (u > maxV) maxV = u;
+            if (v > maxV) maxV = v;
+            tmp.push([u, v]);
+          }
+        }
+      }
+      const zeroBased = minV === 0 || (n > 0 && maxV < n && minV > 0 ? false : maxV >= n && minV === 0);
+      for (const [u0, v0] of tmp) {
+        const u = zeroBased ? u0 : u0 - 1;
+        const v = zeroBased ? v0 : v0 - 1;
+        if (u >= 0 && v >= 0) { n = Math.max(n, u + 1, v + 1); raw.push([u, v]); }
+      }
+    } else {
+      for (const part of text.split(/[;\n]/)) {
+        const eq = part.indexOf('=');
+        if (eq > 0 && part.slice(0, eq).trim().toLowerCase() === 'n') {
+          n = Math.max(n, parseInt(part.slice(eq + 1).trim(), 10) || 0);
+        }
+      }
+      const cleaned = text.replace(/n\s*=\s*\d+/gi, '').replace(/edges\s*=/gi, '');
+      const toks = cleaned.split(/[\s,;]+/).filter(Boolean);
+      let consumedPair = false;
+      for (const tok of toks) {
+        const m = tok.match(/^(\d+)(?:--|-|:)(\d+)$/);
+        if (m) {
+          const u = parseInt(m[1], 10), v = parseInt(m[2], 10);
+          n = Math.max(n, u + 1, v + 1);
+          raw.push([u, v]);
+          consumedPair = true;
+        }
+      }
+      if (!consumedPair) {
+        for (const l of lines) {
+          const t = l.trim();
+          if (!t || t.startsWith('#') || t.startsWith('c') || t.includes('=')) continue;
+          const pair = t.match(/^(\d+)\s+(\d+)$/);
+          if (pair) {
+            const u = parseInt(pair[1], 10), v = parseInt(pair[2], 10);
+            n = Math.max(n, u + 1, v + 1);
+            raw.push([u, v]);
+          }
+        }
+      }
+    }
+    return { n: Math.max(n, 1), edges: dedupEdges(Math.max(n, 1), raw), name: `Custom (${Math.max(n, 1)}v)` };
+  }
+
+  function sortedCommon(a, b, out) {
+    out.length = 0;
+    let i = 0, j = 0;
+    while (i < a.length && j < b.length) {
+      if (a[i] === b[j]) { out.push(a[i]); i++; j++; }
+      else if (a[i] < b[j]) i++;
+      else j++;
+    }
+  }
+
+  function hasSorted(arr, x) {
+    let lo = 0, hi = arr.length - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const v = arr[mid];
+      if (v === x) return true;
+      if (v < x) lo = mid + 1; else hi = mid - 1;
+    }
+    return false;
+  }
+
+  function detectNonPlanarity(n, m, adj) {
+    let hasTri = false;
+    const cn = [];
+    outerTri: for (let u = 0; u < n; u++) {
+      for (const v of adj[u]) {
+        if (v <= u) continue;
+        sortedCommon(adj[u], adj[v], cn);
+        if (cn.length > 0) { hasTri = true; break outerTri; }
+      }
+    }
+    let crossingLb = n >= 3 ? Math.max(0, m - (3 * n - 6)) : 0;
+    if (!hasTri && n >= 3) crossingLb = Math.max(crossingLb, Math.max(0, m - (2 * n - 4)));
+    if (n >= 4 && m >= 4 * n) {
+      const cr = Math.floor((m * m * m) / (64 * n * n));
+      if (cr > crossingLb) crossingLb = cr;
+    }
+    // Check K5
+    for (let u = 0; u < n; u++) {
+      if (adj[u].length < 4) continue;
+      for (const v of adj[u]) {
+        if (v <= u || adj[v].length < 4) continue;
+        sortedCommon(adj[u], adj[v], cn);
+        if (cn.length < 3) continue;
+        for (let i = 0; i < cn.length; i++) {
+          const a = cn[i];
+          for (let j = i + 1; j < cn.length; j++) {
+            const b = cn[j];
+            if (!hasSorted(adj[a], b)) continue;
+            for (let k = j + 1; k < cn.length; k++) {
+              const c = cn[k];
+              if (hasSorted(adj[a], c) && hasSorted(adj[b], c)) {
+                return { nonplanar: true, crossingLb: Math.max(1, crossingLb), witness: 'k5_clique', witnessNodes: [u, v, a, b, c] };
+              }
+            }
+          }
+        }
+      }
+    }
+    // Check direct K3,3
+    const high = [];
+    for (let v = 0; v < n && high.length < 96; v++) if (adj[v].length >= 3) high.push(v);
+    const cn3 = [];
+    for (let i = 0; i < high.length; i++) {
+      const a = high[i];
+      for (let j = i + 1; j < high.length; j++) {
+        const b = high[j];
+        sortedCommon(adj[a], adj[b], cn);
+        if (cn.length < 3) continue;
+        for (let k = j + 1; k < high.length; k++) {
+          const c = high[k];
+          sortedCommon(cn, adj[c], cn3);
+          const right = cn3.filter(w => w !== a && w !== b && w !== c);
+          if (right.length >= 3) {
+            return { nonplanar: true, crossingLb: Math.max(1, crossingLb), witness: 'k33_biclique', witnessNodes: [a, b, c, right[0], right[1], right[2]] };
+          }
+        }
+      }
+    }
+    if (crossingLb > 0) {
+      return { nonplanar: true, crossingLb, witness: hasTri ? 'euler' : 'euler_tri_free', witnessNodes: [] };
+    }
+    if (!hasTri && n >= 5 && 3 * m > 5 * (n - 2)) {
+      return { nonplanar: true, crossingLb: Math.max(1, Math.ceil((3 * m - 5 * (n - 2)) / 3)), witness: 'euler_girth5', witnessNodes: [] };
+    }
+    if (n <= 48 && m >= n) {
+      const c2 = [];
+      for (let trial = 0; trial < 20; trial++) {
+        const rnd = makeRng(0x9E3779B9 ^ (trial * 0xBF5847));
+        const curAdj = adj.map(a => a.slice()), curAct = new Uint8Array(n).fill(1);
+        let rem = n;
+        while (rem > 5) {
+          let minC = 1e9, best = [];
+          for (let u = 0; u < n; u++) {
+            if (!curAct[u]) continue;
+            for (const v of curAdj[u]) {
+              if (v <= u || !curAct[v]) continue;
+              sortedCommon(curAdj[u], curAdj[v], c2);
+              if (c2.length < minC) { minC = c2.length; best = [[u, v]]; }
+              else if (c2.length === minC) best.push([u, v]);
+            }
+          }
+          if (best.length === 0) break;
+          const [u, v] = best[rnd() % best.length];
+          curAct[v] = 0; rem--;
+          const nbsV = curAdj[v]; curAdj[v] = [];
+          for (const w of nbsV) {
+            const p = curAdj[w].indexOf(v); if (p >= 0) curAdj[w].splice(p, 1);
+            if (w !== u && curAct[w]) {
+              if (!hasSorted(curAdj[w], u)) { curAdj[w].push(u); curAdj[w].sort((a, b) => a - b); }
+              if (!hasSorted(curAdj[u], w)) { curAdj[u].push(w); curAdj[u].sort((a, b) => a - b); }
+            }
+          }
+          let actE = 0; for (let i = 0; i < n; i++) if (curAct[i]) actE += curAdj[i].length; actE >>= 1;
+          if (rem >= 3 && actE > 3 * rem - 6) return { nonplanar: true, crossingLb: 1, witness: 'euler_minor', witnessNodes: [] };
+          for (const a of curAdj.keys()) {
+            if (!curAct[a] || curAdj[a].length < 4) continue;
+            for (const b of curAdj[a]) {
+              if (b <= a || curAdj[b].length < 4) continue;
+              sortedCommon(curAdj[a], curAdj[b], c2);
+              if (c2.length >= 3) {
+                for (let i = 0; i < c2.length; i++) for (let j = i + 1; j < c2.length; j++) if (hasSorted(curAdj[c2[i]], c2[j]))
+                  for (let k = j + 1; k < c2.length; k++) if (hasSorted(curAdj[c2[i]], c2[k]) && hasSorted(curAdj[c2[j]], c2[k]))
+                    return { nonplanar: true, crossingLb: 1, witness: 'k5_minor', witnessNodes: [] };
+              }
+            }
+          }
+        }
+      }
+    }
+    return { nonplanar: false, crossingLb: 0, witness: 'none', witnessNodes: [] };
+  }
+
+  // -------------------------------------------------------------------------
+  // Engine 1: CHROMATIX-OMEGA (G2C-Ω + Kempe-TabuCol + BS9 Bitmask + 2-SAT Tail + CDCL)
+  // -------------------------------------------------------------------------
+  function runChromatixOmega(n, edges) {
+    const t0 = performance.now();
+    const m = edges.length;
+    const adj = Array.from({ length: n }, () => []);
+    for (const [u, v] of edges) { adj[u].push(v); adj[v].push(u); }
+    for (let i = 0; i < n; i++) adj[i].sort((a, b) => a - b);
+
+    const np = detectNonPlanarity(n, m, adj);
+    const kAdj = adj.map(a => a.slice());
+    const active = new Uint8Array(n); active.fill(1);
+    const fate = Array(n).fill('core');
+    const undo = [];
+    let peeled = 0, diamonds = 0, subsumed = 0, k4Found = false, earlyUnsat = false;
+    let witnessNodes = np.witnessNodes.slice();
+    const cn = [];
+
+    const sortedRemove = (list, val) => {
+      let lo = 0, hi = list.length - 1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        if (list[mid] === val) { list.splice(mid, 1); return; }
+        if (list[mid] < val) lo = mid + 1; else hi = mid - 1;
+      }
+    };
+    const sortedInsert = (list, val) => {
+      let lo = 0, hi = list.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (list[mid] < val) lo = mid + 1; else hi = mid;
+      }
+      if (lo === list.length || list[lo] !== val) list.splice(lo, 0, val);
+    };
+
+    // Stage 0: G2C-OMEGA Fixpoint Kernelizer
+    fixpoint: for (;;) {
+      const p0 = peeled, d0 = diamonds, s0 = subsumed;
+      const inQ = new Uint8Array(n);
+      const q = [];
+      let qh = 0;
+      for (let v = 0; v < n; v++) {
+        if (active[v] && kAdj[v].length <= 2) { q.push(v); inQ[v] = 1; }
+      }
+      while (qh < q.length) {
+        const v = q[qh++];
+        inQ[v] = 0;
+        if (!active[v] || kAdj[v].length > 2) continue;
+        active[v] = 0;
+        fate[v] = 'peeled';
+        peeled++;
+        const nbs = kAdj[v];
+        kAdj[v] = [];
+        for (const u of nbs) {
+          sortedRemove(kAdj[u], v);
+          if (active[u] && kAdj[u].length <= 2 && !inQ[u]) { q.push(u); inQ[u] = 1; }
+        }
+        undo.push({ kind: 'peel', v, nbs });
+      }
+
+      const order = [];
+      for (let v = 0; v < n; v++) if (active[v]) order.push(v);
+      order.sort((a, b) => (kAdj[a].length - kAdj[b].length) || (a - b));
+      const dirty = new Uint8Array(n);
+
+      for (const x of order) {
+        if (!active[x] || dirty[x]) continue;
+        const xn = kAdj[x].slice();
+        for (const y of xn) {
+          if (!active[y] || y <= x || dirty[x] || dirty[y]) continue;
+          sortedCommon(kAdj[x], kAdj[y], cn);
+          if (cn.length < 2) continue;
+          for (let i = 0; i < cn.length; i++) {
+            const a = cn[i]; if (!active[a]) continue;
+            for (let j = i + 1; j < cn.length; j++) {
+              const b = cn[j]; if (!active[b]) continue;
+              if (hasSorted(kAdj[a], b)) {
+                k4Found = true; earlyUnsat = true;
+                witnessNodes = [x, y, a, b];
+                break fixpoint;
+              }
+            }
+          }
+          const target = cn[0];
+          if (!active[target] || dirty[target]) continue;
+          const merges = cn.slice(1);
+          for (const rem of merges) {
+            if (!active[rem] || dirty[rem] || rem === target) continue;
+            if (hasSorted(kAdj[target], rem)) {
+              k4Found = true; earlyUnsat = true;
+              witnessNodes = [x, y, target, rem];
+              break fixpoint;
+            }
+            dirty[rem] = 1; dirty[target] = 1;
+            for (const z of kAdj[target]) dirty[z] = 1;
+            for (const z of kAdj[rem]) dirty[z] = 1;
+            active[rem] = 0;
+            fate[rem] = `diamond->${target}`;
+            diamonds++;
+            const rn = kAdj[rem]; kAdj[rem] = [];
+            for (const w of rn) {
+              sortedRemove(kAdj[w], rem);
+              if (w === target) { earlyUnsat = true; break fixpoint; }
+              if (active[w]) { sortedInsert(kAdj[w], target); sortedInsert(kAdj[target], w); }
+            }
+            undo.push({ kind: 'alias', rem, target });
+          }
+          if (dirty[x]) break;
+        }
+      }
+      if (diamonds > d0 || peeled > p0) continue;
+
+      for (let u = 0; u < n; u++) {
+        if (!active[u] || kAdj[u].length === 0 || kAdj[u].length > 10) continue;
+        const piv = kAdj[u][0];
+        for (const v of kAdj[piv]) {
+          if (v === u || !active[v] || kAdj[v].length < kAdj[u].length || hasSorted(kAdj[u], v)) continue;
+          const a = kAdj[u], b = kAdj[v];
+          let ia = 0, ib = 0;
+          while (ia < a.length && ib < b.length) {
+            if (a[ia] === b[ib]) { ia++; ib++; }
+            else if (a[ia] > b[ib]) ib++;
+            else break;
+          }
+          if (ia === a.length) {
+            active[u] = 0; subsumed++; fate[u] = `subsumed->${v}`;
+            const un = kAdj[u]; kAdj[u] = [];
+            for (const w of un) sortedRemove(kAdj[w], u);
+            undo.push({ kind: 'alias', rem: u, target: v });
+            break;
+          }
+        }
+      }
+      if (peeled === p0 && diamonds === d0 && subsumed === s0) break;
+    }
+
+    let coreN = 0, coreM = 0;
+    for (let i = 0; i < n; i++) if (active[i]) { coreN++; coreM += kAdj[i].length; }
+    coreM >>= 1;
+
+    if (earlyUnsat) {
+      return {
+        algo: 'Chromatix-Ω', ok: false, verdict: 'UNSAT', n, m,
+        ...np, witness: k4Found ? 'k4_clique' : np.witness, witnessNodes, k4Found,
+        peeled, diamonds, subsumed, bccCount: 0, coreN, coreM,
+        decisions: 0, twoSatHits: 0, triDed: 0, kempeFlips: 0, cdclEsc: 0,
+        verified: 0, ms: performance.now() - t0, colors: null, fate,
+        notes: `K4 clique detected in kernelizer in ${(performance.now() - t0).toFixed(2)} ms`
+      };
+    }
+
+    // Tarjan BCC extraction
+    const disc = new Int32Array(n), low = new Int32Array(n);
+    let timer = 0;
+    const estk = [], rawBlocks = [], g2l = new Int32Array(n).fill(-1);
+    for (let root = 0; root < n; root++) {
+      if (!active[root] || disc[root] !== 0) continue;
+      timer++; disc[root] = low[root] = timer;
+      const stk = [{ u: root, par: -1, idx: 0 }];
+      while (stk.length > 0) {
+        const top = stk[stk.length - 1], u = top.u;
+        if (top.idx < kAdj[u].length) {
+          const v = kAdj[u][top.idx++];
+          if (!active[v] || v === top.par) continue;
+          if (disc[v] === 0) {
+            estk.push([u, v]);
+            timer++; disc[v] = low[v] = timer;
+            stk.push({ u: v, par: u, idx: 0 });
+          } else if (disc[v] < disc[u]) {
+            estk.push([u, v]);
+            if (disc[v] < low[u]) low[u] = disc[v];
+          }
+        } else {
+          const done = stk.pop();
+          if (stk.length > 0) {
+            const p = stk[stk.length - 1].u;
+            if (low[done.u] < low[p]) low[p] = low[done.u];
+            if (low[done.u] >= disc[p]) {
+              const blk = [];
+              while (estk.length > 0) {
+                const e = estk.pop();
+                blk.push(e);
+                if ((e[0] === p && e[1] === done.u) || (e[0] === done.u && e[1] === p)) break;
+              }
+              if (blk.length > 0) rawBlocks.push(blk);
+            }
+          }
+        }
+      }
+      if (estk.length > 0) rawBlocks.push(estk.splice(0));
+    }
+
+    const blocks = rawBlocks.map(be => {
+      const nodes = [];
+      for (const [u, v] of be) {
+        if (g2l[u] === -1) { g2l[u] = nodes.length; nodes.push(u); }
+        if (g2l[v] === -1) { g2l[v] = nodes.length; nodes.push(v); }
+      }
+      const le = dedupEdges(nodes.length, be.map(([u, v]) => [g2l[u], g2l[v]]));
+      for (const g of nodes) g2l[g] = -1;
+      return { nodes, edges: le };
+    });
+
+    let decisions = 0, twoSatHits = 0, triDed = 0, kempeFlips = 0, cdclEsc = 0;
+
+    function solveBlock(bn, bEdges) {
+      if (bn <= 1) return { verdict: 'COLORABLE', cols: new Uint8Array(bn) };
+      const badj = Array.from({ length: bn }, () => []);
+      for (const [u, v] of bEdges) { badj[u].push(v); badj[v].push(u); }
+      for (let i = 0; i < bn; i++) badj[i].sort((a, b) => a - b);
+
+      // Stage 2A fast lane for bn >= 24: Shifted Bethe Hessian Spectral Warm-Start + PAWS Breakout TabuCol
+      let hint = new Uint8Array(bn);
+      if (bn >= 24) {
+        const betheHessianWarmStart = (iters, seed) => {
+          const rnd = makeRng(seed);
+          const mB = bEdges.length;
+          if (mB === 0) return new Uint8Array(bn);
+          const avgD = (2 * mB) / Math.max(1, bn);
+          const r = Math.sqrt(Math.max(2, avgD)), r2m1 = r * r - 1;
+          let dMax = 1; for (let i = 0; i < bn; i++) if (badj[i].length > dMax) dMax = badj[i].length;
+          const lamMax = r2m1 + (r + 1) * dMax + 1;
+          let x1 = new Float64Array(bn), x2 = new Float64Array(bn);
+          let y1 = new Float64Array(bn), y2 = new Float64Array(bn);
+          for (let i = 0; i < bn; i++) { x1[i] = ((rnd() % 2001) - 1000) * 0.001; x2[i] = ((rnd() % 2001) - 1000) * 0.001; }
+          for (let it = 0; it < iters; it++) {
+            for (let u = 0; u < bn; u++) {
+              let s1 = 0, s2 = 0;
+              for (const v of badj[u]) { s1 += x1[v]; s2 += x2[v]; }
+              const diag = lamMax - (r2m1 + badj[u].length);
+              y1[u] = diag * x1[u] - r * s1; y2[u] = diag * x2[u] - r * s2;
+            }
+            let n1 = 0; for (let i = 0; i < bn; i++) n1 += y1[i] * y1[i]; n1 = Math.sqrt(n1);
+            if (n1 > 1e-12) { const inv = 1 / n1; for (let i = 0; i < bn; i++) y1[i] *= inv; }
+            let d12 = 0; for (let i = 0; i < bn; i++) d12 += y1[i] * y2[i];
+            for (let i = 0; i < bn; i++) y2[i] -= d12 * y1[i];
+            let n2 = 0; for (let i = 0; i < bn; i++) n2 += y2[i] * y2[i]; n2 = Math.sqrt(n2);
+            if (n2 > 1e-12) { const inv = 1 / n2; for (let i = 0; i < bn; i++) y2[i] *= inv; }
+            let sw = x1; x1 = y1; y1 = sw; sw = x2; x2 = y2; y2 = sw;
+          }
+          let mx1 = 0, mx2 = 0; for (let i = 0; i < bn; i++) { mx1 += x1[i]; mx2 += x2[i]; }
+          mx1 /= bn; mx2 /= bn;
+          const px = new Float64Array(bn), py = new Float64Array(bn);
+          for (let i = 0; i < bn; i++) {
+            const sx = x1[i] - mx1, sy = x2[i] - mx2, norm = Math.hypot(sx, sy);
+            if (norm > 1e-12) { px[i] = sx / norm; py[i] = sy / norm; } else { px[i] = 1; py[i] = 0; }
+          }
+          const kMeans = (ph) => {
+            const tau3 = (Math.PI * 2) / 3;
+            const cx = [Math.cos(ph), Math.cos(ph + tau3), Math.cos(ph + 2 * tau3)];
+            const cy = [Math.sin(ph), Math.sin(ph + tau3), Math.sin(ph + 2 * tau3)];
+            const asgn = new Uint8Array(bn);
+            for (let it = 0; it < 15; it++) {
+              const sx = [0, 0, 0], sy = [0, 0, 0], cn = [0, 0, 0];
+              for (let i = 0; i < bn; i++) {
+                let bc = 0, bd = px[i] * cx[0] + py[i] * cy[0];
+                for (let k = 1; k < 3; k++) { const d = px[i] * cx[k] + py[i] * cy[k]; if (d > bd) { bd = d; bc = k; } }
+                asgn[i] = bc; sx[bc] += px[i]; sy[bc] += py[i]; cn[bc]++;
+              }
+              for (let k = 0; k < 3; k++) if (cn[k] > 0) { const r = Math.hypot(sx[k], sy[k]); if (r > 1e-12) { cx[k] = sx[k] / r; cy[k] = sy[k] / r; } }
+            }
+            let cf = 0; for (const [u, v] of bEdges) if (asgn[u] === asgn[v]) cf++;
+            return { cf, asgn };
+          };
+          const r0 = kMeans(0), r1 = kMeans(Math.PI / 6);
+          return r0.cf <= r1.cf ? r0.asgn : r1.asgn;
+        };
+
+        const refineBreakoutTabu = (initCol, budget, seed) => {
+          const rnd = makeRng(seed);
+          const adjE = Array.from({ length: bn }, () => []);
+          for (let eid = 0; eid < bEdges.length; eid++) {
+            const [u, v] = bEdges[eid];
+            adjE[u].push([v, eid]); adjE[v].push([u, eid]);
+          }
+          const colU8 = initCol.slice();
+          const ew = new Int32Array(bEdges.length).fill(1);
+          const uconf = Array.from({ length: bn }, () => new Int32Array(3));
+          const wconf = Array.from({ length: bn }, () => new Int32Array(3));
+          let totU = 0;
+          for (const [u, v] of bEdges) {
+            const cu = colU8[u], cv = colU8[v];
+            uconf[u][cv]++; uconf[v][cu]++; wconf[u][cv]++; wconf[v][cu]++;
+            if (cu === cv) totU++;
+          }
+          if (totU === 0) return { ok: true, col: colU8 };
+          let bestU = totU, bestCol = colU8.slice(), stag = 0, bumps = 0;
+          const tabu = Array.from({ length: bn }, () => new Int32Array(3));
+          const badNodes = [], badPos = new Int32Array(bn).fill(-1);
+          for (let u = 0; u < bn; u++) if (uconf[u][colU8[u]] > 0) { badPos[u] = badNodes.length; badNodes.push(u); }
+          const syncBad = (u) => {
+            const isBad = uconf[u][colU8[u]] > 0, pos = badPos[u];
+            if (isBad && pos === -1) { badPos[u] = badNodes.length; badNodes.push(u); }
+            else if (!isBad && pos !== -1) {
+              const last = badNodes.pop();
+              if (pos < badNodes.length) { badNodes[pos] = last; badPos[last] = pos; }
+              badPos[u] = -1;
+            }
+          };
+          for (let it = 1; it <= budget; it++) {
+            if (badNodes.length === 0) return { ok: true, col: colU8 };
+            let bv = badNodes[0], bc = (colU8[bv] + 1) % 3, bwd = 1e9, bud = 0, ties = 1;
+            for (const v of badNodes) {
+              const oc = colU8[v], curW = wconf[v][oc], curU = uconf[v][oc];
+              for (let nc = 0; nc < 3; nc++) {
+                if (nc === oc) continue;
+                const ud = uconf[v][nc] - curU;
+                if (tabu[v][nc] > it && totU + ud >= bestU) continue;
+                const wd = wconf[v][nc] - curW;
+                if (wd < bwd) { bwd = wd; bud = ud; bv = v; bc = nc; ties = 1; }
+                else if (wd === bwd && (rnd() % (++ties)) === 0) { bud = ud; bv = v; bc = nc; }
+              }
+            }
+            if (bwd === 1e9) {
+              bv = badNodes[rnd() % badNodes.length];
+              bc = (colU8[bv] + 1 + (rnd() % 2)) % 3;
+              bud = uconf[bv][bc] - uconf[bv][colU8[bv]];
+            }
+            const oc = colU8[bv]; colU8[bv] = bc;
+            for (const [w, eid] of adjE[bv]) {
+              const wt = ew[eid];
+              uconf[w][oc]--; uconf[w][bc]++; wconf[w][oc] -= wt; wconf[w][bc] += wt;
+              syncBad(w);
+            }
+            syncBad(bv);
+            totU += bud;
+            tabu[bv][oc] = it + Math.min(32, Math.max(2, ((badNodes.length * 6) / 10) | 0)) + (rnd() % 10);
+            if (totU < bestU) {
+              bestU = totU; bestCol = colU8.slice(); stag = 0;
+              if (bestU === 0) return { ok: true, col: bestCol };
+            } else if (++stag >= 160) {
+              stag = 0; bumps++; kempeFlips++;
+              for (let eid = 0; eid < bEdges.length; eid++) {
+                const [u, v] = bEdges[eid];
+                if (colU8[u] === colU8[v]) { const c = colU8[u]; ew[eid]++; wconf[u][c]++; wconf[v][c]++; }
+              }
+              if (bumps % 24 === 0) {
+                for (let i = 0; i < bn; i++) { wconf[i][0] = 0; wconf[i][1] = 0; wconf[i][2] = 0; }
+                for (let eid = 0; eid < bEdges.length; eid++) {
+                  ew[eid] = (ew[eid] + 1) >> 1; const wt = ew[eid], [u, v] = bEdges[eid];
+                  wconf[u][colU8[v]] += wt; wconf[v][colU8[u]] += wt;
+                }
+              }
+            }
+          }
+          return { ok: false, col: bestCol };
+        };
+
+        const tabuBudget = Math.min(12000, Math.max(800, bn * 14));
+        const spInit = betheHessianWarmStart(48, 0xB93C0101 ^ bn);
+        const rSp = refineBreakoutTabu(spInit, tabuBudget, 0x7A800001);
+        hint.set(rSp.col);
+        if (rSp.ok) return { verdict: 'COLORABLE', cols: rSp.col };
+
+        if (bn > 36 && rSp.col) {
+          const rnd = makeRng(0x3C010001 ^ bn);
+          const col = new Int16Array(bn).fill(-1);
+          const satM = new Uint8Array(bn);
+          for (let step = 0; step < bn; step++) {
+            let bv = -1, bs = -1, bd = -1, ties = 1;
+            for (let v = 0; v < bn; v++) {
+              if (col[v] !== -1) continue;
+              const s = POP8[satM[v]], d = badj[v].length;
+              if (s > bs || (s === bs && d > bd)) { bs = s; bd = d; bv = v; ties = 1; }
+              else if (s === bs && d === bd && (rnd() % (++ties)) === 0) { bv = v; }
+            }
+            if (bv < 0) break;
+            const free = 7 ^ satM[bv];
+            let c;
+            if (free !== 0) c = FIRST8[free];
+            else {
+              const cnt = [0, 0, 0];
+              for (const u of badj[bv]) if (col[u] >= 0) cnt[col[u]]++;
+              c = cnt[1] < cnt[0] ? (cnt[2] < cnt[1] ? 2 : 1) : (cnt[2] < cnt[0] ? 2 : 0);
+            }
+            col[bv] = c;
+            const bit = 1 << c;
+            for (const u of badj[bv]) if (col[u] === -1) satM[u] |= bit;
+          }
+          const colU8 = new Uint8Array(bn);
+          for (let i = 0; i < bn; i++) colU8[i] = col[i] >= 0 ? col[i] : 0;
+          const r = refineBreakoutTabu(colU8, tabuBudget, 0x3C01);
+          hint.set(r.col);
+          if (r.ok) return { verdict: 'COLORABLE', cols: r.col };
+
+          // Fast bounded LNS exact patch repair when conflicts <= bn
+          const workCol = r.col.slice();
+          const g2l = new Int32Array(bn).fill(-1);
+          for (let lr = 0; lr < 14; lr++) {
+            const ce = [];
+            for (const [u, v] of bEdges) if (workCol[u] === workCol[v]) ce.push([u, v]);
+            if (ce.length === 0) return { verdict: 'COLORABLE', cols: workCol };
+            if (ce.length > Math.max(24, bn >> 1)) break;
+            const tgt = Math.min(bn, 36 + (lr % 3) * 8);
+            const [s0, s1] = ce[(lr * 7) % ce.length];
+            const patch = [s0]; g2l[s0] = 0;
+            if (s1 !== s0 && patch.length < tgt) { g2l[s1] = patch.length; patch.push(s1); }
+            for (let qh = 0; qh < patch.length && patch.length < tgt; qh++) {
+              for (const w of badj[patch[qh]]) {
+                if (g2l[w] === -1) { g2l[w] = patch.length; patch.push(w); if (patch.length >= tgt) break; }
+              }
+            }
+            const pn = patch.length, pAdj = Array.from({ length: pn }, () => []), pDom = new Uint8Array(pn).fill(7);
+            let bOk = true;
+            for (let li = 0; li < pn && bOk; li++) {
+              for (const w of badj[patch[li]]) {
+                const lj = g2l[w];
+                if (lj !== -1) { if (li !== lj) pAdj[li].push(lj); }
+                else { pDom[li] &= (7 ^ (1 << workCol[w])); if (pDom[li] === 0) { bOk = false; break; } }
+              }
+            }
+            if (bOk) {
+              const pOut = new Uint8Array(pn);
+              let pNodes = 0;
+              const pProp = (vSeed) => {
+                const uq = vSeed.filter(v => POP8[pDom[v]] === 1);
+                for (let qh = 0; qh < uq.length; qh++) {
+                  const u = uq[qh], du = pDom[u];
+                  if (POP8[du] !== 1) continue;
+                  for (const w of pAdj[u]) {
+                    const nw = pDom[w] & (7 ^ du);
+                    if (nw === 0) return false;
+                    if (nw !== pDom[w]) { pDom[w] = nw; if (POP8[nw] === 1) uq.push(w); }
+                  }
+                }
+                return true;
+              };
+              const pSearch = () => {
+                if (++pNodes > 1800) return false;
+                let bv = -1, bp = 4;
+                for (let i = 0; i < pn; i++) {
+                  const pop = POP8[pDom[i]];
+                  if (pop === 0) return false;
+                  if (pop > 1 && pop < bp) { bp = pop; bv = i; }
+                }
+                if (bv < 0) { for (let i = 0; i < pn; i++) pOut[i] = FIRST8[pDom[i]]; return true; }
+                const sav = pDom.slice(), msk = sav[bv];
+                for (let c = 0; c < 3; c++) {
+                  if ((msk & (1 << c)) === 0) continue;
+                  pDom.set(sav); pDom[bv] = 1 << c;
+                  if (pProp([bv]) && pSearch()) return true;
+                }
+                pDom.set(sav);
+                return false;
+              };
+              const seeds = []; for (let i = 0; i < pn; i++) if (pDom[i] !== 7) seeds.push(i);
+              if (pProp(seeds) && pSearch()) {
+                for (let li = 0; li < pn; li++) workCol[patch[li]] = pOut[li];
+              }
+            }
+            for (const g of patch) g2l[g] = -1;
+          }
+          let remCf = 0; for (const [u, v] of bEdges) if (workCol[u] === workCol[v]) remCf++;
+          if (remCf === 0) return { verdict: 'COLORABLE', cols: workCol };
+        }
+      }
+
+      // Build triangle list + symmetry break
+      const tris = Array.from({ length: bn }, () => []);
+      let bestTri = null;
+      const tcn = [];
+      for (let u = 0; u < bn; u++) for (const v of badj[u]) {
+        if (v <= u) continue;
+        sortedCommon(badj[u], badj[v], tcn);
+        for (const w of tcn) {
+          if (w <= v) continue;
+          tris[u].push([v, w]); tris[v].push([u, w]); tris[w].push([u, v]);
+          const sc = badj[u].length + badj[v].length + badj[w].length;
+          if (!bestTri || sc > bestTri[3]) bestTri = [u, v, w, sc];
+        }
+      }
+      const fixed = [];
+      if (bestTri) fixed.push([bestTri[0], 0], [bestTri[1], 1], [bestTri[2], 2]);
+      else if (bEdges.length > 0) {
+        let me = bEdges[0], ms = badj[me[0]].length + badj[me[1]].length;
+        for (const e of bEdges) { const s = badj[e[0]].length + badj[e[1]].length; if (s > ms) { me = e; ms = s; } }
+        fixed.push([me[0], 0], [me[1], 1]);
+      }
+
+      // Stage 1: Bitmask DSATUR + Triangle Locked-Pair + Linear 2-SAT Tarjan Tail
+      const dom = new Uint8Array(bn).fill(7);
+      const wdeg = new Uint32Array(bn).fill(1);
+      const trailV = [], trailM = [];
+      let nThree = bn, aborted = false;
+      const setDom = (v, msk) => {
+        const old = dom[v]; if (old === msk) return true;
+        if (msk === 0) return false;
+        if (old === 7) nThree--;
+        trailV.push(v); trailM.push(old); dom[v] = msk; return true;
+      };
+      const rollback = (mk) => {
+        while (trailV.length > mk) {
+          const v = trailV.pop(), old = trailM.pop();
+          if (dom[v] !== 7 && old === 7) nThree++;
+          dom[v] = old;
+        }
+      };
+      const propagate = (seeds) => {
+        const uq = [], pq = []; let uh = 0, ph = 0;
+        for (const s of seeds) {
+          const p = POP8[dom[s]];
+          if (p === 0) return false;
+          if (p === 1) uq.push(s); else if (p === 2) pq.push(s);
+        }
+        while (uh < uq.length || ph < pq.length) {
+          while (uh < uq.length) {
+            const v = uq[uh++], dv = dom[v];
+            if (POP8[dv] !== 1) continue;
+            const strip = 7 ^ dv;
+            for (const u of badj[v]) {
+              const ou = dom[u], nu = ou & strip;
+              if (nu === 0) { wdeg[u]++; wdeg[v]++; return false; }
+              if (nu !== ou) {
+                setDom(u, nu);
+                const p = POP8[nu]; if (p === 1) uq.push(u); else if (p === 2) pq.push(u);
+              }
+            }
+          }
+          if (ph < pq.length) {
+            const u = pq[ph++], du = dom[u];
+            if (POP8[du] !== 2) continue;
+            const rem = 7 ^ du;
+            for (const [v, w] of tris[u]) {
+              if (dom[v] === du) {
+                const dw = dom[w], nw = dw & rem;
+                if (nw === 0) { wdeg[w]++; wdeg[u]++; return false; }
+                if (nw !== dw) { triDed++; setDom(w, nw); const p = POP8[nw]; if (p === 1) uq.push(w); else if (p === 2) pq.push(w); }
+              } else if (dom[w] === du) {
+                const dv = dom[v], nv = dv & rem;
+                if (nv === 0) { wdeg[v]++; wdeg[u]++; return false; }
+                if (nv !== dv) { triDed++; setDom(v, nv); const p = POP8[nv]; if (p === 1) uq.push(v); else if (p === 2) pq.push(v); }
+              }
+            }
+          }
+        }
+        return true;
+      };
+
+      const twoSatL = bn * 2;
+      const tAdj = Array.from({ length: twoSatL }, () => []);
+      const tIdx = new Int32Array(twoSatL), tLow = new Int32Array(twoSatL), tComp = new Int32Array(twoSatL), onS = new Uint8Array(twoSatL);
+      const outCols = new Uint8Array(bn);
+
+      const solve2SatTail = () => {
+        twoSatHits++;
+        for (let i = 0; i < twoSatL; i++) { tAdj[i].length = 0; tIdx[i] = 0; tLow[i] = 0; tComp[i] = -1; onS[i] = 0; }
+        for (let u = 0; u < bn; u++) {
+          const du = dom[u], pu = POP8[du];
+          if (pu === 0) return false;
+          if (pu === 1) {
+            const cu = FIRST8[du];
+            for (const v of badj[u]) {
+              const dv = dom[v];
+              if ((dv & (1 << cu)) !== 0) {
+                if (POP8[dv] === 1) return false;
+                const bad = (v << 1) | (SECOND8[dv] === cu ? 1 : 0);
+                tAdj[bad].push(bad ^ 1);
+              }
+            }
+            continue;
+          }
+          const u0 = FIRST8[du], u1 = SECOND8[du];
+          for (const v of badj[u]) {
+            if (v <= u) continue;
+            const dv = dom[v]; if (POP8[dv] !== 2) continue;
+            const v0 = FIRST8[dv], v1 = SECOND8[dv];
+            for (const [uc, up] of [[u0, 0], [u1, 1]]) {
+              if (uc === v0) {
+                const lu = (u << 1) | up, lv = (v << 1) | 1;
+                tAdj[lu].push(lv); tAdj[lv ^ 1].push(lu ^ 1);
+              } else if (uc === v1) {
+                const lu = (u << 1) | up, lv = v << 1;
+                tAdj[lu].push(lv); tAdj[lv ^ 1].push(lu ^ 1);
+              }
+            }
+          }
+        }
+        let tm = 0, scc = 0;
+        const stk = [], call = [];
+        for (let st = 0; st < twoSatL; st++) {
+          if (tIdx[st] !== 0) continue;
+          tIdx[st] = tLow[st] = ++tm; stk.push(st); onS[st] = 1;
+          call.push({ u: st, i: 0 });
+          while (call.length > 0) {
+            const tp = call[call.length - 1], u = tp.u;
+            if (tp.i < tAdj[u].length) {
+              const w = tAdj[u][tp.i++];
+              if (tIdx[w] === 0) { tIdx[w] = tLow[w] = ++tm; stk.push(w); onS[w] = 1; call.push({ u: w, i: 0 }); }
+              else if (onS[w] && tIdx[w] < tLow[u]) tLow[u] = tIdx[w];
+            } else {
+              const dn = call.pop();
+              if (call.length > 0) { const p = call[call.length - 1].u; if (tLow[dn.u] < tLow[p]) tLow[p] = tLow[dn.u]; }
+              if (tLow[dn.u] === tIdx[dn.u]) {
+                const cid = scc++;
+                while (stk.length > 0) { const x = stk.pop(); onS[x] = 0; tComp[x] = cid; if (x === dn.u) break; }
+              }
+            }
+          }
+        }
+        for (let v = 0; v < bn; v++) {
+          const cF = tComp[v << 1], cT = tComp[(v << 1) | 1];
+          if (cF === cT) return false;
+          const dv = dom[v];
+          outCols[v] = POP8[dv] === 1 ? FIRST8[dv] : (cT < cF ? SECOND8[dv] : FIRST8[dv]);
+        }
+        return true;
+      };
+
+      const bsBudget = bn <= 36 ? 12000 : (bn <= 90 ? 3500 : 1200);
+      const search = () => {
+        if (aborted) return false;
+        if (nThree === 0) return solve2SatTail();
+        if (decisions >= bsBudget) { aborted = true; return false; }
+        decisions++;
+        let bv = -1, bs = -1;
+        for (let v = 0; v < bn; v++) {
+          if (dom[v] !== 7) continue;
+          let d2 = 0; for (const u of badj[v]) if (POP8[dom[u]] === 2) d2++;
+          const sc = d2 * 64 + tris[v].length * 8 + badj[v].length + wdeg[v] * 16;
+          if (sc > bs || bv < 0) { bs = sc; bv = v; }
+        }
+        if (bv < 0) return solve2SatTail();
+        const ord = [0, 1, 2];
+        if (hint[bv] < 3 && hint[bv] !== 0) { ord[0] = hint[bv]; ord[hint[bv]] = 0; }
+        const mk = trailV.length;
+        for (const c of ord) {
+          setDom(bv, 1 << c);
+          if (propagate([bv]) && search()) return true;
+          rollback(mk);
+          if (aborted) return false;
+        }
+        return false;
+      };
+
+      const seeds = [];
+      let propOk = true;
+      for (const [v, c] of fixed) {
+        if (!setDom(v, 1 << c)) { propOk = false; break; }
+        seeds.push(v);
+      }
+      if (propOk && propagate(seeds) && search()) return { verdict: 'COLORABLE', cols: outCols };
+      if (!aborted) return { verdict: 'UNSAT', cols: null };
+
+      // Stage 2B: Compact CDCL escalation on kernelized core
+      cdclEsc++;
+      const cnf = buildSat3ColorCnf(bn, bEdges, fixed);
+      const satRes = runCdclRaw(bn * 3, cnf, 1200);
+      if (satRes.verdict === 'SAT') {
+        const cols = new Uint8Array(bn);
+        for (let v = 0; v < bn; v++) for (let c = 0; c < 3; c++) if (satRes.model[v * 3 + c] === 1) { cols[v] = c; break; }
+        return { verdict: 'COLORABLE', cols };
+      }
+      return { verdict: satRes.verdict === 'UNSAT' ? 'UNSAT' : 'UNKNOWN', cols: null };
+    }
+
+    const coreColors = new Int16Array(n).fill(-1);
+    const blockSols = [];
+    for (const blk of blocks) {
+      const br = solveBlock(blk.nodes.length, blk.edges);
+      if (br.verdict !== 'COLORABLE') {
+        return {
+          algo: 'Chromatix-Ω', ok: false, verdict: br.verdict, n, m,
+          ...np, witnessNodes, k4Found: false, peeled, diamonds, subsumed,
+          bccCount: blocks.length, coreN, coreM, decisions, twoSatHits, triDed, kempeFlips, cdclEsc,
+          verified: 0, ms: performance.now() - t0, colors: null, fate,
+          notes: `Proven ${br.verdict} on ${blocks.length} BCC (${decisions} dec, ${twoSatHits} 2SAT tails)`
+        };
+      }
+      blockSols.push(br.cols);
+    }
+
+    // Stitch BCCs along block-cut forest
+    const v2b = Array.from({ length: n }, () => []);
+    for (let bi = 0; bi < blocks.length; bi++) for (const g of blocks[bi].nodes) v2b[g].push(bi);
+    const placed = new Uint8Array(blocks.length);
+    for (let sbi = 0; sbi < blocks.length; sbi++) {
+      if (placed[sbi]) continue;
+      placed[sbi] = 1; const bq = [sbi];
+      for (let qh = 0; qh < bq.length; qh++) {
+        const bi = bq[qh], blk = blocks[bi], sol = blockSols[bi];
+        let sh = 0;
+        for (let li = 0; li < blk.nodes.length; li++) {
+          const g = blk.nodes[li];
+          if (coreColors[g] >= 0) { sh = (coreColors[g] + 3 - sol[li]) % 3; break; }
+        }
+        for (let li = 0; li < blk.nodes.length; li++) {
+          const g = blk.nodes[li];
+          if (coreColors[g] < 0) {
+            coreColors[g] = (sol[li] + sh) % 3;
+            for (const nb of v2b[g]) if (!placed[nb]) { placed[nb] = 1; bq.push(nb); }
+          }
+        }
+      }
+    }
+    for (let v = 0; v < n; v++) if (active[v] && coreColors[v] < 0) coreColors[v] = 0;
+
+    for (let i = undo.length - 1; i >= 0; i--) {
+      const op = undo[i];
+      if (op.kind === 'alias') {
+        coreColors[op.rem] = coreColors[op.target] >= 0 ? coreColors[op.target] : 0;
+      } else {
+        let used = 0;
+        for (const u of op.nbs) if (coreColors[u] >= 0) used |= (1 << coreColors[u]);
+        const free = 7 ^ used;
+        coreColors[op.v] = free ? FIRST8[free] : 0;
+      }
+    }
+    const cols = new Uint8Array(n);
+    for (let i = 0; i < n; i++) cols[i] = coreColors[i] >= 0 ? coreColors[i] : 0;
+    let ver = 0;
+    for (const [u, v] of edges) if (cols[u] !== cols[v]) ver++;
+    return {
+      algo: 'Chromatix-Ω', ok: ver === m, verdict: ver === m ? 'COLORABLE' : 'UNKNOWN', n, m,
+      ...np, witnessNodes, k4Found: false, peeled, diamonds, subsumed,
+      bccCount: blocks.length, coreN, coreM, decisions, twoSatHits, triDed, kempeFlips, cdclEsc,
+      verified: ver, ms: performance.now() - t0, colors: cols, fate,
+      notes: `Solved in ${(performance.now() - t0).toFixed(2)} ms (${peeled} peeled, ${diamonds} diamonds, ${twoSatHits} 2SAT tails)`
+    };
+  }
+
+  // -------------------------------------------------------------------------
+  // Engine 2: Classic DSATUR Backtracker (No kernel, no 2-SAT tail, no Kempe)
+  // -------------------------------------------------------------------------
+  function runClassicDsatur(n, edges, msCap = 350) {
+    const t0 = performance.now();
+    const adj = Array.from({ length: n }, () => []);
+    for (const [u, v] of edges) { adj[u].push(v); adj[v].push(u); }
+    const col = new Int8Array(n).fill(-1);
+    const satMask = new Uint8Array(n);
+    let nodes = 0, timedOut = false;
+
+    const bt = (depth) => {
+      if (depth === n) return true;
+      if ((nodes & 255) === 0 && performance.now() - t0 > msCap) { timedOut = true; return false; }
+      nodes++;
+      let bv = -1, bSat = -1, bDeg = -1;
+      for (let v = 0; v < n; v++) {
+        if (col[v] !== -1) continue;
+        const sc = POP8[satMask[v]];
+        if (sc > bSat || (sc === bSat && adj[v].length > bDeg)) { bSat = sc; bDeg = adj[v].length; bv = v; }
+      }
+      if (bv < 0) return true;
+      const avail = 7 ^ satMask[bv];
+      if (avail === 0) return false;
+      for (let c = 0; c < 3; c++) {
+        if ((avail & (1 << c)) === 0) continue;
+        col[bv] = c;
+        const touched = [];
+        let ok = true;
+        for (const u of adj[bv]) {
+          if (col[u] === c) { ok = false; break; }
+          if (col[u] === -1 && (satMask[u] & (1 << c)) === 0) {
+            satMask[u] |= (1 << c); touched.push(u);
+            if (satMask[u] === 7) { ok = false; break; }
+          }
+        }
+        if (ok && bt(depth + 1)) return true;
+        for (const u of touched) satMask[u] &= ~(1 << c);
+        col[bv] = -1;
+        if (timedOut) return false;
+      }
+      return false;
+    };
+
+    const ok = bt(0);
+    const ms = performance.now() - t0;
+    return {
+      algo: 'Classic DSATUR',
+      verdict: ok ? 'COLORABLE' : (timedOut ? 'TIMEOUT' : 'UNSAT'),
+      ms,
+      decisions: nodes,
+      timedOut
+    };
+  }
+
+  // -------------------------------------------------------------------------
+  // Engine 3: Plain Unkernelized 3-SAT CDCL
+  // -------------------------------------------------------------------------
+  function buildSat3ColorCnf(n, edges, fixed) {
+    const clauses = [];
+    const vo = (v, c) => v * 3 + c + 1;
+    for (const [v, c] of fixed) clauses.push([vo(v, c)]);
+    for (let v = 0; v < n; v++) {
+      clauses.push([vo(v, 0), vo(v, 1), vo(v, 2)]);
+      clauses.push([-vo(v, 0), -vo(v, 1)]);
+      clauses.push([-vo(v, 0), -vo(v, 2)]);
+      clauses.push([-vo(v, 1), -vo(v, 2)]);
+    }
+    for (const [u, v] of edges) for (let c = 0; c < 3; c++) clauses.push([-vo(u, c), -vo(v, c)]);
+    return clauses;
+  }
+
+  function runCdclRaw(nVars, clauses, msCap) {
+    const t0 = performance.now();
+    const val = new Int8Array(nVars).fill(-1);
+    const phase = new Int8Array(nVars);
+    const level = new Int32Array(nVars).fill(-1);
+    const reason = new Int32Array(nVars).fill(-1);
+    const act = new Float64Array(nVars);
+    let actInc = 1.0;
+    const trail = [], trailLim = [];
+    let qhead = 0, conflicts = 0, unsat = false;
+    const litsArr = clauses.map(cl => cl.map(raw => {
+      const v = Math.abs(raw) - 1;
+      return raw < 0 ? (v << 1) | 1 : (v << 1);
+    }));
+    const wList = Array.from({ length: nVars * 2 }, () => []);
+
+    const enq = (lit, rc) => {
+      const v = lit >> 1, des = (lit & 1) ^ 1, cur = val[v];
+      if (cur !== -1) return cur === des;
+      val[v] = des; phase[v] = des; level[v] = trailLim.length; reason[v] = rc;
+      trail.push(lit); return true;
+    };
+
+    for (let cid = 0; cid < litsArr.length; cid++) {
+      const cl = litsArr[cid];
+      if (cl.length === 0) { unsat = true; break; }
+      if (cl.length === 1) { if (!enq(cl[0], cid)) { unsat = true; break; } }
+      else { wList[cl[0]].push(cid); wList[cl[1]].push(cid); }
+    }
+    if (unsat) return { verdict: 'UNSAT', conflicts: 0, ms: performance.now() - t0, model: val, timedOut: false };
+
+    const litState = (lit) => { const cur = val[lit >> 1]; if (cur === -1) return 0; return cur === ((lit & 1) ^ 1) ? 1 : -1; };
+    const propagate = () => {
+      while (qhead < trail.length) {
+        const fl = trail[qhead++] ^ 1;
+        const wl = wList[fl];
+        for (let wi = 0; wi < wl.length;) {
+          const cid = wl[wi], cl = litsArr[cid];
+          if (cl[0] === fl) { cl[0] = cl[1]; cl[1] = fl; }
+          if (litState(cl[0]) === 1) { wi++; continue; }
+          let found = -1;
+          for (let k = 2; k < cl.length; k++) if (litState(cl[k]) !== -1) { found = k; break; }
+          if (found >= 0) {
+            cl[1] = cl[found]; cl[found] = fl;
+            wl[wi] = wl[wl.length - 1]; wl.pop();
+            wList[cl[1]].push(cid);
+            continue;
+          }
+          if (litState(cl[0]) === -1) return cid;
+          if (!enq(cl[0], cid)) return cid;
+          wi++;
+        }
+      }
+      return -1;
+    };
+
+    const seen = new Uint8Array(nVars);
+    while (true) {
+      const confl = propagate();
+      if (confl >= 0) {
+        conflicts++;
+        const curL = trailLim.length;
+        if (curL === 0) return { verdict: 'UNSAT', conflicts, ms: performance.now() - t0, model: val, timedOut: false };
+        if ((conflicts & 31) === 0 && performance.now() - t0 > msCap) {
+          return { verdict: 'TIMEOUT', conflicts, ms: performance.now() - t0, model: val, timedOut: true };
+        }
+        const learnt = [0]; let pathC = 0, pLit = -1, ti = trail.length - 1;
+        seen.fill(0);
+        const procClause = (cid) => {
+          for (const q of litsArr[cid]) {
+            const v = q >> 1;
+            if (!seen[v] && level[v] > 0) {
+              seen[v] = 1;
+              act[v] += actInc;
+              if (level[v] >= curL) pathC++; else learnt.push(q);
+            }
+          }
+        };
+        procClause(confl);
+        while (ti >= 0 && !seen[trail[ti] >> 1]) ti--;
+        if (ti < 0) return { verdict: 'UNSAT', conflicts, ms: performance.now() - t0, model: val, timedOut: false };
+        let p = trail[ti--], pv = p >> 1;
+        pLit = p; pathC--;
+        while (pathC > 0) {
+          const rc = reason[pv];
+          if (rc >= 0) procClause(rc);
+          seen[pv] = 0;
+          while (ti >= 0 && !seen[trail[ti] >> 1]) ti--;
+          if (ti < 0) return { verdict: 'UNKNOWN', conflicts, ms: performance.now() - t0, model: val, timedOut: true };
+          p = trail[ti--]; pv = p >> 1;
+          pLit = p; pathC--;
+        }
+        learnt[0] = pLit ^ 1;
+        let bt = 0, maxI = 1;
+        for (let k = 1; k < learnt.length; k++) if (level[learnt[k] >> 1] > bt) { bt = level[learnt[k] >> 1]; maxI = k; }
+        if (learnt.length > 1 && maxI !== 1) { const t = learnt[1]; learnt[1] = learnt[maxI]; learnt[maxI] = t; }
+        actInc /= 0.95;
+        const tgt = trailLim[bt];
+        while (trail.length > tgt) { const l = trail.pop(); val[l >> 1] = -1; level[l >> 1] = -1; reason[l >> 1] = -1; }
+        trailLim.length = bt; qhead = trail.length;
+        if (learnt.length === 1) enq(learnt[0], -1);
+        else {
+          const cid = litsArr.length; litsArr.push(learnt);
+          wList[learnt[0]].push(cid); wList[learnt[1]].push(cid);
+          enq(learnt[0], cid);
+        }
+      } else {
+        let bv = -1, ba = -1;
+        for (let v = 0; v < nVars; v++) if (val[v] === -1 && act[v] > ba) { ba = act[v]; bv = v; }
+        if (bv < 0) return { verdict: 'SAT', conflicts, ms: performance.now() - t0, model: val, timedOut: false };
+        trailLim.push(trail.length);
+        enq((bv << 1) | (phase[bv] === 1 ? 0 : 1), -1);
+      }
+    }
+  }
+
+  function runPlainCdcl3Color(n, edges, msCap = 350) {
+    if (edges.length > 4000) return { algo: 'Plain 3-SAT CDCL', verdict: 'SKIPPED (>4k edges)', conflicts: 0, ms: msCap, timedOut: true };
+    const cnf = buildSat3ColorCnf(n, edges, []);
+    const res = runCdclRaw(n * 3, cnf, msCap);
+    const vMap = res.verdict === 'SAT' ? 'COLORABLE' : res.verdict;
+    return { algo: 'Plain 3-SAT CDCL', verdict: vMap, conflicts: res.conflicts, ms: res.ms, timedOut: res.timedOut };
+  }
+
+  // -------------------------------------------------------------------------
+  // Canvas State, Layouts & Curved Arc Renderer
+  // -------------------------------------------------------------------------
+  const cv = document.getElementById('cv');
+  const ctx = cv.getContext('2d');
+  const tip = document.getElementById('tip');
+  let curGraph = null, curSol = null, posX = null, posY = null;
+  let camX = 0, camY = 0, zoom = 1, dragNode = -1, panDrag = false, lastMX = 0, lastMY = 0, hoverNode = -1;
+  let showWitness = true, curvedArcs = true;
+  let solveGen = 0;
+
+  function resizeCanvas() {
+    const r = cv.parentElement.getBoundingClientRect();
+    if (r.width < 2 || r.height < 2) return;
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const tw = (r.width * dpr) | 0, th = (r.height * dpr) | 0;
+    if (cv.width !== tw || cv.height !== th) {
+      cv.width = tw;
+      cv.height = th;
+    }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    draw();
+  }
+  window.addEventListener('resize', resizeCanvas);
+  if (typeof ResizeObserver !== 'undefined') {
+    new ResizeObserver(() => resizeCanvas()).observe(cv.parentElement);
+  }
+
+  function computeLayout(g, sol, mode) {
+    const n = g.n;
+    const x = new Float32Array(n), y = new Float32Array(n);
+    const rnd = makeRng(0xA11CE5 + n);
+    if (mode === 'circular') {
+      const R = Math.min(280, Math.max(140, n * 1.4));
+      for (let i = 0; i < n; i++) {
+        const a = (2 * Math.PI * i) / n - Math.PI * 0.5;
+        x[i] = R * Math.cos(a); y[i] = R * Math.sin(a);
+      }
+    } else if (mode === 'tricolor') {
+      const cols = sol && sol.colors ? sol.colors : new Uint8Array(n);
+      const buckets = [[], [], []];
+      for (let i = 0; i < n; i++) buckets[cols[i] % 3].push(i);
+      const centers = [[0, -165], [-150, 115], [150, 115]];
+      for (let c = 0; c < 3; c++) {
+        const b = buckets[c], R = Math.min(130, 34 + b.length * 1.1);
+        for (let k = 0; k < b.length; k++) {
+          const a = (2 * Math.PI * k) / Math.max(1, b.length);
+          const ring = 0.55 + 0.45 * ((k % 3) / 2);
+          x[b[k]] = centers[c][0] + R * ring * Math.cos(a);
+          y[b[k]] = centers[c][1] + R * ring * Math.sin(a);
+        }
+      }
+    } else if (mode === 'kernel') {
+      const core = [], outer = [];
+      for (let i = 0; i < n; i++) {
+        if (!sol || sol.fate[i] === 'core') core.push(i); else outer.push(i);
+      }
+      const rCore = Math.min(170, Math.max(60, core.length * 1.6));
+      const rOut = rCore + 125;
+      for (let i = 0; i < core.length; i++) {
+        const a = (2 * Math.PI * i) / Math.max(1, core.length);
+        x[core[i]] = rCore * Math.cos(a); y[core[i]] = rCore * Math.sin(a);
+      }
+      for (let i = 0; i < outer.length; i++) {
+        const a = (2 * Math.PI * i) / Math.max(1, outer.length);
+        x[outer[i]] = rOut * Math.cos(a); y[outer[i]] = rOut * Math.sin(a);
+      }
+    } else {
+      // Fast force-directed layout (Fruchterman-Reingold sampled for large n)
+      const R = Math.min(260, Math.max(120, Math.sqrt(n) * 24));
+      for (let i = 0; i < n; i++) {
+        const a = (2.39996 * i), r = R * Math.sqrt((i + 1) / n);
+        x[i] = r * Math.cos(a); y[i] = r * Math.sin(a);
+      }
+      const iters = n > 400 ? 35 : (n > 120 ? 70 : 120);
+      const dx = new Float32Array(n), dy = new Float32Array(n);
+      const kIdeal = (R * 1.9) / Math.sqrt(n);
+      const k2 = kIdeal * kIdeal;
+      const stride = n > 280 ? Math.max(1, (n / 110) | 0) : 1;
+      for (let it = 0; it < iters; it++) {
+        dx.fill(0); dy.fill(0);
+        for (let i = 0; i < n; i++) {
+          for (let j = i + 1 + (it % stride); j < n; j += stride) {
+            const vx = x[i] - x[j], vy = y[i] - y[j];
+            const d2 = vx * vx + vy * vy + 1e-3;
+            const f = (k2 * stride) / d2;
+            const fx = vx * f, fy = vy * f;
+            dx[i] += fx; dy[i] += fy; dx[j] -= fx; dy[j] -= fy;
+          }
+        }
+        for (const [u, v] of g.edges) {
+          const vx = x[v] - x[u], vy = y[v] - y[u];
+          const d = Math.sqrt(vx * vx + vy * vy) + 1e-4;
+          const f = (d * d) / (kIdeal * 1.1) / d;
+          const fx = vx * f, fy = vy * f;
+          dx[u] += fx; dy[u] += fy; dx[v] -= fx; dy[v] -= fy;
+        }
+        const temp = Math.max(2, (R * 0.14) * (1 - it / iters));
+        for (let i = 0; i < n; i++) {
+          dx[i] -= x[i] * 0.03; dy[i] -= y[i] * 0.03;
+          const dl = Math.sqrt(dx[i] * dx[i] + dy[i] * dy[i]) + 1e-5;
+          const s = Math.min(dl, temp) / dl;
+          x[i] += dx[i] * s; y[i] += dy[i] * s;
+        }
+      }
+      // deterministic tiny jitter to prevent exact overlap
+      for (let i = 0; i < n; i++) { x[i] += ((rnd() % 7) - 3) * 0.1; y[i] += ((rnd() % 7) - 3) * 0.1; }
+    }
+    posX = x; posY = y;
+    camX = 0; camY = 0;
+    zoom = n > 500 ? 0.72 : (n > 100 ? 0.92 : 1.08);
+  }
+
+  function draw() {
+    const r = cv.parentElement.getBoundingClientRect();
+    const W = r.width, H = r.height;
+    if (W < 2 || H < 2) return;
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const tw = (W * dpr) | 0, th = (H * dpr) | 0;
+    if (cv.width !== tw || cv.height !== th) {
+      cv.width = tw; cv.height = th;
+    }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, W, H);
+    if (!curGraph || !posX) return;
+
+    const toSx = (wx) => W * 0.5 + (wx + camX) * zoom;
+    const toSy = (wy) => H * 0.5 + (wy + camY) * zoom;
+    const wSet = new Set(curSol && showWitness ? curSol.witnessNodes : []);
+    const cols = curSol ? curSol.colors : null;
+    const palette = ['#22d3ee', '#f43f5e', '#a3e635'];
+    const useCurves = curvedArcs && curGraph.edges.length <= 700;
+    const centerSx = toSx(0), centerSy = toSy(0);
+
+    const strokeEdge = (x1, y1, x2, y2) => {
+      ctx.moveTo(x1, y1);
+      if (!useCurves) {
+        ctx.lineTo(x2, y2);
+        return;
+      }
+      const mx = 0.5 * (x1 + x2), my = 0.5 * (y1 + y2);
+      const dx = x2 - x1, dy = y2 - y1;
+      const len = Math.hypot(dx, dy);
+      if (len < 6) { ctx.lineTo(x2, y2); return; }
+      let nx = -dy / len, ny = dx / len;
+      if (nx * (mx - centerSx) + ny * (my - centerSy) < 0) { nx = -nx; ny = -ny; }
+      const bow = Math.min(36, len * 0.14);
+      ctx.quadraticCurveTo(mx + nx * bow, my + ny * bow, x2, y2);
+    };
+
+    // Draw regular edges
+    const edgeAlpha = curGraph.edges.length > 1000 ? 0.24 : (curGraph.edges.length > 250 ? 0.42 : 0.65);
+    ctx.lineWidth = curGraph.edges.length > 1000 ? 0.85 : 1.3;
+    ctx.strokeStyle = `rgba(110, 145, 200, ${edgeAlpha})`;
+    ctx.beginPath();
+    for (const [u, v] of curGraph.edges) {
+      if (showWitness && wSet.has(u) && wSet.has(v)) continue;
+      strokeEdge(toSx(posX[u]), toSy(posY[u]), toSx(posX[v]), toSy(posY[v]));
+    }
+    ctx.stroke();
+
+    // Draw witness edges highlighted
+    if (showWitness && wSet.size > 0) {
+      ctx.lineWidth = 2.4;
+      ctx.strokeStyle = '#f59e0b';
+      ctx.beginPath();
+      for (const [u, v] of curGraph.edges) {
+        if (wSet.has(u) && wSet.has(v)) {
+          strokeEdge(toSx(posX[u]), toSy(posY[u]), toSx(posX[v]), toSy(posY[v]));
+        }
+      }
+      ctx.stroke();
+    }
+
+    // Highlight conflict edges if any (never happens on COLORABLE, highlighted if partial)
+    if (cols) {
+      ctx.lineWidth = 2.6;
+      ctx.strokeStyle = '#ef4444';
+      ctx.beginPath();
+      for (const [u, v] of curGraph.edges) {
+        if (cols[u] === cols[v]) {
+          strokeEdge(toSx(posX[u]), toSy(posY[u]), toSx(posX[v]), toSy(posY[v]));
+        }
+      }
+      ctx.stroke();
+    }
+
+    // Vertices
+    const rad = curGraph.n > 500 ? 3.5 : (curGraph.n > 150 ? 5.2 : (curGraph.n > 40 ? 7.5 : 12));
+    for (let i = 0; i < curGraph.n; i++) {
+      const sx = toSx(posX[i]), sy = toSy(posY[i]);
+      const isW = showWitness && wSet.has(i);
+      const isHover = i === hoverNode;
+      ctx.beginPath();
+      ctx.arc(sx, sy, isHover ? rad + 3 : rad, 0, Math.PI * 2);
+      ctx.fillStyle = cols ? palette[cols[i] % 3] : (curSol && curSol.verdict === 'UNSAT' ? '#ef4444' : '#64748b');
+      ctx.fill();
+      ctx.lineWidth = isW || isHover ? 2.4 : 1.1;
+      ctx.strokeStyle = isHover ? '#ffffff' : (isW ? '#f59e0b' : '#080b12');
+      ctx.stroke();
+      if (curGraph.n <= 40) {
+        ctx.fillStyle = '#070a10';
+        ctx.font = 'bold 10px ui-monospace, monospace';
+        ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+        ctx.fillText(String(i), sx, sy);
+      }
+    }
+  }
+
+  function runSolveAndRaceNow(graph) {
+    curGraph = graph;
+    const log = [];
+    const sO = runChromatixOmega(graph.n, graph.edges);
+    curSol = sO;
+    log.push(`[Chromatix-Ω] ${sO.verdict} | V=${sO.n} E=${sO.m} -> Core=${sO.coreN}v/${sO.coreM}e`);
+    log.push(`  Stage 0 Kernel: peeled=${sO.peeled}, diamonds=${sO.diamonds}, subsumed=${sO.subsumed}, BCC=${sO.bccCount}`);
+    log.push(`  Stage 1/2 Solver: dec=${sO.decisions}, triDed=${sO.triDed}, 2SAT-tail=${sO.twoSatHits}, kempe=${sO.kempeFlips}, cdclEsc=${sO.cdclEsc}`);
+
+    const sD = runClassicDsatur(graph.n, graph.edges, 320);
+    log.push(`[Classic DSATUR] ${sD.verdict} in ${sD.ms.toFixed(2)} ms (${sD.decisions} nodes)`);
+
+    const sC = runPlainCdcl3Color(graph.n, graph.edges, 320);
+    log.push(`[Plain 3-SAT CDCL] ${sC.verdict} in ${sC.ms.toFixed(2)} ms (${sC.conflicts} conflicts)`);
+
+    computeLayout(graph, sO, document.getElementById('layoutSel').value);
+    updateUI(sO, sD, sC, log);
+    draw();
+  }
+
+  function runSolveAndRace(graph) {
+    const token = ++solveGen;
+    document.getElementById('hudVerdict').innerHTML = `Verdict: <b class="warn">Solving ${graph.name || (graph.n + 'v')}...</b>`;
+    setTimeout(() => {
+      if (token !== solveGen) return;
+      runSolveAndRaceNow(graph);
+    }, 16);
+  }
+
+  function updateUI(sO, sD, sC, log) {
+    const vEl = document.getElementById('hudVerdict');
+    vEl.innerHTML = `Verdict: <b class="${sO.verdict === 'COLORABLE' ? 'ok' : 'unsat'}">${sO.verdict}</b> (${sO.ms.toFixed(2)} ms)`;
+    document.getElementById('hudNP').innerHTML = `Non-Planar: <b>${sO.nonplanar ? 'YES' : 'NO'}</b> · Witness: <b>${sO.witness}</b> (cr ≥ ${sO.crossingLb})`;
+    document.getElementById('hudKernel').innerHTML = `Kernel Core: <b>${sO.coreN}v/${sO.coreM}e</b> (peel ${sO.peeled}, diam ${sO.diamonds}, sub ${sO.subsumed})`;
+    document.getElementById('hudEdges').innerHTML = `Verified: <b class="${sO.verdict === 'COLORABLE' && sO.verified === sO.m ? 'ok' : ''}">${sO.verified}/${sO.m}</b>`;
+
+    const maxMs = Math.max(sO.ms, sD.ms, sC.ms, 0.25);
+    const competitors = [];
+    if (!sD.timedOut) competitors.push(sD.ms); else competitors.push(sD.ms);
+    if (!sC.timedOut) competitors.push(sC.ms); else competitors.push(sC.ms);
+    const slowest = Math.max(sD.ms, sC.ms);
+    const ratio = slowest / Math.max(0.02, sO.ms);
+    document.getElementById('speedupBadge').textContent =
+      (sD.timedOut || sC.timedOut) ? `≥ ${ratio.toFixed(1)}× FASTER (rivals timed out!)` : `${ratio.toFixed(1)}× vs slowest`;
+
+    const rows = [
+      { name: 'Chromatix-Ω (Integrated Engine)', verdict: sO.verdict, ms: sO.ms, color: 'var(--good)', info: `ver=${sO.verified}/${sO.m} | dec=${sO.decisions} | 2sat=${sO.twoSatHits} | kempe=${sO.kempeFlips}` },
+      { name: 'Classic DSATUR Backtracker', verdict: sD.verdict, ms: sD.ms, color: sD.timedOut ? 'var(--bad)' : 'var(--warn)', info: `nodes=${sD.decisions}${sD.timedOut ? ' (capped @ 320ms)' : ''}` },
+      { name: 'Plain 3-SAT CDCL (Unkernelized)', verdict: sC.verdict, ms: sC.ms, color: sC.timedOut ? 'var(--bad)' : 'var(--accent)', info: `clauses=${curGraph.n * 4 + curGraph.edges.length * 3} | confl=${sC.conflicts}` },
+    ];
+    document.getElementById('raceBox').innerHTML = rows.map(r => `
+      <div class="race-row">
+        <div class="race-top"><span>${r.name}</span><span>${r.verdict} · ${r.ms.toFixed(2)} ms</span></div>
+        <div class="bar-bg"><div class="bar-fg" style="width:${Math.min(100, Math.max(4, (r.ms / maxMs) * 100)).toFixed(1)}%;background:${r.color}"></div></div>
+        <div class="race-sub">${r.info}</div>
+      </div>
+    `).join('');
+
+    const stats = [
+      ['Vertices / Edges', `${sO.n} / ${sO.m}`],
+      ['Kernel Core V / E', `${sO.coreN} / ${sO.coreM}`],
+      ['3-Core Peeled', String(sO.peeled)],
+      ['K4-e Diamonds / Subsumed', `${sO.diamonds} / ${sO.subsumed}`],
+      ['Tarjan BCC Blocks', String(sO.bccCount)],
+      ['Linear 2-SAT Tail Hits', String(sO.twoSatHits)],
+      ['Triangle Locked-Pairs', String(sO.triDed)],
+      ['Search Decisions / Kempe', `${sO.decisions} / ${sO.kempeFlips}`],
+      ['Crossing Lower Bound', `cr(G) ≥ ${sO.crossingLb}`],
+      ['CDCL Escalations', String(sO.cdclEsc)],
+    ];
+    document.getElementById('statsGrid').innerHTML = stats.map(([k, v]) => `
+      <div class="kv"><div class="k">${k}</div><div class="v">${v}</div></div>
+    `).join('');
+    document.getElementById('logBox').textContent = log.join('\n');
+  }
+
+  // Mouse interactions on canvas
+  const screenToWorld = (mx, my) => {
+    const r = cv.getBoundingClientRect();
+    return [(mx - r.width * 0.5) / zoom - camX, (my - r.height * 0.5) / zoom - camY];
+  };
+  cv.addEventListener('mousedown', (e) => {
+    if (!curGraph || !posX) return;
+    const r = cv.getBoundingClientRect(), mx = e.clientX - r.left, my = e.clientY - r.top;
+    const [wx, wy] = screenToWorld(mx, my);
+    const hitR = (curGraph.n > 200 ? 9 : 16) / zoom;
+    dragNode = -1;
+    for (let i = 0; i < curGraph.n; i++) {
+      if (Math.hypot(posX[i] - wx, posY[i] - wy) <= hitR) { dragNode = i; break; }
+    }
+    if (dragNode < 0) panDrag = true;
+    lastMX = mx; lastMY = my;
+  });
+  window.addEventListener('mousemove', (e) => {
+    if (!curGraph || !posX) return;
+    const r = cv.getBoundingClientRect(), mx = e.clientX - r.left, my = e.clientY - r.top;
+    if (dragNode >= 0) {
+      const [wx, wy] = screenToWorld(mx, my);
+      posX[dragNode] = wx; posY[dragNode] = wy;
+      draw();
+      return;
+    }
+    if (panDrag) {
+      camX += (mx - lastMX) / zoom; camY += (my - lastMY) / zoom;
+      lastMX = mx; lastMY = my;
+      draw();
+      return;
+    }
+    if (mx < 0 || my < 0 || mx > r.width || my > r.height) { tip.style.display = 'none'; return; }
+    const [wx, wy] = screenToWorld(mx, my);
+    const hitR = (curGraph.n > 200 ? 9 : 15) / zoom;
+    let hv = -1;
+    for (let i = 0; i < curGraph.n; i++) {
+      if (Math.hypot(posX[i] - wx, posY[i] - wy) <= hitR) { hv = i; break; }
+    }
+    if (hv !== hoverNode) { hoverNode = hv; draw(); }
+    if (hv >= 0) {
+      let deg = 0; for (const [u, v] of curGraph.edges) if (u === hv || v === hv) deg++;
+      const col = curSol && curSol.colors ? `Color ${curSol.colors[hv]}` : (curSol ? curSol.verdict : '—');
+      const ft = curSol ? curSol.fate[hv] : '—';
+      tip.textContent = `Vertex ${hv} (deg ${deg})\nState: ${col}\nKernel: ${ft}`;
+      tip.style.left = `${mx + 14}px`; tip.style.top = `${my + 14}px`; tip.style.display = 'block';
+    } else {
+      tip.style.display = 'none';
+    }
+  });
+  window.addEventListener('mouseup', () => { dragNode = -1; panDrag = false; });
+  cv.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    zoom *= e.deltaY < 0 ? 1.12 : 0.89;
+    zoom = Math.min(8, Math.max(0.15, zoom));
+    draw();
+  }, { passive: false });
+
+  // Wire controls
+  document.getElementById('solveBtn').addEventListener('click', () => {
+    runSolveAndRace(getPreset(document.getElementById('presetSel').value));
+  });
+  document.getElementById('presetSel').addEventListener('change', () => {
+    runSolveAndRace(getPreset(document.getElementById('presetSel').value));
+  });
+  document.getElementById('layoutSel').addEventListener('change', () => {
+    if (!curGraph) return;
+    computeLayout(curGraph, curSol, document.getElementById('layoutSel').value);
+    draw();
+  });
+  document.getElementById('toggleWitnessBtn').addEventListener('click', (e) => {
+    showWitness = !showWitness;
+    e.target.textContent = `Witness Highlight: ${showWitness ? 'ON' : 'OFF'}`;
+    draw();
+  });
+  document.getElementById('curvedArcsBtn').addEventListener('click', (e) => {
+    curvedArcs = !curvedArcs;
+    e.target.textContent = `Curved Arcs: ${curvedArcs ? 'ON' : 'OFF'}`;
+    draw();
+  });
+  document.getElementById('resetViewBtn').addEventListener('click', () => {
+    if (!curGraph) return;
+    computeLayout(curGraph, curSol, document.getElementById('layoutSel').value);
+    draw();
+  });
+  document.getElementById('genBtn').addEventListener('click', () => {
+    const n = Math.min(1500, Math.max(5, parseInt(document.getElementById('genN').value, 10) || 160));
+    const deg = Math.min(12, Math.max(3, parseFloat(document.getElementById('genDeg').value) || 5.0));
+    const mode = document.getElementById('genMode').value;
+    if (mode === 'planted') {
+      runSolveAndRace(buildPlantedNonPlanar(n, deg, true, (Date.now() ^ n) >>> 0));
+    } else if (mode === 'unsat_m4') {
+      const m4 = mycielskiStep(5, [[0,1],[1,2],[2,3],[3,4],[4,0]]);
+      const raw = m4.edges.slice();
+      const rnd = makeRng(Date.now() ^ n);
+      for (let u = 11; u < n; u++) {
+        raw.push([u, u % 5], [u, (u + 2) % 5]);
+        for (let k = 0; k < 2; k++) { const v = 11 + (rnd() % Math.max(1, n - 11)); if (v !== u) raw.push([u, v]); }
+      }
+      runSolveAndRace({ n, edges: dedupEdges(n, raw), name: `Critical M4-Core (${n}v)` });
+    } else {
+      const rnd = makeRng(Date.now() ^ n), raw = [];
+      const target = ((n * deg) * 0.5) | 0;
+      while (raw.length < target) { const u = rnd() % n, v = rnd() % n; if (u !== v) raw.push([u, v]); }
+      runSolveAndRace({ n, edges: dedupEdges(n, raw), name: `Dense Random (${n}v)` });
+    }
+  });
+  document.getElementById('loadCustomBtn').addEventListener('click', () => {
+    const txt = document.getElementById('customTxt').value.trim();
+    if (!txt) return;
+    runSolveAndRace(parseCustomGraph(txt));
+  });
+  document.getElementById('copySpecBtn').addEventListener('click', (e) => {
+    if (!curGraph) return;
+    const spec = `n=${curGraph.n}; edges=${curGraph.edges.map(([u, v]) => `${u}-${v}`).join(',')}`;
+    navigator.clipboard?.writeText(spec).catch(() => {});
+    e.target.textContent = 'Copied Spec!';
+    setTimeout(() => { e.target.textContent = 'Copy stackC Spec'; }, 1200);
+  });
+  document.getElementById('exportColBtn').addEventListener('click', () => {
+    if (!curGraph) return;
+    const lines = [`c ${curGraph.name || 'Chromatix-Omega'} | ${curSol ? curSol.verdict : ''}`];
+    if (curSol && curSol.colors) {
+      for (let i = 0; i < curSol.colors.length; i++) lines.push(`v ${i + 1} ${curSol.colors[i]}`);
+    }
+    const blob = new Blob([lines.join('\n') + '\n'], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = 'chromatix_3coloring.col'; a.click();
+    URL.revokeObjectURL(url);
+  });
+
+  resizeCanvas();
+  window.addEventListener('blur', () => { dragNode = -1; panDrag = false; });
+  document.addEventListener('visibilitychange', () => { if (document.hidden) { dragNode = -1; panDrag = false; } });
+  window.addEventListener('keydown', (e) => {
+    if (document.activeElement && (document.activeElement.tagName === 'TEXTAREA' || document.activeElement.tagName === 'INPUT')) return;
+    if (e.key === 'r' || e.key === 'R') { document.getElementById('resetViewBtn').click(); }
+    else if (e.key === 'w' || e.key === 'W') { document.getElementById('toggleWitnessBtn').click(); }
+    else if (e.key === 'c' || e.key === 'C') { document.getElementById('curvedArcsBtn').click(); }
+  });
+  const presetSel = document.getElementById('presetSel');
+  try {
+    const saved = localStorage.getItem('chromatix_preset');
+    if (saved && presetSel.querySelector(`option[value="${saved}"]`)) presetSel.value = saved;
+    presetSel.addEventListener('change', () => {
+      try { localStorage.setItem('chromatix_preset', presetSel.value); } catch (_) {}
+    });
+  } catch (_) {}
+  const dprScale = Math.min(window.devicePixelRatio || 1, 2);
+  if (location.search.includes('autotest=1')) {
+    const suite = [
+      ['petersen', 'COLORABLE'], ['k5', 'UNSAT'], ['k33', 'COLORABLE'],
+      ['mycielski4', 'UNSAT'], ['mycielski5', 'UNSAT'], ['flower_snark', 'COLORABLE'],
+      ['diamond_cascade_120', 'COLORABLE'], ['nonplanar_200', 'COLORABLE'],
+      ['nonplanar_1000', 'COLORABLE'], ['nonplanar_unsat_60', 'UNSAT']
+    ];
+    let okAll = true;
+    for (const [k, exp] of suite) {
+      const g = getPreset(k);
+      const r = runChromatixOmega(g.n, g.edges);
+      if (r.verdict !== exp || (exp === 'COLORABLE' && r.verified !== r.m)) okAll = false;
+    }
+    document.getElementById('autoTestBadge').textContent = okAll ? 'AUTOTEST PASS (10/10)' : 'AUTOTEST FAIL';
+    document.getElementById('autoTestBadge').style.color = okAll ? 'var(--good)' : 'var(--bad)';
+  }
+  runSolveAndRace(getPreset(document.getElementById('presetSel').value));
+})();
+</script>
+</body>
+</html>

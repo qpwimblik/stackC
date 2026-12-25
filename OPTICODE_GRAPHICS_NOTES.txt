@@ -1,0 +1,418 @@
+================================================================================
+  stackC OPTICODE & HIGH-TECH GRAPHICS NOTES (Living Engineering Ledger)
+  Targets: 40 FPS @ 600p (1066x600, <=25.0 ms/frame), 60 FPS @ 720p (<=16.6 ms),
+           Zero-Tear Presentation, Offline Safety, Ultra-Compact Binary Density
+================================================================================
+
+[SECTION 1] PROVEN BEST PRACTICES ("WHAT WORKS BEST")
+--------------------------------------------------------------------------------
+1. Procedural Geometry + SDF + Heightfield Baking Over Raw Meshes
+   - Baking a multi-channel 2D heightfield (`l_terr` on a dedicated @stack) plus
+     smooth-blended analytical & CAD SDFs avoids megabytes of static triangles,
+     letting SLZ1 shrink standalone executables while preserving smooth silhouettes.
+   - Using 256x256 packed float maps (height, material_id, slope_ao, foam_mask)
+     fits comfortably inside 4 MB while eliminating polygon stair-stepping.
+
+2. Branchless @gpu Kernels (`warp_eff == 1.0`, `locks == 0`)
+   - Replacing `if/else` value assignments inside `@gpu functio` with `select()`
+     guarantees zero warp divergence (`W_WARP_DIVERGE = 0`), deterministic WGSL
+     lowering, and cache-friendly SIMD loops on CPU.
+
+3. Hybrid Analytical Ray-Slabs + Terrain Heightfield March
+   - Thin flat decks, bridges, and piers suffer step exhaustion at grazing camera
+     angles in pure sphere-tracing. Intersecting analytical ray-AABB slabs first
+     guarantees crisp edges and constant O(1) hit cost on timber piers & roofs.
+
+4. Slanted SDF Normalization
+   - Pitched roof planes `|(p.y - y0) + slope * |p.x||` over-step unless scaled by
+     `1 / sqrt(1 + slope^2)` (e.g. `* 0.84` for slope `0.65`). True Euclidean SDF
+     scaling prevents pinhole artifacts and false shadow acne.
+
+5. Zero-Tear Presentation Pipeline
+   - Enabling `wglSwapIntervalEXT(1)` right on OpenGL context creation (even when
+     falling back to fixed-function OpenGL) and calling `DwmFlush()` prior to GDI
+     `SetDIBitsToDevice` eliminates horizontal tearing across both GL and GDI paths.
+   - Sizing the HUD overlay buffer to the actual viewport (1066x600 at 600p vs
+     always rasterizing 1280x720) cuts unnecessary HUD memory traffic by ~30%.
+
+6. Accurate Grounding & Zero Clipping
+   - Sampling exact terrain surface height `h(x,z)` and finite-difference normal
+     `(nx,ny,nz)` lets characters align paws/wheels accurately onto hills.
+   - Applying camera sphere push-out against terrain + building bounding volumes
+     prevents third-person cameras from clipping inside hillsides or roofs.
+
+7. Low-Token AI Batch Pre-Evaluation (`sc_top_runs.exe` & `sc_top_batch`)
+   - Packing math/SDF/budget checks (`E:...`), syntax/SAE checks (`V:...`), VM
+     micro-tests (`R:...`), compact symbol maps (`M:...`), bitwise workbench (`W:`),
+     `@call`/switch/TCO/leaf audits (`C:`), and procedural grid packing (`P:`) into
+     one batch eliminates multi-turn trial-and-error and saves AI planning tokens.
+
+8. Programmable Bitframe Call Stack & Variable Stack Bit-Packing (`v4.5`)
+   - Setting `@call(..., mode: bitframe, stride: N, inline: auto, tail: auto, pack: bit)`
+     and `@stack(..., pack: bit)` collapses leaf register frames to 16 B, rewrites
+     tail calls (TCO), auto-inlines small pure leaf helpers, bit-packs bools (`8B -> 1B`),
+     and emits `ScCallGuard` via reverse-BFS only on callers needing depth context.
+   - `whisker_isle.sc` v2.1 cuts verified @call footprint by `saved_call_b=38832` B
+     (1368/65536 B peak) with `var_pack=49` B via `bitframe` + `@stack(pack: bit)`.
+
+9. Parallel Bitwise / SWAR / Morton / Bayer4 Rendering & Switch Dispatch (`v4.5`)
+   - Using `switch` / `switch @call(W)` / `switch @bit` (and auto-promoted `else if`
+     chains) lowers uniformly to branch-clean Rust `match`, C11 `switch`, and WGSL
+     `switch` (`warp_eff=1.00`).
+   - Hardware bitops + `swar_*` 4-lane packed color/channel math + `bit_morton2/3`
+     Z-order cache tiling + `bit_bayer4(x, y)` ordered dithering + `bit_hash_f01`
+     procedural wood/terrain micro-grain improve sky/water banding & surface crispness
+     at <= 25 ms (600p balanced) and <= 17 ms (budget) with zero external textures.
+
+10. Poly-Numeral Transformations, Power-of-2 Shift Polygons & LUT Placement (`v4.6`)
+    - Exact O(1) u128 bijections (`poly_enc/dec`, `poly_tri/sq/cheb/hex/dia/tet/pyr/cube`)
+      enable adaptive skewed pair compression (`s* = 2 + round(b_max/a_max)`), hitting
+      `5.64x` smaller encoded indices (9 bits vs 12 bits) than classical Cantor (s=3).
+    - Power-of-2 step polygons (`d = s - 2` in {1, 2, 4, 8, 16}, i.e. s in {3, 4, 6, 10, 18})
+      avoid integer division in `sc_poly_enc`/`sc_poly_proc_f01` via bitshifts.
+    - Keep `poly_proc_f01` in pre-baked per-frame LUTs (`l_sky` 640-col) or division-free
+      sparse spots (`whisker_isle.sc` v2.2 <= 23 ms); avoid heavy SplitMix calls across
+      every pixel of 1280x720 software shaders. Details logged in `POLY_NUMERAL_JOURNAL.txt`.
+
+
+[SECTION 2] CANDIDATE OPTIMIZATIONS ("WHAT MIGHT WORK BETTER")
+--------------------------------------------------------------------------------
+1. Entropy / Huffman Second Stage Over SLZ1 ("SLZ2")
+   - Adding canonical static/dynamic Huffman or tANS entropy coding after SLZ1
+     tokenization could improve .sae / .sai archive ratios by an extra 12-22% on
+     PE code sections and JSON/SVG media assets.
+
+2. Hierarchical Min/Max Heightfield Mip Pyramid (Quadtree Empty-Space Skipping)
+   - Building an 8x8 or 16x16 coarse max-height grid over the 256x256 terrain
+     allows camera rays above ridges to stride 4x faster across open sky/water.
+
+3. Checkerboard / Quarter-Pixel Temporal Reconstruction for 600p/720p Software
+   - Computing secondary bounce/AO or sky clouds on alternating parity pixels
+     with motion-clamped neighborhood reprojection could double effective frame
+     rate headroom on budget dual-core CPUs without noticeable shimmer.
+
+4. Analytical Capsule / Torus Bounding Spheres for Animated Characters
+   - Wrapping multi-part character SDFs (such as the 12-part articulated cat) in a
+     single tight bounding sphere skip cuts distant pixel cost by ~35% per ray.
+
+5. Palette-Quantized Lightmap / Baked Cavity AO Channel
+   - Pre-baking sky-visibility AO alongside shoreline foam into the terrain table
+     avoids 3-tap runtime ambient occlusion marches per terrain pixel.
+
+
+[SECTION 3] GRAPHICS STYLE & REALISM PLAYBOOK BY APP CLASS
+--------------------------------------------------------------------------------
+- 3D Action / Exploration Games (40 FPS @ 600p target / 60 FPS @ 720p):
+  - Two-tone sky Rayleigh gradient + Mie sun halo + soft volumetric horizon haze.
+  - Beer-Lambert depth-tinted water (`exp(-depth * extinction)`), dual scrolling
+    wave normals, animated caustic shimmer on sandy shallows, shoreline foam ring.
+  - Contact shadow blob + soft directional shadow + warm rim/subsurface sheen on
+    fur/foliage for tangible grounded realism.
+  - GPU fragment shader ACES filmic tone curve + subtle vignette + ordered dither.
+
+- Math & Science Demos:
+  - Implicit iso-surfaces, dual-number analytical derivatives (`dual_sin`), and
+    harmonic fields (`spherical_y20`) rendered directly without polygon tessellation.
+
+- Standalone Offline Productivity / CAD / Studio Apps (.sae / .sai):
+  - Deterministic vector widgets + 3D NURBS/T-Spline preview + strict offline
+    `.json`, `.zip`, `.svg`, `.dat`, `.wav`, `.sqlite` storage under `medium/`.
+
+
+[SECTION 4] MEASURED BENCHMARKS LOG
+--------------------------------------------------------------------------------
+[Post-Remaster Verified Suite — v4.0]
+- Self-hosted fixed-point bootstrap (`bootstrap.ps1`):
+  - Stage 2 == Stage 3 SHA-256 bit-identity: `EE65013154A5A7F66C5E4180748D7BEF35D66C1C5E177F3F3D0EB68ABC532FCA`
+- Rust integration suite (`cargo test --test integration_tests`):
+  - `40 passed; 0 failed` (13.76s), covering strict `.json`, strict `.zip`, `SAI1` pack/verify/tamper/install, isolated `medium/base_exs` system install, `sc_top_runs` / VM batch eval, and `whisker_isle.sc` + `zen_hoverkart.sc` SAE/WGSL checks.
+- Whisker Isle 3D v2 (600p `1066x600`, `wglSwapIntervalEXT(1)` + `DwmFlush()` zero-tear):
+  - `--balanced` (`576x324` internal GL upscaled): Vista 1=22ms, Vista 2=19ms, Vista 3=24ms, Vista 4=17ms, Vista 5=23ms, Vista 6=11ms (all <= 25.0 ms / 40+ FPS, `REFLECT_HUD_GC efficiency=1.00`, `locks=0`, `warp_eff=1.0`).
+  - `--budget` (`480x270` internal GL upscaled): Vista 1=16ms, Vista 2=13ms, Vista 3=11ms, Vista 4=13ms, Vista 5=17ms, Vista 6=7ms (58-142 FPS headroom).
+  - Strict media audit: `dat=308B`, `svg=OK:727B_sanitized`, `json=OK:obj_keys=9`, `zip=OK:entries=3,uncomp=3362B`, SQLite `SmokeAudit` round-trip.
+- Offline `.SAE` & `.SAI` Bundle Metrics (SLZ1):
+  - `whisker_isle.sae`: 612,864 raw -> 387,584 stored (1.58x, 10 media / 249,279 B) | `whisker_isle.sai`: 649,515 raw -> 393,206 sae_stored (SAI1).
+  - `zen_hoverkart.sae`: 588,288 raw -> 372,771 stored (1.58x, 5 media / 217,911 B) | `zen_hoverkart.sai`: 603,302 raw -> 372,907 sae_stored (SAI1).
+  - `sae_studio.sae`: 346,624 raw -> 230,499 stored (1.50x, 0 media) | `sae_studio.sai`: 243,127 raw -> 233,236 sae_stored (SAI1).
+- Isolated E2E `medium/base_exs/` System Install + `.sai` Pipeline:
+  - `sae_installer.exe --install` placed ONLY base binaries (`sae_runner.exe` 433,152 B, `sae_runner_front_end.exe` 532,992 B, `sc_top_runs.exe` 1,882,112 B) into `medium/base_exs/`.
+  - `base_exs/sae_runner.exe` installed all 3 `.sai` packages cleanly; `base_exs/sae_runner_front_end.exe --smoke-test` passed (`SAE FRONT END SMOKE TEST OK`).
+- Updated PDF Documentation:
+  - `stackC_AI_Manual.pdf`: 2,212,037 bytes, 44 pages (13 examples verified, 12 SVGs XML clean).
+  - `stackC_Why_Optimal_For_AI_Guide.pdf`: 931,924 bytes, 19 pages (10 SVGs XML clean, <= 95 chars/line).
+
+[v4.5 Bitframe & Parallel Bitwise Verified Suite]
+- Self-hosted fixed-point bootstrap (`bootstrap.ps1` [12/12]):
+  - Stage 2 == Stage 3 SHA-256 bit-identity: `AA7E976F5A2FF86AE966CA5AB82E3AF13BB2CC3646666A60CF86D6A816EF8A15`
+  - Root binaries: `stackc.exe` (2,649,600 B), `sc_top_runs.exe` (2,096,128 B), `stackide.exe` (543,232 B), `sae_runner_front_end.exe` (532,992 B), `sae_runner.exe` (433,152 B), `sae_installer.exe` (320,512 B).
+- Rust integration suite (`cargo test --test integration_tests`):
+  - `45 passed; 0 failed` (24.25s), adding `@call(mode: bitframe)` + leaf/TCO/inlining/bit-pack, `switch`/`switch @bit`/`switch @call` + `else if` auto-promotion, SWAR/Morton/PDEP/stdlibs (`bitops`/`compress`/`extmath`), `examples/bitstack_showcase.sc`, and `sc_top_runs` `W:/C:/P:` batch tests.
+- `sc_top_runs C:games\whisker_isle.sc` audit:
+  - `mode=bitframe`, `stride=4`, `call=1368/65536`, `saved_call=38832` B, `var_pack=49`, `switches=4`, `leaves=4`, `if_chains=7`.
+- Whisker Isle 3D v2.1 (600p `1066x600`, Bayer4 dither + `bit_hash_f01` grain + `switch`):
+  - `--balanced` (`576x324` internal GL): Vista 1=22ms, Vista 2=18ms, Vista 3=15ms, Vista 4=18ms, Vista 5=25ms, Vista 6=12ms (all <= 25.0 ms / 40+ FPS, `REFLECT_HUD_GC efficiency=1.00`).
+  - `--budget` (`480x270` internal GL): Vista 1=16ms, Vista 2=13ms, Vista 3=12ms, Vista 4=13ms, Vista 5=17ms, Vista 6=8ms (58-125 FPS headroom).
+- Verified `.SAE` & `.SAI` Bundles (v4.5, `sae_runner.exe --verify` OK):
+  - `whisker_isle.sae`: 625,152 raw -> 395,596 stored (1.58x, 10 media / 249,279 B) | `whisker_isle.sai`: 657,527 raw -> 401,221 sae_stored (SAI1).
+  - `zen_hoverkart.sae`: 588,288 raw -> 372,786 stored (1.58x, 5 media / 217,911 B) | `zen_hoverkart.sai`: 603,317 raw -> 372,931 sae_stored (SAI1).
+  - `sae_studio.sae`: 346,624 raw -> 230,484 stored (1.50x, 0 media) | `sae_studio.sai`: 243,112 raw -> 233,233 sae_stored (SAI1).
+- Updated PDF Documentation:
+  - `stackC_AI_Manual.pdf`: 2,251,136 bytes, 44 pages (14 examples verified, 12 SVGs XML clean).
+  - `stackC_Why_Optimal_For_AI_Guide.pdf`: 940,765 bytes, 19 pages (10 SVGs XML clean, <= 95 chars/line).
+
+[v4.6 Poly-Numeral Transformation Verified Suite]
+- Self-hosted fixed-point bootstrap (`bootstrap.ps1` [12/12]):
+  - Stage 2 == Stage 3 SHA-256 bit-identity: `29C9B9E18A841832EE7DF04D3C6F5B637AAB9AEA6411013940ECCFA1D6C0662A`
+  - Root binaries: `stackc.exe` (2,662,912 B), `sc_top_runs.exe` (2,147,840 B), `stackide.exe` (543,232 B), `sae_runner_front_end.exe` (532,992 B), `sae_runner.exe` (433,152 B), `sae_installer.exe` (320,512 B).
+- Rust integration suite (`cargo test --test integration_tests`):
+  - `49 passed; 0 failed` (15.15s), adding exact 1..10 Triangle/Square & all-shapes 2D/3D bijections + WGSL codegen, `std/polynum` & `std/compress` skewed compression (`5.64x`), `examples/polynum_showcase.sc`, and `sc_top_runs N:` opcode checks.
+- Whisker Isle 3D v2.2 (`games/whisker_isle.sc` -> `.sae` 410,898 B / 1.58x, `.sai` 416,514 sae_stored):
+  - `--balanced` (`576x324` internal GL): V1=22ms, V2=16ms, V3=15ms, V4=16ms, V5=23ms, V6=11ms (all <= 25.0 ms / 40+ FPS, `saved_call=43080` B, `var_pack=49`, `locks=0`, `warp_eff=1.0`).
+  - `--budget` (`480x270` internal GL): V1=17ms, V2=13ms, V3=12ms, V4=13ms, V5=17ms, V6=8ms.
+- Zen HoverKart v4.1 (`games/zen_hoverkart.sc` -> `.sae` 373,320 B / 1.58x, `.sai` 373,371 sae_stored):
+  - `--budget` 1280x720 smoke: T1=18ms, T2=17ms, T3=18ms, T4=21ms, T5=21ms, T6=19ms (`REFLECT_HUD_GC efficiency=6.00`, `saved_call=41208` B, `var_pack=77`, `locks=0`, `warp_eff=1.0`).
+- Updated PDF Documentation:
+  - `stackC_AI_Manual.pdf`: 2,249,204 bytes, 42 pages (15 examples verified, 12 SVGs XML clean).
+  - `stackC_Why_Optimal_For_AI_Guide.pdf`: 944,636 bytes, 19 pages (10 SVGs XML clean, <= 95 chars/line).
+================================================================================
+
+[6] v4.7 DYNAVEN PARALLEL EXPLORER, NEURAL NOTES & HOVERKART v4.2 720P 60FPS HIT
+--------------------------------------------------------------------------------
+- **Dynaveo + Neural Determinism (`sc_top_runs v4.7`, `std/dynaveo`)**:
+  * Binary conditionality lists (`bits=...` / `cond=[...]`) route execution across
+    algorithmic code lists `L0..Ln` using `cjump`, `ngate`, `goto`, and `next`.
+  * Complex `DV1{...}` packets chain cleanly via `in(@prev) use(...)`, reading only
+    requested keys while counting and ignoring unneeded fields (`ignored=26..35`).
+  * `K:` neural notes + deterministic gradient updates (`DYNAVEN_NEURAL_NOTES.txt`)
+    guide parallel `std::thread::scope` exploration with identical FNV-64 hashes.
+- **Applied Optimization: Zen HoverKart v4.2 `--budget` (`960x540` -> 720p GPU Upscale)**:
+  * Following Dynaveo L1 neural note (`scale540`), `games/zen_hoverkart.sc` v4.2
+    renders `--budget` at `960x540` inside a `1280x720` zero-tear OpenGL window
+    with bilinear GPU upscale (`l_cam[29] = 1280/960`, `l_cam[30] = 720/540`).
+  * Verified `--budget` timings (`--smoke-test`):
+    - Glass Lagoon: `11 ms` | Sakura Valley: `10 ms` | Cloudspire Arch: `11 ms`
+    - Bamboo Mist Canyon: `12 ms` | Amber Dunes: `12 ms` | Aurora Fjord: `12 ms`
+    All 6 tracks now run **10–12 ms** cleanly below the **16.6 ms** 60 FPS ceiling!
+  * *Whisker Isle 3D* v2.2 (`--balanced` 1066x600 window, `576x324`): `12–25 ms` across
+    Vistas 1–6 (under 25 ms 40 FPS target). All 6 `.sae`/`.sai` bundles pass `--verify`.
+- **Toolchain & Tests**:
+  * Fixed-point SHA-256 (`1DABF0519B98D32ACEDA560245ADFA9F779718915E90D1D1A0EFA024C89C1990`).
+  * `cargo test --test integration_tests`: **53 passed; 0 failed**.
+================================================================================
+  - PDF Manuals rebuilt (v4.7):
+    - `stackC_AI_Manual.pdf`: 2,267,781 bytes, 45 pages (16 examples verified, 12 SVGs XML clean).
+    - `stackC_Why_Optimal_For_AI_Guide.pdf`: 949,545 bytes, 19 pages (10 SVGs XML clean, <= 95 chars/line).
+================================================================================
+
+[7] v4.8 ALTERNATING BINARY-TRINARY SWAR21 & BTB-64 SPATIAL OCCUPANCY IN WHISKER ISLE
+--------------------------------------------------------------------------------
+- **Alternating Binary-Trinary (`BT`/`TB`/`BBT`/`BTB`) Optimization (`std/altbt`)**:
+  * Standard `(2,3)`/`(3,2)` lanes pack 21 `(bit,trit)` pairs into 63 bits (`86.17%`
+    density) with single-register 21-lane SWAR add/sub/xor/rot/swap/pext/trit_eq.
+  * Bijective `BTB` depth-4 (`1+3+6+18+36 = 64` nodes) maps 36 spatial `6x6` grid
+    tiles cleanly into one `u64` occupancy mask via `altbt_btb64_propagate`, while
+    `BBT` depth-4 (`57` nodes) retains 7 inline header/tag bits per word.
+- **Whisker Isle 3D v2.3 (`BTB-64` 6x6 Prop Occupancy)**:
+  * `games/whisker_isle.sc` v2.3 packs all active world props into a 36-leaf `6x6`
+    spatial mask (`l_cam[50]`), propagates the 64-bit `BTB-64` hierarchy, and audits
+    O(1) sector occupancy via `std/altbt` (`btb64_leaves=17`).
+  * Verified `--balanced` timings (`1066x600`, `576x324` framebuffer):
+    - Vistas 1–6: `22, 17, 16, 17, 24, 11 ms` (all 6 strictly under 25 ms 40 FPS target).
+  * All 6 `.sae` & `.sai` packages pass `sae_runner.exe --verify`.
+- **Toolchain & Tests**:
+  * Fixed-point SHA-256 (`A6A36E8B4014C7E80077D2BCBC9964DD122768B2D58EAB6ECB107CC2CEFA0D38`).
+  * `cargo test --test integration_tests`: **56 passed; 0 failed**.
+================================================================================
+  - PDF Manuals rebuilt (v4.8):
+    - `stackC_AI_Manual.pdf`: 2,285,750 bytes, 45 pages (17 examples verified, 12 SVGs XML clean).
+    - `stackC_Why_Optimal_For_AI_Guide.pdf`: 953,488 bytes, 19 pages (10 SVGs XML clean, <= 95 chars/line).
+================================================================================
+
+[8] v4.9 WHISKER ISLE 3D v3.0: 580p->1080p 60 FPS, GPU AA/DENOISE/RCAS & ZERO-CLIP PHYSICS
+--------------------------------------------------------------------------------
+- **4-Stage GPU Algorithmic Anti-Aliasing, Denoising & 1080p Upscaling (`selfhost/game_runtime.rs`)**:
+  * Upgraded the OpenGL 2.1 / GLSL 1.20 fullscreen post-process shader from legacy FXAA to:
+    1) `denoiseEdge`: 3x3 luminance-guided cross-bilateral filter removing low-res SDF noise;
+    2) `fxaaDir`: 3x3 Sobel edge-normal directional anti-aliasing along true silhouette contours;
+    3) `upscaleCatRomRcas`: ringing-clamped 5-tap sub-pixel Catmull-Rom cubic reconstruction +
+       RCAS contrast-adaptive sharpening (`u_out_size`) for clean `480x270 -> 1920x1080` (`4.0x`);
+    4) Conditional sunset/twilight bloom & Bayer dither + `wglSwapIntervalEXT(1)` + `DwmFlush()`.
+  * Added Win32 borderless `1920x1080` fullscreen support (`F11` live toggle + `--fullscreen` / `--1080p`).
+- **Whisker Isle 3D v3.0 Fidelity, Zero-Tear & Zero-Clip Solver (`games/whisker_isle.sc`)**:
+  * Internal render grids tuned for exact `4.0x` integer upscaling to 1080p:
+    - `--balanced`: `480x270` (`1032x580` base window / `1920x1080` FS, `l_st[29]=13` steps);
+    - `--budget`: `416x234` (`l_st[29]=12` steps); `--high`: `576x324` (`l_st[29]=18` steps).
+  * Fixed residual-distance silhouette alpha bleed via normal-angle edge coverage
+    (`f_aa_cov = smoothstep(0.02, 0.14, abs(dot(w_rd, w_n_w)))`), zero-isosurface `w_win_q` snap,
+    and 2-tap branchless terrain sun shadow march + `@bound(16)` terrain height march while
+    preserving 12-slot per-tile front-to-back object evaluation (`@bound(12)`).
+  * Upgraded cat anatomy (`eval_cat_sdf`: haunches, slope-aligned pitch `l_cam[51]`, landing
+    squash `l_cam[52]`, collar & bell, 2-segment legs & paws, forehead `M`, vertical slit pupils),
+    5-lobe oaks, gable cottage trim, wet shoreline sheen, and 120 Hz fixed-substep collision
+    (`PHYSICS_AUDIT zero_clip=OK oak_post_torii_pier=SOLID cam_min_y=2.816355492307534`).
+  * `sc_top_runs.exe`: added `T:580p` & `T:1080p_fs` presets (`selfhost/sae_runtime.rs`) + `K:add whisker_580p_60fps`.
+- **Measured Timings & Full Verification**:
+  * `stackc check games\whisker_isle.sc --diag=jsonl`: `ok=true`, `locks=0`, `warp_divergences=0`, `fma_ops=182`.
+  * `--balanced (480x270)` Vistas 1–6: `16, 11, 10, 11, 16, 9 ms` (all 6 <= 16.67 ms / 60 FPS!).
+  * `--budget (416x234)` Vistas 1–6: `11, 8, 7, 8, 12, 6 ms` (80–160+ FPS headroom!).
+  * All 6 `.sae` & `.sai` packages pass `sae_runner.exe --verify`.
+  * Fixed-point SHA-256 (`4FD595BC1C75F0A0D84C942F6BCABD508B3F93E0A846162AA60F664771B25C0E`).
+  * `cargo test --test integration_tests`: **57 passed; 0 failed** (`15.87s`).
+  * PDF Manuals rebuilt (v4.9):
+    - `stackC_AI_Manual.pdf`: 2,313,575 bytes, 45 pages (17 examples verified, 12 SVGs XML clean).
+    - `stackC_Why_Optimal_For_AI_Guide.pdf`: 959,771 bytes, 19 pages (10 SVGs XML clean, <= 95 chars/line).
+================================================================================
+
+[9] v5.0 TOKEN-OPTIMAL STDLIB ECOSYSTEM, MULTI-STMT INLINING & L:/X: PRE-FLIGHT
+--------------------------------------------------------------------------------
+- **Compiler & Codegen Optimizations (`src/optimizer.rs`, `src/codegen.rs`, `selfhost/stackc_self.sc`)**:
+  * Upgraded `optimize_program` straight-line leaf folding from 1 return stmt to up to 6 `VarAssign`
+    + `Return` (<= 64 AST nodes, `MethodCall` param substitution included), unlocking `opt_inlined=9`
+    and `saved_call_b=51416` on `games/whisker_isle.sc` v3.1 while preserving `warp_eff=1.00`.
+  * Raised `#[inline(always)]` non-recursive helper/component statement limit `12 -> 20` in both
+    Stage 0 Rust codegen and Stage 2 self-hosted `stackc_self.sc`.
+  * Fixed `l_lsp` 32 -> 64 slot array in `selfhost/stackc_self.sc` so `.sclib` components invoking
+    `game_*` HUD builtins parse cleanly during self-hosted SAE compilation.
+- **Five High-Detail, Low-Token Standard Libraries (`stdlib/*.sclib`, 24 total modules)**:
+  * `std/sdf` (16 components): `sd_capsule`, `sd_round_cone`, `sd_ellipsoid`, `sd_round_box`,
+    `sd_hex_prism`, `smin_poly`, `smax_poly`, `op_rot_y`, `op_twist_y`, `fbm2_detail`, `voronoi2_edge`, ...
+  * `std/lighting` (8): `pbr_ggx_direct`, `pbr_ibl_env`, `pbr_sss_wrap`, `sky_atmo_sun`,
+    `water_surface_lit`, `ao_contact_sphere`, `fog_aerial`, `tonemap_aces_bayer`.
+  * `std/physics` (11): `substep_count`, `push_circle_2d`, `push_obb_2d`, `sphere_elastic_impulse`,
+    `slope_slide_vel`, `spring_damper_1d/3d`, `symplectic_vel/pos`, `gravity_accel`, `kepler_energy`.
+  * `std/science` (10): `rk4_kepler_step`, `rk4_harmonic_step`, `rk4_lotka_step`, `rk4_sir_step`,
+    `wave_step_1d`, `heat_step_2d_cell`, `gray_scott_cell`, `linreg_slope_intercept`, `stats_mean_std`,
+    `blackbody_rgb`.
+  * `std/appkit` (7): `cmap_viridis`, `cmap_plasma`, `cmap_turbo`, `hud_card`, `hud_bar`,
+    `hud_sparkline`, `fmt_fixed2`.
+- **`sc_top_runs` v5.0 (`src/bin/sc_top_runs.rs`, `selfhost/sae_runtime.rs`)**:
+  * Added `L:<domain>` (`L:all` lists all 24 `.sclib` modules; `L:physics` emits compact signatures),
+    `X:<file.sc>` (token/inlining/fma/warp audit + stdlib hints), `T:sci_60fps` / `T:app_hd`, and
+    `S:game580p` / `S:pbr_phys3d` / `S:sci_sim` / `S:data_app`.
+- **Whisker Isle 3D v3.1 & Orbital PBR Lab (`examples/13_orbital_pbr_lab.sc`)**:
+  * `games/whisker_isle.sc` v3.1 integrates `std/lighting`, `std/physics`, `std/appkit` with SSS fur
+    & canopy warmth; `--balanced (480x270)` Vistas 1–6 measure **`13, 10, 10, 10, 15, 7 ms`**
+    (`12, 9, 8, 9, 12, 6 ms` budget `416x234`) with `PHYSICS_AUDIT zero_clip=OK`.
+  * `examples/13_orbital_pbr_lab.sc` (135 lines -> `orbital_pbr_lab.sae`) hits Kepler RK4 energy
+    error `4.45e-11`, `r2=0.9999999999999992`, Gray-Scott `gs=0.80`, elastic `impulse=-2.76`, GGX+IBL+blackbody.
+  * Fixed-point SHA-256 (`284B26BDEF014E4D868A717BFC7A3588DB1342C78BCFF58C01FD5E5B874A140F`).
+  * `cargo test --test integration_tests`: **60 passed; 0 failed** (`15.30s`).
+  * PDF Manuals rebuilt (v5.0):
+    - `stackC_AI_Manual.pdf`: 2,321,667 bytes, 45 pages (18 examples verified, 12 SVGs XML clean).
+    - `stackC_Why_Optimal_For_AI_Guide.pdf`: 963,383 bytes, 19 pages (10 SVGs XML clean, <= 95 chars/line).
+
+[10] v5.1 RW210-48 N-TH PRIME ALGORITHM, FORMAL PROOF PDF & DEMO
+--------------------------------------------------------------------------------
+- Exploration (`sc_top_runs.exe`):
+  * Dynaveo parallel lane search (`L2 alg=3`, projected 60k op reduction at N=10^8) + W210 48-bit mask verification (`pop=48`, 2.204 ms) + `R6^-1(N)` vs Dusart comparison across 10^4..10^8 (2.991 ms, error 1,847 vs 4,659,270 at N=10^8 = 2,522x closer).
+  * Neural note `rw210_nth_prime` recorded in `DYNAVEN_NEURAL_NOTES.txt`.
+- Demo & Packaging:
+  * `examples/14_nth_prime_rw210.sc` (598 lines, `locks=0`, `warp_eff=1.00`, `opt_inlined=36`, `fma=7`, WGSL `@compute` circular W210 mandala -> `examples/nth_prime_rw210_preview.bmp`).
+  * `examples/nth_prime_rw210.sae` (sha256 `54182731ebec2b055dca5b02fc571ecc85d352d6d0d260fc7d5a1b24c8c40c74`, `raw=336896`, `stored=194645`, `ratio=1.73`).
+  * `examples/nth_prime_rw210.sai` (sha256 `1367212265cefbe660fdb24885009e5bba169ceca775aff0ffcc91aaf1137006`, `stored=196478`).
+- Verified Benchmarks (`sae_runner.exe examples/nth_prime_rw210.sae -- --smoke-test` + CLI `100000000`):
+  * `p(1000000) = 15485863` in 0.89 ms (vs 30.34 ms baseline, `delta=+114`).
+  * `p(10000000) = 179424673` in 1.30 ms (vs 427.71 ms baseline, `330.11x` faster, `delta=-346`).
+  * `p(100000000) = 2038074743` in 3.16 ms (smoke) / 3.30 ms (single CLI, `delta=-92`, `init_ms=3.54`).
+- Formal Proof PDF & Integration Verification:
+  * `build_nth_prime_proof.py` -> `RW210_Nth_Prime_Proof.pdf` (474,957 bytes, 7 pages, 3 XML-clean SVGs, <= 95 chars/line).
+  * `cargo test --test integration_tests`: `61 passed; 0 failed` (including `test_nth_prime_rw210_demo_exact_and_proof_pdf`).
+
+[11] v5.2 SUNSET INTERCEPTOR 3D (COASTAL DRIFT & ESCAPE, 580p->1080p 60FPS)
+--------------------------------------------------------------------------------
+- Hybrid Analytic + Sphere-Culled SDF Architecture (`sc_top_runs` tuned):
+  * Replaced 26-step sphere-marched highway with a 2-iteration Newton curved banked highway deck/barrier solver + exact 5-plane neon portal arch & viaduct pier intersectors + analytical `y = 0` ocean reflection plane + tight ray-sphere culled Player/Traffic/Enforcer SDFs.
+  * Cut CPU-emulated `480x270` frame render time from `44.56 ms` down to `15.51 ms` (twilight), `15.98 ms` (cybernight), `18.16 ms` (sunset) — upscaled via 4-stage GLSL denoiser/FXAA/Catmull-Rom/RCAS to `1032x580` / `1920x1080` fullscreen (`F11`).
+  * Compiler telemetry: `locks = 0`, `warp_eff = 1.00`, `warp_divergences = 0`, `opt_fma_fused = 66`, `simd_ops = 223`.
+- Deliverables & Verification:
+  * `games/sunset_interceptor.sc` -> clickable GUI `sunset_interceptor.exe`, `games/sunset_interceptor.sae` (sha256 `8e3fc992b7791b7b63c1fee24bf3b1357e3b332fffa1b5feddd0b89826ef6d7a`), `games/sunset_interceptor.sai` (sha256 `0a61d473a8d37e095a977ba847f14f7a3569f00dacc40939756abb794e7d8e03`).
+  * Offline bundled media: `games/sunset_interceptor_media/audio/synth_cruise.wav` (264,644 B), `icons/interceptor_icon.bmp` (12,342 B), `game_config.json`.
+  * Visually inspected 3 phase screenshots (`sunset`, `twilight`, `cybernight`) + `cargo test --test integration_tests`: `62 passed; 0 failed`.
+================================================================================
+
+[12] v5.4 FACT-BPK (BIT-PLANE ODD-PRIME KARATSUBA) FACTORIAL STUDIO & PROOF
+--------------------------------------------------------------------------------
+- GPU Kernel & Clickable Interactive GUI (`examples/16_factorial_bpk.sc`):
+  * @gpu(16,16) `render_fact_viz`: renders bit-plane odd-prime Legendre exponent density mandala rings on 580p base canvas (`1032x580`, `F11` 1080p fullscreen) with Turbo/Plasma palette and concentric octave highlights (`locks == 0`, `warp_eff == 1.0`).
+  * `factorial_bpk.exe` opens directly in GUI mode on double-click (`0-9`, `F1-F8`, `Up/Dn/L/R/PgUp/PgDn`, `F11`, `Esc`), plus CLI `<n>`, `--smoke-test`, `--window-smoke`.
+- Packages, Proof & Verification:
+  * `examples/factorial_bpk.sae` (sha256 `9b155ad653bdd6dbf4f388e1fa1cc1849426fc1815783cca40e6656ef7b7e531`), `examples/factorial_bpk.sai` (sha256 `88ad40385afb945239bdad941773b1fa7d3a9f7ef12c877738fa018a8a7bca20`), `examples/factorial_bpk_preview.bmp`.
+  * `FACT_BPK_Factorial_Proof.pdf` (389,805 bytes, 3 pages, 3 inline XML-clean SVGs).
+  * Suite verified with `test_factorial_bpk_exact_and_proof_pdf` -> `64 passed; 0 failed`.
+================================================================================
+
+[13] v5.5 FACT-FME (2,000-DIGIT ADAPTIVE INTEGER FACTORIZATION STUDIO & CLIPBOARD GUI)
+--------------------------------------------------------------------------------
+- Native Runtime Clipboard & Click Builtins (`selfhost/game_runtime.rs`, `src/verifier.rs`, `src/codegen.rs`, `src/vm.rs`):
+  * Added Win32 `game_clipboard_get()`, `game_clipboard_set(s)`, `game_mouse_click_x(clear)`, and `game_mouse_click_y(clear)` plus tuned non-`@gpu` LLVM inline thresholds in `src/codegen.rs` (`<= 6` stmts `always`, `7..20` stmts `inline`) to eliminate LTO blowup on large multi-tier BigInt modules.
+- GPU Kernel & Clickable Interactive GUI (`examples/17_factor_fme.sc`):
+  * `@gpu(16,16)` `render_factor_viz`: renders live logarithmic factor-spectrum mandala rings (power tiers, wheel density, prime-factor angular spokes) on a 580p base canvas (`1032x580`, `F11` 1080p fullscreen) with clean left HUD margin (`locks == 0`, `warp_eff == 1.00`, `opt_fma = 12`).
+  * `factor_fme.exe` opens directly in clickable GUI mode on double-click: `PASTE (Ctrl+V)` up to 2,048 digits, `COPY ALL (Ctrl+C)` full untruncated document report, clickable `FACTOR` / `CLEAR` / `F1-F8` preset pills, `0-9` keyboard entry, `PgUp/Dn` factor scroll, plus CLI `<n>`, `--smoke-test`, and `--window-smoke`.
+- v5.6 Semiprime Upgrade, Packages, Proof & Verification:
+  * Upgraded `examples/17_factor_fme.sc` with Self-Initializing Quadratic Sieve (`SIQS-30` up to 225 bits), Multi-k Lehman-Fermat (`<= 2,000d`), Progressive 3-Wave Suyama-12 ECM (`262,144`-prime LUT), and `mont_sqr`.
+  * `examples/factor_fme.sae` (sha256 `1acd23c4777e454039aadb48912cf3bbe35d0cacf8cc19c8d5711bafbd417a15`), `examples/factor_fme.sai` (sha256 `f92c634f9500b89ba2d48f8381b3ed7b161466a4fcbe0e8b2d8084505cf5d6e1`), `examples/factor_fme_preview.bmp`.
+  * `FACT_FME_Factorization_Proof.pdf` (366,786 bytes, 4 pages, 3 inline XML-clean SVGs).
+  * Suite verified with `test_factor_fme_2000_digits_and_proof_pdf` (including `COPY_DOC_OK`, `45d_bal`, `199d_ratio3`).
+================================================================================
+
+[14] v5.7 D2C-1 DEFECTIVE 2-COLORING GRAPH TOOLKIT & CODEBASE OPTIMIZER UPGRADE
+--------------------------------------------------------------------------------
+- Pure-Rust Graph Manipulation & Deduction Engine (`selfhost/sae_runtime.rs::graph_d2c_rt`, `stdlib/graph.sclib`):
+  * Solves `(d0, d1)` defective 2-coloring (each color repeats at most `0` or `1` time on connected neighbors) with optional per-node `rigid=` zero-repeat caps and `pin=` single-color deductions.
+  * Combines lossless 1-core leaf peeling, Lovasz `O(|V|+|E|)` linear-time flip solver for subcubic graphs (`Delta <= 3`), fixed-point single-color unit deduction propagation (Rule A saturation force + Rule B neighbor-count domain pruning + pre-saturation lookahead), bipartite quotient coarsening (`coarsen`), and `<= 4`-wave lock-free scheduling (`waves`, `wave_conflicts=0`).
+  * Wired `sc_graph_solve`, `sc_graph_assess`, `sc_graph_get` across `verifier.rs`, `codegen.rs`, and `vm.rs`, plus `stdlib/graph.sclib` (`std/graph`) and `examples/18_graph_d2c_opt.sc` (`GRAPH_D2C_OPT OK`).
+- Compiler & Optimizer Upgrades (`src/graph_opt.rs`, `src/optimizer.rs`, `src/bin/sc_top_runs.rs`):
+  * Added `graph_opt::analyze_program_graphs` to construct per-function live-variable interference graphs and call graphs, assess `(1,1)` / `(1,0)` / `(0,0)` colorability, bank efficiency, deductions, and lock-free wave schedules, exposed via `sc_top_runs G:<spec|file(...)>` and `S:graph_opt`.
+  * Upgraded `optimizer.rs` with `dse_eliminated` straight-line/cross-block Dead-Store Elimination (`stmt_touches_var` + `stmt_has_exit`), `I64` algebraic identities (`+0`, `-0`, `x-x`, `*0`), `!!b` double negation, `bit_shl`/`bit_shr`/`bit_rol`/`bit_ror` zero-shift, `bit_and`/`bit_or`/`bit_xor` same-var rules, and identical-branch `select`.
+  * Codebase `G:file(...)` audit across flagship demos: `15_simplex_sxp_klm.sc` (`bank_eff=0.33`, `ded=109`, `fold=7`, `fma=11`), `16_factorial_bpk.sc` (`bank_eff=0.35`, `ded=130`, `fold=4`, `fma=10`), `17_factor_fme.sc` (`bank_eff=0.17`, `ded=514`, `fold=43`, `fma=13`), `18_graph_d2c_opt.sc` (`dse=1`, `fold=22`, `ded=8`), `sunset_interceptor.sc` (`bank_eff=0.41`, `ded=98`, `fold=39`, `fma=105`).
+================================================================================
+
+[15] v5.8 WHOLE-STACK HD GAMING, INTERACTIVE SCIENCE WINDOWS & PRACTICAL APPS
+--------------------------------------------------------------------------------
+- Interactive Win32/OpenGL Runtime (`selfhost/game_runtime.rs`, `selfhost/core_runtime.rs`, `selfhost/sae_runtime.rs`):
+  * Added `SetProcessDPIAware()`, `WM_ERASEBKGND` flicker elimination, focus-gated keyboard polling/state (`GetForegroundWindow`), HUD scaling up to `1920x1080`, mouse tracking/buttons/wheel (`game_mouse_x/y/buttons/wheel`), typed characters (`game_text_input`), dynamic HUD queries (`game_win_width/height`), HUD vector primitives (`game_hud_line`, `game_hud_circle`), full printable ASCII 5x7 font coverage, GDI fallback HUD alpha-compositing, and `wglMakeCurrent` cleanup before OpenGL resource destruction.
+  * Refactored the GLSL fragment pipeline to fetch the `3x3` neighborhood once per fragment (`denoiseEdge3x3`, `fxaaDirCached`, `upscaleCatRomRcas`) and added crisp linear UI presentation when `bloom < 0.0`.
+  * Fixed `ScImg::get` zero-size clamp panic and updated `save_bmp` / `save_ppm` to read from `self.buf()`.
+  * Upgraded offline `sae_sqlite` (`eval_where` with `AND`/`OR`/`LIKE` wildcards; `sql_query` with `COUNT(*)`, `SUM`, `AVG`, `MIN`, `MAX`).
+- Compiler, Optimizer, Stdlib & Flagship Suite Cleanliness:
+  * Wired the 9 new `game_*` builtins (`verifier.rs`, `codegen.rs`, `vm.rs`, `optimizer.rs`), aligned VM math parity (`asin`/`acos`/`log`/`modf`/`Vec4`), and added `pow(-0.5) -> rsqrt`, `mix(0/1)` folding, and `(a*b)-c -> fma(a,b,-c)`.
+  * Evolved `stdlib/lighting.sclib`, `gfx3d.sclib`, `engine3d.sclib`, `physics.sclib`, `science.sclib`, and `appkit.sclib` with multiply-chain Fresnel/specular paths, `pbr_clearcoat`, `tone_agx_bayer`, `orbit_cam_pos`, `vehicle_drift_step`, `rk4_pendulum_step`, `fft_dft_mag`, `simpson_integrate_list`, `hud_button`, `hud_slider`, `hud_plot_series`, `hud_badge`, and `fmt_fixed4`.
+  * Eliminated every `W_TMP_OUTSIDE_REGION` warning across games, examples, and selfhost sources (`sc_top_runs Q:all` -> `33/33` clean, 0 warnings, 0 errors).
+  * Built & verified interactive standalone desktop demos `examples/19_sci_math_workbench.sc` (`sci_math_workbench.exe`) and `examples/20_practical_task_ledger.sc` (`practical_task_ledger.exe`).
+================================================================================
+
+[16] v5.9 HYPERBOLIC-EUCLIDEAN FOCAL-TRANSITION DIMENSIONALITY & I-CACHE OPTIMIZER
+--------------------------------------------------------------------------------
+- Native Hyperbolic Builtins & Pure-Rust Focal Bridge (`core_runtime.rs`, `sae_runtime.rs`, `verifier.rs`, `vm.rs`, `codegen.rs`, `optimizer.rs`):
+  * Added `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, and `atanh` to `ScNum` across `f64`, `ScVec2`, `ScVec3`, `ScVec4`, VM, verifier, optimizer, and Rust codegen.
+  * Added `hyp_focal_rt` (`sc_hyp_eval`, `sc_hyp_get`) supporting `conic(p,e,theta)`, `bridge(dim,kappa,focus,x...)`, `mobius(c,ux,uy,vx,vy)`, `confocal(c,x,y)`, and `embed(branch,depth,dim)` with zero-drift Minkowski invariant `lorentz_err=0.00e0` and focal bijection `roundtrip_err=0.00e0`.
+  * Added `optimizer.rs` float folding + parity rewrites (`cosh(-x)->cosh(x)`, `{sinh,tanh,asinh,atanh}(-x)->-f(x)`) and Minkowski invariant folding (`cosh(x)^2 - sinh(x)^2 -> 1.0`).
+- Hyperbolic-Focal Call-Graph I-Cache Layout & Stdlib (`src/graph_opt.rs`, `src/codegen.rs`, `stdlib/hyperbolic.sclib`, `src/bin/sc_top_runs.rs`):
+  * Added `graph_opt::analyze_program_hyperbolic_focal` & `hyperbolic_focal_fn_order` embedding call graphs into a Poincare-Lorentz focal disk around the highest-centrality hub and wired `emit_rust_with_options` to emit user functions in focal-packed I-cache order.
+  * Measured I-cache call-span reductions via `sc_top_runs Y:file(...)`: `games/sunset_interceptor.sc` (`jump=89->77`, `13.5%`, `crowd_gain=2.30`), `examples/17_factor_fme.sc` (`jump=8125->7617`, `6.3%`, `crowd_gain=2.84`), and `selfhost/stackc_self.sc` (`jump=9517->7027`, `26.2%`).
+  * Created `stdlib/hyperbolic.sclib` (`std/hyperbolic`, 14 `@budget` components) and interactive HD demo `examples/21_hyperbolic_focal_lab.sc` (`hyperbolic_focal_lab.exe`, `Q:all` `34/34` clean).
+================================================================================
+
+[17] v6.0 WHOLE-CODEBASE OPTIMIZATION PASS (OPTIMIZER + SIFTING LAYOUT + RUNTIME)
+--------------------------------------------------------------------------------
+- Compiler AST Optimizer (`src/optimizer.rs`) & Codegen Block-Scoping (`src/codegen.rs`):
+  * Added `opt_std_math_fold` (pure float literal folding for `sin`, `cos`, `tan`, `exp`, `sqrt`, `abs`, `floor`, `ceil`, `fract`, `saturate`, `clamp`), `min(v,v)`/`max(v,v)`/`abs(abs(x))`/`saturate(saturate(x))`, `x - x -> 0.0` (f64), `pow(x, 3.0)/(x, 4.0)` multiply-chain strength reduction, dead `while(false)`/`for` loop elimination, multi-OR `||` `if-else` -> `switch` promotion, branchless `If/Return` leaf normalization (`c_max` -> `select`), expanded pure-math DSE, and sound local constant propagation (`const_copy_prop_stmts`) + 2nd `opt_block` pass.
+  * Fixed `self.var_types` block-scope save/restore in `src/codegen.rs` (`Stmt::For`, `Stmt::While`, `Stmt::If`, `Stmt::Switch`) so inner loop/branch temporaries re-assigned in enclosing scopes compile cleanly (`games/sunset_interceptor.sc` rebuilt as `sunset_interceptor.exe`).
+  * Eliminated `format!("{:?}")` AST walks in `src/codegen.rs` and `src/bin/sc_top_runs.rs`; added `codegen-units = 1` in `Cargo.toml` and `sc_top_runs` `O:<file.sc|all>` optimization audit opcode.
+- Hyperbolic-Focal Sifting Layout (`src/graph_opt.rs`), Core Runtime (`selfhost/core_runtime.rs`), Stdlib & Selfhost:
+  * Added weighted call-site adjacency + 6-pass Focal-Weighted Barycenter & Greedy Sifting refinement: I-cache jump-span reductions jumped on `sunset_interceptor.sc` (`13.5% -> 48.4%`), `zen_hoverkart.sc` (`16.5% -> 64.4%`), `whisker_isle.sc` (`47.5% -> 60.6%`), `17_factor_fme.sc` (`6.3% -> 61.7%`), and `selfhost/stackc_self.sc` (`26.2% -> 68.2%`).
+  * Optimized `ScImg::set` (single `write_unaligned` `u32` RGBA), `ScImg::clear_img`, `ScImg::save_bmp` (slice BGR), `sc_str_find` (std `str::find`), `stdlib/polynum.sclib` (`s*s*s`), `stdlib/extmath.sclib` (`dual_pow` single `pow`), and `selfhost/stackc_self.sc` (`@call(..., mode: bitframe, ...)` -> `var_pack=161`).
+  * Verified via `sc_top_runs O:all` (`checked=34`, `fold=787`, `fma=871`, `str=140`, `dse=7`, `inl=67`, `sw=80`, `tco=1`, `mean_icache=26.7%`, `saved_call=265368`) and `cargo test --test integration_tests`.
+================================================================================
+
+[18] v6.1 BARK MANOR 3D (DOG-CRAFTED TWO-STORY HOME + GARDEN GAME)
+--------------------------------------------------------------------------------
+- Built `games/bark_manor.sc` -> `bark_manor.exe`, `games/bark_manor.sae` ("Bark Manor 3D"), and `games/bark_manor.sai` using StackC `@gpu` SDF+AABB raytracer, `@call(64KB, mode: bitframe)`, and zero-lock `@mem(16MB)`.
+- World Architecture & Interactive Dog Features:
+  * Downstairs Living Hall: stone hearth fireplace w/ dynamic ember point light, paw-print woven rug, velvet mega-bed, brass pedal treat dispenser + kibble/water bowls, and physics bouncy red ball (`E` Fetch/Throw).
+  * 12-step Dog-Paw Oak Staircase (`y=0.0..3.52`) rising cleanly through a carved stairwell opening to the Vaulted Upstairs Loft (skylight, copper Bubble-Spa tub w/ duck, blanket-fort castle, lookout bench & telescope) & Sun-Balcony with solid vertical oak posts & porch columns.
+  * Sunlit Backyard Garden: flagstone porch & stepping path, whitewashed picket fence, blue/yellow Agility Tunnel, 2 Jump Hurdles, circular Turquoise Duck Splash Pond w/ stone coping & Golden Bone Fountain, secret Dig Mound (`E`), Cozy Doghouse, 3 swaying trees, and 6 hidden Golden Bones.
+  * Playable 3D Articulated Dog with wagging tail, animated stride & ear flop, 4 breeds (`C`: Golden Retriever, Welsh Corgi, Siberian Husky, Spotted Dalmatian), Bark pulse (`B`), Sniff Sense (`Q`), 3rd/1st-dog camera (`V`), Morning/Afternoon/Evening lighting (`T`), and full-resolution `F11` toggle.
+- Visual & Physics Audit:
+  * Zero compiler/rustc warnings, `warp_eff=1.00`, `par_lanes=320`, `opt_folded=211`, `opt_fma=61`, `icache_gain=66.5%` (`sc_top_runs Y:`), `PHYSICS_AUDIT zero_clip=OK`, `BARK_MANOR_3D SMOKE TEST OK phys=1`, 4 verified BMP vistas (`8.07ms`–`12.40ms`), and `test_bark_manor_3d_dog_home_verify_and_smoke` added to `tests/integration_tests.rs`.
+================================================================================

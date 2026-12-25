@@ -1,0 +1,90 @@
+module "std/list";
+
+export component lsum {
+  @budget(mem: 640B, cache: 512B, call: 64B)
+  fn lsum(in l_xs) -> f64 {
+    f_acc = 0.0;
+    i_n = l_xs.len();
+    for i_i in 0..i_n {
+      f_acc += l_xs[i_i];
+    }
+    return f_acc;
+  }
+}
+
+export component lmean {
+  @budget(mem: 640B, cache: 512B, call: 64B)
+  fn lmean(in l_xs) -> f64 {
+    i_n = l_xs.len();
+    if i_n == 0 { return 0.0; }
+    f_acc = 0.0;
+    for i_i in 0..i_n {
+      f_acc += l_xs[i_i];
+    }
+    return f_acc / i_n;
+  }
+}
+
+export component lmax {
+  @budget(mem: 640B, cache: 512B, call: 64B)
+  fn lmax(in l_xs) -> f64 {
+    i_n = l_xs.len();
+    if i_n == 0 { return 0.0; }
+    f_m = l_xs[0];
+    for i_i in 1..i_n {
+      if l_xs[i_i] > f_m { f_m = l_xs[i_i]; }
+    }
+    return f_m;
+  }
+}
+
+export component lmin {
+  @budget(mem: 640B, cache: 512B, call: 64B)
+  fn lmin(in l_xs) -> f64 {
+    i_n = l_xs.len();
+    if i_n == 0 { return 0.0; }
+    f_m = l_xs[0];
+    for i_i in 1..i_n {
+      if l_xs[i_i] < f_m { f_m = l_xs[i_i]; }
+    }
+    return f_m;
+  }
+}
+
+export component ldot {
+  @budget(mem: 1280B, cache: 1024B, call: 64B)
+  fn ldot(in l_a, in l_b) -> f64 {
+    i_n = l_a.len();
+    if l_b.len() < i_n { i_n = l_b.len(); }
+    f_sum = 0.0;
+    for i_i in 0..i_n {
+      f_sum += l_a[i_i] * l_b[i_i];
+    }
+    return f_sum;
+  }
+}
+
+export component lscale {
+  @budget(mem: 1280B, cache: 1024B, call: 64B)
+  fn lscale(inout l_xs, in f_gain) -> void {
+    i_n = l_xs.len();
+    for i_i in 0..i_n {
+      l_xs[i_i] = l_xs[i_i] * f_gain;
+    }
+  }
+}
+
+export component lrev {
+  @budget(mem: 640B, cache: 512B, call: 64B)
+  fn lrev(inout l_xs) -> void {
+    i_lo = 0;
+    i_hi = l_xs.len() - 1;
+    while @bound(4096) (i_lo < i_hi) {
+      f_tmp = l_xs[i_lo];
+      l_xs[i_lo] = l_xs[i_hi];
+      l_xs[i_hi] = f_tmp;
+      i_lo += 1;
+      i_hi -= 1;
+    }
+  }
+}

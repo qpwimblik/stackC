@@ -1,0 +1,7 @@
+# sc_top_runs_deep_calc 32-Bit-ish Hyper-Focal Neural Co-Workers Report
+DCCW1|cw=2+2x32MiB(128.0MiB)|cycles=123360|regime=ENGINE_SIMD|drift=0.246|plast=1.79|glicko=2378.3|gens=196131|infer_o1=145.7us|train=14409sps|trit=0x02220048|evolved=2|trit64=0189000840000048:00000c06bb140222
+DEMAND|regime=ENGINE_SIMD|drift=0.246|plasticity=1.79|lorentz8d_y0=1.4877|cap_gain=3.2842x
+PAIR|role=architecture_bugs_sae_solvers|active=coworker_architect_32|gen=105978|stage=ASCENDANT|glicko=2498.5|rd=126.3|w_loss=0.5052|backend=backend_architect_32|steps=123360|b_loss=0.4983|plast=1.79|win=0.69|distilled=true|tau=0.54|slots=257
+PAIR|role=hyperfocal_simd_evolve_pipeline|active=coworker_hyperfocal_32|gen=90153|stage=ASCENDANT|glicko=2258.1|rd=139.5|w_loss=0.3887|backend=backend_hyperfocal_32|steps=123360|b_loss=0.3778|plast=1.79|win=0.78|distilled=true|tau=0.36|slots=256
+DIR|role=coworker_architect_32|stage=ASCENDANT|action=triage_chat_work_signals|conf=1.000|val=0.868|sub=msop|dsl=U:deep(pipe_next,4)
+DIR|role=coworker_hyperfocal_32|stage=ASCENDANT|action=profile_ecstatica_simd_tiles|conf=1.000|val=0.760|sub=engine|dsl=Y:ecstatica(profile)

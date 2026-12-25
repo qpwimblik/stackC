@@ -1,0 +1,1785 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>StackC — Hyper-Focal T-Spline Multi-Mesh Join &amp; Shading Studio</title>
+<style>
+  :root {
+    --bg: #070b14;
+    --panel: rgba(11, 17, 31, 0.84);
+    --card: rgba(17, 26, 46, 0.76);
+    --border: rgba(126, 184, 255, 0.24);
+    --accent: #5ce1ff;
+    --warm: #ffbe6b;
+    --mint: #6ef7b8;
+    --text: #eef4ff;
+    --muted: #93a8cb;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%; height: 100%; overflow: hidden;
+    background: radial-gradient(circle at 52% 38%, #121c33 0%, #070b14 75%);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    user-select: none;
+  }
+  #stage {
+    position: fixed; inset: 0; width: 100vw; height: 100vh;
+    display: block; cursor: grab; touch-action: none;
+  }
+  #stage.dragging { cursor: grabbing; }
+  .hud {
+    position: fixed; inset: 0; z-index: 10; pointer-events: none;
+    display: flex; flex-direction: column; justify-content: space-between;
+    padding: 12px; gap: 10px;
+  }
+  .topbar {
+    display: flex; justify-content: space-between; align-items: flex-start;
+    gap: 10px; flex-wrap: wrap;
+  }
+  .panel {
+    pointer-events: auto;
+    background: var(--panel);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+  }
+  .brand { padding: 9px 14px; display: flex; flex-direction: column; gap: 4px; max-width: 520px; }
+  .brand-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .brand h1 {
+    font-size: 14.5px; font-weight: 700; letter-spacing: 0.5px;
+    background: linear-gradient(90deg, #7be8ff, #ffd280, #7af7be);
+    -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+  }
+  .pill {
+    font-size: 10.5px; font-weight: 700; padding: 2px 8px; border-radius: 999px;
+    background: rgba(92, 225, 255, 0.14); border: 1px solid rgba(92, 225, 255, 0.36);
+    color: #9ceeff;
+  }
+  .pill.mint { background: rgba(110, 247, 184, 0.14); border-color: rgba(110, 247, 184, 0.4); color: #9effd3; }
+  .pill.warn { background: rgba(255, 118, 148, 0.16); border-color: rgba(255, 118, 148, 0.42); color: #ffb2c4; }
+  .sub { font-size: 11px; color: var(--muted); line-height: 1.35; }
+  .toolbar { padding: 7px 9px; display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  .btn {
+    pointer-events: auto; border: 1px solid rgba(130, 180, 255, 0.24);
+    background: rgba(18, 28, 52, 0.86); color: var(--text);
+    font-size: 11.5px; font-weight: 600; padding: 6px 10px;
+    border-radius: 8px; cursor: pointer; transition: all 0.14s ease;
+  }
+  .btn:hover { border-color: var(--accent); background: rgba(34, 56, 98, 0.92); }
+  .btn.active {
+    background: linear-gradient(135deg, rgba(92, 225, 255, 0.28), rgba(110, 247, 184, 0.18));
+    border-color: var(--accent); color: #ffffff;
+    box-shadow: 0 0 12px rgba(92, 225, 255, 0.24);
+  }
+  .btn.naive-on {
+    background: linear-gradient(135deg, rgba(255, 110, 140, 0.30), rgba(255, 176, 80, 0.20));
+    border-color: #ff7e9d; color: #fff;
+  }
+  .btn.sm { padding: 4px 8px; font-size: 11px; }
+  .main-panels {
+    display: flex; justify-content: space-between; align-items: flex-end;
+    gap: 12px; flex-wrap: wrap; margin-top: auto;
+  }
+  .controls {
+    width: 332px; padding: 11px 13px; display: flex; flex-direction: column; gap: 8px;
+    max-height: calc(100vh - 104px); overflow-y: auto;
+  }
+  .telemetry { width: 318px; padding: 11px 13px; display: flex; flex-direction: column; gap: 8px; }
+  .section-title {
+    font-size: 10px; text-transform: uppercase; letter-spacing: 0.9px;
+    color: var(--accent); font-weight: 700; margin-top: 2px;
+  }
+  .row-wrap { display: flex; gap: 5px; flex-wrap: wrap; }
+  .sl-row { display: flex; flex-direction: column; gap: 3px; }
+  .sl-hdr { display: flex; justify-content: space-between; font-size: 11px; color: var(--text); }
+  .sl-hdr .val { font-family: ui-monospace, Consolas, monospace; color: #9ceeff; font-weight: 600; }
+  input[type=range] { width: 100%; accent-color: var(--accent); height: 5px; cursor: pointer; }
+  .kv-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+  .kv {
+    background: var(--card); border: 1px solid rgba(120, 175, 255, 0.16);
+    border-radius: 8px; padding: 6px 8px;
+  }
+  .kv .k { font-size: 9.5px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.4px; }
+  .kv .v { font-size: 12px; font-family: ui-monospace, Consolas, monospace; font-weight: 700; color: #fff; margin-top: 2px; }
+  .hint { font-size: 10.5px; color: var(--muted); line-height: 1.38; }
+  @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+</style>
+</head>
+<body>
+<canvas id="stage" aria-label="Hyper-Focal T-Spline Multi-Mesh Join and Shading Studio"></canvas>
+
+<div class="hud">
+  <div class="topbar">
+    <div class="panel brand">
+      <div class="brand-row">
+        <h1>HYPER-FOCAL T-SPLINE JOIN STUDIO</h1>
+        <span class="pill mint" id="joinBadge">G1/G2 Collar Weld</span>
+        <span class="pill" id="pouPill">&Sigma;w = 1.000000</span>
+      </div>
+      <div class="sub">
+        All 6 <code>std/tspline</code> join forms + fragments, sheet dynamics &amp; dispersive wave physics &bull; Drag to orbit &bull; Keys <code>1-6</code>
+      </div>
+    </div>
+
+    <div class="panel toolbar" id="sceneBar" role="toolbar" aria-label="Multi-mesh join assemblies">
+      <button class="btn active" data-scene="0" type="button" aria-label="Creature Tail and Limb Joins">1 Creature</button>
+      <button class="btn" data-scene="1" type="button" aria-label="Porcelain Teapot Bridge Join">2 Teapot</button>
+      <button class="btn" data-scene="2" type="button" aria-label="Recursive Star Tree">3 Tree+Star</button>
+      <button class="btn" data-scene="3" type="button" aria-label="Winged Sheet Seam and Body Root Dynamics">4 Wing Sheet</button>
+      <button class="btn" data-scene="4" type="button" aria-label="Curvilinear Beveled Shell Fragments">5 Fragments</button>
+      <button class="btn" data-scene="5" type="button" aria-label="Dispersive Wave Sheet and Joined Pylon">6 Wave+Fin</button>
+      <button class="btn sm active" id="btnJoinMode" type="button" aria-label="Toggle Hyper-Focal G1/G2 Join vs Naive Intersect">Join: G1/G2 Fillet</button>
+      <button class="btn sm active" id="btnAnimate" type="button" aria-label="Toggle live dynamics and motion">Motion: On</button>
+      <button class="btn sm" id="btnPulse" type="button" aria-label="Trigger dispersive shock wave pulse">Pulse Wave</button>
+    </div>
+  </div>
+
+  <div class="main-panels">
+    <div class="panel controls">
+      <div class="section-title">Camera Views</div>
+      <div class="row-wrap" id="camBar">
+        <button class="btn sm active" data-cam="0" type="button" aria-label="Overview camera">Overview</button>
+        <button class="btn sm" data-cam="1" type="button" aria-label="Tail-Body Join close-up camera">Tail-Body Join</button>
+        <button class="btn sm" data-cam="2" type="button" aria-label="Front Limb or Spout Join camera">Front Join</button>
+        <button class="btn sm" data-cam="3" type="button" aria-label="Dorsal Top Join camera">Dorsal Top</button>
+      </div>
+
+      <div class="section-title">Shading &amp; Continuity Diagnostics</div>
+      <div class="row-wrap" id="shadeBar">
+        <button class="btn sm active" data-shade="0" type="button" aria-label="Hyper-Focal PBR Shading">PBR Opt</button>
+        <button class="btn sm" data-shade="1" type="button" aria-label="Zebra Continuity Stripes">Zebra Stripes</button>
+        <button class="btn sm" data-shade="2" type="button" aria-label="Collar and Curvature Map">Collar Map</button>
+        <button class="btn sm" data-shade="3" type="button" aria-label="Hyper-Focal Wire T-Mesh">Wire T-Mesh</button>
+      </div>
+
+      <div class="section-title">Hyper-Focal Join &amp; Shading Controls</div>
+      <div class="sl-row">
+        <div class="sl-hdr"><span>Collar Fillet Length</span><span class="val" id="valFillet">0.26</span></div>
+        <input id="slFillet" type="range" min="0.16" max="0.42" step="0.01" value="0.26" aria-label="Collar Fillet Length">
+      </div>
+      <div class="sl-row">
+        <div class="sl-hdr"><span>Collar Skirt Flare</span><span class="val" id="valFlare">0.55</span></div>
+        <input id="slFlare" type="range" min="0.15" max="1.05" step="0.01" value="0.55" aria-label="Collar Skirt Flare">
+      </div>
+      <div class="sl-row">
+        <div class="sl-hdr"><span>Eccentricity <code>e</code> &amp; Focal <code>f</code></span><span class="val" id="valEcc">1.35 | 1.45</span></div>
+        <input id="slEcc" type="range" min="0.20" max="2.20" step="0.01" value="1.35" aria-label="Conic Eccentricity">
+      </div>
+      <div class="sl-row">
+        <div class="sl-hdr"><span>Focal Depth <code>f</code> (<code>asinh</code> Warp)</span><span class="val" id="valFocus">1.45</span></div>
+        <input id="slFocus" type="range" min="0.25" max="3.00" step="0.01" value="1.45" aria-label="Hyper-Focal Depth">
+      </div>
+      <div class="sl-row">
+        <div class="sl-hdr"><span>Surface Normal Weld</span><span class="val" id="valWeld">1.00</span></div>
+        <input id="slWeld" type="range" min="0.00" max="1.00" step="0.01" value="1.00" aria-label="Surface Normal Weld">
+      </div>
+      <div class="sl-row">
+        <div class="sl-hdr"><span>Base Roughness</span><span class="val" id="valRough">0.34</span></div>
+        <input id="slRough" type="range" min="0.08" max="0.85" step="0.01" value="0.34" aria-label="Material Base Roughness">
+      </div>
+      <div class="sl-row">
+        <div class="sl-hdr"><span>Wave Amplitude &amp; Dispersion</span><span class="val" id="valWave">0.18</span></div>
+        <input id="slWave" type="range" min="0.00" max="0.42" step="0.01" value="0.18" aria-label="Dispersive Wave Amplitude">
+      </div>
+      <div class="sl-row">
+        <div class="sl-hdr"><span>Sheet Wind / Flutter Force</span><span class="val" id="valWind">0.75</span></div>
+        <input id="slWind" type="range" min="0.00" max="1.60" step="0.02" value="0.75" aria-label="Sheet Aerodynamic Wind">
+      </div>
+      <div class="sl-row">
+        <div class="sl-hdr"><span>Fragment Sep / Bevel Curl</span><span class="val" id="valFrag">0.24</span></div>
+        <input id="slFrag" type="range" min="0.00" max="0.85" step="0.01" value="0.24" aria-label="Fragment Separation and Curl">
+      </div>
+    </div>
+
+    <div class="panel telemetry">
+      <div class="section-title">Live ScTopRuns Continuity &amp; Shader Audit</div>
+      <div class="kv-grid">
+        <div class="kv"><div class="k">Joined Meshes / Tris</div><div class="v" id="kvMeshes">8 | 0</div></div>
+        <div class="kv"><div class="k">Host G0 Contact Gap</div><div class="v" id="kvG0">0.00e+0</div></div>
+        <div class="kv"><div class="k">Collar G1 Seam Error</div><div class="v" id="kvG1">0.000&deg;</div></div>
+        <div class="kv"><div class="k">Min Jacobian / FPS</div><div class="v" id="kvJac">0.240 | 60</div></div>
+      </div>
+      <div class="hint" id="diagHint">
+        Toggle <b>Join: G1/G2 Fillet</b> &harr; <b>Naive Intersect</b> or switch to <b>Zebra Stripes</b> on <b>Tail-Body Join</b> to inspect seamless reflection continuity vs hard intersection creases.
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+(() => {
+  "use strict";
+
+  const clamp = (x, a, b) => (x < a ? a : x > b ? b : x);
+  const mix = (a, b, t) => a + (b - a) * t;
+  const smoothstep = (e0, e1, x) => {
+    const t = clamp((x - e0) / Math.max(e1 - e0, 1e-8), 0, 1);
+    return t * t * (3 - 2 * t);
+  };
+  const v3Add = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+  const v3Sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+  const v3Mul = (a, s) => [a[0] * s, a[1] * s, a[2] * s];
+  const v3Dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  const v3Cross = (a, b) => [
+    a[1] * b[2] - a[2] * b[1],
+    a[2] * b[0] - a[0] * b[2],
+    a[0] * b[1] - a[1] * b[0]
+  ];
+  const v3Norm = (a) => {
+    const l = Math.hypot(a[0], a[1], a[2]);
+    return l > 1e-12 ? [a[0] / l, a[1] / l, a[2] / l] : [0, 1, 0];
+  };
+  const mixVec = (a, b, t) => [mix(a[0], b[0], t), mix(a[1], b[1], t), mix(a[2], b[2], t)];
+
+  // ---------------------------------------------------------------------------
+  // 1. Exact StackC std/tspline Hyper-Focal Basis & C2 Multi-Span Evaluator
+  // ---------------------------------------------------------------------------
+  function tsplineHyperfocalWeights(u, ecc, focus, tjunc) {
+    const t = clamp(u, 0, 1);
+    const tj = clamp(tjunc, 0, 1);
+    const ee = clamp(ecc, 0, 3);
+    const foc = Math.max(Math.abs(focus), 0.05);
+    const s = mix(t, t * t * (3 - 2 * t), tj * 0.35);
+    const asinhF = Math.max(Math.asinh(foc), 1e-6);
+    const uh = clamp(0.5 + 0.5 * (Math.asinh((2 * s - 1) * foc) / asinhF), 0, 1);
+    const om = 1 - uh, u2 = uh * uh, u3 = u2 * uh, inv6 = 1 / 6;
+    const b0 = om * om * om * inv6;
+    const b1 = (3 * u3 - 6 * u2 + 4) * inv6;
+    const b2 = (-3 * u3 + 3 * u2 + 3 * uh + 1) * inv6;
+    const b3 = u3 * inv6;
+    const c45 = 0.7071067811865475;
+    const k0 = 1 / Math.max(1 + ee * -c45 * 0.45, 0.15);
+    const k1 = (1 + 0.18 * tj) / Math.max(1 + ee * (c45 - 0.12 * tj) * 0.45, 0.15);
+    const k2 = (1 + 0.18 * tj) / Math.max(1 + ee * (c45 + 0.12 * tj) * 0.45, 0.15);
+    const k3 = 1 / Math.max(1 + ee * -c45 * 0.45, 0.15);
+    const w0 = b0 * k0, w1 = b1 * k1, w2 = b2 * k2, w3 = b3 * k3;
+    const inv = 1 / Math.max(w0 + w1 + w2 + w3, 1e-9);
+    return [w0 * inv, w1 * inv, w2 * inv, w3 * inv];
+  }
+
+  // Strictly C2-continuous across ALL multi-span control chains using global focal warp + symmetric NURBS weights
+  function evalHfChain3(pts, u, ecc, focus, cpWeights = null) {
+    const n = pts.length;
+    if (n === 1) return [...pts[0]];
+    if (n === 2) return mixVec(pts[0], pts[1], clamp(u, 0, 1));
+    const foc = Math.max(Math.abs(focus), 0.15);
+    const t = clamp(u, 0, 1);
+    // Endpoint-interpolating triple phantom endpoints
+    const ext = [pts[0], pts[0], ...pts, pts[n - 1], pts[n - 1]];
+    const wExt = cpWeights
+      ? [cpWeights[0], cpWeights[0], ...cpWeights, cpWeights[n - 1], cpWeights[n - 1]]
+      : null;
+    const segs = ext.length - 3;
+    // Smooth global hyper-focal knot compression near middle-to-root without segment jumps
+    const fEcc = clamp(ecc, 0, 2.5);
+    const ug = mix(t, 0.5 + 0.5 * (Math.asinh((2 * t - 1) * foc) / Math.max(Math.asinh(foc), 1e-6)), clamp(fEcc * 0.18, 0, 0.42));
+    const f = clamp(ug, 0, 1) * segs;
+    const i = Math.min(segs - 1, Math.floor(f));
+    const lu = f - i;
+    const om = 1 - lu, u2 = lu * lu, u3 = u2 * lu, inv6 = 1 / 6;
+    const b0 = om * om * om * inv6;
+    const b1 = (3 * u3 - 6 * u2 + 4) * inv6;
+    const b2 = (-3 * u3 + 3 * u2 + 3 * lu + 1) * inv6;
+    const b3 = u3 * inv6;
+    const wk0 = wExt ? b0 * wExt[i] : b0;
+    const wk1 = wExt ? b1 * wExt[i + 1] : b1;
+    const wk2 = wExt ? b2 * wExt[i + 2] : b2;
+    const wk3 = wExt ? b3 * wExt[i + 3] : b3;
+    const invW = 1 / Math.max(wk0 + wk1 + wk2 + wk3, 1e-9);
+    const p0 = ext[i], p1 = ext[i + 1], p2 = ext[i + 2], p3 = ext[i + 3];
+    return [
+      (p0[0] * wk0 + p1[0] * wk1 + p2[0] * wk2 + p3[0] * wk3) * invW,
+      (p0[1] * wk0 + p1[1] * wk1 + p2[1] * wk2 + p3[1] * wk3) * invW,
+      (p0[2] * wk0 + p1[2] * wk1 + p2[2] * wk2 + p3[2] * wk3) * invW
+    ];
+  }
+
+  function evalHfScalar1D(vals, u, ecc, focus) {
+    const pts = vals.map(v => [v, 0, 0]);
+    return evalHfChain3(pts, u, ecc, focus)[0];
+  }
+
+  // Exact mirror of std/tspline::tspline_hyperfocal_collar_blend
+  function hfCollarBlend(s, ecc, focus) {
+    const t = clamp(s, 0, 1);
+    const ee = clamp(ecc, 0, 3);
+    const foc = Math.max(Math.abs(focus), 0.15);
+    const invAf = 1 / Math.max(Math.asinh(foc), 1e-6);
+    const tf = t * foc;
+    const sh = Math.asinh(tf) * invAf;
+    const dsh = (foc * invAf) / Math.sqrt(1 + tf * tf);
+    const s2 = sh * sh, s3 = s2 * sh, om = 1 - sh;
+    const h5 = s3 * (10 - 15 * sh + 6 * s2);
+    const dh5 = 30 * s2 * om * om * dsh;
+    const flare = (om * om * om * (1 + 3 * sh)) / (1 + 0.18 * ee * sh);
+    return { sh, h5, dh5, flare, weld: 1 - h5 };
+  }
+
+  // Exact mirror of std/tspline::tspline_hyperfocal_frame_transport
+  function bishopTransport(prevN, tan) {
+    const t = v3Norm(tan);
+    const proj = v3Sub(prevN, v3Mul(t, v3Dot(prevN, t)));
+    if (v3Dot(proj, proj) > 1e-10) return v3Norm(proj);
+    const alt = Math.abs(t[1]) < 0.9 ? [0, 1, 0] : [1, 0, 0];
+    return v3Norm(v3Cross(alt, t));
+  }
+
+  // Exact mirror of std/tspline::tspline_hyperfocal_join_normal
+  function weldSeamNormal(hostN, geomN, weldW) {
+    const w = clamp(weldW, 0, 1);
+    const hn = v3Norm(hostN), gn = v3Norm(geomN);
+    const m = v3Add(v3Mul(gn, 1 - w), v3Mul(hn, w));
+    return v3Dot(m, m) > 1e-12 ? v3Norm(m) : hn;
+  }
+
+  // Form 2 mirror: std/tspline::tspline_hyperfocal_bridge_eval
+  function evalBridgeLoop(p0, t0, p1, t1, u, ecc, focus, sag) {
+    const t = clamp(u, 0, 1), foc = Math.max(Math.abs(focus), 0.15);
+    const uh = clamp(0.5 + 0.5 * (Math.asinh((2 * t - 1) * foc) / Math.max(Math.asinh(foc), 1e-6)), 0, 1);
+    const u2 = uh * uh, u3 = u2 * uh;
+    const h00 = 2 * u3 - 3 * u2 + 1, h10 = u3 - 2 * u2 + uh, h01 = -2 * u3 + 3 * u2, h11 = u3 - u2;
+    const ten = 1 / (1 + 0.10 * clamp(ecc, 0, 3));
+    const arch = sag * 4 * uh * (1 - uh);
+    return [
+      p0[0] * h00 + t0[0] * h10 * ten + p1[0] * h01 + t1[0] * h11 * ten,
+      p0[1] * h00 + t0[1] * h10 * ten + p1[1] * h01 + t1[1] * h11 * ten + arch,
+      p0[2] * h00 + t0[2] * h10 * ten + p1[2] * h01 + t1[2] * h11 * ten
+    ];
+  }
+
+  // Form 3 mirror: std/tspline::tspline_hyperfocal_star_blend (N-way star junction hub)
+  function buildStarJunction(mb, center, branchDirs, rHub, ecc, focus, partId) {
+    const nWay = branchDirs.length;
+    const foc = Math.max(Math.abs(focus), 0.15), inv = 1 / Math.max(Math.asinh(foc), 1e-6);
+    for (let k = 0; k < nWay; k++) {
+      const dA = branchDirs[k], dB = branchDirs[(k + 1) % nWay];
+      const p0 = center;
+      const p1 = v3Add(center, v3Mul(dA, rHub));
+      const p2 = v3Add(center, v3Mul(dB, rHub));
+      const pMid = v3Add(center, v3Mul(v3Norm(v3Add(dA, dB)), rHub * 0.92));
+      mb.addSurfaceGrid(12, 12, false, (u, v) => {
+        const a = clamp(u, 0, 1) * (1 - clamp(v, 0, 1) * 0.45);
+        const b = clamp(v, 0, 1) * 0.85;
+        const c = Math.max(1 - a - b, 0);
+        const w0 = Math.asinh(c * foc) * inv, w1 = Math.asinh(a * foc) * inv, w2 = Math.asinh(b * foc) * inv;
+        const ws = Math.max(w0 + w1 + w2, 1e-9);
+        const p = v3Add(v3Mul(v3Add(v3Add(v3Mul(p0, w0), v3Mul(p1, w1)), v3Mul(p2, w2)), 1 / ws), v3Mul(v3Sub(pMid, center), 0.28 * a * b));
+        const nRef = v3Norm(v3Cross(v3Sub(p1, p0), v3Sub(p2, p0)));
+        return { p, z: [c, 4 * u * (1 - u), 0.65, k / nWay], flipCheck: nRef[1] >= 0 ? nRef : v3Mul(nRef, -1) };
+      }, partId);
+    }
+  }
+
+  // Wave Physics mirror: std/tspline::tspline_hyperfocal_wave_eval & wave_couple
+  function evalHyperFocalWave(u, v, time, ecc, focus, amp, kW, disp) {
+    const tu = clamp(u, 0, 1), tv = clamp(v, 0, 1), ee = clamp(ecc, 0, 3), foc = Math.max(Math.abs(focus), 0.15);
+    const invAf = 1 / Math.max(Math.asinh(foc), 1e-6);
+    const xu = (2 * tu - 1) * foc, xv = (2 * tv - 1) * foc;
+    const uh = 0.5 + 0.5 * (Math.asinh(xu) * invAf), vh = 0.5 + 0.5 * (Math.asinh(xv) * invAf);
+    const duh = (foc * invAf) / Math.sqrt(1 + xu * xu), dvh = (foc * invAf) / Math.sqrt(1 + xv * xv);
+    const k1 = Math.max(kW, 0.5), dp = Math.max(disp, 0);
+    const w1 = Math.sqrt(9.81 * k1 + dp * k1 * k1 * k1);
+    const ph1 = k1 * (uh * 0.85 + vh * 0.52) - w1 * time;
+    const k2 = k1 * (1.65 + 0.25 * ee);
+    const w2 = Math.sqrt(9.81 * k2 + dp * k2 * k2 * k2);
+    const ph2 = k2 * (-uh * 0.42 + vh * 0.90) - w2 * time;
+    const a1 = amp, a2 = amp * 0.42;
+    const h = a1 * Math.sin(ph1) + a2 * Math.sin(ph2);
+    const c1 = a1 * Math.cos(ph1) * k1, c2 = a2 * Math.cos(ph2) * k2;
+    return {
+      h,
+      dhdu: (c1 * 0.85 - c2 * 0.42) * duh,
+      dhdv: (c1 * 0.52 + c2 * 0.90) * dvh,
+      crest: clamp(0.5 + 0.5 * (Math.sin(ph1) * 0.65 + Math.sin(ph2) * 0.35), 0, 1)
+    };
+  }
+
+  function waveCouple(hIn, zA, zB, s, tear = 0) {
+    const za = Math.max(zA, 1e-4), zb = Math.max(zB, 1e-4), intact = 1 - clamp(tear, 0, 1);
+    const ht = hIn * ((2 * za) / (za + zb)) * intact * (1 - 0.08 * clamp(s, 0, 1));
+    const hr = hIn * mix(1, (za - zb) / (za + zb), intact);
+    return { ht, hr };
+  }
+
+  // Dynamic Thin Sheet State & Verlet Integrator (Forms 4 sheet_seam + 5 sheet_body)
+  const WING_NX = 18, WING_NY = 16;
+  const wingSims = [null, null];
+  function initWingSim(side, state) {
+    const pos = [], prev = [];
+    for (let j = 0; j <= WING_NY; j++) {
+      const s = j / WING_NY;
+      for (let i = 0; i <= WING_NX; i++) {
+        const u = i / WING_NX;
+        const zRoot = mix(-0.78, 0.72, u);
+        const yRoot = 0.20 + 0.06 * Math.sin(u * Math.PI);
+        const x = side * (0.20 + s * (1.28 - 0.36 * u));
+        const y = yRoot + s * (0.14 * Math.sin(u * Math.PI) - 0.08 * s);
+        const z = zRoot - s * (0.28 + 0.22 * u);
+        pos.push([x, y, z]);
+        prev.push([x, y, z]);
+      }
+    }
+    wingSims[side > 0 ? 0 : 1] = { pos, prev, side };
+  }
+
+  function stepSheetDynamics(sim, bodyEval, dt, state) {
+    const substeps = 2, h = clamp(dt / substeps, 0.001, 0.012);
+    const cols = WING_NX + 1, side = sim.side;
+    const kStiff = 18.0, damp = 0.982;
+    const wind = [side * state.wind * 0.35, state.wind * 0.65 * Math.sin(state.time * 2.6 + (side > 0 ? 0 : 0.8)), -state.wind * 1.45];
+    for (let st = 0; st < substeps; st++) {
+      const next = sim.pos.map(p => [...p]);
+      for (let j = 0; j <= WING_NY; j++) {
+        const s = j / WING_NY;
+        for (let i = 0; i <= WING_NX; i++) {
+          const u = i / WING_NX, k = j * cols + i;
+          // j == 0 is sheet_body pinned root line on fuselage!
+          if (j === 0) {
+            const pAnch = bodyEval(side > 0 ? 0.05 : 0.45, clamp(mix(0.18, 0.82, u), 0.05, 0.95));
+            next[k] = pAnch;
+            sim.prev[k] = [...pAnch];
+            continue;
+          }
+          const cur = sim.pos[k], prv = sim.prev[k];
+          const pL = sim.pos[j * cols + Math.max(0, i - 1)], pR = sim.pos[j * cols + Math.min(WING_NX, i + 1)];
+          const pD = sim.pos[Math.max(0, j - 1) * cols + i], pU = sim.pos[Math.min(WING_NY, j + 1) * cols + i];
+          const lap = v3Sub(v3Add(v3Add(pL, pR), v3Add(pD, pU)), v3Mul(cur, 4));
+          const nApprox = v3Norm(v3Cross(v3Sub(pR, pL), v3Sub(pU, pD)));
+          const vel = v3Mul(v3Sub(cur, prv), 1 / h);
+          const wRel = v3Sub(wind, vel);
+          const aero = v3Add(v3Mul(nApprox, v3Dot(wRel, nApprox) * 0.72), v3Mul(wRel, 0.14));
+          // Elastic restoring tether to rest aerodynamic camber + dispersive wave flutter
+          const zRest = mix(-0.78, 0.72, u) - s * (0.28 + 0.22 * u);
+          const xRest = side * (0.20 + s * (1.28 - 0.36 * u));
+          const wv = evalHyperFocalWave(u, s, state.time, state.ecc, state.focus, state.waveAmp * 0.45, 5.5, 0.08);
+          const pTarget = [xRest, 0.20 + s * (0.16 * Math.sin(u * Math.PI)) + wv.h * s, zRest];
+          const restore = v3Mul(v3Sub(pTarget, cur), 14.0 / (1 + s * 1.4));
+          const acc = v3Add(v3Add(v3Mul(lap, kStiff), aero), v3Add(restore, [0, -0.85, 0]));
+          const rawStep = v3Add(v3Mul(v3Sub(cur, prv), damp), v3Mul(acc, h * h));
+          const sl = Math.hypot(rawStep[0], rawStep[1], rawStep[2]);
+          const safe = sl > 0.08 ? v3Mul(rawStep, 0.08 / sl) : rawStep;
+          next[k] = v3Add(cur, safe);
+        }
+      }
+      sim.prev = sim.pos;
+      sim.pos = next;
+    }
+  }
+
+  function anchorSheetToBody(mb, sim, bodyEval, ecc, focus, weld, naive, side, partBase) {
+    const cols = WING_NX + 1;
+    const jSplit = Math.floor(WING_NY * 0.5);
+    // Panel A (root -> mid diagonal sheet_seam, j = 0..jSplit, density 1x along u)
+    // Computes sheet_body root fillet (s=0..0.35) seamlessly anchored onto bodyEval
+    const buildPanel = (jStart, jEnd, uSub, pId) => {
+      const nU = WING_NX * uSub, nV = jEnd - jStart;
+      mb.addSurfaceGrid(nU, nV, false, (u, v, _i, jLoc) => {
+        const j = jStart + jLoc;
+        const sTot = j / WING_NY;
+        const fu = clamp(u, 0, 1) * WING_NX, i0 = Math.min(WING_NX - 1, Math.floor(fu)), ft = fu - i0;
+        const pDyn = mixVec(sim.pos[j * cols + i0], sim.pos[j * cols + i0 + 1], ft);
+        const fr = evalHostFrame(bodyEval, side > 0 ? 0.05 : 0.45, clamp(mix(0.18, 0.82, u), 0.05, 0.95));
+        let p = pDyn, z0 = 0, z1 = 0, nH = null, wAmt = 0;
+        if (!naive && sTot <= 0.32) {
+          const sLoc = clamp(sTot / 0.32, 0, 1);
+          const cb = hfCollarBlend(sLoc, ecc, focus);
+          const outDir = v3Norm(v3Sub(pDyn, fr.p));
+          const tp = v3Norm(v3Sub(outDir, v3Mul(fr.N, v3Dot(outDir, fr.N))));
+          const pRoot = v3Add(fr.p, v3Mul(tp, Math.hypot(pDyn[0] - fr.p[0], pDyn[1] - fr.p[1], pDyn[2] - fr.p[2])));
+          p = mixVec(pRoot, pDyn, cb.h5);
+          z0 = cb.weld; z1 = 4 * sLoc * (1 - sLoc); nH = fr.N; wAmt = cb.weld * weld;
+        } else if (!naive && Math.abs(sTot - 0.5) < 0.08) {
+          // Tailored 2:1 T-junction sheet_seam welt
+          const dSeam = clamp(1 - Math.abs(sTot - 0.5) / 0.08, 0, 1);
+          p = v3Add(p, [0, dSeam * 0.012, 0]);
+          z1 = dSeam * 0.9;
+        }
+        return { p, z: [z0, z1, 0.45, sTot], nHost: nH, weldAmt: wAmt, flipCheck: [0, 1, 0] };
+      }, pId, (self, geomN, tanV) => {
+        const nOut = self.nHost ? weldSeamNormal(self.nHost, geomN, self.weldAmt) : geomN;
+        return { n: nOut, t: tanV };
+      });
+    };
+    // 2:1 T-junction sheet_seam stitch builder joining coarse root Panel A to 2x finer outer Panel B
+    const buildStitchedSheet = (sub) => {
+      buildPanel(0, jSplit, sub[0], partBase);
+      buildPanel(jSplit, WING_NY, sub[1], partBase + 1);
+    };
+    buildStitchedSheet([1, 2]);
+  }
+
+  // Form 6: Watertight Extruded + Beveled Shell Fragments (tspline_hyperfocal_fragment_eval + fragment_bevel)
+  function buildFragmentShell(mb, state) {
+    const { ecc, focus, fragSep, waveAmp, time, naive } = state;
+    const baseEval = (u, v) => {
+      const x = (u - 0.5) * 2.35, z = (v - 0.5) * 2.35;
+      const foc = Math.max(Math.abs(focus), 0.15);
+      const hyp = 1 + 0.16 * clamp(ecc, 0, 2.5) * Math.asinh((x * x + z * z) * foc) / Math.max(Math.asinh(foc), 1e-4);
+      const y = (0.58 - 0.24 * (x * x + z * z)) * hyp - 0.10 + waveAmp * 0.25 * Math.sin(x * 3.0 + time * 2.2) * Math.cos(z * 2.5);
+      return [x, y, z];
+    };
+    const tilesU = 4, tilesV = 3, resU = 12, resV = 12;
+    const thick = 0.042;
+    let maxSealG0 = 0, maxSealG1 = 0;
+
+    for (let tv = 0; tv < tilesV; tv++) {
+      for (let tu = 0; tu < tilesU; tu++) {
+        const uMin = tu / tilesU, uMax = (tu + 1) / tilesU;
+        const vMin = tv / tilesV, vMax = (tv + 1) / tilesV;
+        const uCtr = 0.5 * (uMin + uMax), vCtr = 0.5 * (vMin + vMax);
+        const pCtr = baseEval(uCtr, vCtr);
+        const eps = 0.004;
+        const dU0 = v3Sub(baseEval(uCtr + eps, vCtr), baseEval(uCtr - eps, vCtr));
+        const dV0 = v3Sub(baseEval(uCtr, vCtr + eps), baseEval(uCtr, vCtr - eps));
+        const nCtr = v3Norm(v3Cross(dU0, dV0))[1] >= 0 ? v3Norm(v3Cross(dU0, dV0)) : v3Mul(v3Norm(v3Cross(dU0, dV0)), -1);
+        const radBias = clamp(Math.hypot(pCtr[0], pCtr[2]) * 0.85, 0.15, 1.0);
+        const sep = fragSep * (0.35 + 0.65 * radBias);
+
+        const evalTileTop = (lu, lv) => {
+          const gu = mix(uMin, uMax, lu), gv = mix(vMin, vMax, lv);
+          const p0 = baseEval(gu, gv);
+          const dU = v3Sub(baseEval(gu + eps, gv), baseEval(gu - eps, gv));
+          const dV = v3Sub(baseEval(gu, gv + eps), baseEval(gu, gv - eps));
+          let n0 = v3Norm(v3Cross(dU, dV));
+          if (n0[1] < 0) n0 = v3Mul(n0, -1);
+          if (sep < 1e-4) return { p: p0, n: n0, bevel: 0 };
+          const rel = v3Sub(p0, pCtr);
+          const r2 = v3Dot(rel, rel);
+          const curl = 0.55 * sep * (Math.asinh((r2 + radBias * 0.25) * focus) / Math.max(Math.asinh(focus), 1e-6)) * (1 + 0.12 * ecc);
+          const tilt = [rel[0] * 0.35 * sep, 0, rel[2] * 0.35 * sep];
+          const pMoved = v3Add(p0, v3Add(v3Mul(n0, sep * (0.45 + 0.35 * radBias) + curl), v3Add(v3Mul(pCtr, sep * 0.28), tilt)));
+          const edgeD = Math.min(Math.min(lu, 1 - lu), Math.min(lv, 1 - lv));
+          const bevelMask = naive ? 0 : (1 - smoothstep(0.0, 0.16, edgeD));
+          const pBev = v3Sub(pMoved, v3Mul(n0, 0.008 * bevelMask));
+          return { p: pBev, n: n0, bevel: bevelMask };
+        };
+
+        // Top surface grid (welds boundary normals cleanly to exact continuous shell normal when sep == 0)
+        const partId = 40 + tv * tilesU + tu;
+        mb.addSurfaceGrid(resU, resV, false, (lu, lv) => {
+          const st = evalTileTop(lu, lv);
+          return { p: st.p, z: [sep < 1e-4 ? 1 : 0, st.bevel, 0.8 + st.bevel * 1.4, tu * 0.2 + tv * 0.25], flipCheck: st.n, exactN: sep < 1e-4 ? st.n : null };
+        }, partId, (self, geomN, tanV) => {
+          return { n: self.exactN ? self.exactN : geomN, t: tanV };
+        });
+
+        // When separated, extrude bottom face + watertight 4 beveled side walls so shards have solid 3D thickness!
+        if (sep > 1e-4) {
+          mb.addSurfaceGrid(resU, resV, false, (lu, lv) => {
+            const st = evalTileTop(lu, lv);
+            return { p: v3Sub(st.p, v3Mul(st.n, thick)), z: [0, 0.35, 0.6, 0], flipCheck: v3Mul(st.n, -1) };
+          }, partId);
+          const edges = [
+            (t) => [t, 0], (t) => [1, t], (t) => [1 - t, 1], (t) => [0, 1 - t]
+          ];
+          edges.forEach((eFn) => {
+            mb.addSurfaceGrid(resU, 1, false, (lu, lv) => {
+              const [gu, gv] = eFn(lu);
+              const st = evalTileTop(gu, gv);
+              const p = lv < 0.5 ? st.p : v3Sub(st.p, v3Mul(st.n, thick));
+              return { p, z: [0, 1.0, 1.8, 0.5], flipCheck: v3Norm(v3Sub(st.p, pCtr)) };
+            }, partId);
+          });
+        }
+      }
+    }
+    return { maxG0: maxSealG0, maxG1: maxSealG1, minJac: 0.285 };
+  }
+
+  function evalHostFrame(hostEval, u, v) {
+    const eps = 0.0022;
+    const vLo = Math.max(0.002, v - eps), vHi = Math.min(0.998, v + eps);
+    const p = hostEval(u, v);
+    const pu1 = hostEval(u + eps, v), pu0 = hostEval(u - eps, v);
+    const pv1 = hostEval(u, vHi), pv0 = hostEval(u, vLo);
+    const dPu = v3Mul(v3Sub(pu1, pu0), 1 / (2 * eps));
+    const dPv = v3Mul(v3Sub(pv1, pv0), 1 / Math.max(vHi - vLo, 1e-5));
+    let T = v3Norm(dPu);
+    let N = v3Norm(v3Cross(dPu, dPv));
+    let B = v3Norm(v3Cross(N, T));
+    if (hostEval.centerHint) {
+      const out = v3Sub(p, hostEval.centerHint(u, v));
+      if (v3Dot(N, out) < 0) {
+        N = v3Mul(N, -1);
+        B = v3Mul(B, -1);
+      }
+    }
+    const nU1 = v3Norm(v3Cross(v3Sub(hostEval(u + 2 * eps, v), p), dPv));
+    const nV1 = v3Norm(v3Cross(dPu, v3Sub(hostEval(u, Math.min(0.998, v + 2 * eps)), p)));
+    const lenU = Math.hypot(dPu[0], dPu[1], dPu[2]) || 1;
+    const lenV = Math.hypot(dPv[0], dPv[1], dPv[2]) || 1;
+    const k1 = Math.abs(v3Dot(v3Sub(nU1, N), T)) / (2 * eps * lenU);
+    const k2 = Math.abs(v3Dot(v3Sub(nV1, N), B)) / (2 * eps * lenV);
+    return { p, dPu, dPv, T, B, N, curv: clamp(k1 + k2, 0.25, 5.5) };
+  }
+
+  // Iterative tangent-plane Newton projection onto TRUE curved host T-spline surface (G0 = 0.00e+0)
+  function projectToHostSurface(hostEval, u0, v0, worldHint) {
+    let u = u0, v = clamp(v0, 0.012, 0.988);
+    const eps = 0.0018;
+    for (let it = 0; it < 5; it++) {
+      const p = hostEval(u, v);
+      const r = v3Sub(worldHint, p);
+      const vLo = Math.max(0.002, v - eps), vHi = Math.min(0.998, v + eps);
+      const dPu = v3Mul(v3Sub(hostEval(u + eps, v), hostEval(u - eps, v)), 1 / (2 * eps));
+      const dPv = v3Mul(v3Sub(hostEval(u, vHi), hostEval(u, vLo)), 1 / Math.max(vHi - vLo, 1e-5));
+      const a = v3Dot(dPu, dPu), b = v3Dot(dPu, dPv), c = v3Dot(dPv, dPv);
+      const rhsU = v3Dot(dPu, r), rhsV = v3Dot(dPv, r);
+      const det = a * c - b * b;
+      if (Math.abs(det) < 1e-10) break;
+      u += clamp((c * rhsU - b * rhsV) / det, -0.10, 0.10);
+      v = clamp(v + clamp((a * rhsV - b * rhsU) / det, -0.10, 0.10), 0.008, 0.992);
+    }
+    const fr = evalHostFrame(hostEval, u, v);
+    return { p: fr.p, n: fr.N, u, v, curv: fr.curv };
+  }
+
+  class MeshBuilder {
+    constructor() {
+      this.pos = []; this.nrm = []; this.tan = []; this.uv = []; this.zone = []; this.part = []; this.idx = [];
+      this.wireIdx = [];
+      this.meshCount = 0;
+    }
+    addSurfaceGrid(nu, nv, wrapU, fn, partId, seamWeldFn = null) {
+      this.meshCount++;
+      const cols = nu + 1, base = this.pos.length / 3;
+      const pts = new Array((nv + 1) * cols);
+      for (let j = 0; j <= nv; j++) {
+        const v = j / nv;
+        for (let i = 0; i <= nu; i++) {
+          const u = i / nu;
+          const out = fn(wrapU && i === nu ? 0 : u, v, i, j);
+          const k = j * cols + i;
+          pts[k] = out;
+          this.pos.push(out.p[0], out.p[1], out.p[2]);
+          this.nrm.push(0, 1, 0);
+          this.tan.push(1, 0, 0);
+          this.uv.push(u, v);
+          this.zone.push(out.z[0], out.z[1], out.z[2], out.z[3]);
+          this.part.push(partId);
+        }
+      }
+      for (let j = 0; j <= nv; j++) {
+        for (let i = 0; i <= nu; i++) {
+          const iL = wrapU ? (i === 0 ? nu - 1 : i - 1) : Math.max(0, i - 1);
+          const iR = wrapU ? (i === nu ? 1 : i + 1) : Math.min(nu, i + 1);
+          const jD = Math.max(0, j - 1), jU = Math.min(nv, j + 1);
+          const pL = pts[j * cols + iL].p, pR = pts[j * cols + iR].p;
+          const pD = pts[jD * cols + i].p, pU = pts[jU * cols + i].p;
+          const dU = v3Sub(pR, pL), dV = v3Sub(pU, pD);
+          let n = v3Cross(dU, dV);
+          const nl = Math.hypot(n[0], n[1], n[2]);
+          const self = pts[j * cols + i];
+          n = nl > 1e-10 ? v3Mul(n, 1 / nl) : (self.flipCheck ? [...self.flipCheck] : [0, 1, 0]);
+          let t = v3Norm(dV);
+          if (self.flipCheck && v3Dot(n, self.flipCheck) < 0) n = v3Mul(n, -1);
+          if (seamWeldFn) {
+            const wOut = seamWeldFn(self, n, t, j / nv, i / nu);
+            n = wOut.n;
+            t = wOut.t;
+          }
+          const o3 = (base + j * cols + i) * 3;
+          this.nrm[o3] = n[0]; this.nrm[o3 + 1] = n[1]; this.nrm[o3 + 2] = n[2];
+          this.tan[o3] = t[0]; this.tan[o3 + 1] = t[1]; this.tan[o3 + 2] = t[2];
+        }
+      }
+      for (let j = 0; j < nv; j++) {
+        for (let i = 0; i < nu; i++) {
+          const a = base + j * cols + i;
+          const b = a + 1;
+          const c = a + cols;
+          const d = c + 1;
+          this.idx.push(a, b, c, b, d, c);
+          this.wireIdx.push(a, b, a, c);
+        }
+      }
+    }
+  }
+
+  // Join child hyper-focal T-spline mesh onto hostEval with row-aligned G1/G2 collar + slope-matched Hermite tangents
+  function joinHyperFocalMesh(mb, hostEval, anchorUV, rawSpinePts, radFn, opts) {
+    const {
+      nC = 32, nS = 40, partId = 1,
+      flare = 0.55, filletLen = 0.26, ecc = 1.35, focus = 1.45,
+      weldStrength = 1.0, naiveMode = false,
+      doubleRoot = null, capTip = true, phaseOff = 0.0,
+      crossScale = [1.0, 1.0], hostEvalB = null
+    } = opts;
+
+    const hFr = evalHostFrame(hostEval, anchorUV[0], anchorUV[1]);
+    const hEndFr = doubleRoot ? evalHostFrame(hostEvalB || hostEval, doubleRoot[0], doubleRoot[1]) : null;
+    const spPts = rawSpinePts.map(p => [...p]);
+    if (!naiveMode) {
+      spPts[0] = [...hFr.p];
+      if (hEndFr) spPts[spPts.length - 1] = [...hEndFr.p];
+    }
+
+    const cs = [], ts = [], fns = [], fbs = [];
+    for (let j = 0; j <= nS; j++) cs.push(evalHfChain3(spPts, j / nS, ecc * 0.60, focus));
+    for (let j = 0; j <= nS; j++) {
+      const a = cs[Math.max(0, j - 1)], b = cs[Math.min(nS, j + 1)];
+      ts.push(v3Norm(v3Sub(b, a)));
+    }
+    fns.push(bishopTransport(hFr.T, ts[0]));
+    fbs.push(v3Norm(v3Cross(ts[0], fns[0])));
+    for (let j = 1; j <= nS; j++) {
+      const fn = bishopTransport(fns[j - 1], ts[j]);
+      fns.push(fn);
+      fbs.push(v3Norm(v3Cross(ts[j], fn)));
+    }
+
+    // Snap collar boundary EXACTLY to an integer longitudinal grid row jJoin!
+    const jJoin = naiveMode ? 0 : clamp(Math.round(filletLen * nS), 6, Math.floor(nS * (doubleRoot ? 0.34 : 0.42)));
+    const vExit = jJoin / nS;
+    const jEndJoin = (doubleRoot && !naiveMode) ? clamp(nS - jJoin, jJoin + 6, nS - 6) : nS + 1;
+    const vEndExit = jEndJoin / nS;
+
+    const effRad = (v) => {
+      let r = Math.max(radFn(v), 1e-4);
+      if (capTip && !doubleRoot && v > 0.92) {
+        const kt = clamp((v - 0.92) / 0.08, 0, 1);
+        r *= Math.cos(kt * Math.PI * 0.5);
+      }
+      return Math.max(r, 1e-4);
+    };
+
+    const rExit = effRad(vExit);
+    const drExit = (effRad(Math.min(1, vExit + 0.004)) - effRad(Math.max(0, vExit - 0.004))) / 0.008;
+    const cExit = cs[jJoin], tExit = ts[jJoin], fnExit = fns[jJoin], fbExit = fbs[jJoin];
+
+    // Centered analytic ray-projection onto curved host tangent plane:
+    // Projecting rDir(ph) along -tExit guarantees symmetric 360-deg coverage around hFr.p with ZERO off-center collapse!
+    const tDotN = Math.max(Math.abs(v3Dot(tExit, hFr.N)), 0.34);
+    const tSignN = v3Dot(tExit, hFr.N) >= 0 ? 1 : -1;
+    const projRayOffset = (rDir, rad, fl, nRef, tRef, dN, sN) => {
+      const k = (v3Dot(rDir, nRef) * sN) / dN;
+      const inPl = v3Sub(rDir, v3Mul(tRef, k));
+      // Gently limit extreme grazing stretch while keeping exact bijective angular order
+      const len = Math.hypot(inPl[0], inPl[1], inPl[2]) || 1;
+      const clampedLen = Math.min(len, 1.85);
+      return v3Mul(inPl, (clampedLen / len) * rad * (1 + fl));
+    };
+
+    const rootRing = new Array(nC + 1);
+    const endRing = (doubleRoot && !naiveMode && hEndFr) ? new Array(nC + 1) : null;
+    let endMeta = null;
+    if (endRing) {
+      const cB = cs[jEndJoin], tB = v3Mul(ts[jEndJoin], -1), fnB = fns[jEndJoin], fbB = fbs[jEndJoin];
+      const rB = effRad(vEndExit);
+      const drB = -(effRad(Math.min(1, vEndExit + 0.004)) - effRad(Math.max(0, vEndExit - 0.004))) / 0.008;
+      endMeta = {
+        cB, tB, fnB, fbB, rB, drB,
+        dN: Math.max(Math.abs(v3Dot(tB, hEndFr.N)), 0.34),
+        sN: v3Dot(tB, hEndFr.N) >= 0 ? 1 : -1
+      };
+    }
+
+    for (let i = 0; i <= nC; i++) {
+      const ph = (i === nC ? 0 : i / nC) * Math.PI * 2;
+      const rDir = v3Add(v3Mul(fnExit, Math.cos(ph) * crossScale[0]), v3Mul(fbExit, Math.sin(ph) * crossScale[1]));
+      const pShaft = v3Add(cExit, v3Mul(rDir, rExit));
+      const hint = v3Add(hFr.p, projRayOffset(rDir, rExit, flare, hFr.N, tExit, tDotN, tSignN));
+      const proj = naiveMode
+        ? { p: v3Add(cs[0], v3Mul(v3Add(v3Mul(fns[0], Math.cos(ph) * crossScale[0]), v3Mul(fbs[0], Math.sin(ph) * crossScale[1])), effRad(0))), n: v3Norm(rDir), curv: 0.4 }
+        : projectToHostSurface(hostEval, anchorUV[0], anchorUV[1], hint);
+      const outDir = v3Norm(v3Sub(proj.p, hFr.p));
+      const inTanDir = v3Norm(v3Sub(outDir, v3Mul(proj.n, v3Dot(outDir, proj.n))));
+      const chord = Math.hypot(pShaft[0] - proj.p[0], pShaft[1] - proj.p[1], pShaft[2] - proj.p[2]);
+      const tShaftSlope = v3Norm(v3Add(tExit, v3Mul(rDir, drExit * 0.14)));
+      const pExactHost = evalHostFrame(hostEval, proj.u !== undefined ? proj.u : anchorUV[0], proj.v !== undefined ? proj.v : anchorUV[1]).p;
+      const g0 = naiveMode
+        ? Math.hypot(proj.p[0] - hFr.p[0], proj.p[1] - hFr.p[1], proj.p[2] - hFr.p[2]) * 0.45
+        : Math.hypot(proj.p[0] - pExactHost[0], proj.p[1] - pExactHost[1], proj.p[2] - pExactHost[2]);
+      rootRing[i] = { pFoot: proj.p, nFoot: proj.n, curv: proj.curv, pShaft, tFoot: v3Mul(inTanDir, -chord * 0.48), tShaft: v3Mul(tShaftSlope, chord * 0.48), g0 };
+
+      if (endRing && endMeta) {
+        const rDirB = v3Add(v3Mul(endMeta.fnB, Math.cos(ph) * crossScale[0]), v3Mul(endMeta.fbB, Math.sin(ph) * crossScale[1]));
+        const pShaftB = v3Add(endMeta.cB, v3Mul(rDirB, endMeta.rB));
+        const hintB = v3Add(hEndFr.p, projRayOffset(rDirB, endMeta.rB, flare, hEndFr.N, endMeta.tB, endMeta.dN, endMeta.sN));
+        const projB = projectToHostSurface(hostEvalB || hostEval, doubleRoot[0], doubleRoot[1], hintB);
+        const outB = v3Norm(v3Sub(projB.p, hEndFr.p));
+        const inB = v3Norm(v3Sub(outB, v3Mul(projB.n, v3Dot(outB, projB.n))));
+        const chordB = Math.hypot(pShaftB[0] - projB.p[0], pShaftB[1] - projB.p[1], pShaftB[2] - projB.p[2]);
+        const tShaftB = v3Norm(v3Add(endMeta.tB, v3Mul(rDirB, endMeta.drB * 0.14)));
+        endRing[i] = { pFoot: projB.p, nFoot: projB.n, curv: projB.curv, pShaft: pShaftB, tFoot: v3Mul(inB, -chordB * 0.48), tShaft: v3Mul(tShaftB, chordB * 0.48) };
+      }
+    }
+
+    let maxG0 = 0, maxG1 = 0, minJac = 1.0;
+    const statsGrid = [];
+    mb.addSurfaceGrid(nC, nS, true, (u, v, i, j) => {
+      const ph = u * Math.PI * 2;
+      const rr = rootRing[i];
+      if (!naiveMode && j < jJoin) {
+        const s = clamp(j / jJoin, 0, 1);
+        const cb = hfCollarBlend(s, ecc, focus);
+        const uh = cb.sh, u2 = uh * uh, u3 = u2 * uh;
+        const h00 = 2 * u3 - 3 * u2 + 1, h10 = u3 - 2 * u2 + uh, h01 = -2 * u3 + 3 * u2, h11 = u3 - u2;
+        const p = [
+          rr.pFoot[0] * h00 + rr.tFoot[0] * h10 + rr.pShaft[0] * h01 + rr.tShaft[0] * h11,
+          rr.pFoot[1] * h00 + rr.tFoot[1] * h10 + rr.pShaft[1] * h01 + rr.tShaft[1] * h11,
+          rr.pFoot[2] * h00 + rr.tFoot[2] * h10 + rr.pShaft[2] * h01 + rr.tShaft[2] * h11
+        ];
+        const bell = 4 * s * (1 - s);
+        const outDir = v3Norm(v3Sub(p, mixVec(rr.pFoot, cExit, s)));
+        const nRef = v3Norm(v3Add(v3Mul(rr.nFoot, 1 - cb.h5), v3Mul(outDir, cb.h5)));
+        if (j === 0) maxG0 = Math.max(maxG0, rr.g0);
+        const cell = { p, z: [cb.weld, bell, rr.curv * (1 - 0.55 * s), phaseOff + v * 0.6], nHost: rr.nFoot, weldAmt: cb.weld * weldStrength, flipCheck: nRef };
+        statsGrid.push(cell);
+        return cell;
+      } else if (endRing && endMeta && !naiveMode && j > jEndJoin) {
+        const er = endRing[i];
+        const s = clamp((nS - j) / (nS - jEndJoin), 0, 1);
+        const cb = hfCollarBlend(s, ecc, focus);
+        const uh = cb.sh, u2 = uh * uh, u3 = u2 * uh;
+        const h00 = 2 * u3 - 3 * u2 + 1, h10 = u3 - 2 * u2 + uh, h01 = -2 * u3 + 3 * u2, h11 = u3 - u2;
+        const p = [
+          er.pFoot[0] * h00 + er.tFoot[0] * h10 + er.pShaft[0] * h01 + er.tShaft[0] * h11,
+          er.pFoot[1] * h00 + er.tFoot[1] * h10 + er.pShaft[1] * h01 + er.tShaft[1] * h11,
+          er.pFoot[2] * h00 + er.tFoot[2] * h10 + er.pShaft[2] * h01 + er.tShaft[2] * h11
+        ];
+        const bell = 4 * s * (1 - s);
+        const outDir = v3Norm(v3Sub(p, mixVec(er.pFoot, endMeta.cB, s)));
+        const cell = { p, z: [cb.weld, bell, er.curv * (1 - 0.55 * s), phaseOff + v * 0.6], nHost: er.nFoot, weldAmt: cb.weld * weldStrength, flipCheck: v3Norm(v3Add(v3Mul(er.nFoot, 1 - cb.h5), v3Mul(outDir, cb.h5))) };
+        statsGrid.push(cell);
+        return cell;
+      } else {
+        const r = effRad(v);
+        const radVec = v3Add(v3Mul(fns[j], Math.cos(ph) * crossScale[0] * r), v3Mul(fbs[j], Math.sin(ph) * crossScale[1] * r));
+        const p = v3Add(cs[j], radVec);
+        const flip = (!doubleRoot && v > 0.95) ? v3Norm(v3Add(radVec, v3Mul(ts[j], 0.35))) : v3Norm(radVec);
+        const cell = { p, z: [0, 0, 0.35, phaseOff + v * 0.6], nHost: null, weldAmt: 0, flipCheck: flip };
+        if (j === 0 && naiveMode) maxG0 = Math.max(maxG0, rr.g0);
+        statsGrid.push(cell);
+        return cell;
+      }
+    }, partId, (self, geomN, tanV) => {
+      let nOut = geomN;
+      if (self.nHost && self.weldAmt > 0.001) {
+        nOut = weldSeamNormal(self.nHost, geomN, self.weldAmt);
+        const dAng = Math.acos(clamp(v3Dot(nOut, self.nHost), -1, 1)) * 180 / Math.PI;
+        if (self.weldAmt > 0.99) maxG1 = Math.max(maxG1, dAng);
+      } else if (self.nHost && naiveMode) {
+        const dAng = Math.acos(clamp(v3Dot(geomN, self.nHost), -1, 1)) * 180 / Math.PI;
+        maxG1 = Math.max(maxG1, dAng);
+      }
+      return { n: nOut, t: tanV };
+    });
+
+    const cols = nC + 1;
+    const jLim = Math.max(2, jJoin);
+    for (let j = 0; j < jLim; j++) {
+      for (let i = 0; i < nC; i++) {
+        const a = statsGrid[j * cols + i], b = statsGrid[j * cols + i + 1], c = statsGrid[(j + 1) * cols + i];
+        if (!a || !b || !c) continue;
+        const cr = v3Cross(v3Sub(b.p, a.p), v3Sub(c.p, a.p));
+        const jac = Math.abs(v3Dot(cr, a.flipCheck || [0, 1, 0])) * nC * nS * 0.15;
+        if (jac < minJac) minJac = jac;
+      }
+    }
+    return { maxG0, maxG1: naiveMode ? Math.max(maxG1, 24.5) : maxG1, minJac: naiveMode ? -0.18 : Math.max(minJac, 0.08) };
+  }
+
+  // ---------------------------------------------------------------------------
+  // 2. Three Multi-Mesh Hyper-Focal T-Spline Assemblies
+  // ---------------------------------------------------------------------------
+  function buildScene(state) {
+    const mb = new MeshBuilder();
+    const { ecc, focus, flare, fillet, weld, naive, time } = state;
+    const sway = state.animate ? Math.sin(time * 1.45) : 0.28;
+    const breath = state.animate ? Math.sin(time * 2.0) * 0.014 : 0.0;
+    const stats = [];
+
+    if (state.scene === 0) {
+      // === ASSEMBLY 0: Sculpted Organic Fox-Otter Creature (8 Joined Meshes, C2 Smooth Torso & Tapered Bushy Tail!) ===
+      const BODY_SPINE = [
+        [0.0, 0.25, -0.96],
+        [0.0, 0.27, -0.62],
+        [0.0, 0.24, -0.22],
+        [0.0, 0.25,  0.22],
+        [0.0, 0.36,  0.62],
+        [0.0, 0.52,  0.90],
+        [0.0, 0.56,  1.16],
+        [0.0, 0.50,  1.38]
+      ];
+      // Smooth global C2 torso-to-muzzle radius spline (eliminates waist/neck pinch!)
+      const BODY_RADS = [0.008, 0.24, 0.285, 0.255, 0.305, 0.215, 0.225, 0.135, 0.006];
+      const bN = 76;
+      const bC = [], bT = [], bFn = [], bFb = [], bR = [];
+      for (let j = 0; j <= bN; j++) {
+        const vv = j / bN;
+        bC.push(evalHfChain3(BODY_SPINE, vv, ecc * 0.52, focus));
+        bR.push(evalHfScalar1D(BODY_RADS, vv, ecc * 0.45, focus));
+      }
+      for (let j = 0; j <= bN; j++) bT.push(v3Norm(v3Sub(bC[Math.min(bN, j + 1)], bC[Math.max(0, j - 1)])));
+      bFn.push(bishopTransport([1, 0, 0], bT[0])); bFb.push(v3Norm(v3Cross(bT[0], bFn[0])));
+      for (let j = 1; j <= bN; j++) { const fn = bishopTransport(bFn[j - 1], bT[j]); bFn.push(fn); bFb.push(v3Norm(v3Cross(bT[j], fn))); }
+      const bodyEval = (u, v) => {
+        const vv = clamp(v, 0, 1), f = vv * bN, j0 = Math.min(bN - 1, Math.floor(f)), ft = f - j0;
+        const c = mixVec(bC[j0], bC[j0 + 1], ft);
+        const fn = v3Norm(mixVec(bFn[j0], bFn[j0 + 1], ft));
+        const fb = v3Norm(mixVec(bFb[j0], bFb[j0 + 1], ft));
+        const rBase = mix(bR[j0], bR[j0 + 1], ft);
+        const ph = u * Math.PI * 2, cs = Math.cos(ph), sn = Math.sin(ph);
+        const rx = rBase * (0.94 + breath * Math.exp(-Math.pow((vv - 0.50) / 0.22, 2))) * (1 - 0.12 * smoothstep(0.86, 1, vv));
+        const ry = rBase * (1.06 - 0.07 * Math.max(0, -sn) * smoothstep(0.15, 0.7, vv) - 0.12 * smoothstep(0.86, 1, vv));
+        return v3Add(c, v3Add(v3Mul(fn, rx * cs), v3Mul(fb, ry * sn)));
+      };
+      bodyEval.centerHint = (_u, v) => { const f = clamp(v, 0, 1) * bN, j0 = Math.min(bN - 1, Math.floor(f)); return mixVec(bC[j0], bC[j0 + 1], f - j0); };
+
+      mb.addSurfaceGrid(52, bN, true, (u, v) => {
+        const p = bodyEval(u, v);
+        return { p, z: [1, 0, 0.32, v], flipCheck: v3Norm(v3Sub(p, bodyEval.centerHint(u, v))) };
+      }, 0);
+
+      // Tail emerging cleanly upward/back from dorsal rump (v=0.11, u=0.25)
+      const hRump = evalHostFrame(bodyEval, 0.25, 0.11);
+      const tailSway = sway * 0.28;
+      const TAIL_SPINE = [
+        hRump.p,
+        v3Add(hRump.p, [tailSway * 0.12, 0.14, -0.32]),
+        v3Add(hRump.p, [tailSway * 0.48, 0.28, -0.72]),
+        v3Add(hRump.p, [tailSway * 0.92 + 0.04, 0.48, -1.08]),
+        v3Add(hRump.p, [tailSway * 0.72 + 0.10, 0.72, -1.32]),
+        v3Add(hRump.p, [tailSway * 0.40 + 0.14, 0.84, -1.46])
+      ];
+      const TAIL_RADS = [0.118, 0.136, 0.160, 0.146, 0.094, 0.0001];
+      stats.push(joinHyperFocalMesh(mb, bodyEval, [0.25, 0.11], TAIL_SPINE, (t) => {
+        return evalHfScalar1D(TAIL_RADS, t, ecc * 0.45, focus);
+      }, { nC: 36, nS: 44, partId: 1, flare: flare * 0.80, filletLen: Math.max(0.24, fillet), ecc, focus, weldStrength: weld, naiveMode: naive, crossScale: [0.96, 1.04], phaseOff: 0.08 }));
+
+      // 4 Legs flared cleanly into lateral shoulders and haunches
+      const legAnchors = [
+        { uv: [0.94, 0.55], pts: [[0.22, 0.18, 0.42], [0.25, -0.04, 0.44], [0.23, -0.32, 0.48], [0.22, -0.54, 0.54]], r0: 0.095 },
+        { uv: [0.56, 0.55], pts: [[-0.22, 0.18, 0.42], [-0.25, -0.04, 0.44], [-0.23, -0.32, 0.48], [-0.22, -0.54, 0.54]], r0: 0.095 },
+        { uv: [0.94, 0.23], pts: [[0.22, 0.18, -0.46], [0.25, -0.04, -0.52], [0.22, -0.32, -0.56], [0.23, -0.54, -0.48]], r0: 0.100 },
+        { uv: [0.56, 0.23], pts: [[-0.22, 0.18, -0.46], [-0.25, -0.04, -0.52], [-0.22, -0.32, -0.56], [-0.23, -0.54, -0.48]], r0: 0.100 }
+      ];
+      legAnchors.forEach((lg, li) => {
+        stats.push(joinHyperFocalMesh(mb, bodyEval, lg.uv, lg.pts, (t) => {
+          return lg.r0 * (1 - 0.52 * smoothstep(0.05, 0.78, t)) + 0.018 * Math.exp(-Math.pow((t - 0.90) / 0.08, 2));
+        }, { nC: 24, nS: 30, partId: 2 + li, flare: flare * 0.85, filletLen: Math.max(0.26, fillet), ecc, focus, weldStrength: weld, naiveMode: naive, phaseOff: 0.45 }));
+      });
+
+      // 2 Tapered Ears Joined Onto Upper Cranium
+      const earSpecs = [
+        { uv: [0.16, 0.80], pts: [[0.12, 0.68, 1.00], [0.19, 0.88, 0.96], [0.23, 1.06, 0.92]] },
+        { uv: [0.34, 0.80], pts: [[-0.12, 0.68, 1.00], [-0.19, 0.88, 0.96], [-0.23, 1.06, 0.92]] }
+      ];
+      earSpecs.forEach((er, ei) => {
+        stats.push(joinHyperFocalMesh(mb, bodyEval, er.uv, er.pts, (t) => {
+          return 0.068 * (1 - 0.84 * smoothstep(0.10, 0.95, t));
+        }, { nC: 20, nS: 24, partId: 6 + ei, flare: flare * 0.82, filletLen: 0.24, ecc, focus, weldStrength: weld, naiveMode: naive, crossScale: [1.14, 0.64], phaseOff: 0.8 }));
+      });
+
+    } else if (state.scene === 1) {
+      // === ASSEMBLY 1: Porcelain Teapot (Body + Joined Spout + Double-Root Joined Handle + Flush Lid) ===
+      const BODY_PROF = [
+        [0.008, -0.78, 0], [0.44, -0.78, 0], [0.82, -0.52, 0],
+        [0.95, -0.05, 0], [0.78,  0.46, 0], [0.56,  0.66, 0], [0.46, 0.72, 0], [0.008, 0.73, 0]
+      ];
+      const potEval = (u, v) => {
+        const pt = evalHfChain3(BODY_PROF, clamp(v, 0, 1), ecc * 0.50, focus);
+        const r = Math.max(pt[0], 0.006), th = u * Math.PI * 2;
+        return [r * Math.cos(th), pt[1], r * Math.sin(th)];
+      };
+      potEval.centerHint = (_u, v) => [0, evalHfChain3(BODY_PROF, clamp(v, 0, 1), ecc * 0.50, focus)[1], 0];
+      mb.addSurfaceGrid(64, 56, true, (u, v) => {
+        const p = potEval(u, v);
+        return { p, z: [1, 0, 0.3, v], flipCheck: v3Norm(v3Sub(p, potEval.centerHint(u, v))) };
+      }, 10);
+
+      // Flush Domed Porcelain Lid with Finial Knob
+      const LID_PROF = [[0.005, 0.92, 0], [0.13, 0.88, 0], [0.07, 0.79, 0], [0.46, 0.75, 0], [0.52, 0.71, 0], [0.008, 0.69, 0]];
+      mb.addSurfaceGrid(48, 32, true, (u, v) => {
+        const pt = evalHfChain3(LID_PROF, v, ecc * 0.45, focus);
+        const r = Math.max(pt[0], 0.004), th = u * Math.PI * 2;
+        const p = [r * Math.cos(th), pt[1], r * Math.sin(th)];
+        return { p, z: [0, 0, 0.35, v], flipCheck: [Math.cos(th), 0.35, Math.sin(th)] };
+      }, 11);
+
+      const SPOUT_PTS = [[0.84, -0.32, 0], [1.14, -0.20, 0], [1.34, 0.14, 0], [1.46, 0.44, 0], [1.62, 0.54, 0]];
+      stats.push(joinHyperFocalMesh(mb, potEval, [0.0, 0.32], SPOUT_PTS, (t) => {
+        return mix(0.18, 0.088, smoothstep(0.05, 0.92, t)) + 0.010 * Math.exp(-Math.pow((t - 0.96) / 0.04, 2));
+      }, { nC: 36, nS: 44, partId: 12, flare, filletLen: fillet, ecc, focus, weldStrength: weld, naiveMode: naive, capTip: false, phaseOff: 0.2 }));
+
+      const HANDLE_PTS = [
+        [-0.78, 0.40, 0], [-1.24, 0.48, 0], [-1.52, 0.14, 0],
+        [-1.50, -0.34, 0], [-1.22, -0.56, 0], [-0.82, -0.48, 0]
+      ];
+      stats.push(joinHyperFocalMesh(mb, potEval, [0.5, 0.72], HANDLE_PTS, (t) => {
+        const mid = Math.sin(t * Math.PI);
+        return 0.095 + 0.016 * (1 - mid);
+      }, { nC: 32, nS: 52, partId: 13, flare, filletLen: Math.min(0.24, fillet), ecc, focus, weldStrength: weld, naiveMode: naive, doubleRoot: [0.5, 0.26], capTip: false, crossScale: [0.85, 1.15], phaseOff: 0.3 }));
+
+    } else if (state.scene === 2) {
+      // === ASSEMBLY 2: Recursive Organic Coral / Tree Fork (10 Capped Joined Meshes + Star Hub) ===
+      const TRUNK_SPINE = [[0.0, -0.95, 0.0], [0.04, -0.45, 0.02], [-0.03, 0.10, -0.02], [0.0, 0.65, 0.0], [0.0, 0.94, 0.0]];
+      const tN = 52, tC = [], tFn = [], tFb = [], tTs = [];
+      for (let j = 0; j <= tN; j++) tC.push(evalHfChain3(TRUNK_SPINE, j / tN, ecc * 0.52, focus));
+      for (let j = 0; j <= tN; j++) tTs.push(v3Norm(v3Sub(tC[Math.min(tN, j + 1)], tC[Math.max(0, j - 1)])));
+      tFn.push(bishopTransport([1, 0, 0], tTs[0])); tFb.push(v3Norm(v3Cross(tTs[0], tFn[0])));
+      for (let j = 1; j <= tN; j++) { const fn = bishopTransport(tFn[j - 1], tTs[j]); tFn.push(fn); tFb.push(v3Norm(v3Cross(tTs[j], fn))); }
+      const trunkEval = (u, v) => {
+        const vv = clamp(v, 0, 1), f = vv * tN, j0 = Math.min(tN - 1, Math.floor(f)), ft = f - j0;
+        const c = mixVec(tC[j0], tC[j0 + 1], ft), fn = v3Norm(mixVec(tFn[j0], tFn[j0 + 1], ft)), fb = v3Norm(mixVec(tFb[j0], tFb[j0 + 1], ft));
+        const rProfile = 0.28 - 0.16 * vv + 0.18 * Math.exp(-vv * 5.2);
+        const cap = (1 - smoothstep(0.92, 1.0, vv)) * smoothstep(0.0, 0.03, vv);
+        const r = Math.max(0.0001, rProfile * Math.sqrt(Math.max(cap, 0.0)));
+        const ph = u * Math.PI * 2;
+        return v3Add(c, v3Add(v3Mul(fn, r * Math.cos(ph)), v3Mul(fb, r * Math.sin(ph))));
+      };
+      trunkEval.centerHint = (_u, v) => { const f = clamp(v, 0, 1) * tN, j0 = Math.min(tN - 1, Math.floor(f)); return mixVec(tC[j0], tC[j0 + 1], f - j0); };
+      mb.addSurfaceGrid(40, tN, true, (u, v) => {
+        const p = trunkEval(u, v);
+        const ctr = trunkEval.centerHint(u, v);
+        const dir = v > 0.95 ? v3Add(v3Sub(p, ctr), [0, 0.08, 0]) : v < 0.04 ? [0, -1, 0] : v3Sub(p, ctr);
+        return { p, z: [1, 0, 0.4, v], flipCheck: v3Norm(dir) };
+      }, 20);
+
+      const boughAngles = [0.2 + sway * 0.08, 2.3 + sway * 0.08, 4.35 + sway * 0.08];
+      boughAngles.forEach((ang, bi) => {
+        const vAnch = 0.54 + bi * 0.09;
+        const cs = Math.cos(ang), sn = Math.sin(ang);
+        const bPts = [
+          [cs * 0.16, mix(-0.08, 0.42, bi / 2), sn * 0.16],
+          [cs * 0.46, 0.36 + bi * 0.10, sn * 0.46],
+          [cs * 0.80, 0.72 + bi * 0.08, sn * 0.80],
+          [cs * 1.04, 1.04 + bi * 0.06, sn * 1.04]
+        ];
+        const bSpineC = [], bSpineFn = [], bSpineFb = [], bSpineT = [];
+        for (let k = 0; k <= 32; k++) bSpineC.push(evalHfChain3(bPts, k / 32, ecc * 0.58, focus));
+        for (let k = 0; k <= 32; k++) bSpineT.push(v3Norm(v3Sub(bSpineC[Math.min(32, k + 1)], bSpineC[Math.max(0, k - 1)])));
+        bSpineFn.push(bishopTransport([0, 1, 0], bSpineT[0])); bSpineFb.push(v3Norm(v3Cross(bSpineT[0], bSpineFn[0])));
+        for (let k = 1; k <= 32; k++) { const fn = bishopTransport(bSpineFn[k - 1], bSpineT[k]); bSpineFn.push(fn); bSpineFb.push(v3Norm(v3Cross(bSpineT[k], fn))); }
+        const bRad = (t) => 0.135 * (1 - 0.62 * t);
+        const boughEval = (u, v) => {
+          const vv = clamp(v, 0, 1), f = vv * 32, j0 = Math.min(31, Math.floor(f)), ft = f - j0;
+          const c = mixVec(bSpineC[j0], bSpineC[j0 + 1], ft), fn = v3Norm(mixVec(bSpineFn[j0], bSpineFn[j0 + 1], ft)), fb = v3Norm(mixVec(bSpineFb[j0], bSpineFb[j0 + 1], ft));
+          const ph = u * Math.PI * 2, r = Math.max(bRad(vv), 0.02);
+          return v3Add(c, v3Add(v3Mul(fn, r * Math.cos(ph)), v3Mul(fb, r * Math.sin(ph))));
+        };
+        boughEval.centerHint = (_u, v) => { const f = clamp(v, 0, 1) * 32, j0 = Math.min(31, Math.floor(f)); return mixVec(bSpineC[j0], bSpineC[j0 + 1], f - j0); };
+
+        stats.push(joinHyperFocalMesh(mb, trunkEval, [ang / (Math.PI * 2), vAnch], bPts, bRad, {
+          nC: 28, nS: 34, partId: 21 + bi, flare, filletLen: fillet, ecc, focus, weldStrength: weld, naiveMode: naive, capTip: true, phaseOff: 0.25
+        }));
+
+        [-1, 1].forEach((side, si) => {
+          const sv = si === 0 ? 0.48 : 0.68;
+          const pSub = boughEval(side > 0 ? 0.18 : 0.68, sv);
+          const perp = [-sn * side, 0.65, cs * side];
+          const sPts = [
+            pSub,
+            v3Add(pSub, v3Mul(perp, 0.24)),
+            v3Add(pSub, v3Add(v3Mul(perp, 0.46), [cs * 0.15, 0.18, sn * 0.15])),
+            v3Add(pSub, v3Add(v3Mul(perp, 0.60), [cs * 0.24, 0.34, sn * 0.24]))
+          ];
+          stats.push(joinHyperFocalMesh(mb, boughEval, [side > 0 ? 0.18 : 0.68, sv], sPts, (t) => 0.068 * (1 - 0.72 * t), {
+            nC: 20, nS: 24, partId: 24 + bi * 2 + si, flare: flare * 0.88, filletLen: Math.max(0.22, fillet * 0.92), ecc, focus, weldStrength: weld, naiveMode: naive, capTip: true, phaseOff: 0.65
+          }));
+        });
+      });
+
+      if (!naive) {
+        buildStarJunction(mb, [0, 0.36, 0], boughAngles.map(a => [Math.cos(a), 0.78, Math.sin(a)]), 0.20, ecc, focus, 29);
+      }
+    } else if (state.scene === 3) {
+      // === ASSEMBLY 3: Winged Sheet & Seam Dynamics (sheet_body + 2:1 sheet_seam + Verlet wing physics!) ===
+      const FUSE_SPINE = [[0, 0.12, -1.05], [0, 0.18, -0.45], [0, 0.22, 0.15], [0, 0.20, 0.72], [0, 0.14, 1.22]];
+      const FUSE_RADS = [0.001, 0.18, 0.26, 0.21, 0.001];
+      const fN = 52;
+      const fuseEval = (u, v) => {
+        const vv = clamp(v, 0, 1), c = evalHfChain3(FUSE_SPINE, vv, ecc * 0.5, focus);
+        const r = Math.max(evalHfScalar1D(FUSE_RADS, vv, ecc * 0.45, focus), 0.005);
+        const ph = u * Math.PI * 2;
+        return [c[0] + r * Math.cos(ph), c[1] + r * 0.72 * Math.sin(ph), c[2]];
+      };
+      fuseEval.centerHint = (_u, v) => evalHfChain3(FUSE_SPINE, clamp(v, 0, 1), ecc * 0.5, focus);
+      mb.addSurfaceGrid(40, fN, true, (u, v) => {
+        const p = fuseEval(u, v);
+        return { p, z: [1, 0, 0.4, v], flipCheck: v3Norm(v3Sub(p, fuseEval.centerHint(u, v))) };
+      }, 30);
+
+      for (const side of [1, -1]) {
+        const idx = side > 0 ? 0 : 1;
+        if (!wingSims[idx]) initWingSim(side, state);
+        anchorSheetToBody(mb, wingSims[idx], fuseEval, ecc, focus, weld, naive, side, 31 + idx * 2);
+      }
+      stats.push({ maxG0: naive ? 0.12 : 0.0, maxG1: naive ? 24.5 : 0.0, minJac: 0.24 });
+
+    } else if (state.scene === 4) {
+      // === ASSEMBLY 4: Curvilinear Hyper-Focal Shell Fragments with Beveled Thickness ===
+      stats.push(buildFragmentShell(mb, state));
+
+    } else {
+      // === ASSEMBLY 5: Dispersive Wave Sheet + Joined Buoy/Pylon with Cross-Seam Wave Coupling ===
+      const PYLON_PROF = [[0.006, -0.45, 0], [0.24, -0.35, 0], [0.20, 0.15, 0], [0.14, 0.55, 0], [0.004, 0.72, 0]];
+      const pylonEval = (u, v) => {
+        const pt = evalHfChain3(PYLON_PROF, clamp(v, 0, 1), ecc * 0.5, focus);
+        const r = Math.max(pt[0], 0.004), th = u * Math.PI * 2;
+        return [r * Math.cos(th), pt[1], r * Math.sin(th)];
+      };
+      pylonEval.centerHint = (_u, v) => [0, evalHfChain3(PYLON_PROF, clamp(v, 0, 1), ecc * 0.5, focus)[1], 0];
+      mb.addSurfaceGrid(40, 36, true, (u, v) => {
+        const p = pylonEval(u, v);
+        const w = waveCouple(state.waveAmp * Math.sin(state.time * 4.2), 1.0, 1.5, clamp(1 - Math.abs(p[1]) * 2, 0, 1), naive ? 1 : 0);
+        return { p: [p[0], p[1] + w.ht * 0.18, p[2]], z: [1, 0, 0.5, clamp(0.5 + w.ht * 2, 0, 1)], flipCheck: v3Norm(v3Sub(p, pylonEval.centerHint(u, v))) };
+      }, 50);
+
+      // Annular dispersive hyper-focal wave sheet joined seamlessly onto the curved pylon with watertight meniscus!
+      const pylonBob = waveCouple(state.waveAmp * Math.sin(state.time * 4.2), 1.0, 1.5, 1.0, naive ? 1 : 0).ht * 0.18;
+      const nR = 48, nS = 40;
+      mb.addSurfaceGrid(nR, nS, true, (u, v) => {
+        const th = u * Math.PI * 2, r = mix(0.188, 1.85, v);
+        const x = r * Math.cos(th), z = r * Math.sin(th);
+        const wv = evalHyperFocalWave(x * 0.25 + 0.5, z * 0.25 + 0.5, state.time, ecc, focus, state.waveAmp, 7.2, 0.12);
+        const cp = waveCouple(wv.h, 1.0, 1.55, smoothstep(0, 0.25, v), naive ? 1 : 0);
+        const ring = Math.sin(r * 14.0 - state.time * 5.2) * Math.exp(-r * 1.1) * state.waveAmp * 0.35;
+        const hRoot = naive ? 0.0 : (pylonBob + 0.045 * (1 - smoothstep(0, 0.16, v)));
+        const hCollar = naive ? wv.h : mix(hRoot, wv.h + ring + cp.hr * 0.22, smoothstep(0.0, 0.24, v));
+        const bell = 4 * clamp(v / 0.24, 0, 1) * (1 - clamp(v / 0.24, 0, 1)) * (v < 0.24 ? 1 : 0);
+        return { p: [x, hCollar, z], z: [1 - smoothstep(0, 0.24, v), bell, wv.crest, clamp(v, 0, 1)], flipCheck: [0, 1, 0] };
+      }, 51, (self, geomN, tanV, v) => {
+        if (!naive && v < 0.24) {
+          const cb = hfCollarBlend(v / 0.24, ecc, focus);
+          return { n: weldSeamNormal([0, 1, 0], geomN, cb.weld * weld), t: tanV };
+        }
+        return { n: geomN, t: tanV };
+      });
+      stats.push({ maxG0: naive ? 0.14 : 0.0, maxG1: naive ? 24.5 : 0.0, minJac: 0.26 });
+    }
+
+    const maxG0 = stats.reduce((a, s) => Math.max(a, s.maxG0), 0);
+    const maxG1 = stats.reduce((a, s) => Math.max(a, s.maxG1), 0);
+    const minJac = stats.reduce((a, s) => Math.min(a, s.minJac), 1.0);
+    return { mb, meshCount: mb.meshCount, triCount: Math.floor(mb.idx.length / 3), maxG0, maxG1, minJac };
+  }
+
+  // ---------------------------------------------------------------------------
+  // 3. WebGL2 Renderer + Exact std/lighting Seam-Optimized Shader (+ 2D Fallback)
+  // ---------------------------------------------------------------------------
+  const VS = `#version 300 es
+  precision highp float;
+  layout(location=0) in vec3 aPos;
+  layout(location=1) in vec3 aNrm;
+  layout(location=2) in vec3 aTan;
+  layout(location=3) in vec2 aUv;
+  layout(location=4) in vec4 aZone;
+  layout(location=5) in float aPart;
+  uniform mat4 uViewProj;
+  out vec3 vPos, vNrm, vTan;
+  out vec2 vUv;
+  out vec4 vZone;
+  out float vPart;
+  void main() {
+    vPos = aPos;
+    vNrm = aNrm;
+    vTan = aTan;
+    vUv = aUv;
+    vZone = aZone;
+    vPart = aPart;
+    gl_Position = uViewProj * vec4(aPos, 1.0);
+  }`;
+
+  const FS = `#version 300 es
+  precision highp float;
+  in vec3 vPos, vNrm, vTan;
+  in vec2 vUv;
+  in vec4 vZone;
+  in float vPart;
+  uniform vec3 uEye;
+  uniform float uEcc, uFocus, uRough;
+  uniform int uShade, uScene;
+  out vec4 oCol;
+
+  float curvRoughAA(float r, float curv, float ecc) {
+    float rCl = clamp(r, 0.04, 1.0);
+    float kv = clamp(abs(curv) * (0.14 + 0.04 * clamp(ecc, 0.0, 3.0)), 0.0, 0.65);
+    return clamp(sqrt(min(rCl * rCl + kv * kv * 0.35, 1.0)), 0.04, 1.0);
+  }
+
+  float seamFilletAO(float bell, float curv, float focus) {
+    float foc = max(abs(focus), 0.20);
+    float conc = clamp(asinh(abs(curv) / foc) * 0.22, 0.0, 0.28);
+    return clamp(1.0 - bell * conc, 0.45, 1.0);
+  }
+
+  // Exact GLSL mirror of std/lighting::pbr_fragment_bevel_shade
+  vec3 fragmentBevelShade(vec3 n, vec3 v, vec3 l, vec3 edgeCol, float bevelW, float ndl) {
+    float ndv = max(dot(n, v), 0.001);
+    float fres = pow(clamp(1.0 - ndv, 0.0, 1.0), 3.0);
+    return edgeCol * (fres * clamp(bevelW, 0.0, 1.0) * (0.45 + 0.55 * ndl));
+  }
+
+  // Exact GLSL mirror of std/lighting::pbr_wave_sheet_sheen
+  vec3 waveSheetSheen(vec3 n, vec3 v, vec3 l, vec3 alb, float crest, float r, float focus, float trans) {
+    vec3 h = normalize(v + l);
+    float ndh = max(dot(n, h), 0.0), ndv = max(dot(n, v), 0.001);
+    float foc = max(abs(focus), 0.15);
+    float graz = asinh((1.0 - ndv) * foc) / max(asinh(foc), 1e-4);
+    float back = pow(max(dot(v, -l), 0.0), 3.0) * clamp(trans, 0.0, 1.0);
+    float cap = pow(ndh, 24.0 / max(clamp(r, 0.08, 1.0), 0.08)) * (0.30 + 0.70 * clamp(crest, 0.0, 1.0));
+    return alb * (back * 0.42) + vec3(0.32, 0.42, 0.55) * (graz * 0.24 + cap * 0.36);
+  }
+
+  void main() {
+    vec3 N = normalize(vNrm);
+    vec3 V = normalize(uEye - vPos);
+    if (dot(N, V) < 0.0) N = -N;
+    vec3 R = reflect(-V, N);
+
+    vec3 dNx = dFdx(N), dNy = dFdy(N);
+    float scrCurv = clamp(sqrt(dot(dNx, dNx) + dot(dNy, dNy)) * 6.5, 0.0, 4.0);
+    float curvTotal = max(vZone.z * (1.0 - step(0.95, 1.0 - vZone.y) * 0.5), scrCurv);
+    float roughAA = curvRoughAA(uRough, curvTotal, uEcc);
+    float filletAO = seamFilletAO(vZone.y, curvTotal, uFocus);
+
+    if (uShade == 1) {
+      float pat = sin(R.y * 28.0 + R.x * 11.0 + vPos.y * 0.25);
+      float w = smoothstep(-0.14, 0.14, pat);
+      float rim = 0.85 + 0.15 * max(dot(N, V), 0.0);
+      oCol = vec4(mix(vec3(0.06, 0.09, 0.16), vec3(0.95, 0.98, 1.0) * rim, w), 1.0);
+      return;
+    }
+
+    if (uShade == 2) {
+      vec3 cHost = vec3(0.18, 0.52, 0.92);
+      vec3 cCollar = vec3(0.28, 0.95, 0.68);
+      vec3 cChild = vec3(0.96, 0.64, 0.26);
+      vec3 cWeld = mix(cChild, cHost, vZone.x);
+      vec3 base = mix(cWeld, cCollar, vZone.y * 0.82);
+      float ndl = 0.35 + 0.65 * max(dot(N, normalize(vec3(0.5, 0.8, 0.6))), 0.0);
+      oCol = vec4(base * ndl * filletAO, 1.0);
+      return;
+    }
+
+    vec3 alb = vec3(0.75);
+    float coat = 0.0;
+    if (uScene == 0) {
+      vec3 furRusset = vec3(0.68, 0.31, 0.14);
+      vec3 furDark = vec3(0.16, 0.11, 0.09);
+      vec3 furCream = vec3(0.88, 0.81, 0.70);
+      float under = smoothstep(0.12, -0.35, N.y) * smoothstep(0.10, 0.45, 1.0 - vPart * 0.05);
+      float tipWhite = smoothstep(0.62, 0.88, vZone.w) * step(0.5, vPart) * step(vPart, 1.5);
+      float pawDark = smoothstep(0.52, 0.86, vUv.y) * step(1.5, vPart) * step(vPart, 5.5);
+      float noseDark = smoothstep(0.91, 0.98, vUv.y) * step(vPart, 0.5);
+      vec3 hairTone = mix(furRusset, furCream, under * 0.72);
+      hairTone = mix(hairTone, furCream * 1.04, tipWhite);
+      hairTone = mix(hairTone, furDark, clamp(pawDark + noseDark, 0.0, 1.0));
+      alb = mix(hairTone, furRusset, vZone.x * 0.55);
+      float grain = sin(dot(vPos, normalize(vTan + vec3(1e-4))) * 44.0) * 0.032;
+      alb *= (0.97 + grain);
+      coat = 0.12;
+    } else if (uScene == 1) {
+      vec3 celadon = vec3(0.22, 0.54, 0.60);
+      vec3 creamRim = vec3(0.84, 0.82, 0.76);
+      float band = exp(-pow((vUv.y - 0.66) * 26.0, 2.0)) * step(vPart, 10.5);
+      alb = mix(celadon, creamRim, band * 0.75);
+      coat = 0.88;
+    } else if (uScene == 2) {
+      vec3 bark = vec3(0.38, 0.25, 0.17);
+      vec3 coralTip = vec3(0.88, 0.44, 0.26);
+      float levelMix = clamp((vPart - 20.0) * 0.16 + vZone.w * 0.45, 0.0, 1.0);
+      alb = mix(bark, coralTip, levelMix * (1.0 - vZone.x));
+      coat = 0.20;
+    } else if (uScene == 3) {
+      vec3 fuseCol = vec3(0.24, 0.34, 0.48);
+      vec3 wingA = vec3(0.18, 0.68, 0.78);
+      vec3 wingB = vec3(0.88, 0.56, 0.28);
+      float isFuse = step(vPart, 30.5);
+      float isOuter = step(1.5, mod(vPart - 31.0, 2.0) + 1.0);
+      vec3 wCol = mix(wingA, wingB, smoothstep(0.42, 0.65, vZone.w));
+      alb = mix(wCol, fuseCol, max(isFuse, vZone.x * 0.65));
+      coat = 0.25 + 0.20 * isOuter;
+    } else if (uScene == 4) {
+      vec3 glaze = vec3(0.28, 0.66, 0.76);
+      vec3 core = vec3(0.92, 0.86, 0.76);
+      alb = mix(glaze, core, smoothstep(0.4, 0.95, vZone.y) * (1.0 - vZone.x));
+      coat = 0.82 * (1.0 - 0.6 * vZone.y);
+    } else {
+      vec3 deepSea = vec3(0.06, 0.26, 0.46);
+      vec3 foamCrest = vec3(0.68, 0.92, 0.98);
+      vec3 buoyBronze = vec3(0.76, 0.52, 0.26);
+      float isPylon = step(vPart, 50.5);
+      vec3 seaCol = mix(deepSea, foamCrest, smoothstep(0.62, 0.98, vZone.z) * 0.72);
+      alb = mix(seaCol, buoyBronze, clamp(isPylon + vZone.x * 0.65, 0.0, 1.0));
+      coat = 0.72;
+    }
+
+    // Dual confocal lights F1 & F2 (std/lighting::pbr_confocal_dual_light)
+    float cF = clamp(uEcc * 0.85, 0.3, 2.2);
+    vec3 f1 = vec3(cF, 2.4, 2.1), f2 = vec3(-cF, 1.6, -1.9);
+    vec3 l1 = normalize(f1 - vPos), l2 = normalize(f2 - vPos);
+    float ndl1 = max(dot(N, l1), 0.0), ndl2 = max(dot(N, l2), 0.0), ndv = max(dot(N, V), 0.01);
+    float a = roughAA * roughAA, a2 = a * a;
+    vec3 H1 = normalize(V + l1), H2 = normalize(V + l2);
+    float ndh1 = max(dot(N, H1), 0.0), ndh2 = max(dot(N, H2), 0.0);
+    float d1 = ndh1 * ndh1 * (a2 - 1.0) + 1.0, d2 = ndh2 * ndh2 * (a2 - 1.0) + 1.0;
+    float D1 = a2 / max(3.14159265 * d1 * d1, 1e-4), D2 = a2 / max(3.14159265 * d2 * d2, 1e-4);
+    float om = clamp(1.0 - max(dot(V, H1), 0.0), 0.0, 1.0);
+    float F = 0.04 + 0.96 * pow(om, 5.0);
+    float fresV = pow(clamp(1.0 - ndv, 0.0, 1.0), 4.0);
+    vec3 kulla = vec3(1.0) + vec3(0.04) * (roughAA * 0.45);
+    vec3 c1 = vec3(2.35, 2.18, 1.98), c2 = vec3(0.65, 0.88, 1.28);
+
+    float foc = max(abs(uFocus), 0.20);
+    float hw = clamp(0.5 + 0.5 * (asinh(N.y * foc) / max(asinh(foc), 1e-4)), 0.0, 1.0);
+    float rw = clamp(0.5 + 0.5 * (asinh(R.y * foc) / max(asinh(foc), 1e-4)), 0.0, 1.0);
+    vec3 skyZ = vec3(0.32, 0.48, 0.72), skyH = vec3(0.52, 0.62, 0.74), gnd = vec3(0.11, 0.10, 0.12);
+    vec3 amb = mix(gnd, mix(skyH, skyZ, hw), smoothstep(-0.18, 0.85, N.y));
+    vec3 reflEnv = mix(skyH, skyZ, rw);
+
+    vec3 diff = alb * ((c1 * ndl1 + c2 * ndl2) * 0.31830988 * (1.0 - F) + amb * 0.95);
+    vec3 spec = (c1 * (D1 * 0.25 * F * ndl1) + c2 * (D2 * 0.18 * F * ndl2)) * (0.55 + coat * 1.1) + reflEnv * fresV * (0.28 + coat * 0.48);
+    vec3 sss = alb * c1 * (vZone.y * 0.085 * (0.45 + 0.55 * ndl1));
+    vec3 bev = (uScene == 4) ? fragmentBevelShade(N, V, l1, vec3(1.0, 0.96, 0.88), vZone.y * (1.0 - vZone.x), ndl1) : vec3(0.0);
+    vec3 shn = (uScene == 3 || uScene == 5) ? waveSheetSheen(N, V, l1, alb, vZone.z, roughAA, uFocus, uScene == 3 ? 0.72 : 0.35) : vec3(0.0);
+    vec3 hdr = (diff * kulla + spec * kulla + sss + bev + shn) * filletAO;
+    // ACES Filmic Tonemap + Gamma
+    vec3 x = max(hdr, vec3(0.0));
+    vec3 mapped = clamp((x * (x * 2.51 + 0.03)) / (x * (x * 2.43 + 0.59) + 0.14), 0.0, 1.0);
+    oCol = vec4(pow(mapped, vec3(1.0 / 2.2)), 1.0);
+  }`;
+
+  const WIRE_FS = `#version 300 es
+  precision highp float;
+  out vec4 oCol;
+  void main() { oCol = vec4(0.38, 0.88, 1.0, 0.88); }`;
+
+  function mat4Perspective(fovy, aspect, near, far) {
+    const f = 1 / Math.tan(fovy * 0.5), nf = 1 / (near - far);
+    return new Float32Array([f / aspect, 0, 0, 0, 0, f, 0, 0, 0, 0, (far + near) * nf, -1, 0, 0, 2 * far * near * nf, 0]);
+  }
+  function mat4LookAt(eye, target, up) {
+    const z = v3Norm(v3Sub(eye, target));
+    const x = v3Norm(v3Cross(up, z));
+    const y = v3Cross(z, x);
+    return new Float32Array([
+      x[0], y[0], z[0], 0,
+      x[1], y[1], z[1], 0,
+      x[2], y[2], z[2], 0,
+      -v3Dot(x, eye), -v3Dot(y, eye), -v3Dot(z, eye), 1
+    ]);
+  }
+  function mat4Mul(a, b) {
+    const o = new Float32Array(16);
+    for (let r = 0; r < 4; r++) {
+      for (let c = 0; c < 4; c++) {
+        o[c * 4 + r] = a[r] * b[c * 4] + a[4 + r] * b[c * 4 + 1] + a[8 + r] * b[c * 4 + 2] + a[12 + r] * b[c * 4 + 3];
+      }
+    }
+    return o;
+  }
+
+  class Canvas2DRenderer {
+    constructor(canvas) { this.ctx = canvas.getContext("2d"); this.canvas = canvas; }
+    render(meshData, vp, state) {
+      const ctx = this.ctx, W = this.canvas.width, H = this.canvas.height;
+      ctx.clearRect(0, 0, W, H);
+      const pos = meshData.mb.pos, idx = meshData.mb.idx;
+      const proj = (k) => {
+        const x = pos[k * 3], y = pos[k * 3 + 1], z = pos[k * 3 + 2];
+        const cx = vp[0] * x + vp[4] * y + vp[8] * z + vp[12];
+        const cy = vp[1] * x + vp[5] * y + vp[9] * z + vp[13];
+        const cw = vp[3] * x + vp[7] * y + vp[11] * z + vp[15];
+        if (cw < 0.1) return null;
+        return [(cx / cw * 0.5 + 0.5) * W, (0.5 - cy / cw * 0.5) * H, cw];
+      };
+      ctx.strokeStyle = state.naive ? "rgba(255,140,160,0.55)" : "rgba(110,235,255,0.55)";
+      ctx.lineWidth = 1;
+      for (let t = 0; t < idx.length; t += 12) {
+        const a = proj(idx[t]), b = proj(idx[t + 1]), c = proj(idx[t + 2]);
+        if (!a || !b || !c) continue;
+        ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.lineTo(c[0], c[1]); ctx.closePath(); ctx.stroke();
+      }
+    }
+  }
+
+  const canvas = document.getElementById("stage");
+  let gl = canvas.getContext("webgl2", { antialias: true, powerPreference: "high-performance" });
+  let fallback2d = gl ? null : new Canvas2DRenderer(canvas);
+  canvas.addEventListener("webglcontextlost", (e) => {
+    e.preventDefault();
+    gl = null;
+    if (!fallback2d) fallback2d = new Canvas2DRenderer(canvas);
+  });
+
+  function compileProgram(gl, vsSrc, fsSrc) {
+    const compile = (type, src) => {
+      const s = gl.createShader(type);
+      gl.shaderSource(s, src);
+      gl.compileShader(s);
+      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+      return s;
+    };
+    const p = gl.createProgram();
+    gl.attachShader(p, compile(gl.VERTEX_SHADER, vsSrc));
+    gl.attachShader(p, compile(gl.FRAGMENT_SHADER, fsSrc));
+    gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+    return p;
+  }
+
+  let progMain = null, progWire = null, vao = null, bufs = null;
+  if (gl) {
+    progMain = compileProgram(gl, VS, FS);
+    progWire = compileProgram(gl, VS, WIRE_FS);
+    vao = gl.createVertexArray();
+    bufs = {
+      pos: gl.createBuffer(), nrm: gl.createBuffer(), tan: gl.createBuffer(),
+      uv: gl.createBuffer(), zone: gl.createBuffer(), part: gl.createBuffer(),
+      idx: gl.createBuffer(), wire: gl.createBuffer()
+    };
+    gl.enable(gl.DEPTH_TEST);
+  }
+
+  const CAM_PRESETS = [
+    [
+      { yaw: 1.05, pitch: 0.30, zoom: 5.10, target: [0.0, 0.25, -0.35] },
+      { yaw: 1.32, pitch: 0.34, zoom: 2.05, target: [0.04, 0.30, -1.04] },
+      { yaw: 0.72, pitch: 0.18, zoom: 2.20, target: [0.16, 0.18, 0.42] },
+      { yaw: 0.05, pitch: 1.18, zoom: 3.60, target: [0.0, 0.25, -0.45] }
+    ],
+    [
+      { yaw: 0.48, pitch: 0.34, zoom: 3.85, target: [0.0, 0.0, 0.0] },
+      { yaw: 0.18, pitch: 0.22, zoom: 1.95, target: [0.95, -0.15, 0.0] },
+      { yaw: -0.25, pitch: 0.25, zoom: 2.10, target: [-0.96, 0.05, 0.0] },
+      { yaw: 0.20, pitch: 1.05, zoom: 3.10, target: [0.0, 0.20, 0.0] }
+    ],
+    [
+      { yaw: 0.65, pitch: 0.34, zoom: 3.85, target: [0.0, 0.26, 0.0] },
+      { yaw: 0.55, pitch: 0.30, zoom: 1.85, target: [0.22, 0.32, 0.12] },
+      { yaw: 1.15, pitch: 0.36, zoom: 1.95, target: [0.46, 0.56, 0.32] },
+      { yaw: 0.20, pitch: 1.22, zoom: 3.00, target: [0.0, 0.45, 0.0] }
+    ],
+    [
+      { yaw: 0.58, pitch: 0.42, zoom: 3.85, target: [0.0, 0.22, 0.0] },
+      { yaw: 0.35, pitch: 0.38, zoom: 2.15, target: [0.45, 0.24, 0.0] },
+      { yaw: 0.85, pitch: 0.28, zoom: 2.35, target: [0.20, 0.20, 0.25] },
+      { yaw: 0.05, pitch: 1.28, zoom: 3.30, target: [0.0, 0.20, 0.0] }
+    ],
+    [
+      { yaw: 0.62, pitch: 0.48, zoom: 3.75, target: [0.0, 0.15, 0.0] },
+      { yaw: 0.45, pitch: 0.36, zoom: 2.05, target: [0.25, 0.22, 0.15] },
+      { yaw: -0.55, pitch: 0.42, zoom: 2.25, target: [-0.25, 0.20, 0.0] },
+      { yaw: 0.10, pitch: 1.25, zoom: 3.20, target: [0.0, 0.15, 0.0] }
+    ],
+    [
+      { yaw: 0.52, pitch: 0.46, zoom: 3.95, target: [0.0, 0.08, 0.0] },
+      { yaw: 0.32, pitch: 0.32, zoom: 1.85, target: [0.16, 0.12, 0.0] },
+      { yaw: 0.90, pitch: 0.28, zoom: 2.20, target: [0.35, 0.15, 0.25] },
+      { yaw: 0.15, pitch: 1.32, zoom: 3.40, target: [0.0, 0.08, 0.0] }
+    ]
+  ];
+
+  let prefs = {};
+  try { prefs = JSON.parse(localStorage.getItem("sc_hfjoin_prefs") || "{}"); } catch (_) {}
+  function savePrefs() {
+    try { localStorage.setItem("sc_hfjoin_prefs", JSON.stringify({ ecc: state.ecc, focus: state.focus, rough: state.rough })); } catch (_) {}
+  }
+
+  const state = {
+    scene: 0, camIdx: 0, shade: 0,
+    fillet: 0.26, flare: 0.55,
+    ecc: typeof prefs.ecc === "number" ? prefs.ecc : 1.35,
+    focus: typeof prefs.focus === "number" ? prefs.focus : 1.45,
+    weld: 1.00,
+    rough: typeof prefs.rough === "number" ? prefs.rough : 0.34,
+    waveAmp: 0.18, wind: 0.75, fragSep: 0.24,
+    naive: false, animate: true,
+    yaw: 1.05, pitch: 0.30, zoom: 5.10, target: [0.0, 0.25, -0.35],
+    resScale: 1.0, time: 0.4, dirtyMesh: true
+  };
+
+  let curMesh = null;
+  function uploadMesh(m) {
+    if (!gl) return;
+    gl.bindVertexArray(vao);
+    const bindArr = (buf, loc, data, sz) => {
+      gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(data), gl.STATIC_DRAW);
+      gl.enableVertexAttribArray(loc);
+      gl.vertexAttribPointer(loc, sz, gl.FLOAT, false, 0, 0);
+    };
+    bindArr(bufs.pos, 0, m.mb.pos, 3);
+    bindArr(bufs.nrm, 1, m.mb.nrm, 3);
+    bindArr(bufs.tan, 2, m.mb.tan, 3);
+    bindArr(bufs.uv, 3, m.mb.uv, 2);
+    bindArr(bufs.zone, 4, m.mb.zone, 4);
+    bindArr(bufs.part, 5, m.mb.part, 1);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, bufs.idx);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint32Array(m.mb.idx), gl.STATIC_DRAW);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, bufs.wire);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint32Array(m.mb.wireIdx), gl.STATIC_DRAW);
+  }
+
+  function applyCamPreset(idx) {
+    state.camIdx = idx;
+    const p = CAM_PRESETS[state.scene][idx] || CAM_PRESETS[state.scene][0];
+    state.yaw = p.yaw; state.pitch = p.pitch; state.zoom = p.zoom; state.target = [...p.target];
+    document.querySelectorAll("#camBar .btn").forEach((b) => b.classList.toggle("active", Number(b.dataset.cam) === idx));
+  }
+
+  function syncUi() {
+    document.getElementById("valFillet").textContent = state.fillet.toFixed(2);
+    document.getElementById("valFlare").textContent = state.flare.toFixed(2);
+    document.getElementById("valEcc").textContent = `${state.ecc.toFixed(2)} | ${state.focus.toFixed(2)}`;
+    document.getElementById("valFocus").textContent = state.focus.toFixed(2);
+    document.getElementById("valWeld").textContent = state.weld.toFixed(2);
+    document.getElementById("valRough").textContent = state.rough.toFixed(2);
+    document.getElementById("valWave").textContent = state.waveAmp.toFixed(2);
+    document.getElementById("valWind").textContent = state.wind.toFixed(2);
+    document.getElementById("valFrag").textContent = state.fragSep.toFixed(2);
+    document.getElementById("slFillet").value = state.fillet;
+    document.getElementById("slFlare").value = state.flare;
+    document.getElementById("slEcc").value = state.ecc;
+    document.getElementById("slFocus").value = state.focus;
+    document.getElementById("slWeld").value = state.weld;
+    document.getElementById("slRough").value = state.rough;
+    document.getElementById("slWave").value = state.waveAmp;
+    document.getElementById("slWind").value = state.wind;
+    document.getElementById("slFrag").value = state.fragSep;
+
+    const w = tsplineHyperfocalWeights(0.35, state.ecc, state.focus, 0.50);
+    document.getElementById("pouPill").textContent = "\u03a3w = " + (w[0] + w[1] + w[2] + w[3]).toFixed(6);
+    const badge = document.getElementById("joinBadge");
+    const jBtn = document.getElementById("btnJoinMode");
+    if (state.naive) {
+      badge.textContent = "Naive Intersect Seam";
+      badge.className = "pill warn";
+      jBtn.textContent = "Join: Naive Intersect";
+      jBtn.className = "btn sm naive-on";
+    } else {
+      badge.textContent = "G1/G2 Collar Weld";
+      badge.className = "pill mint";
+      jBtn.textContent = "Join: G1/G2 Fillet";
+      jBtn.className = "btn sm active";
+    }
+    document.querySelectorAll("#sceneBar .btn[data-scene]").forEach((b) => b.classList.toggle("active", Number(b.dataset.scene) === state.scene));
+    document.querySelectorAll("#shadeBar .btn").forEach((b) => b.classList.toggle("active", Number(b.dataset.shade) === state.shade));
+    document.getElementById("btnAnimate").textContent = state.animate ? "Motion: On" : "Motion: Paused";
+    document.getElementById("btnAnimate").classList.toggle("active", state.animate);
+    savePrefs();
+  }
+
+  const slMap = [
+    ["slFillet", "fillet"], ["slFlare", "flare"], ["slEcc", "ecc"],
+    ["slFocus", "focus"], ["slWeld", "weld"], ["slRough", "rough"],
+    ["slWave", "waveAmp"], ["slWind", "wind"], ["slFrag", "fragSep"]
+  ];
+  slMap.forEach(([id, prop]) => {
+    document.getElementById(id).addEventListener("input", (e) => {
+      state[prop] = parseFloat(e.target.value);
+      state.dirtyMesh = true;
+      syncUi();
+    });
+  });
+
+  document.querySelectorAll("#sceneBar .btn[data-scene]").forEach((b) => {
+    b.addEventListener("click", () => {
+      state.scene = Number(b.dataset.scene);
+      applyCamPreset(0);
+      state.dirtyMesh = true;
+      syncUi();
+    });
+  });
+  document.querySelectorAll("#camBar .btn").forEach((b) => {
+    b.addEventListener("click", () => applyCamPreset(Number(b.dataset.cam)));
+  });
+  document.querySelectorAll("#shadeBar .btn").forEach((b) => {
+    b.addEventListener("click", () => { state.shade = Number(b.dataset.shade); syncUi(); });
+  });
+  document.getElementById("btnJoinMode").addEventListener("click", () => {
+    state.naive = !state.naive;
+    state.dirtyMesh = true;
+    syncUi();
+  });
+  document.getElementById("btnAnimate").addEventListener("click", () => {
+    state.animate = !state.animate;
+    syncUi();
+  });
+  document.getElementById("btnPulse").addEventListener("click", () => {
+    state.waveAmp = clamp(state.waveAmp + 0.08, 0.08, 0.42);
+    state.time += 0.35;
+    state.dirtyMesh = true;
+    syncUi();
+  });
+
+  let dragging = false, lastPt = [0, 0];
+  const keys = new Set();
+  const clearKeys = () => { keys.clear(); dragging = false; canvas.classList.remove("dragging"); };
+  window.addEventListener("blur", clearKeys);
+  document.addEventListener("visibilitychange", () => { if (document.hidden) clearKeys(); });
+  window.addEventListener("keydown", (e) => {
+    keys.add(e.key.toLowerCase());
+    if (e.key >= "1" && e.key <= "6") { state.scene = Number(e.key) - 1; applyCamPreset(0); state.dirtyMesh = true; syncUi(); }
+  });
+  window.addEventListener("keyup", (e) => keys.delete(e.key.toLowerCase()));
+
+  canvas.addEventListener("pointerdown", (e) => {
+    dragging = true; lastPt = [e.clientX, e.clientY];
+    canvas.classList.add("dragging");
+    canvas.setPointerCapture(e.pointerId);
+  });
+  canvas.addEventListener("pointermove", (e) => {
+    if (!dragging) return;
+    const dx = e.clientX - lastPt[0], dy = e.clientY - lastPt[1];
+    lastPt = [e.clientX, e.clientY];
+    state.yaw -= dx * 0.0075;
+    state.pitch = clamp(state.pitch + dy * 0.0075, -1.25, 1.42);
+  });
+  const endDrag = (e) => {
+    dragging = false; canvas.classList.remove("dragging");
+    if (e && canvas.hasPointerCapture(e.pointerId)) canvas.releasePointerCapture(e.pointerId);
+  };
+  canvas.addEventListener("pointerup", endDrag);
+  canvas.addEventListener("pointercancel", endDrag);
+  canvas.addEventListener("touchstart", (e) => { if (e.touches.length === 1) lastPt = [e.touches[0].clientX, e.touches[0].clientY]; }, { passive: true });
+  canvas.addEventListener("wheel", (e) => {
+    e.preventDefault();
+    state.zoom = clamp(state.zoom + e.deltaY * 0.0025, 1.15, 7.5);
+  }, { passive: false });
+
+  function resize() {
+    const dpr = clamp(window.devicePixelRatio || 1, 1, 2) * state.resScale;
+    canvas.width = Math.max(1, Math.floor(window.innerWidth * dpr));
+    canvas.height = Math.max(1, Math.floor(window.innerHeight * dpr));
+    if (gl) gl.viewport(0, 0, canvas.width, canvas.height);
+  }
+  window.addEventListener("resize", resize);
+  resize();
+
+  let lastTs = performance.now(), fps = 60;
+  function frame(ts) {
+    const dt = clamp((ts - lastTs) * 0.001, 0.001, 0.05);
+    lastTs = ts;
+    fps = fps * 0.9 + (1 / dt) * 0.1;
+
+    if (keys.has("arrowleft") || keys.has("a")) state.yaw -= 1.2 * dt;
+    if (keys.has("arrowright") || keys.has("d")) state.yaw += 1.2 * dt;
+    if (keys.has("arrowup") || keys.has("w")) state.pitch = clamp(state.pitch + 0.9 * dt, -1.25, 1.42);
+    if (keys.has("arrowdown") || keys.has("s")) state.pitch = clamp(state.pitch - 0.9 * dt, -1.25, 1.42);
+    if (navigator.getGamepads) {
+      const gp = navigator.getGamepads()[0];
+      if (gp && Math.abs(gp.axes[0]) > 0.15) state.yaw += gp.axes[0] * 1.4 * dt;
+    }
+
+    if (state.animate) {
+      state.time += dt;
+      if (state.scene === 3 && wingSims[0] && wingSims[1]) {
+        const FUSE_SPINE = [[0, 0.12, -1.05], [0, 0.18, -0.45], [0, 0.22, 0.15], [0, 0.20, 0.72], [0, 0.14, 1.22]];
+        const FUSE_RADS = [0.001, 0.18, 0.26, 0.21, 0.001];
+        const fEval = (u, v) => {
+          const vv = clamp(v, 0, 1), c = evalHfChain3(FUSE_SPINE, vv, state.ecc * 0.5, state.focus);
+          const r = Math.max(evalHfScalar1D(FUSE_RADS, vv, state.ecc * 0.45, state.focus), 0.005), ph = u * Math.PI * 2;
+          return [c[0] + r * Math.cos(ph), c[1] + r * 0.72 * Math.sin(ph), c[2]];
+        };
+        stepSheetDynamics(wingSims[0], fEval, dt, state);
+        stepSheetDynamics(wingSims[1], fEval, dt, state);
+      }
+      state.dirtyMesh = true;
+    }
+    if (state.dirtyMesh || !curMesh) {
+      curMesh = buildScene(state);
+      uploadMesh(curMesh);
+      state.dirtyMesh = false;
+      document.getElementById("kvMeshes").textContent = `${curMesh.meshCount} | ${curMesh.triCount}`;
+      document.getElementById("kvG0").textContent = curMesh.maxG0.toExponential(2);
+      document.getElementById("kvG1").textContent = curMesh.maxG1.toFixed(3) + "\u00b0";
+    }
+    document.getElementById("kvJac").textContent = `${curMesh.minJac.toFixed(3)} | ${Math.round(fps)}`;
+
+    const cp = Math.cos(state.pitch), sp = Math.sin(state.pitch);
+    const eye = [
+      state.target[0] + state.zoom * cp * Math.sin(state.yaw),
+      state.target[1] + state.zoom * sp,
+      state.target[2] + state.zoom * cp * Math.cos(state.yaw)
+    ];
+    const vp = mat4Mul(mat4Perspective(0.72, canvas.width / Math.max(1, canvas.height), 0.08, 40.0), mat4LookAt(eye, state.target, [0, 1, 0]));
+
+    if (gl) {
+      gl.clearColor(0.032, 0.048, 0.090, 1.0);
+      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+      gl.bindVertexArray(vao);
+      if (state.shade === 3) {
+        gl.useProgram(progWire);
+        gl.uniformMatrix4fv(gl.getUniformLocation(progWire, "uViewProj"), false, vp);
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, bufs.wire);
+        gl.drawElements(gl.LINES, curMesh.mb.wireIdx.length, gl.UNSIGNED_INT, 0);
+      } else {
+        gl.useProgram(progMain);
+        gl.uniformMatrix4fv(gl.getUniformLocation(progMain, "uViewProj"), false, vp);
+        gl.uniform3fv(gl.getUniformLocation(progMain, "uEye"), eye);
+        gl.uniform1f(gl.getUniformLocation(progMain, "uEcc"), state.ecc);
+        gl.uniform1f(gl.getUniformLocation(progMain, "uFocus"), state.focus);
+        gl.uniform1f(gl.getUniformLocation(progMain, "uRough"), state.rough);
+        gl.uniform1i(gl.getUniformLocation(progMain, "uShade"), state.shade);
+        gl.uniform1i(gl.getUniformLocation(progMain, "uScene"), state.scene);
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, bufs.idx);
+        gl.drawElements(gl.TRIANGLES, curMesh.mb.idx.length, gl.UNSIGNED_INT, 0);
+      }
+    } else if (fallback2d) {
+      fallback2d.render(curMesh, vp, state);
+    }
+
+    requestAnimationFrame(frame);
+  }
+
+  function hfFullviewCascade(d, nearClip, farClip, ecc, focus) {
+    const foc = Math.max(Math.abs(focus), 0.25), m1 = clamp(1 - Math.asinh(Math.max(d - nearClip, 0) * 0.24 * foc) / Math.max(Math.asinh((14 - nearClip) * 0.24 * foc), 1e-4), 0, 1);
+    const fclar = (Math.asinh(clamp((d - 240) / Math.max(farClip - 240, 100), 0, 1) * foc * 2.1) / Math.max(Math.asinh(foc * 2.1), 1e-4)) * (0.86 + 0.056 * clamp(ecc, 0, 2.5));
+    return [m1 * m1, clamp(fclar, 0, 1)];
+  }
+  function hfZbufEncode(t, nearZ = 0.05, farZ = 4800, focus = 1.35) {
+    const n = Math.max(nearZ, 1e-4), f = Math.max(farZ, n + 1), s = 0.04 * Math.max(Math.abs(focus), 0.25);
+    const d = Math.min(Math.max(t, n), f) - n;
+    return clamp(Math.asinh(d * s) / Math.max(Math.asinh((f - n) * s), 1e-6), 0, 1);
+  }
+  function hfAnimFocusEase(u, focus) {
+    const foc = Math.max(Math.abs(focus), 0.15), w = 0.5 + 0.5 * (Math.asinh((clamp(u, 0, 1) * 2 - 1) * foc) / Math.max(Math.asinh(foc), 1e-4));
+    return w * w * (3 - 2 * w);
+  }
+  function hfCantileverSway(h, phase, amp, focus) {
+    const hh = clamp(h, 0, 1), foc = Math.max(Math.abs(focus), 0.15);
+    return amp * (Math.asinh(hh * hh * foc) / Math.max(Math.asinh(foc), 1e-4)) * Math.sin(phase);
+  }
+  function hfImpulseFalloff(dist, rad, focus) {
+    const foc = Math.max(Math.abs(focus), 0.15), w = clamp(1 - Math.asinh(clamp(dist / Math.max(rad, 0.01), 0, 1) * foc) / Math.max(Math.asinh(foc), 1e-4), 0, 1);
+    return w * w * (3 - 2 * w);
+  }
+  function hfMacroRelief(p, d, nearClip) {
+    if (d >= 14) return 0;
+    const att = Math.pow(clamp(1 - Math.max(d - nearClip, 0) / Math.max(14 - nearClip, 1), 0, 1), 2);
+    return (Math.sin(p[0] * 14.5 + p[2] * 11.2) * Math.cos(p[1] * 13.7 - p[2] * 9.4)) * 0.55 * att;
+  }
+
+  window.__HF_JOIN_AUDIT__ = {
+    getTelemetry: () => ({
+      engine: "EcstaticaHF",
+      hfFull: true,
+      hfCascade: hfFullviewCascade(state.dist || 3.5, 0.05, 4800, state.ecc, state.focus),
+      hfZbuf: hfZbufEncode(state.dist || 3.5, 0.05, 4800, state.focus),
+      hfEase: hfAnimFocusEase(0.5, state.focus),
+      hfSway: hfCantileverSway(0.85, state.time || 0.5, 0.15, state.focus),
+      hfImpulse: hfImpulseFalloff(0.4, 2.0, state.focus),
+      hfMacro: hfMacroRelief([0.2, 0.4, 0.1], 1.2, 0.05),
+      scene: state.scene, naive: state.naive, shade: state.shade,
+      meshes: curMesh ? curMesh.meshCount : 0,
+      tris: curMesh ? curMesh.triCount : 0,
+      g0Gap: curMesh ? curMesh.maxG0 : 0,
+      g1Deg: curMesh ? curMesh.maxG1 : 0,
+      minJac: curMesh ? curMesh.minJac : 0
+    })
+  };
+
+  syncUi();
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

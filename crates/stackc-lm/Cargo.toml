@@ -1,0 +1,11 @@
+[package]
+name = "stackc-lm"
+version = "1.0.0"
+edition = "2021"
+
+[lib]
+name = "stackc_lm"
+path = "src/lib.rs"
+
+[dependencies]
+stackc = { path = "../.." }

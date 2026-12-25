@@ -1,0 +1,113 @@
+// Optimized 3D Curved-Surface + Procedural fBm Terrain Renderer Component (.rc)
+
+export @gpu(8, 8) @shared(1KB) @target(gpu_wgsl) @budget(mem: 8KB, cache: 1KB, call: 1KB)
+functio render_nurbs_3d(in i_gx, in i_gy, in i_w, in i_h, in f_time, out g_fb) -> void {
+  w_sun @shared = vec3(0.58, 0.62, -0.52);
+  p_uv = vec2((2.0 * i_gx - i_w) / i_h, 1.0 - 2.0 * i_gy / i_h);
+
+  w_ro = vec3(2.85 * sin(f_time * 0.25), 2.15, 5.4);
+  w_ta = vec3(0.0, 0.65, 0.0);
+  w_fwd = normalize(w_ta - w_ro);
+  w_right = normalize(cross(w_fwd, vec3(0.0, 1.0, 0.0)));
+  w_up = cross(w_right, w_fwd);
+  w_rd = normalize(w_fwd + w_right * (p_uv.x * 0.56) + w_up * (p_uv.y * 0.56));
+  w_ldir = normalize(w_sun);
+
+  f_orb_y = 0.52 + 0.10 * sin(f_time * 1.8);
+
+  // Branch-free fixed-step raymarch over Lipschitz-1 analytic NURBS shell + T-spline craft + fBm ground
+  f_t = 0.0;
+  f_d = 10.0;
+  i_mat = 0;
+  for i_st in 0..32 {
+    w_p = fma(w_rd, vec3(f_t), w_ro);
+    // Procedural alpine + water ground plane
+    f_ridge = fbm2(w_p.xz * 0.26, 3) * 1.15 * smoothstep(2.2, 6.8, length(w_p.xz));
+    f_gnd = w_p.y + 0.55 - f_ridge;
+    // NURBS doubly-curved pavilion shell SDF with Lipschitz-1 safety
+    f_nx = clamp(w_p.x * 0.22, -1.0, 1.0);
+    f_nz = clamp(w_p.z * 0.22, -1.0, 1.0);
+    f_shell_y = 1.45 * cos(f_nx * 1.4) * cos(f_nz * 1.4) + 0.25 * cos(w_p.x * 1.8) * sin(w_p.z * 1.8) + 0.15;
+    f_dom = max((abs(w_p.y - f_shell_y) - 0.11) * 0.72, length(w_p.xz) - 2.75);
+    // Hovering T-spline orb craft inside pavilion (exact Lipschitz scaling 1/1.55)
+    w_orb = w_p - vec3(0.0, f_orb_y, 0.0);
+    w_qorb = vec3(w_orb.x * 0.72, w_orb.y * 1.55, w_orb.z * 0.88);
+    f_craft = (length(w_qorb) - 0.58) * 0.645;
+    // Support ring
+    f_ring = length(vec2(length(w_p.xz) - 1.95, w_p.y + 0.42)) - 0.09;
+
+    f_sd = min(min(f_gnd, f_dom), min(f_craft, f_ring));
+    f_d = f_sd;
+    f_ok = step(f_t, 28.0) * step(0.002, f_sd);
+    f_t = fma(f_sd, f_ok, f_t);
+  }
+
+  f_hit = step(f_d, 0.04) * step(f_t, 28.0);
+  w_hp = fma(w_rd, vec3(f_t), w_ro);
+
+  // Finite-difference smooth normal with hoisted f_orb_y and NaN guard
+  f_e = 0.006;
+  w_px = w_hp + vec3(f_e, 0.0, 0.0);
+  w_py = w_hp + vec3(0.0, f_e, 0.0);
+  w_pz = w_hp + vec3(0.0, 0.0, f_e);
+
+  f_s0 = min(
+    min(w_hp.y + 0.55 - fbm2(w_hp.xz * 0.26, 3) * 1.15 * smoothstep(2.2, 6.8, length(w_hp.xz)),
+        max((abs(w_hp.y - (1.45 * cos(clamp(w_hp.x * 0.22, -1.0, 1.0) * 1.4) * cos(clamp(w_hp.z * 0.22, -1.0, 1.0) * 1.4) + 0.25 * cos(w_hp.x * 1.8) * sin(w_hp.z * 1.8) + 0.15)) - 0.11) * 0.72, length(w_hp.xz) - 2.75)),
+    min((length(vec3(w_hp.x * 0.72, (w_hp.y - f_orb_y) * 1.55, w_hp.z * 0.88)) - 0.58) * 0.645,
+        length(vec2(length(w_hp.xz) - 1.95, w_hp.y + 0.42)) - 0.09)
+  );
+  f_sx = min(
+    min(w_px.y + 0.55 - fbm2(w_px.xz * 0.26, 3) * 1.15 * smoothstep(2.2, 6.8, length(w_px.xz)),
+        max((abs(w_px.y - (1.45 * cos(clamp(w_px.x * 0.22, -1.0, 1.0) * 1.4) * cos(clamp(w_px.z * 0.22, -1.0, 1.0) * 1.4) + 0.25 * cos(w_px.x * 1.8) * sin(w_px.z * 1.8) + 0.15)) - 0.11) * 0.72, length(w_px.xz) - 2.75)),
+    min((length(vec3(w_px.x * 0.72, (w_px.y - f_orb_y) * 1.55, w_px.z * 0.88)) - 0.58) * 0.645,
+        length(vec2(length(w_px.xz) - 1.95, w_px.y + 0.42)) - 0.09)
+  );
+  f_sy = min(
+    min(w_py.y + 0.55 - fbm2(w_py.xz * 0.26, 3) * 1.15 * smoothstep(2.2, 6.8, length(w_py.xz)),
+        max((abs(w_py.y - (1.45 * cos(clamp(w_py.x * 0.22, -1.0, 1.0) * 1.4) * cos(clamp(w_py.z * 0.22, -1.0, 1.0) * 1.4) + 0.25 * cos(w_py.x * 1.8) * sin(w_py.z * 1.8) + 0.15)) - 0.11) * 0.72, length(w_py.xz) - 2.75)),
+    min((length(vec3(w_py.x * 0.72, (w_py.y - f_orb_y) * 1.55, w_py.z * 0.88)) - 0.58) * 0.645,
+        length(vec2(length(w_py.xz) - 1.95, w_py.y + 0.42)) - 0.09)
+  );
+  f_sz = min(
+    min(w_pz.y + 0.55 - fbm2(w_pz.xz * 0.26, 3) * 1.15 * smoothstep(2.2, 6.8, length(w_pz.xz)),
+        max((abs(w_pz.y - (1.45 * cos(clamp(w_pz.x * 0.22, -1.0, 1.0) * 1.4) * cos(clamp(w_pz.z * 0.22, -1.0, 1.0) * 1.4) + 0.25 * cos(w_pz.x * 1.8) * sin(w_pz.z * 1.8) + 0.15)) - 0.11) * 0.72, length(w_pz.xz) - 2.75)),
+    min((length(vec3(w_pz.x * 0.72, (w_pz.y - f_orb_y) * 1.55, w_pz.z * 0.88)) - 0.58) * 0.645,
+        length(vec2(length(w_pz.xz) - 1.95, w_pz.y + 0.42)) - 0.09)
+  );
+  w_g = vec3(f_sx - f_s0, f_sy - f_s0, f_sz - f_s0);
+  f_gn = length(w_g);
+  w_n = f_gn > 1e-7 ? (w_g / f_gn) : vec3(0.0, 1.0, 0.0);
+
+  // Classify surface cleanly without branch divergence
+  f_d_craft = (length(vec3(w_hp.x * 0.72, (w_hp.y - f_orb_y) * 1.55, w_hp.z * 0.88)) - 0.58) * 0.645;
+  f_d_shell = max((abs(w_hp.y - (1.45 * cos(clamp(w_hp.x * 0.22, -1.0, 1.0) * 1.4) * cos(clamp(w_hp.z * 0.22, -1.0, 1.0) * 1.4) + 0.25 * cos(w_hp.x * 1.8) * sin(w_hp.z * 1.8) + 0.15)) - 0.11) * 0.72, length(w_hp.xz) - 2.75);
+  f_is_craft = step(f_d_craft, 0.05);
+  f_is_shell = step(f_d_shell, 0.05) * (1.0 - f_is_craft);
+
+  w_grid = 0.5 + 0.5 * vec3(cos(w_hp.x * 3.0), cos(w_hp.z * 3.0), 0.5);
+  w_alb_gnd = mix(vec3(0.08, 0.28, 0.36), vec3(0.24, 0.42, 0.32), smoothstep(-0.5, 0.4, w_hp.y)) * mix(0.85, 1.05, w_grid.x * w_grid.y);
+  w_alb_shell = vec3(0.92, 0.86, 0.74) * (0.85 + 0.15 * sin(w_hp.x * 6.0) * sin(w_hp.z * 6.0));
+  w_alb_craft = vec3(0.18, 0.68, 0.94);
+  w_alb = mix(mix(w_alb_gnd, w_alb_shell, f_is_shell), w_alb_craft, f_is_craft);
+
+  f_ndotl = max(dot(w_n, w_ldir), 0.0);
+  w_h = normalize(w_ldir - w_rd);
+  f_spec = pow(max(dot(w_n, w_h), 0.0), mix(18.0, 64.0, f_is_craft));
+  f_fres = pow(1.0 - max(dot(w_n, -w_rd), 0.0), 4.0);
+  w_sky_amb = mix(vec3(0.18, 0.22, 0.28), vec3(0.55, 0.75, 0.98), clamp(w_n.y * 0.5 + 0.5, 0.0, 1.0));
+  w_lit = w_alb * (vec3(1.55, 1.42, 1.25) * f_ndotl + w_sky_amb * 0.52) + vec3(0.95, 0.90, 0.80) * (f_spec * 0.55 + f_fres * 0.25);
+
+  // Atmospheric gradient + sun glow sky
+  f_sky_t = clamp(w_rd.y * 0.85 + 0.25, 0.0, 1.0);
+  f_sun_d = pow(max(dot(w_rd, w_ldir), 0.0), 24.0);
+  w_sky = mix(vec3(0.88, 0.72, 0.56), vec3(0.14, 0.36, 0.68), f_sky_t) + vec3(1.1, 0.85, 0.55) * f_sun_d;
+  f_fog = exp(-f_t * 0.042);
+  w_surf = mix(w_sky, w_lit, f_fog);
+  w_col = mix(w_sky, w_surf, f_hit);
+
+  // Reinhard tone map + sRGB gamma
+  w_tone = w_col / (w_col + vec3(1.0));
+  w_srgb = vec3(sqrt(clamp(w_tone.x, 0.0, 1.0)), sqrt(clamp(w_tone.y, 0.0, 1.0)), sqrt(clamp(w_tone.z, 0.0, 1.0)));
+  g_fb.set(i_gx, i_gy, rgba(w_srgb.x, w_srgb.y, w_srgb.z, 1.0));
+}

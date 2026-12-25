@@ -1,0 +1,1298 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>Why stackC Is Optimal for AI Programming</title>
+<style>
+@page {
+  size: letter;
+  margin: 0.72in 0.70in 0.76in 0.70in;
+  @top-left {
+    content: "Why stackC Is Optimal for AI Programming • Deep Engineering Guide";
+    font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+    font-size: 8.5pt;
+    color: #64748b;
+    border-bottom: 0.5pt solid #cbd5e1;
+    padding-bottom: 4pt;
+    margin-bottom: 8pt;
+  }
+  @top-right {
+    content: "Language + Compiler Co-Design (v3.0)";
+    font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+    font-size: 8.5pt;
+    color: #4f46e5;
+    font-weight: 600;
+    border-bottom: 0.5pt solid #cbd5e1;
+    padding-bottom: 4pt;
+    margin-bottom: 8pt;
+  }
+  @bottom-left {
+    content: "A Practical Guide for Engineers • LLM Token Economics to Bare-Metal Silicon";
+    font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+    font-size: 8pt;
+    color: #94a3b8;
+  }
+  @bottom-right {
+    content: "Page " counter(page) " of " counter(pages);
+    font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+    font-size: 8.5pt;
+    font-weight: 600;
+    color: #334155;
+  }
+}
+
+@page :first {
+  margin: 0.52in 0.62in 0.52in 0.62in;
+  @top-left { content: none; border: none; }
+  @top-right { content: none; border: none; }
+  @bottom-left { content: none; }
+  @bottom-right { content: none; }
+}
+
+* { box-sizing: border-box; }
+
+body {
+  font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
+  font-size: 10.2pt;
+  line-height: 1.56;
+  color: #1e293b;
+  margin: 0;
+  padding: 0;
+  background: #ffffff;
+}
+
+.cover-page {
+  min-height: 9.75in;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 0.2in 0.08in;
+  break-after: page;
+}
+
+.cover-band {
+  background: linear-gradient(135deg, #0f172a 0%, #1e1b4b 52%, #064e3b 100%);
+  color: #f8fafc;
+  border-radius: 14px;
+  padding: 34px 36px 30px 36px;
+  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.2);
+}
+
+.cover-kicker {
+  text-transform: uppercase;
+  letter-spacing: 1.5px;
+  font-size: 8.8pt;
+  font-weight: 700;
+  color: #5eead4;
+  margin-bottom: 10px;
+}
+
+.cover-title {
+  font-size: 27pt;
+  font-weight: 800;
+  line-height: 1.14;
+  margin: 0 0 12px 0;
+  color: #ffffff;
+}
+
+.cover-title .accent { color: #38bdf8; }
+
+.cover-subtitle {
+  font-size: 11.4pt;
+  line-height: 1.52;
+  color: #cbd5e1;
+  margin: 0 0 18px 0;
+  max-width: 96%;
+}
+
+.cover-pills { display: flex; flex-wrap: wrap; gap: 8px; }
+
+.cover-pill {
+  background: rgba(255, 255, 255, 0.11);
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  color: #f1f5f9;
+  font-size: 8.4pt;
+  font-weight: 600;
+  padding: 4px 10px;
+  border-radius: 999px;
+}
+
+.thesis-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 11px;
+  margin-top: 20px;
+}
+
+.thesis-card {
+  background: #f8fafc;
+  border: 1px solid #cbd5e1;
+  border-left: 4px solid #4f46e5;
+  border-radius: 8px;
+  padding: 11px 13px;
+}
+
+.thesis-card.teal { border-left-color: #0d9488; }
+.thesis-card.sky { border-left-color: #0284c7; }
+.thesis-card.amber { border-left-color: #d97706; }
+
+.thesis-title {
+  font-size: 9.8pt;
+  font-weight: 700;
+  color: #0f172a;
+  margin: 0 0 4px 0;
+}
+
+.thesis-desc {
+  font-size: 8.8pt;
+  color: #475569;
+  margin: 0;
+  line-height: 1.44;
+}
+
+.cover-footer {
+  border-top: 1px solid #cbd5e1;
+  padding-top: 11px;
+  font-size: 8.6pt;
+  color: #475569;
+  display: flex;
+  justify-content: space-between;
+}
+
+.toc-page { break-after: page; }
+
+.toc-title {
+  font-size: 20pt;
+  font-weight: 800;
+  color: #0f172a;
+  margin: 0 0 8px 0;
+  padding-bottom: 8px;
+  border-bottom: 2.5px solid #4f46e5;
+}
+
+.toc-list { list-style: none; padding: 0; margin: 12px 0 18px 0; }
+
+.toc-item {
+  display: flex;
+  align-items: baseline;
+  padding: 7px 6px;
+  border-bottom: 1px dashed #cbd5e1;
+  break-inside: avoid;
+}
+
+.toc-ch {
+  font-weight: 800;
+  color: #4f46e5;
+  min-width: 82px;
+  font-size: 9.6pt;
+}
+
+.toc-name { font-weight: 600; color: #0f172a; font-size: 9.8pt; }
+
+.toc-sub {
+  display: block;
+  font-weight: 400;
+  font-size: 8.6pt;
+  color: #475569;
+  margin-top: 1px;
+}
+
+.chapter { break-before: page; }
+
+.part-tag {
+  display: inline-block;
+  background: #e0e7ff;
+  color: #3730a3;
+  font-size: 7.8pt;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 1px;
+  padding: 2px 8px;
+  border-radius: 4px;
+  margin-bottom: 6px;
+}
+
+.chapter-banner {
+  border-left: 5px solid #4f46e5;
+  padding: 5px 0 5px 14px;
+  margin-bottom: 14px;
+  background: linear-gradient(90deg, #eef2ff 0%, #ffffff 78%);
+}
+
+.chapter-num {
+  text-transform: uppercase;
+  letter-spacing: 1.2px;
+  font-size: 8.5pt;
+  font-weight: 800;
+  color: #4f46e5;
+}
+
+.chapter-title {
+  font-size: 18pt;
+  font-weight: 800;
+  color: #0f172a;
+  margin: 2px 0 0 0;
+  line-height: 1.2;
+}
+
+h2 {
+  font-size: 12.6pt;
+  font-weight: 700;
+  color: #0f172a;
+  margin: 18px 0 7px 0;
+  padding-bottom: 4px;
+  border-bottom: 1px solid #cbd5e1;
+  break-after: avoid;
+}
+
+h3 {
+  font-size: 10.6pt;
+  font-weight: 700;
+  color: #1e293b;
+  margin: 13px 0 5px 0;
+  break-after: avoid;
+}
+
+p { margin: 0 0 9px 0; text-align: left; }
+ul, ol { margin: 4px 0 11px 0; padding-left: 20px; }
+li { margin-bottom: 4px; }
+
+code {
+  font-family: "Cascadia Code", "Consolas", "Courier New", monospace;
+  font-size: 8.9pt;
+  background: #f1f5f9;
+  color: #0f172a;
+  padding: 1px 4px;
+  border-radius: 3px;
+}
+
+.kpi-row {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 8px;
+  margin: 10px 0 14px 0;
+  break-inside: avoid;
+}
+
+.kpi-box {
+  background: #f8fafc;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  padding: 8px 10px;
+  text-align: center;
+}
+
+.kpi-val {
+  font-size: 13.5pt;
+  font-weight: 800;
+  color: #4f46e5;
+  line-height: 1.15;
+}
+
+.kpi-lbl { font-size: 7.9pt; color: #475569; margin-top: 2px; }
+
+.sbs-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  margin: 10px 0 12px 0;
+  break-inside: avoid;
+}
+
+.sbs-card {
+  border: 1px solid #cbd5e1;
+  border-radius: 7px;
+  padding: 10px 12px;
+  background: #f8fafc;
+}
+
+.sbs-card.good {
+  background: #ecfdf5;
+  border-color: #6ee7b7;
+}
+
+.sbs-card.bad {
+  background: #fff1f2;
+  border-color: #fda4af;
+}
+
+.sbs-head {
+  font-size: 9pt;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.6px;
+  margin-bottom: 5px;
+  color: #0f172a;
+}
+
+.code-card {
+  margin: 10px 0 12px 0;
+  border-radius: 7px;
+  overflow: hidden;
+  border: 1px solid #334155;
+  background: #0f172a;
+  break-inside: avoid;
+}
+
+.code-header {
+  background: #1e293b;
+  color: #e2e8f0;
+  font-size: 8.4pt;
+  font-weight: 600;
+  padding: 5px 12px;
+  display: flex;
+  justify-content: space-between;
+  border-bottom: 1px solid #334155;
+}
+
+.code-lang {
+  color: #5eead4;
+  text-transform: uppercase;
+  font-size: 7.8pt;
+  letter-spacing: 0.8px;
+}
+
+.code-pre {
+  margin: 0;
+  padding: 10px 12px;
+  font-family: "Cascadia Code", "Consolas", "Courier New", monospace;
+  font-size: 8.2pt;
+  line-height: 1.44;
+  color: #e2e8f0;
+  white-space: pre;
+  overflow-x: hidden;
+}
+
+.code-pre code { background: transparent; color: inherit; padding: 0; font-size: inherit; }
+
+.tok-kw { color: #7dd3fc; font-weight: 600; }
+.tok-sig { color: #f472b6; font-weight: 600; }
+.tok-par { color: #5eead4; font-weight: 700; }
+.tok-ty { color: #fde68a; }
+.tok-str { color: #86efac; }
+.tok-num { color: #c4b5fd; }
+.tok-com { color: #64748b; font-style: italic; }
+.tok-tmp { color: #fda4af; }
+.tok-jkey { color: #7dd3fc; }
+.tok-jstr { color: #86efac; }
+.tok-jnum { color: #c4b5fd; }
+.tok-jbool { color: #fde68a; font-weight: 600; }
+
+.callout {
+  border-radius: 7px;
+  padding: 10px 13px;
+  margin: 11px 0 13px 0;
+  border-left: 4px solid #4f46e5;
+  background: #eef2ff;
+  break-inside: avoid;
+}
+
+.callout.takeaway { border-left-color: #059669; background: #ecfdf5; }
+.callout.hood { border-left-color: #0284c7; background: #f0f9ff; }
+.callout.tradeoff { border-left-color: #d97706; background: #fffbeb; }
+
+.callout-title {
+  font-size: 9.2pt;
+  font-weight: 800;
+  margin: 0 0 4px 0;
+  color: #0f172a;
+}
+
+.callout-body { font-size: 9.3pt; margin: 0; color: #1e293b; }
+
+.diagram-card {
+  margin: 12px 0 15px 0;
+  padding: 10px;
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  background: #ffffff;
+  break-inside: avoid;
+}
+
+.diagram-card svg { width: 100%; height: auto; display: block; }
+
+.diagram-caption {
+  font-size: 8.6pt;
+  color: #475569;
+  margin-top: 7px;
+  padding-top: 5px;
+  border-top: 1px dashed #e2e8f0;
+  text-align: center;
+}
+
+table.spec-table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 10px 0 14px 0;
+  font-size: 8.8pt;
+}
+
+table.spec-table.no-break { break-inside: avoid; }
+table.spec-table thead { display: table-header-group; }
+table.spec-table tr { break-inside: avoid; }
+
+table.spec-table th {
+  background: #1e293b;
+  color: #f8fafc;
+  font-weight: 700;
+  text-align: left;
+  padding: 6px 9px;
+  border: 1px solid #334155;
+}
+
+table.spec-table td {
+  padding: 5.5px 9px;
+  border: 1px solid #cbd5e1;
+  vertical-align: top;
+}
+
+table.spec-table tbody tr:nth-child(even) { background: #f8fafc; }
+</style>
+</head>
+<body>
+
+<section class="cover-page">
+  <div>
+    <div class="cover-band">
+      <div class="cover-kicker">Deep Architectural &amp; Systems Guide • For Software &amp; AI Engineers</div>
+      <h1 class="cover-title">Why <span class="accent">stackC</span> Is Optimal for AI Programming</h1>
+      <p class="cover-subtitle">
+        Every mainstream programming language—C, C++, Rust, Python, C#—was shaped around human fingers on a keyboard and general-purpose OS heaps. This book explains, from transformer token mechanics down to L1 cache lines, offline <code>.SAE/.SAI</code> delivery, and <code>sc_top_runs</code> AI multi-run planning, how <strong>stackC (v4.0)</strong> co-designs language, runtime, and packaging specifically so an AI writes less, breaks less, fixes faster, and ships safe bare-metal apps.
+      </p>
+      <div class="cover-pills">
+        <span class="cover-pill">Token-Dense Grammar</span>
+        <span class="cover-pill">Named @stack + reflect GC</span>
+        <span class="cover-pill">Offline .SAE / .SAI + JSON/ZIP</span>
+        <span class="cover-pill">sc_top_runs Batch AI</span>
+        <span class="cover-pill">Zero-Tear 40/60 FPS 3D</span>
+        <span class="cover-pill">SHA-256 Self-Hosted</span>
+      </div>
+    </div>
+
+    <div class="thesis-grid">
+      <div class="thesis-card "><div class="thesis-title">1. Co-Designed for Token Prediction</div><p class="thesis-desc">LLMs emit tokens left-to-right under finite attention. stackC puts types inside prefixes (w_pos, i_count), puts components at the bottom, and uses |>, ?:, => to cut syntax noise ~40-55%.</p></div><div class="thesis-card teal"><div class="thesis-title">2. Static Proofs Beat Runtime Crutches</div><p class="thesis-desc">An AI should never guess if memory fits or threads race. stackC computes exact @mem, @cache, @call, and @stack peaks plus lock-free disjointness mathematically before code ever runs.</p></div><div class="thesis-card sky"><div class="thesis-title">3. Zero-Guess Hardware Leverage</div><p class="thesis-desc">Terse high-level math like 1/sqrt(x) or x/7.0 lowers automatically to rsqrt, reciprocal multiply, FMA3 mul_add, AVX2 native binaries, and divergence-free WGSL shaders.</p></div><div class="thesis-card amber"><div class="thesis-title">4. 35-Token Repair Loops & Proof of Trust</div><p class="thesis-desc">Compiler errors arrive as compact JSONL with exact byte deficits and machine fix keys, while a 3-stage SHA-256 self-hosted bootstrap proves stackc.exe reproduces itself bit-for-bit.</p></div>
+    </div>
+  </div>
+
+  <div class="cover-footer">
+    <div>
+      <strong>Intended Reader:</strong> Engineers with a solid grasp of LLMs and programming languages<br/>
+      <strong>Companion Spec:</strong> <code>stackC_AI_Manual.pdf</code> (Edition 4.0 Language Reference)
+    </div>
+    <div style="text-align:right;">
+      <strong>Document ID:</strong> STACKC-HUMAN-GUIDE-4.0<br/>
+      <strong>Scope:</strong> Verified Benchmarks, Offline Suite &amp; AI Tooling
+    </div>
+  </div>
+</section>
+
+<section class="toc-page">
+  <h1 class="toc-title">Reader's Roadmap &amp; Key Verified Metrics</h1>
+  <p>
+    You do not need compiler-theory PhD jargon to follow this guide. If you understand two core facts—first, that an AI predicts one token at a time inside a limited attention window, and second, that modern CPUs/GPUs spend far more time waiting on RAM and locks than on math—every design choice in <strong>stackC</strong> clicks immediately.
+  </p>
+  <div class="kpi-row"><div class="kpi-box"><div class="kpi-val">40-55%</div><div class="kpi-lbl">Fewer AI Output Tokens</div></div><div class="kpi-box"><div class="kpi-val">0 Locks</div><div class="kpi-lbl">Proven Parallel Race Freedom</div></div><div class="kpi-box"><div class="kpi-val">10-13 ms</div><div class="kpi-lbl">1280x720 Hoverkart Frame Time</div></div><div class="kpi-box"><div class="kpi-val">2 / 2</div><div class="kpi-lbl">SHA-256 Bit-Identical Stages</div></div></div>
+  <ul class="toc-list"><li class="toc-item" style="background:#eef2ff;border-bottom:1.5px solid #6366f1;"><span class="toc-name" style="color:#3730a3;font-size:9.3pt;">Part I • Foundations of AI Token & Memory Fit</span></li><li class="toc-item"><span class="toc-ch">Chapter 1</span><span class="toc-name">How LLMs Actually Write Code & Where Normal Languages Fight Them<span class="toc-sub">Autoregressive attention limits, boilerplate tax, and why human ergonomics hurt AI output.</span></span></li><li class="toc-item"><span class="toc-ch">Chapter 2</span><span class="toc-name">Packing Meaning Into Every Token: Prefixes & Compact Syntax<span class="toc-sub">Self-typing prefixes (i_..g_), |>, ?:, =>, multi-init, splats, and extended swizzles.</span></span></li><li class="toc-item"><span class="toc-ch">Chapter 3</span><span class="toc-name">Ending the #1 AI Bug Class: Named @stack Arenas & region {} Auto-Wipe<span class="toc-sub">Eliminating heap fragmentation, lifetime puzzles, and leaks with O(1) deterministic arenas.</span></span></li><li class="toc-item" style="background:#eef2ff;border-bottom:1.5px solid #6366f1;"><span class="toc-name" style="color:#3730a3;font-size:9.3pt;">Part II • Hardware Locality, Zero-Lock Concurrency & Scale</span></li><li class="toc-item"><span class="toc-ch">Chapter 4</span><span class="toc-name">Teaching AI to Respect Silicon: The @cache Window & pipe()<span class="toc-sub">Why L1 cache dominates speed and how pin/prefetch/pipe make cache misses visible at compile time.</span></span></li><li class="toc-item"><span class="toc-ch">Chapter 5</span><span class="toc-name">Concurrency Without Deadlocks: functio Contracts & par DAGs<span class="toc-sub">Replacing Mutex/Arc guesswork with compile-time disjointness proofs (locks: 0).</span></span></li><li class="toc-item"><span class="toc-ch">Chapter 6</span><span class="toc-name">Scaling Multi-File AI Codebases: .rc Units, build-lib & Pruning<span class="toc-sub">Splitting large projects cleanly across .rc modules and tree-shaking dead code from I-Cache.</span></span></li><li class="toc-item" style="background:#eef2ff;border-bottom:1.5px solid #6366f1;"><span class="toc-name" style="color:#3730a3;font-size:9.3pt;">Part III • Optimizing Codegen, Hard Workloads & Self-Hosting Proof</span></li><li class="toc-item"><span class="toc-ch">Chapter 7</span><span class="toc-name">Why Short AI Code Runs at Bare-Metal Speed<span class="toc-sub">Strength reduction (pow/rsqrt/reciprocals), vector FMA fusion, Rust LTO, and WGSL shaders.</span></span></li><li class="toc-item"><span class="toc-ch">Chapter 8</span><span class="toc-name">Built for Hard Math: NURBS, T-Splines, Compression & 3D Engines<span class="toc-sub">How parametric splines + Q10/octahedral packing + fBm achieve 1000x compression at 60 FPS.</span></span></li><li class="toc-item"><span class="toc-ch">Chapter 9</span><span class="toc-name">Turning 900-Token Guesswork Into a 35-Token Control Loop<span class="toc-sub">Why JSONL telemetry + machine fix keys beat human compiler essays inside agent loops.</span></span></li><li class="toc-item"><span class="toc-ch">Chapter 10</span><span class="toc-name">Trusting the Toolchain: 3-Stage Self-Hosting, Tradeoffs & Mental Model<span class="toc-sub">SHA-256 bit-identity of stackc.exe & stackide.exe, honest limits, and how to review AI code.</span></span></li></ul>
+  <div class="callout takeaway"><div class="callout-title">Core Thesis in One Sentence</div><p class="callout-body">Legacy languages ask an AI to satisfy human syntax rituals and guess invisible hardware limits; <strong>stackC</strong> encodes types, lifetimes, cache placement, and thread safety directly into short, local syntactic invariants that the compiler proves mathematically and lowers to bare-metal code.</p></div>
+</section>
+
+
+<section class="chapter">
+  <span class="part-tag">Part I • Foundations of AI Token &amp; Memory Fit</span>
+  <div class="chapter-banner">
+    <div class="chapter-num">Chapter 1</div>
+    <h1 class="chapter-title">How LLMs Actually Write Code &amp; Where Normal Languages Fight Them</h1>
+  </div>
+
+  <p>
+    To appreciate why <strong>stackC</strong> was invented, look closely at the two constraints that govern every coding AI—whether a massive frontier reasoning model or a fast local 7B loop agent:
+  </p>
+  <ol>
+    <li><strong>Left-to-right token generation:</strong> An AI cannot scroll up to edit line 3 while emitting line 90 inside a single completion pass. Every token it writes becomes immutable history that shapes the next token.</li>
+    <li><strong>Token &amp; iteration cost:</strong> Output tokens are the slow, expensive half of inference. Every forced type keyword, closing brace, lifetime sigil, header list, and verbose compiler error multiplies latency and failure probability.</li>
+  </ol>
+
+  <p>
+    Human languages were optimized for a completely different brain. Humans use IDEs with jump-to-definition, hover type tooltips, and visual debuggers. A human does not care that writing <code>std::shared_ptr&lt;std::vector&lt;glm::vec3&gt;&gt;</code> costs 15 tokens or that a Rust borrow-checker error spans 40 lines—because humans skim visually and click around. An AI cannot skim; it digests every character serially as tokens.
+  </p>
+
+  <div class="diagram-card"><svg viewBox="0 0 760 230" xmlns="http://www.w3.org/2000/svg" font-family="Segoe UI, Arial, sans-serif">
+  <defs>
+    <marker id="g-arr-r" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#e11d48"/>
+    </marker>
+    <marker id="g-arr-e" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#059669"/>
+    </marker>
+  </defs>
+  <rect x="2" y="2" width="756" height="226" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5"/>
+  <text x="380" y="24" text-anchor="middle" font-size="13" font-weight="700" fill="#0f172a">How an LLM Writes &amp; Fixes Code: Conventional Languages vs. stackC</text>
+
+  <!-- Top track: Legacy -->
+  <rect x="18" y="42" width="145" height="62" rx="7" fill="#fff1f2" stroke="#e11d48" stroke-width="1.5"/>
+  <text x="90" y="64" text-anchor="middle" font-size="9.5" font-weight="700" fill="#9f1239">1. LLM Generates</text>
+  <text x="90" y="80" text-anchor="middle" font-size="8.3" fill="#be123c">Verbose types, lifetimes,</text>
+  <text x="90" y="94" text-anchor="middle" font-size="8.3" fill="#be123c">Arc/Mutex, top headers</text>
+  <line x1="165" y1="73" x2="195" y2="73" stroke="#e11d48" stroke-width="1.8" marker-end="url(#g-arr-r)"/>
+
+  <rect x="198" y="42" width="165" height="62" rx="7" fill="#fff1f2" stroke="#e11d48" stroke-width="1.5"/>
+  <text x="280" y="64" text-anchor="middle" font-size="9.5" font-weight="700" fill="#9f1239">2. Hidden Bugs Appear</text>
+  <text x="280" y="80" text-anchor="middle" font-size="8.3" fill="#be123c">Distant type lookup, data</text>
+  <text x="280" y="94" text-anchor="middle" font-size="8.3" fill="#be123c">races, cache misses, leaks</text>
+  <line x1="365" y1="73" x2="395" y2="73" stroke="#e11d48" stroke-width="1.8" marker-end="url(#g-arr-r)"/>
+
+  <rect x="398" y="42" width="170" height="62" rx="7" fill="#ffe4e6" stroke="#e11d48" stroke-width="1.5"/>
+  <text x="483" y="64" text-anchor="middle" font-size="9.5" font-weight="700" fill="#9f1239">3. 800-Token Prose Error</text>
+  <text x="483" y="80" text-anchor="middle" font-size="8.3" fill="#881337">ASCII carets + note hints</text>
+  <text x="483" y="94" text-anchor="middle" font-size="8.3" fill="#881337">pollute context window</text>
+  <line x1="570" y1="73" x2="600" y2="73" stroke="#e11d48" stroke-width="1.8" marker-end="url(#g-arr-r)"/>
+
+  <rect x="603" y="42" width="140" height="62" rx="7" fill="#fecdd3" stroke="#be123c" stroke-width="1.5"/>
+  <text x="673" y="67" text-anchor="middle" font-size="9.8" font-weight="800" fill="#881337">High Cost / Slow</text>
+  <text x="673" y="84" text-anchor="middle" font-size="8.2" fill="#881337">Multi-turn retry churn</text>
+
+  <!-- Bottom track: stackC -->
+  <rect x="18" y="132" width="145" height="72" rx="7" fill="#ecfdf5" stroke="#059669" stroke-width="1.6"/>
+  <text x="90" y="153" text-anchor="middle" font-size="9.5" font-weight="700" fill="#065f46">1. Compact Token Emit</text>
+  <text x="90" y="169" text-anchor="middle" font-size="8.3" fill="#047857">Prefixes carry types,</text>
+  <text x="90" y="183" text-anchor="middle" font-size="8.3" fill="#047857">|&gt;, ?:, =&gt;, multi-init,</text>
+  <text x="90" y="197" text-anchor="middle" font-size="8.3" fill="#047857">bottom @components</text>
+  <line x1="165" y1="168" x2="195" y2="168" stroke="#059669" stroke-width="1.8" marker-end="url(#g-arr-e)"/>
+
+  <rect x="198" y="132" width="165" height="72" rx="7" fill="#ecfdf5" stroke="#059669" stroke-width="1.6"/>
+  <text x="280" y="153" text-anchor="middle" font-size="9.5" font-weight="700" fill="#065f46">2. Static Proof Before Run</text>
+  <text x="280" y="169" text-anchor="middle" font-size="8.3" fill="#047857">Exact @stack byte math,</text>
+  <text x="280" y="183" text-anchor="middle" font-size="8.3" fill="#047857">zero-lock DAG, GPU warp</text>
+  <text x="280" y="197" text-anchor="middle" font-size="8.3" fill="#047857">divergence scored upfront</text>
+  <line x1="365" y1="168" x2="395" y2="168" stroke="#059669" stroke-width="1.8" marker-end="url(#g-arr-e)"/>
+
+  <rect x="398" y="132" width="170" height="72" rx="7" fill="#0f172a" stroke="#10b981" stroke-width="1.6"/>
+  <text x="483" y="153" text-anchor="middle" font-size="9.5" font-weight="700" fill="#5eead4">3. ~35-Token JSONL Fix</text>
+  <text x="483" y="170" text-anchor="middle" font-family="Consolas, monospace" font-size="8.0" fill="#e2e8f0">{"code":"E_STACK_OVF",</text>
+  <text x="483" y="184" text-anchor="middle" font-family="Consolas, monospace" font-size="8.0" fill="#86efac">"need":128,"cap":64}</text>
+  <text x="483" y="198" text-anchor="middle" font-size="8.0" fill="#94a3b8">Deterministic exact fix key</text>
+  <line x1="570" y1="168" x2="600" y2="168" stroke="#059669" stroke-width="1.8" marker-end="url(#g-arr-e)"/>
+
+  <rect x="603" y="132" width="140" height="72" rx="7" fill="#d1fae5" stroke="#047857" stroke-width="1.8"/>
+  <text x="673" y="158" text-anchor="middle" font-size="9.8" font-weight="800" fill="#064e3b">Native .exe / WGSL</text>
+  <text x="673" y="175" text-anchor="middle" font-size="8.2" fill="#065f46">1-2 turns • 40-55% less</text>
+  <text x="673" y="190" text-anchor="middle" font-size="8.2" fill="#065f46">token spend</text>
+</svg><div class="diagram-caption"><strong>Figure 1.1:</strong> Comparing the agent coding loop: conventional systems languages lose tokens on ceremony and multi-page error logs, whereas stackC pairs terse, locally checkable syntax with static proofs and 35-token JSONL feedback.</div></div>
+
+  <h2>1.1 Five Structural Friction Points Eliminated by Design</h2>
+  <table class="spec-table"><thead><tr><th>Task Needed by Code</th><th>What an LLM Must Do in C++ / Rust</th><th>Why LLMs Struggle There</th><th>How stackC Solves It</th></tr></thead><tbody><tr><td>Track variable type</td><td>Remember declaration 200 lines earlier or infer <code>auto</code>/traits.</td><td>Attention weakens over distance; type drift causes cascading errors.</td><td>Type is encoded in the first 2 characters (<code>w_vel</code>, <code>i_idx</code>, <code>l_pts</code>).</td></tr><tr><td>Avoid memory leaks</td><td>Write <code>free()</code>, smart pointers, or lifetime annotations (<code>&apos;a</code>).</td><td>Multi-file lifetimes create non-local compiler puzzles.</td><td>Zero heap: named <code>@stack</code> + <code>region &#123;&#125;</code> wipe all scratch in O(1).</td></tr><tr><td>Safe multi-threading</td><td>Wrap shared state in <code>Arc&lt;Mutex&lt;T&gt;&gt;</code>; lock in consistent order.</td><td>Subtle deadlocks and data races pass syntax checks silently.</td><td><code>functio</code> parameters declare <code>in/out/reduce</code>; compiler proves <code>locks:0</code>.</td></tr><tr><td>Import helper libs</td><td>Include giant headers/crates or remember exact imports upfront.</td><td>Left-to-right emission forces guessing imports before writing the body.</td><td><code>@components</code> sits at the bottom and prunes unused functions cleanly.</td></tr><tr><td>Fix compile errors</td><td>Parse 300-1,500 tokens of formatted prose and ASCII art.</td><td>Floods the context window; model patches symptoms instead of root cause.</td><td><code>--diag=jsonl</code> returns ~35 tokens with exact byte <code>need/cap</code> and <code>fix</code> key.</td></tr></tbody></table>
+
+  <h2>1.2 Fewer Degrees of Freedom = Higher First-Pass Accuracy</h2>
+  <p>
+    In C++, there are ten incompatible ways to pass an array, allocate temporary memory, or launch threads. That flexibility spreads an LLM's probability distribution thin: slightly inconsistent idioms across lines 10 and 80 break compilation or hide UB. <strong>stackC</strong> narrows the grammar to one canonical, hardware-honest idiom per concept—an unambiguous <code>LL(2)</code> surface where high code density and static verifiability reinforce each other instead of fighting.
+  </p>
+
+  <div class="callout hood"><div class="callout-title">Under the Hood: Language + Compiler Co-Design</div><p class="callout-body">Most 'AI coding tools' bolt an LLM prompt onto C++ or Python. stackC changes the contract at the language boundary itself: the lexer, parser, 6-pass static verifier, optimizer, and runtime share exact knowledge of stack capacities, cache tiles, lock-free DAGs, and SIMD lanes.</p></div>
+</section>
+
+
+<section class="chapter">
+  <div class="chapter-banner">
+    <div class="chapter-num">Chapter 2</div>
+    <h1 class="chapter-title">Packing Meaning Into Every Token: Prefixes &amp; Compact Syntax</h1>
+  </div>
+
+  <p>
+    Information theory gives a simple metric for an AI language: <strong>useful semantics delivered per generated token</strong>. If two tokens carry the work of six—and simultaneously make local type errors impossible—the LLM writes programs in nearly half the tokens with dramatically fewer silent type mismatches.
+  </p>
+
+  <div class="diagram-card"><svg viewBox="0 0 760 205" xmlns="http://www.w3.org/2000/svg" font-family="Segoe UI, Arial, sans-serif">
+  <rect x="2" y="2" width="756" height="201" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5"/>
+  <text x="380" y="24" text-anchor="middle" font-size="13" font-weight="700" fill="#0f172a">Why Preset Prefixes Help Transformer Attention Stay Accurate</text>
+
+  <!-- Left: Normal language -->
+  <rect x="18" y="40" width="352" height="148" rx="8" fill="#fff1f2" stroke="#f43f5e" stroke-width="1.5"/>
+  <text x="194" y="60" text-anchor="middle" font-size="10.5" font-weight="700" fill="#9f1239">Standard Language: Type Lives Far Away</text>
+  <rect x="32" y="72" width="324" height="28" rx="4" fill="#ffffff" stroke="#fda4af"/>
+  <text x="42" y="90" font-family="Consolas, monospace" font-size="8.5" fill="#334155">Line 18:  let pos: Vec&lt;[f64; 3]&gt; = ...;</text>
+  <text x="194" y="114" text-anchor="middle" font-size="8.5" fill="#be123c">... 180 lines of math &amp; loops in between ...</text>
+  <rect x="32" y="124" width="324" height="30" rx="4" fill="#ffffff" stroke="#fda4af"/>
+  <text x="42" y="143" font-family="Consolas, monospace" font-size="8.5" fill="#9f1239">Line 204: dot(pos, norm)  &lt;- f64? vec3? list?</text>
+  <text x="194" y="174" text-anchor="middle" font-size="8.3" fill="#9f1239">Attention must scan long distance; easy to drift</text>
+
+  <!-- Right: stackC -->
+  <rect x="390" y="40" width="352" height="148" rx="8" fill="#ecfdf5" stroke="#10b981" stroke-width="1.5"/>
+  <text x="566" y="60" text-anchor="middle" font-size="10.5" font-weight="700" fill="#065f46">stackC: Type Is Baked Into Every Name</text>
+  <rect x="404" y="72" width="324" height="34" rx="4" fill="#0f172a" stroke="#10b981"/>
+  <text x="414" y="93" font-family="Consolas, monospace" font-size="8.8" fill="#e2e8f0">dot(<tspan fill="#5eead4" font-weight="700">w_pos</tspan>, <tspan fill="#5eead4" font-weight="700">w_norm</tspan>) + <tspan fill="#fde68a" font-weight="700">i_idx</tspan> * <tspan fill="#7dd3fc" font-weight="700">f_dt</tspan></text>
+  <text x="566" y="125" text-anchor="middle" font-size="8.6" font-weight="700" fill="#047857">0 lines of context scanning required:</text>
+  <text x="414" y="144" font-family="Consolas, monospace" font-size="8.4" fill="#064e3b">w_* = vec3 (32B)    p_* = vec2 (16B)    v_* = vec4 (32B)</text>
+  <text x="414" y="160" font-family="Consolas, monospace" font-size="8.4" fill="#064e3b">i_* = i64  (8B)     f_* = f64  (8B)     l_* = list (cap)</text>
+  <text x="566" y="177" text-anchor="middle" font-size="8.3" fill="#065f46">Local token ambiguity drops to nearly zero</text>
+</svg><div class="diagram-caption"><strong>Figure 2.1:</strong> Preset prefixes keep the variable&#x27;s exact type and byte footprint visible inside a 1-token local window, defeating long-range attention decay.</div></div>
+
+  <h2>2.1 Why Preset Prefixes Beat Separate Type Declarations</h2>
+  <p>
+    In Python, an LLM writes concise code—until line 140 crashes at runtime because a variable held a list instead of a 3D vector. In C++ or Rust, the compiler catches the bug, but only after forcing explicit type annotations. <strong>stackC</strong> gets the best of both worlds by unifying the variable name and static type into a 2-character prefix (or optional <code>x: f64</code> override when explicitly needed):
+  </p>
+  <table class="spec-table no-break"><thead><tr><th>Prefix</th><th>Type &amp; Alignment</th><th>Why AI Agents Love It</th></tr></thead><tbody><tr><td><code>i_</code> / <code>u_</code></td><td><code>i64</code> / <code>u64</code> (8 B)</td><td>Loop indices, bitmasks, packed Q10/Q16 codes are unambiguous scalars.</td></tr><tr><td><code>f_</code> / <code>b_</code></td><td><code>f64</code> / <code>bool</code> (8 B)</td><td>Distinguishes float math (auto-promotes ints cleanly) from flags.</td></tr><tr><td><code>p_</code> / <code>w_</code> / <code>v_</code></td><td><code>vec2</code> / <code>vec3</code> / <code>vec4</code></td><td>Dimensions (2D UV vs 3D world vs 4D homogeneous) are visible at every use site.</td></tr><tr><td><code>q_</code> / <code>c_</code></td><td><code>quat</code> / <code>rgba</code> (32 B)</td><td>Never confuses a rotation quaternion with a linear pixel color.</td></tr><tr><td><code>l_</code> / <code>m_</code> / <code>g_</code></td><td><code>list</code> / <code>mat</code> / <code>img</code></td><td>Stack collections and framebuffers carry explicit byte bounds (<code>l_buf[128]</code>).</td></tr></tbody></table>
+
+  <h2>2.2 Five v3.0 Shorthands Built Specifically for Token Economy</h2>
+  <ul>
+    <li><strong>Pipeline Operator (<code>|&gt;</code>):</strong> Instead of nesting <code>d(c(b(a, k), m))</code> inside-out (which forces an LLM to predict the outermost wrapper before emitting the inner input!), <code>a |&gt; b(k) |&gt; c(m) |&gt; d</code> follows exact top-to-bottom thought order.</li>
+    <li><strong>Branchless Ternary (<code>?:</code>):</strong> Compiles directly to hardware conditional select (<code>sc_select</code> / WGSL <code>select</code>) instead of verbose 4-line <code>if/else</code> blocks, keeping GPU warp efficiency at <code>1.00</code>.</li>
+    <li><strong>Expression-Bodied Helpers (<code>=&gt;</code>):</strong> One-line math helpers like <code>fn sq(in f_x) -&gt; f64 =&gt; f_x * f_x;</code> save braces and <code>return</code> keywords on every small utility function.</li>
+    <li><strong>Comma Multi-Init &amp; Broadcast:</strong> <code>f_a, f_b, f_c = 1.0, 2.0, 3.0;</code> or broadcast <code>f_x, f_y = 0.0;</code> eliminates repetitive setup lines.</li>
+    <li><strong>Single-Arg Splats &amp; Extended Swizzles:</strong> <code>vec3(1.5)</code>, <code>vec3(p_uv, 0.0)</code>, and <code>w_p.xz</code> / <code>w_col.bgr</code> match HLSL/GLSL/WGSL intuition without conversion boilerplate.</li>
+  </ul>
+
+  <div class="sbs-grid"><div class="sbs-card bad"><div class="sbs-head">Conventional Verbose Emission</div><div class="code-card"><div class="code-header"><span>Verbose Imperative Code (~82 tokens)</span><span class="code-lang">rust</span></div><pre class="code-pre"><code><span class="tok-com">// C++/Rust-style ceremony (many tokens)</span>
+<span class="tok-kw">let</span> <span class="tok-kw">mut</span> a: f64 = <span class="tok-num">3.0</span>;
+<span class="tok-kw">let</span> <span class="tok-kw">mut</span> b: f64 = <span class="tok-num">4.0</span>;
+<span class="tok-kw">let</span> pipe = clamp_u(sq_add(a, b));
+<span class="tok-kw">let</span> sel = <span class="tok-kw">if</span> pipe &gt; <span class="tok-num">10.0</span> { a + <span class="tok-num">1.0</span> }
+          <span class="tok-kw">else</span> { b - <span class="tok-num">1.0</span> };
+<span class="tok-kw">let</span> v = Vec3::new(<span class="tok-num">1.5</span>, <span class="tok-num">1.5</span>, <span class="tok-num">1.5</span>)
+      + Vec3::new(<span class="tok-num">0.4</span>, -<span class="tok-num">0.3</span>, <span class="tok-num">0.5</span>);
+<span class="tok-kw">let</span> xz = Vec2::new(v.x, v.z);</code></pre></div></div><div class="sbs-card good"><div class="sbs-head">stackC v3.0 Token-Compact Code</div><div class="code-card"><div class="code-header"><span>stackC Compact Equivalent (~45 tokens)</span><span class="code-lang">stackc</span></div><pre class="code-pre"><code><span class="tok-com">// stackC v3.0 (dense, typed by prefix)</span>
+f_a, f_b = <span class="tok-num">3.0</span>, <span class="tok-num">4.0</span>;
+f_pipe = f_a <span class="tok-sig">|&gt;</span> sq_add(f_b) <span class="tok-sig">|&gt;</span> clamp_u;
+f_sel = f_pipe &gt; <span class="tok-num">10.0</span> ? (f_a + <span class="tok-num">1.0</span>)
+                      : (f_b - <span class="tok-num">1.0</span>);
+w_v = <span class="tok-kw">vec3</span>(<span class="tok-num">1.5</span>) + <span class="tok-kw">vec3</span>(<span class="tok-num">0.4</span>, -<span class="tok-num">0.3</span>, <span class="tok-num">0.5</span>);
+p_xz = w_v.xz;</code></pre></div></div></div>
+
+  <div class="callout takeaway"><div class="callout-title">Key Takeaway</div><p class="callout-body">Compactness in stackC never means cryptic Perl-style symbols or dynamic guesswork. Every shorthand lowers deterministically in the parser to strongly typed SSA expressions.</p></div>
+</section>
+
+
+<section class="chapter">
+  <div class="chapter-banner">
+    <div class="chapter-num">Chapter 3</div>
+    <h1 class="chapter-title">Ending the #1 AI Bug Class: Named @stack Arenas &amp; region {}</h1>
+  </div>
+
+  <p>
+    Ask any systems engineer what breaks AI-generated C, C++, or Rust first on non-trivial programs: <strong>memory lifetime management</strong>. Either the AI forgets to free heap memory, creates dangling references, stalls real-time frame rates with stop-the-world GC pauses, or stalls for 5 repair turns fighting borrow-checker lifetime errors across struct boundaries.
+  </p>
+
+  <p>
+    <strong>stackC</strong> removes the general-purpose runtime heap altogether. In exchange, it gives the AI something simpler, faster, and mathematically provable: <strong>named, statically bounded memory stacks</strong> paired with <strong>automatic scratch regions</strong>.
+  </p>
+
+  <div class="diagram-card"><svg viewBox="0 0 760 220" xmlns="http://www.w3.org/2000/svg" font-family="Segoe UI, Arial, sans-serif">
+  <rect x="2" y="2" width="756" height="216" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5"/>
+  <text x="380" y="24" text-anchor="middle" font-size="13" font-weight="700" fill="#0f172a">Named Multi-Stack Arenas vs. Unbounded OS Heap &amp; Pause-Heavy GC</text>
+
+  <!-- Left: Heap Chaos -->
+  <rect x="18" y="42" width="238" height="162" rx="8" fill="#fff1f2" stroke="#e11d48" stroke-width="1.5"/>
+  <text x="137" y="61" text-anchor="middle" font-size="10.3" font-weight="700" fill="#9f1239">Typical OS Heap (malloc / GC)</text>
+  <rect x="32" y="74" width="60" height="22" rx="3" fill="#fda4af"/><rect x="100" y="74" width="42" height="22" rx="3" fill="#e2e8f0"/><rect x="150" y="74" width="90" height="22" rx="3" fill="#fb7185"/>
+  <rect x="32" y="102" width="92" height="22" rx="3" fill="#e2e8f0"/><rect x="132" y="102" width="68" height="22" rx="3" fill="#fda4af"/><rect x="206" y="102" width="34" height="22" rx="3" fill="#e2e8f0"/>
+  <text x="137" y="144" text-anchor="middle" font-size="8.4" fill="#881337">Fragmented holes • Invisible leaks</text>
+  <text x="137" y="160" text-anchor="middle" font-size="8.4" fill="#881337">Pointer aliasing • Stop-the-world GC</text>
+  <text x="137" y="182" text-anchor="middle" font-size="8.5" font-weight="700" fill="#be123c">Compiler cannot prove memory peak</text>
+
+  <!-- Right: 4 Clean Deterministic Stacks -->
+  <rect x="274" y="42" width="468" height="162" rx="8" fill="#ffffff" stroke="#4f46e5" stroke-width="1.6"/>
+  <text x="508" y="61" text-anchor="middle" font-size="10.4" font-weight="700" fill="#3730a3">stackC v3.0 Multi-Stack Partitioning (Zero Heap)</text>
+
+  <rect x="288" y="74" width="102" height="114" rx="6" fill="#eef2ff" stroke="#6366f1"/>
+  <text x="339" y="91" text-anchor="middle" font-size="9" font-weight="700" fill="#3730a3">@stack geom</text>
+  <text x="339" y="107" text-anchor="middle" font-size="8" fill="#4338ca">NURBS cages</text>
+  <text x="339" y="122" text-anchor="middle" font-size="8" fill="#4338ca">Lives full run</text>
+  <rect x="296" y="140" width="86" height="36" rx="4" fill="#c7d2fe"/>
+  <text x="339" y="162" text-anchor="middle" font-size="8.2" font-weight="700" fill="#1e1b4b">Static cap proven</text>
+
+  <rect x="400" y="74" width="102" height="114" rx="6" fill="#ecfdf5" stroke="#10b981"/>
+  <text x="451" y="91" text-anchor="middle" font-size="9" font-weight="700" fill="#065f46">@stack frame</text>
+  <text x="451" y="107" text-anchor="middle" font-size="8" fill="#047857">g_fb pixel target</text>
+  <text x="451" y="122" text-anchor="middle" font-size="8" fill="#047857">Reused per frame</text>
+  <rect x="408" y="140" width="86" height="36" rx="4" fill="#a7f3d0"/>
+  <text x="451" y="162" text-anchor="middle" font-size="8.2" font-weight="700" fill="#064e3b">No GC jitter</text>
+
+  <rect x="512" y="74" width="104" height="114" rx="6" fill="#fef3c7" stroke="#f59e0b"/>
+  <text x="564" y="91" text-anchor="middle" font-size="9" font-weight="700" fill="#92400e">@stack scratch</text>
+  <text x="564" y="107" text-anchor="middle" font-size="8" fill="#78350f">Temp codecs</text>
+  <text x="564" y="122" text-anchor="middle" font-size="8" fill="#78350f">clear @stack -&gt; 0</text>
+  <rect x="520" y="140" width="88" height="36" rx="4" fill="#fde68a"/>
+  <text x="564" y="162" text-anchor="middle" font-size="8.2" font-weight="700" fill="#78350f">O(1) instant wipe</text>
+
+  <rect x="626" y="74" width="102" height="114" rx="6" fill="#0f172a" stroke="#38bdf8"/>
+  <text x="677" y="91" text-anchor="middle" font-size="9" font-weight="700" fill="#38bdf8">@call Stack 2</text>
+  <text x="677" y="107" text-anchor="middle" font-size="8" fill="#e2e8f0">Return frames</text>
+  <text x="677" y="122" text-anchor="middle" font-size="8" fill="#e2e8f0">Isolated from</text>
+  <text x="677" y="135" text-anchor="middle" font-size="8" fill="#e2e8f0">data buffers</text>
+  <text x="677" y="168" text-anchor="middle" font-size="8" font-weight="700" fill="#5eead4">@max_depth safe</text>
+</svg><div class="diagram-caption"><strong>Figure 3.1:</strong> Conventional heaps mix every object lifetime into one fragmented pool. stackC isolates data lifetimes into named @stack arenas and keeps return addresses on an untouchable @call stack.</div></div>
+
+  <h2>3.1 Three Distinct Stack Mechanisms Working Together</h2>
+  <ol>
+    <li><strong>Unified Data Stack (<code>@mem</code>) + Isolated Call Stack (<code>@call</code>):</strong> Local arrays/lists live on <code>@mem</code>, while function return frames live separately on <code>@call</code>. Even a bug in array math cannot smash return addresses, and recursion depth is statically bounded by <code>@max_depth(K)</code>.</li>
+    <li><strong>Multiple Named Stacks (<code>@stack name(SIZE);</code>):</strong> Instead of cramming geometry, pixel framebuffers, and temporary encoder buffers into one giant bucket, an AI binds each domain to its own arena (e.g., <code>@stack(geom)</code>, <code>@stack(frame)</code>, <code>@stack(scratch)</code>). Clearing <code>@stack(scratch)</code> resets that whole arena in O(1) without disturbing <code>geom</code> or <code>frame</code>.</li>
+    <li><strong>Automatic <code>region &#123; ... &#125;</code> &amp; Controlled <code>clear</code>:</strong> Inside a <code>region</code>, temporary buffers live via bump allocation and vanish cleanly at <code>&#125;</code>. Sequential regions share watermarks, and <code>clear</code> can reset variables, wildcards, or slices explicitly.</li>
+    <li><strong>Optional Per-Stack Auto-GC + Flat Dynamic Reflection (<code>gc: auto | reflect</code>):</strong> Need automatic reclamation on a temporary pool without stop-the-world pauses? Mark that stack <code>@stack pool(2KB, gc: auto);</code> (or <code>gc: reflect</code>). The verifier proves last-use liveness statically and drops dead buffers right after their final use, while <code>typeof</code>, <code>sizeof</code>, <code>stack_of</code>, and <code>reflect_stack_*</code> read flat stack descriptors in ~2 ns—while manual <code>gc: off</code> stacks incur literally zero runtime GC instructions.</li>
+  </ol>
+
+  <div class="code-card"><div class="code-header"><span>Deterministic Memory Separation Across Named @stack Arenas</span><span class="code-lang">stackc</span></div><pre class="code-pre"><code><span class="tok-sig">@stack</span> geom(<span class="tok-num">4MB</span>, cache: <span class="tok-num">16KB</span>);   <span class="tok-com">// Static splines/meshes</span>
+<span class="tok-sig">@stack</span> frame(<span class="tok-num">8MB</span>);               <span class="tok-com">// Pixel framebuffer target</span>
+<span class="tok-sig">@stack</span> scratch(<span class="tok-num">1MB</span>);             <span class="tok-com">// Temporary per-pass buffers</span>
+
+<span class="tok-kw">fn</span> render_step() -&gt; <span class="tok-ty">void</span> {
+  l_cps[<span class="tok-num">128</span>] <span class="tok-sig">@stack</span>(geom) = [];
+  <span class="tok-par">region</span> <span class="tok-sig">@stack</span>(scratch) {       <span class="tok-com">// Auto-wipes on '}'</span>
+    <span class="tok-tmp">l_tmp_pts</span>[<span class="tok-num">64</span>] = [];
+    <span class="tok-com">// ... compute pass ...</span>
+  }
+  <span class="tok-par">clear</span> <span class="tok-sig">@stack</span>(scratch);         <span class="tok-com">// O(1) total arena reset</span>
+  g_fb <span class="tok-sig">@stack</span>(frame) = <span class="tok-kw">img</span>(<span class="tok-num">480</span>, <span class="tok-num">270</span>);
+}</code></pre></div>
+
+  <div class="callout hood"><div class="callout-title">Why This Turns Lifetimes Into Simple Arithmetic</div><p class="callout-body">When an AI accidentally returns a temporary list from a region (E_REGION_ESCAPE) or allocates 512 KB into a 256 KB arena (E_STACK_OVF), the compiler catches it statically at Pass 3 with exact byte numbers—never as a mysterious segfault two hours later.</p></div>
+</section>
+
+
+<section class="chapter">
+  <span class="part-tag">Part II • Hardware Locality, Zero-Lock Concurrency &amp; Scale</span>
+  <div class="chapter-banner">
+    <div class="chapter-num">Chapter 4</div>
+    <h1 class="chapter-title">Teaching AI to Respect Silicon: The @cache Window &amp; pipe()</h1>
+  </div>
+
+  <p>
+    Here is an open secret of modern computing: arithmetic on a CPU is almost free compared to reading main RAM. An L1 cache hit takes roughly 3–4 CPU cycles; a cold DRAM miss wastes 150–250 cycles while the arithmetic units sit idle. Yet in Python, C#, or naive C++/Rust, cache behavior is completely invisible to both the programmer and the compiler.
+  </p>
+
+  <p>
+    An AI writing typical C++ might write a clean double loop that accidentally thrashes the L1 cache by 16 KB, losing 5&times; performance—and the compiler cheerfully says <em>&ldquo;Build succeeded.&rdquo;</em>
+  </p>
+
+  <div class="diagram-card"><svg viewBox="0 0 760 195" xmlns="http://www.w3.org/2000/svg" font-family="Segoe UI, Arial, sans-serif">
+  <defs>
+    <marker id="g-arr-c" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#0284c7"/>
+    </marker>
+  </defs>
+  <rect x="2" y="2" width="756" height="191" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5"/>
+  <text x="380" y="24" text-anchor="middle" font-size="13" font-weight="700" fill="#0f172a">Crossing the Memory Wall: Why Explicit pin / @cache / pipe() Beats Blind RAM</text>
+
+  <rect x="18" y="44" width="175" height="132" rx="8" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.6"/>
+  <text x="105" y="64" text-anchor="middle" font-size="10.2" font-weight="700" fill="#1d4ed8">Main @mem Arena</text>
+  <text x="105" y="84" text-anchor="middle" font-size="8.4" fill="#1e3a8a">MBs of tracks, splines,</text>
+  <text x="105" y="99" text-anchor="middle" font-size="8.4" fill="#1e3a8a">framebuffers, matrices</text>
+  <rect x="32" y="114" width="147" height="46" rx="5" fill="#dbeafe"/>
+  <text x="105" y="134" text-anchor="middle" font-size="8.3" font-weight="700" fill="#1e40af">Latency: ~150-250 cycles</text>
+  <text x="105" y="150" text-anchor="middle" font-size="8" fill="#1e3a8a">Slow if scanned unpinned</text>
+
+  <line x1="195" y1="110" x2="255" y2="110" stroke="#0284c7" stroke-width="2.2" marker-end="url(#g-arr-c)"/>
+  <text x="225" y="96" text-anchor="middle" font-family="Consolas, monospace" font-size="8.4" font-weight="700" fill="#0369a1">pin /</text>
+  <text x="225" y="128" text-anchor="middle" font-family="Consolas, monospace" font-size="8.4" font-weight="700" fill="#0369a1">prefetch</text>
+
+  <rect x="260" y="44" width="230" height="132" rx="8" fill="#ecfdf5" stroke="#059669" stroke-width="1.8"/>
+  <text x="375" y="64" text-anchor="middle" font-size="10.2" font-weight="700" fill="#065f46">64B-Aligned @cache Window</text>
+  <text x="375" y="84" text-anchor="middle" font-size="8.4" fill="#047857">Explicit L1/SRAM active tile</text>
+  <text x="375" y="100" text-anchor="middle" font-family="Consolas, monospace" font-size="8.2" fill="#064e3b">pin l_tile -&gt; @cache[0];</text>
+  <rect x="278" y="114" width="194" height="46" rx="5" fill="#d1fae5"/>
+  <text x="375" y="134" text-anchor="middle" font-size="8.3" font-weight="700" fill="#065f46">Latency: ~3-4 cycles</text>
+  <text x="375" y="150" text-anchor="middle" font-size="8" fill="#047857">Compiler proves fit (E_CACHE_OVF)</text>
+
+  <line x1="492" y1="110" x2="546" y2="110" stroke="#0284c7" stroke-width="2.2" marker-end="url(#g-arr-c)"/>
+  <text x="519" y="98" text-anchor="middle" font-family="Consolas, monospace" font-size="8.4" font-weight="700" fill="#0369a1">pipe()</text>
+
+  <rect x="550" y="44" width="192" height="132" rx="8" fill="#0f172a" stroke="#38bdf8" stroke-width="1.8"/>
+  <text x="646" y="64" text-anchor="middle" font-size="10.2" font-weight="700" fill="#38bdf8">CPU FMA / SIMD Pipe</text>
+  <text x="646" y="88" text-anchor="middle" font-size="8.4" fill="#e2e8f0">pipe_util = 1.00 proven</text>
+  <text x="646" y="106" text-anchor="middle" font-size="8.4" fill="#5eead4">W_PIPE_MISS flags cold</text>
+  <text x="646" y="122" text-anchor="middle" font-size="8.4" fill="#5eead4">unpinned reads statically</text>
+  <text x="646" y="154" text-anchor="middle" font-size="8.6" font-weight="700" fill="#fde68a">flush -&gt; evict -&gt; next tile</text>
+</svg><div class="diagram-caption"><strong>Figure 4.1:</strong> Explicit @cache window management: instead of hoping hardware prefetchers guess correctly, stackC lets the AI stage exact 64B-aligned tiles and measures pipe utilization statically.</div></div>
+
+  <h2>4.1 Explicit Cache Directives Instead of Blind Hope</h2>
+  <p>
+    <strong>stackC</strong> exposes L1 SRAM capacity as an explicit lower partition of memory called the <strong><code>@cache</code> window</strong> (plus optional per-stack cache budgets on named <code>@stack</code> arenas):
+  </p>
+  <ul>
+    <li><strong>Declare hot data in place:</strong> Mark small lookup tables or NURBS control knots with <code>@cache</code> so they stay resident.</li>
+    <li><strong>Stage streaming tiles explicitly:</strong> <code>pin</code> and <code>prefetch</code> bring a slice of a large <code>@mem</code> array into a numbered cache slot before a hot inner loop starts, and <code>evict</code> frees the slot when the tile finishes.</li>
+    <li><strong>Measure inner-loop efficiency statically:</strong> Reading via <code>pipe(l_tile[i])</code> asserts that the datum is hot in <code>@cache</code>. If an AI forgets to pin a buffer before calling <code>pipe()</code>, Pass 3 warns <code>W_PIPE_MISS</code>; if total pinned bytes exceed <code>@cache(...)</code>, compilation halts immediately with <code>E_CACHE_OVF</code> and exact byte deficits.</li>
+  </ul>
+
+  <div class="code-card"><div class="code-header"><span>Cache-Window Tiling With Static Proof of Fit</span><span class="code-lang">stackc</span></div><pre class="code-pre"><code><span class="tok-sig">@mem</span>(<span class="tok-num">64KB</span>); <span class="tok-sig">@cache</span>(<span class="tok-num">4KB</span>); <span class="tok-sig">@call</span>(<span class="tok-num">2KB</span>);
+
+<span class="tok-kw">fn</span> convolve(<span class="tok-par">in</span> l_sig) -&gt; <span class="tok-ty">f64</span> {
+  l_taps[<span class="tok-num">16</span>] <span class="tok-sig">@cache</span> = [<span class="tok-num">0.25</span>, <span class="tok-num">0.5</span>, <span class="tok-num">0.25</span>, <span class="tok-num">0.125</span>]; <span class="tok-com">// Lives in L1 @cache</span>
+  f_acc = <span class="tok-num">0.0</span>;
+  <span class="tok-kw">for</span> i_base <span class="tok-par">in</span> <span class="tok-num">0</span>..<span class="tok-num">256</span> <span class="tok-kw">step</span> <span class="tok-num">64</span> {
+    <span class="tok-kw">prefetch</span> l_sig[i_base..i_base + <span class="tok-num">64</span>] -&gt; <span class="tok-sig">@cache</span>[<span class="tok-num">1</span>];
+    <span class="tok-kw">pin</span> l_sig[i_base..i_base + <span class="tok-num">64</span>] -&gt; <span class="tok-sig">@cache</span>[<span class="tok-num">1</span>];
+    <span class="tok-kw">for</span> i_k <span class="tok-par">in</span> <span class="tok-num">0</span>..<span class="tok-num">64</span> {
+      f_acc += <span class="tok-par">pipe</span>(l_sig[i_base + i_k]) * <span class="tok-par">pipe</span>(l_taps[i_k % <span class="tok-num">4</span>]);
+    }
+    <span class="tok-kw">evict</span> l_sig;
+  }
+  <span class="tok-kw">return</span> f_acc;
+}</code></pre></div>
+
+  <div class="callout takeaway"><div class="callout-title">Why This Matters for AI</div><p class="callout-body">An AI cannot attach a hardware VTune profiler during code generation, but it CAN read W_PIPE_MISS and E_CACHE_OVF from compiler telemetry—turning cache locality into an algebraic constraint it solves in one edit.</p></div>
+</section>
+
+
+<section class="chapter">
+  <div class="chapter-banner">
+    <div class="chapter-num">Chapter 5</div>
+    <h1 class="chapter-title">Concurrency Without Deadlocks: functio Contracts &amp; par DAGs</h1>
+  </div>
+
+  <p>
+    Parallel programming is notoriously treacherous because a data race can pass 99 runs and corrupt memory on the 100th. When an AI tries to parallelize C++ or Java/C#, it defaults to scattering mutexes—often creating lock contention slower than single-threaded execution, or non-deterministic float summation order across runs.
+  </p>
+
+  <p>
+    <strong>stackC</strong> eliminates concurrency locks entirely by separating ordinary functions (<code>fn</code>) from parallel contract workers (<strong><code>functio</code></strong>) checked by a compile-time <strong>Disjoint Access Graph</strong>.
+  </p>
+
+  <div class="diagram-card"><svg viewBox="0 0 760 205" xmlns="http://www.w3.org/2000/svg" font-family="Segoe UI, Arial, sans-serif">
+  <defs>
+    <marker id="g-arr-d" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#4f46e5"/>
+    </marker>
+  </defs>
+  <rect x="2" y="2" width="756" height="201" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5"/>
+  <text x="380" y="24" text-anchor="middle" font-size="13" font-weight="700" fill="#0f172a">Compile-Time Disjoint Access Graph: True Multi-Core With Zero Locks</text>
+
+  <rect x="18" y="42" width="210" height="145" rx="8" fill="#eef2ff" stroke="#6366f1" stroke-width="1.6"/>
+  <text x="123" y="61" text-anchor="middle" font-size="10" font-weight="700" fill="#3730a3">1. Contract-Typed fn</text>
+  <text x="30" y="82" font-family="Consolas, monospace" font-size="8.2" fill="#1e1b4b">functio work(</text>
+  <text x="40" y="98" font-family="Consolas, monospace" font-size="8.2" fill="#047857">in     l_src,     // read</text>
+  <text x="40" y="114" font-family="Consolas, monospace" font-size="8.2" fill="#0284c7">out    l_dst,     // unique</text>
+  <text x="40" y="130" font-family="Consolas, monospace" font-size="8.2" fill="#b45309">reduce(+) f_tot   // thread-local</text>
+  <text x="30" y="146" font-family="Consolas, monospace" font-size="8.2" fill="#1e1b4b">)</text>
+  <text x="123" y="172" text-anchor="middle" font-size="8.2" fill="#4338ca">No Mutex / no Arc / no Atomics</text>
+
+  <line x1="230" y1="114" x2="264" y2="114" stroke="#4f46e5" stroke-width="2" marker-end="url(#g-arr-d)"/>
+
+  <rect x="268" y="42" width="240" height="145" rx="8" fill="#0f172a" stroke="#6366f1" stroke-width="1.6"/>
+  <text x="388" y="61" text-anchor="middle" font-size="10" font-weight="700" fill="#a5b4fc">2. Compiler Disjoint Check</text>
+  <rect x="282" y="74" width="212" height="44" rx="5" fill="#064e3b" stroke="#10b981"/>
+  <text x="388" y="92" text-anchor="middle" font-size="8.4" font-weight="700" fill="#a7f3d0">out l_o1 != out l_o2  =&gt; OK</text>
+  <text x="388" y="108" text-anchor="middle" font-size="8.1" fill="#d1fae5">std::thread::scope spawns lanes</text>
+  <rect x="282" y="128" width="212" height="44" rx="5" fill="#4c0519" stroke="#f43f5e"/>
+  <text x="388" y="146" text-anchor="middle" font-size="8.4" font-weight="700" fill="#fda4af">out l_s == out l_s  =&gt; REJECT</text>
+  <text x="388" y="162" text-anchor="middle" font-size="8.1" fill="#fecdd3">Compile err: E_RACE_CONFLICT</text>
+
+  <line x1="510" y1="114" x2="544" y2="114" stroke="#4f46e5" stroke-width="2" marker-end="url(#g-arr-d)"/>
+
+  <rect x="548" y="42" width="194" height="145" rx="8" fill="#ecfdf5" stroke="#059669" stroke-width="1.6"/>
+  <text x="645" y="61" text-anchor="middle" font-size="10" font-weight="700" fill="#065f46">3. Runtime Speedup</text>
+  <text x="645" y="88" text-anchor="middle" font-size="8.6" fill="#064e3b">• Zero lock contention</text>
+  <text x="645" y="106" text-anchor="middle" font-size="8.6" fill="#064e3b">• Deterministic join order</text>
+  <text x="645" y="124" text-anchor="middle" font-size="8.6" fill="#064e3b">• Bit-exact reduction sum</text>
+  <text x="645" y="164" text-anchor="middle" font-size="9" font-weight="800" fill="#047857">locks: 0 in every report</text>
+</svg><div class="diagram-caption"><strong>Figure 5.1:</strong> Compile-time disjointness verification: every functio argument states its exact mutability contract (in, out, inout, move, reduce), letting the compiler lower par blocks to lock-free std::thread::scope lanes.</div></div>
+
+  <h2>5.1 Five Parameter Modes Give the Compiler Perfect Visibility</h2>
+  <ul>
+    <li><code>in</code>: Strictly read-only shared input—safe for any number of parallel workers to read concurrently.</li>
+    <li><code>out</code> / <code>inout</code>: Exclusive write ownership—the Disjoint Access Graph guarantees no two concurrent lanes touch the same target (otherwise rejecting with <code>E_RACE_CONFLICT</code>).</li>
+    <li><code>move</code>: Transfers ownership completely to a spawned lane; subsequent caller access triggers <code>E_USE_AFTER_MOVE</code>.</li>
+    <li><code>reduce(+)</code> / <code>reduce(*)</code>: Gives every thread a private register accumulator and folds them back in exact deterministic source order after joining—preserving bit-reproducible floating-point sums with zero atomics.</li>
+  </ul>
+
+  <div class="sbs-grid"><div class="sbs-card bad"><div class="sbs-head">Mutexes &amp; Unpredictable Contention</div><div class="code-card"><div class="code-header"><span>Runtime Locks &amp; Contention Traps</span><span class="code-lang">rust</span></div><pre class="code-pre"><code><span class="tok-com">// Typical AI concurrency trap in Rust/C++:</span>
+<span class="tok-kw">let</span> shared = <span class="tok-kw">Arc</span>::new(<span class="tok-kw">Mutex</span>::new(vec![]));
+<span class="tok-com">// Risk 1: Forgotten lock drop -&gt; deadlock</span>
+<span class="tok-com">// Risk 2: Contended lock -&gt; 10x slower</span>
+<span class="tok-com">// Risk 3: Wrong join order -&gt; flaky float sum</span></code></pre></div></div><div class="sbs-card good"><div class="sbs-head">Static Proof + std::thread::scope (0 Locks)</div><div class="code-card"><div class="code-header"><span>stackC Lock-Free Contract &amp; Verified par</span><span class="code-lang">stackc</span></div><pre class="code-pre"><code><span class="tok-par">functio</span> add_chunk(<span class="tok-par">in</span> l_x, <span class="tok-par">out</span> l_dst,
+                  <span class="tok-par">reduce</span>(+) f_tot) -&gt; <span class="tok-ty">void</span> {
+  l_dst.push(l_x[<span class="tok-num">0</span>] * <span class="tok-num">2.0</span>);
+  f_tot += l_x[<span class="tok-num">0</span>];
+}
+<span class="tok-com">// Proven disjoint -&gt; OS threads, locks: 0</span>
+<span class="tok-par">par</span> {
+  <span class="tok-par">functio</span> add_chunk(<span class="tok-par">in</span> l_a, <span class="tok-par">out</span> l_o1, <span class="tok-par">reduce</span>(+) f_sum);
+  <span class="tok-par">functio</span> add_chunk(<span class="tok-par">in</span> l_b, <span class="tok-par">out</span> l_o2, <span class="tok-par">reduce</span>(+) f_sum);
+}</code></pre></div></div></div>
+
+  <div class="callout hood"><div class="callout-title">Real Performance Impact</div><p class="callout-body">Both stackC's 2D/3D GPU-style dispatch(...) kernel launcher and Zen Hoverkart's 1280x720 software renderer execute across multi-core row bands using this exact zero-lock model—keeping Telemetry locks: 0 across every build.</p></div>
+</section>
+
+
+<section class="chapter">
+  <div class="chapter-banner">
+    <div class="chapter-num">Chapter 6</div>
+    <h1 class="chapter-title">Scaling Multi-File AI Codebases: .rc Units, build-lib &amp; Pruning</h1>
+  </div>
+
+  <p>
+    Once a project grows past one file—say a 3D engine split into geometry generation, PBR shading, and main simulation—conventional toolchains force an AI to juggle build scripts, header/forward-declaration sync, and bloated library imports that spill out of CPU instruction caches.
+  </p>
+
+  <p>
+    <strong>stackC v3.0</strong> gives AI agents two complementary scaling primitives: direct multi-file <code>.sc</code>/<code>.rc</code> linking and selective component libraries (<code>.sclib</code>).
+  </p>
+
+  <div class="diagram-card"><svg viewBox="0 0 760 205" xmlns="http://www.w3.org/2000/svg" font-family="Segoe UI, Arial, sans-serif">
+  <defs>
+    <marker id="g-arr-t" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#0284c7"/>
+    </marker>
+  </defs>
+  <rect x="2" y="2" width="756" height="201" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5"/>
+  <text x="380" y="24" text-anchor="middle" font-size="13" font-weight="700" fill="#0f172a">Modular Scale: Multi-.rc Merging, build-lib &amp; I-Cache Tree-Shaking</text>
+
+  <rect x="18" y="42" width="212" height="144" rx="8" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.6"/>
+  <text x="124" y="61" text-anchor="middle" font-size="10" font-weight="700" fill="#1d4ed8">nurbs_kit.sclib (6 fns)</text>
+  <rect x="30" y="74" width="188" height="22" rx="4" fill="#bbf7d0" stroke="#059669"/>
+  <text x="124" y="89" text-anchor="middle" font-family="Consolas, monospace" font-size="8.2" fill="#064e3b">nurbs_surf_pos     (+ KEEP)</text>
+  <rect x="30" y="102" width="188" height="22" rx="4" fill="#bbf7d0" stroke="#059669"/>
+  <text x="124" y="117" text-anchor="middle" font-family="Consolas, monospace" font-size="8.2" fill="#064e3b">pack_scene_patch   (+ KEEP)</text>
+  <rect x="30" y="132" width="188" height="40" rx="4" fill="#fee2e2" stroke="#f87171"/>
+  <text x="124" y="148" text-anchor="middle" font-size="8.2" fill="#991b1b">4 unused functions pruned:</text>
+  <text x="124" y="163" text-anchor="middle" font-size="8" fill="#b91c1c">tspline_wing, normal, arc, gpu</text>
+
+  <line x1="232" y1="114" x2="270" y2="114" stroke="#0284c7" stroke-width="2" marker-end="url(#g-arr-t)"/>
+
+  <rect x="274" y="42" width="236" height="144" rx="8" fill="#0f172a" stroke="#38bdf8" stroke-width="1.6"/>
+  <text x="392" y="61" text-anchor="middle" font-size="10" font-weight="700" fill="#38bdf8">Bottom @components Manifest</text>
+  <text x="288" y="84" font-family="Consolas, monospace" font-size="8.2" fill="#e2e8f0">include "nurbs_kit.sclib" as kit;</text>
+  <text x="288" y="102" font-family="Consolas, monospace" font-size="8.2" fill="#94a3b8">// AI writes logic left-to-right...</text>
+  <text x="288" y="120" font-family="Consolas, monospace" font-size="8.2" fill="#5eead4">@components {</text>
+  <text x="288" y="136" font-family="Consolas, monospace" font-size="8.2" fill="#5eead4">  kit: +[nurbs_surf_pos,</text>
+  <text x="288" y="152" font-family="Consolas, monospace" font-size="8.2" fill="#5eead4">         pack_scene_patch];</text>
+  <text x="288" y="168" font-family="Consolas, monospace" font-size="8.2" fill="#5eead4">}</text>
+
+  <line x1="512" y1="114" x2="550" y2="114" stroke="#0284c7" stroke-width="2" marker-end="url(#g-arr-t)"/>
+
+  <rect x="554" y="42" width="188" height="144" rx="8" fill="#ecfdf5" stroke="#059669" stroke-width="1.6"/>
+  <text x="648" y="61" text-anchor="middle" font-size="10" font-weight="700" fill="#065f46">Measured Pruning</text>
+  <text x="648" y="92" text-anchor="middle" font-family="Consolas, monospace" font-size="8.8" font-weight="700" fill="#047857">pruned_fns: 4</text>
+  <text x="648" y="114" text-anchor="middle" font-family="Consolas, monospace" font-size="8.8" font-weight="700" fill="#047857">icache_b: 608 B</text>
+  <text x="648" y="136" text-anchor="middle" font-family="Consolas, monospace" font-size="8.8" font-weight="700" fill="#047857">saved_icache_b: 1504</text>
+  <text x="648" y="166" text-anchor="middle" font-size="8.2" fill="#065f46">No backtracking at top</text>
+</svg><div class="diagram-caption"><strong>Figure 6.1:</strong> Bottom-up @components manifests match left-to-right LLM emission and tree-shake unused library functions before I-Cache budgeting or Rust codegen.</div></div>
+
+  <h2>6.1 Multi-File <code>.rc</code> Merging &amp; <code>build-lib</code></h2>
+  <p>
+    An AI can split domain components cleanly across <code>.rc</code> files (using <code>export fn</code> or <code>export @gpu(8, 8) functio</code>) and compile them directly into one binary via positional arguments:
+  </p>
+  <p>
+    <code>stackc build main.sc nurbs_scene.rc renderer3d.rc -o nurbs_demo.exe</code>
+  </p>
+  <p>
+    Or package those same <code>.rc</code> units into a redistributable module with <code>stackc build-lib</code>:
+  </p>
+  <p>
+    <code>stackc build-lib nurbs_scene.rc renderer3d.rc --name=custom/nurbs_kit -o nurbs_kit.sclib</code>
+  </p>
+
+  <h2>6.2 Why Bottom-of-File <code>@components</code> Matches Autoregressive AI</h2>
+  <p>
+    In Python, Rust, or TypeScript, imports belong at the top of the file—requiring the AI to predict every helper function it will end up needing <em>before</em> writing the algorithm. Often it emits unused imports or misses one and hits a compile cycle. Because <strong>stackC</strong> allows <code>@components &#123; ... &#125;</code> at the <em>bottom</em> of the file, the AI writes the algorithm first and lists only the exact component subset it actually called. Unused library functions are pruned immediately—lowering instruction-cache pressure (<code>saved_icache_b</code>) and <code>@call</code> overhead automatically.
+  </p>
+
+  <div class="code-card"><div class="code-header"><span>Verified Client Importing Only 2 of 6 Library Functions (pruned_fns: 4, saved_icache_b: 1504)</span><span class="code-lang">stackc</span></div><pre class="code-pre"><code><span class="tok-com">// Build reusable kit from multiple .rc units:</span>
+<span class="tok-com">// stackc build-lib nurbs_scene.rc renderer3d.rc --name=custom/nurbs_kit -o nurbs_kit.sclib</span>
+
+<span class="tok-sig">@mem</span>(<span class="tok-num">32KB</span>); <span class="tok-sig">@cache</span>(<span class="tok-num">4KB</span>); <span class="tok-sig">@call</span>(<span class="tok-num">4KB</span>);
+<span class="tok-kw">include</span> <span class="tok-str">"examples/nurbs_engine/nurbs_kit.sclib"</span> <span class="tok-kw">as</span> kit;
+
+<span class="tok-kw">fn</span> main() -&gt; <span class="tok-ty">f64</span> {
+  w_p = kit.nurbs_surf_pos(<span class="tok-par">in</span> <span class="tok-num">0.5</span>, <span class="tok-par">in</span> <span class="tok-num">0.5</span>);
+  p_k = kit.pack_scene_patch(<span class="tok-par">in</span> <span class="tok-num">0.5</span>, <span class="tok-par">in</span> <span class="tok-num">0.5</span>, <span class="tok-par">in</span> <span class="tok-num">10.0</span>);
+  <span class="tok-kw">return</span> w_p.y + (p_k.x &gt; <span class="tok-num">0.0</span> ? <span class="tok-num">1.0</span> : <span class="tok-num">0.0</span>);
+}
+<span class="tok-com">// Bottom manifest emitted AFTER AI finishes writing main():</span>
+<span class="tok-sig">@components</span> { kit: +[nurbs_surf_pos, pack_scene_patch]; }</code></pre></div>
+
+  <div class="callout takeaway"><div class="callout-title">Verified Tree-Shaking Run</div><p class="callout-body">Compiling the snippet above with self-hosted stackc.exe reports ok:true, icache_b:608, saved_icache_b:1504, pruned_fns:4—cutting over 71% of unused library code cleanly.</p></div>
+</section>
+
+
+<section class="chapter">
+  <span class="part-tag">Part III • Optimizing Codegen, Hard Workloads &amp; Self-Hosting Proof</span>
+  <div class="chapter-banner">
+    <div class="chapter-num">Chapter 7</div>
+    <h1 class="chapter-title">Why Short AI Code Runs at Bare-Metal Speed</h1>
+  </div>
+
+  <p>
+    A fair skepticism every experienced developer holds is: <em>&ldquo;Short scripting-like syntax usually means slow interpreted overhead.&rdquo;</em> In <strong>stackC</strong>, the exact opposite occurs. High-level algebraic forms emitted by an AI pass through dedicated optimization passes before native Rust LLVM (<code>rustc -C opt-level=3 -C target-cpu=native -C lto=thin</code>) or WebGPU WGSL compilation.
+  </p>
+
+  <div class="diagram-card"><svg viewBox="0 0 760 205" xmlns="http://www.w3.org/2000/svg" font-family="Segoe UI, Arial, sans-serif">
+  <defs>
+    <marker id="g-arr-s" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#7c3aed"/>
+    </marker>
+  </defs>
+  <rect x="2" y="2" width="756" height="201" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5"/>
+  <text x="380" y="24" text-anchor="middle" font-size="13" font-weight="700" fill="#0f172a">Short AI Tokens In -&gt; Peak Silicon Instructions Out (Optimizer Lowering)</text>
+
+  <rect x="18" y="42" width="212" height="144" rx="8" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.6"/>
+  <text x="124" y="61" text-anchor="middle" font-size="10" font-weight="700" fill="#5b21b6">Compact Math Source</text>
+  <text x="28" y="84" font-family="Consolas, monospace" font-size="8.2" fill="#4c1d95">f_d = 1.0 / sqrt(f_r2);</text>
+  <text x="28" y="102" font-family="Consolas, monospace" font-size="8.2" fill="#4c1d95">f_s = (f_a + f_b) / 7.0;</text>
+  <text x="28" y="120" font-family="Consolas, monospace" font-size="8.2" fill="#4c1d95">f_q = pow(f_x, 2.0);</text>
+  <text x="28" y="138" font-family="Consolas, monospace" font-size="8.2" fill="#4c1d95">w_p = w_dir * f_t + w_ro;</text>
+  <text x="28" y="156" font-family="Consolas, monospace" font-size="8.2" fill="#4c1d95">f_m = b_ok ? f_hi : f_lo;</text>
+
+  <line x1="232" y1="114" x2="266" y2="114" stroke="#7c3aed" stroke-width="2" marker-end="url(#g-arr-s)"/>
+
+  <rect x="270" y="42" width="234" height="144" rx="8" fill="#0f172a" stroke="#a78bfa" stroke-width="1.6"/>
+  <text x="387" y="61" text-anchor="middle" font-size="10" font-weight="700" fill="#c4b5fd">Optimizer Algebra Engine</text>
+  <text x="282" y="84" font-family="Consolas, monospace" font-size="8.2" fill="#5eead4">1.0/sqrt  =&gt; rsqrt(f_r2)</text>
+  <text x="282" y="102" font-family="Consolas, monospace" font-size="8.2" fill="#5eead4">/ 7.0     =&gt; * 0.142857142857</text>
+  <text x="282" y="120" font-family="Consolas, monospace" font-size="8.2" fill="#5eead4">pow(x, 2) =&gt; f_x * f_x</text>
+  <text x="282" y="138" font-family="Consolas, monospace" font-size="8.2" fill="#fde68a">w * t + r =&gt; fma(w, vec3(t), r)</text>
+  <text x="282" y="156" font-family="Consolas, monospace" font-size="8.2" fill="#7dd3fc">cond?a:b  =&gt; select (0-branch)</text>
+
+  <line x1="506" y1="114" x2="540" y2="114" stroke="#7c3aed" stroke-width="2" marker-end="url(#g-arr-s)"/>
+
+  <rect x="544" y="42" width="198" height="144" rx="8" fill="#ecfdf5" stroke="#059669" stroke-width="1.6"/>
+  <text x="643" y="61" text-anchor="middle" font-size="10" font-weight="700" fill="#065f46">Native / GPU Machine</text>
+  <text x="643" y="88" text-anchor="middle" font-size="8.5" fill="#064e3b">• Hardware FMA3 mul_add</text>
+  <text x="643" y="106" text-anchor="middle" font-size="8.5" fill="#064e3b">• Zero slow FP divides</text>
+  <text x="643" y="124" text-anchor="middle" font-size="8.5" fill="#064e3b">• AVX2/target-cpu=native</text>
+  <text x="643" y="142" text-anchor="middle" font-size="8.5" fill="#064e3b">• WebGPU @compute WGSL</text>
+  <text x="643" y="168" text-anchor="middle" font-size="8.3" font-weight="700" fill="#047857">55 fold, 18 FMA, 45 str on NURBS</text>
+</svg><div class="diagram-caption"><strong>Figure 7.1:</strong> Terse mathematical expressions are lowered via strength reduction, FMA fusion, and constant folding straight into native CPU vector instructions and branch-free GPU compute shaders.</div></div>
+
+  <h2>7.1 Five Hardware Optimizations Applied Automatically</h2>
+  <ul>
+    <li><strong><code>pow(x, 2)</code> &rarr; <code>x * x</code> &amp; <code>pow(x, 0.5)</code> &rarr; <code>sqrt(x)</code>:</strong> Eliminates costly transcendental <code>powf()</code> calls automatically when an AI writes generic mathematical powers.</li>
+    <li><strong><code>1.0 / sqrt(x)</code> &rarr; <code>rsqrt(x)</code>:</strong> Rewrites vector normalization patterns into reciprocal square-root primitives across both Rust and WGSL targets.</li>
+    <li><strong>Arbitrary Constant Division &rarr; Reciprocal Multiplication:</strong> Rewrites <code>expr / 7.0</code> as <code>expr * 0.14285714285714285</code>, replacing high-latency floating-point divides with fast pipelined multiplies.</li>
+    <li><strong>Vector-Scalar Hardware FMA Fusion:</strong> Rewrites <code>w_dir * f_t + w_origin</code> into fused multiply-add (<code>fma</code> / <code>mul_add</code>), executing multiply and add in one rounding step.</li>
+    <li><strong>Branchless <code>?:</code> &amp; Constant Folding:</strong> Static conditions fold away at compile time, while runtime conditions lower to <code>sc_select</code> / WGSL <code>select</code>—preventing GPU warp stalls.</li>
+  </ul>
+
+  <div class="code-card"><div class="code-header"><span>Single Kernel Runs on Multi-Core CPU Threads AND Emits WGSL Compute Shaders</span><span class="code-lang">stackc</span></div><pre class="code-pre"><code><span class="tok-com">// stackC kernel (branchless fma + mix + pow/rsqrt lowered cleanly)</span>
+<span class="tok-kw">export</span> <span class="tok-sig">@gpu</span>(<span class="tok-num">8</span>, <span class="tok-num">8</span>) <span class="tok-sig">@shared</span>(<span class="tok-num">1KB</span>) <span class="tok-sig">@target</span>(gpu_wgsl)
+<span class="tok-par">functio</span> render_nurbs_3d(<span class="tok-par">in</span> i_gx, <span class="tok-par">in</span> i_gy, <span class="tok-par">in</span> i_w, <span class="tok-par">in</span> i_h, <span class="tok-par">in</span> f_time, <span class="tok-par">out</span> g_fb) -&gt; <span class="tok-ty">void</span> {
+  p_uv = <span class="tok-kw">vec2</span>((<span class="tok-num">2.0</span> * i_gx - i_w) / i_h, <span class="tok-num">1.0</span> - <span class="tok-num">2.0</span> * i_gy / i_h);
+  w_rd = normalize(w_fwd + w_right * (p_uv.x * <span class="tok-num">0.56</span>) + w_up * (p_uv.y * <span class="tok-num">0.56</span>));
+  <span class="tok-com">// ... 32 branch-free sphere trace steps (warp_eff = 1.00) ...</span>
+}</code></pre></div>
+
+  <div class="callout hood"><div class="callout-title">Measured Optimization Telemetry on 3-File NURBS Engine</div><p class="callout-body">Compiling examples/nurbs_engine (main.sc + nurbs_scene.rc + renderer3d.rc) reports opt_folded:55, opt_fma:18, and opt_strength:45 before invoking LLVM LTO—with zero manual intrinsics written in the source.</p></div>
+</section>
+
+
+<section class="chapter">
+  <div class="chapter-banner">
+    <div class="chapter-num">Chapter 8</div>
+    <h1 class="chapter-title">Built for Hard Math: NURBS, T-Splines, Compression &amp; 3D Engines</h1>
+  </div>
+
+  <p>
+    Ask an AI to build a rich 3D world in C++, and it immediately hits an asset wall: an LLM cannot hand-author a 10 MB triangle mesh or a 2,048&times;2,048 texture PNG in text tokens. Wait—what an AI <em>is</em> world-class at writing is compact parametric mathematics: rational splines, bit-packed control cages, coherent noise, and analytic shaders.
+  </p>
+
+  <p>
+    <strong>stackC v3.0</strong> leans straight into that asymmetry with first-class intrinsics and four dedicated standard libraries: <code>std/nurbs</code>, upgraded <code>std/tspline</code>, <code>std/compress</code>, and <code>std/engine3d</code>.
+  </p>
+
+  <div class="diagram-card"><svg viewBox="0 0 760 205" xmlns="http://www.w3.org/2000/svg" font-family="Segoe UI, Arial, sans-serif">
+  <defs>
+    <marker id="g-arr-p" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#0d9488"/>
+    </marker>
+  </defs>
+  <rect x="2" y="2" width="756" height="201" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5"/>
+  <text x="380" y="24" text-anchor="middle" font-size="13" font-weight="700" fill="#0f172a">Why AI Thrives With Math + Splines Instead of Raw Megabyte Assets</text>
+
+  <rect x="18" y="42" width="225" height="144" rx="8" fill="#fff1f2" stroke="#f43f5e" stroke-width="1.5"/>
+  <text x="130" y="61" text-anchor="middle" font-size="10" font-weight="700" fill="#9f1239">Raw Polygon &amp; Texture Data</text>
+  <text x="130" y="88" text-anchor="middle" font-size="8.6" fill="#881337">250k triangles + 512 KB PNGs</text>
+  <text x="130" y="108" text-anchor="middle" font-size="8.6" fill="#881337">Blows past L1 cache (32-64 KB)</text>
+  <text x="130" y="128" text-anchor="middle" font-size="8.6" fill="#881337">Forces heap/disk asset blobs</text>
+  <text x="130" y="160" text-anchor="middle" font-size="8.5" font-weight="700" fill="#be123c">1,000,000+ bytes per track</text>
+
+  <line x1="245" y1="114" x2="278" y2="114" stroke="#0d9488" stroke-width="2" marker-end="url(#g-arr-p)"/>
+
+  <rect x="282" y="42" width="222" height="144" rx="8" fill="#0f172a" stroke="#14b8a6" stroke-width="1.6"/>
+  <text x="393" y="61" text-anchor="middle" font-size="10" font-weight="700" fill="#5eead4">stackC Parametric Compression</text>
+  <text x="294" y="84" font-family="Consolas, monospace" font-size="8.1" fill="#e2e8f0">16 NURBS / T-spline CPs</text>
+  <text x="294" y="102" font-family="Consolas, monospace" font-size="8.1" fill="#99f6e4">+ pack_q10 (30b xyz)</text>
+  <text x="294" y="120" font-family="Consolas, monospace" font-size="8.1" fill="#99f6e4">+ oct_encode + pack_q16 (32b)</text>
+  <text x="294" y="138" font-family="Consolas, monospace" font-size="8.1" fill="#99f6e4">+ fbm2/3 + cosine palettes</text>
+  <text x="393" y="166" text-anchor="middle" font-size="8.4" font-weight="700" fill="#fde68a">Fits inside 64B @cache tiles!</text>
+
+  <line x1="506" y1="114" x2="540" y2="114" stroke="#0d9488" stroke-width="2" marker-end="url(#g-arr-p)"/>
+
+  <rect x="544" y="42" width="198" height="144" rx="8" fill="#ecfdf5" stroke="#059669" stroke-width="1.6"/>
+  <text x="643" y="61" text-anchor="middle" font-size="10" font-weight="700" fill="#065f46">Measured Output</text>
+  <text x="643" y="88" text-anchor="middle" font-size="8.6" fill="#064e3b">Hoverkart 6 tracks 1280x720:</text>
+  <text x="643" y="105" text-anchor="middle" font-size="9" font-weight="700" fill="#047857">1007x-1024x compression</text>
+  <text x="643" y="123" text-anchor="middle" font-size="9" font-weight="700" fill="#047857">10-13 ms/frame (60 FPS)</text>
+  <text x="643" y="144" text-anchor="middle" font-size="8.3" fill="#064e3b">NURBS arc_err = 0.0</text>
+  <text x="643" y="162" text-anchor="middle" font-size="8.3" fill="#064e3b">Oct normal err = 2.34e-5</text>
+</svg><div class="diagram-caption"><strong>Figure 8.1:</strong> Instead of pushing megabytes of raw polygons through RAM, parametric splines and bit-packed Q10/octahedral frames compress geometry by &gt;1,000x so working sets fit cleanly inside CPU @cache.</div></div>
+
+  <h2>8.1 Why Compressed Procedural Data Fits stackC Like a Glove</h2>
+  <ul>
+    <li><strong>Tiny Control Cages:</strong> Sixteen 3D control points evaluated via Cox-de Boor rational NURBS or T-spline knot blending represent sweeping, glassy architectural canopies or terrain ribbons in less than 1 KB of memory.</li>
+    <li><strong>30-Bit &amp; 32-Bit Spatial Codecs:</strong> <code>pack_q10(w_pos, -scale, scale)</code> packs an entire 3D coordinate into a single 30-bit integer, while <code>oct_encode</code> + <code>pack_q16</code> packs unit normals into 32 bits with measured error of just <code>0.0000234</code>—cutting vertex storage 6&times; to 8&times;.</li>
+    <li><strong>Zero-LUT Procedural Detail:</strong> Built-in <code>hash1</code>, <code>noise2/3</code>, <code>fbm2/3</code>, and cosine color palettes synthesize crisp mountain silhouettes, wood/stone grain, and atmospheric lighting mathematically at zero texture-memory cost.</li>
+  </ul>
+
+  <table class="spec-table no-break"><thead><tr><th>Verified Benchmark</th><th>Workload Architecture</th><th>Measured Numbers (Self-Hosted Build)</th></tr></thead><tbody><tr><td><code>zen_hoverkart.exe</code></td><td>6 individual tracks, 4 hovering crafts, 1280&times;720 T-spline renderer + PBR lighting.</td><td><strong>10–13 ms/frame</strong> across all 6 tracks (60 FPS); <strong>1007x–1024x</strong> compression ratio.</td></tr><tr><td><code>nurbs_demo.exe</code></td><td>3 files merged (<code>main.sc</code> + 2 <code>.rc</code>), 3 named <code>@stack</code> arenas, bicubic NURBS + fBm terrain.</td><td><code>480x270</code> BMP saved; NURBS quarter-circle <code>arc_err=0</code>; <code>pbr_lum=0.860355</code>.</td></tr><tr><td><code>ai_compact_math.sc</code></td><td>Q10 vec3 codec + octahedral 32-bit normals + delta encoding + <code>|&gt;</code>, <code>?:</code>, <code>=&gt;</code>.</td><td><code>qerr=0.00195</code> (10-bit), <code>nerr=2.34e-5</code> (oct), <code>rad_err=0</code>, <code>dot=146</code>.</td></tr></tbody></table>
+
+  <div class="callout takeaway"><div class="callout-title">From Parametric Math to 60 FPS</div><p class="callout-body">Because 16 quantized control points occupy well under 256 bytes, the entire track geometry of Zen Hoverkart stays locked in L1 @cache while multi-core CPU row bands shade 1280x720 pixels in 10-13 milliseconds per frame.</p></div>
+</section>
+
+
+<section class="chapter">
+  <div class="chapter-banner">
+    <div class="chapter-num">Chapter 9</div>
+    <h1 class="chapter-title">Turning 900-Token Guesswork Into a 35-Token Control Loop</h1>
+  </div>
+
+  <p>
+    Even the strongest AI occasionally gets a byte budget slightly tight or leaves a race conflict between two threads. What separates a fast autonomous coding loop from an expensive failure spiral is <strong>diagnostic bandwidth efficiency</strong>.
+  </p>
+
+  <p>
+    Verbose compiler prose forces an AI to reconstruct structured facts from English formatting, wasting context window space on line drawings and multi-paragraph hints. <code>stackc check --diag=jsonl</code> replaces essays with a flat JSON-Lines stream designed directly for tool-using agents.
+  </p>
+
+  <div class="diagram-card"><svg viewBox="0 0 760 195" xmlns="http://www.w3.org/2000/svg" font-family="Segoe UI, Arial, sans-serif">
+  <defs>
+    <marker id="g-arr-j" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#4f46e5"/>
+    </marker>
+  </defs>
+  <rect x="2" y="2" width="756" height="191" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5"/>
+  <text x="380" y="24" text-anchor="middle" font-size="13" font-weight="700" fill="#0f172a">Closed-Loop Autonomous Repair: Machine JSONL Replacing Compiler Essays</text>
+
+  <rect x="18" y="42" width="160" height="132" rx="8" fill="#eef2ff" stroke="#4f46e5" stroke-width="1.6"/>
+  <text x="98" y="63" text-anchor="middle" font-size="10" font-weight="700" fill="#3730a3">1. AI Agent Draft</text>
+  <text x="98" y="88" text-anchor="middle" font-size="8.4" fill="#1e293b">Writes compact .sc/.rc</text>
+  <text x="98" y="106" text-anchor="middle" font-size="8.4" fill="#1e293b">with explicit @stack</text>
+  <text x="98" y="124" text-anchor="middle" font-size="8.4" fill="#1e293b">and functio contracts</text>
+  <text x="98" y="152" text-anchor="middle" font-family="Consolas, monospace" font-size="8" fill="#4f46e5">stackc check --diag=jsonl</text>
+
+  <line x1="180" y1="108" x2="212" y2="108" stroke="#4f46e5" stroke-width="2" marker-end="url(#g-arr-j)"/>
+
+  <rect x="216" y="42" width="322" height="132" rx="8" fill="#0f172a" stroke="#38bdf8" stroke-width="1.6"/>
+  <text x="377" y="63" text-anchor="middle" font-size="10" font-weight="700" fill="#38bdf8">2. Exact JSONL Telemetry (~35 Tokens)</text>
+  <text x="228" y="86" font-family="Consolas, monospace" font-size="7.9" fill="#fca5a5">{"lvl":"err","code":"E_CACHE_OVF","ln":1,</text>
+  <text x="228" y="101" font-family="Consolas, monospace" font-size="7.9" fill="#fca5a5"> "need":4160,"cap":1024,"fix":"tile:3136B"}</text>
+  <text x="228" y="123" font-family="Consolas, monospace" font-size="7.9" fill="#86efac">{"ok":true,"files":3,"stacks":3,"locks":0,</text>
+  <text x="228" y="138" font-family="Consolas, monospace" font-size="7.9" fill="#86efac"> "opt_folded":55,"opt_fma":18,"opt_str":45}</text>
+  <text x="377" y="160" text-anchor="middle" font-size="8.1" fill="#94a3b8">Exact line, symbol, byte delta &amp; machine fix key</text>
+
+  <line x1="540" y1="108" x2="572" y2="108" stroke="#4f46e5" stroke-width="2" marker-end="url(#g-arr-j)"/>
+
+  <rect x="576" y="42" width="166" height="132" rx="8" fill="#ecfdf5" stroke="#059669" stroke-width="1.6"/>
+  <text x="659" y="63" text-anchor="middle" font-size="10" font-weight="700" fill="#065f46">3. Surgical Patch</text>
+  <text x="659" y="90" text-anchor="middle" font-size="8.5" fill="#064e3b">Zero guessing:</text>
+  <text x="659" y="110" text-anchor="middle" font-size="8.4" fill="#047857">Adjust tile by exact</text>
+  <text x="659" y="126" text-anchor="middle" font-size="8.4" fill="#047857">deficit (3136 B) or</text>
+  <text x="659" y="142" text-anchor="middle" font-size="8.4" fill="#047857">apply fix token</text>
+  <text x="659" y="162" text-anchor="middle" font-size="8.2" font-weight="700" fill="#059669">~20x fewer error tokens</text>
+</svg><div class="diagram-caption"><strong>Figure 9.1:</strong> Closed-loop autonomous refinement: exact byte watermarks (need/cap) and machine fix keys let even a small, fast model make surgical repairs on the first retry.</div></div>
+
+  <h2>9.1 Anatomy of a Machine-Actionable Telemetry Line</h2>
+  <p>
+    Every compile check concludes with a single summary object reporting exact quantitative bottlenecks:
+  </p>
+  <p>
+    <code>&#123;"ok":true,"files":3,"stacks":3,"mem":[1392,4194304],"cache":[0,16384],"locks":0,"opt_folded":55,"opt_fma":18,"opt_strength":45,"bottleneck":"none"&#125;</code>
+  </p>
+  <p>
+    Notice what this lets an AI monitor without running external profilers: Did my memory fit inside <code>4 MB</code>? How many functions did <code>@components</code> prune? Did hardware FMA kick in? Did a dynamic branch hurt <code>warp_eff</code>?
+  </p>
+
+  <div class="sbs-grid"><div class="sbs-card bad"><div class="sbs-head">Typical Rust / C++ Error (~200+ tokens)</div><div class="code-card"><div class="code-header"><span>Human Prose Format</span><span class="code-lang">text</span></div><pre class="code-pre"><code>error[E0308]: mismatched types
+  --&gt; src/sim.rs:42:18
+   |
+42 |   buf.push(val);
+   |            ^^^ expected `f64`, found `i64`
+   |
+help: you can convert an `i64` to an `f64`...
+  (plus 25 more lines of notes)</code></pre></div></div><div class="sbs-card good"><div class="sbs-head">stackC JSONL Error (~28 tokens)</div><div class="code-card"><div class="code-header"><span>Structured AI Repair Contract</span><span class="code-lang">json</span></div><pre class="code-pre"><code>{<span class="tok-jkey">"lvl"</span>:<span class="tok-jstr">"err"</span>,<span class="tok-jkey">"code"</span>:<span class="tok-jstr">"E_STACK_OVF"</span>,
+ <span class="tok-jkey">"ln"</span>:<span class="tok-jnum">4</span>,<span class="tok-jkey">"sym"</span>:<span class="tok-jstr">"tiny"</span>,<span class="tok-jkey">"need"</span>:<span class="tok-jnum">528</span>,
+ <span class="tok-jkey">"cap"</span>:<span class="tok-jnum">64</span>,<span class="tok-jkey">"fix"</span>:<span class="tok-jstr">"clear_or_raise:528B"</span>}</code></pre></div></div></div>
+
+  <div class="callout hood"><div class="callout-title">Optimal Two-Model Pairing</div><p class="callout-body">Because verification is sub-millisecond and feedback is ~35 tokens per diagnostic, teams can pair a frontier architect model (which designs the @stack layout and NURBS math) with a tiny, fast loop worker that repairs JSONL constraints until ok:true.</p></div>
+</section>
+
+
+<section class="chapter">
+  <div class="chapter-banner">
+    <div class="chapter-num">Chapter 10</div>
+    <h1 class="chapter-title">Trusting the Toolchain: Self-Hosting, Honest Tradeoffs &amp; Review</h1>
+  </div>
+
+  <p>
+    Any tool built for autonomous agents must earn trust through reproducible proof rather than promises. Both the <strong>stackC compiler</strong> (<code>selfhost/stackc_self.sc</code>) and the full desktop/packaging suite (<code>stackide.exe</code>, <code>sae_runner.exe</code>, <code>sae_runner_front_end.exe</code>, <code>sae_installer.exe</code>) are written in pure stackC and proven through a 3-stage fixed-point bootstrap alongside <code>sc_top_runs.exe</code>.
+  </p>
+
+  <div class="diagram-card"><svg viewBox="0 0 760 190" xmlns="http://www.w3.org/2000/svg" font-family="Segoe UI, Arial, sans-serif">
+  <defs>
+    <marker id="g-arr-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#059669"/>
+    </marker>
+  </defs>
+  <rect x="2" y="2" width="756" height="186" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5"/>
+  <text x="380" y="24" text-anchor="middle" font-size="13" font-weight="700" fill="#0f172a">Trusting the Self-Hosted Toolchain: 3-Stage SHA-256 Bit-Identical Fixed Point</text>
+
+  <rect x="16" y="44" width="154" height="122" rx="7" fill="#eef2ff" stroke="#6366f1" stroke-width="1.5"/>
+  <text x="93" y="64" text-anchor="middle" font-size="9.6" font-weight="700" fill="#3730a3">Stage 0 (Rust)</text>
+  <text x="93" y="84" text-anchor="middle" font-size="8.2" fill="#334155">cargo build --release</text>
+  <text x="93" y="102" text-anchor="middle" font-size="8.2" fill="#334155">22/22 tests pass</text>
+  <text x="93" y="122" text-anchor="middle" font-size="8" fill="#4338ca">Compiles stackc_self.sc</text>
+  <text x="93" y="148" text-anchor="middle" font-size="8.2" font-weight="700" fill="#3730a3">-&gt; stackc_stage1.exe</text>
+
+  <line x1="172" y1="105" x2="198" y2="105" stroke="#059669" stroke-width="1.8" marker-end="url(#g-arr-b)"/>
+
+  <rect x="202" y="44" width="158" height="122" rx="7" fill="#ecfdf5" stroke="#10b981" stroke-width="1.5"/>
+  <text x="281" y="64" text-anchor="middle" font-size="9.6" font-weight="700" fill="#065f46">Stage 1 -&gt; Stage 2</text>
+  <text x="281" y="84" text-anchor="middle" font-size="8.2" fill="#064e3b">Stage 1 compiles</text>
+  <text x="281" y="100" text-anchor="middle" font-size="8.2" fill="#064e3b">stackc_self.sc itself</text>
+  <text x="281" y="122" text-anchor="middle" font-size="8" fill="#047857">Emits Stage 2 Rust IR</text>
+  <text x="281" y="148" text-anchor="middle" font-size="8.2" font-weight="700" fill="#065f46">-&gt; .\stackc.exe</text>
+
+  <line x1="362" y1="105" x2="388" y2="105" stroke="#059669" stroke-width="1.8" marker-end="url(#g-arr-b)"/>
+
+  <rect x="392" y="44" width="174" height="122" rx="7" fill="#0f172a" stroke="#10b981" stroke-width="1.8"/>
+  <text x="479" y="64" text-anchor="middle" font-size="9.6" font-weight="700" fill="#5eead4">Stage 2 == Stage 3</text>
+  <text x="479" y="86" text-anchor="middle" font-size="8.2" fill="#e2e8f0">Stage 2 re-emits itself:</text>
+  <text x="479" y="106" text-anchor="middle" font-family="Consolas, monospace" font-size="8.2" fill="#86efac">SHA256(S2) == SHA256(S3)</text>
+  <text x="479" y="124" text-anchor="middle" font-family="Consolas, monospace" font-size="7.6" fill="#7dd3fc">CA4E8B5DD3A7DE62...CCE7</text>
+  <text x="479" y="148" text-anchor="middle" font-size="8.2" font-weight="700" fill="#a7f3d0">Bit-Identical Fixed Point</text>
+
+  <line x1="568" y1="105" x2="594" y2="105" stroke="#059669" stroke-width="1.8" marker-end="url(#g-arr-b)"/>
+
+  <rect x="598" y="44" width="146" height="122" rx="7" fill="#fef3c7" stroke="#f59e0b" stroke-width="1.6"/>
+  <text x="671" y="64" text-anchor="middle" font-size="9.6" font-weight="700" fill="#92400e">Self-Hosted IDE</text>
+  <text x="671" y="86" text-anchor="middle" font-size="8.2" fill="#78350f">stackc builds</text>
+  <text x="671" y="102" text-anchor="middle" font-size="8.2" fill="#78350f">stackide_self.sc</text>
+  <text x="671" y="124" text-anchor="middle" font-size="8.2" fill="#b45309">-&gt; .\stackide.exe</text>
+  <text x="671" y="148" text-anchor="middle" font-size="8.2" font-weight="700" fill="#92400e">IDE SMOKE TEST OK</text>
+</svg><div class="diagram-caption"><strong>Figure 10.1:</strong> Stage 2 and Stage 3 emit byte-for-byte identical Rust source (SHA-256 284B26BD...140F), proving self-hosted compilation fidelity while compiling the offline .SAE/.SAI runner suite.</div></div>
+
+  <h2>10.1 What Fixed-Point SHA-256 Bit-Identity &amp; sc_top_runs Prove</h2>
+  <ol>
+    <li><strong>Language completeness:</strong> A toy language cannot compile a multi-pass lexer, parser, verifier, algebraic optimizer, WGSL generator, Rust codegen, and offline runner UI inside fixed static stacks.</li>
+    <li><strong>Determinism:</strong> Stage 2 compiling itself produces Stage 3 Rust source with the exact same SHA-256 digest (<code>284B26BDEF014E4D868A717BFC7A3588DB1342C78BCFF58C01FD5E5B874A140F</code>)—guaranteeing zero hidden randomness across builds.</li>
+    <li><strong>Low-Token Pre-Flight &amp; Dynaveo Parallel Explorer (<code>sc_top_runs.exe v5.0</code>):</strong> During initial design, an AI calls one compact batch using <code>L:</code> stdlib recipe lookup (across 24 modules including <code>std/sdf</code>, <code>std/lighting</code>, <code>std/physics</code>, <code>std/science</code>, <code>std/appkit</code>), <code>X:</code> token-density/inlining audits, <code>T:580p</code>/<code>T:1080p_fs</code>/<code>T:sci_60fps</code>/<code>T:app_hd</code> presets, <code>S:game580p</code>/<code>S:pbr_phys3d</code>/<code>S:sci_sim</code>/<code>S:data_app</code> scaffolds, <code>A:</code> alternating binary–trinary transforms, <code>D:</code> parallel binary-conditional algorithmic lists via <code>std::thread::scope</code>, and <code>K:</code> persistent neural notes (<code>DYNAVEN_NEURAL_NOTES.txt</code>).</li>
+    <li><strong>Bitframe Call Stack, Alternating SWAR &amp; Poly-Numeral Engine (<code>v4.5–v4.8</code>):</strong> Enabling <code>@call(..., mode: bitframe, inline: auto, tail: auto, pack: bit)</code> &amp; <code>@stack(..., pack: bit)</code> collapses leaf frames to 16 B, applies TCO, and pairs with call-relative bitwise ops (<code>switch @call(W)</code>, <code>std/bitops</code>, SWAR, Morton, Bayer4), 21-lane 63-bit alternating binary–trinary SWAR + <code>BTB-64</code> (<code>1+3+6+18+36 = 64</code> nodes, <code>86.17%</code> density), plus exact O(1) <code>u128</code> poly-numeral bijections (<code>std/polynum</code>, <code>5.64&times;</code> tighter skewed compression).</li>
+    <li><strong>Safe Offline App Delivery (<code>.SAE</code> / <code>.SAI</code> / <code>base_exs/</code>):</strong> <code>sae_installer.exe</code> installs only the runner binaries to <code>user/sae_lib/medium/base_exs/</code> (with Start Menu option and file associations); <code>sae_runner.exe</code> installs <code>.sai</code> packages and launches <code>.sae</code> apps inside a strict zero-network firewall with validated RFC 8259 <code>.json</code> and bounded CRC32/Inflate <code>.zip</code> codecs; <code>sae_runner_front_end.exe</code> provides a clean visual library launcher.</li>
+  </ol>
+
+  <h2>10.2 Honest Tradeoffs &amp; 40/60 FPS Opticode Engineering</h2>
+  <p>
+    A good engineer knows every tool's envelope. <strong>stackC</strong> shines for AI-authored math engines, 2D/3D procedural graphics, DSP/signal pipelines, physics, compression codecs, and offline standalone apps. Enabling opt-in <code>gc: auto</code> or <code>gc: reflect</code> on a chosen <code>@stack</code> reclaims memory deterministically without stop-the-world pauses. Combining multi-statement straight-line leaf inlining (up to 6 locals, <code>#[inline(always)]</code> up to 20 stmts), 5 domain standard libraries (<code>std/sdf</code>, <code>lighting</code>, <code>physics</code>, <code>science</code>, <code>appkit</code>), <code>wglSwapIntervalEXT(1) + DwmFlush()</code> zero-tear presentation, and <code>game_runtime.rs</code>'s 4-stage GLSL 1.20 denoiser, Sobel FXAA, and Catmull-Rom + RCAS 1080p upscaler (<code>F11</code> fullscreen) lets <em>Whisker Isle 3D</em> v3.1 hit <strong>7–15 ms</strong> balanced (<code>6–12 ms</code> budget) at <code>480&times;270</code> (&rarr; <code>1920&times;1080</code>) with SSS fur/foliage and 120 Hz zero-clip physics, lets <code>13_orbital_pbr_lab.sc</code> deliver GGX/IBL/blackbody PBR + RK4 Kepler orbits (<code>energy_err=4.45e-11</code>) in 135 lines, and earns <code>60 passed; 0 failed</code> in Rust tests. Findings live in <code>OPTICODE_GRAPHICS_NOTES.txt</code>, <code>POLY_NUMERAL_JOURNAL.txt</code>, and <code>DYNAVEN_NEURAL_NOTES.txt</code>.
+  </p>
+  <table class="spec-table no-break"><thead><tr><th>Design Tradeoff</th><th>What stackC Gives Up</th><th>What AI + Runtime Gains in Return</th></tr></thead><tbody><tr><td>Fixed stack capacities vs infinite heap</td><td>Buffers must declare bounded max capacities (e.g., <code>l_pts[256]</code>).</td><td>Guaranteed zero OOM surprises, O(1) instant stack wipe, exact static memory proofs.</td></tr><tr><td>Mandatory 2-letter prefixes (<code>i_</code>, <code>w_</code>)</td><td>Identifiers follow naming discipline.</td><td>Local token type certainty—saves hundreds of type declarations and prevents type drift.</td></tr><tr><td>Explicit <code>@bound(N)</code> on <code>while</code></td><td>Unbounded infinite server loops require explicit high bounds.</td><td>Every loop terminates cleanly; static analyzers never hang or give up.</td></tr><tr><td>Explicit <code>functio</code> I/O modes</td><td>Cannot share arbitrary mutable globals across threads.</td><td>100% compile-time race freedom with <code>locks: 0</code> across OS threads.</td></tr></tbody></table>
+
+  <h2>10.3 Five-Second Checklist for Humans Reviewing AI-Written stackC</h2>
+  <ol>
+    <li>Check the top <code>@stack</code> budgets: are geometry, framebuffers, and scratch arenas separated cleanly?</li>
+    <li>Confirm heavy inner loops call <code>pin ... -&gt; @cache[...]</code> and read via <code>pipe(...)</code>.</li>
+    <li>Inspect <code>--diag=jsonl</code>: look for <code>"ok":true</code>, <code>"locks":0</code>, nonzero <code>opt_fma_fused</code>/<code>opt_strength_red</code>, and <code>saved_icache_b</code>.</li>
+    <li>For multi-file systems, check that <code>.rc</code> exports use <code>export fn</code> and unused components are pruned cleanly.</li>
+  </ol>
+
+  <div class="callout takeaway"><div class="callout-title">Final Synthesis</div><p class="callout-body">When human clarity, AI token economy, and silicon physics point in the same direction, software stops fighting its own toolchain. That alignment is why stackC enables AI agents to author dense, verified, 60 FPS systems cleanly in pure code.</p></div>
+</section>
+
+</body>
+</html>

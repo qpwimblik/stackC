@@ -1,0 +1,19 @@
+{
+  "world_name": "Whisker Isle 3D",
+  "version": "2.0",
+  "target_fps": 40,
+  "display_width": 1066,
+  "display_height": 600,
+  "vsync_zero_tear": true,
+  "terrain_grid": 256,
+  "zones": [
+    {"id": 1, "name": "Windmill Meadow", "x": -11.5, "z": -1.5},
+    {"id": 2, "name": "Turquoise Pier", "x": 0.0, "z": 18.5},
+    {"id": 3, "name": "North Lighthouse", "x": 2.0, "z": -23.0},
+    {"id": 4, "name": "Sun-Temple Arch", "x": 18.5, "z": -4.0},
+    {"id": 5, "name": "Bamboo Koi Pond", "x": 14.5, "z": -16.5},
+    {"id": 6, "name": "Crescent Sea-Arch", "x": -22.5, "z": 15.0},
+    {"id": 7, "name": "Offshore Sea-Stacks", "x": 24.5, "z": 14.5}
+  ],
+  "cat_coats": ["Marmalade Tabby", "Tuxedo Midnight", "Calico Patchwork", "Silver Misty Lynx"]
+}

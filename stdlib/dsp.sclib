@@ -1,0 +1,599 @@
+module "std/dsp";
+
+@budget(mem: 64B, cache: 0B, call: 96B)
+fn _clamp_unit(in f_v) -> f64 {
+  if f_v > 1.0 { return 1.0; }
+  if f_v < -1.0 { return -1.0; }
+  return f_v;
+}
+
+export component fir4 {
+  @budget(mem: 1024B, cache: 512B, call: 192B)
+  fn fir4(in l_sig, in l_tap, out l_dst) -> void {
+    i_n = l_sig.len();
+    for i_i in 0..i_n {
+      f_acc = 0.0;
+      for i_k in 0..4 {
+        if i_i >= i_k {
+          f_acc += l_sig[i_i - i_k] * l_tap[i_k];
+        }
+      }
+      l_dst.push(f_acc);
+    }
+  }
+}
+
+export component rms {
+  @budget(mem: 640B, cache: 512B, call: 192B)
+  fn rms(in l_sig) -> f64 {
+    i_n = l_sig.len();
+    if i_n == 0 { return 0.0; }
+    f_sq = 0.0;
+    for i_i in 0..i_n {
+      f_v = l_sig[i_i];
+      f_sq += f_v * f_v;
+    }
+    f_mean = f_sq / i_n;
+    f_g = f_mean * 0.5;
+    if f_g < 1.0 { f_g = 1.0; }
+    for i_j in 0..14 {
+      f_g = 0.5 * (f_g + f_mean / f_g);
+    }
+    return f_g;
+  }
+}
+
+export component normalize {
+  @budget(mem: 1024B, cache: 512B, call: 256B)
+  fn normalize(inout l_sig) -> f64 {
+    i_n = l_sig.len();
+    if i_n == 0 { return 0.0; }
+    f_peak = 0.0;
+    for i_i in 0..i_n {
+      f_a = l_sig[i_i];
+      if f_a < 0.0 { f_a = -f_a; }
+      if f_a > f_peak { f_peak = f_a; }
+    }
+    if f_peak <= 0.0 { return 0.0; }
+    f_inv = 1.0 / f_peak;
+    for i_i in 0..i_n {
+      l_sig[i_i] = _clamp_unit(l_sig[i_i] * f_inv);
+    }
+    return f_peak;
+  }
+}
+
+export component ema_filter {
+  @budget(mem: 1024B, cache: 512B, call: 192B)
+  fn ema_filter(in l_sig, in f_alpha, out l_dst) -> void {
+    i_n = l_sig.len();
+    if i_n == 0 { return; }
+    f_y = l_sig[0];
+    l_dst.push(f_y);
+    f_one_m = 1.0 - f_alpha;
+    for i_i in 1..i_n {
+      f_y = f_alpha * l_sig[i_i] + f_one_m * f_y;
+      l_dst.push(f_y);
+    }
+  }
+}
+
+export component peak_detect {
+  @budget(mem: 640B, cache: 512B, call: 192B)
+  fn peak_detect(in l_sig, in f_thresh) -> i64 {
+    i_cnt = 0;
+    i_n = l_sig.len();
+    for i_i in 1..(i_n - 1) {
+      if l_sig[i_i] > f_thresh && l_sig[i_i] >= l_sig[i_i - 1] && l_sig[i_i] >= l_sig[i_i + 1] {
+        i_cnt += 1;
+      }
+    }
+    return i_cnt;
+  }
+}
+
+// --- Offline Sound Production & DAW Synthesis Extensions ---
+
+export component midi_to_hz {
+  @budget(mem: 96B, cache: 0B, call: 192B)
+  fn midi_to_hz(in f_note) -> f64 => 440.0 * pow(2.0, (f_note - 69.0) / 12.0);
+}
+
+export component hz_to_midi {
+  @budget(mem: 96B, cache: 0B, call: 192B)
+  fn hz_to_midi(in f_hz) -> f64 => 69.0 + 12.0 * (log(max(f_hz, 1.0) / 440.0) / 0.6931471805599453);
+}
+
+export component osc_sine {
+  @budget(mem: 96B, cache: 0B, call: 192B)
+  fn osc_sine(in f_phase) -> f64 => sin(f_phase * 6.283185307179586);
+}
+
+export component osc_saw {
+  @budget(mem: 96B, cache: 0B, call: 192B)
+  fn osc_saw(in f_phase) -> f64 => 2.0 * fract(f_phase) - 1.0;
+}
+
+export component osc_square {
+  @budget(mem: 96B, cache: 0B, call: 192B)
+  fn osc_square(in f_phase) -> f64 => fract(f_phase) < 0.5 ? 1.0 : -1.0;
+}
+
+export component osc_tri {
+  @budget(mem: 96B, cache: 0B, call: 192B)
+  fn osc_tri(in f_phase) -> f64 => 1.0 - 4.0 * abs(fract(f_phase + 0.25) - 0.5);
+}
+
+export component fm_synth_sample {
+  @budget(mem: 192B, cache: 0B, call: 192B)
+  fn fm_synth_sample(in f_t, in f_fc, in f_fm, in f_index) -> f64 {
+    f_mod = sin(6.283185307179586 * f_fm * f_t);
+    return sin(6.283185307179586 * f_fc * f_t + f_index * f_mod);
+  }
+}
+
+export component adsr_env {
+  @budget(mem: 256B, cache: 0B, call: 192B)
+  fn adsr_env(in f_t, in f_atk, in f_dec, in f_sus, in f_rel, in f_dur) -> f64 {
+    if f_t < 0.0 { return 0.0; }
+    if f_t < f_atk { return f_t / max(f_atk, 1e-6); }
+    f_t2 = f_t - f_atk;
+    if f_t2 < f_dec { return mix(1.0, f_sus, f_t2 / max(f_dec, 1e-6)); }
+    if f_t < f_dur { return f_sus; }
+    f_tr = f_t - f_dur;
+    if f_tr >= f_rel { return 0.0; }
+    return f_sus * (1.0 - f_tr / max(f_rel, 1e-6));
+  }
+}
+
+export component soft_clip_tanh {
+  @budget(mem: 128B, cache: 0B, call: 192B)
+  fn soft_clip_tanh(in f_x, in f_drive) -> f64 {
+    f_u = clamp(f_x * f_drive, -8.0, 8.0);
+    f_ep = exp(f_u);
+    f_em = exp(-f_u);
+    return (f_ep - f_em) / (f_ep + f_em);
+  }
+}
+
+export component biquad_lowpass_list {
+  @budget(mem: 1024B, cache: 512B, call: 256B)
+  fn biquad_lowpass_list(in l_sig, in f_cutoff, in f_srate, in f_q, out l_dst) -> void {
+    l_dst.clear();
+    i_n = l_sig.len();
+    if i_n <= 0 { return; }
+    f_w0 = 6.283185307179586 * clamp(f_cutoff, 20.0, f_srate * 0.45) / max(f_srate, 8000.0);
+    f_cw = cos(f_w0);
+    f_sw = sin(f_w0);
+    f_al = f_sw / (2.0 * max(f_q, 0.2));
+    f_a0 = 1.0 + f_al;
+    f_b0 = (1.0 - f_cw) * 0.5 / f_a0;
+    f_b1 = (1.0 - f_cw) / f_a0;
+    f_a1 = (-2.0 * f_cw) / f_a0;
+    f_a2 = (1.0 - f_al) / f_a0;
+    f_x1 = 0.0; f_x2 = 0.0; f_y1 = 0.0; f_y2 = 0.0; f_x0 = 0.0; f_y0 = 0.0;
+    i_i = 0;
+    for i_i in 0..i_n {
+      f_x0 = l_sig[i_i];
+      f_y0 = f_b0 * f_x0 + f_b1 * f_x1 + f_b0 * f_x2 - f_a1 * f_y1 - f_a2 * f_y2;
+      l_dst.push(f_y0);
+      f_x2 = f_x1; f_x1 = f_x0;
+      f_y2 = f_y1; f_y1 = f_y0;
+    }
+  }
+}
+
+export component karplus_pluck {
+  @budget(mem: 24KB, cache: 512B, call: 256B)
+  fn karplus_pluck(in f_freq, in f_srate, in i_samples, in f_damp, out l_dst) -> void {
+    l_dst.clear();
+    i_dlen = int(clamp(f_srate / max(f_freq, 30.0), 4.0, 2048.0));
+    l_ring[2048] = [];
+    i_i = 0;
+    for i_i in 0..i_dlen {
+      l_ring.push(2.0 * hash1(float(i_i) + f_freq * 0.01) - 1.0);
+    }
+    i_pos = 0; i_nxt = 0;
+    f_cur = 0.0; f_avg = 0.0;
+    for i_i in 0..i_samples {
+      f_cur = l_ring[i_pos];
+      l_dst.push(f_cur);
+      i_nxt = (i_pos + 1) % i_dlen;
+      f_avg = 0.5 * (f_cur + l_ring[i_nxt]) * clamp(f_damp, 0.90, 0.9999);
+      l_ring[i_pos] = f_avg;
+      i_pos = i_nxt;
+    }
+  }
+}
+
+export component delay_echo_list {
+  @budget(mem: 1024B, cache: 512B, call: 256B)
+  fn delay_echo_list(in l_sig, in i_delay_smp, in f_mix, out l_dst) -> void {
+    l_dst.clear();
+    i_n = l_sig.len();
+    i_i = 0;
+    f_wet = 0.0;
+    for i_i in 0..i_n {
+      f_wet = 0.0;
+      if i_i >= i_delay_smp { f_wet = l_sig[i_i - i_delay_smp]; }
+      l_dst.push(l_sig[i_i] + f_wet * f_mix);
+    }
+  }
+}
+
+// --- Poly-Numeral 2->1 Voice Bijection & Hyper-Focal Formant Synthesis ---
+
+export component dsp_poly_voice_pack {
+  @budget(mem: 256B, cache: 32B, call: 256B)
+  fn dsp_poly_voice_pack(in i_s, in f_a, in f_b, in f_a_min, in f_a_max, in f_b_min, in f_b_max, in i_bins) -> i64 {
+    i_bn = int(max(i_bins, 2));
+    f_ua = clamp((f_a - f_a_min) / max(f_a_max - f_a_min, 1e-6), 0.0, 1.0);
+    f_ub = clamp((f_b - f_b_min) / max(f_b_max - f_b_min, 1e-6), 0.0, 1.0);
+    i_qa = int(clamp(floor(f_ua * float(i_bn - 1) + 0.5), 0.0, float(i_bn - 1))) + 1;
+    i_qb = int(clamp(floor(f_ub * float(i_bn - 1) + 0.5), 0.0, float(i_bn - 1))) + 1;
+    return poly_enc(int(max(i_s, 3)), i_qa, i_qb);
+  }
+}
+
+export component dsp_poly_voice_unpack_a {
+  @budget(mem: 192B, cache: 0B, call: 192B)
+  fn dsp_poly_voice_unpack_a(in i_s, in i_n, in f_a_min, in f_a_max, in i_bins) -> f64 {
+    i_bn = int(max(i_bins, 2));
+    i_qa = int(clamp(float(poly_dec_a(int(max(i_s, 3)), int(max(i_n, 1))) - 1), 0.0, float(i_bn - 1)));
+    return f_a_min + (float(i_qa) / float(i_bn - 1)) * (f_a_max - f_a_min);
+  }
+}
+
+export component dsp_poly_voice_unpack_b {
+  @budget(mem: 192B, cache: 0B, call: 192B)
+  fn dsp_poly_voice_unpack_b(in i_s, in i_n, in f_b_min, in f_b_max, in i_bins) -> f64 {
+    i_bn = int(max(i_bins, 2));
+    i_qb = int(clamp(float(poly_dec_b(int(max(i_s, 3)), int(max(i_n, 1))) - 1), 0.0, float(i_bn - 1)));
+    return f_b_min + (float(i_qb) / float(i_bn - 1)) * (f_b_max - f_b_min);
+  }
+}
+
+export component dsp_hyperfocal_formant_warp {
+  @budget(mem: 256B, cache: 32B, call: 256B)
+  fn dsp_hyperfocal_formant_warp(in i_s, in i_n_vowel, in f_ecc, in f_focus) -> vec2 {
+    i_ss = int(max(i_s, 3));
+    i_nn = int(max(i_n_vowel, 1));
+    i_qa = int(clamp(float(poly_dec_a(i_ss, i_nn) - 1), 0.0, 63.0));
+    i_qb = int(clamp(float(poly_dec_b(i_ss, i_nn) - 1), 0.0, 63.0));
+    f_f1 = 240.0 + (float(i_qa) / 63.0) * 600.0;
+    f_f2 = 700.0 + (float(i_qb) / 63.0) * 1650.0;
+    f_ee = clamp(f_ecc, 0.0, 3.0);
+    f_foc = clamp(f_focus, 0.15, 3.5);
+    f_tract_scale = 1.0 / max(1.0 + (f_ee - 1.25) * 0.065 - (f_foc - 1.55) * 0.035, 0.78);
+    f_u1 = clamp((f_f1 - 240.0) / 600.0, 0.0, 1.0);
+    f_w_hf = 0.5 + 0.5 * (asinh((2.0 * f_u1 - 1.0) * f_foc) / max(asinh(f_foc), 1e-5));
+    f_cf_shift = mix(f_u1, f_w_hf, 0.16 * (0.4 + 0.6 * clamp(f_ee * 0.5, 0.0, 1.0)));
+    f_f1_out = (240.0 + f_cf_shift * 600.0) * f_tract_scale;
+    f_f2_out = f_f2 * f_tract_scale * (1.0 + 0.03 * (1.0 - f_u1) * (f_ee - 1.25));
+    return vec2(f_f1_out, f_f2_out);
+  }
+}
+
+export component dsp_lf_solve_alpha {
+  @budget(mem: 512B, cache: 0B, call: 192B)
+  fn dsp_lf_solve_alpha(in f_oq, in f_ta) -> f64 {
+    f_open = clamp(f_oq, 0.38, 0.78);
+    f_tc = clamp(f_ta, 0.005, 0.12);
+    f_rem = max(1.0 - f_open, 1e-4);
+    f_kr = clamp(f_rem / f_tc, 0.0, 24.0);
+    f_eend = exp(-f_kr);
+    f_aret = f_tc - f_rem * f_eend / max(1.0 - f_eend, 1e-4);
+    f_tgt = f_aret / max(f_open * 1.11733172, 1e-4);
+    f_a = 2.15;
+    i_it = 0;
+    for i_it in 0..5 {
+      f_den = f_a * f_a + 18.0625;
+      f_ga = (-0.894989358 * f_a + 1.89587183 + 4.25 * exp(-f_a)) / f_den - f_tgt;
+      f_ah = f_a + 0.002;
+      f_dh = f_ah * f_ah + 18.0625;
+      f_gh = (-0.894989358 * f_ah + 1.89587183 + 4.25 * exp(-f_ah)) / f_dh - f_tgt;
+      f_dg = (f_gh - f_ga) / 0.002;
+      f_step = clamp(f_ga / (abs(f_dg) > 1e-6 ? f_dg : -0.05), -0.6, 0.6);
+      f_a = clamp(f_a - f_step, 0.8, 3.8);
+    }
+    return f_a;
+  }
+}
+
+export component dsp_hyperfocal_glottal_sample {
+  @budget(mem: 256B, cache: 0B, call: 192B)
+  fn dsp_hyperfocal_glottal_sample(in f_phase, in f_ecc, in f_focus, in f_warmth) -> f64 {
+    f_p = fract(f_phase);
+    f_ee = clamp(f_ecc, 0.0, 3.0);
+    f_foc = clamp(f_focus, 0.15, 3.5);
+    f_open = clamp(0.56 - 0.06 * asinh(f_foc * 0.5), 0.42, 0.72);
+    f_w = clamp(f_warmth, 0.0, 1.0);
+    f_tc = clamp(0.010 + 0.036 * f_w, 0.005, 0.12);
+    f_rem = max(1.0 - f_open, 1e-4);
+    f_k = 1.0 / f_tc;
+    f_eend = exp(-clamp(f_k * f_rem, 0.0, 24.0));
+    f_aret = f_tc - f_rem * f_eend / max(1.0 - f_eend, 1e-4);
+    f_tgt = f_aret / max(f_open * 1.11733172, 1e-4);
+    f_a = 2.15;
+    i_it = 0;
+    for i_it in 0..5 {
+      f_den = f_a * f_a + 18.0625;
+      f_ga = (-0.894989358 * f_a + 1.89587183 + 4.25 * exp(-f_a)) / f_den - f_tgt;
+      f_ah = f_a + 0.002;
+      f_dh = f_ah * f_ah + 18.0625;
+      f_gh = (-0.894989358 * f_ah + 1.89587183 + 4.25 * exp(-f_ah)) / f_dh - f_tgt;
+      f_dg = (f_gh - f_ga) / 0.002;
+      f_step = clamp(f_ga / (abs(f_dg) > 1e-6 ? f_dg : -0.05), -0.6, 0.6);
+      f_a = clamp(f_a - f_step, 0.8, 3.8);
+    }
+    f_gain = 1.0 + 0.08 * tanh(f_ee * 0.5);
+    if f_p < f_open {
+      f_u = f_p / f_open;
+      return 1.11733172 * exp(f_a * (f_u - 1.0)) * sin(4.25 * f_u) * f_gain;
+    }
+    f_d = f_p - f_open;
+    f_ecur = exp(-clamp(f_k * f_d, 0.0, 24.0));
+    return -1.0 * f_gain * (f_ecur - f_eend) / max(1.0 - f_eend, 1e-4);
+  }
+}
+
+export component dsp_lf_glottal_deriv {
+  @budget(mem: 256B, cache: 0B, call: 192B)
+  fn dsp_lf_glottal_deriv(in f_phase, in f_oq, in f_ta, in f_ecc) -> f64 {
+    f_p = fract(f_phase);
+    f_open = clamp(f_oq, 0.38, 0.78);
+    f_tc = clamp(f_ta, 0.005, 0.12);
+    f_ee = clamp(f_ecc, 0.0, 3.0);
+    f_rem = max(1.0 - f_open, 1e-4);
+    f_k = 1.0 / f_tc;
+    f_eend = exp(-clamp(f_k * f_rem, 0.0, 24.0));
+    f_aret = f_tc - f_rem * f_eend / max(1.0 - f_eend, 1e-4);
+    f_tgt = f_aret / max(f_open * 1.11733172, 1e-4);
+    f_a = 2.15;
+    i_it = 0;
+    for i_it in 0..5 {
+      f_den = f_a * f_a + 18.0625;
+      f_ga = (-0.894989358 * f_a + 1.89587183 + 4.25 * exp(-f_a)) / f_den - f_tgt;
+      f_ah = f_a + 0.002;
+      f_dh = f_ah * f_ah + 18.0625;
+      f_gh = (-0.894989358 * f_ah + 1.89587183 + 4.25 * exp(-f_ah)) / f_dh - f_tgt;
+      f_dg = (f_gh - f_ga) / 0.002;
+      f_step = clamp(f_ga / (abs(f_dg) > 1e-6 ? f_dg : -0.05), -0.6, 0.6);
+      f_a = clamp(f_a - f_step, 0.8, 3.8);
+    }
+    f_gain = 1.0 + 0.06 * tanh(f_ee * 0.5);
+    if f_p < f_open {
+      f_u = f_p / f_open;
+      return 1.11733172 * exp(f_a * (f_u - 1.0)) * sin(4.25 * f_u) * f_gain;
+    }
+    f_d = f_p - f_open;
+    f_ecur = exp(-clamp(f_k * f_d, 0.0, 24.0));
+    return -1.0 * f_gain * (f_ecur - f_eend) / max(1.0 - f_eend, 1e-4);
+  }
+}
+
+export component dsp_biquad_bandpass_list {
+  @budget(mem: 1024B, cache: 512B, call: 256B)
+  fn dsp_biquad_bandpass_list(in l_sig, in f_center, in f_srate, in f_q, out l_dst) -> void {
+    l_dst.clear();
+    i_n = l_sig.len();
+    if i_n <= 0 { return; }
+    f_sr = max(f_srate, 8000.0);
+    f_w0 = 6.283185307179586 * clamp(f_center, 40.0, f_sr * 0.45) / f_sr;
+    f_cw = cos(f_w0);
+    f_sw = sin(f_w0);
+    f_al = f_sw / (2.0 * max(f_q, 0.4));
+    f_a0 = 1.0 + f_al;
+    f_b0 = f_al / f_a0;
+    f_a1 = (-2.0 * f_cw) / f_a0;
+    f_a2 = (1.0 - f_al) / f_a0;
+    f_x1 = 0.0; f_x2 = 0.0; f_y1 = 0.0; f_y2 = 0.0; f_x0 = 0.0; f_y0 = 0.0;
+    i_i = 0;
+    for i_i in 0..i_n {
+      f_x0 = l_sig[i_i];
+      f_y0 = f_b0 * (f_x0 - f_x2) - f_a1 * f_y1 - f_a2 * f_y2;
+      l_dst.push(f_y0);
+      f_x2 = f_x1; f_x1 = f_x0;
+      f_y2 = f_y1; f_y1 = f_y0;
+    }
+  }
+}
+
+export component dsp_klatt_resonator_list {
+  @budget(mem: 1024B, cache: 512B, call: 256B)
+  fn dsp_klatt_resonator_list(in l_sig, in f_freq, in f_bw, in f_srate, out l_dst) -> void {
+    l_dst.clear();
+    i_n = l_sig.len();
+    if i_n <= 0 { return; }
+    f_sr = max(f_srate, 8000.0);
+    f_dt = 1.0 / f_sr;
+    f_r = exp(-3.141592653589793 * clamp(f_bw, 25.0, 2000.0) * f_dt);
+    f_c = -(f_r * f_r);
+    f_b = 2.0 * f_r * cos(6.283185307179586 * clamp(f_freq, 60.0, f_sr * 0.45) * f_dt);
+    f_a = 1.0 - f_b - f_c;
+    f_y1 = 0.0; f_y2 = 0.0; f_y0 = 0.0;
+    i_i = 0;
+    for i_i in 0..i_n {
+      f_y0 = f_a * l_sig[i_i] + f_b * f_y1 + f_c * f_y2;
+      l_dst.push(f_y0);
+      f_y2 = f_y1; f_y1 = f_y0;
+    }
+  }
+}
+
+export component dsp_klatt_antiresonator_list {
+  @budget(mem: 1024B, cache: 512B, call: 256B)
+  fn dsp_klatt_antiresonator_list(in l_sig, in f_freq, in f_bw, in f_srate, out l_dst) -> void {
+    l_dst.clear();
+    i_n = l_sig.len();
+    if i_n <= 0 { return; }
+    f_sr = max(f_srate, 8000.0);
+    f_dt = 1.0 / f_sr;
+    f_r = exp(-3.141592653589793 * clamp(f_bw, 25.0, 2000.0) * f_dt);
+    f_c = -(f_r * f_r);
+    f_b = 2.0 * f_r * cos(6.283185307179586 * clamp(f_freq, 60.0, f_sr * 0.45) * f_dt);
+    f_a = 1.0 / max(1.0 - f_b - f_c, 1e-4);
+    f_bz = -f_b * f_a;
+    f_cz = -f_c * f_a;
+    f_x1 = 0.0; f_x2 = 0.0; f_x0 = 0.0;
+    i_i = 0;
+    for i_i in 0..i_n {
+      f_x0 = l_sig[i_i];
+      l_dst.push(f_a * f_x0 + f_bz * f_x1 + f_cz * f_x2);
+      f_x2 = f_x1;
+      f_x1 = f_x0;
+    }
+  }
+}
+
+export component dsp_klatt_cascade5_voice {
+  @budget(mem: 1536B, cache: 512B, call: 384B)
+  fn dsp_klatt_cascade5_voice(in l_sig, in f_f1, in f_f2, in f_f3, in f_q, in f_srate, out l_dst) -> void {
+    l_dst.clear();
+    i_n = l_sig.len();
+    if i_n <= 0 { return; }
+    f_sr = max(f_srate, 8000.0);
+    f_dt = 1.0 / f_sr;
+    f_qm = clamp(7.5 / max(f_q, 2.5), 0.5, 1.8);
+    f_r0 = exp(-3.141592653589793 * clamp((60.0 + 0.06 * f_f1) * f_qm, 45.0, 260.0) * f_dt);
+    f_c0 = -(f_r0 * f_r0); f_b0 = 2.0 * f_r0 * cos(6.283185307179586 * clamp(f_f1, 60.0, f_sr * 0.44) * f_dt); f_a0 = 1.0 - f_b0 - f_c0;
+    f_r1 = exp(-3.141592653589793 * clamp(110.0 * f_qm, 60.0, 300.0) * f_dt);
+    f_c1 = -(f_r1 * f_r1); f_b1 = 2.0 * f_r1 * cos(6.283185307179586 * clamp(f_f2, 60.0, f_sr * 0.44) * f_dt); f_a1 = 1.0 - f_b1 - f_c1;
+    f_r2 = exp(-3.141592653589793 * clamp(150.0 * f_qm, 75.0, 380.0) * f_dt);
+    f_c2 = -(f_r2 * f_r2); f_b2 = 2.0 * f_r2 * cos(6.283185307179586 * clamp(f_f3, 60.0, f_sr * 0.44) * f_dt); f_a2 = 1.0 - f_b2 - f_c2;
+    f_r3 = exp(-3.141592653589793 * 250.0 * f_dt);
+    f_c3 = -(f_r3 * f_r3); f_b3 = 2.0 * f_r3 * cos(6.283185307179586 * clamp(3420.0, 60.0, f_sr * 0.44) * f_dt); f_a3 = 1.0 - f_b3 - f_c3;
+    f_r4 = exp(-3.141592653589793 * 350.0 * f_dt);
+    f_c4 = -(f_r4 * f_r4); f_b4 = 2.0 * f_r4 * cos(6.283185307179586 * clamp(4250.0, 60.0, f_sr * 0.44) * f_dt); f_a4 = 1.0 - f_b4 - f_c4;
+    f_wpf = 6.283185307179586 * clamp(4850.0, 2000.0, f_sr * 0.44) * f_dt;
+    f_alpf = sin(f_wpf) / 9.0; f_a0pf = 1.0 + f_alpf;
+    f_b0pf = 1.0 / f_a0pf; f_b1pf = (-2.0 * cos(f_wpf)) / f_a0pf; f_a2pf = (1.0 - f_alpf) / f_a0pf;
+    f_0y1 = 0.0; f_0y2 = 0.0; f_1y1 = 0.0; f_1y2 = 0.0; f_2y1 = 0.0; f_2y2 = 0.0;
+    f_3y1 = 0.0; f_3y2 = 0.0; f_4y1 = 0.0; f_4y2 = 0.0; f_px1 = 0.0; f_px2 = 0.0; f_py1 = 0.0; f_py2 = 0.0; f_pr = 0.0;
+    f_s0 = 0.0; f_s1 = 0.0; f_s2 = 0.0; f_s3 = 0.0; f_s4 = 0.0; f_spf = 0.0;
+    i_i = 0;
+    for i_i in 0..i_n {
+      f_s0 = f_a0 * l_sig[i_i] + f_b0 * f_0y1 + f_c0 * f_0y2; f_0y2 = f_0y1; f_0y1 = f_s0;
+      f_s1 = f_a1 * f_s0 + f_b1 * f_1y1 + f_c1 * f_1y2; f_1y2 = f_1y1; f_1y1 = f_s1;
+      f_s2 = f_a2 * f_s1 + f_b2 * f_2y1 + f_c2 * f_2y2; f_2y2 = f_2y1; f_2y1 = f_s2;
+      f_s3 = f_a3 * f_s2 + f_b3 * f_3y1 + f_c3 * f_3y2; f_3y2 = f_3y1; f_3y1 = f_s3;
+      f_s4 = f_a4 * f_s3 + f_b4 * f_4y1 + f_c4 * f_4y2; f_4y2 = f_4y1; f_4y1 = f_s4;
+      f_spf = f_b0pf * f_s4 + f_b1pf * f_px1 + f_b0pf * f_px2 - f_b1pf * f_py1 - f_a2pf * f_py2;
+      f_px2 = f_px1; f_px1 = f_s4; f_py2 = f_py1; f_py1 = f_spf;
+      l_dst.push(f_spf - 0.84 * f_pr);
+      f_pr = f_spf;
+    }
+  }
+}
+
+export component dsp_allpass_phase_disperse_list {
+  @budget(mem: 1024B, cache: 512B, call: 256B)
+  fn dsp_allpass_phase_disperse_list(in l_sig, in f_freq, in f_bw, in f_srate, out l_dst) -> void {
+    l_dst.clear();
+    i_n = l_sig.len();
+    if i_n <= 0 { return; }
+    f_sr = max(f_srate, 8000.0);
+    f_r = exp(-3.141592653589793 * clamp(f_bw, 80.0, 4000.0) / f_sr);
+    f_a1 = -2.0 * f_r * cos(6.283185307179586 * clamp(f_freq, 120.0, f_sr * 0.44) / f_sr);
+    f_a2 = f_r * f_r;
+    f_x1 = 0.0; f_x2 = 0.0; f_y1 = 0.0; f_y2 = 0.0; f_x0 = 0.0; f_y0 = 0.0;
+    i_i = 0;
+    for i_i in 0..i_n {
+      f_x0 = l_sig[i_i];
+      f_y0 = f_a2 * f_x0 + f_a1 * f_x1 + f_x2 - f_a1 * f_y1 - f_a2 * f_y2;
+      l_dst.push(f_y0);
+      f_x2 = f_x1; f_x1 = f_x0;
+      f_y2 = f_y1; f_y1 = f_y0;
+    }
+  }
+}
+
+export component dsp_vocal_soft_comp_list {
+  @budget(mem: 1024B, cache: 512B, call: 256B)
+  fn dsp_vocal_soft_comp_list(in l_sig, in f_thresh, in f_srate, out l_dst) -> void {
+    l_dst.clear();
+    i_n = l_sig.len();
+    if i_n <= 0 { return; }
+    f_sr = max(f_srate, 8000.0);
+    f_att = 1.0 - exp(-1.0 / (f_sr * 0.015));
+    f_rel = 1.0 - exp(-1.0 / (f_sr * 0.080));
+    f_thr = max(f_thresh, 0.05);
+    f_env = 0.0;
+    f_x = 0.0; f_ax = 0.0; f_g = 1.0; f_drv = 0.0; f_ad = 0.0;
+    i_i = 0;
+    for i_i in 0..i_n {
+      f_x = l_sig[i_i];
+      f_ax = abs(f_x);
+      f_env = f_env + (f_ax - f_env) * (f_ax > f_env ? f_att : f_rel);
+      f_g = f_env > f_thr ? pow(f_thr / f_env, 0.5454545) : 1.0;
+      f_drv = f_x * f_g;
+      f_ad = abs(f_drv);
+      if f_ad > 0.85 {
+        f_drv = (f_drv >= 0.0 ? 1.0 : -1.0) * (0.85 + 0.14 * tanh((f_ad - 0.85) / 0.14));
+      }
+      l_dst.push(f_drv);
+    }
+  }
+}
+
+export component dsp_klatt_dual_nasal_list {
+  @budget(mem: 1024B, cache: 512B, call: 256B)
+  fn dsp_klatt_dual_nasal_list(in l_exc, in f_fn1, in f_fn2, in f_srate, out l_dst) -> void {
+    l_dst.clear();
+    i_n = l_exc.len();
+    if i_n <= 0 { return; }
+    f_sr = max(f_srate, 8000.0);
+    f_r = exp(-3.14159265 * 85.0 / f_sr);
+    f_c1 = -(f_r * f_r);
+    f_w = 6.2831853 * min(max(f_fn1, 80.0), f_sr * 0.44) / f_sr;
+    f_b1 = 2.0 * f_r * cos(f_w);
+    f_a1 = 1.0 - f_b1 - f_c1;
+    f_r = exp(-3.14159265 * 155.0 / f_sr);
+    f_c2 = -(f_r * f_r);
+    f_w = 6.2831853 * min(max(f_fn2, 200.0), f_sr * 0.44) / f_sr;
+    f_b2 = 2.0 * f_r * cos(f_w);
+    f_a2 = 1.0 - f_b2 - f_c2;
+    f_y1a = 0.0; f_y1b = 0.0; f_y2a = 0.0; f_y2b = 0.0;
+    f_x = 0.0; f_y = 0.0; f_z = 0.0;
+    i_i = 0;
+    for i_i in 0..i_n {
+      f_x = l_exc[i_i];
+      f_y = f_a1 * f_x + f_b1 * f_y1a + f_c1 * f_y1b;
+      f_y1b = f_y1a; f_y1a = f_y;
+      f_z = f_a2 * f_x + f_b2 * f_y2a + f_c2 * f_y2b;
+      f_y2b = f_y2a; f_y2a = f_z;
+      l_dst.push(f_y * 0.92 + f_z * 0.26);
+    }
+  }
+}
+
+export component dsp_subglottal_chest_list {
+  @budget(mem: 1024B, cache: 512B, call: 256B)
+  fn dsp_subglottal_chest_list(in l_sig, in f_zero_hz, in f_chest_hz, in f_srate, out l_dst) -> void {
+    l_dst.clear();
+    i_n = l_sig.len();
+    if i_n <= 0 { return; }
+    f_sr = max(f_srate, 8000.0);
+    f_w = 6.2831853 * min(max(f_zero_hz, 400.0), f_sr * 0.44) / f_sr;
+    f_al = sin(f_w) / 4.5;
+    f_a0 = 1.0 + f_al;
+    f_b0 = 1.0 / f_a0;
+    f_b1 = (-2.0 * cos(f_w)) / f_a0;
+    f_a2 = (1.0 - f_al) / f_a0;
+    f_r = exp(-3.14159265 * 110.0 / f_sr);
+    f_cc = -(f_r * f_r);
+    f_w = 6.2831853 * min(max(f_chest_hz, 60.0), f_sr * 0.44) / f_sr;
+    f_cb = 2.0 * f_r * cos(f_w);
+    f_ca = 1.0 - f_cb - f_cc;
+    f_x1 = 0.0; f_x2 = 0.0; f_y1 = 0.0; f_y2 = 0.0; f_c1 = 0.0; f_c2 = 0.0;
+    i_i = 0;
+    for i_i in 0..i_n {
+      f_w = l_sig[i_i];
+      f_a0 = f_b0 * f_w + f_b1 * (f_x1 - f_y1) + f_b0 * f_x2 - f_a2 * f_y2;
+      f_x2 = f_x1; f_x1 = f_w; f_y2 = f_y1; f_y1 = f_a0;
+      f_al = f_ca * f_w + f_cb * f_c1 + f_cc * f_c2;
+      f_c2 = f_c1; f_c1 = f_al;
+      l_dst.push(f_w + (f_a0 - f_w) * 0.20 + f_al * 0.16);
+    }
+  }
+}

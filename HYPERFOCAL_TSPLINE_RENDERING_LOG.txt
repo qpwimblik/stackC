@@ -1,0 +1,281 @@
+================================================================================
+STACKC — HYPER-FOCAL T-SPLINE RENDERING PROGRESS LOG
+Date: 2026-12-04
+Workspace: C:\Users\qpwim\.gemini\antigravity\scratch\stackC
+Baseline State: v17 (Photorealistic Upper-Body + Anatomical Hands Studio,
+                    Native Win32 + OpenGL 3.3 Core, .sae/.sai SLZ1 Packaged)
+================================================================================
+
+1. EXECUTIVE SUMMARY
+--------------------------------------------------------------------------------
+This engineering log records the chronological progression of Hyper-Focal
+T-Spline geometry, multi-mesh joining, continuum physics, adaptive limit-surface
+subdivision, LookDev shading, native Win32/OpenGL 3.3 Core porting, and
+.sae/.sai binary packaging inside the stackC codebase.
+
+Across 10 major development phases, the pipeline progressed from interactive
+WebGL2 HTML studios (`examples/hyperfocal_head_teapot_studio.html` and
+`examples/hyperfocal_tspline_join_studio.html`) and StackC stdlib primitives
+(`stdlib/tspline.sclib` and `stdlib/lighting.sclib`) to a zero-crate native
+Win32 + OpenGL 3.3 Core executable (`src/bin/hyperfocal_head_teapot_studio.rs`),
+containerized into SLZ1-compressed `.sae` and `.sai` artifacts with full
+headless verification (`stackc run-sae --ai=...`), `sc_top_runs` mathematical
+audits, lock-free mouse/UI event handling, and photorealistic upper-body +
+anatomical hand rendering (`v17`: `body_tris=[201504, 259888, 328240]`,
+`teapot_tris=[6416, 25664, 91904]`, `pou_err=2.22e-16`, `poly_err=0`).
+
+
+2. CHRONOLOGICAL DEVELOPMENT PHASES
+--------------------------------------------------------------------------------
+
+[Phase 1] Portrait Head, Ear, Klatt-LF Speech & Early Upper Body (v15-v33, HTML)
+  Target: `examples/hyperfocal_head_teapot_studio.html` (WebGL2 Studio)
+  - v18 (153.8 KB): Eliminated mouth and hairline spike artifacts; introduced
+    64x44 10-landmark ears and Klatt-LF 5-formant speech synthesis synchronized
+    with 4.2 ms latency and HNR 14.4 dB.
+  - v19 (99,876 tris): Added 84x64 upper torso, arms, and initial 5-finger hands.
+  - v20 (102,948 tris): Added Charlie cloth sheen and table ambient occlusion.
+  - v21 (110,688 tris): Added 3D ribbed collar, tee layer, placket, and sleeves.
+  - v22 (120,284 tris): Added layered overshirt, 3/4 rolled cuffs, and horn
+    buttons.
+  - v26 (126,420 tris): Refined tailored garment layering, forearm flexors, and
+    palmar creases.
+  - v29 (131,652 tris): Added menswear 2:1 twill weave, belt/buckle assembly,
+    and warm cavity subsurface scattering (SSS).
+  - v33 (138,116 tris, 157.4 KB, 0 Chromium errors): Added squircle digits,
+    paronychium nails, hex pockets, hollow buckle, and a two-part tailored
+    collar.
+
+[Phase 2] Multi-Stage Hero Anatomical Hands (v34-v53, HTML WebGL2 Studio)
+  Target: `examples/hyperfocal_head_teapot_studio.html`
+  - v34-v37 (147,252 tris, 158.6 KB): Dedicated 56x48 sculpted palm (~1 mm
+    spacing, rascette creases, thenar/hypothenar pads, 4 carved palmar creases,
+    extensor tendons, interdigital natatory webs), 3-bone phalanx kinematics
+    (0.46 : 0.30 : 0.24 bone length ratio), 10 curved 3D keratin nails
+    (`addNail`), glabrous vs dorsal chromatics, Langer's lines, and venous
+    hints.
+  - v38-v41 (156,804 tris, 158.8 KB): Unified C2 non-uniform 56x104
+    forearm-wrist-palm mesh (`tWarp`, `dAlong`), oblique distal knuckle arch
+    (`distReach`), sleek 5.3:1 adult digit proportions, ~45 deg pronated
+    opposing thumb (`ipHyp`), 12x14 nails, backlit coral `thinSSS` (up to 1.18),
+    fingertip dermal whorls, and differentiated clearcoat roughness
+    (`coatRough = 0.22` skin vs `0.045` nails).
+  - v42-v45 (160,004 tris, 158.3 KB): Aligned 4 dorsal extensor tendons and 4
+    MCP knuckle heads (`knkCs`), anatomical snuffbox, asymmetric D-profile
+    fingers (24x36), diaphysis waists, twin PIP creases, 3-zone thumb, rolled 3D
+    webs, living `MODEL_VS` breathing and speech-linked `fCurl`, and
+    onychodermal/cuticle micro-optics.
+  - v46-v49 (160,372 tris, 158.3 KB): Volumetric C-folded 3D webs, recessed
+    nail-sulcus pockets, neighbor/cup/medial AO, per-finger axial spiral roll
+    (`fRoll`), dorsal extensor central slips, thumb ulnar sesamoid and dual
+    basal creases, tendon blanching (`tBlanch`), palmar dermatoglyphics, and
+    grazing rim transmittance (`thinSSS` up to 1.24).
+  - v50-v53 (168,852 tris, 158.0 KB): 26-point rigid-bone hinged phalanx
+    chains (28x44 `fWarp`), axial `dAx` knuckle overhang and scalloped palmar
+    pillows, horseshoe U-cuticle collars (`eponychium`), 14x16 beveled keratin
+    nails with per-digit lunulae (`fLun`), mid-lateral two-tone digit border,
+    and 3-zone nail specular optics (`0.035` nail `coatRough`).
+
+[Phase 3] Multi-Mesh Joining & Seam-Aware Shading Optimization (v6)
+  Targets: `stdlib/tspline.sclib`, `stdlib/lighting.sclib`, `sc_top_runs`,
+           `examples/hyperfocal_tspline_join_studio.html`
+  - Stdlib expansion:
+    * `stdlib/tspline.sclib` (20 -> 26 components): Added branchless G1/G2
+      collar fillet and parallel-transport tangent-frame primitives
+      (`tspline_hyperfocal_collar_blend`, `frame_transport`, `join_foot`,
+      `join_foot_normal`, `join_pos`, `join_normal`).
+    * `stdlib/lighting.sclib` (15 -> 18 components): Added Toksvig curvature
+      roughness anti-aliasing (`pbr_curvature_roughness_aa`), hyperbolic saddle
+      fillet AO (`ao_hyperfocal_seam_fillet`), and branchless
+      `pbr_hyperfocal_join_shade`.
+  - Verification (`sc_top_runs` `Y:hfjoin` & `Y:light_opt`):
+    * `g0_gap=0.00e0`, `g1_deg=0.000`, `geom_g1_deg=2.91-3.50`,
+      `min_jac=0.1572-0.2198`, `pou_err<=2.22e-16`, `shade_delta<=1.11e-16`
+      across 25 deg - 75 deg emergence angles, `spec_aa_gain=1.82x`,
+      `warp_eff=1.00`.
+  - Interactive demo (`examples/hyperfocal_tspline_join_studio.html`, 63.3 KB):
+    WebGL2 + 2D fallback join studio featuring Creature (8 joined meshes,
+    18,752 tris), Teapot (4 meshes), and Recursive Tree (10 meshes), with
+    `PBR Opt`, `Zebra Stripes`, `Collar Map`, and `Wire T-Mesh` diagnostics.
+
+[Phase 4] All 6 Join Forms, Beveled Fragments, Sheet Dynamics & Wave Physics (v10)
+  Targets: `stdlib/tspline.sclib`, `stdlib/lighting.sclib`, `sc_top_runs`,
+           `examples/hyperfocal_tspline_join_studio.html`
+  - Stdlib expansion:
+    * `stdlib/tspline.sclib` (26 -> 36 components) & `stdlib/lighting.sclib`
+      (18 -> 20 components): Implemented `bridge_loop`, `star_junction`,
+      `sheet_seam`, `sheet_body`, `fragment_join`, beveled fragment shading,
+      Verlet sheet dynamics, and dispersive wave PDE coupling.
+  - Verification (`sc_top_runs`):
+    * `Y:hfjoin`: `forms=6/6`, `max_g0=0.00e0`, `max_g1=0.000`.
+    * `Y:hfdyn`: `cfl=0.395`, `flux_err=0.00e0`, `grad_err=1.28e-9`,
+      `energy_stable=Y`, `seal_g0=0.00e0`, `frag_jac=0.3689`, `rec_substeps=1`.
+  - Expanded join studio (`examples/hyperfocal_tspline_join_studio.html`,
+    86.2 KB): Expanded to 6 interactive scenes (Creature, Teapot, Tree+Star,
+    Wing Sheet, Fragments, Wave+Fin); 4/4 audits scored 100/100.
+
+[Phase 5] Codebase-Wide Game & Example Upgrade (v11)
+  Targets: All 5 `.sc` games, 3 `.sc` examples, `games/tracer_2035.html`
+  - Upgraded `.sc` games: `bark_manor.sc`, `clover_glen.sc`,
+    `whisker_isle.sc`, `tracer_2035.sc`, `tracer_2036.sc`.
+  - Upgraded `.sc` examples: `13_orbital_pbr_lab.sc`,
+    `21_hyperbolic_focal_lab.sc`, `27_cafe_natter_3d.sc`.
+  - Upgraded `games/tracer_2035.html` (121.5 KB, WebGL2 48 FPS, 0 errors).
+  - Full `sc_top_runs` coverage: `Y:hfjoin(games) 5/5`, `Y:hfdyn(games) 5/5`,
+    `Y:light_opt(all) 10/10`, `Y:hftspline(all) 10/10`.
+
+[Phase 6] Adaptive Catmull-Clark & Limit-Surface Subdivision (v12)
+  Targets: `stdlib/tspline.sclib`, `stdlib/lighting.sclib`, `sc_top_runs`,
+           `examples/hyperfocal_head_teapot_studio.html`
+  - Stdlib expansion:
+    * `stdlib/tspline.sclib` (36 -> 44 components): Added 8 adaptive
+      Catmull-Clark, Halstead limit position/normal, T-junction stitch, and LOD
+      components.
+    * `stdlib/lighting.sclib` (20 -> 22 components): Added
+      `pbr_subdiv_crease_aa` and `pbr_subdiv_limit_shade`.
+  - Verification (`sc_top_runs` `Y:hfsubdiv`):
+    * `pou_err=0.00e0`, `limit_err=1.51e-3`, `crack_g0=0.00e0`,
+      `star_g1_deg=0.000`, `tri_save=46.9%`, `games 5/5 (100.0)`.
+  - HTML studio update (`examples/hyperfocal_head_teapot_studio.html`, 158.6 KB):
+    Added `Subdiv L0..L2`, open `!wrapU` cubic B-spline boundary rule, Upper
+    Body (`151,044 / 181,252 / 241,156 tris`), Teapot (`6,416 / 25,664 /
+    91,904 tris`), with 5/5 audits at 100/100.
+
+[Phase 7] Standalone Native Win32 + OpenGL 3.3 Core Port (v13)
+  Targets: `src/hyperfocal.rs`, `src/studio_meshes.rs`, `src/studio_shaders.rs`,
+           `src/bin/hyperfocal_head_teapot_studio.rs`
+  - Built zero-crate native Rust architecture:
+    * `src/hyperfocal.rs`: Shared basis evaluation, subdivision, Klatt-LF
+      5-formant WAV synthesis (303,452 bytes), `SpeechRig`, and BMP exporter
+      (deduplicating 117 lines from `sc_top_runs.rs`).
+    * `src/studio_meshes.rs`: Parametric/T-spline mesh builders.
+    * `src/studio_shaders.rs`: 9 GLSL 3.30 Core shaders plus HUD shader.
+    * `src/bin/hyperfocal_head_teapot_studio.rs`: Win32 + OpenGL 3.3 Core
+      HDR16F + MSAA + Bloom + ACES tonemapping + multi-threaded CPU PBR fallback
+      + `SND_MEMORY` native audio playback.
+
+[Phase 8] .sae/.sai Container Packaging & SLZ1 Optimization (v14)
+  Targets: `Cargo.toml`, `selfhost/sae_runtime.rs`, `stackc pack-sae`,
+           `examples/hyperfocal_head_teapot_studio.{sae,sai}`
+  - Enabled `strip = "symbols"` and `panic = "abort"` in `Cargo.toml`.
+  - Upgraded `SLZ1` in `selfhost/sae_runtime.rs` with a 64 KiB ring buffer,
+    48-step hash-chain search, RLE boundary indexing, 1-byte lazy matching, and
+    `extend_from_within` decompression.
+  - Added `stackc pack-sae` packaging flow plus `SAE_AI_CMD`
+    (`status|inspect|smoke`) and `SAE_PROFILE` diagnostics.
+  - Packed `examples/hyperfocal_head_teapot_studio.sae` (1.64x ratio) and
+    `examples/hyperfocal_head_teapot_studio.sai` (1.03x ratio).
+
+[Phase 9] Win32 Mouse-Click Freeze Fix & Pipeline Optimization (v15)
+  Targets: `src/bin/hyperfocal_head_teapot_studio.rs`,
+           `examples/hyperfocal_head_teapot_studio.{sae,sai}`
+  - Root-caused and eliminated re-entrant `Mutex` deadlock in `studio_wnd_proc`
+    by introducing a lock-free `thread_local! RefCell<Vec<UiEvent>>` queue
+    drained outside `WndProc`, paired with `MouseMove` coalescing,
+    `WM_ERASEBKGND -> 1`, and a `WM_CAPTURECHANGED` guard.
+  - Eliminated 3.68 MB/frame HUD upload churn via an 8-slot O(1) GPU mesh
+    cache, 120 ms slider debounce, vectorized `HudOverlay::fill_rect`, and
+    background `mpsc` Klatt-LF WAV prewarming.
+  - Added `--ui-test` / `SAE_AI_CMD=ui_test`, verifying 51 live Win32 events
+    across 46 frames without stalling.
+
+[Phase 10] Real 3D Pockets & Photorealistic Upper Body + Hands Overhaul (v16-v17)
+  Targets: `src/studio_meshes.rs`, `src/studio_shaders.rs`,
+           `src/bin/hyperfocal_head_teapot_studio.rs`,
+           `examples/hyperfocal_head_teapot_studio.{sae,sai}`
+  - v16 (`body_tris=[172836, 224916, 288852]`):
+    * Shared `eval_shirt_panel`, `eval_shirt_at_uv`, and `add_btn` helpers.
+    * Built real 3D mitered chest pockets (24x24 pouches + 12x8 cavities + 24x16
+      overhanging flaps) and hip pockets.
+    * Added world-space diagonal twill weave, warm khaki contrast topstitching,
+      `join_torso: bool` wrist-spike fix, monotonic palm sealing, and `--cam`
+      offscreen camera framing.
+  - v17 (6-pass visual critique v17p1-v17p6 -> `body_tris=[201504, 259888, 328240]`):
+    * Head & Hair: Reshaped `HEAD_LATHE` and facial anatomy, delicate 3D upper
+      eyelashes, organic hairline, 136x72 hair cap, and 14 soft crown waves.
+    * Torso & Tailoring: Athletic V-taper `TORSO_LATHE`, true two-part tailored
+      collar (32x8 stand + 36x14 pointed leaf) cleanly separated from overshirt
+      placket (`v <= 0.854`), and flush cuff buttons aligned via `sleeve_rad`.
+    * Adult-Scale Anatomical Hands: +0.46 palm scale, superelliptical `sq_palm`
+      metacarpal shoulders, buried finger roots, 76-step clustered `f_warp`,
+      cosine-ovoid `tip_dome` fingertips, and glossy nails.
+    * Upgraded `MODEL_FS` LookDev: Dry matte skin (`coat=0`), 3-channel RGB SSS
+      wrap lighting, vellus peach-fuzz sheen, upper-eyelid iris occlusion,
+      dual-lobe Kajiya-Kay hair specular, and `isCeramicOrMarble` limit-shade
+      gating.
+
+
+3. ARCHITECTURE & MATHEMATICAL FOUNDATIONS SUMMARY
+--------------------------------------------------------------------------------
+- StackC Stdlib Surface:
+  * `stdlib/tspline.sclib`: 44 components (basis evaluation, G1/G2 collar
+    fillet blending, parallel frame transport, 6 join topologies, adaptive
+    Catmull-Clark & Halstead limit evaluation, T-junction stitching, LOD,
+    Verlet sheet dynamics, and dispersive wave PDE coupling).
+  * `stdlib/lighting.sclib`: 22 components (Toksvig curvature roughness AA,
+    hyperbolic saddle fillet AO, branchless join shading, beveled fragment
+    shading, subdivision crease AA, and limit-surface shading).
+- Native Rendering & Audio Engine (Zero External Crates):
+  * GPU path: Win32 window + OpenGL 3.3 Core HDR16F framebuffer, MSAA, bloom
+    pass, ACES filmic tonemapping, and 9 specialized GLSL 3.30 Core shaders
+    plus cached HUD overlay.
+  * Fallback & Offline path: Multi-threaded CPU PBR renderer + BMP exporter
+    with `--cam` offscreen framing for automated visual inspection.
+  * Audio/Speech path: Prewarmed 5-formant Klatt-LF synthesis (`303,452` B WAV)
+    via Win32 `SND_MEMORY` synced to `SpeechRig`.
+- Container & Diagnostics:
+  * SLZ1 `.sae` executable container + `.sai` companion archive built by
+    `stackc pack-sae`, supporting lock-free Win32 message dispatch and
+    `SAE_AI_CMD` (`status|inspect|smoke|ui_test`).
+
+
+4. CURRENT VERIFIED METRICS & AUDIT SUMMARY (v17 BASELINE)
+--------------------------------------------------------------------------------
+- Geometry & Mathematical Invariants:
+  * `body_tris`: L0 = 201,504 | L1 = 259,888 | L2 = 328,240
+  * `teapot_tris`: L0 = 6,416 | L1 = 25,664 | L2 = 91,904
+  * `pou_err`: 2.22e-16
+  * `poly_err`: 0
+  * `wav_bytes`: 303,452
+- Container Artifacts:
+  * `examples/hyperfocal_head_teapot_studio.sae`:
+    size = 420,812 B | raw = 669,184 B | stored = 408,208 B | ratio = 1.64
+    sha256 = 28ee4bf5acf5...
+  * `examples/hyperfocal_head_teapot_studio.sai`:
+    sae_stored = 409,674 B | ratio = 1.03
+    sha256 = 501daa5827fc...
+- Verification Suites:
+  * `stackc run-sae` (`--ai=status|inspect|smoke|ui_test`):
+    PASS (`events=51|frames=46|ms=4625`).
+  * `sc_top_runs`:
+    - `A:audit(all)`: `sae_ok=22/22|sai_ok=22/22|avg_ratio=1.59|stray_exe_pdb=0|bad=[]`
+    - `Y:sync_audit`: 23/23
+    - `Q:all`: 44/44
+    - `O:all`: `saved_call=645632`
+  * Cargo Integration Tests: 4/4 passing, 0 release build warnings.
+
+
+5. KEY FILES REFERENCE
+--------------------------------------------------------------------------------
+- Stdlib Primitives:
+  * `stdlib/tspline.sclib` (44 Hyper-Focal T-spline & subdivision components)
+  * `stdlib/lighting.sclib` (22 LookDev, AA, AO & limit-shading components)
+- Native Engine & Shared Math:
+  * `src/hyperfocal.rs`
+  * `src/studio_meshes.rs`
+  * `src/studio_shaders.rs`
+  * `src/bin/hyperfocal_head_teapot_studio.rs`
+  * `selfhost/sae_runtime.rs`
+- WebGL2 Interactive Studios & Upgraded Examples/Games:
+  * `examples/hyperfocal_head_teapot_studio.html`
+  * `examples/hyperfocal_tspline_join_studio.html`
+  * `games/tracer_2035.html`
+  * `games/{bark_manor,clover_glen,whisker_isle,tracer_2035,tracer_2036}.sc`
+  * `examples/{13_orbital_pbr_lab,21_hyperbolic_focal_lab,27_cafe_natter_3d}.sc`
+- Packaged Containers & Ledgers:
+  * `examples/hyperfocal_head_teapot_studio.sae`
+  * `examples/hyperfocal_head_teapot_studio.sai`
+  * `COMPRESSION_AND_CRAFT_LEDGER.txt`
+  * `DYNAVEN_NEURAL_NOTES.txt`
+  * `HYPERFOCAL_TSPLINE_RENDERING_LOG.txt` (this log)
+================================================================================

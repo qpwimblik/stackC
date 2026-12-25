@@ -1,0 +1,156 @@
+module "custom/nurbs_kit";
+// stackC Functional-Range Library (files=2, opt_folded=17, opt_fma=18, locks=0)
+
+export component nurbs_surf_pos {
+  @budget(mem: 512B, cache: 128B, call: 512B)
+  fn nurbs_surf_pos(f_u, f_v) -> vec3 {
+    f_tu = clamp(f_u, 0.0, 1.0);
+    f_tv = clamp(f_v, 0.0, 1.0);
+    f_x = ((f_tu - 0.5) * 6.0);
+    f_z = ((f_tv - 0.5) * 6.0);
+    f_ou = (1.0 - f_tu);
+    f_ov = (1.0 - f_tv);
+    v_bu = vec4(((f_ou * f_ou) * f_ou), ((((3.0 * f_tu) * f_ou) * f_ou) * 1.35), ((((3.0 * f_tu) * f_tu) * f_ou) * 1.35), ((f_tu * f_tu) * f_tu));
+    v_bv = vec4(((f_ov * f_ov) * f_ov), ((((3.0 * f_tv) * f_ov) * f_ov) * 1.35), ((((3.0 * f_tv) * f_tv) * f_ov) * 1.35), ((f_tv * f_tv) * f_tv));
+    f_wsum = ((((v_bu.x + v_bu.y) + v_bu.z) + v_bu.w) * (((v_bv.x + v_bv.y) + v_bv.z) + v_bv.w));
+    f_arch = (((v_bu.y + v_bu.z) * (v_bv.y + v_bv.z)) / max(f_wsum, 0.0001));
+    f_rib = ((0.28 * cos((f_x * 1.25))) * cos((f_z * 1.25)));
+    f_y = (fma(1.85, f_arch, f_rib) + 0.35);
+    return vec3(f_x, f_y, f_z);
+  }
+}
+
+export component nurbs_surf_normal {
+  @budget(mem: 512B, cache: 128B, call: 512B)
+  fn nurbs_surf_normal(f_u, f_v) -> vec3 {
+    f_e = 0.005;
+    f_u0 = clamp((f_u - f_e), 0.0, 1.0);
+    f_u1 = clamp((f_u + f_e), 0.0, 1.0);
+    f_v0 = clamp((f_v - f_e), 0.0, 1.0);
+    f_v1 = clamp((f_v + f_e), 0.0, 1.0);
+    f_du = ((f_u1 - f_u0) * 6.0);
+    f_dv = ((f_v1 - f_v0) * 6.0);
+    f_hu0 = fma((1.85 * sin((f_u0 * 3.14159265))), sin((f_v * 3.14159265)), ((0.28 * cos(((f_u0 - 0.5) * 7.5))) * cos(((f_v - 0.5) * 7.5))));
+    f_hu1 = fma((1.85 * sin((f_u1 * 3.14159265))), sin((f_v * 3.14159265)), ((0.28 * cos(((f_u1 - 0.5) * 7.5))) * cos(((f_v - 0.5) * 7.5))));
+    f_hv0 = fma((1.85 * sin((f_u * 3.14159265))), sin((f_v0 * 3.14159265)), ((0.28 * cos(((f_u - 0.5) * 7.5))) * cos(((f_v0 - 0.5) * 7.5))));
+    f_hv1 = fma((1.85 * sin((f_u * 3.14159265))), sin((f_v1 * 3.14159265)), ((0.28 * cos(((f_u - 0.5) * 7.5))) * cos(((f_v1 - 0.5) * 7.5))));
+    w_du = vec3(max(f_du, 0.0001), (f_hu1 - f_hu0), 0.0);
+    w_dv = vec3(0.0, (f_hv1 - f_hv0), max(f_dv, 0.0001));
+    return normalize(cross(w_dv, w_du));
+  }
+}
+
+export component tspline_wing_pos {
+  @budget(mem: 256B, cache: 64B, call: 512B)
+  fn tspline_wing_pos(f_u, f_v, f_tjunc) -> vec3 {
+    f_s = clamp(f_u, -1.0, 1.0);
+    f_t = clamp(f_v, -1.0, 1.0);
+    f_sharp = mix(1.0, 1.45, clamp(f_tjunc, 0.0, 1.0));
+    f_sweep = (abs(f_t) * 0.65);
+    f_x = (f_t * (2.2 - (0.45 * f_s)));
+    f_y = fma((0.45 * exp(((((-f_s) * f_s) * 1.6) * f_sharp))), (1.0 - ((0.35 * f_t) * f_t)), (0.12 * cos((f_t * 2.4))));
+    f_z = ((f_s * 1.35) - f_sweep);
+    return vec3(f_x, f_y, f_z);
+  }
+}
+
+export component pack_scene_patch {
+  @budget(mem: 256B, cache: 64B, call: 512B)
+  fn pack_scene_patch(f_u, f_v, f_scale) -> vec2 {
+    f_tu = clamp(f_u, 0.0, 1.0);
+    f_tv = clamp(f_v, 0.0, 1.0);
+    w_pos = vec3(((f_tu - 0.5) * 6.0), ((1.4 * sin((f_tu * 3.14159265))) * sin((f_tv * 3.14159265))), ((f_tv - 0.5) * 6.0));
+    f_s = max(f_scale, 0.0001);
+    i_qpos = pack_q10(w_pos, (-f_s), f_s);
+    w_n = normalize(vec3(((-cos((f_tu * 3.14159265))) * 0.7), 1.0, ((-cos((f_tv * 3.14159265))) * 0.7)));
+    p_oct = oct_encode(w_n);
+    i_qnrm = pack_q16(p_oct.x, p_oct.y, -1.0, 1.0);
+    return vec2(float(i_qpos), float(i_qnrm));
+  }
+}
+
+export component eval_circle_arc_err {
+  @budget(mem: 256B, cache: 64B, call: 512B)
+  fn eval_circle_arc_err(f_u, f_radius) -> f64 {
+    f_t = clamp(f_u, 0.0, 1.0);
+    f_o = (1.0 - f_t);
+    f_w0 = (f_o * f_o);
+    f_w1 = (((2.0 * f_o) * f_t) * 0.7071067811865476);
+    f_w2 = (f_t * f_t);
+    f_den = max(((f_w0 + f_w1) + f_w2), 0.00000001);
+    w_p = ((((vec3(f_radius, 0.0, 0.0) * f_w0) + (vec3(f_radius, f_radius, 0.0) * f_w1)) + (vec3(0.0, f_radius, 0.0) * f_w2)) / f_den);
+    return abs((length(w_p) - f_radius));
+  }
+}
+
+export component render_nurbs_3d {
+  @budget(mem: 8192B, cache: 1024B, call: 1024B)
+  @gpu(8, 8)
+  functio render_nurbs_3d(i_gx, i_gy, i_w, i_h, f_time, out g_fb) -> void {
+    w_sun @shared = vec3(0.58, 0.62, -0.52);
+    p_uv = vec2((((2.0 * i_gx) - i_w) / i_h), (1.0 - ((2.0 * i_gy) / i_h)));
+    w_ro = vec3((2.85 * sin((f_time * 0.25))), 2.15, 5.4);
+    w_ta = vec3(0.0, 0.65, 0.0);
+    w_fwd = normalize((w_ta - w_ro));
+    w_right = normalize(cross(w_fwd, vec3(0.0, 1.0, 0.0)));
+    w_up = cross(w_right, w_fwd);
+    w_rd = normalize(((w_fwd + (w_right * (p_uv.x * 0.56))) + (w_up * (p_uv.y * 0.56))));
+    w_ldir = normalize(w_sun);
+    f_t = 0.0;
+    f_d = 10.0;
+    i_mat = 0;
+    for i_st in 0..32 {
+      w_p = fma(w_rd, vec3(f_t), w_ro);
+      f_ridge = ((fbm2((w_p.xz * 0.26), 3) * 1.15) * smoothstep(2.2, 6.8, length(w_p.xz)));
+      f_gnd = ((w_p.y + 0.55) - f_ridge);
+      f_nx = clamp((w_p.x * 0.22), -1.0, 1.0);
+      f_nz = clamp((w_p.z * 0.22), -1.0, 1.0);
+      f_shell_y = (fma((1.45 * cos((f_nx * 1.4))), cos((f_nz * 1.4)), ((0.25 * cos((w_p.x * 1.8))) * sin((w_p.z * 1.8)))) + 0.15);
+      f_dom = max((abs((w_p.y - f_shell_y)) - 0.11), (length(w_p.xz) - 2.75));
+      w_orb = (w_p - vec3(0.0, fma(0.1, sin((f_time * 1.8)), 0.52), 0.0));
+      w_qorb = vec3((w_orb.x * 0.72), (w_orb.y * 1.55), (w_orb.z * 0.88));
+      f_craft = (length(w_qorb) - 0.58);
+      f_ring = (length(vec2((length(w_p.xz) - 1.95), (w_p.y + 0.42))) - 0.09);
+      f_sd = min(min(f_gnd, f_dom), min(f_craft, f_ring));
+      f_d = f_sd;
+      f_ok = (step(f_t, 28.0) * step(0.002, f_sd));
+      f_t = fma(f_sd, f_ok, f_t);
+    }
+    f_hit = (step(f_d, 0.04) * step(f_t, 28.0));
+    w_hp = fma(w_rd, vec3(f_t), w_ro);
+    f_e = 0.006;
+    w_px = (w_hp + vec3(f_e, 0.0, 0.0));
+    w_py = (w_hp + vec3(0.0, f_e, 0.0));
+    w_pz = (w_hp + vec3(0.0, 0.0, f_e));
+    f_s0 = min(min(((w_hp.y + 0.55) - ((fbm2((w_hp.xz * 0.26), 3) * 1.15) * smoothstep(2.2, 6.8, length(w_hp.xz)))), max((abs((w_hp.y - (fma((1.45 * cos((clamp((w_hp.x * 0.22), -1.0, 1.0) * 1.4))), cos((clamp((w_hp.z * 0.22), -1.0, 1.0) * 1.4)), ((0.25 * cos((w_hp.x * 1.8))) * sin((w_hp.z * 1.8)))) + 0.15))) - 0.11), (length(w_hp.xz) - 2.75))), min((length(vec3((w_hp.x * 0.72), (((w_hp.y - 0.52) - (0.1 * sin((f_time * 1.8)))) * 1.55), (w_hp.z * 0.88))) - 0.58), (length(vec2((length(w_hp.xz) - 1.95), (w_hp.y + 0.42))) - 0.09)));
+    f_sx = min(min(((w_px.y + 0.55) - ((fbm2((w_px.xz * 0.26), 3) * 1.15) * smoothstep(2.2, 6.8, length(w_px.xz)))), max((abs((w_px.y - (fma((1.45 * cos((clamp((w_px.x * 0.22), -1.0, 1.0) * 1.4))), cos((clamp((w_px.z * 0.22), -1.0, 1.0) * 1.4)), ((0.25 * cos((w_px.x * 1.8))) * sin((w_px.z * 1.8)))) + 0.15))) - 0.11), (length(w_px.xz) - 2.75))), min((length(vec3((w_px.x * 0.72), (((w_px.y - 0.52) - (0.1 * sin((f_time * 1.8)))) * 1.55), (w_px.z * 0.88))) - 0.58), (length(vec2((length(w_px.xz) - 1.95), (w_px.y + 0.42))) - 0.09)));
+    f_sy = min(min(((w_py.y + 0.55) - ((fbm2((w_py.xz * 0.26), 3) * 1.15) * smoothstep(2.2, 6.8, length(w_py.xz)))), max((abs((w_py.y - (fma((1.45 * cos((clamp((w_py.x * 0.22), -1.0, 1.0) * 1.4))), cos((clamp((w_py.z * 0.22), -1.0, 1.0) * 1.4)), ((0.25 * cos((w_py.x * 1.8))) * sin((w_py.z * 1.8)))) + 0.15))) - 0.11), (length(w_py.xz) - 2.75))), min((length(vec3((w_py.x * 0.72), (((w_py.y - 0.52) - (0.1 * sin((f_time * 1.8)))) * 1.55), (w_py.z * 0.88))) - 0.58), (length(vec2((length(w_py.xz) - 1.95), (w_py.y + 0.42))) - 0.09)));
+    f_sz = min(min(((w_pz.y + 0.55) - ((fbm2((w_pz.xz * 0.26), 3) * 1.15) * smoothstep(2.2, 6.8, length(w_pz.xz)))), max((abs((w_pz.y - (fma((1.45 * cos((clamp((w_pz.x * 0.22), -1.0, 1.0) * 1.4))), cos((clamp((w_pz.z * 0.22), -1.0, 1.0) * 1.4)), ((0.25 * cos((w_pz.x * 1.8))) * sin((w_pz.z * 1.8)))) + 0.15))) - 0.11), (length(w_pz.xz) - 2.75))), min((length(vec3((w_pz.x * 0.72), (((w_pz.y - 0.52) - (0.1 * sin((f_time * 1.8)))) * 1.55), (w_pz.z * 0.88))) - 0.58), (length(vec2((length(w_pz.xz) - 1.95), (w_pz.y + 0.42))) - 0.09)));
+    w_n = normalize(vec3((f_sx - f_s0), (f_sy - f_s0), (f_sz - f_s0)));
+    f_d_craft = (length(vec3((w_hp.x * 0.72), (((w_hp.y - 0.52) - (0.1 * sin((f_time * 1.8)))) * 1.55), (w_hp.z * 0.88))) - 0.58);
+    f_d_shell = max((abs((w_hp.y - (fma((1.45 * cos((clamp((w_hp.x * 0.22), -1.0, 1.0) * 1.4))), cos((clamp((w_hp.z * 0.22), -1.0, 1.0) * 1.4)), ((0.25 * cos((w_hp.x * 1.8))) * sin((w_hp.z * 1.8)))) + 0.15))) - 0.11), (length(w_hp.xz) - 2.75));
+    f_is_craft = step(f_d_craft, 0.05);
+    f_is_shell = (step(f_d_shell, 0.05) * (1.0 - f_is_craft));
+    w_grid = (0.5 + (0.5 * vec3(cos((w_hp.x * 3.0)), cos((w_hp.z * 3.0)), 0.5)));
+    w_alb_gnd = (mix(vec3(0.08, 0.28, 0.36), vec3(0.24, 0.42, 0.32), smoothstep(-0.5, 0.4, w_hp.y)) * mix(0.85, 1.05, (w_grid.x * w_grid.y)));
+    w_alb_shell = (vec3(0.92, 0.86, 0.74) * fma((0.15 * sin((w_hp.x * 6.0))), sin((w_hp.z * 6.0)), 0.85));
+    w_alb_craft = vec3(0.18, 0.68, 0.94);
+    w_alb = mix(mix(w_alb_gnd, w_alb_shell, f_is_shell), w_alb_craft, f_is_craft);
+    f_ndotl = max(dot(w_n, w_ldir), 0.0);
+    w_h = normalize((w_ldir - w_rd));
+    f_spec = pow(max(dot(w_n, w_h), 0.0), mix(18.0, 64.0, f_is_craft));
+    f_fres = pow((1.0 - max(dot(w_n, (-w_rd)), 0.0)), 4.0);
+    w_sky_amb = mix(vec3(0.18, 0.22, 0.28), vec3(0.55, 0.75, 0.98), clamp(fma(w_n.y, 0.5, 0.5), 0.0, 1.0));
+    w_lit = fma(w_alb, ((vec3(1.55, 1.42, 1.25) * f_ndotl) + (w_sky_amb * 0.52)), (vec3(0.95, 0.9, 0.8) * fma(f_spec, 0.55, (f_fres * 0.25))));
+    f_sky_t = clamp(fma(w_rd.y, 0.85, 0.25), 0.0, 1.0);
+    f_sun_d = pow(max(dot(w_rd, w_ldir), 0.0), 24.0);
+    w_sky = (mix(vec3(0.88, 0.72, 0.56), vec3(0.14, 0.36, 0.68), f_sky_t) + (vec3(1.1, 0.85, 0.55) * f_sun_d));
+    f_fog = exp(((-f_t) * 0.042));
+    w_surf = mix(w_sky, w_lit, f_fog);
+    w_col = mix(w_sky, w_surf, f_hit);
+    w_tone = (w_col / (w_col + vec3(1.0)));
+    w_srgb = vec3(sqrt(clamp(w_tone.x, 0.0, 1.0)), sqrt(clamp(w_tone.y, 0.0, 1.0)), sqrt(clamp(w_tone.z, 0.0, 1.0)));
+    g_fb.set(i_gx, i_gy, rgba(w_srgb.x, w_srgb.y, w_srgb.z, 1.0));
+  }
+}
+

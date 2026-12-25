@@ -1,0 +1,19 @@
+[build]
+jobs = 6
+
+[target.x86_64-pc-windows-msvc]
+linker = "C:/Users/qpwim/.rustup/toolchains/stable-x86_64-pc-windows-msvc/lib/rustlib/x86_64-pc-windows-msvc/bin/rust-lld.exe"
+rustflags = ["-C", "target-cpu=native", "-C", "linker-flavor=lld-link", "-C", "link-arg=/OPT:REF", "-C", "link-arg=/OPT:ICF"]
+
+[alias]
+t = "test --workspace --profile fast-rel --lib -- --test-threads=8"
+nt = "nextest run --workspace --cargo-profile fast-rel --lib"
+t-ai = "test -p stackc-lm -p stackc-ai -p stackc-bot --profile fast-rel --lib -- --test-threads=8"
+t-core = "test -p stackc --profile fast-rel --lib -- --test-threads=8"
+rel-ai = "build --release -p stackc-bot --bins"
+rel-bot = "build --release -p stackc-bot --bins"
+rel-hw = "build --release -p stackc-hyperwin --bins"
+rel-dos = "build --release -p stackc-dos --bins"
+rel-games = "build --release -p stackc-games --bins"
+rel-apps = "build --release -p stackc -p stackc-hyperwin -p stackc-dos --bin ptz --bin ptz_gui --bin hypersing --bin sae_updater --bin build_sae_msi --bin hyperwin_governor --bin hyperdos4 --bin zpt_studio --bin zpt_tool"
+rel-cli = "build --release -p stackc --bin stackc"

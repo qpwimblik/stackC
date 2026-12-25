@@ -1,0 +1,119 @@
+module "std/altbt";
+// stackC Standard Library: Alternating Binary-Trinary (BT/TB/BBT/BTB), 21-Lane SWAR & BTB-64 Trees
+
+export component altbt_swar_pack_pair {
+  @budget(mem: 128B, cache: 0B, call: 192B)
+  fn altbt_swar_pack_pair(in i_bits21, in i_trits_val) -> i64 {
+    i_bp = bit_pdep(i_bits21, 0x1249249249249249);
+    i_t = altbt_swar_swap(altbt_pack(1, i_trits_val), 0);
+    return bit_or(i_bp, bit_and(i_t, 0x6DB6DB6DB6DB6DB6));
+  }
+}
+
+export component altbt_swar_lane_bit {
+  @budget(mem: 128B, cache: 0B, call: 192B)
+  fn altbt_swar_lane_bit(in i_x, in i_lane) -> i64 {
+    i_l = int(clamp(float(i_lane), 0.0, 20.0));
+    return bit_and(bit_shr(i_x, i_l * 3), 1);
+  }
+}
+
+export component altbt_swar_lane_trit {
+  @budget(mem: 128B, cache: 0B, call: 192B)
+  fn altbt_swar_lane_trit(in i_x, in i_lane) -> i64 {
+    i_l = int(clamp(float(i_lane), 0.0, 20.0));
+    return bit_and(bit_shr(i_x, i_l * 3 + 1), 3);
+  }
+}
+
+export component altbt_btb64_tile_idx {
+  @budget(mem: 128B, cache: 0B, call: 192B)
+  fn altbt_btb64_tile_idx(in i_gx, in i_gy) -> i64 {
+    i_x = int(clamp(float(i_gx), 0.0, 5.0));
+    i_y = int(clamp(float(i_gy), 0.0, 5.0));
+    i_sx = int(i_x / 2);
+    i_px = i_x - i_sx * 2;
+    i_sy = int(i_y / 2);
+    i_py = i_y - i_sy * 2;
+    return i_sx * 12 + i_px * 6 + i_sy * 2 + i_py;
+  }
+}
+
+export component altbt_btb64_query {
+  @budget(mem: 128B, cache: 0B, call: 192B)
+  fn altbt_btb64_query(in i_tree, in i_node) -> bool {
+    if i_node < 0 || i_node > 63 { return false; }
+    return bit_and(i_tree, bit_shl(1, i_node)) != 0;
+  }
+}
+
+export component altbt_btb64_prune {
+  @budget(mem: 128B, cache: 0B, call: 192B)
+  fn altbt_btb64_prune(in i_tree, in i_node) -> i64 {
+    i_sub = altbt_btb64_subtree(i_node);
+    i_leaves = bit_and(bit_shr(bit_and(i_tree, bit_not(i_sub)), 28), 0xFFFFFFFFF);
+    return altbt_btb64_propagate(i_leaves);
+  }
+}
+
+export component altbt_btb64_leaf_count {
+  @budget(mem: 128B, cache: 0B, call: 192B)
+  fn altbt_btb64_leaf_count(in i_tree, in i_node) -> i64 {
+    i_m = bit_and(bit_and(i_tree, altbt_btb64_subtree(i_node)), bit_shl(0xFFFFFFFFF, 28));
+    return bit_popcnt(i_m);
+  }
+}
+
+export component altbt_bbt_tag_pack {
+  @budget(mem: 128B, cache: 0B, call: 192B)
+  fn altbt_bbt_tag_pack(in i_bbt_packed, in i_tag7) -> i64 {
+    return bit_or(bit_and(i_bbt_packed, 0x01FFFFFFFFFFFFFF), bit_shl(bit_and(i_tag7, 0x3F), 57));
+  }
+}
+
+export component altbt_bbt_tag_get {
+  @budget(mem: 128B, cache: 0B, call: 192B)
+  fn altbt_bbt_tag_get(in i_tagged) -> i64 => bit_and(bit_shr(i_tagged, 57), 0x3F);
+}
+
+export component altbt_path_push {
+  @budget(mem: 128B, cache: 0B, call: 192B)
+  fn altbt_path_push(in i_mode, in i_node, in i_choice) -> i64 => altbt_bij_child(i_mode, i_node, i_choice);
+}
+
+export component altbt_path_pop {
+  @budget(mem: 128B, cache: 0B, call: 192B)
+  fn altbt_path_pop(in i_mode, in i_node) -> i64 => altbt_bij_parent(i_mode, i_node);
+}
+
+// v12.0 Parallel Bit-Manipulation Discoveries (Balanced Ternary Kleene, Avizienis Add,
+// 21-Lane SWAR Min/Max/Gray & Bijective Alternating {2,3} Morton)
+export component altbt_bal32_cull_and {
+  @budget(mem: 128B, cache: 0B, call: 192B)
+  fn altbt_bal32_cull_and(in i_a, in i_b) -> i64 => altbt_bal32_and(i_a, i_b);
+}
+
+export component altbt_bal32_vote_dot {
+  @budget(mem: 128B, cache: 0B, call: 192B)
+  fn altbt_bal32_vote_dot(in i_a, in i_b) -> i64 => altbt_bal32_dot(i_a, i_b);
+}
+
+export component altbt_bal32_carry_free_sum {
+  @budget(mem: 128B, cache: 0B, call: 192B)
+  fn altbt_bal32_carry_free_sum(in i_a, in i_b) -> i64 => altbt_bal32_add_sum(i_a, i_b);
+}
+
+export component altbt_swar21_clamp {
+  @budget(mem: 128B, cache: 0B, call: 192B)
+  fn altbt_swar21_clamp(in i_x, in i_lo, in i_hi) -> i64 => altbt_swar_min(altbt_swar_max(i_x, i_lo), i_hi);
+}
+
+export component altbt_fullview_tier_key {
+  @budget(mem: 128B, cache: 0B, call: 192B)
+  fn altbt_fullview_tier_key(in i_tx, in i_ty, in i_tier) -> i64 => altbt_morton23_enc(i_tx, i_ty, i_tier);
+}
+
+export component altbt_gray_step {
+  @budget(mem: 128B, cache: 0B, call: 192B)
+  fn altbt_gray_step(in i_mode, in i_n) -> i64 => altbt_gray_enc(i_mode, i_n);
+}

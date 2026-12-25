@@ -1,0 +1,145 @@
+module "std/cad";
+// stackC Offline 3D CAD / Parametric CSG / Engineering Design Standard Library
+
+export component cad_box {
+  @budget(mem: 192B, cache: 64B, call: 256B)
+  fn cad_box(in w_p, in w_half) -> f64 {
+    w_q = abs(w_p) - w_half;
+    return length(max(w_q, 0.0)) + min(max(w_q.x, max(w_q.y, w_q.z)), 0.0);
+  }
+}
+
+export component cad_cylinder {
+  @budget(mem: 192B, cache: 64B, call: 256B)
+  fn cad_cylinder(in w_p, in f_r, in f_h) -> f64 {
+    p_d = vec2(length(w_p.xz) - f_r, abs(w_p.y) - f_h);
+    return min(max(p_d.x, p_d.y), 0.0) + length(max(p_d, 0.0));
+  }
+}
+
+export component cad_cone {
+  @budget(mem: 256B, cache: 64B, call: 256B)
+  fn cad_cone(in w_p, in f_r, in f_h) -> f64 {
+    f_hh = max(f_h, 1e-6);
+    f_rad = length(w_p.xz);
+    f_t = clamp((f_hh - w_p.y) / (2.0 * f_hh), 0.0, 1.0);
+    f_slope = f_r / (2.0 * f_hh);
+    f_cos = 1.0 / sqrt(1.0 + f_slope * f_slope);
+    return max((f_rad - f_r * f_t) * f_cos, abs(w_p.y) - f_hh);
+  }
+}
+
+export component cad_torus {
+  @budget(mem: 192B, cache: 64B, call: 256B)
+  fn cad_torus(in w_p, in f_major, in f_minor) -> f64 {
+    p_q = vec2(length(w_p.xz) - f_major, w_p.y);
+    return length(p_q) - f_minor;
+  }
+}
+
+export component cad_capsule {
+  @budget(mem: 256B, cache: 64B, call: 256B)
+  fn cad_capsule(in w_p, in w_a, in w_b, in f_r) -> f64 {
+    w_pa = w_p - w_a;
+    w_ba = w_b - w_a;
+    f_h = clamp(dot(w_pa, w_ba) / max(dot(w_ba, w_ba), 1e-9), 0.0, 1.0);
+    return length(w_pa - w_ba * f_h) - f_r;
+  }
+}
+
+export component cad_hex_prism {
+  @budget(mem: 256B, cache: 64B, call: 256B)
+  fn cad_hex_prism(in w_p, in f_rad, in f_h) -> f64 {
+    f_ax = abs(w_p.x);
+    f_az = abs(w_p.z);
+    f_d_side = max(f_ax * 0.8660254037844386 + f_az * 0.5, f_az) - f_rad;
+    return max(f_d_side, abs(w_p.y) - f_h);
+  }
+}
+
+export component cad_union {
+  @budget(mem: 96B, cache: 0B, call: 192B)
+  fn cad_union(in f_d1, in f_d2) -> f64 => min(f_d1, f_d2);
+}
+
+export component cad_subtract {
+  @budget(mem: 96B, cache: 0B, call: 192B)
+  fn cad_subtract(in f_base, in f_cut) -> f64 => max(f_base, -f_cut);
+}
+
+export component cad_intersect {
+  @budget(mem: 96B, cache: 0B, call: 192B)
+  fn cad_intersect(in f_d1, in f_d2) -> f64 => max(f_d1, f_d2);
+}
+
+export component cad_fillet_union {
+  @budget(mem: 192B, cache: 0B, call: 192B)
+  fn cad_fillet_union(in f_d1, in f_d2, in f_k) -> f64 {
+    f_h = clamp(0.5 + 0.5 * (f_d2 - f_d1) / max(f_k, 1e-6), 0.0, 1.0);
+    return mix(f_d2, f_d1, f_h) - f_k * f_h * (1.0 - f_h);
+  }
+}
+
+export component cad_chamfer_sub {
+  @budget(mem: 192B, cache: 0B, call: 192B)
+  fn cad_chamfer_sub(in f_base, in f_cut, in f_c) -> f64 {
+    f_d = max(f_base, -f_cut);
+    f_ch = (f_base - f_cut + f_c) * 0.7071067811865475;
+    return max(f_d, f_ch);
+  }
+}
+
+export component cad_gear_sdf {
+  @budget(mem: 320B, cache: 64B, call: 320B)
+  fn cad_gear_sdf(in w_p, in f_r, in f_thick, in i_teeth, in f_tooth_h) -> f64 {
+    f_rad = length(w_p.xz);
+    f_ang = atan2(w_p.z, w_p.x);
+    f_wave = clamp(cos(f_ang * float(i_teeth)) * 1.4, -0.5, 0.5) + 0.5;
+    f_outer = f_rad - (f_r + f_wave * f_tooth_h);
+    f_bore = (f_r * 0.28) - f_rad;
+    return max(max(f_outer, f_bore), abs(w_p.y) - f_thick);
+  }
+}
+
+export component cad_bolt_sdf {
+  @budget(mem: 320B, cache: 64B, call: 320B)
+  fn cad_bolt_sdf(in w_p, in f_shank_r, in f_len, in f_head_r, in f_head_h) -> f64 {
+    p_s = vec2(length(w_p.xz) - f_shank_r, abs(w_p.y) - f_len * 0.5);
+    f_shank = min(max(p_s.x, p_s.y), 0.0) + length(max(p_s, 0.0));
+    f_ax = abs(w_p.x);
+    f_az = abs(w_p.z);
+    f_hex = max(max(f_ax * 0.8660254 + f_az * 0.5, f_az) - f_head_r, abs(w_p.y - f_len * 0.5) - f_head_h);
+    return min(f_shank, f_hex);
+  }
+}
+
+export component cad_pipe_elbow {
+  @budget(mem: 256B, cache: 64B, call: 256B)
+  fn cad_pipe_elbow(in w_p, in f_bend_r, in f_outer_r, in f_wall) -> f64 {
+    f_or = max(f_outer_r, 2e-6);
+    f_w = clamp(f_wall, 1e-6, f_or - 1e-6);
+    p_q = vec2(length(vec2(max(w_p.x, 0.0), max(w_p.z, 0.0))) - f_bend_r, w_p.y);
+    f_d = length(p_q);
+    return max(f_d - f_or, (f_or - f_w) - f_d);
+  }
+}
+
+export component cad_project_iso {
+  @budget(mem: 192B, cache: 0B, call: 192B)
+  fn cad_project_iso(in w_p, in f_scale) -> vec2 => vec2((w_p.x - w_p.z) * 0.8660254 * f_scale, ((w_p.x + w_p.z) * 0.5 - w_p.y) * f_scale);
+}
+
+export component cad_project_ortho {
+  @budget(mem: 128B, cache: 0B, call: 192B)
+  fn cad_project_ortho(in w_p, in f_scale) -> vec2 => vec2(w_p.x * f_scale, w_p.y * f_scale);
+}
+
+export component cad_tri_area {
+  @budget(mem: 192B, cache: 0B, call: 192B)
+  fn cad_tri_area(in w_a, in w_b, in w_c) -> f64 => 0.5 * length(cross(w_b - w_a, w_c - w_a));
+}
+
+export component cad_tet_volume {
+  @budget(mem: 256B, cache: 0B, call: 192B)
+  fn cad_tet_volume(in w_a, in w_b, in w_c, in w_d) -> f64 => abs(dot(w_b - w_a, cross(w_c - w_a, w_d - w_a))) / 6.0;
+}

@@ -1,0 +1,449 @@
+module "std/compress";
+// stackC Standard Library: Bit-Packed Quantization, Octahedral Normals, Delta/RLE & Procedural Compression
+
+export component quant_pack_vec3 {
+  @budget(mem: 128B, cache: 64B, call: 512B)
+  fn quant_pack_vec3(in w_v, in f_scale) -> i64 {
+    f_s = max(f_scale, 0.000001);
+    return pack_q10(w_v, -f_s, f_s);
+  }
+}
+
+export component quant_unpack_vec3 {
+  @budget(mem: 128B, cache: 64B, call: 512B)
+  fn quant_unpack_vec3(in i_p, in f_scale) -> vec3 {
+    f_s = max(f_scale, 0.000001);
+    return unpack_q10(i_p, -f_s, f_s);
+  }
+}
+
+export component normal_pack_i32 {
+  @budget(mem: 128B, cache: 64B, call: 512B)
+  fn normal_pack_i32(in w_n) -> i64 {
+    p_oct = oct_encode(normalize(w_n));
+    return pack_q16(p_oct.x, p_oct.y, -1.0, 1.0);
+  }
+}
+
+export component normal_unpack_i32 {
+  @budget(mem: 128B, cache: 64B, call: 512B)
+  fn normal_unpack_i32(in i_p) -> vec3 {
+    return oct_decode(vec2(unpack_q16_x(i_p, -1.0, 1.0), unpack_q16_y(i_p, -1.0, 1.0)));
+  }
+}
+
+export component delta_encode_list {
+  @budget(mem: 256B, cache: 64B, call: 512B)
+  fn delta_encode_list(in l_src, out l_dst) -> void {
+    l_dst.clear();
+    i_n = l_src.len();
+    if i_n <= 0 { return; }
+    i_i = 0;
+    l_dst.push(l_src[0]);
+    for i_i in 1..i_n {
+      l_dst.push(l_src[i_i] - l_src[i_i - 1]);
+    }
+  }
+}
+
+export component delta_decode_list {
+  @budget(mem: 256B, cache: 64B, call: 512B)
+  fn delta_decode_list(in l_src, out l_dst) -> void {
+    l_dst.clear();
+    i_n = l_src.len();
+    if i_n <= 0 { return; }
+    i_i = 0;
+    f_acc = l_src[0];
+    l_dst.push(f_acc);
+    for i_i in 1..i_n {
+      f_acc += l_src[i_i];
+      l_dst.push(f_acc);
+    }
+  }
+}
+
+export component rle_encode_list {
+  @budget(mem: 256B, cache: 64B, call: 512B)
+  fn rle_encode_list(in l_src, out l_dst) -> void {
+    l_dst.clear();
+    i_n = l_src.len();
+    if i_n <= 0 { return; }
+    i_i = 0; i_run = 1;
+    f_cur = l_src[0];
+    for i_i in 1..i_n {
+      if abs(l_src[i_i] - f_cur) < 0.000001 {
+        i_run += 1;
+      } else {
+        l_dst.push(float(i_run));
+        l_dst.push(f_cur);
+        f_cur = l_src[i_i];
+        i_run = 1;
+      }
+    }
+    l_dst.push(float(i_run));
+    l_dst.push(f_cur);
+  }
+}
+
+export component rle_decode_list {
+  @budget(mem: 256B, cache: 64B, call: 512B)
+  fn rle_decode_list(in l_src, out l_dst) -> void {
+    l_dst.clear();
+    i_pairs = int(l_src.len() / 2);
+    i_i = 0; i_j = 0; i_cnt = 0;
+    f_val = 0.0;
+    for i_i in 0..i_pairs {
+      i_cnt = int(l_src[i_i * 2]);
+      f_val = l_src[i_i * 2 + 1];
+      for i_j in 0..i_cnt {
+        l_dst.push(f_val);
+      }
+    }
+  }
+}
+
+export component proc_terrain_sample {
+  @budget(mem: 128B, cache: 64B, call: 512B)
+  fn proc_terrain_sample(in f_x, in f_z, in f_freq, in i_oct) -> f64 => fbm2(vec2(f_x * f_freq, f_z * f_freq), i_oct);
+}
+
+export component proc_palette_cos {
+  @budget(mem: 192B, cache: 64B, call: 512B)
+  fn proc_palette_cos(in f_t, in w_a, in w_b, in w_c, in w_d) -> vec3 {
+    w_ang = (w_c * f_t + w_d) * 6.283185307179586;
+    return w_a + w_b * vec3(cos(w_ang.x), cos(w_ang.y), cos(w_ang.z));
+  }
+}
+
+export component compress_ratio_bytes {
+  @budget(mem: 128B, cache: 64B, call: 512B)
+  fn compress_ratio_bytes(in i_raw_bytes, in i_comp_bytes) -> f64 => i_comp_bytes > 0 ? float(i_raw_bytes) / float(i_comp_bytes) : 1.0;
+}
+
+// --- LZSS + SHA-256 & RGBA8 Texture Compression Extensions ---
+
+export component lz_pack_str {
+  @budget(mem: 192B, cache: 0B, call: 192B)
+  fn lz_pack_str(in s_raw) -> str => compress_lz(s_raw);
+}
+
+export component lz_unpack_str {
+  @budget(mem: 192B, cache: 0B, call: 192B)
+  fn lz_unpack_str(in s_packed) -> str => decompress_lz(s_packed);
+}
+
+export component hash_sha256 {
+  @budget(mem: 192B, cache: 0B, call: 192B)
+  fn hash_sha256(in s_raw) -> str => sha256_str(s_raw);
+}
+
+export component proc_lod_scale {
+  @budget(mem: 128B, cache: 0B, call: 192B)
+  fn proc_lod_scale(in s_prof) -> f64 {
+    if s_prof == "budget" { return 0.55; }
+    if s_prof == "high" { return 1.0; }
+    return 0.85;
+  }
+}
+
+export component pack_rgba8 {
+  @budget(mem: 128B, cache: 0B, call: 192B)
+  fn pack_rgba8(in c_col) -> i64 {
+    i_r = clamp(int(c_col.r * 255.0 + 0.5), 0, 255);
+    i_g = clamp(int(c_col.g * 255.0 + 0.5), 0, 255);
+    i_b = clamp(int(c_col.b * 255.0 + 0.5), 0, 255);
+    i_a = clamp(int(c_col.a * 255.0 + 0.5), 0, 255);
+    return bit_or(bit_or(i_r, bit_shl(i_g, 8)), bit_or(bit_shl(i_b, 16), bit_shl(i_a, 24)));
+  }
+}
+
+export component unpack_rgba8 {
+  @budget(mem: 192B, cache: 0B, call: 192B)
+  fn unpack_rgba8(in i_p) -> rgba => rgba(
+    float(bit_and(i_p, 255)) / 255.0,
+    float(bit_and(bit_shr(i_p, 8), 255)) / 255.0,
+    float(bit_and(bit_shr(i_p, 16), 255)) / 255.0,
+    float(bit_and(bit_shr(i_p, 24), 255)) / 255.0
+  );
+}
+
+export component zigzag_delta_encode_list {
+  @budget(mem: 256B, cache: 64B, call: 256B)
+  fn zigzag_delta_encode_list(in l_src, out l_dst) -> void {
+    l_dst.clear();
+    i_n = l_src.len();
+    if i_n <= 0 { return; }
+    i_prev = int(l_src[0]);
+    l_dst.push(float(bit_zigzag_enc(i_prev)));
+    i_i = 0; i_cur = 0;
+    for i_i in 1..i_n {
+      i_cur = int(l_src[i_i]);
+      l_dst.push(float(bit_zigzag_enc(i_cur - i_prev)));
+      i_prev = i_cur;
+    }
+  }
+}
+
+export component zigzag_delta_decode_list {
+  @budget(mem: 256B, cache: 64B, call: 256B)
+  fn zigzag_delta_decode_list(in l_src, out l_dst) -> void {
+    l_dst.clear();
+    i_n = l_src.len();
+    if i_n <= 0 { return; }
+    i_acc = bit_zigzag_dec(int(l_src[0]));
+    l_dst.push(float(i_acc));
+    i_i = 0;
+    for i_i in 1..i_n {
+      i_acc += bit_zigzag_dec(int(l_src[i_i]));
+      l_dst.push(float(i_acc));
+    }
+  }
+}
+
+export component morton_grid_pack {
+  @budget(mem: 128B, cache: 0B, call: 192B)
+  fn morton_grid_pack(in i_x, in i_y, in i_z) -> i64 => bit_morton3_enc(i_x, i_y, i_z);
+}
+
+export component bitplane_pack4 {
+  @budget(mem: 128B, cache: 0B, call: 192B)
+  fn bitplane_pack4(in i_a, in i_b, in i_c, in i_d) -> i64 => swar_pack4(i_a, i_b, i_c, i_d);
+}
+
+export component bitplane_unpack4 {
+  @budget(mem: 128B, cache: 0B, call: 192B)
+  fn bitplane_unpack4(in i_p, in i_lane) -> i64 => swar_unpack4(i_p, i_lane);
+}
+
+export component call_proc_decode_step {
+  @budget(mem: 128B, cache: 0B, call: 192B)
+  fn call_proc_decode_step(in i_stream, in i_width) -> i64 {
+    i_s = call_slice(i_stream, i_width);
+    return bit_xor(i_s, bit_and(call_bit_hash(i_s), bit_shl(1, int(clamp(i_width, 1, 31))) - 1));
+  }
+}
+
+export component poly_pair_compress_list {
+  @budget(mem: 256B, cache: 64B, call: 256B)
+  fn poly_pair_compress_list(in l_a, in l_b, out l_dst, in i_s) -> void {
+    l_dst.clear();
+    i_n = int(min(l_a.len(), l_b.len()));
+    i_i = 0;
+    for i_i in 0..i_n {
+      i_pa = bit_zigzag_enc(int(l_a[i_i])) + 1;
+      i_pb = bit_zigzag_enc(int(l_b[i_i])) + 1;
+      l_dst.push(float(poly_enc(i_s, i_pa, i_pb)));
+    }
+  }
+}
+
+export component poly_pair_decompress_list {
+  @budget(mem: 256B, cache: 64B, call: 256B)
+  fn poly_pair_decompress_list(in l_src, out l_a, out l_b, in i_s) -> void {
+    l_a.clear();
+    l_b.clear();
+    i_i = 0;
+    for i_i in 0..l_src.len() {
+      i_pk = int(l_src[i_i]);
+      l_a.push(float(bit_zigzag_dec(poly_dec_a(i_s, i_pk) - 1)));
+      l_b.push(float(bit_zigzag_dec(poly_dec_b(i_s, i_pk) - 1)));
+    }
+  }
+}
+
+export component poly_triple_pack3 {
+  @budget(mem: 128B, cache: 0B, call: 192B)
+  fn poly_triple_pack3(in i_a, in i_b, in i_c) -> i64 {
+    return poly_pyr_enc(bit_zigzag_enc(i_a) + 1, bit_zigzag_enc(i_b) + 1, bit_zigzag_enc(i_c) + 1);
+  }
+}
+
+export component poly_triple_unpack3 {
+  @budget(mem: 128B, cache: 0B, call: 192B)
+  fn poly_triple_unpack3(in i_pk, in i_axis) -> i64 {
+    return bit_zigzag_dec(poly_pyr_dec(i_pk, i_axis) - 1);
+  }
+}
+
+export component poly_compress_bits_est {
+  @budget(mem: 128B, cache: 0B, call: 192B)
+  fn poly_compress_bits_est(in i_s, in i_a_max, in i_b_max) -> i64 {
+    i_n = poly_enc(i_s, max(i_a_max, 1), max(i_b_max, 1));
+    if i_n <= 1 { return 1; }
+    return 64 - bit_clz(i_n);
+  }
+}
+
+
+export component altbt_pack_pair_stream {
+  @budget(mem: 256B, cache: 64B, call: 256B)
+  fn altbt_pack_pair_stream(in l_bits, in l_trits, in i_mode) -> i64 {
+    i_n = int(min(19.0, min(float(l_bits.len()), float(l_trits.len()))));
+    i_acc = 0;
+    i_i = 0;
+    for i_i in 0..i_n {
+      i_b = bit_and(int(l_bits[i_i]), 1);
+      i_t = int(clamp(float(int(l_trits[i_i])), 0.0, 2.0));
+      i_lane = select(bit_and(i_mode, 1) != 0, bit_or(i_t, bit_shl(i_b, 2)), bit_or(i_b, bit_shl(i_t, 1)));
+      i_acc = bit_or(i_acc, bit_shl(i_lane, i_i * 3));
+    }
+    return i_acc;
+  }
+}
+
+export component altbt_unpack_pair_stream {
+  @budget(mem: 256B, cache: 64B, call: 256B)
+  fn altbt_unpack_pair_stream(in i_word, in i_mode, in i_count, out l_bits, out l_trits) -> void {
+    l_bits.clear();
+    l_trits.clear();
+    i_n = int(clamp(float(i_count), 0.0, 19.0));
+    i_i = 0;
+    for i_i in 0..i_n {
+      i_lane = bit_and(bit_shr(i_word, i_i * 3), 7);
+      i_b = select(bit_and(i_mode, 1) != 0, bit_and(bit_shr(i_lane, 2), 1), bit_and(i_lane, 1));
+      i_t = select(bit_and(i_mode, 1) != 0, bit_and(i_lane, 3), bit_and(bit_shr(i_lane, 1), 3));
+      l_bits.push(float(i_b));
+      l_trits.push(float(i_t));
+    }
+  }
+}
+
+// --- Adaptive Multi-Scheme Codecs: Haar Wavelets, Chebyshev Fit & RLE-Delta Hybrid ---
+
+export component haar_wavelet_encode_list {
+  @budget(mem: 256B, cache: 64B, call: 256B)
+  fn haar_wavelet_encode_list(in l_src, out l_approx, out l_detail) -> void {
+    l_approx.clear();
+    l_detail.clear();
+    i_pairs = int(l_src.len() / 2);
+    i_i = 0; f_a = 0.0; f_b = 0.0;
+    for i_i in 0..i_pairs {
+      f_a = l_src[i_i * 2];
+      f_b = l_src[i_i * 2 + 1];
+      l_approx.push(0.5 * (f_a + f_b));
+      l_detail.push(0.5 * (f_a - f_b));
+    }
+  }
+}
+
+export component haar_wavelet_decode_list {
+  @budget(mem: 256B, cache: 64B, call: 256B)
+  fn haar_wavelet_decode_list(in l_approx, in l_detail, out l_dst) -> void {
+    l_dst.clear();
+    i_n = int(min(l_approx.len(), l_detail.len()));
+    i_i = 0; f_av = 0.0; f_dv = 0.0;
+    for i_i in 0..i_n {
+      f_av = l_approx[i_i];
+      f_dv = l_detail[i_i];
+      l_dst.push(f_av + f_dv);
+      l_dst.push(f_av - f_dv);
+    }
+  }
+}
+
+export component haar_threshold_prune {
+  @budget(mem: 192B, cache: 32B, call: 192B)
+  fn haar_threshold_prune(inout l_detail, in f_eps) -> i64 {
+    i_pruned = 0;
+    i_i = 0;
+    f_e = max(f_eps, 0.0);
+    for i_i in 0..l_detail.len() {
+      if abs(l_detail[i_i]) < f_e {
+        l_detail[i_i] = 0.0;
+        i_pruned += 1;
+      }
+    }
+    return i_pruned;
+  }
+}
+
+export component chebyshev_eval4 {
+  @budget(mem: 128B, cache: 0B, call: 192B)
+  fn chebyshev_eval4(in f_x, in v_c) -> f64 {
+    f_t0 = 1.0;
+    f_t1 = f_x;
+    f_t2 = 2.0 * f_x * f_x - 1.0;
+    f_t3 = 2.0 * f_x * f_t2 - f_t1;
+    return v_c.x * f_t0 + v_c.y * f_t1 + v_c.z * f_t2 + v_c.w * f_t3;
+  }
+}
+
+export component chebyshev_fit4_list {
+  @budget(mem: 256B, cache: 64B, call: 256B)
+  fn chebyshev_fit4_list(in l_ys) -> vec4 {
+    i_n = l_ys.len();
+    if i_n <= 0 { return vec4(0.0, 0.0, 0.0, 0.0); }
+    f_inv_n = 1.0 / float(i_n);
+    f_c0 = 0.0; f_c1 = 0.0; f_c2 = 0.0; f_c3 = 0.0;
+    i_i = 0; f_th = 0.0; f_y = 0.0;
+    for i_i in 0..i_n {
+      f_th = 3.141592653589793 * (float(i_i) + 0.5) * f_inv_n;
+      f_y = l_ys[i_i];
+      f_c0 += f_y;
+      f_c1 += f_y * cos(f_th);
+      f_c2 += f_y * cos(2.0 * f_th);
+      f_c3 += f_y * cos(3.0 * f_th);
+    }
+    return vec4(f_c0 * f_inv_n, f_c1 * (2.0 * f_inv_n), f_c2 * (2.0 * f_inv_n), f_c3 * (2.0 * f_inv_n));
+  }
+}
+
+export component varint_zigzag_bits_est {
+  @budget(mem: 192B, cache: 32B, call: 192B)
+  fn varint_zigzag_bits_est(in l_src) -> i64 {
+    i_bits = 0; i_prev = 0; i_i = 0; i_cur = 0; i_zz = 0; i_b = 1;
+    for i_i in 0..l_src.len() {
+      i_cur = int(l_src[i_i]);
+      i_zz = bit_zigzag_enc(i_cur - i_prev);
+      i_b = i_zz <= 0 ? 1 : (64 - bit_clz(i_zz));
+      i_bits += ((i_b + 6) / 7) * 8;
+      i_prev = i_cur;
+    }
+    return i_bits;
+  }
+}
+
+export component rle_delta_hybrid_encode {
+  @budget(mem: 256B, cache: 64B, call: 256B)
+  fn rle_delta_hybrid_encode(in l_src, out l_dst) -> void {
+    l_dst.clear();
+    i_n = l_src.len();
+    if i_n <= 0 { return; }
+    i_prev = int(l_src[0]);
+    i_run_d = i_prev;
+    i_run_c = 1;
+    i_i = 0; i_cur = 0; i_d = 0;
+    for i_i in 1..i_n {
+      i_cur = int(l_src[i_i]);
+      i_d = i_cur - i_prev;
+      i_prev = i_cur;
+      if i_d == i_run_d && i_run_c < 255 {
+        i_run_c += 1;
+      } else {
+        l_dst.push(float(i_run_c));
+        l_dst.push(float(bit_zigzag_enc(i_run_d)));
+        i_run_d = i_d;
+        i_run_c = 1;
+      }
+    }
+    l_dst.push(float(i_run_c));
+    l_dst.push(float(bit_zigzag_enc(i_run_d)));
+  }
+}
+
+export component rle_delta_hybrid_decode {
+  @budget(mem: 256B, cache: 64B, call: 256B)
+  fn rle_delta_hybrid_decode(in l_src, out l_dst) -> void {
+    l_dst.clear();
+    i_pairs = int(l_src.len() / 2);
+    i_acc = 0; i_i = 0; i_j = 0; i_cnt = 0; i_d = 0;
+    for i_i in 0..i_pairs {
+      i_cnt = int(l_src[i_i * 2]);
+      i_d = bit_zigzag_dec(int(l_src[i_i * 2 + 1]));
+      for i_j in 0..i_cnt {
+        i_acc += i_d;
+        l_dst.push(float(i_acc));
+      }
+    }
+  }
+}

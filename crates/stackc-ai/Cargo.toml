@@ -1,0 +1,12 @@
+[package]
+name = "stackc-ai"
+version = "1.0.0"
+edition = "2021"
+
+[lib]
+name = "stackc_ai"
+path = "src/lib.rs"
+
+[dependencies]
+stackc = { path = "../.." }
+stackc-lm = { path = "../stackc-lm" }

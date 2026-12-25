@@ -1,0 +1,4 @@
+﻿repo=https://github.com/GyulyVGC/sniffnet.git
+tag=v1.6.0
+commit=92eeafe66747ee7e20247912891a5df01a442ddc
+vendored_utc=2026-12-20 19:05:11Z

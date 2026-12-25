@@ -1,0 +1,50 @@
+module "std/dynaveo";
+// stackC Standard Library: Dynaveo Multi-List Binary-Conditional Engine & Neural Determinism
+
+export component dv_run {
+  @budget(mem: 256B, cache: 0B, call: 192B)
+  fn dv_run(in s_spec) -> str => sc_dynaveo(s_spec, "");
+}
+
+export component dv_pipe {
+  @budget(mem: 256B, cache: 0B, call: 192B)
+  fn dv_pipe(in s_spec, in s_prev_pkt) -> str => sc_dynaveo(s_spec, s_prev_pkt);
+}
+
+export component dv_get {
+  @budget(mem: 192B, cache: 0B, call: 192B)
+  fn dv_get(in s_pkt, in s_key) -> str => sc_dynaveo_get(s_pkt, s_key);
+}
+
+export component dv_get_f64 {
+  @budget(mem: 192B, cache: 0B, call: 192B)
+  fn dv_get_f64(in s_pkt, in s_key) -> f64 {
+    s_v = sc_dynaveo_get(s_pkt, s_key);
+    if str_len(s_v) == 0 { return 0.0; }
+    return str_to_float(s_v);
+  }
+}
+
+export component dv_note_add {
+  @budget(mem: 256B, cache: 0B, call: 192B)
+  fn dv_note_add(in s_tag, in f_delta, in f_speed, in f_comp, in f_div, in f_safe, in s_msg) -> str {
+    s_cmd = "add " + s_tag + " " + str(f_delta) + " " + str(f_speed) + "," + str(f_comp) + "," + str(f_div) + "," + str(f_safe) + " " + s_msg;
+    return sc_neural_note(s_cmd);
+  }
+}
+
+export component dv_note_score {
+  @budget(mem: 192B, cache: 0B, call: 192B)
+  fn dv_note_score(in f_speed, in f_comp, in f_div, in f_safe) -> f64 {
+    s_res = sc_neural_note("score " + str(f_speed) + "," + str(f_comp) + "," + str(f_div) + "," + str(f_safe));
+    if str_starts_with(s_res, "score|") {
+      return str_to_float(str_slice(s_res, 6, str_len(s_res)));
+    }
+    return 0.5;
+  }
+}
+
+export component dv_note_list {
+  @budget(mem: 192B, cache: 0B, call: 192B)
+  fn dv_note_list() -> str => sc_neural_note("list");
+}

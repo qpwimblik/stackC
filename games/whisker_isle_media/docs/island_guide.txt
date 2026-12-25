@@ -1,0 +1,31 @@
+WHISKER ISLE 3D - OFFLINE INTERACTIVE SAE ISLAND DEMO
+=====================================================
+
+You play as an agile, curious cat free to roam a sculpted 3D island surrounded by
+crystal-clear turquoise water, swaying palms, bamboo groves, a coastal lighthouse,
+a sun-temple arch, a wooden fisherman's pier, and a cozy windmill bakery cottage.
+
+CONTROLS:
+  W / A / S / D  or Arrow Keys  : Walk / Trot across the island & pier
+  Shift                         : Sprint / Bounding Gallop
+  C                             : Crouch / Stalk (sneak up on wildlife or charge pounce)
+  Space                         : Jump / Long Pounce
+  E / F                         : Paw Swat / Context Interact with nearby objects
+  M                             : Meow (attracts/startles critters)
+  P                             : Purr & Curl-Up Nap toggle
+  Q / R  (or J / L)             : Orbit Camera Left / Right
+  V                             : Cycle Camera (Chase / Close Cat / Scenic Panorama)
+  T                             : Cycle Time of Day (Morning / Sunset / Firefly Twilight)
+  1 / 2 / 3 / 4                 : Switch Cat Coat (Marmalade / Tuxedo / Calico / Silver)
+  H                             : Toggle On-Screen HUD
+  Esc                           : Exit
+
+THINGS TO DO ON THE ISLAND:
+  - Bat the Giant Yarn Ball around the meadow and watch it roll down hills!
+  - Mischievously swat ceramic Flowerpots off the cottage porch!
+  - Climb into the Cardboard Box Fort or snooze on the Sunny Nap Cushion!
+  - Claw the Driftwood Scratching Post!
+  - Swat & ring the swinging Bronze Bell at the East Sun-Temple Arch & Lighthouse!
+  - Stalk and pounce on leaping Pier Fish, fluttering Butterflies & scuttling Beach Crabs!
+  - Find the Catnip Patch in the Bamboo Grove for 8 seconds of turbo Zoomies!
+  - Collect glowing Seashells along the Southwest Crescent Cove & Tidepool Sea-Arch!

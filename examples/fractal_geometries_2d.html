@@ -1,0 +1,1214 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>StackC 2D Fractal Geometries — 6-Engine Interactive Explorer</title>
+<style>
+  :root {
+    --bg: #05070e;
+    --panel: rgba(9, 13, 24, 0.80);
+    --border: rgba(130, 180, 255, 0.24);
+    --accent: #56ccf2;
+    --text: #eaf1ff;
+    --muted: #98a9c8;
+    --good: #4ade80;
+    --bad: #f87171;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%; height: 100%; overflow: hidden;
+    background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    user-select: none;
+  }
+  #glCanvas {
+    position: fixed; inset: 0; width: 100vw; height: 100vh;
+    display: block; cursor: grab;
+  }
+  #glCanvas:active { cursor: grabbing; }
+
+  .hud {
+    position: fixed; inset: 0; pointer-events: none;
+    transition: opacity 0.25s ease;
+  }
+  body.hud-hidden .hud { opacity: 0; }
+
+  .topbar {
+    position: absolute; top: 10px; left: 12px; right: 12px;
+    display: flex; align-items: flex-start; justify-content: space-between; gap: 8px;
+    flex-wrap: wrap;
+  }
+  .brand-stack {
+    display: flex; flex-direction: column; gap: 5px;
+  }
+  .brand {
+    pointer-events: auto;
+    background: var(--panel); backdrop-filter: blur(12px);
+    border: 1px solid var(--border); border-radius: 10px;
+    padding: 5px 10px; display: flex; align-items: center; gap: 8px;
+  }
+  .brand h1 { font-size: 12px; font-weight: 700; letter-spacing: 0.03em; color: #fff; }
+  .brand span { font-size: 10px; color: var(--accent); letter-spacing: 0.02em; }
+
+  .status-pill {
+    pointer-events: auto; width: fit-content;
+    background: var(--panel); backdrop-filter: blur(12px);
+    border: 1px solid var(--border); border-radius: 8px;
+    padding: 4px 9px; font-family: ui-monospace, Consolas, monospace;
+    font-size: 10px; color: var(--good);
+  }
+  .status-pill.err { color: var(--bad); border-color: rgba(248,113,113,0.45); }
+
+  .geom-tabs {
+    pointer-events: auto; display: flex; gap: 3px; flex-wrap: wrap;
+    background: var(--panel); backdrop-filter: blur(12px);
+    border: 1px solid var(--border); border-radius: 10px; padding: 3px;
+  }
+  .geom-btn {
+    border: 1px solid transparent; background: transparent; color: var(--muted);
+    padding: 4px 7px; border-radius: 6px; font-size: 10.5px; font-weight: 600;
+    cursor: pointer; transition: all 0.15s ease;
+  }
+  .geom-btn:hover { color: #fff; background: rgba(255,255,255,0.06); }
+  .geom-btn.active {
+    color: #06101d; background: linear-gradient(135deg, #56ccf2, #7de2ff);
+    border-color: rgba(255,255,255,0.3);
+  }
+
+  .side-panel {
+    pointer-events: auto;
+    position: absolute; top: 56px; right: 12px; width: 266px;
+    max-height: calc(100vh - 114px); overflow-y: auto;
+    background: var(--panel); backdrop-filter: blur(14px);
+    border: 1px solid var(--border); border-radius: 12px;
+    padding: 10px 12px; display: flex; flex-direction: column; gap: 6px;
+  }
+  .geom-meta h2 { font-size: 12.5px; font-weight: 700; color: #fff; margin-bottom: 2px; }
+  .geom-meta p { font-size: 10.5px; line-height: 1.32; color: var(--muted); }
+
+  .ctrl-row { display: flex; flex-direction: column; gap: 2px; }
+  .ctrl-head {
+    display: flex; justify-content: space-between; font-size: 10.5px;
+    color: var(--muted); font-weight: 600;
+  }
+  .ctrl-head b { color: var(--accent); font-family: ui-monospace, Consolas, monospace; }
+  input[type="range"] {
+    width: 100%; accent-color: var(--accent); cursor: pointer; height: 4px;
+  }
+  select {
+    width: 100%; background: rgba(6, 10, 19, 0.85); color: var(--text);
+    border: 1px solid var(--border); border-radius: 6px; padding: 4px 6px;
+    font-size: 10.5px; cursor: pointer;
+  }
+
+  .btn-grid {
+    display: grid; grid-template-columns: 1fr 1fr; gap: 5px; margin-top: 2px;
+  }
+  .act-btn {
+    border: 1px solid var(--border); background: rgba(255,255,255,0.05);
+    color: var(--text); border-radius: 7px; padding: 5px 6px;
+    font-size: 10.5px; font-weight: 600; cursor: pointer;
+  }
+  .act-btn:hover { background: rgba(86, 204, 242, 0.16); border-color: var(--accent); }
+  .act-btn.on {
+    background: rgba(86, 204, 242, 0.24); border-color: var(--accent); color: #fff;
+  }
+
+  .bottom-bar {
+    position: absolute; bottom: 10px; left: 12px; right: 12px;
+    display: flex; justify-content: space-between; align-items: center; gap: 10px;
+    flex-wrap: wrap;
+  }
+  .controls-help {
+    pointer-events: auto;
+    background: var(--panel); backdrop-filter: blur(12px);
+    border: 1px solid var(--border); border-radius: 9px;
+    padding: 5px 10px; font-size: 10.5px; color: var(--muted); line-height: 1.4;
+  }
+  .controls-help kbd {
+    background: rgba(255,255,255,0.1); border: 1px solid rgba(255,255,255,0.18);
+    border-radius: 3px; padding: 0px 4px; font-family: ui-monospace, Consolas, monospace;
+    color: #fff; font-size: 9.5px;
+  }
+  .telem {
+    pointer-events: auto;
+    background: var(--panel); backdrop-filter: blur(12px);
+    border: 1px solid var(--border); border-radius: 9px;
+    padding: 5px 10px; font-family: ui-monospace, Consolas, monospace;
+    font-size: 10.5px; color: var(--text);
+  }
+</style>
+</head>
+<body>
+<canvas id="glCanvas" aria-label="StackC 2D Fractal Geometries Interactive Canvas"></canvas>
+
+<div class="hud" id="hudRoot">
+  <div class="topbar">
+    <div class="brand-stack">
+      <div class="brand">
+        <h1>STACKC 2D FRACTAL GEOMETRIES</h1>
+        <span>6 ENGINES &bull; SSAA &bull; RELIEF &bull; AgX-BAYER</span>
+      </div>
+      <div class="status-pill" id="renderStatus">INIT WEBGL2...</div>
+    </div>
+
+    <div class="geom-tabs" id="geomTabs">
+      <button class="geom-btn active" data-geom="0">1. CONFOCAL-MOBIUS</button>
+      <button class="geom-btn" data-geom="1">2. DUAL-SHEAR</button>
+      <button class="geom-btn" data-geom="2">3. CHEB-HEX</button>
+      <button class="geom-btn" data-geom="3">4. ALTBT-64</button>
+      <button class="geom-btn" data-geom="4">5. GALOIS-MORTON</button>
+      <button class="geom-btn" data-geom="5">6. D2C-K4-WAVE</button>
+    </div>
+  </div>
+
+  <div class="side-panel">
+    <div class="geom-meta">
+      <h2 id="geomTitle">1. CONFOCAL-MOBIUS</h2>
+      <p id="geomDesc">Hyperbolic Poincare circle-inversion fold coupled with confocal elliptic-hyperbolic lift.</p>
+    </div>
+
+    <div class="ctrl-row">
+      <div class="ctrl-head"><span>Morph</span><b id="valMorph">0.45</b></div>
+      <input id="slMorph" type="range" min="0" max="1" step="0.01" value="0.45">
+    </div>
+
+    <div class="ctrl-row">
+      <div class="ctrl-head"><span>Phase / Twist</span><b id="valTwist">0.25</b></div>
+      <input id="slTwist" type="range" min="-1" max="1" step="0.01" value="0.25">
+    </div>
+
+    <div class="ctrl-row">
+      <div class="ctrl-head"><span>Iterations / Octaves</span><b id="valIter">140</b></div>
+      <input id="slIter" type="range" min="32" max="240" step="2" value="140">
+    </div>
+
+    <div class="ctrl-row">
+      <div class="ctrl-head"><span>Relief / Trap Glow</span><b id="valGlow">0.85</b></div>
+      <input id="slGlow" type="range" min="0" max="2" step="0.02" value="0.85">
+    </div>
+
+    <div class="ctrl-row">
+      <div class="ctrl-head"><span>Hue Shift</span><b id="valHue">0.00</b></div>
+      <input id="slHue" type="range" min="0" max="1" step="0.01" value="0.00">
+    </div>
+
+    <div class="ctrl-row">
+      <div class="ctrl-head"><span>Julia Seed (X, Y)</span><b id="valJulia">(-0.42, 0.31)</b></div>
+      <input id="slJx" type="range" min="-1.2" max="1.2" step="0.01" value="-0.42">
+      <input id="slJy" type="range" min="-1.2" max="1.2" step="0.01" value="0.31">
+    </div>
+
+    <div class="ctrl-row">
+      <div class="ctrl-head"><span>Supersampling AA</span><b id="valAA">2x CRISP</b></div>
+      <select id="selAA">
+        <option value="1">1x Fast</option>
+        <option value="2" selected>2x Crisp</option>
+        <option value="4">4x Ultra</option>
+      </select>
+    </div>
+
+    <div class="btn-grid">
+      <button class="act-btn" id="btnJulia">Mode: PARAM (J)</button>
+      <button class="act-btn" id="btnAnim">Animate: OFF (P)</button>
+      <button class="act-btn" id="btnSave">Save PNG (Ctrl+S)</button>
+      <button class="act-btn" id="btnReset">Reset (R)</button>
+      <button class="act-btn" id="btnHud">Hide HUD (H)</button>
+    </div>
+  </div>
+
+  <div class="bottom-bar">
+    <div class="controls-help">
+      <kbd>Drag</kbd> Pan &nbsp;
+      <kbd>Wheel</kbd> Zoom &nbsp;
+      <kbd>DblClick</kbd> Zoom 2.5x &nbsp;
+      <kbd>Shift+Drag</kbd> Julia Seed &nbsp;
+      <kbd>WASD</kbd> Pan &nbsp;
+      <kbd>+/-</kbd> Zoom &nbsp;
+      <kbd>1</kbd>-<kbd>6</kbd> Geom &nbsp;
+      <kbd>J</kbd> Julia
+    </div>
+    <div class="telem" id="viewTelem">center=(0.0000, 0.0000) | zoom=0.62x | PARAM</div>
+  </div>
+</div>
+
+<script>
+(() => {
+  "use strict";
+
+  const GEOMS = [
+    {
+      name: "1. CONFOCAL-MOBIUS — Hyperbolic Gyro-Web",
+      desc: "Poincare-Mobius gyro-addition and 3-fold hyperbolic circle-inversion coupled with confocal elliptic lift.",
+      center: [0.0, 0.0], zoom: 0.62,
+      morph: 0.45, twist: 0.25, iter: 140, glow: 0.85, hue: 0.0,
+      jx: -0.42, jy: 0.31, julia: false
+    },
+    {
+      name: "2. DUAL-SHEAR — AutoDiff Dual-Complex Jet",
+      desc: "Intertwines C with nilpotent dual algebra R[e]/(e^2) via dualMul and dualSin shear filaments.",
+      center: [-0.22, 0.0], zoom: 0.56,
+      morph: 0.42, twist: 0.30, iter: 130, glow: 0.85, hue: 0.0,
+      jx: -0.36, jy: 0.48, julia: false
+    },
+    {
+      name: "3. CHEB-HEX — Chebyshev-Hexagonal Caustic",
+      desc: "60-deg polar hex fold with StackC axial hex distance bound into Chebyshev T3/T2 and Legendre P2 coupling.",
+      center: [0.0, 0.0], zoom: 0.52,
+      morph: 0.48, twist: 0.20, iter: 110, glow: 0.90, hue: 0.0,
+      jx: -0.24, jy: 0.28, julia: false
+    },
+    {
+      name: "4. ALTBT-64 — Alt-BT Mixed Radix (2 <-> 3)",
+      desc: "Even radix-2 octagonal sphere-inversion alternating with odd radix-3 120-deg cubic fold.",
+      center: [0.0, 0.0], zoom: 0.58,
+      morph: 0.44, twist: 0.22, iter: 120, glow: 0.88, hue: 0.0,
+      jx: -0.32, jy: 0.24, julia: false
+    },
+    {
+      name: "5. GALOIS-MORTON — Continuous GF(2^8) Phase",
+      desc: "Exact uint GF(2^8) polynomial 0x1b multiplication + Morton Z-order interpolated across dyadic phase octaves.",
+      center: [0.0, 0.0], zoom: 0.55,
+      morph: 0.46, twist: 0.24, iter: 110, glow: 0.92, hue: 0.0,
+      jx: 0.22, jy: -0.18, julia: false
+    },
+    {
+      name: "6. D2C-K4-WAVE — D2C-1 Quotient Newton-Bessel",
+      desc: "K4 dual-parity root quartet solved with parity-alternating Newton relaxation + Bessel J0 separatrix spirals.",
+      center: [0.0, 0.0], zoom: 0.55,
+      morph: 0.42, twist: 0.25, iter: 96, glow: 0.88, hue: 0.0,
+      jx: 0.14, jy: -0.12, julia: false
+    }
+  ];
+
+  const canvas = document.getElementById("glCanvas");
+  const statusEl = document.getElementById("renderStatus");
+  const telemEl = document.getElementById("viewTelem");
+  const geomTitleEl = document.getElementById("geomTitle");
+  const geomDescEl = document.getElementById("geomDesc");
+  const geomButtons = Array.from(document.querySelectorAll(".geom-btn"));
+
+  const slMorph = document.getElementById("slMorph");
+  const slTwist = document.getElementById("slTwist");
+  const slIter  = document.getElementById("slIter");
+  const slGlow  = document.getElementById("slGlow");
+  const slHue   = document.getElementById("slHue");
+  const slJx    = document.getElementById("slJx");
+  const slJy    = document.getElementById("slJy");
+  const selAA   = document.getElementById("selAA");
+
+  const valMorph = document.getElementById("valMorph");
+  const valTwist = document.getElementById("valTwist");
+  const valIter  = document.getElementById("valIter");
+  const valGlow  = document.getElementById("valGlow");
+  const valHue   = document.getElementById("valHue");
+  const valJulia = document.getElementById("valJulia");
+  const valAA    = document.getElementById("valAA");
+
+  const btnJulia = document.getElementById("btnJulia");
+  const btnAnim  = document.getElementById("btnAnim");
+  const btnSave  = document.getElementById("btnSave");
+  const btnReset = document.getElementById("btnReset");
+  const btnHud   = document.getElementById("btnHud");
+
+  function setError(msg) {
+    statusEl.textContent = "ERROR: " + msg;
+    statusEl.classList.add("err");
+  }
+
+  function Canvas2DRenderer(cv, stateRef) {
+    const ctx2d = cv.getContext("2d");
+    return {
+      render(w, h) {
+        if (!ctx2d) return;
+        ctx2d.fillStyle = "#060b16";
+        ctx2d.fillRect(0, 0, w, h);
+        const cx = w * 0.5, cy = h * 0.5;
+        const sc = Math.min(w, h) * 0.36 * Math.min(4, stateRef.zoom);
+        for (let k = 0; k < 64; k++) {
+          const ang = (k / 64) * Math.PI * 2 + stateRef.twist;
+          const r = sc * (0.28 + 0.72 * Math.abs(Math.sin(k * 0.35 + stateRef.morph * 3.14)));
+          ctx2d.strokeStyle = "hsla(" + ((k * 12 + stateRef.hue * 180) % 360) + ",85%,62%,0.42)";
+          ctx2d.beginPath();
+          ctx2d.arc(cx - stateRef.center[0] * 40, cy + stateRef.center[1] * 40, r, ang, ang + Math.PI * 0.65);
+          ctx2d.stroke();
+        }
+        statusEl.textContent = "CANVAS2D FALLBACK | " + w + "x" + h + " | geom=" + (stateRef.geom + 1);
+      }
+    };
+  }
+
+  let fallback2d = null;
+  let gl = canvas.getContext("webgl2", {
+    alpha: false, antialias: false, depth: false, stencil: false,
+    powerPreference: "high-performance", preserveDrawingBuffer: true
+  });
+  canvas.addEventListener("webglcontextlost", (e) => {
+    e.preventDefault();
+    gl = null;
+    if (!fallback2d) fallback2d = Canvas2DRenderer(canvas, state);
+    setError("WebGL2 context lost (Canvas2D active)");
+  });
+  if (!gl) {
+    setError("WebGL2 unavailable (Canvas2D fallback)");
+  }
+
+  const VS_QUAD = `#version 300 es
+  precision highp float;
+  out vec2 vUv;
+  void main() {
+    float x = float((gl_VertexID & 1) << 2) - 1.0;
+    float y = float((gl_VertexID & 2) << 1) - 1.0;
+    vUv = vec2(x, y) * 0.5 + 0.5;
+    gl_Position = vec4(x, y, 0.0, 1.0);
+  }`;
+
+  const FS_2D = `#version 300 es
+  precision highp float;
+
+  in vec2 vUv;
+  out vec4 fragColor;
+
+  uniform vec2 uRes;
+  uniform vec2 uCenter;
+  uniform float uZoom;
+  uniform int uGeom;
+  uniform int uIter;
+  uniform float uMorph;
+  uniform float uTwist;
+  uniform float uGlow;
+  uniform float uHue;
+  uniform vec2 uJulia;
+  uniform int uJuliaMode;
+  uniform int uAA;
+
+  const float PI = 3.14159265359;
+
+  mat2 rot2(float a) {
+    float c = cos(a), s = sin(a);
+    return mat2(c, -s, s, c);
+  }
+
+  vec2 cxMul(vec2 a, vec2 b) {
+    return vec2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
+  }
+
+  vec2 cxDiv(vec2 a, vec2 b) {
+    float d = max(dot(b, b), 1e-10);
+    return vec2(a.x * b.x + a.y * b.y, a.y * b.x - a.x * b.y) / d;
+  }
+
+  // StackC extmath.sclib: dual arithmetic R[e]/(e^2)
+  vec2 dualMul(vec2 a, vec2 b) {
+    return vec2(a.x * b.x, a.x * b.y + a.y * b.x);
+  }
+
+  vec2 dualSin(vec2 u) {
+    return vec2(sin(u.x), cos(u.x) * u.y);
+  }
+
+  // StackC hyperbolic.sclib: 2D Poincare Mobius gyro-addition
+  vec2 hypMobiusAdd(vec2 u, vec2 v, float c) {
+    float uu = dot(u, u);
+    float vv = dot(v, v);
+    float uv = dot(u, v);
+    float numA = 1.0 + 2.0 * c * uv + c * vv;
+    float numB = 1.0 - c * uu;
+    float den  = 1.0 + 2.0 * c * uv + c * c * uu * vv;
+    return (numA * u + numB * v) / max(den, 1e-5);
+  }
+
+  // StackC polynum.sclib: poly_hex_caustic distance
+  float hexCausticDist(vec2 p) {
+    float sc = 0.85;
+    float q = (0.57735027 * p.x - 0.33333333 * p.y) / sc;
+    float r = (0.66666667 * p.y) / sc;
+    float s = -q - r;
+    float rq = floor(q + 0.5);
+    float rr = floor(r + 0.5);
+    float rs = floor(s + 0.5);
+    float dq = abs(rq - q), dr = abs(rr - r), ds = abs(rs - s);
+    if (dq > dr && dq > ds) rq = -rr - rs;
+    else if (dr > ds) rr = -rq - rs;
+    float cx = (rq * 1.7320508 + rr * 0.8660254) * sc;
+    float cz = rr * 1.5 * sc;
+    return length(p - vec2(cx, cz)) / sc;
+  }
+
+  // StackC extmath.sclib: bit_galois_mul8 in GF(2^8) with poly 0x1b
+  uint galoisMul8(uint a, uint b) {
+    uint x = a & 255u;
+    uint y = b & 255u;
+    uint p = 0u;
+    for (int k = 0; k < 8; k++) {
+      if ((y & 1u) != 0u) p ^= x;
+      bool hi = (x & 128u) != 0u;
+      x = (x << 1u) & 255u;
+      if (hi) x ^= 27u;
+      y >>= 1u;
+    }
+    return p;
+  }
+
+  // StackC W:morton2 (8-bit split -> 16-bit Z-order curve)
+  uint morton2(uint x, uint y) {
+    uint xx = x & 255u;
+    uint yy = y & 255u;
+    xx = (xx | (xx << 4u)) & 0x0F0Fu;
+    xx = (xx | (xx << 2u)) & 0x3333u;
+    xx = (xx | (xx << 1u)) & 0x5555u;
+    yy = (yy | (yy << 4u)) & 0x0F0Fu;
+    yy = (yy | (yy << 2u)) & 0x3333u;
+    yy = (yy | (yy << 1u)) & 0x5555u;
+    return xx | (yy << 1u);
+  }
+
+  vec3 hueShift(vec3 col, float h) {
+    if (abs(h) < 0.001) return col;
+    float ang = h * 6.2831853;
+    vec3 k = vec3(0.57735);
+    float c = cos(ang), s = sin(ang);
+    return col * c + cross(k, col) * s + k * dot(k, col) * (1.0 - c);
+  }
+
+  // Cosine palette generator
+  vec3 cosPal(float t, vec3 a, vec3 b, vec3 c, vec3 d) {
+    return clamp(a + b * cos(6.2831853 * (c * t + d)), 0.0, 1.0);
+  }
+
+  float bayer4(vec2 pos) {
+    int x = int(mod(pos.x, 4.0));
+    int y = int(mod(pos.y, 4.0));
+    const float m[16] = float[16](
+       0.0,  8.0,  2.0, 10.0,
+      12.0,  4.0, 14.0,  6.0,
+       3.0, 11.0,  1.0,  9.0,
+      15.0,  7.0, 13.0,  5.0
+    );
+    return (m[x + y * 4] + 0.5) / 16.0;
+  }
+
+  vec3 toneAgxBayer(vec3 hdr, vec2 pixPos) {
+    vec3 x = max(hdr, 0.0);
+    float mx = max(x.r, max(x.g, x.b));
+    x = mix(x, vec3(mx), clamp(mx * 0.14, 0.0, 0.42));
+    vec3 mapped = (x * (x * 2.25 + 0.05)) / (x * (x * 2.15 + 0.62) + 0.16);
+    vec3 srgb = pow(clamp(mapped, 0.0, 1.0), vec3(1.0 / 2.2));
+    float dither = (bayer4(pixPos) - 0.5) * 0.0055;
+    return clamp(srgb + dither, 0.0, 1.0);
+  }
+
+  // ------------------------------------------------------------------
+  // 6 Brand-New 2D Fractal Geometries
+  // Returns vec4(potOrSmoothIter, trapA, trapB, heightValue)
+  // ------------------------------------------------------------------
+
+  // Geom 0: CONFOCAL-MOBIUS — Hyperbolic Confocal Gyro-Web
+  vec4 evalConfocalMobius(vec2 p) {
+    vec2 c = (uJuliaMode == 1) ? uJulia : p;
+    vec2 z = (uJuliaMode == 1) ? p : vec2(0.0);
+    vec2 mobOff = 0.24 * vec2(cos(uTwist * 3.14159), sin(uTwist * 3.14159));
+
+    float trapA = 1e9;
+    float trapB = 1e9;
+    float smoothIter = 0.0;
+    bool escaped = false;
+    float rc = 1.38 + 0.24 * uMorph;
+    float ri2 = rc * rc - 1.0;
+
+    for (int i = 0; i < 240; i++) {
+      if (i >= uIter) break;
+
+      // Map to Poincare ball & apply Mobius gyro-addition
+      vec2 u = z / (1.0 + 0.22 * dot(z, z));
+      u = hypMobiusAdd(u, mobOff, 0.78);
+
+      // 3-fold sector symmetry + Poincare circle inversion
+      float a = atan(u.y, u.x);
+      float sect = PI / 3.0;
+      a = abs(mod(a + 0.5 * sect, sect) - 0.5 * sect);
+      vec2 uf = vec2(cos(a), sin(a)) * length(u);
+      vec2 dC = uf - vec2(rc, 0.0);
+      float dC2 = dot(dC, dC);
+      if (dC2 < ri2) {
+        uf = vec2(rc, 0.0) + dC * (ri2 / max(dC2, 1e-4));
+      }
+
+      // Clamped confocal elliptic-hyperbolic lift (overflow-safe)
+      float mu = clamp(uf.x * 0.65, -3.5, 3.5);
+      float nu = uf.y * 1.35;
+      float cMu = 0.5 * (exp(mu) + exp(-mu));
+      float sMu = 0.5 * (exp(mu) - exp(-mu));
+      vec2 conf = vec2(cMu * cos(nu), sMu * sin(nu));
+
+      z = cxMul(z, z) + (0.22 + 0.24 * uMorph) * conf + c;
+      float r2 = dot(z, z);
+      trapA = min(trapA, abs(sqrt(dC2) - sqrt(ri2)));
+      trapB = min(trapB, min(abs(z.x), abs(z.y)));
+
+      if (r2 > 64.0) {
+        float nuLog = log2(max(log2(r2) * 0.5, 1e-4));
+        smoothIter = float(i) + 1.0 - clamp(nuLog, 0.0, 2.0);
+        escaped = true;
+        break;
+      }
+      smoothIter = float(i + 1);
+    }
+
+    float val = escaped ? (smoothIter / float(uIter)) : -clamp(exp(-4.0 * trapA), 0.0, 1.0);
+    float h = escaped ? (0.35 * sin(smoothIter * 0.35) + exp(-6.0 * trapA)) : (1.1 + exp(-8.0 * trapB));
+    return vec4(val, trapA, trapB, h);
+  }
+
+  // Geom 1: DUAL-SHEAR — AutoDiff Dual-Complex Jet Fractal
+  vec4 evalDualShear(vec2 p) {
+    vec2 c = (uJuliaMode == 1) ? uJulia : p;
+    vec2 z = (uJuliaMode == 1) ? p : vec2(0.0);
+    mat2 tw = rot2(0.45 * uTwist);
+
+    float trapA = 1e9;
+    float trapB = 1e9;
+    float smoothIter = 0.0;
+    bool escaped = false;
+
+    for (int i = 0; i < 240; i++) {
+      if (i >= uIter) break;
+
+      vec2 w = cxMul(z, z) + c;
+      vec2 du = dualMul(z, z) + (0.45 + 0.35 * uMorph) * dualSin(z * 1.4);
+      vec2 shear = tw * vec2(atan(du.x), tanh(du.y * 0.65) * 1.35);
+      z = mix(w, w + shear * 0.56, 0.48 + 0.30 * uMorph);
+
+      float r2 = dot(z, z);
+      trapA = min(trapA, abs(du.y) + 0.15 * abs(z.y));
+      trapB = min(trapB, length(z - shear * 0.4));
+
+      if (r2 > 48.0) {
+        float nuLog = log2(max(log2(r2) * 0.5, 1e-4));
+        smoothIter = float(i) + 1.0 - clamp(nuLog, 0.0, 2.0);
+        escaped = true;
+        break;
+      }
+      smoothIter = float(i + 1);
+    }
+
+    float val = escaped ? (smoothIter / float(uIter)) : -clamp(exp(-3.5 * trapA), 0.0, 1.0);
+    float h = escaped ? (0.4 * cos(smoothIter * 0.42) + 0.8 * exp(-5.0 * trapA)) : (1.0 + exp(-6.0 * trapB));
+    return vec4(val, trapA, trapB, h);
+  }
+
+  // Geom 2: CHEB-HEX — Poly-Numeral Chebyshev-Hexagonal Caustic
+  vec4 evalChebHex(vec2 p) {
+    vec2 c = (uJuliaMode == 1) ? uJulia : p;
+    vec2 z = (uJuliaMode == 1) ? p : p * 0.35;
+    mat2 tw = rot2(0.22 * uTwist);
+
+    float trapA = 1e9;
+    float trapB = 1e9;
+    float smoothIter = 0.0;
+    bool escaped = false;
+    float kTan = 0.92 + 0.32 * uMorph;
+    float kScale = 1.42 + 0.32 * uMorph;
+
+    for (int i = 0; i < 240; i++) {
+      if (i >= uIter) break;
+
+      // Exact 60-deg polar hexagonal sector reflection
+      float rH = length(z);
+      float a = atan(z.y, z.x);
+      float sect = PI / 3.0;
+      a = abs(mod(a + 0.5 * sect, sect) - 0.5 * sect);
+      z = tw * (vec2(cos(a), sin(a)) * rH);
+
+      // Axial hexagonal caustic cell distance
+      float dHex = hexCausticDist(z);
+      trapA = min(trapA, abs(dHex - 0.45));
+
+      // Chebyshev T3(tx), T2(ty) & Legendre P2(ty)
+      float tx = tanh(z.x * kTan);
+      float ty = tanh(z.y * kTan);
+      float t3x = 4.0 * tx * tx * tx - 3.0 * tx;
+      float t2y = 2.0 * ty * ty - 1.0;
+      float p2y = 0.5 * (3.0 * ty * ty - 1.0);
+      z = vec2(t3x - 0.42 * p2y, t2y + 0.46 * sin(dHex * 3.14159)) * kScale + c;
+
+      float r2 = dot(z, z);
+      trapB = min(trapB, r2);
+      if (r2 > 36.0) {
+        float nuLog = log2(max(log2(r2) * 0.5, 1e-4));
+        smoothIter = float(i) + 1.0 - clamp(nuLog, 0.0, 2.0);
+        escaped = true;
+        break;
+      }
+      smoothIter = float(i + 1);
+    }
+
+    float val = escaped ? (smoothIter / float(uIter)) : -clamp(exp(-6.0 * trapA), 0.0, 1.0);
+    float h = escaped ? (0.45 * sin(smoothIter * 0.45) + 0.9 * exp(-8.0 * trapA)) : (1.1 + exp(-4.0 * trapB));
+    return vec4(val, trapA, trapB, h);
+  }
+
+  // Geom 3: ALTBT-64 — Alternating Binary-Ternary Mixed Radix (2 <-> 3)
+  vec4 evalAltBT(vec2 p) {
+    vec2 c = (uJuliaMode == 1) ? uJulia : p;
+    vec2 z = (uJuliaMode == 1) ? p : vec2(0.0);
+    mat2 tw = rot2(0.32 * uTwist);
+
+    float trapB = 1e9;
+    float trapT = 1e9;
+    float smoothIter = 0.0;
+    bool escaped = false;
+
+    for (int i = 0; i < 240; i++) {
+      if (i >= uIter) break;
+
+      if ((i & 1) == 0) {
+        // Radix-2 Binary octagonal + inversion step
+        z = abs(z);
+        if (z.x < z.y) z = z.yx;
+        float r2 = dot(z, z);
+        z = z * (1.22 / clamp(r2, 0.24, 1.22));
+        z = cxMul(z, z) * 0.70 + c;
+        trapB = min(trapB, abs(z.x - z.y));
+      } else {
+        // Radix-3 Ternary 120-deg cubic step
+        float rH = length(z);
+        float a = atan(z.y, z.x);
+        float sect = 2.0 * PI / 3.0;
+        a = abs(mod(a + 0.5 * sect, sect) - 0.5 * sect);
+        z = tw * (vec2(cos(a), sin(a)) * rH);
+        vec2 z2 = cxMul(z, z);
+        z = cxMul(z2, z) - (0.58 + 0.44 * uMorph) * z + c * 0.85;
+        trapT = min(trapT, length(z));
+      }
+
+      float r2 = dot(z, z);
+      if (r2 > 64.0) {
+        float nuLog = log2(max(log2(r2) * 0.45, 1e-4));
+        smoothIter = float(i) + 1.0 - clamp(nuLog, 0.0, 2.0);
+        escaped = true;
+        break;
+      }
+      smoothIter = float(i + 1);
+    }
+
+    float val = escaped ? (smoothIter / float(uIter)) : -clamp(exp(-4.5 * trapB), 0.0, 1.0);
+    float h = escaped ? (0.4 * sin(smoothIter * 0.38) + 0.7 * exp(-7.0 * trapB)) : (1.0 + exp(-3.0 * trapT));
+    return vec4(val, trapB, trapT, h);
+  }
+
+  // Geom 4: GALOIS-MORTON — Continuous GF(2^8) + Morton Z-Order Phase Field
+  vec4 evalGaloisMorton(vec2 p) {
+    vec2 seed = (uJuliaMode == 1) ? uJulia : vec2(0.0);
+    int octaves = clamp(uIter / 10, 8, 16);
+    float pot = 0.0;
+    float mTrap = 1e9;
+    float phase = uTwist * 3.14159;
+    float amp = 1.0;
+
+    vec2 wp = p * rot2(uTwist * 0.25) + seed * 0.65;
+
+    for (int k = 0; k < 16; k++) {
+      if (k >= octaves) break;
+
+      float s = pow(1.85, float(k));
+      vec2 q = wp * s + (0.28 + 0.24 * uMorph) * vec2(cos(phase), sin(phase));
+      vec2 fl = floor(q);
+      vec2 fr = fract(q);
+
+      uint ix = uint(int(fl.x) + 4096) & 255u;
+      uint iy = uint(int(fl.y) + 4096) & 255u;
+
+      uint g00 = galoisMul8(ix ^ uint(k * 29 + 11), iy ^ uint(k * 53 + 7));
+      uint g10 = galoisMul8(((ix + 1u) & 255u) ^ uint(k * 29 + 11), iy ^ uint(k * 53 + 7));
+      uint g01 = galoisMul8(ix ^ uint(k * 29 + 11), ((iy + 1u) & 255u) ^ uint(k * 53 + 7));
+      uint g11 = galoisMul8(((ix + 1u) & 255u) ^ uint(k * 29 + 11), ((iy + 1u) & 255u) ^ uint(k * 53 + 7));
+
+      vec2 u = fr * fr * (3.0 - 2.0 * fr);
+      float f00 = float(g00) / 255.0;
+      float f10 = float(g10) / 255.0;
+      float f01 = float(g01) / 255.0;
+      float f11 = float(g11) / 255.0;
+      float gVal = mix(mix(f00, f10, u.x), mix(f01, f11, u.x), u.y);
+
+      uint m = morton2(ix & 15u, iy & 15u);
+      float mNorm = float(m) / 255.0;
+
+      float wave = sin(gVal * 6.28318 + phase) * 0.5 + 0.5;
+      pot += amp * (mix(wave, mNorm, 0.35 + 0.25 * uMorph));
+      mTrap = min(mTrap, abs(gVal - mNorm) + 0.12 * abs(fr.x - 0.5) * abs(fr.y - 0.5));
+      phase = gVal * (4.2 + 2.2 * uMorph) + phase * 0.55;
+      amp *= 0.62;
+    }
+
+    float normPot = pot / 2.45;
+    float h = normPot + 0.55 * exp(-7.5 * mTrap);
+    return vec4(normPot, mTrap, phase * 0.15, h);
+  }
+
+  // Geom 5: D2C-K4-WAVE — D2C-1 Quotient Newton-Bessel Basin
+  vec4 evalD2CK4Wave(vec2 p) {
+    vec2 z = p;
+    float ang = uTwist * 1.570796;
+    vec2 shift = 0.34 * uMorph * vec2(cos(uTwist * 3.14159), sin(uTwist * 3.14159));
+
+    // D2C Color-0 root pair & Color-1 root pair
+    vec2 w0 = rot2(ang) * vec2( 1.0,  0.0) + shift;
+    vec2 w1 = rot2(ang) * vec2(-1.0,  0.0) - shift * 0.6;
+    vec2 w2 = rot2(ang) * vec2( 0.0,  1.0) + vec2(shift.y, -shift.x) * 0.5;
+    vec2 w3 = rot2(ang) * vec2( 0.0, -1.0) - vec2(shift.y, -shift.x) * 0.8;
+
+    float minRoot = 1e9;
+    float winColor = 0.0;
+    float smoothIter = 0.0;
+    float sepTrap = 1e9;
+
+    for (int i = 0; i < 240; i++) {
+      if (i >= uIter) break;
+
+      vec2 d0 = z - w0;
+      vec2 d1 = z - w1;
+      vec2 d2 = z - w2;
+      vec2 d3 = z - w3;
+
+      float c0 = dot(d0, d0), c1 = dot(d1, d1), c2 = dot(d2, d2), c3 = dot(d3, d3);
+      float curMin = min(min(c0, c1), min(c2, c3));
+
+      vec2 P  = cxMul(cxMul(d0, d1), cxMul(d2, d3));
+      vec2 dP = cxMul(cxMul(d1, d2), d3) + cxMul(cxMul(d0, d2), d3)
+              + cxMul(cxMul(d0, d1), d3) + cxMul(cxMul(d0, d1), d2);
+
+      // Bessel J0-inspired radial coupling wave (attenuates cleanly near roots)
+      float r = length(z);
+      float j0 = cos(r * 3.6) / sqrt(1.0 + 0.5 * r);
+      float alpha = ((i & 1) == 0) ? (1.04 + 0.28 * uMorph) : (0.94 - 0.16 * uMorph);
+      float damp = smoothstep(0.002, 0.16, curMin);
+      vec2 pert = damp * (0.065 * uTwist) * j0 * vec2(z.x, -z.y) / (1.0 + dot(z, z));
+      if (uJuliaMode == 1) pert += damp * 0.14 * uJulia;
+
+      vec2 stepZ = alpha * cxDiv(P, dP);
+      sepTrap = min(sepTrap, length(stepZ));
+      z = z - stepZ + pert;
+
+      float r0 = dot(z - w0, z - w0);
+      float r1 = dot(z - w1, z - w1);
+      float r2 = dot(z - w2, z - w2);
+      float r3 = dot(z - w3, z - w3);
+      minRoot = min(min(r0, r1), min(r2, r3));
+
+      if (minRoot < 1e-5) {
+        if (r0 == minRoot) winColor = 0.0;
+        else if (r1 == minRoot) winColor = 0.28;
+        else if (r2 == minRoot) winColor = 0.65;
+        else winColor = 0.92;
+        float frac = clamp(log(max(minRoot, 1e-12)) / log(1e-5), 0.0, 1.0);
+        smoothIter = float(i) + 1.0 - frac;
+        break;
+      }
+      smoothIter = float(i + 1);
+    }
+
+    float conv = clamp(1.0 - exp(-0.085 * smoothIter), 0.0, 1.0);
+    float h = 1.2 - conv * 0.90 + 0.35 * exp(-3.5 * sepTrap);
+    return vec4(conv, winColor, sepTrap, h);
+  }
+
+  vec4 evalFractal(vec2 p) {
+    if (uGeom == 0) return evalConfocalMobius(p);
+    if (uGeom == 1) return evalDualShear(p);
+    if (uGeom == 2) return evalChebHex(p);
+    if (uGeom == 3) return evalAltBT(p);
+    if (uGeom == 4) return evalGaloisMorton(p);
+    return evalD2CK4Wave(p);
+  }
+
+  vec3 shadeSample(vec2 p, float pixStep) {
+    vec4 res = evalFractal(p);
+    float v = res.x;
+    float ta = res.y;
+    float tb = res.z;
+    float h0 = res.w;
+
+    vec3 col = vec3(0.0);
+
+    if (uGeom == 0) {
+      if (v >= 0.0) {
+        col = cosPal(v * 2.8 + 0.12, vec3(0.45,0.48,0.58), vec3(0.45,0.42,0.40), vec3(1.0,1.0,1.0), vec3(0.05,0.22,0.52));
+        col += vec3(0.18, 0.72, 1.0) * exp(-5.5 * ta) * 0.55;
+      } else {
+        col = vec3(0.03, 0.06, 0.16) + vec3(0.95, 0.72, 0.25) * (-v) * 0.85 + vec3(0.2, 0.8, 1.0) * exp(-7.0 * tb) * 0.45;
+      }
+    } else if (uGeom == 1) {
+      if (v >= 0.0) {
+        col = cosPal(v * 3.1 + 0.05, vec3(0.50,0.34,0.30), vec3(0.48,0.42,0.36), vec3(1.0,0.9,0.75), vec3(0.00,0.18,0.42));
+        col += vec3(1.0, 0.45, 0.16) * exp(-4.8 * ta) * 0.60;
+      } else {
+        col = vec3(0.06, 0.02, 0.03) + vec3(1.15, 0.52, 0.18) * (-v) * 0.90 + vec3(1.0, 0.9, 0.65) * exp(-5.5 * tb) * 0.45;
+      }
+    } else if (uGeom == 2) {
+      if (v >= 0.0) {
+        col = cosPal(v * 2.6 + 0.20, vec3(0.38,0.52,0.46), vec3(0.42,0.40,0.38), vec3(1.0,1.0,0.9), vec3(0.32,0.58,0.68));
+        col += vec3(0.98, 0.80, 0.34) * exp(-7.0 * ta) * 0.65;
+      } else {
+        col = vec3(0.02, 0.10, 0.09) + vec3(0.24, 0.92, 0.76) * (-v) * 0.75 + vec3(1.0, 0.86, 0.42) * exp(-3.5 * tb) * 0.45;
+      }
+    } else if (uGeom == 3) {
+      if (v >= 0.0) {
+        col = cosPal(v * 3.2 + 0.10, vec3(0.42,0.44,0.56), vec3(0.46,0.44,0.44), vec3(1.0,1.0,1.0), vec3(0.50,0.65,0.85));
+        col += vec3(0.28, 0.95, 1.0) * exp(-6.5 * ta) * 0.48 + vec3(0.92, 0.42, 1.0) * exp(-3.5 * tb) * 0.35;
+      } else {
+        col = vec3(0.04, 0.05, 0.14) + vec3(0.35, 0.90, 1.0) * (-v) * 0.85 + vec3(0.95, 0.55, 1.0) * exp(-3.2 * tb) * 0.55;
+      }
+    } else if (uGeom == 4) {
+      col = cosPal(v * 1.45 + 0.18 * tb, vec3(0.38,0.48,0.54), vec3(0.46,0.44,0.42), vec3(1.0,1.0,1.0), vec3(0.35,0.58,0.80));
+      col += vec3(1.0, 0.85, 0.32) * exp(-8.5 * ta) * 0.70;
+    } else {
+      // D2C-K4-WAVE: Color 0 (crimson/gold) vs Color 1 (cobalt/cyan)
+      vec3 c0 = mix(vec3(0.96, 0.24, 0.32), vec3(1.0, 0.68, 0.22), step(0.15, ta));
+      vec3 c1 = mix(vec3(0.14, 0.56, 1.0),  vec3(0.56, 0.28, 0.98), step(0.75, ta));
+      vec3 base = (ta < 0.5) ? c0 : c1;
+      float shade = pow(1.0 - v, 1.45);
+      col = base * (0.12 + 1.05 * shade) + vec3(1.0, 0.94, 0.82) * exp(-18.0 * tb) * 0.55;
+    }
+
+    // Screen-space directional relief lighting (single-eval dFdx/dFdy gradient)
+    float hx = dFdx(h0);
+    float hy = dFdy(h0);
+    if (uGlow > 0.02) {
+      vec2 grad = clamp(vec2(hx, hy) * (1.25 * uGlow), vec2(-0.55), vec2(0.55));
+      vec3 norm = normalize(vec3(-grad.x, -grad.y, 0.085));
+      vec3 ldir = normalize(vec3(0.58, 0.64, 0.50));
+      float diff = max(dot(norm, ldir), 0.22);
+      float spec = pow(max(dot(norm, normalize(ldir + vec3(0.0, 0.0, 1.0))), 0.0), 22.0);
+      col = col * (0.60 + 0.52 * diff) + vec3(1.0, 0.97, 0.92) * spec * (0.34 * uGlow);
+    }
+
+    return hueShift(col, uHue);
+  }
+
+  void main() {
+    float aspect = uRes.x / max(uRes.y, 1.0);
+    float pixStep = (2.0 / max(uRes.y, 1.0)) / max(uZoom, 1e-6);
+
+    vec3 accum = vec3(0.0);
+    if (uAA <= 1) {
+      vec2 uv = (vUv - 0.5) * vec2(aspect, 1.0);
+      vec2 p = uCenter + uv * (2.0 / max(uZoom, 1e-6));
+      accum = shadeSample(p, pixStep);
+    } else if (uAA == 2) {
+      const vec2 o0 = vec2(-0.25, -0.25);
+      const vec2 o1 = vec2( 0.25,  0.25);
+      vec2 uv0 = (vUv + o0 / uRes - 0.5) * vec2(aspect, 1.0);
+      vec2 uv1 = (vUv + o1 / uRes - 0.5) * vec2(aspect, 1.0);
+      accum = 0.5 * (
+        shadeSample(uCenter + uv0 * (2.0 / max(uZoom, 1e-6)), pixStep) +
+        shadeSample(uCenter + uv1 * (2.0 / max(uZoom, 1e-6)), pixStep)
+      );
+    } else {
+      const vec2 offs[4] = vec2[4](
+        vec2(-0.375, -0.125), vec2( 0.125, -0.375),
+        vec2( 0.375,  0.125), vec2(-0.125,  0.375)
+      );
+      for (int k = 0; k < 4; k++) {
+        vec2 uv = (vUv + offs[k] / uRes - 0.5) * vec2(aspect, 1.0);
+        accum += shadeSample(uCenter + uv * (2.0 / max(uZoom, 1e-6)), pixStep);
+      }
+      accum *= 0.25;
+    }
+
+    vec3 finalCol = toneAgxBayer(pow(max(accum, 0.0), vec3(2.2)) * 1.35, gl_FragCoord.xy);
+    vec2 d = vUv - 0.5;
+    finalCol *= 1.0 - 0.14 * dot(d, d);
+    fragColor = vec4(finalCol, 1.0);
+  }`;
+
+  function compileShader(type, src, label) {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, src);
+    gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+      throw new Error(label + ": " + (gl.getShaderInfoLog(s) || "compile failed"));
+    }
+    return s;
+  }
+
+  function linkProgram(vsSrc, fsSrc) {
+    const p = gl.createProgram();
+    const vs = compileShader(gl.VERTEX_SHADER, vsSrc, "VS");
+    const fs = compileShader(gl.FRAGMENT_SHADER, fsSrc, "FS");
+    gl.attachShader(p, vs);
+    gl.attachShader(p, fs);
+    gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
+      throw new Error("Link: " + (gl.getProgramInfoLog(p) || "link failed"));
+    }
+    gl.deleteShader(vs);
+    gl.deleteShader(fs);
+    return p;
+  }
+
+  let prog = null, vao = null, U = null;
+  if (gl) {
+    try {
+      prog = linkProgram(VS_QUAD, FS_2D);
+      vao = gl.createVertexArray();
+      gl.bindVertexArray(vao);
+      U = {
+        res:       gl.getUniformLocation(prog, "uRes"),
+        center:    gl.getUniformLocation(prog, "uCenter"),
+        zoom:      gl.getUniformLocation(prog, "uZoom"),
+        geom:      gl.getUniformLocation(prog, "uGeom"),
+        iter:      gl.getUniformLocation(prog, "uIter"),
+        morph:     gl.getUniformLocation(prog, "uMorph"),
+        twist:     gl.getUniformLocation(prog, "uTwist"),
+        glow:      gl.getUniformLocation(prog, "uGlow"),
+        hue:       gl.getUniformLocation(prog, "uHue"),
+        julia:     gl.getUniformLocation(prog, "uJulia"),
+        juliaMode: gl.getUniformLocation(prog, "uJuliaMode"),
+        aa:        gl.getUniformLocation(prog, "uAA")
+      };
+    } catch (err) {
+      setError(err.message);
+      gl = null;
+    }
+  }
+  if (!gl) fallback2d = Canvas2DRenderer(canvas, state);
+
+  const state = {
+    geom: 0,
+    center: [0.0, 0.0],
+    zoom: 0.62,
+    morph: 0.45, twist: 0.25, iter: 140, glow: 0.85, hue: 0.0,
+    jx: -0.42, jy: 0.31,
+    julia: false,
+    animate: false,
+    aa: 2,
+    frames: 0,
+    fpsAvg: 60.0,
+    dirty: 1
+  };
+
+  function markDirty(n) { state.dirty = Math.max(state.dirty, n || 1); }
+
+  function syncUI() {
+    slMorph.value = state.morph.toFixed(2); valMorph.textContent = state.morph.toFixed(2);
+    slTwist.value = state.twist.toFixed(2); valTwist.textContent = state.twist.toFixed(2);
+    slIter.value  = state.iter;             valIter.textContent  = String(state.iter);
+    slGlow.value  = state.glow.toFixed(2);  valGlow.textContent  = state.glow.toFixed(2);
+    slHue.value   = state.hue.toFixed(2);   valHue.textContent   = state.hue.toFixed(2);
+    slJx.value    = state.jx.toFixed(2);
+    slJy.value    = state.jy.toFixed(2);
+    valJulia.textContent = "(" + state.jx.toFixed(2) + ", " + state.jy.toFixed(2) + ")";
+    btnJulia.classList.toggle("on", state.julia);
+    btnJulia.textContent = "Mode: " + (state.julia ? "JULIA (J)" : "PARAM (J)");
+    btnAnim.classList.toggle("on", state.animate);
+    btnAnim.textContent = "Animate: " + (state.animate ? "ON (P)" : "OFF (P)");
+    const aaLabels = { 1: "1x FAST", 2: "2x CRISP", 4: "4x ULTRA" };
+    valAA.textContent = aaLabels[state.aa] || "2x CRISP";
+  }
+
+  function loadGeom(idx) {
+    idx = Math.max(0, Math.min(GEOMS.length - 1, idx | 0));
+    const g = GEOMS[idx];
+    state.geom = idx;
+    state.center = g.center.slice();
+    state.zoom = g.zoom;
+    state.morph = g.morph;
+    state.twist = g.twist;
+    state.iter = g.iter;
+    state.glow = g.glow;
+    state.hue = g.hue;
+    state.jx = g.jx;
+    state.jy = g.jy;
+    state.julia = g.julia;
+
+    geomTitleEl.textContent = g.name;
+    geomDescEl.textContent = g.desc;
+    geomButtons.forEach((b, i) => b.classList.toggle("active", i === idx));
+    syncUI();
+    markDirty(2);
+  }
+
+  const qs = new URLSearchParams(window.location.search);
+  const qAA = parseInt(qs.get("aa") || "0", 10);
+  if (qAA === 1 || qAA === 2 || qAA === 4) {
+    state.aa = qAA;
+    selAA.value = String(qAA);
+  }
+  const qGeom = parseInt(qs.get("geom") || "-1", 10);
+  let savedGeom = 0;
+  try {
+    const sg = localStorage.getItem("fractal2d_geom");
+    if (sg !== null) savedGeom = parseInt(sg, 10) || 0;
+  } catch (_) {}
+  loadGeom(qGeom >= 0 ? qGeom : savedGeom);
+  state.dirty = 1;
+  if (qs.get("hud") === "0") document.body.classList.add("hud-hidden");
+
+  geomButtons.forEach(b => b.addEventListener("click", () => {
+    const idx = parseInt(b.dataset.geom, 10);
+    try { localStorage.setItem("fractal2d_geom", String(idx)); } catch (_) {}
+    loadGeom(idx);
+  }));
+
+  slMorph.addEventListener("input", () => { state.morph = +slMorph.value; syncUI(); markDirty(2); });
+  slTwist.addEventListener("input", () => { state.twist = +slTwist.value; syncUI(); markDirty(2); });
+  slIter.addEventListener("input",  () => { state.iter  = parseInt(slIter.value, 10); syncUI(); markDirty(2); });
+  slGlow.addEventListener("input",  () => { state.glow  = +slGlow.value;  syncUI(); markDirty(2); });
+  slHue.addEventListener("input",   () => { state.hue   = +slHue.value;   syncUI(); markDirty(2); });
+  slJx.addEventListener("input",    () => { state.jx = +slJx.value; state.julia = true; syncUI(); markDirty(2); });
+  slJy.addEventListener("input",    () => { state.jy = +slJy.value; state.julia = true; syncUI(); markDirty(2); });
+  selAA.addEventListener("change",  () => { state.aa = parseInt(selAA.value, 10); syncUI(); markDirty(2); });
+
+  btnJulia.addEventListener("click", () => { state.julia = !state.julia; syncUI(); markDirty(2); });
+  btnAnim.addEventListener("click",  () => { state.animate = !state.animate; syncUI(); markDirty(2); });
+  btnReset.addEventListener("click", () => loadGeom(state.geom));
+  btnHud.addEventListener("click",   () => { document.body.classList.toggle("hud-hidden"); markDirty(1); });
+  btnSave.addEventListener("click",  () => {
+    const a = document.createElement("a");
+    a.download = "fractal_2d_geom_" + state.geom + ".png";
+    a.href = canvas.toDataURL("image/png");
+    a.click();
+  });
+
+  // Mouse pan & zoom centered at cursor + Shift-drag live Julia
+  let dragging = false, lastX = 0, lastY = 0;
+  canvas.addEventListener("mousedown", e => {
+    dragging = true; lastX = e.clientX; lastY = e.clientY;
+  });
+  window.addEventListener("mouseup", () => { dragging = false; });
+  window.addEventListener("mousemove", e => {
+    if (!dragging) return;
+    const dx = e.clientX - lastX;
+    const dy = e.clientY - lastY;
+    lastX = e.clientX; lastY = e.clientY;
+    if (e.shiftKey) {
+      state.julia = true;
+      state.jx = Math.max(-1.2, Math.min(1.2, state.jx + dx * 0.0025));
+      state.jy = Math.max(-1.2, Math.min(1.2, state.jy - dy * 0.0025));
+      syncUI();
+    } else {
+      const worldPerPx = 2.0 / (Math.max(window.innerHeight, 1) * state.zoom);
+      state.center[0] -= dx * worldPerPx;
+      state.center[1] += dy * worldPerPx;
+    }
+    markDirty(2);
+  });
+
+  function zoomAt(clientX, clientY, factor) {
+    const aspect = window.innerWidth / Math.max(window.innerHeight, 1);
+    const ux = (clientX / Math.max(window.innerWidth, 1) - 0.5) * aspect;
+    const uy = (0.5 - clientY / Math.max(window.innerHeight, 1));
+    const oldScale = 2.0 / state.zoom;
+    const newZoom = Math.max(0.15, Math.min(1.0e6, state.zoom * factor));
+    const newScale = 2.0 / newZoom;
+    state.center[0] += ux * (oldScale - newScale);
+    state.center[1] += uy * (oldScale - newScale);
+    state.zoom = newZoom;
+    markDirty(2);
+  }
+
+  canvas.addEventListener("wheel", e => {
+    e.preventDefault();
+    zoomAt(e.clientX, e.clientY, e.deltaY < 0 ? 1.16 : 0.86);
+  }, { passive: false });
+
+  canvas.addEventListener("dblclick", e => {
+    zoomAt(e.clientX, e.clientY, 2.5);
+  });
+
+  const keys = Object.create(null);
+  window.addEventListener("keydown", e => {
+    keys[e.code] = true;
+    if (e.code >= "Digit1" && e.code <= "Digit6") loadGeom(parseInt(e.code.slice(5), 10) - 1);
+    else if (e.code === "KeyJ") { state.julia = !state.julia; syncUI(); markDirty(2); }
+    else if (e.code === "KeyP") { state.animate = !state.animate; syncUI(); markDirty(2); }
+    else if (e.code === "KeyR") loadGeom(state.geom);
+    else if (e.code === "KeyH") { document.body.classList.toggle("hud-hidden"); markDirty(1); }
+    else if (e.code === "KeyS" && e.ctrlKey) { e.preventDefault(); btnSave.click(); }
+    else if (e.code === "Equal" || e.code === "NumpadAdd") { state.zoom *= 1.25; markDirty(2); }
+    else if (e.code === "Minus" || e.code === "NumpadSubtract") { state.zoom = Math.max(0.15, state.zoom * 0.8); markDirty(2); }
+  });
+  window.addEventListener("keyup", e => { keys[e.code] = false; });
+  window.addEventListener("blur", () => { Object.keys(keys).forEach(k => { keys[k] = false; }); dragging = false; });
+  document.addEventListener("visibilitychange", () => { if (document.hidden) { Object.keys(keys).forEach(k => { keys[k] = false; }); dragging = false; } });
+  window.addEventListener("resize", () => markDirty(2));
+
+  btnAnim.title = "Toggle Animation (P)";
+
+  let lastTs = performance.now();
+  let lastUi = lastTs;
+
+  function renderFrame(now) {
+    const dt = Math.min(0.1, Math.max(0.001, (now - lastTs) * 0.001));
+    lastTs = now;
+
+    // Keyboard pan & zoom
+    const panStep = (1.2 / Math.max(state.zoom, 1e-6)) * dt;
+    let moved = false;
+    if (keys.ArrowLeft  || keys.KeyA) { state.center[0] -= panStep; moved = true; }
+    if (keys.ArrowRight || keys.KeyD) { state.center[0] += panStep; moved = true; }
+    if (keys.ArrowUp    || keys.KeyW) { state.center[1] += panStep; moved = true; }
+    if (keys.ArrowDown  || keys.KeyS) { state.center[1] -= panStep; moved = true; }
+
+    if (state.animate) {
+      state.twist = Math.sin(now * 0.00045) * 0.65;
+      state.morph = 0.5 + 0.35 * Math.cos(now * 0.00033);
+      syncUI();
+      moved = true;
+    }
+
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = Math.max(320, Math.floor(window.innerWidth * dpr));
+    const h = Math.max(200, Math.floor(window.innerHeight * dpr));
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w; canvas.height = h;
+      moved = true;
+    }
+
+    if (moved || state.dirty > 0) {
+      if (state.dirty > 0) state.dirty--;
+      if (gl && prog) {
+        gl.viewport(0, 0, w, h);
+        gl.useProgram(prog);
+        gl.uniform2f(U.res, w, h);
+        gl.uniform2fv(U.center, state.center);
+        gl.uniform1f(U.zoom, state.zoom);
+        gl.uniform1i(U.geom, state.geom);
+        gl.uniform1i(U.iter, state.iter);
+        gl.uniform1f(U.morph, state.morph);
+        gl.uniform1f(U.twist, state.twist);
+        gl.uniform1f(U.glow, state.glow);
+        gl.uniform1f(U.hue, state.hue);
+        gl.uniform2f(U.julia, state.jx, state.jy);
+        gl.uniform1i(U.juliaMode, state.julia ? 1 : 0);
+        gl.uniform1i(U.aa, state.aa);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+      } else if (fallback2d) {
+        fallback2d.render(w, h);
+      }
+
+      state.frames++;
+      state.fpsAvg = state.fpsAvg * 0.85 + (1.0 / dt) * 0.15;
+      const ms = (1000.0 / Math.max(state.fpsAvg, 1)).toFixed(1);
+      const shortName = GEOMS[state.geom].name.split(" ")[1];
+      statusEl.textContent =
+        "WEBGL2 OK | " + shortName +
+        " | " + w + "x" + h +
+        " | " + state.aa + "xAA | " + state.fpsAvg.toFixed(0) + "fps (" + ms + "ms)" +
+        " | frames=" + state.frames;
+      const zStr = state.zoom >= 1000 ? state.zoom.toExponential(2) : state.zoom.toFixed(2);
+      telemEl.textContent =
+        "center=(" + state.center[0].toFixed(4) + ", " + state.center[1].toFixed(4) + ")" +
+        " | zoom=" + zStr + "x | " + (state.julia ? "JULIA" : "PARAM");
+    }
+
+    requestAnimationFrame(renderFrame);
+  }
+
+  requestAnimationFrame(renderFrame);
+})();
+</script>
+</body>
+</html>

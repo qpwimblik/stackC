@@ -1,0 +1,199 @@
+module "std/math";
+
+export component abs {
+  @budget(mem: 64B, cache: 0B, call: 128B)
+  fn abs(in f_x) -> f64 {
+    if f_x < 0.0 { return -f_x; }
+    return f_x;
+  }
+}
+
+export component clamp {
+  @budget(mem: 64B, cache: 0B, call: 128B)
+  fn clamp(in f_x, in f_lo, in f_hi) -> f64 {
+    if f_x < f_lo { return f_lo; }
+    if f_x > f_hi { return f_hi; }
+    return f_x;
+  }
+}
+
+export component lerp {
+  @budget(mem: 64B, cache: 0B, call: 128B)
+  fn lerp(in f_a, in f_b, in f_t) -> f64 {
+    return f_a + (f_b - f_a) * f_t;
+  }
+}
+
+export component fma {
+  @budget(mem: 64B, cache: 0B, call: 128B)
+  fn fma(in f_a, in f_b, in f_c) -> f64 {
+    return f_a * f_b + f_c;
+  }
+}
+
+export component sqrt {
+  @budget(mem: 128B, cache: 0B, call: 128B)
+  fn sqrt(in f_x) -> f64 {
+    if f_x <= 0.0 { return 0.0; }
+    f_res = region {
+      f_tmp_g = f_x * 0.5;
+      if f_tmp_g < 1.0 { f_tmp_g = 1.0; }
+      for i_i in 0..16 {
+        f_tmp_g = 0.5 * (f_tmp_g + f_x / f_tmp_g);
+      }
+      yield f_tmp_g;
+    };
+    return f_res;
+  }
+}
+
+export component pow {
+  @budget(mem: 128B, cache: 0B, call: 128B)
+  fn pow(in f_base, in i_exp) -> f64 {
+    if i_exp == 0 { return 1.0; }
+    f_res = 1.0;
+    i_e = i_exp;
+    b_neg = false;
+    if i_e < 0 {
+      b_neg = true;
+      i_e = -i_e;
+    }
+    for i_k in 0..i_e {
+      f_res = f_res * f_base;
+    }
+    if b_neg { return 1.0 / f_res; }
+    return f_res;
+  }
+}
+
+export component exp {
+  @budget(mem: 128B, cache: 0B, call: 128B)
+  fn exp(in f_x) -> f64 {
+    f_sum = 1.0;
+    f_term = 1.0;
+    for i_k in 1..20 {
+      f_term = f_term * f_x / i_k;
+      f_sum += f_term;
+    }
+    return f_sum;
+  }
+}
+
+export component sin {
+  @budget(mem: 128B, cache: 0B, call: 128B)
+  fn sin(in f_x) -> f64 {
+    f_pi = 3.141592653589793;
+    f_two_pi = 6.283185307179586;
+    f_v = f_x;
+    while @bound(64) (f_v > f_pi) { f_v -= f_two_pi; }
+    while @bound(64) (f_v < -f_pi) { f_v += f_two_pi; }
+    f_term = f_v;
+    f_sum = f_v;
+    f_v2 = f_v * f_v;
+    for i_k in 1..10 {
+      i_d1 = 2 * i_k;
+      i_d2 = i_d1 + 1;
+      f_term = -f_term * f_v2 / (i_d1 * i_d2);
+      f_sum += f_term;
+    }
+    return f_sum;
+  }
+}
+
+export component cos {
+  @budget(mem: 128B, cache: 0B, call: 128B)
+  fn cos(in f_x) -> f64 {
+    f_pi = 3.141592653589793;
+    f_two_pi = 6.283185307179586;
+    f_v = f_x;
+    while @bound(64) (f_v > f_pi) { f_v -= f_two_pi; }
+    while @bound(64) (f_v < -f_pi) { f_v += f_two_pi; }
+    f_term = 1.0;
+    f_sum = 1.0;
+    f_v2 = f_v * f_v;
+    for i_k in 1..10 {
+      i_d1 = 2 * i_k - 1;
+      i_d2 = 2 * i_k;
+      f_term = -f_term * f_v2 / (i_d1 * i_d2);
+      f_sum += f_term;
+    }
+    return f_sum;
+  }
+}
+
+export component log {
+  @budget(mem: 128B, cache: 0B, call: 128B)
+  fn log(in f_x) -> f64 {
+    if f_x <= 0.0 { return 0.0; }
+    f_y = (f_x - 1.0) / (f_x + 1.0);
+    f_y2 = f_y * f_y;
+    f_term = f_y;
+    f_sum = 0.0;
+    for i_k in 0..16 {
+      f_sum += f_term / (2 * i_k + 1);
+      f_term = f_term * f_y2;
+    }
+    return 2.0 * f_sum;
+  }
+}
+
+export component deg2rad {
+  @budget(mem: 128B, cache: 0B, call: 256B)
+  fn deg2rad(in f_deg) -> f64 {
+    return f_deg * 0.017453292519943295;
+  }
+}
+
+export component rad2deg {
+  @budget(mem: 128B, cache: 0B, call: 256B)
+  fn rad2deg(in f_rad) -> f64 {
+    return f_rad * 57.29577951308232;
+  }
+}
+
+export component remap {
+  @budget(mem: 256B, cache: 0B, call: 256B)
+  fn remap(in f_x, in f_in_lo, in f_in_hi, in f_out_lo, in f_out_hi) -> f64 {
+    f_t = clamp((f_x - f_in_lo) / max(f_in_hi - f_in_lo, 1e-9), 0.0, 1.0);
+    return mix(f_out_lo, f_out_hi, f_t);
+  }
+}
+
+export component hash12 {
+  @budget(mem: 256B, cache: 0B, call: 256B)
+  fn hash12(in p_uv) -> f64 {
+    f_d = dot(p_uv, vec2(127.1, 311.7));
+    return fract(sin(f_d) * 43758.5453123);
+  }
+}
+
+export component noise2d {
+  @budget(mem: 256B, cache: 64B, call: 512B)
+  fn noise2d(in p_uv) -> f64 {
+    p_i = floor(p_uv);
+    p_f = fract(p_uv);
+    p_u = p_f * p_f * (vec2(3.0, 3.0) - 2.0 * p_f);
+    f_a = hash12(in p_i);
+    f_b = hash12(in p_i + vec2(1.0, 0.0));
+    f_c = hash12(in p_i + vec2(0.0, 1.0));
+    f_d = hash12(in p_i + vec2(1.0, 1.0));
+    f_nx0 = mix(f_a, f_b, p_u.x);
+    f_nx1 = mix(f_c, f_d, p_u.x);
+    return mix(f_nx0, f_nx1, p_u.y);
+  }
+}
+
+export component fbm2d {
+  @budget(mem: 512B, cache: 64B, call: 1024B)
+  fn fbm2d(in p_uv) -> f64 {
+    f_val = 0.0;
+    f_amp = 0.5;
+    p_pos = p_uv;
+    for i_oct in 0..4 {
+      f_val = fma(f_amp, noise2d(in p_pos), f_val);
+      p_pos = p_pos * 2.03 + vec2(17.1, 31.7);
+      f_amp = f_amp * 0.5;
+    }
+    return f_val;
+  }
+}

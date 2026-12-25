@@ -1,0 +1,80 @@
+// NURBS & T-Spline Scene Geometry + Procedural Compression Component Library (.rc)
+
+export @budget(mem: 512B, cache: 128B, call: 512B)
+fn nurbs_surf_pos(in f_u, in f_v) -> vec3 {
+  f_tu = clamp(f_u, 0.0, 1.0);
+  f_tv = clamp(f_v, 0.0, 1.0);
+  f_x = (f_tu - 0.5) * 6.0;
+  f_z = (f_tv - 0.5) * 6.0;
+  f_ou = 1.0 - f_tu;
+  f_ov = 1.0 - f_tv;
+  v_bu = vec4(f_ou * f_ou * f_ou, 3.0 * f_tu * f_ou * f_ou * 1.35, 3.0 * f_tu * f_tu * f_ou * 1.35, f_tu * f_tu * f_tu);
+  v_bv = vec4(f_ov * f_ov * f_ov, 3.0 * f_tv * f_ov * f_ov * 1.35, 3.0 * f_tv * f_tv * f_ov * 1.35, f_tv * f_tv * f_tv);
+  f_wsum = (v_bu.x + v_bu.y + v_bu.z + v_bu.w) * (v_bv.x + v_bv.y + v_bv.z + v_bv.w);
+  f_arch = (v_bu.y + v_bu.z) * (v_bv.y + v_bv.z) / max(f_wsum, 0.0001);
+  f_rib = 0.28 * cos(f_x * 1.25) * cos(f_z * 1.25);
+  f_y = 1.85 * f_arch + f_rib + 0.35;
+  return vec3(f_x, f_y, f_z);
+}
+
+export @budget(mem: 512B, cache: 128B, call: 512B)
+fn nurbs_surf_normal(in f_u, in f_v) -> vec3 {
+  f_e = 0.005;
+  f_u0 = clamp(f_u - f_e, 0.0, 1.0);
+  f_u1 = clamp(f_u + f_e, 0.0, 1.0);
+  f_v0 = clamp(f_v - f_e, 0.0, 1.0);
+  f_v1 = clamp(f_v + f_e, 0.0, 1.0);
+  f_du = (f_u1 - f_u0) * 6.0;
+  f_dv = (f_v1 - f_v0) * 6.0;
+  f_pi = 3.14159265;
+  f_su = sin(f_u * f_pi);
+  f_sv = sin(f_v * f_pi);
+  f_cu = cos((f_u - 0.5) * 7.5);
+  f_cv = cos((f_v - 0.5) * 7.5);
+  f_hu0 = 1.85 * sin(f_u0 * f_pi) * f_sv + 0.28 * cos((f_u0 - 0.5) * 7.5) * f_cv;
+  f_hu1 = 1.85 * sin(f_u1 * f_pi) * f_sv + 0.28 * cos((f_u1 - 0.5) * 7.5) * f_cv;
+  f_hv0 = 1.85 * f_su * sin(f_v0 * f_pi) + 0.28 * f_cu * cos((f_v0 - 0.5) * 7.5);
+  f_hv1 = 1.85 * f_su * sin(f_v1 * f_pi) + 0.28 * f_cu * cos((f_v1 - 0.5) * 7.5);
+  w_du = vec3(max(f_du, 0.0001), f_hu1 - f_hu0, 0.0);
+  w_dv = vec3(0.0, f_hv1 - f_hv0, max(f_dv, 0.0001));
+  w_cr = cross(w_dv, w_du);
+  f_cl = length(w_cr);
+  return f_cl > 1e-9 ? (w_cr / f_cl) : vec3(0.0, 1.0, 0.0);
+}
+
+export @budget(mem: 256B, cache: 64B, call: 512B)
+fn tspline_wing_pos(in f_u, in f_v, in f_tjunc) -> vec3 {
+  f_s = clamp(f_u, -1.0, 1.0);
+  f_t = clamp(f_v, -1.0, 1.0);
+  f_sharp = mix(1.0, 1.45, clamp(f_tjunc, 0.0, 1.0));
+  f_sweep = abs(f_t) * 0.65;
+  f_x = f_t * (2.2 - 0.45 * f_s);
+  f_y = 0.45 * exp(-f_s * f_s * 1.6 * f_sharp) * (1.0 - 0.35 * f_t * f_t) + 0.12 * cos(f_t * 2.4);
+  f_z = f_s * 1.35 - f_sweep;
+  return vec3(f_x, f_y, f_z);
+}
+
+export @budget(mem: 256B, cache: 64B, call: 512B)
+fn pack_scene_patch(in f_u, in f_v, in f_scale) -> vec2 {
+  f_tu = clamp(f_u, 0.0, 1.0);
+  f_tv = clamp(f_v, 0.0, 1.0);
+  w_pos = vec3((f_tu - 0.5) * 6.0, 1.4 * sin(f_tu * 3.14159265) * sin(f_tv * 3.14159265), (f_tv - 0.5) * 6.0);
+  f_s = max(f_scale, 0.0001);
+  i_qpos = pack_q10(w_pos, -f_s, f_s);
+  w_n = normalize(vec3(-cos(f_tu * 3.14159265) * 0.7, 1.0, -cos(f_tv * 3.14159265) * 0.7));
+  p_oct = oct_encode(w_n);
+  i_qnrm = pack_q16(p_oct.x, p_oct.y, -1.0, 1.0);
+  return vec2(float(i_qpos), float(i_qnrm));
+}
+
+export @budget(mem: 256B, cache: 64B, call: 512B)
+fn eval_circle_arc_err(in f_u, in f_radius) -> f64 {
+  f_t = clamp(f_u, 0.0, 1.0);
+  f_o = 1.0 - f_t;
+  f_w0 = f_o * f_o;
+  f_w1 = 2.0 * f_o * f_t * 0.7071067811865476;
+  f_w2 = f_t * f_t;
+  f_den = max(f_w0 + f_w1 + f_w2, 0.00000001);
+  w_p = (vec3(f_radius, 0.0, 0.0) * f_w0 + vec3(f_radius, f_radius, 0.0) * f_w1 + vec3(0.0, f_radius, 0.0) * f_w2) / f_den;
+  return abs(length(w_p) - f_radius);
+}

@@ -1,0 +1,457 @@
+module "std/polynum";
+// stackC Standard Library: Polygonal & Poly-Numeral Bijective Transformations,
+// Hex/Diamond Spirals, 3D Tetrahedral/Pyramidal/Cubic Shells, Skewed Compression & Procedural Diversity
+
+export component poly_best_sides {
+  @budget(mem: 128B, cache: 0B, call: 192B)
+  fn poly_best_sides(in i_a_max, in i_b_max) -> i64 {
+    i_am = int(max(i_a_max, 1));
+    i_bm = int(max(i_b_max, 1));
+    i_d = int(clamp((i_bm + (i_am / 2)) / i_am, 1, 64));
+    return 2 + i_d;
+  }
+}
+
+// Dynaveo-guided power-of-2 step sides (d in {1,2,4,8,16,32} -> s in {3,4,6,10,18,34}) for division-free shifts.
+export component poly_best_pow2_sides {
+  @budget(mem: 128B, cache: 0B, call: 192B)
+  fn poly_best_pow2_sides(in i_a_max, in i_b_max) -> i64 {
+    i_am = int(max(i_a_max, 1));
+    i_bm = int(max(i_b_max, 1));
+    i_raw_d = int(clamp((i_bm + (i_am / 2)) / i_am, 1, 32));
+    if i_raw_d <= 1 { return 3; }
+    i_d = 1;
+    while @bound(8) (i_d * 2 <= i_raw_d && i_d < 32) {
+      i_d = i_d * 2;
+    }
+    return 2 + i_d;
+  }
+}
+
+export component poly_pair_enc_signed {
+  @budget(mem: 128B, cache: 0B, call: 192B)
+  fn poly_pair_enc_signed(in i_s, in i_x, in i_y) -> i64 {
+    return poly_enc(i_s, bit_zigzag_enc(i_x) + 1, bit_zigzag_enc(i_y) + 1);
+  }
+}
+
+export component poly_pair_dec_signed_x {
+  @budget(mem: 128B, cache: 0B, call: 192B)
+  fn poly_pair_dec_signed_x(in i_s, in i_n) -> i64 {
+    return bit_zigzag_dec(poly_dec_a(i_s, i_n) - 1);
+  }
+}
+
+export component poly_pair_dec_signed_y {
+  @budget(mem: 128B, cache: 0B, call: 192B)
+  fn poly_pair_dec_signed_y(in i_s, in i_n) -> i64 {
+    return bit_zigzag_dec(poly_dec_b(i_s, i_n) - 1);
+  }
+}
+
+export component poly_hash_triple_x {
+  @budget(mem: 192B, cache: 0B, call: 192B)
+  fn poly_hash_triple_x(in i_seed, in i_x, in i_y) -> f64 {
+    i_h = poly_tet_enc(bit_zigzag_enc(i_x) + 1, bit_zigzag_enc(i_y) + 1, bit_zigzag_enc(i_seed) + 1);
+    return bit_hash_f01(i_h, poly_tet_dec(i_h, 0), i_seed);
+  }
+}
+
+export component poly_hash_triple_y {
+  @budget(mem: 192B, cache: 0B, call: 192B)
+  fn poly_hash_triple_y(in i_seed, in i_x, in i_y) -> f64 {
+    i_h = poly_tet_enc(bit_zigzag_enc(i_x) + 1, bit_zigzag_enc(i_y) + 1, bit_zigzag_enc(i_seed) + 1);
+    return bit_hash_f01(i_h, poly_tet_dec(i_h, 1), i_seed + 17);
+  }
+}
+
+export component poly_hash_triple_z {
+  @budget(mem: 192B, cache: 0B, call: 192B)
+  fn poly_hash_triple_z(in i_seed, in i_x, in i_y) -> f64 {
+    i_h = poly_tet_enc(bit_zigzag_enc(i_x) + 1, bit_zigzag_enc(i_y) + 1, bit_zigzag_enc(i_seed) + 1);
+    return bit_hash_f01(i_h, poly_tet_dec(i_h, 2), i_seed + 53);
+  }
+}
+
+export component poly_hex_cell_id {
+  @budget(mem: 256B, cache: 0B, call: 192B)
+  fn poly_hex_cell_id(in f_x, in f_z, in f_scale) -> i64 {
+    f_sc = max(f_scale, 0.0001);
+    f_q = (0.5773502691896257 * f_x - 0.3333333333333333 * f_z) / f_sc;
+    f_r = (0.6666666666666666 * f_z) / f_sc;
+    f_s = -f_q - f_r;
+    i_rq = int(floor(f_q + 0.5));
+    i_rr = int(floor(f_r + 0.5));
+    i_rs = int(floor(f_s + 0.5));
+    f_dq = abs(float(i_rq) - f_q);
+    f_dr = abs(float(i_rr) - f_r);
+    f_ds = abs(float(i_rs) - f_s);
+    if f_dq > f_dr && f_dq > f_ds {
+      i_rq = -i_rr - i_rs;
+    } else if f_dr > f_ds {
+      i_rr = -i_rq - i_rs;
+    }
+    return poly_hex_enc(i_rq, i_rr);
+  }
+}
+
+export component poly_hex_caustic {
+  @budget(mem: 320B, cache: 0B, call: 256B)
+  fn poly_hex_caustic(in f_x, in f_z, in f_t) -> f64 {
+    f_wx = f_x * 1.15 + sin(f_z * 0.65 + f_t * 1.3) * 0.28;
+    f_wz = f_z * 1.15 + cos(f_x * 0.65 - f_t * 1.1) * 0.28;
+    f_sc = 1.25;
+    f_q = (0.5773502691896257 * f_wx - 0.3333333333333333 * f_wz) / f_sc;
+    f_r = (0.6666666666666666 * f_wz) / f_sc;
+    f_s = -f_q - f_r;
+    i_rq = int(floor(f_q + 0.5));
+    i_rr = int(floor(f_r + 0.5));
+    i_rs = int(floor(f_s + 0.5));
+    f_dq = abs(float(i_rq) - f_q);
+    f_dr = abs(float(i_rr) - f_r);
+    f_ds = abs(float(i_rs) - f_s);
+    if f_dq > f_dr && f_dq > f_ds {
+      i_rq = -i_rr - i_rs;
+    } else if f_dr > f_ds {
+      i_rr = -i_rq - i_rs;
+    }
+    f_cx = (float(i_rq) * 1.7320508 + float(i_rr) * 0.8660254) * f_sc;
+    f_cz = float(i_rr) * 1.5 * f_sc;
+    f_d = length(vec2(f_wx - f_cx, f_wz - f_cz)) / f_sc;
+    f_jit = poly_proc_f01(6, i_rq + int(floor(f_t * 0.5)), i_rr);
+    f_s = saturate(f_d * 1.15);
+    return saturate(f_s * f_s * f_s * (0.75 + 0.5 * f_jit));
+  }
+}
+
+export component poly_skew_delta_encode_list {
+  @budget(mem: 256B, cache: 64B, call: 256B)
+  fn poly_skew_delta_encode_list(in l_src, out l_dst, in i_s) -> void {
+    l_dst.clear();
+    i_n = l_src.len();
+    l_dst.push(float(i_n));
+    i_prev = 0;
+    i_i = 0;
+    i_da = 0; i_db = 0;
+    while @bound(4096) (i_i + 1 < i_n) {
+      i_da = int(l_src[i_i]) - i_prev;
+      i_prev = int(l_src[i_i]);
+      i_db = int(l_src[i_i + 1]) - i_prev;
+      i_prev = int(l_src[i_i + 1]);
+      i_pk = poly_enc(i_s, bit_zigzag_enc(i_da) + 1, bit_zigzag_enc(i_db) + 1);
+      l_dst.push(float(i_pk));
+      i_i += 2;
+    }
+    if i_i < i_n {
+      i_da = int(l_src[i_i]) - i_prev;
+      l_dst.push(float(poly_enc(i_s, bit_zigzag_enc(i_da) + 1, 1)));
+    }
+  }
+}
+
+export component poly_skew_delta_decode_list {
+  @budget(mem: 256B, cache: 64B, call: 256B)
+  fn poly_skew_delta_decode_list(in l_src, out l_dst, in i_s) -> void {
+    l_dst.clear();
+    if l_src.len() == 0 { return; }
+    i_orig = int(l_src[0]);
+    i_prev = 0;
+    i_k = 0;
+    for i_k in 1..l_src.len() {
+      i_pk = int(l_src[i_k]);
+      i_da = bit_zigzag_dec(poly_dec_a(i_s, i_pk) - 1);
+      i_v0 = i_prev + i_da;
+      l_dst.push(float(i_v0));
+      i_prev = i_v0;
+      if l_dst.len() < i_orig {
+        i_db = bit_zigzag_dec(poly_dec_b(i_s, i_pk) - 1);
+        i_v1 = i_prev + i_db;
+        l_dst.push(float(i_v1));
+        i_prev = i_v1;
+      }
+    }
+  }
+}
+
+export component poly_rle_pack_list {
+  @budget(mem: 256B, cache: 64B, call: 256B)
+  fn poly_rle_pack_list(in l_src, out l_dst, in i_s) -> void {
+    l_dst.clear();
+    i_n = l_src.len();
+    if i_n == 0 { return; }
+    i_run = 1;
+    i_val = int(l_src[0]);
+    i_i = 0;
+    for i_i in 1..i_n {
+      i_cur = int(l_src[i_i]);
+      if i_cur == i_val {
+        i_run += 1;
+      } else {
+        l_dst.push(float(poly_enc(i_s, i_run, bit_zigzag_enc(i_val) + 1)));
+        i_val = i_cur;
+        i_run = 1;
+      }
+    }
+    l_dst.push(float(poly_enc(i_s, i_run, bit_zigzag_enc(i_val) + 1)));
+  }
+}
+
+export component poly_rle_unpack_list {
+  @budget(mem: 256B, cache: 64B, call: 256B)
+  fn poly_rle_unpack_list(in l_src, out l_dst, in i_s) -> void {
+    l_dst.clear();
+    i_i = 0; i_k = 0;
+    for i_i in 0..l_src.len() {
+      i_pk = int(l_src[i_i]);
+      i_run = poly_dec_a(i_s, i_pk);
+      i_val = bit_zigzag_dec(poly_dec_b(i_s, i_pk) - 1);
+      for i_k in 0..i_run {
+        l_dst.push(float(i_val));
+      }
+    }
+  }
+}
+
+export component poly_voxel_pack_list {
+  @budget(mem: 256B, cache: 64B, call: 256B)
+  fn poly_voxel_pack_list(in l_xs, in l_ys, in l_zs, out l_dst) -> void {
+    l_dst.clear();
+    i_n = int(min(l_xs.len(), min(l_ys.len(), l_zs.len())));
+    i_i = 0;
+    for i_i in 0..i_n {
+      i_vx = bit_zigzag_enc(int(l_xs[i_i])) + 1;
+      i_vy = bit_zigzag_enc(int(l_ys[i_i])) + 1;
+      i_vz = bit_zigzag_enc(int(l_zs[i_i])) + 1;
+      l_dst.push(float(poly_cube_enc(i_vx, i_vy, i_vz)));
+    }
+  }
+}
+
+export component poly_voxel_unpack_list {
+  @budget(mem: 256B, cache: 64B, call: 256B)
+  fn poly_voxel_unpack_list(in l_src, out l_xs, out l_ys, out l_zs) -> void {
+    l_xs.clear();
+    l_ys.clear();
+    l_zs.clear();
+    i_i = 0;
+    for i_i in 0..l_src.len() {
+      i_pk = int(l_src[i_i]);
+      l_xs.push(float(bit_zigzag_dec(poly_cube_dec(i_pk, 0) - 1)));
+      l_ys.push(float(bit_zigzag_dec(poly_cube_dec(i_pk, 1) - 1)));
+      l_zs.push(float(bit_zigzag_dec(poly_cube_dec(i_pk, 2) - 1)));
+    }
+  }
+}
+
+// Hyperbolic-Focal Poly-Numeral Transform Suite (elliptic e < 1, parabolic e = 1, hyperbolic e > 1)
+export component poly_hyp_theta_max {
+  @budget(mem: 128B, cache: 0B, call: 128B)
+  fn poly_hyp_theta_max(in f_e) -> f64 {
+    f_ee = max(f_e, 0.0);
+    if f_ee <= 1.0 { return 3.140592653589793; }
+    f_c = clamp(-1.0 / f_ee, -1.0, 1.0);
+    return atan2(sqrt(max(1.0 - f_c * f_c, 0.0)), f_c) * 0.96;
+  }
+}
+
+export component poly_hyp_focal_sides {
+  @budget(mem: 128B, cache: 0B, call: 192B)
+  fn poly_hyp_focal_sides(in i_a_max, in i_b_max, in f_e) -> i64 {
+    f_am = max(float(i_a_max), 1.0);
+    f_bm = max(float(i_b_max), 1.0);
+    f_ee = max(f_e, 0.0);
+    f_w = (1.0 + 0.5 * f_ee * f_ee) / (1.0 + 0.25 * f_ee);
+    i_d = int(clamp(floor((f_bm * f_w + f_am * 0.5) / f_am + 0.5), 1.0, 64.0));
+    return 2 + i_d;
+  }
+}
+
+export component poly_hyp_fwd_conic {
+  @budget(mem: 256B, cache: 32B, call: 256B)
+  fn poly_hyp_fwd_conic(in i_s, in i_n, in f_e, in f_p) -> vec2 {
+    i_ss = int(max(i_s, 3));
+    i_nn = int(max(i_n, 1));
+    f_ee = max(f_e, 0.0);
+    f_pp = max(abs(f_p), 1e-6);
+    i_a = poly_dec_a(i_ss, i_nn);
+    i_b = poly_dec_b(i_ss, i_nn);
+    f_th_max = 3.140592653589793;
+    if f_ee > 1.0 {
+      f_ca = clamp(-1.0 / f_ee, -1.0, 1.0);
+      f_th_max = atan2(sqrt(max(1.0 - f_ca * f_ca, 0.0)), f_ca) * 0.96;
+    }
+    f_bf = float(i_b - 1);
+    f_sf = float(i_ss);
+    f_nu = f_th_max * (f_bf / (f_bf + f_sf));
+    f_sh_mu = float(i_a) / (1.0 + 0.5 * f_ee);
+    f_r_conic = f_pp / max(1.0 + f_ee * cos(f_nu), 1e-9);
+    f_rs = f_r_conic * f_sh_mu;
+    return vec2(f_rs * cos(f_nu), f_rs * sin(f_nu));
+  }
+}
+
+export component poly_hyp_inv_conic {
+  @budget(mem: 256B, cache: 32B, call: 256B)
+  fn poly_hyp_inv_conic(in i_s, in p_xy, in f_e, in f_p) -> i64 {
+    i_ss = int(max(i_s, 3));
+    f_ee = max(f_e, 0.0);
+    f_pp = max(abs(f_p), 1e-6);
+    f_th_max = 3.140592653589793;
+    if f_ee > 1.0 {
+      f_ca = clamp(-1.0 / f_ee, -1.0, 1.0);
+      f_th_max = atan2(sqrt(max(1.0 - f_ca * f_ca, 0.0)), f_ca) * 0.96;
+    }
+    f_nu = clamp(atan2(p_xy.y, p_xy.x), 0.0, f_th_max * 0.999999999999);
+    f_q = clamp(f_nu / f_th_max, 0.0, 0.999999999999);
+    i_b = int(max(1.0 + floor((float(i_ss) * f_q / (1.0 - f_q)) + 0.5), 1.0));
+    f_r_conic = f_pp / max(1.0 + f_ee * cos(f_nu), 1e-9);
+    f_sh_mu = length(p_xy) / max(f_r_conic, 1e-12);
+    i_a = int(max(floor(f_sh_mu * (1.0 + 0.5 * f_ee) + 0.5), 1.0));
+    return poly_enc(i_ss, i_a, i_b);
+  }
+}
+
+export component poly_hyp_fwd_confocal {
+  @budget(mem: 256B, cache: 32B, call: 256B)
+  fn poly_hyp_fwd_confocal(in i_s, in i_n, in f_e, in f_p) -> vec2 {
+    i_ss = int(max(i_s, 3));
+    i_nn = int(max(i_n, 1));
+    f_ee = max(f_e, 0.0);
+    f_pp = max(abs(f_p), 1e-6);
+    i_a = poly_dec_a(i_ss, i_nn);
+    i_b = poly_dec_b(i_ss, i_nn);
+    f_th_max = 3.140592653589793;
+    if f_ee > 1.0 {
+      f_ca = clamp(-1.0 / f_ee, -1.0, 1.0);
+      f_th_max = atan2(sqrt(max(1.0 - f_ca * f_ca, 0.0)), f_ca) * 0.96;
+    }
+    f_bf = float(i_b - 1);
+    f_nu = f_th_max * (f_bf / (f_bf + float(i_ss)));
+    f_sh_mu = float(i_a) / (1.0 + 0.5 * f_ee);
+    f_mu = clamp(asinh(f_sh_mu), -20.0, 20.0);
+    f_cf = max(f_pp * (0.5 + 0.5 * f_ee), 1e-6);
+    return vec2(f_cf * cosh(f_mu) * cos(f_nu), f_cf * f_sh_mu * sin(f_nu));
+  }
+}
+
+export component poly_hyp_fwd_poincare {
+  @budget(mem: 256B, cache: 32B, call: 256B)
+  fn poly_hyp_fwd_poincare(in i_s, in i_n, in f_e, in f_p) -> vec2 {
+    i_ss = int(max(i_s, 3));
+    i_nn = int(max(i_n, 1));
+    f_ee = max(f_e, 0.0);
+    i_a = poly_dec_a(i_ss, i_nn);
+    i_b = poly_dec_b(i_ss, i_nn);
+    f_th_max = 3.140592653589793;
+    if f_ee > 1.0 {
+      f_ca = clamp(-1.0 / f_ee, -1.0, 1.0);
+      f_th_max = atan2(sqrt(max(1.0 - f_ca * f_ca, 0.0)), f_ca) * 0.96;
+    }
+    f_bf = float(i_b - 1);
+    f_q = f_bf / (f_bf + float(i_ss));
+    f_nu = f_th_max * f_q;
+    f_mu = asinh(float(i_a) / (1.0 + 0.5 * f_ee));
+    f_rh = min(f_mu + 0.5 * log(1.0 + f_q) + f_p * 0.0, 40.0);
+    f_br = min(tanh(0.5 * f_rh), 0.999999);
+    return vec2(f_br * cos(f_nu), f_br * sin(f_nu));
+  }
+}
+
+export component poly_hyp_fwd_lorentz {
+  @budget(mem: 256B, cache: 32B, call: 256B)
+  fn poly_hyp_fwd_lorentz(in i_s, in i_n, in f_e, in f_p) -> vec3 {
+    i_ss = int(max(i_s, 3));
+    i_nn = int(max(i_n, 1));
+    f_ee = max(f_e, 0.0);
+    i_a = poly_dec_a(i_ss, i_nn);
+    i_b = poly_dec_b(i_ss, i_nn);
+    f_th_max = 3.140592653589793;
+    if f_ee > 1.0 {
+      f_ca = clamp(-1.0 / f_ee, -1.0, 1.0);
+      f_th_max = atan2(sqrt(max(1.0 - f_ca * f_ca, 0.0)), f_ca) * 0.96;
+    }
+    f_bf = float(i_b - 1);
+    f_q = f_bf / (f_bf + float(i_ss));
+    f_nu = f_th_max * f_q;
+    f_mu = asinh(float(i_a) / (1.0 + 0.5 * f_ee));
+    f_rh = min(f_mu + 0.5 * log(1.0 + f_q) + f_p * 0.0, 20.0);
+    f_sh = sinh(f_rh);
+    return vec3(f_sh * cos(f_nu), f_sh * sin(f_nu), cosh(f_rh));
+  }
+}
+
+// ============================================================================
+// Low-Bit Parallel SWAR Poly-Numeral Wrappers (4b <-> 2x2b, 2b <-> 2x1b, 8b <-> 2x4b)
+// ============================================================================
+
+export component poly4_pack_pair {
+  @budget(mem: 64B, cache: 0B, call: 64B)
+  fn poly4_pack_pair(in i_a, in i_b) -> i64 {
+    i_pair = bit_or(bit_shl(bit_and(i_a, 3), 2), bit_and(i_b, 3));
+    return bit_and(poly4_cheb_enc16(i_pair), 15);
+  }
+}
+
+export component poly4_unpack_a {
+  @budget(mem: 64B, cache: 0B, call: 64B)
+  fn poly4_unpack_a(in i_n) -> i64 {
+    return bit_and(bit_shr(poly4_cheb_dec16(bit_and(i_n, 15)), 2), 3);
+  }
+}
+
+export component poly4_unpack_b {
+  @budget(mem: 64B, cache: 0B, call: 64B)
+  fn poly4_unpack_b(in i_n) -> i64 {
+    return bit_and(poly4_cheb_dec16(bit_and(i_n, 15)), 3);
+  }
+}
+
+export component poly4_snake_pack_pair {
+  @budget(mem: 64B, cache: 0B, call: 64B)
+  fn poly4_snake_pack_pair(in i_a, in i_b) -> i64 {
+    i_pair = bit_or(bit_shl(bit_and(i_a, 3), 2), bit_and(i_b, 3));
+    return bit_and(poly4_snake_enc16(i_pair), 15);
+  }
+}
+
+export component poly4_snake_unpack_a {
+  @budget(mem: 64B, cache: 0B, call: 64B)
+  fn poly4_snake_unpack_a(in i_n) -> i64 {
+    return bit_and(bit_shr(poly4_snake_dec16(bit_and(i_n, 15)), 2), 3);
+  }
+}
+
+export component poly4_snake_unpack_b {
+  @budget(mem: 64B, cache: 0B, call: 64B)
+  fn poly4_snake_unpack_b(in i_n) -> i64 {
+    return bit_and(poly4_snake_dec16(bit_and(i_n, 15)), 3);
+  }
+}
+
+export component poly4_swar_split_a {
+  @budget(mem: 64B, cache: 0B, call: 64B)
+  fn poly4_swar_split_a(in i_word) -> i64 {
+    return poly4_split_a16(i_word);
+  }
+}
+
+export component poly4_swar_split_b {
+  @budget(mem: 64B, cache: 0B, call: 64B)
+  fn poly4_swar_split_b(in i_word) -> i64 {
+    return poly4_split_b16(i_word);
+  }
+}
+
+export component poly4_swar_fuse {
+  @budget(mem: 64B, cache: 0B, call: 64B)
+  fn poly4_swar_fuse(in i_a32, in i_b32) -> i64 {
+    return poly4_fuse16(i_a32, i_b32);
+  }
+}
+
+export component poly4_swar_conflicts {
+  @budget(mem: 64B, cache: 0B, call: 64B)
+  fn poly4_swar_conflicts(in i_word) -> i64 {
+    return poly4_conflict_mask16(i_word);
+  }
+}

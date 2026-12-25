@@ -1,0 +1,25 @@
+[package]
+name = "stackc-bot"
+version = "1.0.0"
+edition = "2021"
+
+[lib]
+name = "stackc_bot"
+path = "src/lib.rs"
+
+[dependencies]
+stackc = { path = "../.." }
+stackc-lm = { path = "../stackc-lm" }
+stackc-ai = { path = "../stackc-ai" }
+
+[[bin]]
+name = "sc_top_runs"
+path = "src/bin/sc_top_runs.rs"
+
+[[bin]]
+name = "sc_top_runs_deep_calc"
+path = "src/bin/sc_top_runs_deep_calc.rs"
+
+[[bin]]
+name = "build_deep_calc_msi"
+path = "src/bin/build_deep_calc_msi.rs"

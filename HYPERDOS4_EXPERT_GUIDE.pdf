@@ -1,0 +1,325 @@
+%PDF-1.4
+%‚„œ”
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [6 0 R 8 0 R 10 0 R 12 0 R 14 0 R 16 0 R 18 0 R 20 0 R] /Count 8 >>
+endobj
+3 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+4 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>
+endobj
+5 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>
+endobj
+6 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R >> >> /Contents 7 0 R >>
+endobj
+7 0 obj
+<< /Length 3137 >>
+stream
+0.11 0.16 0.25 rg 44 764 524 2.0 re f
+0.35 0.42 0.55 rg 44 42 524 0.8 re f
+BT /F2 8 Tf 0.28 0.35 0.48 rg 44 770 Td (HyperDOS 4+ & .ZPT Retro Emulation Technical Guide) Tj ET
+BT /F1 8 Tf 0.42 0.46 0.54 rg 496 28 Td (Page 1) Tj ET
+BT /F1 8 Tf 0.42 0.46 0.54 rg 44 28 Td (stackC HyperDOS 4+ & .ZPT Retro Architecture) Tj ET
+BT /F2 16 Tf 0.08 0.18 0.36 rg 44 736.0 Td (HyperDOS 4+: Technical Reference for Emulation Experts) Tj ET
+BT /F1 10 Tf 0.12 0.14 0.18 rg 44 716.0 Td (HyperDOS 4+ \(hyperdos4.exe\) is a standalone, zero-dependency DOSBox-class Win32 x64) Tj ET
+BT /F1 10 Tf 0.12 0.14 0.18 rg 44 702.5 Td (workstation built around an upgraded MS-DOS 4.10+ kernel paired with the stackC) Tj ET
+BT /F1 10 Tf 0.12 0.14 0.18 rg 44 689.0 Td (high-performance host engine. Every hardware generation from Intel 8086 XT through) Tj ET
+BT /F1 10 Tf 0.12 0.14 0.18 rg 44 675.5 Td (Pentium III with 3dfx Voodoo2 Glide runs out of a single portable binary.) Tj ET
+BT /F2 12 Tf 0.12 0.28 0.52 rg 44 655.5 Td (1. StackC Codebase Insights Applied to Retro Emulation) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 50.0 639.5 Td (- HyperSAT CDCL Resource Solver: Instead of manual IRQ/DMA/UMB trial-and-error or) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 58.0 626.5 Td (1988 MS-DOS 4.0 CONFIG.SYS bloat, solve_dos_resources_sat\(\) encodes Sound Blaster) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 58.0 613.5 Td (16, MPU-401, Gravis Ultrasound, CD-ROM, and UMB segments \(C800-E800\) into a CNF) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 58.0 600.5 Td (formula solved in < 0.5 ms, guaranteeing zero resource clashes and 628 KB free) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 58.0 587.5 Td (conventional RAM.) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 50.0 573.0 Td (- BalTrit64 SMC & Dirty-Tile Tracking: 64-page ternary bitmasks track real-mode 4) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 58.0 560.0 Td (KB self-modifying code pages \(PKLITE, LZEXE, UPX unpackers\) and 16x16 VGA dirty) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 58.0 547.0 Td (tiles in single-cycle POPCNT checks.) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 50.0 532.5 Td (- Hyper-Focal asinh CRT & I-Cache Locality: Rational asinh tone warping models CRT) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 58.0 519.5 Td (phosphor halation without clipping highlights while keeping hot x86 decode blocks) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 58.0 506.5 Td (clustered.) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 50.0 492.0 Td (- Multi-Core Tiled 3dfx Voodoo2 Rasterizer: Inspired by EcstaticaHF ParallelPool +) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 58.0 479.0 Td (LPT tile splitting, 3dfx triangles bin into 16x16 tiles shaded across all P-cores) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 58.0 466.0 Td (with perspective-correct UV, bilinear filtering, 24-bit Z, fog, and 4x4 dither.) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 50.0 451.5 Td (- .ZPT \(Zip-Poly-Trit\) Archive Format: Content-addressed SHA-256 deduplication +) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 58.0 438.5 Td (5-codec selector \(Stored, LZSS, rANS, LZSS+rANS, Poly4+Delta+rANS\) + immutable) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 58.0 425.5 Td (mount with host Copy-on-Write save overlays.) Tj ET
+endstream
+endobj
+8 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R >> >> /Contents 9 0 R >>
+endobj
+9 0 obj
+<< /Length 2909 >>
+stream
+0.11 0.16 0.25 rg 44 764 524 2.0 re f
+0.35 0.42 0.55 rg 44 42 524 0.8 re f
+BT /F2 8 Tf 0.28 0.35 0.48 rg 44 770 Td (HyperDOS 4+ & .ZPT Retro Emulation Technical Guide) Tj ET
+BT /F1 8 Tf 0.42 0.46 0.54 rg 496 28 Td (Page 2) Tj ET
+BT /F1 8 Tf 0.42 0.46 0.54 rg 44 28 Td (stackC HyperDOS 4+ & .ZPT Retro Architecture) Tj ET
+BT /F2 16 Tf 0.08 0.18 0.36 rg 44 736.0 Td (2. GUI Window, Host Directory Linking & Prompt Workflow) Tj ET
+BT /F1 10 Tf 0.12 0.14 0.18 rg 44 716.0 Td (Launch hyperdos4.exe with no arguments to open the native Win32 GUI window containing) Tj ET
+BT /F1 10 Tf 0.12 0.14 0.18 rg 44 702.5 Td (the MS-DOS 4.10+ command prompt, clickable hardware toolbar, and live graphics) Tj ET
+BT /F1 10 Tf 0.12 0.14 0.18 rg 44 689.0 Td (viewport. No external DLLs or runtime redistributables are required.) Tj ET
+BT /F2 12 Tf 0.12 0.28 0.52 rg 44 669.0 Td (GUI Toolbar Controls) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 50.0 653.0 Td (- [MOUNT DIR]: Opens the native Windows folder picker and links any host directory) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 58.0 640.0 Td (onto C: \(or next free drive\), ready for DIR, CD, and direct .COM/.EXE game launch.) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 50.0 625.5 Td (- [MOUNT .ZPT]: Opens a Windows file picker for any .zpt game collection archive) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 58.0 612.5 Td (and mounts it on D: with automatic Copy-on-Write save redirection.) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 50.0 598.0 Td (- [CPU ERA]: Cycles live between 8086 -> 286 -> 386 -> 486 -> Pentium -> Pentium3) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 58.0 585.0 Td (without rebooting host state, updating CPUID, feature gates, and cycle throttling.) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 50.0 570.5 Td (- [VBE DEMO] & [3DFX DEMO]: Switches immediately into live High-Res VESA VBE LFB) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 58.0 557.5 Td (showcase or the multi-core Pentium III 3dfx Voodoo2 Glide rasterizer.) Tj ET
+BT /F2 12 Tf 0.12 0.28 0.52 rg 44 539.0 Td (Essential DOS Prompt Commands) Tj ET
+0.94 0.96 0.99 rg 44 452.0 524 79.0 re f
+0.76 0.82 0.90 RG 0.6 w 44 452.0 524 79.0 re S
+BT /F3 8.5 Tf 0.08 0.15 0.26 rg 52 519.0 Td (MOUNT C C:\\RetroGames\\DOOM       ; Link a Windows folder directly as DOS C:) Tj ET
+BT /F3 8.5 Tf 0.08 0.15 0.26 rg 52 507.5 Td (ZPTMOUNT D C:\\Collections\\90s.zpt ; Mount deduplicated .zpt archive onto D:) Tj ET
+BT /F3 8.5 Tf 0.08 0.15 0.26 rg 52 496.0 Td (CPU pentium3                     ; Select 8086 | 286 | 386 | 486 | pentium | pentium3) Tj ET
+BT /F3 8.5 Tf 0.08 0.15 0.26 rg 52 484.5 Td (VIDEO 3dfx_voodoo 1024 768 32    ; Switch VGA / VESA VBE LFB / 3dfx Voodoo2) Tj ET
+BT /F3 8.5 Tf 0.08 0.15 0.26 rg 52 473.0 Td (MEM / VER / CONFIG               ; Inspect HyperSAT IRQ/DMA/UMB plan & 628 KB low RAM) Tj ET
+BT /F3 8.5 Tf 0.08 0.15 0.26 rg 52 461.5 Td (VBE / 3DFX                       ; Launch VBE 2.0 showcase or 3dfx Voodoo2 scene) Tj ET
+endstream
+endobj
+10 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R >> >> /Contents 11 0 R >>
+endobj
+11 0 obj
+<< /Length 2955 >>
+stream
+0.11 0.16 0.25 rg 44 764 524 2.0 re f
+0.35 0.42 0.55 rg 44 42 524 0.8 re f
+BT /F2 8 Tf 0.28 0.35 0.48 rg 44 770 Td (HyperDOS 4+ & .ZPT Retro Emulation Technical Guide) Tj ET
+BT /F1 8 Tf 0.42 0.46 0.54 rg 496 28 Td (Page 3) Tj ET
+BT /F1 8 Tf 0.42 0.46 0.54 rg 44 28 Td (stackC HyperDOS 4+ & .ZPT Retro Architecture) Tj ET
+BT /F2 16 Tf 0.08 0.18 0.36 rg 44 736.0 Td (3. CPU Profiles: Authentic 8086 through Pentium III) Tj ET
+BT /F1 10 Tf 0.12 0.14 0.18 rg 44 716.0 Td (Each CPU era configures authentic instruction gating \(#UD enforcement when newer) Tj ET
+BT /F1 10 Tf 0.12 0.14 0.18 rg 44 702.5 Td (opcodes run on older eras\), cycle throughput, FPU/MMX/SSE1 extensions, and CPUID brand) Tj ET
+BT /F1 10 Tf 0.12 0.14 0.18 rg 44 689.0 Td (identification:) Tj ET
+0.94 0.96 0.99 rg 44 602.0 524 79.0 re f
+0.76 0.82 0.90 RG 0.6 w 44 602.0 524 79.0 re S
+BT /F3 8.5 Tf 0.08 0.15 0.26 rg 52 669.0 Td (8086      cycles=3000   386=false FPU=false MMX=false SSE=false 3dfx=false | Intel 8086/8088 @ 4.77-10 MHz) Tj ET
+BT /F3 8.5 Tf 0.08 0.15 0.26 rg 52 657.5 Td (286       cycles=9000   386=false FPU=false MMX=false SSE=false 3dfx=false | Intel 80286 @ 12-20 MHz) Tj ET
+BT /F3 8.5 Tf 0.08 0.15 0.26 rg 52 646.0 Td (386       cycles=18000  386=true FPU=false MMX=false SSE=false 3dfx=false | Intel 80386DX @ 33 MHz) Tj ET
+BT /F3 8.5 Tf 0.08 0.15 0.26 rg 52 634.5 Td (486       cycles=36000  386=true FPU=true MMX=false SSE=false 3dfx=false | Intel i486DX2/DX4 @ 66-100 MHz) Tj ET
+BT /F3 8.5 Tf 0.08 0.15 0.26 rg 52 623.0 Td (pentium   cycles=75000  386=true FPU=true MMX=true SSE=false 3dfx=true | Intel Pentium MMX @ 200 MHz) Tj ET
+BT /F3 8.5 Tf 0.08 0.15 0.26 rg 52 611.5 Td (pentium3  cycles=160000 386=true FPU=true MMX=true SSE=true 3dfx=true | Intel Pentium III Katmai/Coppermine \(SSE+3dfx\)) Tj ET
+BT /F2 12 Tf 0.12 0.28 0.52 rg 44 588.0 Td (Executable Support & Self-Modifying Code) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 50.0 572.0 Td (- .COM & MZ .EXE Loader: Supports flat 64 KB .COM images \(PSP+0100h\) and full MZ) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 58.0 559.0 Td (.EXE headers with segment relocation fixups, stack setup, and DOS command-tail) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 58.0 546.0 Td (passing.) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 50.0 531.5 Td (- Built-In Verification Programs \(Z:\\\): Includes native x86 binaries Z:\\HELLO.COM,) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 58.0 518.5 Td (Z:\\CPUID.COM, Z:\\VGADEMO.COM, and Z:\\P3SSE.COM to verify INT 21h, INT 10h Mode) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 58.0 505.5 Td (13h, RDTSC, and SSE1 ADDPS right from the prompt.) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 50.0 491.0 Td (- INT 21h / 10h / 16h / 1Ah / 2Fh / 33h / 67h / 7Fh: Implements MS-DOS 4.10 file) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 58.0 478.0 Td (handles, host-mapped FindFirst/FindNext, MCB arena tracking, XMS 3.0, EMS 4.0,) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 58.0 465.0 Td (DPMI, Mouse, and 3dfx Glide dispatch.) Tj ET
+endstream
+endobj
+12 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R >> >> /Contents 13 0 R >>
+endobj
+13 0 obj
+<< /Length 2187 >>
+stream
+0.11 0.16 0.25 rg 44 764 524 2.0 re f
+0.35 0.42 0.55 rg 44 42 524 0.8 re f
+BT /F2 8 Tf 0.28 0.35 0.48 rg 44 770 Td (HyperDOS 4+ & .ZPT Retro Emulation Technical Guide) Tj ET
+BT /F1 8 Tf 0.42 0.46 0.54 rg 496 28 Td (Page 4) Tj ET
+BT /F1 8 Tf 0.42 0.46 0.54 rg 44 28 Td (stackC HyperDOS 4+ & .ZPT Retro Architecture) Tj ET
+BT /F2 16 Tf 0.08 0.18 0.36 rg 44 736.0 Td (4. Graphics Pipeline: VGA, VESA VBE LFB & 3dfx Voodoo2) Tj ET
+BT /F1 10 Tf 0.12 0.14 0.18 rg 44 716.0 Td (HyperDOS 4+ covers every classic PC video tier while offloading expensive) Tj ET
+BT /F1 10 Tf 0.12 0.14 0.18 rg 44 702.5 Td (rasterization and display scaling onto multi-core AVX2 host workers:) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 50.0 686.5 Td (- CGA / EGA / VGA Mode 13h & Mode X: 320x200x8 linear \(0xA000:0000\) and 320x240) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 58.0 673.5 Td (4-plane Mode X with 256-entry programmable VGA DAC \(ports 0x3C8/0x3C9\) and) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 58.0 660.5 Td (vertical retrace bit \(0x3DA\).) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 50.0 646.0 Td (- High-Res VESA VBE 2.0/3.0 LFB: Supports INT 10h AX=4F00h..4F02h for linear) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 58.0 633.0 Td (framebuffers up to 1280x1024 and 1920x1080x32bpp with zero planar bank-switching) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 58.0 620.0 Td (bottlenecks.) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 50.0 605.5 Td (- Pentium III 3dfx Voodoo2 Glide: 12 MB triple-TMU software model with 16x16) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 58.0 592.5 Td (ParallelPool tile binning, optional LPT heaviest-tile sorting) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 58.0 579.5 Td (\(3dfx.tile_lpt_split\), 1/W perspective-correct bilinear sampling, Gouraud) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 58.0 566.5 Td (lighting, exponential fog, 24-bit Z-buffer, alpha blending, and 4x4 ordered) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 58.0 553.5 Td (dithering.) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 50.0 539.0 Td (- Hyper-Focal asinh CRT Scaler: Models phosphor glow via a*asinh\(k*x\) so dark) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 58.0 526.0 Td (scanline contrast stays crisp while bright CRT highlights never clip harsh white.) Tj ET
+endstream
+endobj
+14 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R >> >> /Contents 15 0 R >>
+endobj
+15 0 obj
+<< /Length 3003 >>
+stream
+0.11 0.16 0.25 rg 44 764 524 2.0 re f
+0.35 0.42 0.55 rg 44 42 524 0.8 re f
+BT /F2 8 Tf 0.28 0.35 0.48 rg 44 770 Td (HyperDOS 4+ & .ZPT Retro Emulation Technical Guide) Tj ET
+BT /F1 8 Tf 0.42 0.46 0.54 rg 496 28 Td (Page 5) Tj ET
+BT /F1 8 Tf 0.42 0.46 0.54 rg 44 28 Td (stackC HyperDOS 4+ & .ZPT Retro Architecture) Tj ET
+BT /F2 16 Tf 0.08 0.18 0.36 rg 44 736.0 Td (5. hyperdos4.cfg Full-Tweak Reference) Tj ET
+BT /F1 10 Tf 0.12 0.14 0.18 rg 44 716.0 Td (Every subsystem is exposed cleanly inside hyperdos4.cfg and can be modified on disk or) Tj ET
+BT /F1 10 Tf 0.12 0.14 0.18 rg 44 702.5 Td (live from the DOS prompt via CONFIG SET <section.key> <value>:) Tj ET
+0.94 0.96 0.99 rg 44 581.0 524 113.5 re f
+0.76 0.82 0.90 RG 0.6 w 44 581.0 524 113.5 re S
+BT /F3 8.5 Tf 0.08 0.15 0.26 rg 52 682.5 Td ([cpu]     profile=8086|286|386|486|pentium|pentium3  cycles=auto|max|N  smc_trit64=true) Tj ET
+BT /F3 8.5 Tf 0.08 0.15 0.26 rg 52 671.0 Td ([dos]     version=4.10  umb=true  hma=true  xms_mb=64  ems_mb=32  dpmi=true  sat_auto_config=true) Tj ET
+BT /F3 8.5 Tf 0.08 0.15 0.26 rg 52 659.5 Td ([video]   machine=cga|ega|vga|vesa_vbe|3dfx_voodoo  vbe_width=1024  vbe_height=768  vbe_bpp=32) Tj ET
+BT /F3 8.5 Tf 0.08 0.15 0.26 rg 52 648.0 Td ([video]   fullscreen=true|false  fullscreen_scale=aspect|fill|integer  fullscreen_hide_chrome=false) Tj ET
+BT /F3 8.5 Tf 0.08 0.15 0.26 rg 52 636.5 Td ([joypad]  enabled=true  auto_map=true  hotplug_ms=400  deadzone=0.25  preset=arcade|fps|platformer|rpg) Tj ET
+BT /F3 8.5 Tf 0.08 0.15 0.26 rg 52 625.0 Td ([video]   scaler=none|sharp2x|crt_hyperfocal  crt_scanlines=0.24  crt_asinh_bloom=0.32) Tj ET
+BT /F3 8.5 Tf 0.08 0.15 0.26 rg 52 613.5 Td ([3dfx]    enabled=true  model=voodoo2  vram_mb=12  bilinear=true  dither=true  fog=true  zbuffer_24bit=true) Tj ET
+BT /F3 8.5 Tf 0.08 0.15 0.26 rg 52 602.0 Td ([audio]   sb_type=sb16  sb_base=0x220  sb_irq=5  sb_dma=1  sb_hdma=5  opl_mode=opl3  gus=false) Tj ET
+BT /F3 8.5 Tf 0.08 0.15 0.26 rg 52 590.5 Td ([storage] zpt_cow_overlay=true  zpt_verify_sha256=true  atomic_save_backup=true) Tj ET
+BT /F2 12 Tf 0.12 0.28 0.52 rg 44 567.0 Td (Recommended Compatibility Recipes) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 50.0 551.0 Td (- 1981-1987 CGA/XT Classics \(Wing Commander, early Sierra\): profile=8086,) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 58.0 538.0 Td (cycles=3000 \(or 4770\), machine=vga, scaler=crt_hyperfocal.) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 50.0 523.5 Td (- 1993-1995 DOS/4GW Protected-Mode Era \(DOOM, Descent\): profile=486, cycles=36000,) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 58.0 510.5 Td (xms_mb=32, dpmi=true, machine=vesa_vbe, sb_irq=5.) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 50.0 496.0 Td (- 1997-1999 Late DOS 3dfx / VBE High-Res \(Tomb Raider, Blood, Quake\):) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 58.0 483.0 Td (profile=pentium3, cycles=max, machine=3dfx_voodoo, vbe_width=1024, vbe_height=768,) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 58.0 470.0 Td (tdfx.bilinear=true, tdfx.tile_lpt_split=true.) Tj ET
+endstream
+endobj
+16 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R >> >> /Contents 17 0 R >>
+endobj
+17 0 obj
+<< /Length 3561 >>
+stream
+0.11 0.16 0.25 rg 44 764 524 2.0 re f
+0.35 0.42 0.55 rg 44 42 524 0.8 re f
+BT /F2 8 Tf 0.28 0.35 0.48 rg 44 770 Td (HyperDOS 4+ & .ZPT Retro Emulation Technical Guide) Tj ET
+BT /F1 8 Tf 0.42 0.46 0.54 rg 496 28 Td (Page 6) Tj ET
+BT /F1 8 Tf 0.42 0.46 0.54 rg 44 28 Td (stackC HyperDOS 4+ & .ZPT Retro Architecture) Tj ET
+BT /F2 16 Tf 0.08 0.18 0.36 rg 44 736.0 Td (6. .zpt \(Zip-Poly-Trit\) Archive Specification & Cookbook) Tj ET
+BT /F1 10 Tf 0.12 0.14 0.18 rg 44 716.0 Td (Standard ZIP compresses each file independently and cannot deduplicate identical DOS) Tj ET
+BT /F1 10 Tf 0.12 0.14 0.18 rg 44 702.5 Td (extenders \(DOS4GW.EXE, CWSDPMI.EXE, drivers\) or exploit palettized byte-ramp locality) Tj ET
+BT /F1 10 Tf 0.12 0.14 0.18 rg 44 689.0 Td (across multi-game collections. The .zpt ZPT1 binary container solves both cleanly:) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 50.0 673.0 Td (- On-Disk Layout: 8B Magic \('ZPT1\\0\\x01\\0\\0'\) | u32 version | u32 flags | INI) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 58.0 660.0 Td (Metadata \(title, year, cpu_profile, video_mode, entry_exe, cfg_override\) |) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 58.0 647.0 Td (Deduplicated SHA-256 Blob Table | Directory Entry Table | 32B Whole-Archive) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 58.0 634.0 Td (SHA-256 Seal.) Tj ET
+0.94 0.96 0.99 rg 44 560.0 524 67.5 re f
+0.76 0.82 0.90 RG 0.6 w 44 560.0 524 67.5 re S
+BT /F3 8.5 Tf 0.08 0.15 0.26 rg 52 615.5 Td (Codec 0: Stored           -- automatic smallest-size selection per blob) Tj ET
+BT /F3 8.5 Tf 0.08 0.15 0.26 rg 52 604.0 Td (Codec 1: LZSS             -- automatic smallest-size selection per blob) Tj ET
+BT /F3 8.5 Tf 0.08 0.15 0.26 rg 52 592.5 Td (Codec 2: rANS             -- automatic smallest-size selection per blob) Tj ET
+BT /F3 8.5 Tf 0.08 0.15 0.26 rg 52 581.0 Td (Codec 3: LZSS+rANS        -- automatic smallest-size selection per blob) Tj ET
+BT /F3 8.5 Tf 0.08 0.15 0.26 rg 52 569.5 Td (Codec 4: Poly4+Delta+rANS -- automatic smallest-size selection per blob) Tj ET
+BT /F2 12 Tf 0.12 0.28 0.52 rg 44 546.0 Td (Copy-on-Write Save Preservation & .ZPT GUI / CLI Tools) Tj ET
+BT /F1 10 Tf 0.12 0.14 0.18 rg 44 530.0 Td (Use zpt_studio.exe for drag-and-drop graphical packing, SHA-256 verification, archive) Tj ET
+BT /F1 10 Tf 0.12 0.14 0.18 rg 44 516.5 Td (entry browsing, and 1-click unpacking or launching into HyperDOS 4+. When) Tj ET
+BT /F1 10 Tf 0.12 0.14 0.18 rg 44 503.0 Td (storage.zpt_cow_overlay = true, mounting gamepack.zpt isolates modified SAVEGAME.DAT,) Tj ET
+BT /F1 10 Tf 0.12 0.14 0.18 rg 44 489.5 Td (HIGHSCORE.TBL, or SETUP.CFG files in %APPDATA%\\HyperDOS4\\cow\\ or <gamepack>.zpt.cow\\) Tj ET
+BT /F1 10 Tf 0.12 0.14 0.18 rg 44 476.0 Td (while keeping the SHA-256-sealed .zpt archive completely immutable.) Tj ET
+0.94 0.96 0.99 rg 44 400.5 524 67.5 re f
+0.76 0.82 0.90 RG 0.6 w 44 400.5 524 67.5 re S
+BT /F3 8.5 Tf 0.08 0.15 0.26 rg 52 456.0 Td (zpt_tool pack C:\\DOS\\QUAKE quake.zpt --title "Quake" --cpu pentium3 --video 3dfx_voodoo) Tj ET
+BT /F3 8.5 Tf 0.08 0.15 0.26 rg 52 444.5 Td (zpt_tool inspect quake.zpt            ; View ratio, dedup savings, codec mix & metadata) Tj ET
+BT /F3 8.5 Tf 0.08 0.15 0.26 rg 52 433.0 Td (zpt_tool verify quake.zpt             ; Full decompress + per-blob & whole-file SHA-256 check) Tj ET
+BT /F3 8.5 Tf 0.08 0.15 0.26 rg 52 421.5 Td (zpt_tool unpack quake.zpt C:\\Out      ; Losslessly extract with path-traversal sandboxing) Tj ET
+BT /F3 8.5 Tf 0.08 0.15 0.26 rg 52 410.0 Td (zpt_tool gen-cfg hyperdos4.cfg        ; Emit master configuration template) Tj ET
+endstream
+endobj
+18 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R >> >> /Contents 19 0 R >>
+endobj
+19 0 obj
+<< /Length 2164 >>
+stream
+0.11 0.16 0.25 rg 44 764 524 2.0 re f
+0.35 0.42 0.55 rg 44 42 524 0.8 re f
+BT /F2 8 Tf 0.28 0.35 0.48 rg 44 770 Td (HyperDOS 4+ & .ZPT Retro Emulation Technical Guide) Tj ET
+BT /F1 8 Tf 0.42 0.46 0.54 rg 496 28 Td (Page 7) Tj ET
+BT /F1 8 Tf 0.42 0.46 0.54 rg 44 28 Td (stackC HyperDOS 4+ & .ZPT Retro Architecture) Tj ET
+BT /F2 16 Tf 0.08 0.18 0.36 rg 44 736.0 Td (7. Diagnostics, HyperSAT Audits & Troubleshooting) Tj ET
+BT /F1 10 Tf 0.12 0.14 0.18 rg 44 716.0 Td (Use built-in diagnostics from the HyperDOS prompt or host CLI whenever adapting) Tj ET
+BT /F1 10 Tf 0.12 0.14 0.18 rg 44 702.5 Td (difficult or timing-sensitive retro software:) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 50.0 686.5 Td (- IRQ / DMA Conflict Check \(CONFIG / MEM\): Verify sat_ok=true inside MEM or CONFIG) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 58.0 673.5 Td (output. If enabling Gravis Ultrasound alongside Sound Blaster 16 \(audio.gus=true\),) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 58.0 660.5 Td (HyperSAT automatically assigns non-overlapping IRQ and DMA channels without user) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 58.0 647.5 Td (guesswork.) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 50.0 633.0 Td (- Timing-Sensitive 8086 Games Run Too Fast: Run 'CPU 8086' and 'CYCLES 3000' \(or) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 58.0 620.0 Td (lower to 1500-2500 for 4.77 MHz XT loops like Space Quest I or Alley Cat\).) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 50.0 605.5 Td (- 3dfx Voodoo2 Visual Clarity vs Authentic CRT Dither: Toggle 3dfx.bilinear=false) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 58.0 592.5 Td (for crisp nearest-neighbor retro texels or 3dfx.dither=false for clean 24-bit host) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 58.0 579.5 Td (output; keep 3dfx.tile_lpt_split=true for optimal multi-core P-core utilization.) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 50.0 565.0 Td (- Corrupt or Untrusted Archives: Run zpt_tool verify <file.zpt>. Any 1-bit flip in) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 58.0 552.0 Td (header, metadata, payload, or directory fails both blob-level and whole-archive) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 58.0 539.0 Td (SHA-256 verification before execution or unpack.) Tj ET
+endstream
+endobj
+20 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R >> >> /Contents 21 0 R >>
+endobj
+21 0 obj
+<< /Length 3524 >>
+stream
+0.11 0.16 0.25 rg 44 764 524 2.0 re f
+0.35 0.42 0.55 rg 44 42 524 0.8 re f
+BT /F2 8 Tf 0.28 0.35 0.48 rg 44 770 Td (HyperDOS 4+ & .ZPT Retro Emulation Technical Guide) Tj ET
+BT /F1 8 Tf 0.42 0.46 0.54 rg 496 28 Td (Page 8) Tj ET
+BT /F1 8 Tf 0.42 0.46 0.54 rg 44 28 Td (stackC HyperDOS 4+ & .ZPT Retro Architecture) Tj ET
+BT /F2 16 Tf 0.08 0.18 0.36 rg 44 736.0 Td (8. Full-Screen Display \(F11\) & Live Joypad Auto-Mapping) Tj ET
+BT /F1 10 Tf 0.12 0.14 0.18 rg 44 716.0 Td (HyperDOS 4+ provides instant borderless full-screen gaming across any display aspect) Tj ET
+BT /F1 10 Tf 0.12 0.14 0.18 rg 44 702.5 Td (ratio together with zero-configuration XInput and WinMM USB joypad hot-plug) Tj ET
+BT /F1 10 Tf 0.12 0.14 0.18 rg 44 689.0 Td (auto-mapping:) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 50.0 673.0 Td (- F11 / ALT+ENTER Full-Screen Toggle: Press F11 \(or ALT+ENTER, or click [FULLSCR]\)) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 58.0 660.0 Td (at any time to toggle borderless monitor-native full screen. Set video.fullscreen) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 58.0 647.0 Td (= true in hyperdos4.cfg \(or pass --fullscreen\) to launch straight into full screen) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 58.0 634.0 Td (on startup.) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 50.0 619.5 Td (- Scaling Modes \(video.fullscreen_scale\): Choose 'aspect' \(centered 4:3 with crisp) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 58.0 606.5 Td (black pillarbox margins\), 'fill' \(edge-to-edge stretch\), or 'integer' \(pixel-exact) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 58.0 593.5 Td (1x/2x scaling\). Enable video.fullscreen_hide_chrome = true to hide the top) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 58.0 580.5 Td (toolbar/status bar while playing VBE/3dfx/VGA games full screen.) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 50.0 566.0 Td (- Live Hot-Plug Joypad Auto-Mapping: With joypad.enabled = true and) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 58.0 553.0 Td (joypad.auto_map = true, plugging in any XInput Xbox controller or WinMM USB/HID) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 58.0 540.0 Td (retro gamepad automatically maps its D-Pad, analog stick, shoulders, triggers, and) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 58.0 527.0 Td (face buttons to DOS INT 16h + 8042 scancodes + gameport 0x201.) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 50.0 512.5 Td (- Live In-App Joypad Setup & Genre Presets: Click [JOYPAD] or type JOYPAD to) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 58.0 499.5 Td (inspect real-time button highlights, switch presets \(ARCADE, FPS, PLATFORM, RPG\),) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 58.0 486.5 Td (use LEARN PAD, or click any row + press a keyboard key to bind and auto-save) Tj ET
+BT /F1 10 Tf 0.14 0.16 0.20 rg 58.0 473.5 Td (directly to hyperdos4.cfg.) Tj ET
+0.94 0.96 0.99 rg 44 399.5 524 67.5 re f
+0.76 0.82 0.90 RG 0.6 w 44 399.5 524 67.5 re S
+BT /F3 8.5 Tf 0.08 0.15 0.26 rg 52 455.0 Td (JOYPAD PRESET fps                  ; WASD + Arrows + Space + Ctrl/Shift for DOOM/Quake/Duke3D) Tj ET
+BT /F3 8.5 Tf 0.08 0.15 0.26 rg 52 443.5 Td (JOYPAD BIND btn_a SPACE            ; Remap South/A button to SPACE and save to hyperdos4.cfg) Tj ET
+BT /F3 8.5 Tf 0.08 0.15 0.26 rg 52 432.0 Td (JOYPAD AUTO on                     ; Enable live auto-mapping on controller plug-in) Tj ET
+BT /F3 8.5 Tf 0.08 0.15 0.26 rg 52 420.5 Td (FULLSCREEN auto on                 ; Auto-start hyperdos4.exe in F11 borderless full screen) Tj ET
+BT /F3 8.5 Tf 0.08 0.15 0.26 rg 52 409.0 Td (FULLSCREEN scale aspect            ; Options: aspect | fill | integer) Tj ET
+endstream
+endobj
+xref
+0 22
+0000000000 65535 f 
+0000000015 00000 n 
+0000000064 00000 n 
+0000000169 00000 n 
+0000000239 00000 n 
+0000000314 00000 n 
+0000000382 00000 n 
+0000000528 00000 n 
+0000003716 00000 n 
+0000003862 00000 n 
+0000006822 00000 n 
+0000006970 00000 n 
+0000009977 00000 n 
+0000010125 00000 n 
+0000012364 00000 n 
+0000012512 00000 n 
+0000015567 00000 n 
+0000015715 00000 n 
+0000019328 00000 n 
+0000019476 00000 n 
+0000021692 00000 n 
+0000021840 00000 n 
+trailer
+<< /Size 22 /Root 1 0 R >>
+startxref
+25416
+%%EOF

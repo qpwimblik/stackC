@@ -1,0 +1,125 @@
+============================================================================
+HYPER-FOCAL & CONICAL ECSTATICA RESEARCH LOG (20m/7h WINDOWED INTERNET)
+Free No-Key Feeds: export.arxiv.org + api.openalex.org (rolling <= 12 KB)
+============================================================================
+SOTA1|day=2026-12-25|ts=1798236504|win_start=1798223419|win_q=3|net=UNIFIED_2MB/s|runs=5697|online=5463|topic=hyperfocal_foveal_vision_alphaevolve|papers=6|status=OK_ONLINE
+GUIDANCE|[2026-12-25;hyperfocal_foveal_vision_alphaevolve;UNIFIED_2MB/s] Couple confocal dual-pole caustic convergence with `hf_conic_polar_radius` normal modulation inside `src/ecstatica_ray_shade.rs`.
+
+=== DAILY SOTA RESEARCH: 2026-12-22 UNIFIED_2MB/s | RWKV-7 Goose Generalized Delta Rule & Constant-Memory SLM Recurrence ===
+SourceStatus: OK_ONLINE (arXiv:OK, Crossref+8GB-DB:OK) | Papers: 6 | WinQ=1/4
+OUR WORK:   Week #1906 | Conic=HYPERBOLIC best=106.29 (cull=51.9%, e=2.296)
+            | Arch=98/100 | Bugs=0 | Elo=2016.6
+SOTA PAPERS:
+  1. [arXiv 2026-12-21 cs.LG] Linear Attention Is Not All You Need:
+                              Rethinking Field Memory for Stochastic PDEs
+                              (http://arxiv.org/abs/2612.33829v1)
+  2. [arXiv 2026-12-20 cs.LG] MemDelta: Learning Long-Term Parametric Memory
+                              for LLM Agents through Selective Delta-Rule
+                              Updates (http://arxiv.org/abs/2612.32931v1)
+  3. [arXiv 2026-12-17 cs.LG] FastRebase: Online Low-Rank State Compression
+                              for Linear-Attention Decoding
+                              (http://arxiv.org/abs/2612.28739v1)
+  4. [8GB-DB:codebase_research 2026 Source: arXiv | URL: http://arxiv.org/abs/2403.02308v3 | Query: ] Vision-RWKV:
+                                                                                                      Efficient and
+                                                                                                      Scalable Visual
+                                                                                                      Perception with
+                                                                                                      RWKV-Like
+                                                                                                      Architectures
+                                                                                                      (ndb://86e4eee86bcb33ff)
+COMPARISON: RWKV-7 Goose SLM recurrence targets constant-memory delta
+            updates; FastRe/MemDelta show low-rank/selective memory, but no
+            published proof of RSS+latency parity vs full-state baseline.
+            Gap: need measured deltas, not just
+ACTION HINT:Emit sc_top_runs probe with fixed budget and compare
+            rwkv7_goose_slm_recurrence against full-state baseline for
+            RSS/latency deltas; gate on RSS reduction >= target with no
+            quality
+----------------------------------------------------------------------------
+----------------------------------------------------------------------------
+=== DAILY SOTA RESEARCH: 2026-12-23 UNIFIED_2MB/s | RWKV-7 Goose Generalized Delta Rule & Constant-Memory SLM Recurrence ===
+SourceStatus: OK_ONLINE (arXiv:OK, Crossref+8GB-DB:OK) | Papers: 6 | WinQ=51/4
+OUR WORK:   Week #1935 | Conic=HYPERBOLIC best=106.29 (cull=51.9%, e=2.296)
+            | Arch=100/100 | Bugs=0 | Elo=2018.0
+SOTA PAPERS:
+  1. [arXiv 2026-12-21 cs.LG] Linear Attention Is Not All You Need:
+                              Rethinking Field Memory for Stochastic PDEs
+                              (http://arxiv.org/abs/2612.33829v1)
+  2. [arXiv 2026-12-20 cs.LG] MemDelta: Learning Long-Term Parametric Memory
+                              for LLM Agents through Selective Delta-Rule
+                              Updates (http://arxiv.org/abs/2612.32931v1)
+  3. [arXiv 2026-12-17 cs.LG] FastRebase: Online Low-Rank State Compression
+                              for Linear-Attention Decoding
+                              (http://arxiv.org/abs/2612.28739v1)
+  4. [8GB-DB:codebase_research 2026 Source: arXiv | URL: http://arxiv.org/abs/2403.02308v3 | Query: ] Vision-RWKV:
+                                                                                                      Efficient and
+                                                                                                      Scalable Visual
+                                                                                                      Perception with
+                                                                                                      RWKV-Like
+                                                                                                      Architectures
+                                                                                                      (ndb://86e4eee86bcb33ff)
+COMPARISON: We match RWKV-7's generalized delta rule but lack the
+            stochastic-PDE field memory and selective parametric updates;
+            gap is constant-memory SLM recurrence with explicit state
+            compression.
+ACTION HINT:Implement sc_top_runs probe emitting threshold+latency deltas
+            for AlphaEvolve against the arXiv URLs, validate pass/fail, log
+            to vault.
+----------------------------------------------------------------------------
+----------------------------------------------------------------------------
+=== DAILY SOTA RESEARCH: 2026-12-24 UNIFIED_2MB/s | Ecstatica Analytic Implicit / T-Spline & Conic Ray-Surface Intersection ===
+SourceStatus: OK_ONLINE (arXiv:OK, 8GB-DB:FAST_HIT) | Papers: 6 | WinQ=54/4
+OUR WORK:   Week #1953 | Conic=HYPERBOLIC best=106.29 (cull=51.9%, e=2.296)
+            | Arch=100/100 | Bugs=0 | Elo=2019.2
+SOTA PAPERS:
+  1. [arXiv 2026-12-22 stat.ME] Unbiased Direct Transmittance Estimation for
+                                Gaussian Process Implicit Surfaces
+                                (http://arxiv.org/abs/2612.37980v1)
+  2. [arXiv 2026-12-21 cs.AR] CoPaCT: Recursive BVH Prefetching for Hardware
+                              Ray Tracing
+                              (http://arxiv.org/abs/2612.34975v1)
+  3. [arXiv 2026-12-21 eess.SP] Ray-Tracing-Aware NCR Deployment
+                                Optimization
+                                (http://arxiv.org/abs/2612.34747v1)
+  4. [8GB-DB:codebase_research 2026 Module: src/hf_tspline_analytic.rs //! Closed-Form Analytic Tile] src/hf_tspline_analytic.rs
+                                                                                                      (ndb://b06a21f2437e1225)
+COMPARISON: stackC (top=evo_arch_boilerplate_dedup 99.43, arch=100/100,
+            bugs=0, elo=2019.2) benchmarked vs "Unbiased Direct
+            Transmittance Estimation for Gaussian Process Implicit Surfaces"
+            (arXiv 2026-12-22): Benchmark zero-tessellation RevolutionLathe
+            & BicubicPatch O(1) conic solvers against SOTA analytic SDF &
+            T-spline papers.
+ACTION HINT:Tighten 4-span frustum quadratics & conical cap bounds inside
+            `src/hf_tspline_analytic.rs` for zero-march Ecstatica rendering.
+----------------------------------------------------------------------------
+----------------------------------------------------------------------------
+=== DAILY SOTA RESEARCH: 2026-12-25 UNIFIED_2MB/s | Hyper-Focal Foveal Retinotopy, S^3 Conformal Vision & AlphaEvolve Visual Oracles ===
+SourceStatus: OK_ONLINE (arXiv:OK, 8GB-DB:FAST_HIT) | Papers: 6 | WinQ=3/4
+OUR WORK:   Week #1969 | Conic=HYPERBOLIC best=106.29 (cull=51.9%, e=2.296)
+            | Arch=100/100 | Bugs=3 | Elo=2006.4
+SOTA PAPERS:
+  1. [arXiv 2026-12-21 cs.RO] FOVI-Dex: Foveation enables efficient
+                              perceptive learning of dexterous manipulation
+                              in simulation
+                              (http://arxiv.org/abs/2612.35975v1)
+  2. [arXiv 2026-12-18 cs.CV] Foveated Radar-Camera Fusion for Long-Range
+                              Object Detection
+                              (http://arxiv.org/abs/2612.31747v1)
+  3. [arXiv 2026-12-08 cs.CV] FOVIS: FOveated VISion for
+                              Ultra-High-Resolution Remote Sensing Reasoning
+                              (http://arxiv.org/abs/2612.13625v1)
+  4. [8GB-DB:codebase_research 2026 Source: Crossref | URL: https://doi.org/10.1167/15.12.674 | Quer] Visual short-term
+                                                                                                      memory
+                                                                                                      demonstrates
+                                                                                                      retinotopic visual
+                                                                                                      field asymmetries
+                                                                                                      (ndb://1cf5ab8de73870c8)
+COMPARISON: stackC (top=evo_arch_boilerplate_dedup 99.43, arch=100/100,
+            bugs=3, elo=2006.4) benchmarked vs "FOVI-Dex: Foveation enables
+            efficient perceptive learning of dexterous manipulation in
+            simulation" (arXiv 2026-12-21): Compare `stackC` AlphaEvolve
+            tracks (`crates/stackc-ai/src/deep_alpha_evolve.rs`), rANS
+            compression (`src/sae.rs`), and CDCL heuristics against SOTA
+            search.
+ACTION HINT:Couple confocal dual-pole caustic convergence with
+            `hf_conic_polar_radius` normal modulation inside
+            `src/ecstatica_ray_shade.rs`.

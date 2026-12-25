@@ -1,0 +1,5 @@
+2026-12-07 00:50 UTC|ts=1796604607|sub=engine|op=Y:ecstatica(profile)|roi=2.60|summary=Optimize T-Spline tile speedup in Ecstatica using SIMD instructions.
+2026-12-07 01:05 UTC|ts=1796605557|sub=arch|op=U:arch(scan)|roi=2.40|summary=how is your research going?
+2026-12-08 10:28 UTC|ts=1796725715|src=qwen_chat|sub=engine|op=Y:ecstatica(profile)|roi=2.60|summary=tthe rules are for the ecstatica_hf engine you cant use triangle bodies or ray marching
+2026-12-09 15:17 UTC|ts=1796829431|src=qwen_chat|sub=engine|op=Y:ecstatica(profile)|roi=2.60|summary=you might want to do some research of this relative to the code base caz it could make the limbs more realistic with that type of grahics an
+2026-12-16 00:43 UTC|ts=1797381785|src=rwkv_chat|sub=arch|op=Y:hfpart(all)|roi=2.35|summary=arch audit (all)

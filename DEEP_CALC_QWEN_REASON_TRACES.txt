@@ -1,0 +1,92 @@
+DCQRT1|ver=1|domain=qwen_reason|traces=7|updated=2026-12-20 16:08 UTC|cert=8c2efbaceb72a698
+Purpose: Sharpened [vault:qwen_reason] reasoning traces converting short prompts into explicit subgoals, allowlisted sc_top_runs tool/check steps, and verified final answers.
+ChoreRef: DEEP_CALC_DAILY_CHORES.txt #1 (P0 | SOLVER | Sharpen qwen_reason traces)
+--------------------------------------------------------------------------------
+
+TRACE|id=qwen_01_analytic_splines_cloth_drape|module=src/hf_tspline_analytic.rs
+SHORT_PROMPT: Fix grazing cloth pleat overshoot in T-spline ray cast.
+VAULT_FOCUS: [vault:qwen_reason] Analytic T-Spline Ray Casting & Azimuthal Newton Convergence (qwen_01)
+SUBGOALS:
+  1. Ensure ray-to-RevolutionLathe intersection preserves azimuthal derivative `-rm * d_az_dth * d_th_dt` in `df_dt`.
+  2. Enforce monotonic entry clamping (`t >= best_t - 0.004`), cone-slope fallback, open hem caps for `is_cloth_drape`, and 5 Newton steps.
+  3. Confirm zero triangles, zero ellipsoids, and zero raymarch steps across all 3 showcase models.
+TOOL_CHECK_STEPS:
+  1. Run `Y:ecstatica(models_profile)` -> OK | `ms=[14.8,19.9,18.6]`, `bin_ms=[0.4,0.3,0.3]`, `shade_ms=[11.5,15.1,14.3]`, `max_tile_ms=[0.90,0.95,0.94]`, `active_tiles=[2465,2597,3076]`, `march=[0,0,0]`, `quant_b=[12,12,12]`.
+  2. Run `U:scan(all)` -> `SUB|engine|health=96|solis=4.5ms,models=6.2ms,max_tile=0.99/0.17ms|headroom=optimal`.
+FINAL_ANSWER: Verified pure analytic T-spline casting (`march=[0,0,0]`, `engine=96/100`, `models=6.2ms`, `solis=4.5ms`, `max_tile=0.99/0.17ms`). Azimuthal Newton partials + monotonic clamping keep grazing crests bounded without raymarch fallback.
+
+TRACE|id=qwen_02_avx2_packet_occlusion_and_caustics|module=src/hf_tspline_shade.rs,src/ecstatica_engine.rs
+SHORT_PROMPT: Audit Ecstatica SIMD occlusion parity and engine tile latency.
+VAULT_FOCUS: [vault:qwen_reason] AVX2 8-Wide Shadow/AO, Class-5 Detail Bypass & Confocal Caustics (qwen_02)
+SUBGOALS:
+  1. Verify SIMD dot parity remains exact (`0.00e0`) and 4-wide/8-wide packets show zero culling mismatches.
+  2. Inspect per-model tile tail latency and SWAR BalTrit interior rates.
+  3. Confirm overall engine/particulate/compiler subsystem health remains optimal.
+TOOL_CHECK_STEPS:
+  1. Run `U:scan(all)` -> `overall_health=98|subsystems=8|scan_ms=143.7`; `particulate=98 (aniso=(10.58x,10.14x), vs_pbd=3.70x, games=5/5, hf3d=10/10)`; `compiler=98 (clean=44/44, fold=1897, fma=1548, inl=147, sw=143, sat=0, ic=33.1%)`.
+  2. Run `Y:ecstatica(models_profile)` -> `swar_bt_in=[95,76,71]`, `smooth_pct=[30.7,13.1,53.6]`, `max_tile_ms=[0.90,0.95,0.94]`.
+  3. Run `U:deep(proof)` -> `PROOF_GATE|id=simd_and_conic_math|pass=true|detail=simd_diff=0.00e0,solver_ok=true,conic_err=0.00000`.
+FINAL_ANSWER: Verified exact SIMD parity (`simd_diff=0.00e0`, `conic_err=0.00000`) and healthy vectorized packet rendering (`overall_health=98`, `swar_bt_in=[95,76,71]`, `compiler=44/44 clean`, `march=[0,0,0]`).
+
+TRACE|id=qwen_03_alphaevolve_map_elites_search|module=src/deep_alpha_evolve.rs,src/deep_ai_router.rs
+SHORT_PROMPT: Gate evolutionary code changes against DAG and safety invariants.
+VAULT_FOCUS: [vault:qwen_reason] AlphaEvolve, MAP-Elites Diversity Archives & Verifier-Gated Code Synthesis (qwen_03)
+SUBGOALS:
+  1. Enforce compact acyclic leaf modules (`fan_out <= 10`, `< 2200` non-test CodeLOC, zero cycles, zero monoliths, zero duplicates).
+  2. Confirm zero non-test `.unwrap()` calls and zero open static findings.
+  3. Verify automated proof ledger certifies architectural integrity.
+TOOL_CHECK_STEPS:
+  1. Run `U:arch(scan)` -> `health=100/100|open=0(P0=0/P1=0/P2=0)|upgraded=16|monoliths=0|dups=0|cycles=0|files=256|top=none`.
+  2. Run `U:deep(proof)` -> `PROOF_GATE|id=arch_dag_health|pass=true|detail=health=100/100,open=0,monoliths=0,dups=0,cycles=0`.
+  3. Run `U:deep(bug_hunt)` -> `open=0(C=0/H=0/M=0/L=0)|fixed=16|files=358|scans=21987`.
+FINAL_ANSWER: Architectural gate PASSED (`100/100` across `256` files, `0` cycles, `0` monoliths, `0` dups, `0` open bugs across `21,987` scans). All future changes must remain in compact leaf modules gated by verifier pass.
+
+TRACE|id=qwen_04_cdcl_sat_and_static_bug_hunt|module=src/deep_bug_hunt.rs,src/color3.rs
+SHORT_PROMPT: Verify CDCL SAT solver soundness and zero open static bugs.
+VAULT_FOCUS: [vault:qwen_reason] CDCL SAT Conflict Learning, LBD Glue Clauses & Safe Rust Static Analysis (qwen_04)
+SUBGOALS:
+  1. Run live 150-variable random 3-SAT benchmark (`Z:preset=rand150`) and check exact clause verification.
+  2. Confirm `math_solvers` oracles all report `true`.
+  3. Confirm static bug hunt reports zero Critical/High/Medium/Low findings.
+TOOL_CHECK_STEPS:
+  1. Run `Z:preset=rand150` -> `HSAT1{vars=150; clauses=639; reduced_vars=148; reduced_clauses=627; peeled=2; conflicts=0; flips=1757; ms=0.361; ok=true; verdict=SAT; verified=639; mem_b=12540; hash=91a8041e1a66941e}`.
+  2. Run `U:scan(all)` -> `SUB|math_solvers|health=100|oracles=5/5(hyp=true,d2c=true,sat=true,altbt=true,poly=true)`.
+  3. Run `U:deep(bug_hunt)` -> `open=0(C=0/H=0/M=0/L=0)|fixed=16|files=358|scans=21987`.
+FINAL_ANSWER: SAT soundness and static analysis PASSED (`639/639` clauses verified in `0.361ms`, `conflicts=0`, `oracles=5/5`, `bug_hunt open=0` across `358` files).
+
+TRACE|id=qwen_05_sc_top_runs_allowlisted_planning|module=src/deep_alpha_evolve_tools.rs,src/sc_runs_solvers.rs
+SHORT_PROMPT: Run full grounded health, proof, and SAE library audit.
+VAULT_FOCUS: [vault:qwen_reason] Grounded sc_top_runs Operator Planning & Integrity Verification (qwen_05)
+SUBGOALS:
+  1. Emit ONLY allowlisted read-only `sc_top_runs` batch ops joined by `;;`.
+  2. Verify all 12 Deep Calc proof gates pass at `100.0%`.
+  3. Verify all 25 SAE/SAI bundles pass rANS, pairing, and zero-duplicate checks.
+TOOL_CHECK_STEPS:
+  1. Run `U:deep(proof)` -> `OK|passed=12/12|score=100.0%|cert=8c2efbaceb72a698|ts=1797782936` (all 12 gates `pass=true`, including `binary_pe_sha256_parity`, `vault_balance_simhash`, `learning_handbook_parity`, `sae_library_integrity`).
+  2. Run `A:audit(all)` -> `OK|target=all|sae_ok=25/25|sai_ok=25/25|avg_ratio=1.86|min_ratio=1.72|max_ratio=2.23|std=0.15|stability=OK|stray_exe_pdb=0|rans=25/25|dup_grp=0|paired=25/25|bad=[]`.
+  3. Run `U:scan(all)` -> `html=100 (clean=13/13, avg=100.0, syn_bad=0)` and `knowledge=100 (notes=90, sclibs=30, fiber_exports=9)`.
+FINAL_ANSWER: Grounded integrity audit PASSED (`proof=12/12` `100.0%`, `sae_ok=25/25`, `sai_ok=25/25`, `rans=25/25`, `dup_grp=0`, `avg_ratio=1.86`, `html=13/13 clean`).
+
+TRACE|id=qwen_06_4d_glome_conic_simd_packets|module=src/hyperfocal.rs,src/hf_tspline_analytic.rs
+SHORT_PROMPT: Check 4D Glome S^3 lift precision and 4-wide cone culling.
+VAULT_FOCUS: [vault:qwen_reason] 4D Glome S^3 Conformal Lift, Hopf S^2 Fiber & 4-Wide Bounding Cone Packets (qwen_06)
+SUBGOALS:
+  1. Verify 4-wide `S^3` lift throughput and numerical error bounds (`s3_err`, `simd_diff`).
+  2. Confirm 4-wide bounding cone culling reports zero mismatches against scalar reference.
+  3. Record live conic regime and micro-solver timings (`sat150`, `c3_150`, `php6`, `xor120`, `k4b`).
+TOOL_CHECK_STEPS:
+  1. Run `Y:conic_opt(all)` -> `glome_4x=19.7us(1.02x)|s3_err=1.79e-7|simd_diff=5.96e-8|cone_4w_cull=48.9%|mismatch=0|qdim4_12b(e=2.60,g=3.91x)|best=106.29|e=2.2963|reg=HYPERBOLIC|tile=13.4us|cull=51.9%|sat150=0.41ms|c3_150=0.84ms|php6=0.29ms(129c)|xor120=0.24ms|k4b=0.03ms(s=352.0)|p6_ppc=14.2|pow2_s34=OK|gray23=OK`.
+  2. Cross-check `U:deep(proof)` -> `simd_diff=0.00e0,solver_ok=true,conic_err=0.00000`.
+FINAL_ANSWER: Glome `S^3` lift and 4-wide cone culling PASSED (`s3_err=1.79e-7`, `simd_diff=5.96e-8`, `cone_4w_cull=48.9%`, `mismatch=0`, `HYPERBOLIC` conic `cull=51.9%` at `tile=13.4us`, `pow2_s34=OK`, `gray23=OK`).
+
+TRACE|id=qwen_07_s3_glome_conformal_vision_and_lm4|module=src/hf_vision.rs,src/deep_lm4_256m.rs
+SHORT_PROMPT: Check LM4 validation loss drift and RWKV takeover blockers.
+VAULT_FOCUS: [vault:qwen_reason] S^3 Glome Conformal Vision & LM4 Held-Out Validation Convergence (qwen_07)
+SUBGOALS:
+  1. Measure live `LM4` validation/anchor loss, merge rate, O(1) latency, and vault shard balance.
+  2. Check blind RWKV takeover gate status (`G1..G7`) and verified trajectory count.
+  3. Identify the exact single remaining blocker to reach `READY` without weakening any gate.
+TOOL_CHECK_STEPS:
+  1. Run `U:lm4(status)` -> `lm=4main+4train(256.0MiB/ea=2048MiB)|steps=2485415|merges=29061/406352|recent_acc=11%|coding=35952|val=1.1055|anc=1.2734|o1_us=45.90|val_drift=OK(-0.1679)|vault=111.18MB/4096MB(shards=1497,qwen_dir=7031,rwkv_syn=6805)|takeover=NOT_READY(5/7,91%,s=0/3,tr=600,solo=false,blk=G6:val=1.191;racc=11%(92);cs=32648)`.
+  2. Cross-check `U:deep(proof)` -> `PROOF_GATE|id=vault_balance_simhash|pass=true|shards=1497,bytes=116576810,max_share=25.4%,anc_min=9,trit=1497/1497,rag_ok=true`.
+FINAL_ANSWER: LM4 O(1) inference is healthy (`45.90us`, `val=1.1055`, `val_drift=OK(-0.1679)`, `1497/1497` BalTrit64-covered shards, `600/500` verified trajectories). Gates `G1..G5` PASS; next concrete target is `G6` (`val < 0.85` and `recent_acc >= 25%` via joint anchor+validation descent and semantic Rust/diff trajectory quality), followed by 3 consecutive blind passes (`G7`).

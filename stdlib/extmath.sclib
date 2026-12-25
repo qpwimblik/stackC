@@ -1,0 +1,432 @@
+module "std/extmath";
+// stackC Extended AI Math, Autodiff, Physics, Linear Algebra, Statistics, Special & Spectral Library
+// Complex numbers encoded on vec2(re, im); Dual numbers (x, dx) encoded on vec2(val, deriv).
+
+export component cx_mul {
+  @budget(mem: 128B, cache: 64B, call: 256B)
+  fn cx_mul(in p_a, in p_b) -> vec2 => vec2(p_a.x * p_b.x - p_a.y * p_b.y, p_a.x * p_b.y + p_a.y * p_b.x);
+}
+
+export component cx_div {
+  @budget(mem: 192B, cache: 64B, call: 256B)
+  fn cx_div(in p_a, in p_b) -> vec2 {
+    f_den = max(p_b.x * p_b.x + p_b.y * p_b.y, 1e-18);
+    return vec2((p_a.x * p_b.x + p_a.y * p_b.y) / f_den, (p_a.y * p_b.x - p_a.x * p_b.y) / f_den);
+  }
+}
+
+export component cx_abs {
+  @budget(mem: 96B, cache: 0B, call: 192B)
+  fn cx_abs(in p_a) -> f64 => length(p_a);
+}
+
+export component cx_exp {
+  @budget(mem: 192B, cache: 64B, call: 256B)
+  fn cx_exp(in p_z) -> vec2 {
+    f_r = exp(p_z.x);
+    return vec2(f_r * cos(p_z.y), f_r * sin(p_z.y));
+  }
+}
+
+export component dual_mul {
+  @budget(mem: 128B, cache: 64B, call: 192B)
+  fn dual_mul(in p_a, in p_b) -> vec2 => vec2(p_a.x * p_b.x, p_a.x * p_b.y + p_a.y * p_b.x);
+}
+
+export component dual_div {
+  @budget(mem: 192B, cache: 64B, call: 256B)
+  fn dual_div(in p_a, in p_b) -> vec2 {
+    f_bx = abs(p_b.x) < 1e-12 ? 1e-12 : p_b.x;
+    return vec2(p_a.x / f_bx, (p_a.y * f_bx - p_a.x * p_b.y) / (f_bx * f_bx));
+  }
+}
+
+export component dual_sin {
+  @budget(mem: 128B, cache: 0B, call: 192B)
+  fn dual_sin(in p_u) -> vec2 => vec2(sin(p_u.x), cos(p_u.x) * p_u.y);
+}
+
+export component dual_cos {
+  @budget(mem: 128B, cache: 0B, call: 192B)
+  fn dual_cos(in p_u) -> vec2 => vec2(cos(p_u.x), -sin(p_u.x) * p_u.y);
+}
+
+export component dual_exp {
+  @budget(mem: 128B, cache: 0B, call: 192B)
+  fn dual_exp(in p_u) -> vec2 {
+    f_e = exp(p_u.x);
+    return vec2(f_e, f_e * p_u.y);
+  }
+}
+
+export component dual_pow {
+  @budget(mem: 192B, cache: 64B, call: 256B)
+  fn dual_pow(in p_u, in f_n) -> vec2 {
+    f_bx = max(p_u.x, 1e-12);
+    f_pm1 = pow(f_bx, f_n - 1.0);
+    return vec2(f_pm1 * f_bx, f_n * f_pm1 * p_u.y);
+  }
+}
+
+export component integrate_trap_list {
+  @budget(mem: 384B, cache: 128B, call: 256B)
+  fn integrate_trap_list(in l_y, in f_dx) -> f64 {
+    i_n = l_y.len();
+    if i_n < 2 { return 0.0; }
+    f_acc = 0.5 * (l_y[0] + l_y[i_n - 1]);
+    i_i = 0;
+    for i_i in 1..(i_n - 1) {
+      f_acc += l_y[i_i];
+    }
+    return f_acc * f_dx;
+  }
+}
+
+export component rk4_lorenz_step {
+  @budget(mem: 512B, cache: 256B, call: 384B)
+  fn rk4_lorenz_step(in w_s, in f_sigma, in f_rho, in f_beta, in f_dt) -> vec3 {
+    w_k1 = vec3(f_sigma * (w_s.y - w_s.x), w_s.x * (f_rho - w_s.z) - w_s.y, w_s.x * w_s.y - f_beta * w_s.z);
+    w_a = w_s + w_k1 * (0.5 * f_dt);
+    w_k2 = vec3(f_sigma * (w_a.y - w_a.x), w_a.x * (f_rho - w_a.z) - w_a.y, w_a.x * w_a.y - f_beta * w_a.z);
+    w_b = w_s + w_k2 * (0.5 * f_dt);
+    w_k3 = vec3(f_sigma * (w_b.y - w_b.x), w_b.x * (f_rho - w_b.z) - w_b.y, w_b.x * w_b.y - f_beta * w_b.z);
+    w_c = w_s + w_k3 * f_dt;
+    w_k4 = vec3(f_sigma * (w_c.y - w_c.x), w_c.x * (f_rho - w_c.z) - w_c.y, w_c.x * w_c.y - f_beta * w_c.z);
+    return w_s + (w_k1 + w_k2 * 2.0 + w_k3 * 2.0 + w_k4) * (f_dt / 6.0);
+  }
+}
+
+export component verlet_step3 {
+  @budget(mem: 256B, cache: 64B, call: 256B)
+  fn verlet_step3(in w_pos, in w_prev, in w_acc, in f_dt) -> vec3 => w_pos * 2.0 - w_prev + w_acc * (f_dt * f_dt);
+}
+
+export component kepler_accel3 {
+  @budget(mem: 192B, cache: 64B, call: 256B)
+  fn kepler_accel3(in w_r, in f_mu) -> vec3 {
+    f_d2 = max(dot(w_r, w_r), 1e-9);
+    f_inv3 = 1.0 / (f_d2 * sqrt(f_d2));
+    return -w_r * (f_mu * f_inv3);
+  }
+}
+
+export component newton_cbrt {
+  @budget(mem: 192B, cache: 0B, call: 192B)
+  fn newton_cbrt(in f_x) -> f64 {
+    if abs(f_x) < 1e-18 { return 0.0; }
+    f_g = f_x * 0.3333333333333333;
+    if abs(f_g) < 1.0 { f_g = sign(f_x); }
+    i_i = 0;
+    for i_i in 0..16 {
+      f_g = (2.0 * f_g + f_x / (f_g * f_g)) / 3.0;
+    }
+    return f_g;
+  }
+}
+
+export component det3 {
+  @budget(mem: 256B, cache: 64B, call: 256B)
+  fn det3(in w_c0, in w_c1, in w_c2) -> f64 => dot(w_c0, cross(w_c1, w_c2));
+}
+
+export component solve3_cramer {
+  @budget(mem: 384B, cache: 128B, call: 320B)
+  fn solve3_cramer(in w_c0, in w_c1, in w_c2, in w_rhs) -> vec3 {
+    f_d = dot(w_c0, cross(w_c1, w_c2));
+    if abs(f_d) < 1e-12 { return vec3(0.0); }
+    f_inv = 1.0 / f_d;
+    return vec3(
+      dot(w_rhs, cross(w_c1, w_c2)) * f_inv,
+      dot(w_c0, cross(w_rhs, w_c2)) * f_inv,
+      dot(w_c0, cross(w_c1, w_rhs)) * f_inv
+    );
+  }
+}
+
+export component stat_mean {
+  @budget(mem: 256B, cache: 64B, call: 192B)
+  fn stat_mean(in l_x) -> f64 {
+    i_n = l_x.len();
+    if i_n == 0 { return 0.0; }
+    return list_sum(l_x) / float(i_n);
+  }
+}
+
+export component stat_variance {
+  @budget(mem: 320B, cache: 64B, call: 256B)
+  fn stat_variance(in l_x) -> f64 {
+    i_n = l_x.len();
+    if i_n < 2 { return 0.0; }
+    f_mu = list_sum(l_x) / float(i_n);
+    f_acc = 0.0;
+    f_d = 0.0;
+    i_i = 0;
+    for i_i in 0..i_n {
+      f_d = l_x[i_i] - f_mu;
+      f_acc += f_d * f_d;
+    }
+    return f_acc / float(i_n);
+  }
+}
+
+export component stat_stddev {
+  @budget(mem: 320B, cache: 64B, call: 256B)
+  fn stat_stddev(in l_x) -> f64 {
+    i_n = l_x.len();
+    if i_n < 2 { return 0.0; }
+    f_mu = list_sum(l_x) / float(i_n);
+    f_acc = 0.0;
+    f_d = 0.0;
+    i_i = 0;
+    for i_i in 0..i_n {
+      f_d = l_x[i_i] - f_mu;
+      f_acc += f_d * f_d;
+    }
+    return sqrt(f_acc / float(i_n));
+  }
+}
+
+export component stat_corr {
+  @budget(mem: 384B, cache: 128B, call: 256B)
+  fn stat_corr(in l_x, in l_y) -> f64 {
+    i_n = min(l_x.len(), l_y.len());
+    if i_n < 2 { return 0.0; }
+    f_mx = 0.0; f_my = 0.0;
+    i_i = 0;
+    for i_i in 0..i_n { f_mx += l_x[i_i]; f_my += l_y[i_i]; }
+    f_mx /= float(i_n); f_my /= float(i_n);
+    f_num = 0.0; f_vx = 0.0; f_vy = 0.0; f_dx = 0.0; f_dy = 0.0;
+    for i_i in 0..i_n {
+      f_dx = l_x[i_i] - f_mx;
+      f_dy = l_y[i_i] - f_my;
+      f_num += f_dx * f_dy;
+      f_vx += f_dx * f_dx;
+      f_vy += f_dy * f_dy;
+    }
+    f_den = sqrt(max(f_vx * f_vy, 1e-18));
+    return f_num / f_den;
+  }
+}
+
+export component erf_approx {
+  @budget(mem: 192B, cache: 0B, call: 192B)
+  fn erf_approx(in f_x) -> f64 {
+    f_s = sign(f_x);
+    f_ax = abs(f_x);
+    f_t = 1.0 / (1.0 + 0.3275911 * f_ax);
+    f_p = ((((1.061405429 * f_t - 1.453152027) * f_t) + 1.421413741) * f_t - 0.284496736) * f_t + 0.254829592;
+    return f_s * (1.0 - f_p * f_t * exp(-f_ax * f_ax));
+  }
+}
+
+export component norm_cdf {
+  @budget(mem: 192B, cache: 0B, call: 192B)
+  fn norm_cdf(in f_x) -> f64 {
+    f_u = abs(f_x) * 0.7071067811865476;
+    f_t = 1.0 / (1.0 + 0.3275911 * f_u);
+    f_p = ((((1.061405429 * f_t - 1.453152027) * f_t) + 1.421413741) * f_t - 0.284496736) * f_t + 0.254829592;
+    f_erf = sign(f_x) * (1.0 - f_p * f_t * exp(-f_u * f_u));
+    return 0.5 * (1.0 + f_erf);
+  }
+}
+
+export component norm_pdf {
+  @budget(mem: 128B, cache: 0B, call: 192B)
+  fn norm_pdf(in f_x) -> f64 => 0.3989422804014327 * exp(-0.5 * f_x * f_x);
+}
+
+export component linreg_slope {
+  @budget(mem: 384B, cache: 128B, call: 256B)
+  fn linreg_slope(in l_x, in l_y) -> f64 {
+    i_n = min(l_x.len(), l_y.len());
+    if i_n < 2 { return 0.0; }
+    f_mx = 0.0; f_my = 0.0; i_i = 0;
+    for i_i in 0..i_n { f_mx += l_x[i_i]; f_my += l_y[i_i]; }
+    f_mx /= float(i_n); f_my /= float(i_n);
+    f_num = 0.0; f_den = 0.0; f_dx = 0.0;
+    for i_i in 0..i_n {
+      f_dx = l_x[i_i] - f_mx;
+      f_num += f_dx * (l_y[i_i] - f_my);
+      f_den += f_dx * f_dx;
+    }
+    return f_num / max(f_den, 1e-18);
+  }
+}
+
+export component linreg_intercept {
+  @budget(mem: 384B, cache: 128B, call: 256B)
+  fn linreg_intercept(in l_x, in l_y) -> f64 {
+    i_n = min(l_x.len(), l_y.len());
+    if i_n < 2 { return 0.0; }
+    f_mx = 0.0; f_my = 0.0; i_i = 0;
+    for i_i in 0..i_n { f_mx += l_x[i_i]; f_my += l_y[i_i]; }
+    f_mx /= float(i_n); f_my /= float(i_n);
+    f_num = 0.0; f_den = 0.0; f_dx = 0.0;
+    for i_i in 0..i_n {
+      f_dx = l_x[i_i] - f_mx;
+      f_num += f_dx * (l_y[i_i] - f_my);
+      f_den += f_dx * f_dx;
+    }
+    return f_my - (f_num / max(f_den, 1e-18)) * f_mx;
+  }
+}
+
+export component gamma_lanczos {
+  @budget(mem: 256B, cache: 64B, call: 256B)
+  fn gamma_lanczos(in f_z) -> f64 {
+    f_zz = f_z - 1.0;
+    f_x = 0.9999999999998099;
+    f_x += 676.5203681218851 / (f_zz + 1.0);
+    f_x -= 1259.1392167224028 / (f_zz + 2.0);
+    f_x += 771.3234287776531 / (f_zz + 3.0);
+    f_x -= 176.6150291621406 / (f_zz + 4.0);
+    f_x += 12.507343278686905 / (f_zz + 5.0);
+    f_x -= 0.13857109526572012 / (f_zz + 6.0);
+    f_x += 9.984369578019572e-6 / (f_zz + 7.0);
+    f_x += 1.5056327351493116e-7 / (f_zz + 8.0);
+    f_t = f_zz + 7.5;
+    return 2.5066282746310002 * pow(f_t, f_zz + 0.5) * exp(-f_t) * f_x;
+  }
+}
+
+export component bessel_j0 {
+  @budget(mem: 192B, cache: 0B, call: 192B)
+  fn bessel_j0(in f_x) -> f64 {
+    f_x2 = -0.25 * f_x * f_x;
+    f_term = 1.0;
+    f_sum = 1.0;
+    i_k = 0;
+    for i_k in 1..14 {
+      f_term = f_term * f_x2 / float(i_k * i_k);
+      f_sum += f_term;
+    }
+    return f_sum;
+  }
+}
+
+export component chebyshev_t {
+  @budget(mem: 192B, cache: 0B, call: 192B)
+  fn chebyshev_t(in i_n, in f_x) -> f64 {
+    if i_n <= 0 { return 1.0; }
+    if i_n == 1 { return f_x; }
+    f_t0 = 1.0; f_t1 = f_x; f_t2 = 0.0;
+    i_k = 0;
+    for i_k in 2..(i_n + 1) {
+      f_t2 = 2.0 * f_x * f_t1 - f_t0;
+      f_t0 = f_t1;
+      f_t1 = f_t2;
+    }
+    return f_t1;
+  }
+}
+
+export component legendre_p {
+  @budget(mem: 192B, cache: 0B, call: 192B)
+  fn legendre_p(in i_n, in f_x) -> f64 {
+    if i_n <= 0 { return 1.0; }
+    if i_n == 1 { return f_x; }
+    f_p0 = 1.0; f_p1 = f_x; f_p2 = 0.0;
+    i_k = 0;
+    for i_k in 2..(i_n + 1) {
+      f_p2 = ((2.0 * float(i_k) - 1.0) * f_x * f_p1 - (float(i_k) - 1.0) * f_p0) / float(i_k);
+      f_p0 = f_p1;
+      f_p1 = f_p2;
+    }
+    return f_p1;
+  }
+}
+
+export component spherical_y20 {
+  @budget(mem: 128B, cache: 0B, call: 192B)
+  fn spherical_y20(in f_theta) -> f64 {
+    f_c = cos(f_theta);
+    return 0.31539156525252005 * (3.0 * f_c * f_c - 1.0);
+  }
+}
+
+export component hann_window {
+  @budget(mem: 128B, cache: 0B, call: 192B)
+  fn hann_window(in i_i, in i_n) -> f64 {
+    if i_n <= 1 { return 1.0; }
+    return 0.5 * (1.0 - cos(6.283185307179586 * float(i_i) / float(i_n - 1)));
+  }
+}
+
+export component dft_mag_bin {
+  @budget(mem: 384B, cache: 128B, call: 256B)
+  fn dft_mag_bin(in l_sig, in i_bin) -> f64 {
+    i_n = l_sig.len();
+    if i_n <= 0 { return 0.0; }
+    f_re = 0.0; f_im = 0.0; f_ang = 0.0;
+    f_base = -6.283185307179586 * float(i_bin) / float(i_n);
+    i_k = 0;
+    for i_k in 0..i_n {
+      f_ang = f_base * float(i_k);
+      f_re += l_sig[i_k] * cos(f_ang);
+      f_im += l_sig[i_k] * sin(f_ang);
+    }
+    return sqrt(f_re * f_re + f_im * f_im);
+  }
+}
+
+export component top_eval {
+  @budget(mem: 192B, cache: 0B, call: 192B)
+  fn top_eval(in s_expr) -> str => sc_top_eval(s_expr);
+}
+
+export component top_batch {
+  @budget(mem: 256B, cache: 0B, call: 256B)
+  fn top_batch(in s_dsl) -> str => sc_top_batch(s_dsl);
+}
+
+export component bit_fast_ilog2 {
+  @budget(mem: 128B, cache: 0B, call: 192B)
+  fn bit_fast_ilog2(in i_x) -> i64 => i_x <= 0 ? 0 : (63 - bit_clz(i_x));
+}
+
+export component bit_popcnt_hamming {
+  @budget(mem: 128B, cache: 0B, call: 192B)
+  fn bit_popcnt_hamming(in i_a, in i_b) -> i64 => bit_popcnt(bit_xor(i_a, i_b));
+}
+
+export component bit_fft_rev_idx {
+  @budget(mem: 128B, cache: 0B, call: 192B)
+  fn bit_fft_rev_idx(in i_idx, in i_log2n) -> i64 {
+    i_b = int(clamp(i_log2n, 1, 31));
+    return bit_field_get(bit_rev(i_idx), 64 - i_b, i_b);
+  }
+}
+
+export component bit_galois_mul8 {
+  @budget(mem: 192B, cache: 0B, call: 256B)
+  fn bit_galois_mul8(in i_a, in i_b) -> i64 {
+    i_x = bit_and(i_a, 255);
+    i_y = bit_and(i_b, 255);
+    i_p = 0; i_i = 0; i_hi = 0;
+    for i_i in 0..8 {
+      if bit_and(i_y, 1) != 0 { i_p = bit_xor(i_p, i_x); }
+      i_hi = bit_and(i_x, 128);
+      i_x = bit_and(bit_shl(i_x, 1), 255);
+      if i_hi != 0 { i_x = bit_xor(i_x, 27); }
+      i_y = bit_field_get(i_y, 1, 8);
+    }
+    return i_p;
+  }
+}
+
+export component bit_ca_rule_step {
+  @budget(mem: 256B, cache: 0B, call: 256B)
+  fn bit_ca_rule_step(in i_row, in i_rule) -> i64 {
+    i_cur = bit_and(i_row, 0xFFFFFFFF);
+    i_left = bit_or(bit_and(bit_shl(i_cur, 1), 0xFFFFFFFE), bit_field_get(i_cur, 31, 1));
+    i_right = bit_or(bit_field_get(i_cur, 1, 31), bit_shl(bit_and(i_cur, 1), 31));
+    i_out = 0; i_k = 0; i_nb = 0;
+    for i_k in 0..32 {
+      i_nb = bit_or(bit_or(bit_shl(bit_field_get(i_left, i_k, 1), 2), bit_shl(bit_field_get(i_cur, i_k, 1), 1)), bit_field_get(i_right, i_k, 1));
+      if bit_and(i_rule, bit_shl(1, i_nb)) != 0 {
+        i_out = bit_or(i_out, bit_shl(1, i_k));
+      }
+    }
+    return i_out;
+  }
+}

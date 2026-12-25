@@ -1,0 +1,1 @@
+C:\Users\qpwim\.gemini\antigravity\scratch\stackC\hyperdroid_app\rust_core\target\aarch64-linux-android\release\libhyperdroid.rlib: C:\Users\qpwim\.gemini\antigravity\scratch\stackC\hyperdroid_app\rust_core\src\lib.rs C:\Users\qpwim\.gemini\antigravity\scratch\stackC\hyperdroid_app\rust_core\src\m14_v5.rs

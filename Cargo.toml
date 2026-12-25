@@ -1,0 +1,85 @@
+[workspace]
+resolver = "2"
+members = [".", "crates/stackc-lm", "crates/stackc-ai", "crates/stackc-bot", "crates/stackc-hyperwin", "crates/stackc-dos", "crates/stackc-games"]
+default-members = [".", "crates/stackc-lm", "crates/stackc-ai", "crates/stackc-bot", "crates/stackc-hyperwin", "crates/stackc-dos", "crates/stackc-games"]
+
+[package]
+name = "stackc"
+version = "1.0.0"
+edition = "2021"
+
+[lib]
+name = "stackc"
+path = "src/lib.rs"
+
+[[bin]]
+name = "stackc"
+path = "src/bin/stackc.rs"
+
+[[bin]]
+name = "stackide"
+path = "src/bin/stackide.rs"
+
+[[bin]]
+name = "sae_updater"
+path = "src/bin/sae_updater.rs"
+
+[[bin]]
+name = "build_sae_msi"
+path = "src/bin/build_sae_msi.rs"
+
+[[bin]]
+name = "ecstatica_hf_models"
+path = "src/bin/ecstatica_hf_models.rs"
+
+[[bin]]
+name = "hf_linpack_bench"
+path = "src/bin/hf_linpack_bench.rs"
+
+[[bin]]
+name = "hf_ecstatica_simd_demo"
+path = "src/bin/hf_ecstatica_simd_demo.rs"
+
+[[bin]]
+name = "ptz"
+path = "src/bin/ptz.rs"
+
+[[bin]]
+name = "ptz_gui"
+path = "src/bin/ptz_gui.rs"
+
+[[bin]]
+name = "hypersing"
+path = "src/bin/hypersing.rs"
+
+[[bin]]
+name = "hypermidi"
+path = "src/bin/hypermidi.rs"
+
+[dependencies]
+
+[profile.dev]
+opt-level = 0
+debug = "line-tables-only"
+incremental = true
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 8
+panic = "abort"
+strip = "symbols"
+
+[profile.release-max]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+
+[profile.fast-rel]
+inherits = "release"
+opt-level = 2
+lto = "off"
+codegen-units = 64
+debug = 0
+incremental = true
+strip = false

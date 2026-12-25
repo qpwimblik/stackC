@@ -1,0 +1,13 @@
+[package]
+name = "pcap"
+version = "2.5.0"
+description = "Dual-backend drop-in pcap 2.5.0 crate for HyperWin Sniffnet (dynamic Npcap + native Windows raw/IP Helper)"
+authors = ["HyperWin Governor / stackC Project"]
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "pcap"
+path = "src/lib.rs"
+
+[dependencies]

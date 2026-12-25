@@ -1,0 +1,598 @@
+module "std/lighting";
+// stackC v5.0 Branchless GGX PBR, IBL, Subsurface, Sky, Water, Contact AO & ACES+Bayer
+
+export component pbr_ggx_direct {
+  @budget(mem: 1KB, cache: 128B, call: 256B)
+  fn pbr_ggx_direct(in w_n, in w_v, in w_l, in w_alb, in f_rough, in f_metal, in w_lcol) -> vec3 {
+    w_nn = normalize(w_n);
+    w_vv = normalize(w_v);
+    w_ll = normalize(w_l);
+    w_hh = normalize(w_vv + w_ll);
+    f_ndl = max(dot(w_nn, w_ll), 0.0);
+    f_ndv = max(dot(w_nn, w_vv), 0.001);
+    f_ndh = max(dot(w_nn, w_hh), 0.0);
+    f_vdh = max(dot(w_vv, w_hh), 0.0);
+    f_r = clamp(f_rough, 0.04, 1.0);
+    f_a = f_r * f_r;
+    f_a2 = f_a * f_a;
+    f_den = fma(f_ndh * f_ndh, f_a2 - 1.0, 1.0);
+    f_d = f_a2 / max(3.14159265 * f_den * f_den, 1e-5);
+    w_f0 = mix(vec3(0.04, 0.04, 0.04), w_alb, f_metal);
+    f_om = clamp(1.0 - f_vdh, 0.0, 1.0);
+    f_om2 = f_om * f_om;
+    w_f = w_f0 + (vec3(1.0, 1.0, 1.0) - w_f0) * (f_om2 * f_om2 * f_om);
+    f_k = (f_r + 1.0) * (f_r + 1.0) * 0.125;
+    f_g = (f_ndv / fma(f_ndv, 1.0 - f_k, f_k)) * (f_ndl / fma(f_ndl, 1.0 - f_k, f_k));
+    w_spec = (w_f * (f_d * f_g)) / max(4.0 * f_ndv * f_ndl, 0.001);
+    w_kd = (vec3(1.0, 1.0, 1.0) - w_f) * (1.0 - f_metal);
+    return (w_kd * w_alb * 0.31830988 + w_spec) * w_lcol * f_ndl;
+  }
+}
+
+export component pbr_ibl_env {
+  @budget(mem: 1KB, cache: 128B, call: 256B)
+  fn pbr_ibl_env(in w_n, in w_v, in w_alb, in f_rough, in f_metal, in w_sky_z, in w_sky_h, in w_gnd, in f_ao) -> vec3 {
+    w_vv = normalize(w_v);
+    f_hemi = 0.5 + 0.5 * w_n.y;
+    w_amb = mix(w_gnd, mix(w_sky_h, w_sky_z, 0.55), f_hemi);
+    f_f1 = clamp(1.0 - max(dot(w_n, w_vv), 0.0), 0.0, 1.0);
+    f_f2 = f_f1 * f_f1;
+    f_fres = f_f2 * f_f2;
+    w_f0 = mix(vec3(0.04, 0.04, 0.04), w_alb, f_metal);
+    w_refl = mix(w_sky_h, w_sky_z, clamp(reflect(-w_vv, w_n).y * 0.5 + 0.5, 0.0, 1.0));
+    return (w_alb * w_amb * (1.0 - 0.65 * f_metal) + (w_f0 + w_refl * 0.35) * f_fres * (1.05 - 0.7 * clamp(f_rough, 0.04, 1.0))) * f_ao;
+  }
+}
+
+export component pbr_sss_wrap {
+  @budget(mem: 256B, cache: 32B, call: 192B)
+  fn pbr_sss_wrap(in w_n, in w_l, in w_v, in w_alb, in w_sun_c, in f_wrap, in f_trans) -> vec3 {
+    f_w_ndl = max((dot(w_n, w_l) + f_wrap) / (1.0 + f_wrap), 0.0);
+    f_bd = max(dot(w_v, -(w_l + w_n * 0.35)), 0.0);
+    f_back = (f_bd * f_bd * f_bd) * f_trans;
+    return w_alb * w_sun_c * (f_w_ndl * 0.35 + f_back);
+  }
+}
+
+export component sky_atmo_sun {
+  @budget(mem: 1KB, cache: 128B, call: 256B)
+  fn sky_atmo_sun(in w_rd, in w_sdir, in w_sky_z, in w_sky_h, in w_sun_c, in f_time, in f_stars) -> vec3 {
+    f_up = clamp(w_rd.y, 0.0, 1.0);
+    w_col = mix(w_sky_h, w_sky_z, sqrt(f_up));
+    f_sd = max(dot(w_rd, w_sdir), 0.0);
+    f_sd2 = f_sd * f_sd; f_sd4 = f_sd2 * f_sd2; f_sd16 = f_sd4 * f_sd4 * f_sd4 * f_sd4;
+    w_col = w_col + w_sun_c * (f_sd16 * 0.32 + smoothstep(0.9986, 0.9997, f_sd) * 1.4);
+    f_su = atan2(w_rd.z, w_rd.x) * 38.0 + f_time * 0.05;
+    f_sv = w_rd.y * 74.0;
+    f_sd_star = length(vec2(fract(f_su) - 0.5, fract(f_sv) - 0.5));
+    f_sh = fract(sin(floor(f_su) * 17.3 + floor(f_sv) * 43.1) * 4375.8);
+    f_sm = step(0.88, f_sh) * (1.0 - smoothstep(0.05, 0.18, f_sd_star)) * f_stars * smoothstep(0.06, 0.35, w_rd.y);
+    return w_col + vec3(0.94, 0.97, 1.0) * (f_sm * 1.15);
+  }
+}
+
+export component water_surface_lit {
+  @budget(mem: 1KB, cache: 128B, call: 256B)
+  fn water_surface_lit(in w_p, in w_rd, in w_sdir, in w_sky_z, in w_sky_h, in w_sun_c, in f_depth, in f_time) -> vec3 {
+    f_nx = 0.045 * cos(w_p.x * 1.8 + f_time * 2.4) + 0.025 * sin(w_p.z * 3.1 - f_time * 2.0);
+    f_nz = 0.045 * sin(w_p.z * 1.7 + f_time * 2.1) + 0.025 * cos(w_p.x * 2.9 + f_time * 2.3);
+    w_wn = normalize(vec3(f_nx, 1.0, f_nz));
+    f_f1 = clamp(1.0 - max(-dot(w_rd, w_wn), 0.0), 0.0, 1.0);
+    f_fres = f_f1 * f_f1 * f_f1;
+    w_wat = mix(vec3(0.06, 0.62, 0.66), vec3(0.03, 0.24, 0.42), clamp(f_depth / 2.2, 0.0, 1.0));
+    w_refl = mix(w_sky_h, w_sky_z * 1.05, f_fres);
+    w_half = normalize(w_sdir - w_rd);
+    f_g2 = max(dot(w_wn, w_half), 0.0);
+    f_g4 = f_g2 * f_g2 * f_g2 * f_g2; f_g16 = f_g4 * f_g4 * f_g4 * f_g4;
+    f_glint = f_g16 * f_g16 * f_g4 * 1.3;
+    return mix(w_wat, w_refl, 0.24 + 0.60 * f_fres) + w_sun_c * f_glint;
+  }
+}
+
+export component ao_contact_sphere {
+  @budget(mem: 128B, cache: 32B, call: 192B)
+  fn ao_contact_sphere(in w_p, in w_c, in f_r, in f_soft) -> f64 {
+    f_d = length(vec2(w_p.x - w_c.x, w_p.z - w_c.z)) + max(w_c.y - w_p.y, 0.0) * 0.35;
+    return mix(f_soft, 1.0, smoothstep(f_r * 0.35, f_r * 1.6, f_d));
+  }
+}
+
+export component fog_aerial {
+  @budget(mem: 128B, cache: 32B, call: 192B)
+  fn fog_aerial(in w_col, in w_sky_h, in f_dist, in f_start, in f_range) -> vec3 {
+    return mix(w_col, w_sky_h, clamp((f_dist - f_start) / max(f_range, 1.0), 0.0, 0.80));
+  }
+}
+
+export component tonemap_aces_bayer {
+  @budget(mem: 192B, cache: 32B, call: 192B)
+  fn tonemap_aces_bayer(in w_hdr, in i_gx, in i_gy) -> rgba {
+    w_a = max(w_hdr, vec3(0.0, 0.0, 0.0)) * 1.06;
+    w_m = clamp((w_a * (w_a * 2.51 + vec3(0.03, 0.03, 0.03))) / (w_a * (w_a * 2.43 + vec3(0.59, 0.59, 0.59)) + vec3(0.14, 0.14, 0.14)), vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0));
+    f_d = (bit_bayer4(i_gx, i_gy) - 0.5) * 0.0055;
+    w_o = clamp(w_m + vec3(f_d, f_d, f_d), vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0));
+    return rgba(w_o.x, w_o.y, w_o.z, 1.0);
+  }
+}
+
+export component pbr_clearcoat {
+  @budget(mem: 512B, cache: 64B, call: 256B)
+  fn pbr_clearcoat(in w_n, in w_v, in w_l, in f_coat, in f_rough, in w_lcol) -> vec3 {
+    w_hh = normalize(w_v + w_l);
+    f_ndh = max(dot(w_n, w_hh), 0.0);
+    f_vdh = max(dot(w_v, w_hh), 0.0);
+    f_ndl = max(dot(w_n, w_l), 0.0);
+    f_a = clamp(f_rough * f_rough, 0.002, 1.0);
+    f_a2 = f_a * f_a;
+    f_den = fma(f_ndh * f_ndh, f_a2 - 1.0, 1.0);
+    f_d = f_a2 / max(3.14159265 * f_den * f_den, 1e-5);
+    f_om = 1.0 - f_vdh; f_om2 = f_om * f_om;
+    f_fres = 0.04 + 0.96 * (f_om2 * f_om2 * f_om);
+    return w_lcol * (clamp(f_coat, 0.0, 1.0) * f_d * f_fres * f_ndl * 0.25);
+  }
+}
+
+export component shadow_soft_factor {
+  @budget(mem: 128B, cache: 32B, call: 192B)
+  fn shadow_soft_factor(in f_best, in f_dist, in f_k, in f_step_t) -> f64 {
+    return clamp(min(f_best, f_k * f_dist / max(f_step_t, 1e-4)), 0.0, 1.0);
+  }
+}
+
+export component tone_agx_bayer {
+  @budget(mem: 256B, cache: 32B, call: 192B)
+  fn tone_agx_bayer(in w_hdr, in i_gx, in i_gy) -> rgba {
+    w_x = max(w_hdr, vec3(0.0, 0.0, 0.0));
+    f_mx = max(w_x.x, max(w_x.y, w_x.z));
+    w_desat = mix(w_x, vec3(f_mx, f_mx, f_mx), clamp(f_mx * 0.14, 0.0, 0.42));
+    w_m = clamp((w_desat * (w_desat * 2.25 + vec3(0.05, 0.05, 0.05))) / (w_desat * (w_desat * 2.15 + vec3(0.62, 0.62, 0.62)) + vec3(0.16, 0.16, 0.16)), vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0));
+    f_d = (bit_bayer4(i_gx, i_gy) - 0.5) * 0.0055;
+    w_o = clamp(w_m + vec3(f_d, f_d, f_d), vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0));
+    return rgba(w_o.x, w_o.y, w_o.z, 1.0);
+  }
+}
+
+export component pbr_confocal_dual_light {
+  @budget(mem: 1KB, cache: 128B, call: 256B)
+  fn pbr_confocal_dual_light(in w_p, in w_n, in w_v, in w_f1, in w_f2, in w_alb, in f_rough, in f_metal, in w_c1, in w_c2) -> vec3 {
+    w_nn = normalize(w_n);
+    w_vv = normalize(w_v);
+    w_d1v = w_f1 - w_p;
+    w_d2v = w_f2 - w_p;
+    f_d1 = max(length(w_d1v), 0.18);
+    f_d2 = max(length(w_d2v), 0.18);
+    w_l1 = w_d1v / f_d1;
+    w_l2 = w_d2v / f_d2;
+    f_c2 = max(length(w_f2 - w_f1), 0.25);
+    f_cosh_mu = clamp((f_d1 + f_d2) / f_c2, 1.0, 12.0);
+    f_cos_nu = clamp((f_d1 - f_d2) / f_c2, -1.0, 1.0);
+
+    f_r = clamp(f_rough, 0.05, 1.0);
+    f_a2 = (f_r * f_r) * (f_r * f_r);
+    w_f0 = mix(vec3(0.04, 0.04, 0.04), w_alb, f_metal);
+    w_diff_c = (vec3(1.0, 1.0, 1.0) - w_f0) * (1.0 - f_metal) * w_alb * 0.31830988;
+
+    // Lobe 1 (Focus F1)
+    w_h1 = normalize(w_vv + w_l1);
+    f_ndl1 = max(dot(w_nn, w_l1), 0.0);
+    f_ndh1 = max(dot(w_nn, w_h1), 0.0);
+    f_dn1 = fma(f_ndh1 * f_ndh1, f_a2 - 1.0, 1.0);
+    f_s1 = f_a2 / max(3.14159265 * f_dn1 * f_dn1, 1e-4);
+    f_att1 = 1.0 / (1.0 + 0.42 * f_d1 * f_d1);
+    w_t1 = (w_diff_c + w_f0 * (f_s1 * 0.25)) * w_c1 * (f_ndl1 * f_att1);
+
+    // Lobe 2 (Focus F2)
+    w_h2 = normalize(w_vv + w_l2);
+    f_ndl2 = max(dot(w_nn, w_l2), 0.0);
+    f_ndh2 = max(dot(w_nn, w_h2), 0.0);
+    f_dn2 = fma(f_ndh2 * f_ndh2, f_a2 - 1.0, 1.0);
+    f_s2 = f_a2 / max(3.14159265 * f_dn2 * f_dn2, 1e-4);
+    f_att2 = 1.0 / (1.0 + 0.42 * f_d2 * f_d2);
+    w_t2 = (w_diff_c + w_f0 * (f_s2 * 0.25)) * w_c2 * (f_ndl2 * f_att2);
+
+    // O(1) Analytic Confocal Elliptic/Hyperbolic Caustic Convergence
+    w_bisect = normalize(w_l1 + w_l2);
+    f_caust_align = smoothstep(0.45, 0.98, max(dot(w_nn, w_bisect), 0.0));
+    f_caust_w = (f_caust_align / (f_cosh_mu * f_cosh_mu)) * (0.45 + 0.55 * abs(f_cos_nu));
+    w_caust = (w_c1 * f_att1 + w_c2 * f_att2) * w_alb * (f_caust_w * 0.42);
+    return w_t1 + w_t2 + w_caust;
+  }
+}
+
+export component pbr_hopf_iridescent_brdf {
+  @budget(mem: 512B, cache: 64B, call: 256B)
+  fn pbr_hopf_iridescent_brdf(in w_n, in w_v, in w_l, in f_film_nm, in f_w4) -> vec3 {
+    w_nn = normalize(w_n);
+    w_vv = normalize(w_v);
+    w_ll = normalize(w_l);
+    w_hh = normalize(w_vv + w_ll);
+    f_vdh = clamp(dot(w_vv, w_hh), 0.0, 1.0);
+    f_ndv = max(dot(w_nn, w_vv), 0.0);
+    f_graz = 1.0 - f_vdh;
+
+    // Singularity-free S^3 Hopf chromatic lift from grazing + 4D w coordinate
+    f_ang_a = (f_graz * f_graz * 3.8 + f_w4 * 1.35 + f_film_nm * 0.0085);
+    f_ang_b = (dot(w_nn, w_hh) * 2.1 + f_w4 * 0.9);
+    f_ha = f_ang_a * 0.5;
+    f_ca = cos(f_ha);
+    f_sa = sin(f_ha);
+    f_cb = cos(f_ang_b);
+    f_sb = sin(f_ang_b);
+    f_qx = f_ca * f_cb;
+    f_qy = f_ca * f_sb;
+    f_qz = f_sa * cos(f_ang_b * 1.3);
+    f_qw = f_sa * sin(f_ang_b * 1.3);
+
+    // Exact Hopf projection pi: S^3 -> S^2 spectral carrier (zero atan2 seam)
+    f_hx = 2.0 * (f_qx * f_qz + f_qy * f_qw);
+    f_hy = 2.0 * (f_qy * f_qz - f_qx * f_qw);
+    f_hz = f_qx * f_qx + f_qy * f_qy - f_qz * f_qz - f_qw * f_qw;
+    w_spec = max(vec3(0.55 + 0.45 * f_hx, 0.55 + 0.45 * f_hy, 0.55 + 0.45 * f_hz), vec3(0.0, 0.0, 0.0));
+    f_omv = clamp(1.0 - f_ndv, 0.0, 1.0);
+    f_fres = f_omv * f_omv * f_omv;
+    return w_spec * (0.28 + 0.72 * f_fres);
+  }
+}
+
+export component pbr_hyperfocal_ibl_gi {
+  @budget(mem: 1KB, cache: 64B, call: 256B)
+  fn pbr_hyperfocal_ibl_gi(in w_n, in w_v, in w_alb, in f_rough, in f_metal, in w_sky_z, in w_sky_h, in w_gnd, in f_ao, in f_focus) -> vec3 {
+    w_nn = normalize(w_n);
+    w_vv = normalize(w_v);
+    f_r = clamp(f_rough, 0.04, 1.0);
+    f_foc = max(abs(f_focus), 0.25);
+    f_inv_foc = 1.0 / max(asinh(f_foc), 1e-4);
+
+    // Hyper-focal asinh elevation warp for smoother twilight & horizon indirect GI bounce
+    f_h_warp = 0.5 + 0.5 * (asinh(w_nn.y * f_foc) * f_inv_foc);
+    w_sky_mix = mix(w_sky_h, w_sky_z, clamp(f_h_warp * 0.85, 0.0, 1.0));
+    w_amb = mix(w_gnd, w_sky_mix, smoothstep(-0.25, 0.85, w_nn.y));
+
+    f_f1 = clamp(1.0 - max(dot(w_nn, w_vv), 0.0), 0.0, 1.0);
+    f_f2 = f_f1 * f_f1;
+    f_fres = f_f2 * f_f2;
+    w_f0 = mix(vec3(0.04, 0.04, 0.04), w_alb, f_metal);
+
+    // Kulla-Conty multi-scattering GGX energy compensation factor
+    w_kulla = vec3(1.0, 1.0, 1.0) + w_f0 * (f_r * 0.45);
+    f_ry = reflect(-w_vv, w_nn).y;
+    f_r_warp = 0.5 + 0.5 * (asinh(f_ry * f_foc) * f_inv_foc);
+    w_refl = mix(w_sky_h, w_sky_z, clamp(f_r_warp, 0.0, 1.0));
+    return (w_alb * w_amb * (1.0 - 0.62 * f_metal) + (w_f0 + w_refl * 0.42) * f_fres * (1.05 - 0.68 * f_r)) * w_kulla * f_ao;
+  }
+}
+
+export component ao_hyperfocal_horizon {
+  @budget(mem: 192B, cache: 32B, call: 192B)
+  fn ao_hyperfocal_horizon(in w_p, in w_c, in f_r, in f_focus, in f_soft) -> f64 {
+    f_foc = max(abs(f_focus), 0.15);
+    f_d3 = length(vec2(w_p.x - w_c.x, w_p.z - w_c.z)) + max(w_c.y - w_p.y, 0.0) * 0.40;
+    f_dh = asinh(f_d3 / f_foc) * f_foc;
+    return mix(f_soft, 1.0, smoothstep(f_r * 0.30, f_r * 1.55, f_dh));
+  }
+}
+
+// Multi-Mesh Hyper-Focal Seam-Aware Shading Optimization Suite
+
+export component pbr_curvature_roughness_aa {
+  @budget(mem: 192B, cache: 32B, call: 192B)
+  fn pbr_curvature_roughness_aa(in f_rough, in f_curv, in f_ecc) -> f64 {
+    f_r = clamp(f_rough, 0.04, 1.0);
+    f_a2 = f_r * f_r;
+    f_kv = clamp(abs(f_curv) * (0.14 + 0.04 * clamp(f_ecc, 0.0, 3.0)), 0.0, 0.65);
+    f_var = min(f_a2 + f_kv * f_kv * 0.35, 1.0);
+    return clamp(sqrt(f_var), 0.04, 1.0);
+  }
+}
+
+export component ao_hyperfocal_seam_fillet {
+  @budget(mem: 192B, cache: 32B, call: 192B)
+  fn ao_hyperfocal_seam_fillet(in f_seam_w, in f_curv, in f_focus, in f_base_ao) -> f64 {
+    f_s = clamp(f_seam_w, 0.0, 1.0);
+    f_bell = 4.0 * f_s * (1.0 - f_s);
+    f_foc = max(abs(f_focus), 0.20);
+    f_conc = clamp((asinh(abs(f_curv) / f_foc)) * 0.22, 0.0, 0.28);
+    return clamp(f_base_ao * (1.0 - f_bell * f_conc), 0.35, 1.0);
+  }
+}
+
+export component pbr_hyperfocal_join_shade {
+  @budget(mem: 1KB, cache: 128B, call: 512B)
+  fn pbr_hyperfocal_join_shade(in w_n, in w_v, in w_l, in w_alb_a, in w_alb_b, in f_seam_w, in f_rough, in f_curv, in f_focus, in w_lcol, in w_sky_z, in w_gnd) -> vec3 {
+    f_s = clamp(f_seam_w, 0.0, 1.0);
+    f_s2 = f_s * f_s;
+    f_h5 = (f_s2 * f_s) * (10.0 - 15.0 * f_s + 6.0 * f_s2);
+    f_bell = 4.0 * f_s * (1.0 - f_s);
+    w_alb = mix(w_alb_a, w_alb_b, f_h5);
+    f_r_aa = pbr_curvature_roughness_aa(in f_rough, in f_curv, in 1.35);
+    f_ao = ao_hyperfocal_seam_fillet(in f_s, in f_curv, in f_focus, in 1.0);
+    w_nn = select(dot(w_n, w_n) > 1e-12, normalize(w_n), vec3(0.0, 1.0, 0.0));
+    w_vv = select(dot(w_v, w_v) > 1e-12, normalize(w_v), vec3(0.0, 0.0, 1.0));
+    w_ll = select(dot(w_l, w_l) > 1e-12, normalize(w_l), vec3(0.0, 1.0, 0.0));
+    w_hh = select(dot(w_vv + w_ll, w_vv + w_ll) > 1e-12, normalize(w_vv + w_ll), w_nn);
+    f_ndl = max(dot(w_nn, w_ll), 0.0);
+    f_ndv = max(dot(w_nn, w_vv), 0.001);
+    f_ndh = max(dot(w_nn, w_hh), 0.0);
+    f_vdh = clamp(dot(w_vv, w_hh), 0.0, 1.0);
+    f_a = f_r_aa * f_r_aa;
+    f_a2 = f_a * f_a;
+    f_den = fma(f_ndh * f_ndh, f_a2 - 1.0, 1.0);
+    f_d = f_a2 / max(3.14159265 * f_den * f_den, 1e-5);
+    f_om = 1.0 - f_vdh;
+    f_om2 = f_om * f_om;
+    w_f0 = vec3(0.04, 0.04, 0.04);
+    w_f = w_f0 + (vec3(1.0, 1.0, 1.0) - w_f0) * (f_om2 * f_om2 * f_om);
+    f_k = (f_r_aa + 1.0) * (f_r_aa + 1.0) * 0.125;
+    f_g = (f_ndv / fma(f_ndv, 1.0 - f_k, f_k)) * (f_ndl / fma(f_ndl, 1.0 - f_k, f_k));
+    w_spec = (w_f * (f_d * f_g)) / max(4.0 * f_ndv * f_ndl, 0.001);
+    w_kulla = vec3(1.0, 1.0, 1.0) + w_f0 * (f_r_aa * 0.45);
+    w_direct = ((vec3(1.0, 1.0, 1.0) - w_f) * w_alb * 0.31830988 + w_spec * w_kulla) * w_lcol * f_ndl;
+    f_foc = max(abs(f_focus), 0.20);
+    f_hw = clamp(0.5 + 0.5 * (asinh(w_nn.y * f_foc) / max(asinh(f_foc), 1e-4)), 0.0, 1.0);
+    w_amb = mix(w_gnd, w_sky_z, smoothstep(0.05, 0.92, f_hw));
+    w_sss = w_alb * w_lcol * (f_bell * 0.08 * (0.45 + 0.55 * f_ndl));
+    return (w_direct + w_alb * w_amb * w_kulla + w_sss) * f_ao;
+  }
+}
+
+// Fragment Bevel & Wave-Sheet Shading Optimization
+
+export component pbr_fragment_bevel_shade {
+  @budget(mem: 512B, cache: 64B, call: 512B)
+  fn pbr_fragment_bevel_shade(in w_n, in w_v, in w_l, in w_alb, in w_edge_col, in f_bevel_w, in f_rough, in f_curv, in f_ecc) -> vec3 {
+    w_nn = select(dot(w_n, w_n) > 1e-12, normalize(w_n), vec3(0.0, 1.0, 0.0));
+    w_vv = select(dot(w_v, w_v) > 1e-12, normalize(w_v), vec3(0.0, 0.0, 1.0));
+    w_ll = select(dot(w_l, w_l) > 1e-12, normalize(w_l), vec3(0.0, 1.0, 0.0));
+    f_raa = pbr_curvature_roughness_aa(in f_rough, in f_curv, in f_ecc);
+    f_ndl = max(dot(w_nn, w_ll), 0.0);
+    f_ndv = max(dot(w_nn, w_vv), 0.001);
+    f_bw = clamp(f_bevel_w, 0.0, 1.0);
+    f_fres = pow(clamp(1.0 - f_ndv, 0.0, 1.0), 3.0);
+    w_base = w_alb * (0.24 + 0.76 * f_ndl) * (1.0 - 0.15 * f_raa);
+    return w_base + w_edge_col * (f_fres * f_bw * (0.45 + 0.55 * f_ndl));
+  }
+}
+
+export component pbr_wave_sheet_sheen {
+  @budget(mem: 512B, cache: 64B, call: 256B)
+  fn pbr_wave_sheet_sheen(in w_n, in w_v, in w_l, in w_alb, in f_crest, in f_rough, in f_focus, in f_trans) -> vec3 {
+    w_nn = select(dot(w_n, w_n) > 1e-12, normalize(w_n), vec3(0.0, 1.0, 0.0));
+    w_vv = select(dot(w_v, w_v) > 1e-12, normalize(w_v), vec3(0.0, 0.0, 1.0));
+    w_ll = select(dot(w_l, w_l) > 1e-12, normalize(w_l), vec3(0.0, 1.0, 0.0));
+    w_hh = select(dot(w_vv + w_ll, w_vv + w_ll) > 1e-12, normalize(w_vv + w_ll), w_nn);
+    f_ndl = max(dot(w_nn, w_ll), 0.0);
+    f_ndh = max(dot(w_nn, w_hh), 0.0);
+    f_ndv = max(dot(w_nn, w_vv), 0.001);
+    f_foc = max(abs(f_focus), 0.15);
+    f_graz = asinh((1.0 - f_ndv) * f_foc) / max(asinh(f_foc), 1e-4);
+    f_back = pow(max(dot(w_vv, -w_ll), 0.0), 3.0) * clamp(f_trans, 0.0, 1.0);
+    f_cap = pow(f_ndh, 24.0 / max(clamp(f_rough, 0.08, 1.0), 0.08)) * (0.30 + 0.70 * clamp(f_crest, 0.0, 1.0));
+    return w_alb * (0.28 + 0.68 * f_ndl + f_back * 0.45) + vec3(0.32, 0.36, 0.42) * (f_graz * 0.25 + f_cap * 0.40);
+  }
+}
+
+export component pbr_subdiv_crease_aa {
+  @budget(mem: 256B, cache: 32B, call: 192B)
+  fn pbr_subdiv_crease_aa(in f_rough, in f_curv, in f_subdiv_lvl, in f_crease, in f_ecc) -> f64 {
+    f_r = clamp(f_rough, 0.04, 0.98);
+    f_lvl = clamp(f_subdiv_lvl, 0.0, 4.0);
+    f_cr = clamp(f_crease, 0.0, 1.0);
+    f_filter = 1.0 / (1.0 + f_lvl * 0.42);
+    f_var = abs(f_curv) * (0.14 * f_filter + 0.10 * f_cr) * (1.0 + 0.16 * clamp(f_ecc, 0.0, 3.0));
+    return clamp(sqrt(f_r * f_r + clamp(f_var, 0.0, 0.16)), 0.04, 0.99);
+  }
+}
+
+export component pbr_subdiv_limit_shade {
+  @budget(mem: 1KB, cache: 64B, call: 512B)
+  fn pbr_subdiv_limit_shade(in w_n, in w_v, in w_l, in w_alb, in f_rough, in f_curv, in f_subdiv_lvl, in f_crease, in f_focus, in w_lcol, in w_sky_z, in w_gnd) -> vec3 {
+    w_nn = select(dot(w_n, w_n) > 1e-12, normalize(w_n), vec3(0.0, 1.0, 0.0));
+    w_vv = select(dot(w_v, w_v) > 1e-12, normalize(w_v), vec3(0.0, 0.0, 1.0));
+    w_ll = select(dot(w_l, w_l) > 1e-12, normalize(w_l), vec3(0.0, 1.0, 0.0));
+    w_hh = select(dot(w_vv + w_ll, w_vv + w_ll) > 1e-12, normalize(w_vv + w_ll), w_nn);
+    f_raa = pbr_subdiv_crease_aa(in f_rough, in f_curv, in f_subdiv_lvl, in f_crease, in 0.55);
+    f_ndl = max(dot(w_nn, w_ll), 0.0);
+    f_ndv = max(dot(w_nn, w_vv), 0.001);
+    f_ndh = max(dot(w_nn, w_hh), 0.0);
+    f_vdh = max(dot(w_vv, w_hh), 0.0);
+    f_a = f_raa * f_raa;
+    f_a2 = f_a * f_a;
+    f_den = fma(f_ndh * f_ndh, f_a2 - 1.0, 1.0);
+    f_d = f_a2 / max(3.14159265 * f_den * f_den, 1e-5);
+    f_om = 1.0 - f_vdh;
+    f_om2 = f_om * f_om;
+    w_f0 = vec3(0.04, 0.04, 0.04);
+    w_f = w_f0 + (vec3(1.0, 1.0, 1.0) - w_f0) * (f_om2 * f_om2 * f_om);
+    f_k = (f_raa + 1.0) * (f_raa + 1.0) * 0.125;
+    f_g = (f_ndv / fma(f_ndv, 1.0 - f_k, f_k)) * (f_ndl / fma(f_ndl, 1.0 - f_k, f_k));
+    w_spec = (w_f * (f_d * f_g)) / max(4.0 * f_ndv * f_ndl, 0.001);
+    w_kulla = vec3(1.0, 1.0, 1.0) + w_f0 * (f_raa * 0.45);
+    w_direct = ((vec3(1.0, 1.0, 1.0) - w_f) * w_alb * 0.31830988 + w_spec * w_kulla) * w_lcol * f_ndl;
+    f_foc = max(abs(f_focus), 0.20);
+    f_hw = clamp(0.5 + 0.5 * (asinh(w_nn.y * f_foc) / max(asinh(f_foc), 1e-4)), 0.0, 1.0);
+    w_amb = mix(w_gnd, w_sky_z, smoothstep(0.05, 0.92, f_hw));
+    return w_direct + w_alb * w_amb * w_kulla;
+  }
+}
+
+// --- EcstaticaHF v12.0 Full-View Sky, Distant Alpine Ridges & Hyper-Focal Aerial Perspective ---
+
+export component ecstatica_hf_aerial_fullview {
+  @budget(mem: 512B, cache: 64B, call: 384B)
+  fn ecstatica_hf_aerial_fullview(in w_col, in w_fog, in w_sky_z, in w_sun_c, in w_rd, in w_sdir, in f_dist, in f_hit_y, in f_fog_dens, in f_near, in f_far, in f_focus) -> vec3 {
+    f_d = clamp(f_dist, max(f_near, 0.05), max(f_far, 100.0));
+    f_foc = max(abs(f_focus), 0.25);
+    f_inv_far = 1.0 / max(asinh(f_far * 0.0014 * f_foc), 1e-4);
+    f_dwarped = asinh(f_d * 0.0014 * f_foc) * f_inv_far;
+    f_hscale = exp(-max(f_hit_y, 0.0) * 0.0075);
+    f_mist = clamp((1.0 - exp(-f_d * max(f_fog_dens, 0.0001) * (0.42 + 0.58 * f_hscale))) * 0.72, 0.0, 0.78);
+    f_aer = clamp(f_dwarped * (0.34 + 0.24 * (1.0 - f_hscale)), 0.0, 0.62);
+    f_sa = max(dot(normalize(w_rd), normalize(w_sdir)), 0.0);
+    f_s4 = f_sa * f_sa * f_sa * f_sa;
+    f_shaft = f_s4 * f_s4 * f_s4 * 0.14 * (1.0 - exp(-f_d * 0.008));
+    w_aer = mix(w_fog, w_sky_z, 0.40);
+    return mix(mix(w_col, w_aer, f_aer), w_fog, f_mist) + w_sun_c * f_shaft;
+  }
+}
+
+export component ecstatica_hf_sky_fullview {
+  @budget(mem: 512B, cache: 64B, call: 384B)
+  fn ecstatica_hf_sky_fullview(in w_rd, in w_sdir, in w_sky_z, in w_sky_h, in w_sun_c, in f_time, in f_stars, in f_clouds) -> vec3 {
+    w_r = normalize(w_rd);
+    w_l = normalize(w_sdir);
+    f_up = clamp(w_r.y, 0.0, 1.0);
+    w_col = mix(w_sky_h, w_sky_z, sqrt(f_up));
+    f_sd = max(dot(w_r, w_l), 0.0);
+    f_s2 = f_sd * f_sd; f_s4 = f_s2 * f_s2; f_s16 = f_s4 * f_s4 * f_s4 * f_s4;
+    w_col = w_col + w_sun_c * (f_s16 * 0.34 + smoothstep(0.9986, 0.9997, f_sd) * 1.45);
+    if w_r.y > 0.015 && f_clouds > 0.001 {
+      f_alt = 48.0 / max(w_r.y, 0.08);
+      f_cu = w_r.x * f_alt * 0.012 + f_time * 0.008;
+      f_cv = w_r.z * f_alt * 0.012 + f_time * 0.004;
+      f_c = smoothstep(0.42, 0.82, fbm2(vec2(f_cu, f_cv), 3)) * f_clouds * smoothstep(0.015, 0.22, w_r.y);
+      w_ccol = mix(w_sky_h * 1.08, w_sun_c * 0.88 + vec3(0.45, 0.48, 0.54), 0.35 + 0.45 * f_s2);
+      w_col = mix(w_col, w_ccol, f_c * 0.68);
+    }
+    if f_stars > 0.01 && w_r.y > 0.06 {
+      f_su = atan2(w_r.z, w_r.x) * 38.0 + f_time * 0.04;
+      f_sv = w_r.y * 74.0;
+      f_sh = fract(sin(floor(f_su) * 17.3 + floor(f_sv) * 43.1) * 4375.8);
+      f_sd_star = length(vec2(fract(f_su) - 0.5, fract(f_sv) - 0.5));
+      f_sm = step(0.89, f_sh) * (1.0 - smoothstep(0.05, 0.18, f_sd_star)) * f_stars * smoothstep(0.06, 0.35, w_r.y);
+      w_col = w_col + vec3(0.94, 0.97, 1.0) * (f_sm * 1.10);
+    }
+    return w_col;
+  }
+}
+
+export component ecstatica_hf_distant_ridge {
+  @budget(mem: 512B, cache: 64B, call: 384B)
+  fn ecstatica_hf_distant_ridge(in w_rd, in w_sdir, in w_sky_h, in w_sky_z, in w_sun_c, in f_ridge_h, in f_snow_line) -> vec3 {
+    w_r = normalize(w_rd);
+    w_l = normalize(w_sdir);
+    w_sky = ecstatica_hf_sky_fullview(in w_r, in w_l, in w_sky_z, in w_sky_h, in w_sun_c, in 0.0, in 0.0, in 0.55);
+    if w_r.y > 0.32 { return w_sky; }
+    f_az = atan2(w_r.z, w_r.x);
+    f_ca = cos(f_az);
+    f_sa = sin(f_az);
+    f_r1 = (0.45 * fbm2(vec2(f_ca * 2.8 + 1.4, f_sa * 2.8 - 0.7), 3) + 0.55 * (1.0 - abs(sin(f_az * 3.0 + 0.5)))) * max(f_ridge_h, 0.04);
+    f_r2 = (0.55 * fbm2(vec2(f_ca * 5.6 - 2.1, f_sa * 5.6 + 3.2), 3) + 0.45 * (1.0 - abs(cos(f_az * 5.0 - 1.1)))) * max(f_ridge_h, 0.04) * 0.62;
+    if w_r.y <= f_r2 {
+      f_elev = clamp(w_r.y / max(f_r2, 0.01), 0.0, 1.0);
+      f_snow = smoothstep(f_snow_line * 0.7, f_snow_line, f_elev);
+      w_rock = mix(vec3(0.16, 0.24, 0.19), vec3(0.42, 0.44, 0.48), f_elev);
+      w_alb = mix(w_rock, vec3(0.88, 0.91, 0.96), f_snow * 0.75);
+      f_sun = clamp(0.45 + 0.55 * max(dot(vec3(cos(f_az), 0.35, sin(f_az)), w_l), 0.0), 0.2, 1.0);
+      return mix(w_alb * (w_sun_c * 0.48 * f_sun + w_sky_h * 0.42), w_sky_h, 0.38);
+    }
+    if w_r.y <= f_r1 {
+      f_elev = clamp(w_r.y / max(f_r1, 0.01), 0.0, 1.0);
+      f_snow = smoothstep(f_snow_line * 0.65, f_snow_line, f_elev);
+      w_alb = mix(vec3(0.24, 0.28, 0.34), vec3(0.92, 0.94, 0.98), f_snow * 0.85);
+      f_sun = clamp(0.40 + 0.60 * max(dot(vec3(cos(f_az), 0.30, sin(f_az)), w_l), 0.0), 0.2, 1.0);
+      return mix(w_alb * (w_sun_c * 0.42 * f_sun + w_sky_h * 0.52), mix(w_sky_h, w_sky_z, 0.25), 0.56);
+    }
+    return w_sky;
+  }
+}
+
+// --- EcstaticaHF v13.0 Anisotropic Marschner Hair/Fur, Thermal Blackbody & Wet Sheen ---
+
+export component ecstatica_hf_hair_marschner {
+  @budget(mem: 512B, cache: 64B, call: 384B)
+  fn ecstatica_hf_hair_marschner(in w_n, in w_t, in w_v, in w_l, in w_alb, in f_rough) -> vec3 {
+    w_nn = normalize(w_n);
+    w_tt = normalize(w_t);
+    w_vv = normalize(w_v);
+    w_ll = normalize(w_l);
+    f_sin_tv = dot(w_vv, w_tt);
+    f_sin_tl = dot(w_ll, w_tt);
+    f_r_a = clamp(f_rough, 0.12, 0.92);
+    f_shift = 0.068;
+    f_h1 = (f_sin_tv + f_sin_tl) * 0.5 - f_shift;
+    f_w1 = max(0.08, f_r_a * 0.36);
+    f_lobe_r = exp(-(f_h1 * f_h1) / (f_w1 * f_w1));
+    f_h2 = (f_sin_tv + f_sin_tl) * 0.5 + f_shift * 1.45;
+    f_w2 = max(0.14, f_r_a * 0.62);
+    f_lobe_trt = exp(-(f_h2 * f_h2) / (f_w2 * f_w2));
+    f_ndl = clamp(dot(w_nn, w_ll) * 0.65 + 0.35, 0.05, 1.0);
+    return w_alb * f_ndl + vec3(0.92, 0.88, 0.84) * (f_lobe_r * 0.32 * f_ndl) + w_alb * (f_lobe_trt * 0.42 * f_ndl);
+  }
+}
+
+export component ecstatica_hf_exhaust_blackbody {
+  @budget(mem: 512B, cache: 64B, call: 384B)
+  fn ecstatica_hf_exhaust_blackbody(in f_temp) -> vec3 {
+    f_t = clamp(f_temp, 0.0, 2.4);
+    w_z0 = vec3(0.08, 0.04, 0.06);
+    w_z1 = vec3(1.15, 0.32, 0.06);
+    w_z2 = vec3(1.55, 0.95, 0.28);
+    w_z3 = vec3(0.88, 1.18, 1.65);
+    w_c1 = mix(w_z0, w_z1, smoothstep(0.0, 0.65, f_t));
+    w_c2 = mix(w_c1, w_z2, smoothstep(0.60, 1.45, f_t));
+    return mix(w_c2, w_z3, smoothstep(1.40, 2.35, f_t));
+  }
+}
+
+export component ecstatica_hf_wet_sheen_fresnel {
+  @budget(mem: 512B, cache: 64B, call: 384B)
+  fn ecstatica_hf_wet_sheen_fresnel(in f_ndotv, in f_focus) -> f64 {
+    f_nv = clamp(f_ndotv, 0.0, 1.0);
+    f_foc = max(abs(f_focus), 0.25);
+    f_om = 1.0 - f_nv;
+    f_hw = asinh(f_om * f_om * f_foc) / max(asinh(f_foc), 1e-4);
+    return clamp(0.04 + 0.96 * f_hw * f_hw, 0.04, 1.0);
+  }
+}
+
+export component pbr_hyperfocal_full_shade {
+  @budget(mem: 1KB, cache: 128B, call: 512B)
+  fn pbr_hyperfocal_full_shade(in w_p, in w_n, in w_v, in w_l, in w_f2, in w_alb, in f_rough, in f_metal, in f_sss, in f_aniso, in w_sun_c, in w_fill_c, in w_sky_z, in w_sky_h, in w_gnd, in f_ao, in f_focus) -> vec3 {
+    w_nn = normalize(w_n);
+    w_vv = normalize(w_v);
+    w_ll = normalize(w_l);
+    w_hh = normalize(w_vv + w_ll);
+    f_r = clamp(f_rough, 0.04, 1.0);
+    f_ndl = max(dot(w_nn, w_ll), 0.0);
+    f_ndv = max(dot(w_nn, w_vv), 0.001);
+    f_ndh = max(dot(w_nn, w_hh), 0.0);
+    f_vdh = max(dot(w_vv, w_hh), 0.0);
+
+    // 1. Direct GGX + Kulla-Conty energy compensation
+    f_a2 = (f_r * f_r) * (f_r * f_r);
+    f_den = fma(f_ndh * f_ndh, f_a2 - 1.0, 1.0);
+    f_d = f_a2 / max(3.14159265 * f_den * f_den, 1e-5);
+    w_f0 = mix(vec3(0.04, 0.04, 0.04), w_alb, f_metal);
+    f_om = clamp(1.0 - f_vdh, 0.0, 1.0);
+    f_om5 = (f_om * f_om) * (f_om * f_om) * f_om;
+    w_f = w_f0 + (vec3(1.0, 1.0, 1.0) - w_f0) * f_om5;
+    f_k = (f_r + 1.0) * (f_r + 1.0) * 0.125;
+    f_g = (f_ndv / fma(f_ndv, 1.0 - f_k, f_k)) * (f_ndl / fma(f_ndl, 1.0 - f_k, f_k));
+    w_spec = (w_f * (f_d * f_g)) / max(4.0 * f_ndv * f_ndl, 0.001);
+    w_kc = w_f0 * (f_r * 0.28 * (1.0 - f_ndv * 0.5));
+    w_kd = (vec3(1.0, 1.0, 1.0) - w_f) * (1.0 - f_metal);
+    w_direct = (w_kd * w_alb * 0.31830988 + w_spec + w_kc * 0.12) * w_sun_c * f_ndl;
+
+    // 2. Confocal secondary fill & caustic highlight + SSS wrap + S^3 Hopf rim
+    w_d2 = w_f2 - w_p;
+    f_l2 = max(length(w_d2), 0.25);
+    w_ld2 = w_d2 / f_l2;
+    f_ndl2 = max(dot(w_nn, w_ld2), 0.0);
+    w_conf = w_alb * w_fill_c * (0.24 * f_ndl2 / (1.0 + 0.14 * f_l2 * f_l2));
+    f_w_ndl = max((dot(w_nn, w_ll) + 0.45 * f_sss) / (1.0 + 0.45 * f_sss), 0.0);
+    w_sss_c = mix(w_alb, vec3(0.95, 0.32, 0.22), 0.35) * w_sun_c * (f_w_ndl * f_sss * 0.32);
+
+    // 3. Anisotropic Marschner fiber sheen (21.2x calibrated) + Hyper-Focal asinh IBL GI
+    w_t = abs(w_nn.y) < 0.90 ? normalize(cross(w_nn, vec3(0.0, 1.0, 0.0))) : normalize(cross(w_nn, vec3(1.0, 0.0, 0.0)));
+    f_tdh = dot(w_t, w_hh);
+    f_s_an = pow(max(1.0 - f_tdh * f_tdh, 0.0), 10.0);
+    w_an = (w_alb * 0.55 + vec3(0.92, 0.88, 0.82) * 0.45) * (f_s_an * clamp(f_aniso, 0.0, 1.0) * 0.35);
+
+    f_foc = max(abs(f_focus), 0.25);
+    f_h_warp = clamp(0.5 + 0.5 * (asinh(w_nn.y * f_foc) / max(asinh(f_foc), 1e-4)), 0.0, 1.0);
+    w_amb = mix(w_gnd, mix(w_sky_h, w_sky_z, f_h_warp * 0.85), smoothstep(-0.30, 0.85, w_nn.y));
+    f_fres_v = pow(clamp(1.0 - f_ndv, 0.0, 1.0), 4.0);
+    w_ibl = (w_alb * w_amb * (1.0 - 0.55 * f_metal) + (w_f0 + mix(w_sky_h, w_sky_z, 0.5) * 0.32) * f_fres_v * (1.05 - 0.65 * f_r)) * clamp(f_ao, 0.20, 1.0);
+    return w_direct + w_conf + w_sss_c + w_an + w_ibl;
+  }
+}

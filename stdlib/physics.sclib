@@ -1,0 +1,130 @@
+module "std/physics";
+// stackC v5.0 Fixed-Substep Kinematics, Zero-Clip Colliders, Impulses, Springs & Orbital Gravity
+
+export component substep_count {
+  @budget(mem: 128B, cache: 32B, call: 192B)
+  fn substep_count(in f_dt, in f_max_step, in i_cap) -> i64 {
+    return int(clamp(ceil(f_dt / max(f_max_step, 1e-4)), 1.0, max(float(i_cap), 1.0)));
+  }
+}
+
+export component push_circle_2d {
+  @budget(mem: 256B, cache: 64B, call: 256B)
+  fn push_circle_2d(inout f_x, inout f_z, in f_cx, in f_cz, in f_rmin) -> bool {
+    f_dx = f_x - f_cx;
+    f_dz = f_z - f_cz;
+    f_d2 = f_dx * f_dx + f_dz * f_dz;
+    if f_d2 < f_rmin * f_rmin {
+      f_d = max(sqrt(f_d2), 1e-4);
+      f_x = f_cx + f_dx * (f_rmin / f_d);
+      f_z = f_cz + f_dz * (f_rmin / f_d);
+      return true;
+    }
+    return false;
+  }
+}
+
+export component push_obb_2d {
+  @budget(mem: 384B, cache: 64B, call: 256B)
+  fn push_obb_2d(inout f_x, inout f_z, in f_cx, in f_cz, in f_ca, in f_sa, in f_hx, in f_hz, in f_rad) -> bool {
+    f_dx = f_x - f_cx;
+    f_dz = f_z - f_cz;
+    f_lx = f_dx * f_ca - f_dz * f_sa;
+    f_lz = f_dx * f_sa + f_dz * f_ca;
+    f_px = f_hx + f_rad - abs(f_lx);
+    f_pz = f_hz + f_rad - abs(f_lz);
+    if f_px > 0.0 && f_pz > 0.0 {
+      if f_px < f_pz { f_lx = select(f_lx >= 0.0, f_hx + f_rad, -(f_hx + f_rad)); }
+      else { f_lz = select(f_lz >= 0.0, f_hz + f_rad, -(f_hz + f_rad)); }
+      f_x = f_cx + f_lx * f_ca + f_lz * f_sa;
+      f_z = f_cz - f_lx * f_sa + f_lz * f_ca;
+      return true;
+    }
+    return false;
+  }
+}
+
+export component sphere_elastic_impulse {
+  @budget(mem: 384B, cache: 64B, call: 256B)
+  fn sphere_elastic_impulse(in w_p1, in w_v1, in f_m1, in w_p2, in w_v2, in f_m2, in f_rsum, in f_rest) -> vec3 {
+    w_diff = w_p1 - w_p2;
+    f_dist = length(w_diff);
+    w_n = w_diff / max(f_dist, 1e-6);
+    f_vn = dot(w_v1 - w_v2, w_n);
+    f_inv_mass = (1.0 / max(f_m1, 1e-6)) + (1.0 / max(f_m2, 1e-6));
+    f_hit = step(f_dist, f_rsum) * step(f_vn, 0.0);
+    f_j = -(1.0 + clamp(f_rest, 0.0, 1.0)) * f_vn / max(f_inv_mass, 1e-6);
+    return w_n * (f_j * f_hit);
+  }
+}
+
+export component slope_slide_vel {
+  @budget(mem: 256B, cache: 64B, call: 256B)
+  fn slope_slide_vel(in w_vel, in w_n, in f_max_slope_y, in f_fric) -> vec3 {
+    w_nn = normalize(w_n);
+    f_vn = dot(w_vel, w_nn);
+    w_tangent = w_vel - w_nn * min(f_vn, 0.0);
+    w_grav_slide = vec3(w_nn.x, 0.0, w_nn.z) * select(w_nn.y < f_max_slope_y, (f_max_slope_y - w_nn.y) * 9.81, 0.0);
+    return w_tangent * clamp(1.0 - f_fric, 0.0, 1.0) + w_grav_slide;
+  }
+}
+
+export component spring_damper_1d {
+  @budget(mem: 128B, cache: 32B, call: 192B)
+  fn spring_damper_1d(in f_x, in f_v, in f_target, in f_k, in f_c) -> f64 {
+    return -f_k * (f_x - f_target) - f_c * f_v;
+  }
+}
+
+export component spring_damper_3d {
+  @budget(mem: 256B, cache: 32B, call: 192B)
+  fn spring_damper_3d(in w_p, in w_v, in w_target, in f_k, in f_c) -> vec3 {
+    return (w_target - w_p) * f_k - w_v * f_c;
+  }
+}
+
+export component symplectic_vel {
+  @budget(mem: 192B, cache: 32B, call: 192B)
+  fn symplectic_vel(in w_v, in w_acc, in f_drag, in f_dt) -> vec3 {
+    return (w_v + w_acc * f_dt) * pow(max(1.0 - clamp(f_drag, 0.0, 0.999), 1e-4), f_dt);
+  }
+}
+
+export component symplectic_pos {
+  @budget(mem: 192B, cache: 32B, call: 192B)
+  fn symplectic_pos(in w_p, in w_v, in f_dt) -> vec3 => w_p + w_v * f_dt;
+}
+
+export component gravity_accel {
+  @budget(mem: 192B, cache: 32B, call: 192B)
+  fn gravity_accel(in w_p, in w_center, in f_mu, in f_soft_sq) -> vec3 {
+    w_d = w_center - w_p;
+    f_r2 = dot(w_d, w_d) + max(f_soft_sq, 1e-12);
+    return w_d * (f_mu / (f_r2 * sqrt(f_r2)));
+  }
+}
+
+export component kepler_energy {
+  @budget(mem: 192B, cache: 32B, call: 192B)
+  fn kepler_energy(in w_p, in w_v, in f_mu) -> f64 {
+    return 0.5 * dot(w_v, w_v) - f_mu / max(length(w_p), 1e-9);
+  }
+}
+
+export component vehicle_drift_step {
+  @budget(mem: 256B, cache: 64B, call: 192B)
+  fn vehicle_drift_step(in p_vel, in f_heading, in f_throttle, in f_grip, in f_dt) -> vec2 {
+    p_fwd = vec2(sin(f_heading), cos(f_heading));
+    p_rt = vec2(p_fwd.y, -p_fwd.x);
+    f_vf = dot(p_vel, p_fwd) + f_throttle * f_dt;
+    f_vl = dot(p_vel, p_rt) * max(1.0 - clamp(f_grip, 0.0, 20.0) * f_dt, 0.0);
+    return (p_fwd * f_vf + p_rt * f_vl) * max(1.0 - 0.25 * f_dt, 0.8);
+  }
+}
+
+export component verlet_point_step {
+  @budget(mem: 192B, cache: 32B, call: 192B)
+  fn verlet_point_step(in w_cur, in w_prev, in w_acc, in f_damp, in f_dt) -> vec3 {
+    return w_cur + (w_cur - w_prev) * clamp(f_damp, 0.0, 1.0) + w_acc * (f_dt * f_dt);
+  }
+}

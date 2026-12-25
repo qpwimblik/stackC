@@ -1,0 +1,421 @@
+module "std/engine3d";
+// stackC Standard Library: Optimal SIMD/GPU 3D Engine Primitives, Ray Intersection & Procedural IBL PBR
+
+export component cam_ray {
+  @budget(mem: 1KB, cache: 128B, call: 512B)
+  fn cam_ray(in p_uv, in w_ro, in w_ta, in f_fov_deg) -> vec3 {
+    w_fwd = normalize(w_ta - w_ro);
+    w_up_ref = abs(w_fwd.y) > 0.99 ? vec3(0.0, 0.0, 1.0) : vec3(0.0, 1.0, 0.0);
+    w_right = normalize(cross(w_fwd, w_up_ref));
+    w_up = cross(w_right, w_fwd);
+    f_scale = tan(f_fov_deg * 0.008726646259971648);
+    return normalize(w_fwd + w_right * (p_uv.x * f_scale) + w_up * (p_uv.y * f_scale));
+  }
+}
+
+export component aabb_intersect {
+  @budget(mem: 1KB, cache: 128B, call: 512B)
+  fn aabb_intersect(in w_ro, in w_inv_rd, in w_bmin, in w_bmax) -> vec2 {
+    w_t0 = (w_bmin - w_ro) * w_inv_rd;
+    w_t1 = (w_bmax - w_ro) * w_inv_rd;
+    w_lo = vec3(min(w_t0.x, w_t1.x), min(w_t0.y, w_t1.y), min(w_t0.z, w_t1.z));
+    w_hi = vec3(max(w_t0.x, w_t1.x), max(w_t0.y, w_t1.y), max(w_t0.z, w_t1.z));
+    f_tn = max(max(w_lo.x, w_lo.y), w_lo.z);
+    f_tf = min(min(w_hi.x, w_hi.y), w_hi.z);
+    return vec2(f_tn, f_tf);
+  }
+}
+
+export component sphere_intersect {
+  @budget(mem: 1KB, cache: 128B, call: 512B)
+  fn sphere_intersect(in w_ro, in w_rd, in w_center, in f_radius) -> f64 {
+    w_oc = w_ro - w_center;
+    f_b = dot(w_oc, w_rd);
+    f_c = dot(w_oc, w_oc) - f_radius * f_radius;
+    f_disc = f_b * f_b - f_c;
+    if f_disc < 0.0 { return -1.0; }
+    f_sq = sqrt(f_disc);
+    f_t0 = -f_b - f_sq;
+    if f_t0 > 0.0001 { return f_t0; }
+    f_t1 = -f_b + f_sq;
+    return f_t1 > 0.0001 ? f_t1 : -1.0;
+  }
+}
+
+export component tri_intersect {
+  @budget(mem: 1KB, cache: 128B, call: 512B)
+  fn tri_intersect(in w_ro, in w_rd, in w_v0, in w_v1, in w_v2) -> vec3 {
+    w_e1 = w_v1 - w_v0;
+    w_e2 = w_v2 - w_v0;
+    w_p = cross(w_rd, w_e2);
+    f_det = dot(w_e1, w_p);
+    if abs(f_det) < 0.0000001 { return vec3(-1.0, 0.0, 0.0); }
+    f_inv = 1.0 / f_det;
+    w_tv = w_ro - w_v0;
+    f_u = dot(w_tv, w_p) * f_inv;
+    if f_u < 0.0 || f_u > 1.0 { return vec3(-1.0, 0.0, 0.0); }
+    w_q = cross(w_tv, w_e1);
+    f_v = dot(w_rd, w_q) * f_inv;
+    if f_v < 0.0 || (f_u + f_v) > 1.0 { return vec3(-1.0, 0.0, 0.0); }
+    f_t = dot(w_e2, w_q) * f_inv;
+    return f_t > 0.0001 ? vec3(f_t, f_u, f_v) : vec3(-1.0, 0.0, 0.0);
+  }
+}
+
+export component frustum_cull_sphere {
+  @budget(mem: 1KB, cache: 128B, call: 512B)
+  fn frustum_cull_sphere(in w_p, in f_r, in w_cam, in w_fwd, in f_cos_half, in f_max_d) -> bool {
+    w_d = w_p - w_cam;
+    f_z = dot(w_d, w_fwd);
+    if f_z < -f_r || f_z > (f_max_d + f_r) { return false; }
+    f_dist = length(w_d);
+    if f_dist <= f_r { return true; }
+    return (f_z / f_dist) >= (f_cos_half - f_r / max(f_dist, 0.001));
+  }
+}
+
+export component project_screen {
+  @budget(mem: 1KB, cache: 128B, call: 512B)
+  fn project_screen(in w_p, in w_cam, in w_fwd, in w_right, in w_up, in f_w, in f_h, in f_focal) -> vec3 {
+    w_rel = w_p - w_cam;
+    f_z = dot(w_rel, w_fwd);
+    if f_z <= 0.05 { return vec3(-9999.0, -9999.0, -1.0); }
+    f_inv_z = f_focal / f_z;
+    f_sx = 0.5 * f_w + dot(w_rel, w_right) * f_inv_z;
+    f_sy = 0.5 * f_h - dot(w_rel, w_up) * f_inv_z;
+    return vec3(f_sx, f_sy, f_z);
+  }
+}
+
+export component tri_edge_fn {
+  @budget(mem: 1KB, cache: 128B, call: 512B)
+  fn tri_edge_fn(in p_a, in p_b, in p_c) -> f64 => (p_c.x - p_a.x) * (p_b.y - p_a.y) - (p_c.y - p_a.y) * (p_b.x - p_a.x);
+}
+
+export component pbr_ibl_lit {
+  @budget(mem: 1KB, cache: 128B, call: 512B)
+  fn pbr_ibl_lit(in w_pos, in w_n, in w_view_dir, in w_albedo, in f_rough, in f_metal, in w_sun_dir) -> vec3 {
+    w_nn = normalize(w_n);
+    w_v = normalize(w_view_dir);
+    w_l = normalize(w_sun_dir);
+    w_h = normalize(w_l + w_v);
+    f_ndotl = max(dot(w_nn, w_l), 0.0);
+    f_ndotv = max(dot(w_nn, w_v), 0.001);
+    f_ndoth = max(dot(w_nn, w_h), 0.0);
+    f_vdoth = max(dot(w_v, w_h), 0.0);
+    f_r = clamp(f_rough, 0.04, 1.0);
+    f_a = f_r * f_r;
+    f_a2 = f_a * f_a;
+    f_denom = f_ndoth * f_ndoth * (f_a2 - 1.0) + 1.0;
+    f_d = f_a2 / max(3.14159265 * f_denom * f_denom, 0.0001);
+    w_f0 = mix(vec3(0.04), w_albedo, f_metal);
+    f_om1 = clamp(1.0 - f_vdoth, 0.0, 1.0);
+    f_om2 = f_om1 * f_om1;
+    f_om = f_om2 * f_om2 * f_om1;
+    w_f = w_f0 + (vec3(1.0) - w_f0) * f_om;
+    w_spec = w_f * (f_d / max(4.0 * f_ndotl * f_ndotv + 0.001, 0.001));
+    w_kd = (vec3(1.0) - w_f) * (1.0 - f_metal);
+    w_sky = mix(vec3(0.16, 0.14, 0.12), vec3(0.55, 0.72, 0.92), clamp(w_nn.y * 0.5 + 0.5, 0.0, 1.0));
+    w_direct = (w_kd * w_albedo * 0.31830988 + w_spec) * vec3(2.4, 2.25, 1.95) * f_ndotl;
+    w_ibl = w_albedo * w_sky * (0.38 - 0.18 * f_metal) + w_f0 * w_sky * (0.45 * (1.0 - f_r));
+    return w_direct + w_ibl;
+  }
+}
+
+export component lod_select {
+  @budget(mem: 1KB, cache: 128B, call: 512B)
+  fn lod_select(in f_dist, in f_d0, in f_d1, in f_d2) -> i64 => f_dist < f_d0 ? 0 : (f_dist < f_d1 ? 1 : (f_dist < f_d2 ? 2 : 3));
+}
+
+export component orbit_cam_pos {
+  @budget(mem: 256B, cache: 32B, call: 192B)
+  fn orbit_cam_pos(in w_target, in f_yaw, in f_pitch, in f_dist) -> vec3 {
+    f_p = clamp(f_pitch, -1.45, 1.45);
+    f_cp = cos(f_p);
+    f_sp = sin(f_p);
+    return w_target + vec3(sin(f_yaw) * f_cp * f_dist, f_sp * f_dist, cos(f_yaw) * f_cp * f_dist);
+  }
+}
+
+export component spring_cam_follow {
+  @budget(mem: 256B, cache: 32B, call: 192B)
+  fn spring_cam_follow(in w_cam, in w_target, in f_stiff, in f_dt) -> vec3 {
+    f_k = 1.0 - exp(-max(f_stiff, 0.1) * clamp(f_dt, 0.0, 0.2));
+    return mix(w_cam, w_target, f_k);
+  }
+}
+
+
+// --- Canonical Camera-Relative Physics & Yaw Alignment Helpers ---
+
+export component cam_basis_right {
+  @budget(mem: 192B, cache: 0B, call: 192B)
+  fn cam_basis_right(in w_fwd) -> vec3 {
+    f_l = sqrt(w_fwd.x * w_fwd.x + w_fwd.z * w_fwd.z);
+    if f_l < 1e-6 { return vec3(-1.0, 0.0, 0.0); }
+    w_hf = vec3(w_fwd.x / f_l, 0.0, w_fwd.z / f_l);
+    return normalize(cross(w_hf, vec3(0.0, 1.0, 0.0)));
+  }
+}
+
+export component cam_relative_move_xz {
+  @budget(mem: 256B, cache: 0B, call: 192B)
+  fn cam_relative_move_xz(in w_cam_fwd, in f_in_right, in f_in_fwd) -> vec2 {
+    f_l = sqrt(w_cam_fwd.x * w_cam_fwd.x + w_cam_fwd.z * w_cam_fwd.z);
+    w_f = f_l < 1e-6 ? vec3(0.0, 0.0, 1.0) : vec3(w_cam_fwd.x / f_l, 0.0, w_cam_fwd.z / f_l);
+    w_r = vec3(-w_f.z, 0.0, w_f.x);
+    f_mx = w_f.x * f_in_fwd + w_r.x * f_in_right;
+    f_mz = w_f.z * f_in_fwd + w_r.z * f_in_right;
+    f_ml = sqrt(f_mx * f_mx + f_mz * f_mz);
+    return f_ml > 1e-6 ? vec2(f_mx / f_ml, f_mz / f_ml) : vec2(0.0, 0.0);
+  }
+}
+
+export component world_to_local_yaw {
+  @budget(mem: 128B, cache: 0B, call: 192B)
+  fn world_to_local_yaw(in w_rel, in f_yaw) -> vec3 {
+    f_c = cos(f_yaw);
+    f_s = sin(f_yaw);
+    return vec3(w_rel.x * f_c - w_rel.z * f_s, w_rel.y, w_rel.x * f_s + w_rel.z * f_c);
+  }
+}
+
+export component local_to_world_yaw {
+  @budget(mem: 128B, cache: 0B, call: 192B)
+  fn local_to_world_yaw(in w_loc, in f_yaw) -> vec3 {
+    f_c = cos(f_yaw);
+    f_s = sin(f_yaw);
+    return vec3(w_loc.x * f_c + w_loc.z * f_s, w_loc.y, -w_loc.x * f_s + w_loc.z * f_c);
+  }
+}
+
+export component steer_yaw_step {
+  @budget(mem: 128B, cache: 0B, call: 128B)
+  fn steer_yaw_step(in f_yaw, in f_steer_right, in f_turn_rate, in f_dt) -> f64 => f_yaw - f_steer_right * f_turn_rate * f_dt;
+}
+
+// --- EcstaticaHF v12.0 Total Full-View (0.05u..4800u) + AltBT SWAR Primitives ---
+
+export component ecstatica_hf_ellipsoid_hit {
+  @budget(mem: 512B, cache: 64B, call: 256B)
+  fn ecstatica_hf_ellipsoid_hit(in w_ro, in w_rd, in w_center, in w_radii) -> f64 {
+    w_inv_r = vec3(1.0 / max(w_radii.x, 0.01), 1.0 / max(w_radii.y, 0.01), 1.0 / max(w_radii.z, 0.01));
+    w_o = (w_ro - w_center) * w_inv_r;
+    w_d = w_rd * w_inv_r;
+    f_a = max(dot(w_d, w_d), 1e-8);
+    f_b = dot(w_o, w_d);
+    f_c = dot(w_o, w_o) - 1.0;
+    f_disc = f_b * f_b - f_a * f_c;
+    if f_disc < 0.0 { return -1.0; }
+    f_sq = sqrt(f_disc);
+    f_t0 = (-f_b - f_sq) / f_a;
+    if f_t0 >= 0.05 { return f_t0; }
+    f_t1 = (-f_b + f_sq) / f_a;
+    return f_t1 >= 0.05 ? f_t1 : -1.0;
+  }
+}
+
+export component ecstatica_hf_fullview_cascade {
+  @budget(mem: 512B, cache: 64B, call: 256B)
+  fn ecstatica_hf_fullview_cascade(in f_dist, in f_near, in f_far, in f_ecc, in f_focus) -> vec3 {
+    f_d = max(f_dist, max(f_near, 0.01));
+    f_foc = max(abs(f_focus), 0.25);
+    f_fk = 0.24 * f_foc;
+    f_f2 = f_foc * 2.1;
+    f_mnorm = asinh(max(f_d - f_near, 0.0) * f_fk) / max(asinh(max(14.0 - f_near, 1.0) * f_fk), 1e-4);
+    f_m1 = clamp(1.0 - f_mnorm, 0.0, 1.0);
+    f_macro_w = f_m1 * f_m1;
+    f_fspan = max(f_far - 240.0, 100.0);
+    f_fu = clamp(max(f_d - 240.0, 0.0) / f_fspan, 0.0, 1.0);
+    f_fclar = (asinh(f_fu * f_f2) / max(asinh(f_f2), 1e-4)) * (0.86 + 0.056 * clamp(f_ecc, 0.0, 2.5));
+    f_tier = f_d < 14.0 ? -1.0 : (f_d >= 260.0 ? 1.0 : 0.0);
+    return vec3(f_macro_w, clamp(f_fclar, 0.0, 1.0), f_tier);
+  }
+}
+
+export component ecstatica_hf_macro_relief {
+  @budget(mem: 512B, cache: 64B, call: 256B)
+  fn ecstatica_hf_macro_relief(in w_p, in f_dist, in f_near) -> f64 {
+    if f_dist >= 14.0 { return 0.0; }
+    f_att = 1.0 - clamp(max(f_dist - f_near, 0.0) / max(14.0 - f_near, 1.0), 0.0, 1.0);
+    f_s1 = sin(w_p.x * 14.5 + w_p.z * 11.2) * cos(w_p.y * 13.7 - w_p.z * 9.4);
+    f_s2 = sin(w_p.x * 29.0 - w_p.y * 23.0 + w_p.z * 26.0) * 0.45;
+    return (f_s1 + f_s2) * 0.55 * (f_att * f_att);
+  }
+}
+
+export component ecstatica_hf_tile_key {
+  @budget(mem: 256B, cache: 32B, call: 256B)
+  fn ecstatica_hf_tile_key(in i_tx, in i_ty, in i_tier) -> i64 {
+    i_m = altbt_morton23_enc(i_tx, i_ty, i_tier);
+    return altbt_swar_gray_enc(i_m);
+  }
+}
+
+export component ecstatica_hf_cull_bal32 {
+  @budget(mem: 128B, cache: 0B, call: 192B)
+  fn ecstatica_hf_cull_bal32(in i_mask_a, in i_mask_b) -> i64 => altbt_bal32_and(i_mask_a, i_mask_b);
+}
+
+// --- EcstaticaHF v13.0 Full Hyper-Focal Animation, Ballistic, Rot3, View-LOD & PBR Kernels ---
+
+export component ecstatica_hf_anim_focus_ease {
+  @budget(mem: 512B, cache: 64B, call: 384B)
+  fn ecstatica_hf_anim_focus_ease(in f_u, in f_focus) -> f64 {
+    f_t = clamp(f_u, 0.0, 1.0);
+    f_foc = max(abs(f_focus), 0.15);
+    f_x = f_t * 2.0 - 1.0;
+    f_w = 0.5 + 0.5 * (asinh(f_x * f_foc) / max(asinh(f_foc), 1e-4));
+    return f_w * f_w * (3.0 - 2.0 * f_w);
+  }
+}
+
+export component ecstatica_hf_cantilever_sway {
+  @budget(mem: 512B, cache: 64B, call: 384B)
+  fn ecstatica_hf_cantilever_sway(in f_h_frac, in f_phase, in f_amp, in f_focus) -> f64 {
+    f_h = clamp(f_h_frac, 0.0, 1.0);
+    f_foc = max(abs(f_focus), 0.15);
+    f_hw = asinh(f_h * f_h * f_foc) / max(asinh(f_foc), 1e-4);
+    return f_amp * f_hw * sin(f_phase);
+  }
+}
+
+export component ecstatica_hf_impulse_falloff {
+  @budget(mem: 512B, cache: 64B, call: 384B)
+  fn ecstatica_hf_impulse_falloff(in f_dist, in f_radius, in f_focus) -> f64 {
+    f_r = max(f_radius, 0.01);
+    f_foc = max(abs(f_focus), 0.15);
+    f_u = clamp(max(f_dist, 0.0) / f_r, 0.0, 1.0);
+    f_w = 1.0 - asinh(f_u * f_foc) / max(asinh(f_foc), 1e-4);
+    f_c = clamp(f_w, 0.0, 1.0);
+    return f_c * f_c * (3.0 - 2.0 * f_c);
+  }
+}
+
+export component ecstatica_hf_ballistic_drag_pos {
+  @budget(mem: 512B, cache: 64B, call: 384B)
+  fn ecstatica_hf_ballistic_drag_pos(in w_v0, in f_t, in f_drag, in f_grav, in f_focus) -> vec3 {
+    f_ts = max(f_t, 0.0);
+    f_k = max(f_drag, 0.05);
+    f_foc = max(abs(f_focus), 0.25);
+    f_dk = f_k * f_ts;
+    f_damp = (1.0 - 1.0 / (1.0 + f_dk + 0.5 * f_dk * f_dk)) / f_k;
+    f_drop = 0.5 * f_grav * f_ts * f_ts * (asinh(f_ts * f_foc + 1.0) / max(asinh(f_foc + 1.0), 1e-4));
+    return vec3(w_v0.x * f_damp, w_v0.y * f_damp - f_drop, w_v0.z * f_damp);
+  }
+}
+
+export component ecstatica_hf_rot3_apply {
+  @budget(mem: 512B, cache: 64B, call: 384B)
+  fn ecstatica_hf_rot3_apply(in w_p, in f_yaw, in f_pitch, in f_roll) -> vec3 {
+    f_cy = cos(f_yaw); f_sy = sin(f_yaw);
+    f_cp = cos(f_pitch); f_sp = sin(f_pitch);
+    f_cr = cos(f_roll); f_sr = sin(f_roll);
+    f_x1 = w_p.x * f_cy + w_p.z * f_sy;
+    f_z1 = -w_p.x * f_sy + w_p.z * f_cy;
+    f_y2 = w_p.y * f_cp - f_z1 * f_sp;
+    f_z2 = w_p.y * f_sp + f_z1 * f_cp;
+    return vec3(f_x1 * f_cr - f_y2 * f_sr, f_x1 * f_sr + f_y2 * f_cr, f_z2);
+  }
+}
+
+export component ecstatica_hf_view_lod {
+  @budget(mem: 512B, cache: 64B, call: 384B)
+  fn ecstatica_hf_view_lod(in f_dist, in f_ecc, in f_focus) -> f64 {
+    f_d = max(f_dist, 0.05);
+    f_foc = max(abs(f_focus), 0.25);
+    return clamp((asinh(f_d * 0.018 * f_foc) / max(asinh(4800.0 * 0.018 * f_foc), 1e-4)) * (0.90 + 0.04 * clamp(f_ecc, 0.0, 2.5)), 0.0, 1.0);
+  }
+}
+
+export component ecstatica_hf_pbr_fullview {
+  @budget(mem: 1KB, cache: 64B, call: 512B)
+  fn ecstatica_hf_pbr_fullview(in w_pos, in w_n, in w_view_dir, in w_alb, in f_rough, in f_metal, in w_sun_dir, in f_dist, in f_focus) -> vec3 {
+    w_nn = normalize(w_n);
+    w_vv = normalize(w_view_dir);
+    w_ll = normalize(w_sun_dir);
+    w_hh = normalize(w_ll + w_vv);
+    f_ndl = max(dot(w_nn, w_ll), 0.0);
+    f_ndv = max(dot(w_nn, w_vv), 0.001);
+    f_ndh = max(dot(w_nn, w_hh), 0.0);
+    f_vdh = clamp(dot(w_vv, w_hh), 0.0, 1.0);
+    f_r = clamp(f_rough, 0.04, 1.0);
+    f_a = f_r * f_r;
+    f_a2 = f_a * f_a;
+    f_den = fma(f_ndh * f_ndh, f_a2 - 1.0, 1.0);
+    f_d = f_a2 / max(3.14159265 * f_den * f_den, 1e-5);
+    f_om = 1.0 - f_vdh;
+    f_om2 = f_om * f_om;
+    w_f0 = mix(vec3(0.04, 0.04, 0.04), w_alb, clamp(f_metal, 0.0, 1.0));
+    w_f = w_f0 + (vec3(1.0, 1.0, 1.0) - w_f0) * (f_om2 * f_om2 * f_om);
+    f_k = (f_r + 1.0) * (f_r + 1.0) * 0.125;
+    f_g = (f_ndv / fma(f_ndv, 1.0 - f_k, f_k)) * (f_ndl / fma(f_ndl, 1.0 - f_k, f_k));
+    w_kulla = vec3(1.0, 1.0, 1.0) + w_f0 * (f_r * 0.45);
+    w_spec = (w_f * (f_d * f_g)) / max(4.0 * f_ndv * f_ndl, 0.001) * w_kulla;
+    w_kd = (vec3(1.0, 1.0, 1.0) - w_f) * (1.0 - clamp(f_metal, 0.0, 1.0));
+    f_foc = max(abs(f_focus), 0.25);
+    f_hw = clamp(0.5 + 0.5 * (asinh(w_nn.y * f_foc) / max(asinh(f_foc), 1e-4)), 0.0, 1.0);
+    w_sky = mix(vec3(0.14, 0.13, 0.12), vec3(0.54, 0.72, 0.94), f_hw);
+    v_fv = ecstatica_hf_fullview_cascade(in f_dist, in 0.05, in 4800.0, in 0.55, in f_foc);
+    f_rel = sin(w_pos.x * 11.3 + w_pos.z * 9.7) * cos(w_pos.y * 10.1) * v_fv.x * 0.08;
+    w_base_alb = clamp(w_alb * (1.0 + f_rel), vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0));
+    w_lit = (w_kd * w_base_alb * 0.31830988 + w_spec) * vec3(2.45, 2.28, 1.98) * f_ndl + w_base_alb * w_sky * (0.38 - 0.16 * clamp(f_metal, 0.0, 1.0)) + w_f0 * w_sky * (0.44 * (1.0 - f_r));
+    return mix(w_lit, vec3(0.58, 0.72, 0.90), v_fv.y * 0.26);
+  }
+}
+
+export component ecstatica_hf_zbuf_encode {
+  @budget(mem: 256B, cache: 32B, call: 192B)
+  fn ecstatica_hf_zbuf_encode(in f_t, in f_near, in f_far, in f_focus) -> f64 {
+    f_n = max(f_near, 0.0001);
+    f_f = max(f_far, f_n + 1.0);
+    f_foc = max(abs(f_focus), 0.25);
+    f_s = 0.04 * f_foc;
+    f_d = clamp(f_t, f_n, f_f) - f_n;
+    f_span = f_f - f_n;
+    f_den = max(asinh(f_span * f_s), 1e-6);
+    return clamp(asinh(f_d * f_s) / f_den, 0.0, 1.0);
+  }
+}
+
+export component ecstatica_hf_zbuf_test {
+  @budget(mem: 128B, cache: 0B, call: 128B)
+  fn ecstatica_hf_zbuf_test(in f_cand_z, in f_cur_z) -> f64 {
+    return (f_cand_z >= 0.0 && f_cand_z <= 1.0 && f_cand_z < f_cur_z) ? 1.0 : 0.0;
+  }
+}
+
+export component ecstatica_hf_zbuf_smin {
+  @budget(mem: 256B, cache: 32B, call: 192B)
+  fn ecstatica_hf_zbuf_smin(in f_za, in f_zb, in f_k, in f_ecc, in f_focus) -> f64 {
+    f_foc = max(abs(f_focus), 0.25);
+    f_ee = clamp(f_ecc, 0.0, 2.5);
+    f_scale = 1.0 + 0.14 * f_ee * (asinh(f_foc * 0.6) / max(asinh(f_foc), 1e-4));
+    f_hk = max(f_k * f_scale, 1e-4);
+    f_h = clamp(0.5 + 0.5 * (f_zb - f_za) / f_hk, 0.0, 1.0);
+    return f_zb + (f_za - f_zb) * f_h - f_hk * f_h * (1.0 - f_h);
+  }
+}
+
+export component ecstatica_hf_zbuf_coc {
+  @budget(mem: 256B, cache: 32B, call: 192B)
+  fn ecstatica_hf_zbuf_coc(in f_dist, in f_focal_dist, in f_fstop, in f_dof_strength) -> f64 {
+    f_z = max(f_dist, 0.05);
+    f_flen = 0.042;
+    f_cscale = (f_flen * f_flen) / (max(f_fstop, 0.5) * 0.036 * max(f_focal_dist - f_flen, 0.1));
+    f_coc = ((f_z - f_focal_dist) / f_z) * f_cscale;
+    return clamp(f_coc * 95.0 * f_dof_strength, -1.0, 1.0);
+  }
+}
+
+export component ecstatica_hf_confocal_caustic {
+  @budget(mem: 256B, cache: 32B, call: 192B)
+  fn ecstatica_hf_confocal_caustic(in f_ndv, in w_pos, in f_ecc, in f_focus) -> vec3 {
+    f_om = clamp(1.0 - f_ndv, 0.0, 1.0);
+    f_foc = max(abs(f_focus), 0.25);
+    f_ee = clamp(f_ecc, 0.0, 2.5);
+    f_ph = f_om * 4.2 + w_pos.y * 0.85 + 0.35 * asinh(f_foc * (1.0 + 0.25 * f_ee));
+    v_tint = vec3(0.55 + 0.45 * cos(f_ph), 0.55 + 0.45 * cos(f_ph + 2.094), 0.55 + 0.45 * cos(f_ph + 4.188));
+    return v_tint * (f_om * f_om * f_om * f_om * 0.09);
+  }
+}

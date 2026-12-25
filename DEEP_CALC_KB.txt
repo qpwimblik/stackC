@@ -1,0 +1,27 @@
+DCKB1|cycle=140080|ts=1798236611|status=OK|elapsed_ms=111272.1|ws_fp=files=206_bytes=16643465_mt=1798233129|deep_sha=f1ee8f6c43e563d62bcf52614ee7a04daa02d769dcae08830b556bf9cc337960|runs_sha=ac7b1ef5a993094ef7b7e362bdbb562f06cbcf1ebe56fa132de9b12c46aa6596
+HW|cpus=12|PE=8+4|simd=avx2+fma+bmi2+f16c+avxvnni+gfni+sse4.2|gpu=RTX(CUDA_ACTIVE)|power=AC|batt_pct=100|busy_pct=47.2|idle_s=0|turbo=false|ram_pct=53|ram_avail_mb=7483|target_threads=4|duty=45%|tier=AC_ACTIVE
+FIBER|pts=80|min=9.84x@(1.45,2.20)|mean=12.04x|max=20.22x@(0.70,2.20)
+HYPERFOCAL|pts=120|best_gain=4.54x@(2.29,0.65)|best_ratio=3.56x|max_rt_err=8.69e-5|bridge_dims=7/7
+HF_CONIC|runs=113783|evals=2730616|best=106.29|e=2.296(HYPERBOLIC)|cull=51.9%|err=0.0000|tile=13.4us|1018B
+MSOP|overall_health=98|subsystems=8|scan_ms=1179.4|plan_items=0
+ENGINE|res=640x360|1T=27.7ms|4T=9.0ms|speedup=3.07x|s_eff=0.101|max_tile=0.12ms|models_avg=16.3ms
+SAE|sae=25/25|sai=25/25|avg_ratio=1.86|rans=25/25|dup_grp=0|dup_reclaim=0B|stored=10292329B
+SOLVER|ok=true|d2c=k4+k5|sat=rand150+xor120|altbt64=ok|poly_sides=16/16
+ECCENTRICITY|entries=693|creations=415|notes=90|mean_ecc=35.40|phil_align=97.8|trend=steady
+CAMPAIGN|day=1/4|stage=2/12(d1_monolith_cohesion_decomp)|units=2858/28800|pct=9.92%|rem_h=86.5h|disc=2064|best=file=src/hf_particulate.rs;loc=2084;fns=36;seam=pub fn tspline_basis_pou_f32@8|gen=12|roll=3d
+OPTMISSIONS|missions=8/9|pruned=0|units=76612/135000|pct=56.75%|rem_d=9.1d|good_total=72|gen=4|roll=3w
+BUGHUNT|open=3(C=0/H=0/M=3/L=0)|fixed=17|files=422|scans=23399|top=bug_rust_unsafe__0a654b99(crates/stackc-hyperwin/src/hyper_conv_face_sr.rs:187)
+ARCH|health=100/100|open=0(P0=0/P1=0/P2=0)|upgraded=30|monoliths=0|dups=0|cycles=0|files=320|top=none
+BRAINS|brains=8x16.0MiB(129.1MiB)|cycles=132690|infer_o1=162.3us|train=13677sps|work_play=96+64|evolved=350821|gens=350821|elo=2006.4|conv_loss=1.355|now=[brain_optimization,brain_bug_hunter]
+COWORKERS32|cw=2+2x32MiB(128.0MiB)|cycles=123360|regime=ENGINE_SIMD|drift=0.246|plast=1.79|glicko=2378.3|gens=196131|infer_o1=145.7us|train=14409sps|trit=0x02220048|evolved=2
+NEURAL_PIPE|file=DEEP_CALC_NEURAL_PIPE_QUEUE.txt|tasks=37|admit=2|hold=24|defer=11|promoted=2|updates=514|top=[alpha_brain_coordinator=0.62(ADMIT),alpha_brain_eccentricity=0.53(ADMIT),breq_brains_933c2e=0.57(HOLD)]
+LOG_PRUNE|log_prune(dry=false,pruned=5/12,before=159.7KB,after=146.8KB,reclaimed=13.0KB,dropped=28,bursts=0)
+ROLLING_WORK|rev=1|gen=3|enabled=20/20|custom=0|rolls=2|cycles=129740|rem_h=43.4
+ALPHA_EVOLVE|week=1969|rolls=1968|load=102/560(18.2%)|rem_h=158.0|ai=ONLINE|models=rwkv7:3b-bt6+inkling-2-mini:iq1|rwkv=rwkv7:3b-bt6|rwkv_n=16|gfx_phys_best=97.58|proposals=145|gains=69|sc_runs=112695|sc_pruned=346816|pipe_q=33|active=4/6|d_skips=2065|d_wakes=13832
+SOTA_RESEARCH|day=2026-12-25|net=UNIFIED_2MB/s(q=3)|topic=hyperfocal_foveal_vision_alphaevolve|papers=6|runs=5697|online=5463|status=OK_ONLINE|bytes=9804
+CODEBASE_GUIDE|week=1969|rs_files=318|loc=331437|bytes=31585|utc=2026-12-25 21:29 UTC
+LM4_256M|lm=4main+4train(256.0MiB/ea=2048MiB)|steps=3034158|merges=29327/436936|recent_acc=0%|coding=99620|val=0.8541|anc=0.8681|o1_us=60.70|recov=1|harness(gen=10825|prom=10824/108908|fit=100.00|alpha=0.62|sparsity=0.30|pcalls=10|prompt_only=true)|vault=153.78MB/4096MB|shards=1512|added=5|evict=5|net=ON|net_kb=0|qwen_dir=7772|rwkv_syn=8580|takeover=NOT_READY(5/7,90%,s=0/3,tr=600,solo=false,blk=G6:val=0.882;racc=1%(113);cs=55628)
+CHECKPOINT|cycle=140080|phase=17/17|state=CLEAN|recoveries=211|note=resumed_cycle_138693_from_phase_16_primary
+WORK_BREW|mode=BREWING|focus=auto|brewed_since_prompt=108466(+108422g)|total_brew=108466|yields=3376|lease_rem=0s|build=none|last=c140080:arch=health=100/100;open=0(P0=0/P;ae=week=1969;rolls=1968;load=102/560(18
+PROOF|passed=12|total=12|score=100.0|cert=7340787bad02641e|ts=1798137554|ws_fp=files=206_bytes=16627066_mt=1798132383
+FOUNDRY_MEM|elites=16/16|eg_rules=72|eg_save=41.0%|mem_ep=48|mem_lem=32|mem_ng=7|mem_sat=true

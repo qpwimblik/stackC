@@ -1,0 +1,19 @@
+[package]
+name = "stackc-hyperwin"
+version = "1.0.0"
+edition = "2021"
+
+[lib]
+name = "stackc_hyperwin"
+path = "src/lib.rs"
+
+[dependencies]
+stackc = { path = "../.." }
+
+[[bin]]
+name = "hyperwin_governor"
+path = "src/bin/hyperwin_governor.rs"
+
+[[bin]]
+name = "hyper_converter"
+path = "src/bin/hyper_converter.rs"

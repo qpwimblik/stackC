@@ -1,0 +1,240 @@
+module "std/science";
+// stackC v5.0 High-Precision RK4 Solvers, PDE Kernels, Regression, Statistics & Planck Blackbody
+
+export component rk4_kepler_step {
+  @budget(mem: 512B, cache: 128B, call: 384B)
+  fn rk4_kepler_step(in w_p, in w_v, in f_mu, in f_dt, out w_p_out, out w_v_out) -> void {
+    f_r1 = dot(w_p, w_p);
+    w_a1 = w_p * (-f_mu / max(f_r1 * sqrt(f_r1), 1e-12));
+    w_p2 = w_p + w_v * (0.5 * f_dt);
+    w_v2 = w_v + w_a1 * (0.5 * f_dt);
+    f_r2 = dot(w_p2, w_p2);
+    w_a2 = w_p2 * (-f_mu / max(f_r2 * sqrt(f_r2), 1e-12));
+    w_p3 = w_p + w_v2 * (0.5 * f_dt);
+    w_v3 = w_v + w_a2 * (0.5 * f_dt);
+    f_r3 = dot(w_p3, w_p3);
+    w_a3 = w_p3 * (-f_mu / max(f_r3 * sqrt(f_r3), 1e-12));
+    w_p4 = w_p + w_v3 * f_dt;
+    w_v4 = w_v + w_a3 * f_dt;
+    f_r4 = dot(w_p4, w_p4);
+    w_a4 = w_p4 * (-f_mu / max(f_r4 * sqrt(f_r4), 1e-12));
+    w_p_out = w_p + (w_v + w_v2 * 2.0 + w_v3 * 2.0 + w_v4) * (f_dt / 6.0);
+    w_v_out = w_v + (w_a1 + w_a2 * 2.0 + w_a3 * 2.0 + w_a4) * (f_dt / 6.0);
+  }
+}
+
+export component rk4_harmonic_step {
+  @budget(mem: 256B, cache: 64B, call: 256B)
+  fn rk4_harmonic_step(in p_xv, in f_omega2, in f_damp, in f_drive, in f_dt) -> vec2 {
+    p_k1 = vec2(p_xv.y, f_drive - f_omega2 * p_xv.x - f_damp * p_xv.y);
+    p_a = p_xv + p_k1 * (0.5 * f_dt);
+    p_k2 = vec2(p_a.y, f_drive - f_omega2 * p_a.x - f_damp * p_a.y);
+    p_b = p_xv + p_k2 * (0.5 * f_dt);
+    p_k3 = vec2(p_b.y, f_drive - f_omega2 * p_b.x - f_damp * p_b.y);
+    p_c = p_xv + p_k3 * f_dt;
+    p_k4 = vec2(p_c.y, f_drive - f_omega2 * p_c.x - f_damp * p_c.y);
+    return p_xv + (p_k1 + p_k2 * 2.0 + p_k3 * 2.0 + p_k4) * (f_dt / 6.0);
+  }
+}
+
+export component rk4_lotka_step {
+  @budget(mem: 256B, cache: 64B, call: 256B)
+  fn rk4_lotka_step(in p_xy, in f_a, in f_b, in f_c, in f_d, in f_dt) -> vec2 {
+    p_k1 = vec2(f_a * p_xy.x - f_b * p_xy.x * p_xy.y, f_d * p_xy.x * p_xy.y - f_c * p_xy.y);
+    p_q2 = p_xy + p_k1 * (0.5 * f_dt);
+    p_k2 = vec2(f_a * p_q2.x - f_b * p_q2.x * p_q2.y, f_d * p_q2.x * p_q2.y - f_c * p_q2.y);
+    p_q3 = p_xy + p_k2 * (0.5 * f_dt);
+    p_k3 = vec2(f_a * p_q3.x - f_b * p_q3.x * p_q3.y, f_d * p_q3.x * p_q3.y - f_c * p_q3.y);
+    p_q4 = p_xy + p_k3 * f_dt;
+    p_k4 = vec2(f_a * p_q4.x - f_b * p_q4.x * p_q4.y, f_d * p_q4.x * p_q4.y - f_c * p_q4.y);
+    return max(p_xy + (p_k1 + p_k2 * 2.0 + p_k3 * 2.0 + p_k4) * (f_dt / 6.0), vec2(0.0, 0.0));
+  }
+}
+
+export component rk4_sir_step {
+  @budget(mem: 256B, cache: 64B, call: 256B)
+  fn rk4_sir_step(in w_sir, in f_beta, in f_gamma, in f_dt) -> vec3 {
+    w_k1 = vec3(-f_beta * w_sir.x * w_sir.y, f_beta * w_sir.x * w_sir.y - f_gamma * w_sir.y, f_gamma * w_sir.y);
+    w_q2 = w_sir + w_k1 * (0.5 * f_dt);
+    w_k2 = vec3(-f_beta * w_q2.x * w_q2.y, f_beta * w_q2.x * w_q2.y - f_gamma * w_q2.y, f_gamma * w_q2.y);
+    w_q3 = w_sir + w_k2 * (0.5 * f_dt);
+    w_k3 = vec3(-f_beta * w_q3.x * w_q3.y, f_beta * w_q3.x * w_q3.y - f_gamma * w_q3.y, f_gamma * w_q3.y);
+    w_q4 = w_sir + w_k3 * f_dt;
+    w_k4 = vec3(-f_beta * w_q4.x * w_q4.y, f_beta * w_q4.x * w_q4.y - f_gamma * w_q4.y, f_gamma * w_q4.y);
+    return max(w_sir + (w_k1 + w_k2 * 2.0 + w_k3 * 2.0 + w_k4) * (f_dt / 6.0), vec3(0.0, 0.0, 0.0));
+  }
+}
+
+export component wave_step_1d {
+  @budget(mem: 1024B, cache: 512B, call: 256B)
+  fn wave_step_1d(in l_prev, in l_curr, in f_c2dt2_dx2, in f_damp, out l_next) -> void {
+    i_n = l_curr.len();
+    l_next.clear();
+    if i_n == 0 { return; }
+    for i_i in 0..i_n {
+      if i_i == 0 || i_i == i_n - 1 {
+        l_next.push(0.0);
+      } else {
+        f_lap = l_curr[i_i - 1] - 2.0 * l_curr[i_i] + l_curr[i_i + 1];
+        f_nxt = (2.0 * l_curr[i_i] - l_prev[i_i] + f_c2dt2_dx2 * f_lap) * f_damp;
+        l_next.push(f_nxt);
+      }
+    }
+  }
+}
+
+export component heat_step_2d_cell {
+  @budget(mem: 128B, cache: 32B, call: 192B)
+  fn heat_step_2d_cell(in f_c, in f_l, in f_r, in f_u, in f_d, in f_alpha) -> f64 {
+    return f_c + f_alpha * (f_l + f_r + f_u + f_d - 4.0 * f_c);
+  }
+}
+
+export component gray_scott_cell {
+  @budget(mem: 256B, cache: 64B, call: 192B)
+  fn gray_scott_cell(in p_uv, in p_lap, in f_feed, in f_kill, in f_du, in f_dv, in f_dt) -> vec2 {
+    f_uv2 = p_uv.x * p_uv.y * p_uv.y;
+    f_du_dt = f_du * p_lap.x - f_uv2 + f_feed * (1.0 - p_uv.x);
+    f_dv_dt = f_dv * p_lap.y + f_uv2 - (f_feed + f_kill) * p_uv.y;
+    return clamp(p_uv + vec2(f_du_dt, f_dv_dt) * f_dt, vec2(0.0, 0.0), vec2(1.0, 1.0));
+  }
+}
+
+export component linreg_slope_intercept {
+  @budget(mem: 512B, cache: 256B, call: 256B)
+  fn linreg_slope_intercept(in l_x, in l_y) -> vec3 {
+    i_n = l_x.len();
+    if l_y.len() < i_n { i_n = l_y.len(); }
+    if i_n < 2 { return vec3(0.0, 0.0, 0.0); }
+    f_sx = 0.0; f_sy = 0.0; f_sxx = 0.0; f_syy = 0.0; f_sxy = 0.0;
+    for i_i in 0..i_n {
+      f_x = l_x[i_i]; f_y = l_y[i_i];
+      f_sx += f_x; f_sy += f_y;
+      f_sxx += f_x * f_x; f_syy += f_y * f_y; f_sxy += f_x * f_y;
+    }
+    f_fn = float(i_n);
+    f_dx = f_fn * f_sxx - f_sx * f_sx;
+    f_dy = f_fn * f_syy - f_sy * f_sy;
+    f_cov = f_fn * f_sxy - f_sx * f_sy;
+    f_m = select(abs(f_dx) > 1e-12, f_cov / max(abs(f_dx), 1e-12) * select(f_dx >= 0.0, 1.0, -1.0), 0.0);
+    f_b = (f_sy - f_m * f_sx) / f_fn;
+    f_r2 = clamp((f_cov * f_cov) / max(f_dx * f_dy, 1e-12), 0.0, 1.0);
+    return vec3(f_m, f_b, f_r2);
+  }
+}
+
+export component stats_mean_std {
+  @budget(mem: 512B, cache: 256B, call: 256B)
+  fn stats_mean_std(in l_v) -> vec3 {
+    i_n = l_v.len();
+    if i_n == 0 { return vec3(0.0, 0.0, 0.0); }
+    f_s = 0.0; f_s2 = 0.0;
+    for i_i in 0..i_n {
+      f_x = l_v[i_i];
+      f_s += f_x; f_s2 += f_x * f_x;
+    }
+    f_mu = f_s / float(i_n);
+    f_var = max(f_s2 / float(i_n) - f_mu * f_mu, 0.0);
+    return vec3(f_mu, sqrt(f_var), f_var);
+  }
+}
+
+export component blackbody_rgb {
+  @budget(mem: 256B, cache: 32B, call: 192B)
+  fn blackbody_rgb(in f_kelvin) -> vec3 {
+    f_t = clamp(f_kelvin, 1000.0, 40000.0) * 0.01;
+    f_r = select(f_t <= 66.0, 1.0, clamp(1.292936 * pow(max(f_t - 60.0, 1.0), -0.133205), 0.0, 1.0));
+    f_g_lo = clamp(0.390082 * log(max(f_t, 1.0)) - 0.631841, 0.0, 1.0);
+    f_g_hi = clamp(1.129891 * pow(max(f_t - 60.0, 1.0), -0.075515), 0.0, 1.0);
+    f_g = select(f_t <= 66.0, f_g_lo, f_g_hi);
+    f_b_raw = clamp(0.543207 * log(max(f_t - 10.0, 1.0)) - 1.196254, 0.0, 1.0);
+    f_b = select(f_t >= 66.0, 1.0, select(f_t <= 19.0, 0.0, f_b_raw));
+    return vec3(f_r, f_g, f_b);
+  }
+}
+
+export component rk4_pendulum_step {
+  @budget(mem: 256B, cache: 64B, call: 256B)
+  fn rk4_pendulum_step(in p_tv, in f_glen, in f_damp, in f_amp, in f_omega, in f_time, in f_dt) -> vec2 {
+    p_k1 = vec2(p_tv.y, -f_glen * sin(p_tv.x) - f_damp * p_tv.y + f_amp * cos(f_omega * f_time));
+    p_a = p_tv + p_k1 * (0.5 * f_dt);
+    p_k2 = vec2(p_a.y, -f_glen * sin(p_a.x) - f_damp * p_a.y + f_amp * cos(f_omega * (f_time + 0.5 * f_dt)));
+    p_b = p_tv + p_k2 * (0.5 * f_dt);
+    p_k3 = vec2(p_b.y, -f_glen * sin(p_b.x) - f_damp * p_b.y + f_amp * cos(f_omega * (f_time + 0.5 * f_dt)));
+    p_c = p_tv + p_k3 * f_dt;
+    p_k4 = vec2(p_c.y, -f_glen * sin(p_c.x) - f_damp * p_c.y + f_amp * cos(f_omega * (f_time + f_dt)));
+    return p_tv + (p_k1 + p_k2 * 2.0 + p_k3 * 2.0 + p_k4) * (f_dt / 6.0);
+  }
+}
+
+export component fft_dft_mag {
+  @budget(mem: 1KB, cache: 256B, call: 256B)
+  fn fft_dft_mag(in l_sig, in i_bins, out l_mag) -> void {
+    i_n = l_sig.len();
+    l_mag.clear();
+    if i_n <= 0 || i_bins <= 0 { return; }
+    i_half = bit_shr(i_n, 1) + 1;
+    i_kmax = select(i_bins < i_half, i_bins, i_half);
+    f_tau = 6.283185307179586 / float(i_n);
+    for i_k in 0..i_kmax {
+      f_re = 0.0; f_im = 0.0;
+      for i_t in 0..i_n {
+        f_ang = f_tau * float(i_k * i_t);
+        f_v = l_sig[i_t];
+        f_re += f_v * cos(f_ang);
+        f_im -= f_v * sin(f_ang);
+      }
+      l_mag.push(sqrt(f_re * f_re + f_im * f_im) * (2.0 / float(i_n)));
+    }
+  }
+}
+
+export component simpson_integrate_list {
+  @budget(mem: 256B, cache: 128B, call: 192B)
+  fn simpson_integrate_list(in l_y, in f_dx) -> f64 {
+    i_n = l_y.len();
+    if i_n < 2 { return 0.0; }
+    if i_n == 2 { return 0.5 * (l_y[0] + l_y[1]) * f_dx; }
+    i_last = select((i_n - 1) % 2 == 0, i_n - 1, i_n - 2);
+    f_acc = l_y[0] + l_y[i_last];
+    for i_i in 1..i_last {
+      f_w = select(i_i % 2 == 1, 4.0, 2.0);
+      f_acc += f_w * l_y[i_i];
+    }
+    f_res = f_acc * (f_dx / 3.0);
+    if i_last < i_n - 1 {
+      f_res += 0.5 * (l_y[i_n - 2] + l_y[i_n - 1]) * f_dx;
+    }
+    return f_res;
+  }
+}
+
+export component newton_poly_root {
+  @budget(mem: 192B, cache: 32B, call: 192B)
+  fn newton_poly_root(in f_x0, in f_c3, in f_c2, in f_c1, in f_c0, in i_iters) -> f64 {
+    f_x = f_x0;
+    i_n = i_iters;
+    if i_n > 32 { i_n = 32; }
+    for i_k in 0..i_n {
+      f_fx = ((f_c3 * f_x + f_c2) * f_x + f_c1) * f_x + f_c0;
+      f_df = (3.0 * f_c3 * f_x + 2.0 * f_c2) * f_x + f_c1;
+      f_step = select(abs(f_df) > 1e-12, f_fx / select(abs(f_df) > 1e-12, f_df, 1.0), 0.0);
+      f_x = f_x - f_step;
+    }
+    return f_x;
+  }
+}
+
+export component stats_percentile {
+  @budget(mem: 256B, cache: 64B, call: 192B)
+  fn stats_percentile(in l_sorted, in f_q) -> f64 {
+    i_n = l_sorted.len();
+    if i_n == 0 { return 0.0; }
+    if i_n == 1 { return l_sorted[0]; }
+    f_pos = clamp(f_q, 0.0, 1.0) * float(i_n - 1);
+    i_lo = int(floor(f_pos));
+    i_hi = i_lo + 1;
+    if i_hi >= i_n { i_hi = i_n - 1; }
+    return mix(l_sorted[i_lo], l_sorted[i_hi], f_pos - float(i_lo));
+  }
+}

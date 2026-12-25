@@ -1,0 +1,187 @@
+module "std/appkit";
+// stackC v5.0 Scientific Colormaps (Viridis, Plasma, Turbo), HUD Cards, Gauges, Sparklines & Formatters
+
+export component cmap_viridis {
+  @budget(mem: 256B, cache: 32B, call: 192B)
+  fn cmap_viridis(in f_t) -> vec3 {
+    f_x = clamp(f_t, 0.0, 1.0);
+    w_c0 = vec3(0.267, 0.005, 0.329);
+    w_c1 = vec3(0.191, 0.407, 0.556);
+    w_c2 = vec3(0.208, 0.718, 0.472);
+    w_c3 = vec3(0.993, 0.906, 0.144);
+    w_ab = mix(w_c0, w_c1, clamp(f_x * 3.0, 0.0, 1.0));
+    w_bc = mix(w_c1, w_c2, clamp(f_x * 3.0 - 1.0, 0.0, 1.0));
+    w_cd = mix(w_c2, w_c3, clamp(f_x * 3.0 - 2.0, 0.0, 1.0));
+    return select(f_x < 0.333333, w_ab, select(f_x < 0.666667, w_bc, w_cd));
+  }
+}
+
+export component cmap_plasma {
+  @budget(mem: 256B, cache: 32B, call: 192B)
+  fn cmap_plasma(in f_t) -> vec3 {
+    f_x = clamp(f_t, 0.0, 1.0);
+    w_c0 = vec3(0.050, 0.030, 0.528);
+    w_c1 = vec3(0.494, 0.012, 0.658);
+    w_c2 = vec3(0.898, 0.369, 0.365);
+    w_c3 = vec3(0.940, 0.975, 0.131);
+    w_ab = mix(w_c0, w_c1, clamp(f_x * 3.0, 0.0, 1.0));
+    w_bc = mix(w_c1, w_c2, clamp(f_x * 3.0 - 1.0, 0.0, 1.0));
+    w_cd = mix(w_c2, w_c3, clamp(f_x * 3.0 - 2.0, 0.0, 1.0));
+    return select(f_x < 0.333333, w_ab, select(f_x < 0.666667, w_bc, w_cd));
+  }
+}
+
+export component cmap_turbo {
+  @budget(mem: 256B, cache: 32B, call: 192B)
+  fn cmap_turbo(in f_t) -> vec3 {
+    f_x = clamp(f_t, 0.0, 1.0);
+    f_r = clamp(0.135 + f_x * (4.61 - f_x * (42.66 - f_x * (138.89 - f_x * 95.8))), 0.0, 1.0);
+    f_g = clamp(0.091 + sin(f_x * 3.1415926) * 0.88, 0.0, 1.0);
+    f_b = clamp(0.106 + (1.0 - f_x) * sin(clamp(f_x * 1.15, 0.0, 1.0) * 3.1415926) * 0.92, 0.0, 1.0);
+    return vec3(f_r, f_g, f_b);
+  }
+}
+
+export component hud_card {
+  @budget(mem: 384B, cache: 64B, call: 256B)
+  fn hud_card(in i_win, in i_x, in i_y, in i_w, in i_h, in s_title, in s_val, in i_r, in i_g, in i_b) -> void {
+    game_hud_rect(i_win, i_x, i_y, i_w, i_h, 12, 20, 32, 184);
+    game_hud_rect(i_win, i_x, i_y, 5, i_h, i_r, i_g, i_b, 235);
+    game_hud_text(i_win, s_title, i_x + 12, i_y + 8, 240, 246, 255, 1);
+    game_hud_text(i_win, s_val, i_x + 12, i_y + 26, i_r, i_g, i_b, 1);
+  }
+}
+
+export component hud_bar {
+  @budget(mem: 256B, cache: 32B, call: 192B)
+  fn hud_bar(in i_win, in i_x, in i_y, in i_w, in i_h, in f_frac, in i_r, in i_g, in i_b) -> void {
+    game_hud_rect(i_win, i_x, i_y, i_w, i_h, 18, 28, 42, 195);
+    i_fill = int(clamp(f_frac, 0.0, 1.0) * max(float(i_w), 0.0));
+    if i_fill > 0 {
+      game_hud_rect(i_win, i_x, i_y, i_fill, i_h, i_r, i_g, i_b, 240);
+    }
+  }
+}
+
+export component hud_sparkline {
+  @budget(mem: 512B, cache: 128B, call: 256B)
+  fn hud_sparkline(in i_win, in i_x, in i_y, in i_w, in i_h, in l_vals, in f_lo, in f_hi, in i_r, in i_g, in i_b) -> void {
+    game_hud_rect(i_win, i_x, i_y, i_w, i_h, 10, 16, 26, 178);
+    i_n = l_vals.len();
+    if i_n > 24 { i_n = 24; }
+    if i_n <= 0 { return; }
+    i_bw = i_w / i_n - 1;
+    if i_bw < 2 { i_bw = 2; }
+    f_span = max(f_hi - f_lo, 1e-6);
+    for i_i in 0..i_n {
+      f_t = clamp((l_vals[i_i] - f_lo) / f_span, 0.0, 1.0);
+      i_bh = int(f_t * max(float(i_h - 4), 1.0));
+      if i_bh < 2 { i_bh = 2; }
+      game_hud_rect(i_win, i_x + 2 + i_i * (i_bw + 1), i_y + i_h - 2 - i_bh, i_bw, i_bh, i_r, i_g, i_b, 230);
+    }
+  }
+}
+
+export component fmt_fixed2 {
+  @budget(mem: 256B, cache: 32B, call: 192B)
+  fn fmt_fixed2(in f_v) -> str {
+    b_neg = f_v < 0.0;
+    f_av = abs(f_v);
+    i_c = int(floor(f_av * 100.0 + 0.5));
+    i_w = int(floor(float(i_c) * 0.01 + 1e-6));
+    i_f = i_c - i_w * 100;
+    s_p = select(b_neg && i_c > 0, "-", "");
+    s_f = select(i_f < 10, "0" + str(i_f), str(i_f));
+    return s_p + str(i_w) + "." + s_f;
+  }
+}
+
+export component fmt_fixed4 {
+  @budget(mem: 384B, cache: 32B, call: 192B)
+  fn fmt_fixed4(in f_v) -> str {
+    b_neg = f_v < 0.0;
+    f_av = abs(f_v);
+    i_c = int(floor(f_av * 10000.0 + 0.5));
+    i_w = int(floor(float(i_c) * 0.0001 + 1e-9));
+    i_f = i_c - i_w * 10000;
+    s_p = select(b_neg && i_c > 0, "-", "");
+    s_z1 = select(i_f < 1000, "0", "");
+    s_z2 = select(i_f < 100, "0", "");
+    s_z3 = select(i_f < 10, "0", "");
+    return s_p + str(i_w) + "." + s_z1 + s_z2 + s_z3 + str(i_f);
+  }
+}
+
+export component ui_hit_rect {
+  @budget(mem: 128B, cache: 32B, call: 192B)
+  fn ui_hit_rect(in i_px, in i_py, in i_x, in i_y, in i_w, in i_h) -> bool {
+    return i_px >= i_x && i_px < (i_x + i_w) && i_py >= i_y && i_py < (i_y + i_h);
+  }
+}
+
+export component hud_button {
+  @budget(mem: 384B, cache: 64B, call: 256B)
+  fn hud_button(in i_win, in i_x, in i_y, in i_w, in i_h, in s_label, in b_active, in i_r, in i_g, in i_b, in i_mx, in i_my, in i_cx, in i_cy) -> bool {
+    b_hov = i_mx >= i_x && i_mx < (i_x + i_w) && i_my >= i_y && i_my < (i_y + i_h);
+    b_clk = i_cx >= i_x && i_cx < (i_x + i_w) && i_cy >= i_y && i_cy < (i_y + i_h);
+    i_bg_r = select(b_active, bit_shr(i_r, 1), select(b_hov, 34, 18));
+    i_bg_g = select(b_active, bit_shr(i_g, 1), select(b_hov, 48, 28));
+    i_bg_b = select(b_active, bit_shr(i_b, 1), select(b_hov, 72, 44));
+    game_hud_rect(i_win, i_x, i_y, i_w, i_h, i_bg_r, i_bg_g, i_bg_b, 218);
+    game_hud_rect(i_win, i_x, i_y, 4, i_h, i_r, i_g, i_b, 245);
+    game_hud_text(i_win, s_label, i_x + 12, i_y + bit_shr(i_h - 14, 1), 240, 246, 255, 2);
+    return b_clk;
+  }
+}
+
+export component hud_slider {
+  @budget(mem: 384B, cache: 64B, call: 256B)
+  fn hud_slider(in i_win, in i_x, in i_y, in i_w, in i_h, in s_label, in f_val, in f_lo, in f_hi, in i_mx, in i_my, in i_mb, in i_r, in i_g, in i_b) -> f64 {
+    f_span = max(f_hi - f_lo, 1e-6);
+    f_cur = f_val;
+    if (i_mb % 2) == 1 && i_mx >= i_x && i_mx <= (i_x + i_w) && i_my >= i_y && i_my <= (i_y + i_h + 12) {
+      f_t_new = clamp(float(i_mx - i_x) / max(float(i_w), 1.0), 0.0, 1.0);
+      f_cur = f_lo + f_t_new * f_span;
+    }
+    f_frac = clamp((f_cur - f_lo) / f_span, 0.0, 1.0);
+    i_tx = i_x + int(f_frac * float(i_w));
+    game_hud_text(i_win, s_label, i_x, i_y - 16, 215, 228, 244, 1);
+    game_hud_rect(i_win, i_x, i_y, i_w, i_h, 24, 34, 52, 210);
+    if i_tx > i_x {
+      game_hud_rect(i_win, i_x, i_y, i_tx - i_x, i_h, i_r, i_g, i_b, 235);
+    }
+    game_hud_circle(i_win, i_tx, i_y + bit_shr(i_h, 1), 6, 242, 248, 255, 250);
+    return f_cur;
+  }
+}
+
+export component hud_plot_series {
+  @budget(mem: 512B, cache: 128B, call: 256B)
+  fn hud_plot_series(in i_win, in i_x, in i_y, in i_w, in i_h, in l_vals, in f_lo, in f_hi, in i_r, in i_g, in i_b) -> void {
+    game_hud_rect(i_win, i_x, i_y, i_w, i_h, 10, 16, 28, 196);
+    i_n = l_vals.len();
+    if i_n > 256 { i_n = 256; }
+    if i_n < 2 { return; }
+    f_span = max(f_hi - f_lo, 1e-6);
+    f_t0 = clamp((l_vals[0] - f_lo) / f_span, 0.0, 1.0);
+    i_px = i_x + 4;
+    i_py = i_y + i_h - 4 - int(f_t0 * float(i_h - 8));
+    for i_i in 1..i_n {
+      f_t = clamp((l_vals[i_i] - f_lo) / f_span, 0.0, 1.0);
+      i_nx = i_x + 4 + int(float(i_i * (i_w - 8)) / float(i_n - 1));
+      i_ny = i_y + i_h - 4 - int(f_t * float(i_h - 8));
+      game_hud_line(i_win, i_px, i_py, i_nx, i_ny, i_r, i_g, i_b, 240);
+      i_px = i_nx; i_py = i_ny;
+    }
+    game_hud_circle(i_win, i_px, i_py, 3, 255, 255, 255, 255);
+  }
+}
+
+export component hud_badge {
+  @budget(mem: 256B, cache: 32B, call: 192B)
+  fn hud_badge(in i_win, in i_x, in i_y, in i_w, in i_h, in s_txt, in i_r, in i_g, in i_b) -> void {
+    game_hud_rect(i_win, i_x, i_y, i_w, i_h, int(float(i_r) * 0.333333), int(float(i_g) * 0.333333), int(float(i_b) * 0.333333), 225);
+    game_hud_rect(i_win, i_x, i_y + i_h - 2, i_w, 2, i_r, i_g, i_b, 250);
+    game_hud_text(i_win, s_txt, i_x + 8, i_y + 5, i_r, i_g, i_b, 1);
+  }
+}

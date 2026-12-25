@@ -1,0 +1,57 @@
+module "std/sat";
+// stackC Standard Library: HyperSAT-OMEGA 3-SAT Solver (D2C-1 SCC + BVE + CDCL + ProbSAT Race)
+
+export component sat_solve {
+  @budget(mem: 512B, cache: 0B, call: 256B)
+  fn sat_solve(in s_spec) -> str => sc_sat_solve(s_spec);
+}
+
+export component sat_solve_opt {
+  @budget(mem: 512B, cache: 0B, call: 256B)
+  fn sat_solve_opt(in s_cnf, in s_opts) -> str => sc_sat_solve_opt(s_cnf, s_opts);
+}
+
+export component sat_verify {
+  @budget(mem: 256B, cache: 0B, call: 192B)
+  fn sat_verify(in s_cnf, in s_model_csv) -> i64 => sc_sat_verify(s_cnf, s_model_csv);
+}
+
+export component sat_get {
+  @budget(mem: 256B, cache: 0B, call: 192B)
+  fn sat_get(in s_pkt, in s_key) -> str => sc_sat_get(s_pkt, s_key);
+}
+
+export component sat_get_i64 {
+  @budget(mem: 256B, cache: 0B, call: 192B)
+  fn sat_get_i64(in s_pkt, in s_key) -> i64 {
+    s_v = sc_sat_get(s_pkt, s_key);
+    if str_len(s_v) == 0 { return 0; }
+    return str_to_int(s_v);
+  }
+}
+
+export component sat_is_sat {
+  @budget(mem: 256B, cache: 0B, call: 192B)
+  fn sat_is_sat(in s_pkt) -> bool {
+    return sc_sat_get(s_pkt, "verdict") == "SAT" && sc_sat_get(s_pkt, "ok") == "true";
+  }
+}
+
+export component sat_is_unsat {
+  @budget(mem: 256B, cache: 0B, call: 192B)
+  fn sat_is_unsat(in s_pkt) -> bool {
+    return sc_sat_get(s_pkt, "verdict") == "UNSAT";
+  }
+}
+
+export component sat_3color_graph {
+  @budget(mem: 512B, cache: 0B, call: 256B)
+  fn sat_3color_graph(in i_n, in s_edges) -> str {
+    return sc_color3_solve("n=" + str(i_n) + "; edges=" + s_edges);
+  }
+}
+
+export component sat_solve_via_color3 {
+  @budget(mem: 512B, cache: 0B, call: 256B)
+  fn sat_solve_via_color3(in s_spec) -> str => sc_sat_via_color3(s_spec);
+}

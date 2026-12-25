@@ -1,0 +1,143 @@
+module "std/fiber";
+// stackC v13.7 Hyper-Focal Anisotropic Particulate Fields (Hair, Fur, Whiskers & Aligned Strands)
+
+export component hf_fiber_aniso_frame {
+  @budget(mem: 256B, cache: 32B, call: 192B)
+  fn hf_fiber_aniso_frame(in w_tang, in w_seed_up) -> vec3 {
+    f_t2 = dot(w_tang, w_tang);
+    w_t = f_t2 > 1e-8 ? normalize(w_tang) : vec3(0.0, 1.0, 0.0);
+    w_ref = abs(w_t.y) > 0.85 ? vec3(1.0, 0.0, 0.0) : (dot(w_seed_up, w_seed_up) > 1e-8 ? normalize(w_seed_up) : vec3(0.0, 1.0, 0.0));
+    w_c = cross(w_ref, w_t);
+    f_c2 = dot(w_c, w_c);
+    w_alt = cross(abs(w_t.z) > 0.85 ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 0.0, 1.0), w_t);
+    return f_c2 > 1e-8 ? normalize(w_c) : normalize(w_alt);
+  }
+}
+
+export component hf_fiber_comb_tangent {
+  @budget(mem: 512B, cache: 32B, call: 384B)
+  fn hf_fiber_comb_tangent(in w_n, in w_comb_dir, in f_curl, in w_p) -> vec3 {
+    w_nn = dot(w_n, w_n) > 1e-8 ? normalize(w_n) : vec3(0.0, 1.0, 0.0);
+    w_cd = dot(w_comb_dir, w_comb_dir) > 1e-8 ? normalize(w_comb_dir) : vec3(0.0, -1.0, 0.25);
+    w_proj = w_cd - w_nn * dot(w_cd, w_nn);
+    f_p2 = dot(w_proj, w_proj);
+    w_base = f_p2 > 1e-6 ? normalize(w_proj) : hf_fiber_aniso_frame(w_nn, vec3(0.0, 1.0, 0.0));
+    w_side = normalize(cross(w_nn, w_base));
+    f_phase = dot(w_p, w_base) * 5.2 + dot(w_p, w_side) * 3.1;
+    f_wave = sin(f_phase) * clamp(f_curl, -1.5, 1.5) * 0.22;
+    return normalize(w_base + w_side * f_wave - vec3(0.0, 0.14, 0.0) * (1.0 - abs(w_nn.y) * 0.4));
+  }
+}
+
+export component hf_fiber_particulate_grain {
+  @budget(mem: 512B, cache: 64B, call: 384B)
+  fn hf_fiber_particulate_grain(in w_p, in w_tang, in f_rho, in f_lineiness, in f_time, in f_ecc, in f_focus) -> f64 {
+    if f_rho <= 1e-4 { return 0.0; }
+    f_lin = clamp(f_lineiness, 0.0, 1.0);
+    w_t = dot(w_tang, w_tang) > 1e-8 ? normalize(w_tang) : vec3(0.0, 1.0, 0.0);
+    w_b1 = hf_fiber_aniso_frame(w_t, vec3(0.0, 1.0, 0.0));
+    w_b2 = normalize(cross(w_t, w_b1));
+    f_ua = dot(w_p, w_t) - f_time * 0.08 * (1.0 - 0.65 * f_lin);
+    f_v1 = dot(w_p, w_b1);
+    f_v2 = dot(w_p, w_b2);
+    f_fa = 2.4 * (1.0 - 0.86 * f_lin);
+    f_fp = 2.4 * (1.0 + 1.55 * f_lin);
+    f_clump = 0.5 + 0.5 * sin(f_ua * f_fa * 1.9 + f_v1 * f_fp * 0.9) * cos(f_v2 * f_fp * 0.85 - f_ua * f_fa * 0.7);
+    f_ridge = 0.5 + 0.5 * sin(f_v1 * f_fp * 3.1 + f_v2 * f_fp * 2.1 + f_clump * 3.6);
+    f_foc = max(abs(f_focus), 0.20);
+    f_hf_rho = clamp(asinh(f_rho * f_foc) / max(asinh(f_foc), 1e-4), 0.0, 1.5);
+    f_mix = mix(f_clump, f_clump * 0.48 + f_ridge * 0.52, f_lin);
+    f_thresh = 0.30 - 0.12 * clamp(f_ecc, 0.0, 2.0) - 0.06 * f_lin;
+    f_raw = f_hf_rho * max(f_mix - f_thresh, 0.0) * 1.65;
+    return clamp(asinh(f_raw * 1.35) / asinh(3.6), 0.0, 1.0);
+  }
+}
+
+export component hf_fiber_strand_id {
+  @budget(mem: 512B, cache: 32B, call: 384B)
+  fn hf_fiber_strand_id(in w_p, in w_tang, in f_freq, in f_lineiness) -> f64 {
+    f_lin = clamp(f_lineiness, 0.0, 1.0);
+    f_f = max(f_freq, 0.5);
+    w_t = dot(w_tang, w_tang) > 1e-8 ? normalize(w_tang) : vec3(0.0, 1.0, 0.0);
+    w_b1 = hf_fiber_aniso_frame(w_t, vec3(0.0, 1.0, 0.0));
+    w_b2 = normalize(cross(w_t, w_b1));
+    f_ua = dot(w_p, w_t) * f_f * (1.0 - 0.85 * f_lin);
+    f_v1 = dot(w_p, w_b1) * f_f * (1.0 + 1.45 * f_lin);
+    f_v2 = dot(w_p, w_b2) * f_f * (1.0 + 1.45 * f_lin);
+    f_s1 = sin(f_v1 * 2.7 + f_v2 * 1.9 + sin(f_ua * 1.4) * 0.6);
+    f_s2 = cos(f_v1 * 4.3 - f_v2 * 3.1 + f_ua * 0.45);
+    return clamp(0.5 + 0.32 * f_s1 + 0.18 * f_s2, 0.0, 1.0);
+  }
+}
+
+export component hf_fiber_clump_ao {
+  @budget(mem: 512B, cache: 32B, call: 512B)
+  fn hf_fiber_clump_ao(in w_p, in w_tang, in f_freq, in f_lineiness) -> f64 {
+    f_id = hf_fiber_strand_id(w_p, w_tang, f_freq * 0.45, f_lineiness);
+    f_fine = hf_fiber_strand_id(w_p, w_tang, f_freq * 1.35, f_lineiness);
+    return clamp(0.46 + 0.34 * f_id + 0.20 * f_fine, 0.30, 1.0);
+  }
+}
+
+export component hf_fiber_micro_normal {
+  @budget(mem: 512B, cache: 32B, call: 512B)
+  fn hf_fiber_micro_normal(in w_n, in w_tang, in w_p, in f_freq, in f_bump, in f_lineiness) -> vec3 {
+    w_nn = dot(w_n, w_n) > 1e-8 ? normalize(w_n) : vec3(0.0, 1.0, 0.0);
+    w_t = dot(w_tang, w_tang) > 1e-8 ? normalize(w_tang) : vec3(0.0, 1.0, 0.0);
+    w_b = cross(w_nn, w_t);
+    w_bn = dot(w_b, w_b) > 1e-8 ? normalize(w_b) : hf_fiber_aniso_frame(w_nn, w_t);
+    f_sid = hf_fiber_strand_id(w_p, w_t, f_freq, f_lineiness);
+    f_ridge = (f_sid * 2.0 - 1.0) * f_bump * clamp(f_lineiness, 0.0, 1.0);
+    return normalize(w_nn + w_bn * f_ridge);
+  }
+}
+
+export component hf_fiber_fur_coat_shade {
+  @budget(mem: 768B, cache: 64B, call: 768B)
+  fn hf_fiber_fur_coat_shade(in w_n, in w_tang, in w_v, in w_l, in w_alb, in w_p, in f_rough, in f_lineiness, in f_ecc, in f_focus) -> vec3 {
+    w_nn = normalize(w_n);
+    w_t = dot(w_tang, w_tang) > 1e-8 ? normalize(w_tang) : vec3(0.0, 1.0, 0.0);
+    w_vv = normalize(w_v);
+    w_ll = normalize(w_l);
+    w_hh = normalize(w_vv + w_ll);
+    f_tdh = dot(w_t, w_hh);
+    f_sin_t = sqrt(max(1.0 - f_tdh * f_tdh, 0.0));
+    f_foc = max(abs(f_focus), 0.25);
+    f_sharp = clamp(24.0 + 38.0 * (1.0 - clamp(f_rough, 0.15, 0.90)) + 12.0 * clamp(f_ecc, 0.0, 2.0), 10.0, 72.0);
+    f_r_lobe = pow(f_sin_t, f_sharp) * (0.28 + 0.18 * clamp(f_lineiness, 0.0, 1.0));
+    f_trt_lobe = pow(f_sin_t, max(f_sharp * 0.26, 4.0)) * (0.14 + 0.12 * asinh(f_foc) * 0.4);
+    f_tdl = dot(w_t, w_ll);
+    f_sin_dl = sqrt(max(1.0 - f_tdl * f_tdl, 0.0));
+    f_ndv = abs(dot(w_nn, w_vv));
+    f_rim = pow(clamp(1.0 - f_ndv, 0.0, 1.0), 2.4) * 0.35;
+    f_ao = hf_fiber_clump_ao(w_p, w_t, 28.0, f_lineiness);
+    f_mel = hf_fiber_strand_id(w_p, w_t, 42.0, f_lineiness);
+    w_tint = mix(w_alb * 0.82, w_alb * 1.18, f_mel);
+    return (w_tint * (0.24 * f_sin_dl + f_trt_lobe * 0.72 + f_rim) + vec3(0.95, 0.92, 0.88) * f_r_lobe) * f_ao;
+  }
+}
+
+export component hf_fiber_wind_strand_pos {
+  @budget(mem: 512B, cache: 32B, call: 384B)
+  fn hf_fiber_wind_strand_pos(in w_root, in w_rest_dir, in w_wind, in f_stiff, in f_seg_len, in f_u, in f_time) -> vec3 {
+    f_t = clamp(f_u, 0.0, 1.0);
+    f_bend = f_t * f_t / max(f_stiff, 0.25);
+    f_flutter = sin(f_time * 7.5 - f_t * 3.8) * 0.08 * f_t * f_t;
+    w_dir = dot(w_rest_dir, w_rest_dir) > 1e-8 ? normalize(w_rest_dir) : vec3(0.0, -1.0, 0.0);
+    w_sway = normalize(w_dir + w_wind * f_bend + vec3(f_flutter, -0.18 * f_t, f_flutter * 0.7));
+    return w_root + w_sway * (f_seg_len * f_t);
+  }
+}
+
+export component fiber_preset_aniso_lut {
+  @budget(mem: 256B, cache: 32B, call: 192B)
+  fn fiber_preset_aniso_lut(in i_preset) -> vec4 {
+    // Verified sc_top_runs_deep_calc LUT anchors: vec4(ecc, focus, aniso, grain)
+    if i_preset <= 0 { return vec4(2.197, 2.274, 21.20, 0.8820); }
+    if i_preset == 1 { return vec4(0.584, 2.728, 16.12, 0.5372); }
+    if i_preset == 2 { return vec4(1.794, 2.456, 13.80, 0.8324); }
+    if i_preset == 3 { return vec4(0.719, 1.639, 10.15, 0.5663); }
+    if i_preset == 4 { return vec4(0.988, 2.183, 9.39, 0.6342); }
+    return vec4(1.525, 1.367, 7.29, 0.7606);
+  }
+}

@@ -1,0 +1,2280 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>StackC Math Suite — Triangle/r-Simplex, Factorial &amp; N-th Prime</title>
+  <style>
+    :root {
+      --bg: #070b17;
+      --panel: #0c1326;
+      --panel-2: #111b35;
+      --border: #20315a;
+      --border-hi: #38bdf8;
+      --text: #eaf2ff;
+      --muted: #8ea5ca;
+      --cyan: #5ad4ff;
+      --emerald: #4ef0ae;
+      --amber: #f7b94b;
+      --violet: #c08cfc;
+      --rose: #f5697d;
+    }
+
+    * { box-sizing: border-box; }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      min-height: 100%;
+      background:
+        radial-gradient(1050px 600px at 15% 10%, rgba(56, 189, 248, 0.14), transparent 62%),
+        radial-gradient(900px 580px at 88% 82%, rgba(78, 240, 174, 0.10), transparent 60%),
+        var(--bg);
+      color: var(--text);
+      font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .topbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 14px 24px;
+      background: rgba(10, 15, 31, 0.92);
+      border-bottom: 1px solid var(--border);
+      backdrop-filter: blur(8px);
+    }
+
+    .brand { display: flex; flex-direction: column; gap: 2px; }
+    .brand-title { font-size: 18px; font-weight: 800; letter-spacing: 0.04em; color: #f2f8ff; }
+    .brand-sub { font-size: 12px; color: var(--muted); }
+
+    .badge {
+      padding: 7px 14px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: 0.05em;
+      text-transform: uppercase;
+      border: 1px solid rgba(78, 240, 174, 0.45);
+      background: rgba(78, 240, 174, 0.12);
+      color: var(--emerald);
+    }
+    .badge.warn {
+      border-color: rgba(245, 105, 125, 0.55);
+      background: rgba(245, 105, 125, 0.14);
+      color: var(--rose);
+    }
+
+    .container {
+      max-width: 1340px;
+      margin: 0 auto;
+      padding: 18px 24px 32px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    .tabs-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .tab-group {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+
+    button {
+      font-family: inherit;
+      cursor: pointer;
+      border-radius: 9px;
+      font-weight: 700;
+      font-size: 13px;
+      padding: 10px 14px;
+      border: 1px solid var(--border);
+      background: var(--panel-2);
+      color: var(--text);
+      transition: border-color 0.12s ease, background-color 0.12s ease, transform 0.06s ease;
+    }
+    button:hover { border-color: var(--cyan); background: #18274a; }
+    button:active { transform: translateY(1px); }
+
+    button.tab-btn.active {
+      background: linear-gradient(135deg, rgba(56, 189, 248, 0.24), rgba(78, 240, 174, 0.18));
+      border-color: var(--cyan);
+      color: #ffffff;
+      box-shadow: 0 0 14px rgba(56, 189, 248, 0.22);
+    }
+
+    button.btn-primary {
+      background: linear-gradient(135deg, rgba(78, 240, 174, 0.26), rgba(20, 118, 92, 0.36));
+      border-color: rgba(78, 240, 174, 0.65);
+      color: #ddfff3;
+    }
+
+    button.btn-secondary {
+      background: rgba(90, 212, 255, 0.14);
+      border-color: rgba(90, 212, 255, 0.5);
+      color: #dff5ff;
+    }
+
+    button.btn-accent {
+      background: rgba(192, 140, 252, 0.15);
+      border-color: rgba(192, 140, 252, 0.5);
+      color: #f3e8ff;
+    }
+
+    .calc-panel { display: none; }
+    .calc-panel.active {
+      display: grid;
+      grid-template-columns: 1.15fr 0.85fr;
+      gap: 20px;
+      align-items: start;
+    }
+    @media (max-width: 980px) {
+      .calc-panel.active { grid-template-columns: 1fr; }
+    }
+
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px 16px;
+      box-shadow: 0 10px 26px rgba(0, 0, 0, 0.25);
+    }
+
+    .stack-col { display: flex; flex-direction: column; gap: 14px; }
+
+    .section-title {
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.07em;
+      text-transform: uppercase;
+      color: var(--cyan);
+      margin-bottom: 8px;
+    }
+
+    .inputs-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+      gap: 10px;
+      align-items: end;
+    }
+
+    .field { display: flex; flex-direction: column; gap: 5px; }
+    .field label { font-size: 11.5px; color: var(--muted); font-weight: 600; }
+    .field input, .field select {
+      width: 100%;
+      padding: 9px 11px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: #080e1d;
+      color: #ffffff;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 14px;
+      outline: none;
+    }
+    .field input:focus, .field select:focus {
+      border-color: var(--cyan);
+      box-shadow: 0 0 0 2px rgba(90, 212, 255, 0.16);
+    }
+
+    .actions-line {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 9px;
+      margin-top: 10px;
+    }
+
+    .presets-line {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 7px;
+      margin-top: 10px;
+    }
+    .presets-line button {
+      padding: 7px 10px;
+      font-size: 11.5px;
+      border-color: rgba(247, 185, 75, 0.38);
+      color: #ffe7ba;
+    }
+
+    .metrics-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px;
+    }
+    @media (max-width: 600px) { .metrics-grid { grid-template-columns: 1fr; } }
+
+    .metric-box {
+      background: #091022;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 11px 13px;
+    }
+    .metric-box.full { grid-column: 1 / -1; }
+    .metric-label { font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin-bottom: 4px; }
+    .metric-val {
+      font-size: 16px;
+      font-weight: 800;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      word-break: break-all;
+      color: var(--text);
+    }
+    .metric-val.emerald { color: var(--emerald); }
+    .metric-val.cyan { color: var(--cyan); }
+    .metric-val.amber { color: var(--amber); font-size: 13.5px; }
+    .metric-sub { font-size: 12px; color: var(--muted); margin-top: 4px; line-height: 1.4; }
+
+    .full-digits-box {
+      margin-top: 8px;
+      max-height: 180px;
+      overflow-y: auto;
+      padding: 10px;
+      border-radius: 8px;
+      background: #060a15;
+      border: 1px solid var(--border);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      line-height: 1.5;
+      color: #b7f9df;
+      word-break: break-all;
+      display: none;
+    }
+    .full-digits-box.open { display: block; }
+
+    .viz-frame {
+      background: #080d1b;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    canvas {
+      width: 100%;
+      height: auto;
+      border-radius: 8px;
+      background: #060913;
+      border: 1px solid rgba(56, 189, 248, 0.22);
+      display: block;
+    }
+
+    .verify-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+    }
+    .verify-table th, .verify-table td {
+      text-align: left;
+      padding: 6px 8px;
+      border-bottom: 1px solid rgba(32, 49, 90, 0.72);
+    }
+    .verify-table th {
+      color: var(--muted);
+      font-size: 10.5px;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+    }
+    .verify-table tr:last-child td { border-bottom: none; }
+    .pill-ok { color: var(--emerald); font-weight: 800; }
+    .pill-fail { color: var(--rose); font-weight: 800; }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-title">STACKC ULTRA-FAST MATH SUITE [SXP-KLM · FACT-BPK · RW210-48 · POLY4-SWAR]</div>
+      <div class="brand-sub">Single-file offline port · Exact Arbitrary-Precision BigInt + 2-Adic / Legendre Bit-Planes / Wheel-210 / 4b↔2×2b SWAR</div>
+    </div>
+    <div id="verifyBadge" class="badge">CHECKING...</div>
+  </header>
+
+  <main class="container">
+    <div class="tabs-bar">
+      <div class="tab-group">
+        <button id="tabBtnSimplex" class="tab-btn active" type="button">1. Triangle / r-Simplex (SXP-KLM)</button>
+        <button id="tabBtnFact" class="tab-btn" type="button">2. Factorial (FACT-BPK)</button>
+        <button id="tabBtnPrime" class="tab-btn" type="button">3. N-th Prime (RW210-48)</button>
+        <button id="tabBtnPoly4" class="tab-btn" type="button">4. Poly-Numeral 4b↔2×2b SWAR</button>
+      </div>
+      <button id="btnVerifyAll" class="btn-accent" type="button">RUN GOLDEN SUITE CHECK</button>
+    </div>
+
+    <!-- =================================================================== -->
+    <!-- TAB 1: TRIANGLE / r-SIMPLEX CALCULATOR (SXP-KLM)                    -->
+    <!-- =================================================================== -->
+    <section id="panelSimplex" class="calc-panel active">
+      <div class="stack-col">
+        <div class="card">
+          <div class="section-title">SXP-KLM Parameters — $T_d(n) = \binom{n+d-1}{d}$</div>
+          <div class="inputs-grid">
+            <div class="field">
+              <label for="sxpMode">Mode</label>
+              <select id="sxpMode">
+                <option value="forward">Forward: T_d(n)</option>
+                <option value="inverse">Inverse: T_d^-1(M) + Coords</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="sxpDim">Dimension d (r-Simplex, &ge; 2)</label>
+              <input id="sxpDim" type="text" value="8" />
+            </div>
+            <div class="field">
+              <label id="sxpNLabel" for="sxpN">Index n (or Target M)</label>
+              <input id="sxpN" type="text" value="500" />
+            </div>
+          </div>
+          <div class="actions-line">
+            <button id="btnSxpCompute" class="btn-primary" type="button">COMPUTE SXP-KLM</button>
+            <button id="btnSxpBench" class="btn-secondary" type="button">BENCH VS NAIVE DIV / BSEARCH</button>
+            <button id="btnSxpToggleDigits" type="button">TOGGLE FULL DIGITS</button>
+            <button id="btnSxpCopy" type="button">COPY EXACT VALUE</button>
+          </div>
+          <div id="sxpPresets" class="presets-line"></div>
+        </div>
+
+        <div class="card">
+          <div class="metrics-grid">
+            <div class="metric-box">
+              <div class="metric-label">Algorithm Tier</div>
+              <div id="sxpOutMode" class="metric-val cyan">--</div>
+            </div>
+            <div class="metric-box">
+              <div class="metric-label">Timing &amp; Speedup</div>
+              <div id="sxpOutTime" class="metric-val amber">--</div>
+            </div>
+            <div class="metric-box full">
+              <div class="metric-label">Exact Result</div>
+              <div id="sxpOutVal" class="metric-val emerald">--</div>
+              <div id="sxpOutSub" class="metric-sub">--</div>
+              <div id="sxpFullDigits" class="full-digits-box"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="viz-frame">
+        <div class="section-title">N-D Simplex $K_{d+1}$ Lattice Mandala</div>
+        <canvas id="canvasSimplex" width="520" height="360"></canvas>
+        <div id="sxpVizNote" class="metric-sub">2-adic division-free exact mode for &lt; 2^62; Legendre-Kummer balanced BigInt product tree above 2^62; O(1) Centered-Stirling inverse.</div>
+      </div>
+    </section>
+
+    <!-- =================================================================== -->
+    <!-- TAB 2: FACTORIAL CALCULATOR (FACT-BPK)                              -->
+    <!-- =================================================================== -->
+    <section id="panelFact" class="calc-panel">
+      <div class="stack-col">
+        <div class="card">
+          <div class="section-title">FACT-BPK Exact Bit-Plane Legendre Factorial</div>
+          <div class="inputs-grid">
+            <div class="field">
+              <label for="factN">Input integer n (&ge; 0)</label>
+              <input id="factN" type="text" value="10000" />
+            </div>
+          </div>
+          <div class="actions-line">
+            <button id="btnFactCompute" class="btn-primary" type="button">COMPUTE n!</button>
+            <button id="btnFactBench" class="btn-secondary" type="button">BENCH VS SEQUENTIAL LOOP</button>
+            <button id="btnFactToggleDigits" type="button">TOGGLE FULL DIGITS</button>
+            <button id="btnFactCopy" type="button">COPY EXACT n!</button>
+          </div>
+          <div id="factPresets" class="presets-line"></div>
+        </div>
+
+        <div class="card">
+          <div class="metrics-grid">
+            <div class="metric-box">
+              <div class="metric-label">Algorithm &amp; Bit-Planes</div>
+              <div id="factOutMode" class="metric-val cyan">--</div>
+            </div>
+            <div class="metric-box">
+              <div class="metric-label">Timing &amp; Speedup</div>
+              <div id="factOutTime" class="metric-val amber">--</div>
+            </div>
+            <div class="metric-box full">
+              <div class="metric-label">Summary (Head · Exact Digits · Non-Zero Tail · 10^v5 Zeros)</div>
+              <div id="factOutVal" class="metric-val emerald">--</div>
+              <div id="factOutSub" class="metric-sub">--</div>
+              <div id="factFullDigits" class="full-digits-box"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="viz-frame">
+        <div class="section-title">Odd-Prime Legendre Bit-Plane Ring (v2, v5 Strip)</div>
+        <canvas id="canvasFact" width="520" height="360"></canvas>
+        <div id="factVizNote" class="metric-sub">Strips all 10^v5 trailing zeros upfront and builds n! / 10^v5 across O(log2 n) Horner prime bit-planes + binary product trees.</div>
+      </div>
+    </section>
+
+    <!-- =================================================================== -->
+    <!-- TAB 3: N-TH PRIME CALCULATOR (RW210-48)                             -->
+    <!-- =================================================================== -->
+    <section id="panelPrime" class="calc-panel">
+      <div class="stack-col">
+        <div class="card">
+          <div class="section-title">RW210-48 Wheel-210 Lehmer + R16-Newton + MR64 Solver</div>
+          <div class="inputs-grid">
+            <div class="field">
+              <label for="primeN">Index N (Exact &le; 10^10; Certified &le; 10^16)</label>
+              <input id="primeN" type="text" value="10000000" />
+            </div>
+          </div>
+          <div class="actions-line">
+            <button id="btnPrimeCompute" class="btn-primary" type="button">COMPUTE p(N)</button>
+            <button id="btnPrimeBench" class="btn-secondary" type="button">BENCH VS SEGMENTED SIEVE</button>
+            <button id="btnPrimeCopy" type="button">COPY p(N)</button>
+          </div>
+          <div id="primePresets" class="presets-line"></div>
+        </div>
+
+        <div class="card">
+          <div class="metrics-grid">
+            <div class="metric-box">
+              <div class="metric-label">Mode &amp; Certificate</div>
+              <div id="primeOutMode" class="metric-val cyan">--</div>
+            </div>
+            <div class="metric-box">
+              <div class="metric-label">Timing &amp; R16 Estimate</div>
+              <div id="primeOutTime" class="metric-val amber">--</div>
+            </div>
+            <div class="metric-box full">
+              <div class="metric-label">N-th Prime p(N)</div>
+              <div id="primeOutVal" class="metric-val emerald">--</div>
+              <div id="primeOutSub" class="metric-sub">--</div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="viz-frame">
+        <div class="section-title">Wheel-210 48-Spoke Prime Density Heatmap</div>
+        <canvas id="canvasPrime" width="520" height="360"></canvas>
+        <div id="primeVizNote" class="metric-sub">Precomputes L = 5,250,000 in 25,000 Wheel-210 words + phi(x,a) memo; combines R16-Newton inversion, sublinear Lehmer pi(x), and bidirectional Wheel-210 sieve.</div>
+      </div>
+    </section>
+
+    <!-- =================================================================== -->
+    <!-- TAB 4: POLY-NUMERAL 4b <-> 2x2b SWAR & OPTIMALITY ANALYZER          -->
+    <!-- =================================================================== -->
+    <section id="panelPoly4" class="calc-panel">
+      <div class="stack-col">
+        <div class="card">
+          <div class="section-title">Poly-Numeral Low-Bit SWAR — 4-bit ↔ (2b, 2b) &amp; Algorithmic Optimality</div>
+          <div class="inputs-grid">
+            <div class="field">
+              <label for="p4Mode">Lattice Mode</label>
+              <select id="p4Mode">
+                <option value="snake4">Hamiltonian Snake-Chebyshev (4b ↔ 2×2b, max L1=1)</option>
+                <option value="cheb4">Rosenberg-Chebyshev L-Shell (4b ↔ 2×2b, zero-carry)</option>
+                <option value="morton4">Morton Z-Order Baseline (4b ↔ 2×2b)</option>
+                <option value="snake8">8-bit Byte Snake (8b ↔ 2×4b, 8 lanes in u64)</option>
+                <option value="tower16">Hierarchical 16b ↔ 8×2b Tower (3-level)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="p4N">4b Scalar n (0..15)</label>
+              <input id="p4N" type="text" value="14" />
+            </div>
+            <div class="field">
+              <label for="p4AB">Pair (a, b) in (0..3)²</label>
+              <input id="p4AB" type="text" value="3,1" />
+            </div>
+            <div class="field">
+              <label for="p4Word">64-bit 16-Nibble Hex Word</label>
+              <input id="p4Word" type="text" value="0x0123456789ABCDEF" />
+            </div>
+          </div>
+          <div class="actions-line">
+            <button id="btnP4Compute" class="btn-primary" type="button">ENCODE / SPLIT SWAR</button>
+            <button id="btnP4Bench" class="btn-secondary" type="button">RUN OPTIMALITY &amp; S-BOX BENCH</button>
+          </div>
+          <div id="p4Presets" class="presets-line"></div>
+        </div>
+
+        <div class="card">
+          <div class="metrics-grid">
+            <div class="metric-box">
+              <div class="metric-label">4b ↔ 2×2b Map &amp; Split Channels</div>
+              <div id="p4OutMap" class="metric-val cyan">--</div>
+              <div id="p4OutChan" class="metric-sub">--</div>
+            </div>
+            <div class="metric-box">
+              <div class="metric-label">S-Box &amp; Locality Assessment</div>
+              <div id="p4OutSbox" class="metric-val amber">--</div>
+              <div id="p4OutOpt" class="metric-sub">--</div>
+            </div>
+            <div class="metric-box full">
+              <div class="metric-label">16-Lane u64 SWAR Transform &amp; Benchmark Summary</div>
+              <div id="p4OutWord" class="metric-val emerald">--</div>
+              <div id="p4OutBench" class="metric-sub">--</div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="viz-frame">
+        <div class="section-title">4×4 Chebyshev Shell Lattice &amp; Conflict Map</div>
+        <canvas id="canvasPoly4" width="520" height="360"></canvas>
+        <div id="p4VizNote" class="metric-sub">Concentric L-shells k=0..3 (diagonal conflicts {2,6,12} highlighted); Snake-Chebyshev achieves strict Hamiltonian max L1 = 1.</div>
+      </div>
+    </section>
+
+    <!-- =================================================================== -->
+    <!-- GOLDEN CROSS-CALCULATOR VERIFICATION PANEL                          -->
+    <!-- =================================================================== -->
+    <section class="card">
+      <div class="section-title">Golden Cross-Calculator Verification &amp; Parity Table</div>
+      <div id="verifySummary" class="metric-sub" style="margin-bottom: 8px;">Running initial verification...</div>
+      <table class="verify-table">
+        <thead>
+          <tr>
+            <th>Calculator</th>
+            <th>Query</th>
+            <th>Output</th>
+            <th>Expected / Certificate</th>
+            <th>Time</th>
+            <th>Status</th>
+          </tr>
+        </thead>
+        <tbody id="verifyRows"></tbody>
+      </table>
+    </section>
+  </main>
+
+  <script>
+    "use strict";
+
+    // =========================================================================
+    // SHARED UTILS: Dynamic Prime Sieve + Balanced BigInt Product Tree + Timing
+    // =========================================================================
+    let cachedSieveLimit = 0;
+    let cachedPrimes = [];
+
+    function ensurePrimesUpTo(limit) {
+      if (limit <= cachedSieveLimit) return cachedPrimes;
+      const n = Math.max(limit, 25000);
+      const sv = new Uint8Array(n + 1);
+      sv.fill(1);
+      sv[0] = 0; sv[1] = 0;
+      const sq = Math.floor(Math.sqrt(n));
+      for (let p = 2; p <= sq; p++) {
+        if (sv[p]) {
+          for (let m = p * p; m <= n; m += p) sv[m] = 0;
+        }
+      }
+      const list = [];
+      for (let p = 2; p <= n; p++) if (sv[p]) list.push(p);
+      cachedSieveLimit = n;
+      cachedPrimes = list;
+      return list;
+    }
+
+    function prodTreeBigInt(arr, lo, hi) {
+      if (lo >= hi) return 1n;
+      const count = hi - lo;
+      if (count === 1) return arr[lo];
+      if (count === 2) return arr[lo] * arr[lo + 1];
+      if (count === 3) return arr[lo] * arr[lo + 1] * arr[lo + 2];
+      const mid = (lo + hi) >>> 1;
+      return prodTreeBigInt(arr, lo, mid) * prodTreeBigInt(arr, mid, hi);
+    }
+
+    function formatDigitsHeadTail(s, headLen = 18, tailLen = 12) {
+      if (s.length <= headLen + tailLen + 3) return s;
+      return `${s.slice(0, headLen)}...${s.slice(s.length - tailLen)}`;
+    }
+
+    function popcnt32(x) {
+      x = x - ((x >>> 1) & 0x55555555);
+      x = (x & 0x33333333) + ((x >>> 2) & 0x33333333);
+      x = (x + (x >>> 4)) & 0x0f0f0f0f;
+      return Math.imul(x, 0x01010101) >>> 24;
+    }
+
+    function ctz32(x) {
+      return 31 - Math.clz32(x & -x);
+    }
+
+    // =========================================================================
+    // ENGINE 1: TRIANGLE / r-SIMPLEX CALCULATOR (SXP-KLM)
+    // =========================================================================
+    const MASK62 = (1n << 62n) - 1n;
+    const SXP_INV_ODD62 = new BigUint64Array(65);
+    const SXP_V2 = new Int32Array(65);
+
+    function invOdd62Big(a) {
+      let x = 1n;
+      const ab = a & MASK62;
+      for (let it = 0; it < 6; it++) {
+        const ax = (ab * x) & MASK62;
+        const t = (2n - ax) & MASK62;
+        x = (x * t) & MASK62;
+      }
+      return x;
+    }
+
+    (function initSxp2AdicTables() {
+      let oddFact = 1n;
+      let vf = 0;
+      SXP_INV_ODD62[0] = 1n;
+      SXP_V2[0] = 0;
+      for (let k = 1; k <= 64; k++) {
+        const tz = ctz32(k);
+        vf += tz;
+        oddFact = (oddFact * BigInt(k >>> tz)) & MASK62;
+        SXP_INV_ODD62[k] = invOdd62Big(oddFact);
+        SXP_V2[k] = vf;
+      }
+    })();
+
+    function lgammaApprox(z0) {
+      if (z0 <= 2.5) return 0.0;
+      let z = z0;
+      let shift = 0.0;
+      for (let s = 0; s < 12 && z < 14.0; s++) {
+        shift += Math.log(z);
+        z += 1.0;
+      }
+      const inv = 1.0 / z;
+      const i2 = inv * inv;
+      const ser = (z - 0.5) * Math.log(z) - z + 0.91893853320467274
+        + inv * (0.08333333333333333 - i2 * (0.002777777777777778 - i2 * (0.0007936507936507937 - i2 * 0.0005952380952380952)));
+      return ser - shift;
+    }
+
+    function simplexLnBound(d, n) {
+      const N = n + d - 1;
+      const k = Math.min(d, n - 1);
+      if (k <= 0) return 0.0;
+      if (k === 1) return Math.log(Math.max(N, 1));
+      return lgammaApprox(N + 1) - lgammaApprox(k + 1) - lgammaApprox(N - k + 1);
+    }
+
+    function simplex2AdicU64(d, n) {
+      if (n <= 1 || d <= 0) return 1n;
+      const N = n + d - 1;
+      const k = Math.min(d, n - 1);
+      if (k === 1) return BigInt(N);
+      if (k > 64) return null;
+
+      let on = 1n;
+      let vn = 0;
+      for (let j = 0; j < k; j++) {
+        let val = BigInt(N - j);
+        let tz = 0;
+        while ((val & 1n) === 0n) { val >>= 1n; tz++; }
+        vn += tz;
+        on = (on * val) & MASK62;
+      }
+      const oddRes = (on * SXP_INV_ODD62[k]) & MASK62;
+      const sh = BigInt(vn - SXP_V2[k]);
+      return oddRes << sh;
+    }
+
+    function simplexNaiveDivU64(d, n) {
+      if (n <= 1 || d <= 0) return 1n;
+      const N = BigInt(n + d - 1);
+      const k = Math.min(d, n - 1);
+      let res = 1n;
+      for (let j = 1n; j <= BigInt(k); j++) {
+        res = (res * (N - BigInt(k) + j)) / j;
+      }
+      return res;
+    }
+
+    function simplexKlmBigInt(d, n) {
+      if (n <= 1 || d <= 0) return { val: 1n, pfactors: 0 };
+      const N = n + d - 1;
+      const k = Math.min(d, n - 1);
+      if (k === 1) return { val: BigInt(N), pfactors: 1 };
+      const nk = N - k;
+
+      const primes = ensurePrimesUpTo(N);
+      const factors = [];
+      let chunk = 1n;
+      const LIM = 1000000000000000n;
+      let pfactors = 0;
+
+      for (let i = 0; i < primes.length; i++) {
+        const p = primes[i];
+        if (p > N) break;
+        let e = 0;
+        if (p > nk && p > k) {
+          e = ((N / p) | 0) - ((k / p) | 0) - ((nk / p) | 0);
+        } else {
+          let q = p;
+          while (q <= N) {
+            e += ((N / q) | 0) - ((k / q) | 0) - ((nk / q) | 0);
+            if (q > ((N / p) | 0)) break;
+            q *= p;
+          }
+        }
+        if (e > 0) {
+          pfactors++;
+          const pb = BigInt(p);
+          for (let r = 0; r < e; r++) {
+            const next = chunk * pb;
+            if (next > LIM) {
+              factors.push(chunk);
+              chunk = pb;
+            } else {
+              chunk = next;
+            }
+          }
+        }
+      }
+      if (chunk > 1n) factors.push(chunk);
+      return { val: prodTreeBigInt(factors, 0, factors.length), pfactors };
+    }
+
+    function evalSimplexCmp(d, n) {
+      if (simplexLnBound(d, n) < 42.85 && Math.min(d, n - 1) <= 64) {
+        const v = simplex2AdicU64(d, n);
+        if (v !== null) return v;
+      }
+      return simplexKlmBigInt(d, n).val;
+    }
+
+    function simplexInvOneshot(d, MBig) {
+      if (MBig <= 1n) return { n: 1, rem: 0n, steps: 0 };
+      if (d <= 1) return { n: Number(MBig), rem: 0n, steps: 0 };
+
+      const df = d;
+      const logM = MBig <= BigInt(Number.MAX_SAFE_INTEGER)
+        ? Math.log(Number(MBig))
+        : (MBig.toString(16).length * 4 * Math.LN2);
+      const u = Math.exp((lgammaApprox(df + 1.0) + logM) / df);
+      let n0 = Math.max(1, Math.floor(u - 0.5 * (df - 1.0) + (df * df - 1.0) / (24.0 * Math.max(u, 1.0)) + 1e-9));
+      let steps = 0;
+
+      for (let i = 0; i < 32; i++) {
+        const tv = evalSimplexCmp(d, n0 + 1);
+        if (tv > MBig) break;
+        n0++; steps++;
+      }
+      while (n0 > 1 && steps < 64) {
+        const tc = evalSimplexCmp(d, n0);
+        if (tc <= MBig) break;
+        n0--; steps++;
+      }
+      const base = evalSimplexCmp(d, n0);
+      return { n: n0, rem: MBig - base, steps };
+    }
+
+    function simplexInvBsearch(d, MBig) {
+      if (MBig <= 1n) return 1;
+      let lo = 1;
+      let hi = MBig > 2000000000n ? 2000000000 : Number(MBig);
+      while (lo < hi) {
+        const mid = lo + Math.floor((hi - lo + 1) / 2);
+        const lb = simplexLnBound(d, mid);
+        let ok = false;
+        if (lb <= 42.85) {
+          const val = evalSimplexCmp(d, mid);
+          ok = val <= MBig;
+        }
+        if (ok) lo = mid; else hi = mid - 1;
+      }
+      return lo;
+    }
+
+    function simplexUnrankCoords(d, MBig) {
+      if (d <= 1) return `(${MBig.toString()})`;
+      let cur = MBig - 1n;
+      let dim = d;
+      const coords = [];
+      while (dim >= 2) {
+        const r = simplexInvOneshot(dim, cur + 1n);
+        const tprev = r.n > 1 ? evalSimplexCmp(dim, r.n - 1) : 0n;
+        cur -= tprev;
+        coords.push(r.n);
+        dim--;
+      }
+      coords.push(Number(cur + 1n));
+      return `(${coords.join(", ")})`;
+    }
+
+    function solveSimplexQuery(invMode, d, nOrM) {
+      if (invMode) {
+        const MBig = BigInt(nOrM);
+        const inv = simplexInvOneshot(d, MBig);
+        const coords = (d <= 8 && MBig <= 1000000000000000n) ? ` | Coords: ${simplexUnrankCoords(d, MBig)}` : "";
+        return {
+          mode: "SXP-INV (O(1) Centered Stirling)",
+          valDisplay: `n = ${inv.n} (rem +${inv.rem.toString()})`,
+          exactStr: String(inv.n),
+          sub: `Correction steps: ${inv.steps} (vs log2 binary search)${coords}`,
+          digits: String(inv.n).length,
+        };
+      }
+
+      const n = Number(nOrM);
+      if (simplexLnBound(d, n) < 42.90 && Math.min(d, n - 1) <= 64) {
+        const u64 = simplex2AdicU64(d, n);
+        if (u64 !== null) {
+          const k = Math.min(d, n - 1);
+          const s = u64.toString();
+          return {
+            mode: `SXP-2ADIC (0 divs, k=${k} ops)`,
+            valDisplay: s,
+            exactStr: s,
+            sub: `Exact ${s.length}-digit u64 | 0 divisions | O(min(d, n-1)) duality`,
+            digits: s.length,
+          };
+        }
+      }
+
+      const klm = simplexKlmBigInt(d, n);
+      const s = klm.val.toString();
+      return {
+        mode: "SXP-KLM Prime-Power BigInt",
+        valDisplay: formatDigitsHeadTail(s, 18, 12),
+        exactStr: s,
+        sub: `${s.length} exact digits | ${klm.pfactors} prime powers (0 BigInt divs, balanced tree)`,
+        digits: s.length,
+      };
+    }
+
+    // =========================================================================
+    // ENGINE 2: FACTORIAL CALCULATOR (FACT-BPK)
+    // =========================================================================
+    function popcntBig(n) {
+      let x = n, c = 0;
+      while (x > 0) { c += popcnt32(x & 0x7FFFFFFF); x = Math.floor(x / 2147483648); }
+      return c;
+    }
+
+    function v2Fact(n) {
+      if (n <= 1) return 0;
+      return n - popcntBig(n);
+    }
+
+    function v5Fact(n) {
+      let s = 0, k = n;
+      while (k >= 5) {
+        k = Math.floor(k / 5);
+        s += k;
+      }
+      return s;
+    }
+
+    function factBpkExact(n) {
+      const z5 = v5Fact(n);
+      const z2 = v2Fact(n);
+      if (n <= 1) {
+        return { coreStr: "1", fullStr: "1", digits: 1, z5: 0, z2: 0, pcount: 0, planes: 0, head: "1", nztail: "1" };
+      }
+
+      const primes = ensurePrimesUpTo(n);
+      const oddPrimes = [];
+      const exps = [];
+      const sq = Math.floor(Math.sqrt(n));
+      let maxE = 0;
+
+      for (let i = 0; i < primes.length; i++) {
+        const p = primes[i];
+        if (p > n) break;
+        if (p === 2 || p === 5) continue;
+        let e = 0;
+        if (p > sq) {
+          e = (n / p) | 0;
+        } else {
+          let q = p;
+          while (q <= n) {
+            e += (n / q) | 0;
+            if (q > ((n / p) | 0)) break;
+            q *= p;
+          }
+        }
+        if (e > 0) {
+          oddPrimes.push(p);
+          exps.push(e);
+          if (e > maxE) maxE = e;
+        }
+      }
+
+      const hib = maxE > 0 ? (31 - Math.clz32(maxE)) : 0;
+      const planes = hib + 1;
+      let acc = 1n;
+      let started = false;
+      const LIM = 1000000000000000n;
+
+      for (let b = hib; b >= 0; b--) {
+        if (started) acc = acc * acc;
+        const chunks = [];
+        let chk = 1n;
+        for (let i = 0; i < oddPrimes.length; i++) {
+          if ((exps[i] >>> b) & 1) {
+            const pb = BigInt(oddPrimes[i]);
+            const next = chk * pb;
+            if (next > LIM) {
+              chunks.push(chk);
+              chk = pb;
+            } else {
+              chk = next;
+            }
+          }
+        }
+        if (chk > 1n) chunks.push(chk);
+        if (chunks.length > 0) {
+          started = true;
+          acc = acc * prodTreeBigInt(chunks, 0, chunks.length);
+        }
+      }
+
+      const core = acc << BigInt(z2 - z5);
+      const coreStr = core.toString();
+      const digits = coreStr.length + z5;
+      const head = coreStr.slice(0, 18);
+      const nztail = coreStr.slice(Math.max(0, coreStr.length - 12));
+      return { coreStr, fullStr: coreStr + "0".repeat(z5), digits, z5, z2, pcount: oddPrimes.length, planes, head, nztail };
+    }
+
+    function factNaiveSeq(n) {
+      let res = 1n;
+      for (let k = 2n; k <= BigInt(n); k++) res *= k;
+      return res;
+    }
+
+    function factStirlingSummary(n) {
+      const z5 = v5Fact(n);
+      const z2 = v2Fact(n);
+      const ln10 = Math.LN10;
+      const nf = n;
+      const log10Val = (nf * Math.log(nf) - nf + 0.5 * Math.log(2 * Math.PI * nf) + 1.0 / (12.0 * nf)) / ln10;
+      const digits = Math.floor(log10Val) + 1;
+      const frac = log10Val - Math.floor(log10Val);
+      const mant = Math.pow(10, frac);
+      return { digits, z5, z2, valDisplay: `${mant.toFixed(12)}e+${digits - 1}` };
+    }
+
+    // =========================================================================
+    // ENGINE 3: N-TH PRIME CALCULATOR (RW210-48)
+    // =========================================================================
+    const FULL24 = 0xFFFFFF;
+    const W210_WORDS = 25000;
+    const W210_RES = new Int32Array(48);
+    const W210_BIT = new Int32Array(210);
+    const W210_CNT = new Int32Array(211);
+    const W210_BITS_LO = new Uint32Array(W210_WORDS);
+    const W210_BITS_HI = new Uint32Array(W210_WORDS);
+    const W210_PREF = new Int32Array(W210_WORDS + 1);
+    const W210_PRIMES = [];
+    const W210_PHI_MEMO = new Int32Array(37 * 4096);
+
+    (function initRw210Tables() {
+      let bidx = 0;
+      for (let r = 0; r < 210; r++) {
+        W210_BIT[r] = -1;
+        if (r >= 1 && r % 2 !== 0 && r % 3 !== 0 && r % 5 !== 0 && r % 7 !== 0) {
+          W210_BIT[r] = bidx;
+          W210_RES[bidx] = r;
+          bidx++;
+        }
+        W210_CNT[r] = bidx;
+      }
+      W210_CNT[210] = bidx;
+
+      W210_BITS_LO.fill(FULL24);
+      W210_BITS_HI.fill(FULL24);
+      W210_BITS_LO[0] = FULL24 - 1; // clear 1
+
+      for (let p = 11; p <= 2292; p++) {
+        const rp = p % 210;
+        const bp = W210_BIT[rp];
+        if (bp >= 0) {
+          const wp = (p / 210) | 0;
+          const alive = bp < 24 ? ((W210_BITS_LO[wp] >>> bp) & 1) : ((W210_BITS_HI[wp] >>> (bp - 24)) & 1);
+          if (alive) {
+            let m = p * p;
+            const step = 2 * p;
+            while (m < 5250000) {
+              const wm = (m / 210) | 0;
+              const bm = W210_BIT[m - wm * 210];
+              if (bm >= 0) {
+                if (bm < 24) W210_BITS_LO[wm] &= ~(1 << bm);
+                else W210_BITS_HI[wm] &= ~(1 << (bm - 24));
+              }
+              m += step;
+            }
+          }
+        }
+      }
+
+      let run = 0;
+      W210_PRIMES.push(0, 2, 3, 5, 7);
+      for (let w = 0; w < W210_WORDS; w++) {
+        W210_PREF[w] = run;
+        let lo = W210_BITS_LO[w], hi = W210_BITS_HI[w];
+        run += popcnt32(lo) + popcnt32(hi);
+        if (w < 2620) {
+          const base = w * 210;
+          while (lo !== 0) {
+            const tz = ctz32(lo);
+            lo &= lo - 1;
+            W210_PRIMES.push(base + W210_RES[tz]);
+          }
+          while (hi !== 0) {
+            const tz = 24 + ctz32(hi);
+            hi &= hi - 1;
+            W210_PRIMES.push(base + W210_RES[tz]);
+          }
+        }
+      }
+      W210_PREF[W210_WORDS] = run;
+      W210_PRIMES[0] = W210_PRIMES.length - 1;
+
+      for (let x = 0; x < 4096; x++) {
+        const wx = (x / 210) | 0;
+        W210_PHI_MEMO[4 * 4096 + x] = wx * 48 + W210_CNT[x - wx * 210];
+      }
+      for (let a = 5; a <= 36; a++) {
+        const pa = W210_PRIMES[a];
+        const row = a * 4096, prev = (a - 1) * 4096;
+        for (let x = 0; x < 4096; x++) {
+          W210_PHI_MEMO[row + x] = W210_PHI_MEMO[prev + x] - W210_PHI_MEMO[prev + ((x / pa) | 0)];
+        }
+      }
+    })();
+
+    function piLutO1(x) {
+      if (x < 2) return 0;
+      if (x === 2) return 1;
+      if (x < 5) return 2;
+      if (x < 7) return 3;
+      if (x < 11) return 4;
+      const w = (x / 210) | 0;
+      const k = W210_CNT[x - w * 210];
+      let low = 0;
+      if (k <= 24) low = popcnt32(W210_BITS_LO[w] & ((1 << k) - 1));
+      else low = popcnt32(W210_BITS_LO[w]) + popcnt32(W210_BITS_HI[w] & ((1 << (k - 24)) - 1));
+      return 4 + W210_PREF[w] + low;
+    }
+
+    function isqrtFloor(n) {
+      if (n <= 0) return 0;
+      let r = Math.floor(Math.sqrt(n));
+      while ((r + 1) * (r + 1) <= n) r++;
+      while (r * r > n) r--;
+      return r;
+    }
+
+    function icbrtFloor(n) {
+      if (n <= 0) return 0;
+      let r = Math.floor(Math.cbrt(n));
+      while ((r + 1) * (r + 1) * (r + 1) <= n) r++;
+      while (r * r * r > n) r--;
+      return r;
+    }
+
+    function iroot4Floor(n) { return isqrtFloor(isqrtFloor(n)); }
+
+    function liSeries(x) {
+      if (x <= 1.0001) return 0.0;
+      const u = Math.log(x);
+      if (u <= 18.0) {
+        let sum = 0.57721566490153286 + Math.log(u);
+        let term = 1.0;
+        for (let k = 1; k < 85; k++) {
+          term = term * u / k;
+          sum += term / k;
+        }
+        return sum;
+      }
+      const inv = 1.0 / u;
+      let asym = 1.0, tk = 1.0;
+      for (let k = 1; k < 16; k++) {
+        tk = tk * k * inv;
+        asym += tk;
+      }
+      return x * inv * asym;
+    }
+
+    function r16Val(x) {
+      let s = liSeries(x)
+        - 0.5 * liSeries(Math.sqrt(x))
+        - liSeries(Math.pow(x, 1 / 3)) / 3.0
+        - liSeries(Math.pow(x, 0.2)) / 5.0
+        + liSeries(Math.pow(x, 1 / 6)) / 6.0
+        - liSeries(Math.pow(x, 1 / 7)) / 7.0;
+      if (x >= 1024.0) {
+        s += liSeries(Math.pow(x, 0.1)) / 10.0
+          - liSeries(Math.pow(x, 1 / 11)) / 11.0
+          - liSeries(Math.pow(x, 1 / 13)) / 13.0
+          + liSeries(Math.pow(x, 1 / 14)) / 14.0
+          + liSeries(Math.pow(x, 1 / 15)) / 15.0;
+      }
+      return s;
+    }
+
+    function r16InvGuess(n) {
+      const fn = Number(n);
+      const l = Math.log(Math.max(fn, 2.0));
+      const ll = Math.log(Math.max(l, 1.0));
+      let x = Math.max(fn * (l + ll - 1.0 + (ll - 2.0) / Math.max(l, 1.0)), 11.0);
+      for (let it = 0; it < 6; it++) {
+        const fx = r16Val(x) - fn;
+        const df = Math.max((1.0 - 0.5 / Math.sqrt(x)) / Math.log(x), 1e-12);
+        x -= fx / df;
+      }
+      return Math.floor(x + 0.5);
+    }
+
+    function dusartBoundsBig(nBig) {
+      const fn = Number(nBig);
+      const l = Math.log(Math.max(fn, 3.0));
+      const ll = Math.log(Math.max(l, 1.1));
+      if (nBig >= 688383n) {
+        return {
+          lo: BigInt(Math.floor(fn * (l + ll - 1.0 + (ll - 2.1) / l))),
+          hi: BigInt(Math.ceil(fn * (l + ll - 1.0 + (ll - 2.0) / l))),
+        };
+      }
+      return {
+        lo: BigInt(Math.floor(fn * Math.max(l + ll - 1.2, 1.0))),
+        hi: BigInt(Math.ceil(fn * (l + ll + 1.0))),
+      };
+    }
+
+    function phiW210Base(x) {
+      const w = Math.floor(x / 210);
+      return w * 48 + W210_CNT[x - w * 210];
+    }
+
+    const phiSx = [];
+    const phiSa = [];
+    const phiSs = [];
+
+    function phiW210(x0, a0) {
+      if (x0 <= 0) return 0;
+      if (a0 === 4) return phiW210Base(x0);
+      if (a0 === 0) return x0;
+      if (a0 === 1) return x0 - Math.floor(x0 / 2);
+      if (a0 === 2) return x0 - Math.floor(x0 / 2) - Math.floor(x0 / 3) + Math.floor(x0 / 6);
+      if (a0 === 3) {
+        return x0 - Math.floor(x0 / 2) - Math.floor(x0 / 3) - Math.floor(x0 / 5)
+          + Math.floor(x0 / 6) + Math.floor(x0 / 10) + Math.floor(x0 / 15) - Math.floor(x0 / 30);
+      }
+
+      phiSx.length = 0; phiSa.length = 0; phiSs.length = 0;
+      phiSx.push(x0); phiSa.push(a0); phiSs.push(1);
+      let acc = 0;
+      while (phiSx.length > 0) {
+        const x = phiSx.pop();
+        const a = phiSa.pop();
+        const s = phiSs.pop();
+        if (x <= 0) continue;
+        if (a === 4) {
+          acc += s * phiW210Base(x);
+        } else if (a <= 36 && x < 4096) {
+          acc += s * W210_PHI_MEMO[a * 4096 + x];
+        } else {
+          const pa = W210_PRIMES[a];
+          if (x <= 5250000 && x < pa * pa) {
+            let rem = piLutO1(x) - a + 1;
+            if (rem < 1) rem = 1;
+            acc += s * rem;
+          } else {
+            const q = Math.floor(x / pa);
+            phiSx.push(x); phiSa.push(a - 1); phiSs.push(s);
+            if (q > 0) {
+              phiSx.push(q); phiSa.push(a - 1); phiSs.push(-s);
+            }
+          }
+        }
+      }
+      return acc;
+    }
+
+    function piLehmerLvl2(x) {
+      if (x <= 5250000) return piLutO1(x);
+      let a = piLutO1(iroot4Floor(x));
+      const b = piLutO1(isqrtFloor(x));
+      const c = piLutO1(icbrtFloor(x));
+      if (a < 4) a = 4;
+      let res = phiW210(x, a) + Math.floor(((b + a - 2) * (b - a + 1)) / 2);
+      for (let i = a + 1; i <= b; i++) {
+        const w = Math.floor(x / W210_PRIMES[i]);
+        res -= piLutO1(w);
+        if (i <= c) {
+          const lim = piLutO1(isqrtFloor(w));
+          for (let j = i; j <= lim; j++) {
+            res -= piLutO1(Math.floor(w / W210_PRIMES[j])) - (j - 1);
+          }
+        }
+      }
+      return res;
+    }
+
+    function piRw210Exact(x) {
+      if (x <= 5250000) return piLutO1(x);
+      let a = piLutO1(iroot4Floor(x));
+      const b = piLutO1(isqrtFloor(x));
+      const c = piLutO1(icbrtFloor(x));
+      if (a < 4) a = 4;
+      let res = phiW210(x, a) + Math.floor(((b + a - 2) * (b - a + 1)) / 2);
+      for (let i = a + 1; i <= b; i++) {
+        const w = Math.floor(x / W210_PRIMES[i]);
+        res -= piLehmerLvl2(w);
+        if (i <= c) {
+          const lim = piLutO1(isqrtFloor(w));
+          for (let j = i; j <= lim; j++) {
+            res -= piLutO1(Math.floor(w / W210_PRIMES[j])) - (j - 1);
+          }
+        }
+      }
+      return res;
+    }
+
+    const segLo = new Uint32Array(2048);
+    const segHi = new Uint32Array(2048);
+
+    function sieveW210Segment(wLo, wc) {
+      for (let k = 0; k < wc; k++) { segLo[k] = FULL24; segHi[k] = FULL24; }
+      if (wLo === 0) segLo[0] = FULL24 - 1;
+      const xLo = wLo * 210;
+      const xHi = (wLo + wc) * 210 - 1;
+      const sLim = isqrtFloor(xHi);
+      const np = W210_PRIMES[0];
+      for (let idx = 5; idx <= np; idx++) {
+        const p = W210_PRIMES[idx];
+        if (p > sLim) break;
+        let start = p * p;
+        if (start < xLo) start = Math.floor((xLo + p - 1) / p) * p;
+        if (start % 2 === 0) start += p;
+        const step = 2 * p;
+        for (let m = start; m <= xHi; m += step) {
+          const w = Math.floor(m / 210);
+          const b = W210_BIT[m - w * 210];
+          if (b >= 0) {
+            const wi = w - wLo;
+            if (b < 24) segLo[wi] &= ~(1 << b);
+            else segHi[wi] &= ~(1 << (b - 24));
+          }
+        }
+      }
+    }
+
+    function nthPrimeRw210(n) {
+      if (n <= 4) return [0, 2, 3, 5, 7][n];
+      const lutMax = 4 + W210_PREF[W210_WORDS];
+      if (n <= lutMax) {
+        const target = n - 4;
+        let lo = 0, hi = W210_WORDS - 1;
+        while (lo < hi) {
+          const mid = (lo + hi + 1) >>> 1;
+          if (W210_PREF[mid] < target) lo = mid; else hi = mid - 1;
+        }
+        let rem = target - W210_PREF[lo];
+        let wdLo = W210_BITS_LO[lo], wdHi = W210_BITS_HI[lo];
+        const pcLo = popcnt32(wdLo);
+        let bitIdx = 0;
+        if (rem <= pcLo) {
+          for (let s = 1; s < rem; s++) wdLo &= wdLo - 1;
+          bitIdx = ctz32(wdLo);
+        } else {
+          rem -= pcLo;
+          for (let s = 1; s < rem; s++) wdHi &= wdHi - 1;
+          bitIdx = 24 + ctz32(wdHi);
+        }
+        const ans = lo * 210 + W210_RES[bitIdx];
+        return { p: ans, x0: ans, pi0: n, delta: 0 };
+      }
+
+      const x0 = r16InvGuess(n);
+      const m = piRw210Exact(x0);
+      const delta = n - m;
+      const w0 = Math.floor(x0 / 210);
+      const r0 = x0 - w0 * 210;
+      const k0 = W210_CNT[r0];
+
+      if (delta > 0) {
+        let rem = delta, curW = w0;
+        for (let iter = 0; iter < 512; iter++) {
+          sieveW210Segment(curW, 2048);
+          if (iter === 0) {
+            if (k0 <= 24) segLo[0] &= (~((1 << k0) - 1)) & FULL24;
+            else { segLo[0] = 0; segHi[0] &= (~((1 << (k0 - 24)) - 1)) & FULL24; }
+          }
+          for (let wi = 0; wi < 2048; wi++) {
+            let wdLo = segLo[wi], wdHi = segHi[wi];
+            const pcLo = popcnt32(wdLo), pcHi = popcnt32(wdHi);
+            const pc = pcLo + pcHi;
+            if (rem <= pc) {
+              let bitIdx = 0;
+              if (rem <= pcLo) {
+                for (let s = 1; s < rem; s++) wdLo &= wdLo - 1;
+                bitIdx = ctz32(wdLo);
+              } else {
+                rem -= pcLo;
+                for (let s = 1; s < rem; s++) wdHi &= wdHi - 1;
+                bitIdx = 24 + ctz32(wdHi);
+              }
+              return { p: (curW + wi) * 210 + W210_RES[bitIdx], x0, pi0: m, delta };
+            }
+            rem -= pc;
+          }
+          curW += 2048;
+        }
+      } else {
+        let rem = 1 - delta, hiW = w0;
+        for (let iter = 0; iter < 512; iter++) {
+          let loW = hiW - 2047;
+          if (loW < 0) loW = 0;
+          const wc = hiW - loW + 1;
+          sieveW210Segment(loW, wc);
+          if (iter === 0) {
+            if (k0 <= 24) { segLo[wc - 1] &= ((1 << k0) - 1); segHi[wc - 1] = 0; }
+            else { segHi[wc - 1] &= ((1 << (k0 - 24)) - 1); }
+          }
+          for (let wi = wc - 1; wi >= 0; wi--) {
+            let wdLo = segLo[wi], wdHi = segHi[wi];
+            const pcLo = popcnt32(wdLo), pcHi = popcnt32(wdHi);
+            const pc = pcLo + pcHi;
+            if (rem <= pc) {
+              let bitIdx = 0;
+              if (rem <= pcHi) {
+                for (let s = 1; s < rem; s++) {
+                  const hb = 31 - Math.clz32(wdHi);
+                  wdHi ^= 1 << hb;
+                }
+                bitIdx = 24 + (31 - Math.clz32(wdHi));
+              } else {
+                rem -= pcHi;
+                for (let s = 1; s < rem; s++) {
+                  const hb = 31 - Math.clz32(wdLo);
+                  wdLo ^= 1 << hb;
+                }
+                bitIdx = 31 - Math.clz32(wdLo);
+              }
+              return { p: (loW + wi) * 210 + W210_RES[bitIdx], x0, pi0: m, delta };
+            }
+            rem -= pc;
+          }
+          hiW = loW - 1;
+        }
+      }
+      return { p: -1, x0, pi0: m, delta };
+    }
+
+    function powModBig(base, exp, mod) {
+      let res = 1n, b = base % mod, e = exp;
+      while (e > 0n) {
+        if (e & 1n) res = (res * b) % mod;
+        b = (b * b) % mod;
+        e >>= 1n;
+      }
+      return res;
+    }
+
+    function isPrimeU64(nBig) {
+      if (nBig < 2n) return false;
+      const small = [2n, 3n, 5n, 7n, 11n, 13n, 17n, 19n, 23n, 29n, 31n, 37n];
+      for (const p of small) {
+        if (nBig === p) return true;
+        if (nBig % p === 0n) return false;
+      }
+      if (nBig < 1681n) return true;
+      let d = nBig - 1n, s = 0;
+      while ((d & 1n) === 0n) { d >>= 1n; s++; }
+      const bases = [2n, 325n, 9375n, 28178n, 450775n, 9780504n, 1795265022n];
+      for (const a0 of bases) {
+        const a = a0 % nBig;
+        if (a === 0n) continue;
+        let x = powModBig(a, d, nBig);
+        if (x !== 1n && x !== nBig - 1n) {
+          let comp = true;
+          for (let r = 1; r < s; r++) {
+            x = (x * x) % nBig;
+            if (x === nBig - 1n) { comp = false; break; }
+          }
+          if (comp) return false;
+        }
+      }
+      return true;
+    }
+
+    function nearestPrimeU64(x0Big) {
+      let c = x0Big;
+      if (c <= 2n) return 2n;
+      if ((c & 1n) === 0n) c += 1n;
+      if (isPrimeU64(c)) return c;
+      for (let d = 1n; d < 1000n; d++) {
+        const hi = c + 2n * d;
+        if (isPrimeU64(hi)) return hi;
+        const lo = c - 2n * d;
+        if (lo >= 3n && isPrimeU64(lo)) return lo;
+      }
+      return c;
+    }
+
+    function solveNthPrimeUpTo1e16(nStrOrNum) {
+      const nBig = BigInt(nStrOrNum);
+      if (nBig < 1n) return { p: 2n, exact: true, x0: 2n, pi0: 1n, delta: 0n, lo: 2n, hi: 2n, mr64: true };
+      const bounds = dusartBoundsBig(nBig);
+      if (nBig <= 10000000000n) {
+        const r = nthPrimeRw210(Number(nBig));
+        if (typeof r === "number") {
+          return { p: BigInt(r), exact: true, x0: BigInt(r), pi0: nBig, delta: 0n, lo: bounds.lo, hi: bounds.hi, mr64: true };
+        }
+        return { p: BigInt(r.p), exact: true, x0: BigInt(r.x0), pi0: BigInt(r.pi0), delta: BigInt(r.delta), lo: bounds.lo, hi: bounds.hi, mr64: true };
+      }
+      const x0Num = r16InvGuess(Number(nBig));
+      const x0Big = BigInt(x0Num);
+      const p = nearestPrimeU64(x0Big);
+      return { p, exact: false, x0: x0Big, pi0: nBig, delta: p - x0Big, lo: bounds.lo, hi: bounds.hi, mr64: isPrimeU64(p) };
+    }
+
+    const baseSieveArr = new Uint8Array(8192);
+    function nthPrimeSieveBaseline(n) {
+      if (n === 1) return 2;
+      const lim = Math.floor(n * (Math.log(Math.max(n, 4)) + Math.log(Math.log(Math.max(n, 4))) + 3.0)) + 64;
+      const segHalf = 8192;
+      let cnt = 1, base = 1;
+      const np = W210_PRIMES[0];
+      while (base <= lim) {
+        baseSieveArr.fill(1);
+        if (base === 1) baseSieveArr[0] = 0;
+        const hi = base + 2 * segHalf - 2;
+        const sq = isqrtFloor(hi);
+        for (let k = 2; k <= np; k++) {
+          const p = W210_PRIMES[k];
+          if (p > sq) break;
+          let st = p * p;
+          if (st < base) st = Math.floor((base + p - 1) / p) * p;
+          if (st % 2 === 0) st += p;
+          const step = 2 * p;
+          for (let m = st; m <= hi; m += step) {
+            baseSieveArr[(m - base) >>> 1] = 0;
+          }
+        }
+        for (let j = 0; j < segHalf; j++) {
+          if (baseSieveArr[j]) {
+            cnt++;
+            if (cnt === n) return base + 2 * j;
+          }
+        }
+        base += 2 * segHalf;
+      }
+      return -1;
+    }
+
+    // =========================================================================
+    // CANVAS VISUALIZATIONS (Simplex Lattice Mandala / Factorial Planes / W210)
+    // =========================================================================
+    function drawSimplexViz(canvas, dim) {
+      const ctx = canvas.getContext("2d");
+      const w = canvas.width, h = canvas.height;
+      ctx.fillStyle = "#060914";
+      ctx.fillRect(0, 0, w, h);
+
+      const cx = w * 0.5, cy = h * 0.5;
+      const k = Math.max(3, Math.min(20, Math.round(dim) + 1));
+      const R = Math.min(w, h) * 0.40;
+
+      const grad = ctx.createRadialGradient(cx, cy, 4, cx, cy, R * 1.15);
+      grad.addColorStop(0, "rgba(90, 212, 255, 0.25)");
+      grad.addColorStop(0.55, "rgba(78, 240, 174, 0.08)");
+      grad.addColorStop(1, "rgba(6, 9, 20, 0)");
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, w, h);
+
+      for (let sh = 1; sh <= 4; sh++) {
+        const rs = R * (sh / 4);
+        ctx.beginPath();
+        for (let i = 0; i <= k; i++) {
+          const ang = (i % k) * (Math.PI * 2 / k) - Math.PI / 2;
+          const px = cx + Math.cos(ang) * rs;
+          const py = cy + Math.sin(ang) * rs;
+          if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+        }
+        ctx.strokeStyle = sh === 4 ? "rgba(90, 212, 255, 0.72)" : "rgba(78, 240, 174, 0.28)";
+        ctx.lineWidth = sh === 4 ? 1.8 : 1;
+        ctx.stroke();
+      }
+
+      const verts = [];
+      for (let i = 0; i < k; i++) {
+        const ang = i * (Math.PI * 2 / k) - Math.PI / 2;
+        verts.push([cx + Math.cos(ang) * R, cy + Math.sin(ang) * R]);
+      }
+
+      ctx.strokeStyle = "rgba(192, 140, 252, 0.22)";
+      ctx.lineWidth = 1;
+      for (let i = 0; i < k; i++) {
+        for (let j = i + 1; j < k; j++) {
+          ctx.beginPath();
+          ctx.moveTo(verts[i][0], verts[i][1]);
+          ctx.lineTo(verts[j][0], verts[j][1]);
+          ctx.stroke();
+        }
+      }
+
+      verts.forEach(([px, py]) => {
+        ctx.beginPath();
+        ctx.arc(px, py, 4.2, 0, Math.PI * 2);
+        ctx.fillStyle = "#5ad4ff";
+        ctx.fill();
+      });
+
+      ctx.fillStyle = "#d9ecff";
+      ctx.font = "bold 12px monospace";
+      ctx.fillText(`K_${k} Simplex Projection (d=${dim})`, 14, 22);
+    }
+
+    function drawFactViz(canvas, nVal, planes) {
+      const ctx = canvas.getContext("2d");
+      const w = canvas.width, h = canvas.height;
+      ctx.fillStyle = "#060914";
+      ctx.fillRect(0, 0, w, h);
+      const cx = w * 0.5, cy = h * 0.5;
+      const maxR = Math.min(w, h) * 0.41;
+      const rings = Math.max(4, Math.min(18, planes || 12));
+
+      for (let b = 0; b < rings; b++) {
+        const r = maxR * ((b + 1.5) / (rings + 1.5));
+        const hue = 155 + (b / rings) * 120;
+        ctx.beginPath();
+        ctx.arc(cx, cy, r, 0, Math.PI * 2);
+        ctx.strokeStyle = `hsla(${hue}, 82%, 62%, 0.45)`;
+        ctx.lineWidth = 2.2;
+        ctx.stroke();
+
+        const ticks = Math.max(6, Math.min(36, 8 + b * 2));
+        for (let t = 0; t < ticks; t++) {
+          const ang = (t / ticks) * Math.PI * 2;
+          ctx.beginPath();
+          ctx.arc(cx + Math.cos(ang) * r, cy + Math.sin(ang) * r, 2.0, 0, Math.PI * 2);
+          ctx.fillStyle = `hsla(${hue + 25}, 90%, 70%, 0.78)`;
+          ctx.fill();
+        }
+      }
+      ctx.fillStyle = "#d9ecff";
+      ctx.font = "bold 12px monospace";
+      ctx.fillText(`n=${nVal}! Odd-Prime Legendre Planes=${planes}`, 14, 22);
+    }
+
+    function drawPrimeViz(canvas) {
+      const ctx = canvas.getContext("2d");
+      const w = canvas.width, h = canvas.height;
+      ctx.fillStyle = "#060914";
+      ctx.fillRect(0, 0, w, h);
+      const cx = w * 0.5, cy = h * 0.5;
+      const maxR = Math.min(w, h) * 0.42;
+
+      for (let wi = 0; wi < 64; wi++) {
+        const r = 18 + (wi / 64) * (maxR - 18);
+        const lo = W210_BITS_LO[wi * 4], hi = W210_BITS_HI[wi * 4];
+        for (let bi = 0; bi < 48; bi++) {
+          const alive = bi < 24 ? ((lo >>> bi) & 1) : ((hi >>> (bi - 24)) & 1);
+          if (!alive) continue;
+          const ang = (bi / 48) * Math.PI * 2 - Math.PI / 2;
+          const hue = 175 + (wi / 64) * 90;
+          ctx.fillStyle = `hsla(${hue}, 88%, 62%, 0.85)`;
+          ctx.fillRect(cx + Math.cos(ang) * r, cy + Math.sin(ang) * r, 2.2, 2.2);
+        }
+      }
+      ctx.fillStyle = "#d9ecff";
+      ctx.font = "bold 12px monospace";
+      ctx.fillText("Wheel-210 (48 Coprime Spokes x Radial Words)", 14, 22);
+    }
+
+    // =========================================================================
+    // TAB 4 ENGINES: POLY-NUMERAL 4b <-> 2x2b & 8b <-> 2x4b SWAR + S-BOX/L1
+    // =========================================================================
+    const P4_U64_M = 0xFFFFFFFFFFFFFFFFn;
+    const P4_M0 = 0x1111111111111111n;
+    const P4_M2 = 0x4444444444444444n;
+    const P4_M3 = 0x8888888888888888n;
+    const P4_LO2 = 0x3333333333333333n;
+    const P8_B0 = 0x0101010101010101n;
+    const P8_BL4 = 0x0F0F0F0F0F0F0F0Fn;
+    const P8_BM4 = 0x1010101010101010n;
+    const P8_BL5 = 0x2020202020202020n;
+    const P8_MSB = 0x8080808080808080n;
+    const P8_LO7 = 0x7F7F7F7F7F7F7F7Fn;
+
+    function p4ExpandBig(b0) { const m = b0 | (b0 << 1n); return m | (m << 2n); }
+    function poly4ChebEnc16Big(pairs) {
+      const p = BigInt.asUintN(64, pairs);
+      const a = (p >> 2n) & P4_LO2, b = p & P4_LO2;
+      const gm = p4ExpandBig((((a | P4_M2) - b) >> 2n) & P4_M0);
+      const k = (a & gm) | (b & (gm ^ P4_U64_M));
+      const k0 = k & P4_M0, k1 = (k >> 1n) & P4_M0;
+      const k2 = ((k1 & k0) << 3n) | ((k1 & (k0 ^ P4_M0)) << 2n) | k0;
+      return ((k2 + k + a) - b) & P4_U64_M;
+    }
+    function poly4ChebDec16Big(nVal) {
+      const n = BigInt.asUintN(64, nVal);
+      const n0 = n & P4_M0, n1 = (n >> 1n) & P4_M0, n2 = (n >> 2n) & P4_M0, n3 = (n >> 3n) & P4_M0;
+      const k1 = n3 | n2;
+      const k0 = (n3 & (n2 | n1 | n0)) | ((k1 ^ P4_M0) & (n1 | n0));
+      const k = (k1 << 1n) | k0;
+      const k2 = ((k1 & k0) << 3n) | ((k1 & (k0 ^ P4_M0)) << 2n) | k0;
+      const r = n - k2;
+      const gm = p4ExpandBig((((r | P4_M3) - k) >> 3n) & P4_M0);
+      const igm = gm ^ P4_U64_M;
+      const a = (k & gm) | (r & igm);
+      const b = (((k & gm) << 1n) - (r & gm)) | (k & igm);
+      return ((a << 2n) | b) & P4_U64_M;
+    }
+    function poly4SnakeEnc16Big(pairs) {
+      const p = BigInt.asUintN(64, pairs);
+      const a = (p >> 2n) & P4_LO2, b = p & P4_LO2;
+      const gm = p4ExpandBig((((a | P4_M2) - b) >> 2n) & P4_M0);
+      const k = (a & gm) | (b & (gm ^ P4_U64_M));
+      const sm = p4ExpandBig(k & P4_M0);
+      const sw = ((p >> 2n) & P4_LO2) | ((p & P4_LO2) << 2n);
+      return poly4ChebEnc16Big((sw & sm) | (p & (sm ^ P4_U64_M)));
+    }
+    function poly4SnakeDec16Big(nVal) {
+      const n = BigInt.asUintN(64, nVal);
+      const n0 = n & P4_M0, n1 = (n >> 1n) & P4_M0, n2 = (n >> 2n) & P4_M0, n3 = (n >> 3n) & P4_M0;
+      const k1 = n3 | n2;
+      const k0 = (n3 & (n2 | n1 | n0)) | ((k1 ^ P4_M0) & (n1 | n0));
+      const sm = p4ExpandBig(k0);
+      const c = poly4ChebDec16Big(n);
+      const sw = ((c >> 2n) & P4_LO2) | ((c & P4_LO2) << 2n);
+      return ((sw & sm) | (c & (sm ^ P4_U64_M))) & P4_U64_M;
+    }
+    function poly4Split16Big(pairs, sh) {
+      let x = (BigInt.asUintN(64, pairs) >> sh) & P4_LO2;
+      x = (x | (x >> 2n)) & 0x0F0F0F0F0F0F0F0Fn;
+      x = (x | (x >> 4n)) & 0x00FF00FF00FF00FFn;
+      x = (x | (x >> 8n)) & 0x0000FFFF0000FFFFn;
+      return (x | (x >> 16n)) & 0xFFFFFFFFn;
+    }
+    function poly4Fuse16Big(a32, b32) {
+      const sc = (v) => {
+        let x = BigInt.asUintN(32, v);
+        x = (x | (x << 16n)) & 0x0000FFFF0000FFFFn;
+        x = (x | (x << 8n)) & 0x00FF00FF00FF00FFn;
+        x = (x | (x << 4n)) & 0x0F0F0F0F0F0F0F0Fn;
+        return (x | (x << 2n)) & P4_LO2;
+      };
+      return ((sc(a32) << 2n) | sc(b32)) & P4_U64_M;
+    }
+    function poly4ConflictMask16Big(nVal) {
+      const n = BigInt.asUintN(64, nVal);
+      const n0 = n & P4_M0, n1 = (n >> 1n) & P4_M0, n2 = (n >> 2n) & P4_M0, n3 = (n >> 3n) & P4_M0;
+      return (n0 ^ P4_M0) & ((n1 & (n3 ^ P4_M0)) | (n3 & n2 & (n1 ^ P4_M0)));
+    }
+    function poly4MortonEnc16Big(pairs) {
+      const p = BigInt.asUintN(64, pairs);
+      const a0 = (p >> 2n) & P4_M0, a1 = (p >> 3n) & P4_M0, b0 = p & P4_M0, b1 = (p >> 1n) & P4_M0;
+      return (a1 << 3n) | (b1 << 2n) | (a0 << 1n) | b0;
+    }
+    function poly4MortonDec16Big(nVal) {
+      const n = BigInt.asUintN(64, nVal);
+      const b0 = n & P4_M0, a0 = (n >> 1n) & P4_M0, b1 = (n >> 2n) & P4_M0, a1 = (n >> 3n) & P4_M0;
+      return (a1 << 3n) | (a0 << 2n) | (b1 << 1n) | b0;
+    }
+    function poly2ChebSwar16(v) {
+      return v ^ ((v >> 1) & 0x5555);
+    }
+    function swarU8Ge(x, y) {
+      const xb = x & P8_MSB, yb = y & P8_MSB;
+      const d7 = ((x & P8_LO7) | P8_MSB) - (y & P8_LO7);
+      return (((xb & (yb ^ P8_MSB)) | (((xb ^ yb) ^ P8_MSB) & d7)) >> 7n) & P8_B0;
+    }
+    function poly8SnakeEnc8Big(pairs) {
+      const p0 = BigInt.asUintN(64, pairs);
+      const a0 = (p0 >> 4n) & P8_BL4, b0 = p0 & P8_BL4;
+      const gm0 = ((((a0 | P8_BM4) - b0) >> 4n) & P8_B0) * 0xFFn;
+      const k = (a0 & gm0) | (b0 & (gm0 ^ P4_U64_M));
+      const sm = (k & P8_B0) * 0xFFn;
+      const sw = ((p0 >> 4n) & P8_BL4) | ((p0 & P8_BL4) << 4n);
+      const p = (sw & sm) | (p0 & (sm ^ P4_U64_M));
+      const a = (p >> 4n) & P8_BL4, b = p & P8_BL4;
+      const k0 = k & P8_B0, k1 = (k >> 1n) & P8_B0, k2 = (k >> 2n) & P8_B0, k3 = (k >> 3n) & P8_B0;
+      const diag = (k3 << 6n) | (k2 << 4n) | (k1 << 2n) | k0;
+      const cross = ((k3 & k2) << 6n) + ((k3 & k1) << 5n) + (((k3 & k0) + (k2 & k1)) << 4n) + ((k2 & k0) << 3n) + ((k1 & k0) << 2n);
+      return ((diag + cross + k + a) - b) & P4_U64_M;
+    }
+    function poly8SnakeDec8Big(nVal) {
+      const n = BigInt.asUintN(64, nVal);
+      let k = 0n, k2 = 0n;
+      for (const [sb, ak, sh] of [[8n, P8_B0 << 6n, 0n], [4n, P8_B0 << 4n, 3n], [2n, P8_B0 << 2n, 2n], [1n, P8_B0, 1n]]) {
+        const tk2 = sh === 0n ? ak : (k2 + (k << sh) + ak);
+        const m = swarU8Ge(n, tk2) * 0xFFn;
+        k += m & (P8_B0 * sb);
+        k2 = (tk2 & m) | (k2 & (m ^ P4_U64_M));
+      }
+      const r = n - k2;
+      const gm = ((((r | P8_BL5) - k) >> 5n) & P8_B0) * 0xFFn;
+      const igm = gm ^ P4_U64_M;
+      const a = (k & gm) | (r & igm);
+      const b = (((k & gm) << 1n) - (r & gm)) | (k & igm);
+      const c = (a << 4n) | b;
+      const sm = (k & P8_B0) * 0xFFn;
+      const sw = ((c >> 4n) & P8_BL4) | ((c & P8_BL4) << 4n);
+      return ((sw & sm) | (c & (sm ^ P4_U64_M))) & P4_U64_M;
+    }
+    function polyTower16DownJS(v16) {
+      const b8 = Number(poly8SnakeDec8Big(BigInt(v16 & 0xFFFF)) & 0xFFFFn);
+      const n4 = Number(poly4SnakeDec16Big(BigInt(b8)) & 0xFFFFn);
+      return poly2ChebSwar16(n4) & 0xFFFF;
+    }
+    function polyTower16UpJS(p16) {
+      const n4 = poly2ChebSwar16(p16 & 0xFFFF);
+      const b8 = Number(poly4SnakeEnc16Big(BigInt(n4)) & 0xFFFFn);
+      return Number(poly8SnakeEnc8Big(BigInt(b8)) & 0xFFFFn);
+    }
+    function poly4SboxMetricsJS(sbox) {
+      let ddtMax = 0, latMax = 0, algDeg = 0;
+      for (let dx = 1; dx < 16; dx++) {
+        const cnt = new Uint8Array(16);
+        for (let x = 0; x < 16; x++) {
+          const dy = sbox[x] ^ sbox[x ^ dx];
+          if (++cnt[dy] > ddtMax) ddtMax = cnt[dy];
+        }
+      }
+      for (let a = 1; a < 16; a++) {
+        for (let b = 1; b < 16; b++) {
+          let corr = 0;
+          for (let x = 0; x < 16; x++) {
+            const lhs = popcnt32(a & x) & 1;
+            const rhs = popcnt32(b & sbox[x]) & 1;
+            corr += (lhs === rhs) ? 1 : -1;
+          }
+          latMax = Math.max(latMax, Math.abs(corr));
+        }
+      }
+      for (let bit = 0; bit < 4; bit++) {
+        const anf = new Uint8Array(16);
+        for (let x = 0; x < 16; x++) anf[x] = (sbox[x] >> bit) & 1;
+        for (let i = 0; i < 4; i++) {
+          const step = 1 << i;
+          for (let m = 0; m < 16; m++) if (m & step) anf[m] ^= anf[m ^ step];
+        }
+        for (let m = 0; m < 16; m++) if (anf[m]) algDeg = Math.max(algDeg, popcnt32(m));
+      }
+      return { ddtMax, latMax, algDeg };
+    }
+    function drawPoly4Viz(canvas, mode, hiN) {
+      const ctx = canvas.getContext("2d");
+      const w = canvas.width, h = canvas.height;
+      ctx.fillStyle = "#060914";
+      ctx.fillRect(0, 0, w, h);
+      const cell = 64, ox = 110, oy = 62;
+      const ringCols = ["#10b981", "#06b6d4", "#a855f7", "#f59e0b"];
+      const coords = [];
+      for (let n = 0; n < 16; n++) {
+        const dec = mode === "cheb4"
+          ? Number(poly4ChebDec16Big(BigInt(n)) & 15n)
+          : mode === "morton4"
+            ? Number(poly4MortonDec16Big(BigInt(n)) & 15n)
+            : Number(poly4SnakeDec16Big(BigInt(n)) & 15n);
+        const a = (dec >> 2) & 3, b = dec & 3;
+        coords.push({ n, a, b, k: Math.max(a, b) });
+      }
+      // Grid cells
+      for (const c of coords) {
+        const x = ox + c.a * cell, y = oy + (3 - c.b) * cell;
+        const isConf = (c.a === c.b && c.a > 0);
+        ctx.fillStyle = c.n === hiN ? "rgba(56,189,248,0.28)" : isConf ? "rgba(244,63,94,0.18)" : "rgba(18,26,48,0.9)";
+        ctx.fillRect(x + 2, y + 2, cell - 4, cell - 4);
+        ctx.strokeStyle = c.n === hiN ? "#facc15" : isConf ? "#fb7185" : ringCols[c.k];
+        ctx.lineWidth = c.n === hiN ? 2.5 : 1.5;
+        ctx.strokeRect(x + 2, y + 2, cell - 4, cell - 4);
+        ctx.fillStyle = "#e2e8f0";
+        ctx.font = "bold 13px monospace";
+        ctx.fillText(`n=${c.n}`, x + 10, y + 24);
+        ctx.fillStyle = "#94a3b8";
+        ctx.font = "11px monospace";
+        ctx.fillText(`(${c.a},${c.b})`, x + 10, y + 44);
+      }
+      // Trajectory path 0 -> 15
+      ctx.strokeStyle = "rgba(250, 204, 21, 0.72)";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      coords.forEach((c, i) => {
+        const cx = ox + c.a * cell + cell * 0.5, cy = oy + (3 - c.b) * cell + cell * 0.5;
+        if (i === 0) ctx.moveTo(cx, cy); else ctx.lineTo(cx, cy);
+      });
+      ctx.stroke();
+      ctx.fillStyle = "#d9ecff";
+      ctx.font = "bold 12px monospace";
+      ctx.fillText(`Mode: ${mode} | Shell rings k=0..3 | Diagonal Conflicts={2,6,12}`, 18, 24);
+      ctx.fillStyle = "#9fb3d1";
+      ctx.fillText("Axis a -> (0..3)", ox + 75, oy + cell * 4 + 24);
+    }
+
+    // =========================================================================
+    // INTERACTIVE 4-TAB UI & GOLDEN VERIFICATION SUITE
+    // =========================================================================
+    if (typeof document !== "undefined") {
+      // Tab switching
+      const tabs = [
+        { btn: "tabBtnSimplex", panel: "panelSimplex" },
+        { btn: "tabBtnFact", panel: "panelFact" },
+        { btn: "tabBtnPrime", panel: "panelPrime" },
+        { btn: "tabBtnPoly4", panel: "panelPoly4" },
+      ];
+      tabs.forEach((t) => {
+        document.getElementById(t.btn).addEventListener("click", () => {
+          tabs.forEach((o) => {
+            document.getElementById(o.btn).classList.toggle("active", o.btn === t.btn);
+            document.getElementById(o.panel).classList.toggle("active", o.btn === t.btn);
+          });
+        });
+      });
+
+      // ---- Tab 1: Simplex ----
+      const sxpPresetsData = [
+        { label: "Tri T2(1000)", mode: "forward", d: 2, n: "1000" },
+        { label: "Tet T3(1000)", mode: "forward", d: 3, n: "1000" },
+        { label: "8-D T8(500)", mode: "forward", d: 8, n: "500" },
+        { label: "Dual T100k(5)", mode: "forward", d: 100000, n: "5" },
+        { label: "BigInt T50(100)", mode: "forward", d: 50, n: "100" },
+        { label: "BigInt T1000(500)", mode: "forward", d: 1000, n: "500" },
+        { label: "Inv T4^-1(41.9B)", mode: "inverse", d: 4, n: "41917125250" },
+        { label: "Unrank T3^-1(1000)", mode: "inverse", d: 3, n: "1000" },
+      ];
+      let sxpExactCache = "";
+      const elSxpPresets = document.getElementById("sxpPresets");
+      sxpPresetsData.forEach((p) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.textContent = p.label;
+        btn.addEventListener("click", () => {
+          document.getElementById("sxpMode").value = p.mode;
+          document.getElementById("sxpDim").value = String(p.d);
+          document.getElementById("sxpN").value = p.n;
+          runSxpCompute(false);
+        });
+        elSxpPresets.appendChild(btn);
+      });
+
+      function runSxpCompute(withBench) {
+        const mode = document.getElementById("sxpMode").value;
+        const d = Math.max(2, parseInt(document.getElementById("sxpDim").value, 10) || 2);
+        const nStr = (document.getElementById("sxpN").value || "1").replace(/[^0-9]/g, "") || "1";
+        const inv = mode === "inverse";
+
+        const t0 = performance.now();
+        const res = solveSimplexQuery(inv, d, nStr);
+        const t1 = performance.now();
+        let ms = t1 - t0;
+        let reps = 1;
+        if (ms < 2.0) {
+          const b0 = performance.now();
+          while (reps < 300 && performance.now() - b0 < 12) { solveSimplexQuery(inv, d, nStr); reps++; }
+          ms = Math.max(0.0001, (performance.now() - b0) / reps);
+        }
+
+        sxpExactCache = res.exactStr;
+        document.getElementById("sxpOutMode").textContent = res.mode;
+        document.getElementById("sxpOutVal").textContent = res.valDisplay;
+        document.getElementById("sxpOutSub").textContent = res.sub;
+        document.getElementById("sxpFullDigits").textContent = sxpExactCache;
+
+        if (withBench) {
+          if (inv) {
+            const mBig = BigInt(nStr);
+            const b0 = performance.now();
+            let br = 0;
+            while (br < 200 && performance.now() - b0 < 15) { simplexInvBsearch(d, mBig); br++; }
+            const bMs = Math.max(0.0001, (performance.now() - b0) / br);
+            document.getElementById("sxpOutTime").textContent =
+              `${(ms * 1000).toFixed(2)} us vs bsearch ${(bMs * 1000).toFixed(2)} us (${(bMs / ms).toFixed(2)}x)`;
+          } else if (d <= 64 && Number(nStr) <= 64 || Math.min(d, Number(nStr) - 1) <= 64) {
+            const nNum = Number(nStr);
+            const b0 = performance.now();
+            let br = 0;
+            while (br < 300 && performance.now() - b0 < 15) { simplexNaiveDivU64(d, nNum); br++; }
+            const bMs = Math.max(0.0001, (performance.now() - b0) / br);
+            document.getElementById("sxpOutTime").textContent =
+              `${(ms * 1000).toFixed(2)} us vs div-loop ${(bMs * 1000).toFixed(2)} us (${(bMs / ms).toFixed(2)}x)`;
+          } else {
+            document.getElementById("sxpOutTime").textContent = `${ms.toFixed(3)} ms (${(ms * 1000).toFixed(1)} us)`;
+          }
+        } else {
+          document.getElementById("sxpOutTime").textContent = `${(ms * 1000).toFixed(2)} us (${ms.toFixed(4)} ms)`;
+        }
+        drawSimplexViz(document.getElementById("canvasSimplex"), d);
+      }
+
+      document.getElementById("btnSxpCompute").addEventListener("click", () => runSxpCompute(false));
+      document.getElementById("btnSxpBench").addEventListener("click", () => runSxpCompute(true));
+      document.getElementById("btnSxpToggleDigits").addEventListener("click", () => {
+        document.getElementById("sxpFullDigits").classList.toggle("open");
+      });
+      document.getElementById("btnSxpCopy").addEventListener("click", () => {
+        if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(sxpExactCache);
+      });
+
+      // ---- Tab 2: Factorial ----
+      const factPresetsData = [20, 100, 1000, 5000, 10000, 20000, 50000, 1000000];
+      let factExactCache = "";
+      const elFactPresets = document.getElementById("factPresets");
+      factPresetsData.forEach((nVal) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.textContent = `${nVal.toLocaleString()}!`;
+        btn.addEventListener("click", () => {
+          document.getElementById("factN").value = String(nVal);
+          runFactCompute(false);
+        });
+        elFactPresets.appendChild(btn);
+      });
+
+      function runFactCompute(withBench) {
+        const n = Math.max(0, Math.min(1000000000, parseInt(document.getElementById("factN").value, 10) || 0));
+        if (n > 100000) {
+          const t0 = performance.now();
+          const st = factStirlingSummary(n);
+          const ms = performance.now() - t0;
+          factExactCache = st.valDisplay;
+          document.getElementById("factOutMode").textContent = "Stirling-BPK Analytic Mode (n > 100k)";
+          document.getElementById("factOutVal").textContent = `${st.valDisplay} (${st.digits.toLocaleString()} digits)`;
+          document.getElementById("factOutSub").textContent = `Exact v2=${st.z2.toLocaleString()} | Exact 10^v5 trailing zeros=${st.z5.toLocaleString()}`;
+          document.getElementById("factOutTime").textContent = `${(ms * 1000).toFixed(2)} us`;
+          document.getElementById("factFullDigits").textContent = "Exact decimal expansion capped at n <= 100,000 in browser to protect memory; analytic v2/v5 & Stirling exact.";
+          drawFactViz(document.getElementById("canvasFact"), n, 24);
+          return;
+        }
+
+        const t0 = performance.now();
+        const res = factBpkExact(n);
+        const ms = Math.max(0.0001, performance.now() - t0);
+        factExactCache = res.fullStr;
+        document.getElementById("factOutMode").textContent = `FACT-BPK Exact (${res.planes} planes, ${res.pcount} primes)`;
+        document.getElementById("factOutVal").textContent = `${res.head}...${res.nztail} (x 10^${res.z5})`;
+        document.getElementById("factOutSub").textContent = `${res.digits.toLocaleString()} exact digits | v2=${res.z2} | trailing zeros (v5)=${res.z5}`;
+        document.getElementById("factFullDigits").textContent = res.fullStr;
+
+        if (withBench && n <= 20000) {
+          const b0 = performance.now();
+          factNaiveSeq(n);
+          const bMs = Math.max(0.0001, performance.now() - b0);
+          document.getElementById("factOutTime").textContent =
+            `${ms.toFixed(2)} ms vs naive ${bMs.toFixed(2)} ms (${(bMs / ms).toFixed(2)}x)`;
+        } else {
+          document.getElementById("factOutTime").textContent = `${ms.toFixed(2)} ms (${(ms * 1000).toFixed(1)} us)`;
+        }
+        drawFactViz(document.getElementById("canvasFact"), n, res.planes);
+      }
+
+      document.getElementById("btnFactCompute").addEventListener("click", () => runFactCompute(false));
+      document.getElementById("btnFactBench").addEventListener("click", () => runFactCompute(true));
+      document.getElementById("btnFactToggleDigits").addEventListener("click", () => {
+        document.getElementById("factFullDigits").classList.toggle("open");
+      });
+      document.getElementById("btnFactCopy").addEventListener("click", () => {
+        if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(factExactCache);
+      });
+
+      // ---- Tab 3: N-th Prime ----
+      const primePresetsData = [
+        { label: "p(1k)", val: "1000" },
+        { label: "p(10^6)", val: "1000000" },
+        { label: "p(10^7)", val: "10000000" },
+        { label: "p(10^8)", val: "100000000" },
+        { label: "p(10^9)", val: "1000000000" },
+        { label: "p(10^10)", val: "10000000000" },
+        { label: "p_est(10^13)", val: "10000000000000" },
+        { label: "p_est(10^16)", val: "10000000000000000" },
+      ];
+      let primeExactCache = "";
+      const elPrimePresets = document.getElementById("primePresets");
+      primePresetsData.forEach((p) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.textContent = p.label;
+        btn.addEventListener("click", () => {
+          document.getElementById("primeN").value = p.val;
+          runPrimeCompute(false);
+        });
+        elPrimePresets.appendChild(btn);
+      });
+
+      function runPrimeCompute(withBench) {
+        const nStr = (document.getElementById("primeN").value || "1000").replace(/[^0-9]/g, "") || "1000";
+        const nBig = BigInt(nStr) > 10000000000000000n ? 10000000000000000n : BigInt(nStr);
+        const t0 = performance.now();
+        const res = solveNthPrimeUpTo1e16(nBig);
+        const ms = Math.max(0.0001, performance.now() - t0);
+
+        primeExactCache = res.p.toString();
+        document.getElementById("primeOutMode").textContent = res.exact
+          ? "RW210-48 EXACT (Lehmer + Wheel-210)"
+          : `R16-Newton + MR64 (${res.mr64 ? "PRIME CERTIFIED" : "UNVERIFIED"})`;
+        document.getElementById("primeOutVal").textContent = `p(${nBig.toString()}) = ${primeExactCache}`;
+        document.getElementById("primeOutSub").textContent =
+          `R16 x0=${res.x0.toString()} | delta=${res.delta.toString()} | Dusart=[${res.lo.toString()}, ${res.hi.toString()}]`;
+
+        if (withBench && nBig <= 10000000n) {
+          const b0 = performance.now();
+          nthPrimeSieveBaseline(Number(nBig));
+          const bMs = Math.max(0.0001, performance.now() - b0);
+          document.getElementById("primeOutTime").textContent =
+            `${ms.toFixed(2)} ms vs sieve ${bMs.toFixed(2)} ms (${(bMs / ms).toFixed(2)}x)`;
+        } else {
+          document.getElementById("primeOutTime").textContent = `${ms.toFixed(2)} ms (${(ms * 1000).toFixed(1)} us)`;
+        }
+        drawPrimeViz(document.getElementById("canvasPrime"));
+      }
+
+      document.getElementById("btnPrimeCompute").addEventListener("click", () => runPrimeCompute(false));
+      document.getElementById("btnPrimeBench").addEventListener("click", () => runPrimeCompute(true));
+      document.getElementById("btnPrimeCopy").addEventListener("click", () => {
+        if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(primeExactCache);
+      });
+
+      // ---- Unified Golden Verification Table ----
+      function runGoldenSuite() {
+        const checks = [];
+        const add = (calc, query, got, expected, ms, ok) => {
+          checks.push({ calc, query, got, expected, ms, ok });
+        };
+
+        // Simplex golden checks
+        for (const [d, n, exp] of [
+          [2, 1000, "500500"],
+          [3, 1000, "167167000"],
+          [4, 1000, "41917125250"],
+          [8, 500, "102432860235795375"],
+          [100000, 5, "4167083347916875001"],
+        ]) {
+          const t0 = performance.now();
+          const r = solveSimplexQuery(false, d, String(n));
+          const dt = performance.now() - t0;
+          add("SXP-2ADIC", `T_${d}(${n})`, r.exactStr, exp, dt, r.exactStr === exp);
+        }
+
+        for (const [d, n, dig, head, tail] of [
+          [50, 100, 41, "134191072731546215", "286210498760"],
+          [200, 200, 119, "514762500677072164", "298753387060"],
+          [1000, 500, 413, "326701710149409732", "500548107040"],
+        ]) {
+          const t0 = performance.now();
+          const r = solveSimplexQuery(false, d, String(n));
+          const dt = performance.now() - t0;
+          const ok = r.digits === dig && r.exactStr.startsWith(head) && r.exactStr.endsWith(tail);
+          add("SXP-KLM", `T_${d}(${n})`, `${r.digits} digits`, `${dig} digits`, dt, ok);
+        }
+
+        {
+          const t0 = performance.now();
+          const inv = simplexInvOneshot(4, 41917125250n);
+          const dt = performance.now() - t0;
+          add("SXP-INV", "T_4^-1(41917125250)", `n=${inv.n} (rem +${inv.rem})`, "n=1000", dt, inv.n === 1000 && inv.rem === 0n);
+        }
+
+        // Factorial golden checks
+        for (const [n, dig, z5, head, tail] of [
+          [20, 19, 4, "24329020081766", ""],
+          [100, 158, 24, "933262154439441526", "185210916864"],
+          [1000, 2568, 249, "402387260077093773", "970027753472"],
+          [5000, 16326, 1249, "422857792660554352", "550937833472"],
+          [10000, 35660, 2499, "284625968091705451", "948001579008"],
+          [20000, 77338, 4999, "", ""],
+        ]) {
+          const t0 = performance.now();
+          const r = factBpkExact(n);
+          const dt = performance.now() - t0;
+          const ok = r.digits === dig && r.z5 === z5 && (!head || r.head.startsWith(head)) && (!tail || r.nztail === tail);
+          add("FACT-BPK", `${n}!`, `${r.digits} dig, 10^${r.z5}`, `${dig} dig, 10^${z5}`, dt, ok);
+        }
+
+        // N-th Prime golden checks
+        for (const [nq, exp] of [
+          ["1", "2"],
+          ["1000", "7919"],
+          ["1000000", "15485863"],
+          ["10000000", "179424673"],
+          ["100000000", "2038074743"],
+          ["1000000000", "22801763489"],
+        ]) {
+          const t0 = performance.now();
+          const r = solveNthPrimeUpTo1e16(nq);
+          const dt = performance.now() - t0;
+          add("RW210-48", `p(${nq})`, r.p.toString(), exp, dt, r.exact && r.p.toString() === exp);
+        }
+
+        {
+          const t0 = performance.now();
+          const r16 = solveNthPrimeUpTo1e16("10000000000000000");
+          const dt = performance.now() - t0;
+          const ok16 = !r16.exact && r16.mr64 && r16.p >= r16.lo && r16.p <= r16.hi;
+          add("R16+MR64", "p_est(10^16)", r16.p.toString(), "MR64 prime & in Dusart", dt, ok16);
+        }
+
+        // Poly-Numeral 4b <-> 2x2b & 16b <-> 8x2b Golden Checks
+        {
+          const t0 = performance.now();
+          let okP4 = true, maxL1 = 0, prevA = 0, prevB = 0;
+          const sboxSnake = [];
+          for (let n = 0; n < 16; n++) {
+            const c = poly4ChebDec16Big(BigInt(n)) & 15n;
+            if ((poly4ChebEnc16Big(c) & 15n) !== BigInt(n)) okP4 = false;
+            const s = Number(poly4SnakeDec16Big(BigInt(n)) & 15n);
+            const sa = (s >> 2) & 3, sb = s & 3;
+            if ((poly4SnakeEnc16Big(BigInt(s)) & 15n) !== BigInt(n)) okP4 = false;
+            if (n > 0) maxL1 = Math.max(maxL1, Math.abs(sa - prevA) + Math.abs(sb - prevB));
+            prevA = sa; prevB = sb;
+            sboxSnake.push(Number(poly4SnakeEnc16Big(BigInt(n)) & 15n));
+          }
+          const tw = 0x0123456789ABCDEFn;
+          const spA = poly4Split16Big(tw, 2n), spB = poly4Split16Big(tw, 0n);
+          const fusedOk = poly4Fuse16Big(spA, spB) === tw;
+          const conf = poly4ConflictMask16Big(tw);
+          const confPop = popcnt32(Number(conf & 0xFFFFFFFFn)) + popcnt32(Number((conf >> 32n) & 0xFFFFFFFFn));
+          const sm = poly4SboxMetricsJS(sboxSnake);
+          const t16Ok = polyTower16UpJS(polyTower16DownJS(0xBEEF)) === 0xBEEF;
+          const dt = performance.now() - t0;
+          const allP4 = okP4 && maxL1 === 1 && fusedOk && confPop === 3 && sm.algDeg >= 2 && t16Ok;
+          add("POLY4-SWAR", "16/16 + split + tower16", `L1=${maxL1}, deg=${sm.algDeg}, conf=${confPop}`, "maxL1=1, deg>=2, conf=3", dt, allP4);
+        }
+
+        const passed = checks.filter((c) => c.ok).length;
+        const allOk = passed === checks.length;
+        const totMs = checks.reduce((s, c) => s + c.ms, 0);
+
+        const badge = document.getElementById("verifyBadge");
+        badge.textContent = allOk ? `ALL 4 VERIFIED (${passed}/${checks.length})` : `CHECK FAIL (${passed}/${checks.length})`;
+        badge.className = allOk ? "badge" : "badge warn";
+        document.getElementById("verifySummary").textContent =
+          `Verified ${passed}/${checks.length} golden assertions across SXP-KLM, FACT-BPK, RW210-48, and POLY4-SWAR in ${totMs.toFixed(2)} ms.`;
+
+        document.getElementById("verifyRows").innerHTML = checks.map((c) => `
+          <tr>
+            <td><strong>${c.calc}</strong></td>
+            <td><code>${c.query}</code></td>
+            <td><code>${c.got}</code></td>
+            <td><code>${c.expected}</code></td>
+            <td>${c.ms.toFixed(2)} ms</td>
+            <td class="${c.ok ? "pill-ok" : "pill-fail"}">${c.ok ? "PASS" : "FAIL"}</td>
+          </tr>
+        `).join("");
+      }
+
+      // ---- Tab 4: Poly-Numeral 4b <-> 2x2b SWAR ----
+      const p4PresetsData = [
+        { label: "Diagonal Conflict (2,2)->6", mode: "cheb4", n: "6", ab: "2,2", w: "0x26C013489F5A7B12" },
+        { label: "Hamiltonian Snake (3,1)->10", mode: "snake4", n: "10", ab: "3,1", w: "0x0123456789ABCDEF" },
+        { label: "Morton Baseline (3,1)->11", mode: "morton4", n: "11", ab: "3,1", w: "0xFEDCBA9876543210" },
+        { label: "8-bit Byte Snake", mode: "snake8", n: "14", ab: "3,1", w: "0x0123456789ABCDEF" },
+        { label: "16b Tower (0xBEEF)", mode: "tower16", n: "15", ab: "3,0", w: "0xBEEF000001234567" },
+      ];
+      const elP4Presets = document.getElementById("p4Presets");
+      p4PresetsData.forEach((p) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.textContent = p.label;
+        btn.addEventListener("click", () => {
+          document.getElementById("p4Mode").value = p.mode;
+          document.getElementById("p4N").value = p.n;
+          document.getElementById("p4AB").value = p.ab;
+          document.getElementById("p4Word").value = p.w;
+          runPoly4Compute(false);
+        });
+        elP4Presets.appendChild(btn);
+      });
+
+      function runPoly4Compute(withBench) {
+        const mode = document.getElementById("p4Mode").value;
+        const nIn = Math.max(0, Math.min(15, parseInt(document.getElementById("p4N").value, 10) || 0));
+        const abParts = (document.getElementById("p4AB").value || "3,1").split(",").map((s) => Math.max(0, Math.min(3, parseInt(s.trim(), 10) || 0)));
+        const aIn = abParts[0] || 0, bIn = abParts.length > 1 ? abParts[1] : 0;
+        let wHexStr = (document.getElementById("p4Word").value || "0x0123456789ABCDEF").trim();
+        let wBig = 0x0123456789ABCDEFn;
+        try { wBig = BigInt.asUintN(64, BigInt(wHexStr)); } catch (_) {}
+
+        const pair = BigInt(((aIn & 3) << 2) | (bIn & 3));
+        const dec4 = mode === "cheb4" ? Number(poly4ChebDec16Big(BigInt(nIn)) & 15n)
+          : mode === "morton4" ? Number(poly4MortonDec16Big(BigInt(nIn)) & 15n)
+          : Number(poly4SnakeDec16Big(BigInt(nIn)) & 15n);
+        const enc4 = mode === "cheb4" ? Number(poly4ChebEnc16Big(pair) & 15n)
+          : mode === "morton4" ? Number(poly4MortonEnc16Big(pair) & 15n)
+          : Number(poly4SnakeEnc16Big(pair) & 15n);
+        const spA = poly4Split16Big(wBig, 2n), spB = poly4Split16Big(wBig, 0n);
+        const confMask = poly4ConflictMask16Big(wBig);
+        const encW = mode === "cheb4" ? poly4ChebEnc16Big(wBig)
+          : mode === "morton4" ? poly4MortonEnc16Big(wBig)
+          : mode === "snake8" ? poly8SnakeEnc8Big(wBig)
+          : poly4SnakeEnc16Big(wBig);
+        const rtOk = (mode === "snake8" ? poly8SnakeDec8Big(encW) : mode === "cheb4" ? poly4ChebDec16Big(encW) : mode === "morton4" ? poly4MortonDec16Big(encW) : poly4SnakeDec16Big(encW)) === wBig;
+
+        // S-Box & L1 assessment
+        const tbl = [];
+        let maxL1 = 0, sumL1 = 0, pa = 0, pb = 0;
+        for (let i = 0; i < 16; i++) {
+          tbl.push(mode === "cheb4" ? Number(poly4ChebEnc16Big(BigInt(i)) & 15n) : mode === "morton4" ? Number(poly4MortonEnc16Big(BigInt(i)) & 15n) : Number(poly4SnakeEnc16Big(BigInt(i)) & 15n));
+          const dp = mode === "cheb4" ? Number(poly4ChebDec16Big(BigInt(i)) & 15n) : mode === "morton4" ? Number(poly4MortonDec16Big(BigInt(i)) & 15n) : Number(poly4SnakeDec16Big(BigInt(i)) & 15n);
+          const ca = (dp >> 2) & 3, cb = dp & 3;
+          if (i > 0) {
+            const d = Math.abs(ca - pa) + Math.abs(cb - pb);
+            maxL1 = Math.max(maxL1, d);
+            sumL1 += d;
+          }
+          pa = ca; pb = cb;
+        }
+        const sboxM = poly4SboxMetricsJS(tbl);
+
+        document.getElementById("p4OutMap").textContent = `${nIn}→(${(dec4 >> 2) & 3},${dec4 & 3}) | (${aIn},${bIn})→${enc4}`;
+        document.getElementById("p4OutChan").textContent = `u32 A=0x${spA.toString(16).padStart(8, "0")} | B=0x${spB.toString(16).padStart(8, "0")} (fuse=${poly4Fuse16Big(spA, spB) === wBig ? "OK" : "ERR"})`;
+        document.getElementById("p4OutSbox").textContent = `S-Box deg=${sboxM.algDeg}, DDT=${sboxM.ddtMax}, LAT=${sboxM.latMax} | maxL1=${maxL1}`;
+        document.getElementById("p4OutOpt").textContent = mode === "morton4"
+          ? `Linear Morton (avgL1=${(sumL1 / 15).toFixed(2)}, maxL1=${maxL1}): optimal for Z-order, zero S-box security (DDT=16).`
+          : `Zero-carry SWAR (${mode}, avgL1=${(sumL1 / 15).toFixed(2)}): beats Z-order on shell symmetry & S-box nonlinearity; positional binary remains best for pure a+b arithmetic.`;
+        document.getElementById("p4OutWord").textContent = `enc=0x${encW.toString(16).padStart(16, "0")} (RT=${rtOk ? "OK" : "ERR"}) | conflicts=0x${confMask.toString(16).padStart(16, "0")}`;
+
+        if (withBench) {
+          const iters = 6000;
+          const t0 = performance.now();
+          let sinkSw = 0n;
+          for (let i = 0; i < iters; i++) sinkSw ^= poly4ChebEnc16Big(poly4ChebDec16Big(wBig ^ BigInt(i)));
+          const swMs = performance.now() - t0;
+
+          const t1 = performance.now();
+          let sinkSc = 0n;
+          for (let i = 0; i < iters; i++) {
+            const ws = wBig ^ BigInt(i);
+            let out = 0n;
+            for (let nib = 0n; nib < 16n; nib++) {
+              const nv = Number((ws >> (nib * 4n)) & 15n);
+              const k = Math.floor(Math.sqrt(nv));
+              const r = nv - k * k;
+              const a = r < k ? r : k, b = r < k ? k : 2 * k - r;
+              const rk = Math.max(a, b);
+              out |= BigInt(rk * rk + rk + a - b) << (nib * 4n);
+            }
+            sinkSc ^= out;
+          }
+          const scMs = performance.now() - t1;
+          document.getElementById("p4OutBench").textContent = `JS Bench (${iters}×16 lanes): poly4_cheb16=${swMs.toFixed(2)}ms vs scalar isqrt=${scMs.toFixed(2)}ms (sink=${(sinkSw ^ sinkSc).toString(16).slice(0, 6)})`;
+        } else {
+          document.getElementById("p4OutBench").textContent = `Click RUN OPTIMALITY & S-BOX BENCH to time 16-lane SWAR vs scalar isqrt.`;
+        }
+        drawPoly4Viz(document.getElementById("canvasPoly4"), mode, nIn);
+      }
+
+      document.getElementById("btnP4Compute").addEventListener("click", () => runPoly4Compute(false));
+      document.getElementById("btnP4Bench").addEventListener("click", () => runPoly4Compute(true));
+      document.getElementById("btnVerifyAll").addEventListener("click", runGoldenSuite);
+
+      // Boot all 4 calculators & verification suite
+      runSxpCompute(false);
+      runFactCompute(false);
+      runPrimeCompute(false);
+      runPoly4Compute(false);
+      runGoldenSuite();
+    }
+  </script>
+</body>
+</html>

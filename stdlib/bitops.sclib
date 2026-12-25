@@ -1,0 +1,150 @@
+module "std/bitops";
+// stackC Standard Library: Parallel Bitwise, Call-Relative Shifting, Morton, SWAR & Procedural Compression
+
+export component bit_mask_range {
+  @budget(mem: 128B, cache: 0B, call: 192B)
+  fn bit_mask_range(in i_lo, in i_len) -> i64 => bit_field_set(0, -1, i_lo, i_len);
+}
+
+export component bit_is_pow2 {
+  @budget(mem: 128B, cache: 0B, call: 192B)
+  fn bit_is_pow2(in i_x) -> bool => i_x > 0 && bit_and(i_x, i_x - 1) == 0;
+}
+
+export component bit_next_pow2 {
+  @budget(mem: 128B, cache: 0B, call: 192B)
+  fn bit_next_pow2(in i_x) -> i64 {
+    if i_x <= 1 { return 1; }
+    i_lz = bit_clz(i_x - 1);
+    return bit_shl(1, 64 - i_lz);
+  }
+}
+
+export component bit_parity {
+  @budget(mem: 128B, cache: 0B, call: 192B)
+  fn bit_parity(in i_x) -> i64 => bit_and(bit_popcnt(i_x), 1);
+}
+
+export component bit_morton_tile_idx {
+  @budget(mem: 192B, cache: 0B, call: 192B)
+  fn bit_morton_tile_idx(in i_x, in i_y, in i_tile_shift) -> i64 {
+    i_sh = int(clamp(i_tile_shift, 1, 10));
+    i_m = bit_shl(1, i_sh) - 1;
+    i_tx = bit_shr(i_x, i_sh);
+    i_ty = bit_shr(i_y, i_sh);
+    i_lx = bit_and(i_x, i_m);
+    i_ly = bit_and(i_y, i_m);
+    return bit_or(bit_shl(bit_morton2_enc(i_tx, i_ty), i_sh * 2), bit_morton2_enc(i_lx, i_ly));
+  }
+}
+
+export component bit_octree_child {
+  @budget(mem: 128B, cache: 0B, call: 192B)
+  fn bit_octree_child(in i_packed_path) -> i64 => call_slice(i_packed_path, 3);
+}
+
+export component bit_lod_mask {
+  @budget(mem: 128B, cache: 0B, call: 192B)
+  fn bit_lod_mask(in i_base_w) -> i64 => call_mask(i_base_w);
+}
+
+export component bit_switch_lut4 {
+  @budget(mem: 128B, cache: 0B, call: 192B)
+  fn bit_switch_lut4(in i_lut, in i_idx) -> i64 => bit_field_get(i_lut, bit_shl(bit_and(i_idx, 3), 4), 16);
+}
+
+export component bit_switch_lut8 {
+  @budget(mem: 128B, cache: 0B, call: 192B)
+  fn bit_switch_lut8(in i_lut, in i_idx) -> i64 => bit_field_get(i_lut, bit_shl(bit_and(i_idx, 7), 3), 8);
+}
+
+export component swar_color_mul {
+  @budget(mem: 128B, cache: 0B, call: 192B)
+  fn swar_color_mul(in i_rgba, in i_gain8) -> i64 => swar_rgba_lerp(0, i_rgba, i_gain8);
+}
+
+export component swar_grad_step {
+  @budget(mem: 192B, cache: 0B, call: 192B)
+  fn swar_grad_step(in i_c0, in i_c1, in i_step, in i_steps) -> i64 {
+    i_d = max(i_steps, 1);
+    i_t = clamp(int((i_step * 256) / i_d), 0, 256);
+    return swar_rgba_lerp(i_c0, i_c1, i_t);
+  }
+}
+
+export component bit_proc_micrograin {
+  @budget(mem: 128B, cache: 0B, call: 192B)
+  fn bit_proc_micrograin(in i_x, in i_y, in i_z, in f_amp) -> f64 => (bit_hash_f01(i_x, i_y, i_z) - 0.5) * 2.0 * f_amp;
+}
+
+export component bit_sdf_pack_scene {
+  @budget(mem: 192B, cache: 0B, call: 192B)
+  fn bit_sdf_pack_scene(in i_op, in i_mat, in w_pos, in f_lo, in f_hi) -> i64 => bit_pack_sdf64(i_op, i_mat, w_pos, f_lo, f_hi);
+}
+
+export component bit_bitset_set {
+  @budget(mem: 256B, cache: 64B, call: 256B)
+  fn bit_bitset_set(inout l_bits, in i_idx) -> void {
+    if i_idx < 0 { return; }
+    i_w = int(i_idx / 48);
+    i_b = i_idx - i_w * 48;
+    if i_w < l_bits.len() {
+      l_bits[i_w] = float(bit_or(int(l_bits[i_w]), bit_shl(1, i_b)));
+    }
+  }
+}
+
+export component bit_bitset_test {
+  @budget(mem: 256B, cache: 64B, call: 256B)
+  fn bit_bitset_test(in l_bits, in i_idx) -> bool {
+    if i_idx < 0 { return false; }
+    i_w = int(i_idx / 48);
+    i_b = i_idx - i_w * 48;
+    if i_w >= l_bits.len() { return false; }
+    return bit_and(int(l_bits[i_w]), bit_shl(1, i_b)) != 0;
+  }
+}
+
+export component bit_bitset_popcnt_list {
+  @budget(mem: 256B, cache: 64B, call: 256B)
+  fn bit_bitset_popcnt_list(in l_bits) -> i64 {
+    i_sum = 0; i_i = 0;
+    for i_i in 0..l_bits.len() {
+      i_sum += bit_popcnt(int(l_bits[i_i]));
+    }
+    return i_sum;
+  }
+}
+
+export component bit_elias_bits {
+  @budget(mem: 128B, cache: 0B, call: 192B)
+  fn bit_elias_bits(in i_v) -> i64 {
+    if i_v <= 1 { return 1; }
+    i_k = 63 - bit_clz(i_v);
+    return i_k * 2 + 1;
+  }
+}
+
+export component bit_delta_morton_pack {
+  @budget(mem: 192B, cache: 0B, call: 192B)
+  fn bit_delta_morton_pack(in i_x0, in i_y0, in i_x1, in i_y1) -> i64 {
+    i_m0 = bit_morton2_enc(i_x0, i_y0);
+    i_m1 = bit_morton2_enc(i_x1, i_y1);
+    return bit_zigzag_enc(i_m1 - i_m0);
+  }
+}
+
+
+export component bit_btb64_tile_mask {
+  @budget(mem: 128B, cache: 0B, call: 192B)
+  fn bit_btb64_tile_mask(in i_gx, in i_gy) -> i64 {
+    i_x = int(clamp(float(i_gx), 0.0, 5.0));
+    i_y = int(clamp(float(i_gy), 0.0, 5.0));
+    i_sx = int(i_x / 2);
+    i_px = i_x - i_sx * 2;
+    i_sy = int(i_y / 2);
+    i_py = i_y - i_sy * 2;
+    i_leaf = i_sx * 12 + i_px * 6 + i_sy * 2 + i_py;
+    return altbt_btb64_propagate(bit_shl(1, i_leaf));
+  }
+}

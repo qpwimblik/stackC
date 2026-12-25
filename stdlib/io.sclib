@@ -1,0 +1,15 @@
+module "std/io";
+
+export component fmt_metric {
+  @budget(mem: 128B, cache: 0B, call: 64B)
+  fn fmt_metric(in s_label, in f_val) -> void {
+    print(s_label, "=", f_val);
+  }
+}
+
+export component print_sep {
+  @budget(mem: 128B, cache: 0B, call: 48B)
+  fn print_sep(in s_title) -> void {
+    print("===", s_title, "===");
+  }
+}

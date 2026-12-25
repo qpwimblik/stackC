@@ -1,0 +1,5 @@
+DCVP1|ts=1797698443
+PATCH|id=patch_hf_inv_sqrt|file=src/hf_implicit_models.rs|kind=egraph|gain=16->4(75.0%)|win=1 / sqrt(x)
+PATCH|id=patch_opt_factor|file=src/optimizer.rs|kind=egraph|gain=11->6(45.5%)|win=(x * a + x * b) + 0
+PATCH|id=patch_swar_demorgan|file=src/altbt_swar.rs|kind=egraph|gain=5->4(20.0%)|win=tor(tnot(a), tnot(b))
+PATCH|id=patch_rust_safe_clamp|file=src/deep_calc_ctl.rs|kind=rust|gain=cnf_sat=true|score=1.00|win=pub fn safe_cap(v: usize, hi: usize) -> usize { if v > hi { hi } else { v } }

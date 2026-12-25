@@ -1,0 +1,1715 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SUDOKU BS9-HYPER — 27-Bit Band-SWAR Ultra-Fast Solver</title>
+  <style>
+    :root {
+      --bg: #070c17;
+      --bg-glow: #0d1d36;
+      --panel: #0c1425;
+      --panel-2: #111c33;
+      --border: #203457;
+      --border-hi: #38bdf8;
+      --text: #e8f1ff;
+      --muted: #8ea6c8;
+      --cyan: #5ad4ff;
+      --emerald: #4ef0ae;
+      --amber: #f7b94b;
+      --rose: #f5697d;
+      --violet: #c08cfc;
+      --cell-a: #121c30;
+      --cell-b: #18253f;
+      --cell-peer: #1b2d4d;
+      --cell-same: #1f3c64;
+      --cell-sel: #234e76;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      min-height: 100%;
+      background:
+        radial-gradient(1100px 620px at 14% 12%, rgba(44, 146, 230, 0.16), transparent 62%),
+        radial-gradient(900px 560px at 88% 85%, rgba(78, 240, 174, 0.08), transparent 60%),
+        var(--bg);
+      color: var(--text);
+      font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .topbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 14px 24px;
+      background: rgba(10, 16, 31, 0.92);
+      border-bottom: 1px solid var(--border);
+      backdrop-filter: blur(8px);
+    }
+
+    .brand {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .brand-title {
+      font-size: 18px;
+      font-weight: 800;
+      letter-spacing: 0.04em;
+      color: #f0f8ff;
+    }
+
+    .brand-sub {
+      font-size: 12px;
+      color: var(--muted);
+      letter-spacing: 0.02em;
+    }
+
+    .status-badge {
+      padding: 7px 14px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: 0.05em;
+      text-transform: uppercase;
+      border: 1px solid rgba(78, 240, 174, 0.45);
+      background: rgba(78, 240, 174, 0.12);
+      color: var(--emerald);
+      transition: all 0.15s ease;
+    }
+
+    .status-badge.editing {
+      border-color: rgba(90, 212, 255, 0.45);
+      background: rgba(90, 212, 255, 0.12);
+      color: var(--cyan);
+    }
+
+    .status-badge.error {
+      border-color: rgba(245, 105, 125, 0.55);
+      background: rgba(245, 105, 125, 0.14);
+      color: var(--rose);
+    }
+
+    .layout {
+      max-width: 1320px;
+      margin: 0 auto;
+      padding: 20px 24px 28px;
+      display: grid;
+      grid-template-columns: minmax(320px, 540px) 1fr;
+      gap: 24px;
+      align-items: start;
+    }
+
+    @media (max-width: 980px) {
+      .layout {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .board-column {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .board-frame {
+      position: relative;
+      padding: 8px;
+      border-radius: 14px;
+      background: linear-gradient(155deg, rgba(56, 189, 248, 0.25), rgba(15, 25, 45, 0.96));
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45), inset 0 0 0 1px rgba(90, 212, 255, 0.25);
+    }
+
+    .sudoku-grid {
+      display: grid;
+      grid-template-columns: repeat(9, 1fr);
+      aspect-ratio: 1 / 1;
+      width: 100%;
+      background: #0a1222;
+      border: 2.5px solid var(--border-hi);
+      border-radius: 8px;
+      overflow: hidden;
+      user-select: none;
+    }
+
+    .cell {
+      position: relative;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      aspect-ratio: 1 / 1;
+      border-right: 1px solid rgba(110, 150, 210, 0.22);
+      border-bottom: 1px solid rgba(110, 150, 210, 0.22);
+      font-size: clamp(20px, 3vw, 29px);
+      font-weight: 700;
+      cursor: pointer;
+      outline: none;
+      transition: background-color 0.08s ease, box-shadow 0.08s ease;
+    }
+
+    .cell.box-alt-0 { background: var(--cell-a); }
+    .cell.box-alt-1 { background: var(--cell-b); }
+    .cell.peer { background: var(--cell-peer); }
+    .cell.same-val { background: var(--cell-same); }
+    .cell.selected {
+      background: var(--cell-sel);
+      box-shadow: inset 0 0 0 2.5px var(--cyan);
+      z-index: 2;
+    }
+
+    .cell.bx-right { border-right: 2.5px solid var(--border-hi); }
+    .cell.bx-bottom { border-bottom: 2.5px solid var(--border-hi); }
+    .cell.edge-right { border-right: none; }
+    .cell.edge-bottom { border-bottom: none; }
+
+    .cell.clue { color: #ffffff; }
+    .cell.solved { color: var(--emerald); }
+    .cell.conflict {
+      color: var(--rose);
+      box-shadow: inset 0 0 0 2px rgba(245, 105, 125, 0.85);
+      background: rgba(120, 22, 42, 0.42);
+    }
+
+    .clue-string-bar {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+    }
+
+    .clue-input {
+      flex: 1;
+      min-width: 0;
+      padding: 9px 11px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--panel);
+      color: #d6e7ff;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      outline: none;
+    }
+
+    .clue-input:focus {
+      border-color: var(--cyan);
+      box-shadow: 0 0 0 2px rgba(90, 212, 255, 0.16);
+    }
+
+    .speedup-wrap {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .speedup-meta {
+      display: flex;
+      justify-content: space-between;
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    .speedup-track {
+      height: 10px;
+      border-radius: 999px;
+      background: #0a101e;
+      border: 1px solid rgba(90, 212, 255, 0.22);
+      overflow: hidden;
+    }
+
+    .speedup-fill {
+      height: 100%;
+      width: 50%;
+      border-radius: 999px;
+      background: linear-gradient(90deg, #38bdf8, #4ef0ae);
+      transition: width 0.25s ease;
+    }
+
+    .hint-line {
+      font-size: 12px;
+      color: var(--muted);
+      line-height: 1.45;
+    }
+
+    .panel-column {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .cards-row {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px;
+    }
+
+    @media (max-width: 600px) {
+      .cards-row {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px 14px;
+      box-shadow: 0 8px 20px rgba(0, 0, 0, 0.22);
+    }
+
+    .card.full {
+      grid-column: 1 / -1;
+    }
+
+    .card-label {
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--muted);
+      margin-bottom: 4px;
+    }
+
+    .card-val {
+      font-size: 18px;
+      font-weight: 800;
+      font-variant-numeric: tabular-nums;
+      color: var(--text);
+    }
+
+    .card-val.emerald { color: var(--emerald); }
+    .card-val.cyan { color: var(--cyan); }
+    .card-val.amber { color: var(--amber); font-size: 14px; }
+
+    .actions-row {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 10px;
+    }
+
+    @media (max-width: 680px) {
+      .actions-row {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+    }
+
+    .clip-row {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 10px;
+    }
+
+    button {
+      font-family: inherit;
+      cursor: pointer;
+      border-radius: 9px;
+      font-weight: 700;
+      font-size: 13px;
+      letter-spacing: 0.02em;
+      padding: 11px 12px;
+      border: 1px solid var(--border);
+      background: var(--panel-2);
+      color: var(--text);
+      transition: transform 0.06s ease, border-color 0.12s ease, background-color 0.12s ease, box-shadow 0.12s ease;
+    }
+
+    button:hover {
+      border-color: var(--cyan);
+      background: #172746;
+    }
+
+    button:active {
+      transform: translateY(1px);
+    }
+
+    button.btn-solve {
+      background: linear-gradient(135deg, rgba(46, 213, 150, 0.28), rgba(20, 115, 95, 0.35));
+      border-color: rgba(78, 240, 174, 0.65);
+      color: #dcfff1;
+    }
+    button.btn-solve:hover {
+      border-color: var(--emerald);
+      box-shadow: 0 0 18px rgba(78, 240, 174, 0.25);
+    }
+
+    button.btn-bench {
+      background: rgba(56, 189, 248, 0.14);
+      border-color: rgba(90, 212, 255, 0.5);
+      color: #dff5ff;
+    }
+
+    button.btn-all {
+      background: rgba(192, 140, 252, 0.14);
+      border-color: rgba(192, 140, 252, 0.5);
+      color: #f3e8ff;
+    }
+
+    button.btn-clear {
+      background: rgba(245, 105, 125, 0.14);
+      border-color: rgba(245, 105, 125, 0.5);
+      color: #ffe3e8;
+    }
+
+    .section-title {
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.07em;
+      text-transform: uppercase;
+      color: var(--cyan);
+      margin-bottom: 8px;
+    }
+
+    .keypad {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      gap: 8px;
+    }
+
+    .keypad button {
+      padding: 10px 6px;
+      font-size: 15px;
+      border-color: rgba(90, 212, 255, 0.32);
+    }
+
+    .keypad button.clr-key {
+      font-size: 13px;
+      color: var(--rose);
+      border-color: rgba(245, 105, 125, 0.42);
+    }
+
+    .presets {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 8px;
+    }
+
+    @media (max-width: 600px) {
+      .presets {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+    }
+
+    .presets button {
+      padding: 10px 8px;
+      font-size: 12px;
+      border-color: rgba(247, 185, 75, 0.38);
+      color: #ffe8bd;
+    }
+
+    .presets button.active {
+      background: rgba(247, 185, 75, 0.22);
+      border-color: var(--amber);
+      color: #fff6e0;
+      box-shadow: 0 0 12px rgba(247, 185, 75, 0.2);
+    }
+
+    .status-log {
+      background: #091120;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 11px 14px;
+      font-size: 13px;
+      color: var(--emerald);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      min-height: 42px;
+      display: flex;
+      align-items: center;
+    }
+
+    .status-log.error {
+      color: var(--rose);
+      border-color: rgba(245, 105, 125, 0.5);
+    }
+
+    .bench-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .bench-table th, .bench-table td {
+      text-align: left;
+      padding: 6px 8px;
+      border-bottom: 1px solid rgba(32, 52, 87, 0.7);
+    }
+
+    .bench-table th {
+      color: var(--muted);
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+    }
+
+    .bench-table tr:last-child td {
+      border-bottom: none;
+    }
+
+    .mini-bar-wrap {
+      width: 84px;
+      height: 7px;
+      border-radius: 999px;
+      background: #0a101e;
+      overflow: hidden;
+      display: inline-block;
+      vertical-align: middle;
+      margin-right: 6px;
+    }
+
+    .mini-bar-fill {
+      height: 100%;
+      background: linear-gradient(90deg, #38bdf8, #4ef0ae);
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-title">SUDOKU BS9-HYPER [27-BIT BAND-SWAR + BOX-LINE LOCKING SOLVER]</div>
+      <div class="brand-sub">Single-file offline port · Two-tier dirty-flag propagation · Zero-recursion bivalue-cluster MRV</div>
+    </div>
+    <div id="statusBadge" class="status-badge editing">READY</div>
+  </header>
+
+  <main class="layout">
+    <section class="board-column">
+      <div class="board-frame">
+        <div id="sudokuGrid" class="sudoku-grid" role="grid" aria-label="9 by 9 Sudoku board"></div>
+      </div>
+
+      <div class="clue-string-bar">
+        <input id="clueStringInput" class="clue-input" type="text" spellcheck="false" autocomplete="off"
+               aria-label="81-character Sudoku clue string"
+               placeholder="Enter or paste 81 clues (1-9, 0 or . for empty)" />
+        <button id="btnLoadString" type="button">LOAD</button>
+      </div>
+
+      <div class="speedup-wrap">
+        <div class="speedup-meta">
+          <span>Speedup Gauge vs. Standard 81-Cell MRV</span>
+          <strong id="speedupLabel" style="color: var(--emerald);">--</strong>
+        </div>
+        <div class="speedup-track">
+          <div id="speedupFill" class="speedup-fill"></div>
+        </div>
+      </div>
+
+      <div class="hint-line">
+        Click any cell + type <code>1..9</code> (<code>0</code> / <code>.</code> / <code>Backspace</code> to clear) ·
+        Arrow keys: move · <code>Enter</code>: Solve · <code>Ctrl+V</code>: paste 81-char grid
+      </div>
+    </section>
+
+    <section class="panel-column">
+      <div class="cards-row">
+        <div class="card">
+          <div class="card-label">BS9-HYPER Solve Time</div>
+          <div id="cardBs9Time" class="card-val emerald">--</div>
+        </div>
+        <div class="card">
+          <div class="card-label">Baseline MRV Comparison</div>
+          <div id="cardBaseComp" class="card-val cyan">--</div>
+        </div>
+        <div class="card full">
+          <div class="card-label">Search &amp; Deduction Telemetry</div>
+          <div id="cardTelemetry" class="card-val amber">--</div>
+        </div>
+      </div>
+
+      <div class="actions-row">
+        <button id="btnSolve" class="btn-solve" type="button">SOLVE NOW</button>
+        <button id="btnBench" class="btn-bench" type="button">BENCH x500</button>
+        <button id="btnBenchAll" class="btn-all" type="button">BENCH ALL 6</button>
+        <button id="btnClear" class="btn-clear" type="button">CLEAR BOARD</button>
+      </div>
+
+      <div class="clip-row">
+        <button id="btnPasteClip" type="button" style="border-color: rgba(192,140,252,0.45); color: #ecd8ff;">PASTE CLUES (Ctrl+V)</button>
+        <button id="btnCopySol" type="button" style="border-color: rgba(78,240,174,0.45); color: #d5ffef;">COPY SOLUTION</button>
+        <button id="btnCopyClues" type="button" style="border-color: rgba(90,212,255,0.45); color: #d7f3ff;">COPY CLUES</button>
+      </div>
+
+      <div class="card">
+        <div class="section-title">Input Keypad (Click cell &rarr; click digit or type 1..9)</div>
+        <div id="keypad" class="keypad"></div>
+      </div>
+
+      <div class="card">
+        <div class="section-title">Benchmark Presets (Click to load)</div>
+        <div id="presets" class="presets"></div>
+      </div>
+
+      <div id="statusLog" class="status-log">Ready.</div>
+
+      <div class="card">
+        <div class="section-title">6-Puzzle Verification &amp; Speedup Suite</div>
+        <table class="bench-table">
+          <thead>
+            <tr>
+              <th>Preset</th>
+              <th>BS9-HYPER</th>
+              <th>Baseline MRV</th>
+              <th>Speedup</th>
+              <th>Guesses / Nodes</th>
+            </tr>
+          </thead>
+          <tbody id="benchBody">
+            <tr><td colspan="5" style="color: var(--muted);">Click BENCH ALL 6 to run full suite.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    "use strict";
+
+    // -------------------------------------------------------------------------
+    // 1. Canonical Presets, Clue Parsing, Conflict Check & 27-House Validator
+    // -------------------------------------------------------------------------
+    const PRESETS = [
+      {
+        name: "CLASSIC EASY",
+        clues: "530070000600195000098000060800060003400803001700020006060000280000419005000080079",
+      },
+      {
+        name: "17-CLUE MINIMAL",
+        clues: "000000010400000000020000000000050407008000300001090000300400200050100000000806000",
+      },
+      {
+        name: "AI ESCARGOT",
+        clues: "100007090030020008009600500005300900010080002600004000300000010040000007007000300",
+      },
+      {
+        name: "WORLD'S HARDEST",
+        clues: "800000000003600000070090200050007000000045700000100030001000068008500010090000400",
+      },
+      {
+        name: "PLATINUM BLONDE",
+        clues: "000000012000000003002300400001800005060070800000009000008500000900040500470006000",
+      },
+      {
+        name: "GOLDEN NUGGET",
+        clues: "000000039000001005003050800008090006070002000100400000009080050020000600400700000",
+      },
+    ];
+
+    function parseClues(raw, out = new Uint8Array(81)) {
+      out.fill(0);
+      let idx = 0;
+      for (let i = 0; i < raw.length && idx < 81; i++) {
+        const ch = raw.charCodeAt(i);
+        if (ch >= 49 && ch <= 57) {
+          out[idx++] = ch - 48;
+        } else if (ch === 48 || ch === 46 || ch === 95) {
+          out[idx++] = 0;
+        }
+      }
+      return out;
+    }
+
+    function gridToStr(grid) {
+      let s = "";
+      for (let i = 0; i < 81; i++) {
+        s += String(grid[i] | 0);
+      }
+      return s;
+    }
+
+    function validateSudokuSolution(clues, sol) {
+      if (!clues || !sol || clues.length !== 81 || sol.length !== 81) return false;
+      for (let i = 0; i < 81; i++) {
+        const v = sol[i] | 0;
+        if (v < 1 || v > 9) return false;
+        const cl = clues[i] | 0;
+        if (cl !== 0 && cl !== v) return false;
+      }
+      const rm = new Int32Array(9);
+      const cm = new Int32Array(9);
+      const bm = new Int32Array(9);
+      for (let r = 0; r < 9; r++) {
+        const rb = r * 9;
+        const br = (r / 3) | 0;
+        for (let c = 0; c < 9; c++) {
+          const bit = 1 << ((sol[rb + c] | 0) - 1);
+          const bx = br * 3 + ((c / 3) | 0);
+          rm[r] |= bit;
+          cm[c] |= bit;
+          bm[bx] |= bit;
+        }
+      }
+      for (let k = 0; k < 9; k++) {
+        if (rm[k] !== 511 || cm[k] !== 511 || bm[k] !== 511) return false;
+      }
+      return true;
+    }
+
+    function findClueConflicts(clues) {
+      const conflicts = new Uint8Array(81);
+      for (let i = 0; i < 81; i++) {
+        const vi = clues[i];
+        if (!vi) continue;
+        const ri = (i / 9) | 0;
+        const ci = i - ri * 9;
+        const bi = ((ri / 3) | 0) * 3 + ((ci / 3) | 0);
+        for (let j = i + 1; j < 81; j++) {
+          if (clues[j] !== vi) continue;
+          const rj = (j / 9) | 0;
+          const cj = j - rj * 9;
+          const bj = ((rj / 3) | 0) * 3 + ((cj / 3) | 0);
+          if (ri === rj || ci === cj || bi === bj) {
+            conflicts[i] = 1;
+            conflicts[j] = 1;
+          }
+        }
+      }
+      return conflicts;
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. BS9-HYPER Bit Helpers & Precomputed 27-Bit Band Bitboard LUTs
+    // -------------------------------------------------------------------------
+    const ALL27 = 134217727; // (1 << 27) - 1
+
+    function popcnt32(x) {
+      x = x - ((x >>> 1) & 0x55555555);
+      x = (x & 0x33333333) + ((x >>> 2) & 0x33333333);
+      x = (x + (x >>> 4)) & 0x0f0f0f0f;
+      return Math.imul(x, 0x01010101) >>> 24;
+    }
+
+    function ctz32(x) {
+      return 31 - Math.clz32(x & -x);
+    }
+
+    const ROW_MASK = new Int32Array([511, 511 << 9, 511 << 18]);
+    const BOX_MASK = new Int32Array([1838599, 14708792, 117670336]);
+    const COL_MASK = new Int32Array(9);
+    for (let c = 0; c < 9; c++) {
+      COL_MASK[c] = 262657 << c; // (1 | (1<<9) | (1<<18)) << c
+    }
+
+    const PEER_SAME = new Int32Array(27);
+    const PEER_OTHER = new Int32Array(27);
+    for (let p = 0; p < 27; p++) {
+      const lr = (p / 9) | 0;
+      const lc = p - lr * 9;
+      const lbx = (lc / 3) | 0;
+      const union = ROW_MASK[lr] | BOX_MASK[lbx];
+      PEER_SAME[p] = union ^ ALL27;
+      PEER_OTHER[p] = COL_MASK[lc] ^ ALL27;
+    }
+
+    // Preallocated BS9-HYPER workspace (zero GC pressure during solve loops)
+    const bs9Cur = new Int32Array(32);
+    const bs9Stk = new Int32Array(84 * 32);
+
+    // -------------------------------------------------------------------------
+    // 3. BS9-HYPER Core Engine (Two-Tier Dirty-Flag + Bivalue-Cluster Trail)
+    // -------------------------------------------------------------------------
+    function bs9Assign(cur, b, p, d, dirty) {
+      const bit = 1 << p;
+      const idx = d * 3 + b;
+      const cm = cur[idx];
+      if ((cm & bit) === 0) return false;
+
+      const ab = cur[27 + b];
+      if ((ab & bit) !== 0) return true;
+
+      cur[27 + b] = ab | bit;
+      const newM = (cm & PEER_SAME[p]) | bit;
+      if (newM !== cm) {
+        cur[idx] = newM;
+        dirty[1] |= 1 << b;
+        dirty[0] |= 1 << d;
+      }
+
+      const otherMask = PEER_OTHER[p];
+      const baseD = d * 3;
+      for (let bo = 0; bo < 3; bo++) {
+        if (bo !== b) {
+          const oidx = baseD + bo;
+          const om = cur[oidx];
+          const om2 = om & otherMask;
+          if (om2 !== om) {
+            cur[oidx] = om2;
+            dirty[1] |= 1 << bo;
+            dirty[0] |= 1 << d;
+          }
+        }
+      }
+
+      for (let d2 = 0; d2 < 9; d2++) {
+        if (d2 !== d) {
+          const didx = d2 * 3 + b;
+          const dm = cur[didx];
+          if ((dm & bit) !== 0) {
+            cur[didx] = dm ^ bit;
+            dirty[1] |= 1 << b;
+            dirty[0] |= 1 << d2;
+          }
+        }
+      }
+      return true;
+    }
+
+    function bs9Propagate(cur, dirty, stats) {
+      let blrDirty = 0;
+      let iter = 0;
+
+      while (iter++ < 512 && (dirty[1] !== 0 || dirty[0] !== 0 || blrDirty !== 0)) {
+        // Tier 1: Fast Naked Singles + Row/Box/Parallel-All-9-Col Hidden Singles
+        let t1Iter = 0;
+        while (t1Iter++ < 512 && (dirty[1] !== 0 || dirty[0] !== 0)) {
+          if (dirty[1] !== 0) {
+            for (let b = 0; b < 3; b++) {
+              const bb = 1 << b;
+              if ((dirty[1] & bb) !== 0) {
+                dirty[1] ^= bb;
+                let s1 = 0;
+                let s2 = 0;
+                for (let d = 0; d < 9; d++) {
+                  const m = cur[d * 3 + b];
+                  s2 |= s1 & m;
+                  s1 |= m;
+                }
+                if (s1 !== ALL27) return false;
+
+                const unass = cur[27 + b] ^ ALL27;
+                let ns = s1 & (s2 ^ ALL27) & unass;
+                while (ns !== 0) {
+                  const p = ctz32(ns);
+                  const pbit = 1 << p;
+                  ns ^= pbit;
+                  let fd = -1;
+                  for (let d = 0; d < 9; d++) {
+                    if ((cur[d * 3 + b] & pbit) !== 0) {
+                      fd = d;
+                      break;
+                    }
+                  }
+                  if (fd < 0) return false;
+                  if (!bs9Assign(cur, b, p, fd, dirty)) return false;
+                }
+              }
+            }
+          }
+
+          if (dirty[0] !== 0) {
+            blrDirty |= dirty[0];
+            let workD = dirty[0];
+            dirty[0] = 0;
+            while (workD !== 0) {
+              const d = ctz32(workD);
+              const dbit = 1 << d;
+              workD ^= dbit;
+              const baseD = d * 3;
+              let doneBands = 0;
+
+              for (let b = 0; b < 3; b++) {
+                let mb = cur[baseD + b];
+                let ab = cur[27 + b];
+                if ((mb & (ab ^ ALL27)) === 0) {
+                  if (popcnt32(mb) !== 3) return false;
+                  doneBands++;
+                } else {
+                  for (let lr = 0; lr < 3; lr++) {
+                    const rm = (mb >>> (lr * 9)) & 511;
+                    if (rm === 0) return false;
+                    if ((rm & (rm - 1)) === 0) {
+                      const pr = lr * 9 + ctz32(rm);
+                      if ((ab & (1 << pr)) === 0) {
+                        if (!bs9Assign(cur, b, pr, d, dirty)) return false;
+                        mb = cur[baseD + b];
+                        ab = cur[27 + b];
+                      }
+                    }
+                  }
+
+                  let r0 = mb & 511;
+                  let r1 = (mb >>> 9) & 511;
+                  let r2 = (mb >>> 18) & 511;
+                  for (let bx = 0; bx < 3; bx++) {
+                    const sh = bx * 3;
+                    const box9 =
+                      ((r0 >>> sh) & 7) |
+                      (((r1 >>> sh) & 7) << 3) |
+                      (((r2 >>> sh) & 7) << 6);
+                    if (box9 === 0) return false;
+                    if ((box9 & (box9 - 1)) === 0) {
+                      const id9 = ctz32(box9);
+                      const lr = id9 >= 6 ? 2 : id9 >= 3 ? 1 : 0;
+                      const pb = lr * 9 + sh + (id9 - lr * 3);
+                      if ((ab & (1 << pb)) === 0) {
+                        if (!bs9Assign(cur, b, pb, d, dirty)) return false;
+                        mb = cur[baseD + b];
+                        ab = cur[27 + b];
+                        r0 = mb & 511;
+                        r1 = (mb >>> 9) & 511;
+                        r2 = (mb >>> 18) & 511;
+                      }
+                    }
+                  }
+                }
+              }
+
+              if (doneBands < 3) {
+                const m0 = cur[baseD];
+                const m1 = cur[baseD + 1];
+                const m2 = cur[baseD + 2];
+
+                const r0a = m0 & 511, r0b = (m0 >>> 9) & 511, r0c = (m0 >>> 18) & 511;
+                const or0 = r0a | r0b | r0c;
+                const dp0 = (r0a & r0b) | ((r0a | r0b) & r0c);
+
+                const r1a = m1 & 511, r1b = (m1 >>> 9) & 511, r1c = (m1 >>> 18) & 511;
+                const or1 = r1a | r1b | r1c;
+                const dp1 = (r1a & r1b) | ((r1a | r1b) & r1c);
+
+                const r2a = m2 & 511, r2b = (m2 >>> 9) & 511, r2c = (m2 >>> 18) & 511;
+                const or2 = r2a | r2b | r2c;
+                const dp2 = (r2a & r2b) | ((r2a | r2b) & r2c);
+
+                const cor = or0 | or1 | or2;
+                if (cor !== 511) return false;
+
+                const cdup = dp0 | dp1 | dp2 | (or0 & or1) | ((or0 | or1) & or2);
+                let cs = cor & (cdup ^ 511);
+                while (cs !== 0) {
+                  const c = ctz32(cs);
+                  cs ^= 1 << c;
+                  const cmk = COL_MASK[c];
+                  let tb = 2;
+                  let tp = 0;
+                  const c0 = cur[baseD] & cmk;
+                  if (c0 !== 0) {
+                    tb = 0;
+                    tp = ctz32(c0);
+                  } else {
+                    const c1 = cur[baseD + 1] & cmk;
+                    if (c1 !== 0) {
+                      tb = 1;
+                      tp = ctz32(c1);
+                    } else {
+                      tp = ctz32(cur[baseD + 2] & cmk);
+                    }
+                  }
+                  if ((cur[27 + tb] & (1 << tp)) === 0) {
+                    if (!bs9Assign(cur, tb, tp, d, dirty)) return false;
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        // Tier 2: Deferred O(1) Line-Box Claiming & Box-Row/Box-Col Pointing
+        if (blrDirty !== 0) {
+          const d = ctz32(blrDirty);
+          const dbit = 1 << d;
+          blrDirty ^= dbit;
+          const baseD = d * 3;
+
+          for (let b = 0; b < 3; b++) {
+            let mb = cur[baseD + b];
+            const ab = cur[27 + b];
+            if ((mb & (ab ^ ALL27)) !== 0) {
+              for (let lr = 0; lr < 3; lr++) {
+                const rm = (mb >>> (lr * 9)) & 511;
+                if ((rm & (rm - 1)) !== 0) {
+                  const bm =
+                    ((rm & 7) !== 0 ? 1 : 0) +
+                    ((rm & 56) !== 0 ? 2 : 0) +
+                    ((rm & 448) !== 0 ? 4 : 0);
+                  if (bm === 1 || bm === 2 || bm === 4) {
+                    const bx = ctz32(bm);
+                    const clr = BOX_MASK[bx] & (ROW_MASK[lr] ^ ALL27);
+                    const nmb = mb & (clr ^ ALL27);
+                    if (nmb !== mb) {
+                      mb = nmb;
+                      cur[baseD + b] = nmb;
+                      dirty[1] |= 1 << b;
+                      dirty[0] |= dbit;
+                      blrDirty |= dbit;
+                      stats.blr++;
+                    }
+                  }
+                }
+              }
+
+              let r0 = mb & 511;
+              let r1 = (mb >>> 9) & 511;
+              let r2 = (mb >>> 18) & 511;
+              for (let bx = 0; bx < 3; bx++) {
+                const sh = bx * 3;
+                const mr0 = (r0 >>> sh) & 7;
+                const mr1 = (r1 >>> sh) & 7;
+                const mr2 = (r2 >>> sh) & 7;
+                const rmaskLoc =
+                  (mr0 !== 0 ? 1 : 0) +
+                  (mr1 !== 0 ? 2 : 0) +
+                  (mr2 !== 0 ? 4 : 0);
+                if (rmaskLoc === 1 || rmaskLoc === 2 || rmaskLoc === 4) {
+                  const lr = ctz32(rmaskLoc);
+                  const clr = ROW_MASK[lr] & (BOX_MASK[bx] ^ ALL27);
+                  const cmb = cur[baseD + b];
+                  const nmb = cmb & (clr ^ ALL27);
+                  if (nmb !== cmb) {
+                    cur[baseD + b] = nmb;
+                    r0 = nmb & 511;
+                    r1 = (nmb >>> 9) & 511;
+                    r2 = (nmb >>> 18) & 511;
+                    dirty[1] |= 1 << b;
+                    dirty[0] |= dbit;
+                    blrDirty |= dbit;
+                    stats.blr++;
+                  }
+                }
+                const mc = mr0 | mr1 | mr2;
+                if (mc !== 0 && (mc & (mc - 1)) === 0) {
+                  const c = sh + ctz32(mc);
+                  const cmaskInv = COL_MASK[c] ^ ALL27;
+                  for (let bo = 0; bo < 3; bo++) {
+                    if (bo !== b) {
+                      const cmb = cur[baseD + bo];
+                      const nmb = cmb & cmaskInv;
+                      if (nmb !== cmb) {
+                        cur[baseD + bo] = nmb;
+                        dirty[1] |= 1 << bo;
+                        dirty[0] |= dbit;
+                        blrDirty |= dbit;
+                        stats.blr++;
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      return true;
+    }
+
+    function solveBs9Hyper(clues, outSol = new Uint8Array(81)) {
+      const cur = bs9Cur;
+      const stk = bs9Stk;
+      cur.fill(ALL27, 0, 27);
+      cur.fill(0, 27, 32);
+
+      const dirty = [0, 0]; // [dirty_d, dirty_b]
+      const stats = { blr: 0 };
+      let guesses = 0;
+
+      for (let cell = 0; cell < 81; cell++) {
+        const cv = clues[cell] | 0;
+        if (cv >= 1 && cv <= 9) {
+          const b = cell >= 54 ? 2 : cell >= 27 ? 1 : 0;
+          const p = cell - b * 27;
+          if (!bs9Assign(cur, b, p, cv - 1, dirty)) {
+            outSol.fill(0);
+            return { solved: false, sol: outSol, guesses, blr: stats.blr };
+          }
+        }
+      }
+
+      let sp = 0;
+      let needProp = true;
+      let solved = false;
+      let loopGuard = 0;
+
+      while (loopGuard++ < 200000) {
+        let ok = true;
+        if (needProp) {
+          ok = bs9Propagate(cur, dirty, stats);
+        }
+
+        if (ok) {
+          if (cur[27] === ALL27 && cur[28] === ALL27 && cur[29] === ALL27) {
+            solved = true;
+            break;
+          }
+
+          let bestCell = -1;
+          let bestCnt = 10;
+          let bestScore = -1;
+
+          for (let b = 0; b < 3; b++) {
+            const unass = cur[27 + b] ^ ALL27;
+            if (unass !== 0) {
+              let s1 = 0, s2 = 0, s3 = 0;
+              for (let d = 0; d < 9; d++) {
+                const m = cur[d * 3 + b];
+                s3 |= s2 & m;
+                s2 |= s1 & m;
+                s1 |= m;
+              }
+              const bv = s2 & (s3 ^ ALL27) & unass;
+              if (bv !== 0) {
+                let scan = bv;
+                while (scan !== 0) {
+                  const p = ctz32(scan);
+                  scan ^= 1 << p;
+                  const lr = p >= 18 ? 2 : p >= 9 ? 1 : 0;
+                  const remc = p - lr * 9;
+                  const lbx = remc >= 6 ? 2 : remc >= 3 ? 1 : 0;
+                  const peers = ROW_MASK[lr] | BOX_MASK[lbx];
+                  const sc = popcnt32(peers & bv) * 4 + popcnt32(peers & cur[27 + b]);
+                  if (bestCnt > 2 || sc > bestScore) {
+                    bestCnt = 2;
+                    bestScore = sc;
+                    bestCell = b * 27 + p;
+                  }
+                }
+              } else if (bestCnt > 2) {
+                let scan = unass;
+                while (scan !== 0) {
+                  const p = ctz32(scan);
+                  const pbit = 1 << p;
+                  scan ^= pbit;
+                  let cnt = 0;
+                  for (let d = 0; d < 9; d++) {
+                    if ((cur[d * 3 + b] & pbit) !== 0) cnt++;
+                  }
+                  if (cnt < bestCnt) {
+                    bestCnt = cnt;
+                    bestCell = b * 27 + p;
+                  }
+                }
+              }
+            }
+          }
+
+          if (bestCell >= 0 && bestCnt >= 2) {
+            const bb = bestCell >= 54 ? 2 : bestCell >= 27 ? 1 : 0;
+            const bp = bestCell - bb * 27;
+            const bpbit = 1 << bp;
+            let dmask = 0;
+            for (let d = 0; d < 9; d++) {
+              if ((cur[d * 3 + bb] & bpbit) !== 0) {
+                dmask |= 1 << d;
+              }
+            }
+            const firstD = ctz32(dmask);
+            const remMask = dmask ^ (1 << firstD);
+
+            if (sp < 83) {
+              const off = sp * 32;
+              for (let k = 0; k < 30; k++) stk[off + k] = cur[k];
+              stk[off + 30] = bestCell;
+              stk[off + 31] = remMask;
+              sp++;
+            }
+            guesses++;
+            dirty[0] = 0;
+            dirty[1] = 0;
+            ok = bs9Assign(cur, bb, bp, firstD, dirty);
+            needProp = ok;
+          } else {
+            ok = false;
+          }
+        }
+
+        if (!ok) {
+          if (sp <= 0) break;
+          sp--;
+          const off = sp * 32;
+          for (let k = 0; k < 30; k++) cur[k] = stk[off + k];
+          const bcell = stk[off + 30];
+          const rm = stk[off + 31];
+          const nextD = ctz32(rm);
+          const rm2 = rm ^ (1 << nextD);
+          if (rm2 !== 0) {
+            stk[off + 31] = rm2;
+            sp++;
+          }
+          const bb = bcell >= 54 ? 2 : bcell >= 27 ? 1 : 0;
+          const bp = bcell - bb * 27;
+          guesses++;
+          dirty[0] = 0;
+          dirty[1] = 0;
+          needProp = bs9Assign(cur, bb, bp, nextD, dirty);
+        }
+      }
+
+      if (solved) {
+        for (let b = 0; b < 3; b++) {
+          const baseCell = b * 27;
+          for (let p = 0; p < 27; p++) {
+            const pbit = 1 << p;
+            for (let d = 0; d < 9; d++) {
+              if ((cur[d * 3 + b] & pbit) !== 0) {
+                outSol[baseCell + p] = d + 1;
+                break;
+              }
+            }
+          }
+        }
+        return { solved: true, sol: outSol, guesses, blr: stats.blr };
+      }
+
+      outSol.fill(0);
+      return { solved: false, sol: outSol, guesses, blr: stats.blr };
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. Reference Baseline: 81-Cell Row/Col/Box MRV Bitmask Solver
+    // -------------------------------------------------------------------------
+    const baseCur = new Int32Array(110);
+    const baseStk = new Int32Array(84 * 110);
+
+    function solveBaselineMrv(clues, outSol = new Uint8Array(81)) {
+      const cur = baseCur;
+      const stk = baseStk;
+      cur.fill(0, 0, 81);
+      cur.fill(511, 81, 108);
+      cur[108] = 0;
+      cur[109] = 0;
+      let nodes = 0;
+
+      for (let c = 0; c < 81; c++) {
+        const v = clues[c] | 0;
+        if (v >= 1 && v <= 9) {
+          const r = (c / 9) | 0;
+          const col = c - r * 9;
+          const bx = ((r / 3) | 0) * 3 + ((col / 3) | 0);
+          const bit = 1 << (v - 1);
+          const avail = cur[81 + r] & cur[90 + col] & cur[99 + bx];
+          if ((avail & bit) === 0) {
+            outSol.fill(0);
+            return { solved: false, sol: outSol, nodes };
+          }
+          cur[c] = v;
+          cur[81 + r] ^= bit;
+          cur[90 + col] ^= bit;
+          cur[99 + bx] ^= bit;
+        }
+      }
+
+      let sp = 0;
+      let solved = false;
+      let guard = 0;
+
+      while (guard++ < 800000) {
+        let bestC = -1;
+        let bestM = 0;
+        let bestCnt = 10;
+        for (let c = 0; c < 81; c++) {
+          if (cur[c] === 0) {
+            const r = (c / 9) | 0;
+            const col = c - r * 9;
+            const bx = ((r / 3) | 0) * 3 + ((col / 3) | 0);
+            const av = cur[81 + r] & cur[90 + col] & cur[99 + bx];
+            const cnt = popcnt32(av);
+            if (cnt < bestCnt) {
+              bestCnt = cnt;
+              bestC = c;
+              bestM = av;
+              if (cnt <= 1) break;
+            }
+          }
+        }
+
+        if (bestC < 0) {
+          solved = true;
+          break;
+        }
+
+        if (bestCnt === 0) {
+          if (sp <= 0) break;
+          sp--;
+          const off = sp * 110;
+          for (let k = 0; k < 108; k++) cur[k] = stk[off + k];
+          const bc = stk[off + 108];
+          const rm = stk[off + 109];
+          const d = ctz32(rm);
+          const rm2 = rm ^ (1 << d);
+          if (rm2 !== 0) {
+            stk[off + 109] = rm2;
+            sp++;
+          }
+          const r = (bc / 9) | 0;
+          const col = bc - r * 9;
+          const bx = ((r / 3) | 0) * 3 + ((col / 3) | 0);
+          const bit = 1 << d;
+          cur[bc] = d + 1;
+          cur[81 + r] ^= bit;
+          cur[90 + col] ^= bit;
+          cur[99 + bx] ^= bit;
+          nodes++;
+        } else {
+          const d = ctz32(bestM);
+          const rm = bestM ^ (1 << d);
+          if (rm !== 0 && sp < 83) {
+            const off = sp * 110;
+            for (let k = 0; k < 108; k++) stk[off + k] = cur[k];
+            stk[off + 108] = bestC;
+            stk[off + 109] = rm;
+            sp++;
+          }
+          const r = (bestC / 9) | 0;
+          const col = bestC - r * 9;
+          const bx = ((r / 3) | 0) * 3 + ((col / 3) | 0);
+          const bit = 1 << d;
+          cur[bestC] = d + 1;
+          cur[81 + r] ^= bit;
+          cur[90 + col] ^= bit;
+          cur[99 + bx] ^= bit;
+          nodes++;
+        }
+      }
+
+      if (solved) {
+        for (let k = 0; k < 81; k++) outSol[k] = cur[k];
+        return { solved: true, sol: outSol, nodes };
+      }
+      outSol.fill(0);
+      return { solved: false, sol: outSol, nodes };
+    }
+
+    function measureSolve(fn, minMs = 15, maxReps = 500) {
+      const t0 = performance.now();
+      const first = fn();
+      const t1 = performance.now();
+      const singleMs = t1 - t0;
+      if (singleMs >= 2.0 || maxReps <= 1) {
+        return { res: first, us: singleMs * 1000.0, ms: singleMs, reps: 1 };
+      }
+      let reps = 0;
+      const b0 = performance.now();
+      while (reps < maxReps && (reps < 16 || performance.now() - b0 < minMs)) {
+        fn();
+        reps++;
+      }
+      const b1 = performance.now();
+      const avgMs = Math.max(0.0001, (b1 - b0) / reps);
+      return { res: first, us: avgMs * 1000.0, ms: avgMs, reps };
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. Interactive Browser UI Wiring
+    // -------------------------------------------------------------------------
+    if (typeof document !== "undefined") {
+      const state = {
+        clues: new Uint8Array(81),
+        sol: new Uint8Array(81),
+        selCell: 0,
+        curPreset: 3, // World's Hardest
+        hasSol: false,
+        valid: false,
+        guesses: 0,
+        blr: 0,
+        baseNodes: 0,
+        solveUs: 0,
+        solveMs: 0,
+        baseUs: 0,
+        speedup: 1,
+      };
+
+      const elGrid = document.getElementById("sudokuGrid");
+      const elClueInput = document.getElementById("clueStringInput");
+      const elStatusBadge = document.getElementById("statusBadge");
+      const elStatusLog = document.getElementById("statusLog");
+      const elCardBs9 = document.getElementById("cardBs9Time");
+      const elCardBase = document.getElementById("cardBaseComp");
+      const elCardTel = document.getElementById("cardTelemetry");
+      const elSpeedLabel = document.getElementById("speedupLabel");
+      const elSpeedFill = document.getElementById("speedupFill");
+      const elKeypad = document.getElementById("keypad");
+      const elPresets = document.getElementById("presets");
+      const elBenchBody = document.getElementById("benchBody");
+
+      const cellEls = [];
+      for (let r = 0; r < 9; r++) {
+        for (let c = 0; c < 9; c++) {
+          const idx = r * 9 + c;
+          const cell = document.createElement("div");
+          const alt = (((r / 3) | 0) + ((c / 3) | 0)) & 1;
+          let cls = `cell box-alt-${alt}`;
+          if (c === 2 || c === 5) cls += " bx-right";
+          if (r === 2 || r === 5) cls += " bx-bottom";
+          if (c === 8) cls += " edge-right";
+          if (r === 8) cls += " edge-bottom";
+          cell.className = cls;
+          cell.tabIndex = 0;
+          cell.dataset.idx = String(idx);
+          cell.setAttribute("role", "gridcell");
+          cell.addEventListener("mousedown", () => {
+            state.selCell = idx;
+            renderBoard();
+          });
+          elGrid.appendChild(cell);
+          cellEls.push(cell);
+        }
+      }
+
+      for (let d = 0; d < 10; d++) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.textContent = d < 9 ? String(d + 1) : "CLR";
+        if (d === 9) btn.className = "clr-key";
+        btn.addEventListener("click", () => {
+          setCellClue(d < 9 ? d + 1 : 0, d < 9);
+        });
+        elKeypad.appendChild(btn);
+      }
+
+      const presetBtns = [];
+      PRESETS.forEach((p, idx) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.textContent = p.name;
+        btn.addEventListener("click", () => loadPreset(idx));
+        elPresets.appendChild(btn);
+        presetBtns.push(btn);
+      });
+
+      function setStatus(text, kind = "ok") {
+        elStatusLog.textContent = text;
+        elStatusLog.className = kind === "error" ? "status-log error" : "status-log";
+      }
+
+      function syncBadge(conflictsFound) {
+        if (conflictsFound) {
+          elStatusBadge.textContent = "CLUE CONFLICT";
+          elStatusBadge.className = "status-badge error";
+        } else if (state.valid) {
+          elStatusBadge.textContent = "VALID SOLUTION 81/81";
+          elStatusBadge.className = "status-badge";
+        } else {
+          elStatusBadge.textContent = "EDITING CLUES";
+          elStatusBadge.className = "status-badge editing";
+        }
+      }
+
+      function renderBoard() {
+        const sr = (state.selCell / 9) | 0;
+        const sc = state.selCell - sr * 9;
+        const sb = ((sr / 3) | 0) * 3 + ((sc / 3) | 0);
+        const selVal = state.clues[state.selCell] || (state.hasSol ? state.sol[state.selCell] : 0);
+        const conflicts = findClueConflicts(state.clues);
+        let anyConflict = false;
+
+        for (let i = 0; i < 81; i++) {
+          const r = (i / 9) | 0;
+          const c = i - r * 9;
+          const bx = ((r / 3) | 0) * 3 + ((c / 3) | 0);
+          const el = cellEls[i];
+          const cl = state.clues[i];
+          const sv = state.sol[i];
+          const shown = cl || (state.hasSol ? sv : 0);
+
+          el.classList.remove("selected", "peer", "same-val", "clue", "solved", "conflict");
+          if (r === sr || c === sc || bx === sb) el.classList.add("peer");
+          if (selVal > 0 && shown === selVal) el.classList.add("same-val");
+          if (i === state.selCell) el.classList.add("selected");
+
+          if (cl > 0) {
+            el.textContent = String(cl);
+            el.classList.add("clue");
+            if (conflicts[i]) {
+              el.classList.add("conflict");
+              anyConflict = true;
+            }
+          } else if (state.hasSol && sv > 0) {
+            el.textContent = String(sv);
+            el.classList.add("solved");
+          } else {
+            el.textContent = "";
+          }
+        }
+
+        elClueInput.value = gridToStr(state.clues);
+        presetBtns.forEach((btn, i) => btn.classList.toggle("active", i === state.curPreset));
+        syncBadge(anyConflict);
+      }
+
+      function renderTelemetry() {
+        elCardBs9.textContent = state.solveUs > 0
+          ? `${state.solveUs.toFixed(2)} us (${state.solveMs.toFixed(4)} ms)`
+          : "--";
+        elCardBase.textContent = state.baseUs > 0
+          ? `${state.baseUs.toFixed(2)} us -> ${state.speedup.toFixed(2)}x Faster`
+          : "--";
+        elCardTel.textContent =
+          `BS9 Guesses=${state.guesses} | Box-Line Rules=${state.blr} | Baseline Nodes=${state.baseNodes}`;
+        elSpeedLabel.textContent = state.baseUs > 0 ? `${state.speedup.toFixed(2)}x` : "--";
+        const pct = Math.max(5, Math.min(100, (state.speedup / 16.0) * 100));
+        elSpeedFill.style.width = `${pct.toFixed(1)}%`;
+      }
+
+      function setCellClue(val, advance) {
+        state.clues[state.selCell] = val;
+        if (advance) {
+          state.selCell = (state.selCell + 1) % 81;
+        }
+        state.hasSol = false;
+        state.valid = false;
+        state.sol.fill(0);
+        renderBoard();
+      }
+
+      function runSolve(fixedReps = null) {
+        const bs9Timing = fixedReps
+          ? measureSolve(() => solveBs9Hyper(state.clues, state.sol), 1e9, fixedReps)
+          : measureSolve(() => solveBs9Hyper(state.clues, state.sol), 18, 500);
+
+        state.hasSol = bs9Timing.res.solved;
+        state.guesses = bs9Timing.res.guesses;
+        state.blr = bs9Timing.res.blr;
+        state.solveUs = bs9Timing.us;
+        state.solveMs = bs9Timing.ms;
+        state.valid = state.hasSol && validateSudokuSolution(state.clues, state.sol);
+
+        if (state.valid) {
+          const baseSol = new Uint8Array(81);
+          const baseTiming = fixedReps
+            ? measureSolve(() => solveBaselineMrv(state.clues, baseSol), 1e9, fixedReps)
+            : measureSolve(() => solveBaselineMrv(state.clues, baseSol), 18, 500);
+
+          state.baseNodes = baseTiming.res.nodes;
+          state.baseUs = baseTiming.us;
+          state.speedup = state.baseUs / Math.max(state.solveUs, 0.05);
+          const prefix = fixedReps
+            ? `${fixedReps}-run avg: BS9=${state.solveUs.toFixed(2)} us vs Base=${state.baseUs.toFixed(2)} us (${state.speedup.toFixed(2)}x)`
+            : `Solved in ${state.solveUs.toFixed(2)} us (${state.solveMs.toFixed(4)} ms) [${bs9Timing.reps}x timed] | guesses=${state.guesses} | VALID 81/81`;
+          setStatus(prefix, "ok");
+        } else {
+          state.baseNodes = 0;
+          state.baseUs = 0;
+          state.speedup = 1;
+          setStatus("No valid solution exists for the current clues!", "error");
+        }
+
+        renderBoard();
+        renderTelemetry();
+      }
+
+      function runBenchAllPresets() {
+        const tmpClues = new Uint8Array(81);
+        const tmpSol = new Uint8Array(81);
+        const tmpBase = new Uint8Array(81);
+        let totHyperUs = 0;
+        let totBaseUs = 0;
+        let totGuesses = 0;
+        let totNodes = 0;
+        let allValid = true;
+        const rowsHtml = [];
+
+        for (let i = 0; i < PRESETS.length; i++) {
+          parseClues(PRESETS[i].clues, tmpClues);
+          const h = measureSolve(() => solveBs9Hyper(tmpClues, tmpSol), 20, 400);
+          const b = measureSolve(() => solveBaselineMrv(tmpClues, tmpBase), 20, 400);
+          const ok = h.res.solved && validateSudokuSolution(tmpClues, tmpSol);
+          if (!ok) allValid = false;
+
+          const spd = b.us / Math.max(h.us, 0.05);
+          totHyperUs += h.us;
+          totBaseUs += b.us;
+          totGuesses += h.res.guesses;
+          totNodes += b.res.nodes;
+          const barPct = Math.max(6, Math.min(100, (spd / 30) * 100));
+          rowsHtml.push(`
+            <tr>
+              <td><strong>${PRESETS[i].name}</strong></td>
+              <td style="color: var(--emerald);">${h.us.toFixed(2)} us</td>
+              <td style="color: var(--cyan);">${b.us.toFixed(2)} us</td>
+              <td>
+                <span class="mini-bar-wrap"><span class="mini-bar-fill" style="width:${barPct.toFixed(0)}%;display:block;"></span></span>
+                <strong>${spd.toFixed(2)}x</strong>
+              </td>
+              <td>${h.res.guesses} g / ${b.res.nodes} n (BLR ${h.res.blr})</td>
+            </tr>
+          `);
+        }
+
+        const avgSpd = totBaseUs / Math.max(totHyperUs, 0.05);
+        rowsHtml.push(`
+          <tr style="background: rgba(56,189,248,0.08);">
+            <td><strong>ALL 6 TOTAL</strong></td>
+            <td style="color: var(--emerald);"><strong>${totHyperUs.toFixed(2)} us</strong></td>
+            <td style="color: var(--cyan);"><strong>${totBaseUs.toFixed(2)} us</strong></td>
+            <td><strong>${avgSpd.toFixed(2)}x avg</strong></td>
+            <td><strong>${totGuesses} g vs ${totNodes} n</strong></td>
+          </tr>
+        `);
+        elBenchBody.innerHTML = rowsHtml.join("");
+        setStatus(
+          `Suite ${allValid ? "6/6 VALID" : "ERROR"}: Total BS9=${totHyperUs.toFixed(2)} us vs Base=${totBaseUs.toFixed(2)} us (${avgSpd.toFixed(2)}x avg speedup).`,
+          allValid ? "ok" : "error"
+        );
+      }
+
+      function loadPreset(idx) {
+        state.curPreset = idx;
+        parseClues(PRESETS[idx].clues, state.clues);
+        state.sol.fill(0);
+        state.hasSol = false;
+        state.valid = false;
+        setStatus(`Loaded preset: ${PRESETS[idx].name}. Click SOLVE NOW or BENCH x500!`);
+        renderBoard();
+      }
+
+      function applyPastedText(text) {
+        const trimmed = (text || "").trim();
+        if (!trimmed) return;
+        state.curPreset = -1;
+        parseClues(trimmed, state.clues);
+        state.sol.fill(0);
+        state.hasSol = false;
+        state.valid = false;
+        setStatus("Loaded 81-char clue string! Click SOLVE NOW.");
+        renderBoard();
+      }
+
+      document.getElementById("btnSolve").addEventListener("click", () => runSolve(null));
+      document.getElementById("btnBench").addEventListener("click", () => runSolve(500));
+      document.getElementById("btnBenchAll").addEventListener("click", runBenchAllPresets);
+
+      document.getElementById("btnClear").addEventListener("click", () => {
+        state.curPreset = -1;
+        state.clues.fill(0);
+        state.sol.fill(0);
+        state.hasSol = false;
+        state.valid = false;
+        state.guesses = 0;
+        state.blr = 0;
+        state.baseNodes = 0;
+        state.solveUs = 0;
+        state.solveMs = 0;
+        state.baseUs = 0;
+        state.speedup = 1;
+        setStatus("Cleared board. Enter clues via keyboard or keypad, then click SOLVE NOW.");
+        renderBoard();
+        renderTelemetry();
+      });
+
+      document.getElementById("btnLoadString").addEventListener("click", () => {
+        applyPastedText(elClueInput.value);
+      });
+
+      elClueInput.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          applyPastedText(elClueInput.value);
+          runSolve(null);
+        }
+      });
+
+      document.getElementById("btnPasteClip").addEventListener("click", async () => {
+        try {
+          if (navigator.clipboard && navigator.clipboard.readText) {
+            const txt = await navigator.clipboard.readText();
+            if (txt) {
+              applyPastedText(txt);
+              return;
+            }
+          }
+        } catch (_) {
+          // Clipboard read may be blocked on file:// without gesture permission
+        }
+        elClueInput.focus();
+        elClueInput.select();
+        setStatus("Press Ctrl+V to paste into the clue bar above, then press Enter.");
+      });
+
+      async function copyText(str, label) {
+        try {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            await navigator.clipboard.writeText(str);
+            setStatus(`Copied ${label}: ${str.slice(0, 27)}...`);
+            return;
+          }
+        } catch (_) {}
+        elClueInput.value = str;
+        elClueInput.focus();
+        elClueInput.select();
+        setStatus(`Selected ${label} in bar above (press Ctrl+C to copy).`);
+      }
+
+      document.getElementById("btnCopySol").addEventListener("click", () => {
+        const text = state.hasSol ? gridToStr(state.sol) : gridToStr(state.clues);
+        copyText(text, state.hasSol ? "solution" : "clues");
+      });
+
+      document.getElementById("btnCopyClues").addEventListener("click", () => {
+        copyText(gridToStr(state.clues), "clues");
+      });
+
+      document.addEventListener("paste", (e) => {
+        if (document.activeElement === elClueInput) return;
+        const txt = e.clipboardData ? e.clipboardData.getData("text") : "";
+        if (txt) {
+          e.preventDefault();
+          applyPastedText(txt);
+        }
+      });
+
+      document.addEventListener("keydown", (e) => {
+        if (document.activeElement === elClueInput) return;
+        if (e.ctrlKey || e.metaKey || e.altKey) return;
+
+        if (e.key === "ArrowRight") {
+          e.preventDefault();
+          state.selCell = (state.selCell + 1) % 81;
+          renderBoard();
+        } else if (e.key === "ArrowLeft") {
+          e.preventDefault();
+          state.selCell = (state.selCell + 80) % 81;
+          renderBoard();
+        } else if (e.key === "ArrowDown") {
+          e.preventDefault();
+          state.selCell = (state.selCell + 9) % 81;
+          renderBoard();
+        } else if (e.key === "ArrowUp") {
+          e.preventDefault();
+          state.selCell = (state.selCell + 72) % 81;
+          renderBoard();
+        } else if (e.key === "Enter") {
+          e.preventDefault();
+          runSolve(null);
+        } else if (e.key >= "1" && e.key <= "9") {
+          e.preventDefault();
+          setCellClue(Number(e.key), true);
+        } else if (e.key === "0" || e.key === "." || e.key === " " || e.key === "Backspace" || e.key === "Delete") {
+          e.preventDefault();
+          setCellClue(0, false);
+        }
+      });
+
+      // Boot with World's Hardest solved + full 6-puzzle benchmark summary
+      window.addEventListener("blur", () => renderBoard());
+      document.addEventListener("visibilitychange", () => { if (!document.hidden) renderBoard(); });
+      try {
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const saved = localStorage.getItem("bs9_hyper_preset");
+        const startIdx = saved !== null ? Math.max(0, Math.min(PRESETS.length - 1, parseInt(saved, 10) || 3)) : 3;
+        loadPreset(startIdx);
+        presetBtns.forEach((b, i) => b.addEventListener("click", () => {
+          try { localStorage.setItem("bs9_hyper_preset", String(i)); } catch (_) {}
+        }));
+        elCardTel.dataset.dpr = String(dpr);
+      } catch (_) {
+        loadPreset(3);
+      }
+      runSolve(null);
+      runBenchAllPresets();
+      // Restore status banner to the active World's Hardest solve timing
+      setStatus(
+        `Solved ${PRESETS[3].name} in ${state.solveUs.toFixed(2)} us (${state.solveMs.toFixed(4)} ms) | ${state.speedup.toFixed(2)}x faster than Baseline MRV!`
+      );
+    }
+  </script>
+</body>
+</html>

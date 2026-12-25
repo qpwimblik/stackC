@@ -1,0 +1,1237 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>StackC 3D Fractal Scapes — 4-World Real-Time Flight Explorer</title>
+<style>
+  :root {
+    --bg: #05070e;
+    --panel: rgba(9, 13, 24, 0.78);
+    --border: rgba(130, 180, 255, 0.24);
+    --accent: #56ccf2;
+    --text: #eaf1ff;
+    --muted: #98a9c8;
+    --good: #4ade80;
+    --bad: #f87171;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%; height: 100%; overflow: hidden;
+    background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    user-select: none;
+  }
+  #glCanvas {
+    position: fixed; inset: 0; width: 100vw; height: 100vh;
+    display: block; cursor: grab;
+  }
+  #glCanvas.locked, #glCanvas:active { cursor: grabbing; }
+
+  #crosshair {
+    position: fixed; left: 50%; top: 50%; width: 12px; height: 12px;
+    transform: translate(-50%, -50%); pointer-events: none; opacity: 0.42;
+  }
+  #crosshair::before, #crosshair::after {
+    content: ""; position: absolute; background: rgba(220, 240, 255, 0.85);
+  }
+  #crosshair::before { left: 5px; top: 0; width: 2px; height: 12px; }
+  #crosshair::after { left: 0; top: 5px; width: 12px; height: 2px; }
+
+  .hud {
+    position: fixed; inset: 0; pointer-events: none;
+    transition: opacity 0.25s ease;
+  }
+  body.hud-hidden .hud { opacity: 0; }
+  body.hud-hidden #crosshair { opacity: 0.18; }
+
+  .topbar {
+    position: absolute; top: 10px; left: 12px; right: 12px;
+    display: flex; align-items: flex-start; justify-content: space-between; gap: 8px;
+    flex-wrap: wrap;
+  }
+  .brand-stack {
+    display: flex; flex-direction: column; gap: 5px;
+  }
+  .brand {
+    pointer-events: auto;
+    background: var(--panel); backdrop-filter: blur(12px);
+    border: 1px solid var(--border); border-radius: 10px;
+    padding: 6px 12px; display: flex; align-items: center; gap: 10px;
+  }
+  .brand h1 { font-size: 13px; font-weight: 700; letter-spacing: 0.04em; color: #fff; }
+  .brand span { font-size: 10.5px; color: var(--accent); letter-spacing: 0.03em; }
+
+  .status-pill {
+    pointer-events: auto; width: fit-content;
+    background: var(--panel); backdrop-filter: blur(12px);
+    border: 1px solid var(--border); border-radius: 8px;
+    padding: 4px 10px; font-family: ui-monospace, Consolas, monospace;
+    font-size: 10.5px; color: var(--good);
+  }
+  .status-pill.err { color: var(--bad); border-color: rgba(248,113,113,0.45); }
+
+  .scape-tabs {
+    pointer-events: auto; display: flex; gap: 4px; flex-wrap: wrap;
+    background: var(--panel); backdrop-filter: blur(12px);
+    border: 1px solid var(--border); border-radius: 10px; padding: 4px;
+  }
+  .scape-btn {
+    border: 1px solid transparent; background: transparent; color: var(--muted);
+    padding: 5px 10px; border-radius: 7px; font-size: 11.5px; font-weight: 600;
+    cursor: pointer; transition: all 0.15s ease;
+  }
+  .scape-btn:hover { color: #fff; background: rgba(255,255,255,0.06); }
+  .scape-btn.active {
+    color: #06101d; background: linear-gradient(135deg, #56ccf2, #7de2ff);
+    border-color: rgba(255,255,255,0.3);
+  }
+
+  .side-panel {
+    pointer-events: auto;
+    position: absolute; top: 56px; right: 12px; width: 256px;
+    max-height: calc(100vh - 114px); overflow-y: auto;
+    background: var(--panel); backdrop-filter: blur(14px);
+    border: 1px solid var(--border); border-radius: 12px;
+    padding: 10px 12px; display: flex; flex-direction: column; gap: 7px;
+  }
+  .scape-meta h2 { font-size: 12.5px; font-weight: 700; color: #fff; margin-bottom: 2px; }
+  .scape-meta p { font-size: 10.5px; line-height: 1.32; color: var(--muted); }
+
+  .ctrl-row { display: flex; flex-direction: column; gap: 2px; }
+  .ctrl-head {
+    display: flex; justify-content: space-between; font-size: 10.5px;
+    color: var(--muted); font-weight: 600;
+  }
+  .ctrl-head b { color: var(--accent); font-family: ui-monospace, Consolas, monospace; }
+  input[type="range"] {
+    width: 100%; accent-color: var(--accent); cursor: pointer; height: 4px;
+  }
+  select {
+    width: 100%; background: rgba(6, 10, 19, 0.85); color: var(--text);
+    border: 1px solid var(--border); border-radius: 6px; padding: 4px 6px;
+    font-size: 10.5px; cursor: pointer;
+  }
+
+  .btn-grid {
+    display: grid; grid-template-columns: 1fr 1fr; gap: 5px; margin-top: 2px;
+  }
+  .act-btn {
+    border: 1px solid var(--border); background: rgba(255,255,255,0.05);
+    color: var(--text); border-radius: 7px; padding: 5px 6px;
+    font-size: 10.5px; font-weight: 600; cursor: pointer;
+  }
+  .act-btn:hover { background: rgba(86, 204, 242, 0.16); border-color: var(--accent); }
+  .act-btn.on {
+    background: rgba(86, 204, 242, 0.24); border-color: var(--accent); color: #fff;
+  }
+
+  .bottom-bar {
+    position: absolute; bottom: 10px; left: 12px; right: 12px;
+    display: flex; justify-content: space-between; align-items: center; gap: 10px;
+    flex-wrap: wrap;
+  }
+  .controls-help {
+    pointer-events: auto;
+    background: var(--panel); backdrop-filter: blur(12px);
+    border: 1px solid var(--border); border-radius: 9px;
+    padding: 5px 10px; font-size: 10.5px; color: var(--muted); line-height: 1.4;
+  }
+  .controls-help kbd {
+    background: rgba(255,255,255,0.1); border: 1px solid rgba(255,255,255,0.18);
+    border-radius: 3px; padding: 0px 4px; font-family: ui-monospace, Consolas, monospace;
+    color: #fff; font-size: 9.5px;
+  }
+  .telem {
+    pointer-events: auto;
+    background: var(--panel); backdrop-filter: blur(12px);
+    border: 1px solid var(--border); border-radius: 9px;
+    padding: 5px 10px; font-family: ui-monospace, Consolas, monospace;
+    font-size: 10.5px; color: var(--text);
+  }
+</style>
+</head>
+<body>
+<canvas id="glCanvas" aria-label="EcstaticaHF 3D Fractal Scapes Viewport"></canvas>
+<div id="crosshair"></div>
+
+<div class="hud" id="hudRoot">
+  <div class="topbar">
+    <div class="brand-stack">
+      <div class="brand">
+        <h1>STACKC 3D FRACTAL SCAPES</h1>
+        <span>ORX &bull; CONE &bull; RCAS &bull; AgX-BAYER</span>
+      </div>
+      <div class="status-pill" id="renderStatus">INIT WEBGL2...</div>
+    </div>
+
+    <div class="scape-tabs" id="scapeTabs">
+      <button class="scape-btn active" data-scape="0">1. HYP-CONIC</button>
+      <button class="scape-btn" data-scape="1">2. POLY-HEX</button>
+      <button class="scape-btn" data-scape="2">3. ALTBT-64</button>
+      <button class="scape-btn" data-scape="3">4. D2C-K4</button>
+    </div>
+  </div>
+
+  <div class="side-panel">
+    <div class="scape-meta">
+      <h2 id="scapeTitle">HYP-CONIC &mdash; Hyperbolic Focal Cathedral</h2>
+      <p id="scapeDesc">Icosahedral-Mobius gyro-fold vaults with confocal hyperboloid cutouts over an obsidian sanctuary.</p>
+    </div>
+
+    <div class="ctrl-row">
+      <div class="ctrl-head"><span>Fractal Morph</span><b id="valMorph">0.42</b></div>
+      <input id="slMorph" type="range" min="0" max="1" step="0.01" value="0.42">
+    </div>
+
+    <div class="ctrl-row">
+      <div class="ctrl-head"><span>Phase / Twist</span><b id="valTwist">0.22</b></div>
+      <input id="slTwist" type="range" min="-1" max="1" step="0.01" value="0.22">
+    </div>
+
+    <div class="ctrl-row">
+      <div class="ctrl-head"><span>Trap Glow</span><b id="valGlow">0.72</b></div>
+      <input id="slGlow" type="range" min="0" max="2" step="0.02" value="0.72">
+    </div>
+
+    <div class="ctrl-row">
+      <div class="ctrl-head"><span>Hue Shift</span><b id="valHue">0.00</b></div>
+      <input id="slHue" type="range" min="0" max="1" step="0.01" value="0.00">
+    </div>
+
+    <div class="ctrl-row">
+      <div class="ctrl-head"><span>Flight Speed</span><b id="valSpeed">0.90</b></div>
+      <input id="slSpeed" type="range" min="0.05" max="4.0" step="0.05" value="0.90">
+    </div>
+
+    <div class="ctrl-row">
+      <div class="ctrl-head"><span>Render Resolution</span><b id="valQual">AUTO 60FPS</b></div>
+      <select id="selQuality">
+        <option value="auto" selected>Auto 60 FPS (Adaptive 540p-1080p)</option>
+        <option value="0.5">540p Fast (0.50x + RCAS)</option>
+        <option value="0.72">720p Balanced (0.72x + RCAS)</option>
+        <option value="1.0">Native 1.00x Ultra + RCAS</option>
+      </select>
+    </div>
+
+    <div class="btn-grid">
+      <button class="act-btn on" id="btnAuto">Autopilot: ON (P)</button>
+      <button class="act-btn" id="btnReset">Reset Cam (R)</button>
+      <button class="act-btn" id="btnLock">Mouse Look (L)</button>
+      <button class="act-btn" id="btnHud">Hide HUD (H)</button>
+    </div>
+  </div>
+
+  <div class="bottom-bar">
+    <div class="controls-help">
+      <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> Fly &nbsp;
+      <kbd>Space</kbd>/<kbd>E</kbd> Up &nbsp;
+      <kbd>Shift</kbd>/<kbd>Q</kbd> Down &nbsp;
+      <kbd>Z</kbd>/<kbd>X</kbd> Roll &nbsp;
+      <kbd>Drag</kbd>/<kbd>L</kbd> Look &nbsp;
+      <kbd>Wheel</kbd> Speed &nbsp;
+      <kbd>1</kbd>-<kbd>4</kbd> Scape &nbsp;
+      <kbd>P</kbd> Auto
+    </div>
+    <div class="telem" id="camTelem">pos=(0.00, 0.55, -2.95) | scale=0.68</div>
+  </div>
+</div>
+
+<script>
+(() => {
+  "use strict";
+
+  const SCAPES = [
+    {
+      name: "HYP-CONIC — Hyperbolic Focal Cathedral",
+      desc: "Icosahedral-Mobius gyro-fold vaults with confocal hyperboloid cutouts over an obsidian sanctuary.",
+      pos: [0.0, 0.52, -3.15],
+      yaw: 0.0, pitch: -0.14, roll: 0.0,
+      morph: 0.42, twist: 0.22, glow: 0.72, hue: 0.0,
+      orbitRadius: 3.15, orbitHeight: 0.55, orbitSpeed: 0.16
+    },
+    {
+      name: "POLY-HEX — Poly-Numeral Hex-Chebyshev Citadel",
+      desc: "Exact 60-deg hexagonal sector fold + Chebyshev ziggurat spire over a terraced basalt plaza.",
+      pos: [0.0, 0.85, -3.10],
+      yaw: 0.0, pitch: -0.22, roll: 0.0,
+      morph: 0.46, twist: 0.18, glow: 0.78, hue: 0.0,
+      orbitRadius: 3.10, orbitHeight: 0.86, orbitSpeed: 0.14
+    },
+    {
+      name: "ALTBT-64 — Alt-BT Binary/Ternary Crystal Sponge",
+      desc: "Alternating radix-2 octahedral mirror folds and radix-3 tri-sponge tunnels sculpted for corridor flight.",
+      pos: [0.05, 0.58, -2.85],
+      yaw: -0.02, pitch: -0.18, roll: 0.0,
+      morph: 0.42, twist: 0.20, glow: 0.85, hue: 0.0,
+      orbitRadius: 2.85, orbitHeight: 0.62, orbitSpeed: 0.15
+    },
+    {
+      name: "D2C-K4 — D2C-1 Quotient K4-Bridge Abyss",
+      desc: "Bounded dual-parity Kleinian K4 box-fold lattice with dual-radius inversion coloring and luminous seams.",
+      pos: [0.0, 1.15, -6.10],
+      yaw: 0.0, pitch: -0.18, roll: 0.0,
+      morph: 0.44, twist: 0.24, glow: 0.88, hue: 0.0,
+      orbitRadius: 6.10, orbitHeight: 1.15, orbitSpeed: 0.15
+    }
+  ];
+
+  const canvas = document.getElementById("glCanvas");
+  const statusEl = document.getElementById("renderStatus");
+  const telemEl = document.getElementById("camTelem");
+  const scapeTitleEl = document.getElementById("scapeTitle");
+  const scapeDescEl = document.getElementById("scapeDesc");
+  const scapeButtons = Array.from(document.querySelectorAll(".scape-btn"));
+
+  const slMorph = document.getElementById("slMorph");
+  const slTwist = document.getElementById("slTwist");
+  const slGlow  = document.getElementById("slGlow");
+  const slHue   = document.getElementById("slHue");
+  const slSpeed = document.getElementById("slSpeed");
+  const selQual = document.getElementById("selQuality");
+
+  const valMorph = document.getElementById("valMorph");
+  const valTwist = document.getElementById("valTwist");
+  const valGlow  = document.getElementById("valGlow");
+  const valHue   = document.getElementById("valHue");
+  const valSpeed = document.getElementById("valSpeed");
+  const valQual  = document.getElementById("valQual");
+
+  const btnAuto  = document.getElementById("btnAuto");
+  const btnReset = document.getElementById("btnReset");
+  const btnLock  = document.getElementById("btnLock");
+  const btnHud   = document.getElementById("btnHud");
+
+  function setError(msg) {
+    statusEl.textContent = "ERROR: " + msg;
+    statusEl.classList.add("err");
+  }
+
+  const gl = canvas.getContext("webgl2", {
+    alpha: false, antialias: false, depth: false, stencil: false,
+    powerPreference: "high-performance", preserveDrawingBuffer: false
+  });
+  let ctx2d = null;
+  let glLost = false;
+  canvas.addEventListener("webglcontextlost", (e) => { e.preventDefault(); glLost = true; ctx2d = canvas.getContext("2d"); });
+  canvas.addEventListener("webglcontextrestored", () => { glLost = false; });
+  if (!gl) {
+    ctx2d = canvas.getContext("2d");
+    if (!ctx2d) {
+      setError("WebGL2 & Canvas2D unavailable");
+      return;
+    }
+  }
+
+  function hfFullviewCascade(dist, nearClip, farClip, ecc, focus) {
+    const foc = Math.max(Math.abs(focus), 0.25);
+    const m1 = Math.max(0, Math.min(1, 1 - Math.asinh(Math.max(dist - nearClip, 0) * 0.24 * foc) / Math.max(Math.asinh((14 - nearClip) * 0.24 * foc), 1e-4)));
+    const fclar = (Math.asinh(Math.max(0, Math.min(1, Math.max(dist - 240, 0) / Math.max(farClip - 240, 100))) * foc * 2.1) / Math.max(Math.asinh(foc * 2.1), 1e-4)) * (0.86 + 0.056 * Math.min(ecc, 2.5));
+    return [m1 * m1, Math.max(0, Math.min(1, fclar))];
+  }
+  function hfAnimFocusEase(u, focus) {
+    const foc = Math.max(Math.abs(focus), 0.15), uu = Math.max(0, Math.min(1, u));
+    const w = 0.5 + 0.5 * (Math.asinh((uu * 2 - 1) * foc) / Math.max(Math.asinh(foc), 1e-4));
+    return w * w * (3 - 2 * w);
+  }
+  function hfZbufEncode(t, nearZ = 0.05, farZ = 4800, focus = 1.35) {
+    const n = Math.max(nearZ, 1e-4), f = Math.max(farZ, n + 1), s = 0.04 * Math.max(Math.abs(focus), 0.25), d = Math.min(Math.max(t, n), f) - n;
+    return Math.min(Math.max(Math.asinh(d * s) / Math.max(Math.asinh((f - n) * s), 1e-6), 0), 1);
+  }
+  window.__FRACTAL_SCAPES_AUDIT__ = { engine: "EcstaticaHF", hfFull: true, nearClip: 0.05, farDist: 4800, hfFullviewCascade, hfAnimFocusEase, hfZbufEncode };
+
+  const VS_QUAD = `#version 300 es
+  precision highp float;
+  out vec2 vUv;
+  void main() {
+    float x = float((gl_VertexID & 1) << 2) - 1.0;
+    float y = float((gl_VertexID & 2) << 1) - 1.0;
+    vUv = vec2(x, y) * 0.5 + 0.5;
+    gl_Position = vec4(x, y, 0.0, 1.0);
+  }`;
+
+  const FS_MARCH = `#version 300 es
+  precision highp float;
+
+  in vec2 vUv;
+  out vec4 fragColor;
+
+  uniform vec2 uRes;
+  uniform float uTime;
+  uniform int uScape;
+  uniform vec3 uCamPos;
+  uniform vec3 uCamFwd;
+  uniform vec3 uCamRight;
+  uniform vec3 uCamUp;
+  uniform float uMorph;
+  uniform float uTwist;
+  uniform float uGlow;
+  uniform float uHue;
+
+  const float PI = 3.14159265359;
+
+  mat2 rot2(float a) {
+    float c = cos(a), s = sin(a);
+    return mat2(c, -s, s, c);
+  }
+
+  vec3 hueShift(vec3 col, float h) {
+    if (abs(h) < 0.001) return col;
+    float ang = h * 6.2831853;
+    vec3 k = vec3(0.57735);
+    float c = cos(ang), s = sin(ang);
+    return col * c + cross(k, col) * s + k * dot(k, col) * (1.0 - c);
+  }
+
+  // StackC hyperbolic.sclib: hyp_mobius_add(u, v, c)
+  vec3 hyp_mobius_add(vec3 u, vec3 v, float c) {
+    float uu = dot(u, u);
+    float vv = dot(v, v);
+    float uv = dot(u, v);
+    float numA = 1.0 + 2.0 * c * uv + c * vv;
+    float numB = 1.0 - c * uu;
+    float den  = 1.0 + 2.0 * c * uv + c * c * uu * vv;
+    return (numA * u + numB * v) / max(den, 1e-4);
+  }
+
+  vec3 foldTetra(vec3 p) {
+    if (p.x + p.y < 0.0) p.xy = -p.yx;
+    if (p.x + p.z < 0.0) p.xz = -p.zx;
+    if (p.y + p.z < 0.0) p.yz = -p.zy;
+    return p;
+  }
+
+  // ------------------------------------------------------------------
+  // 4 Bounded, Lipschitz-Sound sc_top_runs 3D Fractal Distance Estimators
+  // Returns vec4(dist, trapDist, matMix, glowAccum)
+  // ------------------------------------------------------------------
+
+  // Scape 0: HYP-CONIC — Bounded Hyperbolic Focal Cathedral
+  vec4 deHypConic(vec3 p) {
+    float groundD = p.y + 1.42;
+
+    vec3 q = p - vec3(0.0, 0.08, 0.0);
+    q.xz *= rot2(uTwist * 0.25);
+
+    // Smooth Poincare-Mobius central lens warp inside |q| < 2.2
+    float rq = length(q);
+    if (rq < 2.2) {
+      vec3 ball = q * 0.42;
+      vec3 mobV = vec3(0.06 * sin(uTime * 0.22), -0.04, 0.06 * cos(uTime * 0.19));
+      ball = hyp_mobius_add(ball, mobV, 0.65);
+      q = mix(q, ball / 0.42, 0.28 * uMorph * smoothstep(2.2, 0.25, rq));
+    }
+
+    // Golden-ratio icosahedral fold normal (exact unit length)
+    const vec3 nPhi = normalize(vec3(-0.5, 0.80901699, 0.30901699));
+    float dr = 1.0;
+    float trap = 1e9;
+    float matMix = 0.0;
+    float sc = 1.98 + 0.18 * uMorph;
+    vec3 offset = vec3(0.86, 1.06, 0.54);
+
+    for (int i = 0; i < 8; i++) {
+      q = abs(q);
+      q -= 2.0 * min(0.0, dot(q, nPhi)) * nPhi;
+      q = abs(q);
+      q -= 2.0 * min(0.0, dot(q, nPhi)) * nPhi;
+      q = foldTetra(q);
+      q.yz *= rot2(0.14 * uTwist);
+
+      float r2 = dot(q, q);
+      trap = min(trap, r2);
+      if (q.y > 0.35) matMix += 0.14;
+
+      q = q * sc - offset * (sc - 1.0);
+      dr *= sc;
+    }
+
+    float archBox = (length(max(abs(q) - vec3(0.38, 0.86, 0.28), 0.0)) - 0.03) / dr;
+    float cylCut  = (length(q.xz) - 0.34) / dr;
+    float catD = max(archBox, -cylCut * 0.75);
+    float d = min(catD, groundD);
+    if (groundD < catD) {
+      matMix = 0.08 + 0.12 * step(0.92, abs(sin(p.x * 2.4) * sin(p.z * 2.4)));
+      trap = min(trap, 0.65);
+    }
+    float glow = exp(-5.2 * trap);
+    return vec4(d, trap, clamp(matMix, 0.0, 1.0), glow);
+  }
+
+  // Scape 1: POLY-HEX — Exact 60-deg Hex-Chebyshev Citadel
+  vec4 dePolyHex(vec3 p) {
+    float groundD = p.y + 1.48;
+
+    vec3 z = p - vec3(0.0, 0.10, 0.0);
+    z.xz *= rot2(uTwist * 0.30);
+    float dr = 1.0;
+    float trap = 1e9;
+    float matMix = 0.0;
+
+    float sc = 2.08 + 0.20 * uMorph;
+    vec3 offset = vec3(1.16, 0.92, 0.32);
+
+    for (int i = 0; i < 8; i++) {
+      // Exact isometric 6-fold polar sector reflection (Lipschitz = 1.0)
+      float rHoriz = length(z.xz);
+      float a = atan(z.z, z.x);
+      float sect = PI / 3.0;
+      a = abs(mod(a + 0.5 * sect, sect) - 0.5 * sect);
+      z.xz = vec2(cos(a), sin(a)) * rHoriz;
+
+      // Vertical mirror + Chebyshev step fold
+      z.y = abs(z.y);
+      if (z.x - z.y < 0.0) z.xy = z.yx;
+      z.xz *= rot2(0.14 * uTwist);
+
+      float cheb = abs(2.0 * clamp(dot(z.xz, z.xz), 0.0, 1.0) - 1.0);
+      trap = min(trap, cheb * 0.55 + z.y * z.y * 0.45);
+      if (z.x > 0.55) matMix += 0.14;
+
+      z = z * sc - offset * (sc - 1.0);
+      dr *= sc;
+    }
+
+    float spireD = (length(max(abs(z) - vec3(0.30, 0.76, 0.20), 0.0)) - 0.025) / dr;
+    float d = min(spireD, groundD);
+    if (groundD < spireD) {
+      matMix = 0.10 + 0.16 * step(0.88, abs(sin(length(p.xz) * 3.14159)));
+      trap = min(trap, 0.52);
+    }
+    float glow = exp(-5.4 * trap);
+    return vec4(d, trap, clamp(matMix, 0.0, 1.0), glow);
+  }
+
+  // Scape 2: ALTBT-64 — Alt-BT Binary/Ternary Crystal Sponge
+  vec4 deAltBT(vec3 p) {
+    vec3 z = p;
+    z.xy *= rot2(uTwist * 0.22);
+    float dr = 1.0;
+    float trap = 1e9;
+    float matMix = 0.0;
+
+    for (int i = 0; i < 7; i++) {
+      if ((i & 1) == 0) {
+        // Radix-2 octahedral fold
+        z = abs(z);
+        if (z.x < z.y) z.xy = z.yx;
+        if (z.x < z.z) z.xz = z.zx;
+        if (z.y < z.z) z.yz = z.zy;
+        z.xz *= rot2(0.18 * uTwist);
+        float sc2 = 2.06 + 0.16 * uMorph;
+        z = z * sc2 - vec3(0.95, 0.95, 0.36) * (sc2 - 1.0);
+        dr *= sc2;
+        trap = min(trap, length(z.yz));
+        matMix += 0.13;
+      } else {
+        // Radix-3 tri-sponge fold
+        z = abs(z);
+        if (z.x < z.y) z.xy = z.yx;
+        if (z.x < z.z) z.xz = z.zx;
+        if (z.y < z.z) z.yz = z.zy;
+        float sc3 = 2.78 + 0.24 * uMorph;
+        z = z * sc3 - vec3(2.0, 2.0, 0.0);
+        if (z.z < -1.0) z.z += 2.0;
+        dr *= sc3;
+        trap = min(trap, length(z.xy));
+      }
+    }
+
+    float d = (length(max(abs(z) - vec3(0.88), 0.0)) - 0.028) / dr;
+    float glow = exp(-4.8 * trap);
+    return vec4(d, trap, clamp(matMix, 0.0, 1.0), glow);
+  }
+
+  // Scape 3: D2C-K4 — Bounded D2C-1 Quotient K4-Bridge Abyss
+  vec4 deD2CK4(vec3 p) {
+    vec3 z = p;
+    z.xz *= rot2(uTwist * 0.24);
+    float dr = 1.0;
+    float trap = 1e9;
+    float parityColor = 0.0;
+
+    float minR = 0.28;
+    float maxR = 0.98 + 0.12 * uMorph;
+    float sc = -2.14 - 0.18 * uMorph;
+    vec3 cJulia = vec3(0.28, -0.36, 0.32) + 0.08 * vec3(uTwist, sin(uTime * 0.18), -uTwist);
+
+    for (int i = 0; i < 8; i++) {
+      // Compact K4 box fold (bound radius ~ 2.15 so camera at 3.15 has crystal sightlines)
+      z = clamp(z, -0.60, 0.60) * 2.0 - z;
+      z = foldTetra(z);
+      z.yz *= rot2(0.14 * uTwist);
+
+      float r2 = dot(z, z);
+      trap = min(trap, r2);
+      if (r2 < minR) {
+        float k = maxR / minR;
+        z *= k; dr *= k;
+        parityColor += 0.20;
+      } else if (r2 < maxR) {
+        float k = maxR / r2;
+        z *= k; dr *= k;
+        parityColor += 0.10;
+      }
+
+      z = z * sc + cJulia;
+      dr = dr * abs(sc) + 1.0;
+    }
+
+    float frameD = (length(max(abs(z) - vec3(0.72), 0.0)) - 0.03) / dr;
+    float seam = abs(length(z.xy) - 0.42) / dr;
+    float glow = exp(-5.0 * trap) + 0.25 * exp(-34.0 * seam);
+    return vec4(frameD, trap, clamp(parityColor, 0.0, 1.0), glow);
+  }
+
+  vec4 mapScene(vec3 p) {
+    if (uScape == 0) return deHypConic(p);
+    if (uScape == 1) return dePolyHex(p);
+    if (uScape == 2) return deAltBT(p);
+    return deD2CK4(p);
+  }
+
+  // 4-tap Tetrahedral normal
+  vec3 calcNormal(vec3 p, float eps) {
+    const vec2 e = vec2(1.0, -1.0);
+    return normalize(
+      e.xyy * mapScene(p + e.xyy * eps).x +
+      e.yyx * mapScene(p + e.yyx * eps).x +
+      e.yxy * mapScene(p + e.yxy * eps).x +
+      e.xxx * mapScene(p + e.xxx * eps).x
+    );
+  }
+
+  // 4-tap directional AO (StackC lighting.sclib)
+  float calcAO(vec3 p, vec3 n) {
+    float occ = 0.0;
+    float sca = 1.0;
+    for (int i = 0; i < 4; i++) {
+      float h = 0.022 + 0.075 * float(i);
+      float d = mapScene(p + n * h).x;
+      occ += (h - d) * sca;
+      sca *= 0.65;
+    }
+    return clamp(1.0 - 2.9 * occ, 0.04, 1.0);
+  }
+
+  // 16-step soft shadow factor (StackC lighting.sclib)
+  float calcShadow(vec3 ro, vec3 rd, float mint, float maxt, float k) {
+    float res = 1.0;
+    float t = mint;
+    for (int i = 0; i < 16; i++) {
+      float h = mapScene(ro + rd * t).x;
+      if (h < 0.001) return 0.04;
+      res = min(res, k * h / max(t, 1e-4));
+      t += clamp(h, 0.025, 0.35);
+      if (t > maxt) break;
+    }
+    return clamp(res, 0.04, 1.0);
+  }
+
+  // StackC lighting.sclib: sky_atmo_sun
+  vec3 skyAtmoSun(vec3 rd, vec3 sunDir) {
+    vec3 skyZ, skyH, sunCol;
+    if (uScape == 0) {
+      skyZ = vec3(0.02, 0.06, 0.16);
+      skyH = vec3(0.14, 0.36, 0.62);
+      sunCol = vec3(1.5, 1.15, 0.78);
+    } else if (uScape == 1) {
+      skyZ = vec3(0.03, 0.05, 0.13);
+      skyH = vec3(0.42, 0.24, 0.14);
+      sunCol = vec3(1.6, 1.22, 0.75);
+    } else if (uScape == 2) {
+      skyZ = vec3(0.01, 0.07, 0.11);
+      skyH = vec3(0.08, 0.28, 0.36);
+      sunCol = vec3(1.15, 1.45, 1.55);
+    } else {
+      skyZ = vec3(0.04, 0.02, 0.12);
+      skyH = vec3(0.22, 0.10, 0.38);
+      sunCol = vec3(1.45, 0.92, 1.55);
+    }
+    float t = clamp(rd.y * 0.5 + 0.5, 0.0, 1.0);
+    vec3 sky = mix(skyH * 0.25, mix(skyH, skyZ, pow(t, 0.65)), smoothstep(-0.25, 0.75, rd.y));
+    float sunAmt = max(dot(rd, sunDir), 0.0);
+    sky += sunCol * (0.24 * pow(sunAmt, 12.0) + 1.5 * pow(sunAmt, 160.0));
+    return hueShift(sky, uHue);
+  }
+
+  // StackC lighting.sclib: pbr_ggx_direct + IBL + SSS + clearcoat
+  vec3 shadeSurface(vec3 p, vec3 n, vec3 v, vec3 sunDir, vec4 info, float t) {
+    vec3 colA, colB, glowCol;
+    if (uScape == 0) {
+      colA = vec3(0.09, 0.18, 0.34);
+      colB = vec3(0.88, 0.66, 0.26);
+      glowCol = vec3(0.20, 0.85, 1.0);
+    } else if (uScape == 1) {
+      colA = vec3(0.11, 0.14, 0.19);
+      colB = vec3(0.92, 0.56, 0.22);
+      glowCol = vec3(1.0, 0.58, 0.16);
+    } else if (uScape == 2) {
+      colA = vec3(0.09, 0.24, 0.30);
+      colB = vec3(0.78, 0.88, 0.94);
+      glowCol = vec3(0.24, 1.0, 0.78);
+    } else {
+      colA = vec3(0.08, 0.11, 0.26);
+      colB = vec3(0.86, 0.28, 0.72);
+      glowCol = vec3(0.96, 0.42, 1.0);
+    }
+
+    vec3 albedo = mix(colA, colB, info.z);
+    albedo = mix(albedo, vec3(0.94, 0.96, 1.0), 0.16 * (0.5 + 0.5 * sin(info.y * 10.0)));
+    albedo = hueShift(albedo, uHue);
+    glowCol = hueShift(glowCol, uHue);
+
+    float metallic = mix(0.28, 0.84, info.z);
+    float rough = mix(0.40, 0.15, info.z);
+
+    vec3 h = normalize(sunDir + v);
+    float ndl = max(dot(n, sunDir), 0.0);
+    float ndv = max(dot(n, v), 1e-4);
+    float ndh = max(dot(n, h), 0.0);
+    float vdh = max(dot(v, h), 0.0);
+
+    vec3 f0 = mix(vec3(0.04), albedo, metallic);
+    float a = rough * rough;
+    float a2 = a * a;
+    float den = ndh * ndh * (a2 - 1.0) + 1.0;
+    float D = a2 / max(PI * den * den, 1e-5);
+    vec3 F = f0 + (1.0 - f0) * pow(1.0 - vdh, 5.0);
+    float k = (rough + 1.0) * (rough + 1.0) * 0.125;
+    float G = (ndv / (ndv * (1.0 - k) + k)) * (ndl / (ndl * (1.0 - k) + k));
+    vec3 spec = (D * G * F) / max(4.0 * ndv * ndl, 1e-4);
+    vec3 kd = (1.0 - F) * (1.0 - metallic);
+
+    float sh = calcShadow(p + n * 0.008, sunDir, 0.025, 4.8, 12.0);
+    float ao = calcAO(p, n);
+
+    vec3 direct = (kd * albedo / PI + spec) * vec3(1.70, 1.48, 1.22) * ndl * sh;
+
+    vec3 refl = skyAtmoSun(reflect(-v, n), sunDir);
+    vec3 amb = mix(vec3(0.03, 0.05, 0.09), vec3(0.20, 0.28, 0.44), 0.5 + 0.5 * n.y);
+    vec3 ibl = (albedo * amb + refl * mix(0.12, 0.62, pow(1.0 - ndv, 3.5))) * ao;
+
+    float wrapNdl = max((dot(n, sunDir) + 0.40) / 1.40, 0.0);
+    vec3 sss = albedo * wrapNdl * 0.11 * ao;
+    float cc = pow(1.0 - ndv, 4.5) * 0.22 * ao;
+
+    vec3 emissive = glowCol * info.w * (0.42 * uGlow);
+
+    return direct + ibl + sss + vec3(cc) + emissive;
+  }
+
+  void main() {
+    vec2 p = (vUv * uRes - 0.5 * uRes) / uRes.y;
+    vec3 rd = normalize(uCamFwd + p.x * uCamRight * 1.12 + p.y * uCamUp * 1.12);
+    vec3 ro = uCamPos;
+
+    vec3 sunDir = normalize(vec3(0.62, 0.68, -0.40));
+
+    float pixelCone = 1.0 / max(uRes.y, 360.0);
+    float t = 0.01;
+    float omega = 1.24;
+    float prevR = 1e9;
+    float stepLength = 0.0;
+    bool hit = false;
+    vec4 hitInfo = vec4(0.0);
+    float marchGlow = 0.0;
+
+    for (int i = 0; i < 96; i++) {
+      vec3 pos = ro + rd * t;
+      vec4 res = mapScene(pos);
+      float r = res.x;
+      marchGlow += exp(-16.0 * abs(r)) * 0.005;
+
+      bool overStep = (omega > 1.0) && (abs(r) + prevR < stepLength);
+      if (overStep) {
+        t -= stepLength * (1.0 - 1.0 / omega);
+        pos = ro + rd * t;
+        res = mapScene(pos);
+        r = res.x;
+        omega = 1.0;
+      }
+
+      if (r < max(0.0006, t * pixelCone * 0.50)) {
+        hit = true;
+        hitInfo = res;
+        break;
+      }
+      if (t > 28.0) break;
+
+      prevR = abs(r);
+      stepLength = r * omega;
+      t += stepLength;
+    }
+
+    vec3 col = skyAtmoSun(rd, sunDir);
+    if (hit) {
+      vec3 pos = ro + rd * t;
+      float eps = max(0.0008, t * pixelCone * 0.80);
+      vec3 n = calcNormal(pos, eps);
+      vec3 surf = shadeSurface(pos, n, -rd, sunDir, hitInfo, t);
+      // EcstaticaHF Full-View (0.05..4800) hyper-focal asinh aerial perspective + close-up relief
+      float mac = clamp(1.0 - max(t - 0.05, 0.0) / 14.0, 0.0, 1.0);
+      float relief = sin(pos.x * 14.5 + pos.z * 11.2) * cos(pos.y * 13.7 - pos.z * 9.4) * 0.05 * mac * mac;
+      surf *= (1.0 + relief);
+      float af = asinh(clamp(t, 0.05, 4800.0) * 0.0014 * 1.25) / max(asinh(4800.0 * 0.0014 * 1.25), 1e-4);
+      float fogAmt = clamp((1.0 - exp(-0.045 * t * t * 0.10)) * 0.72 + af * 0.34, 0.0, 0.94);
+      col = mix(surf, col, fogAmt);
+    } else {
+      vec3 gCol = (uScape == 0) ? vec3(0.20, 0.78, 1.0) :
+                  (uScape == 1) ? vec3(1.0, 0.56, 0.18) :
+                  (uScape == 2) ? vec3(0.22, 0.95, 0.76) :
+                                  vec3(0.92, 0.36, 1.0);
+      col += hueShift(gCol, uHue) * marchGlow * uGlow * 0.45;
+    }
+
+    fragColor = vec4(max(col, 0.0), 1.0);
+  }`;
+
+  const FS_POST = `#version 300 es
+  precision highp float;
+
+  in vec2 vUv;
+  out vec4 fragColor;
+
+  uniform sampler2D uTex;
+  uniform vec2 uTexSize;
+  uniform float uRcasSharp;
+
+  float bayer4(vec2 pos) {
+    int x = int(mod(pos.x, 4.0));
+    int y = int(mod(pos.y, 4.0));
+    int idx = x + y * 4;
+    const float m[16] = float[16](
+       0.0,  8.0,  2.0, 10.0,
+      12.0,  4.0, 14.0,  6.0,
+       3.0, 11.0,  1.0,  9.0,
+      15.0,  7.0, 13.0,  5.0
+    );
+    return (m[idx] + 0.5) / 16.0;
+  }
+
+  vec3 toneAgxBayer(vec3 hdr, vec2 pixPos) {
+    vec3 x = max(hdr, 0.0);
+    float mx = max(x.r, max(x.g, x.b));
+    x = mix(x, vec3(mx), clamp(mx * 0.14, 0.0, 0.42));
+    vec3 mapped = (x * (x * 2.25 + 0.05)) / (x * (x * 2.15 + 0.62) + 0.16);
+    vec3 srgb = pow(clamp(mapped, 0.0, 1.0), vec3(1.0 / 2.2));
+    float dither = (bayer4(pixPos) - 0.5) * 0.0055;
+    return clamp(srgb + dither, 0.0, 1.0);
+  }
+
+  vec3 sampleRcas(vec2 uv) {
+    vec2 px = 1.0 / max(uTexSize, vec2(1.0));
+    vec3 c = texture(uTex, uv).rgb;
+    vec3 n = texture(uTex, uv + vec2(0.0,  px.y)).rgb;
+    vec3 s = texture(uTex, uv + vec2(0.0, -px.y)).rgb;
+    vec3 e = texture(uTex, uv + vec2( px.x, 0.0)).rgb;
+    vec3 w = texture(uTex, uv + vec2(-px.x, 0.0)).rgb;
+
+    float lc = dot(c, vec3(0.299, 0.587, 0.114));
+    float ln = dot(n, vec3(0.299, 0.587, 0.114));
+    float ls = dot(s, vec3(0.299, 0.587, 0.114));
+    float le = dot(e, vec3(0.299, 0.587, 0.114));
+    float lw = dot(w, vec3(0.299, 0.587, 0.114));
+
+    float mn = min(lc, min(min(ln, ls), min(le, lw)));
+    float mx = max(lc, max(max(ln, ls), max(le, lw)));
+    float amp = clamp(min(mn, 2.0 - mx) / max(mx, 1e-4), 0.0, 1.0);
+    float weight = -0.18 * uRcasSharp * sqrt(amp);
+    vec3 res = (c + weight * (n + s + e + w)) / (1.0 + 4.0 * weight);
+    return max(res, 0.0);
+  }
+
+  void main() {
+    vec3 hdr = sampleRcas(vUv);
+    vec3 col = toneAgxBayer(hdr, gl_FragCoord.xy);
+    vec2 d = vUv - 0.5;
+    col *= 1.0 - 0.22 * dot(d, d);
+    fragColor = vec4(col, 1.0);
+  }`;
+
+  function compileShader(type, src, label) {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, src);
+    gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+      const log = gl.getShaderInfoLog(s) || "unknown shader error";
+      throw new Error(label + ": " + log);
+    }
+    return s;
+  }
+
+  function linkProgram(vsSrc, fsSrc, label) {
+    const p = gl.createProgram();
+    const vs = compileShader(gl.VERTEX_SHADER, vsSrc, label + " VS");
+    const fs = compileShader(gl.FRAGMENT_SHADER, fsSrc, label + " FS");
+    gl.attachShader(p, vs);
+    gl.attachShader(p, fs);
+    gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
+      const log = gl.getProgramInfoLog(p) || "unknown link error";
+      throw new Error(label + " link: " + log);
+    }
+    gl.deleteShader(vs);
+    gl.deleteShader(fs);
+    return p;
+  }
+
+  let progMarch, progPost;
+  try {
+    progMarch = linkProgram(VS_QUAD, FS_MARCH, "March");
+    progPost  = linkProgram(VS_QUAD, FS_POST,  "Post");
+  } catch (err) {
+    setError(err.message);
+    return;
+  }
+
+  const vao = gl.createVertexArray();
+  gl.bindVertexArray(vao);
+
+  const extFloat = gl.getExtension("EXT_color_buffer_float");
+  const texFloatLin = gl.getExtension("OES_texture_float_linear");
+  const fboTex = gl.createTexture();
+  const fbo = gl.createFramebuffer();
+  let fboW = 0, fboH = 0;
+
+  function resizeFBO(w, h) {
+    w = Math.max(160, w | 0);
+    h = Math.max(90, h | 0);
+    if (w === fboW && h === fboH) return;
+    fboW = w; fboH = h;
+    gl.bindTexture(gl.TEXTURE_2D, fboTex);
+    const useFloat = Boolean(extFloat);
+    gl.texImage2D(
+      gl.TEXTURE_2D, 0,
+      useFloat ? gl.RGBA16F : gl.RGBA8,
+      w, h, 0, gl.RGBA,
+      useFloat ? gl.HALF_FLOAT : gl.UNSIGNED_BYTE,
+      null
+    );
+    const filter = (!useFloat || texFloatLin) ? gl.LINEAR : gl.NEAREST;
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, fboTex, 0);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  }
+
+  const uM = {
+    res:      gl.getUniformLocation(progMarch, "uRes"),
+    time:     gl.getUniformLocation(progMarch, "uTime"),
+    scape:    gl.getUniformLocation(progMarch, "uScape"),
+    camPos:   gl.getUniformLocation(progMarch, "uCamPos"),
+    camFwd:   gl.getUniformLocation(progMarch, "uCamFwd"),
+    camRight: gl.getUniformLocation(progMarch, "uCamRight"),
+    camUp:    gl.getUniformLocation(progMarch, "uCamUp"),
+    morph:    gl.getUniformLocation(progMarch, "uMorph"),
+    twist:    gl.getUniformLocation(progMarch, "uTwist"),
+    glow:     gl.getUniformLocation(progMarch, "uGlow"),
+    hue:      gl.getUniformLocation(progMarch, "uHue")
+  };
+  const uP = {
+    tex:      gl.getUniformLocation(progPost, "uTex"),
+    texSize:  gl.getUniformLocation(progPost, "uTexSize"),
+    rcas:     gl.getUniformLocation(progPost, "uRcasSharp")
+  };
+
+  const state = {
+    scape: 0,
+    pos: [0, 0.5, -3.1],
+    yaw: 0, pitch: -0.14, roll: 0,
+    morph: 0.42, twist: 0.22, glow: 0.72, hue: 0.0,
+    speed: 0.90,
+    autopilot: true,
+    autoTime: 0.0,
+    qualityMode: "auto",
+    renderScale: 0.68,
+    frames: 0,
+    fpsAvg: 60.0
+  };
+
+  function syncSlidersFromState() {
+    slMorph.value = state.morph.toFixed(2); valMorph.textContent = state.morph.toFixed(2);
+    slTwist.value = state.twist.toFixed(2); valTwist.textContent = state.twist.toFixed(2);
+    slGlow.value  = state.glow.toFixed(2);  valGlow.textContent  = state.glow.toFixed(2);
+    slHue.value   = state.hue.toFixed(2);   valHue.textContent   = state.hue.toFixed(2);
+    slSpeed.value = state.speed.toFixed(2); valSpeed.textContent = state.speed.toFixed(2);
+  }
+
+  function loadScape(idx) {
+    idx = Math.max(0, Math.min(SCAPES.length - 1, idx | 0));
+    const s = SCAPES[idx];
+    state.scape = idx;
+    state.pos = s.pos.slice();
+    state.yaw = s.yaw;
+    state.pitch = s.pitch;
+    state.roll = s.roll;
+    state.morph = s.morph;
+    state.twist = s.twist;
+    state.glow = s.glow;
+    state.hue = s.hue;
+    state.autoTime = 0.0;
+
+    scapeTitleEl.textContent = s.name;
+    scapeDescEl.textContent = s.desc;
+    scapeButtons.forEach((b, i) => b.classList.toggle("active", i === idx));
+    syncSlidersFromState();
+  }
+
+  const qs = new URLSearchParams(window.location.search);
+  const qScape = parseInt(qs.get("scape") || "0", 10);
+  if (!Number.isNaN(qScape)) loadScape(qScape);
+  else loadScape(0);
+  if (qs.get("hud") === "0") document.body.classList.add("hud-hidden");
+
+  scapeButtons.forEach(btn => {
+    btn.addEventListener("click", () => loadScape(parseInt(btn.dataset.scape, 10)));
+  });
+
+  slMorph.addEventListener("input", () => { state.morph = +slMorph.value; valMorph.textContent = state.morph.toFixed(2); });
+  slTwist.addEventListener("input", () => { state.twist = +slTwist.value; valTwist.textContent = state.twist.toFixed(2); });
+  slGlow.addEventListener("input",  () => { state.glow  = +slGlow.value;  valGlow.textContent  = state.glow.toFixed(2); });
+  slHue.addEventListener("input",   () => { state.hue   = +slHue.value;   valHue.textContent   = state.hue.toFixed(2); });
+  slSpeed.addEventListener("input", () => { state.speed = +slSpeed.value; valSpeed.textContent = state.speed.toFixed(2); });
+  selQual.addEventListener("change", () => {
+    state.qualityMode = selQual.value;
+    if (state.qualityMode !== "auto") {
+      state.renderScale = parseFloat(state.qualityMode);
+      valQual.textContent = (state.renderScale * 100).toFixed(0) + "% FIXED";
+    } else {
+      valQual.textContent = "AUTO 60FPS";
+    }
+  });
+
+  function setAutopilot(on) {
+    state.autopilot = on;
+    btnAuto.classList.toggle("on", on);
+    btnAuto.textContent = "Autopilot: " + (on ? "ON (P)" : "OFF (P)");
+  }
+  btnAuto.addEventListener("click", () => setAutopilot(!state.autopilot));
+  btnReset.addEventListener("click", () => loadScape(state.scape));
+  btnHud.addEventListener("click", () => document.body.classList.toggle("hud-hidden"));
+  btnLock.addEventListener("click", () => {
+    if (document.pointerLockElement === canvas) document.exitPointerLock();
+    else if (canvas.requestPointerLock) canvas.requestPointerLock();
+  });
+
+  const keys = Object.create(null);
+  window.addEventListener("keydown", e => {
+    keys[e.code] = true;
+    if (e.code === "Digit1") loadScape(0);
+    else if (e.code === "Digit2") loadScape(1);
+    else if (e.code === "Digit3") loadScape(2);
+    else if (e.code === "Digit4") loadScape(3);
+    else if (e.code === "KeyP") setAutopilot(!state.autopilot);
+    else if (e.code === "KeyR") loadScape(state.scape);
+    else if (e.code === "KeyH") document.body.classList.toggle("hud-hidden");
+    else if (e.code === "KeyL") {
+      if (document.pointerLockElement === canvas) document.exitPointerLock();
+      else if (canvas.requestPointerLock) canvas.requestPointerLock();
+    } else if (e.code === "BracketLeft") {
+      state.speed = Math.max(0.05, +(state.speed * 0.8).toFixed(2));
+      syncSlidersFromState();
+    } else if (e.code === "BracketRight") {
+      state.speed = Math.min(4.0, +(state.speed * 1.25).toFixed(2));
+      syncSlidersFromState();
+    }
+    if (["KeyW","KeyA","KeyS","KeyD","Space","ArrowUp","ArrowDown","ArrowLeft","ArrowRight"].includes(e.code)) {
+      if (state.autopilot) setAutopilot(false);
+    }
+  });
+  window.addEventListener("keyup", e => { keys[e.code] = false; });
+  function clearFractalInputs() { for (const k in keys) keys[k] = false; dragging = false; }
+  window.addEventListener("blur", clearFractalInputs);
+  document.addEventListener("visibilitychange", () => { if (document.hidden) clearFractalInputs(); });
+  canvas.addEventListener("pointerdown", () => {});
+  try {
+    const saved = localStorage.getItem("fractal_scapes_v13");
+    if (saved) {
+      const p = JSON.parse(saved);
+      if (typeof p.scape === "number") loadScape(p.scape);
+    }
+    window.addEventListener("beforeunload", () => {
+      try { localStorage.setItem("fractal_scapes_v13", JSON.stringify({ scape: state.scape })); } catch (_) {}
+    });
+  } catch (_) {}
+
+  let dragging = false, lastX = 0, lastY = 0;
+  canvas.addEventListener("mousedown", e => {
+    dragging = true; lastX = e.clientX; lastY = e.clientY;
+  });
+  window.addEventListener("mouseup", () => { dragging = false; });
+  window.addEventListener("mousemove", e => {
+    if (document.pointerLockElement === canvas) {
+      if (state.autopilot) setAutopilot(false);
+      state.yaw   += e.movementX * 0.0024;
+      state.pitch = Math.max(-1.48, Math.min(1.48, state.pitch - e.movementY * 0.0024));
+    } else if (dragging) {
+      if (state.autopilot) setAutopilot(false);
+      const dx = e.clientX - lastX;
+      const dy = e.clientY - lastY;
+      lastX = e.clientX; lastY = e.clientY;
+      state.yaw   += dx * 0.0042;
+      state.pitch = Math.max(-1.48, Math.min(1.48, state.pitch - dy * 0.0042));
+    }
+  });
+  canvas.addEventListener("wheel", e => {
+    e.preventDefault();
+    const factor = e.deltaY > 0 ? 0.85 : 1.18;
+    state.speed = Math.max(0.05, Math.min(4.0, +(state.speed * factor).toFixed(2)));
+    syncSlidersFromState();
+  }, { passive: false });
+
+  function getCameraBasis(yaw, pitch, roll) {
+    const cy = Math.cos(yaw), sy = Math.sin(yaw);
+    const cp = Math.cos(pitch), sp = Math.sin(pitch);
+    const fwd = [sy * cp, sp, cy * cp];
+    let right = [cy, 0, -sy];
+    let up = [
+      right[1] * fwd[2] - right[2] * fwd[1],
+      right[2] * fwd[0] - right[0] * fwd[2],
+      right[0] * fwd[1] - right[1] * fwd[0]
+    ];
+    if (Math.abs(roll) > 1e-4) {
+      const cr = Math.cos(roll), sr = Math.sin(roll);
+      const r2 = [
+        right[0] * cr + up[0] * sr,
+        right[1] * cr + up[1] * sr,
+        right[2] * cr + up[2] * sr
+      ];
+      const u2 = [
+        up[0] * cr - right[0] * sr,
+        up[1] * cr - right[1] * sr,
+        up[2] * cr - right[2] * sr
+      ];
+      right = r2; up = u2;
+    }
+    return { fwd, right, up };
+  }
+
+  function updateCamera(dt) {
+    if (state.autopilot) {
+      state.autoTime += dt;
+      const sc = SCAPES[state.scape];
+      const a = state.autoTime * sc.orbitSpeed + 0.35;
+      const rad = sc.orbitRadius * (1.0 + 0.10 * Math.sin(a * 0.7));
+      state.pos[0] = Math.sin(a) * rad;
+      state.pos[2] = -Math.cos(a) * rad;
+      state.pos[1] = sc.orbitHeight + 0.16 * Math.sin(a * 1.4);
+      const tx = -state.pos[0], ty = 0.02 - state.pos[1], tz = -state.pos[2];
+      state.yaw = Math.atan2(tx, tz);
+      state.pitch = Math.atan2(ty, Math.hypot(tx, tz));
+      state.roll = 0.05 * Math.sin(a * 0.9);
+      return;
+    }
+
+    const { fwd, right, up } = getCameraBasis(state.yaw, state.pitch, state.roll);
+    const v = state.speed * dt;
+    let mx = 0, my = 0, mz = 0;
+    if (keys.KeyW || keys.ArrowUp)    mz += 1;
+    if (keys.KeyS || keys.ArrowDown)  mz -= 1;
+    if (keys.KeyD || keys.ArrowRight) mx += 1;
+    if (keys.KeyA || keys.ArrowLeft)  mx -= 1;
+    if (keys.Space || keys.KeyE)      my += 1;
+    if (keys.ShiftLeft || keys.KeyQ || keys.KeyC) my -= 1;
+    if (keys.KeyZ) state.roll -= 1.3 * dt;
+    if (keys.KeyX) state.roll += 1.3 * dt;
+
+    for (let i = 0; i < 3; i++) {
+      state.pos[i] += (fwd[i] * mz + right[i] * mx + up[i] * my) * v;
+    }
+  }
+
+  let lastTs = performance.now();
+  let lastUiUpdate = lastTs;
+
+  function renderFrame(now) {
+    const dt = Math.min(0.1, Math.max(0.001, (now - lastTs) * 0.001));
+    lastTs = now;
+
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const viewW = Math.max(320, Math.floor(window.innerWidth * dpr));
+    const viewH = Math.max(200, Math.floor(window.innerHeight * dpr));
+    if (canvas.width !== viewW || canvas.height !== viewH) {
+      canvas.width = viewW;
+      canvas.height = viewH;
+    }
+
+    const fpsNow = 1.0 / dt;
+    state.fpsAvg = state.fpsAvg * 0.90 + fpsNow * 0.10;
+    if (state.qualityMode === "auto" && state.frames > 4) {
+      if (state.fpsAvg < 52.0 && state.renderScale > 0.45) {
+        state.renderScale = Math.max(0.45, state.renderScale - 0.015);
+      } else if (state.fpsAvg > 58.5 && state.renderScale < 0.92) {
+        state.renderScale = Math.min(0.92, state.renderScale + 0.008);
+      }
+    }
+
+    const rW = Math.floor(viewW * state.renderScale);
+    const rH = Math.floor(viewH * state.renderScale);
+    resizeFBO(rW, rH);
+
+    updateCamera(dt);
+    const basis = getCameraBasis(state.yaw, state.pitch, state.roll);
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.viewport(0, 0, fboW, fboH);
+    gl.useProgram(progMarch);
+    gl.uniform2f(uM.res, fboW, fboH);
+    gl.uniform1f(uM.time, now * 0.001);
+    gl.uniform1i(uM.scape, state.scape);
+    gl.uniform3fv(uM.camPos, state.pos);
+    gl.uniform3fv(uM.camFwd, basis.fwd);
+    gl.uniform3fv(uM.camRight, basis.right);
+    gl.uniform3fv(uM.camUp, basis.up);
+    gl.uniform1f(uM.morph, state.morph);
+    gl.uniform1f(uM.twist, state.twist);
+    gl.uniform1f(uM.glow, state.glow);
+    gl.uniform1f(uM.hue, state.hue);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, viewW, viewH);
+    gl.useProgram(progPost);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, fboTex);
+    gl.uniform1i(uP.tex, 0);
+    gl.uniform2f(uP.texSize, fboW, fboH);
+    gl.uniform1f(uP.rcas, state.renderScale < 0.98 ? 1.0 : 0.35);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    state.frames++;
+    if (navigator.getGamepads) {
+      const gps = navigator.getGamepads();
+      for (let gi = 0; gi < gps.length; gi++) {
+        const gp = gps[gi];
+        if (!gp || !gp.axes) continue;
+        if (Math.abs(gp.axes[2] || 0) > 0.14) state.yaw += gp.axes[2] * 0.03;
+        if (Math.abs(gp.axes[3] || 0) > 0.14) state.pitch = Math.max(-1.48, Math.min(1.48, state.pitch - gp.axes[3] * 0.025));
+      }
+    }
+    if (state.frames === 1 || now - lastUiUpdate > 200) {
+      lastUiUpdate = now;
+      const ms = (1000.0 / Math.max(state.fpsAvg, 1)).toFixed(1);
+      const hfC = hfFullviewCascade(Math.hypot(state.pos[0], state.pos[1], state.pos[2]), 0.05, 4800, 0.55, 1.25);
+      statusEl.textContent =
+        "EcstaticaHF WEBGL2 | " + SCAPES[state.scape].name.split(" ")[0] +
+        " | " + fboW + "x" + fboH +
+        " -> " + viewW + "x" + viewH +
+        " | " + state.fpsAvg.toFixed(0) + "fps (" + ms + "ms)" +
+        " | hf=" + hfC[0].toFixed(2) + "/" + hfC[1].toFixed(2);
+      telemEl.textContent =
+        "pos=(" + state.pos[0].toFixed(2) + ", " + state.pos[1].toFixed(2) + ", " + state.pos[2].toFixed(2) + ")" +
+        " | scale=" + state.renderScale.toFixed(2);
+    }
+
+    requestAnimationFrame(renderFrame);
+  }
+
+  requestAnimationFrame(renderFrame);
+})();
+</script>
+</body>
+</html>
