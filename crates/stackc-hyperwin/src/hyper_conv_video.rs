@@ -18,9 +18,10 @@ use crate::hyper_conv_audio::{
     render_mastered_pcm2496_flac, AudioConvertConfig, Mp4AudioProfile,
 };
 use crate::hyper_conv_dovi::{
-    compute_cll_fall_from_l1, hdr10_x265_params, hdr10_x265_params_youtube,
-    inject_dovi_p81_into_hevc_annexb, inject_hdr10_sei_into_hevc_annexb, inject_mp4_dvcc_box,
-    inject_mp4_hdr10_boxes, linear_nits_to_pq12, PqL1Stats,
+    compute_cll_fall_from_l1, extract_mpegts_hevc_and_pts, hdr10_x265_params,
+    hdr10_x265_params_youtube, inject_dovi_p81_into_hevc_annexb, inject_hdr10_sei_into_hevc_annexb,
+    inject_mp4_dvcc_box, inject_mp4_hdr10_boxes, linear_nits_to_pq12, wrap_hevc_annexb_to_mpegts,
+    PqL1Stats,
 };
 use crate::hyper_conv_media::{
     discover_media_tools, probe_media, verify_converted_output,
@@ -756,7 +757,7 @@ fn spawn_hevc_encoder(
         }
     }
 
-    let out_fmt = if cfg.encoder_mode == VideoEncoderMode::AdaNvencAv1_10 { "ivf" } else { "hevc" };
+    let out_fmt = if cfg.encoder_mode == VideoEncoderMode::AdaNvencAv1_10 { "ivf" } else { "mpegts" };
     cmd.args(["-f", out_fmt])
         .arg(out_hevc)
         .stdin(Stdio::piped())
@@ -767,33 +768,46 @@ fn spawn_hevc_encoder(
 
 fn mux_final_mp4(
     ffmpeg: &Path,
-    hevc_path: &Path,
+    video_path: &Path,
     flac_path: &Path,
     out_mp4: &Path,
     cfg: &VideoConvertConfig,
     fps_num: u32,
     fps_den: u32,
 ) -> Result<(), String> {
-    let fps_s = format!("{}/{}", fps_num, fps_den.max(1));
+    let ext = video_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let fps_s = format!("{}/{}", fps_num.max(1), fps_den.max(1));
     let mut cmd = Command::new(ffmpeg);
-    cmd.args(["-v", "error", "-y", "-r", &fps_s, "-i"])
-        .arg(hevc_path)
+    cmd.args(["-v", "error", "-y"]);
+    // Preserve exact container timestamps for .ts (MPEG-TS) and .ivf (AV1) streams.
+    if ext != "ts" && ext != "ivf" {
+        cmd.args(["-r", &fps_s]);
+    }
+    cmd.arg("-i")
+        .arg(video_path)
         .arg("-i")
         .arg(flac_path)
         .args(["-map", "0:v:0", "-c:v", "copy"]);
 
     if cfg.encoder_mode == VideoEncoderMode::AdaNvencAv1_10 {
-        if cfg.hdr_mode.hc_vid_is_hdr() {
-            cmd.args([
-                "-bsf:v",
-                "av1_metadata=color_primaries=9:transfer_characteristics=16:matrix_coefficients=9:color_range=tv:chroma_sample_position=vertical",
-            ]);
+        let bsf = if cfg.hdr_mode.hc_vid_is_hdr() {
+            format!(
+                "av1_metadata=color_primaries=9:transfer_characteristics=16:matrix_coefficients=9:color_range=tv:chroma_sample_position=vertical:tick_rate={}/{}:num_ticks_per_picture=1",
+                fps_num.max(1),
+                fps_den.max(1)
+            )
         } else {
-            cmd.args([
-                "-bsf:v",
-                "av1_metadata=color_primaries=1:transfer_characteristics=1:matrix_coefficients=1:color_range=tv:chroma_sample_position=vertical",
-            ]);
-        }
+            format!(
+                "av1_metadata=color_primaries=1:transfer_characteristics=1:matrix_coefficients=1:color_range=tv:chroma_sample_position=vertical:tick_rate={}/{}:num_ticks_per_picture=1",
+                fps_num.max(1),
+                fps_den.max(1)
+            )
+        };
+        cmd.args(["-bsf:v", &bsf]);
     } else if cfg.hdr_mode == VideoHdrMode::DolbyVision81Hdr10 {
         cmd.args([
             "-bsf:v",
@@ -1183,10 +1197,11 @@ fn hc_e1_process_hdr_passthrough_clip(
             dw, dh
         )
     };
+    let fps_s = format!("{}/{}", fps_num.max(1), fps_den.max(1));
     let mut dec = Command::new(ffmpeg)
-        .args(["-v", "error", "-threads", "0", "-i"])
+        .args(["-v", "error", "-threads", "0", "-copyts", "-start_at_zero", "-i"])
         .arg(inp)
-        .args(["-an", "-vf", &vf, "-f", "rawvideo", "-pix_fmt", "p010le", "pipe:1"])
+        .args(["-an", "-vf", &vf, "-fps_mode", "cfr", "-r", &fps_s, "-f", "rawvideo", "-pix_fmt", "p010le", "pipe:1"])
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -1315,8 +1330,9 @@ fn hc_e1_process_single_clip(
 ) -> Result<(bool, f32), String> {
     let frame_bytes = sw * sh * 3 / 2;
     let y_sz = sw * sh;
+    let fps_s = format!("{}/{}", fps_num.max(1), fps_den.max(1));
     let mut dec_cmd = Command::new(ffmpeg);
-    dec_cmd.args(["-v", "error", "-threads", "0", "-i"]).arg(inp).arg("-an");
+    dec_cmd.args(["-v", "error", "-threads", "0", "-copyts", "-start_at_zero", "-i"]).arg(inp).arg("-an");
     if src_is_hdr && !hdr_en {
         dec_cmd.args([
             "-vf",
@@ -1324,7 +1340,7 @@ fn hc_e1_process_single_clip(
         ]);
     }
     let mut dec = dec_cmd
-        .args(["-f", "rawvideo", "-pix_fmt", "yuv420p", "pipe:1"])
+        .args(["-fps_mode", "cfr", "-r", &fps_s, "-f", "rawvideo", "-pix_fmt", "yuv420p", "pipe:1"])
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -1461,8 +1477,11 @@ fn hc_e1_process_single_clip(
                         *frames_in += 1;
                     }
                     Err(_) => {
-                        eof = true;
-                        break;
+                        cur_loaded = false;
+                        cur_frame.clone_from(&prev_frame);
+                        if let Some(ref cuda) = cuda_cache {
+                            let _ = cuda.hc_e1_upload_slot(slot1, &cur_frame, sw, sh);
+                        }
                     }
                 }
             }
@@ -1479,6 +1498,7 @@ fn hc_e1_process_single_clip(
 
 struct VideoSinkHandles {
     sink: VideoFrameSink,
+    video_path: PathBuf,
     enc_child: Option<std::process::Child>,
     enc_err_buf: Arc<Mutex<String>>,
     th_enc_err: Option<thread::JoinHandle<()>>,
@@ -1509,7 +1529,7 @@ fn hc_vid_probe_inputs(
     let (out_fps_num, out_fps_den) = match cfg.fps_mode {
         VideoFpsMode::PuristNativeFps => {
             let v0 = probes[0].video.as_ref().ok_or_else(|| "missing video probe".to_string())?;
-            (v0.fps_num.max(1), v0.fps_den.max(1))
+            v0.effective_fps_ratio()
         }
         VideoFpsMode::Cinema24Shutter => (24, 1),
         _ => (60, 1),
@@ -1556,6 +1576,7 @@ fn hc_vid_open_sink(
                     qp_buf: Vec::new(),
                     face_rois: Vec::new(),
                 },
+                video_path: raw_hevc.to_path_buf(),
                 enc_child: None,
                 enc_err_buf: Arc::new(Mutex::new(String::new())),
                 th_enc_err: None,
@@ -1563,8 +1584,13 @@ fn hc_vid_open_sink(
             });
         }
     }
+    let pipe_path = if is_av1 {
+        raw_hevc.to_path_buf()
+    } else {
+        raw_hevc.with_extension("ts")
+    };
     let mut enc = spawn_hevc_encoder(
-        ffmpeg, raw_hevc, cfg, out_fps_num, out_fps_den, cfg.peak_nits, 250, aq_strength,
+        ffmpeg, &pipe_path, cfg, out_fps_num, out_fps_den, cfg.peak_nits, 250, aq_strength,
     )?;
     let mut enc_in = enc.stdin.take().ok_or_else(|| "missing encoder stdin".to_string())?;
     let enc_err_pipe = enc.stderr.take();
@@ -1597,6 +1623,7 @@ fn hc_vid_open_sink(
     }));
     Ok(VideoSinkHandles {
         sink: VideoFrameSink::FfmpegPipe { write_tx, free_rx },
+        video_path: pipe_path,
         enc_child: Some(enc),
         enc_err_buf,
         th_enc_err,
@@ -1604,11 +1631,12 @@ fn hc_vid_open_sink(
     })
 }
 
-fn hc_vid_finish_sink(handles: VideoSinkHandles) -> Result<u64, String> {
+fn hc_vid_finish_sink(handles: VideoSinkHandles) -> Result<(u64, Vec<u64>, PathBuf), String> {
+    let vpath = handles.video_path;
     match handles.sink {
         VideoFrameSink::DirectNvenc { mut enc, .. } => {
             let st = enc.finish()?;
-            Ok(st.qp_roi_frames)
+            Ok((st.qp_roi_frames, st.hevc_au_pts, vpath))
         }
         VideoFrameSink::FfmpegPipe { write_tx, .. } => {
             drop(write_tx);
@@ -1626,7 +1654,7 @@ fn hc_vid_finish_sink(handles: VideoSinkHandles) -> Result<u64, String> {
                     return Err(format!("video encoder failed: {}", msg.trim()));
                 }
             }
-            Ok(0)
+            Ok((0, Vec::new(), vpath))
         }
     }
 }
@@ -1678,7 +1706,7 @@ fn hc_vid_select_sr_choice(
 #[allow(clippy::too_many_arguments)]
 fn hc_vid_finalize_metadata_and_mux(
     ffmpeg: &Path,
-    raw_hevc: &Path,
+    raw_video: &Path,
     dovi_hevc: &Path,
     master_flac: &Path,
     output_mp4: &Path,
@@ -1686,33 +1714,64 @@ fn hc_vid_finalize_metadata_and_mux(
     is_av1: bool,
     hdr_en: bool,
     l1_stats: &[PqL1Stats],
+    hevc_au_pts: &[u64],
     out_fps_num: u32,
     out_fps_den: u32,
     on_progress: &mut dyn FnMut(f32, &str),
 ) -> Result<(u64, u32, u32), String> {
+    let raw_is_ts = raw_video
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("ts"))
+        .unwrap_or(false);
+    let tmp_extracted = dovi_hevc.with_extension("pipe_raw.hevc");
+    let mux_ts = dovi_hevc.with_extension("mux_exact.ts");
+
     let (video_for_mux, dovi_rpus, max_cll, max_fall) = if is_av1 {
         let (cll, fall) = if hdr_en {
             compute_cll_fall_from_l1(l1_stats, cfg.peak_nits)
         } else {
             (0, 0)
         };
-        (raw_hevc, 0, cll, fall)
+        (raw_video, 0, cll, fall)
     } else if cfg.hdr_mode == VideoHdrMode::DolbyVision81Hdr10 {
+        let (annexb_src, pts_ref) = if raw_is_ts {
+            let p = extract_mpegts_hevc_and_pts(raw_video, &tmp_extracted, out_fps_num, out_fps_den)?;
+            (tmp_extracted.as_path(), p)
+        } else {
+            (raw_video, hevc_au_pts.to_vec())
+        };
         on_progress(0.76, "Streaming Dolby Vision Profile 8.1 RPU NALs...");
-        let inj = inject_dovi_p81_into_hevc_annexb(raw_hevc, l1_stats, cfg.peak_nits, dovi_hevc)?;
-        (dovi_hevc, inj.rpus_injected, inj.max_cll_nits, inj.max_fall_nits)
+        let inj = inject_dovi_p81_into_hevc_annexb(annexb_src, l1_stats, cfg.peak_nits, dovi_hevc)?;
+        wrap_hevc_annexb_to_mpegts(dovi_hevc, &pts_ref, out_fps_num, out_fps_den, &mux_ts)?;
+        (mux_ts.as_path(), inj.rpus_injected, inj.max_cll_nits, inj.max_fall_nits)
     } else if hdr_en {
         if cfg.encoder_mode == VideoEncoderMode::AdaNvencHevc10 {
+            let (annexb_src, pts_ref) = if raw_is_ts {
+                let p = extract_mpegts_hevc_and_pts(raw_video, &tmp_extracted, out_fps_num, out_fps_den)?;
+                (tmp_extracted.as_path(), p)
+            } else {
+                (raw_video, hevc_au_pts.to_vec())
+            };
             on_progress(0.76, "Injecting HDR10 MDCV/CLLI PREFIX_SEI NALs...");
             let (_seis, cll, fall) =
-                inject_hdr10_sei_into_hevc_annexb(raw_hevc, l1_stats, cfg.peak_nits, dovi_hevc)?;
-            (dovi_hevc, 0, cll, fall)
+                inject_hdr10_sei_into_hevc_annexb(annexb_src, l1_stats, cfg.peak_nits, dovi_hevc)?;
+            wrap_hevc_annexb_to_mpegts(dovi_hevc, &pts_ref, out_fps_num, out_fps_den, &mux_ts)?;
+            (mux_ts.as_path(), 0, cll, fall)
         } else {
             let (cll, fall) = compute_cll_fall_from_l1(l1_stats, cfg.peak_nits);
-            (raw_hevc, 0, cll, fall)
+            if raw_is_ts {
+                (raw_video, 0, cll, fall)
+            } else {
+                wrap_hevc_annexb_to_mpegts(raw_video, hevc_au_pts, out_fps_num, out_fps_den, &mux_ts)?;
+                (mux_ts.as_path(), 0, cll, fall)
+            }
         }
+    } else if raw_is_ts {
+        (raw_video, 0, 0, 0)
     } else {
-        (raw_hevc, 0, 0, 0)
+        wrap_hevc_annexb_to_mpegts(raw_video, hevc_au_pts, out_fps_num, out_fps_den, &mux_ts)?;
+        (mux_ts.as_path(), 0, 0, 0)
     };
     on_progress(0.93, "Muxing video + audio + faststart MP4...");
     mux_final_mp4(ffmpeg, video_for_mux, master_flac, output_mp4, cfg, out_fps_num, out_fps_den)?;
@@ -1819,9 +1878,10 @@ pub fn convert_videos_to_4k60_mp4(
         let (sw, sh) = ((vp.width as usize).max(2) & !1, (vp.height as usize).max(2) & !1);
         opt_ctrl.set_lowres_concert_mode(sh <= 480);
         let sr_choice = hc_vid_select_sr_choice(cfg, sw, sh, dw, dh, src_is_hdr);
+        let (src_fps_num, src_fps_den) = vp.effective_fps_ratio();
         let (ada_r, roi_g) = if src_is_hdr && hdr_en {
             let (a, g, used_gpu, kept_sc) = hc_e1_process_hdr_passthrough_clip(
-                &tools.ffmpeg, clip_idx, inputs.len(), inp, sw, sh, vp.fps_num, vp.fps_den,
+                &tools.ffmpeg, clip_idx, inputs.len(), inp, sw, sh, src_fps_num, src_fps_den,
                 out_fps_num, out_fps_den, cfg, &mut handles.sink, &mut l1_stats,
                 &mut frames_in, &mut frames_out, total_est_out, t0, on_progress,
             )?;
@@ -1872,7 +1932,7 @@ pub fn convert_videos_to_4k60_mp4(
                         let (c_sw, c_sh) = if clip_needs_ofa { (FG_OW, FG_OH) } else { (sw, sh) };
                         hc_vid_ensure_cuda_cache(&mut cuda_cache, &mut kept_cuda_caches, c_sw, c_sh, dw, dh, &mut cuda_used);
                         hc_e1_process_single_clip(
-                            &tools.ffmpeg, clip_idx, inputs.len(), inp, sw, sh, vp.fps_num, vp.fps_den,
+                            &tools.ffmpeg, clip_idx, inputs.len(), inp, sw, sh, src_fps_num, src_fps_den,
                             out_fps_num, out_fps_den, cfg, hdr_en, src_is_hdr, &cuda_cache, &mut handles.sink,
                             &mut l1_stats, &mut frames_in, &mut frames_out, total_est_out, t0, on_progress,
                         )?
@@ -1905,7 +1965,7 @@ pub fn convert_videos_to_4k60_mp4(
                     let (c_sw, c_sh) = if clip_needs_ofa { (FG_OW, FG_OH) } else { (sw, sh) };
                     hc_vid_ensure_cuda_cache(&mut cuda_cache, &mut kept_cuda_caches, c_sw, c_sh, dw, dh, &mut cuda_used);
                     hc_e1_process_single_clip(
-                        &tools.ffmpeg, clip_idx, inputs.len(), inp, sw, sh, vp.fps_num, vp.fps_den,
+                        &tools.ffmpeg, clip_idx, inputs.len(), inp, sw, sh, src_fps_num, src_fps_den,
                         out_fps_num, out_fps_den, cfg, hdr_en, src_is_hdr, &cuda_cache, &mut handles.sink,
                         &mut l1_stats, &mut frames_in, &mut frames_out, total_est_out, t0, on_progress,
                     )?
@@ -1923,7 +1983,7 @@ pub fn convert_videos_to_4k60_mp4(
                 )?
             } else {
                 hc_e1_process_single_clip(
-                    &tools.ffmpeg, clip_idx, inputs.len(), inp, sw, sh, vp.fps_num, vp.fps_den,
+                    &tools.ffmpeg, clip_idx, inputs.len(), inp, sw, sh, src_fps_num, src_fps_den,
                     out_fps_num, out_fps_den, cfg, hdr_en, src_is_hdr, &cuda_cache, &mut handles.sink,
                     &mut l1_stats, &mut frames_in, &mut frames_out, total_est_out, t0, on_progress,
                 )?
@@ -1936,19 +1996,21 @@ pub fn convert_videos_to_4k60_mp4(
     }
 
     // Finish encoder FIRST so all registered CUDA pointers drain safely before dropping engines.
-    let qp_roi_frames = hc_vid_finish_sink(handles)?;
+    let (qp_roi_frames, hevc_au_pts, encoded_video_path) = hc_vid_finish_sink(handles)?;
     drop(kept_vsr_engines);
     drop(kept_vsr_convs);
     drop(kept_hdr_scalers);
     drop(kept_cuda_caches);
     drop(cuda_cache);
 
-    let (dovi_rpus, max_cll, max_fall) = hc_vid_finalize_metadata_and_mux(
-        &tools.ffmpeg, &raw_hevc, &dovi_hevc, &master_flac, output_mp4, cfg,
-        is_av1, hdr_en, &l1_stats, out_fps_num, out_fps_den, on_progress,
-    )?;
-    on_progress(0.86, "Collecting parallel 24-bit / 96 kHz FLAC master...");
+    // Wait for parallel audio mastering BEFORE muxing so master_flac is guaranteed complete!
+    on_progress(0.84, "Collecting parallel 24-bit / 96 kHz FLAC master...");
     let audio_report = th_audio.join().map_err(|_| "parallel audio mastering thread panicked".to_string())??;
+
+    let (dovi_rpus, max_cll, max_fall) = hc_vid_finalize_metadata_and_mux(
+        &tools.ffmpeg, &encoded_video_path, &dovi_hevc, &master_flac, output_mp4, cfg,
+        is_av1, hdr_en, &l1_stats, &hevc_au_pts, out_fps_num, out_fps_den, on_progress,
+    )?;
     on_progress(0.96, "Verifying output with ffprobe + GPU visual audit...");
     let mut verify = verify_converted_output(output_mp4)?;
     hc_append_gpu_audit_check(&mut verify, output_mp4, 4);

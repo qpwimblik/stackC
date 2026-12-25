@@ -688,10 +688,12 @@ pub fn convert_audio_to_flac2496(
 
     on_progress(0.02, "Spawning 32-bit float decoder & FLAC 24/96 encoder...");
     let mut dec = Command::new(&tools.ffmpeg)
-        .args(["-v", "error", "-i"])
+        .args(["-v", "error", "-copyts", "-start_at_zero", "-i"])
         .arg(input)
         .args([
             "-vn",
+            "-af",
+            "aresample=async=1:first_pts=0",
             "-ac",
             &channels.to_string(),
             "-ar",
@@ -855,18 +857,24 @@ pub fn render_mastered_pcm2496_flac(
     let mut filter = String::new();
     let mut concat_refs = String::new();
     for (idx, p) in inputs.iter().enumerate() {
-        cmd.arg("-i").arg(p);
+        cmd.args(["-copyts", "-start_at_zero", "-i"]).arg(p);
         let probe = probe_media(p)?;
+        let clip_dur = probe
+            .video
+            .as_ref()
+            .map(|v| v.duration_s)
+            .filter(|&d| d > 0.05)
+            .unwrap_or(probe.duration_s)
+            .max(0.05);
         if probe.audio_streams.is_empty() {
-            let dur = probe.duration_s.max(0.1);
             filter.push_str(&format!(
                 "anullsrc=r=48000:cl=stereo:d={:.6}[a{}];",
-                dur, idx
+                clip_dur, idx
             ));
         } else {
             filter.push_str(&format!(
-                "[{}:a:0]aresample=48000,aformat=sample_fmts=flt:channel_layouts=stereo[a{}];",
-                idx, idx
+                "[{}:a:0]aresample=48000:async=1:first_pts=0,aformat=sample_fmts=flt:channel_layouts=stereo,apad,atrim=0:{:.6},asetpts=PTS-STARTPTS[a{}];",
+                idx, clip_dur, idx
             ));
         }
         concat_refs.push_str(&format!("[a{}]", idx));

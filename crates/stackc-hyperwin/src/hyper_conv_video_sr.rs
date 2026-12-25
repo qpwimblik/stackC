@@ -1018,14 +1018,16 @@ pub(crate) fn hc_e1_process_esrgan_clip(
     let use_esr_ofa = gpu_v2_ready && cfg.stream_ada_ofa && cfg.fps_mode != VideoFpsMode::PuristNativeFps;
     let sharpen_str = if ew * 4 < dw * 3 { 0.16f32 } else { 0.08f32 };
 
+    let (src_fps_num, src_fps_den) = vp.effective_fps_ratio();
+    let src_fps_s = format!("{}/{}", src_fps_num, src_fps_den);
     let src_bytes = sw * sh * 3;
     let mut dec_cmd = Command::new(ffmpeg);
-    dec_cmd.args(["-v", "error", "-threads", "0", "-i"]).arg(inp).arg("-an");
+    dec_cmd.args(["-v", "error", "-threads", "0", "-copyts", "-start_at_zero", "-i"]).arg(inp).arg("-an");
     if let Some(ref vf) = cond.ffmpeg_vf_prefix {
         dec_cmd.args(["-vf", vf]);
     }
     let mut dec = dec_cmd
-        .args(["-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"])
+        .args(["-fps_mode", "cfr", "-r", &src_fps_s, "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"])
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -1101,7 +1103,7 @@ pub(crate) fn hc_e1_process_esrgan_clip(
         }
     };
 
-    let mut pll = FractionalCadencePll::new(vp.fps_num.max(1), vp.fps_den.max(1), out_fps_num, out_fps_den);
+    let mut pll = FractionalCadencePll::new(src_fps_num, src_fps_den, out_fps_num, out_fps_den);
     let mut esr_luma8 = vec![128u8; 32 * 24];
     let emit_ctx = EsrEmitCtx {
         sw, sh, ew, eh, dw, dh, hdr_en, br_norm, peak_nits: cfg.peak_nits as f32,
@@ -1207,8 +1209,14 @@ pub(crate) fn hc_e1_process_esrgan_clip(
                         cur_rgb = next_f;
                     }
                     None => {
-                        eof = true;
-                        break;
+                        cur_loaded = false;
+                        cur_rgb.clone_from(&prev_rgb);
+                        esr_cur.clone_from(&esr_prev);
+                        faces_cur = faces_prev.clone();
+                        lock_cur = lock_prev;
+                        info_s2_cur = info_s2_prev;
+                        hist_cur = hist_prev;
+                        luma_cur = luma_prev;
                     }
                 }
             }
@@ -1291,13 +1299,15 @@ pub(crate) fn hc_e1_process_vsr_clip(
         None
     };
 
+    let (vsr_fps_num, vsr_fps_den) = vp.effective_fps_ratio();
+    let vsr_fps_s = format!("{}/{}", vsr_fps_num, vsr_fps_den);
     let mut dec_cmd = Command::new(ffmpeg);
-    dec_cmd.args(["-v", "error", "-threads", "0", "-i"]).arg(inp).arg("-an");
+    dec_cmd.args(["-v", "error", "-threads", "0", "-copyts", "-start_at_zero", "-i"]).arg(inp).arg("-an");
     if let Some(ref vf) = cond.ffmpeg_vf_prefix {
         dec_cmd.args(["-vf", vf]);
     }
     let mut dec = dec_cmd
-        .args(["-f", "rawvideo", "-pix_fmt", "nv12", "pipe:1"])
+        .args(["-fps_mode", "cfr", "-r", &vsr_fps_s, "-f", "rawvideo", "-pix_fmt", "nv12", "pipe:1"])
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -1357,7 +1367,7 @@ pub(crate) fn hc_e1_process_vsr_clip(
         None => prev_nv12.clone(),
     };
 
-    let mut pll = FractionalCadencePll::new(vp.fps_num.max(1), vp.fps_den.max(1), out_fps_num, out_fps_den);
+    let mut pll = FractionalCadencePll::new(vsr_fps_num, vsr_fps_den, out_fps_num, out_fps_den);
     let mut hypertsr_frames = 0u64;
     let mut emit_vsr = |e: &mut RtxVsrFrameEngine, sink: &mut dyn VideoP010Sink,
                         ctrl: &mut SceneOptController, alpha: f32, trans: FrameTransition,
@@ -1487,8 +1497,10 @@ pub(crate) fn hc_e1_process_vsr_clip(
                         cur_nv12 = next_f;
                     }
                     None => {
-                        eof = true;
-                        break;
+                        cur_loaded = false;
+                        cur_nv12.clone_from(&prev_nv12);
+                        faces_cur = faces_prev.clone();
+                        info_cur = info_prev;
                     }
                 }
             }

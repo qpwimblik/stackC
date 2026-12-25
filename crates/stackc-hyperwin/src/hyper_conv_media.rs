@@ -21,6 +21,10 @@ pub struct VideoStreamProbe {
     pub height: u32,
     pub fps_num: u32,
     pub fps_den: u32,
+    pub avg_fps_num: u32,
+    pub avg_fps_den: u32,
+    pub start_time_s: f64,
+    pub duration_s: f64,
     pub pix_fmt: String,
     pub color_primaries: String,
     pub color_transfer: String,
@@ -37,12 +41,46 @@ pub struct VideoStreamProbe {
 }
 
 impl VideoStreamProbe {
-    pub fn fps_f64(&self) -> f64 {
-        if self.fps_den == 0 {
-            0.0
+    /// Picks the reliable FPS rational (preferring `avg_frame_rate` when `r_frame_rate`
+    /// is inflated/tbr-like or disagrees by > 2%) and snaps to standard broadcast rates.
+    pub fn effective_fps_ratio(&self) -> (u32, u32) {
+        let r_fps = if self.fps_den > 0 { self.fps_num as f64 / self.fps_den as f64 } else { 0.0 };
+        let a_fps = if self.avg_fps_den > 0 { self.avg_fps_num as f64 / self.avg_fps_den as f64 } else { 0.0 };
+        let (mut n, mut d) = if (1.0..=240.0).contains(&a_fps)
+            && (r_fps < 1.0 || r_fps > 120.5 || ((r_fps - a_fps).abs() / a_fps) > 0.02)
+        {
+            (self.avg_fps_num, self.avg_fps_den.max(1))
+        } else if r_fps >= 1.0 {
+            (self.fps_num, self.fps_den.max(1))
+        } else if a_fps >= 1.0 {
+            (self.avg_fps_num, self.avg_fps_den.max(1))
         } else {
-            self.fps_num as f64 / self.fps_den as f64
+            (30, 1)
+        };
+        let f = n as f64 / d.max(1) as f64;
+        for &(sn, sd) in &[
+            (24_000u32, 1001u32),
+            (24, 1),
+            (25, 1),
+            (30_000, 1001),
+            (30, 1),
+            (50, 1),
+            (60_000, 1001),
+            (60, 1),
+        ] {
+            let sf = sn as f64 / sd as f64;
+            if ((f - sf).abs() / sf) <= 0.0005 {
+                n = sn;
+                d = sd;
+                break;
+            }
         }
+        (n.max(1), d.max(1))
+    }
+
+    pub fn fps_f64(&self) -> f64 {
+        let (n, d) = self.effective_fps_ratio();
+        n as f64 / d.max(1) as f64
     }
 }
 
@@ -54,6 +92,8 @@ pub struct AudioStreamProbe {
     pub channels: u32,
     pub bits_per_raw_sample: u32,
     pub bit_rate: u64,
+    pub start_time_s: f64,
+    pub duration_s: f64,
     pub title: String,
 }
 
@@ -61,6 +101,7 @@ pub struct AudioStreamProbe {
 pub struct MediaProbeInfo {
     pub path: PathBuf,
     pub format_name: String,
+    pub start_time_s: f64,
     pub duration_s: f64,
     pub size_bytes: u64,
     pub video: Option<VideoStreamProbe>,
@@ -411,6 +452,7 @@ pub fn probe_media(path: &Path) -> Result<MediaProbeInfo, String> {
     };
     if let Some(fmt) = root.get("format") {
         info.format_name = fmt.get("format_name").and_then(|x| x.json_as_str()).unwrap_or("").to_string();
+        info.start_time_s = fmt.get("start_time").and_then(|x| x.as_f64()).unwrap_or(0.0);
         info.duration_s = fmt.get("duration").and_then(|x| x.as_f64()).unwrap_or(0.0);
         info.size_bytes = fmt.get("size").and_then(|x| x.as_u64()).unwrap_or(0);
     }
@@ -435,7 +477,12 @@ pub fn probe_media(path: &Path) -> Result<MediaProbeInfo, String> {
                     .and_then(|x| x.json_as_str())
                     .or_else(|| st.get("avg_frame_rate").and_then(|x| x.json_as_str()))
                     .unwrap_or("0/1");
+                let avg_raw = st
+                    .get("avg_frame_rate")
+                    .and_then(|x| x.json_as_str())
+                    .unwrap_or("0/1");
                 let (fn_, fd_) = parse_ratio(fps_raw);
+                let (afn_, afd_) = parse_ratio(avg_raw);
                 let mut v = VideoStreamProbe {
                     codec_name: st.get("codec_name").and_then(|x| x.json_as_str()).unwrap_or("").to_string(),
                     profile: st.get("profile").and_then(|x| x.json_as_str()).unwrap_or("").to_string(),
@@ -444,6 +491,10 @@ pub fn probe_media(path: &Path) -> Result<MediaProbeInfo, String> {
                     height: st.get("height").and_then(|x| x.as_u32()).unwrap_or(0),
                     fps_num: fn_,
                     fps_den: fd_,
+                    avg_fps_num: afn_,
+                    avg_fps_den: afd_,
+                    start_time_s: st.get("start_time").and_then(|x| x.as_f64()).unwrap_or(0.0),
+                    duration_s: st.get("duration").and_then(|x| x.as_f64()).unwrap_or(0.0),
                     pix_fmt: st.get("pix_fmt").and_then(|x| x.json_as_str()).unwrap_or("").to_string(),
                     color_primaries: st.get("color_primaries").and_then(|x| x.json_as_str()).unwrap_or("").to_string(),
                     color_transfer: st.get("color_transfer").and_then(|x| x.json_as_str()).unwrap_or("").to_string(),
@@ -475,6 +526,8 @@ pub fn probe_media(path: &Path) -> Result<MediaProbeInfo, String> {
                     channels: st.get("channels").and_then(|x| x.as_u32()).unwrap_or(0),
                     bits_per_raw_sample: bits,
                     bit_rate: st.get("bit_rate").and_then(|x| x.as_u64()).unwrap_or(0),
+                    start_time_s: st.get("start_time").and_then(|x| x.as_f64()).unwrap_or(0.0),
+                    duration_s: st.get("duration").and_then(|x| x.as_f64()).unwrap_or(0.0),
                     title,
                 });
             }
@@ -629,6 +682,21 @@ pub fn verify_converted_output(path: &Path) -> Result<ConversionVerifyReport, St
                 passed: ok1,
                 detail: format!("{} {}Hz {}kbps", a1.codec_name, a1.sample_rate_hz, a1.bit_rate / 1000),
             });
+        }
+        if let Some(a0) = probe.audio_streams.first() {
+            if v.duration_s >= 0.2 && a0.duration_s >= 0.2 {
+                let diff_s = v.duration_s - a0.duration_s;
+                checks.push(VerifyCheck {
+                    label: "A/V Sync Duration".to_string(),
+                    passed: diff_s.abs() <= 0.20,
+                    detail: format!(
+                        "V={:.3}s A={:.3}s (diff={:+.0}ms)",
+                        v.duration_s,
+                        a0.duration_s,
+                        diff_s * 1000.0
+                    ),
+                });
+            }
         }
         let all_passed = checks.iter().all(|c| c.passed);
         let summary = format!(

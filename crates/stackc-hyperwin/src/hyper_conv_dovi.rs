@@ -919,6 +919,393 @@ pub fn inject_mp4_hdr10_boxes(
     inject_mp4_sample_entry_boxes(mp4_path, &[(b"mdcv", mdcv), (b"clli", clli)])
 }
 
+// ============================================================================
+// Pure-Rust Streaming Annex-B HEVC <-> MPEG-TS Exact-PTS/DTS Wrapper
+// ============================================================================
+
+const TS_PKT_LEN: usize = 188;
+const TS_PID_PAT: u16 = 0x0000;
+const TS_PID_PMT: u16 = 0x1000;
+const TS_PID_HEVC: u16 = 0x0100;
+const TS_PTS_BASE_90K: u64 = 90_000;
+
+fn ts_encode_pts_dts_5(prefix_4bit: u8, ts33: u64) -> [u8; 5] {
+    let t = ts33 & 0x1_FFFF_FFFF;
+    let b0 = ((prefix_4bit & 0x0F) << 4) | ((((t >> 30) & 0x07) as u8) << 1) | 0x01;
+    let b1 = ((t >> 22) & 0xFF) as u8;
+    let b2 = ((((t >> 15) & 0x7F) as u8) << 1) | 0x01;
+    let b3 = ((t >> 7) & 0xFF) as u8;
+    let b4 = (((t & 0x7F) as u8) << 1) | 0x01;
+    [b0, b1, b2, b3, b4]
+}
+
+fn ts_decode_pts_5(b: &[u8]) -> Option<u64> {
+    if b.len() < 5 {
+        return None;
+    }
+    let p32_30 = ((b[0] >> 1) & 0x07) as u64;
+    let p29_22 = b[1] as u64;
+    let p21_15 = ((b[2] >> 1) & 0x7F) as u64;
+    let p14_7 = b[3] as u64;
+    let p6_0 = ((b[4] >> 1) & 0x7F) as u64;
+    Some((p32_30 << 30) | (p29_22 << 22) | (p21_15 << 15) | (p14_7 << 7) | p6_0)
+}
+
+fn ts_write_psi_section(w: &mut BufWriter<File>, pid: u16, cc: &mut u8, section: &[u8]) -> Result<(), String> {
+    let mut pkt = [0xFFu8; TS_PKT_LEN];
+    pkt[0] = 0x47;
+    pkt[1] = 0x40 | ((pid >> 8) as u8 & 0x1F);
+    pkt[2] = (pid & 0xFF) as u8;
+    pkt[3] = 0x10 | (*cc & 0x0F);
+    *cc = (*cc + 1) & 0x0F;
+    pkt[4] = 0x00; // pointer_field
+    let crc = crc32_mpeg2(section).to_be_bytes();
+    let max_copy = TS_PKT_LEN - 5 - 4;
+    let n = section.len().min(max_copy);
+    pkt[5..5 + n].copy_from_slice(&section[..n]);
+    pkt[5 + n..5 + n + 4].copy_from_slice(&crc);
+    w.write_all(&pkt).map_err(|e| format!("write ts psi: {}", e))
+}
+
+fn ts_write_pat_pmt(w: &mut BufWriter<File>, cc_pat: &mut u8, cc_pmt: &mut u8) -> Result<(), String> {
+    // PAT (program 1 -> PMT PID 0x1000)
+    let pat_body: [u8; 12] = [
+        0x00, 0xB0, 0x0D, // table_id=0, section_length=13
+        0x00, 0x01,       // transport_stream_id=1
+        0xC1, 0x00, 0x00, // version=0, current=1, sec=0, last_sec=0
+        0x00, 0x01,       // program_number=1
+        0xE0 | ((TS_PID_PMT >> 8) as u8), (TS_PID_PMT & 0xFF) as u8,
+    ];
+    ts_write_psi_section(w, TS_PID_PAT, cc_pat, &pat_body)?;
+    // PMT (HEVC stream_type=0x24 on PID 0x0100, PCR PID 0x0100)
+    let pmt_body: [u8; 17] = [
+        0x02, 0xB0, 0x12, // table_id=2, section_length=18
+        0x00, 0x01,       // program_number=1
+        0xC1, 0x00, 0x00, // version=0, current=1
+        0xE0 | ((TS_PID_HEVC >> 8) as u8), (TS_PID_HEVC & 0xFF) as u8, // PCR_PID
+        0xF0, 0x00,       // program_info_length=0
+        0x24,             // stream_type = HEVC / H.265
+        0xE0 | ((TS_PID_HEVC >> 8) as u8), (TS_PID_HEVC & 0xFF) as u8,
+        0xF0, 0x00,       // ES_info_length=0
+    ];
+    ts_write_psi_section(w, TS_PID_PMT, cc_pmt, &pmt_body)
+}
+
+fn ts_write_hevc_au(
+    w: &mut BufWriter<File>,
+    cc_vid: &mut u8,
+    au_bytes: &[u8],
+    pts_90k: u64,
+    dts_90k: u64,
+    is_key: bool,
+) -> Result<(), String> {
+    let mut pes = Vec::with_capacity(19 + au_bytes.len());
+    pes.extend_from_slice(&[0x00, 0x00, 0x01, 0xE0, 0x00, 0x00, 0x80, 0xC0, 0x0A]);
+    pes.extend_from_slice(&ts_encode_pts_dts_5(0x03, pts_90k));
+    pes.extend_from_slice(&ts_encode_pts_dts_5(0x01, dts_90k));
+    pes.extend_from_slice(au_bytes);
+
+    let mut off = 0usize;
+    let mut first = true;
+    while off < pes.len() {
+        let mut pkt = [0xFFu8; TS_PKT_LEN];
+        pkt[0] = 0x47;
+        pkt[1] = (if first { 0x40 } else { 0x00 }) | ((TS_PID_HEVC >> 8) as u8 & 0x1F);
+        pkt[2] = (TS_PID_HEVC & 0xFF) as u8;
+        let rem = pes.len() - off;
+        let include_pcr = first;
+        let min_af = if include_pcr { 8usize } else { 0usize };
+        let payload_cap = TS_PKT_LEN - 4 - min_af;
+        if rem < payload_cap {
+            let af_total = TS_PKT_LEN - 4 - rem;
+            pkt[3] = 0x30 | (*cc_vid & 0x0F); // adaptation + payload
+            pkt[4] = (af_total - 1) as u8;
+            if af_total >= 2 {
+                pkt[5] = (if is_key && first { 0x40 } else { 0x00 }) | (if include_pcr { 0x10 } else { 0x00 });
+                if include_pcr && af_total >= 8 {
+                    let pcr_base = dts_90k & 0x1_FFFF_FFFF;
+                    pkt[6] = (pcr_base >> 25) as u8;
+                    pkt[7] = (pcr_base >> 17) as u8;
+                    pkt[8] = (pcr_base >> 9) as u8;
+                    pkt[9] = (pcr_base >> 1) as u8;
+                    pkt[10] = (((pcr_base & 1) as u8) << 7) | 0x7E;
+                    pkt[11] = 0x00;
+                }
+            }
+            let p_start = 4 + af_total;
+            pkt[p_start..p_start + rem].copy_from_slice(&pes[off..off + rem]);
+            off += rem;
+        } else if include_pcr {
+            pkt[3] = 0x30 | (*cc_vid & 0x0F);
+            pkt[4] = 7;
+            pkt[5] = (if is_key { 0x40 } else { 0x00 }) | 0x10;
+            let pcr_base = dts_90k & 0x1_FFFF_FFFF;
+            pkt[6] = (pcr_base >> 25) as u8;
+            pkt[7] = (pcr_base >> 17) as u8;
+            pkt[8] = (pcr_base >> 9) as u8;
+            pkt[9] = (pcr_base >> 1) as u8;
+            pkt[10] = (((pcr_base & 1) as u8) << 7) | 0x7E;
+            pkt[11] = 0x00;
+            let take = TS_PKT_LEN - 12;
+            pkt[12..12 + take].copy_from_slice(&pes[off..off + take]);
+            off += take;
+        } else {
+            pkt[3] = 0x10 | (*cc_vid & 0x0F);
+            let take = TS_PKT_LEN - 4;
+            pkt[4..4 + take].copy_from_slice(&pes[off..off + take]);
+            off += take;
+        }
+        *cc_vid = (*cc_vid + 1) & 0x0F;
+        w.write_all(&pkt).map_err(|e| format!("write ts video: {}", e))?;
+        first = false;
+    }
+    Ok(())
+}
+
+/// Wraps an Annex-B HEVC bitstream into an MPEG-TS container carrying exact per-AU PTS/DTS
+/// so MP4 remuxing preserves B-frame `ctts` reorder offsets with zero frame drops or jitter.
+pub fn wrap_hevc_annexb_to_mpegts(
+    src_hevc: &Path,
+    au_pts_frames: &[u64],
+    fps_num: u32,
+    fps_den: u32,
+    dst_ts: &Path,
+) -> Result<u64, String> {
+    let fn_ = fps_num.max(1) as u128;
+    let fd_ = fps_den.max(1) as u128;
+    let max_reorder = au_pts_frames
+        .iter()
+        .enumerate()
+        .map(|(i, &p)| (i as i64 - p as i64).max(0) as u64)
+        .max()
+        .unwrap_or(0);
+    let to_90k = |frame_i: u64| -> u64 {
+        TS_PTS_BASE_90K + (((frame_i as u128) * 90_000 * fd_ + (fn_ / 2)) / fn_) as u64
+    };
+
+    let mut reader = BufReader::with_capacity(
+        4 * 1024 * 1024,
+        File::open(src_hevc).map_err(|e| format!("open hevc for ts wrap: {}", e))?,
+    );
+    let mut writer = BufWriter::with_capacity(
+        4 * 1024 * 1024,
+        File::create(dst_ts).map_err(|e| format!("create ts wrap: {}", e))?,
+    );
+    let mut cc_pat = 0u8;
+    let mut cc_pmt = 0u8;
+    let mut cc_vid = 0u8;
+    let mut au_buf: Vec<u8> = Vec::with_capacity(256 * 1024);
+    let mut au_has_vcl = false;
+    let mut au_is_key = false;
+    let mut au_idx = 0u64;
+
+    let mut flush_au = |w: &mut BufWriter<File>, buf: &mut Vec<u8>, is_key: bool, idx: &mut u64| -> Result<(), String> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        if *idx == 0 || is_key || (*idx % 30 == 0) {
+            ts_write_pat_pmt(w, &mut cc_pat, &mut cc_pmt)?;
+        }
+        let dts_f = *idx;
+        let pts_f = au_pts_frames.get(*idx as usize).copied().unwrap_or(dts_f) + max_reorder;
+        let dts_90k = to_90k(dts_f);
+        let pts_90k = to_90k(pts_f).max(dts_90k);
+        ts_write_hevc_au(w, &mut cc_vid, buf, pts_90k, dts_90k, is_key)?;
+        buf.clear();
+        *idx += 1;
+        Ok(())
+    };
+
+    let mut read_buf = vec![0u8; 4 * 1024 * 1024];
+    let mut carry: Vec<u8> = Vec::with_capacity(4 * 1024 * 1024 + 64);
+    loop {
+        let n = reader.read(&mut read_buf).map_err(|e| format!("read hevc for ts: {}", e))?;
+        let eof = n == 0;
+        if !eof {
+            carry.extend_from_slice(&read_buf[..n]);
+        }
+        if carry.is_empty() {
+            break;
+        }
+        let scs = find_start_codes(&carry);
+        if scs.is_empty() {
+            if eof {
+                au_buf.extend_from_slice(&carry);
+                carry.clear();
+                break;
+            }
+            if carry.len() > 4 {
+                let fl = carry.len() - 4;
+                au_buf.extend_from_slice(&carry[..fl]);
+                carry.drain(..fl);
+            }
+            continue;
+        }
+        if scs[0].0 > 0 {
+            au_buf.extend_from_slice(&carry[..scs[0].0]);
+        }
+        let complete = if eof { scs.len() } else { scs.len().saturating_sub(1) };
+        for i in 0..complete {
+            let (pos, sc_len) = scs[i];
+            let end = if i + 1 < scs.len() { scs[i + 1].0 } else { carry.len() };
+            let full_nal = &carry[pos..end];
+            let payload = &carry[pos + sc_len..end];
+            if payload.is_empty() {
+                continue;
+            }
+            let nal_type = (payload[0] >> 1) & 0x3F;
+            let starts_new_au = au_has_vcl
+                && (matches!(nal_type, 32 | 33 | 34 | 35 | 39)
+                    || (nal_type <= 31 && is_hevc_vcl_first_slice(payload)));
+            if starts_new_au {
+                flush_au(&mut writer, &mut au_buf, au_is_key, &mut au_idx)?;
+                au_has_vcl = false;
+                au_is_key = false;
+            }
+            if nal_type <= 31 {
+                au_has_vcl = true;
+                if matches!(nal_type, 19..=21) {
+                    au_is_key = true;
+                }
+            }
+            au_buf.extend_from_slice(full_nal);
+        }
+        if eof {
+            carry.clear();
+            break;
+        }
+        let keep_from = scs[complete].0;
+        carry.drain(..keep_from);
+    }
+    if au_has_vcl || !au_buf.is_empty() {
+        flush_au(&mut writer, &mut au_buf, au_is_key, &mut au_idx)?;
+    }
+    writer.flush().map_err(|e| format!("flush ts wrap: {}", e))?;
+    Ok(au_idx)
+}
+
+/// Extracts raw Annex-B HEVC payload + per-AU frame-index PTS list from an MPEG-TS file
+/// (used when FFmpeg pipe HEVC output needs Dolby Vision RPU or HDR10 SEI injection).
+pub fn extract_mpegts_hevc_and_pts(
+    src_ts: &Path,
+    dst_hevc: &Path,
+    fps_num: u32,
+    fps_den: u32,
+) -> Result<Vec<u64>, String> {
+    let mut reader = BufReader::with_capacity(
+        4 * 1024 * 1024,
+        File::open(src_ts).map_err(|e| format!("open ts extract: {}", e))?,
+    );
+    let mut writer = BufWriter::with_capacity(
+        4 * 1024 * 1024,
+        File::create(dst_hevc).map_err(|e| format!("create hevc extract: {}", e))?,
+    );
+    let mut pkt = [0u8; TS_PKT_LEN];
+    let mut video_pid: Option<u16> = None;
+    let mut pes_pts_raw: Vec<u64> = Vec::new();
+    let mut in_pes = false;
+    let mut pes_hdr_buf: Vec<u8> = Vec::with_capacity(64);
+    let mut pes_skip_rem = 0usize;
+
+    loop {
+        if reader.read_exact(&mut pkt).is_err() {
+            break;
+        }
+        if pkt[0] != 0x47 {
+            continue;
+        }
+        let pusi = (pkt[1] & 0x40) != 0;
+        let pid = (((pkt[1] & 0x1F) as u16) << 8) | (pkt[2] as u16);
+        let afc = (pkt[3] >> 4) & 0x03;
+        if pid == TS_PID_PAT || pid == TS_PID_PMT || pid == 0x1FFF {
+            continue;
+        }
+        if afc == 0 || afc == 2 {
+            continue;
+        }
+        let mut p = 4usize;
+        if afc == 3 {
+            let afl = pkt[4] as usize;
+            p = 5 + afl;
+            if p >= TS_PKT_LEN {
+                continue;
+            }
+        }
+        let payload = &pkt[p..];
+        if pusi && payload.len() >= 9 && payload[0] == 0 && payload[1] == 0 && payload[2] == 1 && payload[3] == 0xE0 {
+            if video_pid.is_none() {
+                video_pid = Some(pid);
+            }
+            if video_pid == Some(pid) {
+                in_pes = true;
+                pes_hdr_buf.clear();
+                pes_hdr_buf.extend_from_slice(payload);
+                if pes_hdr_buf.len() >= 9 {
+                    let hlen = pes_hdr_buf[8] as usize;
+                    let flags = pes_hdr_buf[7];
+                    let total_hdr = 9 + hlen;
+                    if pes_hdr_buf.len() >= total_hdr {
+                        if (flags & 0x80) != 0 && hlen >= 5 {
+                            if let Some(pts) = ts_decode_pts_5(&pes_hdr_buf[9..14]) {
+                                pes_pts_raw.push(pts);
+                            }
+                        }
+                        if total_hdr < pes_hdr_buf.len() {
+                            writer.write_all(&pes_hdr_buf[total_hdr..]).map_err(|e| format!("write hevc extract: {}", e))?;
+                        }
+                        pes_hdr_buf.clear();
+                        pes_skip_rem = 0;
+                    } else {
+                        pes_skip_rem = total_hdr - pes_hdr_buf.len();
+                    }
+                }
+                continue;
+            }
+        }
+        if in_pes && video_pid == Some(pid) {
+            if !pes_hdr_buf.is_empty() {
+                pes_hdr_buf.extend_from_slice(payload);
+                if pes_hdr_buf.len() >= 9 {
+                    let hlen = pes_hdr_buf[8] as usize;
+                    let flags = pes_hdr_buf[7];
+                    let total_hdr = 9 + hlen;
+                    if pes_hdr_buf.len() >= total_hdr {
+                        if (flags & 0x80) != 0 && hlen >= 5 {
+                            if let Some(pts) = ts_decode_pts_5(&pes_hdr_buf[9..14]) {
+                                pes_pts_raw.push(pts);
+                            }
+                        }
+                        if total_hdr < pes_hdr_buf.len() {
+                            writer.write_all(&pes_hdr_buf[total_hdr..]).map_err(|e| format!("write hevc extract: {}", e))?;
+                        }
+                        pes_hdr_buf.clear();
+                        pes_skip_rem = 0;
+                    }
+                }
+            } else if pes_skip_rem > 0 {
+                let skip = pes_skip_rem.min(payload.len());
+                pes_skip_rem -= skip;
+                if skip < payload.len() {
+                    writer.write_all(&payload[skip..]).map_err(|e| format!("write hevc extract: {}", e))?;
+                }
+            } else {
+                writer.write_all(payload).map_err(|e| format!("write hevc extract: {}", e))?;
+            }
+        }
+    }
+    writer.flush().map_err(|e| format!("flush hevc extract: {}", e))?;
+
+    let min_pts = pes_pts_raw.iter().copied().min().unwrap_or(0);
+    let fn_ = fps_num.max(1) as f64;
+    let fd_ = fps_den.max(1) as f64;
+    let frames_per_90k = fn_ / (90_000.0 * fd_);
+    let au_pts_frames = pes_pts_raw
+        .into_iter()
+        .map(|p| ((p.saturating_sub(min_pts)) as f64 * frames_per_90k).round() as u64)
+        .collect();
+    Ok(au_pts_frames)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1088,5 +1475,29 @@ mod tests {
         assert!(patched);
         assert!(moov.windows(4).any(|w| w == b"mdcv"));
         assert!(moov.windows(4).any(|w| w == b"clli"));
+    }
+
+    #[test]
+    fn mpegts_hevc_wrap_and_extract_preserve_bframe_pts() {
+        let tmp = std::env::temp_dir().join("hc_mpegts_roundtrip_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+        let src = tmp.join("in.hevc");
+        let ts = tmp.join("mid.ts");
+        let out = tmp.join("out.hevc");
+        let pts_in = vec![0u64, 3, 1, 2, 6, 4, 5];
+        let mut raw = Vec::new();
+        for (i, _) in pts_in.iter().enumerate() {
+            // Minimal HEVC VCL NALs with first_slice_segment_in_pic_flag = 1 (byte 2 MSB = 1)
+            let nal_hdr = if i == 0 { 0x26u8 } else { 0x02u8 }; // IDR_W_RADL (19) or TRAIL_R (1)
+            raw.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, nal_hdr, 0x01, 0x80, (i as u8) + 1]);
+        }
+        std::fs::write(&src, &raw).expect("write raw");
+        let count = wrap_hevc_annexb_to_mpegts(&src, &pts_in, 60, 1, &ts).expect("wrap ts");
+        assert_eq!(count, pts_in.len() as u64);
+        let pts_out = extract_mpegts_hevc_and_pts(&ts, &out, 60, 1).expect("extract ts");
+        assert_eq!(pts_out, pts_in, "B-frame PTS order mismatch");
+        assert_eq!(std::fs::read(&out).expect("read out"), raw);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

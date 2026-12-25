@@ -17,6 +17,7 @@ use std::fs::File;
 use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
 
+use stackc::deep_lm4_cuda::probe_lm4_gpu_status;
 use stackc::hf_tspline_cuda::CudaMiniRuntime;
 
 pub const NVENCAPI_VERSION_13_1: u32 = 0x0100_000D;
@@ -206,6 +207,7 @@ pub struct NvEncDirectStats {
     pub idr_forced_frames: u64,
     pub qp_delta_active: bool,
     pub codec_name: String,
+    pub hevc_au_pts: Vec<u64>,
 }
 
 #[cfg(windows)]
@@ -334,6 +336,60 @@ fn write_ivf_header(w: &mut BufWriter<File>, width: u32, height: u32, fps_num: u
     w.write_all(&hdr).map_err(|e| format!("write ivf hdr: {}", e))
 }
 
+#[cfg(windows)]
+fn init_nvenc_input_ring(
+    rt: &CudaMiniRuntime,
+    api: &win_nvenc::NvEncApiTable,
+    encoder: *mut c_void,
+    width: u32,
+    height: u32,
+    pitch: u32,
+    fmt: u32,
+    surface_bytes: usize,
+    ring_len: usize,
+) -> Result<(Vec<u64>, Vec<*mut c_void>), String> {
+    let mut d_ring = Vec::with_capacity(ring_len);
+    let mut r_ring = Vec::with_capacity(ring_len);
+    for _ in 0..ring_len {
+        let d = match rt.alloc_u64(surface_bytes) {
+            Ok(ptr) => ptr,
+            Err(e) => {
+                for reg in r_ring.drain(..) {
+                    unsafe { let _ = (api.unreg_res)(encoder, reg); }
+                }
+                for ptr in d_ring.drain(..) {
+                    rt.free(ptr);
+                }
+                return Err(e);
+            }
+        };
+        let mut rr = RawBuf::<1536>::zeroed();
+        rr.set_u32(0, NV_ENC_REGISTER_RESOURCE_VER);
+        rr.set_u32(4, NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR);
+        rr.set_u32(8, width);
+        rr.set_u32(12, height);
+        rr.set_u32(16, pitch);
+        rr.set_u64(24, d);
+        rr.set_u32(40, fmt);
+        rr.set_u32(44, NV_ENC_INPUT_IMAGE);
+        let rc = unsafe { (api.reg_res)(encoder, rr.as_mut_ptr()) };
+        let reg = rr.get_u64(32) as *mut c_void;
+        if rc != NV_ENC_SUCCESS || reg.is_null() {
+            rt.free(d);
+            for old_reg in r_ring.drain(..) {
+                unsafe { let _ = (api.unreg_res)(encoder, old_reg); }
+            }
+            for old_d in d_ring.drain(..) {
+                rt.free(old_d);
+            }
+            return Err(format!("NvEncRegisterResource_rc={}", rc));
+        }
+        d_ring.push(d);
+        r_ring.push(reg);
+    }
+    Ok((d_ring, r_ring))
+}
+
 /// Zero-copy CUDA `CUdeviceptr` -> Ada Lovelace NVENC v13.1 direct hardware encoder session.
 pub struct NvEncDirectSession {
     #[cfg(windows)]
@@ -350,15 +406,27 @@ pub struct NvEncDirectSession {
     #[cfg(windows)]
     pending_bs: VecDeque<*mut c_void>,
     #[cfg(windows)]
-    registered: HashMap<u64, *mut c_void>,
-    d_stage: u64,
-    stage_bytes: usize,
+    d_in_ring: Vec<u64>,
+    #[cfg(windows)]
+    reg_in_ring: Vec<*mut c_void>,
+    #[cfg(windows)]
+    qp_ring: Vec<Vec<i8>>,
+    #[cfg(windows)]
+    free_in_slots: VecDeque<usize>,
+    #[cfg(windows)]
+    slot_by_frame_idx: HashMap<u32, usize>,
+    surface_bytes: usize,
+    #[allow(dead_code)]
+    lookahead_depth: u16,
+    #[allow(dead_code)]
+    frame_interval_p: u32,
     fmt: u32,
     pitch: u32,
     frame_idx: u32,
     ivf_frames: u32,
     finished: bool,
     pub qp_delta_active: bool,
+    pub hevc_au_pts: Vec<u64>,
     pub stats: NvEncDirectStats,
 }
 
@@ -438,27 +506,48 @@ impl NvEncDirectSession {
                 NV_ENC_BUFFER_FORMAT_NV12
             };
             let pitch = if cfg.is_10bit { cfg.width * 2 } else { cfg.width };
+            let surface_bytes = (pitch as usize) * (cfg.height as usize) * 3 / 2;
+            let frame_interval_p: u32 = if cfg.youtube_strict_gop { 3 } else { 4 };
+            let num_bframes = frame_interval_p.saturating_sub(1);
+            let max_la = (31u32.saturating_sub(num_bframes)) as u16;
+            let free_mb = probe_lm4_gpu_status().free_vram_mb;
+            let initial_la: u16 = if surface_bytes <= 10 * 1024 * 1024 {
+                16
+            } else if free_mb == 0 || free_mb >= 2800 {
+                12
+            } else if free_mb >= 1800 {
+                8
+            } else {
+                4
+            };
+            let initial_la = initial_la.min(max_la);
+
             let aq = cfg.aq_strength.clamp(1, 15) as u32;
             let cq = match cfg.codec {
                 NvEncCodec::Hevc => cfg.cq.clamp(10, 42),
-                NvEncCodec::Av1 => (((cfg.cq as u32) * 63 + 25) / 51 + 5).clamp(18, 48) as u8,
+                NvEncCodec::Av1 => (((cfg.cq as u32) * 63 + 25) / 51).clamp(12, 46) as u8,
             };
             let chroma_qp: i8 = if cfg.hdr_bt2020_pq { -3 } else { -2 };
 
             let mut enc_cfg = RawBuf::<3584>::zeroed();
             enc_cfg.0.copy_from_slice(&preset_cfg.0[8..8 + 3584]);
 
-            let configure = |ec: &mut RawBuf<3584>, use_qp_map: bool| {
+            let configure = |ec: &mut RawBuf<3584>, use_qp_map: bool, la_depth: u16| {
                 ec.set_u32(0, NV_ENC_CONFIG_VER);
                 ec.set_bytes(4, &prof_bytes);
                 ec.set_u32(20, gop);
-                ec.set_u32(24, if cfg.youtube_strict_gop { 3 } else { 4 });
+                ec.set_u32(24, frame_interval_p);
                 // rcParams
                 ec.set_u32(44, NV_ENC_PARAMS_RC_VBR);
                 ec.set_u32(60, 0); // averageBitRate
                 ec.set_u32(64, 0); // maxBitRate
                 let mut bf76 = ec.get_u32(76);
-                bf76 |= 0x0000_0008 | 0x0000_0020 | 0x0000_0100; // AQ + lookahead + temporalAQ
+                bf76 |= 0x0000_0008 | 0x0000_0100; // spatialAQ + temporalAQ
+                if la_depth > 0 {
+                    bf76 |= 0x0000_0020; // enableLookahead
+                } else {
+                    bf76 &= !0x0000_0020;
+                }
                 if cfg.youtube_strict_gop {
                     bf76 |= 0x0000_0800; // strictGOPTarget
                 }
@@ -466,7 +555,7 @@ impl NvEncDirectSession {
                 ec.set_u32(76, bf76);
                 ec.set_u8(128, cq); // targetQuality
                 ec.set_u8(129, 0); // targetQualityLSB
-                ec.set_u16(130, 32); // lookaheadDepth
+                ec.set_u16(130, la_depth); // lookaheadDepth <= 31 - num_bframes
                 ec.set_u32(136, if use_qp_map { NV_ENC_QP_MAP_DELTA } else { 0 });
                 ec.set_u32(140, NV_ENC_TWO_PASS_FULL_RESOLUTION);
                 ec.set_i8(148, chroma_qp);
@@ -481,7 +570,8 @@ impl NvEncDirectSession {
                             h184 |= 0x0000_0010; // outputAUD
                         }
                         ec.set_u32(184, h184);
-                        ec.set_u32(348, NV_ENC_BFRAME_REF_MODE_MIDDLE);
+                        let bref = if frame_interval_p >= 4 { NV_ENC_BFRAME_REF_MODE_MIDDLE } else { 0 };
+                        ec.set_u32(348, bref);
                         let bd = if cfg.is_10bit { NV_ENC_BIT_DEPTH_10 } else { NV_ENC_BIT_DEPTH_8 };
                         ec.set_u32(368, bd); // outputBitDepth
                         ec.set_u32(372, bd); // inputBitDepth
@@ -501,7 +591,7 @@ impl NvEncDirectSession {
                     NvEncCodec::Av1 => {
                         ec.set_u32(168, NV_ENC_LEVEL_AV1_AUTOSELECT);
                         ec.set_u32(172, 1); // tier = HIGH
-                        ec.or_u32(184, 0x0000_0020 | 0x0000_0080); // repeatSeqHdr | chromaFormatIDC=1
+                        ec.or_u32(184, 0x0000_0002 | 0x0000_0020 | 0x0000_0080); // enableTimingInfo | repeatSeqHdr | chromaFormatIDC=1
                         ec.set_u32(188, gop); // idrPeriod
                         let (cp, tc, mc) = if cfg.hdr_bt2020_pq { (9u32, 16u32, 9u32) } else { (1u32, 1u32, 1u32) };
                         ec.set_u32(236, cp);
@@ -509,7 +599,8 @@ impl NvEncDirectSession {
                         ec.set_u32(244, mc);
                         ec.set_u32(248, 0); // TV range
                         ec.set_u32(252, 1); // vertical chroma sample pos
-                        ec.set_u32(256, NV_ENC_BFRAME_REF_MODE_MIDDLE);
+                        let bref = if frame_interval_p >= 4 { NV_ENC_BFRAME_REF_MODE_MIDDLE } else { 0 };
+                        ec.set_u32(256, bref);
                         let bd = if cfg.is_10bit { NV_ENC_BIT_DEPTH_10 } else { NV_ENC_BIT_DEPTH_8 };
                         ec.set_u32(280, bd); // outputBitDepth
                         ec.set_u32(284, bd); // inputBitDepth
@@ -539,44 +630,87 @@ impl NvEncDirectSession {
                 unsafe { (api.init_enc)(encoder, init_p.as_mut_ptr()) }
             };
 
-            let mut qp_delta_active = cfg.enable_qp_delta_map;
-            configure(&mut enc_cfg, qp_delta_active);
-            let mut rc_i = try_init(&mut enc_cfg);
-            if rc_i != NV_ENC_SUCCESS && qp_delta_active {
-                // Automatic safe fallback when driver rejects qpMapMode=DELTA for a codec/profile.
-                enc_cfg.0.copy_from_slice(&preset_cfg.0[8..8 + 3584]);
-                qp_delta_active = false;
-                configure(&mut enc_cfg, false);
-                rc_i = try_init(&mut enc_cfg);
-            }
-            if rc_i != NV_ENC_SUCCESS {
-                unsafe {
-                    let _ = (api.destroy_enc)(encoder);
+            let mut la_candidates: Vec<u16> = vec![initial_la];
+            for step_la in [8u16, 4u16, 0u16] {
+                if step_la < initial_la && !la_candidates.contains(&step_la) {
+                    la_candidates.push(step_la);
                 }
-                return Err(format!("NvEncInitializeEncoder_{}_rc={}", cfg.codec.name(), rc_i));
+            }
+            let mut lookahead_depth = initial_la;
+            let mut qp_delta_active = cfg.enable_qp_delta_map;
+            let mut initialized = false;
+            let mut last_rc = -1i32;
+            let mut ring_len = 0usize;
+            let mut d_in_ring = Vec::new();
+            let mut reg_in_ring = Vec::new();
+
+            for &cand_la in &la_candidates {
+                enc_cfg.0.copy_from_slice(&preset_cfg.0[8..8 + 3584]);
+                qp_delta_active = cfg.enable_qp_delta_map;
+                configure(&mut enc_cfg, qp_delta_active, cand_la);
+                let mut rc_i = try_init(&mut enc_cfg);
+                if rc_i != NV_ENC_SUCCESS && qp_delta_active {
+                    enc_cfg.0.copy_from_slice(&preset_cfg.0[8..8 + 3584]);
+                    qp_delta_active = false;
+                    configure(&mut enc_cfg, false, cand_la);
+                    rc_i = try_init(&mut enc_cfg);
+                }
+                last_rc = rc_i;
+                if rc_i != NV_ENC_SUCCESS {
+                    break;
+                }
+                let need_ring = (cand_la as usize) + (frame_interval_p as usize) + 6;
+                match init_nvenc_input_ring(&rt, &api, encoder, cfg.width, cfg.height, pitch, fmt, surface_bytes, need_ring) {
+                    Ok((dr, rr)) => {
+                        d_in_ring = dr;
+                        reg_in_ring = rr;
+                        ring_len = need_ring;
+                        lookahead_depth = cand_la;
+                        initialized = true;
+                        break;
+                    }
+                    Err(_) if cand_la > 0 => {
+                        // VRAM tight: step down lookahead depth cleanly and retry on a fresh session?
+                        // Note: once init_enc succeeded on `encoder`, continue fallback only if ring alloc failed before any encode.
+                        continue;
+                    }
+                    Err(e) => {
+                        unsafe { let _ = (api.destroy_enc)(encoder); }
+                        return Err(e);
+                    }
+                }
+            }
+            if !initialized {
+                unsafe { let _ = (api.destroy_enc)(encoder); }
+                return Err(format!("NvEncInitializeEncoder_{}_rc={}", cfg.codec.name(), last_rc));
             }
 
-            // Allocate 40 bitstream buffers to cover 32-frame lookahead + B-frame reorder depth.
-            let mut bs_pool = Vec::with_capacity(40);
-            for _ in 0..40 {
+            // Allocate bitstream buffers matching ring depth + margin.
+            let bs_count = (ring_len + 4).max(16);
+            let mut bs_pool = Vec::with_capacity(bs_count);
+            for _ in 0..bs_count {
                 let mut cb = RawBuf::<776>::zeroed();
                 cb.set_u32(0, NV_ENC_CREATE_BITSTREAM_BUFFER_VER);
                 let rc_b = unsafe { (api.create_bs)(encoder, cb.as_mut_ptr()) };
                 let ptr = cb.get_u64(16) as *mut c_void;
                 if rc_b != NV_ENC_SUCCESS || ptr.is_null() {
                     for &old in &bs_pool {
-                        unsafe {
-                            let _ = (api.destroy_bs)(encoder, old);
-                        }
+                        unsafe { let _ = (api.destroy_bs)(encoder, old); }
                     }
-                    unsafe {
-                        let _ = (api.destroy_enc)(encoder);
+                    for old_reg in reg_in_ring.drain(..) {
+                        unsafe { let _ = (api.unreg_res)(encoder, old_reg); }
                     }
+                    for old_d in d_in_ring.drain(..) {
+                        rt.free(old_d);
+                    }
+                    unsafe { let _ = (api.destroy_enc)(encoder); }
                     return Err(format!("NvEncCreateBitstreamBuffer_rc={}", rc_b));
                 }
                 bs_pool.push(ptr);
             }
             let free_bs = bs_pool.clone();
+            let free_in_slots: VecDeque<usize> = (0..ring_len).collect();
+            let qp_ring = (0..ring_len).map(|_| Vec::new()).collect();
 
             let file = File::create(out_path).map_err(|e| format!("create nvenc out: {}", e))?;
             let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, file);
@@ -592,16 +726,22 @@ impl NvEncDirectSession {
                 writer,
                 bs_pool,
                 free_bs,
-                pending_bs: VecDeque::with_capacity(40),
-                registered: HashMap::new(),
-                d_stage: 0,
-                stage_bytes: 0,
+                pending_bs: VecDeque::with_capacity(bs_count),
+                d_in_ring,
+                reg_in_ring,
+                qp_ring,
+                free_in_slots,
+                slot_by_frame_idx: HashMap::with_capacity(ring_len * 2),
+                surface_bytes,
+                lookahead_depth,
+                frame_interval_p,
                 fmt,
                 pitch,
                 frame_idx: 0,
                 ivf_frames: 0,
                 finished: false,
                 qp_delta_active,
+                hevc_au_pts: Vec::new(),
                 stats: NvEncDirectStats {
                     qp_delta_active,
                     codec_name: cfg.codec.name().to_string(),
@@ -611,42 +751,18 @@ impl NvEncDirectSession {
         }
     }
 
-    #[cfg(windows)]
-    fn register_or_get(&mut self, d_ptr: u64) -> Result<*mut c_void, String> {
-        if let Some(&reg) = self.registered.get(&d_ptr) {
-            return Ok(reg);
-        }
-        let mut rr = RawBuf::<1536>::zeroed();
-        rr.set_u32(0, NV_ENC_REGISTER_RESOURCE_VER);
-        rr.set_u32(4, NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR);
-        rr.set_u32(8, self.cfg.width);
-        rr.set_u32(12, self.cfg.height);
-        rr.set_u32(16, self.pitch);
-        rr.set_u64(24, d_ptr);
-        rr.set_u32(40, self.fmt);
-        rr.set_u32(44, NV_ENC_INPUT_IMAGE);
-        // SAFETY: `d_ptr` is a contiguous linear CUDA allocation >= pitch * height * 3 / 2.
-        let rc = unsafe { (self.api.reg_res)(self.encoder, rr.as_mut_ptr()) };
-        let reg = rr.get_u64(32) as *mut c_void;
-        if rc != NV_ENC_SUCCESS || reg.is_null() {
-            return Err(format!("NvEncRegisterResource_rc={}", rc));
-        }
-        self.registered.insert(d_ptr, reg);
-        Ok(reg)
-    }
+    /// Kept for API compatibility; input surfaces are now owned in an internal ring.
+    pub fn unregister_dev_ptr(&mut self, _d_ptr: u64) {}
 
-    /// Explicitly unregisters a CUDA device pointer BEFORE its owner calls `cuMemFree`.
-    pub fn unregister_dev_ptr(&mut self, d_ptr: u64) {
-        #[cfg(windows)]
-        if d_ptr != 0 {
-            if let Some(reg) = self.registered.remove(&d_ptr) {
-                unsafe {
-                    let _ = (self.api.unreg_res)(self.encoder, reg);
-                }
+    #[cfg(windows)]
+    fn acquire_free_slot(&mut self) -> Result<usize, String> {
+        while self.free_in_slots.is_empty() || self.free_bs.is_empty() {
+            if self.pending_bs.is_empty() {
+                return Err("nvenc_input_ring_exhausted".to_string());
             }
+            self.drain_one_pending()?;
         }
-        #[cfg(not(windows))]
-        let _ = d_ptr;
+        self.free_in_slots.pop_front().ok_or_else(|| "nvenc_input_ring_exhausted".to_string())
     }
 
     #[cfg(windows)]
@@ -662,6 +778,7 @@ impl NvEncDirectSession {
             self.free_bs.push(bs_ptr);
             return Err(format!("NvEncLockBitstream_rc={}", rc_l));
         }
+        let out_frame_idx = lk.get_u32(24);
         let sz = lk.get_u32(36) as usize;
         let pts = lk.get_u64(40);
         let data_ptr = lk.get_u64(56) as *const u8;
@@ -686,6 +803,8 @@ impl NvEncDirectSession {
                 self.stats.bytes_written += sz as u64;
                 if self.cfg.codec == NvEncCodec::Av1 {
                     self.ivf_frames += 1;
+                } else {
+                    self.hevc_au_pts.push(pts);
                 }
             }
             r
@@ -696,10 +815,89 @@ impl NvEncDirectSession {
             let _ = (self.api.unlock_bs)(self.encoder, bs_ptr);
         }
         self.free_bs.push(bs_ptr);
+        if let Some(slot) = self.slot_by_frame_idx.remove(&out_frame_idx) {
+            self.free_in_slots.push_back(slot);
+        }
         write_res
     }
 
-    /// Zero-copy encodes a GPU-resident contiguous `P010LE`/`NV12` surface (`d_ptr`).
+    #[cfg(windows)]
+    fn encode_ring_slot(
+        &mut self,
+        slot: usize,
+        qp_map: Option<&[i8]>,
+        force_idr: bool,
+    ) -> Result<(), String> {
+        let reg = self.reg_in_ring[slot];
+        let mut mr = RawBuf::<1544>::zeroed();
+        mr.set_u32(0, NV_ENC_MAP_INPUT_RESOURCE_VER);
+        mr.set_u64(16, reg as u64);
+        let rc_m = unsafe { (self.api.map_in)(self.encoder, mr.as_mut_ptr()) };
+        let mapped = mr.get_u64(24) as *mut c_void;
+        if rc_m != NV_ENC_SUCCESS || mapped.is_null() {
+            self.free_in_slots.push_back(slot);
+            return Err(format!("NvEncMapInputResource_rc={}", rc_m));
+        }
+        let Some(bs_ptr) = self.free_bs.pop() else {
+            unsafe { let _ = (self.api.unmap_in)(self.encoder, mapped); }
+            self.free_in_slots.push_back(slot);
+            return Err("nvenc_bs_pool_exhausted".to_string());
+        };
+        let mut pic = RawBuf::<3360>::zeroed();
+        pic.set_u32(0, NV_ENC_PIC_PARAMS_VER);
+        pic.set_u32(4, self.cfg.width);
+        pic.set_u32(8, self.cfg.height);
+        pic.set_u32(12, self.pitch);
+        pic.set_u32(16, if force_idr { NV_ENC_PIC_FLAG_FORCEIDR } else { 0 });
+        pic.set_u32(20, self.frame_idx);
+        pic.set_u64(24, self.frame_idx as u64);
+        pic.set_u64(40, mapped as u64);
+        pic.set_u64(48, bs_ptr as u64);
+        pic.set_u32(64, self.fmt);
+        pic.set_u32(68, NV_ENC_PIC_STRUCT_FRAME);
+        let mut used_qp = false;
+        if self.qp_delta_active {
+            if let Some(m) = qp_map {
+                let bs = self.cfg.codec.block_size();
+                let need = (((self.cfg.width + bs - 1) / bs) * ((self.cfg.height + bs - 1) / bs)) as usize;
+                if m.len() >= need && need > 0 {
+                    let qslot = &mut self.qp_ring[slot];
+                    qslot.clear();
+                    qslot.extend_from_slice(&m[..need]);
+                    pic.set_u64(1712, qslot.as_ptr() as u64);
+                    pic.set_u32(1720, need as u32);
+                    used_qp = true;
+                }
+            }
+        }
+        let fidx = self.frame_idx;
+        let rc_e = unsafe { (self.api.encode_pic)(self.encoder, pic.as_mut_ptr()) };
+        // CRITICAL: Always unmap immediately even on ERR_NEED_MORE_INPUT (17).
+        unsafe {
+            let _ = (self.api.unmap_in)(self.encoder, mapped);
+        }
+        self.slot_by_frame_idx.insert(fidx, slot);
+        self.pending_bs.push_back(bs_ptr);
+        self.frame_idx = self.frame_idx.wrapping_add(1);
+        self.stats.frames_submitted += 1;
+        if used_qp {
+            self.stats.qp_roi_frames += 1;
+        }
+        if force_idr {
+            self.stats.idr_forced_frames += 1;
+        }
+        match rc_e {
+            NV_ENC_SUCCESS => {
+                self.drain_one_pending()?;
+                Ok(())
+            }
+            NV_ENC_ERR_NEED_MORE_INPUT => Ok(()),
+            other => Err(format!("NvEncEncodePicture_rc={}", other)),
+        }
+    }
+
+    /// Zero-copy encodes a GPU-resident contiguous `P010LE`/`NV12` surface (`d_ptr`) via an
+    /// owned pre-registered CUDA ring slot (eliminates lookahead overwrite & tearing).
     pub fn encode_dev_p010(
         &mut self,
         d_ptr: u64,
@@ -716,89 +914,43 @@ impl NvEncDirectSession {
             if d_ptr == 0 {
                 return Err("encode_dev_p010_null_ptr".to_string());
             }
-            if self.free_bs.is_empty() {
-                self.drain_one_pending()?;
+            let slot = self.acquire_free_slot()?;
+            if let Err(e) = self.rt.memcpy_dtod(self.d_in_ring[slot], d_ptr, self.surface_bytes) {
+                self.free_in_slots.push_back(slot);
+                return Err(e);
             }
-            let reg = self.register_or_get(d_ptr)?;
-            let mut mr = RawBuf::<1544>::zeroed();
-            mr.set_u32(0, NV_ENC_MAP_INPUT_RESOURCE_VER);
-            mr.set_u64(16, reg as u64);
-            let rc_m = unsafe { (self.api.map_in)(self.encoder, mr.as_mut_ptr()) };
-            let mapped = mr.get_u64(24) as *mut c_void;
-            if rc_m != NV_ENC_SUCCESS || mapped.is_null() {
-                return Err(format!("NvEncMapInputResource_rc={}", rc_m));
+            if let Err(e) = self.rt.sync() {
+                self.free_in_slots.push_back(slot);
+                return Err(e);
             }
-            let bs_ptr = self.free_bs.pop().ok_or_else(|| "nvenc_bs_pool_exhausted".to_string())?;
-            let mut pic = RawBuf::<3360>::zeroed();
-            pic.set_u32(0, NV_ENC_PIC_PARAMS_VER);
-            pic.set_u32(4, self.cfg.width);
-            pic.set_u32(8, self.cfg.height);
-            pic.set_u32(12, self.pitch);
-            pic.set_u32(16, if force_idr { NV_ENC_PIC_FLAG_FORCEIDR } else { 0 });
-            pic.set_u32(20, self.frame_idx);
-            pic.set_u64(24, self.frame_idx as u64);
-            pic.set_u64(40, mapped as u64);
-            pic.set_u64(48, bs_ptr as u64);
-            pic.set_u32(64, self.fmt);
-            pic.set_u32(68, NV_ENC_PIC_STRUCT_FRAME);
-            let mut used_qp = false;
-            if self.qp_delta_active {
-                if let Some(m) = qp_map {
-                    let bs = self.cfg.codec.block_size();
-                    let need = (((self.cfg.width + bs - 1) / bs) * ((self.cfg.height + bs - 1) / bs)) as usize;
-                    if m.len() >= need && need > 0 {
-                        pic.set_u64(1712, m.as_ptr() as u64);
-                        pic.set_u32(1720, need as u32);
-                        used_qp = true;
-                    }
-                }
-            }
-            let rc_e = unsafe { (self.api.encode_pic)(self.encoder, pic.as_mut_ptr()) };
-            // CRITICAL: Always unmap immediately even on ERR_NEED_MORE_INPUT (17).
-            unsafe {
-                let _ = (self.api.unmap_in)(self.encoder, mapped);
-            }
-            self.pending_bs.push_back(bs_ptr);
-            self.frame_idx = self.frame_idx.wrapping_add(1);
-            self.stats.frames_submitted += 1;
-            if used_qp {
-                self.stats.qp_roi_frames += 1;
-            }
-            if force_idr {
-                self.stats.idr_forced_frames += 1;
-            }
-            match rc_e {
-                NV_ENC_SUCCESS => {
-                    self.drain_one_pending()?;
-                    Ok(())
-                }
-                NV_ENC_ERR_NEED_MORE_INPUT => Ok(()),
-                other => Err(format!("NvEncEncodePicture_rc={}", other)),
-            }
+            self.encode_ring_slot(slot, qp_map, force_idr)
         }
     }
 
-    /// Uploads a host `P010LE`/`NV12` frame to an internal staging CUDA surface and encodes it.
+    /// Uploads a host `P010LE`/`NV12` frame directly into a free CUDA ring slot and encodes it.
     pub fn encode_host_p010(
         &mut self,
         p010: &[u8],
         qp_map: Option<&[i8]>,
         force_idr: bool,
     ) -> Result<(), String> {
-        let need = (self.pitch as usize) * (self.cfg.height as usize) * 3 / 2;
-        if p010.len() < need {
-            return Err("encode_host_p010 buffer too small".to_string());
+        #[cfg(not(windows))]
+        {
+            let _ = (p010, qp_map, force_idr);
+            Err("direct_nvenc_windows_only".to_string())
         }
-        if self.d_stage == 0 || self.stage_bytes < need {
-            if self.d_stage != 0 {
-                self.unregister_dev_ptr(self.d_stage);
-                self.rt.free(self.d_stage);
+        #[cfg(windows)]
+        {
+            if p010.len() < self.surface_bytes {
+                return Err("encode_host_p010 buffer too small".to_string());
             }
-            self.d_stage = self.rt.alloc_u64(need)?;
-            self.stage_bytes = need;
+            let slot = self.acquire_free_slot()?;
+            if let Err(e) = self.rt.htod_slice(self.d_in_ring[slot], &p010[..self.surface_bytes]) {
+                self.free_in_slots.push_back(slot);
+                return Err(e);
+            }
+            self.encode_ring_slot(slot, qp_map, force_idr)
         }
-        self.rt.htod_slice(self.d_stage, &p010[..need])?;
-        self.encode_dev_p010(self.d_stage, qp_map, force_idr)
     }
 
     /// Flushes EOS, drains all pending lookahead/B-frames, patches IVF header, and closes cleanly.
@@ -828,6 +980,7 @@ impl NvEncDirectSession {
                 }
             }
             self.writer.flush().map_err(|e| format!("flush nvenc out: {}", e))?;
+            self.stats.hevc_au_pts = self.hevc_au_pts.clone();
             self.cleanup_handles();
         }
         Ok(self.stats.clone())
@@ -835,18 +988,17 @@ impl NvEncDirectSession {
 
     #[cfg(windows)]
     fn cleanup_handles(&mut self) {
-        let keys: Vec<u64> = self.registered.keys().copied().collect();
-        for k in keys {
-            if let Some(reg) = self.registered.remove(&k) {
-                unsafe {
-                    let _ = (self.api.unreg_res)(self.encoder, reg);
-                }
+        for reg in self.reg_in_ring.drain(..) {
+            unsafe {
+                let _ = (self.api.unreg_res)(self.encoder, reg);
             }
         }
-        if self.d_stage != 0 {
-            self.rt.free(self.d_stage);
-            self.d_stage = 0;
+        for d in self.d_in_ring.drain(..) {
+            self.rt.free(d);
         }
+        self.qp_ring.clear();
+        self.free_in_slots.clear();
+        self.slot_by_frame_idx.clear();
         for bs in self.bs_pool.drain(..) {
             unsafe {
                 let _ = (self.api.destroy_bs)(self.encoder, bs);
@@ -921,13 +1073,28 @@ mod tests {
             let bw = ((w + bs - 1) / bs) as usize;
             let bh = ((h + bs - 1) / bs) as usize;
             let qp_map = vec![-2i8; bw * bh];
-            for fi in 0..8u32 {
+            let mut host_frame = vec![0u8; bytes];
+            let y_len = (w as usize) * (h as usize) * 2;
+            for fi in 0..40u32 {
+                let y10 = (64u16 + ((fi as u16) * 18).min(850)) << 6;
+                let [lo, hi] = y10.to_le_bytes();
+                for p in host_frame[..y_len].chunks_exact_mut(2) {
+                    p[0] = lo;
+                    p[1] = hi;
+                }
+                rt.htod_slice(d_p010, &host_frame).expect("htod distinct frame");
                 enc.encode_dev_p010(d_p010, Some(&qp_map), fi == 0).expect("encode_dev_p010");
             }
-            // Drain EOS before unregistering CUDA device pointers (lookahead queue still references d_p010).
             let st = enc.finish().expect("finish nvenc");
-            assert_eq!(st.frames_submitted, 8);
+            assert_eq!(st.frames_submitted, 40);
             assert!(st.bytes_written > 128, "{}: tiny output {}", codec.name(), st.bytes_written);
+            if codec == NvEncCodec::Hevc {
+                assert_eq!(st.hevc_au_pts.len(), 40, "expected 40 HEVC AU PTS entries");
+                let mut sorted = st.hevc_au_pts.clone();
+                sorted.sort_unstable();
+                let expected: Vec<u64> = (0..40).collect();
+                assert_eq!(sorted, expected, "HEVC AU PTS set mismatch: {:?}", sorted);
+            }
             let data = std::fs::read(&out).expect("read out");
             if codec == NvEncCodec::Av1 {
                 assert_eq!(&data[0..4], b"DKIF");
@@ -936,8 +1103,8 @@ mod tests {
                 assert!(data.windows(4).any(|s| s == [0, 0, 0, 1]), "missing HEVC Annex-B start code");
             }
             println!(
-                "NVENC_DIRECT_OK|codec={}|qp_delta={}|qp_frames={}|pkts={}|bytes={}",
-                codec.name(), st.qp_delta_active, st.qp_roi_frames, st.packets_written, st.bytes_written
+                "NVENC_DIRECT_OK|codec={}|qp_delta={}|qp_frames={}|pkts={}|pts={}|bytes={}",
+                codec.name(), st.qp_delta_active, st.qp_roi_frames, st.packets_written, st.hevc_au_pts.len(), st.bytes_written
             );
         }
         rt.free(d_p010);

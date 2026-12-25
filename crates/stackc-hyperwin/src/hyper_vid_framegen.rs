@@ -438,9 +438,20 @@ pub fn hv_fg_stream_clip_to_yuv420p_1080p(
     if cfg.enable_pre_ofa_clarity && bridge.as_ref().map(|b| !b.matches_src(sw, sh)).unwrap_or(true) {
         *bridge = PreOfaCudaBridge::try_init(sw, sh);
     }
+    let src_fps_s = {
+        let mut s = format!("{:.6}", src_fps.max(1.0));
+        for &(sn, sd) in &[(24_000u32, 1001u32), (24, 1), (25, 1), (30_000, 1001), (30, 1), (50, 1), (60_000, 1001), (60, 1)] {
+            let sf = sn as f64 / sd as f64;
+            if ((src_fps - sf).abs() / sf) <= 0.0005 {
+                s = format!("{}/{}", sn, sd);
+                break;
+            }
+        }
+        s
+    };
     let mut dec_cmd = Command::new(ffmpeg);
-    dec_cmd.args(["-v", "error", "-threads", "0", "-i"]).arg(in_clip)
-        .args(["-an", "-f", "rawvideo", "-pix_fmt", "yuv420p", "pipe:1"])
+    dec_cmd.args(["-v", "error", "-threads", "0", "-copyts", "-start_at_zero", "-i"]).arg(in_clip)
+        .args(["-an", "-fps_mode", "cfr", "-r", &src_fps_s, "-f", "rawvideo", "-pix_fmt", "yuv420p", "pipe:1"])
         .stdout(Stdio::piped()).stderr(Stdio::null());
     hv_fg_no_window(&mut dec_cmd);
     let mut dec = dec_cmd.spawn().map_err(|e| format!("stream ofa decode spawn failed: {}", e))?;
