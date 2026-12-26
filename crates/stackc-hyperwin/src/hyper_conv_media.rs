@@ -538,6 +538,14 @@ pub fn probe_media(path: &Path) -> Result<MediaProbeInfo, String> {
 
 /// Runs automated quality/spec verification checks on an output `.flac` or `.mp4`.
 pub fn verify_converted_output(path: &Path) -> Result<ConversionVerifyReport, String> {
+    verify_converted_output_with_expected_fps(path, None)
+}
+
+/// Runs automated quality/spec verification checks with an optional expected output frame rate.
+pub fn verify_converted_output_with_expected_fps(
+    path: &Path,
+    expected_fps: Option<f64>,
+) -> Result<ConversionVerifyReport, String> {
     let probe = probe_media(path)?;
     let mut checks = Vec::new();
 
@@ -557,12 +565,29 @@ pub fn verify_converted_output(path: &Path) -> Result<ConversionVerifyReport, St
             detail: format!("{}x{}", v.width, v.height),
         });
         let fps = v.fps_f64();
-        let is_60 = (fps - 60.0).abs() < 0.05;
-        let is_24 = (fps - 24.0).abs() < 0.05 || (fps - 23.976).abs() < 0.05;
-        let fps_label = if is_24 { "Frame Rate 24fps Cinema" } else { "Frame Rate 60fps" };
+        let (fps_label, fps_ok) = if let Some(exp) = expected_fps {
+            let tol = (exp * 0.005).max(0.05);
+            let lbl = if (exp - 60.0).abs() < 0.05 {
+                "Frame Rate 60fps"
+            } else if (exp - 24.0).abs() < 0.05 || (exp - 23.976).abs() < 0.05 {
+                "Frame Rate 24fps Cinema"
+            } else {
+                "Frame Rate Native"
+            };
+            (lbl, (fps - exp).abs() <= tol)
+        } else {
+            let lbl = if (fps - 60.0).abs() < 0.05 {
+                "Frame Rate 60fps"
+            } else if (fps - 24.0).abs() < 0.05 || (fps - 23.976).abs() < 0.05 {
+                "Frame Rate 24fps Cinema"
+            } else {
+                "Frame Rate Native"
+            };
+            (lbl, (1.0..=240.0).contains(&fps))
+        };
         checks.push(VerifyCheck {
             label: fps_label.to_string(),
-            passed: is_60 || is_24,
+            passed: fps_ok,
             detail: format!("{:.3} fps ({}/{})", fps, v.fps_num, v.fps_den),
         });
         let is_hdr_pq = v.color_primaries == "bt2020" && v.color_transfer == "smpte2084";
@@ -776,5 +801,62 @@ mod tests {
         let t = discover_media_tools().expect("ffmpeg and ffprobe present");
         assert!(t.ffmpeg.is_file());
         assert!(t.ffprobe.is_file());
+    }
+
+    #[test]
+    fn effective_fps_ratio_prefers_avg_and_snaps_broadcast_rates() {
+        let mut vp = VideoStreamProbe {
+            fps_num: 1000,
+            fps_den: 1,
+            avg_fps_num: 30000,
+            avg_fps_den: 1001,
+            ..Default::default()
+        };
+        assert_eq!(vp.effective_fps_ratio(), (30_000, 1001));
+        assert!((vp.fps_f64() - 29.970).abs() < 0.005);
+
+        vp.fps_num = 24000;
+        vp.fps_den = 1001;
+        vp.avg_fps_num = 24000;
+        vp.avg_fps_den = 1001;
+        assert_eq!(vp.effective_fps_ratio(), (24_000, 1001));
+
+        vp.fps_num = 2500;
+        vp.fps_den = 100;
+        vp.avg_fps_num = 0;
+        vp.avg_fps_den = 0;
+        assert_eq!(vp.effective_fps_ratio(), (25, 1));
+    }
+
+    #[test]
+    fn verify_fps_check_accepts_native_and_rejects_mismatch() {
+        let tools = discover_media_tools().expect("ffmpeg");
+        let dir = env::temp_dir().join(format!("hc_media_fps_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let clip = dir.join("ntsc_2997.mp4");
+        let ok = Command::new(&tools.ffmpeg)
+            .args([
+                "-v", "error", "-y",
+                "-f", "lavfi", "-i", "color=c=black:s=64x64:r=30000/1001:d=0.2",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            ])
+            .arg(&clip)
+            .status()
+            .expect("synth");
+        assert!(ok.success());
+
+        let rep_nat = verify_converted_output_with_expected_fps(&clip, None).expect("verify standalone");
+        let fps_c = rep_nat.checks.iter().find(|c| c.label == "Frame Rate Native").expect("fps check");
+        assert!(fps_c.passed, "standalone native check failed: {:?}", fps_c);
+
+        let rep_ok = verify_converted_output_with_expected_fps(&clip, Some(30_000.0 / 1001.0)).expect("verify exact");
+        let fps_ok = rep_ok.checks.iter().find(|c| c.label == "Frame Rate Native").expect("fps exact check");
+        assert!(fps_ok.passed, "exact native check failed: {:?}", fps_ok);
+
+        let rep_bad = verify_converted_output_with_expected_fps(&clip, Some(60.0)).expect("verify mismatch");
+        let fps_bad = rep_bad.checks.iter().find(|c| c.label == "Frame Rate 60fps").expect("fps mismatch check");
+        assert!(!fps_bad.passed, "60fps check must reject 29.97fps clip");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

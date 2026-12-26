@@ -219,6 +219,31 @@ impl VideoFpsMode {
         }
     }
 
+    pub fn short_gui_label(self) -> &'static str {
+        match self {
+            Self::Smooth60AdaOfa => "FPS: 60HZ (OFA)",
+            Self::PuristNativeFps => "FPS: NATIVE (SRC)",
+            Self::Cinema24Shutter => "FPS: 24HZ CINEMA",
+            Self::Cinema60Blend => "FPS: 60HZ BLEND",
+        }
+    }
+
+    pub fn short_hud_tag(self) -> &'static str {
+        match self {
+            Self::Smooth60AdaOfa | Self::Cinema60Blend => "60HZ",
+            Self::PuristNativeFps => "NATIVE",
+            Self::Cinema24Shutter => "24HZ",
+        }
+    }
+
+    pub fn file_suffix_tag(self) -> &'static str {
+        match self {
+            Self::Smooth60AdaOfa | Self::Cinema60Blend => "60",
+            Self::PuristNativeFps => "_native",
+            Self::Cinema24Shutter => "24",
+        }
+    }
+
     pub fn hc_vid_cli_tag(self) -> &'static str {
         match self {
             Self::Smooth60AdaOfa => "60",
@@ -230,11 +255,31 @@ impl VideoFpsMode {
 
     pub fn next_hc_video_mode(self) -> Self {
         match self {
-            Self::Smooth60AdaOfa => Self::Cinema24Shutter,
+            Self::Smooth60AdaOfa => Self::PuristNativeFps,
+            Self::PuristNativeFps => Self::Cinema24Shutter,
             Self::Cinema24Shutter => Self::Cinema60Blend,
-            Self::Cinema60Blend => Self::PuristNativeFps,
-            Self::PuristNativeFps => Self::Smooth60AdaOfa,
+            Self::Cinema60Blend => Self::Smooth60AdaOfa,
         }
+    }
+}
+
+/// Returns `true` when two FPS rationals match within 0.1% relative tolerance.
+pub fn hc_fps_ratios_match(n1: u32, d1: u32, n2: u32, d2: u32) -> bool {
+    let f1 = n1 as f64 / d1.max(1) as f64;
+    let f2 = n2 as f64 / d2.max(1) as f64;
+    if f1 <= 0.0 || f2 <= 0.0 {
+        return false;
+    }
+    ((f1 - f2).abs() / f2.max(1e-6)) <= 0.001
+}
+
+/// Formats a rational FPS compactly for progress text (e.g. `60`, `30`, `29.97`, `23.98`).
+pub fn hc_fmt_fps_tag(fps_num: u32, fps_den: u32) -> String {
+    let f = fps_num as f64 / fps_den.max(1) as f64;
+    if (f - f.round()).abs() < 0.01 {
+        format!("{}", f.round() as u32)
+    } else {
+        format!("{:.2}", f)
     }
 }
 
@@ -825,6 +870,7 @@ struct EsrEmitCtx<'a> {
     total_clips: usize,
     total_est_out: u64,
     out_fps_num: u32,
+    out_fps_den: u32,
     res_tag: &'static str,
     t0: Instant,
     auditor: &'a Option<GpuArtifactAuditor>,
@@ -936,7 +982,7 @@ fn hc_esr_emit_frame(
             frac,
             &format!(
                 "Clip {}/{} | {}{} {} | {} frames ({:.1} fps | skip {:.0}%)",
-                ctx.clip_idx + 1, ctx.total_clips, ctx.res_tag, ctx.out_fps_num,
+                ctx.clip_idx + 1, ctx.total_clips, ctx.res_tag, hc_fmt_fps_tag(ctx.out_fps_num, ctx.out_fps_den),
                 if ctx.cascaded_vsr_used { "CASCADE-ESR+VSR" } else { "ESRGAN-V2+OFA" },
                 fi + 1, fps_now, skip_pct
             ),
@@ -1074,44 +1120,17 @@ pub(crate) fn hc_e1_process_esrgan_clip(
         &mut stage2_vsr, &mut vsr_conv, &cm_cuda, &mut s2_nv12, &mut ofa_flow, &mut ofa_10bit_frames,
     )?;
 
-    let mut lock_cur = lock_prev;
-    let mut faces_cur = faces_prev.clone();
-    let mut cur_loaded = false;
-    let (mut info_s2_cur, mut hist_cur, mut luma_cur) = (info_s2_prev, hist_prev, luma_prev);
-    let mut cur_rgb = match reader.next_frame() {
-        Some(f) => {
-            *frames_in += 1;
-            cur_loaded = true;
-            let (_, tr0) = classify_frame_transition_rgb(&prev_rgb, &f, sw, sh, reader.active_rect(), cfg.peak_nits as f32);
-            let is_cut0 = tr0 == FrameTransition::SceneCut;
-            lock_cur = eng.upscale_frame_4x(&f, sw, sh, is_cut0, &mut esr_cur)?;
-            if let Some(ref mut fr) = face_restorer {
-                let (fb, n) = fr.restore_faces_rgb24(&mut esr_cur, ew, eh, is_cut0);
-                faces_cur = fb;
-                faces_restored += n;
-            }
-            let (ic, hc, lc) = hc_esr_push_rgb_to_gpu(
-                &esr_cur, ew, eh, dw, dh, sharpen_str, use_esr_ofa, is_cut0,
-                &mut stage2_vsr, &mut vsr_conv, &cm_cuda, &mut s2_nv12, &mut ofa_flow, &mut ofa_10bit_frames,
-            )?;
-            info_s2_cur = ic; hist_cur = hc; luma_cur = lc;
-            f
-        }
-        None => {
-            esr_cur.clone_from(&esr_prev);
-            prev_rgb.clone()
-        }
-    };
-
-    let mut pll = FractionalCadencePll::new(src_fps_num, src_fps_den, out_fps_num, out_fps_den);
+    let native_exact = cfg.fps_mode == VideoFpsMode::PuristNativeFps
+        && hc_fps_ratios_match(src_fps_num, src_fps_den, out_fps_num, out_fps_den);
     let mut esr_luma8 = vec![128u8; 32 * 24];
     let emit_ctx = EsrEmitCtx {
         sw, sh, ew, eh, dw, dh, hdr_en, br_norm, peak_nits: cfg.peak_nits as f32,
-        cascaded_vsr_used, clip_idx, total_clips, total_est_out, out_fps_num,
+        cascaded_vsr_used, clip_idx, total_clips, total_est_out, out_fps_num, out_fps_den,
         res_tag: cfg.resolution.short_tag(), t0, auditor,
     };
 
-    if cfg.fps_mode == VideoFpsMode::PuristNativeFps {
+    if native_exact {
+        // Emit Frame 0 before loading/pushing Frame 1 so stage2/GPU temporal state stays strictly 1:1.
         hc_esr_emit_frame(
             &emit_ctx, &mut stage2_vsr, &mut vsr_conv, sink, opt_ctrl, &esr_prev, &esr_prev, 1.0,
             FrameTransition::SceneCut, &lock_prev, &info_s2_prev, &hist_prev, &luma_prev, &faces_prev,
@@ -1119,41 +1138,62 @@ pub(crate) fn hc_e1_process_esrgan_clip(
             reader.black_bar_frac(), ofa_flow, &mut hypertsr_frames, on_progress,
         )?;
         *frames_out += 1;
-        if cur_loaded {
-            let mut cur_opt = Some(cur_rgb);
-            while let Some(c_rgb) = cur_opt.take() {
-                let (_, tr) = classify_frame_transition_rgb(&prev_rgb, &c_rgb, sw, sh, reader.active_rect(), cfg.peak_nits as f32);
-                if tr == FrameTransition::StrobeFlash { strobe_flashes_guarded += 1; }
-                hc_esr_emit_frame(
-                    &emit_ctx, &mut stage2_vsr, &mut vsr_conv, sink, opt_ctrl, &esr_prev, &esr_cur, 1.0,
-                    tr, &lock_cur, &info_s2_cur, &hist_cur, &luma_cur, &faces_cur,
-                    &prev_rgb, &c_rgb, *frames_out as u32, l1_stats, &mut esr_luma8, eng.skip_ratio() * 100.0,
-                    reader.black_bar_frac(), ofa_flow, &mut hypertsr_frames, on_progress,
-                )?;
-                *frames_out += 1;
-                prev_rgb = c_rgb;
-                std::mem::swap(&mut esr_prev, &mut esr_cur);
-                std::mem::swap(&mut faces_prev, &mut faces_cur);
-                if let Some(next_f) = reader.next_frame() {
-                    *frames_in += 1;
-                    let (_, ntr) = classify_frame_transition_rgb(&prev_rgb, &next_f, sw, sh, reader.active_rect(), cfg.peak_nits as f32);
-                    let ncut = ntr == FrameTransition::SceneCut;
-                    lock_cur = eng.upscale_frame_4x(&next_f, sw, sh, ncut, &mut esr_cur)?;
-                    faces_cur = if let Some(ref mut fr) = face_restorer {
-                        let (fb, n) = fr.restore_faces_rgb24(&mut esr_cur, ew, eh, ncut);
-                        faces_restored += n;
-                        fb
-                    } else { Vec::new() };
-                    let (ic, hc, lc) = hc_esr_push_rgb_to_gpu(
-                        &esr_cur, ew, eh, dw, dh, sharpen_str, use_esr_ofa, ncut,
-                        &mut stage2_vsr, &mut vsr_conv, &cm_cuda, &mut s2_nv12, &mut ofa_flow, &mut ofa_10bit_frames,
-                    )?;
-                    info_s2_cur = ic; hist_cur = hc; luma_cur = lc;
-                    cur_opt = Some(next_f);
-                }
-            }
+        while let Some(next_f) = reader.next_frame() {
+            *frames_in += 1;
+            let (_, tr) = classify_frame_transition_rgb(&prev_rgb, &next_f, sw, sh, reader.active_rect(), cfg.peak_nits as f32);
+            if tr == FrameTransition::StrobeFlash { strobe_flashes_guarded += 1; }
+            let cut = tr == FrameTransition::SceneCut;
+            let lock_cur = eng.upscale_frame_4x(&next_f, sw, sh, cut, &mut esr_cur)?;
+            let faces_cur = if let Some(ref mut fr) = face_restorer {
+                let (fb, n) = fr.restore_faces_rgb24(&mut esr_cur, ew, eh, cut);
+                faces_restored += n;
+                fb
+            } else { Vec::new() };
+            let (info_s2_cur, hist_cur, luma_cur) = hc_esr_push_rgb_to_gpu(
+                &esr_cur, ew, eh, dw, dh, sharpen_str, use_esr_ofa, cut,
+                &mut stage2_vsr, &mut vsr_conv, &cm_cuda, &mut s2_nv12, &mut ofa_flow, &mut ofa_10bit_frames,
+            )?;
+            hc_esr_emit_frame(
+                &emit_ctx, &mut stage2_vsr, &mut vsr_conv, sink, opt_ctrl, &esr_prev, &esr_cur, 1.0,
+                tr, &lock_cur, &info_s2_cur, &hist_cur, &luma_cur, &faces_cur,
+                &prev_rgb, &next_f, *frames_out as u32, l1_stats, &mut esr_luma8, eng.skip_ratio() * 100.0,
+                reader.black_bar_frac(), ofa_flow, &mut hypertsr_frames, on_progress,
+            )?;
+            *frames_out += 1;
+            prev_rgb = next_f;
+            std::mem::swap(&mut esr_prev, &mut esr_cur);
         }
     } else {
+        let mut lock_cur = lock_prev;
+        let mut faces_cur = faces_prev.clone();
+        let mut cur_loaded = false;
+        let (mut info_s2_cur, mut hist_cur, mut luma_cur) = (info_s2_prev, hist_prev, luma_prev);
+        let mut cur_rgb = match reader.next_frame() {
+            Some(f) => {
+                *frames_in += 1;
+                cur_loaded = true;
+                let (_, tr0) = classify_frame_transition_rgb(&prev_rgb, &f, sw, sh, reader.active_rect(), cfg.peak_nits as f32);
+                let is_cut0 = tr0 == FrameTransition::SceneCut;
+                lock_cur = eng.upscale_frame_4x(&f, sw, sh, is_cut0, &mut esr_cur)?;
+                if let Some(ref mut fr) = face_restorer {
+                    let (fb, n) = fr.restore_faces_rgb24(&mut esr_cur, ew, eh, is_cut0);
+                    faces_cur = fb;
+                    faces_restored += n;
+                }
+                let (ic, hc, lc) = hc_esr_push_rgb_to_gpu(
+                    &esr_cur, ew, eh, dw, dh, sharpen_str, use_esr_ofa, is_cut0,
+                    &mut stage2_vsr, &mut vsr_conv, &cm_cuda, &mut s2_nv12, &mut ofa_flow, &mut ofa_10bit_frames,
+                )?;
+                info_s2_cur = ic; hist_cur = hc; luma_cur = lc;
+                f
+            }
+            None => {
+                esr_cur.clone_from(&esr_prev);
+                prev_rgb.clone()
+            }
+        };
+
+        let mut pll = FractionalCadencePll::new(src_fps_num, src_fps_den, out_fps_num, out_fps_den);
         loop {
             let (_, tr) = classify_frame_transition_rgb(&prev_rgb, &cur_rgb, sw, sh, reader.active_rect(), cfg.peak_nits as f32);
             let cut = tr == FrameTransition::SceneCut;
@@ -1345,30 +1385,10 @@ pub(crate) fn hc_e1_process_vsr_clip(
         } else { Vec::new() }
     } else { Vec::new() };
 
-    let mut info_cur = info_prev;
-    let mut faces_cur = faces_prev.clone();
-    let mut cur_loaded = false;
-    let mut cur_nv12 = match reader.next_frame() {
-        Some(f) => {
-            *frames_in += 1;
-            cur_loaded = true;
-            let (_, tr0) = classify_frame_transition_y(&prev_nv12[..y_sz], &f[..y_sz], sw, sh, reader.active_rect(), cfg.peak_nits as f32);
-            let cut0 = tr0 == FrameTransition::SceneCut;
-            info_cur = eng.upscale_nv12_frame_v2(&f, cut0)?;
-            faces_cur = if !info_cur.lock.skipped {
-                if let (Some(ref mut fr), Some(ref rc), Some(d_r10)) = (&mut face_restorer, &roi_cuda, eng.d_r10_cur_ptr()) {
-                    let (fb, n) = fr.restore_faces_in_r10_dev(&f, sw, sh, d_r10, dw, dh, rc, cut0);
-                    faces_restored += n;
-                    fb
-                } else { Vec::new() }
-            } else { Vec::new() };
-            f
-        }
-        None => prev_nv12.clone(),
-    };
-
-    let mut pll = FractionalCadencePll::new(vsr_fps_num, vsr_fps_den, out_fps_num, out_fps_den);
+    let native_exact = cfg.fps_mode == VideoFpsMode::PuristNativeFps
+        && hc_fps_ratios_match(vsr_fps_num, vsr_fps_den, out_fps_num, out_fps_den);
     let mut hypertsr_frames = 0u64;
+    let out_fps_tag = hc_fmt_fps_tag(out_fps_num, out_fps_den);
     let mut emit_vsr = |e: &mut RtxVsrFrameEngine, sink: &mut dyn VideoP010Sink,
                         ctrl: &mut SceneOptController, alpha: f32, trans: FrameTransition,
                         info: &VsrFrameInfo, faces: &[[f32; 4]], p_n: &[u8], c_n: &[u8],
@@ -1417,7 +1437,7 @@ pub(crate) fn hc_e1_process_vsr_clip(
                 frac,
                 &format!(
                     "Clip {}/{} | {}{} RTX-VSR-10B{} | {} frames ({:.1} fps | skip {:.0}%)",
-                    clip_idx + 1, total_clips, cfg.resolution.short_tag(), out_fps_num,
+                    clip_idx + 1, total_clips, cfg.resolution.short_tag(), out_fps_tag,
                     if sink.is_direct_nvenc() { "+ZC-NVENC" } else { "" },
                     fi + 1, fps_now, e.skip_ratio() * 100.0
                 ),
@@ -1426,35 +1446,52 @@ pub(crate) fn hc_e1_process_vsr_clip(
         Ok(())
     };
 
-    if cfg.fps_mode == VideoFpsMode::PuristNativeFps {
+    if native_exact {
+        // Emit Frame 0 before loading/upscaling Frame 1 so VSR's internal R10 slot stays 1:1.
         emit_vsr(&mut eng, sink, opt_ctrl, 1.0, FrameTransition::SceneCut, &info_prev, &faces_prev, &prev_nv12, &prev_nv12, *frames_out as u32, l1_stats, reader.black_bar_frac())?;
         *frames_out += 1;
-        if cur_loaded {
-            let mut cur_opt = Some(cur_nv12);
-            while let Some(c_n) = cur_opt.take() {
-                let (_, tr) = classify_frame_transition_y(&prev_nv12[..y_sz], &c_n[..y_sz], sw, sh, reader.active_rect(), cfg.peak_nits as f32);
-                if tr == FrameTransition::StrobeFlash { strobe_flashes_guarded += 1; }
-                emit_vsr(&mut eng, sink, opt_ctrl, 1.0, tr, &info_cur, &faces_cur, &prev_nv12, &c_n, *frames_out as u32, l1_stats, reader.black_bar_frac())?;
-                *frames_out += 1;
-                prev_nv12 = c_n;
-                std::mem::swap(&mut faces_prev, &mut faces_cur);
-                if let Some(next_f) = reader.next_frame() {
-                    *frames_in += 1;
-                    let (_, ntr) = classify_frame_transition_y(&prev_nv12[..y_sz], &next_f[..y_sz], sw, sh, reader.active_rect(), cfg.peak_nits as f32);
-                    let ncut = ntr == FrameTransition::SceneCut;
-                    info_cur = eng.upscale_nv12_frame_v2(&next_f, ncut)?;
-                    faces_cur = if !info_cur.lock.skipped {
-                        if let (Some(ref mut fr), Some(ref rc), Some(d_r10)) = (&mut face_restorer, &roi_cuda, eng.d_r10_cur_ptr()) {
-                            let (fb, n) = fr.restore_faces_in_r10_dev(&next_f, sw, sh, d_r10, dw, dh, rc, ncut);
-                            faces_restored += n;
-                            fb
-                        } else { Vec::new() }
-                    } else { faces_prev.clone() };
-                    cur_opt = Some(next_f);
-                }
-            }
+        while let Some(next_f) = reader.next_frame() {
+            *frames_in += 1;
+            let (_, tr) = classify_frame_transition_y(&prev_nv12[..y_sz], &next_f[..y_sz], sw, sh, reader.active_rect(), cfg.peak_nits as f32);
+            if tr == FrameTransition::StrobeFlash { strobe_flashes_guarded += 1; }
+            let cut = tr == FrameTransition::SceneCut;
+            let info_cur = eng.upscale_nv12_frame_v2(&next_f, cut)?;
+            let faces_cur = if !info_cur.lock.skipped {
+                if let (Some(ref mut fr), Some(ref rc), Some(d_r10)) = (&mut face_restorer, &roi_cuda, eng.d_r10_cur_ptr()) {
+                    let (fb, n) = fr.restore_faces_in_r10_dev(&next_f, sw, sh, d_r10, dw, dh, rc, cut);
+                    faces_restored += n;
+                    fb
+                } else { Vec::new() }
+            } else { faces_prev.clone() };
+            emit_vsr(&mut eng, sink, opt_ctrl, 1.0, tr, &info_cur, &faces_cur, &prev_nv12, &next_f, *frames_out as u32, l1_stats, reader.black_bar_frac())?;
+            *frames_out += 1;
+            prev_nv12 = next_f;
+            faces_prev = faces_cur;
         }
     } else {
+        let mut info_cur = info_prev;
+        let mut faces_cur = faces_prev.clone();
+        let mut cur_loaded = false;
+        let mut cur_nv12 = match reader.next_frame() {
+            Some(f) => {
+                *frames_in += 1;
+                cur_loaded = true;
+                let (_, tr0) = classify_frame_transition_y(&prev_nv12[..y_sz], &f[..y_sz], sw, sh, reader.active_rect(), cfg.peak_nits as f32);
+                let cut0 = tr0 == FrameTransition::SceneCut;
+                info_cur = eng.upscale_nv12_frame_v2(&f, cut0)?;
+                faces_cur = if !info_cur.lock.skipped {
+                    if let (Some(ref mut fr), Some(ref rc), Some(d_r10)) = (&mut face_restorer, &roi_cuda, eng.d_r10_cur_ptr()) {
+                        let (fb, n) = fr.restore_faces_in_r10_dev(&f, sw, sh, d_r10, dw, dh, rc, cut0);
+                        faces_restored += n;
+                        fb
+                    } else { Vec::new() }
+                } else { Vec::new() };
+                f
+            }
+            None => prev_nv12.clone(),
+        };
+
+        let mut pll = FractionalCadencePll::new(vsr_fps_num, vsr_fps_den, out_fps_num, out_fps_den);
         loop {
             let (_, tr) = classify_frame_transition_y(&prev_nv12[..y_sz], &cur_nv12[..y_sz], sw, sh, reader.active_rect(), cfg.peak_nits as f32);
             let cut = tr == FrameTransition::SceneCut;

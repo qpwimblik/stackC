@@ -295,8 +295,14 @@ impl HyperConvGuiState {
                 true
             }
             HyperConvAction::ApplyYouTube4k60HdrPreset => {
+                let was_native = self.video_cfg.fps_mode == VideoFpsMode::PuristNativeFps;
                 self.video_cfg.apply_youtube_4k60_hdr10_preset();
-                self.status_line = "Preset applied: YouTube 4K60 HDR10 (BT.2020 PQ + MDCV/CLLI + 1s Closed GOP + AAC-LC 48k 384k).".to_string();
+                if was_native {
+                    self.video_cfg.fps_mode = VideoFpsMode::PuristNativeFps;
+                    self.status_line = "Preset applied: YouTube 4K HDR10 (BT.2020 PQ + MDCV/CLLI + AAC-LC 48k 384k | Native FPS kept).".to_string();
+                } else {
+                    self.status_line = "Preset applied: YouTube 4K60 HDR10 (BT.2020 PQ + MDCV/CLLI + 1s Closed GOP + AAC-LC 48k 384k).".to_string();
+                }
                 true
             }
             HyperConvAction::CycleHdrMode => {
@@ -317,6 +323,12 @@ impl HyperConvGuiState {
             }
             HyperConvAction::CycleFpsMode => {
                 self.video_cfg.fps_mode = self.video_cfg.fps_mode.next_hc_video_mode();
+                self.status_line = match self.video_cfg.fps_mode {
+                    VideoFpsMode::Smooth60AdaOfa => "FPS: 60HZ (OFA) — smooth 60fps optical-flow motion interpolation.".to_string(),
+                    VideoFpsMode::PuristNativeFps => "FPS: NATIVE — preserves exact source frame rate (23.976/24/25/29.97/30/50/60fps), zero interpolation.".to_string(),
+                    VideoFpsMode::Cinema24Shutter => "FPS: 24HZ CINEMA — 24fps film cadence with 180-degree shutter blend.".to_string(),
+                    VideoFpsMode::Cinema60Blend => "FPS: 60HZ BLEND — smooth 60fps temporal blend without optical flow.".to_string(),
+                };
                 true
             }
             HyperConvAction::CycleEncoderMode => {
@@ -566,7 +578,7 @@ impl HyperConvGuiState {
             24,
             39,
             1,
-            "24/96 FLAC + 4K60 HEVC (DOVI / HDR10 / STANDARD SDR) + 24MP PNG",
+            "24/96 FLAC + 4K/1080P HEVC/AV1 (60HZ / NATIVE FPS) + 24MP PNG",
             [155, 175, 202, 255],
             true,
             true,
@@ -595,7 +607,7 @@ impl HyperConvGuiState {
         );
         self.push_btn(
             rgba, 202, 76, 384, 114,
-            "2. VIDEO 4K60", [120, 235, 165, 255],
+            "2. VIDEO 4K/1080P", [120, 235, 165, 255],
             self.tab == HyperConvTab::Video4k60,
             HyperConvAction::SelectTab(HyperConvTab::Video4k60),
         );
@@ -748,7 +760,7 @@ impl HyperConvGuiState {
             38,
             144,
             1,
-            "MULTI-INPUT VIDEO QUEUE (BATCH OR MERGE TO 4K60 HEVC MP4)",
+            "MULTI-INPUT VIDEO QUEUE (BATCH OR MERGE TO 60HZ / NATIVE FPS MP4)",
             [120, 235, 165, 255],
             true,
             true,
@@ -801,7 +813,7 @@ impl HyperConvGuiState {
             218,
             1118,
             250,
-            "PRESET: YOUTUBE 4K60 HDR10 (1-CLICK)",
+            "PRESET: YOUTUBE 4K HDR10 (1-CLICK)",
             [255, 95, 95, 255],
             yt_active,
             HyperConvAction::ApplyYouTube4k60HdrPreset,
@@ -828,20 +840,30 @@ impl HyperConvGuiState {
         };
         self.push_btn(rgba, 942, 296, 1118, 328, sr_lbl, sr_col, sr_active, HyperConvAction::CycleSrMode);
         let res_tag = self.video_cfg.resolution.short_tag();
-        let res_btn = format!("OUT: {}60", res_tag);
+        let fps_hud = self.video_cfg.fps_mode.short_hud_tag();
+        let res_btn = format!("OUT: {} {}", res_tag, fps_hud);
         self.push_btn(rgba, 758, 334, 934, 366, &res_btn, [120, 235, 165, 255], self.video_cfg.resolution == VideoResolutionMode::Res1080p, HyperConvAction::ToggleVideoResolution);
-        let fps = format!("FPS: {}", self.video_cfg.fps_mode.label());
-        self.push_btn(rgba, 942, 334, 1118, 366, &fps, [90, 195, 245, 255], false, HyperConvAction::CycleFpsMode);
+        let fps_lbl = self.video_cfg.fps_mode.short_gui_label();
+        let (fps_col, fps_active) = match self.video_cfg.fps_mode {
+            VideoFpsMode::PuristNativeFps => ([110, 235, 165, 255], true),
+            VideoFpsMode::Cinema24Shutter => ([245, 195, 105, 255], true),
+            VideoFpsMode::Smooth60AdaOfa | VideoFpsMode::Cinema60Blend => ([90, 195, 245, 255], false),
+        };
+        self.push_btn(rgba, 942, 334, 1118, 366, fps_lbl, fps_col, fps_active, HyperConvAction::CycleFpsMode);
         let enc = match self.video_cfg.encoder_mode {
             crate::hyper_conv_video::VideoEncoderMode::AdaNvencHevc10 => "ENC: NVENC HEVC",
             crate::hyper_conv_video::VideoEncoderMode::AdaNvencAv1_10 => "ENC: NVENC AV1 10B",
             crate::hyper_conv_video::VideoEncoderMode::ArchivalX26510 => "ENC: X265 CPU",
         };
         self.push_btn(rgba, 758, 372, 934, 404, enc, [175, 155, 245, 255], false, HyperConvAction::CycleEncoderMode);
-        let (ofa_lbl, ofa_col, ofa_on) = match (self.video_cfg.stream_ada_ofa, self.video_cfg.force_ada_ofa) {
-            (true, false) => ("OFA: AUTO >=720P", [120, 235, 165, 255], true),
-            (true, true) => ("OFA: FORCE ALL", [245, 185, 85, 255], true),
-            _ => ("OFA: OFF", [125, 145, 170, 255], false),
+        let (ofa_lbl, ofa_col, ofa_on) = if self.video_cfg.fps_mode == VideoFpsMode::PuristNativeFps {
+            ("OFA: BYPASSED (NAT)", [125, 145, 170, 255], false)
+        } else {
+            match (self.video_cfg.stream_ada_ofa, self.video_cfg.force_ada_ofa) {
+                (true, false) => ("OFA: AUTO >=720P", [120, 235, 165, 255], true),
+                (true, true) => ("OFA: FORCE ALL", [245, 185, 85, 255], true),
+                _ => ("OFA: OFF", [125, 145, 170, 255], false),
+            }
         };
         self.push_btn(rgba, 942, 372, 1118, 404, ofa_lbl, ofa_col, ofa_on, HyperConvAction::CycleOfaMode);
         let ap = format!("MP4: {}", self.video_cfg.audio_profile.label());
@@ -852,14 +874,14 @@ impl HyperConvGuiState {
         self.push_btn(rgba, 942, 446, 1118, 478, self.video_cfg.presr_mode.label(), [120, 215, 245, 255], ps_on, HyperConvAction::CyclePreSrMode);
 
         let cta = if self.busy {
-            format!("ENCODING {}60...", res_tag)
+            format!("ENCODING {} {}...", res_tag, fps_hud)
         } else {
             match self.video_cfg.hdr_mode {
-                crate::hyper_conv_video::VideoHdrMode::DolbyVision81Hdr10 => format!("CONVERT TO {}60 DOVI MP4", res_tag),
-                crate::hyper_conv_video::VideoHdrMode::YouTubeHdr10 => format!("CONVERT TO {}60 YOUTUBE HDR10 MP4", res_tag),
-                crate::hyper_conv_video::VideoHdrMode::SamsungHdr10 => format!("CONVERT TO {}60 HDR10 MP4", res_tag),
-                crate::hyper_conv_video::VideoHdrMode::SdrRec709HighQ => format!("CONVERT TO {}60 SDR 10-BIT MP4", res_tag),
-                crate::hyper_conv_video::VideoHdrMode::StandardSdr8Bit => format!("CONVERT TO {}60 SDR 8-BIT MP4", res_tag),
+                crate::hyper_conv_video::VideoHdrMode::DolbyVision81Hdr10 => format!("CONVERT TO {} {} DOVI MP4", res_tag, fps_hud),
+                crate::hyper_conv_video::VideoHdrMode::YouTubeHdr10 => format!("CONVERT TO {} {} YOUTUBE HDR10 MP4", res_tag, fps_hud),
+                crate::hyper_conv_video::VideoHdrMode::SamsungHdr10 => format!("CONVERT TO {} {} HDR10 MP4", res_tag, fps_hud),
+                crate::hyper_conv_video::VideoHdrMode::SdrRec709HighQ => format!("CONVERT TO {} {} SDR 10-BIT MP4", res_tag, fps_hud),
+                crate::hyper_conv_video::VideoHdrMode::StandardSdr8Bit => format!("CONVERT TO {} {} SDR 8-BIT MP4", res_tag, fps_hud),
             }
         };
         self.push_btn(
@@ -1140,6 +1162,8 @@ mod tests {
         st.draw_hc_canvas_rgba(&mut buf);
         assert_eq!(st.route_hc_click(1020, 312), HyperConvAction::CycleSrMode);
         assert!(st.apply_ui_only_action(&HyperConvAction::CycleSrMode));
+        assert_eq!(st.video_cfg.sr_mode, crate::hyper_conv_video::VideoSrMode::CascadedUltra);
+        assert!(st.apply_ui_only_action(&HyperConvAction::CycleSrMode));
         assert_eq!(st.video_cfg.sr_mode, crate::hyper_conv_video::VideoSrMode::RtxVsrGpu);
         assert!(st.apply_ui_only_action(&HyperConvAction::CycleSrMode));
         assert_eq!(st.video_cfg.sr_mode, crate::hyper_conv_video::VideoSrMode::RealEsrganGpu);
@@ -1147,6 +1171,18 @@ mod tests {
         assert_eq!(st.video_cfg.sr_mode, crate::hyper_conv_video::VideoSrMode::AnalyticCuda);
         assert!(st.apply_ui_only_action(&HyperConvAction::CycleSrMode));
         assert_eq!(st.video_cfg.sr_mode, crate::hyper_conv_video::VideoSrMode::AutoSmart);
+        assert_eq!(st.route_hc_click(1020, 350), HyperConvAction::CycleFpsMode);
+        assert!(st.apply_ui_only_action(&HyperConvAction::CycleFpsMode));
+        assert_eq!(st.video_cfg.fps_mode, VideoFpsMode::PuristNativeFps);
+        assert!(st.apply_ui_only_action(&HyperConvAction::ApplyYouTube4k60HdrPreset));
+        assert_eq!(st.video_cfg.fps_mode, VideoFpsMode::PuristNativeFps, "YouTube preset must keep Native FPS once selected");
+        assert!(st.apply_ui_only_action(&HyperConvAction::CycleFpsMode));
+        assert_eq!(st.video_cfg.fps_mode, VideoFpsMode::Cinema24Shutter);
+        assert!(st.apply_ui_only_action(&HyperConvAction::CycleFpsMode));
+        assert_eq!(st.video_cfg.fps_mode, VideoFpsMode::Cinema60Blend);
+        assert!(st.apply_ui_only_action(&HyperConvAction::CycleFpsMode));
+        assert_eq!(st.video_cfg.fps_mode, VideoFpsMode::Smooth60AdaOfa);
+
         assert_eq!(st.route_hc_click(1020, 388), HyperConvAction::CycleOfaMode);
         assert!(st.apply_ui_only_action(&HyperConvAction::CycleOfaMode));
         assert!(st.video_cfg.stream_ada_ofa && st.video_cfg.force_ada_ofa);

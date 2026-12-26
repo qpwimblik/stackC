@@ -499,7 +499,7 @@ impl NvEncDirectSession {
 
             let fps_num = cfg.fps_num.max(1);
             let fps_den = cfg.fps_den.max(1);
-            let gop = ((fps_num as f64 / fps_den as f64).round() as u32).clamp(24, 120);
+            let gop = ((fps_num as f64 / fps_den as f64).round() as u32).clamp(12, 120);
             let fmt = if cfg.is_10bit {
                 NV_ENC_BUFFER_FORMAT_YUV420_10BIT
             } else {

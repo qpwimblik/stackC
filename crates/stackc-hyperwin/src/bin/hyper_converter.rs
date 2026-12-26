@@ -60,9 +60,10 @@ fn parse_hdr_mode(s: &str) -> VideoHdrMode {
 
 fn parse_fps_mode(s: &str) -> VideoFpsMode {
     match s.to_ascii_lowercase().as_str() {
-        "24" | "24p" | "cinema24" => VideoFpsMode::Cinema24Shutter,
-        "native" | "purist" => VideoFpsMode::PuristNativeFps,
+        "native" | "purist" | "source" | "src" | "orig" | "original" => VideoFpsMode::PuristNativeFps,
+        "24" | "24p" | "24hz" | "cinema24" => VideoFpsMode::Cinema24Shutter,
         "blend" | "blend60" => VideoFpsMode::Cinema60Blend,
+        "60" | "60hz" | "60fps" | "smooth" | "ofa" => VideoFpsMode::Smooth60AdaOfa,
         _ => VideoFpsMode::Smooth60AdaOfa,
     }
 }
@@ -205,14 +206,34 @@ fn hc_inspect_any(path: &Path) -> Result<ConversionVerifyReport, String> {
     }
 }
 
-fn default_mp4_out(inp: &Path, out_dir: Option<&Path>, merged: bool, mode: VideoHdrMode) -> PathBuf {
+fn default_mp4_out_for_cfg(
+    inp: &Path,
+    out_dir: Option<&Path>,
+    merged: bool,
+    cfg: &VideoConvertConfig,
+) -> PathBuf {
     let stem = inp.file_stem().and_then(|s| s.to_str()).unwrap_or("output");
     let base = out_dir
         .map(Path::to_path_buf)
         .or_else(|| inp.parent().map(Path::to_path_buf))
         .unwrap_or_else(|| PathBuf::from("."));
-    let prefix = if merged { "_merged_4k60_" } else { "_4k60_" };
-    base.join(format!("{}{}{}.mp4", stem, prefix, mode.hc_vid_cli_tag()))
+    let prefix = if merged { "_merged_" } else { "_" };
+    base.join(format!(
+        "{}{}{}{}_{}.mp4",
+        stem,
+        prefix,
+        cfg.resolution.cli_tag(),
+        cfg.fps_mode.file_suffix_tag(),
+        cfg.hdr_mode.hc_vid_cli_tag()
+    ))
+}
+
+fn default_mp4_out(inp: &Path, out_dir: Option<&Path>, merged: bool, mode: VideoHdrMode) -> PathBuf {
+    let cfg = VideoConvertConfig {
+        hdr_mode: mode,
+        ..Default::default()
+    };
+    default_mp4_out_for_cfg(inp, out_dir, merged, &cfg)
 }
 
 fn run_self_test(on_log: &mut dyn FnMut(&str)) -> Result<ConversionVerifyReport, String> {
@@ -631,6 +652,40 @@ fn run_self_test_sr_and_lowres(
             ));
         }
     }
+
+    // Native 29.97 fps (30000/1001) -> 4K Native HDR10 exact cadence & frame-count check
+    let clip_ntsc = dir.join("clip_360p_2997.mp4");
+    let out_ntsc = dir.join("clip_360p_4k_native_hdr10.mp4");
+    on_log("[self-test] Running 29.97fps (30000/1001) -> 4K Native HDR10 cadence check...");
+    let ok_ntsc = Command::new(&tools.ffmpeg)
+        .args([
+            "-v", "error", "-y",
+            "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30000/1001:duration=0.5",
+            "-f", "lavfi", "-i", "sine=frequency=523:sample_rate=48000:duration=0.5",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k", "-shortest",
+        ])
+        .arg(&clip_ntsc)
+        .status()
+        .map_err(|e| format!("synth clip_ntsc: {}", e))?;
+    if !ok_ntsc.success() {
+        return Err("Failed to synthesize 29.97fps test clip".to_string());
+    }
+    let mut nat_cfg = VideoConvertConfig::youtube_4k60_hdr10_preset();
+    nat_cfg.fps_mode = VideoFpsMode::PuristNativeFps;
+    let nat_rep = convert_videos_to_4k60_mp4(&[clip_ntsc], None, &out_ntsc, &nat_cfg, &mut |_, _| {})?;
+    on_log(&format!(
+        "[self-test] Native 29.97fps HDR10: {} | frames={}->{} | out_fps={:.3} | size={} KB",
+        nat_rep.verify.summary, nat_rep.frames_in, nat_rep.frames_out, nat_rep.out_fps, nat_rep.output_bytes / 1024
+    ));
+    if !nat_rep.verify.all_passed
+        || (nat_rep.out_fps - 29.970).abs() >= 0.05
+        || nat_rep.frames_out != nat_rep.frames_in
+    {
+        return Err(format!(
+            "Native 29.97fps HDR10 check failed: passed={} fps={:.3} frames={}->{} | {}",
+            nat_rep.verify.all_passed, nat_rep.out_fps, nat_rep.frames_in, nat_rep.frames_out, nat_rep.verify.summary
+        ));
+    }
     Ok(())
 }
 
@@ -781,6 +836,7 @@ fn hc_cli_run_video(args: &[String]) -> ExitCode {
             "--hdr" | "--color" if i + 1 < args.len() => { cfg.hdr_mode = parse_hdr_mode(&args[i + 1]); i += 2; }
             "--res" if i + 1 < args.len() => { cfg.resolution = parse_res_mode(&args[i + 1]); i += 2; }
             "--fps" if i + 1 < args.len() => { cfg.fps_mode = parse_fps_mode(&args[i + 1]); i += 2; }
+            "--native-fps" => { cfg.fps_mode = VideoFpsMode::PuristNativeFps; i += 1; }
             "--enc" if i + 1 < args.len() => { cfg.encoder_mode = parse_enc_mode(&args[i + 1]); i += 2; }
             "--nits" if i + 1 < args.len() => { cfg.peak_nits = args[i + 1].parse::<u32>().unwrap_or(1000).clamp(203, 4000); i += 2; }
             "--cq" if i + 1 < args.len() => { cfg.cq = args[i + 1].parse::<u8>().unwrap_or(18).clamp(10, 35); i += 2; }
@@ -804,10 +860,10 @@ fn hc_cli_run_video(args: &[String]) -> ExitCode {
         }
     }
     if inputs.is_empty() {
-        eprintln!("Usage: hyper_converter video <in1> [in2...] [-o out.mp4] [--merge] [--preset youtube4k60hdr|vlc4k60] [--enc nvenc|av1|x265] [--sr auto|cascade|vsr|esrgan|cuda] [--face-restore auto|on|off] [--presr auto|on|off] [--res 1080p|4k] [--fps 60|24|native] [--color dovi81|youtube|hdr10|sdr10|sdr8] [--audio-profile flac2496+eac3|flac2496+ac3|flac2496|alac2496+eac3|aac48k]");
+        eprintln!("Usage: hyper_converter video <in1> [in2...] [-o out.mp4] [--merge] [--preset youtube4k60hdr|vlc4k60] [--enc nvenc|av1|x265] [--sr auto|cascade|vsr|esrgan|cuda] [--face-restore auto|on|off] [--presr auto|on|off] [--res 1080p|4k] [--fps 60|native|24|blend] [--native-fps] [--color dovi81|youtube|hdr10|sdr10|sdr8] [--audio-profile flac2496+eac3|flac2496+ac3|flac2496|alac2496+eac3|aac48k]");
         return ExitCode::from(2);
     }
-    let dst = out.unwrap_or_else(|| default_mp4_out(&inputs[0], None, inputs.len() > 1, cfg.hdr_mode));
+    let dst = out.unwrap_or_else(|| default_mp4_out_for_cfg(&inputs[0], None, inputs.len() > 1, &cfg));
     match convert_videos_to_4k60_mp4(&inputs, ext_audio.as_deref(), &dst, &cfg, &mut |p, m| {
         eprintln!("[{:3.0}%] {}", p * 100.0, m);
     }) {
@@ -1160,7 +1216,7 @@ mod win32_gui {
         thread::spawn(move || {
             let merge = cfg.job_mode == VideoJobMode::MergeMultiInputs && queue.len() > 1;
             if merge || queue.len() == 1 {
-                let dst = default_mp4_out(&queue[0], Some(&out_dir), merge, cfg.hdr_mode);
+                let dst = default_mp4_out_for_cfg(&queue[0], Some(&out_dir), merge, &cfg);
                 match convert_videos_to_4k60_mp4(&queue, ext.as_deref(), &dst, &cfg, &mut |p, msg| {
                     let _ = tx.send(WorkerMsg::Progress(p, msg.to_string()));
                 }) {
@@ -1176,7 +1232,7 @@ mod win32_gui {
                 let mut last_out = None;
                 let mut last_ver = None;
                 for (i, inp) in queue.iter().enumerate() {
-                    let dst = default_mp4_out(inp, Some(&out_dir), false, cfg.hdr_mode);
+                    let dst = default_mp4_out_for_cfg(inp, Some(&out_dir), false, &cfg);
                     match convert_videos_to_4k60_mp4(&[inp.clone()], ext.as_deref(), &dst, &cfg, &mut |p, msg| {
                         let frac = (i as f32 + p) / queue.len() as f32;
                         let _ = tx.send(WorkerMsg::Progress(frac, msg.to_string()));
@@ -1723,5 +1779,34 @@ mod tests {
         assert!(default_mp4_out(inp, None, false, VideoHdrMode::StandardSdr8Bit)
             .to_string_lossy()
             .ends_with("sample_4k60_sdr8.mp4"));
+
+        assert_eq!(parse_fps_mode("60"), VideoFpsMode::Smooth60AdaOfa);
+        assert_eq!(parse_fps_mode("60hz"), VideoFpsMode::Smooth60AdaOfa);
+        assert_eq!(parse_fps_mode("native"), VideoFpsMode::PuristNativeFps);
+        assert_eq!(parse_fps_mode("source"), VideoFpsMode::PuristNativeFps);
+        assert_eq!(parse_fps_mode("src"), VideoFpsMode::PuristNativeFps);
+        assert_eq!(parse_fps_mode("orig"), VideoFpsMode::PuristNativeFps);
+        assert_eq!(parse_fps_mode("24hz"), VideoFpsMode::Cinema24Shutter);
+        assert_eq!(parse_fps_mode("blend60"), VideoFpsMode::Cinema60Blend);
+
+        let mut nat_4k = VideoConvertConfig::default();
+        nat_4k.fps_mode = VideoFpsMode::PuristNativeFps;
+        assert!(default_mp4_out_for_cfg(inp, None, false, &nat_4k)
+            .to_string_lossy()
+            .ends_with("sample_4k_native_dovi81.mp4"));
+
+        let mut nat_1080 = VideoConvertConfig::youtube_4k60_hdr10_preset();
+        nat_1080.resolution = VideoResolutionMode::Res1080p;
+        nat_1080.fps_mode = VideoFpsMode::PuristNativeFps;
+        assert!(default_mp4_out_for_cfg(inp, None, false, &nat_1080)
+            .to_string_lossy()
+            .ends_with("sample_1080p_native_yt_hdr10.mp4"));
+
+        let mut c24 = VideoConvertConfig::default();
+        c24.hdr_mode = VideoHdrMode::SamsungHdr10;
+        c24.fps_mode = VideoFpsMode::Cinema24Shutter;
+        assert!(default_mp4_out_for_cfg(inp, None, true, &c24)
+            .to_string_lossy()
+            .ends_with("sample_merged_4k24_hdr10.mp4"));
     }
 }

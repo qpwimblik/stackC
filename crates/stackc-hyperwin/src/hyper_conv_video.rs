@@ -24,7 +24,7 @@ use crate::hyper_conv_dovi::{
     PqL1Stats,
 };
 use crate::hyper_conv_media::{
-    discover_media_tools, probe_media, verify_converted_output,
+    discover_media_tools, probe_media, verify_converted_output_with_expected_fps,
 };
 use crate::hyper_conv_nvenc_direct::{NvEncCodec, NvEncDirectConfig, NvEncDirectSession};
 use crate::hyper_conv_nvenc_roi::{hc_e4_build_hevc_roi_summary, hc_e4_build_qp_delta_map_with_faces};
@@ -584,7 +584,7 @@ fn spawn_hevc_encoder(
     let aq_s = aq_strength.clamp(1, 15).to_string();
     let chroma_qp_s = if hdr_en { "-3" } else { "-2" };
     let fps_s = format!("{}/{}", fps_num, fps_den.max(1));
-    let gop = ((fps_num as f64 / fps_den.max(1) as f64).round() as u32).clamp(24, 120);
+    let gop = ((fps_num as f64 / fps_den.max(1) as f64).round() as u32).clamp(12, 120);
     let gop_s = gop.to_string();
     let (dw, dh) = cfg.resolution.dims();
     let mut cmd = Command::new(ffmpeg);
@@ -989,7 +989,7 @@ fn hc_e1_process_streaming_ofa_clip(
             if total_est_out > 0 && *frames_out % 5 == 0 {
                 let frac = (0.05 + 0.65 * (*frames_out as f64 / total_est_out as f64)).clamp(0.05, 0.70) as f32;
                 let fps_now = *frames_out as f64 / t0.elapsed().as_secs_f64().max(0.01);
-                on_progress(frac, &format!("Clip {}/{} | {}{} STREAM OFA | {} frames ({:.1} fps)", clip_idx + 1, total_clips, cfg.resolution.short_tag(), out_fps_num, *frames_out, fps_now));
+                on_progress(frac, &format!("Clip {}/{} | {}{} STREAM OFA | {} frames ({:.1} fps)", clip_idx + 1, total_clips, cfg.resolution.short_tag(), hc_fmt_fps_tag(out_fps_num, out_fps_den), *frames_out, fps_now));
             }
             prev_yuv.copy_from_slice(frame);
             has_prev = true;
@@ -1270,14 +1270,16 @@ fn hc_e1_process_hdr_passthrough_clip(
                     clip_idx + 1,
                     total_clips,
                     cfg.resolution.short_tag(),
-                    out_fps_num,
+                    hc_fmt_fps_tag(out_fps_num, out_fps_den),
                     if use_gpu_scale { "HDR10-GPU-SR" } else { "HDR10-NATIVE" },
                     *frames_out,
                     fps_now
                 ),
             );
         }
-        let steps = if cfg.fps_mode == VideoFpsMode::PuristNativeFps {
+        let native_exact = cfg.fps_mode == VideoFpsMode::PuristNativeFps
+            && hc_fps_ratios_match(fps_num, fps_den, out_fps_num, out_fps_den);
+        let steps = if native_exact {
             1
         } else {
             let curr_sig = if cut { BalTrit64 { pos: u64::MAX, neg: 0 } } else { BalTrit64 { pos: 0, neg: 0 } };
@@ -1389,8 +1391,10 @@ fn hc_e1_process_single_clip(
         cuda.hc_e1_upload_slot(slot1, &cur_frame, sw, sh)?;
     }
 
+    let native_exact = cfg.fps_mode == VideoFpsMode::PuristNativeFps
+        && hc_fps_ratios_match(fps_num, fps_den, out_fps_num, out_fps_den);
     let emit_frame = |sink: &mut VideoFrameSink, sp: usize, s0: usize, s1: usize, f0: &[u8], f1: &[u8], alpha: f32, cut: bool, fi: u32, stats_vec: &mut Vec<PqL1Stats>| -> Result<(), String> {
-        let a = if cut || cfg.fps_mode == VideoFpsMode::PuristNativeFps {
+        let a = if cut || native_exact {
             0.0
         } else {
             s3_glome_blend_weight(alpha)
@@ -1418,7 +1422,7 @@ fn hc_e1_process_single_clip(
         Ok(())
     };
 
-    if cfg.fps_mode == VideoFpsMode::PuristNativeFps {
+    if native_exact {
         emit_frame(sink, slot0, slot0, slot0, &prev_frame, &prev_frame, 0.0, true, *frames_out as u32, l1_stats)?;
         *frames_out += 1;
         if cur_loaded {
@@ -1453,7 +1457,7 @@ fn hc_e1_process_single_clip(
                     frac,
                     &format!(
                         "Clip {}/{} | {}{} {} | {} frames ({:.1} fps)",
-                        clip_idx + 1, total_clips, cfg.resolution.short_tag(), out_fps_num, if cuda_cache.is_some() { "CUDA" } else { "CPU" }, *frames_out, fps_now
+                        clip_idx + 1, total_clips, cfg.resolution.short_tag(), hc_fmt_fps_tag(out_fps_num, out_fps_den), if cuda_cache.is_some() { "CUDA" } else { "CPU" }, *frames_out, fps_now
                     ),
                 );
             }
@@ -1836,7 +1840,16 @@ pub fn convert_videos_to_4k60_mp4(
     let master_flac = work_dir.join("audio_master_2496.flac");
 
     let (probes, total_est_out, out_fps_num, out_fps_den) = hc_vid_probe_inputs(inputs, cfg)?;
-    on_progress(0.02, "Starting parallel 24/96 FLAC mastering & 4K60 HEVC encoder...");
+    let fps_disp = hc_fmt_fps_tag(out_fps_num, out_fps_den);
+    on_progress(
+        0.02,
+        &format!(
+            "Starting parallel 24/96 FLAC mastering & {} {}fps {} encoder...",
+            cfg.resolution.short_tag(),
+            fps_disp,
+            if is_av1 { "AV1" } else { "HEVC" }
+        ),
+    );
     let audio_inputs = inputs.to_vec();
     let audio_ext = external_audio.map(Path::to_path_buf);
     let audio_out = master_flac.clone();
@@ -2012,7 +2025,7 @@ pub fn convert_videos_to_4k60_mp4(
         is_av1, hdr_en, &l1_stats, &hevc_au_pts, out_fps_num, out_fps_den, on_progress,
     )?;
     on_progress(0.96, "Verifying output with ffprobe + GPU visual audit...");
-    let mut verify = verify_converted_output(output_mp4)?;
+    let mut verify = verify_converted_output_with_expected_fps(output_mp4, Some(out_fps_f64))?;
     hc_append_gpu_audit_check(&mut verify, output_mp4, 4);
     let _ = std::fs::remove_dir_all(&work_dir);
     let elapsed_s = t0.elapsed().as_secs_f64().max(1e-4);
@@ -2059,8 +2072,16 @@ mod tests {
         assert_eq!(VideoResolutionMode::Res1080p.dims(), (1920, 1080));
         assert_eq!(VideoResolutionMode::Res4K.dims(), (3840, 2160));
         assert_eq!(VideoResolutionMode::Res1080p.next_hc_res_mode(), VideoResolutionMode::Res4K);
-        assert_eq!(VideoFpsMode::Smooth60AdaOfa.next_hc_video_mode(), VideoFpsMode::Cinema24Shutter);
+        assert_eq!(VideoFpsMode::Smooth60AdaOfa.next_hc_video_mode(), VideoFpsMode::PuristNativeFps);
+        assert_eq!(VideoFpsMode::PuristNativeFps.next_hc_video_mode(), VideoFpsMode::Cinema24Shutter);
+        assert_eq!(VideoFpsMode::Cinema24Shutter.next_hc_video_mode(), VideoFpsMode::Cinema60Blend);
+        assert_eq!(VideoFpsMode::Cinema60Blend.next_hc_video_mode(), VideoFpsMode::Smooth60AdaOfa);
+        assert_eq!(VideoFpsMode::PuristNativeFps.hc_vid_cli_tag(), "native");
         assert_eq!(VideoFpsMode::Cinema24Shutter.hc_vid_cli_tag(), "24");
+        assert!(hc_fps_ratios_match(30_000, 1001, 30_000, 1001));
+        assert!(!hc_fps_ratios_match(24_000, 1001, 30_000, 1001));
+        assert_eq!(hc_fmt_fps_tag(30_000, 1001), "29.97");
+        assert_eq!(hc_fmt_fps_tag(60, 1), "60");
         if let Some(st1080) = HyperConvCudaState::try_init_hc_cuda(64, 64, OUT_1080P_W, OUT_1080P_H) {
             let f0 = vec![128u8; 64 * 64 * 3 / 2];
             let mut out = vec![0u8; OUT_1080P_W * OUT_1080P_H * 3];
