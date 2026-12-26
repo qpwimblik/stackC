@@ -1,10 +1,29 @@
-HYPERWIN GOVERNOR 4.2 (64-bit Windows 11 Edition)
-===================================================
+HYPERWIN GOVERNOR 4.4 + HYPERCONVERTER (64-bit Windows 10/11 Edition)
+=====================================================================
 
 Native pure-Rust Win32 system governor, embedded PE daemon identity
-("HyperWin Governor"), silent tray host, DirectX iGPU/RTX router, Display/VRR/HAGS
-& Full Stats sparklines, Wi-Fi scan-lock & SWAR21 Pareto DNS, role-aware browser
-governor, defense-in-depth Security Shield, BalTrit64 search, and .ptz archiver.
+("HyperWin Governor"), silent tray host, HyperConverter GPU 4K/1080p
+HDR10 / Dolby Vision 8.1 / AV1 / HEVC upscaler & encoder (60 Hz & Native FPS),
+DirectX iGPU/RTX router, Display/VRR/HAGS & Full Stats sparklines, Wi-Fi
+scan-lock & SWAR21 Pareto DNS, defense-in-depth Security Shield, and Sniffnet
+Network Monitor.
+
+HYPERCONVERTER (hyper_converter.exe)
+------------------------------------
+- Bundled in C:\Program Files\HyperWin Governor\hyper_converter.exe with Start
+  Menu & Desktop shortcuts ("HyperConverter 4K HDR").
+- 4K & 1080p HDR10 / Dolby Vision 8.1 / SDR output via direct zero-copy NVIDIA
+  NVENC HEVC 10-bit or AV1 10-bit (RTX 40/50 for AV1; RTX 20/30 for HEVC/VSR).
+- Output frame rate toggle: 60 Hz (Ada OFA) or Native FPS (exact source rate
+  such as 23.976 / 24 / 25 / 29.97 / 30 / 50 / 59.94 fps, 1:1 frames).
+- 24-bit / 96 kHz FLAC audio upscaling & frame-accurate A/V sync across formats.
+- External prerequisite: FFmpeg on PATH -> winget install Gyan.FFmpeg
+- Optional AI models (Real-ESRGAN / GFPGAN / AI Director):
+  %LOCALAPPDATA%\Programs\HyperVideo\ (falls back to RTX VSR / CUDA if absent).
+- CLI examples:
+    hyper_converter.exe video input.mp4 --preset youtube4k60hdr --fps native
+    hyper_converter.exe video input.mp4 --preset youtube4k60hdr --enc av1 --fps 60
+    hyper_converter.exe self-test
 
 KEY CAPABILITIES
 ----------------
