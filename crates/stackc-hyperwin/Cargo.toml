@@ -9,6 +9,7 @@ path = "src/lib.rs"
 
 [dependencies]
 stackc = { path = "../.." }
+stackc-lm = { path = "../stackc-lm" }
 
 [[bin]]
 name = "hyperwin_governor"
@@ -17,3 +18,7 @@ path = "src/bin/hyperwin_governor.rs"
 [[bin]]
 name = "hyper_converter"
 path = "src/bin/hyper_converter.rs"
+
+[[bin]]
+name = "hyper_rwkv_chat"
+path = "src/bin/hyper_rwkv_chat.rs"

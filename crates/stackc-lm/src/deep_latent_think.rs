@@ -231,6 +231,31 @@ impl SharedLatentBridge {
         out
     }
 
+    /// Computes ONLY the zero-KL-init continuous ponder residual delta (`0.12 * up + steer`)
+    /// without adding `rms(h2560)`, suitable for steering on-manifold Soft-Thinking embeddings.
+    pub fn compute_ponder_delta(
+        &self,
+        h2560: &[f32],
+        steer64: Option<&[f32; LT_DIM]>,
+        steer_alpha: f32,
+    ) -> Vec<f32> {
+        let mut rms = vec![0.0_f32; RWKV_DIM];
+        lt_rms_norm_copy(h2560, &mut rms);
+        let mut mid = [0.0_f32; PONDER_RANK];
+        for r in 0..PONDER_RANK {
+            let row = &self.ponder_down[r * RWKV_DIM..(r + 1) * RWKV_DIM];
+            mid[r] = lt_silu(simd_dot_f32(row, &rms));
+        }
+        let steer = steer64.map(|z| self.project_64_to_rwkv(z, steer_alpha));
+        let mut out = vec![0.0_f32; RWKV_DIM];
+        for c in 0..RWKV_DIM {
+            let up = simd_dot_f32(&self.ponder_up[c * PONDER_RANK..(c + 1) * PONDER_RANK], &mid);
+            let st = steer.as_ref().map(|v| v[c]).unwrap_or(0.0);
+            out[c] = (0.12 * up + st).clamp(-1.5, 1.5);
+        }
+        out
+    }
+
     pub fn score_latent_critic(&self, z64: &[f32; LT_DIM], thought: &LatentThoughtPacket64) -> f32 {
         let mut z_mix = [0.0_f32; LT_DIM];
         for i in 0..LT_DIM {

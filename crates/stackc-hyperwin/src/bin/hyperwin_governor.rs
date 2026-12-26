@@ -99,6 +99,8 @@ mod win32_hyperwin {
     const CMD_OPEN_MATH: usize = 3013;
     const CMD_OPEN_SNIFFNET: usize = 3014;
     const CMD_OPEN_HYPER_CONVERTER: usize = 3017;
+    const CMD_OPEN_RWKV_CHAT: usize = 3019;
+    const CMD_TOGGLE_RWKV_LEARN: usize = 3020;
     const CMD_OPTIMIZE_VLC: usize = 3018;
     const CMD_OPEN_STREAM4K60: usize = 3015;
     const CMD_TOGGLE_STREAM4K60: usize = 3016;
@@ -176,6 +178,8 @@ mod win32_hyperwin {
         ShellPath(String, bool),
         LaunchSniffnet,
         LaunchHyperConverter,
+        LaunchRwkvChat,
+        ToggleRwkvLearn,
         LaunchUac(fn() -> String),
         LaunchDeviceFsUac(u64),
     }
@@ -226,6 +230,12 @@ mod win32_hyperwin {
             }
             PostWin32Op::LaunchHyperConverter => {
                 status_update = Some((None, launch_or_focus_hyper_converter(hwnd)));
+            }
+            PostWin32Op::LaunchRwkvChat => {
+                status_update = Some((None, launch_or_focus_rwkv_chat(hwnd)));
+            }
+            PostWin32Op::ToggleRwkvLearn => {
+                status_update = Some((None, toggle_rwkv_cont_learn(hwnd)));
             }
             PostWin32Op::LaunchUac(f) => {
                 status_update = Some((None, f()));
@@ -1151,6 +1161,7 @@ mod win32_hyperwin {
             }
             HyperWinAction::OpenSniffnet => post = PostWin32Op::LaunchSniffnet,
             HyperWinAction::OpenHyperConverter => post = PostWin32Op::LaunchHyperConverter,
+            HyperWinAction::OpenRwkvChat => post = PostWin32Op::LaunchRwkvChat,
             HyperWinAction::SaveConfig => match save_hyperwin_config(&sh.gui.cfg) {
                 Ok(()) => sh.gui.status_banner = "Saved HyperWin configuration cleanly".to_string(),
                 Err(e) => sh.gui.status_banner = format!("Config save error: {}", e),
@@ -1330,6 +1341,52 @@ mod win32_hyperwin {
         format!("Launched {}", exe.display())
     }
 
+    fn find_rwkv_chat_exe() -> Option<std::path::PathBuf> {
+        let mut cands = Vec::new();
+        if let Ok(cur) = std::env::current_exe() {
+            if let Some(dir) = cur.parent() { cands.push(dir.join("hyper_rwkv_chat.exe")); }
+        }
+        cands.push(std::path::PathBuf::from(r"C:\Program Files\HyperWin Governor\hyper_rwkv_chat.exe"));
+        cands.push(std::path::PathBuf::from(r"C:\Users\qpwim\.gemini\antigravity\scratch\stackC\target\release-max\hyper_rwkv_chat.exe"));
+        cands.push(std::path::PathBuf::from(r"C:\Users\qpwim\.gemini\antigravity\scratch\stackC\target\release\hyper_rwkv_chat.exe"));
+        if let Ok(la) = std::env::var("LOCALAPPDATA") {
+            cands.push(std::path::PathBuf::from(la).join("Programs").join("SAE_Runner").join("hyper_rwkv_chat.exe"));
+        }
+        cands.into_iter().find(|p| p.is_file())
+    }
+
+    fn launch_or_focus_rwkv_chat(hwnd: HWND) -> String {
+        let Some(exe) = find_rwkv_chat_exe() else {
+            return "hyper_rwkv_chat.exe not found (build or reinstall HyperWin v4.5)".to_string();
+        };
+        let (op, f) = (to_wide("open"), to_wide(&exe.to_string_lossy()));
+        let dir = exe.parent().map(|p| to_wide(&p.to_string_lossy())).unwrap_or_else(|| vec![0]);
+        unsafe { ShellExecuteW(hwnd as stackc::win_tray_common::ffi::HWND, op.as_ptr(), f.as_ptr(), std::ptr::null(), dir.as_ptr(), SW_SHOWNORMAL); }
+        format!("Launched {}", exe.display())
+    }
+
+    fn toggle_rwkv_cont_learn(hwnd: HWND) -> String {
+        let cls = to_wide("HyperRwkvLatentChat");
+        let existing = unsafe { FindWindowW(cls.as_ptr(), std::ptr::null()) };
+        if !existing.is_null() {
+            let wm_name = to_wide("HyperRwkvToggleContLearn");
+            let wm_toggle = unsafe { RegisterWindowMessageW(wm_name.as_ptr()) };
+            if wm_toggle != 0 {
+                unsafe {
+                    PostMessageW(existing as stackc::win_tray_common::ffi::HWND, wm_toggle, 0, 0);
+                }
+                return "Toggled HyperRWKV Continuous Learning Mode (<= 1 MB/s cap).".to_string();
+            }
+        }
+        let Some(exe) = find_rwkv_chat_exe() else {
+            return "hyper_rwkv_chat.exe not found (build or reinstall HyperWin v4.5)".to_string();
+        };
+        let (op, f, arg) = (to_wide("open"), to_wide(&exe.to_string_lossy()), to_wide("--start-learning"));
+        let dir = exe.parent().map(|p| to_wide(&p.to_string_lossy())).unwrap_or_else(|| vec![0]);
+        unsafe { ShellExecuteW(hwnd as stackc::win_tray_common::ffi::HWND, op.as_ptr(), f.as_ptr(), arg.as_ptr(), dir.as_ptr(), SW_SHOWNORMAL); }
+        "Launched HyperRWKV with Continuous Learning ON (<= 1 MB/s cap).".to_string()
+    }
+
     fn popup_hyperwin_left_menu(hwnd: HWND) {
         let items: &[(usize, &str)] = &[
             (usize::MAX, "HyperWin Governor 4.3 (Daemon)"),
@@ -1337,6 +1394,8 @@ mod win32_hyperwin {
             (CMD_OPEN, "Open HyperWin Dashboard"),
             (CMD_OPEN_SNIFFNET, "Open Sniffnet Network Monitor"),
             (CMD_OPEN_HYPER_CONVERTER, "Open Hyper Converter (4K60 DoVi + 24/96 FLAC)"),
+            (CMD_OPEN_RWKV_CHAT, "Open HyperRWKV Chat (Latent RWKV-7 3B)"),
+            (CMD_TOGGLE_RWKV_LEARN, "Toggle HyperRWKV Continuous Learning (<=1 MB/s)"),
             (CMD_OPTIMIZE_VLC, "Optimize VLC 3.0 (RTX VSR + WASAPI + RC)"),
             (CMD_OPEN_STATS, "Open Full Stats & Sparklines"),
             (CMD_OPEN_VSR, "Open RTX Video / VSR Optimizer"),
@@ -1365,6 +1424,8 @@ mod win32_hyperwin {
             (CMD_OPEN, "Open HyperWin Dashboard"),
             (CMD_OPEN_SNIFFNET, "Open Sniffnet Network Monitor"),
             (CMD_OPEN_HYPER_CONVERTER, "Open Hyper Converter (4K60 DoVi + 24/96 FLAC)"),
+            (CMD_OPEN_RWKV_CHAT, "Open HyperRWKV Chat (Latent RWKV-7 3B)"),
+            (CMD_TOGGLE_RWKV_LEARN, "Toggle HyperRWKV Continuous Learning (<=1 MB/s)"),
             (CMD_OPTIMIZE_VLC, "Optimize VLC 3.0 (RTX VSR + WASAPI + RC)"),
             (CMD_OPEN_STATS, "Open Full Stats & Sparklines"),
             (CMD_OPEN_VSR, "Open RTX Video / VSR Optimizer"),
@@ -1588,6 +1649,8 @@ mod win32_hyperwin {
                     match cmd {
                         CMD_OPEN_SNIFFNET => PostWin32Op::LaunchSniffnet,
                         CMD_OPEN_HYPER_CONVERTER => PostWin32Op::LaunchHyperConverter,
+                        CMD_OPEN_RWKV_CHAT => PostWin32Op::LaunchRwkvChat,
+                        CMD_TOGGLE_RWKV_LEARN => PostWin32Op::ToggleRwkvLearn,
                         CMD_OPTIMIZE_VLC => PostWin32Op::LaunchUac(vlc_opt_apply_auto_summary),
                         CMD_TOGGLE_STREAM4K60 => dispatch_hyperwin_action(hwnd, sh, HyperWinAction::ToggleStream4k60Lock),
                         CMD_COPY_STATS => dispatch_hyperwin_action(hwnd, sh, HyperWinAction::CopyFullStats),

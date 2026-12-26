@@ -394,7 +394,7 @@ pub fn classify_process(name: &str, is_fg: bool, cfg: &HyperWinConfig) -> Proces
 
     if matches!(
         stem,
-        "ollama" | "ollama_llama_server" | "sc_top_runs_deep_calc" | "sc_top_runs"
+        "ollama" | "ollama_llama_server" | "sc_top_runs_deep_calc" | "sc_top_runs" | "hyper_rwkv_chat"
     ) {
         return ProcessClass::AiGpuWorkload;
     }

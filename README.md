@@ -6,6 +6,30 @@
 
 ---
 
+## Downloads (Windows 10/11 x64)
+
+[![Download HyperWin Governor v4.6.2 (MSI)](https://img.shields.io/badge/Download-HyperWin_Governor_v4.6.2_(x64_.msi)-6f42c1?style=for-the-badge&logo=windows)](https://github.com/qpwimblik/stackC/releases/latest/download/HyperWin_Governor_Setup_x64.msi)
+
+Every link below always points directly to the **latest** published GitHub Release asset:
+
+| Installer | Version | Size | What's Included |
+| --- | --- | --- | --- |
+| **[HyperWin_Governor_Setup_x64.msi](https://github.com/qpwimblik/stackC/releases/latest/download/HyperWin_Governor_Setup_x64.msi)** | `v4.6.2` | `19.78 MB` | **HyperWin Governor**, **HyperConverter** (4K HDR10 / DoVi 8.1 / AV1 / HEVC, 60 Hz & Native FPS), **HyperRWKV** (RWKV-7 3B 16M-token coherent memory latent chat + `4×256 MiB` Assistant Bot), and **Sniffnet** |
+| [sae_sai_installer.msi](https://github.com/qpwimblik/stackC/releases/latest/download/sae_sai_installer.msi) | `v1.2.0` | `3.81 MB` | stackC SAE Library & Auto-Updater |
+| [sc_top_runs_deep_calc.msi](https://github.com/qpwimblik/stackC/releases/latest/download/sc_top_runs_deep_calc.msi) | `v1.5.0` | `3.05 MB` | SC Bot / Deep Calc Research Engine |
+| [HyperDOS4_Setup_x64.msi](https://github.com/qpwimblik/stackC/releases/latest/download/HyperDOS4_Setup_x64.msi) | `v4.23.0` | `1.11 MB` | HyperDOS 4+ Workstation |
+| [PTZ_Archiver_Setup_x64.msi](https://github.com/qpwimblik/stackC/releases/latest/download/PTZ_Archiver_Setup_x64.msi) | `v2.2.0` | `0.57 MB` | PTZ Archiver CLI & GUI |
+| [HyperSing_Studio_Setup_x64.msi](https://github.com/qpwimblik/stackC/releases/latest/download/HyperSing_Studio_Setup_x64.msi) | `v1.0.0` | `0.27 MB` | HyperSing / HyperMIDI Studio |
+
+Verify integrity with [SHA256SUMS.txt](https://github.com/qpwimblik/stackC/releases/latest/download/SHA256SUMS.txt) or browse all builds on the [Releases page](https://github.com/qpwimblik/stackC/releases/latest).
+
+**Install Notes**
+- **SmartScreen:** Because these MSIs are not EV code-signed, Windows SmartScreen may show a warning on first launch — click **More info → Run anyway** after verifying against `SHA256SUMS.txt`.
+- **HyperRWKV Model Setup:** On first launch on an NVIDIA GPU system, HyperRWKV automatically downloads and formats its isolated RWKV-7 3B (`BT7M0007`) checkpoint under `%LOCALAPPDATA%\HyperWinRWKV\`. Continuous Learning Mode starts **OFF** by default and is hard-capped at `<= 1 MB/s`.
+- **Optional FFmpeg (HyperConverter):** Run `winget install Gyan.FFmpeg` for GPU 4K/1080p HDR video encoding.
+
+---
+
 ## Key Highlights
 
 - **Zero-Dependency Rust Workspace**: Self-contained compiler, system tooling, GPU media pipelines, audio synthesis, and 3D renderers built purely on the Rust standard library and platform APIs.
@@ -13,7 +37,7 @@
   - Direct NVIDIA NVENC GPU encoding with a pre-registered CUDA input surface ring and per-slot `qpDeltaMap` ring.
   - NVIDIA Video Super Resolution (VSR) and Real-ESRGAN upscaling paths targeting `240p`/`360p`/`480p` and higher inputs up to 4K 60 Hz HDR10 / Dolby Vision 8.1.
   - Pure-Rust streaming MPEG-TS muxer preserving exact 90 kHz PTS/DTS for B-frame HEVC, paired with CFR and async audio resampling for frame-accurate A/V synchronization across all output formats.
-- **HyperWin Governor & HyperDroid Governor**: Real-time Windows performance, GPU/DLSS, frame-generation, ray-tracing, and VSR optimization daemon, plus an Android companion app (`hyperdroid_app/`) powered by a Rust `aarch64-linux-android` core.
+- **HyperWin Governor & HyperDroid Governor**: Real-time Windows performance, GPU/DLSS, frame-generation, ray-tracing, and VSR optimization daemon, **HyperRWKV** (isolated RWKV-7 3B 16M-token coherent memory latent chat with `4×256 MiB` Assistant Bot and multi-format document RAG), plus an Android companion app (`hyperdroid_app/`) powered by a Rust `aarch64-linux-android` core.
 - **HyperDOS 4+ & ZPT Studio**: Retro DOS, 3Dfx, and Mode 13h runtime environment alongside ZPT graphics studio tools.
 - **PTZ Archiver & Media Synthesis**: Custom `PTZ` compression archiver (`ptz`, `ptz_gui`) and **HyperSing** / **HyperMIDI** Klatt-LF speech and music synthesis tools.
 - **Formal Proofs & Research**: Autonomous codebase audit and deep-calculation engine (`sc_top_runs`, `sc_top_runs_deep_calc`), Lean 4 formal proofs, and technical manuals/papers.
@@ -37,6 +61,7 @@
 | --- | --- |
 | `hyperwin_governor` | Windows system, GPU, DLSS, frame-generation, ray-tracing, and VSR optimization governor |
 | `hyper_converter` | GPU 4K 60 Hz HDR10 / Dolby Vision 8.1 / HEVC / AV1 upscaler and encoder with A/V sync verification |
+| `hyper_rwkv_chat` | Isolated second RWKV-7 3B (`BT7M0007`) latent-space chat studio with 16M-token coherent memory, document RAG, and `4×256 MiB` Assistant Bot |
 
 ### `crates/stackc-bot`
 | Binary | Purpose |

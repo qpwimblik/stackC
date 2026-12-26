@@ -1626,6 +1626,29 @@ mod cuda_rt {
                 Some(tok)
             })
         }
+
+        /// Runs one continuous latent ponder step skipping `fn_embed` and copying full logits + hidden state.
+        pub fn latent_ponder_step_logits_v3(&self, x_in: &[f32], out_h: &mut [f32], out_logits: &mut [f32]) -> Option<u32> {
+            let d = self.glob.d;
+            let v = self.glob.vocab;
+            if x_in.len() < d || out_h.len() < d || out_logits.len() < v { return None; }
+            let ly = V3Layout::build(self.d_scratch, d, self.glob.ffn, self.glob.n_layers, v, self.max_chunk);
+            let mut tok = 0u32;
+            // SAFETY: x_in/out_h have len >= d, out_logits has len >= v; buffers match V3Layout sizes.
+            with_api(|api| unsafe {
+                if let Some(ha) = api.cu_htod_async {
+                    if ha(ly.p_x, x_in.as_ptr() as *const c_void, d * 4, self.stream) != 0 { return None; }
+                } else if (api.cu_htod)(ly.p_x, x_in.as_ptr() as *const c_void, d * 4) != 0 || (api.cu_ctx_sync)() != 0 {
+                    return None;
+                }
+                if !self.enqueue_forward_ex_opt(api, self.stream, 1, true, true, false, self.d_state, false, true) { return None; }
+                if !sync_stream(api, self.stream) { return None; }
+                if (api.cu_dtoh)(out_h.as_mut_ptr() as *mut c_void, ly.p_x, d * 4) != 0 { return None; }
+                if (api.cu_dtoh)(out_logits.as_mut_ptr() as *mut c_void, ly.p_logits, v * 4) != 0 { return None; }
+                if (api.cu_dtoh)(&mut tok as *mut u32 as *mut c_void, ly.p_best, 4) != 0 { return None; }
+                Some(tok)
+            })
+        }
     }
 
 
@@ -3666,6 +3689,15 @@ impl Rwkv7GpuGraph {
         #[cfg(windows)] { if let Rwkv7GpuGraph::V3 { bufs, emb_cap, .. } = self { return cuda_rt::htod_bytes(bufs.d_emb, *emb_cap, off, raw.as_ptr() as *const c_void, raw.len()); } }
         let _ = (off, raw); false
     }
+    pub fn read_v3_emb_row_bytes(&self, off: usize, dst: &mut [u8]) -> bool {
+        #[cfg(windows)] {
+            if let Rwkv7GpuGraph::V3 { bufs, emb_cap, .. } = self {
+                if off.saturating_add(dst.len()) > *emb_cap { return false; }
+                return cuda_rt::dtoh_bytes(dst.as_mut_ptr() as *mut c_void, bufs.d_emb + off as u64, dst.len());
+            }
+        }
+        let _ = (off, dst); false
+    }
 
     pub fn upload_vec_f32(&self, off: usize, data: &[f32]) -> bool {
         #[cfg(windows)]
@@ -3692,6 +3724,10 @@ impl Rwkv7GpuGraph {
     pub fn latent_ponder_step_v3(&self, x_in: &[f32], compute_logits: bool, out_h: &mut [f32]) -> Option<u32> {
         #[cfg(windows)] { if let Rwkv7GpuGraph::V3 { bufs, .. } = self { return bufs.latent_ponder_step_v3(x_in, compute_logits, out_h); } }
         let _ = (x_in, compute_logits, out_h); None
+    }
+    pub fn latent_ponder_step_logits_v3(&self, x_in: &[f32], out_h: &mut [f32], out_logits: &mut [f32]) -> Option<u32> {
+        #[cfg(windows)] { if let Rwkv7GpuGraph::V3 { bufs, .. } = self { return bufs.latent_ponder_step_logits_v3(x_in, out_h, out_logits); } }
+        let _ = (x_in, out_h, out_logits); None
     }
     pub fn verify_draft_tokens_v3(&self, cur_tok: u32, drafts: &[u32]) -> Option<(Vec<u32>, usize)> {
         #[cfg(windows)] { if let Rwkv7GpuGraph::V3 { bufs, .. } = self { return bufs.verify_draft_tokens_v3(cur_tok, drafts); } }

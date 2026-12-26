@@ -1,12 +1,34 @@
-HYPERWIN GOVERNOR 4.4 + HYPERCONVERTER (64-bit Windows 10/11 Edition)
-=====================================================================
+HYPERWIN GOVERNOR 4.6.2 + HYPERCONVERTER + HYPERRWKV CHAT (64-bit Windows 10/11)
+===============================================================================
 
 Native pure-Rust Win32 system governor, embedded PE daemon identity
 ("HyperWin Governor"), silent tray host, HyperConverter GPU 4K/1080p
 HDR10 / Dolby Vision 8.1 / AV1 / HEVC upscaler & encoder (60 Hz & Native FPS),
-DirectX iGPU/RTX router, Display/VRR/HAGS & Full Stats sparklines, Wi-Fi
-scan-lock & SWAR21 Pareto DNS, defense-in-depth Security Shield, and Sniffnet
-Network Monitor.
+HyperRWKV isolated second RWKV-7 3B latent-space chat with 2 GiB Extended Memory
+& fixed RAG, DirectX iGPU/RTX router, Display/VRR/HAGS & Full Stats sparklines,
+Wi-Fi scan-lock & SWAR21 Pareto DNS, Security Shield, and Sniffnet Monitor.
+
+HYPERRWKV LATENT CHAT (hyper_rwkv_chat.exe)
+-------------------------------------------
+- Isolated second RWKV-7 3B (BT7M0007) chat studio stored under
+  %LOCALAPPDATA%\HyperWinRWKV\ (never overwrites Deep Calc's own model/vault).
+- Auto-downloads a fresh rwkv7-g1l-2.9b-Q4_K_M.gguf (~1.8 GB) from HuggingFace,
+  reformats it into Deep Calc's exact BT7M0007 format, cleans temp files, and
+  initializes the fixed 2048-token context, fixed RAG, and latent bridge.
+- Features: saved/new/deleted chats, strict per-thread isolation, 16M-token
+  (16,777,216) Coherent Memory (persistent per-thread WKV state snapshots,
+  append-only SoA BalTrit64+BM25 index, 4K->64K->1M summary pyramid, and
+  HyperSAT temporal fact superseding), attach/drop documents anywhere
+  (.txt/UTF-16, .md, code, .html/.xml, .docx, .pptx, .xlsx, .odt, .rtf,
+  .pdf w/ FlateDecode+ToUnicode), 2 GiB Extended Memory cap, GPU Soft-Thinking
+  continuous latent-space reasoning (LN0(Emb) superposition + branch scoring),
+  4x256 MiB (1 GiB) shared-latent Assistant Bot (1 GiB Extended Memory +
+  5-stage readiness Judge S0:SEED -> S4:IN ACTION trained relative to your chats),
+  live dual-model tokens/sec telemetry refreshed every 2 seconds, and opt-in
+  Continuous Learning Mode (strictly OFF at system startup & idle unless
+  chatting; toggle ON/OFF manually, hard-capped at <= 1 MB/s bandwidth and
+  BelowNormal background priority, auto-yields while chatting).
+- CLI: hyper_rwkv_chat.exe --setup-model | --status | --chat "..." | --learn-once | --self-test
 
 HYPERCONVERTER (hyper_converter.exe)
 ------------------------------------

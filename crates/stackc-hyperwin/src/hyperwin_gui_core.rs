@@ -119,6 +119,7 @@ pub enum HyperWinAction {
     YieldAiVram,
     OpenSniffnet,
     OpenHyperConverter,
+    OpenRwkvChat,
     PinProcessPCore(String),
     ParkProcessECore(String),
     ResetProcessRule(String),
@@ -946,10 +947,11 @@ impl HyperWinGuiState {
         for (i, ln) in [g1, g2, g3, g4, g5].iter().enumerate() {
             draw_text_rgba(&mut self.rgba, HW_W, HW_H, 578, 182 + (i as i32) * 26, 1, ln, [225, 240, 240, 255], true, true, false);
         }
-        self.push_button(578, 332, 700, 370, "YIELD AI VRAM", false, [235, 130, 95, 255], HyperWinAction::YieldAiVram);
-        self.push_button(706, 332, 834, 370, "RE-INDEX", false, [95, 200, 235, 255], HyperWinAction::ReindexSearch);
-        self.push_button(840, 332, 958, 370, "SNIFFNET", false, [110, 235, 175, 255], HyperWinAction::OpenSniffnet);
-        self.push_button(964, 332, 1086, 370, "CONVERTER", false, [110, 210, 255, 255], HyperWinAction::OpenHyperConverter);
+        self.push_button(578, 332, 676, 370, "YIELD VRAM", false, [235, 130, 95, 255], HyperWinAction::YieldAiVram);
+        self.push_button(682, 332, 778, 370, "RE-INDEX", false, [95, 200, 235, 255], HyperWinAction::ReindexSearch);
+        self.push_button(784, 332, 878, 370, "SNIFFNET", false, [110, 235, 175, 255], HyperWinAction::OpenSniffnet);
+        self.push_button(884, 332, 984, 370, "CONVERTER", false, [110, 210, 255, 255], HyperWinAction::OpenHyperConverter);
+        self.push_button(990, 332, 1090, 370, "RWKV CHAT", false, [185, 130, 255, 255], HyperWinAction::OpenRwkvChat);
 
         self.draw_card(16, 412, 1104, 674, "TOP LIVE PROCESSES (RLSLINUCB INTERACTION SCORE)", [62, 92, 132, 255]);
         draw_text_rgba(&mut self.rgba, HW_W, HW_H, 28, 448, 1, "PROCESS                 PID    RAM_MB  CLASS      PLACEMENT       UCB", [145, 210, 235, 255], true, true, false);

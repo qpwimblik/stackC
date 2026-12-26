@@ -42,6 +42,7 @@ name = "stackc-hyperwin"
 version = "1.0.0"
 dependencies = [
  "stackc",
+ "stackc-lm",
 ]
 
 [[package]]

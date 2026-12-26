@@ -16,6 +16,7 @@ function Resolve-PayloadExe([string]$name) {
 $payloadDefs = @(
     @{ Id = 'FileHwExe';       Name = 'HYPRWIN.EXE|hyperwin_governor.exe';  Src = (Resolve-PayloadExe 'hyperwin_governor.exe'); Comp = 'CompHwExe';       Attr = 512 },
     @{ Id = 'FileHwConverter'; Name = 'HCONV.EXE|hyper_converter.exe';      Src = (Resolve-PayloadExe 'hyper_converter.exe');   Comp = 'CompHwConverter'; Attr = 512 },
+    @{ Id = 'FileHwRwkvChat';  Name = 'HCHAT.EXE|hyper_rwkv_chat.exe';      Src = (Resolve-PayloadExe 'hyper_rwkv_chat.exe');   Comp = 'CompHwRwkvChat';  Attr = 512 },
     @{ Id = 'FileHwSniffnet';  Name = 'SNIFFNT.EXE|hyperwin_sniffnet.exe';  Src = (Resolve-PayloadExe 'hyperwin_sniffnet.exe'); Comp = 'CompHwSniffnet';  Attr = 512 },
     @{ Id = 'FileHwIco';       Name = 'HYPRWIN.ICO|HyperWin_Governor.ico';  Src = $icoPath;                                       Comp = 'CompHwIco';       Attr = 512 },
     @{ Id = 'FileHwReadme';    Name = 'README.TXT|README_HYPERWIN.txt';     Src = (Join-Path $PSScriptRoot 'README_HYPERWIN.txt'); Comp = 'CompHwReadme';   Attr = 512 }
@@ -100,8 +101,8 @@ foreach ($stmt in $ddl) { Exec-Sql $db $stmt }
 
 $si = $db.SummaryInformation(20)
 $si.Property(1)  = 1252
-$si.Property(2)  = 'HyperWin Governor & HyperConverter Installation Database'
-$si.Property(3)  = 'HyperWin Governor 4.4 + HyperConverter (64-bit)'
+$si.Property(2)  = 'HyperWin Governor, HyperConverter & HyperRWKV Installation Database'
+$si.Property(3)  = 'HyperWin Governor 4.5 + HyperConverter + HyperRWKV Chat (64-bit)'
 $si.Property(4)  = 'HyperWin Governor / stackC Project'
 $si.Property(5)  = 'Windows 11;Hybrid CPU;EcoQoS;Optimus;BalTrit64;HyperSAT;WiFi;DNS;VRR;HAGS;DLSS4;ITSec;HyperDroid;VRS;rANS32;DeepCalcAI;x64;Installer'
 $si.Property(6)  = '64-bit Hybrid P/E-Core + MemPrio Governor, AAA Perf/W Pacer, Deep Calc AI & RWKV-7/Inkling Inference Optimizer, VRS/VisBuf64 & 32-Way rANS'
@@ -117,7 +118,7 @@ $props = [ordered]@{
     'ProductCode'            = ('{' + [guid]::NewGuid().ToString().ToUpper() + '}')
     'UpgradeCode'            = '{9C42E801-7D3A-4B18-9F11-8811223344FF}'
     'ProductName'            = 'HyperWin Governor'
-    'ProductVersion'         = '4.4.0'
+    'ProductVersion'         = '4.6.2'
     'Manufacturer'           = 'HyperWin Governor / stackC Project'
     'ProductLanguage'        = '1033'
     'REINSTALLMODE'          = 'amus'
@@ -128,11 +129,12 @@ $props = [ordered]@{
     'ADD_AUTOSTART'          = '1'
     'ADD_PATH'               = '1'
     'LAUNCH_AFTER_INSTALL'   = '1'
+    'DOWNLOAD_RWKV'          = '1'
     'ARPPRODUCTICON'         = 'HyperWin_Governor.ico'
-    'ARPCOMMENTS'            = '64-bit Windows 10/11 HyperWin Governor, HyperConverter 4K/1080p HDR10/DoVi/AV1/HEVC (60Hz & Native FPS) + 24/96 FLAC & Sniffnet Monitor'
+    'ARPCOMMENTS'            = '64-bit Windows 10/11 HyperWin Governor, HyperConverter 4K/1080p HDR10/DoVi/AV1/HEVC, HyperRWKV 3B 16M-Token Coherent Memory + 4x256M Bot & Sniffnet'
     'DefaultUIFont'          = 'DlgFont8'
     'ErrorDialog'            = 'ErrorDlg'
-    'SecureCustomProperties' = 'ADD_STARTMENU;ADD_DESKTOP;ADD_AUTOSTART;ADD_PATH;LAUNCH_AFTER_INSTALL;INSTALLFOLDER;OLD_VERSION_FOUND'
+    'SecureCustomProperties' = 'ADD_STARTMENU;ADD_DESKTOP;ADD_AUTOSTART;ADD_PATH;LAUNCH_AFTER_INSTALL;DOWNLOAD_RWKV;INSTALLFOLDER;OLD_VERSION_FOUND'
 }
 foreach ($k in $props.Keys) {
     Exec-Sql $db ('INSERT INTO `Property` (`Property`, `Value`) VALUES ({0}, {1})' -f (SqlStr $k), (SqlStr $props[$k]))
@@ -150,11 +152,12 @@ foreach ($d in $dirs) {
     Exec-Sql $db ('INSERT INTO `Directory` (`Directory`, `Directory_Parent`, `DefaultDir`) VALUES ({0}, {1}, {2})' -f (SqlStr $d[0]), (SqlStr $d[1]), (SqlStr $d[2]))
 }
 
-Exec-Sql $db 'INSERT INTO `Feature` (`Feature`, `Feature_Parent`, `Title`, `Description`, `Display`, `Level`, `Directory_`, `Attributes`) VALUES (''HyperWinMain'', NULL, ''HyperWin Governor 4.4 + HyperConverter (64-bit)'', ''64-bit Windows 10/11 Hybrid P/E-Core Governor, HyperConverter 4K/1080p HDR10/DoVi/AV1/HEVC upscaler & encoder (60Hz & Native FPS), and Sniffnet Network Monitor.'', 1, 1, ''INSTALLFOLDER'', 16)'
+Exec-Sql $db 'INSERT INTO `Feature` (`Feature`, `Feature_Parent`, `Title`, `Description`, `Display`, `Level`, `Directory_`, `Attributes`) VALUES (''HyperWinMain'', NULL, ''HyperWin Governor 4.5 Suite (64-bit)'', ''64-bit Windows 10/11 Hybrid P/E-Core Governor, HyperConverter 4K/1080p HDR10/DoVi/AV1/HEVC, HyperRWKV 3B Latent Chat (2 GiB memory + RAG), and Sniffnet Network Monitor.'', 1, 1, ''INSTALLFOLDER'', 16)'
 
 $comps = @(
     @('CompHwExe',       '{8D110001-7D3A-4B18-9F11-300000000001}', 'INSTALLFOLDER',      256, $null,             'FileHwExe'),
     @('CompHwConverter', '{8D110010-7D3A-4B18-9F11-300000000010}', 'INSTALLFOLDER',      256, $null,             'FileHwConverter'),
+    @('CompHwRwkvChat',  '{8D110011-7D3A-4B18-9F11-300000000011}', 'INSTALLFOLDER',      256, $null,             'FileHwRwkvChat'),
     @('CompHwSniffnet',  '{8D110009-7D3A-4B18-9F11-300000000009}', 'INSTALLFOLDER',      256, $null,             'FileHwSniffnet'),
     @('CompHwIco',       '{8D110002-7D3A-4B18-9F11-300000000002}', 'INSTALLFOLDER',      256, $null,             'FileHwIco'),
     @('CompHwReadme',    '{8D110003-7D3A-4B18-9F11-300000000003}', 'INSTALLFOLDER',      256, $null,             'FileHwReadme'),
@@ -187,8 +190,9 @@ $rIco = $wi.CreateRecord(1); $rIco.SetStream(1, $icoPath); $vIco.Execute($rIco);
 Exec-Sql $db 'INSERT INTO `Environment` (`Environment`, `Name`, `Value`, `Component_`) VALUES (''EnvHwPath'', ''=*PATH'', ''[~];[INSTALLFOLDER]'', ''CompHwPath'')'
 
 $regs = @(
-    @('RegHwAppPath',   2, 'SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\hyperwin_governor.exe', $null, '[INSTALLFOLDER]hyperwin_governor.exe', 'CompHwAppPaths'),
-    @('RegHcAppPath',   2, 'SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\hyper_converter.exe',   $null, '[INSTALLFOLDER]hyper_converter.exe',   'CompHwAppPaths'),
+    @('RegHwAppPath',       2, 'SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\hyperwin_governor.exe', $null, '[INSTALLFOLDER]hyperwin_governor.exe', 'CompHwAppPaths'),
+    @('RegHcAppPath',       2, 'SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\hyper_converter.exe',   $null, '[INSTALLFOLDER]hyper_converter.exe',   'CompHwAppPaths'),
+    @('RegRwkvChatAppPath', 2, 'SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\hyper_rwkv_chat.exe',   $null, '[INSTALLFOLDER]hyper_rwkv_chat.exe',   'CompHwAppPaths'),
     @('RegHwAutostart', 1, 'Software\Microsoft\Windows\CurrentVersion\Run', 'HyperWinGovernor', '"[INSTALLFOLDER]hyperwin_governor.exe" --tray', 'CompHwAutostart'),
     @('RegHwStartFlag', 1, 'Software\HyperWinGovernor\Install', 'StartMenuShortcut', '#1', 'CompHwStart'),
     @('RegHwDeskFlag',  1, 'Software\HyperWinGovernor\Install', 'DesktopShortcut',   '#1', 'CompHwDesktop'),
@@ -202,20 +206,23 @@ Exec-Sql $db 'INSERT INTO `CreateFolder` (`Directory_`, `Component_`) VALUES (''
 Exec-Sql $db 'INSERT INTO `RemoveFile` (`FileKey`, `Component_`, `FileName`, `DirProperty`, `InstallMode`) VALUES (''RemHwStart'', ''CompHwStart'', ''*'', ''StartMenuSubFolder'', 2)'
 
 $shortcuts = @(
-    @('ScHwStartApp',       'StartMenuSubFolder', 'HYPRWIN|HyperWin Governor',        'CompHwStart',     '[#FileHwExe]',       $null, 'Windows 10/11 Hybrid P/E-Core & NVIDIA RTX Tray Governor',                                    'HyperWin_Governor.ico', 0, 'INSTALLFOLDER'),
-    @('ScHwStartConverter', 'StartMenuSubFolder', 'HCONV|HyperConverter 4K HDR',      'CompHwStart',     '[#FileHwConverter]', $null, 'HyperConverter 4K/1080p HDR10/DoVi/AV1/HEVC (60Hz & Native FPS) + 24/96 FLAC',                'HyperWin_Governor.ico', 0, 'INSTALLFOLDER'),
-    @('ScHwStartSniffnet',  'StartMenuSubFolder', 'SNIFFNT|Sniffnet Network Monitor', 'CompHwSniffnet',  '[#FileHwSniffnet]',  $null, 'HyperWin Sniffnet Network Monitor (rANS32 + RLS-LinUCB + ITSec)',                             'HyperWin_Governor.ico', 0, 'INSTALLFOLDER'),
-    @('ScHwStartReadme',    'StartMenuSubFolder', 'README|Quick Start Guide',         'CompHwStart',     '[#FileHwReadme]',    $null, 'Open HyperWin Governor 4.4 + HyperConverter Quick Start Guide',                               $null,                   0, 'INSTALLFOLDER'),
-    @('ScHwDesktopApp',     'DesktopFolder',      'HYPRWIN|HyperWin Governor',        'CompHwDesktop',   '[#FileHwExe]',       $null, 'Windows 10/11 Hybrid P/E-Core & NVIDIA RTX Tray Governor',                                    'HyperWin_Governor.ico', 0, 'INSTALLFOLDER'),
-    @('ScHwDesktopConverter','DesktopFolder',     'HCONV|HyperConverter 4K HDR',      'CompHwDesktop',   '[#FileHwConverter]', $null, 'HyperConverter 4K/1080p HDR10/DoVi/AV1/HEVC (60Hz & Native FPS) + 24/96 FLAC',                'HyperWin_Governor.ico', 0, 'INSTALLFOLDER')
+    @('ScHwStartApp',        'StartMenuSubFolder', 'HYPRWIN|HyperWin Governor',        'CompHwStart',     '[#FileHwExe]',       $null, 'Windows 10/11 Hybrid P/E-Core & NVIDIA RTX Tray Governor',                                    'HyperWin_Governor.ico', 0, 'INSTALLFOLDER'),
+    @('ScHwStartConverter',  'StartMenuSubFolder', 'HCONV|HyperConverter 4K HDR',      'CompHwStart',     '[#FileHwConverter]', $null, 'HyperConverter 4K/1080p HDR10/DoVi/AV1/HEVC (60Hz & Native FPS) + 24/96 FLAC',                'HyperWin_Governor.ico', 0, 'INSTALLFOLDER'),
+    @('ScHwStartRwkvChat',   'StartMenuSubFolder', 'HRWKV|HyperRWKV Latent Chat',      'CompHwStart',     '[#FileHwRwkvChat]',  $null, 'Isolated Second RWKV-7 3B Latent-Space Chat (2 GiB Extended Memory + Fixed RAG)',             'HyperWin_Governor.ico', 0, 'INSTALLFOLDER'),
+    @('ScHwStartSniffnet',   'StartMenuSubFolder', 'SNIFFNT|Sniffnet Network Monitor', 'CompHwSniffnet',  '[#FileHwSniffnet]',  $null, 'HyperWin Sniffnet Network Monitor (rANS32 + RLS-LinUCB + ITSec)',                             'HyperWin_Governor.ico', 0, 'INSTALLFOLDER'),
+    @('ScHwStartReadme',     'StartMenuSubFolder', 'README|Quick Start Guide',         'CompHwStart',     '[#FileHwReadme]',    $null, 'Open HyperWin Governor 4.5 Quick Start Guide',                                                $null,                   0, 'INSTALLFOLDER'),
+    @('ScHwDesktopApp',      'DesktopFolder',      'HYPRWIN|HyperWin Governor',        'CompHwDesktop',   '[#FileHwExe]',       $null, 'Windows 10/11 Hybrid P/E-Core & NVIDIA RTX Tray Governor',                                    'HyperWin_Governor.ico', 0, 'INSTALLFOLDER'),
+    @('ScHwDesktopConverter','DesktopFolder',      'HCONV|HyperConverter 4K HDR',      'CompHwDesktop',   '[#FileHwConverter]', $null, 'HyperConverter 4K/1080p HDR10/DoVi/AV1/HEVC (60Hz & Native FPS) + 24/96 FLAC',                'HyperWin_Governor.ico', 0, 'INSTALLFOLDER'),
+    @('ScHwDesktopRwkvChat', 'DesktopFolder',      'HRWKV|HyperRWKV Latent Chat',      'CompHwDesktop',   '[#FileHwRwkvChat]',  $null, 'Isolated Second RWKV-7 3B Latent-Space Chat (2 GiB Extended Memory + Fixed RAG)',             'HyperWin_Governor.ico', 0, 'INSTALLFOLDER')
 )
 foreach ($s in $shortcuts) {
     Exec-Sql $db ('INSERT INTO `Shortcut` (`Shortcut`, `Directory_`, `Name`, `Component_`, `Target`, `Arguments`, `Description`, `Hotkey`, `Icon_`, `IconIndex`, `ShowCmd`, `WkDir`) VALUES ({0}, {1}, {2}, {3}, {4}, {5}, {6}, NULL, {7}, {8}, 1, {9})' -f (SqlStr $s[0]), (SqlStr $s[1]), (SqlStr $s[2]), (SqlStr $s[3]), (SqlStr $s[4]), (SqlStr $s[5]), (SqlStr $s[6]), (SqlStr $s[7]), $s[8], (SqlStr $s[9]))
 }
 
-Exec-Sql $db 'INSERT INTO `Upgrade` (`UpgradeCode`, `VersionMin`, `VersionMax`, `Language`, `Attributes`, `Remove`, `ActionProperty`) VALUES (''{9C42E801-7D3A-4B18-9F11-8811223344FF}'', ''0.0.0'', ''4.4.0'', NULL, 768, NULL, ''OLD_VERSION_FOUND'')'
+Exec-Sql $db 'INSERT INTO `Upgrade` (`UpgradeCode`, `VersionMin`, `VersionMax`, `Language`, `Attributes`, `Remove`, `ActionProperty`) VALUES (''{9C42E801-7D3A-4B18-9F11-8811223344FF}'', ''0.0.0'', ''4.6.0'', NULL, 768, NULL, ''OLD_VERSION_FOUND'')'
 Exec-Sql $db 'INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES (''StopHyperWinDaemon'', 82, ''FileHwExe'', ''--stop-daemon'')'
 Exec-Sql $db 'INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES (''LaunchHyperWinNow'', 210, ''FileHwExe'', ''--from-installer'')'
+Exec-Sql $db 'INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES (''LaunchRwkvSetupNow'', 210, ''FileHwRwkvChat'', ''--from-installer'')'
 
 Exec-Sql $db 'INSERT INTO `TextStyle` (`TextStyle`, `FaceName`, `Size`, `Color`, `StyleBits`) VALUES (''DlgFont8'', ''Segoe UI'', 9, 0, 0)'
 Exec-Sql $db 'INSERT INTO `TextStyle` (`TextStyle`, `FaceName`, `Size`, `Color`, `StyleBits`) VALUES (''DlgTitle'', ''Segoe UI'', 11, 0, 1)'
@@ -224,6 +231,7 @@ Exec-Sql $db 'INSERT INTO `CheckBox` (`Property`, `Value`) VALUES (''ADD_DESKTOP
 Exec-Sql $db 'INSERT INTO `CheckBox` (`Property`, `Value`) VALUES (''ADD_AUTOSTART'', ''1'')'
 Exec-Sql $db 'INSERT INTO `CheckBox` (`Property`, `Value`) VALUES (''ADD_PATH'', ''1'')'
 Exec-Sql $db 'INSERT INTO `CheckBox` (`Property`, `Value`) VALUES (''LAUNCH_AFTER_INSTALL'', ''1'')'
+Exec-Sql $db 'INSERT INTO `CheckBox` (`Property`, `Value`) VALUES (''DOWNLOAD_RWKV'', ''1'')'
 
 foreach ($u in @(@('bytes','bytes'),@('KB','KB'),@('MB','MB'),@('GB','GB'),@('NewFolder','New Folder'),@('SelAbsentLocal','Will not be installed'),@('SelLocalLocal','Will be installed'))) {
     Exec-Sql $db ('INSERT INTO `UIText` (`Key`, `Text`) VALUES ({0}, {1})' -f (SqlStr $u[0]), (SqlStr $u[1]))
@@ -234,7 +242,7 @@ foreach ($a in @(@('CostFinalize','Computing disk space...',$null),@('InstallVal
 Exec-Sql $db 'INSERT INTO `Error` (`Error`, `Message`) VALUES (1707, ''Installation completed successfully.'')'
 
 $dialogs = @(
-    @('SetupDlg',       50, 50, 384, 292, 3, 'HyperWin Governor 4.4 + HyperConverter Setup (64-bit)', 'InstallFolderEdit', 'InstallBtn', 'CancelBtn'),
+    @('SetupDlg',       50, 50, 384, 314, 3, 'HyperWin Governor 4.5 Suite Setup (64-bit)', 'InstallFolderEdit', 'InstallBtn', 'CancelBtn'),
     @('BrowseDlg',      50, 50, 370, 250, 3, 'Change Installation Folder',         'PathEdit',          'OKBtn',      'CancelBtn'),
     @('MaintenanceDlg', 50, 50, 360, 180, 3, 'HyperWin Governor Maintenance',        'RepairBtn',         'RepairBtn',  'CancelBtn'),
     @('ProgressDlg',    50, 50, 360, 150, 1, 'Installing HyperWin Governor...',      'CancelBtn',         'CancelBtn',  'CancelBtn'),
@@ -248,8 +256,8 @@ foreach ($dlg in $dialogs) {
 }
 
 $controls = @(
-    @('SetupDlg', 'TitleBanner',       'Text',       18,  14, 348, 22, 65539, $null,           '{\DlgTitle}HyperWin Governor 4.4 + HyperConverter Setup (x64)', $null, $null),
-    @('SetupDlg', 'SubText',           'Text',       18,  38, 348, 32, 65539, $null,           'Installs HyperWin Governor, HyperConverter (4K/1080p HDR10/DoVi/AV1/HEVC, 60Hz && Native FPS + 24/96 FLAC) && Sniffnet Network Monitor.', $null, $null),
+    @('SetupDlg', 'TitleBanner',       'Text',       18,  14, 348, 22, 65539, $null,           '{\DlgTitle}HyperWin Governor 4.5 Suite Setup (x64)', $null, $null),
+    @('SetupDlg', 'SubText',           'Text',       18,  38, 348, 32, 65539, $null,           'Installs HyperWin Governor, HyperConverter (4K/1080p HDR/DoVi/AV1/HEVC), HyperRWKV Latent Chat (2 GiB memory) && Sniffnet Monitor.', $null, $null),
     @('SetupDlg', 'FolderLbl',         'Text',       18,  78, 300, 14, 65539, $null,           '&Install Location (64-bit Program Files by default):', $null, $null),
     @('SetupDlg', 'InstallFolderEdit', 'PathEdit',   18,  94, 278, 18, 7,     'INSTALLFOLDER', $null, 'BrowseBtn', $null),
     @('SetupDlg', 'BrowseBtn',         'PushButton', 302, 93,  64, 19, 3,     $null,           '&Browse...', 'StartMenuChk', $null),
@@ -257,10 +265,11 @@ $controls = @(
     @('SetupDlg', 'StartMenuChk',      'CheckBox',   22, 140, 340, 18, 3,     'ADD_STARTMENU', 'Add HyperWin Governor to the &Start Menu', 'DesktopChk', $null),
     @('SetupDlg', 'DesktopChk',        'CheckBox',   22, 162, 340, 18, 3,     'ADD_DESKTOP',   'Create a HyperWin Governor shortcut on the &Desktop', 'AutoChk', $null),
     @('SetupDlg', 'AutoChk',           'CheckBox',   22, 184, 340, 18, 3,     'ADD_AUTOSTART', 'Start minimized in System &Tray when signing into Windows', 'PathChk', $null),
-    @('SetupDlg', 'PathChk',           'CheckBox',   22, 206, 340, 18, 3,     'ADD_PATH',      'Add hyperwin_governor.exe to System &PATH', 'InstallBtn', $null),
-    @('SetupDlg', 'BottomLine',        'Line',        0, 248, 384,  2, 3,     $null,           $null, $null, $null),
-    @('SetupDlg', 'InstallBtn',        'PushButton', 234,260,  66, 18, 3,     $null,           '&Install', 'CancelBtn', $null),
-    @('SetupDlg', 'CancelBtn',         'PushButton', 306,260,  60, 18, 3,     $null,           '&Cancel', 'InstallFolderEdit', $null),
+    @('SetupDlg', 'PathChk',           'CheckBox',   22, 206, 340, 18, 3,     'ADD_PATH',      'Add hyperwin_governor.exe to System &PATH', 'RwkvChk', $null),
+    @('SetupDlg', 'RwkvChk',           'CheckBox',   22, 228, 346, 18, 3,     'DOWNLOAD_RWKV', 'Download && format &RWKV-7 3B Latent Chat model (~1.8 GB) after install', 'InstallBtn', $null),
+    @('SetupDlg', 'BottomLine',        'Line',        0, 268, 384,  2, 3,     $null,           $null, $null, $null),
+    @('SetupDlg', 'InstallBtn',        'PushButton', 234,280,  66, 18, 3,     $null,           '&Install', 'CancelBtn', $null),
+    @('SetupDlg', 'CancelBtn',         'PushButton', 306,280,  60, 18, 3,     $null,           '&Cancel', 'InstallFolderEdit', $null),
 
     @('BrowseDlg', 'LookInLbl',  'Text',           16,  14,  54, 14, 65539, $null,            '&Look in:', $null, $null),
     @('BrowseDlg', 'DirCombo',   'DirectoryCombo', 72,  12, 240, 80, 458755,'_BrowseProperty', $null, 'UpBtn', $null),
@@ -283,7 +292,7 @@ $controls = @(
     @('ProgressDlg', 'CancelBtn',  'PushButton', 280,116,  64, 18, 3,     $null, 'Cancel', 'CancelBtn', $null),
 
     @('ExitDlg',       'DoneTitle',  'Text',       18, 18, 324, 22, 65539, $null, '{\DlgTitle}HyperWin Governor Setup Complete', $null, $null),
-    @('ExitDlg',       'DoneText',   'Text',       18, 46, 324, 38, 65539, $null, 'HyperWin Governor 4.4 + HyperConverter have been installed cleanly. Click Finish to exit.', $null, $null),
+    @('ExitDlg',       'DoneText',   'Text',       18, 46, 324, 38, 65539, $null, 'HyperWin Governor 4.5, HyperConverter && HyperRWKV Chat are installed. Click Finish to launch setup.', $null, $null),
     @('ExitDlg',       'LaunchChk',  'CheckBox',   18, 94, 324, 18,     3, 'LAUNCH_AFTER_INSTALL', '&Launch HyperWin Governor now (System Tray Daemon && Dashboard)', 'FinishBtn', $null),
     @('ExitDlg',       'FinishBtn',  'PushButton',280,126,  64, 18,     3, $null, '&Finish', 'LaunchChk', $null),
     @('UserExitDlg',   'UE_Text',    'Text',       18, 22, 324, 48, 65539, $null, 'HyperWin Governor Setup was cancelled.', $null, $null),
@@ -315,7 +324,8 @@ $events = @(
     @('MaintenanceDlg', 'CancelBtn',  'EndDialog',         'Exit',                '1', 1),
     @('ProgressDlg',    'CancelBtn',  'SpawnDialog',       'UserExitDlg',         '1', 1),
     @('ExitDlg',        'FinishBtn',  'DoAction',          'LaunchHyperWinNow',   'LAUNCH_AFTER_INSTALL=1 AND NOT REMOVE~="ALL"', 1),
-    @('ExitDlg',        'FinishBtn',  'EndDialog',         'Return',              '1', 2),
+    @('ExitDlg',        'FinishBtn',  'DoAction',          'LaunchRwkvSetupNow',  'DOWNLOAD_RWKV=1 AND NOT REMOVE~="ALL"', 2),
+    @('ExitDlg',        'FinishBtn',  'EndDialog',         'Return',              '1', 3),
     @('UserExitDlg',    'FinishBtn',  'EndDialog',         'Exit',                '1', 1),
     @('FatalErrorDlg',  'FinishBtn',  'EndDialog',         'Exit',                '1', 1),
     @('ErrorDlg',       'Y',          'EndDialog',         'ErrorYes',            '1', 1),
@@ -330,7 +340,7 @@ Exec-Sql $db 'INSERT INTO `EventMapping` (`Dialog_`, `Control_`, `Event`, `Attri
 foreach ($q in @(@('LaunchConditions',$null,100),@('FindRelatedProducts',$null,200),@('AppSearch',$null,300),@('CostInitialize',$null,800),@('FileCost',$null,900),@('CostFinalize',$null,1000),@('SetupDlg','NOT Installed',1200),@('MaintenanceDlg','Installed',1250),@('ProgressDlg',$null,1280),@('ExecuteAction',$null,1300),@('ExitDlg',$null,-1),@('UserExitDlg',$null,-2),@('FatalErrorDlg',$null,-3))) {
     Exec-Sql $db ('INSERT INTO `InstallUISequence` (`Action`, `Condition`, `Sequence`) VALUES ({0}, {1}, {2})' -f (SqlStr $q[0]), (SqlStr $q[1]), $q[2])
 }
-foreach ($q in @(@('LaunchConditions',$null,100),@('FindRelatedProducts',$null,200),@('CostInitialize',$null,800),@('FileCost',$null,900),@('CostFinalize',$null,1000),@('InstallValidate',$null,1400),@('InstallInitialize',$null,1500),@('RemoveExistingProducts',$null,1525),@('StopHyperWinDaemon','Installed',1550),@('ProcessComponents',$null,1600),@('UnpublishFeatures',$null,1800),@('RemoveRegistryValues',$null,2600),@('RemoveShortcuts',$null,3200),@('RemoveEnvironmentStrings',$null,3300),@('RemoveFiles',$null,3500),@('RemoveFolders',$null,3600),@('CreateFolders',$null,3700),@('InstallFiles',$null,4000),@('CreateShortcuts',$null,4500),@('WriteRegistryValues',$null,5000),@('WriteEnvironmentStrings',$null,5200),@('RegisterUser',$null,6000),@('RegisterProduct',$null,6100),@('PublishFeatures',$null,6300),@('PublishProduct',$null,6400),@('InstallFinalize',$null,6600),@('LaunchHyperWinNow','NOT REMOVE~="ALL" AND UILevel<5',6650))) {
+foreach ($q in @(@('LaunchConditions',$null,100),@('FindRelatedProducts',$null,200),@('CostInitialize',$null,800),@('FileCost',$null,900),@('CostFinalize',$null,1000),@('InstallValidate',$null,1400),@('InstallInitialize',$null,1500),@('RemoveExistingProducts',$null,1525),@('StopHyperWinDaemon','Installed',1550),@('ProcessComponents',$null,1600),@('UnpublishFeatures',$null,1800),@('RemoveRegistryValues',$null,2600),@('RemoveShortcuts',$null,3200),@('RemoveEnvironmentStrings',$null,3300),@('RemoveFiles',$null,3500),@('RemoveFolders',$null,3600),@('CreateFolders',$null,3700),@('InstallFiles',$null,4000),@('CreateShortcuts',$null,4500),@('WriteRegistryValues',$null,5000),@('WriteEnvironmentStrings',$null,5200),@('RegisterUser',$null,6000),@('RegisterProduct',$null,6100),@('PublishFeatures',$null,6300),@('PublishProduct',$null,6400),@('InstallFinalize',$null,6600),@('LaunchHyperWinNow','NOT REMOVE~="ALL" AND UILevel<5',6650),@('LaunchRwkvSetupNow','NOT REMOVE~="ALL" AND UILevel<5 AND DOWNLOAD_RWKV=1',6660))) {
     Exec-Sql $db ('INSERT INTO `InstallExecuteSequence` (`Action`, `Condition`, `Sequence`) VALUES ({0}, {1}, {2})' -f (SqlStr $q[0]), (SqlStr $q[1]), $q[2])
 }
 foreach ($q in @(@('CostInitialize',$null,800),@('FileCost',$null,900),@('CostFinalize',$null,1000),@('InstallValidate',$null,1400),@('InstallInitialize',$null,1500),@('InstallAdminPackage',$null,3900),@('InstallFiles',$null,4000),@('InstallFinalize',$null,6600))) {
