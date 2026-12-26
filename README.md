@@ -8,14 +8,14 @@
 
 ## Downloads (Windows 10/11 x64)
 
-[![Download HyperWin Governor v4.7.0 (MSI)](https://img.shields.io/badge/Download-HyperWin_Governor_v4.7.0_(x64_.msi)-6f42c1?style=for-the-badge&logo=windows)](https://github.com/qpwimblik/stackC/releases/latest/download/HyperWin_Governor_Setup_x64.msi)
+[![Download HyperWin Governor v4.7.1 (MSI)](https://img.shields.io/badge/Download-HyperWin_Governor_v4.7.1_(x64_.msi)-6f42c1?style=for-the-badge&logo=windows)](https://github.com/qpwimblik/stackC/releases/latest/download/HyperWin_Governor_Setup_x64.msi)
 [![Download HyperDOS 4+ v4.23.0 (MSI)](https://img.shields.io/badge/Download-HyperDOS_4%2B_v4.23.0_(x64_.msi)-0d6efd?style=for-the-badge&logo=windows)](https://github.com/qpwimblik/stackC/releases/latest/download/HyperDOS4_Setup_x64.msi)
 
 Every link below always points directly to the **latest** published GitHub Release asset:
 
 | Installer | Version | Size | What's Included |
 | --- | --- | --- | --- |
-| **[HyperWin_Governor_Setup_x64.msi](https://github.com/qpwimblik/stackC/releases/latest/download/HyperWin_Governor_Setup_x64.msi)** | `v4.7.0` | `20.06 MB` | **HyperWin Governor**, **HyperConverter** (4K HDR10 / DoVi 8.1 / AV1 / HEVC, 60 Hz & Native FPS), **HyperRWKV** (RWKV-7 3B 16M-token coherent memory latent chat + `4×256 MiB` Assistant Bot), and **Sniffnet** |
+| **[HyperWin_Governor_Setup_x64.msi](https://github.com/qpwimblik/stackC/releases/latest/download/HyperWin_Governor_Setup_x64.msi)** | `v4.7.1` | `20.09 MB` | **HyperWin Governor**, **HyperConverter** (4K HDR10 / DoVi 8.1 / AV1 / HEVC, 60 Hz & Native FPS), **HyperRWKV** (RWKV-7 3B 16M-token coherent memory latent chat + `4×256 MiB` Assistant Bot), and **Sniffnet** |
 | **[HyperDOS4_Setup_x64.msi](https://github.com/qpwimblik/stackC/releases/latest/download/HyperDOS4_Setup_x64.msi)** | `v4.23.0` | `1.16 MB` | **HyperDOS 4+ Workstation** — retro DOS, 3Dfx, Mode 13h runtime, and ZPT Studio |
 | [sae_sai_installer.msi](https://github.com/qpwimblik/stackC/releases/latest/download/sae_sai_installer.msi) | `v1.2.0` | `3.89 MB` | stackC SAE Library & Auto-Updater |
 | [sc_top_runs_deep_calc.msi](https://github.com/qpwimblik/stackC/releases/latest/download/sc_top_runs_deep_calc.msi) | `v1.5.0` | `3.14 MB` | SC Bot / Deep Calc Research Engine |

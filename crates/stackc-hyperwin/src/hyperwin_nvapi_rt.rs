@@ -793,18 +793,20 @@ pub fn audit_nvapi_app_drs_profile(exe_name: &str) -> NvApiRtAuditReport {
     }
 }
 
-/// Builds the conflict-free RTX 4050 6 GB Full RT + DLSS 4.5 profile spec for *Black Myth: Wukong*.
-/// `dlss_fg_override_enable` is automatically forced to `fg_ovr=0` by
-/// `is_reflex_native_streamline_exe` to prevent Streamline `ngx.cpp:417` pacing stutter.
-pub fn build_wukong_rt_optimal_spec(scale_pct: u32) -> NvApiDlssFgProfileSpec {
+/// Builds the conflict-free RTX 4050 6 GB Full RT + DLSS profile spec for *Black Myth: Wukong*.
+/// - `scale_pct: None` keeps UE5's native render target / viewport math untouched (never forces
+///   `DRS_NGX_DLSS_SR_MODE=5` / `SR_SCALING_RATIO`).
+/// - `force_vsync_vrr: false` avoids forcing D3D12 driver VSync over Streamline DLSS-G.
+/// - `dlss_fg_override_enable` is forced to `fg_ovr=0` by `is_reflex_native_streamline_exe`.
+pub fn build_wukong_rt_optimal_spec(_scale_pct: u32) -> NvApiDlssFgProfileSpec {
     NvApiDlssFgProfileSpec {
         target_exe: Some("b1-Win64-Shipping.exe".to_string()),
         profile_name: "Black Myth: Wukong".to_string(),
-        scale_pct: Some(scale_pct.clamp(50, 75)),
+        scale_pct: None,
         dlss_rr_enable: true,
         dlss_fg_override_enable: true,
         vrr_cap_fps: 0,
-        force_vsync_vrr: true,
+        force_vsync_vrr: false,
         per_game_max_perf_pstate: true,
     }
 }
@@ -836,11 +838,18 @@ pub fn apply_nvapi_dlss_fg_unified_profile(
     spec: &NvApiDlssFgProfileSpec,
 ) -> NvApiRtApplyReport {
     let inv = probe_ngx_dlss4_payloads();
+    let is_wukong = is_reflex_native_streamline_exe(spec.target_exe.as_deref());
     let eff_scale = spec.scale_pct.unwrap_or(67).clamp(33, 100);
-    let (preset_hex, preset_lbl) = select_ada_optimal_dlss_preset(eff_scale, inv.dlss45_gen2_ok);
+    let lock_preset_k = spec.dlss_rr_enable || is_wukong;
+    let (preset_hex, preset_lbl) = if lock_preset_k {
+        (DRS_DLSS_PRESET_K, "K_AdaFastTransformer")
+    } else {
+        select_ada_optimal_dlss_preset(eff_scale, inv.dlss45_gen2_ok)
+    };
     let (lod_steps, _lod_f) = exact_dlss_lod_bias_steps(eff_scale);
-    let reflex_native = spec.vrr_cap_fps == 0 || is_reflex_native_streamline_exe(spec.target_exe.as_deref());
+    let reflex_native = spec.vrr_cap_fps == 0 || is_wukong;
     let fg_ovr = u32::from(spec.dlss_fg_override_enable && !reflex_native);
+    let native_viewport = is_wukong || spec.scale_pct.is_none();
 
     let mut sets: Vec<(u32, u32)> = vec![
         (DRS_NGX_DLSS_SR_OVERRIDE, 1),
@@ -853,26 +862,33 @@ pub fn apply_nvapi_dlss_fg_unified_profile(
         (DRS_TEXFILTER_NO_NEG_LODBIAS, 0),
         (DRS_ANISO_MODE_SELECTOR, 1),
         (DRS_ANISO_MODE_LEVEL, 16),
-        (DRS_LOD_BIAS_ADJUST, lod_steps as u32),
         (DRS_LOW_LATENCY_MODE, DRS_LLM_ON),
     ];
     let mut deletes: Vec<u32> = Vec::new();
-    match spec.scale_pct {
-        Some(100) => {
-            sets.push((DRS_NGX_DLSS_FORCE_DLAA, 1));
-            deletes.push(DRS_NGX_DLSS_SR_MODE);
-            deletes.push(DRS_NGX_DLSS_SR_SCALING_RATIO);
+    if native_viewport {
+        deletes.push(DRS_NGX_DLSS_FORCE_DLAA);
+        deletes.push(DRS_NGX_DLSS_SR_MODE);
+        deletes.push(DRS_NGX_DLSS_SR_SCALING_RATIO);
+        deletes.push(DRS_NGX_DLSS_RR_MODE);
+        deletes.push(DRS_LOD_BIAS_ADJUST);
+    } else {
+        sets.push((DRS_LOD_BIAS_ADJUST, lod_steps as u32));
+        match spec.scale_pct {
+            Some(100) => {
+                sets.push((DRS_NGX_DLSS_FORCE_DLAA, 1));
+                deletes.push(DRS_NGX_DLSS_SR_MODE);
+                deletes.push(DRS_NGX_DLSS_SR_SCALING_RATIO);
+            }
+            Some(pct) => {
+                deletes.push(DRS_NGX_DLSS_FORCE_DLAA);
+                sets.push((DRS_NGX_DLSS_SR_MODE, DRS_DLSS_SR_MODE_CUSTOM));
+                sets.push((DRS_NGX_DLSS_SR_SCALING_RATIO, pct.clamp(33, 99)));
+            }
+            None => {}
         }
-        Some(pct) => {
-            deletes.push(DRS_NGX_DLSS_FORCE_DLAA);
-            sets.push((DRS_NGX_DLSS_SR_MODE, DRS_DLSS_SR_MODE_CUSTOM));
-            sets.push((DRS_NGX_DLSS_SR_SCALING_RATIO, pct.clamp(33, 99)));
-        }
-        None => {
-            deletes.push(DRS_NGX_DLSS_FORCE_DLAA);
-            deletes.push(DRS_NGX_DLSS_SR_MODE);
-            deletes.push(DRS_NGX_DLSS_SR_SCALING_RATIO);
-        }
+    }
+    if fg_ovr == 0 {
+        deletes.push(DRS_NGX_DLSS_FG_PRESET);
     }
     if spec.vrr_cap_fps >= 30 && !reflex_native {
         sets.push((DRS_FRL_V3, spec.vrr_cap_fps.clamp(30, 360)));
@@ -887,12 +903,18 @@ pub fn apply_nvapi_dlss_fg_unified_profile(
         }
         if spec.force_vsync_vrr {
             sets.push((DRS_VSYNC_MODE, DRS_VSYNC_FORCE_ON));
+        } else {
+            deletes.push(DRS_VSYNC_MODE);
         }
-        format!("app:{exe}|preset={preset_lbl}|s={eff_scale}%|fg_ovr={fg_ovr}")
+        format!("app:{exe}|preset={preset_lbl}|native_vp={native_viewport}|fg_ovr={fg_ovr}")
     } else {
-        format!("base_profile|preset={preset_lbl}|s={eff_scale}%|fg_ovr={fg_ovr}")
+        format!("base_profile|preset={preset_lbl}|native_vp={native_viewport}|fg_ovr={fg_ovr}")
     };
-    let best_effort = [(DRS_NGX_DLSS_FG_PRESET, 0u32)];
+    let best_effort: Vec<(u32, u32)> = if fg_ovr != 0 {
+        vec![(DRS_NGX_DLSS_FG_PRESET, 0u32)]
+    } else {
+        Vec::new()
+    };
     let total_ops = sets.len() + deletes.len() + best_effort.len();
 
     if dry_run {
@@ -947,7 +969,7 @@ pub fn apply_nvapi_dlss_fg_unified_profile(
     }
     for &id in &deletes {
         let rc = sess.delete_setting(profile, id);
-        if rc == NVAPI_OK {
+        if rc == NVAPI_OK || rc == NVAPI_SETTING_NOT_FOUND_IN_PROFILE {
             ok_cnt += 1;
         } else {
             last_rc = rc;
@@ -976,13 +998,137 @@ pub fn apply_nvapi_dlss_fg_unified_profile(
     }
 }
 
+const DLSS_OVERRIDE_SETTING_IDS: [u32; 11] = [
+    DRS_NGX_DLSS_SR_OVERRIDE,
+    DRS_NGX_DLSS_RR_OVERRIDE,
+    DRS_NGX_DLSS_FG_OVERRIDE,
+    DRS_NGX_DLSS_SR_PRESET,
+    DRS_NGX_DLSS_RR_PRESET,
+    DRS_NGX_DLSS_FG_PRESET,
+    DRS_NGX_DLSS_SR_MODE,
+    DRS_NGX_DLSS_SR_SCALING_RATIO,
+    DRS_NGX_DLSS_RR_MODE,
+    DRS_NGX_DLSS_FORCE_DLAA,
+    DRS_LOD_BIAS_ADJUST,
+];
+
+/// Removes all global DLSS override/scaling settings from the NVIDIA Base Profile so
+/// games never inherit stale Preset M, RR, or custom scaling ratios globally.
+pub fn sanitize_base_profile_dlss_overrides() -> NvApiRtApplyReport {
+    let sess = match NvApiDrsSession::connect_drs() {
+        Ok(s) => s,
+        Err(e) => {
+            return NvApiRtApplyReport {
+                dry_run: false,
+                target_scope: "base_profile_sanitize".to_string(),
+                last_rc: -1,
+                note: e,
+                ..Default::default()
+            };
+        }
+    };
+    let bp = sess.base_profile();
+    let mut ok_cnt = 0usize;
+    let mut last_rc = 0i32;
+    for id in DLSS_OVERRIDE_SETTING_IDS {
+        let rc = sess.delete_setting(bp, id);
+        if rc == NVAPI_OK || rc == NVAPI_SETTING_NOT_FOUND_IN_PROFILE {
+            ok_cnt += 1;
+        } else {
+            last_rc = rc;
+        }
+    }
+    let save_rc = sess.save_settings();
+    let saved = save_rc == NVAPI_OK;
+    NvApiRtApplyReport {
+        dry_run: false,
+        target_scope: "base_profile_sanitize".to_string(),
+        settings_attempted: DLSS_OVERRIDE_SETTING_IDS.len(),
+        settings_ok: ok_cnt,
+        saved,
+        needs_admin: !saved,
+        last_rc: if saved { 0 } else { save_rc },
+        note: if saved {
+            "base_profile_dlss_sanitized_ok".to_string()
+        } else {
+            format!("save_rc={save_rc} (last_del_rc={last_rc})")
+        },
+    }
+}
+
+/// Deletes every DLSS override, VSync force, and FRL_V3 cap from a per-game profile
+/// to restore 100% stock native driver behavior for that executable.
+pub fn reset_app_dlss_overrides_pure_native(exe_name: &str) -> NvApiRtApplyReport {
+    let scope = format!("app:{exe_name}:pure_native");
+    let sess = match NvApiDrsSession::connect_drs() {
+        Ok(s) => s,
+        Err(e) => {
+            return NvApiRtApplyReport {
+                dry_run: false,
+                target_scope: scope,
+                last_rc: -1,
+                note: e,
+                ..Default::default()
+            };
+        }
+    };
+    let Some(prof) = sess.find_app_profile(exe_name) else {
+        return NvApiRtApplyReport {
+            dry_run: false,
+            target_scope: scope,
+            settings_attempted: 0,
+            settings_ok: 0,
+            saved: true,
+            needs_admin: false,
+            last_rc: 0,
+            note: "app_profile_not_found_already_native".to_string(),
+        };
+    };
+    let mut ids: Vec<u32> = DLSS_OVERRIDE_SETTING_IDS.to_vec();
+    ids.push(DRS_VSYNC_MODE);
+    ids.push(DRS_FRL_V3);
+    let mut ok_cnt = 0usize;
+    let mut last_rc = 0i32;
+    for id in &ids {
+        let rc = sess.delete_setting(prof, *id);
+        if rc == NVAPI_OK || rc == NVAPI_SETTING_NOT_FOUND_IN_PROFILE {
+            ok_cnt += 1;
+        } else {
+            last_rc = rc;
+        }
+    }
+    let save_rc = sess.save_settings();
+    let saved = save_rc == NVAPI_OK;
+    NvApiRtApplyReport {
+        dry_run: false,
+        target_scope: scope,
+        settings_attempted: ids.len(),
+        settings_ok: ok_cnt,
+        saved,
+        needs_admin: !saved,
+        last_rc: if saved { 0 } else { save_rc },
+        note: if saved {
+            "app_dlss_reset_pure_native_ok".to_string()
+        } else {
+            format!("save_rc={save_rc} (last_del_rc={last_rc})")
+        },
+    }
+}
+
 /// Generates a unified conflict-free NVIDIA Profile Inspector `.nip` XML for DLSS 4.5 + FG + Reflex.
 pub fn build_dlss_fg_master_nip_xml(spec: &NvApiDlssFgProfileSpec) -> String {
     let inv = probe_ngx_dlss4_payloads();
+    let is_wukong = is_reflex_native_streamline_exe(spec.target_exe.as_deref());
     let eff_scale = spec.scale_pct.unwrap_or(67).clamp(33, 100);
-    let (preset_hex, _lbl) = select_ada_optimal_dlss_preset(eff_scale, inv.dlss45_gen2_ok);
+    let lock_preset_k = spec.dlss_rr_enable || is_wukong;
+    let (preset_hex, _lbl) = if lock_preset_k {
+        (DRS_DLSS_PRESET_K, "K_AdaFastTransformer")
+    } else {
+        select_ada_optimal_dlss_preset(eff_scale, inv.dlss45_gen2_ok)
+    };
     let (lod_steps, _lf) = exact_dlss_lod_bias_steps(eff_scale);
-    let reflex_native = spec.vrr_cap_fps == 0 || is_reflex_native_streamline_exe(spec.target_exe.as_deref());
+    let reflex_native = spec.vrr_cap_fps == 0 || is_wukong;
+    let native_viewport = is_wukong || spec.scale_pct.is_none();
     let fg_ovr = u32::from(spec.dlss_fg_override_enable && !reflex_native);
     let frl_val = if spec.vrr_cap_fps >= 30 && !reflex_native { spec.vrr_cap_fps.clamp(30, 360) } else { 0 };
     let exe_xml = if let Some(ref exe) = spec.target_exe {
@@ -991,19 +1137,25 @@ pub fn build_dlss_fg_master_nip_xml(spec: &NvApiDlssFgProfileSpec) -> String {
         "    <Executeables />\r\n".to_string()
     };
     let mut extra = String::new();
-    match spec.scale_pct {
-        Some(100) => {
-            extra.push_str(&format!(
-                "      <ProfileSetting>\r\n        <SettingNameInfo>DLSS Force DLAA</SettingNameInfo>\r\n        <SettingID>{DRS_NGX_DLSS_FORCE_DLAA}</SettingID>\r\n        <SettingValue>1</SettingValue>\r\n        <ValueType>Dword</ValueType>\r\n      </ProfileSetting>\r\n"
-            ));
+    if !native_viewport {
+        extra.push_str(&format!(
+            "      <ProfileSetting>\r\n        <SettingNameInfo>Texture filtering - LOD Bias (DX)</SettingNameInfo>\r\n        <SettingID>{DRS_LOD_BIAS_ADJUST}</SettingID>\r\n        <SettingValue>{}</SettingValue>\r\n        <ValueType>Dword</ValueType>\r\n      </ProfileSetting>\r\n",
+            lod_steps as u32
+        ));
+        match spec.scale_pct {
+            Some(100) => {
+                extra.push_str(&format!(
+                    "      <ProfileSetting>\r\n        <SettingNameInfo>DLSS Force DLAA</SettingNameInfo>\r\n        <SettingID>{DRS_NGX_DLSS_FORCE_DLAA}</SettingID>\r\n        <SettingValue>1</SettingValue>\r\n        <ValueType>Dword</ValueType>\r\n      </ProfileSetting>\r\n"
+                ));
+            }
+            Some(pct) => {
+                extra.push_str(&format!(
+                    "      <ProfileSetting>\r\n        <SettingNameInfo>DLSS-SR Mode (Custom=5)</SettingNameInfo>\r\n        <SettingID>{DRS_NGX_DLSS_SR_MODE}</SettingID>\r\n        <SettingValue>{DRS_DLSS_SR_MODE_CUSTOM}</SettingValue>\r\n        <ValueType>Dword</ValueType>\r\n      </ProfileSetting>\r\n      <ProfileSetting>\r\n        <SettingNameInfo>DLSS-SR Custom Scaling Ratio (%)</SettingNameInfo>\r\n        <SettingID>{DRS_NGX_DLSS_SR_SCALING_RATIO}</SettingID>\r\n        <SettingValue>{}</SettingValue>\r\n        <ValueType>Dword</ValueType>\r\n      </ProfileSetting>\r\n",
+                    pct.clamp(33, 99)
+                ));
+            }
+            None => {}
         }
-        Some(pct) => {
-            extra.push_str(&format!(
-                "      <ProfileSetting>\r\n        <SettingNameInfo>DLSS-SR Mode (Custom=5)</SettingNameInfo>\r\n        <SettingID>{DRS_NGX_DLSS_SR_MODE}</SettingID>\r\n        <SettingValue>{DRS_DLSS_SR_MODE_CUSTOM}</SettingValue>\r\n        <ValueType>Dword</ValueType>\r\n      </ProfileSetting>\r\n      <ProfileSetting>\r\n        <SettingNameInfo>DLSS-SR Custom Scaling Ratio (%)</SettingNameInfo>\r\n        <SettingID>{DRS_NGX_DLSS_SR_SCALING_RATIO}</SettingID>\r\n        <SettingValue>{}</SettingValue>\r\n        <ValueType>Dword</ValueType>\r\n      </ProfileSetting>\r\n",
-                pct.clamp(33, 99)
-            ));
-        }
-        None => {}
     }
     if spec.target_exe.is_some() {
         extra.push_str(&format!(
@@ -1036,7 +1188,6 @@ pub fn build_dlss_fg_master_nip_xml(spec: &NvApiDlssFgProfileSpec) -> String {
                <ProfileSetting>\r\n        <SettingNameInfo>Shader Cache - Enabled</SettingNameInfo>\r\n        <SettingID>{DRS_SHADER_CACHE_ENABLE}</SettingID>\r\n        <SettingValue>1</SettingValue>\r\n        <ValueType>Dword</ValueType>\r\n      </ProfileSetting>\r\n\
                <ProfileSetting>\r\n        <SettingNameInfo>Shader Cache Size (Unlimited)</SettingNameInfo>\r\n        <SettingID>{DRS_SHADER_CACHE_SIZE}</SettingID>\r\n        <SettingValue>{DRS_SHADER_CACHE_UNLIMITED}</SettingValue>\r\n        <ValueType>Dword</ValueType>\r\n      </ProfileSetting>\r\n\
                <ProfileSetting>\r\n        <SettingNameInfo>Texture filtering - Negative LOD bias (Allow=0)</SettingNameInfo>\r\n        <SettingID>{DRS_TEXFILTER_NO_NEG_LODBIAS}</SettingID>\r\n        <SettingValue>0</SettingValue>\r\n        <ValueType>Dword</ValueType>\r\n      </ProfileSetting>\r\n\
-               <ProfileSetting>\r\n        <SettingNameInfo>Texture filtering - LOD Bias (DX)</SettingNameInfo>\r\n        <SettingID>{DRS_LOD_BIAS_ADJUST}</SettingID>\r\n        <SettingValue>{}</SettingValue>\r\n        <ValueType>Dword</ValueType>\r\n      </ProfileSetting>\r\n\
                <ProfileSetting>\r\n        <SettingNameInfo>Anisotropic filtering mode (User=1)</SettingNameInfo>\r\n        <SettingID>{DRS_ANISO_MODE_SELECTOR}</SettingID>\r\n        <SettingValue>1</SettingValue>\r\n        <ValueType>Dword</ValueType>\r\n      </ProfileSetting>\r\n\
                <ProfileSetting>\r\n        <SettingNameInfo>Anisotropic filtering setting (16x)</SettingNameInfo>\r\n        <SettingID>{DRS_ANISO_MODE_LEVEL}</SettingID>\r\n        <SettingValue>16</SettingValue>\r\n        <ValueType>Dword</ValueType>\r\n      </ProfileSetting>\r\n\
                <ProfileSetting>\r\n        <SettingNameInfo>Ultra Low Latency Mode (On)</SettingNameInfo>\r\n        <SettingID>{DRS_LOW_LATENCY_MODE}</SettingID>\r\n        <SettingValue>{DRS_LLM_ON}</SettingValue>\r\n        <ValueType>Dword</ValueType>\r\n      </ProfileSetting>\r\n\
@@ -1047,7 +1198,6 @@ pub fn build_dlss_fg_master_nip_xml(spec: &NvApiDlssFgProfileSpec) -> String {
          </ArrayOfProfile>\r\n",
         spec.profile_name,
         u32::from(spec.dlss_rr_enable),
-        lod_steps as u32
     )
 }
 
@@ -1789,11 +1939,14 @@ mod tests {
         };
         let dry = apply_nvapi_dlss_fg_unified_profile(true, &spec);
         assert!(dry.dry_run);
-        assert!(dry.target_scope.contains("fg_ovr=0"), "Wukong must respect Reflex-native FG: {}", dry.target_scope);
-        assert!(dry.note.contains("dels=2"), "must delete FORCE_DLAA + FRL_V3: {}", dry.note);
+        assert!(dry.target_scope.contains("fg_ovr=0"), "scope={}", dry.target_scope);
+        assert!(dry.target_scope.contains("K_AdaFastTransformer"), "Wukong must lock Preset K with RR: {}", dry.target_scope);
+        assert!(dry.target_scope.contains("native_vp=true"), "Wukong must keep native UE5 viewport: {}", dry.target_scope);
+        assert!(dry.note.contains("dels=7"), "must delete FORCE_DLAA/SR_MODE/SR_RATIO/RR_MODE/LOD/FG_PRESET/FRL_V3: {}", dry.note);
         let nip = build_dlss_fg_master_nip_xml(&spec);
-        assert!(nip.contains(&DRS_NGX_DLSS_SR_MODE.to_string()));
-        assert!(nip.contains(&DRS_NGX_DLSS_SR_SCALING_RATIO.to_string()));
+        assert!(!nip.contains(&DRS_NGX_DLSS_SR_MODE.to_string()));
+        assert!(!nip.contains(&DRS_NGX_DLSS_SR_SCALING_RATIO.to_string()));
+        assert!(!nip.contains(&DRS_LOD_BIAS_ADJUST.to_string()));
         assert!(nip.contains(&DRS_SHADER_CACHE_SIZE.to_string()));
         assert!(nip.contains(&DRS_POWER_MANAGEMENT_MODE.to_string()));
         assert!(nip.contains("<string>b1-Win64-Shipping.exe</string>"));
@@ -1860,12 +2013,12 @@ mod tests {
 
     #[test]
     fn wukong_rt_optimal_spec_and_app_audit_verify() {
-        let spec = build_wukong_rt_optimal_spec(60);
+        let spec = build_wukong_rt_optimal_spec(67);
         assert_eq!(spec.target_exe.as_deref(), Some("b1-Win64-Shipping.exe"));
-        assert_eq!(spec.scale_pct, Some(60));
+        assert_eq!(spec.scale_pct, None);
         assert!(spec.dlss_rr_enable);
         assert_eq!(spec.vrr_cap_fps, 0);
-        assert!(spec.force_vsync_vrr);
+        assert!(!spec.force_vsync_vrr);
         assert!(spec.per_game_max_perf_pstate);
 
         let (lod_steps, lod_f) = exact_dlss_lod_bias_steps(60);
@@ -1876,7 +2029,9 @@ mod tests {
         let dry = apply_nvapi_dlss_fg_unified_profile(true, &spec);
         assert!(dry.dry_run);
         assert!(dry.target_scope.contains("fg_ovr=0"), "scope={}", dry.target_scope);
-        assert!(dry.note.contains("dels=2"), "note={}", dry.note);
+        assert!(dry.target_scope.contains("K_AdaFastTransformer"), "scope={}", dry.target_scope);
+        assert!(dry.target_scope.contains("native_vp=true"), "scope={}", dry.target_scope);
+        assert!(dry.note.contains("dels=8"), "must delete 8 conflicting overrides incl. VSYNC_MODE: {}", dry.note);
 
         let _app_audit = audit_nvapi_app_drs_profile("b1-Win64-Shipping.exe");
     }

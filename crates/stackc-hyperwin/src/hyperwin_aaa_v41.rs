@@ -19,7 +19,8 @@ pub use crate::hyperwin_aaa_render::{
 };
 pub use crate::hyperwin_dlss_opt::{
     apply_dlss_4stage_optimizations, apply_wukong_rt_optimal_profile, export_dlss_ultra_kit,
-    format_dlss_4stage_cli_report, run_dlss_4stage_audit_and_bench,
+    format_dlss_4stage_cli_report, reset_wukong_dlss_to_pure_native,
+    run_dlss_4stage_audit_and_bench,
 };
 pub use crate::hyperwin_fg_ultra::{
     apply_fg_4stage_optimizations, export_fg_ultra_kit, format_fg_4stage_cli_report,
@@ -28,6 +29,10 @@ pub use crate::hyperwin_fg_ultra::{
 pub use crate::hyperwin_rt_aaa::{
     apply_rt_aaa_optimizations, export_rt_aaa_kit, format_rt_aaa_cli_report,
     run_rt_aaa_4stage_audit_and_bench,
+};
+pub use crate::hyperwin_tsr_ultra::{
+    apply_wukong_tsr_optimal_profile, format_tsr_ultra_cli_report,
+    run_tsr_ultra_4stage_audit_and_bench,
 };
 use crate::hyperwin_game_compat::{
     discover_and_classify_installed_games, InstalledGameCompatEntry,

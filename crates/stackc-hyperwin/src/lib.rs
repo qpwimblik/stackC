@@ -70,6 +70,7 @@ pub mod hyperwin_security;
 pub mod hyperwin_sniffnet_watch;
 pub mod hyperwin_social_master;
 pub mod hyperwin_stream4k60;
+pub mod hyperwin_tsr_ultra;
 pub mod hyperwin_ultra_fps;
 pub mod hyperwin_universal_opt;
 pub mod hyperwin_video_fps;

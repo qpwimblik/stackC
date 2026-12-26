@@ -26,6 +26,7 @@ use crate::hyperwin_nvapi_rt::{
     audit_nvapi_app_drs_profile, audit_nvapi_rt_drs_state, build_dlss_fg_master_nip_xml,
     build_dlss_optimal_nip_xml, build_wukong_rt_optimal_spec, exact_dlss_lod_bias_steps,
     exact_hypervolume_3d, measure_tile_seam_ratio, probe_ngx_dlssg_latest_version,
+    reset_app_dlss_overrides_pure_native, sanitize_base_profile_dlss_overrides,
     select_ada_optimal_dlss_preset, NvApiDlssFgProfileSpec, NvApiRtApplyReport,
     NvApiRtAuditReport,
 };
@@ -1097,9 +1098,154 @@ pub fn apply_dlss_4stage_optimizations(
     (nv, kit)
 }
 
-/// Applies the isolated per-game Black Myth: Wukong DLSS 4.5 + Full RT DRS profile,
-/// reads back both the Wukong app profile and Global Base Profile (proving zero leakage),
-/// and exports the `.nip` XML and optional UAC `TdrDelay=20s` PowerShell script.
+/// Replaces `[SystemSettings]` in Wukong `Engine.ini` with strictly non-destructive CVars
+/// (preserves `[Core.System]` and plugin sections; strips broken denoiser/culling/VSM overrides).
+pub fn patch_wukong_engine_ini_dlss_clean(src: &str) -> String {
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut skip_sys = false;
+    for raw in src.replace("\r\n", "\n").lines() {
+        let trimmed = raw.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            if trimmed.eq_ignore_ascii_case("[SystemSettings]") {
+                skip_sys = true;
+                continue;
+            }
+            skip_sys = false;
+        }
+        if !skip_sys {
+            out_lines.push(raw.to_string());
+        }
+    }
+    while out_lines.last().map(|l| l.trim().is_empty()).unwrap_or(false) {
+        out_lines.pop();
+    }
+    out_lines.push(String::new());
+    out_lines.push("[SystemSettings]".to_string());
+    for line in [
+        "r.OneFrameThreadLag=0",
+        "r.D3D12.AllowAsyncCompute=1",
+        "r.PSO.Precompile=1",
+        "r.CreateShadersOnLoad=1",
+        "r.Streaming.LimitPoolSizeToVRAM=1",
+        "r.Streaming.UseFixedPoolSize=1",
+        "r.Streaming.PoolSize=2048",
+        "r.MotionBlurQuality=0",
+        "r.SceneColorFringeQuality=0",
+        "r.MaxAnisotropy=16",
+        "r.Tonemapper.Sharpen=0",
+        "r.Streamline.Reflex.Mode=2",
+    ] {
+        out_lines.push(line.to_string());
+    }
+    let mut joined = out_lines.join("\r\n");
+    joined.push_str("\r\n");
+    joined
+}
+
+fn upsert_dlss_ui_tuple(line: &str, key: &str, val: &str) -> String {
+    let needle = format!("(\"{key}\", \"");
+    if let Some(pos) = line.find(&needle) {
+        let v_start = pos + needle.len();
+        if let Some(rel_end) = line[v_start..].find("\")") {
+            let mut s = String::with_capacity(line.len() + 8);
+            s.push_str(&line[..v_start]);
+            s.push_str(val);
+            s.push_str(&line[v_start + rel_end..]);
+            return s;
+        }
+    }
+    line.to_string()
+}
+
+/// Restores clean Wukong `GameUserSettings.ini` DLSS (`SuperResolutionSampling=2`, FG ON,
+/// 8-px aligned render dimensions, and `GSStreamingPoolSize=2048`).
+pub fn patch_wukong_game_user_settings_dlss_clean(src: &str, scale_pct: u32) -> String {
+    let eff = scale_pct.clamp(50, 75);
+    let (img_q, res_q, iw, ih) = if eff == 67 {
+        ("667".to_string(), "66.6999969".to_string(), 1280u32, 720u32)
+    } else {
+        let w = ((1920 * eff) / 100) & !7;
+        let h = ((1080 * eff) / 100) & !7;
+        ((eff * 10).to_string(), eff.to_string(), w.max(960), h.max(540))
+    };
+    let iw_s = iw.to_string();
+    let ih_s = ih.to_string();
+    let ui_updates = [
+        ("SuperResolutionSampling", "2"),
+        ("Dlss", "1"),
+        ("InsertFrame", "1"),
+        ("ImageQuality", img_q.as_str()),
+        ("AntiAliasing", "1"),
+        ("Rtx", "1"),
+        ("RtxLevel", "1"),
+        ("LowLatencyMode", "1"),
+        ("ClsSharpenMul", "0"),
+        ("MotionBlur", "0"),
+        ("Vsync", "0"),
+        ("ScreenMode", "1"),
+    ];
+    let mut out_lines: Vec<String> = Vec::new();
+    for raw in src.replace("\r\n", "\n").lines() {
+        let trimmed = raw.trim();
+        if trimmed.starts_with("UISettingData=(") {
+            let mut line = raw.to_string();
+            for (k, v) in ui_updates {
+                line = upsert_dlss_ui_tuple(&line, k, v);
+            }
+            out_lines.push(line);
+            continue;
+        }
+        if let Some((k, _)) = trimmed.split_once('=') {
+            let key = k.trim();
+            let repl = match key {
+                "bUseVSync" => Some("False"),
+                "FullscreenMode" | "LastConfirmedFullscreenMode" | "PreferredFullscreenMode" => Some("1"),
+                "FrameRateLimit" => Some("0.000000"),
+                "DesiredScreenWidth" | "LastUserConfirmedDesiredScreenWidth" => Some(iw_s.as_str()),
+                "DesiredScreenHeight" | "LastUserConfirmedDesiredScreenHeight" => Some(ih_s.as_str()),
+                "sg.ResolutionQuality" => Some(res_q.as_str()),
+                "sg.AntiAliasingQuality" => Some("2"),
+                "r.RayTracing.EnableInGame" => Some("True"),
+                "GSStreamingPoolSize" => Some("2048"),
+                _ => None,
+            };
+            if let Some(v) = repl {
+                out_lines.push(format!("{key}={v}"));
+                continue;
+            }
+        }
+        out_lines.push(raw.to_string());
+    }
+    let mut joined = out_lines.join("\r\n");
+    joined.push_str("\r\n");
+    joined
+}
+
+fn patch_live_wukong_dlss_inis(scale_pct: u32) -> Result<String, String> {
+    let cfg_dir = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("b1")
+        .join("Saved")
+        .join("Config")
+        .join("Windows");
+    let eng_path = cfg_dir.join("Engine.ini");
+    let gus_path = cfg_dir.join("GameUserSettings.ini");
+    if !eng_path.exists() || !gus_path.exists() {
+        return Err(format!("missing_cfg_dir={}", cfg_dir.display()));
+    }
+    let eng_src = fs::read_to_string(&eng_path).map_err(|e| format!("read Engine.ini: {e}"))?;
+    let gus_src = fs::read_to_string(&gus_path).map_err(|e| format!("read GameUserSettings.ini: {e}"))?;
+    fs::write(&eng_path, patch_wukong_engine_ini_dlss_clean(&eng_src))
+        .map_err(|e| format!("write Engine.ini: {e}"))?;
+    fs::write(&gus_path, patch_wukong_game_user_settings_dlss_clean(&gus_src, scale_pct))
+        .map_err(|e| format!("write GameUserSettings.ini: {e}"))?;
+    Ok(format!("ini_clean_dir={}", cfg_dir.display()))
+}
+
+/// Applies the clean, conflict-free Black Myth: Wukong DLSS Preset K + RR Preset K profile:
+/// sanitizes the Global Base Profile first, keeps UE5 native viewport scaling untouched,
+/// patches clean `Engine.ini` + `GameUserSettings.ini`, and verifies both readbacks.
 pub fn apply_wukong_rt_optimal_profile(
     scale_pct: u32,
 ) -> (
@@ -1109,49 +1255,44 @@ pub fn apply_wukong_rt_optimal_profile(
     Result<String, String>,
 ) {
     let eff_scale = scale_pct.clamp(50, 75);
+    let _base_san = sanitize_base_profile_dlss_overrides();
     let spec = build_wukong_rt_optimal_spec(eff_scale);
     let nv = apply_nvapi_dlss_fg_unified_profile(false, &spec);
+    let ini_res = patch_live_wukong_dlss_inis(eff_scale);
     let app_audit = audit_nvapi_app_drs_profile("b1-Win64-Shipping.exe");
     let base_audit = audit_nvapi_rt_drs_state();
 
     let kit_res = (|| -> Result<String, String> {
+        let ini_msg = ini_res?;
         let base = std::env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."))
             .join("HyperWinGovernor")
             .join("wukong_rt_kit");
         fs::create_dir_all(&base).map_err(|e| format!("create_dir_all: {e}"))?;
-        let nip_path = base.join("BlackMythWukong_RT_DLSS45_Optimal.nip");
+        let nip_path = base.join("BlackMythWukong_RT_DLSS_PresetK_Clean.nip");
         fs::write(&nip_path, build_dlss_fg_master_nip_xml(&spec))
             .map_err(|e| format!("write nip: {e}"))?;
-
-        let exe_path = std::env::current_exe()
-            .ok()
-            .map(|p| p.display().to_string())
-            .unwrap_or_default();
-        let drs_line = if !nv.saved && !exe_path.is_empty() {
-            format!(
-                "if (Test-Path '{exe_path}') {{\r\n    Write-Host 'Applying isolated Black Myth: Wukong DRS profile...' -ForegroundColor Cyan\r\n    & '{exe_path}' --apply-wukong-rt-optimal --dlss-scale={eff_scale}\r\n}}\r\n"
-            )
-        } else {
-            String::new()
-        };
-        let ps1_path = base.join("apply_wukong_tdr20_admin.ps1");
-        let ps1_body = format!(
-            "# HyperWin Governor — Optional Admin TDR 20s Stability Fix for Black Myth: Wukong Full RT\r\n\
-             Write-Host 'Setting HwSchMode=2, TdrDelay=20, TdrDdiDelay=20...' -ForegroundColor Cyan\r\n\
-             New-Item -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers' -Force | Out-Null\r\n\
-             Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers' -Name 'HwSchMode' -Type DWord -Value 2 -Force\r\n\
-             Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers' -Name 'TdrDelay' -Type DWord -Value 20 -Force\r\n\
-             Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers' -Name 'TdrDdiDelay' -Type DWord -Value 20 -Force\r\n\
-             {drs_line}\
-             Write-Host 'DONE: TdrDelay=20s and TdrDdiDelay=20s applied. A reboot activates the new TDR timeout.' -ForegroundColor Green\r\n"
-        );
-        fs::write(&ps1_path, ps1_body).map_err(|e| format!("write ps1: {e}"))?;
-        Ok(format!("dir={}", base.display()))
+        Ok(format!("dir={}|{}", base.display(), ini_msg))
     })();
 
     (nv, app_audit, base_audit, kit_res)
+}
+
+/// Strips ALL DLSS overrides from both the Global Base Profile and `b1-Win64-Shipping.exe`
+/// and writes clean stock-safe Wukong `Engine.ini` + `GameUserSettings.ini` (DLSS 67% Quality).
+pub fn reset_wukong_dlss_to_pure_native() -> (
+    NvApiRtApplyReport,
+    NvApiRtApplyReport,
+    NvApiRtAuditReport,
+    NvApiRtAuditReport,
+) {
+    let base_rep = sanitize_base_profile_dlss_overrides();
+    let app_rep = reset_app_dlss_overrides_pure_native("b1-Win64-Shipping.exe");
+    let _ = patch_live_wukong_dlss_inis(67);
+    let app_audit = audit_nvapi_app_drs_profile("b1-Win64-Shipping.exe");
+    let base_audit = audit_nvapi_rt_drs_state();
+    (base_rep, app_rep, app_audit, base_audit)
 }
 
 #[cfg(test)]

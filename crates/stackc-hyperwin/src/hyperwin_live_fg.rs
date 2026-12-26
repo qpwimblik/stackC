@@ -110,6 +110,7 @@ struct SharedLiveFgCounters {
     last_warp_us: AtomicU32,
     cut_fallbacks: AtomicU64,
     audio_delay_ms: AtomicU32,
+    tsr_s3_enhance: AtomicBool,
 }
 
 /// Bounded FIFO video-delay ring buffer enabling Bluetooth A2DP lip-sync on any windowed/browser stream.
@@ -212,6 +213,7 @@ impl LiveFrameGenHandle {
             last_warp_us: AtomicU32::new(0),
             cut_fallbacks: AtomicU64::new(0),
             audio_delay_ms: AtomicU32::new(audio_delay_ms.min(500)),
+            tsr_s3_enhance: AtomicBool::new(false),
         });
         let c_worker = Arc::clone(&counters);
         let disp_label = target_display.clone().unwrap_or_else(|| "primary".to_string());
@@ -247,6 +249,10 @@ impl LiveFrameGenHandle {
         self.counters
             .audio_delay_ms
             .store(delay_ms.min(500), Ordering::Relaxed);
+    }
+
+    pub fn set_tsr_s3_enhance(&self, enabled: bool) {
+        self.counters.tsr_s3_enhance.store(enabled, Ordering::Relaxed);
     }
 
     pub fn is_running(&self) -> bool {
@@ -1647,7 +1653,13 @@ mod win32_live_fg {
                     }
                     let _ = DwmFlush();
                 }
-                backbuf.present_vsync(hdc, curr_bgra);
+                let enhance = is_1080 && counters.tsr_s3_enhance.load(Ordering::Relaxed);
+                let frame_buf = if enhance && crate::hyperwin_tsr_ultra::apply_live_tsr_s3_post_1080p(prev_bgra, curr_bgra, synth_1080, 0.20, true).is_some() {
+                    synth_1080
+                } else {
+                    curr_bgra
+                };
+                backbuf.present_vsync(hdc, frame_buf);
                 pacer.anchor_presented = true;
                 presented += 1;
                 break;
