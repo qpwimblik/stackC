@@ -123,3 +123,12 @@ stackC/
 ├── installer_pi400/           # Pi 400 installer assets
 └── installer_ptz/             # PTZ Archiver installer assets
 ```
+
+---
+
+## Feedback & Contact
+
+Thoughts, feedback, questions, and suggestions on **stackC** are very welcome:
+
+- **Email:** [qpwimblik@hotmail.co.uk](mailto:qpwimblik@hotmail.co.uk)
+- **GitHub Issues:** [qpwimblik/stackC/issues](https://github.com/qpwimblik/stackC/issues)
