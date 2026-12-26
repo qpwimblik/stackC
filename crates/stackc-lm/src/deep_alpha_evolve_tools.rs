@@ -130,67 +130,7 @@ pub fn escape_json_str(s: &str) -> String {
     out
 }
 
-pub fn extract_json_string_field(json: &str, key: &str) -> Option<String> {
-    let pat = format!("\"{}\"", key);
-    let mut pos = 0usize;
-    while let Some(found) = json[pos..].find(&pat) {
-        let after_key = pos + found + pat.len();
-        let bytes = json.as_bytes();
-        let mut idx = after_key;
-        while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
-            idx += 1;
-        }
-        if idx >= bytes.len() || bytes[idx] != b':' {
-            pos = after_key;
-            continue;
-        }
-        idx += 1;
-        while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
-            idx += 1;
-        }
-        if idx >= bytes.len() || bytes[idx] != b'"' {
-            pos = after_key;
-            continue;
-        }
-        idx += 1;
-        let mut out = String::new();
-        while idx < bytes.len() {
-            let b = bytes[idx];
-            if b == b'\\' && idx + 1 < bytes.len() {
-                idx += 1;
-                match bytes[idx] {
-                    b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
-                    b'/' => out.push('/'),
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
-                    b'u' if idx + 4 < bytes.len() => {
-                        if let Ok(hex) = std::str::from_utf8(&bytes[idx + 1..idx + 5]) {
-                            if let Ok(code) = u32::from_str_radix(hex, 16) {
-                                if let Some(ch) = char::from_u32(code) {
-                                    out.push(ch);
-                                }
-                            }
-                        }
-                        idx += 4;
-                    }
-                    other => out.push(other as char),
-                }
-                idx += 1;
-                continue;
-            }
-            if b == b'"' {
-                return Some(out);
-            }
-            let ch = json[idx..].chars().next()?;
-            out.push(ch);
-            idx += ch.len_utf8();
-        }
-        return None;
-    }
-    None
-}
+pub use stackc::deep_io::extract_json_string_field;
 
 fn extract_all_model_names(json: &str) -> Vec<String> {
     let mut names = Vec::new();

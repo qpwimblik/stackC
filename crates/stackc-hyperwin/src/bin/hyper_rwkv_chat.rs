@@ -22,32 +22,20 @@ use std::time::{Duration, Instant};
 
 use stackc::daemon_common::attach_parent_console_if_needed;
 use stackc::deep_io::now_secs;
-use stackc_hyperwin::hyper_rwkv_assist::{
-    format_tps, load_assist_bot_status, train_and_judge_assist_bot, AssistBotStatus,
-    HYPER_RWKV_ASSIST_MEM_CAP_BYTES,
+use stackc_hyperwin::hyper_rwkv_facade::{
+    clear_chat_documents, coherence_score, compute_memory_stats,
+    consolidate_discussion_turn_with_cap, consolidate_online_learning_now, create_chat,
+    default_rwkv_data_root, delete_chat, extract_document_text, format_tps,
+    generate_latent_reply_with_opts, ingest_document_into_chat, init_isolated_rwkv_vault,
+    list_chats, load_assist_bot_status, load_chat, load_chat_memory, load_thread_16m_stats,
+    lower_current_thread_priority, lt_load_or_init_bridge, provision_second_rwkv,
+    retrieve_fixed_rag, run_continuous_learn_cycle, rwkv_bt7_path, rwkv_model_ready,
+    rwkv_tr_load_or_init_lora, save_chat, train_and_judge_assist_bot, AssistBotStatus,
+    ChatMessage, ChatSession, ChatSummary, ContinuousLearnConfig, LatentThinkMode,
+    LearnRateLimiter, ProvisionOptions, HYPER_RWKV_16M_MAX_TOKENS,
+    HYPER_RWKV_ASSIST_MEM_CAP_BYTES, HYPER_RWKV_LEARN_CYCLE_PAUSE_SECS,
+    HYPER_RWKV_LEARN_MAX_BYTES_PER_SEC,
 };
-use stackc_hyperwin::hyper_rwkv_doc::extract_document_text;
-use stackc_hyperwin::hyper_rwkv_mem16m::{load_thread_16m_stats, HYPER_RWKV_16M_MAX_TOKENS};
-use stackc_hyperwin::hyper_rwkv_engine::{
-    coherence_score, consolidate_online_learning_now, generate_latent_reply_with_opts,
-    LatentThinkMode,
-};
-use stackc_hyperwin::hyper_rwkv_learn::{
-    lower_current_thread_priority, run_continuous_learn_cycle, ContinuousLearnConfig,
-    LearnRateLimiter, HYPER_RWKV_LEARN_CYCLE_PAUSE_SECS, HYPER_RWKV_LEARN_MAX_BYTES_PER_SEC,
-};
-use stackc_hyperwin::hyper_rwkv_memory::{
-    clear_chat_documents, compute_memory_stats, consolidate_discussion_turn_with_cap,
-    create_chat, default_rwkv_data_root, delete_chat, ingest_document_into_chat, list_chats,
-    load_chat, load_chat_memory, retrieve_fixed_rag, save_chat, ChatMessage, ChatSession,
-    ChatSummary,
-};
-use stackc_hyperwin::hyper_rwkv_setup::{
-    init_isolated_rwkv_vault, provision_second_rwkv, rwkv_bt7_path, rwkv_model_ready,
-    ProvisionOptions,
-};
-use stackc_lm::deep_latent_think::lt_load_or_init_bridge;
-use stackc_lm::deep_rwkv7_train::rwkv_tr_load_or_init_lora;
 
 fn arg_val(args: &[String], flag: &str) -> Option<String> {
     args.iter()
@@ -62,7 +50,7 @@ fn resolve_data_dir(args: &[String]) -> PathBuf {
         .unwrap_or_else(default_rwkv_data_root)
 }
 
-fn run_self_test(root: &Path) -> Result<(), String> {
+fn run_rwkv_chat_self_test(root: &Path) -> Result<(), String> {
     println!("[self-test] Root: {}", root.display());
     // 1. Isolated temp test for CRUD, doc attach/boost, and strict cap eviction
     let iso = env::temp_dir().join(format!("hrwkv_selftest_{}", std::process::id()));
@@ -327,7 +315,7 @@ fn run_self_test(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn run_cli(args: &[String]) -> ExitCode {
+fn run_rwkv_chat_cli(args: &[String]) -> ExitCode {
     let root = resolve_data_dir(args);
     if args.iter().any(|a| a == "--setup-model") {
         let opts = ProvisionOptions {
@@ -451,7 +439,7 @@ fn run_cli(args: &[String]) -> ExitCode {
     }
 
     if args.iter().any(|a| a == "--self-test") {
-        return match run_self_test(&root) {
+        return match run_rwkv_chat_self_test(&root) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("[self-test] FAIL | {}", e);
@@ -766,7 +754,7 @@ mod win32_chat {
         sh.tps_ticks = sh.tps_ticks.saturating_add(1);
     }
 
-    fn push_btn(sh: &mut ChatShell, x0: i32, y0: i32, x1: i32, y1: i32, label: &str, col: [u8; 4], active: bool, action: UiAction) {
+    fn push_chat_btn(sh: &mut ChatShell, x0: i32, y0: i32, x1: i32, y1: i32, label: &str, col: [u8; 4], active: bool, action: UiAction) {
         let bg = if active { [col[0] / 3, col[1] / 3, col[2] / 3, 255] } else { [24, 32, 46, 255] };
         fill_rect_rgba(&mut sh.rgba, CW, CH, x0, y0, x1, y1, bg, false);
         stroke_rect_rgba(&mut sh.rgba, CW, CH, x0, y0, x1, y1, 1, col, false);
@@ -797,18 +785,18 @@ mod win32_chat {
 
         let cl_lbl = if sh.cont_learn_on { "CONT LEARN: ON" } else { "CONT LEARN: OFF" };
         let cl_col = if sh.cont_learn_on { [105, 238, 165, 255] } else { [130, 150, 178, 255] };
-        push_btn(sh, 528, 14, 736, 46, cl_lbl, cl_col, sh.cont_learn_on, UiAction::ToggleContLearn);
+        push_chat_btn(sh, 528, 14, 736, 46, cl_lbl, cl_col, sh.cont_learn_on, UiAction::ToggleContLearn);
 
         let lat_lbl = format!("LATENT: {}", sh.latent_mode.label());
-        push_btn(sh, 746, 14, 896, 46, &lat_lbl, [195, 140, 255, 255], sh.latent_mode != LatentThinkMode::Off, UiAction::CycleLatent);
-        push_btn(sh, 906, 14, 1046, 46, "LEARN NOW", [105, 235, 165, 255], false, UiAction::LearnNow);
-        push_btn(sh, 1056, 14, 1222, 46, "SETUP MODEL", [105, 200, 255, 255], !sh.model_ready, UiAction::SetupModel);
+        push_chat_btn(sh, 746, 14, 896, 46, &lat_lbl, [195, 140, 255, 255], sh.latent_mode != LatentThinkMode::Off, UiAction::CycleLatent);
+        push_chat_btn(sh, 906, 14, 1046, 46, "LEARN NOW", [105, 235, 165, 255], false, UiAction::LearnNow);
+        push_chat_btn(sh, 1056, 14, 1222, 46, "SETUP MODEL", [105, 200, 255, 255], !sh.model_ready, UiAction::SetupModel);
 
         // Left Sidebar (saved chats + telemetry)
         fill_rect_rgba(&mut sh.rgba, CW, CH, 14, 72, 274, 726, [15, 21, 32, 255], false);
         stroke_rect_rgba(&mut sh.rgba, CW, CH, 14, 72, 274, 726, 1, [48, 66, 94, 255], false);
-        push_btn(sh, 24, 84, 142, 118, "+ NEW CHAT", [110, 235, 165, 255], false, UiAction::NewChat);
-        push_btn(sh, 150, 84, 264, 118, "DEL CHAT", [235, 105, 105, 255], false, UiAction::DeleteChat);
+        push_chat_btn(sh, 24, 84, 142, 118, "+ NEW CHAT", [110, 235, 165, 255], false, UiAction::NewChat);
+        push_chat_btn(sh, 150, 84, 264, 118, "DEL CHAT", [235, 105, 105, 255], false, UiAction::DeleteChat);
         draw_text_rgba(&mut sh.rgba, CW, CH, 26, 130, 1, "SAVED CHATS", [145, 175, 210, 255], true, true, false);
 
         let mut cy = 146i32;
@@ -816,7 +804,7 @@ mod win32_chat {
         for cs in visible {
             let active = cs.id == sh.active.id;
             let lbl = format!("{} ({})", clip_lbl(&cs.title, 20), cs.msg_count);
-            push_btn(
+            push_chat_btn(
                 sh,
                 24,
                 cy,
@@ -898,8 +886,8 @@ mod win32_chat {
         // Right panel: Docs bar frame
         fill_rect_rgba(&mut sh.rgba, CW, CH, 286, 72, 1226, 118, [15, 21, 32, 255], false);
         stroke_rect_rgba(&mut sh.rgba, CW, CH, 286, 72, 1226, 118, 1, [48, 66, 94, 255], false);
-        push_btn(sh, 296, 80, 412, 110, "+ ADD DOC", [110, 210, 255, 255], false, UiAction::AddDoc);
-        push_btn(sh, 420, 80, 536, 110, "CLEAR DOCS", [235, 145, 95, 255], false, UiAction::ClearDocs);
+        push_chat_btn(sh, 296, 80, 412, 110, "+ ADD DOC", [110, 210, 255, 255], false, UiAction::AddDoc);
+        push_chat_btn(sh, 420, 80, 536, 110, "CLEAR DOCS", [235, 145, 95, 255], false, UiAction::ClearDocs);
         let docs_txt = if sh.active.docs.is_empty() {
             "No documents attached (drop files anywhere or click + ADD DOC)".to_string()
         } else {
@@ -911,7 +899,7 @@ mod win32_chat {
         // Frame around transcript + input controls
         stroke_rect_rgba(&mut sh.rgba, CW, CH, 286, 126, 1226, 614, 1, [48, 66, 94, 255], false);
         stroke_rect_rgba(&mut sh.rgba, CW, CH, 286, 624, 1086, 726, 1, [74, 102, 152, 255], false);
-        push_btn(
+        push_chat_btn(
             sh,
             1096,
             624,
@@ -1256,7 +1244,7 @@ mod win32_chat {
         });
     }
 
-    fn handle_click(hwnd: HWND, rx: i32, ry: i32) {
+    fn handle_chat_click(hwnd: HWND, rx: i32, ry: i32) {
         let (x, y) = map_xy(hwnd, rx, ry);
         let need_pick_doc = SHELL.with(|cell| {
             let Ok(mut opt) = cell.try_borrow_mut() else { return false; };
@@ -1412,7 +1400,7 @@ mod win32_chat {
             WM_LBUTTONDOWN => {
                 let x = (lp & 0xFFFF) as i16 as i32;
                 let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
-                handle_click(hwnd, x, y);
+                handle_chat_click(hwnd, x, y);
                 0
             }
             WM_MOUSEWHEEL => {
@@ -1630,7 +1618,7 @@ mod win32_chat {
         }
     }
 
-    pub fn launch_gui(root: PathBuf, auto_setup: bool, start_learning: bool) -> ExitCode {
+    pub fn launch_rwkv_chat_gui(root: PathBuf, auto_setup: bool, start_learning: bool) -> ExitCode {
         let com_hr = unsafe { CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
         let com_init_ok = com_hr >= 0;
         let _ = init_isolated_rwkv_vault(&root);
@@ -1822,14 +1810,14 @@ fn main() -> ExitCode {
     });
     if is_cli {
         attach_parent_console_if_needed();
-        return run_cli(&args);
+        return run_rwkv_chat_cli(&args);
     }
     #[cfg(windows)]
     {
         let root = resolve_data_dir(&args);
         let from_inst = args.iter().any(|a| a == "--from-installer");
         let start_learning = !from_inst && args.iter().any(|a| a == "--start-learning");
-        win32_chat::launch_gui(root, from_inst, start_learning)
+        win32_chat::launch_rwkv_chat_gui(root, from_inst, start_learning)
     }
     #[cfg(not(windows))]
     {

@@ -104,14 +104,7 @@ pub fn init_isolated_rwkv_vault(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn find_curl_exe() -> PathBuf {
-    let sys = PathBuf::from(r"C:\Windows\System32\curl.exe");
-    if sys.is_file() {
-        sys
-    } else {
-        PathBuf::from("curl.exe")
-    }
-}
+use crate::hyper_rwkv_common::find_curl_exe;
 
 fn download_gguf_with_progress(
     url: &str,

@@ -149,7 +149,7 @@ impl HuffTable {
     }
 
     #[inline]
-    fn decode(&self, br: &mut BitReader<'_>) -> Result<u16, String> {
+    fn decode_huff_sym(&self, br: &mut BitReader<'_>) -> Result<u16, String> {
         if self.max_len == 0 {
             return Err("deflate: empty huffman table".to_string());
         }
@@ -216,7 +216,7 @@ fn dynamic_tables(br: &mut BitReader<'_>) -> Result<(HuffTable, HuffTable), Stri
     let cl_tab = HuffTable::from_lengths(&cl_lens)?;
     let mut lengths = Vec::with_capacity(hlit + hdist);
     while lengths.len() < hlit + hdist {
-        let sym = cl_tab.decode(br)?;
+        let sym = cl_tab.decode_huff_sym(br)?;
         match sym {
             0..=15 => lengths.push(sym as u8),
             16 => {
@@ -275,7 +275,7 @@ pub fn deflate_inflate(src: &[u8], max_out: usize) -> Result<Vec<u8>, String> {
             1 | 2 => {
                 let (ll_tab, dist_tab) = if btype == 1 { fixed_tables()? } else { dynamic_tables(&mut br)? };
                 loop {
-                    let sym = ll_tab.decode(&mut br)? as usize;
+                    let sym = ll_tab.decode_huff_sym(&mut br)? as usize;
                     if sym < 256 {
                         if out.len() >= cap {
                             return Err("deflate: output exceeds safety cap".to_string());
@@ -286,7 +286,7 @@ pub fn deflate_inflate(src: &[u8], max_out: usize) -> Result<Vec<u8>, String> {
                     } else if sym <= 285 {
                         let li = sym - 257;
                         let length = LEN_BASE[li] + br.read_bits(LEN_EXTRA[li])? as usize;
-                        let dsym = dist_tab.decode(&mut br)? as usize;
+                        let dsym = dist_tab.decode_huff_sym(&mut br)? as usize;
                         if dsym >= 30 {
                             return Err("deflate: invalid distance symbol".to_string());
                         }
@@ -907,19 +907,10 @@ fn extract_odt_text(path: &Path, raw: &[u8]) -> Result<String, String> {
 // 4. PDF Text Extraction (`/FlateDecode` + `ToUnicode` CMap + `Tj`/`TJ`/UTF-16BE)
 // =============================================================================
 
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
 fn parse_pdf_hex_bytes(hex: &[u8]) -> Vec<u8> {
     let mut nibs = Vec::with_capacity(hex.len());
     for &b in hex {
-        if let Some(n) = hex_nibble(b) {
+        if let Some(n) = stackc::deep_io::hex_nibble(b) {
             nibs.push(n);
         }
     }

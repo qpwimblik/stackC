@@ -11,12 +11,13 @@ use stackc::altbt_swar::BalTrit64;
 use stackc::deep_io::{
     backup_sibling_path, now_secs, read_text_lossy, sanitize_field, write_durable_with_backup,
 };
-use stackc::hyperfocal::hf_asinh_fast_f32;
-use stackc::ptz_codecs::{
-    ptz_crans_decode, ptz_crans_encode, ptz_lz2_decode, ptz_lz2_encode, ptz_o1rans_decode,
-    ptz_o1rans_encode,
-};
+use stackc::ptz_codecs::{ptz_crans_decode, ptz_lz2_decode, ptz_o1rans_decode};
 use stackc_lm::deep_aisat_encoder::{aisat_encode_knowledge_packet, AISAT_STATE_DIM};
+
+use crate::hyper_rwkv_common::{
+    cos_q8, encode_best_codec_text as encode_best_codec, f32_to_q8, fnv64, normalize_s3_64,
+    q8_to_f32,
+};
 
 pub const HYPER_RWKV_EXT_MEM_CAP_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB strict cap
 pub const HYPER_RWKV_16M_CTX_TOKENS: u64 = crate::hyper_rwkv_mem16m::HYPER_RWKV_16M_MAX_TOKENS; // 16,777,216 tokens
@@ -38,7 +39,7 @@ pub enum RwemKind {
 }
 
 impl RwemKind {
-    pub fn from_u8(v: u8) -> Self {
+    pub fn mem_kind_from_u8(v: u8) -> Self {
         match v {
             1 => Self::Document,
             2 => Self::Summary,
@@ -46,6 +47,8 @@ impl RwemKind {
             _ => Self::Discussion,
         }
     }
+
+    pub fn from_u8(v: u8) -> Self { Self::mem_kind_from_u8(v) }
 
     pub fn label(self) -> &'static str {
         match self {
@@ -186,16 +189,6 @@ pub fn rwkv_memory_path(root: &Path) -> PathBuf {
 }
 
 #[inline]
-fn fnv64(bytes: &[u8]) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325_u64;
-    for &b in bytes {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-    h
-}
-
-#[inline]
 fn sanitize_chat_id(id: &str) -> String {
     let s: String = id
         .chars()
@@ -207,79 +200,6 @@ fn sanitize_chat_id(id: &str) -> String {
     } else {
         s
     }
-}
-
-#[inline]
-fn q8_to_f32(q: &[i8; AISAT_STATE_DIM]) -> [f32; AISAT_STATE_DIM] {
-    let mut out = [0.0_f32; AISAT_STATE_DIM];
-    for i in 0..AISAT_STATE_DIM {
-        out[i] = (q[i] as f32) / 127.0;
-    }
-    out
-}
-
-#[inline]
-fn f32_to_q8(v: &[f32; AISAT_STATE_DIM]) -> [i8; AISAT_STATE_DIM] {
-    let mut out = [0i8; AISAT_STATE_DIM];
-    for i in 0..AISAT_STATE_DIM {
-        let x = if v[i].is_finite() { v[i] } else { 0.0 };
-        out[i] = (x.clamp(-1.0, 1.0) * 127.0).round() as i8;
-    }
-    out
-}
-
-#[inline]
-fn cos_q8(a: &[i8; AISAT_STATE_DIM], b: &[i8; AISAT_STATE_DIM]) -> f32 {
-    let (mut dot, mut na, mut nb) = (0i32, 0i32, 0i32);
-    for i in 0..AISAT_STATE_DIM {
-        let x = a[i] as i32;
-        let y = b[i] as i32;
-        dot += x * y;
-        na += x * x;
-        nb += y * y;
-    }
-    if na == 0 || nb == 0 {
-        return 0.0;
-    }
-    (dot as f32) / (((na as f32) * (nb as f32)).sqrt().max(1.0))
-}
-
-fn normalize_s3_64(v: &mut [f32; AISAT_STATE_DIM]) {
-    for q in 0..16usize {
-        let o = q * 4;
-        let sq = v[o] * v[o] + v[o + 1] * v[o + 1] + v[o + 2] * v[o + 2] + v[o + 3] * v[o + 3];
-        if sq > 1e-12 {
-            let r = sq.sqrt();
-            let s = hf_asinh_fast_f32(r).min(1.0) / r;
-            for j in 0..4usize {
-                v[o + j] *= s;
-            }
-        }
-    }
-}
-
-fn encode_best_codec(text: &str) -> (u8, u32, Vec<u8>) {
-    let raw = text.as_bytes();
-    let mut best_codec = 0u8;
-    let mut best = raw.to_vec();
-    let thresh = raw.len().saturating_sub(1);
-    let lz2 = ptz_lz2_encode(raw, 2);
-    if lz2.len() < thresh && lz2.len() < best.len() {
-        best_codec = 1;
-        best = lz2;
-    }
-    if let Some(o1) = ptz_o1rans_encode(raw) {
-        if o1.len() < thresh && o1.len() < best.len() {
-            best_codec = 2;
-            best = o1;
-        }
-    }
-    let cr = ptz_crans_encode(raw);
-    if cr.len() < thresh && cr.len() < best.len() {
-        best_codec = 3;
-        best = cr;
-    }
-    (best_codec, raw.len() as u32, best)
 }
 
 fn decode_payload(e: &RwemEngram) -> Option<String> {
@@ -294,7 +214,7 @@ fn decode_payload(e: &RwemEngram) -> Option<String> {
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-fn escape_field(s: &str) -> String {
+fn escape_tsv_field(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         match ch {
@@ -308,7 +228,7 @@ fn escape_field(s: &str) -> String {
     out
 }
 
-fn unescape_field(s: &str) -> String {
+fn unescape_tsv_field(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars();
     while let Some(ch) = chars.next() {
@@ -352,7 +272,7 @@ fn save_chat_index(root: &Path, items: &[ChatSummary]) -> Result<(), String> {
             it.updated_ts,
             it.msg_count,
             it.doc_count,
-            escape_field(&title)
+            escape_tsv_field(&title)
         ));
     }
     write_durable_with_backup(&chat_index_path(root), out.as_bytes())
@@ -377,7 +297,7 @@ pub fn list_chats(root: &Path) -> Vec<ChatSummary> {
         let ts = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
         let mc = parts.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
         let dc = parts.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
-        let title = parts.next().map(unescape_field).unwrap_or_else(|| "New Chat".to_string());
+        let title = parts.next().map(unescape_tsv_field).unwrap_or_else(|| "New Chat".to_string());
         if chat_file_path(root, id).is_file() || backup_sibling_path(&chat_file_path(root, id)).is_file() {
             items.push(ChatSummary {
                 id: sanitize_chat_id(id),
@@ -427,16 +347,16 @@ pub fn save_chat(root: &Path, s: &ChatSession) -> Result<(), String> {
     let mut out = String::with_capacity(512 + s.messages.len() * 256);
     out.push_str("#RWKV_CHAT_V1\n");
     out.push_str(&format!("ID\t{}\n", cid));
-    out.push_str(&format!("TITLE\t{}\n", escape_field(&s.title)));
+    out.push_str(&format!("TITLE\t{}\n", escape_tsv_field(&s.title)));
     out.push_str(&format!("CREATED\t{}\n", s.created_ts));
     out.push_str(&format!("UPDATED\t{}\n", s.updated_ts));
-    out.push_str(&format!("SUMMARY\t{}\n", escape_field(&s.rolling_summary)));
+    out.push_str(&format!("SUMMARY\t{}\n", escape_tsv_field(&s.rolling_summary)));
     for d in &s.docs {
         out.push_str(&format!(
             "DOC\t{}\t{}\t{}\t{}\t{}\t{}\n",
-            escape_field(&d.doc_id),
-            escape_field(&d.file_name),
-            escape_field(&d.orig_path),
+            escape_tsv_field(&d.doc_id),
+            escape_tsv_field(&d.file_name),
+            escape_tsv_field(&d.orig_path),
             d.chunk_count,
             d.raw_bytes,
             d.added_ts
@@ -450,11 +370,11 @@ pub fn save_chat(root: &Path, s: &ChatSession) -> Result<(), String> {
         };
         out.push_str(&format!(
             "MSG\t{}\t{}\t{}\t{}\t{}\n",
-            escape_field(&m.role),
+            escape_tsv_field(&m.role),
             m.ts,
             m.rag_hits,
-            escape_field(&m.latent_meta),
-            escape_field(&clipped)
+            escape_tsv_field(&m.latent_meta),
+            escape_tsv_field(&clipped)
         ));
     }
     write_durable_with_backup(&chat_file_path(root, &cid), out.as_bytes())?;
@@ -493,13 +413,13 @@ fn parse_chat_text(txt: &str, fallback_id: &str) -> ChatSession {
         if let Some(rest) = line.strip_prefix("ID\t") {
             s.id = sanitize_chat_id(rest);
         } else if let Some(rest) = line.strip_prefix("TITLE\t") {
-            s.title = unescape_field(rest);
+            s.title = unescape_tsv_field(rest);
         } else if let Some(rest) = line.strip_prefix("CREATED\t") {
             s.created_ts = rest.parse::<u64>().unwrap_or(s.created_ts);
         } else if let Some(rest) = line.strip_prefix("UPDATED\t") {
             s.updated_ts = rest.parse::<u64>().unwrap_or(s.updated_ts);
         } else if let Some(rest) = line.strip_prefix("SUMMARY\t") {
-            s.rolling_summary = unescape_field(rest);
+            s.rolling_summary = unescape_tsv_field(rest);
         } else if let Some(rest) = line.strip_prefix("DOC\t") {
             let mut p = rest.splitn(6, '\t');
             let Some(doc_id) = p.next() else { continue; };
@@ -509,9 +429,9 @@ fn parse_chat_text(txt: &str, fallback_id: &str) -> ChatSession {
             let rb = p.next().and_then(|x| x.parse::<usize>().ok()).unwrap_or(0);
             let ts = p.next().and_then(|x| x.parse::<u64>().ok()).unwrap_or(0);
             s.docs.push(AttachedDocMeta {
-                doc_id: unescape_field(doc_id),
-                file_name: unescape_field(fname),
-                orig_path: unescape_field(orig),
+                doc_id: unescape_tsv_field(doc_id),
+                file_name: unescape_tsv_field(fname),
+                orig_path: unescape_tsv_field(orig),
                 chunk_count: cc,
                 raw_bytes: rb,
                 added_ts: ts,
@@ -521,10 +441,10 @@ fn parse_chat_text(txt: &str, fallback_id: &str) -> ChatSession {
             let Some(role) = p.next() else { continue; };
             let ts = p.next().and_then(|x| x.parse::<u64>().ok()).unwrap_or(0);
             let rh = p.next().and_then(|x| x.parse::<u32>().ok()).unwrap_or(0);
-            let lm = p.next().map(unescape_field).unwrap_or_default();
-            let text = p.next().map(unescape_field).unwrap_or_default();
+            let lm = p.next().map(unescape_tsv_field).unwrap_or_default();
+            let text = p.next().map(unescape_tsv_field).unwrap_or_default();
             s.messages.push(ChatMessage {
-                role: unescape_field(role),
+                role: unescape_tsv_field(role),
                 text,
                 ts,
                 latent_meta: lm,

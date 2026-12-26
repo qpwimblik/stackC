@@ -10,22 +10,23 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
-use stackc::altbt_swar::{part1by1_64, BalTrit64};
+use stackc::altbt_swar::BalTrit64;
 use stackc::deep_io::{
     backup_sibling_path, now_secs, splitmix64, write_atomic_str, write_durable_with_backup,
 };
 use stackc::ecstatica_engine::{simd_axpy_f32, simd_dot_f32, simd_lerp_inplace_f32};
-use stackc::hyperfocal::hf_asinh_fast_f32;
-use stackc::ptz_codecs::{
-    ptz_crans_decode, ptz_crans_encode, ptz_lz2_decode, ptz_lz2_encode, ptz_o1rans_decode,
-    ptz_o1rans_encode,
-};
+use stackc::ptz_codecs::{ptz_crans_decode, ptz_lz2_decode, ptz_o1rans_decode};
 use stackc_lm::deep_aisat_encoder::{aisat_encode_knowledge_packet, AISAT_STATE_DIM};
 use stackc_lm::deep_lm4_256m::{
-    base_slot_weights, encode_text_features, rwkv7_delta_state_step, LM_OUT_CLASSES, LM_STATE_DIM,
+    base_slot_weights, encode_text_features, route_head_slot_mod, rwkv7_delta_state_step,
+    LM_OUT_CLASSES, LM_STATE_DIM,
 };
 use stackc_lm::deep_neural_core::{fuse_cross_tier_consensus, slerp_4d_glome_slice};
 
+use crate::hyper_rwkv_common::{
+    cos_q8, encode_best_codec_bytes as encode_best_codec, f32_to_q8, fnv64, normalize_s3_64,
+    q8_to_f32,
+};
 use crate::hyper_rwkv_memory::{list_chats, load_chat, rwkv_vault_dir};
 
 // =============================================================================
@@ -55,50 +56,8 @@ const AEM_REL: &str = "target/deep_lm_vault/assist_bot_memory.bin";
 const TPS_REL: &str = "target/deep_lm_vault/rwkv_chat_tps.txt";
 
 #[inline]
-fn fnv64(bytes: &[u8]) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325_u64;
-    for &b in bytes {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-    h
-}
-
-#[inline]
 fn slot_key(head: usize, slot: usize) -> u32 {
     ((head as u32) << 16) | (slot as u32 & 0xFFFF)
-}
-
-#[inline]
-fn route_head_slot(head: usize, x: &[f32; ASSIST_STATE_DIM], h: &[f32; ASSIST_STATE_DIM]) -> usize {
-    let b0 = (head * 4) % ASSIST_STATE_DIM;
-    let b1 = (b0 + 17) % ASSIST_STATE_DIM;
-    let b2 = (b0 + 29) % ASSIST_STATE_DIM;
-    let b3 = (b0 + 43) % ASSIST_STATE_DIM;
-    let u = x[b0] * 1.15 + h[b1] * 0.85 + x[b3] * 0.45;
-    let v = x[b2] * 1.15 + h[b0] * 0.85 - h[b3] * 0.45;
-    let focus = 1.45_f32;
-    let inv_scale = 1.0 / hf_asinh_fast_f32(3.5 * focus).max(1e-5);
-    let u01 = (0.5 + 0.5 * (hf_asinh_fast_f32(u * focus) * inv_scale)).clamp(0.0, 0.99999);
-    let v01 = (0.5 + 0.5 * (hf_asinh_fast_f32(v * focus) * inv_scale)).clamp(0.0, 0.99999);
-    let gx = (u01 * 128.0) as u64;
-    let gy = (v01 * 128.0) as u64;
-    ((part1by1_64(gx) | (part1by1_64(gy) << 1)) as usize) % ASSIST_SLOTS_PER_HEAD
-}
-
-fn normalize_s3_64(v: &mut [f32; ASSIST_STATE_DIM]) {
-    for k in 0..16usize {
-        let o = k * 4;
-        let sq = v[o] * v[o] + v[o + 1] * v[o + 1] + v[o + 2] * v[o + 2] + v[o + 3] * v[o + 3];
-        if sq > 1e-12 {
-            let r = sq.sqrt();
-            let target = hf_asinh_fast_f32(r).min(1.0);
-            let s = target / r;
-            for j in 0..4usize {
-                v[o + j] *= s;
-            }
-        }
-    }
 }
 
 fn softmax_ce(logits: &[f32; ASSIST_OUT_CLASSES], target: usize) -> ([f32; ASSIST_OUT_CLASSES], f32) {
@@ -135,7 +94,7 @@ impl AssistWayRole {
         Self::ContLearnJudge,
     ];
 
-    pub fn seed_base(self) -> u64 {
+    pub fn assist_seed_base(self) -> u64 {
         match self {
             Self::ChatIntent => 0xAB07_0001_4348_4154,
             Self::LatentSteer => 0xAB07_0002_4C41_544E,
@@ -143,6 +102,8 @@ impl AssistWayRole {
             Self::ContLearnJudge => 0xAB07_0004_4A55_4447,
         }
     }
+
+    pub fn seed_base(self) -> u64 { self.assist_seed_base() }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -162,7 +123,7 @@ impl Default for AssistBotStage {
 }
 
 impl AssistBotStage {
-    pub fn from_u8(v: u8) -> Self {
+    pub fn stage_from_u8(v: u8) -> Self {
         match v {
             1 => Self::Warmup,
             2 => Self::LatentAlign,
@@ -171,6 +132,8 @@ impl AssistBotStage {
             _ => Self::Seed,
         }
     }
+
+    pub fn from_u8(v: u8) -> Self { Self::stage_from_u8(v) }
 
     pub fn label(self) -> &'static str {
         match self {
@@ -182,7 +145,7 @@ impl AssistBotStage {
         }
     }
 
-    pub fn short_label(self) -> &'static str {
+    pub fn stage_short_label(self) -> &'static str {
         match self {
             Self::Seed => "S0:SEED",
             Self::Warmup => "S1:WARM",
@@ -191,6 +154,8 @@ impl AssistBotStage {
             Self::InAction => "S4:ACTION",
         }
     }
+
+    pub fn short_label(self) -> &'static str { self.stage_short_label() }
 
     pub fn is_ready(self) -> bool {
         self == Self::InAction
@@ -401,63 +366,6 @@ pub struct AssistMemoryStats {
     pub comp_ratio: f64,
     pub consolidations: u64,
     pub evictions: u64,
-}
-
-#[inline]
-fn f32_to_q8(v: &[f32; AISAT_STATE_DIM]) -> [i8; AISAT_STATE_DIM] {
-    let mut out = [0i8; AISAT_STATE_DIM];
-    for i in 0..AISAT_STATE_DIM {
-        let x = if v[i].is_finite() { v[i] } else { 0.0 };
-        out[i] = (x.clamp(-1.0, 1.0) * 127.0).round() as i8;
-    }
-    out
-}
-
-#[inline]
-fn q8_to_f32(q: &[i8; AISAT_STATE_DIM]) -> [f32; AISAT_STATE_DIM] {
-    let mut out = [0.0_f32; AISAT_STATE_DIM];
-    for i in 0..AISAT_STATE_DIM {
-        out[i] = (q[i] as f32) / 127.0;
-    }
-    out
-}
-
-#[inline]
-fn cos_q8(a: &[i8; AISAT_STATE_DIM], b: &[i8; AISAT_STATE_DIM]) -> f32 {
-    let (mut dot, mut na, mut nb) = (0i32, 0i32, 0i32);
-    for i in 0..AISAT_STATE_DIM {
-        let x = a[i] as i32;
-        let y = b[i] as i32;
-        dot += x * y;
-        na += x * x;
-        nb += y * y;
-    }
-    let denom = ((na as f32) * (nb as f32)).sqrt().max(1.0);
-    (dot as f32) / denom
-}
-
-fn encode_best_codec(raw: &[u8]) -> (u8, Vec<u8>) {
-    let mut best_c = 0u8;
-    let mut best = raw.to_vec();
-    if raw.len() >= 48 {
-        let lz = ptz_lz2_encode(raw, 4);
-        if lz.len() < best.len() {
-            best_c = 1;
-            best = lz;
-        }
-        if let Some(o1) = ptz_o1rans_encode(raw) {
-            if o1.len() < best.len() {
-                best_c = 2;
-                best = o1;
-            }
-        }
-        let cr = ptz_crans_encode(raw);
-        if cr.len() < best.len() {
-            best_c = 3;
-            best = cr;
-        }
-    }
-    (best_c, best)
 }
 
 fn decode_codec(e: &AssistEngram) -> Option<String> {
@@ -769,7 +677,7 @@ impl AssistWay256M {
         simd_lerp_inplace_f32(&mut hidden, &h, 0.50);
         let mut keys = [0u32; ASSIST_HEADS_PER_WAY];
         for head in 0..ASSIST_HEADS_PER_WAY {
-            let k = slot_key(head, route_head_slot(head, x, &h));
+            let k = slot_key(head, route_head_slot_mod(head, x, &h, ASSIST_SLOTS_PER_HEAD));
             keys[head] = k;
             let sw = if let Some(d) = self.hot_slots.get(&k) {
                 d.weights
@@ -854,7 +762,7 @@ struct AssistBot4x256 {
 }
 
 impl AssistBot4x256 {
-    fn new_seeded() -> Self {
+    fn new_assist_seeded() -> Self {
         let mut cross_w = [[[0.0_f32; ASSIST_STATE_DIM]; ASSIST_STATE_DIM]; ASSIST_WAYS];
         for w in 0..ASSIST_WAYS {
             for r in 0..ASSIST_STATE_DIM {
@@ -1038,7 +946,7 @@ fn decode_assist_bot(raw: &[u8]) -> Option<AssistBot4x256> {
     let rd_u64 = |o: usize| u64::from_le_bytes([payload[o], payload[o + 1], payload[o + 2], payload[o + 3], payload[o + 4], payload[o + 5], payload[o + 6], payload[o + 7]]);
     let rd_f32 = |o: usize| f32::from_le_bytes([payload[o], payload[o + 1], payload[o + 2], payload[o + 3]]);
 
-    let mut bot = AssistBot4x256::new_seeded();
+    let mut bot = AssistBot4x256::new_assist_seeded();
     bot.stage = AssistBotStage::from_u8(payload[0]);
     bot.train_steps = rd_u64(1);
     bot.shadow_passes = rd_u32(9);
@@ -1089,7 +997,7 @@ fn load_or_init_assist_bot(root: &Path) -> AssistBot4x256 {
     if let Ok(raw) = fs::read(backup_sibling_path(&p)) {
         if let Some(b) = decode_assist_bot(&raw) { return b; }
     }
-    AssistBot4x256::new_seeded()
+    AssistBot4x256::new_assist_seeded()
 }
 
 // =============================================================================
@@ -1540,7 +1448,7 @@ mod tests {
         assert_eq!(ASSIST_WAY_BYTES, 256 * 1024 * 1024);
         assert_eq!(ASSIST_TOTAL_BYTES, 1024 * 1024 * 1024);
         assert_eq!(HYPER_RWKV_ASSIST_MEM_CAP_BYTES, 1024 * 1024 * 1024);
-        let bot = AssistBot4x256::new_seeded();
+        let bot = AssistBot4x256::new_assist_seeded();
         let (z, _lg, ag, lp) = bot.forward_shared_latent("Explain Saturn rings and orbital physics", 3);
         assert!(z.iter().all(|v| v.is_finite()));
         assert!((0.0..=1.0).contains(&ag));

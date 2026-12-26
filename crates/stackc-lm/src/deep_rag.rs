@@ -434,14 +434,18 @@ fn collapse_ws(s: &str) -> String {
     out
 }
 
-fn is_stopword(w: &str) -> bool {
+pub fn is_stopword(w: &str) -> bool {
     matches!(
         w,
-        "the" | "and" | "for" | "with" | "that" | "this" | "from" | "into" | "what"
-            | "how" | "can" | "you" | "make" | "use" | "our" | "your" | "are" | "was"
-            | "were" | "been" | "have" | "has" | "not" | "but" | "all" | "any" | "more"
-            | "most" | "very" | "just" | "also" | "about" | "when" | "where" | "which"
-            | "does" | "will" | "using" | "only"
+        "is" | "it" | "its" | "of" | "to" | "in" | "on" | "at" | "as" | "by" | "be" | "an"
+            | "or" | "do" | "does" | "did" | "my" | "me" | "we" | "he" | "she" | "no" | "so"
+            | "up" | "if" | "the" | "and" | "for" | "with" | "that" | "this" | "from" | "into"
+            | "onto" | "over" | "under" | "what" | "how" | "why" | "can" | "could" | "you"
+            | "make" | "use" | "our" | "your" | "are" | "was" | "were" | "been" | "being"
+            | "have" | "has" | "had" | "not" | "but" | "all" | "any" | "more" | "most"
+            | "very" | "just" | "also" | "about" | "when" | "where" | "which" | "who"
+            | "will" | "would" | "should" | "using" | "only" | "now" | "then" | "than"
+            | "there" | "their" | "they" | "them"
     )
 }
 

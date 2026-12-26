@@ -39,7 +39,163 @@ pub struct NvofAdaFgReport {
     pub occluded_pct: f32,
     pub bgra_parity_max_u8: u8,
     pub roi_hw_supported: bool,
+    pub post_ofa_graph_used: bool,
+    pub curved_v5_active: bool,
+    pub post_ofa_ms: f32,
     pub status_note: String,
+}
+
+/// Adaptive Ada OFA hardware performance preset selector.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NvofPerfPreset {
+    SlowQuality,
+    MediumBalanced,
+    FastRealtime,
+}
+
+impl NvofPerfPreset {
+    pub fn as_nvof_level(self) -> u32 {
+        match self {
+            Self::SlowQuality => 5,
+            Self::MediumBalanced => 10,
+            Self::FastRealtime => 20,
+        }
+    }
+}
+
+/// CPU reference matching `hf_nvof_s3_bidir_v5_bgra_1080p` (curved 3-frame trajectory,
+/// unoccluded single-frame disocclusion fill, linear-light blend, static-HUD lock, micro-CAS).
+#[allow(clippy::too_many_arguments)]
+pub fn cpu_nvof_v5_bidir_pixel_ref(
+    bgra0: &[u8],
+    bgra1: &[u8],
+    flow_fwd: &[u8],
+    cost_fwd: &[u8],
+    flow_bwd: &[u8],
+    cost_bwd: &[u8],
+    flow_prev: Option<&[u8]>,
+    w: usize,
+    h: usize,
+    flow_stride: usize,
+    cost_stride: usize,
+    x: usize,
+    y: usize,
+    t_phase: f32,
+    cut_fallback: bool,
+    shutter_strength: f32,
+    sharp_strength: f32,
+    hud_lock: bool,
+) -> [u8; 4] {
+    let k = (y * w + x) * 4;
+    let u0 = [bgra0[k] as f32, bgra0[k + 1] as f32, bgra0[k + 2] as f32];
+    let u1 = [bgra1[k] as f32, bgra1[k + 1] as f32, bgra1[k + 2] as f32];
+    if cut_fallback {
+        let pick = if t_phase < 0.5 { u0 } else { u1 };
+        return [pick[0].round().clamp(0.0, 255.0) as u8, pick[1].round().clamp(0.0, 255.0) as u8, pick[2].round().clamp(0.0, 255.0) as u8, 255];
+    }
+    let gw = (w / 4).max(1);
+    let gh = (h / 4).max(1);
+    let (gwm, ghm) = ((gw - 1) as f32, (gh - 1) as f32);
+    let read_mv = |buf: &[u8], ox: usize, oy: usize| -> (f32, f32) {
+        let off = oy * flow_stride + ox * 4;
+        if off + 4 <= buf.len() {
+            (i16::from_le_bytes([buf[off], buf[off + 1]]) as f32 * 0.03125, i16::from_le_bytes([buf[off + 2], buf[off + 3]]) as f32 * 0.03125)
+        } else {
+            (0.0, 0.0)
+        }
+    };
+    let read_c = |buf: &[u8], ox: usize, oy: usize| -> f32 { buf.get(oy * cost_stride + ox).copied().unwrap_or(0) as f32 };
+    let sample_fc = |fb: &[u8], cb: Option<&[u8]>, gx: f32, gy: f32| -> (f32, f32, f32) {
+        let cx = gx.clamp(0.0, gwm);
+        let cy = gy.clamp(0.0, ghm);
+        let (x0, y0) = (cx.floor() as usize, cy.floor() as usize);
+        let (x1, y1) = ((x0 + 1).min(gw - 1), (y0 + 1).min(gh - 1));
+        let (tx, ty) = (cx - x0 as f32, cy - y0 as f32);
+        let (m00, m10, m01, m11) = (read_mv(fb, x0, y0), read_mv(fb, x1, y0), read_mv(fb, x0, y1), read_mv(fb, x1, y1));
+        let fxt = m00.0 + (m10.0 - m00.0) * tx;
+        let fxb = m01.0 + (m11.0 - m01.0) * tx;
+        let fyt = m00.1 + (m10.1 - m00.1) * tx;
+        let fyb = m01.1 + (m11.1 - m01.1) * tx;
+        let c = if let Some(c_buf) = cb {
+            let (c00, c10, c01, c11) = (read_c(c_buf, x0, y0), read_c(c_buf, x1, y0), read_c(c_buf, x0, y1), read_c(c_buf, x1, y1));
+            let ct = c00 + (c10 - c00) * tx;
+            let cbv = c01 + (c11 - c01) * tx;
+            ct + (cbv - ct) * ty
+        } else { 0.0 };
+        (fxt + (fxb - fxt) * ty, fyt + (fyb - fyt) * ty, c)
+    };
+    let fx_g = ((x as f32 - 1.5) * 0.25).clamp(0.0, gwm);
+    let fy_g = ((y as f32 - 1.5) * 0.25).clamp(0.0, ghm);
+    let (fx0, fy0, c0) = sample_fc(flow_fwd, Some(cost_fwd), fx_g, fy_g);
+    let (px, py, _) = flow_prev.map(|pf| sample_fc(pf, None, fx_g, fy_g)).unwrap_or((0.0, 0.0, 0.0));
+    let (fx1, fy1, c1) = sample_fc(flow_bwd, Some(cost_bwd), fx_g + fx0 * 0.25, fy_g + fy0 * 0.25);
+    let fx_sym = (0.5 * (fx0 - fx1)).clamp(-48.0, 48.0);
+    let fy_sym = (0.5 * (fy0 - fy1)).clamp(-48.0, 48.0);
+    let sad_u = (u0[0] - u1[0]).abs() + (u0[1] - u1[1]).abs() + (u0[2] - u1[2]).abs();
+    let mv_mag = fx_sym.abs() + fy_sym.abs();
+    if hud_lock && sad_u <= 6.0 && mv_mag < 1.5 {
+        let pick = if t_phase < 0.5 { u0 } else { u1 };
+        return [pick[0].round().clamp(0.0, 255.0) as u8, pick[1].round().clamp(0.0, 255.0) as u8, pick[2].round().clamp(0.0, 255.0) as u8, 255];
+    }
+    let fb_err = (fx0 + fx1).abs() + (fy0 + fy1).abs();
+    let w_fb = ((3.0 - fb_err) / 2.25).clamp(0.0, 1.0);
+    let (cx_off, cy_off) = if flow_prev.is_some() {
+        let curv = 0.5 * t_phase * (1.0 - t_phase) * w_fb;
+        ((fx_sym - px).clamp(-8.0, 8.0) * curv, (fy_sym - py).clamp(-8.0, 8.0) * curv)
+    } else { (0.0, 0.0) };
+    let x0 = (x as f32 - fx_sym * t_phase + cx_off).clamp(0.0, (w - 1) as f32);
+    let y0 = (y as f32 - fy_sym * t_phase + cy_off).clamp(0.0, (h - 1) as f32);
+    let x1 = (x as f32 + fx_sym * (1.0 - t_phase) + cx_off).clamp(0.0, (w - 1) as f32);
+    let y1 = (y as f32 + fy_sym * (1.0 - t_phase) + cy_off).clamp(0.0, (h - 1) as f32);
+    let s0 = sample_bgra_bilinear_cpu(bgra0, w, h, x0, y0);
+    let s1 = sample_bgra_bilinear_cpu(bgra1, w, h, x1, y1);
+    let lin_blend = |a: f32, b: f32, t: f32| -> f32 { (a * a + (b * b - a * a) * t).max(0.0).sqrt() };
+    let mut base = [0.0f32; 3];
+    if fb_err > 3.0 {
+        let score0 = c0 + 0.5 * (fx0.abs() + fy0.abs());
+        let score1 = c1 + 0.5 * (fx1.abs() + fy1.abs());
+        let pick = if score0 <= score1 { s0 } else { s1 };
+        let near = if t_phase < 0.5 { u0 } else { u1 };
+        let diff_near = (pick[0] - near[0]).abs() + (pick[1] - near[1]).abs() + (pick[2] - near[2]).abs();
+        if diff_near > 96.0 && sad_u < 24.0 {
+            for ch in 0..3 { base[ch] = lin_blend(u0[ch], u1[ch], t_phase); }
+        } else {
+            base = pick;
+        }
+    } else {
+        let sad_w = (s0[0] - s1[0]).abs() + (s0[1] - s1[1]).abs() + (s0[2] - s1[2]).abs();
+        let w_cost = ((36.0 - c0.max(c1)) / 24.0).clamp(0.0, 1.0);
+        let w_match = ((66.0 - sad_w) / 42.0).clamp(0.0, 1.0);
+        let w_better = ((sad_u + 30.0 - sad_w) / 24.0).clamp(0.0, 1.0);
+        let mut w_warp = w_cost * w_fb * w_match * w_better;
+        if sad_u <= 9.0 && mv_mag < 1.0 { w_warp = 0.0; }
+        for ch in 0..3 {
+            let ul = lin_blend(u0[ch], u1[ch], t_phase);
+            let wl = lin_blend(s0[ch], s1[ch], t_phase);
+            base[ch] = ul + (wl - ul) * w_warp;
+        }
+        if sharp_strength > 0.01 && shutter_strength <= 0.01 && w_warp > 0.5 {
+            for ch in 0..3 {
+                let avg = 0.5 * (s0[ch] + s1[ch]);
+                let lo = s0[ch].min(s1[ch]).min(u0[ch].min(u1[ch]));
+                let hi = s0[ch].max(s1[ch]).max(u0[ch].max(u1[ch]));
+                base[ch] = (base[ch] + (base[ch] - avg) * sharp_strength).clamp(lo, hi);
+            }
+        }
+        if shutter_strength > 0.01 && mv_mag > 1.0 && w_warp > 0.15 {
+            let vx = (fx_sym * 0.25 * shutter_strength * w_warp).clamp(-12.0, 12.0);
+            let vy = (fy_sym * 0.25 * shutter_strength * w_warp).clamp(-12.0, 12.0);
+            let m_neg = sample_bgra_bilinear_cpu(bgra0, w, h, x0 - vx, y0 - vy);
+            let m_pos = sample_bgra_bilinear_cpu(bgra1, w, h, x1 + vx, y1 + vy);
+            for ch in 0..3 { base[ch] = 0.50 * base[ch] + 0.25 * m_neg[ch] + 0.25 * m_pos[ch]; }
+        }
+    }
+    [
+        base[0].round_ties_even().clamp(0.0, 255.0) as u8,
+        base[1].round_ties_even().clamp(0.0, 255.0) as u8,
+        base[2].round_ties_even().clamp(0.0, 255.0) as u8,
+        255,
+    ]
 }
 
 /// 4-tap bilinear subpixel RGB sampler over a BGRA buffer matching the CUDA PTX kernel.
@@ -583,6 +739,13 @@ mod win32_nvof {
         *mut *mut c_void,
         *mut *mut c_void,
     ) -> i32;
+    type CuStreamBeginCaptureFn = unsafe extern "system" fn(usize, u32) -> i32;
+    type CuStreamEndCaptureFn = unsafe extern "system" fn(usize, *mut usize) -> i32;
+    type CuGraphInstantiateWithFlagsFn = unsafe extern "system" fn(*mut usize, usize, u64) -> i32;
+    type CuGraphInstantiateLegacyFn =
+        unsafe extern "system" fn(*mut usize, usize, *mut usize, *mut u8, usize) -> i32;
+    type CuGraphLaunchFn = unsafe extern "system" fn(usize, usize) -> i32;
+    type CuGraphDestroyFn = unsafe extern "system" fn(usize) -> i32;
 
     unsafe fn nvof_sym<T>(hmod: isize, sym: &[u8]) -> Option<T> {
         let p = GetProcAddress(hmod, sym.as_ptr());
@@ -717,11 +880,17 @@ mod win32_nvof {
         fn_framegen: usize,
         fn_flow_med9: usize,
         fn_flow_smooth: usize,
+        fn_flow_med9_sh: usize,
+        fn_flow_bilat_sh: usize,
         fn_framegen_bidir: usize,
+        fn_framegen_bidir_v5: usize,
         fn_r10_luma: usize,
         fn_y10_luma: usize,
         fn_rgb24_luma: usize,
         roi_enabled: bool,
+        active_perf_level: u32,
+        graph_post_ofa_exec: usize,
+        cu_graph_launch: Option<CuGraphLaunchFn>,
         cu_sync_stream: CuStreamSyncFn,
         cu_h2d_async: CuMemcpyAsyncFn,
         cu_d2h_async: CuMemcpyDtoHAsyncFn,
@@ -754,6 +923,13 @@ mod win32_nvof {
         let cu_d2h_async = nvof_sym::<CuMemcpyDtoHAsyncFn>(h_cu, b"cuMemcpyDtoHAsync_v2\0")?;
         let cu_d2d_async = nvof_sym::<CuMemcpyDtoDAsyncFn>(h_cu, b"cuMemcpyDtoDAsync_v2\0");
         let cu_launch = nvof_sym::<CuLaunchKernelFn>(h_cu, b"cuLaunchKernel\0")?;
+        let cu_begin_cap = nvof_sym::<CuStreamBeginCaptureFn>(h_cu, b"cuStreamBeginCapture_v2\0")
+            .or_else(|| nvof_sym::<CuStreamBeginCaptureFn>(h_cu, b"cuStreamBeginCapture\0"));
+        let cu_end_cap = nvof_sym::<CuStreamEndCaptureFn>(h_cu, b"cuStreamEndCapture\0");
+        let cu_graph_inst_f = nvof_sym::<CuGraphInstantiateWithFlagsFn>(h_cu, b"cuGraphInstantiateWithFlags\0");
+        let cu_graph_inst_l = nvof_sym::<CuGraphInstantiateLegacyFn>(h_cu, b"cuGraphInstantiate\0");
+        let cu_graph_launch = nvof_sym::<CuGraphLaunchFn>(h_cu, b"cuGraphLaunch\0");
+        let cu_graph_destroy = nvof_sym::<CuGraphDestroyFn>(h_cu, b"cuGraphDestroy\0");
         let nvof_create_inst =
             nvof_sym::<NvOfCreateInstanceCudaFn>(h_of_dll, b"NvOFAPICreateInstanceCuda\0")?;
 
@@ -790,6 +966,12 @@ mod win32_nvof {
         if cu_mod_fn(&mut fn_framegen_bidir, hmod_cu, c"hf_nvof_s3_bidir_shutter_bgra_1080p".as_ptr().cast()) != 0 {
             return None;
         }
+        let mut fn_flow_med9_sh = 0usize;
+        let mut fn_flow_bilat_sh = 0usize;
+        let mut fn_framegen_bidir_v5 = 0usize;
+        let _ = cu_mod_fn(&mut fn_flow_med9_sh, hmod_cu, c"hf_nvof_flow_med9_shared".as_ptr().cast());
+        let _ = cu_mod_fn(&mut fn_flow_bilat_sh, hmod_cu, c"hf_nvof_flow_bilat_shared".as_ptr().cast());
+        let _ = cu_mod_fn(&mut fn_framegen_bidir_v5, hmod_cu, c"hf_nvof_s3_bidir_v5_bgra_1080p".as_ptr().cast());
         let mut fn_r10_luma = 0usize;
         let mut fn_y10_luma = 0usize;
         let mut fn_rgb24_luma = 0usize;
@@ -809,6 +991,7 @@ mod win32_nvof {
             return None;
         }
         let mut roi_enabled = false;
+        let mut active_perf_level = NV_OF_PERF_LEVEL_SLOW;
         let mut init_ok = false;
         'init_loop: for &perf in &[NV_OF_PERF_LEVEL_SLOW, NV_OF_PERF_LEVEL_MEDIUM, NV_OF_PERF_LEVEL_FAST] {
             for &use_roi in &[1u32, 0u32] {
@@ -827,6 +1010,7 @@ mod win32_nvof {
                 };
                 if of_api.nv_of_init?(h_of, &init_params) == NV_OF_SUCCESS {
                     roi_enabled = use_roi != 0;
+                    active_perf_level = perf;
                     init_ok = true;
                     break 'init_loop;
                 }
@@ -939,6 +1123,81 @@ mod win32_nvof {
             return None;
         }
 
+        // Capture the 4-kernel .shared post-OFA filter pipeline into a persistent CUDA Graph.
+        let mut graph_post_ofa_exec = 0usize;
+        let k_med = if fn_flow_med9_sh != 0 { fn_flow_med9_sh } else { fn_flow_med9 };
+        let k_bilat = if fn_flow_bilat_sh != 0 { fn_flow_bilat_sh } else { fn_flow_smooth };
+        if let (Some(f_beg), Some(f_end), Some(_f_lnch)) = (cu_begin_cap, cu_end_cap, cu_graph_launch) {
+            if f_beg(stream_ofa, 0) == 0 {
+                let (mut gw_u, mut gh_u) = (gw, gh);
+                let (mgx, mgy) = (gw.div_ceil(16), gh.div_ceil(16));
+                let (mut fs_u, mut cs_u) = (
+                    s_flow.stride_info[0].stride_x_in_bytes,
+                    s_cost.stride_info[0].stride_x_in_bytes,
+                );
+                let (mut fin, mut fmed, mut fsmooth) = (d_flow, d_flow_med, d_flow_smooth);
+                let (mut cin, mut csmooth) = (d_cost, d_cost_smooth);
+                let mut am_f: [*mut c_void; 5] = [
+                    (&mut fin as *mut u64) as *mut c_void,
+                    (&mut fmed as *mut u64) as *mut c_void,
+                    (&mut gw_u as *mut u32) as *mut c_void,
+                    (&mut gh_u as *mut u32) as *mut c_void,
+                    (&mut fs_u as *mut u32) as *mut c_void,
+                ];
+                let mut as_f: [*mut c_void; 8] = [
+                    (&mut fmed as *mut u64) as *mut c_void,
+                    (&mut fsmooth as *mut u64) as *mut c_void,
+                    (&mut cin as *mut u64) as *mut c_void,
+                    (&mut csmooth as *mut u64) as *mut c_void,
+                    (&mut gw_u as *mut u32) as *mut c_void,
+                    (&mut gh_u as *mut u32) as *mut c_void,
+                    (&mut fs_u as *mut u32) as *mut c_void,
+                    (&mut cs_u as *mut u32) as *mut c_void,
+                ];
+                let (mut bin, mut bmed, mut bsmooth) = (d_flow_bwd, d_flow_bwd_med, d_flow_bwd_smooth);
+                let (mut bcin, mut bcsmooth) = (d_cost_bwd, d_cost_bwd_smooth);
+                let mut am_b: [*mut c_void; 5] = [
+                    (&mut bin as *mut u64) as *mut c_void,
+                    (&mut bmed as *mut u64) as *mut c_void,
+                    (&mut gw_u as *mut u32) as *mut c_void,
+                    (&mut gh_u as *mut u32) as *mut c_void,
+                    (&mut fs_u as *mut u32) as *mut c_void,
+                ];
+                let mut as_b: [*mut c_void; 8] = [
+                    (&mut bmed as *mut u64) as *mut c_void,
+                    (&mut bsmooth as *mut u64) as *mut c_void,
+                    (&mut bcin as *mut u64) as *mut c_void,
+                    (&mut bcsmooth as *mut u64) as *mut c_void,
+                    (&mut gw_u as *mut u32) as *mut c_void,
+                    (&mut gh_u as *mut u32) as *mut c_void,
+                    (&mut fs_u as *mut u32) as *mut c_void,
+                    (&mut cs_u as *mut u32) as *mut c_void,
+                ];
+                let c0 = cu_launch(k_med, mgx, mgy, 1, 16, 16, 1, 0, stream_ofa, am_f.as_mut_ptr(), std::ptr::null_mut());
+                let c1 = cu_launch(k_bilat, mgx, mgy, 1, 16, 16, 1, 0, stream_ofa, as_f.as_mut_ptr(), std::ptr::null_mut());
+                let c2 = cu_launch(k_med, mgx, mgy, 1, 16, 16, 1, 0, stream_ofa, am_b.as_mut_ptr(), std::ptr::null_mut());
+                let c3 = cu_launch(k_bilat, mgx, mgy, 1, 16, 16, 1, 0, stream_ofa, as_b.as_mut_ptr(), std::ptr::null_mut());
+                let mut graph_h = 0usize;
+                if f_end(stream_ofa, &mut graph_h) == 0 && graph_h != 0 {
+                    if c0 == 0 && c1 == 0 && c2 == 0 && c3 == 0 {
+                        let irc = if let Some(f_inst) = cu_graph_inst_f {
+                            f_inst(&mut graph_post_ofa_exec, graph_h, 0)
+                        } else if let Some(f_inst_l) = cu_graph_inst_l {
+                            f_inst_l(&mut graph_post_ofa_exec, graph_h, std::ptr::null_mut(), std::ptr::null_mut(), 0)
+                        } else {
+                            -1
+                        };
+                        if irc != 0 {
+                            graph_post_ofa_exec = 0;
+                        }
+                    }
+                    if let Some(f_des) = cu_graph_destroy {
+                        let _ = f_des(graph_h);
+                    }
+                }
+            }
+        }
+
         Some(NvofAdaRuntime {
             ctx,
             cu_ctx_set,
@@ -983,11 +1242,17 @@ mod win32_nvof {
             fn_framegen,
             fn_flow_med9,
             fn_flow_smooth,
+            fn_flow_med9_sh,
+            fn_flow_bilat_sh,
             fn_framegen_bidir,
+            fn_framegen_bidir_v5,
             fn_r10_luma,
             fn_y10_luma,
             fn_rgb24_luma,
             roi_enabled,
+            active_perf_level,
+            graph_post_ofa_exec,
+            cu_graph_launch,
             cu_sync_stream,
             cu_h2d_async,
             cu_d2h_async,
@@ -1199,34 +1464,47 @@ mod win32_nvof {
         if exec(rt.h_of, &in_bwd, &mut out_bwd) != NV_OF_SUCCESS {
             return None;
         }
-        // GPU 9-tap (3x3) vector median + bilateral flow/cost smoothing on forward and backward fields
-        let (mut fs_u, mut cs_u) = (rt.flow_stride, rt.cost_stride);
-        let (mut fin, mut fmed, mut fsmooth) = (rt.d_flow, rt.d_flow_med, rt.d_flow_smooth);
-        let (mut cin, mut csmooth) = (rt.d_cost, rt.d_cost_smooth);
-        let mut am_f: [*mut c_void; 5] = [(&mut fin as *mut u64) as *mut c_void, (&mut fmed as *mut u64) as *mut c_void, (&mut gw as *mut u32) as *mut c_void, (&mut gh as *mut u32) as *mut c_void, (&mut fs_u as *mut u32) as *mut c_void];
-        let _ = (rt.cu_launch)(rt.fn_flow_med9, mgx, mgy, 1, 16, 16, 1, 0, rt.stream_ofa, am_f.as_mut_ptr(), std::ptr::null_mut());
-        let mut as_f: [*mut c_void; 8] = [
-            (&mut fmed as *mut u64) as *mut c_void, (&mut fsmooth as *mut u64) as *mut c_void,
-            (&mut cin as *mut u64) as *mut c_void, (&mut csmooth as *mut u64) as *mut c_void,
-            (&mut gw as *mut u32) as *mut c_void, (&mut gh as *mut u32) as *mut c_void,
-            (&mut fs_u as *mut u32) as *mut c_void, (&mut cs_u as *mut u32) as *mut c_void,
-        ];
-        let _ = (rt.cu_launch)(rt.fn_flow_smooth, mgx, mgy, 1, 16, 16, 1, 0, rt.stream_ofa, as_f.as_mut_ptr(), std::ptr::null_mut());
+        let t_post = Instant::now();
+        let mut graph_ran = false;
+        if rt.graph_post_ofa_exec != 0 {
+            if let Some(f_lnch) = rt.cu_graph_launch {
+                if f_lnch(rt.graph_post_ofa_exec, rt.stream_ofa) == 0 {
+                    graph_ran = true;
+                }
+            }
+        }
+        if !graph_ran {
+            let k_med = if rt.fn_flow_med9_sh != 0 { rt.fn_flow_med9_sh } else { rt.fn_flow_med9 };
+            let k_bilat = if rt.fn_flow_bilat_sh != 0 { rt.fn_flow_bilat_sh } else { rt.fn_flow_smooth };
+            let (mut fs_u, mut cs_u) = (rt.flow_stride, rt.cost_stride);
+            let (mut fin, mut fmed, mut fsmooth) = (rt.d_flow, rt.d_flow_med, rt.d_flow_smooth);
+            let (mut cin, mut csmooth) = (rt.d_cost, rt.d_cost_smooth);
+            let mut am_f: [*mut c_void; 5] = [(&mut fin as *mut u64) as *mut c_void, (&mut fmed as *mut u64) as *mut c_void, (&mut gw as *mut u32) as *mut c_void, (&mut gh as *mut u32) as *mut c_void, (&mut fs_u as *mut u32) as *mut c_void];
+            let _ = (rt.cu_launch)(k_med, mgx, mgy, 1, 16, 16, 1, 0, rt.stream_ofa, am_f.as_mut_ptr(), std::ptr::null_mut());
+            let mut as_f: [*mut c_void; 8] = [
+                (&mut fmed as *mut u64) as *mut c_void, (&mut fsmooth as *mut u64) as *mut c_void,
+                (&mut cin as *mut u64) as *mut c_void, (&mut csmooth as *mut u64) as *mut c_void,
+                (&mut gw as *mut u32) as *mut c_void, (&mut gh as *mut u32) as *mut c_void,
+                (&mut fs_u as *mut u32) as *mut c_void, (&mut cs_u as *mut u32) as *mut c_void,
+            ];
+            let _ = (rt.cu_launch)(k_bilat, mgx, mgy, 1, 16, 16, 1, 0, rt.stream_ofa, as_f.as_mut_ptr(), std::ptr::null_mut());
 
-        let (mut bin, mut bmed, mut bsmooth) = (rt.d_flow_bwd, rt.d_flow_bwd_med, rt.d_flow_bwd_smooth);
-        let (mut bcin, mut bcsmooth) = (rt.d_cost_bwd, rt.d_cost_bwd_smooth);
-        let mut am_b: [*mut c_void; 5] = [(&mut bin as *mut u64) as *mut c_void, (&mut bmed as *mut u64) as *mut c_void, (&mut gw as *mut u32) as *mut c_void, (&mut gh as *mut u32) as *mut c_void, (&mut fs_u as *mut u32) as *mut c_void];
-        let _ = (rt.cu_launch)(rt.fn_flow_med9, mgx, mgy, 1, 16, 16, 1, 0, rt.stream_ofa, am_b.as_mut_ptr(), std::ptr::null_mut());
-        let mut as_b: [*mut c_void; 8] = [
-            (&mut bmed as *mut u64) as *mut c_void, (&mut bsmooth as *mut u64) as *mut c_void,
-            (&mut bcin as *mut u64) as *mut c_void, (&mut bcsmooth as *mut u64) as *mut c_void,
-            (&mut gw as *mut u32) as *mut c_void, (&mut gh as *mut u32) as *mut c_void,
-            (&mut fs_u as *mut u32) as *mut c_void, (&mut cs_u as *mut u32) as *mut c_void,
-        ];
-        let _ = (rt.cu_launch)(rt.fn_flow_smooth, mgx, mgy, 1, 16, 16, 1, 0, rt.stream_ofa, as_b.as_mut_ptr(), std::ptr::null_mut());
+            let (mut bin, mut bmed, mut bsmooth) = (rt.d_flow_bwd, rt.d_flow_bwd_med, rt.d_flow_bwd_smooth);
+            let (mut bcin, mut bcsmooth) = (rt.d_cost_bwd, rt.d_cost_bwd_smooth);
+            let mut am_b: [*mut c_void; 5] = [(&mut bin as *mut u64) as *mut c_void, (&mut bmed as *mut u64) as *mut c_void, (&mut gw as *mut u32) as *mut c_void, (&mut gh as *mut u32) as *mut c_void, (&mut fs_u as *mut u32) as *mut c_void];
+            let _ = (rt.cu_launch)(k_med, mgx, mgy, 1, 16, 16, 1, 0, rt.stream_ofa, am_b.as_mut_ptr(), std::ptr::null_mut());
+            let mut as_b: [*mut c_void; 8] = [
+                (&mut bmed as *mut u64) as *mut c_void, (&mut bsmooth as *mut u64) as *mut c_void,
+                (&mut bcin as *mut u64) as *mut c_void, (&mut bcsmooth as *mut u64) as *mut c_void,
+                (&mut gw as *mut u32) as *mut c_void, (&mut gh as *mut u32) as *mut c_void,
+                (&mut fs_u as *mut u32) as *mut c_void, (&mut cs_u as *mut u32) as *mut c_void,
+            ];
+            let _ = (rt.cu_launch)(k_bilat, mgx, mgy, 1, 16, 16, 1, 0, rt.stream_ofa, as_b.as_mut_ptr(), std::ptr::null_mut());
+        }
         let _ = (rt.cu_sync_stream)(rt.stream_ofa);
+        let post_ms = ((t_post.elapsed().as_secs_f64() * 1000.0) as f32).max(0.002);
         let ms = ((t0.elapsed().as_secs_f64() * 1000.0) as f32).max(0.01);
-        Some((ms, 0.0))
+        Some((ms, post_ms))
     }
 
     fn snapshot_flow_bufs(rt: &NvofAdaRuntime) -> super::GpuOfaFlowBuffers {
@@ -1312,8 +1590,9 @@ mod win32_nvof {
         if bgra0.len() < N1080_BGRA || bgra1.len() < N1080_BGRA {
             return None;
         }
-        let guard = acquire_rt()?.lock().ok()?;
-        let rt = guard.as_ref()?;
+        let mut guard = acquire_rt()?.lock().ok()?;
+        let rt = guard.as_mut()?;
+        rt.has_prev_flow = false;
         let (gx, gy) = (W1080.div_ceil(16) as u32, H1080.div_ceil(16) as u32);
         unsafe {
             let _ = (rt.cu_ctx_set)(rt.ctx);
@@ -1340,12 +1619,19 @@ mod win32_nvof {
         let mut guard = acquire_rt()?.lock().ok()?;
         let rt = guard.as_mut()?;
         let (gx, gy) = (W1080.div_ceil(16) as u32, H1080.div_ceil(16) as u32);
-        // O(1) GPU slot swap: previous slot 1 becomes slot 0 without re-uploading or re-running luma.
-        std::mem::swap(&mut rt.d_bgra0, &mut rt.d_bgra1);
-        std::mem::swap(&mut rt.of_in0, &mut rt.of_in1);
-        std::mem::swap(&mut rt.d_in0, &mut rt.d_in1);
         unsafe {
             let _ = (rt.cu_ctx_set)(rt.ctx);
+            if cut_fallback {
+                rt.has_prev_flow = false;
+            } else if let Some(f_d2d) = rt.cu_d2d_async {
+                if f_d2d(rt.d_flow_prev, rt.d_flow_smooth, rt.flow_size_bytes, rt.stream_ofa) == 0 {
+                    rt.has_prev_flow = true;
+                }
+            }
+            // O(1) GPU slot swap: previous slot 1 becomes slot 0 without re-uploading or re-running luma.
+            std::mem::swap(&mut rt.d_bgra0, &mut rt.d_bgra1);
+            std::mem::swap(&mut rt.of_in0, &mut rt.of_in1);
+            std::mem::swap(&mut rt.d_in0, &mut rt.d_in1);
             std::ptr::copy_nonoverlapping(next_bgra.as_ptr(), rt.h_bgra1, N1080_BGRA);
             let _ = (rt.cu_h2d_async)(rt.d_bgra1, rt.h_bgra1 as *const c_void, N1080_BGRA, rt.stream_ofa);
             let (mut w_u, mut h_u, mut st_u) = (W1080 as u32, H1080 as u32, rt.in_stride);
@@ -1357,19 +1643,111 @@ mod win32_nvof {
         }
     }
 
-    pub fn warp_bidir_shutter_1080p(t_phase: f32, cut_fallback: bool, shutter_strength: f32, out_bgra: &mut [u8]) -> Option<f32> {
-        if out_bgra.len() < N1080_BGRA {
+    pub fn prepare_bidir_dev_pair_1080p(d_src0: u64, d_src1: u64, cut_fallback: bool) -> Option<(f32, f32, bool)> {
+        if d_src0 == 0 || d_src1 == 0 {
             return None;
         }
-        let guard = acquire_rt()?.lock().ok()?;
-        let rt = guard.as_ref()?;
+        let mut guard = acquire_rt()?.lock().ok()?;
+        let rt = guard.as_mut()?;
+        let f_d2d = rt.cu_d2d_async?;
+        rt.has_prev_flow = false;
         let (gx, gy) = (W1080.div_ceil(16) as u32, H1080.div_ceil(16) as u32);
         unsafe {
             let _ = (rt.cu_ctx_set)(rt.ctx);
-            let (mut b0, mut b1) = (rt.d_bgra0, rt.d_bgra1);
-            let (mut ff, mut cf, mut fb, mut cb, mut dout) = (rt.d_flow_smooth, rt.d_cost_smooth, rt.d_flow_bwd_smooth, rt.d_cost_bwd_smooth, rt.d_bgra_out);
-            let (mut w_u, mut h_u, mut fs_u, mut cs_u) = (W1080 as u32, H1080 as u32, rt.flow_stride, rt.cost_stride);
-            let (mut t_v, mut cut_u, mut sh_v) = (t_phase, u32::from(cut_fallback), shutter_strength.clamp(0.0, 1.0));
+            if f_d2d(rt.d_bgra0, d_src0, N1080_BGRA, rt.stream_ofa) != 0
+                || f_d2d(rt.d_bgra1, d_src1, N1080_BGRA, rt.stream_ofa) != 0
+            {
+                return None;
+            }
+            let (mut w_u, mut h_u, mut st_u) = (W1080 as u32, H1080 as u32, rt.in_stride);
+            let (mut b0, mut l0) = (rt.d_bgra0, rt.d_in0);
+            let (mut b1, mut l1) = (rt.d_bgra1, rt.d_in1);
+            let mut a0: [*mut c_void; 5] = [(&mut b0 as *mut u64) as *mut c_void, (&mut l0 as *mut u64) as *mut c_void, (&mut w_u as *mut u32) as *mut c_void, (&mut h_u as *mut u32) as *mut c_void, (&mut st_u as *mut u32) as *mut c_void];
+            let mut a1: [*mut c_void; 5] = [(&mut b1 as *mut u64) as *mut c_void, (&mut l1 as *mut u64) as *mut c_void, (&mut w_u as *mut u32) as *mut c_void, (&mut h_u as *mut u32) as *mut c_void, (&mut st_u as *mut u32) as *mut c_void];
+            let _ = (rt.cu_launch)(rt.fn_luma, gx, gy, 1, 16, 16, 1, 0, rt.stream_ofa, a0.as_mut_ptr(), std::ptr::null_mut());
+            let _ = (rt.cu_launch)(rt.fn_luma, gx, gy, 1, 16, 16, 1, 0, rt.stream_ofa, a1.as_mut_ptr(), std::ptr::null_mut());
+            let _ = (rt.cu_sync_stream)(rt.stream_ofa);
+            let (ofa_ms, post_ms) = run_bidir_ofa_and_median(rt, cut_fallback)?;
+            Some((ofa_ms, post_ms, rt.graph_post_ofa_exec != 0))
+        }
+    }
+
+    pub fn advance_bidir_dev_bgra_1080p(d_next: u64, cut_fallback: bool) -> Option<(f32, f32, bool)> {
+        if d_next == 0 {
+            return None;
+        }
+        let mut guard = acquire_rt()?.lock().ok()?;
+        let rt = guard.as_mut()?;
+        let f_d2d = rt.cu_d2d_async?;
+        let (gx, gy) = (W1080.div_ceil(16) as u32, H1080.div_ceil(16) as u32);
+        unsafe {
+            let _ = (rt.cu_ctx_set)(rt.ctx);
+            if cut_fallback {
+                rt.has_prev_flow = false;
+            } else if f_d2d(rt.d_flow_prev, rt.d_flow_smooth, rt.flow_size_bytes, rt.stream_ofa) == 0 {
+                rt.has_prev_flow = true;
+            }
+            std::mem::swap(&mut rt.d_bgra0, &mut rt.d_bgra1);
+            std::mem::swap(&mut rt.of_in0, &mut rt.of_in1);
+            std::mem::swap(&mut rt.d_in0, &mut rt.d_in1);
+            if f_d2d(rt.d_bgra1, d_next, N1080_BGRA, rt.stream_ofa) != 0 {
+                return None;
+            }
+            let (mut w_u, mut h_u, mut st_u) = (W1080 as u32, H1080 as u32, rt.in_stride);
+            let (mut b1, mut l1) = (rt.d_bgra1, rt.d_in1);
+            let mut a1: [*mut c_void; 5] = [(&mut b1 as *mut u64) as *mut c_void, (&mut l1 as *mut u64) as *mut c_void, (&mut w_u as *mut u32) as *mut c_void, (&mut h_u as *mut u32) as *mut c_void, (&mut st_u as *mut u32) as *mut c_void];
+            let _ = (rt.cu_launch)(rt.fn_luma, gx, gy, 1, 16, 16, 1, 0, rt.stream_ofa, a1.as_mut_ptr(), std::ptr::null_mut());
+            let _ = (rt.cu_sync_stream)(rt.stream_ofa);
+            let (ofa_ms, post_ms) = run_bidir_ofa_and_median(rt, cut_fallback)?;
+            Some((ofa_ms, post_ms, rt.graph_post_ofa_exec != 0))
+        }
+    }
+
+    unsafe fn launch_bidir_v5_into_dev_out(
+        rt: &NvofAdaRuntime,
+        t_phase: f32,
+        cut_fallback: bool,
+        shutter_strength: f32,
+        sharp_strength: f32,
+        hud_lock: bool,
+    ) -> Option<f32> {
+        let (gx, gy) = (W1080.div_ceil(16) as u32, H1080.div_ceil(16) as u32);
+        let (mut b0, mut b1) = (rt.d_bgra0, rt.d_bgra1);
+        let (mut ff, mut cf, mut fb, mut cb, mut fp, mut dout) = (
+            rt.d_flow_smooth,
+            rt.d_cost_smooth,
+            rt.d_flow_bwd_smooth,
+            rt.d_cost_bwd_smooth,
+            rt.d_flow_prev,
+            rt.d_bgra_out,
+        );
+        let (mut w_u, mut h_u, mut fs_u, mut cs_u) = (W1080 as u32, H1080 as u32, rt.flow_stride, rt.cost_stride);
+        let (mut t_v, mut cut_u, mut sh_v) = (t_phase, u32::from(cut_fallback), shutter_strength.clamp(0.0, 1.0));
+        let (mut hp_u, mut shp_v, mut hl_u) = (u32::from(rt.has_prev_flow), sharp_strength.clamp(0.0, 0.5), u32::from(hud_lock));
+        let t0 = Instant::now();
+        let rc = if rt.fn_framegen_bidir_v5 != 0 {
+            let mut args: [*mut c_void; 18] = [
+                (&mut b0 as *mut u64) as *mut c_void,
+                (&mut b1 as *mut u64) as *mut c_void,
+                (&mut ff as *mut u64) as *mut c_void,
+                (&mut cf as *mut u64) as *mut c_void,
+                (&mut fb as *mut u64) as *mut c_void,
+                (&mut cb as *mut u64) as *mut c_void,
+                (&mut fp as *mut u64) as *mut c_void,
+                (&mut dout as *mut u64) as *mut c_void,
+                (&mut w_u as *mut u32) as *mut c_void,
+                (&mut h_u as *mut u32) as *mut c_void,
+                (&mut fs_u as *mut u32) as *mut c_void,
+                (&mut cs_u as *mut u32) as *mut c_void,
+                (&mut t_v as *mut f32) as *mut c_void,
+                (&mut cut_u as *mut u32) as *mut c_void,
+                (&mut sh_v as *mut f32) as *mut c_void,
+                (&mut hp_u as *mut u32) as *mut c_void,
+                (&mut shp_v as *mut f32) as *mut c_void,
+                (&mut hl_u as *mut u32) as *mut c_void,
+            ];
+            (rt.cu_launch)(rt.fn_framegen_bidir_v5, gx, gy, 1, 16, 16, 1, 0, rt.stream_warp, args.as_mut_ptr(), std::ptr::null_mut())
+        } else {
             let mut args: [*mut c_void; 14] = [
                 (&mut b0 as *mut u64) as *mut c_void,
                 (&mut b1 as *mut u64) as *mut c_void,
@@ -1386,18 +1764,71 @@ mod win32_nvof {
                 (&mut cut_u as *mut u32) as *mut c_void,
                 (&mut sh_v as *mut f32) as *mut c_void,
             ];
+            (rt.cu_launch)(rt.fn_framegen_bidir, gx, gy, 1, 16, 16, 1, 0, rt.stream_warp, args.as_mut_ptr(), std::ptr::null_mut())
+        };
+        let _ = (rt.cu_sync_stream)(rt.stream_warp);
+        if rc != 0 {
+            return None;
+        }
+        Some(((t0.elapsed().as_secs_f64() * 1000.0) as f32).max(0.005))
+    }
+
+    pub fn warp_bidir_v5_dev_1080p(
+        t_phase: f32,
+        cut_fallback: bool,
+        shutter_strength: f32,
+        sharp_strength: f32,
+        hud_lock: bool,
+    ) -> Option<(u64, f32)> {
+        let guard = acquire_rt()?.lock().ok()?;
+        let rt = guard.as_ref()?;
+        unsafe {
+            let _ = (rt.cu_ctx_set)(rt.ctx);
+            let ms = launch_bidir_v5_into_dev_out(rt, t_phase, cut_fallback, shutter_strength, sharp_strength, hud_lock)?;
+            Some((rt.d_bgra_out, ms))
+        }
+    }
+
+    pub fn get_slot0_dev_bgra_1080p() -> Option<u64> {
+        let guard = acquire_rt()?.lock().ok()?;
+        let rt = guard.as_ref()?;
+        Some(rt.d_bgra0)
+    }
+
+    pub fn active_perf_and_graph_caps() -> (u32, bool) {
+        let Some(m) = acquire_rt() else { return (0, false); };
+        let Ok(g) = m.lock() else { return (0, false); };
+        let Some(rt) = g.as_ref() else { return (0, false); };
+        (rt.active_perf_level, rt.graph_post_ofa_exec != 0)
+    }
+
+    pub fn warp_bidir_v5_1080p(
+        t_phase: f32,
+        cut_fallback: bool,
+        shutter_strength: f32,
+        sharp_strength: f32,
+        hud_lock: bool,
+        out_bgra: &mut [u8],
+    ) -> Option<f32> {
+        if out_bgra.len() < N1080_BGRA {
+            return None;
+        }
+        let guard = acquire_rt()?.lock().ok()?;
+        let rt = guard.as_ref()?;
+        unsafe {
+            let _ = (rt.cu_ctx_set)(rt.ctx);
             let t0 = Instant::now();
-            let rc = (rt.cu_launch)(rt.fn_framegen_bidir, gx, gy, 1, 16, 16, 1, 0, rt.stream_warp, args.as_mut_ptr(), std::ptr::null_mut());
-            let _ = (rt.cu_sync_stream)(rt.stream_warp);
-            if rc != 0 {
-                return None;
-            }
+            let _ = launch_bidir_v5_into_dev_out(rt, t_phase, cut_fallback, shutter_strength, sharp_strength, hud_lock)?;
             let _ = (rt.cu_d2h_async)(rt.h_bgra_out as *mut c_void, rt.d_bgra_out, N1080_BGRA, rt.stream_warp);
             let _ = (rt.cu_sync_stream)(rt.stream_warp);
             let ms = ((t0.elapsed().as_secs_f64() * 1000.0) as f32).max(0.005);
             std::ptr::copy_nonoverlapping(rt.h_bgra_out, out_bgra.as_mut_ptr(), N1080_BGRA);
             Some(ms)
         }
+    }
+
+    pub fn warp_bidir_shutter_1080p(t_phase: f32, cut_fallback: bool, shutter_strength: f32, out_bgra: &mut [u8]) -> Option<f32> {
+        warp_bidir_v5_1080p(t_phase, cut_fallback, shutter_strength, 0.18, true, out_bgra)
     }
 
     pub fn run_bench_1080p(silicon: AdaVideoSiliconCaps) -> NvofAdaFgReport {
@@ -1445,10 +1876,14 @@ mod win32_nvof {
             let _ = synth_only_warp_1080p(0.5, false, &mut out_bgra);
             let mut max_diff = 0u8;
             let mut roi_hw_supported = false;
+            let mut post_ofa_graph_used = false;
+            let mut curved_v5_active = false;
             if let Some(m) = acquire_rt() {
                 if let Ok(g) = m.lock() {
                     if let Some(rt) = g.as_ref() {
                         roi_hw_supported = rt.roi_enabled;
+                        post_ofa_graph_used = rt.graph_post_ofa_exec != 0;
+                        curved_v5_active = rt.fn_framegen_bidir_v5 != 0;
                         // SAFETY: `rt.h_flow` and `rt.h_cost` contain initialized synchronized OFA data.
                         let flow_sl = unsafe { std::slice::from_raw_parts(rt.h_flow, rt.flow_size_bytes) };
                         // SAFETY: `rt.h_cost` contains initialized synchronized OFA cost data.
@@ -1479,6 +1914,9 @@ mod win32_nvof {
                     }
                 }
             }
+            let bidir_post_ms = prepare_bidir_pair_1080p(&bgra0, &bgra1, false)
+                .map(|x| x.1)
+                .unwrap_or(0.0);
             let w_ms = warp_only.unwrap_or(warp_ms).min(warp_ms);
             let total_2x_ms = ofa_ms + w_ms;
             let total_2x_fps = (1000.0 / total_2x_ms.max(0.05)).min(9999.0);
@@ -1499,7 +1937,10 @@ mod win32_nvof {
                 occluded_pct: occ_pct,
                 bgra_parity_max_u8: max_diff,
                 roi_hw_supported,
-                status_note: "Ada OFA Hardware Optical Flow + S^3 Glome Warp ACTIVE".to_string(),
+                post_ofa_graph_used,
+                curved_v5_active,
+                post_ofa_ms: bidir_post_ms,
+                status_note: "Ada OFA V5 .shared CUDA-Graph + Curved Bidir + HUD-Lock ACTIVE".to_string(),
             }
         } else {
             NvofAdaFgReport {
@@ -1596,6 +2037,67 @@ pub fn nvof_advance_bidir_frame_1080p(next_bgra: &[u8], cut_fallback: bool) -> O
         let _ = (next_bgra, cut_fallback);
         None
     }
+}
+
+/// GPU-resident V5 zero-PCIe-roundtrip pair preparation (DtoD into `NvofAdaRuntime` slots).
+pub fn nvof_prepare_bidir_dev_pair_1080p(d_bgra0: u64, d_bgra1: u64, cut_fallback: bool) -> Option<(f32, f32, bool)> {
+    #[cfg(windows)]
+    { win32_nvof::prepare_bidir_dev_pair_1080p(d_bgra0, d_bgra1, cut_fallback) }
+    #[cfg(not(windows))]
+    { let _ = (d_bgra0, d_bgra1, cut_fallback); None }
+}
+
+/// GPU-resident V5 `O(1)` slot-swap frame advance (populates `d_flow_prev` for curved trajectory).
+pub fn nvof_advance_bidir_dev_bgra_1080p(d_next_bgra: u64, cut_fallback: bool) -> Option<(f32, f32, bool)> {
+    #[cfg(windows)]
+    { win32_nvof::advance_bidir_dev_bgra_1080p(d_next_bgra, cut_fallback) }
+    #[cfg(not(windows))]
+    { let _ = (d_next_bgra, cut_fallback); None }
+}
+
+/// GPU-resident V5 curved bidir warp returning `(d_bgra_out, warp_ms)` with zero host readback.
+pub fn nvof_warp_bidir_v5_dev_1080p(
+    t_phase: f32,
+    cut_fallback: bool,
+    shutter_strength: f32,
+    sharp_strength: f32,
+    hud_lock: bool,
+) -> Option<(u64, f32)> {
+    #[cfg(windows)]
+    { win32_nvof::warp_bidir_v5_dev_1080p(t_phase, cut_fallback, shutter_strength, sharp_strength, hud_lock) }
+    #[cfg(not(windows))]
+    { let _ = (t_phase, cut_fallback, shutter_strength, sharp_strength, hud_lock); None }
+}
+
+/// Host-output V5 curved bidir warp with static-HUD lock and zero-halo micro-CAS sharpness.
+pub fn nvof_warp_bidir_v5_1080p(
+    t_phase: f32,
+    cut_fallback: bool,
+    shutter_strength: f32,
+    sharp_strength: f32,
+    hud_lock: bool,
+    out_bgra: &mut [u8],
+) -> Option<f32> {
+    #[cfg(windows)]
+    { win32_nvof::warp_bidir_v5_1080p(t_phase, cut_fallback, shutter_strength, sharp_strength, hud_lock, out_bgra) }
+    #[cfg(not(windows))]
+    { let _ = (t_phase, cut_fallback, shutter_strength, sharp_strength, hud_lock, out_bgra); None }
+}
+
+/// Returns resident device pointer for slot 0 BGRA (`1920x1080`) for zero-copy raw pass-through.
+pub fn nvof_get_slot0_dev_bgra_1080p() -> Option<u64> {
+    #[cfg(windows)]
+    { win32_nvof::get_slot0_dev_bgra_1080p() }
+    #[cfg(not(windows))]
+    { None }
+}
+
+/// Returns `(active_nvof_perf_level, post_ofa_cuda_graph_active)`.
+pub fn nvof_active_perf_and_graph_caps() -> (u32, bool) {
+    #[cfg(windows)]
+    { win32_nvof::active_perf_and_graph_caps() }
+    #[cfg(not(windows))]
+    { (0, false) }
 }
 
 /// Warps the GPU-resident bidirectional pair with occlusion-aware disocclusion selection
@@ -1695,7 +2197,7 @@ pub fn format_nvof_fg_cli_report(r: &NvofAdaFgReport) -> String {
     format!(
         "=== HYPERWIN GOVERNOR 2.9 — ADA HARDWARE OPTICAL FLOW (nvofapi64) 144FPS FG ===\n\
          Silicon Caps  : NVOF={} (v{}) | NVENC={} (v{}) | NVDEC={} (AV1={} HEVC={} H264={} VP9={} 10b[HEVC={} VP9={} AV1={}] max={}x{})\n\
-         Ada OFA 1080p : ran={} (HW_ROI={}) | OFA_HW={:.3} ms + S3_Warp={:.3} ms = {:.3} ms ({:.1} FPS 2x | {:.1} FPS 6x)\n\
+         Ada OFA 1080p : ran={} (HW_ROI={},graph={},v5={}) | OFA_HW={:.3} ms + Post={:.3} ms + S3_Warp={:.3} ms = {:.3} ms ({:.1} FPS 2x | {:.1} FPS 6x)\n\
          Flow & Guard  : TrackedMVx={:+.2} px | Occlusion/Outliers={:.1}% | ParityMaxDiff={} u8 | {}\n",
         s.nvof_dll_ok,
         s.nvof_api_ver,
@@ -1713,7 +2215,10 @@ pub fn format_nvof_fg_cli_report(r: &NvofAdaFgReport) -> String {
         s.nvdec_max_h,
         r.ofa_hw_ran,
         r.roi_hw_supported,
+        r.post_ofa_graph_used,
+        r.curved_v5_active,
         r.ofa_hw_ms,
+        r.post_ofa_ms,
         r.warp_s3_ms,
         r.total_2x_ms,
         r.total_2x_fps,
@@ -1827,8 +2332,53 @@ mod tests {
                 let adv = nvof_advance_bidir_frame_1080p(&b0, false);
                 let w2 = nvof_warp_bidir_shutter_1080p(0.5, false, 0.25, &mut out);
                 assert!(adv.is_some() && w2.is_some(), "bidir slot-swap advance failed");
+                let (perf_lvl, post_graph) = nvof_active_perf_and_graph_caps();
+                println!(
+                    "OFA_V5_GRAPH|perf={}|post_graph={}|post_ms={:.3}|2x_fps={:.1}|v5={}",
+                    perf_lvl, post_graph, rep.post_ofa_ms, rep.total_2x_fps, rep.curved_v5_active
+                );
+                assert!(post_graph, "expected .shared post-OFA CUDA Graph active");
+                assert!(rep.curved_v5_active, "expected V5 curved warp kernel loaded");
             }
         }
+    }
+
+    #[test]
+    fn v5_cpu_ref_verifies_hud_lock_disocc_bg_and_curved_flow() {
+        let (w, h) = (32usize, 16usize);
+        let (gw, gh, fstride, cstride) = (w / 4, h / 4, (w / 4) * 4, w / 4);
+        let mut b0 = vec![20u8; w * h * 4];
+        let mut b1 = vec![230u8; w * h * 4];
+        // Static HUD pixel at (0,0)
+        b0[0] = 42; b0[1] = 200; b0[2] = 240; b0[3] = 255;
+        b1[0] = 42; b1[1] = 200; b1[2] = 240; b1[3] = 255;
+        let zero_f = vec![0u8; gh * fstride];
+        let zero_c = vec![0u8; gh * cstride];
+        let hud_px = cpu_nvof_v5_bidir_pixel_ref(
+            &b0, &b1, &zero_f, &zero_c, &zero_f, &zero_c, Some(&zero_f),
+            w, h, fstride, cstride, 0, 0, 0.5, false, 0.0, 0.18, true,
+        );
+        assert_eq!(&hud_px[..3], &[42, 200, 240]);
+
+        // Disocclusion: fwd=12 (cost=20), bwd=0 (cost=2) -> must pick single unoccluded b1 (230)
+        let mut ff = vec![0u8; gh * fstride];
+        let vx12 = (384i16).to_le_bytes();
+        for by in 0..gh {
+            for bx in 0..gw {
+                let o = by * fstride + bx * 4;
+                ff[o] = vx12[0]; ff[o + 1] = vx12[1];
+            }
+        }
+        let c_hi = vec![20u8; gh * cstride];
+        let c_lo = vec![2u8; gh * cstride];
+        // Make b0 & b1 differ strongly so wild-vector guard does not suppress valid disocclusion
+        let b0_d = vec![20u8; w * h * 4];
+        let b1_d = vec![230u8; w * h * 4];
+        let dis = cpu_nvof_v5_bidir_pixel_ref(
+            &b0_d, &b1_d, &ff, &c_hi, &zero_f, &c_lo, None,
+            w, h, fstride, cstride, 16, 8, 0.5, false, 0.0, 0.18, true,
+        );
+        assert_eq!(dis[0], 230, "expected clean unoccluded side without ghost blend");
     }
 
     #[test]

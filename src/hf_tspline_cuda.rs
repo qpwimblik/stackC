@@ -1,1458 +1,21 @@
-//! GPU Full-Trace CUDA PTX Engine, 64-Byte Cache-Line Patches (`CompactTSplinePatch64`),
-//! Dual-Pole Foveated VRS, ReSTIR 16-Byte Reservoirs & 64-Bit Compact G-Buffer.
+//! GPU Full-Trace CUDA PTX Engine, Wide BVH4 ReSTIR Pipeline & AAA Raytracing Benchmarks.
 //!
-//! Pure Rust `std` + dynamic `nvcuda.dll` FFI only. Zero external crates, zero `.unwrap()` outside tests.
+//! Runtime FFI (`CudaMiniRuntime`), 64-byte patch packing, ReSTIR reservoirs, and foveated VRS
+//! live in `crate::hf_cuda_runtime` and are re-exported here for full API compatibility.
+//! Pure Rust `std` only. Zero external crates, zero `.unwrap()` outside tests.
 
 use std::ffi::c_void;
 use std::time::Instant;
 
-use crate::altbt_swar::BalTrit64;
+use crate::altbt_swar::morton23_enc;
 use crate::ecstatica_core::{norm3, CameraFrame, FAR_VIEW_DIST};
 use crate::ecstatica_models::{ModelKind, ModelSceneState};
 use crate::hf_implicit_sdf::{
     baltrit64_cull_sdf_spheres_64, sd_sphere, sd_sphere_8x, smin_hf, smin_hf_8x,
 };
-use crate::hf_tspline_core::HfTSplineSoA;
 use crate::hf_tspline_simd4::{cull_tspline_bounds_4wide, cull_tspline_bounds_8wide};
-use crate::hf_vision::{detect_dual_pole_saliency, HfVisionConfig};
 
-// ============================================================================
-// Reusable Minimal Dynamic `nvcuda.dll` Runtime (Zero Duplicated FFI)
-// ============================================================================
-
-#[cfg(windows)]
-mod cuda_ffi {
-    use std::ffi::c_void;
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        pub fn LoadLibraryA(lpLibFileName: *const u8) -> isize;
-        pub fn GetProcAddress(hModule: isize, lpProcName: *const u8) -> *const c_void;
-    }
-
-    pub static NVCUDA_LIB: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
-    pub static CUDA_CTX_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    pub type CuInitFn = unsafe extern "system" fn(u32) -> i32;
-    pub type CuDeviceGetFn = unsafe extern "system" fn(*mut i32, i32) -> i32;
-    pub type CuDevicePrimaryCtxRetainFn = unsafe extern "system" fn(*mut usize, i32) -> i32;
-    pub type CuDevicePrimaryCtxReleaseFn = unsafe extern "system" fn(i32) -> i32;
-    pub type CuCtxSetCurrentFn = unsafe extern "system" fn(usize) -> i32;
-    pub type CuCtxSynchronizeFn = unsafe extern "system" fn() -> i32;
-    pub type CuModuleLoadDataExFn =
-        unsafe extern "system" fn(*mut usize, *const u8, u32, *mut u32, *mut *mut c_void) -> i32;
-    pub type CuModuleUnloadFn = unsafe extern "system" fn(usize) -> i32;
-    pub type CuModuleGetFunctionFn = unsafe extern "system" fn(*mut usize, usize, *const u8) -> i32;
-    pub type CuMemAllocFn = unsafe extern "system" fn(*mut u64, usize) -> i32;
-    pub type CuMemFreeFn = unsafe extern "system" fn(u64) -> i32;
-    pub type CuMemcpyHtoDFn = unsafe extern "system" fn(u64, *const c_void, usize) -> i32;
-    pub type CuMemcpyDtoHFn = unsafe extern "system" fn(*mut c_void, u64, usize) -> i32;
-    pub type CuLaunchKernelFn = unsafe extern "system" fn(
-        usize,
-        u32,
-        u32,
-        u32,
-        u32,
-        u32,
-        u32,
-        u32,
-        usize,
-        *mut *mut c_void,
-        *mut *mut c_void,
-    ) -> i32;
-    pub type CuStreamCreateFn = unsafe extern "system" fn(*mut usize, u32) -> i32;
-    pub type CuStreamDestroyFn = unsafe extern "system" fn(usize) -> i32;
-    pub type CuStreamSyncFn = unsafe extern "system" fn(usize) -> i32;
-    pub type CuStreamBeginCapFn = unsafe extern "system" fn(usize, u32) -> i32;
-    pub type CuStreamEndCapFn = unsafe extern "system" fn(usize, *mut usize) -> i32;
-    pub type CuGraphInstFlagsFn = unsafe extern "system" fn(*mut usize, usize, u64) -> i32;
-    pub type CuGraphInstV2Fn =
-        unsafe extern "system" fn(*mut usize, usize, *mut usize, *mut u8, usize) -> i32;
-    pub type CuGraphLaunchFn = unsafe extern "system" fn(usize, usize) -> i32;
-    pub type CuGraphExecDestroyFn = unsafe extern "system" fn(usize) -> i32;
-    pub type CuGraphDestroyFn = unsafe extern "system" fn(usize) -> i32;
-
-    #[repr(C)]
-    pub struct CuMemcpy2d {
-        pub src_x_in_bytes: usize,
-        pub src_y: usize,
-        pub src_memory_type: u32,
-        pub src_host: *const c_void,
-        pub src_device: u64,
-        pub src_array: usize,
-        pub src_pitch: usize,
-        pub dst_x_in_bytes: usize,
-        pub dst_y: usize,
-        pub dst_memory_type: u32,
-        pub dst_host: *mut c_void,
-        pub dst_device: u64,
-        pub dst_array: usize,
-        pub dst_pitch: usize,
-        pub width_in_bytes: usize,
-        pub height: usize,
-    }
-
-    pub type CuGraphicsD3d11RegisterResourceFn =
-        unsafe extern "system" fn(*mut usize, *mut c_void, u32) -> i32;
-    pub type CuGraphicsUnregisterResourceFn = unsafe extern "system" fn(usize) -> i32;
-    pub type CuGraphicsMapResourcesFn = unsafe extern "system" fn(u32, *mut usize, usize) -> i32;
-    pub type CuGraphicsUnmapResourcesFn = unsafe extern "system" fn(u32, *mut usize, usize) -> i32;
-    pub type CuGraphicsSubResourceGetMappedArrayFn =
-        unsafe extern "system" fn(*mut usize, usize, u32, u32) -> i32;
-    pub type CuMemcpy2dV2Fn = unsafe extern "system" fn(*const CuMemcpy2d) -> i32;
-    pub type CuMemcpyDtoDFn = unsafe extern "system" fn(u64, u64, usize) -> i32;
-    pub type CuMemcpyDtoHAsyncFn = unsafe extern "system" fn(*mut c_void, u64, usize, usize) -> i32;
-
-    #[inline]
-    pub unsafe fn load_sym<T: Copy>(lib: isize, name: &[u8]) -> Result<T, String> {
-        let p = GetProcAddress(lib, name.as_ptr());
-        if p.is_null() {
-            let s = String::from_utf8_lossy(name).trim_end_matches('\0').to_string();
-            return Err(format!("missing_cuda_sym:{}", s));
-        }
-        if std::mem::size_of::<T>() != std::mem::size_of::<*const c_void>() {
-            return Err("cuda_sym_ptr_size_mismatch".to_string());
-        }
-        // SAFETY: `p` is non-null from `GetProcAddress` on live `nvcuda.dll`, and `T` is verified pointer-sized.
-        Ok(std::mem::transmute_copy(&p))
-    }
-}
-
-pub struct CudaMiniRuntime {
-    #[cfg(windows)]
-    lib: isize,
-    #[cfg(windows)]
-    dev: i32,
-    #[cfg(windows)]
-    ctx: usize,
-    #[cfg(windows)]
-    cu_ctx_set: cuda_ffi::CuCtxSetCurrentFn,
-    #[cfg(windows)]
-    cu_ctx_sync: cuda_ffi::CuCtxSynchronizeFn,
-    #[cfg(windows)]
-    cu_ctx_rel: cuda_ffi::CuDevicePrimaryCtxReleaseFn,
-    #[cfg(windows)]
-    cu_mod_load: cuda_ffi::CuModuleLoadDataExFn,
-    #[cfg(windows)]
-    cu_mod_unload: cuda_ffi::CuModuleUnloadFn,
-    #[cfg(windows)]
-    cu_mod_fn: cuda_ffi::CuModuleGetFunctionFn,
-    #[cfg(windows)]
-    cu_alloc: cuda_ffi::CuMemAllocFn,
-    #[cfg(windows)]
-    cu_free: cuda_ffi::CuMemFreeFn,
-    #[cfg(windows)]
-    cu_htod: cuda_ffi::CuMemcpyHtoDFn,
-    #[cfg(windows)]
-    cu_dtoh: cuda_ffi::CuMemcpyDtoHFn,
-    #[cfg(windows)]
-    cu_launch: cuda_ffi::CuLaunchKernelFn,
-    #[cfg(windows)]
-    cu_stream_create: Option<cuda_ffi::CuStreamCreateFn>,
-    #[cfg(windows)]
-    cu_stream_destroy: Option<cuda_ffi::CuStreamDestroyFn>,
-    #[cfg(windows)]
-    cu_stream_sync: Option<cuda_ffi::CuStreamSyncFn>,
-    #[cfg(windows)]
-    cu_begin_cap: Option<cuda_ffi::CuStreamBeginCapFn>,
-    #[cfg(windows)]
-    cu_end_cap: Option<cuda_ffi::CuStreamEndCapFn>,
-    #[cfg(windows)]
-    cu_graph_inst_flags: Option<cuda_ffi::CuGraphInstFlagsFn>,
-    #[cfg(windows)]
-    cu_graph_inst_v2: Option<cuda_ffi::CuGraphInstV2Fn>,
-    #[cfg(windows)]
-    cu_graph_launch: Option<cuda_ffi::CuGraphLaunchFn>,
-    #[cfg(windows)]
-    cu_graph_exec_destroy: Option<cuda_ffi::CuGraphExecDestroyFn>,
-    #[cfg(windows)]
-    cu_graph_destroy: Option<cuda_ffi::CuGraphDestroyFn>,
-    #[cfg(windows)]
-    cu_d3d11_reg: Option<cuda_ffi::CuGraphicsD3d11RegisterResourceFn>,
-    #[cfg(windows)]
-    cu_d3d11_unreg: Option<cuda_ffi::CuGraphicsUnregisterResourceFn>,
-    #[cfg(windows)]
-    cu_gfx_map: Option<cuda_ffi::CuGraphicsMapResourcesFn>,
-    #[cfg(windows)]
-    cu_gfx_unmap: Option<cuda_ffi::CuGraphicsUnmapResourcesFn>,
-    #[cfg(windows)]
-    cu_gfx_get_arr: Option<cuda_ffi::CuGraphicsSubResourceGetMappedArrayFn>,
-    #[cfg(windows)]
-    cu_memcpy2d: Option<cuda_ffi::CuMemcpy2dV2Fn>,
-    #[cfg(windows)]
-    cu_dtod: Option<cuda_ffi::CuMemcpyDtoDFn>,
-    #[cfg(windows)]
-    cu_dtoh_async: Option<cuda_ffi::CuMemcpyDtoHAsyncFn>,
-}
-
-impl CudaMiniRuntime {
-    pub fn new() -> Result<Self, String> {
-        #[cfg(not(windows))]
-        {
-            Err("nvcuda_windows_only".to_string())
-        }
-        #[cfg(windows)]
-        {
-            // SAFETY: Loads official `nvcuda.dll` driver library once per process, serializes primary context init, and verifies symbols.
-            let _ctx_guard = cuda_ffi::CUDA_CTX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            unsafe {
-                let lib = if let Some(&cached) = cuda_ffi::NVCUDA_LIB.get() {
-                    cached
-                } else {
-                    let h = cuda_ffi::LoadLibraryA(c"nvcuda.dll".as_ptr().cast());
-                    if h == 0 {
-                        return Err("nvcuda.dll_not_found".to_string());
-                    }
-                    let _ = cuda_ffi::NVCUDA_LIB.set(h);
-                    cuda_ffi::NVCUDA_LIB.get().copied().unwrap_or(h)
-                };
-                (|| -> Result<Self, String> {
-                    let cu_init: cuda_ffi::CuInitFn = cuda_ffi::load_sym(lib, b"cuInit\0")?;
-                    let cu_dev_get: cuda_ffi::CuDeviceGetFn =
-                        cuda_ffi::load_sym(lib, b"cuDeviceGet\0")?;
-                    let cu_ctx_retain: cuda_ffi::CuDevicePrimaryCtxRetainFn =
-                        cuda_ffi::load_sym(lib, b"cuDevicePrimaryCtxRetain\0")?;
-                    let cu_ctx_rel: cuda_ffi::CuDevicePrimaryCtxReleaseFn =
-                        cuda_ffi::load_sym(lib, b"cuDevicePrimaryCtxRelease\0")?;
-                    let cu_ctx_set: cuda_ffi::CuCtxSetCurrentFn =
-                        cuda_ffi::load_sym(lib, b"cuCtxSetCurrent\0")?;
-                    let cu_ctx_sync: cuda_ffi::CuCtxSynchronizeFn =
-                        cuda_ffi::load_sym(lib, b"cuCtxSynchronize\0")?;
-                    let cu_mod_load: cuda_ffi::CuModuleLoadDataExFn =
-                        cuda_ffi::load_sym(lib, b"cuModuleLoadDataEx\0")?;
-                    let cu_mod_unload: cuda_ffi::CuModuleUnloadFn =
-                        cuda_ffi::load_sym(lib, b"cuModuleUnload\0")?;
-                    let cu_mod_fn: cuda_ffi::CuModuleGetFunctionFn =
-                        cuda_ffi::load_sym(lib, b"cuModuleGetFunction\0")?;
-                    let cu_alloc: cuda_ffi::CuMemAllocFn =
-                        cuda_ffi::load_sym(lib, b"cuMemAlloc_v2\0")?;
-                    let cu_free: cuda_ffi::CuMemFreeFn =
-                        cuda_ffi::load_sym(lib, b"cuMemFree_v2\0")?;
-                    let cu_htod: cuda_ffi::CuMemcpyHtoDFn =
-                        cuda_ffi::load_sym(lib, b"cuMemcpyHtoD_v2\0")?;
-                    let cu_dtoh: cuda_ffi::CuMemcpyDtoHFn =
-                        cuda_ffi::load_sym(lib, b"cuMemcpyDtoH_v2\0")?;
-                    let cu_launch: cuda_ffi::CuLaunchKernelFn =
-                        cuda_ffi::load_sym(lib, b"cuLaunchKernel\0")?;
-                    let cu_stream_create =
-                        cuda_ffi::load_sym::<cuda_ffi::CuStreamCreateFn>(lib, b"cuStreamCreate\0").ok();
-                    let cu_stream_destroy =
-                        cuda_ffi::load_sym::<cuda_ffi::CuStreamDestroyFn>(lib, b"cuStreamDestroy_v2\0").ok();
-                    let cu_stream_sync =
-                        cuda_ffi::load_sym::<cuda_ffi::CuStreamSyncFn>(lib, b"cuStreamSynchronize\0").ok();
-                    let cu_begin_cap =
-                        cuda_ffi::load_sym::<cuda_ffi::CuStreamBeginCapFn>(lib, b"cuStreamBeginCapture_v2\0").ok();
-                    let cu_end_cap =
-                        cuda_ffi::load_sym::<cuda_ffi::CuStreamEndCapFn>(lib, b"cuStreamEndCapture\0").ok();
-                    let cu_graph_inst_flags = cuda_ffi::load_sym::<cuda_ffi::CuGraphInstFlagsFn>(
-                        lib,
-                        b"cuGraphInstantiateWithFlags\0",
-                    )
-                    .ok();
-                    let cu_graph_inst_v2 =
-                        cuda_ffi::load_sym::<cuda_ffi::CuGraphInstV2Fn>(lib, b"cuGraphInstantiate_v2\0").ok();
-                    let cu_graph_launch =
-                        cuda_ffi::load_sym::<cuda_ffi::CuGraphLaunchFn>(lib, b"cuGraphLaunch\0").ok();
-                    let cu_graph_exec_destroy =
-                        cuda_ffi::load_sym::<cuda_ffi::CuGraphExecDestroyFn>(lib, b"cuGraphExecDestroy\0").ok();
-                    let cu_graph_destroy =
-                        cuda_ffi::load_sym::<cuda_ffi::CuGraphDestroyFn>(lib, b"cuGraphDestroy\0").ok();
-                    let cu_d3d11_reg = cuda_ffi::load_sym::<cuda_ffi::CuGraphicsD3d11RegisterResourceFn>(
-                        lib,
-                        b"cuGraphicsD3D11RegisterResource\0",
-                    )
-                    .ok();
-                    let cu_d3d11_unreg = cuda_ffi::load_sym::<cuda_ffi::CuGraphicsUnregisterResourceFn>(
-                        lib,
-                        b"cuGraphicsUnregisterResource\0",
-                    )
-                    .ok();
-                    let cu_gfx_map = cuda_ffi::load_sym::<cuda_ffi::CuGraphicsMapResourcesFn>(
-                        lib,
-                        b"cuGraphicsMapResources\0",
-                    )
-                    .ok();
-                    let cu_gfx_unmap = cuda_ffi::load_sym::<cuda_ffi::CuGraphicsUnmapResourcesFn>(
-                        lib,
-                        b"cuGraphicsUnmapResources\0",
-                    )
-                    .ok();
-                    let cu_gfx_get_arr =
-                        cuda_ffi::load_sym::<cuda_ffi::CuGraphicsSubResourceGetMappedArrayFn>(
-                            lib,
-                            b"cuGraphicsSubResourceGetMappedArray\0",
-                        )
-                        .ok();
-                    let cu_memcpy2d =
-                        cuda_ffi::load_sym::<cuda_ffi::CuMemcpy2dV2Fn>(lib, b"cuMemcpy2D_v2\0").ok();
-                    let cu_dtod =
-                        cuda_ffi::load_sym::<cuda_ffi::CuMemcpyDtoDFn>(lib, b"cuMemcpyDtoD_v2\0").ok();
-                    let cu_dtoh_async = cuda_ffi::load_sym::<cuda_ffi::CuMemcpyDtoHAsyncFn>(
-                        lib,
-                        b"cuMemcpyDtoHAsync_v2\0",
-                    )
-                    .ok();
-
-                    if cu_init(0) != 0 {
-                        return Err("cuInit_failed".to_string());
-                    }
-                    let mut dev = 0i32;
-                    if cu_dev_get(&mut dev, 0) != 0 {
-                        return Err("cuDeviceGet_failed".to_string());
-                    }
-                    let mut ctx = 0usize;
-                    if cu_ctx_retain(&mut ctx, dev) != 0 || ctx == 0 {
-                        return Err("cuDevicePrimaryCtxRetain_failed".to_string());
-                    }
-                    if cu_ctx_set(ctx) != 0 {
-                        let _ = cu_ctx_rel(dev);
-                        return Err("cuCtxSetCurrent_failed".to_string());
-                    }
-                    Ok(Self {
-                        lib,
-                        dev,
-                        ctx,
-                        cu_ctx_set,
-                        cu_ctx_sync,
-                        cu_ctx_rel,
-                        cu_mod_load,
-                        cu_mod_unload,
-                        cu_mod_fn,
-                        cu_alloc,
-                        cu_free,
-                        cu_htod,
-                        cu_dtoh,
-                        cu_launch,
-                        cu_stream_create,
-                        cu_stream_destroy,
-                        cu_stream_sync,
-                        cu_begin_cap,
-                        cu_end_cap,
-                        cu_graph_inst_flags,
-                        cu_graph_inst_v2,
-                        cu_graph_launch,
-                        cu_graph_exec_destroy,
-                        cu_graph_destroy,
-                        cu_d3d11_reg,
-                        cu_d3d11_unreg,
-                        cu_gfx_map,
-                        cu_gfx_unmap,
-                        cu_gfx_get_arr,
-                        cu_memcpy2d,
-                        cu_dtod,
-                        cu_dtoh_async,
-                    })
-                })()
-            }
-        }
-    }
-
-    pub fn has_symbol(&self, name_nul: &[u8]) -> bool {
-        #[cfg(windows)]
-        {
-            if !name_nul.ends_with(&[0]) || self.lib == 0 {
-                return false;
-            }
-            // SAFETY: `self.lib` is a live `nvcuda.dll` handle and `name_nul` is NUL-terminated.
-            unsafe { !cuda_ffi::GetProcAddress(self.lib, name_nul.as_ptr()).is_null() }
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = name_nul;
-            false
-        }
-    }
-
-    pub fn load_ptx_module(&self, ptx_nul: &[u8]) -> Result<usize, String> {
-        #[cfg(windows)]
-        {
-            if !ptx_nul.ends_with(&[0]) {
-                return Err("ptx_not_nul_terminated".to_string());
-            }
-            // SAFETY: Valid CUDA context + NUL-terminated PTX source buffer.
-            unsafe {
-                if (self.cu_ctx_set)(self.ctx) != 0 {
-                    return Err("cuCtxSetCurrent_failed".to_string());
-                }
-                let mut err_log = vec![0u8; 4096];
-                let mut opts: [u32; 2] = [5, 6];
-                let mut opt_vals: [*mut c_void; 2] = [
-                    err_log.as_mut_ptr() as *mut c_void,
-                    (err_log.len() - 1) as *mut c_void,
-                ];
-                let mut module = 0usize;
-                let rc = (self.cu_mod_load)(
-                    &mut module,
-                    ptx_nul.as_ptr(),
-                    2,
-                    opts.as_mut_ptr(),
-                    opt_vals.as_mut_ptr(),
-                );
-                if rc != 0 || module == 0 {
-                    let end = err_log.iter().position(|&b| b == 0).unwrap_or(err_log.len());
-                    let msg = String::from_utf8_lossy(&err_log[..end]).trim().to_string();
-                    return Err(format!("cuModuleLoadDataEx_rc={}:{}", rc, msg));
-                }
-                Ok(module)
-            }
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = ptx_nul;
-            Err("nvcuda_windows_only".to_string())
-        }
-    }
-
-    pub fn get_fn(&self, module: usize, fn_name_nul: &[u8]) -> Result<usize, String> {
-        #[cfg(windows)]
-        {
-            if !fn_name_nul.ends_with(&[0]) {
-                return Err("fn_name_not_nul_terminated".to_string());
-            }
-            // SAFETY: `module` was returned by `load_ptx_module` on the active CUDA context.
-            unsafe {
-                let mut f = 0usize;
-                let rc = (self.cu_mod_fn)(&mut f, module, fn_name_nul.as_ptr());
-                if rc != 0 || f == 0 {
-                    return Err(format!("cuModuleGetFunction_rc={}", rc));
-                }
-                Ok(f)
-            }
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = (module, fn_name_nul);
-            Err("nvcuda_windows_only".to_string())
-        }
-    }
-
-    pub fn unload_module(&self, module: usize) {
-        #[cfg(windows)]
-        if module != 0 {
-            // SAFETY: Valid loaded module handle.
-            unsafe {
-                let _ = (self.cu_mod_unload)(module);
-            }
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = module;
-        }
-    }
-
-    pub fn alloc_u64(&self, bytes: usize) -> Result<u64, String> {
-        #[cfg(windows)]
-        {
-            // SAFETY: Active CUDA context; allocates device buffer of `bytes.max(16)`.
-            unsafe {
-                let mut ptr = 0u64;
-                let rc = (self.cu_alloc)(&mut ptr, bytes.max(16));
-                if rc != 0 || ptr == 0 {
-                    return Err(format!("cuMemAlloc_rc={}", rc));
-                }
-                Ok(ptr)
-            }
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = bytes;
-            Err("nvcuda_windows_only".to_string())
-        }
-    }
-
-    pub fn free(&self, ptr: u64) {
-        #[cfg(windows)]
-        if ptr != 0 {
-            // SAFETY: `ptr` allocated by `alloc_u64`.
-            unsafe {
-                let _ = (self.cu_free)(ptr);
-            }
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = ptr;
-        }
-    }
-
-    pub fn htod_slice<T: Copy>(&self, dst: u64, src: &[T]) -> Result<(), String> {
-        #[cfg(windows)]
-        {
-            if src.is_empty() {
-                return Ok(());
-            }
-            // SAFETY: `dst` has >= `size_of_val(src)` bytes allocated on device.
-            unsafe {
-                let rc = (self.cu_htod)(dst, src.as_ptr() as *const c_void, std::mem::size_of_val(src));
-                if rc != 0 {
-                    return Err(format!("cuMemcpyHtoD_rc={}", rc));
-                }
-                Ok(())
-            }
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = (dst, src);
-            Err("nvcuda_windows_only".to_string())
-        }
-    }
-
-    pub fn dtoh_slice<T: Copy>(&self, dst: &mut [T], src: u64) -> Result<(), String> {
-        #[cfg(windows)]
-        {
-            if dst.is_empty() {
-                return Ok(());
-            }
-            // SAFETY: `src` has >= `size_of_val(dst)` bytes allocated on device.
-            unsafe {
-                let rc = (self.cu_dtoh)(dst.as_mut_ptr() as *mut c_void, src, std::mem::size_of_val(dst));
-                if rc != 0 {
-                    return Err(format!("cuMemcpyDtoH_rc={}", rc));
-                }
-                Ok(())
-            }
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = (dst, src);
-            Err("nvcuda_windows_only".to_string())
-        }
-    }
-
-    /// Launches a JIT-compiled CUDA PTX kernel (`cuLaunchKernel`) with explicit parameter pointer array.
-    ///
-    /// # Safety
-    /// Caller must ensure `func` belongs to this context and `params` reference valid device pointers/scalars for `grid`/`block`.
-    pub unsafe fn launch_kernel(
-        &self,
-        func: usize,
-        grid: [u32; 3],
-        block: [u32; 3],
-        shared_bytes: u32,
-        params: &mut [*mut c_void],
-    ) -> Result<(), String> {
-        #[cfg(windows)]
-        {
-            let _ctx_guard = cuda_ffi::CUDA_CTX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            if (self.cu_ctx_set)(self.ctx) != 0 {
-                return Err("cuCtxSetCurrent_failed".to_string());
-            }
-            let rc = (self.cu_launch)(
-                func,
-                grid[0].max(1),
-                grid[1].max(1),
-                grid[2].max(1),
-                block[0].max(1),
-                block[1].max(1),
-                block[2].max(1),
-                shared_bytes,
-                0,
-                params.as_mut_ptr(),
-                std::ptr::null_mut(),
-            );
-            if rc != 0 {
-                return Err(format!("cuLaunchKernel_rc={}", rc));
-            }
-            Ok(())
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = (func, grid, block, shared_bytes, params);
-            Err("nvcuda_windows_only".to_string())
-        }
-    }
-
-    /// Launches a JIT-compiled CUDA PTX kernel on an explicit CUDA stream (`0` = default stream).
-    ///
-    /// # Safety
-    /// Caller must ensure `func` and `stream` belong to this context and `params` reference valid device pointers/scalars for `grid`/`block`.
-    pub unsafe fn launch_kernel_on_stream(
-        &self,
-        func: usize,
-        grid: [u32; 3],
-        block: [u32; 3],
-        shared_bytes: u32,
-        stream: usize,
-        params: &mut [*mut c_void],
-    ) -> Result<(), String> {
-        #[cfg(windows)]
-        {
-            let _ctx_guard = cuda_ffi::CUDA_CTX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            if (self.cu_ctx_set)(self.ctx) != 0 {
-                return Err("cuCtxSetCurrent_failed".to_string());
-            }
-            let rc = (self.cu_launch)(
-                func,
-                grid[0].max(1),
-                grid[1].max(1),
-                grid[2].max(1),
-                block[0].max(1),
-                block[1].max(1),
-                block[2].max(1),
-                shared_bytes,
-                stream,
-                params.as_mut_ptr(),
-                std::ptr::null_mut(),
-            );
-            if rc != 0 {
-                return Err(format!("cuLaunchKernel_rc={}", rc));
-            }
-            Ok(())
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = (func, grid, block, shared_bytes, stream, params);
-            Err("nvcuda_windows_only".to_string())
-        }
-    }
-
-    /// Returns true if all CUDA Stream Capture & Graph execution symbols are available.
-    pub fn supports_cuda_graphs(&self) -> bool {
-        #[cfg(windows)]
-        {
-            self.cu_stream_create.is_some()
-                && self.cu_stream_destroy.is_some()
-                && self.cu_stream_sync.is_some()
-                && self.cu_begin_cap.is_some()
-                && self.cu_end_cap.is_some()
-                && (self.cu_graph_inst_flags.is_some() || self.cu_graph_inst_v2.is_some())
-                && self.cu_graph_launch.is_some()
-                && self.cu_graph_exec_destroy.is_some()
-                && self.cu_graph_destroy.is_some()
-        }
-        #[cfg(not(windows))]
-        {
-            false
-        }
-    }
-
-    /// Creates a non-default CUDA stream suitable for stream capture and Graph replay.
-    pub fn create_stream(&self) -> Result<usize, String> {
-        #[cfg(windows)]
-        {
-            let f = self
-                .cu_stream_create
-                .ok_or_else(|| "missing_cuStreamCreate".to_string())?;
-            let _ctx_guard = cuda_ffi::CUDA_CTX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            let mut s = 0usize;
-            // SAFETY: Active CUDA context and valid stack pointer for stream handle.
-            unsafe {
-                if (self.cu_ctx_set)(self.ctx) != 0 {
-                    return Err("cuCtxSetCurrent_failed".to_string());
-                }
-                let rc = f(&mut s, 0);
-                if rc != 0 || s == 0 {
-                    return Err(format!("cuStreamCreate_rc={}", rc));
-                }
-            }
-            Ok(s)
-        }
-        #[cfg(not(windows))]
-        {
-            Err("nvcuda_windows_only".to_string())
-        }
-    }
-
-    pub fn destroy_stream(&self, stream: usize) {
-        #[cfg(windows)]
-        if stream != 0 {
-            if let Some(f) = self.cu_stream_destroy {
-                let _ctx_guard = cuda_ffi::CUDA_CTX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-                // SAFETY: `stream` was created by `create_stream` on this context.
-                unsafe {
-                    if (self.cu_ctx_set)(self.ctx) == 0 {
-                        let _ = f(stream);
-                    }
-                }
-            }
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = stream;
-        }
-    }
-
-    pub fn await_cuda_stream(&self, stream: usize) -> Result<(), String> {
-        #[cfg(windows)]
-        {
-            let f = self
-                .cu_stream_sync
-                .ok_or_else(|| "missing_cuStreamSynchronize".to_string())?;
-            let _ctx_guard = cuda_ffi::CUDA_CTX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            // SAFETY: Active CUDA context and valid stream handle.
-            unsafe {
-                if (self.cu_ctx_set)(self.ctx) != 0 {
-                    return Err("cuCtxSetCurrent_failed".to_string());
-                }
-                let rc = f(stream);
-                if rc != 0 {
-                    return Err(format!("cuStreamSynchronize_rc={}", rc));
-                }
-            }
-            Ok(())
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = stream;
-            Err("nvcuda_windows_only".to_string())
-        }
-    }
-
-    /// Begins thread-local CUDA stream capture (`mode = 1`) on a non-default stream.
-    pub fn begin_stream_capture(&self, stream: usize) -> Result<(), String> {
-        #[cfg(windows)]
-        {
-            if stream == 0 {
-                return Err("cannot_capture_default_stream".to_string());
-            }
-            let f = self
-                .cu_begin_cap
-                .ok_or_else(|| "missing_cuStreamBeginCapture_v2".to_string())?;
-            let _ctx_guard = cuda_ffi::CUDA_CTX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            // SAFETY: Non-default stream owned by active CUDA context; thread-local mode avoids cross-thread capture faults.
-            unsafe {
-                if (self.cu_ctx_set)(self.ctx) != 0 {
-                    return Err("cuCtxSetCurrent_failed".to_string());
-                }
-                let rc = f(stream, 1);
-                if rc != 0 {
-                    return Err(format!("cuStreamBeginCapture_v2_rc={}", rc));
-                }
-            }
-            Ok(())
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = stream;
-            Err("nvcuda_windows_only".to_string())
-        }
-    }
-
-    /// Ends stream capture and returns the captured `CUgraph` handle.
-    pub fn end_stream_capture(&self, stream: usize) -> Result<usize, String> {
-        #[cfg(windows)]
-        {
-            let f = self
-                .cu_end_cap
-                .ok_or_else(|| "missing_cuStreamEndCapture".to_string())?;
-            let _ctx_guard = cuda_ffi::CUDA_CTX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            let mut graph = 0usize;
-            // SAFETY: Active capture stream on current CUDA context.
-            unsafe {
-                if (self.cu_ctx_set)(self.ctx) != 0 {
-                    return Err("cuCtxSetCurrent_failed".to_string());
-                }
-                let rc = f(stream, &mut graph);
-                if rc != 0 || graph == 0 {
-                    return Err(format!("cuStreamEndCapture_rc={}", rc));
-                }
-            }
-            Ok(graph)
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = stream;
-            Err("nvcuda_windows_only".to_string())
-        }
-    }
-
-    /// Instantiates a `CUgraph` into a reusable `CUgraphExec` handle (`WithFlags` -> `_v2` fallback).
-    pub fn instantiate_graph(&self, graph: usize) -> Result<usize, String> {
-        #[cfg(windows)]
-        {
-            if graph == 0 {
-                return Err("null_cugraph".to_string());
-            }
-            let _ctx_guard = cuda_ffi::CUDA_CTX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            // SAFETY: `graph` returned by `end_stream_capture` on this CUDA context.
-            unsafe {
-                if (self.cu_ctx_set)(self.ctx) != 0 {
-                    return Err("cuCtxSetCurrent_failed".to_string());
-                }
-                let mut exec = 0usize;
-                if let Some(f_flags) = self.cu_graph_inst_flags {
-                    let rc = f_flags(&mut exec, graph, 0);
-                    if rc == 0 && exec != 0 {
-                        return Ok(exec);
-                    }
-                    if self.cu_graph_inst_v2.is_none() {
-                        return Err(format!("cuGraphInstantiateWithFlags_rc={}", rc));
-                    }
-                }
-                if let Some(f_v2) = self.cu_graph_inst_v2 {
-                    let rc = f_v2(&mut exec, graph, std::ptr::null_mut(), std::ptr::null_mut(), 0);
-                    if rc == 0 && exec != 0 {
-                        return Ok(exec);
-                    }
-                    return Err(format!("cuGraphInstantiate_v2_rc={}", rc));
-                }
-                Err("missing_cuGraphInstantiate".to_string())
-            }
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = graph;
-            Err("nvcuda_windows_only".to_string())
-        }
-    }
-
-    pub fn launch_graph(&self, graph_exec: usize, stream: usize) -> Result<(), String> {
-        #[cfg(windows)]
-        {
-            let f = self
-                .cu_graph_launch
-                .ok_or_else(|| "missing_cuGraphLaunch".to_string())?;
-            let _ctx_guard = cuda_ffi::CUDA_CTX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            // SAFETY: Valid instantiated `CUgraphExec` and stream on active CUDA context.
-            unsafe {
-                if (self.cu_ctx_set)(self.ctx) != 0 {
-                    return Err("cuCtxSetCurrent_failed".to_string());
-                }
-                let rc = f(graph_exec, stream);
-                if rc != 0 {
-                    return Err(format!("cuGraphLaunch_rc={}", rc));
-                }
-            }
-            Ok(())
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = (graph_exec, stream);
-            Err("nvcuda_windows_only".to_string())
-        }
-    }
-
-    pub fn destroy_graph_exec(&self, graph_exec: usize) {
-        #[cfg(windows)]
-        if graph_exec != 0 {
-            if let Some(f) = self.cu_graph_exec_destroy {
-                let _ctx_guard = cuda_ffi::CUDA_CTX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-                // SAFETY: `graph_exec` was returned by `instantiate_graph` on this context.
-                unsafe {
-                    if (self.cu_ctx_set)(self.ctx) == 0 {
-                        let _ = f(graph_exec);
-                    }
-                }
-            }
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = graph_exec;
-        }
-    }
-
-    pub fn destroy_graph(&self, graph: usize) {
-        #[cfg(windows)]
-        if graph != 0 {
-            if let Some(f) = self.cu_graph_destroy {
-                let _ctx_guard = cuda_ffi::CUDA_CTX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-                // SAFETY: `graph` was returned by `end_stream_capture` on this context.
-                unsafe {
-                    if (self.cu_ctx_set)(self.ctx) == 0 {
-                        let _ = f(graph);
-                    }
-                }
-            }
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = graph;
-        }
-    }
-
-    /// Registers a D3D11 GPU resource (`ID3D11Resource*`) for zero-copy VRAM->CUDA interop.
-    ///
-    /// # Safety
-    /// `d3d11_res` must be a valid `ID3D11Resource*` on the same discrete NVIDIA adapter, kept
-    /// alive until `d3d11_unregister_resource` is called.
-    pub unsafe fn d3d11_register_resource(&self, d3d11_res: *mut c_void) -> Result<usize, String> {
-        #[cfg(windows)]
-        {
-            if d3d11_res.is_null() {
-                return Err("null_d3d11_res".to_string());
-            }
-            let f = self
-                .cu_d3d11_reg
-                .ok_or_else(|| "missing_cuGraphicsD3D11RegisterResource".to_string())?;
-            let _ctx_guard = cuda_ffi::CUDA_CTX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            if (self.cu_ctx_set)(self.ctx) != 0 {
-                return Err("cuCtxSetCurrent_failed".to_string());
-            }
-            let mut cu_res = 0usize;
-            let rc = f(&mut cu_res, d3d11_res, 0);
-            if rc != 0 || cu_res == 0 {
-                return Err(format!("cuGraphicsD3D11RegisterResource_rc={}", rc));
-            }
-            Ok(cu_res)
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = d3d11_res;
-            Err("nvcuda_windows_only".to_string())
-        }
-    }
-
-    /// Unregisters a previously registered D3D11 CUDA graphics resource handle.
-    pub fn d3d11_unregister_resource(&self, cu_res: usize) {
-        #[cfg(windows)]
-        if cu_res != 0 {
-            if let Some(f) = self.cu_d3d11_unreg {
-                let _ctx_guard = cuda_ffi::CUDA_CTX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-                // SAFETY: `cu_res` was registered on this CUDA context.
-                unsafe {
-                    if (self.cu_ctx_set)(self.ctx) == 0 {
-                        let _ = f(cu_res);
-                    }
-                }
-            }
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = cu_res;
-        }
-    }
-
-    /// Returns the raw primary `CUcontext` handle on Windows (0 on non-Windows).
-    pub fn raw_ctx(&self) -> usize {
-        #[cfg(windows)]
-        {
-            self.ctx
-        }
-        #[cfg(not(windows))]
-        {
-            0
-        }
-    }
-
-    /// Performs a synchronous GPU device-to-device copy (`cuMemcpyDtoD_v2`).
-    pub fn memcpy_dtod(&self, dst: u64, src: u64, bytes: usize) -> Result<(), String> {
-        #[cfg(windows)]
-        {
-            if dst == 0 || src == 0 || bytes == 0 {
-                return Err("invalid_dtod_args".to_string());
-            }
-            let f = self
-                .cu_dtod
-                .ok_or_else(|| "missing_cuMemcpyDtoD_v2".to_string())?;
-            let _ctx_guard = cuda_ffi::CUDA_CTX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            // SAFETY: Caller guarantees valid device allocations of at least `bytes`.
-            unsafe {
-                if (self.cu_ctx_set)(self.ctx) != 0 {
-                    return Err("cuCtxSetCurrent_failed".to_string());
-                }
-                let rc = f(dst, src, bytes);
-                if rc != 0 {
-                    return Err(format!("cuMemcpyDtoD_v2_rc={}", rc));
-                }
-            }
-            Ok(())
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = (dst, src, bytes);
-            Err("nvcuda_windows_only".to_string())
-        }
-    }
-
-    /// Copies device memory to host asynchronously on `stream` (`cuMemcpyDtoHAsync_v2`).
-    ///
-    /// # Safety
-    /// Caller must ensure `dst` remains valid until `await_cuda_stream(stream)` completes.
-    pub unsafe fn dtoh_slice_async(&self, dst: &mut [u8], src: u64, stream: usize) -> Result<(), String> {
-        #[cfg(windows)]
-        {
-            if dst.is_empty() {
-                return Ok(());
-            }
-            if let Some(f) = self.cu_dtoh_async {
-                let _ctx_guard = cuda_ffi::CUDA_CTX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-                if (self.cu_ctx_set)(self.ctx) != 0 {
-                    return Err("cuCtxSetCurrent_failed".to_string());
-                }
-                let rc = f(dst.as_mut_ptr().cast(), src, dst.len(), stream);
-                if rc != 0 {
-                    return Err(format!("cuMemcpyDtoHAsync_v2_rc={}", rc));
-                }
-                Ok(())
-            } else {
-                self.await_cuda_stream(stream)?;
-                self.dtoh_slice(dst, src)
-            }
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = (dst, src, stream);
-            Err("nvcuda_windows_only".to_string())
-        }
-    }
-
-    /// Copies subresource `(0, 0)` of a registered D3D11 texture inside VRAM on an explicit stream.
-    pub fn d3d11_copy_subresource_to_dev_on_stream(
-        &self,
-        cu_res: usize,
-        dst_dev: u64,
-        row_bytes: usize,
-        height: usize,
-        stream: usize,
-    ) -> Result<(), String> {
-        #[cfg(windows)]
-        {
-            if cu_res == 0 || dst_dev == 0 || row_bytes == 0 || height == 0 {
-                return Err("invalid_d3d11_copy_args".to_string());
-            }
-            let f_map = self
-                .cu_gfx_map
-                .ok_or_else(|| "missing_cuGraphicsMapResources".to_string())?;
-            let f_unmap = self
-                .cu_gfx_unmap
-                .ok_or_else(|| "missing_cuGraphicsUnmapResources".to_string())?;
-            let f_arr = self
-                .cu_gfx_get_arr
-                .ok_or_else(|| "missing_cuGraphicsSubResourceGetMappedArray".to_string())?;
-            let f_cp = self
-                .cu_memcpy2d
-                .ok_or_else(|| "missing_cuMemcpy2D_v2".to_string())?;
-            let _ctx_guard = cuda_ffi::CUDA_CTX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            // SAFETY: Valid registered graphics resource and device buffer >= row_bytes * height.
-            unsafe {
-                if (self.cu_ctx_set)(self.ctx) != 0 {
-                    return Err("cuCtxSetCurrent_failed".to_string());
-                }
-                let mut res_arr = [cu_res];
-                let rc_m = f_map(1, res_arr.as_mut_ptr(), stream);
-                if rc_m != 0 {
-                    return Err(format!("cuGraphicsMapResources_rc={}", rc_m));
-                }
-                let mut cu_arr = 0usize;
-                let rc_a = f_arr(&mut cu_arr, cu_res, 0, 0);
-                let cp_res = if rc_a != 0 || cu_arr == 0 {
-                    Err(format!("cuGraphicsSubResourceGetMappedArray_rc={}", rc_a))
-                } else {
-                    let cp = cuda_ffi::CuMemcpy2d {
-                        src_x_in_bytes: 0,
-                        src_y: 0,
-                        src_memory_type: 3, // CU_MEMORYTYPE_ARRAY
-                        src_host: std::ptr::null(),
-                        src_device: 0,
-                        src_array: cu_arr,
-                        src_pitch: 0,
-                        dst_x_in_bytes: 0,
-                        dst_y: 0,
-                        dst_memory_type: 2, // CU_MEMORYTYPE_DEVICE
-                        dst_host: std::ptr::null_mut(),
-                        dst_device: dst_dev,
-                        dst_array: 0,
-                        dst_pitch: row_bytes,
-                        width_in_bytes: row_bytes,
-                        height,
-                    };
-                    let rc_c = f_cp(&cp);
-                    if rc_c != 0 {
-                        Err(format!("cuMemcpy2D_v2_rc={}", rc_c))
-                    } else {
-                        Ok(())
-                    }
-                };
-                let _ = f_unmap(1, res_arr.as_mut_ptr(), stream);
-                cp_res
-            }
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = (cu_res, dst_dev, row_bytes, height, stream);
-            Err("nvcuda_windows_only".to_string())
-        }
-    }
-
-    /// Copies subresource `(0, 0)` of a registered D3D11 texture inside VRAM to a linear device pointer.
-    pub fn d3d11_copy_subresource_to_dev(
-        &self,
-        cu_res: usize,
-        dst_dev: u64,
-        row_bytes: usize,
-        height: usize,
-    ) -> Result<(), String> {
-        self.d3d11_copy_subresource_to_dev_on_stream(cu_res, dst_dev, row_bytes, height, 0)
-    }
-
-    /// Captures and benchmarks a single kernel inside a persistent CUDA Graph on a non-default
-    /// stream, returning per-iteration GPU time in milliseconds (`None` if unsupported/failed).
-    ///
-    /// # Safety
-    /// Caller must ensure `func` and `params` reference valid device memory for `grid`/`block`.
-    pub unsafe fn benchmark_single_kernel_graph_ms(
-        &self,
-        func: usize,
-        grid: [u32; 3],
-        block: [u32; 3],
-        shared_bytes: u32,
-        params: &mut [*mut c_void],
-        iters: u32,
-    ) -> Option<f64> {
-        if !self.supports_cuda_graphs() {
-            return None;
-        }
-        let stream = self.create_stream().ok()?;
-        let mut out_ms = None;
-        if self.begin_stream_capture(stream).is_ok() {
-            // SAFETY: Caller guarantees `func` and `params` are valid for the captured grid/block.
-            let cap_ok = self
-                .launch_kernel_on_stream(func, grid, block, shared_bytes, stream, params)
-                .is_ok();
-            if let Ok(graph) = self.end_stream_capture(stream) {
-                if cap_ok {
-                    if let Ok(exec) = self.instantiate_graph(graph) {
-                        let n = iters.max(1);
-                        let _ = self.launch_graph(exec, stream);
-                        if self.await_cuda_stream(stream).is_ok() {
-                            let t0 = Instant::now();
-                            let mut ok = true;
-                            for _ in 0..n {
-                                if self.launch_graph(exec, stream).is_err() {
-                                    ok = false;
-                                    break;
-                                }
-                            }
-                            if ok && self.await_cuda_stream(stream).is_ok() {
-                                out_ms = Some((t0.elapsed().as_secs_f64() * 1000.0) / (n as f64));
-                            }
-                        }
-                        self.destroy_graph_exec(exec);
-                    }
-                }
-                self.destroy_graph(graph);
-            }
-        }
-        self.destroy_stream(stream);
-        out_ms
-    }
-
-    pub fn sync(&self) -> Result<(), String> {
-        #[cfg(windows)]
-        {
-            // SAFETY: Active CUDA context.
-            unsafe {
-                let rc = (self.cu_ctx_sync)();
-                if rc != 0 {
-                    return Err(format!("cuCtxSynchronize_rc={}", rc));
-                }
-                Ok(())
-            }
-        }
-        #[cfg(not(windows))]
-        {
-            Err("nvcuda_windows_only".to_string())
-        }
-    }
-}
-
-impl Drop for CudaMiniRuntime {
-    fn drop(&mut self) {
-        #[cfg(windows)]
-        {
-            let _ctx_guard = cuda_ffi::CUDA_CTX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            // SAFETY: Primary context retained by `Self::new`; synchronize before releasing and never `FreeLibrary(nvcuda.dll)`.
-            unsafe {
-                if (self.cu_ctx_set)(self.ctx) == 0 {
-                    let _ = (self.cu_ctx_sync)();
-                }
-                let _ = (self.cu_ctx_rel)(self.dev);
-            }
-        }
-    }
-}
-
-// ============================================================================
-// Compact 64-Byte Single-Cache-Line Patch (`4.25x` smaller than 272B)
-// ============================================================================
-
-#[inline]
-pub fn encode_oct_snorm16(n: [f32; 3]) -> [i16; 2] {
-    let u = norm3(n);
-    let l1 = (u[0].abs() + u[1].abs() + u[2].abs()).max(1e-6);
-    let mut ox = u[0] / l1;
-    let mut oy = u[1] / l1;
-    if u[2] < 0.0 {
-        let sx = if ox >= 0.0 { 1.0 } else { -1.0 };
-        let sy = if oy >= 0.0 { 1.0 } else { -1.0 };
-        let nx = (1.0 - oy.abs()) * sx;
-        let ny = (1.0 - ox.abs()) * sy;
-        ox = nx;
-        oy = ny;
-    }
-    [
-        (ox.clamp(-1.0, 1.0) * 32767.0).round() as i16,
-        (oy.clamp(-1.0, 1.0) * 32767.0).round() as i16,
-    ]
-}
-
-#[inline]
-pub fn decode_oct_snorm16(oct: [i16; 2]) -> [f32; 3] {
-    let x = (oct[0] as f32) / 32767.0;
-    let y = (oct[1] as f32) / 32767.0;
-    let z = 1.0 - x.abs() - y.abs();
-    let t = (-z).max(0.0);
-    let rx = if x >= 0.0 { x - t } else { x + t };
-    let ry = if y >= 0.0 { y - t } else { y + t };
-    norm3([rx, ry, z])
-}
-
-#[inline]
-pub fn encode_rgb9e5(rgb: [f32; 3]) -> u32 {
-    let r = rgb[0].clamp(0.0, 65000.0);
-    let g = rgb[1].clamp(0.0, 65000.0);
-    let b = rgb[2].clamp(0.0, 65000.0);
-    let mx = r.max(g).max(b);
-    if mx <= 1e-6 {
-        return 0;
-    }
-    let exp_raw = mx.log2().floor() as i32 + 16;
-    let e = exp_raw.clamp(0, 31) as u32;
-    let scale = 2.0_f32.powi((e as i32) - 24);
-    let inv = 1.0 / scale;
-    let mr = ((r * inv).round() as i32).clamp(0, 511) as u32;
-    let mg = ((g * inv).round() as i32).clamp(0, 511) as u32;
-    let mb = ((b * inv).round() as i32).clamp(0, 511) as u32;
-    (e << 27) | (mb << 18) | (mg << 9) | mr
-}
-
-#[inline]
-pub fn decode_rgb9e5(packed: u32) -> [f32; 3] {
-    let e = ((packed >> 27) & 0x1F) as i32;
-    if e == 0 && (packed & 0x07FF_FFFF) == 0 {
-        return [0.0; 3];
-    }
-    let scale = 2.0_f32.powi(e - 24);
-    [
-        ((packed & 0x1FF) as f32) * scale,
-        (((packed >> 9) & 0x1FF) as f32) * scale,
-        (((packed >> 18) & 0x1FF) as f32) * scale,
-    ]
-}
-
-#[inline]
-fn f32_to_u16_q4(x: f32) -> u16 {
-    (x.clamp(0.0, 15.999) * 4096.0).round() as u16
-}
-
-/// 64-byte single cache-line compact patch (`4.25x` memory reduction vs 272B `PATCH_TEXELS`).
-#[repr(C, align(64))]
-#[derive(Clone, Copy, Debug)]
-pub struct CompactTSplinePatch64 {
-    pub bound_c: [f32; 3],
-    pub bound_r: f32,
-    pub cp0: [f32; 3],
-    pub cp3_len: f32,
-    pub oct_ax_x: [i16; 2],
-    pub oct_ax_y: [i16; 2],
-    pub radii_q16: [u16; 4],
-    pub color_a_rgb9e5: u32,
-    pub color_b_rgb9e5: u32,
-    pub pbr_u8x4: u32,
-    pub kind_mat_ecc_foc: u32,
-}
-
-pub fn pack_tsplines_compact64(soa: &HfTSplineSoA) -> Vec<CompactTSplinePatch64> {
-    let mut out = Vec::with_capacity(soa.count);
-    for i in 0..soa.count {
-        let d = [
-            soa.cp3[i][0] - soa.cp0[i][0],
-            soa.cp3[i][1] - soa.cp0[i][1],
-            soa.cp3[i][2] - soa.cp0[i][2],
-        ];
-        let cp3_len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
-        let rough_u8 = (soa.rough[i].clamp(0.0, 1.0) * 255.0).round() as u32;
-        let metal_u8 = (soa.metal[i].clamp(0.0, 1.0) * 255.0).round() as u32;
-        let sss_u8 = (soa.sss[i].clamp(0.0, 1.0) * 255.0).round() as u32;
-        let cc_u8 = (soa.clearcoat[i].clamp(0.0, 1.0) * 255.0).round() as u32;
-        let kind_u8 = (soa.kind[i] as u32) & 0xFF;
-        let mat_u8 = (soa.mat[i] as u32) & 0xFF;
-        let ecc_u8 = ((soa.ecc[i].clamp(0.0, 4.0) / 4.0) * 255.0).round() as u32;
-        let foc_u8 = ((soa.focus[i].clamp(0.0, 4.0) / 4.0) * 255.0).round() as u32;
-        out.push(CompactTSplinePatch64 {
-            bound_c: soa.bound_c[i],
-            bound_r: soa.bound_r[i],
-            cp0: soa.cp0[i],
-            cp3_len,
-            oct_ax_x: encode_oct_snorm16(soa.ax_x[i]),
-            oct_ax_y: encode_oct_snorm16(soa.ax_y[i]),
-            radii_q16: [
-                f32_to_u16_q4(soa.radii[i][0]),
-                f32_to_u16_q4(soa.radii[i][1]),
-                f32_to_u16_q4(soa.radii[i][2]),
-                f32_to_u16_q4(soa.radii[i][3]),
-            ],
-            color_a_rgb9e5: encode_rgb9e5(soa.color_a[i]),
-            color_b_rgb9e5: encode_rgb9e5(soa.color_b[i]),
-            pbr_u8x4: rough_u8 | (metal_u8 << 8) | (sss_u8 << 16) | (cc_u8 << 24),
-            kind_mat_ecc_foc: kind_u8 | (mat_u8 << 8) | (ecc_u8 << 16) | (foc_u8 << 24),
-        });
-    }
-    out
-}
-
-// ============================================================================
-// ReSTIR 16-Byte Reservoir, 64-Bit Compact G-Buffer & Disocclusion Mask
-// ============================================================================
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Reservoir16 {
-    pub light_idx: u32,
-    pub weight_sum: f32,
-    pub target_p: f32,
-    pub m_samples: u32,
-}
-
-impl Reservoir16 {
-    #[inline]
-    pub fn update(&mut self, light_idx: u32, target_p: f32, sample_w: f32, rng_u: f32) -> bool {
-        let w = (target_p.max(0.0) * sample_w.max(0.0)).min(1e9);
-        self.weight_sum += w;
-        self.m_samples = self.m_samples.saturating_add(1);
-        if self.weight_sum > 0.0 && rng_u.clamp(0.0, 0.999999) * self.weight_sum < w {
-            self.light_idx = light_idx;
-            self.target_p = target_p.max(0.0);
-            true
-        } else {
-            false
-        }
-    }
-
-    #[inline]
-    pub fn merge_neighbor(&mut self, other: &Self, target_p_here: f32, rng_u: f32) -> bool {
-        if other.m_samples == 0 || other.target_p <= 0.0 {
-            return false;
-        }
-        let m_clamped = other.m_samples.min(20);
-        let eff_w = target_p_here.max(0.0) * (other.weight_sum / (other.target_p * (other.m_samples as f32))) * (m_clamped as f32);
-        self.weight_sum += eff_w;
-        self.m_samples = self.m_samples.saturating_add(m_clamped);
-        if self.weight_sum > 0.0 && rng_u.clamp(0.0, 0.999999) * self.weight_sum < eff_w {
-            self.light_idx = other.light_idx;
-            self.target_p = target_p_here.max(0.0);
-            true
-        } else {
-            false
-        }
-    }
-
-    #[inline]
-    pub fn finalize_weight(&self) -> f32 {
-        if self.m_samples == 0 || self.target_p <= 1e-7 {
-            0.0
-        } else {
-            self.weight_sum / (self.target_p * (self.m_samples as f32))
-        }
-    }
-}
-
-/// 64-bit compact G-buffer entry (`[oct_n i8x2][mat+rough u16][asinh_depth_u16][vel_trit_u16]`).
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct CompactGBuffer64 {
-    pub word: u64,
-}
-
-impl CompactGBuffer64 {
-    pub fn pack(n: [f32; 3], mat_id: u8, rough: f32, depth_z: f32, vx_q: i8, trit_flags: u8) -> Self {
-        let oct = encode_oct_snorm16(n);
-        let nx = ((oct[0] >> 8) as i8) as u8 as u64;
-        let ny = ((oct[1] >> 8) as i8) as u8 as u64;
-        let mat_b = (mat_id as u64) & 0xFF;
-        let r_b = ((rough.clamp(0.0, 1.0) * 255.0).round() as u64) & 0xFF;
-        let z_enc = ((depth_z.max(0.0).asinh() / 6.0).clamp(0.0, 1.0) * 65535.0).round() as u64;
-        let vx_b = (vx_q as u8) as u64;
-        let tf_b = (trit_flags as u64) & 0xFF;
-        let word = nx | (ny << 8) | (mat_b << 16) | (r_b << 24) | (z_enc << 32) | (vx_b << 48) | (tf_b << 56);
-        Self { word }
-    }
-
-    pub fn unpack_norm_depth(self) -> ([f32; 3], f32) {
-        let nx = (((self.word & 0xFF) as u8 as i8) as i16) << 8;
-        let ny = ((((self.word >> 8) & 0xFF) as u8 as i8) as i16) << 8;
-        let z_q = ((self.word >> 32) & 0xFFFF) as f32 / 65535.0;
-        (decode_oct_snorm16([nx, ny]), (z_q * 6.0).sinh())
-    }
-}
-
-/// 64-pixel `BalTrit64` temporal disocclusion classifier (`+1` stable reproject, `-1` disoccluded, `0` partial blend).
-#[inline]
-pub fn baltrit64_disocclusion_mask(
-    prev_z: &[f32; 64],
-    curr_z: &[f32; 64],
-    prev_n_dot_curr: &[f32; 64],
-) -> BalTrit64 {
-    let mut pos = 0u64;
-    let mut neg = 0u64;
-    for i in 0..64usize {
-        let pz = prev_z[i].max(1e-4);
-        let cz = curr_z[i].max(1e-4);
-        let rel_z = ((pz - cz) / cz).abs();
-        let nd = prev_n_dot_curr[i];
-        let bit = 1u64 << i;
-        if rel_z > 0.14 || nd < 0.72 {
-            neg |= bit;
-        } else if rel_z < 0.03 && nd > 0.94 {
-            pos |= bit;
-        }
-    }
-    BalTrit64::new(pos, neg)
-}
-
-// ============================================================================
-// Dual-Pole Foveated Variable-Rate Shading (VRS) Plan (`HfVisionConfig`)
-// ============================================================================
-
-#[derive(Clone, Debug)]
-pub struct FovealVrsPlan {
-    pub tiles_x: usize,
-    pub tiles_y: usize,
-    pub tile_rates: Vec<u8>,
-    pub full_rays: usize,
-    pub vrs_rays: usize,
-    pub ray_reduction_x: f32,
-}
-
-pub fn build_foveal_vrs_plan(rgba8: &[u8], hf_zbuf: &[f32], w: usize, h: usize) -> FovealVrsPlan {
-    let cfg = HfVisionConfig::default();
-    let sal = detect_dual_pole_saliency(rgba8, hf_zbuf, w, h, cfg.dual_pole_sep);
-    let tx = w.max(8) / 8;
-    let ty = h.max(8) / 8;
-    let mut rates = vec![4u8; tx * ty];
-    let mut vrs_rays = 0usize;
-    for y in 0..ty {
-        let v = (y as f32 + 0.5) / (ty as f32);
-        for x in 0..tx {
-            let u = (x as f32 + 0.5) / (tx as f32);
-            let d1 = ((u - sal.pole1[0]).powi(2) + (v - sal.pole1[1]).powi(2)).sqrt();
-            let d2 = ((u - sal.pole2[0]).powi(2) + (v - sal.pole2[1]).powi(2)).sqrt();
-            let d_min = d1.min(d2);
-            let rate = if d_min < 0.24 {
-                1u8
-            } else if d_min < 0.52 {
-                2u8
-            } else {
-                4u8
-            };
-            rates[y * tx + x] = rate;
-            vrs_rays += match rate {
-                1 => 64,
-                2 => 16,
-                _ => 4,
-            };
-        }
-    }
-    let full_rays = tx * ty * 64;
-    let ray_reduction_x = (full_rays as f32) / (vrs_rays.max(1) as f32);
-    FovealVrsPlan {
-        tiles_x: tx,
-        tiles_y: ty,
-        tile_rates: rates,
-        full_rays,
-        vrs_rays,
-        ray_reduction_x,
-    }
-}
+pub use crate::hf_cuda_runtime::*;
 
 // ============================================================================
 // Embedded CUDA PTX Tracer (`hf_tspline_trace_compact64_kernel`) & CPU Ref
@@ -1715,6 +278,1277 @@ pub fn trace_compact64_cuda(
 }
 
 // ============================================================================
+// Wide-BVH4 Acceleration Structure, Point Lights & Persistent CUDA Graph RT
+// ============================================================================
+
+/// Cache-line-aligned 4-wide BVH node (`128 B` = 2 Ada L2 cache lines).
+/// `child_meta[i]`: `0` = empty slot, `> 0` = internal node `child_meta - 1`,
+/// `< 0` = leaf starting at `-child_meta - 1` with `leaf_count[i]` contiguous patches.
+#[repr(C, align(64))]
+#[derive(Clone, Copy, Debug)]
+pub struct WideBvh4Node {
+    pub min_x: [f32; 4],
+    pub min_y: [f32; 4],
+    pub min_z: [f32; 4],
+    pub max_x: [f32; 4],
+    pub max_y: [f32; 4],
+    pub max_z: [f32; 4],
+    pub child_meta: [i32; 4],
+    pub leaf_count: [u32; 4],
+}
+
+impl Default for WideBvh4Node {
+    fn default() -> Self {
+        Self {
+            min_x: [1.0e30; 4],
+            min_y: [1.0e30; 4],
+            min_z: [1.0e30; 4],
+            max_x: [-1.0e30; 4],
+            max_y: [-1.0e30; 4],
+            max_z: [-1.0e30; 4],
+            child_meta: [0; 4],
+            leaf_count: [0; 4],
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct WideBvh4 {
+    pub nodes: Vec<WideBvh4Node>,
+    pub ordered_patches: Vec<CompactTSplinePatch64>,
+    pub orig_indices: Vec<u32>,
+}
+
+#[derive(Clone, Copy)]
+struct PatchBuildItem {
+    orig_idx: u32,
+    morton: u64,
+    centroid: [f32; 3],
+    bmin: [f32; 3],
+    bmax: [f32; 3],
+}
+
+fn split_longest_axis(items: &mut [PatchBuildItem]) -> usize {
+    if items.len() <= 1 {
+        return items.len();
+    }
+    let mut cmin = items[0].centroid;
+    let mut cmax = items[0].centroid;
+    for it in items.iter() {
+        for a in 0..3 {
+            cmin[a] = cmin[a].min(it.centroid[a]);
+            cmax[a] = cmax[a].max(it.centroid[a]);
+        }
+    }
+    let ex = cmax[0] - cmin[0];
+    let ey = cmax[1] - cmin[1];
+    let ez = cmax[2] - cmin[2];
+    let axis = if ex >= ey && ex >= ez {
+        0
+    } else if ey >= ez {
+        1
+    } else {
+        2
+    };
+    items.sort_unstable_by(|a, b| {
+        a.centroid[axis]
+            .partial_cmp(&b.centroid[axis])
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    items.len() / 2
+}
+
+fn items_bounds(items: &[PatchBuildItem]) -> ([f32; 3], [f32; 3]) {
+    let mut bmin = [1.0e30_f32; 3];
+    let mut bmax = [-1.0e30_f32; 3];
+    for it in items {
+        for a in 0..3 {
+            bmin[a] = bmin[a].min(it.bmin[a]);
+            bmax[a] = bmax[a].max(it.bmax[a]);
+        }
+    }
+    (bmin, bmax)
+}
+
+fn build_bvh4_recursive(
+    items: &mut [PatchBuildItem],
+    src_patches: &[CompactTSplinePatch64],
+    nodes: &mut Vec<WideBvh4Node>,
+    ordered: &mut Vec<CompactTSplinePatch64>,
+    orig_indices: &mut Vec<u32>,
+    depth: usize,
+) -> usize {
+    let node_idx = nodes.len();
+    nodes.push(WideBvh4Node::default());
+
+    if items.is_empty() {
+        return node_idx;
+    }
+
+    // Partition into up to 4 spatial child slices.
+    let mut ranges: [(usize, usize); 4] = [(0, 0); 4];
+    let mut n_children = 0usize;
+    if items.len() <= 4 || depth >= 14 {
+        // Put directly as a single leaf if <= 4, or split linearly up to 4 leaves at max depth.
+        let chunk = items.len().div_ceil(4).max(1);
+        let mut s = 0usize;
+        while s < items.len() && n_children < 4 {
+            let e = (s + chunk).min(items.len());
+            ranges[n_children] = (s, e);
+            n_children += 1;
+            s = e;
+        }
+    } else {
+        let mid = split_longest_axis(items);
+        let (left, right) = items.split_at_mut(mid);
+        let mut push_half = |slice: &mut [PatchBuildItem], base: usize| {
+            if slice.is_empty() {
+                return;
+            }
+            if slice.len() <= 4 {
+                ranges[n_children] = (base, base + slice.len());
+                n_children += 1;
+            } else {
+                let q = split_longest_axis(slice);
+                if q > 0 && q < slice.len() {
+                    ranges[n_children] = (base, base + q);
+                    n_children += 1;
+                    ranges[n_children] = (base + q, base + slice.len());
+                    n_children += 1;
+                } else {
+                    ranges[n_children] = (base, base + slice.len());
+                    n_children += 1;
+                }
+            }
+        };
+        push_half(left, 0);
+        push_half(right, mid);
+    }
+
+    let mut node = WideBvh4Node::default();
+    for slot in 0..n_children {
+        let (s, e) = ranges[slot];
+        let sub = &mut items[s..e];
+        if sub.is_empty() {
+            continue;
+        }
+        let (bmin, bmax) = items_bounds(sub);
+        node.min_x[slot] = bmin[0];
+        node.min_y[slot] = bmin[1];
+        node.min_z[slot] = bmin[2];
+        node.max_x[slot] = bmax[0];
+        node.max_y[slot] = bmax[1];
+        node.max_z[slot] = bmax[2];
+        if sub.len() <= 4 || depth >= 14 {
+            let first = ordered.len();
+            for it in sub.iter() {
+                ordered.push(src_patches[it.orig_idx as usize]);
+                orig_indices.push(it.orig_idx);
+            }
+            node.child_meta[slot] = -((first as i32) + 1);
+            node.leaf_count[slot] = sub.len() as u32;
+        } else {
+            let child_idx =
+                build_bvh4_recursive(sub, src_patches, nodes, ordered, orig_indices, depth + 1);
+            node.child_meta[slot] = (child_idx as i32) + 1;
+            node.leaf_count[slot] = 0;
+        }
+    }
+    nodes[node_idx] = node;
+    node_idx
+}
+
+/// Builds a Morton-23-ordered balanced 4-wide BVH4 over `CompactTSplinePatch64` bounding spheres.
+pub fn build_wide_bvh4_compact64(patches: &[CompactTSplinePatch64]) -> WideBvh4 {
+    if patches.is_empty() {
+        return WideBvh4 {
+            nodes: vec![WideBvh4Node::default()],
+            ordered_patches: Vec::new(),
+            orig_indices: Vec::new(),
+        };
+    }
+    let mut smin = [1.0e30_f32; 3];
+    let mut smax = [-1.0e30_f32; 3];
+    for p in patches {
+        for a in 0..3 {
+            smin[a] = smin[a].min(p.bound_c[a]);
+            smax[a] = smax[a].max(p.bound_c[a]);
+        }
+    }
+    let inv_x = 1.0 / (smax[0] - smin[0]).max(1e-4);
+    let inv_y = 1.0 / (smax[1] - smin[1]).max(1e-4);
+    let inv_z = 1.0 / (smax[2] - smin[2]).max(1e-4);
+    let mut items: Vec<PatchBuildItem> = patches
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let qx = (((p.bound_c[0] - smin[0]) * inv_x).clamp(0.0, 1.0) * 1023.0) as u32;
+            let qy = (((p.bound_c[1] - smin[1]) * inv_y).clamp(0.0, 1.0) * 1023.0) as u32;
+            let qz = (((p.bound_c[2] - smin[2]) * inv_z).clamp(0.0, 1.0) * 1023.0) as u32;
+            let r = p.bound_r.max(1e-4);
+            PatchBuildItem {
+                orig_idx: i as u32,
+                morton: morton23_enc(qx, qy, (qz & 3) as u8) ^ ((qz as u64) << 42),
+                centroid: p.bound_c,
+                bmin: [p.bound_c[0] - r, p.bound_c[1] - r, p.bound_c[2] - r],
+                bmax: [p.bound_c[0] + r, p.bound_c[1] + r, p.bound_c[2] + r],
+            }
+        })
+        .collect();
+    items.sort_unstable_by_key(|it| it.morton);
+    let mut nodes = Vec::with_capacity(patches.len().div_ceil(3).max(1));
+    let mut ordered_patches = Vec::with_capacity(patches.len());
+    let mut orig_indices = Vec::with_capacity(patches.len());
+    let _root = build_bvh4_recursive(
+        &mut items,
+        patches,
+        &mut nodes,
+        &mut ordered_patches,
+        &mut orig_indices,
+        0,
+    );
+    WideBvh4 {
+        nodes,
+        ordered_patches,
+        orig_indices,
+    }
+}
+
+/// 32-byte GPU point light descriptor (`pos.xyz, radius`, `rgb, intensity`).
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RtPointLight32 {
+    pub pos_r: [f32; 4],
+    pub rgb_pow: [f32; 4],
+}
+
+/// Uniform block shared by the 3 persistent Wide-BVH4 / ReSTIR DI CUDA kernels (`112 B`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Compact64RtUniforms {
+    pub w: u32,
+    pub h: u32,
+    pub n_nodes: u32,
+    pub n_patches: u32,
+    pub n_lights: u32,
+    pub frame_idx: u32,
+    pub has_prev: u32,
+    pub restir_taps: u32,
+    pub eye: [f32; 4],
+    pub fwd: [f32; 4],
+    pub right_s: [f32; 4],
+    pub up_s: [f32; 4],
+    pub sun_dir: [f32; 4],
+}
+
+/// Exact PTX Wide-BVH4 tracer + GPU ReSTIR DI (initial RIS + BVH4 first-hit shadow ray +
+/// temporal merge + unbiased pairwise MIS spatial reuse) + `CompactGBuffer64` emission.
+pub const HF_TRACE_BVH4_RESTIR_PTX: &str = concat!(
+    ".version 7.8\n",
+    ".target sm_80\n",
+    ".address_size 64\n\n",
+    // =========================================================================
+    // Kernel 1: Wide-BVH4 Front-to-Back Tracer + CompactGBuffer64
+    // =========================================================================
+    ".visible .entry hf_tspline_bvh4_trace_kernel(\n",
+    "    .param .u64 p_nodes,\n",
+    "    .param .u64 p_patches,\n",
+    "    .param .u64 p_out_rgba,\n",
+    "    .param .u64 p_out_z,\n",
+    "    .param .u64 p_out_gbuf,\n",
+    "    .param .u64 p_uniforms\n",
+    ")\n{\n",
+    "    .local .align 4 .b8 stk[128];\n",
+    "    .reg .pred %p<14>;\n",
+    "    .reg .u32 %r<44>;\n",
+    "    .reg .u64 %rd<22>;\n",
+    "    .reg .f32 %f<64>;\n",
+    "    mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mad.lo.u32 %r3, %r0, %r1, %r2;\n",
+    "    mov.u32 %r4, %ctaid.y; mov.u32 %r5, %ntid.y; mov.u32 %r6, %tid.y; mad.lo.u32 %r7, %r4, %r5, %r6;\n",
+    "    ld.param.u64 %rd0, [p_uniforms];\n",
+    "    ld.global.nc.u32 %r8, [%rd0+0];\n",  // w
+    "    ld.global.nc.u32 %r9, [%rd0+4];\n",  // h
+    "    setp.ge.u32 %p0, %r3, %r8; setp.ge.u32 %p1, %r7, %r9; or.pred %p0, %p0, %p1;\n",
+    "    @%p0 bra DONE;\n",
+    "    ld.global.nc.u32 %r10, [%rd0+8];\n", // n_nodes
+    "    // Build normalized primary ray\n",
+    "    cvt.rn.f32.u32 %f0, %r3; add.f32 %f0, %f0, 0.5; cvt.rn.f32.u32 %f1, %r8; div.rn.f32 %f0, %f0, %f1;\n",
+    "    fma.rn.f32 %f0, %f0, 2.0, -1.0;\n",
+    "    cvt.rn.f32.u32 %f2, %r7; add.f32 %f2, %f2, 0.5; cvt.rn.f32.u32 %f3, %r9; div.rn.f32 %f2, %f2, %f3;\n",
+    "    fma.rn.f32 %f2, %f2, -2.0, 1.0;\n",
+    "    ld.global.nc.v4.f32 {%f4, %f5, %f6, %f7}, [%rd0+48];\n",  // fwd
+    "    ld.global.nc.v4.f32 {%f8, %f9, %f10, %f11}, [%rd0+64];\n", // right_s
+    "    ld.global.nc.v4.f32 {%f12, %f13, %f14, %f15}, [%rd0+80];\n", // up_s
+    "    fma.rn.f32 %f16, %f8, %f0, %f4; fma.rn.f32 %f16, %f12, %f2, %f16;\n",
+    "    fma.rn.f32 %f17, %f9, %f0, %f5; fma.rn.f32 %f17, %f13, %f2, %f17;\n",
+    "    fma.rn.f32 %f18, %f10, %f0, %f6; fma.rn.f32 %f18, %f14, %f2, %f18;\n",
+    "    mul.f32 %f19, %f16, %f16; fma.rn.f32 %f19, %f17, %f17, %f19; fma.rn.f32 %f19, %f18, %f18, %f19;\n",
+    "    sqrt.rn.f32 %f19, %f19; max.f32 %f19, %f19, 1e-6; mov.f32 %f44, 1.0; div.rn.f32 %f19, %f44, %f19;\n",
+    "    mul.f32 %f16, %f16, %f19; mul.f32 %f17, %f17, %f19; mul.f32 %f18, %f18, %f19;\n",
+    "    // Zero-guarded inverse ray direction\n",
+    "    abs.f32 %f20, %f16; setp.lt.f32 %p2, %f20, 1e-6; selp.f32 %f20, 1e6, %f16, %p2; div.rn.f32 %f20, %f44, %f20;\n",
+    "    abs.f32 %f21, %f17; setp.lt.f32 %p2, %f21, 1e-6; selp.f32 %f21, 1e6, %f17, %p2; div.rn.f32 %f21, %f44, %f21;\n",
+    "    abs.f32 %f22, %f18; setp.lt.f32 %p2, %f22, 1e-6; selp.f32 %f22, 1e6, %f18, %p2; div.rn.f32 %f22, %f44, %f22;\n",
+    "    ld.global.nc.v4.f32 {%f23, %f24, %f25, %f26}, [%rd0+32];\n", // eye
+    "    ld.param.u64 %rd1, [p_nodes];\n",
+    "    ld.param.u64 %rd2, [p_patches];\n",
+    "    mov.f32 %f27, 120.0; mov.s32 %r11, -1;\n", // best_t, best_patch
+    "    setp.eq.u32 %p2, %r10, 0; @%p2 bra BVH_DONE;\n",
+    "    mov.u64 %rd3, stk;\n",
+    "    mov.u32 %r12, 0;\n",
+    "    st.local.u32 [%rd3], %r12;\n",
+    "    mov.u32 %r13, 1;\n", // sp = 1
+    "BVH_LOOP:\n",
+    "    setp.eq.u32 %p2, %r13, 0; @%p2 bra BVH_DONE;\n",
+    "    sub.u32 %r13, %r13, 1;\n",
+    "    cvt.u64.u32 %rd4, %r13; shl.b64 %rd4, %rd4, 2; add.u64 %rd4, %rd3, %rd4;\n",
+    "    ld.local.u32 %r14, [%rd4];\n", // node_idx
+    "    cvt.u64.u32 %rd5, %r14; shl.b64 %rd5, %rd5, 7; add.u64 %rd5, %rd1, %rd5;\n", // 128B stride
+    "    mov.u32 %r15, 0;\n", // slot = 0..4
+    "SLOT_LOOP:\n",
+    "    setp.ge.u32 %p2, %r15, 4; @%p2 bra BVH_LOOP;\n",
+    "    cvt.u64.u32 %rd6, %r15; shl.b64 %rd6, %rd6, 2; add.u64 %rd7, %rd5, %rd6;\n",
+    "    ld.global.nc.s32 %r16, [%rd7+96];\n", // child_meta[slot]
+    "    setp.eq.s32 %p2, %r16, 0; @%p2 bra NEXT_SLOT;\n",
+    "    ld.global.nc.f32 %f28, [%rd7+0];  ld.global.nc.f32 %f29, [%rd7+48];\n", // min_x, max_x
+    "    ld.global.nc.f32 %f30, [%rd7+16]; ld.global.nc.f32 %f31, [%rd7+64];\n", // min_y, max_y
+    "    ld.global.nc.f32 %f32, [%rd7+32]; ld.global.nc.f32 %f33, [%rd7+80];\n", // min_z, max_z
+    "    sub.f32 %f34, %f28, %f23; mul.f32 %f34, %f34, %f20;\n",
+    "    sub.f32 %f35, %f29, %f23; mul.f32 %f35, %f35, %f20;\n",
+    "    min.f32 %f36, %f34, %f35; max.f32 %f37, %f34, %f35;\n",
+    "    sub.f32 %f34, %f30, %f24; mul.f32 %f34, %f34, %f21;\n",
+    "    sub.f32 %f35, %f31, %f24; mul.f32 %f35, %f35, %f21;\n",
+    "    min.f32 %f38, %f34, %f35; max.f32 %f39, %f34, %f35;\n",
+    "    max.f32 %f36, %f36, %f38; min.f32 %f37, %f37, %f39;\n",
+    "    sub.f32 %f34, %f32, %f25; mul.f32 %f34, %f34, %f22;\n",
+    "    sub.f32 %f35, %f33, %f25; mul.f32 %f35, %f35, %f22;\n",
+    "    min.f32 %f38, %f34, %f35; max.f32 %f39, %f34, %f35;\n",
+    "    max.f32 %f36, %f36, %f38; min.f32 %f37, %f37, %f39;\n",
+    "    max.f32 %f36, %f36, 0.0;\n",
+    "    setp.gt.f32 %p2, %f36, %f37; setp.ge.f32 %p3, %f36, %f27; or.pred %p2, %p2, %p3;\n",
+    "    @%p2 bra NEXT_SLOT;\n",
+    "    setp.gt.s32 %p4, %r16, 0; @%p4 bra PUSH_NODE;\n",
+    "    // Leaf: test leaf_count contiguous CompactTSplinePatch64 bounding spheres\n",
+    "    neg.s32 %r17, %r16; sub.s32 %r17, %r17, 1;\n", // first_patch
+    "    ld.global.nc.u32 %r18, [%rd7+112];\n",        // leaf_count
+    "    add.u32 %r19, %r17, %r18;\n",
+    "LEAF_LOOP:\n",
+    "    setp.ge.u32 %p2, %r17, %r19; @%p2 bra NEXT_SLOT;\n",
+    "    cvt.u64.u32 %rd8, %r17; shl.b64 %rd8, %rd8, 6; add.u64 %rd8, %rd2, %rd8;\n",
+    "    ld.global.nc.v4.f32 {%f40, %f41, %f42, %f43}, [%rd8];\n",
+    "    sub.f32 %f45, %f23, %f40; sub.f32 %f46, %f24, %f41; sub.f32 %f47, %f25, %f42;\n",
+    "    mul.f32 %f48, %f45, %f16; fma.rn.f32 %f48, %f46, %f17, %f48; fma.rn.f32 %f48, %f47, %f18, %f48;\n",
+    "    mul.f32 %f49, %f45, %f45; fma.rn.f32 %f49, %f46, %f46, %f49; fma.rn.f32 %f49, %f47, %f47, %f49;\n",
+    "    neg.f32 %f50, %f43; fma.rn.f32 %f49, %f43, %f50, %f49;\n",
+    "    mul.f32 %f51, %f48, %f48; sub.f32 %f51, %f51, %f49;\n",
+    "    setp.lt.f32 %p3, %f51, 0.0; @%p3 bra LEAF_NEXT;\n",
+    "    sqrt.rn.f32 %f51, %f51; neg.f32 %f52, %f48; sub.f32 %f52, %f52, %f51;\n",
+    "    setp.gt.f32 %p4, %f52, 0.05; setp.lt.f32 %p5, %f52, %f27; and.pred %p4, %p4, %p5;\n",
+    "    @%p4 mov.f32 %f27, %f52; @%p4 mov.s32 %r11, %r17;\n",
+    "LEAF_NEXT:\n",
+    "    add.u32 %r17, %r17, 1; bra LEAF_LOOP;\n",
+    "PUSH_NODE:\n",
+    "    sub.s32 %r20, %r16, 1;\n",
+    "    setp.lt.u32 %p3, %r13, 31;\n",
+    "    @%p3 cvt.u64.u32 %rd8, %r13;\n",
+    "    @%p3 shl.b64 %rd8, %rd8, 2;\n",
+    "    @%p3 add.u64 %rd8, %rd3, %rd8;\n",
+    "    @%p3 st.local.u32 [%rd8], %r20;\n",
+    "    @%p3 add.u32 %r13, %r13, 1;\n",
+    "NEXT_SLOT:\n",
+    "    add.u32 %r15, %r15, 1; bra SLOT_LOOP;\n",
+    "BVH_DONE:\n",
+    "    mul.wide.u32 %rd9, %r7, %r8; cvt.u64.u32 %rd10, %r3; add.u64 %rd9, %rd9, %rd10;\n",
+    "    shl.b64 %rd11, %rd9, 2; shl.b64 %rd12, %rd9, 3;\n",
+    "    ld.param.u64 %rd13, [p_out_rgba]; add.u64 %rd13, %rd13, %rd11;\n",
+    "    ld.param.u64 %rd14, [p_out_z];    add.u64 %rd14, %rd14, %rd11;\n",
+    "    ld.param.u64 %rd15, [p_out_gbuf]; add.u64 %rd15, %rd15, %rd12;\n",
+    "    setp.lt.s32 %p6, %r11, 0; @%p6 bra SKY_OUT;\n",
+    "    cvt.u64.s32 %rd16, %r11; shl.b64 %rd16, %rd16, 6; add.u64 %rd16, %rd2, %rd16;\n",
+    "    ld.global.nc.v4.f32 {%f40, %f41, %f42, %f43}, [%rd16];\n",
+    "    ld.global.nc.u32 %r21, [%rd16+48];\n", // rgb9e5
+    "    ld.global.nc.u32 %r22, [%rd16+56];\n", // pbr_u8x4 (rough in low byte)
+    "    ld.global.nc.u32 %r23, [%rd16+60];\n", // kind_mat_ecc_foc (mat in byte 1)
+    "    fma.rn.f32 %f45, %f16, %f27, %f23; fma.rn.f32 %f46, %f17, %f27, %f24; fma.rn.f32 %f47, %f18, %f27, %f25;\n",
+    "    sub.f32 %f48, %f45, %f40; sub.f32 %f49, %f46, %f41; sub.f32 %f50, %f47, %f42;\n",
+    "    max.f32 %f43, %f43, 0.001; div.rn.f32 %f51, %f44, %f43;\n",
+    "    mul.f32 %f48, %f48, %f51; mul.f32 %f49, %f49, %f51; mul.f32 %f50, %f50, %f51;\n",
+    "    // Shade with RGB9E5 + sun_dir\n",
+    "    ld.global.nc.v4.f32 {%f52, %f53, %f54, %f55}, [%rd0+96];\n",
+    "    mul.f32 %f56, %f48, %f52; fma.rn.f32 %f56, %f49, %f53, %f56; fma.rn.f32 %f56, %f50, %f54, %f56;\n",
+    "    max.f32 %f56, %f56, 0.0; fma.rn.f32 %f56, %f56, 0.78, 0.22;\n",
+    "    shr.u32 %r24, %r21, 27; add.u32 %r24, %r24, 103; shl.b32 %r24, %r24, 23; mov.b32 %f57, %r24;\n",
+    "    mul.f32 %f57, %f57, %f56; mov.f32 %f58, 255.0;\n",
+    "    and.b32 %r25, %r21, 511; cvt.rn.f32.u32 %f59, %r25; mul.f32 %f59, %f59, %f57;\n",
+    "    min.f32 %f59, %f59, %f44; mul.f32 %f59, %f59, %f58; cvt.rni.u32.f32 %r26, %f59;\n",
+    "    shr.u32 %r25, %r21, 9; and.b32 %r25, %r25, 511; cvt.rn.f32.u32 %f59, %r25; mul.f32 %f59, %f59, %f57;\n",
+    "    min.f32 %f59, %f59, %f44; mul.f32 %f59, %f59, %f58; cvt.rni.u32.f32 %r27, %f59;\n",
+    "    shr.u32 %r25, %r21, 18; and.b32 %r25, %r25, 511; cvt.rn.f32.u32 %f59, %r25; mul.f32 %f59, %f59, %f57;\n",
+    "    min.f32 %f59, %f59, %f44; mul.f32 %f59, %f59, %f58; cvt.rni.u32.f32 %r28, %f59;\n",
+    "    shl.b32 %r27, %r27, 8; shl.b32 %r28, %r28, 16; or.b32 %r29, %r26, %r27; or.b32 %r29, %r29, %r28; or.b32 %r29, %r29, 0xFF000000;\n",
+    "    st.global.u32 [%rd13], %r29; st.global.f32 [%rd14], %f27;\n",
+    "    // Pack CompactGBuffer64 (oct_n i8x2 | mat u8 | rough u8 | asinh_z u16 | vx=0 | hit=1)\n",
+    "    abs.f32 %f60, %f48; abs.f32 %f61, %f49; abs.f32 %f62, %f50;\n",
+    "    add.f32 %f60, %f60, %f61; add.f32 %f60, %f60, %f62; max.f32 %f60, %f60, 1e-6; div.rn.f32 %f60, %f44, %f60;\n",
+    "    mul.f32 %f61, %f48, %f60; mul.f32 %f62, %f49, %f60;\n",
+    "    setp.lt.f32 %p7, %f50, 0.0;\n",
+    "    abs.f32 %f48, %f62; sub.f32 %f48, %f44, %f48; setp.ge.f32 %p8, %f61, 0.0; neg.f32 %f49, %f48; selp.f32 %f48, %f48, %f49, %p8;\n",
+    "    abs.f32 %f50, %f61; sub.f32 %f50, %f44, %f50; setp.ge.f32 %p9, %f62, 0.0; neg.f32 %f51, %f50; selp.f32 %f50, %f50, %f51, %p9;\n",
+    "    selp.f32 %f61, %f48, %f61, %p7; selp.f32 %f62, %f50, %f62, %p7;\n",
+    "    mul.f32 %f61, %f61, 127.0; cvt.rni.s32.f32 %r30, %f61; and.b32 %r30, %r30, 255;\n",
+    "    mul.f32 %f62, %f62, 127.0; cvt.rni.s32.f32 %r31, %f62; and.b32 %r31, %r31, 255; shl.b32 %r31, %r31, 8;\n",
+    "    shr.u32 %r32, %r23, 8; and.b32 %r32, %r32, 255; shl.b32 %r32, %r32, 16;\n",
+    "    and.b32 %r33, %r22, 255; shl.b32 %r33, %r33, 24;\n",
+    "    or.b32 %r34, %r30, %r31; or.b32 %r34, %r34, %r32; or.b32 %r34, %r34, %r33;\n",
+    "    // asinh(z) = ln(z + sqrt(z^2 + 1))\n",
+    "    mul.f32 %f63, %f27, %f27; add.f32 %f63, %f63, 1.0; sqrt.rn.f32 %f63, %f63; add.f32 %f63, %f63, %f27;\n",
+    "    lg2.approx.f32 %f63, %f63; mul.f32 %f63, %f63, 0f3DF6A8F6;\n", // ln(2)/6 = 0.11552453
+    "    max.f32 %f63, %f63, 0.0; min.f32 %f63, %f63, 1.0; mul.f32 %f63, %f63, 65535.0; cvt.rni.u32.f32 %r35, %f63;\n",
+    "    or.b32 %r35, %r35, 0x01000000;\n",
+    "    cvt.u64.u32 %rd17, %r34; cvt.u64.u32 %rd18, %r35; shl.b64 %rd18, %rd18, 32; or.b64 %rd17, %rd17, %rd18;\n",
+    "    st.global.u64 [%rd15], %rd17;\n",
+    "    bra DONE;\n",
+    "SKY_OUT:\n",
+    "    st.global.u32 [%rd13], 0xFF1A221E; mov.f32 %f63, 120.0; st.global.f32 [%rd14], %f63;\n",
+    "    mov.u64 %rd17, 0; st.global.u64 [%rd15], %rd17;\n",
+    "DONE:\n",
+    "    ret;\n",
+    "}\n\n",
+    // =========================================================================
+    // Kernel 2: ReSTIR DI Initial RIS + BVH4 First-Hit Shadow Ray + Temporal
+    // =========================================================================
+    ".visible .entry hf_tspline_bvh4_restir_init_kernel(\n",
+    "    .param .u64 p_nodes,\n",
+    "    .param .u64 p_patches,\n",
+    "    .param .u64 p_lights,\n",
+    "    .param .u64 p_prev_res,\n",
+    "    .param .u64 p_curr_res,\n",
+    "    .param .u64 p_gbuf,\n",
+    "    .param .u64 p_out_z,\n",
+    "    .param .u64 p_uniforms\n",
+    ")\n{\n",
+    "    .local .align 4 .b8 stk[128];\n",
+    "    .reg .pred %p<14>;\n",
+    "    .reg .u32 %r<48>;\n",
+    "    .reg .u64 %rd<24>;\n",
+    "    .reg .f32 %f<68>;\n",
+    "    mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mad.lo.u32 %r3, %r0, %r1, %r2;\n",
+    "    mov.u32 %r4, %ctaid.y; mov.u32 %r5, %ntid.y; mov.u32 %r6, %tid.y; mad.lo.u32 %r7, %r4, %r5, %r6;\n",
+    "    ld.param.u64 %rd0, [p_uniforms];\n",
+    "    ld.global.nc.u32 %r8, [%rd0+0];\n",  // w
+    "    ld.global.nc.u32 %r9, [%rd0+4];\n",  // h
+    "    setp.ge.u32 %p0, %r3, %r8; setp.ge.u32 %p1, %r7, %r9; or.pred %p0, %p0, %p1;\n",
+    "    @%p0 bra DONE;\n",
+    "    ld.global.nc.u32 %r10, [%rd0+8];\n",  // n_nodes
+    "    ld.global.nc.u32 %r36, [%rd0+16];\n", // n_lights
+    "    ld.global.nc.u32 %r37, [%rd0+20];\n", // frame_idx
+    "    ld.global.nc.u32 %r38, [%rd0+24];\n", // has_prev
+    "    ld.global.nc.u32 %r39, [%rd0+28];\n", // restir_taps
+    "    max.u32 %r39, %r39, 1; min.u32 %r39, %r39, 8;\n",
+    "    cvt.rn.f32.u32 %f0, %r3; add.f32 %f0, %f0, 0.5; cvt.rn.f32.u32 %f1, %r8; div.rn.f32 %f0, %f0, %f1;\n",
+    "    fma.rn.f32 %f0, %f0, 2.0, -1.0;\n",
+    "    cvt.rn.f32.u32 %f2, %r7; add.f32 %f2, %f2, 0.5; cvt.rn.f32.u32 %f3, %r9; div.rn.f32 %f2, %f2, %f3;\n",
+    "    fma.rn.f32 %f2, %f2, -2.0, 1.0;\n",
+    "    ld.global.nc.v4.f32 {%f4, %f5, %f6, %f7}, [%rd0+48];\n",
+    "    ld.global.nc.v4.f32 {%f8, %f9, %f10, %f11}, [%rd0+64];\n",
+    "    ld.global.nc.v4.f32 {%f12, %f13, %f14, %f15}, [%rd0+80];\n",
+    "    fma.rn.f32 %f16, %f8, %f0, %f4; fma.rn.f32 %f16, %f12, %f2, %f16;\n",
+    "    fma.rn.f32 %f17, %f9, %f0, %f5; fma.rn.f32 %f17, %f13, %f2, %f17;\n",
+    "    fma.rn.f32 %f18, %f10, %f0, %f6; fma.rn.f32 %f18, %f14, %f2, %f18;\n",
+    "    mul.f32 %f19, %f16, %f16; fma.rn.f32 %f19, %f17, %f17, %f19; fma.rn.f32 %f19, %f18, %f18, %f19;\n",
+    "    sqrt.rn.f32 %f19, %f19; max.f32 %f19, %f19, 1e-6; mov.f32 %f44, 1.0; div.rn.f32 %f19, %f44, %f19;\n",
+    "    mul.f32 %f16, %f16, %f19; mul.f32 %f17, %f17, %f19; mul.f32 %f18, %f18, %f19;\n",
+    "    abs.f32 %f20, %f16; setp.lt.f32 %p2, %f20, 1e-6; selp.f32 %f20, 1e6, %f16, %p2; div.rn.f32 %f20, %f44, %f20;\n",
+    "    abs.f32 %f21, %f17; setp.lt.f32 %p2, %f21, 1e-6; selp.f32 %f21, 1e6, %f17, %p2; div.rn.f32 %f21, %f44, %f21;\n",
+    "    abs.f32 %f22, %f18; setp.lt.f32 %p2, %f22, 1e-6; selp.f32 %f22, 1e6, %f18, %p2; div.rn.f32 %f22, %f44, %f22;\n",
+    "    ld.global.nc.v4.f32 {%f23, %f24, %f25, %f26}, [%rd0+32];\n",
+    "    ld.param.u64 %rd1, [p_nodes];\n",
+    "    ld.param.u64 %rd2, [p_patches];\n",
+    "    mov.f32 %f27, 120.0; mov.s32 %r11, -1;\n",
+    "    mov.u64 %rd3, stk;\n",
+    "    setp.eq.u32 %p2, %r10, 0; @%p2 bra P_DONE;\n",
+    "    mov.u32 %r12, 0; st.local.u32 [%rd3], %r12; mov.u32 %r13, 1;\n",
+    "P_LOOP:\n",
+    "    setp.eq.u32 %p2, %r13, 0; @%p2 bra P_DONE;\n",
+    "    sub.u32 %r13, %r13, 1;\n",
+    "    cvt.u64.u32 %rd4, %r13; shl.b64 %rd4, %rd4, 2; add.u64 %rd4, %rd3, %rd4;\n",
+    "    ld.local.u32 %r14, [%rd4];\n",
+    "    cvt.u64.u32 %rd5, %r14; shl.b64 %rd5, %rd5, 7; add.u64 %rd5, %rd1, %rd5;\n",
+    "    mov.u32 %r15, 0;\n",
+    "PSLOT:\n",
+    "    setp.ge.u32 %p2, %r15, 4; @%p2 bra P_LOOP;\n",
+    "    cvt.u64.u32 %rd6, %r15; shl.b64 %rd6, %rd6, 2; add.u64 %rd7, %rd5, %rd6;\n",
+    "    ld.global.nc.s32 %r16, [%rd7+96]; setp.eq.s32 %p2, %r16, 0; @%p2 bra PNEXT;\n",
+    "    ld.global.nc.f32 %f28, [%rd7+0];  ld.global.nc.f32 %f29, [%rd7+48];\n",
+    "    ld.global.nc.f32 %f30, [%rd7+16]; ld.global.nc.f32 %f31, [%rd7+64];\n",
+    "    ld.global.nc.f32 %f32, [%rd7+32]; ld.global.nc.f32 %f33, [%rd7+80];\n",
+    "    sub.f32 %f34, %f28, %f23; mul.f32 %f34, %f34, %f20; sub.f32 %f35, %f29, %f23; mul.f32 %f35, %f35, %f20;\n",
+    "    min.f32 %f36, %f34, %f35; max.f32 %f37, %f34, %f35;\n",
+    "    sub.f32 %f34, %f30, %f24; mul.f32 %f34, %f34, %f21; sub.f32 %f35, %f31, %f24; mul.f32 %f35, %f35, %f21;\n",
+    "    min.f32 %f38, %f34, %f35; max.f32 %f39, %f34, %f35; max.f32 %f36, %f36, %f38; min.f32 %f37, %f37, %f39;\n",
+    "    sub.f32 %f34, %f32, %f25; mul.f32 %f34, %f34, %f22; sub.f32 %f35, %f33, %f25; mul.f32 %f35, %f35, %f22;\n",
+    "    min.f32 %f38, %f34, %f35; max.f32 %f39, %f34, %f35; max.f32 %f36, %f36, %f38; min.f32 %f37, %f37, %f39;\n",
+    "    max.f32 %f36, %f36, 0.0; setp.gt.f32 %p2, %f36, %f37; setp.ge.f32 %p3, %f36, %f27; or.pred %p2, %p2, %p3; @%p2 bra PNEXT;\n",
+    "    setp.gt.s32 %p4, %r16, 0; @%p4 bra PPUSH;\n",
+    "    neg.s32 %r17, %r16; sub.s32 %r17, %r17, 1; ld.global.nc.u32 %r18, [%rd7+112]; add.u32 %r19, %r17, %r18;\n",
+    "PLEAF:\n",
+    "    setp.ge.u32 %p2, %r17, %r19; @%p2 bra PNEXT;\n",
+    "    cvt.u64.u32 %rd8, %r17; shl.b64 %rd8, %rd8, 6; add.u64 %rd8, %rd2, %rd8;\n",
+    "    ld.global.nc.v4.f32 {%f40, %f41, %f42, %f43}, [%rd8];\n",
+    "    sub.f32 %f45, %f23, %f40; sub.f32 %f46, %f24, %f41; sub.f32 %f47, %f25, %f42;\n",
+    "    mul.f32 %f48, %f45, %f16; fma.rn.f32 %f48, %f46, %f17, %f48; fma.rn.f32 %f48, %f47, %f18, %f48;\n",
+    "    mul.f32 %f49, %f45, %f45; fma.rn.f32 %f49, %f46, %f46, %f49; fma.rn.f32 %f49, %f47, %f47, %f49;\n",
+    "    neg.f32 %f50, %f43; fma.rn.f32 %f49, %f43, %f50, %f49;\n",
+    "    mul.f32 %f51, %f48, %f48; sub.f32 %f51, %f51, %f49;\n",
+    "    setp.lt.f32 %p3, %f51, 0.0; @%p3 bra PLEAFN;\n",
+    "    sqrt.rn.f32 %f51, %f51; neg.f32 %f52, %f48; sub.f32 %f52, %f52, %f51;\n",
+    "    setp.gt.f32 %p4, %f52, 0.05; setp.lt.f32 %p5, %f52, %f27; and.pred %p4, %p4, %p5;\n",
+    "    @%p4 mov.f32 %f27, %f52; @%p4 mov.s32 %r11, %r17;\n",
+    "PLEAFN:\n",
+    "    add.u32 %r17, %r17, 1; bra PLEAF;\n",
+    "PPUSH:\n",
+    "    sub.s32 %r20, %r16, 1; setp.lt.u32 %p3, %r13, 31;\n",
+    "    @%p3 cvt.u64.u32 %rd8, %r13; @%p3 shl.b64 %rd8, %rd8, 2; @%p3 add.u64 %rd8, %rd3, %rd8;\n",
+    "    @%p3 st.local.u32 [%rd8], %r20; @%p3 add.u32 %r13, %r13, 1;\n",
+    "PNEXT:\n",
+    "    add.u32 %r15, %r15, 1; bra PSLOT;\n",
+    "P_DONE:\n",
+    "    mul.wide.u32 %rd9, %r7, %r8; cvt.u64.u32 %rd10, %r3; add.u64 %rd9, %rd9, %rd10;\n",
+    "    shl.b64 %rd11, %rd9, 2; shl.b64 %rd12, %rd9, 3; shl.b64 %rd13, %rd9, 4;\n",
+    "    ld.param.u64 %rd14, [p_out_z];    add.u64 %rd14, %rd14, %rd11;\n",
+    "    ld.param.u64 %rd15, [p_gbuf];     add.u64 %rd15, %rd15, %rd12;\n",
+    "    ld.param.u64 %rd16, [p_curr_res]; add.u64 %rd16, %rd16, %rd13;\n",
+    "    ld.param.u64 %rd17, [p_prev_res]; add.u64 %rd17, %rd17, %rd13;\n",
+    "    ld.param.u64 %rd18, [p_lights];\n",
+    "    setp.lt.s32 %p6, %r11, 0; @%p6 bra MISS_RES;\n",
+    "    st.global.f32 [%rd14], %f27;\n",
+    "    // Hit position & analytic normal\n",
+    "    cvt.u64.s32 %rd19, %r11; shl.b64 %rd19, %rd19, 6; add.u64 %rd19, %rd2, %rd19;\n",
+    "    ld.global.nc.v4.f32 {%f40, %f41, %f42, %f43}, [%rd19];\n",
+    "    fma.rn.f32 %f45, %f16, %f27, %f23; fma.rn.f32 %f46, %f17, %f27, %f24; fma.rn.f32 %f47, %f18, %f27, %f25;\n",
+    "    sub.f32 %f48, %f45, %f40; sub.f32 %f49, %f46, %f41; sub.f32 %f50, %f47, %f42;\n",
+    "    max.f32 %f43, %f43, 0.001; div.rn.f32 %f51, %f44, %f43;\n",
+    "    mul.f32 %f48, %f48, %f51; mul.f32 %f49, %f49, %f51; mul.f32 %f50, %f50, %f51;\n",
+    "    // Save GBuffer (hit patch index in high byte flags + oct normal + depth)\n",
+    "    abs.f32 %f60, %f48; abs.f32 %f61, %f49; abs.f32 %f62, %f50;\n",
+    "    add.f32 %f60, %f60, %f61; add.f32 %f60, %f60, %f62; max.f32 %f60, %f60, 1e-6; div.rn.f32 %f60, %f44, %f60;\n",
+    "    mul.f32 %f61, %f48, %f60; mul.f32 %f62, %f49, %f60;\n",
+    "    setp.lt.f32 %p7, %f50, 0.0;\n",
+    "    abs.f32 %f52, %f62; sub.f32 %f52, %f44, %f52; setp.ge.f32 %p8, %f61, 0.0; neg.f32 %f53, %f52; selp.f32 %f52, %f52, %f53, %p8;\n",
+    "    abs.f32 %f54, %f61; sub.f32 %f54, %f44, %f54; setp.ge.f32 %p9, %f62, 0.0; neg.f32 %f55, %f54; selp.f32 %f54, %f54, %f55, %p9;\n",
+    "    selp.f32 %f61, %f52, %f61, %p7; selp.f32 %f62, %f54, %f62, %p7;\n",
+    "    mul.f32 %f61, %f61, 127.0; cvt.rni.s32.f32 %r30, %f61; and.b32 %r30, %r30, 255;\n",
+    "    mul.f32 %f62, %f62, 127.0; cvt.rni.s32.f32 %r31, %f62; and.b32 %r31, %r31, 255; shl.b32 %r31, %r31, 8;\n",
+    "    shl.b32 %r32, %r11, 16; and.b32 %r32, %r32, 0x00FF0000;\n",
+    "    or.b32 %r34, %r30, %r31; or.b32 %r34, %r34, %r32;\n",
+    "    mul.f32 %f63, %f27, %f27; add.f32 %f63, %f63, 1.0; sqrt.rn.f32 %f63, %f63; add.f32 %f63, %f63, %f27;\n",
+    "    lg2.approx.f32 %f63, %f63; mul.f32 %f63, %f63, 0f3DF6A8F6;\n",
+    "    max.f32 %f63, %f63, 0.0; min.f32 %f63, %f63, 1.0; mul.f32 %f63, %f63, 65535.0; cvt.rni.u32.f32 %r35, %f63;\n",
+    "    or.b32 %r35, %r35, 0x01000000;\n",
+    "    cvt.u64.u32 %rd20, %r34; cvt.u64.u32 %rd21, %r35; shl.b64 %rd21, %rd21, 32; or.b64 %rd20, %rd20, %rd21;\n",
+    "    st.global.u64 [%rd15], %rd20;\n",
+    "    // ReSTIR DI Initial RIS over restir_taps lights\n",
+    "    mov.u32 %r21, 0; mov.f32 %f56, 0.0; mov.f32 %f57, 0.0; mov.u32 %r22, 0;\n", // li, w_sum, target_p, m
+    "    // Pixel + frame hash seed\n",
+    "    mad.lo.u32 %r23, %r7, 1973, %r3; mad.lo.u32 %r23, %r37, 9277, %r23; xor.b32 %r23, %r23, 0x9E3779B9;\n",
+    "    mov.u32 %r24, 0;\n",
+    "    setp.eq.u32 %p6, %r36, 0; @%p6 bra RES_SAVE;\n",
+    "RIS_LOOP:\n",
+    "    setp.ge.u32 %p6, %r24, %r39; @%p6 bra RIS_DONE;\n",
+    "    mul.lo.u32 %r23, %r23, 1664525; add.u32 %r23, %r23, 1013904223;\n",
+    "    rem.u32 %r25, %r23, %r36;\n", // candidate light idx
+    "    cvt.u64.u32 %rd20, %r25; shl.b64 %rd20, %rd20, 5; add.u64 %rd20, %rd18, %rd20;\n",
+    "    ld.global.nc.v4.f32 {%f58, %f59, %f60, %f61}, [%rd20+0];\n",  // lpos
+    "    ld.global.nc.v4.f32 {%f62, %f63, %f64, %f65}, [%rd20+16];\n", // lrgb, lpow
+    "    sub.f32 %f58, %f58, %f45; sub.f32 %f59, %f59, %f46; sub.f32 %f60, %f60, %f47;\n",
+    "    mul.f32 %f66, %f58, %f58; fma.rn.f32 %f66, %f59, %f59, %f66; fma.rn.f32 %f66, %f60, %f60, %f66;\n",
+    "    sqrt.rn.f32 %f67, %f66; max.f32 %f67, %f67, 1e-4; div.rn.f32 %f67, %f44, %f67;\n",
+    "    mul.f32 %f58, %f58, %f67; mul.f32 %f59, %f59, %f67; mul.f32 %f60, %f60, %f67;\n",
+    "    mul.f32 %f52, %f58, %f48; fma.rn.f32 %f52, %f59, %f49, %f52; fma.rn.f32 %f52, %f60, %f50, %f52;\n",
+    "    max.f32 %f52, %f52, 0.0;\n",
+    "    add.f32 %f53, %f62, %f63; add.f32 %f53, %f53, %f64; mul.f32 %f53, %f53, %f65;\n",
+    "    add.f32 %f66, %f66, 0.35; div.rn.f32 %f53, %f53, %f66; mul.f32 %f53, %f53, %f52;\n", // target_p
+    "    cvt.rn.f32.u32 %f54, %r36; mul.f32 %f54, %f54, %f53;\n", // w = target_p * n_lights (uniform proposal)
+    "    add.f32 %f56, %f56, %f54; add.u32 %r22, %r22, 1;\n",
+    "    mul.lo.u32 %r23, %r23, 1664525; add.u32 %r23, %r23, 1013904223;\n",
+    "    and.b32 %r26, %r23, 65535; cvt.rn.f32.u32 %f55, %r26; mul.f32 %f55, %f55, 0f37800000;\n",
+    "    mul.f32 %f55, %f55, %f56; setp.lt.f32 %p7, %f55, %f54; setp.gt.f32 %p8, %f56, 0.0; and.pred %p7, %p7, %p8;\n",
+    "    @%p7 mov.u32 %r21, %r25; @%p7 mov.f32 %f57, %f53;\n",
+    "    add.u32 %r24, %r24, 1; bra RIS_LOOP;\n",
+    "RIS_DONE:\n",
+    "    // Wide-BVH4 First-Hit Shadow Visibility Ray for winning light %r21\n",
+    "    setp.le.f32 %p7, %f57, 1e-6; @%p7 bra TEMPORAL;\n",
+    "    cvt.u64.u32 %rd20, %r21; shl.b64 %rd20, %rd20, 5; add.u64 %rd20, %rd18, %rd20;\n",
+    "    ld.global.nc.v4.f32 {%f58, %f59, %f60, %f61}, [%rd20+0];\n",
+    "    fma.rn.f32 %f45, %f48, 0.02, %f45; fma.rn.f32 %f46, %f49, 0.02, %f46; fma.rn.f32 %f47, %f50, 0.02, %f47;\n",
+    "    sub.f32 %f58, %f58, %f45; sub.f32 %f59, %f59, %f46; sub.f32 %f60, %f60, %f47;\n",
+    "    mul.f32 %f66, %f58, %f58; fma.rn.f32 %f66, %f59, %f59, %f66; fma.rn.f32 %f66, %f60, %f60, %f66;\n",
+    "    sqrt.rn.f32 %f66, %f66; sub.f32 %f67, %f66, 0.06;\n", // tmax
+    "    max.f32 %f66, %f66, 1e-4; div.rn.f32 %f66, %f44, %f66;\n",
+    "    mul.f32 %f58, %f58, %f66; mul.f32 %f59, %f59, %f66; mul.f32 %f60, %f60, %f66;\n",
+    "    abs.f32 %f20, %f58; setp.lt.f32 %p2, %f20, 1e-6; selp.f32 %f20, 1e6, %f58, %p2; div.rn.f32 %f20, %f44, %f20;\n",
+    "    abs.f32 %f21, %f59; setp.lt.f32 %p2, %f21, 1e-6; selp.f32 %f21, 1e6, %f59, %p2; div.rn.f32 %f21, %f44, %f21;\n",
+    "    abs.f32 %f22, %f60; setp.lt.f32 %p2, %f22, 1e-6; selp.f32 %f22, 1e6, %f60, %p2; div.rn.f32 %f22, %f44, %f22;\n",
+    "    mov.u32 %r12, 0; st.local.u32 [%rd3], %r12; mov.u32 %r13, 1;\n",
+    "S_LOOP:\n",
+    "    setp.eq.u32 %p2, %r13, 0; @%p2 bra TEMPORAL;\n",
+    "    sub.u32 %r13, %r13, 1;\n",
+    "    cvt.u64.u32 %rd4, %r13; shl.b64 %rd4, %rd4, 2; add.u64 %rd4, %rd3, %rd4;\n",
+    "    ld.local.u32 %r14, [%rd4];\n",
+    "    cvt.u64.u32 %rd5, %r14; shl.b64 %rd5, %rd5, 7; add.u64 %rd5, %rd1, %rd5;\n",
+    "    mov.u32 %r15, 0;\n",
+    "SSLOT:\n",
+    "    setp.ge.u32 %p2, %r15, 4; @%p2 bra S_LOOP;\n",
+    "    cvt.u64.u32 %rd6, %r15; shl.b64 %rd6, %rd6, 2; add.u64 %rd7, %rd5, %rd6;\n",
+    "    ld.global.nc.s32 %r16, [%rd7+96]; setp.eq.s32 %p2, %r16, 0; @%p2 bra SNEXT;\n",
+    "    ld.global.nc.f32 %f28, [%rd7+0];  ld.global.nc.f32 %f29, [%rd7+48];\n",
+    "    ld.global.nc.f32 %f30, [%rd7+16]; ld.global.nc.f32 %f31, [%rd7+64];\n",
+    "    ld.global.nc.f32 %f32, [%rd7+32]; ld.global.nc.f32 %f33, [%rd7+80];\n",
+    "    sub.f32 %f34, %f28, %f45; mul.f32 %f34, %f34, %f20; sub.f32 %f35, %f29, %f45; mul.f32 %f35, %f35, %f20;\n",
+    "    min.f32 %f36, %f34, %f35; max.f32 %f37, %f34, %f35;\n",
+    "    sub.f32 %f34, %f30, %f46; mul.f32 %f34, %f34, %f21; sub.f32 %f35, %f31, %f46; mul.f32 %f35, %f35, %f21;\n",
+    "    min.f32 %f38, %f34, %f35; max.f32 %f39, %f34, %f35; max.f32 %f36, %f36, %f38; min.f32 %f37, %f37, %f39;\n",
+    "    sub.f32 %f34, %f32, %f47; mul.f32 %f34, %f34, %f22; sub.f32 %f35, %f33, %f47; mul.f32 %f35, %f35, %f22;\n",
+    "    min.f32 %f38, %f34, %f35; max.f32 %f39, %f34, %f35; max.f32 %f36, %f36, %f38; min.f32 %f37, %f37, %f39;\n",
+    "    max.f32 %f36, %f36, 0.0; setp.gt.f32 %p2, %f36, %f37; setp.ge.f32 %p3, %f36, %f67; or.pred %p2, %p2, %p3; @%p2 bra SNEXT;\n",
+    "    setp.gt.s32 %p4, %r16, 0; @%p4 bra SPUSH;\n",
+    "    neg.s32 %r17, %r16; sub.s32 %r17, %r17, 1; ld.global.nc.u32 %r18, [%rd7+112]; add.u32 %r19, %r17, %r18;\n",
+    "SLEAF:\n",
+    "    setp.ge.u32 %p2, %r17, %r19; @%p2 bra SNEXT;\n",
+    "    cvt.u64.u32 %rd8, %r17; shl.b64 %rd8, %rd8, 6; add.u64 %rd8, %rd2, %rd8;\n",
+    "    ld.global.nc.v4.f32 {%f40, %f41, %f42, %f43}, [%rd8];\n",
+    "    sub.f32 %f52, %f45, %f40; sub.f32 %f53, %f46, %f41; sub.f32 %f54, %f47, %f42;\n",
+    "    mul.f32 %f55, %f52, %f58; fma.rn.f32 %f55, %f53, %f59, %f55; fma.rn.f32 %f55, %f54, %f60, %f55;\n",
+    "    mul.f32 %f61, %f52, %f52; fma.rn.f32 %f61, %f53, %f53, %f61; fma.rn.f32 %f61, %f54, %f54, %f61;\n",
+    "    neg.f32 %f62, %f43; fma.rn.f32 %f61, %f43, %f62, %f61;\n",
+    "    mul.f32 %f63, %f55, %f55; sub.f32 %f63, %f63, %f61;\n",
+    "    setp.lt.f32 %p3, %f63, 0.0; @%p3 bra SLEAFN;\n",
+    "    sqrt.rn.f32 %f63, %f63; neg.f32 %f64, %f55; sub.f32 %f64, %f64, %f63;\n",
+    "    setp.gt.f32 %p4, %f64, 0.01; setp.lt.f32 %p5, %f64, %f67; and.pred %p4, %p4, %p5;\n",
+    "    @%p4 mov.f32 %f56, 0.0; @%p4 bra TEMPORAL;\n", // First-hit shadow early-out!
+    "SLEAFN:\n",
+    "    add.u32 %r17, %r17, 1; bra SLEAF;\n",
+    "SPUSH:\n",
+    "    sub.s32 %r20, %r16, 1; setp.lt.u32 %p3, %r13, 31;\n",
+    "    @%p3 cvt.u64.u32 %rd8, %r13; @%p3 shl.b64 %rd8, %rd8, 2; @%p3 add.u64 %rd8, %rd3, %rd8;\n",
+    "    @%p3 st.local.u32 [%rd8], %r20; @%p3 add.u32 %r13, %r13, 1;\n",
+    "SNEXT:\n",
+    "    add.u32 %r15, %r15, 1; bra SSLOT;\n",
+    "TEMPORAL:\n",
+    "    setp.eq.u32 %p6, %r38, 0; @%p6 bra RES_SAVE;\n",
+    "    ld.global.nc.u32 %r40, [%rd17+0];\n",
+    "    ld.global.nc.f32 %f52, [%rd17+4];\n",
+    "    ld.global.nc.f32 %f53, [%rd17+8];\n",
+    "    ld.global.nc.u32 %r41, [%rd17+12];\n",
+    "    setp.eq.u32 %p7, %r41, 0; setp.le.f32 %p8, %f53, 1e-6; or.pred %p7, %p7, %p8; @%p7 bra RES_SAVE;\n",
+    "    min.u32 %r41, %r41, 20;\n",
+    "    cvt.rn.f32.u32 %f54, %r41;\n",
+    "    div.rn.f32 %f55, %f52, %f53; mul.f32 %f55, %f55, %f53;\n", // preserved effective weight * m_clamped / m_orig
+    "    add.f32 %f56, %f56, %f52; add.u32 %r22, %r22, %r41;\n",
+    "    mul.lo.u32 %r23, %r23, 1664525; add.u32 %r23, %r23, 1013904223;\n",
+    "    and.b32 %r26, %r23, 65535; cvt.rn.f32.u32 %f60, %r26; mul.f32 %f60, %f60, 0f37800000;\n",
+    "    mul.f32 %f60, %f60, %f56; setp.lt.f32 %p7, %f60, %f52; setp.gt.f32 %p8, %f56, 0.0; and.pred %p7, %p7, %p8;\n",
+    "    @%p7 mov.u32 %r21, %r40; @%p7 mov.f32 %f57, %f53;\n",
+    "RES_SAVE:\n",
+    "    st.global.u32 [%rd16+0], %r21; st.global.f32 [%rd16+4], %f56; st.global.f32 [%rd16+8], %f57; st.global.u32 [%rd16+12], %r22;\n",
+    "    bra DONE;\n",
+    "MISS_RES:\n",
+    "    mov.f32 %f63, 120.0; st.global.f32 [%rd14], %f63;\n",
+    "    mov.u64 %rd20, 0; st.global.u64 [%rd15], %rd20;\n",
+    "    st.global.u32 [%rd16+0], 0; st.global.f32 [%rd16+4], 0.0; st.global.f32 [%rd16+8], 0.0; st.global.u32 [%rd16+12], 0;\n",
+    "DONE:\n",
+    "    ret;\n",
+    "}\n\n",
+    // =========================================================================
+    // Kernel 3: Unbiased Pairwise MIS Spatial Reuse + Final Shade
+    // =========================================================================
+    ".visible .entry hf_tspline_restir_spatial_shade_kernel(\n",
+    "    .param .u64 p_in_res,\n",
+    "    .param .u64 p_out_res,\n",
+    "    .param .u64 p_gbuf,\n",
+    "    .param .u64 p_z,\n",
+    "    .param .u64 p_patches,\n",
+    "    .param .u64 p_lights,\n",
+    "    .param .u64 p_out_rgba,\n",
+    "    .param .u64 p_uniforms\n",
+    ")\n{\n",
+    "    .reg .pred %p<12>;\n",
+    "    .reg .u32 %r<36>;\n",
+    "    .reg .u64 %rd<18>;\n",
+    "    .reg .f32 %f<52>;\n",
+    "    mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mad.lo.u32 %r3, %r0, %r1, %r2;\n",
+    "    mov.u32 %r4, %ctaid.y; mov.u32 %r5, %ntid.y; mov.u32 %r6, %tid.y; mad.lo.u32 %r7, %r4, %r5, %r6;\n",
+    "    ld.param.u64 %rd0, [p_uniforms];\n",
+    "    ld.global.nc.u32 %r8, [%rd0+0]; ld.global.nc.u32 %r9, [%rd0+4];\n",
+    "    setp.ge.u32 %p0, %r3, %r8; setp.ge.u32 %p1, %r7, %r9; or.pred %p0, %p0, %p1;\n",
+    "    @%p0 bra DONE;\n",
+    "    ld.global.nc.u32 %r10, [%rd0+16];\n", // n_lights
+    "    ld.global.nc.u32 %r11, [%rd0+20];\n", // frame_idx
+    "    mul.wide.u32 %rd1, %r7, %r8; cvt.u64.u32 %rd2, %r3; add.u64 %rd1, %rd1, %rd2;\n",
+    "    shl.b64 %rd3, %rd1, 2; shl.b64 %rd4, %rd1, 3; shl.b64 %rd5, %rd1, 4;\n",
+    "    ld.param.u64 %rd6, [p_in_res]; ld.param.u64 %rd7, [p_out_res];\n",
+    "    ld.param.u64 %rd8, [p_gbuf];   ld.param.u64 %rd9, [p_z];\n",
+    "    ld.param.u64 %rd10, [p_patches]; ld.param.u64 %rd11, [p_lights];\n",
+    "    ld.param.u64 %rd12, [p_out_rgba];\n",
+    "    add.u64 %rd13, %rd9, %rd3; ld.global.nc.f32 %f0, [%rd13];\n", // z_c
+    "    add.u64 %rd14, %rd8, %rd4; ld.global.nc.u64 %rd15, [%rd14];\n", // gbuf_c
+    "    add.u64 %rd16, %rd6, %rd5;\n",
+    "    ld.global.nc.u32 %r12, [%rd16+0];\n",  // li
+    "    ld.global.nc.f32 %f1, [%rd16+4];\n",   // w_sum
+    "    ld.global.nc.f32 %f2, [%rd16+8];\n",   // target_p
+    "    ld.global.nc.u32 %r13, [%rd16+12];\n", // m
+    "    setp.eq.u64 %p2, %rd15, 0; @%p2 bra SKY_SHADE;\n",
+    "    // Spatial neighbor offsets: (-3,0), (+3,0), (0,-3), (0,+3)\n",
+    "    mad.lo.u32 %r14, %r7, 2651, %r3; mad.lo.u32 %r14, %r11, 7919, %r14;\n",
+    "    mov.u32 %r15, 0;\n",
+    "SP_LOOP:\n",
+    "    setp.ge.u32 %p2, %r15, 4; @%p2 bra SP_DONE;\n",
+    "    setp.eq.u32 %p3, %r15, 0; selp.s32 %r16, -3, 0, %p3;\n",
+    "    setp.eq.u32 %p3, %r15, 1; selp.s32 %r17, 3, 0, %p3; add.s32 %r16, %r16, %r17;\n",
+    "    setp.eq.u32 %p3, %r15, 2; selp.s32 %r18, -3, 0, %p3;\n",
+    "    setp.eq.u32 %p3, %r15, 3; selp.s32 %r17, 3, 0, %p3; add.s32 %r18, %r18, %r17;\n",
+    "    add.s32 %r19, %r3, %r16; max.s32 %r19, %r19, 0; sub.s32 %r20, %r8, 1; min.s32 %r19, %r19, %r20;\n",
+    "    add.s32 %r21, %r7, %r18; max.s32 %r21, %r21, 0; sub.s32 %r20, %r9, 1; min.s32 %r21, %r21, %r20;\n",
+    "    mad.lo.u32 %r22, %r21, %r8, %r19; cvt.u64.u32 %rd17, %r22;\n",
+    "    shl.b64 %rd13, %rd17, 2; add.u64 %rd13, %rd9, %rd13; ld.global.nc.f32 %f3, [%rd13];\n", // z_n
+    "    sub.f32 %f4, %f3, %f0; abs.f32 %f4, %f4; max.f32 %f5, %f0, 0.05; div.rn.f32 %f4, %f4, %f5;\n",
+    "    setp.gt.f32 %p4, %f4, 0.12; @%p4 bra SP_NEXT;\n",
+    "    shl.b64 %rd14, %rd17, 4; add.u64 %rd14, %rd6, %rd14;\n",
+    "    ld.global.nc.u32 %r23, [%rd14+0];\n",
+    "    ld.global.nc.f32 %f6, [%rd14+4];\n",
+    "    ld.global.nc.f32 %f7, [%rd14+8];\n",
+    "    ld.global.nc.u32 %r24, [%rd14+12];\n",
+    "    setp.eq.u32 %p4, %r24, 0; setp.le.f32 %p5, %f7, 1e-6; or.pred %p4, %p4, %p5; @%p4 bra SP_NEXT;\n",
+    "    // Pairwise MIS factor clamping neighbor m <= 12\n",
+    "    min.u32 %r24, %r24, 12;\n",
+    "    add.u32 %r25, %r13, %r24; cvt.rn.f32.u32 %f8, %r25; cvt.rn.f32.u32 %f9, %r24; div.rn.f32 %f10, %f9, %f8;\n",
+    "    mul.f32 %f11, %f6, %f10;\n",
+    "    add.f32 %f1, %f1, %f11; add.u32 %r13, %r13, %r24;\n",
+    "    mul.lo.u32 %r14, %r14, 1664525; add.u32 %r14, %r14, 1013904223;\n",
+    "    and.b32 %r26, %r14, 65535; cvt.rn.f32.u32 %f12, %r26; mul.f32 %f12, %f12, 0f37800000;\n",
+    "    mul.f32 %f12, %f12, %f1; setp.lt.f32 %p6, %f12, %f11; setp.gt.f32 %p7, %f1, 0.0; and.pred %p6, %p6, %p7;\n",
+    "    @%p6 mov.u32 %r12, %r23; @%p6 mov.f32 %f2, %f7;\n",
+    "SP_NEXT:\n",
+    "    add.u32 %r15, %r15, 1; bra SP_LOOP;\n",
+    "SP_DONE:\n",
+    "    add.u64 %rd16, %rd7, %rd5;\n",
+    "    st.global.u32 [%rd16+0], %r12; st.global.f32 [%rd16+4], %f1; st.global.f32 [%rd16+8], %f2; st.global.u32 [%rd16+12], %r13;\n",
+    "    // Compute final unbiased weight W = w_sum / max(target_p * m, 1e-6)\n",
+    "    cvt.rn.f32.u32 %f13, %r13; mul.f32 %f13, %f13, %f2; max.f32 %f13, %f13, 1e-6;\n",
+    "    setp.gt.f32 %p6, %f2, 1e-6; setp.gt.u32 %p7, %r13, 0; and.pred %p6, %p6, %p7;\n",
+    "    div.rn.f32 %f14, %f1, %f13; selp.f32 %f14, %f14, 0.0, %p6;\n",
+    "    // Decode patch albedo & light RGB\n",
+    "    shr.b64 %rd17, %rd15, 16; and.b64 %rd17, %rd17, 255;\n",
+    "    shl.b64 %rd17, %rd17, 6; add.u64 %rd17, %rd10, %rd17;\n",
+    "    ld.global.nc.u32 %r27, [%rd17+48];\n",
+    "    shr.u32 %r28, %r27, 27; add.u32 %r28, %r28, 103; shl.b32 %r28, %r28, 23; mov.b32 %f15, %r28;\n",
+    "    and.b32 %r29, %r27, 511; cvt.rn.f32.u32 %f16, %r29; mul.f32 %f16, %f16, %f15;\n",
+    "    shr.u32 %r29, %r27, 9; and.b32 %r29, %r29, 511; cvt.rn.f32.u32 %f17, %r29; mul.f32 %f17, %f17, %f15;\n",
+    "    shr.u32 %r29, %r27, 18; and.b32 %r29, %r29, 511; cvt.rn.f32.u32 %f18, %r29; mul.f32 %f18, %f18, %f15;\n",
+    "    setp.lt.u32 %p8, %r12, %r10;\n",
+    "    selp.u32 %r30, %r12, 0, %p8;\n",
+    "    cvt.u64.u32 %rd17, %r30; shl.b64 %rd17, %rd17, 5; add.u64 %rd17, %rd11, %rd17;\n",
+    "    ld.global.nc.v4.f32 {%f19, %f20, %f21, %f22}, [%rd17+16];\n",
+    "    mul.f32 %f14, %f14, %f2; mul.f32 %f14, %f14, 0.35; min.f32 %f14, %f14, 2.5;\n",
+    "    fma.rn.f32 %f19, %f19, %f14, 0.22; fma.rn.f32 %f20, %f20, %f14, 0.22; fma.rn.f32 %f21, %f21, %f14, 0.22;\n",
+    "    mul.f32 %f16, %f16, %f19; mul.f32 %f17, %f17, %f20; mul.f32 %f18, %f18, %f21;\n",
+    "    // Reinhard soft highlight shoulder -> RGBA8\n",
+    "    add.f32 %f23, %f16, 1.0; div.rn.f32 %f16, %f16, %f23; mul.f32 %f16, %f16, 255.0; cvt.rni.u32.f32 %r31, %f16;\n",
+    "    add.f32 %f24, %f17, 1.0; div.rn.f32 %f17, %f17, %f24; mul.f32 %f17, %f17, 255.0; cvt.rni.u32.f32 %r32, %f17;\n",
+    "    add.f32 %f25, %f18, 1.0; div.rn.f32 %f18, %f18, %f25; mul.f32 %f18, %f18, 255.0; cvt.rni.u32.f32 %r33, %f18;\n",
+    "    shl.b32 %r32, %r32, 8; shl.b32 %r33, %r33, 16;\n",
+    "    or.b32 %r34, %r31, %r32; or.b32 %r34, %r34, %r33; or.b32 %r34, %r34, 0xFF000000;\n",
+    "    add.u64 %rd13, %rd12, %rd3; st.global.u32 [%rd13], %r34;\n",
+    "    bra DONE;\n",
+    "SKY_SHADE:\n",
+    "    add.u64 %rd16, %rd7, %rd5;\n",
+    "    st.global.u32 [%rd16+0], 0; st.global.f32 [%rd16+4], 0.0; st.global.f32 [%rd16+8], 0.0; st.global.u32 [%rd16+12], 0;\n",
+    "    add.u64 %rd13, %rd12, %rd3; st.global.u32 [%rd13], 0xFF1A221E;\n",
+    "DONE:\n",
+    "    ret;\n",
+    "}\n\0"
+);
+
+/// Exact CPU reference for `hf_tspline_bvh4_trace_kernel` (uses `round_ties_even` matching PTX `cvt.rni`).
+pub fn trace_bvh4_compact64_cpu_ref(
+    bvh: &WideBvh4,
+    w: usize,
+    h: usize,
+    cam: &CameraFrame,
+    sun_dir: [f32; 3],
+) -> (Vec<u32>, Vec<f32>) {
+    let n = w * h;
+    let mut out_rgba = vec![0xFF1A_221Eu32; n];
+    let mut out_z = vec![120.0_f32; n];
+    let sx = cam.aspect * cam.tan_half_fov;
+    let sy = cam.tan_half_fov;
+    let rx_v = [cam.right[0] * sx, cam.right[1] * sx, cam.right[2] * sx];
+    let uy_v = [cam.up[0] * sy, cam.up[1] * sy, cam.up[2] * sy];
+    let sun = norm3(sun_dir);
+    let mut stk = [0u32; 32];
+
+    for py in 0..h {
+        let ny = 1.0 - (((py as f32) + 0.5) / (h as f32)) * 2.0;
+        for px in 0..w {
+            let nx = (((px as f32) + 0.5) / (w as f32)) * 2.0 - 1.0;
+            let rd = norm3([
+                cam.fwd[0] + rx_v[0] * nx + uy_v[0] * ny,
+                cam.fwd[1] + rx_v[1] * nx + uy_v[1] * ny,
+                cam.fwd[2] + rx_v[2] * nx + uy_v[2] * ny,
+            ]);
+            let inv_rd = [
+                1.0 / if rd[0].abs() < 1e-6 { 1.0e6 } else { rd[0] },
+                1.0 / if rd[1].abs() < 1e-6 { 1.0e6 } else { rd[1] },
+                1.0 / if rd[2].abs() < 1e-6 { 1.0e6 } else { rd[2] },
+            ];
+            let mut best_t = 120.0_f32;
+            let mut best_i: i32 = -1;
+            if !bvh.nodes.is_empty() {
+                stk[0] = 0;
+                let mut sp = 1usize;
+                while sp > 0 {
+                    sp -= 1;
+                    let nd = &bvh.nodes[stk[sp] as usize];
+                    for s in 0..4usize {
+                        let meta = nd.child_meta[s];
+                        if meta == 0 {
+                            continue;
+                        }
+                        let tx0 = (nd.min_x[s] - cam.eye[0]) * inv_rd[0];
+                        let tx1 = (nd.max_x[s] - cam.eye[0]) * inv_rd[0];
+                        let ty0 = (nd.min_y[s] - cam.eye[1]) * inv_rd[1];
+                        let ty1 = (nd.max_y[s] - cam.eye[1]) * inv_rd[1];
+                        let tz0 = (nd.min_z[s] - cam.eye[2]) * inv_rd[2];
+                        let tz1 = (nd.max_z[s] - cam.eye[2]) * inv_rd[2];
+                        let tmin = tx0.min(tx1).max(ty0.min(ty1)).max(tz0.min(tz1)).max(0.0);
+                        let tmax = tx0.max(tx1).min(ty0.max(ty1)).min(tz0.max(tz1));
+                        if tmin > tmax || tmin >= best_t {
+                            continue;
+                        }
+                        if meta > 0 {
+                            if sp < 31 {
+                                stk[sp] = (meta - 1) as u32;
+                                sp += 1;
+                            }
+                        } else {
+                            let first = (-meta - 1) as usize;
+                            let cnt = nd.leaf_count[s] as usize;
+                            for pi in first..(first + cnt) {
+                                let p = &bvh.ordered_patches[pi];
+                                let ocx = cam.eye[0] - p.bound_c[0];
+                                let ocy = cam.eye[1] - p.bound_c[1];
+                                let ocz = cam.eye[2] - p.bound_c[2];
+                                let b = ocx * rd[0] + ocy * rd[1] + ocz * rd[2];
+                                let cq = ocx * ocx + ocy * ocy + ocz * ocz - p.bound_r * p.bound_r;
+                                let disc = b * b - cq;
+                                if disc >= 0.0 {
+                                    let t = -b - disc.sqrt();
+                                    if t > 0.05 && t < best_t {
+                                        best_t = t;
+                                        best_i = pi as i32;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let pidx = py * w + px;
+            if best_i >= 0 {
+                let p = &bvh.ordered_patches[best_i as usize];
+                let inv_r = 1.0 / p.bound_r.max(0.001);
+                let nrm = [
+                    (cam.eye[0] + rd[0] * best_t - p.bound_c[0]) * inv_r,
+                    (cam.eye[1] + rd[1] * best_t - p.bound_c[1]) * inv_r,
+                    (cam.eye[2] + rd[2] * best_t - p.bound_c[2]) * inv_r,
+                ];
+                let ndl = (nrm[0] * sun[0] + nrm[1] * sun[1] + nrm[2] * sun[2]).max(0.0);
+                let lit = ndl * 0.78 + 0.22;
+                let rgb = decode_rgb9e5(p.color_a_rgb9e5);
+                let r8 = ((rgb[0] * lit).min(1.0) * 255.0).round_ties_even() as u32;
+                let g8 = ((rgb[1] * lit).min(1.0) * 255.0).round_ties_even() as u32;
+                let b8 = ((rgb[2] * lit).min(1.0) * 255.0).round_ties_even() as u32;
+                out_rgba[pidx] = r8 | (g8 << 8) | (b8 << 16) | 0xFF00_0000;
+                out_z[pidx] = best_t;
+            }
+        }
+    }
+    (out_rgba, out_z)
+}
+
+/// Persistent Wide-BVH4 + ReSTIR DI CUDA Graph runtime (`Zero` per-frame alloc/JIT overhead).
+pub struct PersistentCompact64RtPipeline {
+    rt: CudaMiniRuntime,
+    module: usize,
+    fn_bvh4_trace: usize,
+    fn_restir_init: usize,
+    fn_restir_spatial: usize,
+    stream: usize,
+    w: usize,
+    h: usize,
+    n_nodes: usize,
+    n_patches: usize,
+    n_lights: usize,
+    d_nodes: u64,
+    d_patches: u64,
+    d_lights: u64,
+    d_res: [u64; 2],
+    d_gbuf: u64,
+    d_z: u64,
+    d_rgba: u64,
+    d_uniforms: u64,
+    trace_graph: usize,
+    trace_graph_exec: usize,
+    restir_graphs: [usize; 2],
+    restir_graph_exec: [usize; 2],
+    ping: usize,
+    pub graph_used: bool,
+}
+
+impl PersistentCompact64RtPipeline {
+    pub fn try_init(bvh: &WideBvh4, lights: &[RtPointLight32], w: usize, h: usize) -> Option<Self> {
+        Self::try_init_compact64_rt(bvh, lights, w, h)
+    }
+
+    fn try_init_compact64_rt(
+        bvh: &WideBvh4,
+        lights: &[RtPointLight32],
+        w: usize,
+        h: usize,
+    ) -> Option<Self> {
+        let rt = CudaMiniRuntime::new().ok()?;
+        let module = rt.load_ptx_module(HF_TRACE_BVH4_RESTIR_PTX.as_bytes()).ok()?;
+        let fn_bvh4_trace = match rt.get_fn(module, b"hf_tspline_bvh4_trace_kernel\0") {
+            Ok(f) => f,
+            Err(_) => {
+                rt.unload_module(module);
+                return None;
+            }
+        };
+        let fn_restir_init = match rt.get_fn(module, b"hf_tspline_bvh4_restir_init_kernel\0") {
+            Ok(f) => f,
+            Err(_) => {
+                rt.unload_module(module);
+                return None;
+            }
+        };
+        let fn_restir_spatial = match rt.get_fn(module, b"hf_tspline_restir_spatial_shade_kernel\0") {
+            Ok(f) => f,
+            Err(_) => {
+                rt.unload_module(module);
+                return None;
+            }
+        };
+        let stream = rt.create_stream().unwrap_or(0);
+        let n_pix = w.max(1) * h.max(1);
+        let d_nodes = rt.alloc_u64(bvh.nodes.len().max(1) * std::mem::size_of::<WideBvh4Node>()).ok()?;
+        let d_patches = rt.alloc_u64(bvh.ordered_patches.len().max(1) * 64).ok()?;
+        let d_lights = rt.alloc_u64(lights.len().max(1) * 32).ok()?;
+        let d_r0 = rt.alloc_u64(n_pix * 16).ok()?;
+        let d_r1 = rt.alloc_u64(n_pix * 16).ok()?;
+        let d_gbuf = rt.alloc_u64(n_pix * 8).ok()?;
+        let d_z = rt.alloc_u64(n_pix * 4).ok()?;
+        let d_rgba = rt.alloc_u64(n_pix * 4).ok()?;
+        let d_uniforms = rt.alloc_u64(std::mem::size_of::<Compact64RtUniforms>()).ok()?;
+
+        let _ = rt.htod_slice(d_nodes, &bvh.nodes);
+        let _ = rt.htod_slice(d_patches, &bvh.ordered_patches);
+        if !lights.is_empty() {
+            let _ = rt.htod_slice(d_lights, lights);
+        }
+
+        let mut pipe = Self {
+            rt,
+            module,
+            fn_bvh4_trace,
+            fn_restir_init,
+            fn_restir_spatial,
+            stream,
+            w,
+            h,
+            n_nodes: bvh.nodes.len(),
+            n_patches: bvh.ordered_patches.len(),
+            n_lights: lights.len(),
+            d_nodes,
+            d_patches,
+            d_lights,
+            d_res: [d_r0, d_r1],
+            d_gbuf,
+            d_z,
+            d_rgba,
+            d_uniforms,
+            trace_graph: 0,
+            trace_graph_exec: 0,
+            restir_graphs: [0, 0],
+            restir_graph_exec: [0, 0],
+            ping: 0,
+            graph_used: false,
+        };
+        pipe.capture_rt_graphs();
+        Some(pipe)
+    }
+
+    fn capture_rt_graphs(&mut self) {
+        if self.stream == 0 || !self.rt.supports_cuda_graphs() {
+            return;
+        }
+        let grid = [(self.w as u32).div_ceil(16), (self.h as u32).div_ceil(16), 1];
+        let block = [16, 16, 1];
+        let mut ok_trace = false;
+        {
+            let (mut p_n, mut p_p, mut p_c, mut p_z, mut p_g, mut p_u) = (
+                self.d_nodes, self.d_patches, self.d_rgba, self.d_z, self.d_gbuf, self.d_uniforms,
+            );
+            let mut prm: [*mut c_void; 6] = [
+                &mut p_n as *mut _ as *mut c_void,
+                &mut p_p as *mut _ as *mut c_void,
+                &mut p_c as *mut _ as *mut c_void,
+                &mut p_z as *mut _ as *mut c_void,
+                &mut p_g as *mut _ as *mut c_void,
+                &mut p_u as *mut _ as *mut c_void,
+            ];
+            let cap = self.rt.capture_graph_pair(self.stream, || {
+                // SAFETY: Persistent device buffers match PTX parameter layout.
+                unsafe {
+                    self.rt.launch_kernel_on_stream(self.fn_bvh4_trace, grid, block, 0, self.stream, &mut prm)
+                }
+            });
+            if let Ok((g, ex)) = cap {
+                self.trace_graph = g;
+                self.trace_graph_exec = ex;
+                ok_trace = true;
+            }
+        }
+        let mut ok_restir = true;
+        for slot in 0..2usize {
+            let (mut p_n, mut p_p, mut p_l) = (self.d_nodes, self.d_patches, self.d_lights);
+            let (mut p_prev, mut p_curr) = (self.d_res[slot], self.d_res[slot ^ 1]);
+            let (mut p_g, mut p_z, mut p_c, mut p_u) = (self.d_gbuf, self.d_z, self.d_rgba, self.d_uniforms);
+            let mut prm1: [*mut c_void; 8] = [
+                &mut p_n as *mut _ as *mut c_void,
+                &mut p_p as *mut _ as *mut c_void,
+                &mut p_l as *mut _ as *mut c_void,
+                &mut p_prev as *mut _ as *mut c_void,
+                &mut p_curr as *mut _ as *mut c_void,
+                &mut p_g as *mut _ as *mut c_void,
+                &mut p_z as *mut _ as *mut c_void,
+                &mut p_u as *mut _ as *mut c_void,
+            ];
+            let mut prm2: [*mut c_void; 8] = [
+                &mut p_curr as *mut _ as *mut c_void,
+                &mut p_prev as *mut _ as *mut c_void,
+                &mut p_g as *mut _ as *mut c_void,
+                &mut p_z as *mut _ as *mut c_void,
+                &mut p_p as *mut _ as *mut c_void,
+                &mut p_l as *mut _ as *mut c_void,
+                &mut p_c as *mut _ as *mut c_void,
+                &mut p_u as *mut _ as *mut c_void,
+            ];
+            let cap = self.rt.capture_graph_pair(self.stream, || {
+                // SAFETY: Ping-pong reservoir buffers are sized for `w*h` 16-byte entries.
+                unsafe {
+                    self.rt.launch_kernel_on_stream(self.fn_restir_init, grid, block, 0, self.stream, &mut prm1)?;
+                    self.rt.launch_kernel_on_stream(self.fn_restir_spatial, grid, block, 0, self.stream, &mut prm2)
+                }
+            });
+            if let Ok((g, ex)) = cap {
+                self.restir_graphs[slot] = g;
+                self.restir_graph_exec[slot] = ex;
+            } else {
+                ok_restir = false;
+                break;
+            }
+        }
+        self.graph_used = ok_trace && ok_restir;
+    }
+
+    fn make_uniforms(&self, cam: &CameraFrame, sun_dir: [f32; 3], frame_idx: u32, has_prev: bool, restir_taps: u32) -> Compact64RtUniforms {
+        let sx = cam.aspect * cam.tan_half_fov;
+        let sy = cam.tan_half_fov;
+        let sun = norm3(sun_dir);
+        Compact64RtUniforms {
+            w: self.w as u32,
+            h: self.h as u32,
+            n_nodes: self.n_nodes as u32,
+            n_patches: self.n_patches as u32,
+            n_lights: self.n_lights as u32,
+            frame_idx,
+            has_prev: u32::from(has_prev),
+            restir_taps,
+            eye: [cam.eye[0], cam.eye[1], cam.eye[2], 1.0],
+            fwd: [cam.fwd[0], cam.fwd[1], cam.fwd[2], 0.0],
+            right_s: [cam.right[0] * sx, cam.right[1] * sx, cam.right[2] * sx, 0.0],
+            up_s: [cam.up[0] * sy, cam.up[1] * sy, cam.up[2] * sy, 0.0],
+            sun_dir: [sun[0], sun[1], sun[2], 0.0],
+        }
+    }
+
+    pub fn trace_bvh4_gpu(
+        &mut self,
+        cam: &CameraFrame,
+        sun_dir: [f32; 3],
+        out_rgba: &mut [u32],
+        out_z: &mut [f32],
+        iters: u32,
+    ) -> Result<f32, String> {
+        let u = self.make_uniforms(cam, sun_dir, 0, false, 1);
+        self.rt.htod_slice(self.d_uniforms, std::slice::from_ref(&u))?;
+        let n_it = iters.max(1);
+        let t0 = Instant::now();
+        for _ in 0..n_it {
+            if self.trace_graph_exec != 0 {
+                self.rt.launch_graph(self.trace_graph_exec, self.stream)?;
+            } else {
+                let grid = [(self.w as u32).div_ceil(16), (self.h as u32).div_ceil(16), 1];
+                let (mut p_n, mut p_p, mut p_c, mut p_z, mut p_g, mut p_u) = (
+                    self.d_nodes, self.d_patches, self.d_rgba, self.d_z, self.d_gbuf, self.d_uniforms,
+                );
+                let mut prm: [*mut c_void; 6] = [
+                    &mut p_n as *mut _ as *mut c_void,
+                    &mut p_p as *mut _ as *mut c_void,
+                    &mut p_c as *mut _ as *mut c_void,
+                    &mut p_z as *mut _ as *mut c_void,
+                    &mut p_g as *mut _ as *mut c_void,
+                    &mut p_u as *mut _ as *mut c_void,
+                ];
+                // SAFETY: Persistent device buffers match PTX signature.
+                unsafe {
+                    self.rt.launch_kernel_on_stream(self.fn_bvh4_trace, grid, [16, 16, 1], 0, self.stream, &mut prm)?;
+                }
+            }
+        }
+        if self.stream != 0 {
+            self.rt.await_cuda_stream(self.stream)?;
+        } else {
+            self.rt.sync()?;
+        }
+        let ms = (t0.elapsed().as_secs_f32() * 1000.0) / (n_it as f32);
+        let n_pix = self.w * self.h;
+        if out_rgba.len() >= n_pix {
+            self.rt.dtoh_slice(&mut out_rgba[..n_pix], self.d_rgba)?;
+        }
+        if out_z.len() >= n_pix {
+            self.rt.dtoh_slice(&mut out_z[..n_pix], self.d_z)?;
+        }
+        Ok(ms)
+    }
+
+    pub fn render_restir_frame_gpu(
+        &mut self,
+        cam: &CameraFrame,
+        frame_idx: u32,
+        has_prev: bool,
+        restir_taps: u32,
+        out_rgba: &mut [u32],
+    ) -> Result<f32, String> {
+        let u = self.make_uniforms(cam, [0.45, 0.75, 0.48], frame_idx, has_prev, restir_taps);
+        self.rt.htod_slice(self.d_uniforms, std::slice::from_ref(&u))?;
+        let slot = self.ping;
+        let t0 = Instant::now();
+        if self.restir_graph_exec[slot] != 0 {
+            self.rt.launch_graph(self.restir_graph_exec[slot], self.stream)?;
+        } else {
+            let grid = [(self.w as u32).div_ceil(16), (self.h as u32).div_ceil(16), 1];
+            let (mut p_n, mut p_p, mut p_l) = (self.d_nodes, self.d_patches, self.d_lights);
+            let (mut p_prev, mut p_curr) = (self.d_res[slot], self.d_res[slot ^ 1]);
+            let (mut p_g, mut p_z, mut p_c, mut p_u) = (self.d_gbuf, self.d_z, self.d_rgba, self.d_uniforms);
+            let mut prm1: [*mut c_void; 8] = [
+                &mut p_n as *mut _ as *mut c_void,
+                &mut p_p as *mut _ as *mut c_void,
+                &mut p_l as *mut _ as *mut c_void,
+                &mut p_prev as *mut _ as *mut c_void,
+                &mut p_curr as *mut _ as *mut c_void,
+                &mut p_g as *mut _ as *mut c_void,
+                &mut p_z as *mut _ as *mut c_void,
+                &mut p_u as *mut _ as *mut c_void,
+            ];
+            let mut prm2: [*mut c_void; 8] = [
+                &mut p_curr as *mut _ as *mut c_void,
+                &mut p_prev as *mut _ as *mut c_void,
+                &mut p_g as *mut _ as *mut c_void,
+                &mut p_z as *mut _ as *mut c_void,
+                &mut p_p as *mut _ as *mut c_void,
+                &mut p_l as *mut _ as *mut c_void,
+                &mut p_c as *mut _ as *mut c_void,
+                &mut p_u as *mut _ as *mut c_void,
+            ];
+            // SAFETY: Persistent device buffers match PTX signature.
+            unsafe {
+                self.rt.launch_kernel_on_stream(self.fn_restir_init, grid, [16, 16, 1], 0, self.stream, &mut prm1)?;
+                self.rt.launch_kernel_on_stream(self.fn_restir_spatial, grid, [16, 16, 1], 0, self.stream, &mut prm2)?;
+            }
+        }
+        if self.stream != 0 {
+            self.rt.await_cuda_stream(self.stream)?;
+        } else {
+            self.rt.sync()?;
+        }
+        let ms = t0.elapsed().as_secs_f32() * 1000.0;
+        let n_pix = self.w * self.h;
+        if out_rgba.len() >= n_pix {
+            self.rt.dtoh_slice(&mut out_rgba[..n_pix], self.d_rgba)?;
+        }
+        self.ping ^= 1;
+        Ok(ms)
+    }
+}
+
+impl Drop for PersistentCompact64RtPipeline {
+    fn drop(&mut self) {
+        if self.trace_graph_exec != 0 {
+            self.rt.destroy_graph_exec(self.trace_graph_exec);
+        }
+        if self.trace_graph != 0 {
+            self.rt.destroy_graph(self.trace_graph);
+        }
+        for i in 0..2 {
+            if self.restir_graph_exec[i] != 0 {
+                self.rt.destroy_graph_exec(self.restir_graph_exec[i]);
+            }
+            if self.restir_graphs[i] != 0 {
+                self.rt.destroy_graph(self.restir_graphs[i]);
+            }
+        }
+        if self.stream != 0 {
+            self.rt.destroy_stream(self.stream);
+        }
+        self.rt.free(self.d_nodes);
+        self.rt.free(self.d_patches);
+        self.rt.free(self.d_lights);
+        self.rt.free(self.d_res[0]);
+        self.rt.free(self.d_res[1]);
+        self.rt.free(self.d_gbuf);
+        self.rt.free(self.d_z);
+        self.rt.free(self.d_rgba);
+        self.rt.free(self.d_uniforms);
+        self.rt.unload_module(self.module);
+    }
+}
+
+fn measure_rgba_neighbor_variance(rgba: &[u32], w: usize, h: usize) -> f64 {
+    let mut sum = 0.0_f64;
+    let mut cnt = 0usize;
+    for y in 1..h.saturating_sub(1) {
+        for x in 1..w.saturating_sub(1) {
+            let c = rgba[y * w + x];
+            if c == 0xFF1A_221E {
+                continue;
+            }
+            let r = rgba[y * w + x + 1];
+            if r == 0xFF1A_221E {
+                continue;
+            }
+            let lc = ((c & 255) as f64) * 0.299 + (((c >> 8) & 255) as f64) * 0.587 + (((c >> 16) & 255) as f64) * 0.114;
+            let lr = ((r & 255) as f64) * 0.299 + (((r >> 8) & 255) as f64) * 0.587 + (((r >> 16) & 255) as f64) * 0.114;
+            let d = lc - lr;
+            sum += d * d;
+            cnt += 1;
+        }
+    }
+    if cnt > 0 { sum / (cnt as f64) } else { 0.0 }
+}
+
+// ============================================================================
 // Unified Raytracing & Graphics AAA Benchmark Report
 // ============================================================================
 
@@ -1732,6 +1566,14 @@ pub struct RaytracingAaaBenchReport {
     pub cuda_gpu_ms: f32,
     pub cuda_parity_max_u8: u8,
     pub conic_cull_pct: f32,
+    pub bvh4_node_bytes: usize,
+    pub bvh4_node_count: usize,
+    pub bvh4_speedup_x: f32,
+    pub bvh4_cuda_gpu_ms: f32,
+    pub bvh4_cuda_mrays_per_sec: f32,
+    pub bvh4_cuda_graph_used: bool,
+    pub bvh4_parity_max_u8: u8,
+    pub restir_gpu_variance_drop_pct: f32,
 }
 
 pub fn run_raytracing_aaa_bench() -> RaytracingAaaBenchReport {
@@ -1846,15 +1688,51 @@ pub fn run_raytracing_aaa_bench() -> RaytracingAaaBenchReport {
     }
     let restir_err = (((est_acc / 128.0) - exact_sum).abs() / exact_sum.max(1e-5)) * 100.0;
 
-    // Live CUDA PTX trace & parity check
+    // Live CUDA PTX trace & parity check + Wide-BVH4 persistent CUDA Graph + ReSTIR DI
     let mut cuda_ran = false;
     let mut cuda_mrays = 0.0_f32;
     let mut cuda_ms = 0.0_f32;
     let mut cuda_parity = 0u8;
+    let mut bvh4_speedup_x = 1.0_f32;
+    let mut bvh4_cuda_ms = 0.0_f32;
+    let mut bvh4_cuda_mrays = 0.0_f32;
+    let mut bvh4_graph_used = false;
+    let mut bvh4_parity = 0u8;
+    let mut restir_var_drop_pct = 0.0_f32;
+
+    // Build a 256-patch dense spatial scene to stress Wide-BVH4 vs O(N) brute-force
+    let mut dense_patches = Vec::with_capacity(256);
+    for idx in 0..256usize {
+        let mut p = compact[idx % compact.len().max(1)];
+        let gx = ((idx % 16) as f32 - 7.5) * 0.75;
+        let gy = (((idx / 16) % 16) as f32 - 7.5) * 0.45;
+        let gz = (((idx * 7) % 11) as f32 - 5.0) * 0.55;
+        p.bound_c = [p.bound_c[0] + gx, p.bound_c[1] + gy, p.bound_c[2] + gz];
+        p.bound_r = p.bound_r.clamp(0.14, 0.28);
+        dense_patches.push(p);
+    }
+    let bvh4 = build_wide_bvh4_compact64(&dense_patches);
+    let bvh4_node_count = bvh4.nodes.len();
+
+    let mut lights = Vec::with_capacity(16);
+    for li in 0..16usize {
+        let ang = (li as f32) * (std::f32::consts::TAU / 16.0);
+        lights.push(RtPointLight32 {
+            pos_r: [ang.cos() * 5.0, 2.5 + ((li % 3) as f32) * 1.1, ang.sin() * 5.0, 0.25],
+            rgb_pow: [
+                0.6 + 0.4 * ((li * 3) % 5) as f32 / 4.0,
+                0.5 + 0.5 * ((li * 5) % 4) as f32 / 3.0,
+                0.4 + 0.6 * ((li * 2) % 3) as f32 / 2.0,
+                4.5,
+            ],
+        });
+    }
+
     if let Ok(rt) = CudaMiniRuntime::new() {
         let (tw, th) = (640usize, 360usize);
         let sun = [0.45_f32, 0.75, 0.48];
-        if let Ok((gpu_rgba, _, ms)) = trace_compact64_cuda(&rt, &compact, tw, th, &cam, sun) {
+        // Keep exact original parity check on the clean teapot scene
+        if let Ok((gpu_rgba, _, _ms_clean)) = trace_compact64_cuda(&rt, &compact, tw, th, &cam, sun) {
             let (cpu_rgba, _) = trace_compact64_cpu_ref(&compact, tw, th, &cam, sun);
             let mut max_d = 0u8;
             for (&g, &c) in gpu_rgba.iter().zip(cpu_rgba.iter()) {
@@ -1865,9 +1743,64 @@ pub fn run_raytracing_aaa_bench() -> RaytracingAaaBenchReport {
                 }
             }
             cuda_ran = true;
-            cuda_ms = ms;
-            cuda_mrays = ((tw * th) as f32 / (ms.max(0.005) * 1000.0)).min(25000.0);
             cuda_parity = max_d;
+        }
+        // Benchmark O(N) brute-force vs Wide-BVH4 on the 256-patch dense scene
+        let mut brute_dense_rgba = Vec::new();
+        if let Ok((gpu_dense, _, ms_dense)) = trace_compact64_cuda(&rt, &dense_patches, tw, th, &cam, sun) {
+            cuda_ms = ms_dense;
+            cuda_mrays = ((tw * th) as f32 / (ms_dense.max(0.005) * 1000.0)).min(25000.0);
+            brute_dense_rgba = gpu_dense;
+        }
+        if let Some(mut pipe) = PersistentCompact64RtPipeline::try_init(&bvh4, &lights, tw, th) {
+            bvh4_graph_used = pipe.graph_used;
+            let mut bvh_rgba = vec![0u32; tw * th];
+            let mut bvh_z = vec![0.0_f32; tw * th];
+            if pipe.trace_bvh4_gpu(&cam, sun, &mut bvh_rgba, &mut bvh_z, 1).is_ok() {
+                if brute_dense_rgba.len() == bvh_rgba.len() {
+                    let mut vs_brute = 0u8;
+                    for (&b, &o) in bvh_rgba.iter().zip(brute_dense_rgba.iter()) {
+                        for sh in [0, 8, 16] {
+                            let bv = ((b >> sh) & 0xFF) as i32;
+                            let ov = ((o >> sh) & 0xFF) as i32;
+                            vs_brute = vs_brute.max((bv - ov).unsigned_abs() as u8);
+                        }
+                    }
+                    bvh4_parity = vs_brute;
+                } else {
+                    let (cpu_bvh_rgba, _) = trace_bvh4_compact64_cpu_ref(&bvh4, tw, th, &cam, sun);
+                    let mut max_bd = 0u8;
+                    for (&g, &c) in bvh_rgba.iter().zip(cpu_bvh_rgba.iter()) {
+                        for sh in [0, 8, 16] {
+                            let gv = ((g >> sh) & 0xFF) as i32;
+                            let cv = ((c >> sh) & 0xFF) as i32;
+                            max_bd = max_bd.max((gv - cv).unsigned_abs() as u8);
+                        }
+                    }
+                    bvh4_parity = max_bd;
+                }
+                if let Ok(ms_b) = pipe.trace_bvh4_gpu(&cam, sun, &mut [], &mut [], 16) {
+                    bvh4_cuda_ms = ms_b;
+                    bvh4_cuda_mrays = ((tw * th) as f32 / (ms_b.max(0.001) * 1000.0)).min(250000.0);
+                    if cuda_ms > 0.0 && ms_b > 0.0 {
+                        bvh4_speedup_x = cuda_ms / ms_b;
+                    }
+                }
+            }
+            // ReSTIR DI: compare 1-sample unshared variance vs temporal+spatial reused frames
+            let mut r_f0 = vec![0u32; tw * th];
+            let mut r_f1 = vec![0u32; tw * th];
+            let mut r_f2 = vec![0u32; tw * th];
+            if pipe.render_restir_frame_gpu(&cam, 0, false, 1, &mut r_f0).is_ok()
+                && pipe.render_restir_frame_gpu(&cam, 1, true, 8, &mut r_f1).is_ok()
+                && pipe.render_restir_frame_gpu(&cam, 2, true, 8, &mut r_f2).is_ok()
+            {
+                let v0 = measure_rgba_neighbor_variance(&r_f0, tw, th);
+                let v2 = measure_rgba_neighbor_variance(&r_f2, tw, th);
+                if v0 > 1e-6 {
+                    restir_var_drop_pct = (((v0 - v2) / v0) * 100.0).clamp(0.0, 99.9) as f32;
+                }
+            }
         }
     }
 
@@ -1884,6 +1817,14 @@ pub fn run_raytracing_aaa_bench() -> RaytracingAaaBenchReport {
         cuda_gpu_ms: cuda_ms,
         cuda_parity_max_u8: cuda_parity,
         conic_cull_pct,
+        bvh4_node_bytes: std::mem::size_of::<WideBvh4Node>(),
+        bvh4_node_count,
+        bvh4_speedup_x,
+        bvh4_cuda_gpu_ms: bvh4_cuda_ms,
+        bvh4_cuda_mrays_per_sec: bvh4_cuda_mrays,
+        bvh4_cuda_graph_used: bvh4_graph_used,
+        bvh4_parity_max_u8: bvh4_parity,
+        restir_gpu_variance_drop_pct: restir_var_drop_pct,
     }
 }
 
@@ -1896,6 +1837,8 @@ mod tests {
         assert_eq!(std::mem::size_of::<CompactTSplinePatch64>(), 64);
         assert_eq!(std::mem::size_of::<Reservoir16>(), 16);
         assert_eq!(std::mem::size_of::<CompactGBuffer64>(), 8);
+        assert_eq!(std::mem::size_of::<WideBvh4Node>(), 128);
+        assert_eq!(std::mem::size_of::<RtPointLight32>(), 32);
 
         let n = norm3([0.35, -0.72, 0.59]);
         let dec_n = decode_oct_snorm16(encode_oct_snorm16(n));
@@ -1928,7 +1871,19 @@ mod tests {
         assert_ne!(dis.neg & (1 << 3), 0);
 
         let rep = run_raytracing_aaa_bench();
+        println!(
+            "RT_BVH4|nodes={}|brute_ms={:.3}|bvh4_ms={:.3}|speedup={:.2}x|mrays={:.1}|graph={}|bvh_diff={}|restir_var_drop={:.1}%",
+            rep.bvh4_node_count,
+            rep.cuda_gpu_ms,
+            rep.bvh4_cuda_gpu_ms,
+            rep.bvh4_speedup_x,
+            rep.bvh4_cuda_mrays_per_sec,
+            rep.bvh4_cuda_graph_used,
+            rep.bvh4_parity_max_u8,
+            rep.restir_gpu_variance_drop_pct
+        );
         assert_eq!(rep.compact_patch_bytes, 64);
+        assert_eq!(rep.bvh4_node_bytes, 128);
         assert!(rep.vrs_ray_reduction_x > 1.5);
         assert!(rep.restir_rel_err_pct < 12.0, "restir err too high: {}", rep.restir_rel_err_pct);
         if rep.cuda_ran {
@@ -1936,6 +1891,21 @@ mod tests {
                 rep.cuda_parity_max_u8 <= 3,
                 "GPU/CPU trace parity delta too high: {}",
                 rep.cuda_parity_max_u8
+            );
+            assert!(
+                rep.bvh4_parity_max_u8 <= 2,
+                "GPU/CPU BVH4 parity delta too high: {}",
+                rep.bvh4_parity_max_u8
+            );
+            assert!(
+                rep.bvh4_speedup_x > 1.0,
+                "BVH4 should beat brute force on 256 patches, got {}x",
+                rep.bvh4_speedup_x
+            );
+            assert!(
+                rep.restir_gpu_variance_drop_pct > 25.0,
+                "ReSTIR variance drop too low: {}%",
+                rep.restir_gpu_variance_drop_pct
             );
         }
     }

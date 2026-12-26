@@ -7,7 +7,7 @@
 use std::ffi::c_void;
 use std::time::Instant;
 
-use crate::deep_neuro_math::RlsLinUcb;
+use crate::deep_neuro_math::SqrtRlsLinUcb;
 use crate::ecstatica_core::{dot3, norm3, CameraFrame};
 use crate::ecstatica_models::{ModelKind, ModelSceneState};
 use crate::hf_tspline_cuda::{decode_rgb9e5, pack_tsplines_compact64, CompactTSplinePatch64, CudaMiniRuntime};
@@ -336,6 +336,154 @@ const HF_GPU_PIPELINE_PTX_SRC: &str = concat!(
     "    or.b32 %r15, %r15, 0xFF000000; ld.param.u64 %rd7, [p_out]; add.u64 %rd7, %rd7, %rd0; st.global.u32 [%rd7], %r15;\n",
     "END_FG:\n",
     "    ret;\n",
+    "}\n\n",
+    ".visible .entry hf_hiz_reduce_tile16_kernel(\n",
+    "    .param .u64 p_z,\n",
+    "    .param .u64 p_hiz0,\n",
+    "    .param .u32 p_w,\n",
+    "    .param .u32 p_h,\n",
+    "    .param .u32 p_tx\n",
+    ")\n{\n",
+    "    .shared .align 4 .b8 sm_z[1024];\n",
+    "    .reg .pred %p<4>;\n",
+    "    .reg .u32 %r<16>;\n",
+    "    .reg .u64 %rd<6>;\n",
+    "    .reg .f32 %f<4>;\n",
+    "    mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mad.lo.u32 %r3, %r0, %r1, %r2;\n",
+    "    mov.u32 %r4, %ctaid.y; mov.u32 %r5, %ntid.y; mov.u32 %r6, %tid.y; mad.lo.u32 %r7, %r4, %r5, %r6;\n",
+    "    ld.param.u32 %r8, [p_w]; ld.param.u32 %r9, [p_h];\n",
+    "    mad.lo.u32 %r10, %r6, 16, %r2;\n",
+    "    mov.f32 %f0, 0.0;\n",
+    "    setp.lt.u32 %p0, %r3, %r8; setp.lt.u32 %p1, %r7, %r9; and.pred %p0, %p0, %p1;\n",
+    "    @%p0 ld.param.u64 %rd0, [p_z]; @%p0 mad.lo.u32 %r11, %r7, %r8, %r3;\n",
+    "    @%p0 cvt.u64.u32 %rd1, %r11; @%p0 shl.b64 %rd1, %rd1, 2; @%p0 add.u64 %rd0, %rd0, %rd1;\n",
+    "    @%p0 ld.global.nc.f32 %f0, [%rd0];\n",
+    "    mov.u32 %r12, sm_z; shl.b32 %r13, %r10, 2; add.u32 %r14, %r12, %r13; st.shared.f32 [%r14], %f0;\n",
+    "    bar.sync 0;\n",
+    "    mov.u32 %r15, 128;\n",
+    "H2_L:\n",
+    "    setp.eq.u32 %p2, %r15, 0; @%p2 bra H2_D;\n",
+    "    setp.lt.u32 %p3, %r10, %r15;\n",
+    "    @%p3 add.u32 %r11, %r10, %r15; @%p3 shl.b32 %r11, %r11, 2; @%p3 add.u32 %r11, %r12, %r11;\n",
+    "    @%p3 ld.shared.f32 %f1, [%r11]; @%p3 ld.shared.f32 %f2, [%r14]; @%p3 max.f32 %f2, %f2, %f1; @%p3 st.shared.f32 [%r14], %f2;\n",
+    "    bar.sync 0;\n",
+    "    shr.u32 %r15, %r15, 1; bra H2_L;\n",
+    "H2_D:\n",
+    "    setp.eq.u32 %p2, %r10, 0; @!%p2 bra H2_END;\n",
+    "    ld.shared.f32 %f3, [%r12]; ld.param.u32 %r8, [p_tx]; mad.lo.u32 %r11, %r4, %r8, %r0;\n",
+    "    ld.param.u64 %rd2, [p_hiz0]; cvt.u64.u32 %rd3, %r11; shl.b64 %rd3, %rd3, 2; add.u64 %rd2, %rd2, %rd3;\n",
+    "    st.global.f32 [%rd2], %f3;\n",
+    "H2_END:\n",
+    "    ret;\n",
+    "}\n\n",
+    ".visible .entry hf_analytical_mv_fg_curved_hudlock_kernel(\n",
+    "    .param .u64 p_prev,\n",
+    "    .param .u64 p_curr,\n",
+    "    .param .u64 p_z0,\n",
+    "    .param .u64 p_z1,\n",
+    "    .param .u64 p_mv,\n",
+    "    .param .u64 p_accel,\n",
+    "    .param .u64 p_hud,\n",
+    "    .param .u64 p_out,\n",
+    "    .param .u32 p_w,\n",
+    "    .param .u32 p_h,\n",
+    "    .param .u32 p_bw,\n",
+    "    .param .f32 p_t\n",
+    ")\n{\n",
+    "    .reg .pred %p<6>;\n",
+    "    .reg .u16 %rs<2>;\n",
+    "    .reg .u32 %r<28>;\n",
+    "    .reg .s32 %s<14>;\n",
+    "    .reg .u64 %rd<16>;\n",
+    "    .reg .f32 %f<46>;\n",
+    "    mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mad.lo.u32 %r3, %r0, %r1, %r2;\n",
+    "    mov.u32 %r4, %ctaid.y; mov.u32 %r5, %ntid.y; mov.u32 %r6, %tid.y; mad.lo.u32 %r7, %r4, %r5, %r6;\n",
+    "    ld.param.u32 %r8, [p_w]; ld.param.u32 %r9, [p_h];\n",
+    "    setp.ge.u32 %p0, %r3, %r8; setp.ge.u32 %p1, %r7, %r9; or.pred %p0, %p0, %p1; @%p0 bra CFG_END;\n",
+    "    mad.lo.u32 %r10, %r7, %r8, %r3; cvt.u64.u32 %rd0, %r10; shl.b64 %rd1, %rd0, 2;\n",
+    "    ld.param.u32 %r11, [p_bw]; shr.u32 %r12, %r3, 2; shr.u32 %r13, %r7, 2;\n",
+    "    mad.lo.u32 %r14, %r13, %r11, %r12; cvt.u64.u32 %rd2, %r14;\n",
+    "    ld.param.u64 %rd3, [p_hud]; add.u64 %rd3, %rd3, %rd2; ld.global.nc.u8 %rs0, [%rd3];\n",
+    "    setp.ne.u16 %p2, %rs0, 0; @!%p2 bra CFG_WARP;\n",
+    "    ld.param.u64 %rd4, [p_curr]; add.u64 %rd4, %rd4, %rd1; ld.global.nc.u32 %r15, [%rd4];\n",
+    "    ld.param.u64 %rd5, [p_out]; add.u64 %rd5, %rd5, %rd1; st.global.u32 [%rd5], %r15; bra CFG_END;\n",
+    "CFG_WARP:\n",
+    "    ld.param.u64 %rd6, [p_mv]; add.u64 %rd6, %rd6, %rd1; ld.global.nc.u32 %r16, [%rd6];\n",
+    "    mov.b32 %s0, %r16; shl.b32 %s1, %s0, 16; shr.s32 %s2, %s1, 16; shr.s32 %s3, %s0, 16;\n",
+    "    cvt.rn.f32.s32 %f0, %s2; mul.f32 %f0, %f0, 0.0625;\n",
+    "    cvt.rn.f32.s32 %f1, %s3; mul.f32 %f1, %f1, 0.0625;\n",
+    "    // Curved 3-frame PGA3D acceleration offset\n",
+    "    shl.b64 %rd7, %rd0, 3; ld.param.u64 %rd8, [p_accel]; add.u64 %rd8, %rd8, %rd7;\n",
+    "    ld.global.nc.v2.f32 {%f2, %f3}, [%rd8];\n",
+    "    fma.rn.f32 %f0, %f2, -0.125, %f0; fma.rn.f32 %f1, %f3, -0.125, %f1;\n",
+    "    ld.param.f32 %f4, [p_t]; mov.f32 %f5, 1.0; sub.f32 %f6, %f5, %f4;\n",
+    "    sub.s32 %s4, %r8, 1; sub.s32 %s5, %r9, 1;\n",
+    "    cvt.rn.f32.u32 %f7, %r3; cvt.rn.f32.u32 %f8, %r7;\n",
+    "    cvt.rn.f32.s32 %f9, %s4; cvt.rn.f32.s32 %f10, %s5;\n",
+    "    // Bilinear sample prev at (x + dx*t, y + dy*t)\n",
+    "    fma.rn.f32 %f11, %f0, %f4, %f7; max.f32 %f11, %f11, 0.0; min.f32 %f11, %f11, %f9;\n",
+    "    fma.rn.f32 %f12, %f1, %f4, %f8; max.f32 %f12, %f12, 0.0; min.f32 %f12, %f12, %f10;\n",
+    "    cvt.rmi.s32.f32 %s6, %f11; cvt.rmi.s32.f32 %s7, %f12;\n",
+    "    cvt.rn.f32.s32 %f13, %s6; sub.f32 %f13, %f11, %f13;\n",
+    "    cvt.rn.f32.s32 %f14, %s7; sub.f32 %f14, %f12, %f14;\n",
+    "    add.s32 %s8, %s6, 1; min.s32 %s8, %s8, %s4; add.s32 %s9, %s7, 1; min.s32 %s9, %s9, %s5;\n",
+    "    ld.param.u64 %rd9, [p_prev];\n",
+    "    mad.lo.s32 %r17, %s7, %r8, %s6; cvt.u64.u32 %rd10, %r17; shl.b64 %rd10, %rd10, 2; add.u64 %rd11, %rd9, %rd10; ld.global.nc.u32 %r18, [%rd11];\n",
+    "    mad.lo.s32 %r17, %s7, %r8, %s8; cvt.u64.u32 %rd10, %r17; shl.b64 %rd10, %rd10, 2; add.u64 %rd11, %rd9, %rd10; ld.global.nc.u32 %r19, [%rd11];\n",
+    "    mad.lo.s32 %r17, %s9, %r8, %s6; cvt.u64.u32 %rd10, %r17; shl.b64 %rd10, %rd10, 2; add.u64 %rd11, %rd9, %rd10; ld.global.nc.u32 %r20, [%rd11];\n",
+    "    mad.lo.s32 %r17, %s9, %r8, %s8; cvt.u64.u32 %rd10, %r17; shl.b64 %rd10, %rd10, 2; add.u64 %rd11, %rd9, %rd10; ld.global.nc.u32 %r21, [%rd11];\n",
+    "    // Sample depth z0 at nearest prev tap\n",
+    "    ld.param.u64 %rd12, [p_z0]; mad.lo.s32 %r17, %s7, %r8, %s6; cvt.u64.u32 %rd10, %r17; shl.b64 %rd10, %rd10, 2; add.u64 %rd12, %rd12, %rd10; ld.global.nc.f32 %f15, [%rd12];\n",
+    "    // Interpolate RGB from prev in [0,1]\n",
+    "    and.b32 %r22, %r18, 255; cvt.rn.f32.u32 %f16, %r22; and.b32 %r22, %r19, 255; cvt.rn.f32.u32 %f17, %r22; sub.f32 %f17, %f17, %f16; fma.rn.f32 %f16, %f17, %f13, %f16;\n",
+    "    and.b32 %r22, %r20, 255; cvt.rn.f32.u32 %f17, %r22; and.b32 %r22, %r21, 255; cvt.rn.f32.u32 %f18, %r22; sub.f32 %f18, %f18, %f17; fma.rn.f32 %f17, %f18, %f13, %f17;\n",
+    "    sub.f32 %f17, %f17, %f16; fma.rn.f32 %f19, %f17, %f14, %f16; mul.f32 %f19, %f19, 0f3B808081;\n", // s0.R
+    "    shr.u32 %r22, %r18, 8; and.b32 %r22, %r22, 255; cvt.rn.f32.u32 %f16, %r22; shr.u32 %r22, %r19, 8; and.b32 %r22, %r22, 255; cvt.rn.f32.u32 %f17, %r22; sub.f32 %f17, %f17, %f16; fma.rn.f32 %f16, %f17, %f13, %f16;\n",
+    "    shr.u32 %r22, %r20, 8; and.b32 %r22, %r22, 255; cvt.rn.f32.u32 %f17, %r22; shr.u32 %r22, %r21, 8; and.b32 %r22, %r22, 255; cvt.rn.f32.u32 %f18, %r22; sub.f32 %f18, %f18, %f17; fma.rn.f32 %f17, %f18, %f13, %f17;\n",
+    "    sub.f32 %f17, %f17, %f16; fma.rn.f32 %f20, %f17, %f14, %f16; mul.f32 %f20, %f20, 0f3B808081;\n", // s0.G
+    "    shr.u32 %r22, %r18, 16; and.b32 %r22, %r22, 255; cvt.rn.f32.u32 %f16, %r22; shr.u32 %r22, %r19, 16; and.b32 %r22, %r22, 255; cvt.rn.f32.u32 %f17, %r22; sub.f32 %f17, %f17, %f16; fma.rn.f32 %f16, %f17, %f13, %f16;\n",
+    "    shr.u32 %r22, %r20, 16; and.b32 %r22, %r22, 255; cvt.rn.f32.u32 %f17, %r22; shr.u32 %r22, %r21, 16; and.b32 %r22, %r22, 255; cvt.rn.f32.u32 %f18, %r22; sub.f32 %f18, %f18, %f17; fma.rn.f32 %f17, %f18, %f13, %f17;\n",
+    "    sub.f32 %f17, %f17, %f16; fma.rn.f32 %f21, %f17, %f14, %f16; mul.f32 %f21, %f21, 0f3B808081;\n", // s0.B
+    "    // Bilinear sample curr at (x - dx*(1-t), y - dy*(1-t))\n",
+    "    neg.f32 %f0, %f0; neg.f32 %f1, %f1;\n",
+    "    fma.rn.f32 %f11, %f0, %f6, %f7; max.f32 %f11, %f11, 0.0; min.f32 %f11, %f11, %f9;\n",
+    "    fma.rn.f32 %f12, %f1, %f6, %f8; max.f32 %f12, %f12, 0.0; min.f32 %f12, %f12, %f10;\n",
+    "    cvt.rmi.s32.f32 %s6, %f11; cvt.rmi.s32.f32 %s7, %f12;\n",
+    "    cvt.rn.f32.s32 %f13, %s6; sub.f32 %f13, %f11, %f13;\n",
+    "    cvt.rn.f32.s32 %f14, %s7; sub.f32 %f14, %f12, %f14;\n",
+    "    add.s32 %s8, %s6, 1; min.s32 %s8, %s8, %s4; add.s32 %s9, %s7, 1; min.s32 %s9, %s9, %s5;\n",
+    "    ld.param.u64 %rd9, [p_curr];\n",
+    "    mad.lo.s32 %r17, %s7, %r8, %s6; cvt.u64.u32 %rd10, %r17; shl.b64 %rd10, %rd10, 2; add.u64 %rd11, %rd9, %rd10; ld.global.nc.u32 %r18, [%rd11];\n",
+    "    mad.lo.s32 %r17, %s7, %r8, %s8; cvt.u64.u32 %rd10, %r17; shl.b64 %rd10, %rd10, 2; add.u64 %rd11, %rd9, %rd10; ld.global.nc.u32 %r19, [%rd11];\n",
+    "    mad.lo.s32 %r17, %s9, %r8, %s6; cvt.u64.u32 %rd10, %r17; shl.b64 %rd10, %rd10, 2; add.u64 %rd11, %rd9, %rd10; ld.global.nc.u32 %r20, [%rd11];\n",
+    "    mad.lo.s32 %r17, %s9, %r8, %s8; cvt.u64.u32 %rd10, %r17; shl.b64 %rd10, %rd10, 2; add.u64 %rd11, %rd9, %rd10; ld.global.nc.u32 %r21, [%rd11];\n",
+    "    ld.param.u64 %rd13, [p_z1]; mad.lo.s32 %r17, %s7, %r8, %s6; cvt.u64.u32 %rd10, %r17; shl.b64 %rd10, %rd10, 2; add.u64 %rd13, %rd13, %rd10; ld.global.nc.f32 %f22, [%rd13];\n",
+    "    and.b32 %r22, %r18, 255; cvt.rn.f32.u32 %f16, %r22; and.b32 %r22, %r19, 255; cvt.rn.f32.u32 %f17, %r22; sub.f32 %f17, %f17, %f16; fma.rn.f32 %f16, %f17, %f13, %f16;\n",
+    "    and.b32 %r22, %r20, 255; cvt.rn.f32.u32 %f17, %r22; and.b32 %r22, %r21, 255; cvt.rn.f32.u32 %f18, %r22; sub.f32 %f18, %f18, %f17; fma.rn.f32 %f17, %f18, %f13, %f17;\n",
+    "    sub.f32 %f17, %f17, %f16; fma.rn.f32 %f23, %f17, %f14, %f16; mul.f32 %f23, %f23, 0f3B808081;\n", // s1.R
+    "    shr.u32 %r22, %r18, 8; and.b32 %r22, %r22, 255; cvt.rn.f32.u32 %f16, %r22; shr.u32 %r22, %r19, 8; and.b32 %r22, %r22, 255; cvt.rn.f32.u32 %f17, %r22; sub.f32 %f17, %f17, %f16; fma.rn.f32 %f16, %f17, %f13, %f16;\n",
+    "    shr.u32 %r22, %r20, 8; and.b32 %r22, %r22, 255; cvt.rn.f32.u32 %f17, %r22; shr.u32 %r22, %r21, 8; and.b32 %r22, %r22, 255; cvt.rn.f32.u32 %f18, %r22; sub.f32 %f18, %f18, %f17; fma.rn.f32 %f17, %f18, %f13, %f17;\n",
+    "    sub.f32 %f17, %f17, %f16; fma.rn.f32 %f24, %f17, %f14, %f16; mul.f32 %f24, %f24, 0f3B808081;\n", // s1.G
+    "    shr.u32 %r22, %r18, 16; and.b32 %r22, %r22, 255; cvt.rn.f32.u32 %f16, %r22; shr.u32 %r22, %r19, 16; and.b32 %r22, %r22, 255; cvt.rn.f32.u32 %f17, %r22; sub.f32 %f17, %f17, %f16; fma.rn.f32 %f16, %f17, %f13, %f16;\n",
+    "    shr.u32 %r22, %r20, 16; and.b32 %r22, %r22, 255; cvt.rn.f32.u32 %f17, %r22; shr.u32 %r22, %r21, 16; and.b32 %r22, %r22, 255; cvt.rn.f32.u32 %f18, %r22; sub.f32 %f18, %f18, %f17; fma.rn.f32 %f17, %f18, %f13, %f17;\n",
+    "    sub.f32 %f17, %f17, %f16; fma.rn.f32 %f25, %f17, %f14, %f16; mul.f32 %f25, %f25, 0f3B808081;\n", // s1.B
+    "    // Depth-aware background disocclusion pick (|z0 - z1| / min_z > 0.14)\n",
+    "    sub.f32 %f26, %f15, %f22; abs.f32 %f26, %f26; min.f32 %f27, %f15, %f22; max.f32 %f27, %f27, 0.05; mul.f32 %f27, %f27, 0.14;\n",
+    "    setp.gt.f32 %p3, %f26, %f27; setp.ge.f32 %p4, %f15, %f22;\n",
+    "    @%p3 selp.f32 %f28, %f19, %f23, %p4; @%p3 selp.f32 %f29, %f20, %f24, %p4; @%p3 selp.f32 %f30, %f21, %f25, %p4;\n",
+    "    @%p3 bra CFG_PACK;\n",
+    "    // Linear-light S^3 Glome blend (c*c -> blend -> sqrt)\n",
+    "    mul.f32 %f19, %f19, %f19; mul.f32 %f23, %f23, %f23; sub.f32 %f23, %f23, %f19; fma.rn.f32 %f28, %f23, %f4, %f19; sqrt.rn.f32 %f28, %f28;\n",
+    "    mul.f32 %f20, %f20, %f20; mul.f32 %f24, %f24, %f24; sub.f32 %f24, %f24, %f20; fma.rn.f32 %f29, %f24, %f4, %f20; sqrt.rn.f32 %f29, %f29;\n",
+    "    mul.f32 %f21, %f21, %f21; mul.f32 %f25, %f25, %f25; sub.f32 %f25, %f25, %f21; fma.rn.f32 %f30, %f25, %f4, %f21; sqrt.rn.f32 %f30, %f30;\n",
+    "CFG_PACK:\n",
+    "    max.f32 %f28, %f28, 0.0; min.f32 %f28, %f28, 1.0; mul.f32 %f28, %f28, 255.0; cvt.rni.u32.f32 %r23, %f28;\n",
+    "    max.f32 %f29, %f29, 0.0; min.f32 %f29, %f29, 1.0; mul.f32 %f29, %f29, 255.0; cvt.rni.u32.f32 %r24, %f29;\n",
+    "    max.f32 %f30, %f30, 0.0; min.f32 %f30, %f30, 1.0; mul.f32 %f30, %f30, 255.0; cvt.rni.u32.f32 %r25, %f30;\n",
+    "    shl.b32 %r24, %r24, 8; shl.b32 %r25, %r25, 16; or.b32 %r26, %r23, %r24; or.b32 %r26, %r26, %r25; or.b32 %r26, %r26, 0xFF000000;\n",
+    "    ld.param.u64 %rd14, [p_out]; add.u64 %rd14, %rd14, %rd1; st.global.u32 [%rd14], %r26;\n",
+    "CFG_END:\n",
+    "    ret;\n",
     "}\n\0"
 );
 
@@ -344,6 +492,9 @@ pub struct PersistentCudaTracer {
     module: usize,
     fn_trace_binned: usize,
     fn_mv_fg: usize,
+    fn_hiz: usize,
+    fn_curved_fg: usize,
+    stream: usize,
     pub w: usize,
     pub h: usize,
     pub tiles_x: usize,
@@ -354,9 +505,18 @@ pub struct PersistentCudaTracer {
     d_tids: u64,
     d_rgba: u64,
     d_z: u64,
+    d_z_prev: u64,
+    d_hiz0: u64,
     d_mv: u64,
+    d_accel: u64,
+    d_hud: u64,
     d_prev: u64,
     d_fg: u64,
+    hiz_graph: usize,
+    hiz_graph_exec: usize,
+    fg_graph: usize,
+    fg_graph_exec: usize,
+    pub graph_used: bool,
 }
 
 impl PersistentCudaTracer {
@@ -365,37 +525,126 @@ impl PersistentCudaTracer {
         let module = rt.load_ptx_module(HF_GPU_PIPELINE_PTX_SRC.as_bytes())?;
         let fn_trace_binned = rt.get_fn(module, b"hf_tspline_tile_binned_trace_kernel\0")?;
         let fn_mv_fg = rt.get_fn(module, b"hf_analytical_mv_framegen_kernel\0")?;
+        let fn_hiz = rt.get_fn(module, b"hf_hiz_reduce_tile16_kernel\0")?;
+        let fn_curved_fg = rt.get_fn(module, b"hf_analytical_mv_fg_curved_hudlock_kernel\0")?;
+        let stream = rt.create_stream().unwrap_or(0);
         let tiles_x = w.div_ceil(GPU_TILE_DIM).max(1);
         let tiles_y = h.div_ceil(GPU_TILE_DIM).max(1);
         let n_pix = (w * h).max(1);
         let n_tiles = tiles_x * tiles_y;
-        let d_patches = rt.alloc_u64(max_patches.max(1) * 64)?;
-        let d_tcounts = rt.alloc_u64(n_tiles * 4)?;
-        let d_tids = rt.alloc_u64(n_tiles * MAX_GPU_TILE_PATCHES * 4)?;
-        let d_rgba = rt.alloc_u64(n_pix * 4)?;
-        let d_z = rt.alloc_u64(n_pix * 4)?;
-        let d_mv = rt.alloc_u64(n_pix * 4)?;
-        let d_prev = rt.alloc_u64(n_pix * 4)?;
-        let d_fg = rt.alloc_u64(n_pix * 4)?;
-        Ok(Self {
-            rt,
-            module,
-            fn_trace_binned,
-            fn_mv_fg,
-            w,
-            h,
-            tiles_x,
-            tiles_y,
-            max_patches: max_patches.max(1),
-            d_patches,
-            d_tcounts,
-            d_tids,
-            d_rgba,
-            d_z,
-            d_mv,
-            d_prev,
-            d_fg,
-        })
+        let bw = w.div_ceil(4);
+        let bh = h.div_ceil(4);
+        let mut s = Self {
+            d_patches: rt.alloc_u64(max_patches.max(1) * 64)?,
+            d_tcounts: rt.alloc_u64(n_tiles * 4)?,
+            d_tids: rt.alloc_u64(n_tiles * MAX_GPU_TILE_PATCHES * 4)?,
+            d_rgba: rt.alloc_u64(n_pix * 4)?,
+            d_z: rt.alloc_u64(n_pix * 4)?,
+            d_z_prev: rt.alloc_u64(n_pix * 4)?,
+            d_hiz0: rt.alloc_u64(n_tiles * 4)?,
+            d_mv: rt.alloc_u64(n_pix * 4)?,
+            d_accel: rt.alloc_u64(n_pix * 8)?,
+            d_hud: rt.alloc_u64(bw * bh)?,
+            d_prev: rt.alloc_u64(n_pix * 4)?,
+            d_fg: rt.alloc_u64(n_pix * 4)?,
+            rt, module, fn_trace_binned, fn_mv_fg, fn_hiz, fn_curved_fg, stream,
+            w, h, tiles_x, tiles_y, max_patches: max_patches.max(1),
+            hiz_graph: 0, hiz_graph_exec: 0, fg_graph: 0, fg_graph_exec: 0, graph_used: false,
+        };
+        s.capture_gpu_pipe_graphs(0.5);
+        Ok(s)
+    }
+
+    fn capture_gpu_pipe_graphs(&mut self, t_phase: f32) {
+        if self.stream == 0 || !self.rt.supports_cuda_graphs() { return; }
+        let g = [self.tiles_x as u32, self.tiles_y as u32, 1];
+        let b = [GPU_TILE_DIM as u32, GPU_TILE_DIM as u32, 1];
+        let (mut pz, mut phz, mut pw, mut ph, mut ptx) = (self.d_z, self.d_hiz0, self.w as u32, self.h as u32, self.tiles_x as u32);
+        let mut prm_h: [*mut c_void; 5] = [
+            &mut pz as *mut _ as *mut c_void, &mut phz as *mut _ as *mut c_void,
+            &mut pw as *mut _ as *mut c_void, &mut ph as *mut _ as *mut c_void, &mut ptx as *mut _ as *mut c_void,
+        ];
+        let mut ok_h = false;
+        if self.rt.begin_stream_capture(self.stream).is_ok() {
+            // SAFETY: Buffers sized for `w*h` depth and `tiles_x*tiles_y` Hi-Z.
+            let l_ok = unsafe { self.rt.launch_kernel_on_stream(self.fn_hiz, g, b, 0, self.stream, &mut prm_h).is_ok() };
+            if let Ok(gr) = self.rt.end_stream_capture(self.stream) {
+                if l_ok {
+                    if let Ok(ex) = self.rt.instantiate_graph(gr) {
+                        self.hiz_graph = gr; self.hiz_graph_exec = ex; ok_h = true;
+                    } else { self.rt.destroy_graph(gr); }
+                } else { self.rt.destroy_graph(gr); }
+            }
+        }
+        let (mut p0, mut p1, mut pz0, mut pz1, mut pmv, mut pac, mut phu, mut pou) =
+            (self.d_prev, self.d_rgba, self.d_z_prev, self.d_z, self.d_mv, self.d_accel, self.d_hud, self.d_fg);
+        let (mut bw, mut pt) = (self.w.div_ceil(4) as u32, t_phase);
+        let mut prm_f: [*mut c_void; 12] = [
+            &mut p0 as *mut _ as *mut c_void, &mut p1 as *mut _ as *mut c_void,
+            &mut pz0 as *mut _ as *mut c_void, &mut pz1 as *mut _ as *mut c_void,
+            &mut pmv as *mut _ as *mut c_void, &mut pac as *mut _ as *mut c_void,
+            &mut phu as *mut _ as *mut c_void, &mut pou as *mut _ as *mut c_void,
+            &mut pw as *mut _ as *mut c_void, &mut ph as *mut _ as *mut c_void,
+            &mut bw as *mut _ as *mut c_void, &mut pt as *mut _ as *mut c_void,
+        ];
+        let mut ok_f = false;
+        if self.rt.begin_stream_capture(self.stream).is_ok() {
+            // SAFETY: Buffers sized for `w*h` pixels and `bw*bh` HUD mask.
+            let l_ok = unsafe { self.rt.launch_kernel_on_stream(self.fn_curved_fg, g, b, 0, self.stream, &mut prm_f).is_ok() };
+            if let Ok(gr) = self.rt.end_stream_capture(self.stream) {
+                if l_ok {
+                    if let Ok(ex) = self.rt.instantiate_graph(gr) {
+                        self.fg_graph = gr; self.fg_graph_exec = ex; ok_f = true;
+                    } else { self.rt.destroy_graph(gr); }
+                } else { self.rt.destroy_graph(gr); }
+            }
+        }
+        self.graph_used = ok_h && ok_f;
+    }
+
+    pub fn build_hiz_gpu(&self, iters: u32) -> Result<f32, String> {
+        let n_it = iters.max(1);
+        let t0 = Instant::now();
+        for _ in 0..n_it {
+            if self.hiz_graph_exec != 0 {
+                self.rt.launch_graph(self.hiz_graph_exec, self.stream)?;
+            }
+        }
+        if self.stream != 0 { self.rt.await_cuda_stream(self.stream)?; } else { self.rt.sync()?; }
+        Ok((t0.elapsed().as_secs_f32() * 1000.0) / (n_it as f32))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn synthesize_curved_hudlock_fg(
+        &self,
+        prev_rgba: &[u32],
+        curr_rgba: &[u32],
+        z0: &[f32],
+        z1: &[f32],
+        mvbuf: &[u32],
+        accel: &[[f32; 2]],
+        hud_mask: &[u8],
+        iters: u32,
+    ) -> Result<(Vec<u32>, f32), String> {
+        self.rt.htod_slice(self.d_prev, prev_rgba)?;
+        self.rt.htod_slice(self.d_rgba, curr_rgba)?;
+        self.rt.htod_slice(self.d_z_prev, z0)?;
+        self.rt.htod_slice(self.d_z, z1)?;
+        self.rt.htod_slice(self.d_mv, mvbuf)?;
+        self.rt.htod_slice(self.d_accel, accel)?;
+        self.rt.htod_slice(self.d_hud, hud_mask)?;
+        let n_it = iters.max(1);
+        let t0 = Instant::now();
+        for _ in 0..n_it {
+            if self.fg_graph_exec != 0 {
+                self.rt.launch_graph(self.fg_graph_exec, self.stream)?;
+            }
+        }
+        if self.stream != 0 { self.rt.await_cuda_stream(self.stream)?; } else { self.rt.sync()?; }
+        let ms = (t0.elapsed().as_secs_f32() * 1000.0) / (n_it as f32);
+        let mut out = vec![0u32; self.w * self.h];
+        self.rt.dtoh_slice(&mut out, self.d_fg)?;
+        Ok((out, ms))
     }
 
     pub fn trace_binned_frame(
@@ -515,16 +764,100 @@ impl PersistentCudaTracer {
 
 impl Drop for PersistentCudaTracer {
     fn drop(&mut self) {
+        if self.hiz_graph_exec != 0 { self.rt.destroy_graph_exec(self.hiz_graph_exec); }
+        if self.hiz_graph != 0 { self.rt.destroy_graph(self.hiz_graph); }
+        if self.fg_graph_exec != 0 { self.rt.destroy_graph_exec(self.fg_graph_exec); }
+        if self.fg_graph != 0 { self.rt.destroy_graph(self.fg_graph); }
+        if self.stream != 0 { self.rt.destroy_stream(self.stream); }
         self.rt.free(self.d_patches);
         self.rt.free(self.d_tcounts);
         self.rt.free(self.d_tids);
         self.rt.free(self.d_rgba);
         self.rt.free(self.d_z);
+        self.rt.free(self.d_z_prev);
+        self.rt.free(self.d_hiz0);
         self.rt.free(self.d_mv);
+        self.rt.free(self.d_accel);
+        self.rt.free(self.d_hud);
         self.rt.free(self.d_prev);
         self.rt.free(self.d_fg);
         self.rt.unload_module(self.module);
     }
+}
+
+/// Exact CPU reference matching `hf_analytical_mv_fg_curved_hudlock_kernel` (`round_ties_even`).
+#[allow(clippy::too_many_arguments)]
+pub fn analytical_mv_curved_fg_cpu_ref(
+    prev_rgba: &[u32],
+    curr_rgba: &[u32],
+    z0: &[f32],
+    z1: &[f32],
+    mvbuf: &[u32],
+    accel: &[[f32; 2]],
+    hud_mask: &[u8],
+    w: usize,
+    h: usize,
+    t_phase: f32,
+) -> Vec<u32> {
+    let bw = w.div_ceil(4);
+    let mut out = vec![0u32; w * h];
+    let wm = (w - 1) as f32;
+    let hm = (h - 1) as f32;
+    let bilerp = |buf: &[u32], sx: f32, sy: f32| -> ([f32; 3], usize, usize) {
+        let cx = sx.clamp(0.0, wm);
+        let cy = sy.clamp(0.0, hm);
+        let x0 = cx.floor() as usize;
+        let y0 = cy.floor() as usize;
+        let x1 = (x0 + 1).min(w - 1);
+        let y1 = (y0 + 1).min(h - 1);
+        let fx = cx - x0 as f32;
+        let fy = cy - y0 as f32;
+        let p00 = buf[y0 * w + x0];
+        let p10 = buf[y0 * w + x1];
+        let p01 = buf[y1 * w + x0];
+        let p11 = buf[y1 * w + x1];
+        let mut rgb = [0.0_f32; 3];
+        for (ch, sh) in [0u32, 8, 16].iter().enumerate() {
+            let v00 = ((p00 >> sh) & 255) as f32;
+            let v10 = ((p10 >> sh) & 255) as f32;
+            let v01 = ((p01 >> sh) & 255) as f32;
+            let v11 = ((p11 >> sh) & 255) as f32;
+            let top = v00 + (v10 - v00) * fx;
+            let bot = v01 + (v11 - v01) * fx;
+            rgb[ch] = (top + (bot - top) * fy) / 255.0;
+        }
+        (rgb, x0, y0)
+    };
+    for y in 0..h {
+        for x in 0..w {
+            let idx = y * w + x;
+            if hud_mask[(y >> 2) * bw + (x >> 2)] != 0 {
+                out[idx] = curr_rgba[idx];
+                continue;
+            }
+            let m = mvbuf[idx];
+            let dx = ((m & 0xFFFF) as i16 as f32) * 0.0625 - 0.125 * accel[idx][0];
+            let dy = (((m >> 16) & 0xFFFF) as i16 as f32) * 0.0625 - 0.125 * accel[idx][1];
+            let (s0, sx0, sy0) = bilerp(prev_rgba, x as f32 + dx * t_phase, y as f32 + dy * t_phase);
+            let (s1, sx1, sy1) = bilerp(curr_rgba, x as f32 - dx * (1.0 - t_phase), y as f32 - dy * (1.0 - t_phase));
+            let dz0 = z0[sy0 * w + sx0];
+            let dz1 = z1[sy1 * w + sx1];
+            let rgb = if (dz0 - dz1).abs() > dz0.min(dz1).max(0.05) * 0.14 {
+                if dz0 >= dz1 { s0 } else { s1 }
+            } else {
+                [
+                    (s0[0] * s0[0] * (1.0 - t_phase) + s1[0] * s1[0] * t_phase).sqrt(),
+                    (s0[1] * s0[1] * (1.0 - t_phase) + s1[1] * s1[1] * t_phase).sqrt(),
+                    (s0[2] * s0[2] * (1.0 - t_phase) + s1[2] * s1[2] * t_phase).sqrt(),
+                ]
+            };
+            let r8 = (rgb[0].clamp(0.0, 1.0) * 255.0).round_ties_even() as u32;
+            let g8 = (rgb[1].clamp(0.0, 1.0) * 255.0).round_ties_even() as u32;
+            let b8 = (rgb[2].clamp(0.0, 1.0) * 255.0).round_ties_even() as u32;
+            out[idx] = 0xFF00_0000 | (b8 << 16) | (g8 << 8) | r8;
+        }
+    }
+    out
 }
 
 pub fn trace_tile_binned_cpu_ref(
@@ -634,12 +967,12 @@ pub fn analytical_mv_framegen_cpu_ref(
 }
 
 // ============================================================================
-// 3. Closed-Loop RlsLinUcb Dynamic Resolution Scaler (DRS)
+// 3. Closed-Loop Unconditionally SPD SqrtRlsLinUcb<8> Dynamic Resolution Scaler
 // ============================================================================
 
 #[derive(Clone, Debug)]
 pub struct DynamicResScaler {
-    rls: RlsLinUcb<4>,
+    rls: SqrtRlsLinUcb<8>,
     pub current_scale: f32,
     pub budget_ms: f32,
 }
@@ -647,18 +980,45 @@ pub struct DynamicResScaler {
 impl DynamicResScaler {
     pub fn new(budget_ms: f32) -> Self {
         Self {
-            rls: RlsLinUcb::new([-0.8, 0.4, 0.2, -0.3], 0.5, 0.5, 0.94),
+            rls: SqrtRlsLinUcb::new([-0.8, 0.4, 0.2, 0.15, -0.25, 0.2, -0.15, -0.3], 0.5, 0.5, 0.94),
             current_scale: 0.78,
             budget_ms: budget_ms.max(2.0),
         }
     }
 
+    pub fn is_spd(&self) -> bool {
+        self.rls.d.iter().all(|&v| v > 0.0)
+    }
+
     pub fn update_drs_scale(&mut self, last_gpu_ms: f32, active_tiles_ratio: f32) -> f32 {
+        self.update_drs_full(last_gpu_ms, active_tiles_ratio, 0.5, 0.5, 0.45, 0.65, 0.5)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_drs_full(
+        &mut self,
+        last_gpu_ms: f32,
+        active_tiles_ratio: f32,
+        hiz_cull_pct: f32,
+        vrs_save_pct: f32,
+        vram_load: f32,
+        temp_margin: f32,
+        jitter_ms: f32,
+    ) -> f32 {
         let ratio = (last_gpu_ms / self.budget_ms).clamp(0.1, 3.0);
-        let feat = [ratio as f64, self.current_scale as f64, active_tiles_ratio as f64, 1.0];
+        let feat = [
+            ratio as f64,
+            self.current_scale as f64,
+            active_tiles_ratio as f64,
+            hiz_cull_pct.clamp(0.0, 1.0) as f64,
+            vram_load.clamp(0.0, 1.0) as f64,
+            (vrs_save_pct.clamp(0.0, 1.0) + temp_margin.clamp(0.0, 1.0)) as f64 * 0.5,
+            (jitter_ms / self.budget_ms).clamp(0.0, 1.0) as f64,
+            1.0,
+        ];
         let target = if ratio <= 0.90 { 1.0 } else { 0.0 };
         let (prob, _, _) = self.rls.predict_with_ucb(&feat, 0.1);
-        let _ = self.rls.update_sherman_morrison(&feat, target);
+        let _ = self.rls.update_bierman(&feat, target);
         if ratio > 1.02 {
             let step = ((ratio - 1.0) * 0.14).clamp(0.02, 0.10);
             self.current_scale = (self.current_scale - step).clamp(0.50, 1.0);
@@ -685,6 +1045,13 @@ pub struct GpuPipelineBenchReport {
     pub mv_fg_ms: f32,
     pub mv_fg_parity_u8: u8,
     pub drs_settled_scale: f32,
+    // GameRender Ultra 5.0 fields
+    pub graph_used: bool,
+    pub gpu_hiz_ms: f32,
+    pub curved_fg_ms: f32,
+    pub curved_fg_parity_u8: u8,
+    pub curved_fg_hud_exact: bool,
+    pub drs_spd_active: bool,
 }
 
 pub fn run_gpu_pipeline_bench() -> GpuPipelineBenchReport {
@@ -705,8 +1072,14 @@ pub fn run_gpu_pipeline_bench() -> GpuPipelineBenchReport {
     let mut fg_ms = 0.0_f32;
     let mut fg_parity = 0u8;
     let mut hiz_culled = 0usize;
+    let mut graph_used = false;
+    let mut gpu_hiz_ms = 0.0_f32;
+    let mut curved_fg_ms = 0.0_f32;
+    let mut curved_fg_parity = 0u8;
+    let mut curved_hud_exact = false;
 
     if let Ok(tracer) = PersistentCudaTracer::new(w, h, patches.len().max(64)) {
+        graph_used = tracer.graph_used;
         if let Ok((gpu_rgba, gpu_z, mvbuf, ms)) = tracer.trace_binned_frame(&patches, &bins, &cam, sun, [2.0, -1.0]) {
             let (cpu_rgba, _) = trace_tile_binned_cpu_ref(&patches, &bins, &cam, sun, w, h);
             for (&g, &c) in gpu_rgba.iter().zip(cpu_rgba.iter()).step_by(16) {
@@ -723,6 +1096,9 @@ pub fn run_gpu_pipeline_bench() -> GpuPipelineBenchReport {
             binned_ms = ms;
             binned_mrays = ((w * h) as f32) / (ms.max(0.005) * 1000.0);
 
+            if let Ok(hms) = tracer.build_hiz_gpu(16) {
+                gpu_hiz_ms = hms;
+            }
             if let Ok((gpu_fg, f_ms)) = tracer.synthesize_analytical_mv_frame(&gpu_rgba, &gpu_rgba, &mvbuf, 0.5) {
                 let cpu_fg = analytical_mv_framegen_cpu_ref(&gpu_rgba, &gpu_rgba, &mvbuf, w, h, 0.5);
                 for (&g, &c) in gpu_fg.iter().zip(cpu_fg.iter()).step_by(16) {
@@ -733,6 +1109,35 @@ pub fn run_gpu_pipeline_bench() -> GpuPipelineBenchReport {
                     }
                 }
                 fg_ms = f_ms;
+            }
+            // Curved linear-light HUD-lock FG via CUDA Graph
+            let bw = w.div_ceil(4);
+            let bh = h.div_ceil(4);
+            let mut hud_mask = vec![0u8; bw * bh];
+            for by in 0..8 {
+                for bx in 0..16 {
+                    hud_mask[by * bw + bx] = 1;
+                }
+            }
+            let accel = vec![[1.2_f32, -0.8]; w * h];
+            if let Ok((c_gpu, c_ms)) = tracer.synthesize_curved_hudlock_fg(&gpu_rgba, &gpu_rgba, &gpu_z, &gpu_z, &mvbuf, &accel, &hud_mask, 16) {
+                let c_cpu = analytical_mv_curved_fg_cpu_ref(&gpu_rgba, &gpu_rgba, &gpu_z, &gpu_z, &mvbuf, &accel, &hud_mask, w, h, 0.5);
+                let mut h_ok = true;
+                for y in (0..h).step_by(12) {
+                    for x in (0..w).step_by(16) {
+                        let i = y * w + x;
+                        if hud_mask[(y >> 2) * bw + (x >> 2)] != 0 && c_gpu[i] != gpu_rgba[i] {
+                            h_ok = false;
+                        }
+                        for sh in [0, 8, 16] {
+                            let gv = ((c_gpu[i] >> sh) & 0xFF) as i32;
+                            let cv = ((c_cpu[i] >> sh) & 0xFF) as i32;
+                            curved_fg_parity = curved_fg_parity.max((gv - cv).unsigned_abs() as u8);
+                        }
+                    }
+                }
+                curved_fg_ms = c_ms;
+                curved_hud_exact = h_ok;
             }
         }
     }
@@ -753,6 +1158,12 @@ pub fn run_gpu_pipeline_bench() -> GpuPipelineBenchReport {
         mv_fg_ms: fg_ms,
         mv_fg_parity_u8: fg_parity,
         drs_settled_scale: drs.current_scale,
+        graph_used,
+        gpu_hiz_ms,
+        curved_fg_ms,
+        curved_fg_parity_u8: curved_fg_parity,
+        curved_fg_hud_exact: curved_hud_exact,
+        drs_spd_active: drs.is_spd(),
     }
 }
 
@@ -768,11 +1179,20 @@ mod tests {
         assert!(!hiz.is_box_occluded(0, 1, 0, 1, 1.5));
 
         let rep = run_gpu_pipeline_bench();
+        println!(
+            "GPU_PIPE_V5|graph={}|hiz_ms={:.3}|curved_fg_ms={:.3}|cfg_diff={}|hud_ok={}|drs={:.2}(spd={})",
+            rep.graph_used, rep.gpu_hiz_ms, rep.curved_fg_ms, rep.curved_fg_parity_u8,
+            rep.curved_fg_hud_exact, rep.drs_settled_scale, rep.drs_spd_active
+        );
         assert!(rep.total_patches > 0);
+        assert!(rep.drs_spd_active);
         assert!(rep.drs_settled_scale < 0.78 && rep.drs_settled_scale >= 0.50);
         if rep.cuda_ran {
+            assert!(rep.graph_used, "GPU pipeline CUDA Graph should be active");
             assert!(rep.binned_parity_u8 <= 2, "binned trace parity={}", rep.binned_parity_u8);
             assert!(rep.mv_fg_parity_u8 <= 1, "analytical MV fg parity={}", rep.mv_fg_parity_u8);
+            assert!(rep.curved_fg_parity_u8 <= 1, "curved FG parity={}", rep.curved_fg_parity_u8);
+            assert!(rep.curved_fg_hud_exact, "curved FG HUD lock must be exact");
         }
     }
 }

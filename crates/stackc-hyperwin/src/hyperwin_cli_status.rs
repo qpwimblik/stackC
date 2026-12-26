@@ -9,12 +9,13 @@ use stackc::deep_lm_infer_opt::format_deep_lm_infer_opt_cli;
 use stackc::hf_game_ultra_engine::{format_game_ultra_cli_report, run_game_ultra_engine_bench};
 use crate::hyperwin_aaa_v41::{
     apply_aaa_render_4stage_optimizations, apply_dlss_4stage_optimizations,
-    apply_fg_4stage_optimizations, apply_rt_aaa_optimizations, export_aaa_render_ultra_kit,
-    export_aaa_v41_kit, export_dlss_ultra_kit, export_fg_ultra_kit, export_rt_aaa_kit,
-    format_aaa_render_4stage_cli_report, format_aaa_v41_cli_report, format_dlss_4stage_cli_report,
-    format_fg_4stage_cli_report, format_rt_aaa_cli_report, run_aaa_render_4stage_audit_and_bench,
-    run_aaa_v41_ultra_audit_and_bench, run_dlss_4stage_audit_and_bench,
-    run_fg_4stage_audit_and_bench, run_rt_aaa_4stage_audit_and_bench,
+    apply_fg_4stage_optimizations, apply_rt_aaa_optimizations, apply_wukong_rt_optimal_profile,
+    export_aaa_render_ultra_kit, export_aaa_v41_kit, export_dlss_ultra_kit, export_fg_ultra_kit,
+    export_rt_aaa_kit, format_aaa_render_4stage_cli_report, format_aaa_v41_cli_report,
+    format_dlss_4stage_cli_report, format_fg_4stage_cli_report, format_rt_aaa_cli_report,
+    run_aaa_render_4stage_audit_and_bench, run_aaa_v41_ultra_audit_and_bench,
+    run_dlss_4stage_audit_and_bench, run_fg_4stage_audit_and_bench,
+    run_rt_aaa_4stage_audit_and_bench,
 };
 use crate::hyperwin_core::{apply_governor_plan, yield_background_ai_vram, GovernorProfile};
 use crate::hyperwin_gui_core::HyperWinGuiState;
@@ -123,6 +124,50 @@ pub fn handle_v41_cli_flags(args: &[String]) -> Option<ExitCode> {
                 Some(ExitCode::FAILURE)
             }
         };
+    }
+    if args.iter().any(|a| a == "--apply-wukong-rt-optimal") {
+        let scale = args
+            .iter()
+            .find_map(|a| a.strip_prefix("--dlss-scale="))
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(60);
+        let yld = yield_background_ai_vram();
+        let (nv, app_a, base_a, kit) = apply_wukong_rt_optimal_profile(scale);
+        let kit_msg = kit.unwrap_or_else(|e| format!("err={e}"));
+        println!(
+            "WUKONG_RT_OPT_APPLY|yield={}|scope={}|ok={}/{}|saved={}|needs_admin={}|note={}|kit={}",
+            yld,
+            nv.target_scope,
+            nv.settings_ok,
+            nv.settings_attempted,
+            nv.saved,
+            nv.needs_admin,
+            nv.note,
+            kit_msg
+        );
+        println!(
+            "WUKONG_DRS_READBACK|loaded={}|sr_ovr={:?}|sr_preset={:?}|rr_ovr={:?}|rr_preset={:?}|fg_ovr={:?}|sr_mode={:?}|sr_ratio={:?}|frl_v3={:?}|vsync={:?}|pstate={:?}|rbar={:?}|aniso={:?}|neg_lod={:?}|err={}",
+            app_a.nvapi_loaded,
+            app_a.sr_override,
+            app_a.sr_preset,
+            app_a.rr_override,
+            app_a.rr_preset,
+            app_a.fg_override,
+            app_a.sr_mode,
+            app_a.sr_scaling_ratio,
+            app_a.frl_v3,
+            app_a.vsync_mode,
+            app_a.power_mgmt_mode,
+            app_a.rbar_enable,
+            app_a.aniso_level,
+            app_a.neg_lod_bias_clamp,
+            app_a.err_msg
+        );
+        println!(
+            "BASE_DRS_ISOLATION|pstate={:?}|vsync={:?}|rbar={:?}|err={}",
+            base_a.power_mgmt_mode, base_a.vsync_mode, base_a.rbar_enable, base_a.err_msg
+        );
+        return Some(ExitCode::SUCCESS);
     }
     if args.iter().any(|a| a == "--apply-dlss-opt") {
         let scale_opt = args

@@ -470,15 +470,6 @@ pub fn read_gguf_tensor_f32_flat(
     Ok(out)
 }
 
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
 /// Unescapes RWKV GGUF vocabulary strings (`\xHH`, `\n`, `\r`, `\t`, `\\`, `\'`, `\"`) to raw bytes.
 pub fn unescape_rwkv_vocab_bytes(raw: &str) -> Vec<u8> {
     let b = raw.as_bytes();
@@ -488,7 +479,7 @@ pub fn unescape_rwkv_vocab_bytes(raw: &str) -> Vec<u8> {
         if b[i] == b'\\' && i + 1 < b.len() {
             match b[i + 1] {
                 b'x' if i + 3 < b.len() => {
-                    if let (Some(hi), Some(lo)) = (hex_nibble(b[i + 2]), hex_nibble(b[i + 3])) {
+                    if let (Some(hi), Some(lo)) = (stackc::deep_io::hex_nibble(b[i + 2]), stackc::deep_io::hex_nibble(b[i + 3])) {
                         out.push((hi << 4) | lo);
                         i += 4;
                         continue;

@@ -13,7 +13,7 @@
 
 use stackc::deep_egraph::{eg_extract_best, EGraph, EgCostModel, EgExpr};
 use stackc::deep_egraph_opt::eg_verify_schwartz_zippel_fp;
-use stackc::deep_neuro_math::{swar21_pack_objectives, swar21_pareto_nondominated, RlsLinUcb};
+use stackc::deep_neuro_math::{swar21_pack_objectives, swar21_pareto_nondominated, SqrtRlsLinUcb};
 use stackc::hyperfocal::hf_z_smin_blend_f32;
 use stackc::hypersat::{enc_lit, CdclSolver};
 use crate::hyper_conv_dovi::{linear_nits_to_pq12, PqL1Stats};
@@ -26,6 +26,9 @@ pub struct SceneItmParams {
     pub effective_peak_nits: f32,
     pub sat_rolloff: f32,
     pub tsr_strength: f32,
+    pub tsr_gamma: f32,
+    pub tsr_s3_knee: f32,
+    pub tsr_cas: f32,
     pub micro_detail_str: f32,
     pub roi_qp_delta: i8,
     pub bg_qp_delta: i8,
@@ -39,6 +42,9 @@ impl SceneItmParams {
             effective_peak_nits: peak_nits.clamp(203.0, 4000.0),
             sat_rolloff: 0.14,
             tsr_strength: 0.20,
+            tsr_gamma: 1.15,
+            tsr_s3_knee: 0.86,
+            tsr_cas: 0.16,
             micro_detail_str: 0.0018,
             roi_qp_delta: -5,
             bg_qp_delta: 6,
@@ -114,24 +120,28 @@ pub fn hist64_to_pq_l1_stats(hist: &[u32; 64], peak_nits: f32, scene_cut: bool) 
     (stats, apl, p99)
 }
 
-/// Evaluates `HyperSAT` (`CdclSolver`) safety invariants on live in-VRAM artifact audit metrics.
+/// Evaluates 5-variable `HyperSAT` (`CdclSolver`) safety invariants on live in-VRAM artifact
+/// and temporal shimmer audit metrics.
 pub fn hypersat_audit_gate(m: &GpuFrameAuditMetrics) -> (bool, &'static str) {
     let seam_ok = m.seam_odd_ratio <= 1.18;
     let island_ok = m.block_island_pct <= 0.015;
     let legal_ok = m.illegal_px_pct <= 0.05;
-    // Vars: 1=seam_ok, 2=island_ok, 3=legal_ok, 4=scene_clean
+    let shimmer_ok = m.temporal_shimmer_pct <= 4.5;
+    // Vars: 1=seam_ok, 2=island_ok, 3=legal_ok, 4=shimmer_ok, 5=scene_clean
     let clauses = vec![
-        vec![enc_lit(-4), enc_lit(1)],
-        vec![enc_lit(-4), enc_lit(2)],
-        vec![enc_lit(-4), enc_lit(3)],
+        vec![enc_lit(-5), enc_lit(1)],
+        vec![enc_lit(-5), enc_lit(2)],
+        vec![enc_lit(-5), enc_lit(3)],
+        vec![enc_lit(-5), enc_lit(4)],
     ];
     let active = vec![true; 4];
-    let mut solver = CdclSolver::new(4, &clauses, &active);
+    let mut solver = CdclSolver::new(5, &clauses, &active);
     let assump = [
         if seam_ok { 1 } else { -1 },
         if island_ok { 2 } else { -2 },
         if legal_ok { 3 } else { -3 },
-        4,
+        if shimmer_ok { 4 } else { -4 },
+        5,
     ];
     let q = solver.solve_with_assumptions(&assump, 16);
     if q.verdict == "SAT" {
@@ -140,16 +150,19 @@ pub fn hypersat_audit_gate(m: &GpuFrameAuditMetrics) -> (bool, &'static str) {
         (false, "UNSAT_SEAM")
     } else if !island_ok {
         (false, "UNSAT_ISLAND")
+    } else if !shimmer_ok {
+        (false, "UNSAT_SHIMMER")
     } else {
         (false, "UNSAT_ILLEGAL")
     }
 }
 
-/// Closed-loop per-scene HDR10 ITM + HyperTSR + NVENC ROI optimizer.
+/// Closed-loop per-scene HDR10 ITM + HyperTSR 3.0 + NVENC ROI optimizer
+/// using unconditionally SPD Bierman-Thornton `UDU^T` `SqrtRlsLinUcb<8>`.
 pub struct SceneOptController {
     base_peak_nits: f32,
     cur: SceneItmParams,
-    bandit: RlsLinUcb<6>,
+    bandit: SqrtRlsLinUcb<8>,
     has_prev: bool,
     lowres_concert: bool,
     pub online_audit_ticks: u64,
@@ -162,7 +175,7 @@ impl SceneOptController {
         Self {
             base_peak_nits: peak,
             cur: SceneItmParams::default_for_peak(peak),
-            bandit: RlsLinUcb::new([0.1, 0.05, -0.1, -0.4, -0.8, 0.15], 0.35, 1.0, 0.96),
+            bandit: SqrtRlsLinUcb::new([0.1, 0.05, -0.1, -0.4, -0.8, 0.15, -0.5, 0.2], 0.35, 1.0, 0.96),
             has_prev: false,
             lowres_concert: false,
             online_audit_ticks: 0,
@@ -228,7 +241,8 @@ impl SceneOptController {
         (self.cur, stats, apl, p99)
     }
 
-    /// Feeds an in-VRAM `GpuArtifactAuditor` sample into `HyperSAT` + `RlsLinUcb<6>` + `SWAR21`.
+    /// Feeds an in-VRAM `GpuArtifactAuditor` sample into `HyperSAT` + `SqrtRlsLinUcb<8>` + `SWAR21`,
+    /// tuning 4 coupled HyperTSR 3.0 parameters (`tsr_strength`, `tsr_gamma`, `tsr_s3_knee`, `tsr_cas`).
     pub fn observe_online_audit(
         &mut self,
         apl: f32,
@@ -238,30 +252,43 @@ impl SceneOptController {
         audit: &GpuFrameAuditMetrics,
     ) -> bool {
         self.online_audit_ticks += 1;
-        let x: [f64; 6] = [
+        let x: [f64; 8] = [
             apl as f64,
             p99 as f64,
             motion_norm.clamp(0.0, 1.0) as f64,
             (audit.seam_odd_ratio as f64).min(3.0) * 0.5,
             (audit.block_island_pct as f64).min(1.0),
             src_bitrate_norm.clamp(0.0, 1.0) as f64,
+            (audit.temporal_shimmer_pct as f64 * 0.1).min(1.0),
+            (audit.edge_energy_ratio as f64).clamp(0.0, 2.0) * 0.5,
         ];
-        let (sat_ok, _tag) = hypersat_audit_gate(audit);
+        let (sat_ok, tag) = hypersat_audit_gate(audit);
         let target = if sat_ok {
-            (1.0 - (audit.seam_odd_ratio - 1.0).max(0.0) * 2.0 - audit.block_island_pct * 20.0).clamp(0.0, 1.0) as f64
+            (1.0 - (audit.seam_odd_ratio - 1.0).max(0.0) * 2.0
+                - audit.block_island_pct * 20.0
+                - (audit.temporal_shimmer_pct * 0.05).min(0.4))
+                .clamp(0.0, 1.0) as f64
         } else {
             0.0
         };
-        let (_p_before, p_after) = self.bandit.update_sherman_morrison(&x, target);
+        let (_p_before, p_after) = self.bandit.update_bierman(&x, target);
         let (_p_cur, sigma, ucb) = self.bandit.predict_with_ucb(&x, 0.35);
 
         let (micro_min, micro_max) = if self.lowres_concert { (0.0018, 0.0036) } else { (0.0008, 0.0024) };
         if !sat_ok {
             self.online_audit_fixes += 1;
-            self.cur.tsr_strength = (self.cur.tsr_strength + 0.06).min(0.34);
-            self.cur.micro_detail_str = (self.cur.micro_detail_str - 0.0005).max(micro_min);
-            self.cur.roi_qp_delta = -6;
-            self.cur.bg_qp_delta = 4;
+            if tag == "UNSAT_SHIMMER" {
+                self.cur.tsr_strength = (self.cur.tsr_strength + 0.06).min(0.44);
+                self.cur.tsr_gamma = (self.cur.tsr_gamma + 0.08).min(1.42);
+                self.cur.tsr_s3_knee = (self.cur.tsr_s3_knee - 0.015).max(0.80);
+                self.cur.tsr_cas = (self.cur.tsr_cas - 0.03).max(0.08);
+            } else {
+                self.cur.tsr_strength = (self.cur.tsr_strength + 0.06).min(0.42);
+                self.cur.micro_detail_str = (self.cur.micro_detail_str - 0.0005).max(micro_min);
+                self.cur.tsr_cas = (self.cur.tsr_cas - 0.02).max(0.08);
+                self.cur.roi_qp_delta = -6;
+                self.cur.bg_qp_delta = 4;
+            }
             return true;
         }
 
@@ -269,8 +296,10 @@ impl SceneOptController {
         let p_safe = swar21_pack_objectives(0.96, 0.72, (1.0 - sigma).clamp(0.0, 1.0));
         let p_crisp = swar21_pack_objectives(0.86, 0.94, ucb.clamp(0.0, 1.0));
         let nd = swar21_pareto_nondominated(&[p_safe, p_crisp]);
-        if nd.get(1).copied().unwrap_or(false) && p_after >= 0.72 {
+        if nd.get(1).copied().unwrap_or(false) && p_after >= 0.72 && audit.temporal_shimmer_pct < 2.0 {
             self.cur.tsr_strength = (self.cur.tsr_strength - 0.02).max(0.16);
+            self.cur.tsr_gamma = (self.cur.tsr_gamma - 0.03).max(0.92);
+            self.cur.tsr_cas = (self.cur.tsr_cas + 0.015).min(0.24);
             self.cur.micro_detail_str = (self.cur.micro_detail_str + 0.0002).min(micro_max);
             self.cur.roi_qp_delta = -5;
             self.cur.bg_qp_delta = 6;
@@ -342,6 +371,8 @@ mod tests {
             seam_all_ratio: 1.02,
             block_island_pct: 0.0,
             illegal_px_pct: 0.001,
+            temporal_shimmer_pct: 0.4,
+            edge_energy_ratio: 1.0,
             block_size: 8,
             cuda_used: true,
         };
@@ -353,6 +384,8 @@ mod tests {
             seam_all_ratio: 1.25,
             block_island_pct: 0.08,
             illegal_px_pct: 0.01,
+            temporal_shimmer_pct: 0.8,
+            edge_energy_ratio: 1.0,
             block_size: 8,
             cuda_used: true,
         };
@@ -363,6 +396,24 @@ mod tests {
         assert!(ctrl.current().tsr_strength > tsr_before);
         assert!(ctrl.current().micro_detail_str < det_before);
         assert_eq!(ctrl.current().roi_qp_delta, -6);
+
+        let shimmer_bad = GpuFrameAuditMetrics {
+            seam_odd_ratio: 1.04,
+            seam_all_ratio: 1.02,
+            block_island_pct: 0.0,
+            illegal_px_pct: 0.0,
+            temporal_shimmer_pct: 9.2,
+            edge_energy_ratio: 0.9,
+            block_size: 8,
+            cuda_used: true,
+        };
+        let (s_ok, s_tag) = hypersat_audit_gate(&shimmer_bad);
+        assert!(!s_ok && s_tag == "UNSAT_SHIMMER");
+        let gamma_before = ctrl.current().tsr_gamma;
+        let knee_before = ctrl.current().tsr_s3_knee;
+        assert!(ctrl.observe_online_audit(0.35, 0.85, 0.2, 0.4, &shimmer_bad));
+        assert!(ctrl.current().tsr_gamma > gamma_before);
+        assert!(ctrl.current().tsr_s3_knee < knee_before);
 
         let (orig_c, opt_c, cert) = superopt_hdr_poly_certified();
         assert!(cert && opt_c <= orig_c);

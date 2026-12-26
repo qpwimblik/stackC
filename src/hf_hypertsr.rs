@@ -232,6 +232,7 @@ const HF_W158_RR_PTX_SRC: &str = concat!(
     ".version 7.8\n",
     ".target sm_80\n",
     ".address_size 64\n\n",
+    "// Shared-memory 10x10 LR halo tiled, 8-neighbor steerable W1.58A8 ray-reconstruction (zero div.s32).\n",
     ".visible .entry hf_w158_neural_rr_2x_kernel(\n",
     "    .param .u64 p_lr_curr,\n",
     "    .param .u64 p_hr_hist,\n",
@@ -241,73 +242,94 @@ const HF_W158_RR_PTX_SRC: &str = concat!(
     "    .param .u32 p_hr_w,\n",
     "    .param .u32 p_hr_h\n",
     ")\n{\n",
-    "    .reg .pred %p<8>;\n",
-    "    .reg .u32 %r<32>;\n",
-    "    .reg .s32 %s<24>;\n",
+    "    .shared .align 4 .u32 sm_lr[100];\n",
+    "    .reg .pred %p<12>;\n",
+    "    .reg .u32 %r<36>;\n",
+    "    .reg .s32 %s<28>;\n",
+    "    .reg .f32 %f<10>;\n",
     "    .reg .u64 %rd<12>;\n",
-    "    mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mad.lo.u32 %r3, %r0, %r1, %r2;\n",
-    "    mov.u32 %r4, %ctaid.y; mov.u32 %r5, %ntid.y; mov.u32 %r6, %tid.y; mad.lo.u32 %r7, %r4, %r5, %r6;\n",
     "    ld.param.u32 %r8, [p_hr_w]; ld.param.u32 %r9, [p_hr_h];\n",
-    "    setp.ge.u32 %p0, %r3, %r8; setp.ge.u32 %p1, %r7, %r9; or.pred %p0, %p0, %p1; @%p0 bra DONE;\n",
     "    ld.param.u32 %r10, [p_lr_w]; ld.param.u32 %r11, [p_lr_h];\n",
-    "    shr.u32 %r12, %r3, 1; shr.u32 %r13, %r7, 1;\n",
-    "    sub.u32 %r28, %r10, 1; sub.u32 %r29, %r11, 1;\n",
-    "    min.u32 %r12, %r12, %r28; min.u32 %r13, %r13, %r29;\n",
     "    ld.param.u64 %rd0, [p_lr_curr];\n",
-    "    mul.wide.u32 %rd1, %r13, %r10; cvt.u64.u32 %rd2, %r12; add.u64 %rd1, %rd1, %rd2; shl.b64 %rd1, %rd1, 2;\n",
-    "    add.u64 %rd3, %rd0, %rd1; ld.global.nc.u32 %r14, [%rd3];\n",
-    "    max.u32 %r15, %r12, 1; sub.u32 %r15, %r15, 1;\n",
-    "    add.u32 %r16, %r12, 1; min.u32 %r16, %r16, %r28;\n",
-    "    max.u32 %r17, %r13, 1; sub.u32 %r17, %r17, 1;\n",
-    "    add.u32 %r18, %r13, 1; min.u32 %r18, %r18, %r29;\n",
-    "    mul.wide.u32 %rd4, %r13, %r10; cvt.u64.u32 %rd5, %r15; add.u64 %rd4, %rd4, %rd5; shl.b64 %rd4, %rd4, 2; add.u64 %rd4, %rd0, %rd4; ld.global.nc.u32 %r19, [%rd4];\n",
-    "    mul.wide.u32 %rd4, %r13, %r10; cvt.u64.u32 %rd5, %r16; add.u64 %rd4, %rd4, %rd5; shl.b64 %rd4, %rd4, 2; add.u64 %rd4, %rd0, %rd4; ld.global.nc.u32 %r20, [%rd4];\n",
-    "    mul.wide.u32 %rd4, %r17, %r10; cvt.u64.u32 %rd5, %r12; add.u64 %rd4, %rd4, %rd5; shl.b64 %rd4, %rd4, 2; add.u64 %rd4, %rd0, %rd4; ld.global.nc.u32 %r21, [%rd4];\n",
-    "    mul.wide.u32 %rd4, %r18, %r10; cvt.u64.u32 %rd5, %r12; add.u64 %rd4, %rd4, %rd5; shl.b64 %rd4, %rd4, 2; add.u64 %rd4, %rd0, %rd4; ld.global.nc.u32 %r22, [%rd4];\n",
+    "    mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x;\n",
+    "    mov.u32 %r4, %ctaid.y; mov.u32 %r5, %ntid.y; mov.u32 %r6, %tid.y;\n",
+    "    mad.lo.u32 %r3, %r0, %r1, %r2;\n",
+    "    mad.lo.u32 %r7, %r4, %r5, %r6;\n",
+    "    // Cooperative 10x10 LR halo load into shared memory (base_lx = ctaid.x*8 - 1)\n",
+    "    mul.lo.u32 %r12, %r0, %r1; shr.u32 %r12, %r12, 1;\n",
+    "    mul.lo.u32 %r13, %r4, %r5; shr.u32 %r13, %r13, 1;\n",
+    "    mad.lo.u32 %r14, %r6, %r1, %r2;\n", // linear tid 0..255
+    "    setp.lt.u32 %p0, %r14, 100;\n",
+    "    @!%p0 bra SM_READY;\n",
+    "    div.u32 %r15, %r14, 10;\n", // sy 0..9
+    "    mul.lo.u32 %r16, %r15, 10; sub.u32 %r16, %r14, %r16;\n", // sx 0..9
+    "    sub.s32 %s0, %r10, 1; sub.s32 %s1, %r11, 1;\n",
+    "    add.s32 %s2, %r12, %r16; add.s32 %s2, %s2, -1; max.s32 %s2, %s2, 0; min.s32 %s2, %s2, %s0;\n",
+    "    add.s32 %s3, %r13, %r15; add.s32 %s3, %s3, -1; max.s32 %s3, %s3, 0; min.s32 %s3, %s3, %s1;\n",
+    "    mov.b32 %r17, %s2; mov.b32 %r18, %s3;\n",
+    "    mul.wide.u32 %rd1, %r18, %r10; cvt.u64.u32 %rd2, %r17; add.u64 %rd1, %rd1, %rd2; shl.b64 %rd1, %rd1, 2;\n",
+    "    add.u64 %rd3, %rd0, %rd1; ld.global.nc.u32 %r19, [%rd3];\n",
+    "    shl.b32 %r20, %r14, 2; st.shared.u32 [sm_lr + %r20], %r19;\n",
+    "SM_READY:\n",
+    "    bar.sync 0;\n",
+    "    setp.ge.u32 %p0, %r3, %r8; setp.ge.u32 %p1, %r7, %r9; or.pred %p0, %p0, %p1; @%p0 bra DONE;\n",
+    "    // Local coordinates inside 10x10 halo tile: (tx>>1)+1, (ty>>1)+1\n",
+    "    shr.u32 %r12, %r2, 1; add.u32 %r12, %r12, 1;\n",
+    "    shr.u32 %r13, %r6, 1; add.u32 %r13, %r13, 1;\n",
+    "    mad.lo.u32 %r14, %r13, 10, %r12; shl.b32 %r14, %r14, 2;\n",
+    "    ld.shared.u32 %r15, [sm_lr + %r14];\n", // c
+    "    add.u32 %r16, %r14, -4;  ld.shared.u32 %r19, [sm_lr + %r16];\n", // l
+    "    add.u32 %r16, %r14, 4;   ld.shared.u32 %r20, [sm_lr + %r16];\n", // r
+    "    add.u32 %r16, %r14, -40; ld.shared.u32 %r21, [sm_lr + %r16];\n", // u
+    "    add.u32 %r16, %r14, 40;  ld.shared.u32 %r22, [sm_lr + %r16];\n", // d
+    "    add.u32 %r16, %r14, -44; ld.shared.u32 %r27, [sm_lr + %r16];\n", // ul
+    "    add.u32 %r16, %r14, -36; ld.shared.u32 %r28, [sm_lr + %r16];\n", // ur
+    "    add.u32 %r16, %r14, 36;  ld.shared.u32 %r29, [sm_lr + %r16];\n", // dl
+    "    add.u32 %r16, %r14, 44;  ld.shared.u32 %r30, [sm_lr + %r16];\n", // dr
     "    mul.wide.u32 %rd6, %r7, %r8; cvt.u64.u32 %rd7, %r3; add.u64 %rd6, %rd6, %rd7; shl.b64 %rd6, %rd6, 2;\n",
     "    ld.param.u64 %rd8, [p_hr_hist]; add.u64 %rd8, %rd8, %rd6; ld.global.nc.u32 %r23, [%rd8];\n",
     "    ld.param.u64 %rd9, [p_out]; add.u64 %rd9, %rd9, %rd6;\n",
-    // Red channel (bits 0..7)
-    "    and.b32 %s0, %r14, 255; and.b32 %s1, %r19, 255; and.b32 %s2, %r20, 255; and.b32 %s3, %r21, 255; and.b32 %s4, %r22, 255;\n",
-    "    and.b32 %s5, %r23, 255;\n",
+    "    mov.u32 %r24, 0;\n",
+    "    mov.u32 %r31, 0;\n",
+    "CH_LOOP:\n",
+    "    mul.lo.u32 %r32, %r31, 8;\n",
+    "    shr.u32 %r25, %r15, %r32; and.b32 %s0, %r25, 255;\n",
+    "    shr.u32 %r25, %r19, %r32; and.b32 %s1, %r25, 255;\n",
+    "    shr.u32 %r25, %r20, %r32; and.b32 %s2, %r25, 255;\n",
+    "    shr.u32 %r25, %r21, %r32; and.b32 %s3, %r25, 255;\n",
+    "    shr.u32 %r25, %r22, %r32; and.b32 %s4, %r25, 255;\n",
+    "    shr.u32 %r25, %r27, %r32; and.b32 %s16, %r25, 255;\n",
+    "    shr.u32 %r25, %r28, %r32; and.b32 %s17, %r25, 255;\n",
+    "    shr.u32 %r25, %r29, %r32; and.b32 %s18, %r25, 255;\n",
+    "    shr.u32 %r25, %r30, %r32; and.b32 %s19, %r25, 255;\n",
+    "    shr.u32 %r25, %r23, %r32; and.b32 %s5, %r25, 255;\n",
+    // Cardinal ternary W1.58A8 weights (|v - c| <= 48 -> 1 else 0)
     "    sub.s32 %s6, %s1, %s0; abs.s32 %s6, %s6; setp.le.s32 %p2, %s6, 48; selp.s32 %s7, 1, 0, %p2;\n",
     "    sub.s32 %s6, %s2, %s0; abs.s32 %s6, %s6; setp.le.s32 %p2, %s6, 48; selp.s32 %s8, 1, 0, %p2;\n",
     "    sub.s32 %s6, %s3, %s0; abs.s32 %s6, %s6; setp.le.s32 %p2, %s6, 48; selp.s32 %s9, 1, 0, %p2;\n",
     "    sub.s32 %s6, %s4, %s0; abs.s32 %s6, %s6; setp.le.s32 %p2, %s6, 48; selp.s32 %s10, 1, 0, %p2;\n",
-    "    shl.b32 %s11, %s0, 1; mad.lo.s32 %s11, %s1, %s7, %s11; mad.lo.s32 %s11, %s2, %s8, %s11; mad.lo.s32 %s11, %s3, %s9, %s11; mad.lo.s32 %s11, %s4, %s10, %s11;\n",
+    // Diagonal steerable ternary W1.58A8 weights (|v - c| <= 40 -> 1 else 0)
+    "    sub.s32 %s6, %s16, %s0; abs.s32 %s6, %s6; setp.le.s32 %p2, %s6, 40; selp.s32 %s20, 1, 0, %p2;\n",
+    "    sub.s32 %s6, %s17, %s0; abs.s32 %s6, %s6; setp.le.s32 %p2, %s6, 40; selp.s32 %s21, 1, 0, %p2;\n",
+    "    sub.s32 %s6, %s18, %s0; abs.s32 %s6, %s6; setp.le.s32 %p2, %s6, 40; selp.s32 %s22, 1, 0, %p2;\n",
+    "    sub.s32 %s6, %s19, %s0; abs.s32 %s6, %s6; setp.le.s32 %p2, %s6, 40; selp.s32 %s23, 1, 0, %p2;\n",
+    "    shl.b32 %s11, %s0, 1;\n",
+    "    mad.lo.s32 %s11, %s1, %s7, %s11; mad.lo.s32 %s11, %s2, %s8, %s11;\n",
+    "    mad.lo.s32 %s11, %s3, %s9, %s11; mad.lo.s32 %s11, %s4, %s10, %s11;\n",
+    "    mad.lo.s32 %s11, %s16, %s20, %s11; mad.lo.s32 %s11, %s17, %s21, %s11;\n",
+    "    mad.lo.s32 %s11, %s18, %s22, %s11; mad.lo.s32 %s11, %s19, %s23, %s11;\n",
     "    add.s32 %s12, 2, %s7; add.s32 %s12, %s12, %s8; add.s32 %s12, %s12, %s9; add.s32 %s12, %s12, %s10;\n",
-    "    div.s32 %s13, %s11, %s12;\n",
+    "    add.s32 %s12, %s12, %s20; add.s32 %s12, %s12, %s21; add.s32 %s12, %s12, %s22; add.s32 %s12, %s12, %s23;\n",
+    // Float reciprocal divide (eliminates slow div.s32; matches CPU IEEE f32 bit-for-bit)
+    "    cvt.rn.f32.s32 %f0, %s11; cvt.rn.f32.s32 %f1, %s12; div.rn.f32 %f0, %f0, %f1;\n",
+    "    cvt.rzi.s32.f32 %s13, %f0;\n",
     "    sub.s32 %s6, %s5, %s13; abs.s32 %s6, %s6; setp.le.s32 %p3, %s6, 36;\n",
-    "    mul.lo.s32 %s14, %s5, 7; mad.lo.s32 %s14, %s13, 3, %s14; div.s32 %s14, %s14, 10;\n",
-    "    selp.s32 %s15, %s14, %s13, %p3; mov.b32 %r24, %s15;\n",
-    // Green channel (bits 8..15)
-    "    shr.u32 %r25, %r14, 8; and.b32 %s0, %r25, 255; shr.u32 %r25, %r19, 8; and.b32 %s1, %r25, 255;\n",
-    "    shr.u32 %r25, %r20, 8; and.b32 %s2, %r25, 255; shr.u32 %r25, %r21, 8; and.b32 %s3, %r25, 255;\n",
-    "    shr.u32 %r25, %r22, 8; and.b32 %s4, %r25, 255; shr.u32 %r25, %r23, 8; and.b32 %s5, %r25, 255;\n",
-    "    sub.s32 %s6, %s1, %s0; abs.s32 %s6, %s6; setp.le.s32 %p2, %s6, 48; selp.s32 %s7, 1, 0, %p2;\n",
-    "    sub.s32 %s6, %s2, %s0; abs.s32 %s6, %s6; setp.le.s32 %p2, %s6, 48; selp.s32 %s8, 1, 0, %p2;\n",
-    "    sub.s32 %s6, %s3, %s0; abs.s32 %s6, %s6; setp.le.s32 %p2, %s6, 48; selp.s32 %s9, 1, 0, %p2;\n",
-    "    sub.s32 %s6, %s4, %s0; abs.s32 %s6, %s6; setp.le.s32 %p2, %s6, 48; selp.s32 %s10, 1, 0, %p2;\n",
-    "    shl.b32 %s11, %s0, 1; mad.lo.s32 %s11, %s1, %s7, %s11; mad.lo.s32 %s11, %s2, %s8, %s11; mad.lo.s32 %s11, %s3, %s9, %s11; mad.lo.s32 %s11, %s4, %s10, %s11;\n",
-    "    add.s32 %s12, 2, %s7; add.s32 %s12, %s12, %s8; add.s32 %s12, %s12, %s9; add.s32 %s12, %s12, %s10;\n",
-    "    div.s32 %s13, %s11, %s12;\n",
-    "    sub.s32 %s6, %s5, %s13; abs.s32 %s6, %s6; setp.le.s32 %p3, %s6, 36;\n",
-    "    mul.lo.s32 %s14, %s5, 7; mad.lo.s32 %s14, %s13, 3, %s14; div.s32 %s14, %s14, 10;\n",
-    "    selp.s32 %s15, %s14, %s13, %p3; mov.b32 %r26, %s15; shl.b32 %r26, %r26, 8; or.b32 %r24, %r24, %r26;\n",
-    // Blue channel (bits 16..23)
-    "    shr.u32 %r25, %r14, 16; and.b32 %s0, %r25, 255; shr.u32 %r25, %r19, 16; and.b32 %s1, %r25, 255;\n",
-    "    shr.u32 %r25, %r20, 16; and.b32 %s2, %r25, 255; shr.u32 %r25, %r21, 16; and.b32 %s3, %r25, 255;\n",
-    "    shr.u32 %r25, %r22, 16; and.b32 %s4, %r25, 255; shr.u32 %r25, %r23, 16; and.b32 %s5, %r25, 255;\n",
-    "    sub.s32 %s6, %s1, %s0; abs.s32 %s6, %s6; setp.le.s32 %p2, %s6, 48; selp.s32 %s7, 1, 0, %p2;\n",
-    "    sub.s32 %s6, %s2, %s0; abs.s32 %s6, %s6; setp.le.s32 %p2, %s6, 48; selp.s32 %s8, 1, 0, %p2;\n",
-    "    sub.s32 %s6, %s3, %s0; abs.s32 %s6, %s6; setp.le.s32 %p2, %s6, 48; selp.s32 %s9, 1, 0, %p2;\n",
-    "    sub.s32 %s6, %s4, %s0; abs.s32 %s6, %s6; setp.le.s32 %p2, %s6, 48; selp.s32 %s10, 1, 0, %p2;\n",
-    "    shl.b32 %s11, %s0, 1; mad.lo.s32 %s11, %s1, %s7, %s11; mad.lo.s32 %s11, %s2, %s8, %s11; mad.lo.s32 %s11, %s3, %s9, %s11; mad.lo.s32 %s11, %s4, %s10, %s11;\n",
-    "    add.s32 %s12, 2, %s7; add.s32 %s12, %s12, %s8; add.s32 %s12, %s12, %s9; add.s32 %s12, %s12, %s10;\n",
-    "    div.s32 %s13, %s11, %s12;\n",
-    "    sub.s32 %s6, %s5, %s13; abs.s32 %s6, %s6; setp.le.s32 %p3, %s6, 36;\n",
-    "    mul.lo.s32 %s14, %s5, 7; mad.lo.s32 %s14, %s13, 3, %s14; div.s32 %s14, %s14, 10;\n",
-    "    selp.s32 %s15, %s14, %s13, %p3; mov.b32 %r26, %s15; shl.b32 %r26, %r26, 16; or.b32 %r24, %r24, %r26;\n",
+    "    mul.lo.s32 %s14, %s5, 7; mad.lo.s32 %s14, %s13, 3, %s14;\n",
+    "    cvt.rn.f32.s32 %f2, %s14; mul.f32 %f2, %f2, 0f3DCCCCCD; cvt.rzi.s32.f32 %s14, %f2;\n",
+    "    selp.s32 %s15, %s14, %s13, %p3;\n",
+    "    max.s32 %s15, %s15, 0; min.s32 %s15, %s15, 255;\n",
+    "    mov.b32 %r26, %s15; shl.b32 %r26, %r26, %r32; or.b32 %r24, %r24, %r26;\n",
+    "    add.u32 %r31, %r31, 1; setp.lt.u32 %p4, %r31, 3; @%p4 bra CH_LOOP;\n",
     "    or.b32 %r24, %r24, 0xFF000000; st.global.u32 [%rd9], %r24;\n",
     "DONE:\n",
     "    ret;\n",
@@ -315,18 +337,44 @@ const HF_W158_RR_PTX_SRC: &str = concat!(
 );
 
 #[inline]
-fn rr_channel(c: u32, l: u32, r: u32, u: u32, d: u32, h: u32, sh: u32) -> u32 {
+#[allow(clippy::too_many_arguments)]
+fn rr_channel(
+    c: u32,
+    l: u32,
+    r: u32,
+    u: u32,
+    d: u32,
+    ul: u32,
+    ur: u32,
+    dl: u32,
+    dr: u32,
+    h: u32,
+    sh: u32,
+) -> u32 {
     let ch = |v: u32| ((v >> sh) & 255) as i32;
     let (v0, vl, vr, vu, vd, vh) = (ch(c), ch(l), ch(r), ch(u), ch(d), ch(h));
+    let (vul, vur, vdl, vdr) = (ch(ul), ch(ur), ch(dl), ch(dr));
     let wl = i32::from((vl - v0).abs() <= 48);
     let wr = i32::from((vr - v0).abs() <= 48);
     let wu = i32::from((vu - v0).abs() <= 48);
     let wd = i32::from((vd - v0).abs() <= 48);
-    let num = (v0 << 1) + vl * wl + vr * wr + vu * wu + vd * wd;
-    let den = 2 + wl + wr + wu + wd;
-    let denoise = num / den;
+    let wul = i32::from((vul - v0).abs() <= 40);
+    let wur = i32::from((vur - v0).abs() <= 40);
+    let wdl = i32::from((vdl - v0).abs() <= 40);
+    let wdr = i32::from((vdr - v0).abs() <= 40);
+    let num = (v0 << 1)
+        + vl * wl
+        + vr * wr
+        + vu * wu
+        + vd * wd
+        + vul * wul
+        + vur * wur
+        + vdl * wdl
+        + vdr * wdr;
+    let den = 2 + wl + wr + wu + wd + wul + wur + wdl + wdr;
+    let denoise = ((num as f32) / (den as f32)) as i32;
     let out = if (vh - denoise).abs() <= 36 {
-        (vh * 7 + denoise * 3) / 10
+        (((vh * 7 + denoise * 3) as f32) * 0.1_f32) as i32
     } else {
         denoise
     };
@@ -339,18 +387,26 @@ pub fn w158_neural_rr_2x_cpu_ref(lr_curr: &[u32], hr_hist: &[u32], lr_w: usize, 
     let mut out = vec![0u32; hr_w * hr_h];
     for hy in 0..hr_h {
         let ly = (hy >> 1).min(lr_h.saturating_sub(1));
+        let ly0 = ly.saturating_sub(1);
+        let ly1 = (ly + 1).min(lr_h - 1);
         for hx in 0..hr_w {
             let lx = (hx >> 1).min(lr_w.saturating_sub(1));
+            let lx0 = lx.saturating_sub(1);
+            let lx1 = (lx + 1).min(lr_w - 1);
             let c = lr_curr[ly * lr_w + lx];
-            let l = lr_curr[ly * lr_w + lx.saturating_sub(1)];
-            let r = lr_curr[ly * lr_w + (lx + 1).min(lr_w - 1)];
-            let u = lr_curr[ly.saturating_sub(1) * lr_w + lx];
-            let d = lr_curr[(ly + 1).min(lr_h - 1) * lr_w + lx];
+            let l = lr_curr[ly * lr_w + lx0];
+            let r = lr_curr[ly * lr_w + lx1];
+            let u = lr_curr[ly0 * lr_w + lx];
+            let d = lr_curr[ly1 * lr_w + lx];
+            let ul = lr_curr[ly0 * lr_w + lx0];
+            let ur = lr_curr[ly0 * lr_w + lx1];
+            let dl = lr_curr[ly1 * lr_w + lx0];
+            let dr = lr_curr[ly1 * lr_w + lx1];
             let h = hr_hist[hy * hr_w + hx];
             out[hy * hr_w + hx] = 0xFF00_0000
-                | rr_channel(c, l, r, u, d, h, 0)
-                | rr_channel(c, l, r, u, d, h, 8)
-                | rr_channel(c, l, r, u, d, h, 16);
+                | rr_channel(c, l, r, u, d, ul, ur, dl, dr, h, 0)
+                | rr_channel(c, l, r, u, d, ul, ur, dl, dr, h, 8)
+                | rr_channel(c, l, r, u, d, ul, ur, dl, dr, h, 16);
         }
     }
     out

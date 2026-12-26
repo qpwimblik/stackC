@@ -874,6 +874,95 @@ pub fn f32_to_f16_bits(val: f32) -> u16 {
     sign | ((half_exp as u16) << 10) | (rounded_mant as u16)
 }
 
+/// Pure-Rust ASCII hex digit decoder (`0-9`, `a-f`, `A-F` -> `0..=15`).
+#[inline]
+pub fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Reads a `u16` little-endian length-prefixed UTF-8 (lossy) string bounded by `limit`.
+pub fn read_u16_len_str(raw: &[u8], off: &mut usize, limit: usize) -> Option<String> {
+    if *off + 2 > limit {
+        return None;
+    }
+    let n = u16::from_le_bytes([raw[*off], raw[*off + 1]]) as usize;
+    *off += 2;
+    if *off + n > limit {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&raw[*off..*off + n]).into_owned();
+    *off += n;
+    Some(s)
+}
+
+/// Pure-Rust JSON string field extractor (supports `\"`, `\\`, `\/`, `\n`, `\r`, `\t`, and `\uHHHH`).
+pub fn extract_json_string_field(json: &str, key: &str) -> Option<String> {
+    let pat = format!("\"{}\"", key);
+    let bytes = json.as_bytes();
+    let mut pos = 0usize;
+    while let Some(found) = json[pos..].find(&pat) {
+        let after_key = pos + found + pat.len();
+        let mut idx = after_key;
+        while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        if idx >= bytes.len() || bytes[idx] != b':' {
+            pos = after_key;
+            continue;
+        }
+        idx += 1;
+        while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        if idx >= bytes.len() || bytes[idx] != b'"' {
+            pos = after_key;
+            continue;
+        }
+        idx += 1;
+        let mut out = String::new();
+        while idx < bytes.len() {
+            let b = bytes[idx];
+            if b == b'\\' && idx + 1 < bytes.len() {
+                idx += 1;
+                match bytes[idx] {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' if idx + 4 < bytes.len() => {
+                        if let Ok(hex) = std::str::from_utf8(&bytes[idx + 1..idx + 5]) {
+                            if let Ok(code) = u32::from_str_radix(hex, 16) {
+                                if let Some(ch) = char::from_u32(code) {
+                                    out.push(ch);
+                                }
+                            }
+                        }
+                        idx += 4;
+                    }
+                    other => out.push(other as char),
+                }
+                idx += 1;
+                continue;
+            }
+            if b == b'"' {
+                return Some(out);
+            }
+            let ch = json[idx..].chars().next()?;
+            out.push(ch);
+            idx += ch.len_utf8();
+        }
+        return None;
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -913,5 +1002,26 @@ mod tests {
         let fp2 = compute_workspace_fingerprint(&base);
         let _ = fs::remove_dir_all(&base);
         assert_ne!(fp1, fp2, "fingerprint must detect changes under crates/*/src");
+    }
+
+    #[test]
+    fn json_hex_and_len_str_helpers() {
+        let j = r#"{"title": "hi \"world\"\nline2 \u0041\t\r", "other": 123}"#;
+        assert_eq!(
+            extract_json_string_field(j, "title").as_deref(),
+            Some("hi \"world\"\nline2 A\t\r")
+        );
+        assert_eq!(extract_json_string_field(j, "other"), None);
+        assert_eq!(hex_nibble(b'0'), Some(0));
+        assert_eq!(hex_nibble(b'a'), Some(10));
+        assert_eq!(hex_nibble(b'F'), Some(15));
+        assert_eq!(hex_nibble(b'g'), None);
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&5u16.to_le_bytes());
+        buf.extend_from_slice(b"stack");
+        let mut off = 0usize;
+        assert_eq!(read_u16_len_str(&buf, &mut off, buf.len()).as_deref(), Some("stack"));
+        assert_eq!(off, 7);
+        assert_eq!(read_u16_len_str(&buf, &mut off, buf.len()), None);
     }
 }

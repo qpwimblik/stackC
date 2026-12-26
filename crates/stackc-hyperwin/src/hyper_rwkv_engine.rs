@@ -9,27 +9,19 @@ use std::path::Path;
 
 use stackc::deep_io::now_secs;
 use stackc::hyperfocal::hf_asinh_fast_f32;
-use stackc_lm::deep_aisat_encoder::AISAT_STATE_DIM;
-use stackc_lm::deep_latent_think::{
-    lm4_shared_latent_think, lt_load_or_init_bridge, lt_save_bridge, lt_train_bridge_and_ties,
-    SharedLatentBridge, StoredLatentThought, LT_DIM,
-};
-use stackc_lm::deep_lm4_256m::{load_or_seed_lm4, save_lm4_checkpoint};
-use stackc_lm::deep_neural_core::slerp_4d_glome_slice;
-use stackc_lm::deep_rwkv7_bt2r_runner::{
-    reload_cached_rwkv7_coder_lora, rwkv7_native_advance_state_bytes,
-    rwkv7_native_extract_hidden_and_logits, rwkv7_native_latent_chat_generate_with_state,
-    rwkv7_native_tokenize_ids,
-};
-use stackc_lm::deep_rwkv7_train::{
-    rwkv_tr_load_or_init_lora, rwkv_tr_save_lora, RWKV_TR_HIDDEN_DIM, RWKV_TR_LORA_RANK,
-    RWKV_TR_VOCAB_HEAD,
-};
-use stackc_lm::deep_rwkv7_train_ptx::rwkv_ptx_train_lora_step;
 
 use crate::hyper_rwkv_assist::{
     assist_bot_infer_for_chat, record_rwkv_tps, train_and_judge_assist_bot,
     HYPER_RWKV_ASSIST_MEM_CAP_BYTES,
+};
+use crate::hyper_rwkv_lm_bridge::{
+    lm4_shared_latent_think, load_or_seed_lm4, lt_load_or_init_bridge, lt_save_bridge,
+    lt_train_bridge_and_ties, reload_cached_rwkv7_coder_lora, rwkv7_native_advance_state_bytes,
+    rwkv7_native_extract_hidden_and_logits, rwkv7_native_latent_chat_generate_with_state,
+    rwkv7_native_tokenize_ids, rwkv_ptx_train_lora_step, rwkv_tr_load_or_init_lora,
+    rwkv_tr_save_lora, save_lm4_checkpoint, slerp_4d_glome_slice, SharedLatentBridge,
+    StoredLatentThought, AISAT_STATE_DIM, LT_DIM, RWKV_TR_HIDDEN_DIM, RWKV_TR_LORA_RANK,
+    RWKV_TR_VOCAB_HEAD,
 };
 use crate::hyper_rwkv_mem16m::{
     build_active_state_seed_text, delete_thread_wkv_state, load_thread_16m_stats,
@@ -59,7 +51,7 @@ impl Default for LatentThinkMode {
 }
 
 impl LatentThinkMode {
-    pub fn next(self) -> Self {
+    pub fn cycle_think_mode(self) -> Self {
         match self {
             Self::Auto => Self::Deep,
             Self::Deep => Self::Fast,
@@ -67,6 +59,8 @@ impl LatentThinkMode {
             Self::Off => Self::Auto,
         }
     }
+
+    pub fn next(self) -> Self { self.cycle_think_mode() }
 
     pub fn label(self) -> &'static str {
         match self {

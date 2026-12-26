@@ -9,7 +9,7 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -285,52 +285,7 @@ fn percent_encode_component(s: &str) -> String {
     out
 }
 
-/// Pure-Rust JSON string field extractor (supports `\"`, `\\`, `\n`, `\t`, `\uXXXX`).
-pub fn extract_json_string_field(json: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{}\"", key);
-    let mut search = json;
-    while let Some(pos) = search.find(&needle) {
-        let after = search[pos + needle.len()..].trim_start();
-        if let Some(rest) = after.strip_prefix(':') {
-            let val_s = rest.trim_start();
-            if let Some(mut chars) = val_s.strip_prefix('"').map(|x| x.chars()) {
-                let mut out = String::new();
-                while let Some(ch) = chars.next() {
-                    match ch {
-                        '"' => return Some(out),
-                        '\\' => match chars.next() {
-                            Some('"') => out.push('"'),
-                            Some('\\') => out.push('\\'),
-                            Some('/') => out.push('/'),
-                            Some('n') => out.push('\n'),
-                            Some('r') => {}
-                            Some('t') => out.push(' '),
-                            Some('u') => {
-                                let mut hex = String::with_capacity(4);
-                                for _ in 0..4 {
-                                    if let Some(h) = chars.next() {
-                                        hex.push(h);
-                                    }
-                                }
-                                if let Ok(cp) = u32::from_str_radix(&hex, 16) {
-                                    if let Some(uc) = char::from_u32(cp) {
-                                        out.push(uc);
-                                    }
-                                }
-                            }
-                            Some(other) => out.push(other),
-                            None => break,
-                        },
-                        other => out.push(other),
-                    }
-                }
-                return None;
-            }
-        }
-        search = &search[pos + needle.len()..];
-    }
-    None
-}
+pub use stackc::deep_io::extract_json_string_field;
 
 fn extract_opensearch_first_title(json: &str) -> Option<String> {
     // OpenSearch JSON format: ["query", ["Title 1", ...], ...]
@@ -359,14 +314,7 @@ fn extract_opensearch_first_title(json: &str) -> Option<String> {
     None
 }
 
-fn find_curl_exe() -> PathBuf {
-    let sys = PathBuf::from(r"C:\Windows\System32\curl.exe");
-    if sys.is_file() {
-        sys
-    } else {
-        PathBuf::from("curl.exe")
-    }
-}
+use crate::hyper_rwkv_common::find_curl_exe;
 
 fn curl_get_throttled(url: &str, cancel: &AtomicBool) -> Result<Option<Vec<u8>>, String> {
     if cancel.load(Ordering::Relaxed) {

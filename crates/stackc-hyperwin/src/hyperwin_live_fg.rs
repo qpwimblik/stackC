@@ -10,8 +10,14 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
 use stackc::altbt_swar::BalTrit64;
+use stackc::deep_neuro_math::SqrtRlsLinUcb;
+use stackc::hf_fg_ultra::solve_fg_tropical_half_period_pacing;
+use stackc::hf_tspline_cuda::CudaMiniRuntime;
 use crate::hyperwin_nv12_cadence::s3_glome_blend_weight;
-use crate::hyperwin_nvof_fg::{nvof_synthesize_bgra_1080p_roi, nvof_synthesize_only_warp_1080p};
+use crate::hyperwin_nvof_fg::{
+    nvof_advance_bidir_frame_1080p, nvof_prepare_bidir_pair_1080p,
+    nvof_synthesize_bgra_1080p_roi, nvof_synthesize_only_warp_1080p, nvof_warp_bidir_v5_1080p,
+};
 use crate::hyperwin_portrait_fast::detect_portrait_video_roi_baltrit64;
 use crate::hyperwin_video_sync::probe_dwm_vblank_timing;
 
@@ -19,11 +25,64 @@ use crate::hyperwin_video_sync::probe_dwm_vblank_timing;
 pub struct DxgiDupAudit {
     pub ok: bool,
     pub wgc_shared_ok: bool,
+    pub d3d11_cuda_zerocopy_ok: bool,
+    pub d3d11_cuda_note: String,
     pub adapter_name: String,
     pub capture_backend: String,
     pub width: u32,
     pub height: u32,
     pub note: String,
+}
+
+/// Fast BGRA bilinear resizer enabling any-resolution live FrameGen (1080p / 1440p / 4K).
+/// Uses an exact `copy_from_slice` fast path when `(sw, sh) == (dw, dh)`.
+pub fn resize_bgra_bilinear(
+    src: &[u8],
+    sw: usize,
+    sh: usize,
+    dst: &mut [u8],
+    dw: usize,
+    dh: usize,
+) {
+    let s_need = sw.saturating_mul(sh).saturating_mul(4);
+    let d_need = dw.saturating_mul(dh).saturating_mul(4);
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 || src.len() < s_need || dst.len() < d_need {
+        return;
+    }
+    if sw == dw && sh == dh {
+        dst[..d_need].copy_from_slice(&src[..s_need]);
+        return;
+    }
+    let sx_scale = (sw as f32) / (dw as f32);
+    let sy_scale = (sh as f32) / (dh as f32);
+    let sw_m1 = sw - 1;
+    let sh_m1 = sh - 1;
+    for dy in 0..dh {
+        let fy = ((dy as f32 + 0.5) * sy_scale - 0.5).clamp(0.0, sh_m1 as f32);
+        let y0 = fy.floor() as usize;
+        let y1 = (y0 + 1).min(sh_m1);
+        let wy = fy - (y0 as f32);
+        let row0 = y0 * sw;
+        let row1 = y1 * sw;
+        let dst_row = dy * dw * 4;
+        for dx in 0..dw {
+            let fx = ((dx as f32 + 0.5) * sx_scale - 0.5).clamp(0.0, sw_m1 as f32);
+            let x0 = fx.floor() as usize;
+            let x1 = (x0 + 1).min(sw_m1);
+            let wx = fx - (x0 as f32);
+            let i00 = (row0 + x0) * 4;
+            let i10 = (row0 + x1) * 4;
+            let i01 = (row1 + x0) * 4;
+            let i11 = (row1 + x1) * 4;
+            let out = dst_row + dx * 4;
+            for ch in 0..3 {
+                let top = src[i00 + ch] as f32 + (src[i10 + ch] as f32 - src[i00 + ch] as f32) * wx;
+                let bot = src[i01 + ch] as f32 + (src[i11 + ch] as f32 - src[i01 + ch] as f32) * wx;
+                dst[out + ch] = (top + (bot - top) * wy).round().clamp(0.0, 255.0) as u8;
+            }
+            dst[out + 3] = 255;
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -217,7 +276,8 @@ impl LiveFrameGenHandle {
     }
 }
 
-/// Closed-loop VBlank & source-period pacer preventing frame drift, blur lock, and late-frame buildup.
+/// Closed-loop VBlank & source-period pacer backed by `Tropical Min-Plus` half-period DAG
+/// scheduling and Bierman-Thornton `UDU^T` (`SqrtRlsLinUcb<8>`) overhead adaptation.
 #[derive(Clone, Debug)]
 pub struct LiveFgSyncPacer {
     pub dwm_hz: f64,
@@ -226,6 +286,11 @@ pub struct LiveFgSyncPacer {
     pub overhead_ms: f64,
     pub initialized: bool,
     pub anchor_presented: bool,
+    pub tropical_half_period_ms: f64,
+    pub tropical_jitter_drop_pct: f32,
+    pub udut_pred_work_ms: f64,
+    pub udut_steps: u64,
+    udut_rls: SqrtRlsLinUcb<8>,
 }
 
 impl LiveFgSyncPacer {
@@ -235,13 +300,20 @@ impl LiveFgSyncPacer {
         } else {
             60.0
         };
+        let vb = 1000.0 / hz;
+        let tp = solve_fg_tropical_half_period_pacing(30.0, hz.round().max(60.0) as u32, 3.0);
         Self {
             dwm_hz: hz,
-            vblank_ms: 1000.0 / hz,
+            vblank_ms: vb,
             src_period_ms: 33.333,
             overhead_ms: 3.0,
             initialized: false,
             anchor_presented: false,
+            tropical_half_period_ms: tp.half_period_ms as f64,
+            tropical_jitter_drop_pct: tp.jitter_drop_pct,
+            udut_pred_work_ms: 3.0,
+            udut_steps: 0,
+            udut_rls: SqrtRlsLinUcb::<8>::new([1.2, 0.5, 0.25, 0.85, 0.15, 0.1, 0.1, 0.1], 0.08, 0.25, 0.96),
         }
     }
 
@@ -286,8 +358,69 @@ impl LiveFgSyncPacer {
         }
         if work_ms.is_finite() && work_ms >= 0.0 {
             let w_clamped = work_ms.clamp(1.0, 25.0);
-            self.overhead_ms = (self.overhead_ms * 0.80 + w_clamped * 0.20).clamp(1.0, 25.0);
+            let dt_err = if dt_ms.is_finite() { (dt_ms - self.src_period_ms).abs() } else { 0.0 };
+            let feat = [
+                1.0,
+                (self.src_period_ms / 40.0).clamp(0.1, 3.0),
+                (self.vblank_ms / 16.667).clamp(0.1, 3.0),
+                (self.overhead_ms / 10.0).clamp(0.1, 3.0),
+                (dt_err / 10.0).clamp(0.0, 3.0),
+                0.5,
+                0.5,
+                1.0,
+            ];
+            let (_pred, _std, ucb) = self.udut_rls.predict_with_ucb(&feat, 0.12);
+            let _ = self.udut_rls.update_bierman(&feat, w_clamped);
+            self.udut_pred_work_ms = ucb.clamp(1.0, 25.0);
+            self.udut_steps = self.udut_steps.saturating_add(1);
+            self.overhead_ms = (self.overhead_ms * 0.70 + w_clamped * 0.30).clamp(1.0, 25.0);
         }
+        let tp = solve_fg_tropical_half_period_pacing(
+            (1000.0 / self.src_period_ms.max(8.0)) as f32,
+            self.dwm_hz.round().max(60.0) as u32,
+            self.overhead_ms as f32,
+        );
+        self.tropical_half_period_ms = tp.half_period_ms as f64;
+        self.tropical_jitter_drop_pct = tp.jitter_drop_pct;
+    }
+
+    pub fn recommended_ofa_perf_tier(&self) -> &'static str {
+        let budget = self.deadline_budget_ms();
+        if self.udut_pred_work_ms > budget * 0.85 {
+            "FAST"
+        } else if self.udut_pred_work_ms > budget * 0.45 {
+            "MEDIUM"
+        } else {
+            "SLOW"
+        }
+    }
+
+    pub fn canonical_src_rational(&self) -> (u32, u32) {
+        const RATES: [(u32, u32); 11] = [
+            (24_000, 1001),
+            (24, 1),
+            (25, 1),
+            (30_000, 1001),
+            (30, 1),
+            (48, 1),
+            (50, 1),
+            (60_000, 1001),
+            (60, 1),
+            (72, 1),
+            (120, 1),
+        ];
+        let est_fps = 1000.0 / self.src_period_ms.clamp(8.0, 100.0);
+        let mut best = (30u32, 1u32);
+        let mut best_err = f64::MAX;
+        for (n, d) in RATES {
+            let f = n as f64 / d as f64;
+            let err = (est_fps - f).abs() / f;
+            if err < best_err {
+                best_err = err;
+                best = (n, d);
+            }
+        }
+        best
     }
 
     pub fn plan_subframe_phases(&self, target_mult: u32, is_cut: bool) -> Vec<(u32, f32)> {
@@ -379,8 +512,10 @@ pub fn lfg_detect_unique_and_cut(prev_bgra: &[u8], curr_bgra: &[u8], w: usize, h
 mod win32_live_fg {
     use super::{
         detect_portrait_video_roi_baltrit64, lfg_detect_unique_and_cut_roi,
-        nvof_synthesize_bgra_1080p_roi, nvof_synthesize_only_warp_1080p, probe_dwm_vblank_timing,
-        BalTrit64, DxgiDupAudit, LiveFgSyncPacer, SharedLiveFgCounters,
+        nvof_advance_bidir_frame_1080p, nvof_prepare_bidir_pair_1080p,
+        nvof_synthesize_bgra_1080p_roi, nvof_synthesize_only_warp_1080p,
+        nvof_warp_bidir_v5_1080p, probe_dwm_vblank_timing, resize_bgra_bilinear,
+        BalTrit64, CudaMiniRuntime, DxgiDupAudit, LiveFgSyncPacer, SharedLiveFgCounters,
     };
     use crate::hyperwin_nv12_cadence::FractionalCadencePll;
     use std::ffi::c_void;
@@ -1164,13 +1299,100 @@ mod win32_live_fg {
         (shared_ok, detail)
     }
 
+    unsafe fn probe_d3d11_cuda_interop_zerocopy() -> (bool, String) {
+        type EnumAdapters1Fn = unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32;
+        type GetDesc1Fn = unsafe extern "system" fn(*mut c_void, *mut DxgiAdapterDesc1) -> i32;
+        type CreateTex2dFn = unsafe extern "system" fn(*mut c_void, *const D3d11Texture2dDesc, *const c_void, *mut *mut c_void) -> i32;
+
+        let Ok(rt) = CudaMiniRuntime::new() else {
+            return (false, "CUDA runtime unavailable for D3D11 interop".to_string());
+        };
+        let mut factory: *mut c_void = std::ptr::null_mut();
+        if CreateDXGIFactory1(&IID_IDXGIFACTORY1, &mut factory) != 0 || factory.is_null() {
+            return (false, "CreateDXGIFactory1 failed".to_string());
+        }
+        let enum_adp: EnumAdapters1Fn = lfg_vtable_fn(factory, 12);
+        let mut nv_adapter: *mut c_void = std::ptr::null_mut();
+        for a_idx in 0..8u32 {
+            let mut adp: *mut c_void = std::ptr::null_mut();
+            if enum_adp(factory, a_idx, &mut adp) != 0 || adp.is_null() {
+                break;
+            }
+            let get_desc: GetDesc1Fn = lfg_vtable_fn(adp, 10);
+            let mut desc: DxgiAdapterDesc1 = std::mem::zeroed();
+            if get_desc(adp, &mut desc) == 0 && desc.vendor_id == 0x10DE {
+                nv_adapter = adp;
+                break;
+            }
+            lfg_com_release(adp);
+        }
+        lfg_com_release(factory);
+        if nv_adapter.is_null() {
+            return (false, "No NVIDIA DXGI adapter for CUDA interop".to_string());
+        }
+        let mut dev: *mut c_void = std::ptr::null_mut();
+        let mut ctx: *mut c_void = std::ptr::null_mut();
+        let mut fl = 0u32;
+        let fls = [0xb100u32, 0xb000u32];
+        let drc = D3D11CreateDevice(
+            nv_adapter,
+            D3D_DRIVER_TYPE_UNKNOWN,
+            std::ptr::null_mut(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            fls.as_ptr(),
+            2,
+            D3D11_SDK_VERSION,
+            &mut dev,
+            &mut fl,
+            &mut ctx,
+        );
+        lfg_com_release(nv_adapter);
+        if drc != 0 || dev.is_null() {
+            return (false, format!("NVIDIA D3D11 create hr=0x{:08x}", drc));
+        }
+        let tdesc = D3d11Texture2dDesc {
+            width: 1920,
+            height: 1080,
+            mip_levels: 1,
+            array_size: 1,
+            format: 87,
+            sample_count: 1,
+            sample_quality: 0,
+            usage: 0,
+            bind_flags: 0x20 | 0x08,
+            cpu_access_flags: 0,
+            misc_flags: 0,
+        };
+        let mk_tex: CreateTex2dFn = lfg_vtable_fn(dev, 5);
+        let mut tex: *mut c_void = std::ptr::null_mut();
+        let trc = mk_tex(dev, &tdesc, std::ptr::null(), &mut tex);
+        let res = if trc == 0 && !tex.is_null() {
+            match rt.d3d11_register_resource(tex) {
+                Ok(h) => {
+                    rt.d3d11_unregister_resource(h);
+                    (true, "NVIDIA D3D11<->CUDA zero-copy interop READY".to_string())
+                }
+                Err(e) => (false, format!("D3D11<->CUDA register: {}", e)),
+            }
+        } else {
+            (false, format!("CreateTexture2D interop hr=0x{:08x}", trc))
+        };
+        lfg_com_release(tex);
+        lfg_com_release(ctx);
+        lfg_com_release(dev);
+        res
+    }
+
     pub fn probe_dxgi_dup() -> DxgiDupAudit {
         // SAFETY: Probes Optimus-ordered DXGI Desktop Duplication first, then WGC+D3D11 shared handle, then GDI-ROI.
         unsafe {
+            let (zc_ok, zc_note) = probe_d3d11_cuda_interop_zerocopy();
             match open_dxgi_dup_session() {
                 Ok(s) => DxgiDupAudit {
                     ok: true,
                     wgc_shared_ok: true,
+                    d3d11_cuda_zerocopy_ok: zc_ok,
+                    d3d11_cuda_note: zc_note,
                     adapter_name: s.adapter_name.clone(),
                     capture_backend: "DXGI-Dup (Optimus MINIMUM_POWER)".to_string(),
                     width: s.width as u32,
@@ -1188,6 +1410,8 @@ mod win32_live_fg {
                         return DxgiDupAudit {
                             ok: true,
                             wgc_shared_ok: true,
+                            d3d11_cuda_zerocopy_ok: zc_ok,
+                            d3d11_cuda_note: zc_note,
                             adapter_name: "Intel/NVIDIA Optimus Zero-Copy".to_string(),
                             capture_backend: "WGC+D3D11 Shared-Handle".to_string(),
                             width: w,
@@ -1199,6 +1423,8 @@ mod win32_live_fg {
                         Ok(g) => DxgiDupAudit {
                             ok: true,
                             wgc_shared_ok: false,
+                            d3d11_cuda_zerocopy_ok: zc_ok,
+                            d3d11_cuda_note: zc_note,
                             adapter_name: "Intel/NVIDIA Optimus Desktop".to_string(),
                             capture_backend: "GDI-ROI Fallback".to_string(),
                             width: g.width as u32,
@@ -1211,6 +1437,8 @@ mod win32_live_fg {
                         Err(gdi_err) => DxgiDupAudit {
                             ok: false,
                             wgc_shared_ok: false,
+                            d3d11_cuda_zerocopy_ok: zc_ok,
+                            d3d11_cuda_note: zc_note,
                             adapter_name: "unavailable".to_string(),
                             capture_backend: "none".to_string(),
                             width: 0,
@@ -1387,7 +1615,13 @@ mod win32_live_fg {
         hdc: isize,
         prev_bgra: &[u8],
         curr_bgra: &[u8],
-        synth_bgra: &mut [u8],
+        prev_1080: &mut [u8],
+        curr_1080: &mut [u8],
+        synth_1080: &mut [u8],
+        synth_out: &mut [u8],
+        mon_w: usize,
+        mon_h: usize,
+        bidir_primed: &mut bool,
         active_roi: Option<(u32, u32, u32, u32)>,
         phases: &[(u32, f32)],
         is_cut: bool,
@@ -1395,6 +1629,11 @@ mod win32_live_fg {
     ) -> u32 {
         let mut presented = 0u32;
         let budget_ms = pacer.deadline_budget_ms();
+        let is_1080 = mon_w == 1920 && mon_h == 1080;
+        let p_ref = if is_1080 { prev_bgra } else { resize_bgra_bilinear(prev_bgra, mon_w, mon_h, prev_1080, 1920, 1080); prev_1080 };
+        let c_ref = if is_1080 { curr_bgra } else { resize_bgra_bilinear(curr_bgra, mon_w, mon_h, curr_1080, 1920, 1080); curr_1080 };
+        let mut use_bidir = true;
+
         for (idx, &(wait_vblanks, t_phase)) in phases.iter().enumerate() {
             if counters.stop_flag.load(Ordering::Relaxed) {
                 break;
@@ -1419,14 +1658,40 @@ mod win32_live_fg {
                 presented += 1;
                 break;
             }
-            let synth_ok = if idx == 0 {
+            let synth_ok = if use_bidir {
+                if idx == 0 {
+                    let prep = if *bidir_primed && !is_cut {
+                        nvof_advance_bidir_frame_1080p(c_ref, is_cut)
+                    } else {
+                        nvof_prepare_bidir_pair_1080p(p_ref, c_ref, is_cut)
+                    };
+                    if let Some((ofa_ms, _post_ms)) = prep {
+                        *bidir_primed = true;
+                        counters.last_ofa_us.store((ofa_ms * 1000.0) as u32, Ordering::Relaxed);
+                    } else {
+                        *bidir_primed = false;
+                        use_bidir = false;
+                    }
+                }
+                if use_bidir {
+                    if let Some(warp_ms) = nvof_warp_bidir_v5_1080p(t_phase, is_cut, 0.0, 0.20, true, synth_1080) {
+                        counters.last_warp_us.store((warp_ms * 1000.0) as u32, Ordering::Relaxed);
+                        true
+                    } else {
+                        use_bidir = false;
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            let synth_ok = if synth_ok {
+                true
+            } else if idx == 0 {
                 if let Some((ofa_ms, warp_ms, _, _)) = nvof_synthesize_bgra_1080p_roi(
-                    prev_bgra,
-                    curr_bgra,
-                    t_phase,
-                    is_cut,
-                    active_roi,
-                    synth_bgra,
+                    p_ref, c_ref, t_phase, is_cut, if is_1080 { active_roi } else { None }, synth_1080,
                 ) {
                     counters.last_ofa_us.store((ofa_ms * 1000.0) as u32, Ordering::Relaxed);
                     counters.last_warp_us.store((warp_ms * 1000.0) as u32, Ordering::Relaxed);
@@ -1435,7 +1700,7 @@ mod win32_live_fg {
                     false
                 }
             } else {
-                nvof_synthesize_only_warp_1080p(t_phase, is_cut, synth_bgra).is_some()
+                nvof_synthesize_only_warp_1080p(t_phase, is_cut, synth_1080).is_some()
             };
             if !synth_ok {
                 backbuf.present_vsync(hdc, curr_bgra);
@@ -1451,7 +1716,12 @@ mod win32_live_fg {
                 }
                 let _ = DwmFlush();
             }
-            backbuf.present_vsync(hdc, synth_bgra);
+            if is_1080 {
+                backbuf.present_vsync(hdc, synth_1080);
+            } else {
+                resize_bgra_bilinear(synth_1080, 1920, 1080, synth_out, mon_w, mon_h);
+                backbuf.present_vsync(hdc, synth_out);
+            }
             pacer.anchor_presented = false;
             presented += 1;
         }
@@ -1481,7 +1751,9 @@ mod win32_live_fg {
                 CaptureBackend::Gdi(_) => (0, 0),
             };
             counters.dxgi_ok.store(true, Ordering::SeqCst);
-            if backend.width() != 1920 || backend.height() != 1080 {
+            let mon_w = backend.width();
+            let mon_h = backend.height();
+            if mon_w < 640 || mon_h < 360 {
                 counters.running.store(false, Ordering::SeqCst);
                 return;
             }
@@ -1533,8 +1805,8 @@ mod win32_live_fg {
                 WS_POPUP | WS_VISIBLE,
                 ov_left,
                 ov_top,
-                1920,
-                1080,
+                mon_w as i32,
+                mon_h as i32,
                 0,
                 0,
                 hinst,
@@ -1549,24 +1821,30 @@ mod win32_live_fg {
             let _ = RegisterHotKey(hwnd, 9001, MOD_CONTROL | MOD_ALT, 0x46); // Ctrl+Alt+F
 
             let hdc = GetDC(hwnd);
-            let Some(backbuf) = OverlayBackbuffer::open(hdc, 1920, 1080) else {
+            let Some(backbuf) = OverlayBackbuffer::open(hdc, mon_w, mon_h) else {
                 let _ = ReleaseDC(hwnd, hdc);
                 let _ = UnregisterHotKey(hwnd, 9001);
                 let _ = fn_destroy_wnd(hwnd);
                 counters.running.store(false, Ordering::SeqCst);
                 return;
             };
-            let n_bytes = 1920usize * 1080 * 4;
+            let n_bytes = mon_w * mon_h * 4;
+            let n_1080 = 1920usize * 1080 * 4;
             let mut prev_bgra = vec![0u8; n_bytes];
             let mut curr_bgra = vec![0u8; n_bytes];
-            let mut synth_bgra = vec![0u8; n_bytes];
+            let mut synth_out = vec![0u8; n_bytes];
+            let mut prev_1080 = if mon_w == 1920 && mon_h == 1080 { Vec::new() } else { vec![0u8; n_1080] };
+            let mut curr_1080 = if mon_w == 1920 && mon_h == 1080 { Vec::new() } else { vec![0u8; n_1080] };
+            let mut synth_1080 = vec![0u8; n_1080];
             let mut delayed_bgra = vec![0u8; n_bytes];
+            let mut bidir_primed = false;
 
             let dwm_hz = probe_dwm_vblank_timing().exact_hz;
             let mut pacer = LiveFgSyncPacer::new(dwm_hz);
             let mut delay_ring = super::AvDelayRingBuffer::new(n_bytes, 0);
             delay_ring.set_delay_ms(counters.audio_delay_ms.load(Ordering::Relaxed), pacer.vblank_ms);
-            let mut cadence_pll = FractionalCadencePll::for_25fps_to_60hz();
+            let mut last_src_rat = pacer.canonical_src_rational();
+            let mut cadence_pll = FractionalCadencePll::new(last_src_rat.0, last_src_rat.1, dwm_hz.round().max(60.0) as u32, 1);
             cadence_pll.dwm_slew_adjust(pacer.dwm_hz);
 
             let mut win_start = Instant::now();
@@ -1605,7 +1883,7 @@ mod win32_live_fg {
                         continue;
                     }
                     let (unique, is_cut) =
-                        lfg_detect_unique_and_cut_roi(&prev_bgra, &curr_bgra, 1920, 1080, use_roi);
+                        lfg_detect_unique_and_cut_roi(&prev_bgra, &curr_bgra, mon_w, mon_h, use_roi);
                     if unique {
                         delay_ring.set_delay_ms(counters.audio_delay_ms.load(Ordering::Relaxed), pacer.vblank_ms);
                         if delay_ring.delay_frames() > 0 && !delay_ring.push_and_pop(&curr_bgra, &mut delayed_bgra) {
@@ -1622,13 +1900,19 @@ mod win32_live_fg {
                         if let Some(prev_t) = last_unique_at {
                             let dt_src_ms = prev_t.elapsed().as_secs_f64() * 1000.0;
                             pacer.observe_source_interval(dt_src_ms, last_work_ms);
+                            let cur_rat = pacer.canonical_src_rational();
+                            if cur_rat != last_src_rat {
+                                last_src_rat = cur_rat;
+                                cadence_pll = FractionalCadencePll::new(cur_rat.0, cur_rat.1, dwm_hz.round().max(60.0) as u32, 1);
+                                cadence_pll.dwm_slew_adjust(pacer.dwm_hz);
+                            }
                         }
                         last_unique_at = Some(frame_start);
 
                         let prev_roi = active_roi;
                         if frame_seq % 15 == 1 {
-                            let roi = detect_portrait_video_roi_baltrit64(&prev_bgra, &curr_bgra, 1920, 1080);
-                            active_roi = if roi.is_portrait && roi.width < 1600 {
+                            let roi = detect_portrait_video_roi_baltrit64(&prev_bgra, &curr_bgra, mon_w, mon_h);
+                            active_roi = if roi.is_portrait && roi.width < (mon_w as u32 * 5) / 6 {
                                 Some((roi.x, roi.y, roi.width, roi.height))
                             } else {
                                 None
@@ -1639,6 +1923,7 @@ mod win32_live_fg {
                         }
                         if is_cut {
                             counters.cut_fallbacks.fetch_add(1, Ordering::Relaxed);
+                            bidir_primed = false;
                         }
                         let tick0 = cadence_pll.step_tick(
                             BalTrit64::ZERO,
@@ -1655,7 +1940,13 @@ mod win32_live_fg {
                             hdc,
                             &prev_bgra,
                             &curr_bgra,
-                            &mut synth_bgra,
+                            &mut prev_1080,
+                            &mut curr_1080,
+                            &mut synth_1080,
+                            &mut synth_out,
+                            mon_w,
+                            mon_h,
+                            &mut bidir_primed,
                             active_roi,
                             &phases,
                             is_cut || tick0.scene_cut_snapped,
@@ -1833,5 +2124,44 @@ mod tests {
 
         buf.set_delay_ms(10_000, 6.944); // clamps to 32 max
         assert_eq!(buf.delay_frames(), 32);
+    }
+
+    #[test]
+    fn live_fg_v5_pacer_udut_tropical_anyres_and_interop_probe() {
+        let mut pacer = LiveFgSyncPacer::new(144.0);
+        for _ in 0..8 {
+            pacer.observe_source_interval(41.6667, 2.2);
+        }
+        assert_eq!(pacer.udut_steps, 8);
+        assert!(pacer.tropical_jitter_drop_pct > 20.0);
+        assert_eq!(pacer.canonical_src_rational(), (24, 1));
+        assert!(!pacer.recommended_ofa_perf_tier().is_empty());
+
+        let (sw, sh, dw, dh) = (8usize, 4usize, 16usize, 8usize);
+        let mut src = vec![0u8; sw * sh * 4];
+        for y in 0..sh {
+            for x in 0..sw {
+                let k = (y * sw + x) * 4;
+                src[k] = (x * 30) as u8;
+                src[k + 1] = (y * 60) as u8;
+                src[k + 2] = 128;
+                src[k + 3] = 255;
+            }
+        }
+        let mut dst = vec![0u8; dw * dh * 4];
+        resize_bgra_bilinear(&src, sw, sh, &mut dst, dw, dh);
+        assert!(dst[(dh - 1) * dw * 4 + (dw - 1) * 4] > 180);
+        assert_eq!(dst[3], 255);
+
+        let audit = probe_dxgi_dup_readiness();
+        println!(
+            "LIVE_FG_AUDIT|ok={}|backend={}|zc={}|zc_note={}|tier={}|trop_jit_drop={:.1}%",
+            audit.ok,
+            audit.capture_backend,
+            audit.d3d11_cuda_zerocopy_ok,
+            audit.d3d11_cuda_note,
+            pacer.recommended_ofa_perf_tier(),
+            pacer.tropical_jitter_drop_pct
+        );
     }
 }

@@ -8,7 +8,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use stackc::color3::{solve_3color_edges, verify_coloring_edges_poly4_swar};
-use stackc::deep_neuro_math::RlsLinUcb;
+use stackc::deep_neuro_math::SqrtRlsLinUcb;
 use stackc::hf_aaa_render_ultra::{
     format_aaa_render_ultra_cli_report, run_aaa_render_ultra_bench, AaaRenderUltraBenchReport,
 };
@@ -37,10 +37,76 @@ pub struct HybridCoreColorPlan {
     pub e_core_mask: u64,
     pub p_core_groups: Vec<String>,
     pub e_core_groups: Vec<String>,
+    pub live_topology_probed: bool,
+}
+
+#[cfg(windows)]
+fn probe_live_hybrid_core_masks() -> Option<(u64, u64)> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetLogicalProcessorInformationEx(
+            RelationshipType: u32,
+            Buffer: *mut u8,
+            ReturnedLength: *mut u32,
+        ) -> i32;
+    }
+    let mut len = 0u32;
+    // SAFETY: Querying required buffer size with null pointer.
+    unsafe {
+        let _ = GetLogicalProcessorInformationEx(0, std::ptr::null_mut(), &mut len);
+    }
+    if len == 0 || len > 131_072 {
+        return None;
+    }
+    let mut buf = vec![0u8; len as usize];
+    // SAFETY: `buf` is allocated for `len` bytes as returned by Windows.
+    let ok = unsafe { GetLogicalProcessorInformationEx(0, buf.as_mut_ptr(), &mut len) };
+    if ok == 0 {
+        return None;
+    }
+    let mut entries: Vec<(u8, u64)> = Vec::new();
+    let mut off = 0usize;
+    let total = (len as usize).min(buf.len());
+    while off + 48 <= total {
+        let rel = u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
+        let size = u32::from_le_bytes([buf[off + 4], buf[off + 5], buf[off + 6], buf[off + 7]]) as usize;
+        if size < 8 || off + size > total {
+            break;
+        }
+        if rel == 0 {
+            let eff_class = buf[off + 9];
+            let mask_bytes: [u8; 8] = [
+                buf[off + 32], buf[off + 33], buf[off + 34], buf[off + 35],
+                buf[off + 36], buf[off + 37], buf[off + 38], buf[off + 39],
+            ];
+            let mask = u64::from_le_bytes(mask_bytes);
+            entries.push((eff_class, mask));
+        }
+        off += size;
+    }
+    let max_eff = entries.iter().map(|e| e.0).max()?;
+    let min_eff = entries.iter().map(|e| e.0).min()?;
+    if max_eff == min_eff {
+        return None;
+    }
+    let mut p_mask = 0u64;
+    let mut e_mask = 0u64;
+    for (eff, m) in entries {
+        if eff == max_eff {
+            p_mask |= m;
+        } else {
+            e_mask |= m;
+        }
+    }
+    if p_mask != 0 && e_mask != 0 {
+        Some((p_mask, e_mask))
+    } else {
+        None
+    }
 }
 
 /// Colors 6 AAA engine thread groups via `ChromaSAT` so latency-critical render/game threads
-/// stay on P-cores (`0x00FF`) while shader compilation & decompression isolate on E-cores (`0x0F00`).
+/// stay on P-cores while shader compilation & decompression isolate on E-cores (live-probed).
 pub fn solve_hybrid_core_coloring() -> HybridCoreColorPlan {
     let names = [
         "MainGameLoop",
@@ -70,18 +136,26 @@ pub fn solve_hybrid_core_coloring() -> HybridCoreColorPlan {
             }
         }
     }
+    #[cfg(windows)]
+    let (p_core_mask, e_core_mask, live_probed) = match probe_live_hybrid_core_masks() {
+        Some((pm, em)) => (pm, em, true),
+        None => (0x00FF, 0x0F00, false),
+    };
+    #[cfg(not(windows))]
+    let (p_core_mask, e_core_mask, live_probed) = (0x00FF_u64, 0x0F00_u64, false);
     HybridCoreColorPlan {
         thread_groups: names.len(),
         conflicts,
-        p_core_mask: 0x00FF,
-        e_core_mask: 0x0F00,
+        p_core_mask,
+        e_core_mask,
         p_core_groups: p_groups,
         e_core_groups: e_groups,
+        live_topology_probed: live_probed,
     }
 }
 
 // ============================================================================
-// 2. Closed-Loop Cholesky CMA-ES + UDU^T Frame-Time Variance Governor
+// 2. Closed-Loop Cholesky CMA-ES + Stateful SPD Bierman UDU^T Governor
 // ============================================================================
 
 #[derive(Clone, Debug, Default)]
@@ -92,6 +166,33 @@ pub struct FramePacingCmaReport {
     pub vrr_fps_cap: u32,
     pub timer_res_ms: f32,
     pub udut_ucb: f64,
+    pub bierman_udut_active: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct FramePacingUdutController {
+    rls: SqrtRlsLinUcb<8>,
+    pub steps: u64,
+}
+
+impl Default for FramePacingUdutController {
+    fn default() -> Self { Self::new() }
+}
+
+impl FramePacingUdutController {
+    pub fn new() -> Self {
+        Self {
+            rls: SqrtRlsLinUcb::<8>::new([0.9, 0.7, 0.4, 0.5, -0.4, -0.3, 0.25, 0.2], 0.1, 0.3, 0.96),
+            steps: 0,
+        }
+    }
+
+    pub fn update(&mut self, feat: &[f64; 8], target: f64) -> (f64, bool) {
+        let (_p, _s, ucb) = self.rls.predict_with_ucb(feat, 0.15);
+        let _ = self.rls.update_bierman(feat, target);
+        self.steps = self.steps.saturating_add(1);
+        (ucb, self.rls.d.iter().all(|&v| v > 0.0))
+    }
 }
 
 fn eval_p99_variance_loss(x: &[f64], target_ms: f64) -> f64 {
@@ -130,7 +231,7 @@ pub fn optimize_frame_time_variance_cma_udut(
     } else {
         0.55
     };
-    let mut rls = RlsLinUcb::<8>::new([0.9, 0.7, 0.4, 0.5, -0.4, -0.3, 0.25, 0.2], 0.1, 0.3, 0.96);
+    let mut ctrl = FramePacingUdutController::new();
     let feat = [
         cma.mean[0].clamp(0.0, 1.0),
         cma.mean[1].clamp(0.0, 1.0),
@@ -141,8 +242,7 @@ pub fn optimize_frame_time_variance_cma_udut(
         vram_margin,
         0.92,
     ];
-    let (_p, _s, ucb) = rls.predict_with_ucb(&feat, 0.15);
-    let _ = rls.update_sherman_morrison(&feat, (drop_pct / 50.0).clamp(0.0, 1.0));
+    let (ucb, bierman_ok) = ctrl.update(&feat, (drop_pct / 50.0).clamp(0.0, 1.0));
 
     FramePacingCmaReport {
         p99_before_ms: p99_before,
@@ -151,6 +251,7 @@ pub fn optimize_frame_time_variance_cma_udut(
         vrr_fps_cap: max_hz.saturating_sub(3),
         timer_res_ms: 0.5,
         udut_ucb: ucb,
+        bierman_udut_active: bierman_ok,
     }
 }
 
@@ -290,9 +391,13 @@ mod tests {
     #[test]
     fn aaa_render_gr1_chromasat_cma_and_cleanup_ini_verify() {
         let cores = solve_hybrid_core_coloring();
+        println!(
+            "HYBRID_CORES|probed={}|p=0x{:x}|e=0x{:x}|conf={}",
+            cores.live_topology_probed, cores.p_core_mask, cores.e_core_mask, cores.conflicts
+        );
         assert_eq!(cores.conflicts, 0);
-        assert_eq!(cores.p_core_mask, 0x00FF);
-        assert_eq!(cores.e_core_mask, 0x0F00);
+        assert!(cores.p_core_mask != 0 && cores.e_core_mask != 0);
+        assert_eq!(cores.p_core_mask & cores.e_core_mask, 0);
 
         let gpu = DeepGpuTelemetry {
             present: true,
@@ -302,6 +407,7 @@ mod tests {
         };
         let disp = DisplayRenderAudit { max_hz: 144, ..Default::default() };
         let cma = optimize_frame_time_variance_cma_udut(&gpu, &disp);
+        assert!(cma.bierman_udut_active);
         assert!(cma.p99_after_ms < cma.p99_before_ms);
         assert!(cma.variance_drop_pct > 15.0);
         assert_eq!(cma.vrr_fps_cap, 141);

@@ -22,14 +22,15 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use stackc::altbt_swar::BalTrit64;
-use stackc::deep_io::{backup_sibling_path, now_secs, write_durable_with_backup};
-use stackc::hyperfocal::hf_asinh_fast_f32;
+use stackc::deep_io::{backup_sibling_path, now_secs, read_u16_len_str, write_durable_with_backup};
 use stackc::hypersat::solve_text;
-use stackc::ptz_codecs::{
-    ptz_crans_decode, ptz_crans_encode, ptz_lz2_decode, ptz_lz2_encode, ptz_o1rans_decode,
-    ptz_o1rans_encode,
-};
+use stackc::ptz_codecs::{ptz_crans_decode, ptz_lz2_decode, ptz_lz2_encode, ptz_o1rans_decode};
 use stackc_lm::deep_aisat_encoder::{aisat_encode_knowledge_packet, AISAT_STATE_DIM};
+use stackc_lm::deep_rag::is_stopword;
+
+use crate::hyper_rwkv_common::{
+    cos_q8, encode_best_codec_bytes as encode_best_codec, fnv64, normalize_s3_64, q8_to_f32,
+};
 
 // =============================================================================
 // 1. Constants, Flags & Public Types
@@ -63,7 +64,7 @@ pub enum Mem16mKind {
 }
 
 impl Mem16mKind {
-    pub fn from_u8(v: u8) -> Self {
+    pub fn mem_tier_from_u8(v: u8) -> Self {
         match v {
             1 => Self::AttachedDoc,
             2 => Self::AssistantReply,
@@ -73,6 +74,8 @@ impl Mem16mKind {
             _ => Self::UserFact,
         }
     }
+
+    pub fn from_u8(v: u8) -> Self { Self::mem_tier_from_u8(v) }
 
     pub fn is_summary(self) -> bool {
         matches!(self, Self::SectionSummary | Self::ChapterSummary | Self::EpochSummary)
@@ -151,17 +154,7 @@ pub struct ThreadMem16mStats {
 // 2. Shared Helpers (IDs, Hashing, Codecs, Text Tokenization)
 // =============================================================================
 
-#[inline]
-fn fnv64(bytes: &[u8]) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325_u64;
-    for &b in bytes {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-    h
-}
-
-fn sanitize_id(id: &str) -> String {
+fn sanitize_mem16m_id(id: &str) -> String {
     let s: String = id
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
@@ -175,77 +168,15 @@ fn chats_dir(root: &Path) -> PathBuf {
 }
 
 pub fn thread_wkv_path(root: &Path, chat_id: &str) -> PathBuf {
-    chats_dir(root).join(format!("{}.wkvstate", sanitize_id(chat_id)))
+    chats_dir(root).join(format!("{}.wkvstate", sanitize_mem16m_id(chat_id)))
 }
 
 pub fn thread_pack_path(root: &Path, chat_id: &str) -> PathBuf {
-    chats_dir(root).join(format!("{}.mem16m.pack", sanitize_id(chat_id)))
+    chats_dir(root).join(format!("{}.mem16m.pack", sanitize_mem16m_id(chat_id)))
 }
 
 pub fn thread_idx_path(root: &Path, chat_id: &str) -> PathBuf {
-    chats_dir(root).join(format!("{}.mem16m.idx", sanitize_id(chat_id)))
-}
-
-#[inline]
-fn q8_to_f32(q: &[i8; AISAT_STATE_DIM]) -> [f32; AISAT_STATE_DIM] {
-    let mut out = [0.0_f32; AISAT_STATE_DIM];
-    for i in 0..AISAT_STATE_DIM {
-        out[i] = (q[i] as f32) / 127.0;
-    }
-    out
-}
-
-#[inline]
-fn cos_q8(a: &[i8; AISAT_STATE_DIM], b: &[i8; AISAT_STATE_DIM]) -> f32 {
-    let (mut dot, mut na, mut nb) = (0i32, 0i32, 0i32);
-    for i in 0..AISAT_STATE_DIM {
-        let x = a[i] as i32;
-        let y = b[i] as i32;
-        dot += x * y;
-        na += x * x;
-        nb += y * y;
-    }
-    let denom = ((na as f32) * (nb as f32)).sqrt().max(1.0);
-    (dot as f32) / denom
-}
-
-fn normalize_s3_64(v: &mut [f32; AISAT_STATE_DIM]) {
-    for k in 0..16usize {
-        let o = k * 4;
-        let sq = v[o] * v[o] + v[o + 1] * v[o + 1] + v[o + 2] * v[o + 2] + v[o + 3] * v[o + 3];
-        if sq > 1e-12 {
-            let r = sq.sqrt();
-            let target = hf_asinh_fast_f32(r).min(1.0);
-            let s = target / r;
-            for j in 0..4 {
-                v[o + j] *= s;
-            }
-        }
-    }
-}
-
-fn encode_best_codec(raw: &[u8]) -> (u8, Vec<u8>) {
-    let mut best_c = 0u8;
-    let mut best = raw.to_vec();
-    if raw.len() >= 48 {
-        let lz = ptz_lz2_encode(raw, 4);
-        if lz.len() < best.len() {
-            best_c = 1;
-            best = lz;
-        }
-        if let Some(o1) = ptz_o1rans_encode(raw) {
-            if o1.len() < best.len() {
-                best_c = 2;
-                best = o1;
-            }
-        }
-        let cr = ptz_crans_encode(raw);
-        if cr.len() < best.len() {
-            best_c = 3;
-            best = cr;
-        }
-    }
-    (best_c, best)
+    chats_dir(root).join(format!("{}.mem16m.idx", sanitize_mem16m_id(chat_id)))
 }
 
 fn decode_codec_bytes(codec: u8, payload: &[u8], raw_len: usize) -> Option<String> {
@@ -258,19 +189,6 @@ fn decode_codec_bytes(codec: u8, payload: &[u8], raw_len: usize) -> Option<Strin
         _ => return None,
     };
     Some(String::from_utf8_lossy(&bytes).into_owned())
-}
-
-fn is_stopword(t: &str) -> bool {
-    matches!(
-        t,
-        "is" | "it" | "its" | "of" | "to" | "in" | "on" | "at" | "as" | "by" | "be" | "an"
-            | "or" | "do" | "does" | "did" | "my" | "me" | "we" | "he" | "she" | "no" | "so"
-            | "up" | "if" | "the" | "and" | "for" | "with" | "that" | "this" | "from" | "are"
-            | "was" | "were" | "have" | "has" | "had" | "not" | "but" | "you" | "your" | "what"
-            | "when" | "where" | "which" | "who" | "how" | "why" | "can" | "could" | "will"
-            | "would" | "should" | "about" | "into" | "onto" | "over" | "under" | "now" | "then"
-            | "than" | "there" | "their" | "they" | "them" | "been" | "being" | "also" | "just"
-    )
 }
 
 /// Extracts salient exact search terms (preserving hyphenated codes like `needle-alpha-42k`,
@@ -535,17 +453,7 @@ impl ThreadMem16mIdx {
         buf.extend_from_slice(&b[..n]);
     }
 
-    fn read_str(raw: &[u8], off: &mut usize, limit: usize) -> Option<String> {
-        if *off + 2 > limit { return None; }
-        let n = u16::from_le_bytes([raw[*off], raw[*off + 1]]) as usize;
-        *off += 2;
-        if *off + n > limit { return None; }
-        let s = String::from_utf8_lossy(&raw[*off..*off + n]).into_owned();
-        *off += n;
-        Some(s)
-    }
-
-    fn encode(&self) -> Vec<u8> {
+    fn encode_mem_record(&self) -> Vec<u8> {
         let n = self.len();
         let mut buf = Vec::with_capacity(64 + n * 160 + self.inverted.len() * 24);
         buf.extend_from_slice(IDX_MAGIC);
@@ -588,7 +496,7 @@ impl ThreadMem16mIdx {
         buf
     }
 
-    fn decode(raw: &[u8]) -> Option<Self> {
+    fn decode_mem_record(raw: &[u8]) -> Option<Self> {
         if raw.len() < 52 || &raw[..8] != IDX_MAGIC {
             return None;
         }
@@ -653,9 +561,9 @@ impl ThreadMem16mIdx {
             idx.salience.push(rd_f32(&mut off)?);
             idx.doc_hashes.push(rd_u64(&mut off)?);
             idx.superseded_by.push(rd_u64(&mut off)?);
-            idx.labels.push(Self::read_str(raw, &mut off, body_len)?);
-            idx.fact_keys.push(Self::read_str(raw, &mut off, body_len)?);
-            idx.fact_vals.push(Self::read_str(raw, &mut off, body_len)?);
+            idx.labels.push(read_u16_len_str(raw, &mut off, body_len)?);
+            idx.fact_keys.push(read_u16_len_str(raw, &mut off, body_len)?);
+            idx.fact_vals.push(read_u16_len_str(raw, &mut off, body_len)?);
         }
         let inv_n = rd_u32(&mut off)? as usize;
         idx.inverted.reserve(inv_n.min(200_000));
@@ -686,12 +594,12 @@ impl ThreadMem16mIdx {
 fn load_idx(root: &Path, chat_id: &str) -> ThreadMem16mIdx {
     let p = thread_idx_path(root, chat_id);
     if let Ok(raw) = fs::read(&p) {
-        if let Some(i) = ThreadMem16mIdx::decode(&raw) {
+        if let Some(i) = ThreadMem16mIdx::decode_mem_record(&raw) {
             return i;
         }
     }
     if let Ok(raw) = fs::read(backup_sibling_path(&p)) {
-        if let Some(i) = ThreadMem16mIdx::decode(&raw) {
+        if let Some(i) = ThreadMem16mIdx::decode_mem_record(&raw) {
             return i;
         }
     }
@@ -700,7 +608,7 @@ fn load_idx(root: &Path, chat_id: &str) -> ThreadMem16mIdx {
 
 fn save_idx(root: &Path, chat_id: &str, idx: &ThreadMem16mIdx) -> Result<(), String> {
     let _ = fs::create_dir_all(chats_dir(root));
-    write_durable_with_backup(&thread_idx_path(root, chat_id), &idx.encode())
+    write_durable_with_backup(&thread_idx_path(root, chat_id), &idx.encode_mem_record())
 }
 
 fn open_pack_append(root: &Path, chat_id: &str) -> Result<(File, u64), String> {

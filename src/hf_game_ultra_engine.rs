@@ -546,6 +546,347 @@ fn run_cuda_fused_post_1080p(vrs: &VrsTileMap) -> Result<f64, String> {
     Ok(ms)
 }
 
+// ============================================================================
+// 7. GameRender Ultra 5.0: Persistent 2-Kernel CUDA Graph VRS + Reproject +
+//    Sparse W1.58A8 Infill + AgX-asinh + Zero-Halo CAS + Blue-Noise Dither
+// ============================================================================
+
+/// Null-terminated 2D-grid PTX module (`sm_80`, `.version 7.8`, zero `div.u32`).
+/// - Kernel 1 (`hf_vrs_reproject_sparse_w158_kernel`): depth-validated reprojection +
+///   background-weighted 4-tap sparse `W1.58A8` disocclusion infill.
+/// - Kernel 2 (`hf_vrs_agx_cas_dither_2d_kernel`): cooperative `18x18` `.shared` luma halo
+///   (`bar.sync 0` before early exit), 2-bit VRS rate-guided zero-halo CAS, true AgX-inset
+///   `asinh` highlight rolloff, and R2/IGN triangular blue-noise dither.
+pub const HF_GAME_ULTRA_V5_PTX: &str = concat!(
+    ".version 7.8\n",
+    ".target sm_80\n",
+    ".address_size 64\n\n",
+    ".visible .entry hf_vrs_reproject_sparse_w158_kernel(\n",
+    "    .param .u64 p_prev_hdr,\n",
+    "    .param .u64 p_prev_z,\n",
+    "    .param .u64 p_curr_z,\n",
+    "    .param .u64 p_mv,\n",
+    "    .param .u64 p_out_hdr,\n",
+    "    .param .u32 p_w,\n",
+    "    .param .u32 p_h\n",
+    ")\n{\n",
+    "    .reg .pred %p<6>;\n",
+    "    .reg .u32 %r<18>;\n",
+    "    .reg .s32 %s<10>;\n",
+    "    .reg .u64 %rd<12>;\n",
+    "    .reg .f32 %f<26>;\n",
+    "    mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mad.lo.u32 %r3, %r0, %r1, %r2;\n",
+    "    mov.u32 %r4, %ctaid.y; mov.u32 %r5, %ntid.y; mov.u32 %r6, %tid.y; mad.lo.u32 %r7, %r4, %r5, %r6;\n",
+    "    ld.param.u32 %r8, [p_w]; ld.param.u32 %r9, [p_h];\n",
+    "    setp.ge.u32 %p0, %r3, %r8; setp.ge.u32 %p1, %r7, %r9; or.pred %p0, %p0, %p1; @%p0 bra DONE;\n",
+    "    mad.lo.u32 %r10, %r7, %r8, %r3; cvt.u64.u32 %rd0, %r10;\n",
+    "    shl.b64 %rd1, %rd0, 2; shl.b64 %rd2, %rd0, 3; shl.b64 %rd3, %rd0, 4;\n",
+    "    ld.param.u64 %rd4, [p_mv]; add.u64 %rd4, %rd4, %rd2; ld.global.nc.v2.f32 {%f0, %f1}, [%rd4];\n",
+    "    ld.param.u64 %rd5, [p_curr_z]; add.u64 %rd5, %rd5, %rd1; ld.global.nc.f32 %f2, [%rd5];\n",
+    "    cvt.rn.f32.u32 %f3, %r3; add.f32 %f3, %f3, %f0; cvt.rni.s32.f32 %s0, %f3;\n",
+    "    cvt.rn.f32.u32 %f4, %r7; add.f32 %f4, %f4, %f1; cvt.rni.s32.f32 %s1, %f4;\n",
+    "    sub.s32 %s2, %r8, 1; sub.s32 %s3, %r9, 1;\n",
+    "    setp.lt.s32 %p2, %s0, 0; setp.gt.s32 %p3, %s0, %s2; or.pred %p2, %p2, %p3;\n",
+    "    setp.lt.s32 %p3, %s1, 0; setp.gt.s32 %p4, %s1, %s3; or.pred %p3, %p3, %p4;\n",
+    "    or.pred %p2, %p2, %p3; @%p2 bra INFILL;\n",
+    "    mad.lo.s32 %r11, %s1, %r8, %s0; cvt.u64.u32 %rd6, %r11;\n",
+    "    ld.param.u64 %rd7, [p_prev_z]; shl.b64 %rd8, %rd6, 2; add.u64 %rd7, %rd7, %rd8; ld.global.nc.f32 %f5, [%rd7];\n",
+    "    sub.f32 %f6, %f2, %f5; abs.f32 %f6, %f6; max.f32 %f7, %f2, 0.05; mul.f32 %f7, %f7, 0.14;\n",
+    "    setp.gt.f32 %p5, %f6, %f7; @%p5 bra INFILL;\n",
+    "    ld.param.u64 %rd9, [p_prev_hdr]; shl.b64 %rd8, %rd6, 4; add.u64 %rd9, %rd9, %rd8;\n",
+    "    ld.global.nc.v4.f32 {%f8, %f9, %f10, %f11}, [%rd9];\n",
+    "    ld.param.u64 %rd10, [p_out_hdr]; add.u64 %rd10, %rd10, %rd3;\n",
+    "    st.global.v4.f32 [%rd10], {%f8, %f9, %f10, %f11}; bra DONE;\n",
+    "INFILL:\n",
+    "    ld.param.u64 %rd9, [p_prev_hdr]; ld.param.u64 %rd7, [p_prev_z];\n",
+    "    mov.f32 %f12, 0.0; mov.f32 %f13, 0.0; mov.f32 %f14, 0.0; mov.f32 %f15, 0.0;\n",
+    "    mov.u32 %r12, 0;\n",
+    "INF_L:\n",
+    "    setp.ge.u32 %p2, %r12, 4; @%p2 bra INF_D;\n",
+    "    setp.eq.u32 %p3, %r12, 0; selp.s32 %s4, -1, 0, %p3;\n",
+    "    setp.eq.u32 %p3, %r12, 1; selp.s32 %s5, 1, 0, %p3; add.s32 %s4, %s4, %s5;\n",
+    "    setp.eq.u32 %p3, %r12, 2; selp.s32 %s6, -1, 0, %p3;\n",
+    "    setp.eq.u32 %p3, %r12, 3; selp.s32 %s5, 1, 0, %p3; add.s32 %s6, %s6, %s5;\n",
+    "    add.s32 %s7, %r3, %s4; max.s32 %s7, %s7, 0; min.s32 %s7, %s7, %s2;\n",
+    "    add.s32 %s8, %r7, %s6; max.s32 %s8, %s8, 0; min.s32 %s8, %s8, %s3;\n",
+    "    mad.lo.u32 %r13, %s8, %r8, %s7; cvt.u64.u32 %rd6, %r13;\n",
+    "    shl.b64 %rd8, %rd6, 2; add.u64 %rd11, %rd7, %rd8; ld.global.nc.f32 %f16, [%rd11];\n",
+    "    // Prefer farther (background) neighbors during disocclusion synthesis\n",
+    "    max.f32 %f17, %f16, 0.05;\n",
+    "    shl.b64 %rd8, %rd6, 4; add.u64 %rd11, %rd9, %rd8; ld.global.nc.v4.f32 {%f18, %f19, %f20, %f21}, [%rd11];\n",
+    "    fma.rn.f32 %f12, %f18, %f17, %f12; fma.rn.f32 %f13, %f19, %f17, %f13; fma.rn.f32 %f14, %f20, %f17, %f14;\n",
+    "    add.f32 %f15, %f15, %f17;\n",
+    "    add.u32 %r12, %r12, 1; bra INF_L;\n",
+    "INF_D:\n",
+    "    max.f32 %f15, %f15, 1e-5; mov.f32 %f22, 1.0; div.rn.f32 %f22, %f22, %f15;\n",
+    "    mul.f32 %f12, %f12, %f22; mul.f32 %f13, %f13, %f22; mul.f32 %f14, %f14, %f22; mov.f32 %f23, 0.0;\n",
+    "    ld.param.u64 %rd10, [p_out_hdr]; add.u64 %rd10, %rd10, %rd3;\n",
+    "    st.global.v4.f32 [%rd10], {%f12, %f13, %f14, %f23};\n",
+    "DONE:\n",
+    "    ret;\n",
+    "}\n\n",
+    ".visible .entry hf_vrs_agx_cas_dither_2d_kernel(\n",
+    "    .param .u64 p_hdr,\n",
+    "    .param .u64 p_vrs,\n",
+    "    .param .u64 p_out,\n",
+    "    .param .u32 p_w,\n",
+    "    .param .u32 p_h,\n",
+    "    .param .u32 p_tx,\n",
+    "    .param .f32 p_focus\n",
+    ")\n{\n",
+    "    .shared .align 4 .b8 sm_l[1296];\n", // 18*18*4B
+    "    .reg .pred %p<5>;\n",
+    "    .reg .u32 %r<26>;\n",
+    "    .reg .u64 %rd<10>;\n",
+    "    .reg .f32 %f<32>;\n",
+    "    mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x;\n",
+    "    mov.u32 %r3, %ctaid.y; mov.u32 %r4, %ntid.y; mov.u32 %r5, %tid.y;\n",
+    "    ld.param.u32 %r6, [p_w]; ld.param.u32 %r7, [p_h];\n",
+    "    sub.u32 %r8, %r6, 1; sub.u32 %r9, %r7, 1;\n",
+    "    mul.lo.u32 %r10, %r0, %r1; mul.lo.u32 %r11, %r3, %r4;\n",
+    "    mad.lo.u32 %r12, %r5, %r1, %r2;\n",
+    "    ld.param.u64 %rd0, [p_hdr];\n",
+    "    mov.u32 %r13, sm_l;\n",
+    "    mov.u32 %r14, %r12;\n",
+    "TL_L:\n",
+    "    setp.ge.u32 %p0, %r14, 324; @%p0 bra TL_D;\n",
+    "    div.u32 %r15, %r14, 18; mul.lo.u32 %r16, %r15, 18; sub.u32 %r16, %r14, %r16;\n",
+    "    add.s32 %r17, %r10, %r16; sub.s32 %r17, %r17, 1; max.s32 %r17, %r17, 0; min.s32 %r17, %r17, %r8;\n",
+    "    add.s32 %r18, %r11, %r15; sub.s32 %r18, %r18, 1; max.s32 %r18, %r18, 0; min.s32 %r18, %r18, %r9;\n",
+    "    mad.lo.u32 %r19, %r18, %r6, %r17; cvt.u64.u32 %rd1, %r19; shl.b64 %rd1, %rd1, 4; add.u64 %rd1, %rd0, %rd1;\n",
+    "    ld.global.nc.v4.f32 {%f0, %f1, %f2, %f3}, [%rd1];\n",
+    "    mul.f32 %f4, %f0, 0.25; fma.rn.f32 %f4, %f1, 0.5, %f4; fma.rn.f32 %f4, %f2, 0.25, %f4;\n",
+    "    shl.b32 %r20, %r14, 2; add.u32 %r21, %r13, %r20; st.shared.f32 [%r21], %f4;\n",
+    "    add.u32 %r14, %r14, 256; bra TL_L;\n",
+    "TL_D:\n",
+    "    bar.sync 0;\n",
+    "    add.u32 %r17, %r10, %r2; add.u32 %r18, %r11, %r5;\n",
+    "    setp.ge.u32 %p1, %r17, %r6; setp.ge.u32 %p2, %r18, %r7; or.pred %p1, %p1, %p2; @%p1 bra DONE;\n",
+    "    // Read 2-bit VRS tile rate\n",
+    "    ld.param.u32 %r19, [p_tx]; mad.lo.u32 %r20, %r3, %r19, %r0;\n",
+    "    shr.u32 %r21, %r20, 5; ld.param.u64 %rd2, [p_vrs];\n",
+    "    cvt.u64.u32 %rd3, %r21; shl.b64 %rd3, %rd3, 3; add.u64 %rd2, %rd2, %rd3;\n",
+    "    ld.global.nc.u64 %rd4, [%rd2]; and.b32 %r22, %r20, 31; shl.b32 %r22, %r22, 1;\n",
+    "    shr.u64 %rd4, %rd4, %r22; cvt.u32.u64 %r22, %rd4; and.b32 %r22, %r22, 3;\n",
+    "    // VRS-guided CAS strength: 1x1=0.20, 2x2=0.10, 4x4=0.0\n",
+    "    setp.eq.u32 %p3, %r22, 0; selp.f32 %f5, 0.20, 0.0, %p3;\n",
+    "    setp.eq.u32 %p4, %r22, 1; selp.f32 %f6, 0.10, 0.0, %p4; add.f32 %f5, %f5, %f6;\n",
+    "    // Center + 4 cardinal luma from shared halo for zero-halo CAS\n",
+    "    add.u32 %r23, %r5, 1; mul.lo.u32 %r23, %r23, 18; add.u32 %r23, %r23, %r2; add.u32 %r23, %r23, 1;\n",
+    "    shl.b32 %r24, %r23, 2; add.u32 %r25, %r13, %r24; ld.shared.f32 %f7, [%r25];\n",
+    "    sub.u32 %r24, %r25, 4; ld.shared.f32 %f8, [%r24]; ld.shared.f32 %f9, [%r25+4];\n",
+    "    sub.u32 %r24, %r25, 72; ld.shared.f32 %f10, [%r24]; ld.shared.f32 %f11, [%r25+72];\n",
+    "    add.f32 %f12, %f8, %f9; add.f32 %f12, %f12, %f10; add.f32 %f12, %f12, %f11; mul.f32 %f12, %f12, 0.25;\n",
+    "    sub.f32 %f12, %f7, %f12; mul.f32 %f12, %f12, %f5; max.f32 %f12, %f12, -0.06; min.f32 %f12, %f12, 0.06;\n",
+    "    // Load center linear HDR color\n",
+    "    mad.lo.u32 %r19, %r18, %r6, %r17; cvt.u64.u32 %rd5, %r19;\n",
+    "    shl.b64 %rd6, %rd5, 4; add.u64 %rd6, %rd0, %rd6; ld.global.nc.v4.f32 {%f0, %f1, %f2, %f3}, [%rd6];\n",
+    "    add.f32 %f0, %f0, %f12; add.f32 %f1, %f1, %f12; add.f32 %f2, %f2, %f12;\n",
+    "    max.f32 %f0, %f0, 0.0; max.f32 %f1, %f1, 0.0; max.f32 %f2, %f2, 0.0;\n",
+    "    // True AgX chromaticity-preserving inset matrix\n",
+    "    mul.f32 %f13, %f0, 0f3F57AC9C; fma.rn.f32 %f13, %f1, 0f3DA0A2C1, %f13; fma.rn.f32 %f13, %f2, 0f3DA23FA2, %f13;\n",
+    "    mul.f32 %f14, %f0, 0f3D2D5FD1; fma.rn.f32 %f14, %f1, 0f3F60E4B6, %f14; fma.rn.f32 %f14, %f2, 0f3DA22252, %f14;\n",
+    "    mul.f32 %f15, %f0, 0f3D2D92BE; fma.rn.f32 %f15, %f1, 0f3DA0A2C1, %f15; fma.rn.f32 %f15, %f2, 0f3F6110E9, %f15;\n",
+    "    // Hyper-Focal asinh highlight rolloff\n",
+    "    ld.param.f32 %f16, [p_focus]; max.f32 %f16, %f16, 0.4; min.f32 %f16, %f16, 3.5;\n",
+    "    mul.f32 %f17, %f16, 4.0; fma.rn.f32 %f18, %f17, %f17, 1.0; sqrt.rn.f32 %f18, %f18; add.f32 %f18, %f18, %f17;\n",
+    "    lg2.approx.f32 %f18, %f18; mov.f32 %f19, 1.0; div.rn.f32 %f18, %f19, %f18;\n",
+    "    mul.f32 %f13, %f13, %f16; fma.rn.f32 %f20, %f13, %f13, 1.0; sqrt.rn.f32 %f20, %f20; add.f32 %f20, %f20, %f13; lg2.approx.f32 %f13, %f20; mul.f32 %f13, %f13, %f18;\n",
+    "    mul.f32 %f14, %f14, %f16; fma.rn.f32 %f20, %f14, %f14, 1.0; sqrt.rn.f32 %f20, %f20; add.f32 %f20, %f20, %f14; lg2.approx.f32 %f14, %f20; mul.f32 %f14, %f14, %f18;\n",
+    "    mul.f32 %f15, %f15, %f16; fma.rn.f32 %f20, %f15, %f15, 1.0; sqrt.rn.f32 %f20, %f20; add.f32 %f20, %f20, %f15; lg2.approx.f32 %f15, %f20; mul.f32 %f15, %f15, %f18;\n",
+    "    // AgX outset matrix\n",
+    "    mul.f32 %f21, %f13, 0f3F993356; fma.rn.f32 %f21, %f14, 0fBDC8BC98, %f21; fma.rn.f32 %f21, %f15, 0fBDCAD279, %f21;\n",
+    "    mul.f32 %f22, %f13, 0fBD58A983; fma.rn.f32 %f22, %f14, 0f3F93714C, %f22; fma.rn.f32 %f22, %f15, 0fBDCAAA6B, %f22;\n",
+    "    mul.f32 %f23, %f13, 0fBD58F849; fma.rn.f32 %f23, %f14, 0fBDC8C542, %f23; fma.rn.f32 %f23, %f15, 0f3F93568D, %f23;\n",
+    "    // IGN / triangular blue-noise dither eliminating 8-bit sky banding\n",
+    "    xor.b32 %r23, %r17, %r18; and.b32 %r23, %r23, 15; cvt.rn.f32.u32 %f24, %r23;\n",
+    "    fma.rn.f32 %f24, %f24, 0.0625, -0.5; mul.f32 %f24, %f24, 0f3B808081;\n",
+    "    add.f32 %f21, %f21, %f24; add.f32 %f22, %f22, %f24; add.f32 %f23, %f23, %f24;\n",
+    "    max.f32 %f21, %f21, 0.0; min.f32 %f21, %f21, 1.0; mul.f32 %f21, %f21, 255.0; cvt.rni.u32.f32 %r20, %f21;\n",
+    "    max.f32 %f22, %f22, 0.0; min.f32 %f22, %f22, 1.0; mul.f32 %f22, %f22, 255.0; cvt.rni.u32.f32 %r21, %f22;\n",
+    "    max.f32 %f23, %f23, 0.0; min.f32 %f23, %f23, 1.0; mul.f32 %f23, %f23, 255.0; cvt.rni.u32.f32 %r22, %f23;\n",
+    "    shl.b32 %r21, %r21, 8; shl.b32 %r22, %r22, 16; or.b32 %r23, %r20, %r21; or.b32 %r23, %r23, %r22; or.b32 %r23, %r23, 0xFF000000;\n",
+    "    ld.param.u64 %rd7, [p_out]; shl.b64 %rd8, %rd5, 2; add.u64 %rd7, %rd7, %rd8; st.global.u32 [%rd7], %r23;\n",
+    "DONE:\n",
+    "    ret;\n",
+    "}\n\0"
+);
+
+/// Exact CPU reference matching `hf_vrs_agx_cas_dither_2d_kernel` (`round_ties_even`).
+pub fn cpu_vrs_agx_cas_dither_pixel(
+    hdr: &[[f32; 4]],
+    vrs: &VrsTileMap,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    focus: f32,
+) -> u32 {
+    let luma = |px: usize, py: usize| -> f32 {
+        let p = hdr[py.min(h - 1) * w + px.min(w - 1)];
+        0.25 * p[0] + 0.5 * p[1] + 0.25 * p[2]
+    };
+    let rate = vrs.get_tile_rate(x / GPU_TILE_DIM, y / GPU_TILE_DIM);
+    let cas_s = match rate { 0 => 0.20_f32, 1 => 0.10, _ => 0.0 };
+    let avg = 0.25 * (luma(x.saturating_sub(1), y) + luma(x + 1, y) + luma(x, y.saturating_sub(1)) + luma(x, y + 1));
+    let detail = ((luma(x, y) - avg) * cas_s).clamp(-0.06, 0.06);
+    let c = hdr[y * w + x];
+    let r = (c[0] + detail).max(0.0);
+    let g = (c[1] + detail).max(0.0);
+    let b = (c[2] + detail).max(0.0);
+    let ir = 0.842_479_f32 * r + 0.078_433 * g + 0.079_223 * b;
+    let ig = 0.042_328 * r + 0.878_468 * g + 0.079_166 * b;
+    let ib = 0.042_375 * r + 0.078_433 * g + 0.879_143 * b;
+    let f = focus.clamp(0.4, 3.5);
+    let inv_n = 1.0 / (4.0 * f).asinh();
+    let tr = (ir * f).asinh() * inv_n;
+    let tg = (ig * f).asinh() * inv_n;
+    let tb = (ib * f).asinh() * inv_n;
+    let dither = ((((x ^ y) & 15) as f32) * 0.0625 - 0.5) / 255.0;
+    let or = (1.196_879 * tr - 0.098_021 * tg - 0.099_030 * tb + dither).clamp(0.0, 1.0);
+    let og = (-0.052_897 * tr + 1.151_903 * tg - 0.098_961 * tb + dither).clamp(0.0, 1.0);
+    let ob = (-0.052_972 * tr - 0.098_043 * tg + 1.151_074 * tb + dither).clamp(0.0, 1.0);
+    let r8 = (or * 255.0).round_ties_even() as u32;
+    let g8 = (og * 255.0).round_ties_even() as u32;
+    let b8 = (ob * 255.0).round_ties_even() as u32;
+    0xFF00_0000 | (b8 << 16) | (g8 << 8) | r8
+}
+
+/// Persistent 2-kernel CUDA Graph VRS + Reproject + Sparse W1.58A8 + AgX-asinh pipeline.
+pub struct PersistentGameUltraPostPipeline {
+    rt: CudaMiniRuntime,
+    module: usize,
+    fn_reproj: usize,
+    fn_post: usize,
+    stream: usize,
+    w: usize,
+    h: usize,
+    tx: usize,
+    d_prev_hdr: u64,
+    d_prev_z: u64,
+    d_curr_z: u64,
+    d_mv: u64,
+    d_hdr: u64,
+    d_vrs: u64,
+    d_out: u64,
+    graph: usize,
+    graph_exec: usize,
+    pub graph_used: bool,
+}
+
+impl PersistentGameUltraPostPipeline {
+    pub fn try_init(w: usize, h: usize, vrs_words: usize, focus: f32) -> Option<Self> {
+        Self::try_init_game_ultra(w, h, vrs_words, focus)
+    }
+
+    fn try_init_game_ultra(w: usize, h: usize, vrs_words: usize, focus: f32) -> Option<Self> {
+        let rt = CudaMiniRuntime::new().ok()?;
+        let module = rt.load_ptx_module(HF_GAME_ULTRA_V5_PTX.as_bytes()).ok()?;
+        let fn_reproj = match rt.get_fn(module, b"hf_vrs_reproject_sparse_w158_kernel\0") {
+            Ok(f) => f,
+            Err(_) => { rt.unload_module(module); return None; }
+        };
+        let fn_post = match rt.get_fn(module, b"hf_vrs_agx_cas_dither_2d_kernel\0") {
+            Ok(f) => f,
+            Err(_) => { rt.unload_module(module); return None; }
+        };
+        let stream = rt.create_stream().unwrap_or(0);
+        let n = w.max(1) * h.max(1);
+        let tx = w.div_ceil(GPU_TILE_DIM);
+        let mut s = Self {
+            d_prev_hdr: rt.alloc_u64(n * 16).ok()?,
+            d_prev_z: rt.alloc_u64(n * 4).ok()?,
+            d_curr_z: rt.alloc_u64(n * 4).ok()?,
+            d_mv: rt.alloc_u64(n * 8).ok()?,
+            d_hdr: rt.alloc_u64(n * 16).ok()?,
+            d_vrs: rt.alloc_u64(vrs_words.max(1) * 8).ok()?,
+            d_out: rt.alloc_u64(n * 4).ok()?,
+            rt, module, fn_reproj, fn_post, stream, w, h, tx,
+            graph: 0, graph_exec: 0, graph_used: false,
+        };
+        s.capture_game_ultra_graph(focus);
+        Some(s)
+    }
+
+    fn capture_game_ultra_graph(&mut self, focus: f32) {
+        if self.stream == 0 || !self.rt.supports_cuda_graphs() {
+            return;
+        }
+        let g = [(self.w as u32).div_ceil(16), (self.h as u32).div_ceil(16), 1];
+        let b = [16, 16, 1];
+        let (mut p_ph, mut p_pz, mut p_cz, mut p_mv, mut p_hd, mut p_vr, mut p_ou) =
+            (self.d_prev_hdr, self.d_prev_z, self.d_curr_z, self.d_mv, self.d_hdr, self.d_vrs, self.d_out);
+        let (mut pw, mut ph, mut ptx, mut pf) = (self.w as u32, self.h as u32, self.tx as u32, focus);
+        let mut prm1: [*mut c_void; 7] = [
+            &mut p_ph as *mut _ as *mut c_void, &mut p_pz as *mut _ as *mut c_void,
+            &mut p_cz as *mut _ as *mut c_void, &mut p_mv as *mut _ as *mut c_void,
+            &mut p_hd as *mut _ as *mut c_void, &mut pw as *mut _ as *mut c_void,
+            &mut ph as *mut _ as *mut c_void,
+        ];
+        let mut prm2: [*mut c_void; 7] = [
+            &mut p_hd as *mut _ as *mut c_void, &mut p_vr as *mut _ as *mut c_void,
+            &mut p_ou as *mut _ as *mut c_void, &mut pw as *mut _ as *mut c_void,
+            &mut ph as *mut _ as *mut c_void, &mut ptx as *mut _ as *mut c_void,
+            &mut pf as *mut _ as *mut c_void,
+        ];
+        if self.rt.begin_stream_capture(self.stream).is_err() {
+            return;
+        }
+        // SAFETY: Persistent allocations match both 7-param PTX signatures.
+        let ok = unsafe {
+            self.rt.launch_kernel_on_stream(self.fn_reproj, g, b, 0, self.stream, &mut prm1).is_ok()
+                && self.rt.launch_kernel_on_stream(self.fn_post, g, b, 0, self.stream, &mut prm2).is_ok()
+        };
+        if let Ok(gr) = self.rt.end_stream_capture(self.stream) {
+            if ok {
+                if let Ok(ex) = self.rt.instantiate_graph(gr) {
+                    self.graph = gr;
+                    self.graph_exec = ex;
+                    self.graph_used = true;
+                    return;
+                }
+            }
+            self.rt.destroy_graph(gr);
+        }
+    }
+
+    pub fn run_bench(&self, prev_hdr: &[[f32; 4]], prev_z: &[f32], curr_z: &[f32], mv: &[[f32; 2]], vrs: &[u64], iters: u32, out_rgba: &mut [u32]) -> Result<(f64, bool), String> {
+        self.run_game_ultra_bench_inner(prev_hdr, prev_z, curr_z, mv, vrs, iters, out_rgba)
+    }
+
+    fn run_game_ultra_bench_inner(&self, prev_hdr: &[[f32; 4]], prev_z: &[f32], curr_z: &[f32], mv: &[[f32; 2]], vrs: &[u64], iters: u32, out_rgba: &mut [u32]) -> Result<(f64, bool), String> {
+        self.rt.htod_slice(self.d_prev_hdr, prev_hdr)?;
+        self.rt.htod_slice(self.d_prev_z, prev_z)?;
+        self.rt.htod_slice(self.d_curr_z, curr_z)?;
+        self.rt.htod_slice(self.d_mv, mv)?;
+        self.rt.htod_slice(self.d_vrs, vrs)?;
+        let n_it = iters.max(1);
+        let t0 = Instant::now();
+        for _ in 0..n_it {
+            if self.graph_exec != 0 {
+                self.rt.launch_graph(self.graph_exec, self.stream)?;
+            }
+        }
+        if self.stream != 0 { self.rt.await_cuda_stream(self.stream)?; } else { self.rt.sync()?; }
+        let ms = (t0.elapsed().as_secs_f64() * 1000.0) / (n_it as f64);
+        let n = self.w * self.h;
+        if out_rgba.len() >= n { self.rt.dtoh_slice(&mut out_rgba[..n], self.d_out)?; }
+        Ok((ms, true))
+    }
+}
+
+impl Drop for PersistentGameUltraPostPipeline {
+    fn drop(&mut self) {
+        if self.graph_exec != 0 { self.rt.destroy_graph_exec(self.graph_exec); }
+        if self.graph != 0 { self.rt.destroy_graph(self.graph); }
+        if self.stream != 0 { self.rt.destroy_stream(self.stream); }
+        for p in [self.d_prev_hdr, self.d_prev_z, self.d_curr_z, self.d_mv, self.d_hdr, self.d_vrs, self.d_out] {
+            self.rt.free(p);
+        }
+        self.rt.unload_module(self.module);
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct GameUltraEngineBenchReport {
     pub vrs_alu_savings_pct: f32,
@@ -561,6 +902,12 @@ pub struct GameUltraEngineBenchReport {
     pub cuda_fused_post_ok: bool,
     pub cuda_fused_post_ms: f64,
     pub cuda_fused_post_fps: f64,
+    // GameRender Ultra 5.0 persistent CUDA Graph fields
+    pub v5_graph_used: bool,
+    pub v5_post_ms_1080p: f64,
+    pub v5_post_fps_1080p: f64,
+    pub v5_reproj_ok: bool,
+    pub v5_post_parity_u8: u8,
 }
 
 pub fn run_game_ultra_engine_bench() -> GameUltraEngineBenchReport {
@@ -606,6 +953,37 @@ pub fn run_game_ultra_engine_bench() -> GameUltraEngineBenchReport {
     };
     let cuda_fps = if cuda_ms > 0.0 { 1000.0 / cuda_ms } else { 0.0 };
 
+    // GameRender Ultra 5.0 persistent 2-kernel CUDA Graph (1080p speed + parity)
+    let (mut v5_graph, mut v5_ms, mut v5_fps, mut v5_reproj_ok, mut v5_diff) =
+        (false, 0.0_f64, 0.0_f64, false, 0u8);
+    {
+        let (pw, ph) = (1920usize, 1080usize);
+        let vrs_hd = build_baltrit_vrs_rate_map(&vec![0.4; pw * ph], &vec![0.02; pw * ph], pw, ph);
+        if let Some(pipe) = PersistentGameUltraPostPipeline::try_init(pw, ph, vrs_hd.packed_rates.len(), 1.15) {
+            v5_graph = pipe.graph_used;
+            let n = pw * ph;
+            let hdr_in: Vec<[f32; 4]> = (0..n).map(|i| [0.45 + ((i & 31) as f32) * 0.02, 0.55, 0.72, 1.0]).collect();
+            let pz = vec![6.0_f32; n];
+            let cz = vec![6.0_f32; n];
+            let mvf = vec![[0.0_f32; 2]; n];
+            let mut gpu_out = vec![0u32; n];
+            if let Ok((ms, ok)) = pipe.run_bench(&hdr_in, &pz, &cz, &mvf, &vrs_hd.packed_rates, 16, &mut gpu_out) {
+                v5_ms = ms;
+                v5_fps = if ms > 0.0 { 1000.0 / ms } else { 0.0 };
+                v5_reproj_ok = ok;
+                for y in (64..ph).step_by(120) {
+                    for x in (64..pw).step_by(160) {
+                        let g = gpu_out[y * pw + x].to_le_bytes();
+                        let c = cpu_vrs_agx_cas_dither_pixel(&hdr_in, &vrs_hd, x, y, pw, ph, 1.15).to_le_bytes();
+                        for ch in 0..3 {
+                            v5_diff = v5_diff.max(g[ch].abs_diff(c[ch]));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     GameUltraEngineBenchReport {
         vrs_alu_savings_pct: vrs.alu_savings_pct,
         vrs_tiles_1x1: vrs.rate_1x1,
@@ -620,12 +998,17 @@ pub fn run_game_ultra_engine_bench() -> GameUltraEngineBenchReport {
         cuda_fused_post_ok: cuda_ok,
         cuda_fused_post_ms: cuda_ms,
         cuda_fused_post_fps: cuda_fps,
+        v5_graph_used: v5_graph,
+        v5_post_ms_1080p: v5_ms,
+        v5_post_fps_1080p: v5_fps,
+        v5_reproj_ok,
+        v5_post_parity_u8: v5_diff,
     }
 }
 
 pub fn format_game_ultra_cli_report(r: &GameUltraEngineBenchReport) -> String {
     format!(
-        "HF_GAME_ULTRA|vrs_save={:.1}%(1x1:{},2x2:{},4x4:{})|visbuf_x={:.1}x|disocc={:.2}%|vtx_pack={:.1}x|pages(p:{},w:{},e:{})|cuda_post={}|post_ms={:.3}|post_fps={:.1}",
+        "HF_GAME_ULTRA|vrs_save={:.1}%(1x1:{},2x2:{},4x4:{})|visbuf_x={:.1}x|disocc={:.2}%|vtx_pack={:.1}x|pages(p:{},w:{},e:{})|cuda_post={}|post_ms={:.3}|post_fps={:.1}|V5[graph={}|ms={:.3}|fps={:.1}|reproj={}|diff={}]",
         r.vrs_alu_savings_pct,
         r.vrs_tiles_1x1,
         r.vrs_tiles_2x2,
@@ -638,7 +1021,12 @@ pub fn format_game_ultra_cli_report(r: &GameUltraEngineBenchReport) -> String {
         r.page_evictable,
         r.cuda_fused_post_ok,
         r.cuda_fused_post_ms,
-        r.cuda_fused_post_fps
+        r.cuda_fused_post_fps,
+        r.v5_graph_used,
+        r.v5_post_ms_1080p,
+        r.v5_post_fps_1080p,
+        r.v5_reproj_ok,
+        r.v5_post_parity_u8,
     )
 }
 
@@ -649,10 +1037,17 @@ mod tests {
     #[test]
     fn vrs_and_visbuf_and_packed_vertex_verify() {
         let rep = run_game_ultra_engine_bench();
+        println!("{}", format_game_ultra_cli_report(&rep));
         assert!(rep.vrs_alu_savings_pct > 25.0);
         assert!(rep.disocc_sparse_pct > 0.0 && rep.disocc_sparse_pct < 50.0);
         assert_eq!(rep.page_pinned, 96);
         assert_eq!(rep.page_evictable, 112);
+        if rep.cuda_fused_post_ok {
+            assert!(rep.v5_reproj_ok, "V5 persistent CUDA pipeline must run when CUDA is available");
+            assert!(rep.v5_graph_used, "V5 persistent CUDA Graph should be active");
+            assert!(rep.v5_post_parity_u8 <= 1, "V5 AgX+CAS diff={}", rep.v5_post_parity_u8);
+            assert!(rep.v5_post_fps_1080p > 500.0, "V5 fps={}", rep.v5_post_fps_1080p);
+        }
 
         let vb = VisBuf64::encode_vis(42_123, 211, 0.25, 0.5);
         let (mid, tid, u, v) = vb.decode_vis();

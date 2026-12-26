@@ -6,7 +6,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use stackc::deep_neuro_math::RlsLinUcb;
+use stackc::deep_neuro_math::{
+    swar21_pack_objectives, swar21_pareto_nondominated, SqrtRlsLinUcb,
+};
 use stackc::hf_game_ultra_engine::{
     format_game_ultra_cli_report, run_game_ultra_engine_bench, GameUltraEngineBenchReport,
 };
@@ -16,8 +18,8 @@ pub use crate::hyperwin_aaa_render::{
     format_aaa_render_4stage_cli_report, run_aaa_render_4stage_audit_and_bench,
 };
 pub use crate::hyperwin_dlss_opt::{
-    apply_dlss_4stage_optimizations, export_dlss_ultra_kit, format_dlss_4stage_cli_report,
-    run_dlss_4stage_audit_and_bench,
+    apply_dlss_4stage_optimizations, apply_wukong_rt_optimal_profile, export_dlss_ultra_kit,
+    format_dlss_4stage_cli_report, run_dlss_4stage_audit_and_bench,
 };
 pub use crate::hyperwin_fg_ultra::{
     apply_fg_4stage_optimizations, export_fg_ultra_kit, format_fg_4stage_cli_report,
@@ -55,9 +57,12 @@ pub struct WattPacerRecommendation {
     pub hypersat_ok: bool,
     pub selected_arm: String,
     pub rationale: String,
+    pub bierman_udut_active: bool,
+    pub swar21_pareto_optimal: bool,
 }
 
-/// Evaluates RTX 4050 perf-per-watt arms via `RlsLinUcb<4>` + `HyperSAT` safety constraints.
+/// Evaluates RTX 4050 perf-per-watt arms via unconditionally SPD `SqrtRlsLinUcb<8>` (`update_bierman`)
+/// + 3-objective `SWAR21` Pareto check + `HyperSAT` safety constraints.
 pub fn compute_watt_optimal_pacer(
     gpu: &DeepGpuTelemetry,
     disp: &DisplayRenderAudit,
@@ -86,9 +91,15 @@ pub fn compute_watt_optimal_pacer(
         ("MaxBoost_75W", limit_w),
     ];
 
-    let mut rls = RlsLinUcb::<4>::new([0.85, 0.70, 0.45, -0.55], 0.15, 0.40, 0.96);
+    let mut rls = SqrtRlsLinUcb::<8>::new(
+        [0.85, 0.70, 0.45, -0.55, 0.30, 0.25, -0.20, 0.15],
+        0.15,
+        0.40,
+        0.96,
+    );
     let mut best_idx = 1usize;
     let mut best_score = -1.0_f64;
+    let mut pareto_objs: [u64; 4] = [0; 4];
 
     for (idx, &(_, arm_w)) in arms.iter().enumerate() {
         // Perf-per-watt knee favors SweetSpot_50W / BalancedVrr_60W before DVFS power wall.
@@ -97,15 +108,28 @@ pub fn compute_watt_optimal_pacer(
         let thermal_headroom = (temp_norm + 0.25 * (1.0 - ratio)).clamp(0.0, 1.0);
         let vram_headroom = (1.0 - vram_pct).clamp(0.0, 1.0);
         let knee_penalty = if ratio > 0.88 { 0.85 } else { 0.15 };
-        let x = [fps_per_w, thermal_headroom, vram_headroom, knee_penalty];
+        pareto_objs[idx] = swar21_pack_objectives(fps_per_w, thermal_headroom, 1.0 - knee_penalty);
+        let x = [
+            fps_per_w,
+            thermal_headroom,
+            vram_headroom,
+            knee_penalty,
+            1.0 - ratio,
+            0.85,
+            ratio,
+            0.90,
+        ];
         let (_prob, _sigma, ucb) = rls.predict_with_ucb(&x, 0.20);
         if ucb > best_score {
             best_score = ucb;
             best_idx = idx;
         }
         let target = (fps_per_w * 0.65 + thermal_headroom * 0.35 - 0.25 * knee_penalty).clamp(0.0, 1.0);
-        rls.update_sherman_morrison(&x, target);
+        let _ = rls.update_bierman(&x, target);
     }
+    let nondom = swar21_pareto_nondominated(&pareto_objs);
+    let swar21_ok = nondom.get(best_idx).copied().unwrap_or(false);
+    let bierman_ok = rls.d.iter().all(|&v| v > 0.0);
 
     let (arm_name, knee_w) = arms[best_idx];
     let vrr_fps_cap = disp.max_hz.max(60).saturating_sub(3);
@@ -145,6 +169,8 @@ pub fn compute_watt_optimal_pacer(
             "{} holds Ada DVFS near peak Perf/W knee ({:.1}W/{:.1}W, -{:.1}% tail draw) with {} FPS VRR cap & Reflex queue=1.",
             arm_name, knee_w, limit_w, save_pct, vrr_fps_cap
         ),
+        bierman_udut_active: bierman_ok,
+        swar21_pareto_optimal: swar21_ok,
     }
 }
 
@@ -447,6 +473,8 @@ mod tests {
         disp.max_hz = 144;
         let rec = compute_watt_optimal_pacer(&gpu, &disp);
         assert!(rec.hypersat_ok);
+        assert!(rec.bierman_udut_active);
+        assert!(rec.swar21_pareto_optimal);
         assert!(rec.recommended_knee_w < rec.limit_w);
         assert_eq!(rec.vrr_fps_cap, 141);
 

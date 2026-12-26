@@ -331,23 +331,22 @@ pub fn rwkv7_delta_state_step(h: &mut [f32; LM_STATE_DIM], x: &[f32; LM_STATE_DI
     }
 }
 
-/// Hyper-Focal `asinh` foveal compression + 14-bit Morton23 Z-order bijection (`128 x 128 = 16,384` slots/head).
+/// Hyper-Focal `asinh` foveal compression + 14-bit Morton23 Z-order head-slot router.
 #[inline]
-fn route_head_slot(head: usize, x: &[f32; LM_STATE_DIM], h: &[f32; LM_STATE_DIM]) -> usize {
+pub fn route_head_slot_mod(head: usize, x: &[f32; LM_STATE_DIM], h: &[f32; LM_STATE_DIM], slots_per_head: usize) -> usize {
     let b0 = (head * 4) % LM_STATE_DIM;
-    let b1 = (b0 + 17) % LM_STATE_DIM;
-    let b2 = (b0 + 29) % LM_STATE_DIM;
-    let b3 = (b0 + 43) % LM_STATE_DIM;
+    let (b1, b2, b3) = ((b0 + 17) % LM_STATE_DIM, (b0 + 29) % LM_STATE_DIM, (b0 + 43) % LM_STATE_DIM);
     let u = x[b0] * 1.15 + h[b1] * 0.85 + x[b3] * 0.45;
     let v = x[b2] * 1.15 + h[b0] * 0.85 - h[b3] * 0.45;
     let focus = 1.45_f32;
     let inv_scale = 1.0 / hf_asinh_fast_f32(3.5 * focus).max(1e-5);
     let u01 = (0.5 + 0.5 * (hf_asinh_fast_f32(u * focus) * inv_scale)).clamp(0.0, 0.99999);
     let v01 = (0.5 + 0.5 * (hf_asinh_fast_f32(v * focus) * inv_scale)).clamp(0.0, 0.99999);
-    let gx = (u01 * 128.0) as u64;
-    let gy = (v01 * 128.0) as u64;
-    ((part1by1_64(gx) | (part1by1_64(gy) << 1)) as usize) % LM_SLOTS_PER_HEAD
+    let (gx, gy) = ((u01 * 128.0) as u64, (v01 * 128.0) as u64);
+    ((part1by1_64(gx) | (part1by1_64(gy) << 1)) as usize) % slots_per_head.max(1)
 }
+#[inline]
+fn route_head_slot(head: usize, x: &[f32; LM_STATE_DIM], h: &[f32; LM_STATE_DIM]) -> usize { route_head_slot_mod(head, x, h, LM_SLOTS_PER_HEAD) }
 
 fn recommended_op_for_class(role: LmRole, cls: usize) -> &'static str {
     match (role, cls % 4) {

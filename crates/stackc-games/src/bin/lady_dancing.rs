@@ -471,8 +471,14 @@ fn render_lady_tsr_frame(
         None
     };
     let mood = &BALLROOM_MOODS[st.mood_idx];
-    let tsr_stats = tsr_pipe.resolve_frame(
+    let jitter = if lr_w < hr_w {
+        stackc::hf_hypertsr::halton_jitter_23(tsr_pipe.last_stats.frame_idx)
+    } else {
+        (0.0, 0.0)
+    };
+    let tsr_stats = tsr_pipe.resolve_frame_with_camera(
         cpu.hdr_slice(), &cpu.hf_zbuf, lr_w, lr_h, hud_slice,
+        Some(&cam), jitter,
         mood.exposure, rp.focus, rp.bloom_strength, 0.24, out_rgba,
     );
     (t0.elapsed().as_secs_f32() * 1000.0, tsr_stats)

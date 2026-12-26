@@ -37,6 +37,7 @@ pub mod ecstatica_world_types;
 pub mod graph_opt;
 pub mod hf_aaa_render_ultra;
 pub mod hf_algebra_core;
+pub mod hf_cuda_runtime;
 pub mod hf_fg_ultra;
 pub mod hf_game_ultra_engine;
 pub mod hf_gpu_pipeline;

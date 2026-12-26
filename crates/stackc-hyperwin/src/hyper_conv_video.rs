@@ -1941,14 +1941,33 @@ pub fn convert_videos_to_4k60_mp4(
                         if let Some(s2) = out.kept_stage2_vsr { kept_vsr_engines.push(s2); }
                         (false, 0.0)
                     } else {
-                        let clip_needs_ofa = hc_should_use_stream_ofa(vp, out_fps_f64, cfg);
-                        let (c_sw, c_sh) = if clip_needs_ofa { (FG_OW, FG_OH) } else { (sw, sh) };
-                        hc_vid_ensure_cuda_cache(&mut cuda_cache, &mut kept_cuda_caches, c_sw, c_sh, dw, dh, &mut cuda_used);
-                        hc_e1_process_single_clip(
-                            &tools.ffmpeg, clip_idx, inputs.len(), inp, sw, sh, src_fps_num, src_fps_den,
-                            out_fps_num, out_fps_den, cfg, hdr_en, src_is_hdr, &cuda_cache, &mut handles.sink,
-                            &mut l1_stats, &mut frames_in, &mut frames_out, total_est_out, t0, on_progress,
-                        )?
+                        match hc_e1_process_analytic_ultra_clip(
+                            &tools.ffmpeg, clip_idx, inputs.len(), inp, vp, pr.duration_s, pr.size_bytes,
+                            out_fps_num, out_fps_den, cfg, hdr_en, src_is_hdr, &mut handles.sink, &mut opt_ctrl,
+                            &online_auditor, &mut l1_stats, &mut frames_in, &mut frames_out, total_est_out, t0, on_progress,
+                        ) {
+                            Ok(out) => {
+                                cuda_used |= out.cuda_used;
+                                hypertsr_frames += out.hypertsr_frames;
+                                ofa_10bit_frames += out.ofa_10bit_frames;
+                                faces_restored += out.faces_restored;
+                                presr_frames_cleaned += out.presr_frames_cleaned;
+                                strobe_flashes_guarded += out.strobe_flashes_guarded;
+                                deinterlaced |= out.deinterlaced;
+                                if let Some(gc) = out.kept_vsr_conv { kept_vsr_convs.push(gc); }
+                                (false, 0.0)
+                            }
+                            Err(_) => {
+                                let clip_needs_ofa = hc_should_use_stream_ofa(vp, out_fps_f64, cfg);
+                                let (c_sw, c_sh) = if clip_needs_ofa { (FG_OW, FG_OH) } else { (sw, sh) };
+                                hc_vid_ensure_cuda_cache(&mut cuda_cache, &mut kept_cuda_caches, c_sw, c_sh, dw, dh, &mut cuda_used);
+                                hc_e1_process_single_clip(
+                                    &tools.ffmpeg, clip_idx, inputs.len(), inp, sw, sh, src_fps_num, src_fps_den,
+                                    out_fps_num, out_fps_den, cfg, hdr_en, src_is_hdr, &cuda_cache, &mut handles.sink,
+                                    &mut l1_stats, &mut frames_in, &mut frames_out, total_est_out, t0, on_progress,
+                                )?
+                            }
+                        }
                     }
                 }
             }
@@ -1973,33 +1992,71 @@ pub fn convert_videos_to_4k60_mp4(
                     (false, 0.0)
                 }
                 Err(e) => {
-                    on_progress(0.06, &format!("Real-ESRGAN DML fallback to CUDA ({})", e));
-                    let clip_needs_ofa = hc_should_use_stream_ofa(vp, out_fps_f64, cfg);
-                    let (c_sw, c_sh) = if clip_needs_ofa { (FG_OW, FG_OH) } else { (sw, sh) };
-                    hc_vid_ensure_cuda_cache(&mut cuda_cache, &mut kept_cuda_caches, c_sw, c_sh, dw, dh, &mut cuda_used);
-                    hc_e1_process_single_clip(
-                        &tools.ffmpeg, clip_idx, inputs.len(), inp, sw, sh, src_fps_num, src_fps_den,
-                        out_fps_num, out_fps_den, cfg, hdr_en, src_is_hdr, &cuda_cache, &mut handles.sink,
-                        &mut l1_stats, &mut frames_in, &mut frames_out, total_est_out, t0, on_progress,
-                    )?
+                    on_progress(0.06, &format!("Real-ESRGAN DML fallback to Analytic Ultra 2.0 ({})", e));
+                    match hc_e1_process_analytic_ultra_clip(
+                        &tools.ffmpeg, clip_idx, inputs.len(), inp, vp, pr.duration_s, pr.size_bytes,
+                        out_fps_num, out_fps_den, cfg, hdr_en, src_is_hdr, &mut handles.sink, &mut opt_ctrl,
+                        &online_auditor, &mut l1_stats, &mut frames_in, &mut frames_out, total_est_out, t0, on_progress,
+                    ) {
+                        Ok(out) => {
+                            cuda_used |= out.cuda_used;
+                            hypertsr_frames += out.hypertsr_frames;
+                            ofa_10bit_frames += out.ofa_10bit_frames;
+                            faces_restored += out.faces_restored;
+                            presr_frames_cleaned += out.presr_frames_cleaned;
+                            strobe_flashes_guarded += out.strobe_flashes_guarded;
+                            deinterlaced |= out.deinterlaced;
+                            if let Some(gc) = out.kept_vsr_conv { kept_vsr_convs.push(gc); }
+                            (false, 0.0)
+                        }
+                        Err(_) => {
+                            let clip_needs_ofa = hc_should_use_stream_ofa(vp, out_fps_f64, cfg);
+                            let (c_sw, c_sh) = if clip_needs_ofa { (FG_OW, FG_OH) } else { (sw, sh) };
+                            hc_vid_ensure_cuda_cache(&mut cuda_cache, &mut kept_cuda_caches, c_sw, c_sh, dw, dh, &mut cuda_used);
+                            hc_e1_process_single_clip(
+                                &tools.ffmpeg, clip_idx, inputs.len(), inp, sw, sh, src_fps_num, src_fps_den,
+                                out_fps_num, out_fps_den, cfg, hdr_en, src_is_hdr, &cuda_cache, &mut handles.sink,
+                                &mut l1_stats, &mut frames_in, &mut frames_out, total_est_out, t0, on_progress,
+                            )?
+                        }
+                    }
                 }
             }
         } else {
-            let clip_needs_ofa = hc_should_use_stream_ofa(vp, out_fps_f64, cfg);
-            let (c_sw, c_sh) = if clip_needs_ofa { (FG_OW, FG_OH) } else { (sw, sh) };
-            hc_vid_ensure_cuda_cache(&mut cuda_cache, &mut kept_cuda_caches, c_sw, c_sh, dw, dh, &mut cuda_used);
-            if clip_needs_ofa {
-                hc_e1_process_streaming_ofa_clip(
-                    &tools.ffmpeg, clip_idx, inputs.len(), inp, sw, sh, vp.fps_f64(), out_fps_num, out_fps_den,
-                    cfg, hdr_en, &cuda_cache, &mut pre_ofa_bridge, &mut carry_phase, &mut handles.sink,
-                    &mut l1_stats, &mut frames_in, &mut frames_out, total_est_out, t0, on_progress,
-                )?
-            } else {
-                hc_e1_process_single_clip(
-                    &tools.ffmpeg, clip_idx, inputs.len(), inp, sw, sh, src_fps_num, src_fps_den,
-                    out_fps_num, out_fps_den, cfg, hdr_en, src_is_hdr, &cuda_cache, &mut handles.sink,
-                    &mut l1_stats, &mut frames_in, &mut frames_out, total_est_out, t0, on_progress,
-                )?
+            match hc_e1_process_analytic_ultra_clip(
+                &tools.ffmpeg, clip_idx, inputs.len(), inp, vp, pr.duration_s, pr.size_bytes,
+                out_fps_num, out_fps_den, cfg, hdr_en, src_is_hdr, &mut handles.sink, &mut opt_ctrl,
+                &online_auditor, &mut l1_stats, &mut frames_in, &mut frames_out, total_est_out, t0, on_progress,
+            ) {
+                Ok(out) => {
+                    cuda_used |= out.cuda_used;
+                    hypertsr_frames += out.hypertsr_frames;
+                    ofa_10bit_frames += out.ofa_10bit_frames;
+                    faces_restored += out.faces_restored;
+                    presr_frames_cleaned += out.presr_frames_cleaned;
+                    strobe_flashes_guarded += out.strobe_flashes_guarded;
+                    deinterlaced |= out.deinterlaced;
+                    if let Some(gc) = out.kept_vsr_conv { kept_vsr_convs.push(gc); }
+                    (false, 0.0)
+                }
+                Err(_) => {
+                    let clip_needs_ofa = hc_should_use_stream_ofa(vp, out_fps_f64, cfg);
+                    let (c_sw, c_sh) = if clip_needs_ofa { (FG_OW, FG_OH) } else { (sw, sh) };
+                    hc_vid_ensure_cuda_cache(&mut cuda_cache, &mut kept_cuda_caches, c_sw, c_sh, dw, dh, &mut cuda_used);
+                    if clip_needs_ofa {
+                        hc_e1_process_streaming_ofa_clip(
+                            &tools.ffmpeg, clip_idx, inputs.len(), inp, sw, sh, vp.fps_f64(), out_fps_num, out_fps_den,
+                            cfg, hdr_en, &cuda_cache, &mut pre_ofa_bridge, &mut carry_phase, &mut handles.sink,
+                            &mut l1_stats, &mut frames_in, &mut frames_out, total_est_out, t0, on_progress,
+                        )?
+                    } else {
+                        hc_e1_process_single_clip(
+                            &tools.ffmpeg, clip_idx, inputs.len(), inp, sw, sh, src_fps_num, src_fps_den,
+                            out_fps_num, out_fps_den, cfg, hdr_en, src_is_hdr, &cuda_cache, &mut handles.sink,
+                            &mut l1_stats, &mut frames_in, &mut frames_out, total_est_out, t0, on_progress,
+                        )?
+                    }
+                }
             }
         };
         if clip_idx == 0 {
@@ -2238,5 +2295,50 @@ mod tests {
         let (st, cut) = measure_l1_and_cut(&a, &b, 1000.0);
         assert!(cut);
         assert!(st.max_pq > st.min_pq);
+    }
+
+    #[test]
+    fn analytic_ultra2_e2e_4k60_hdr_smoke() {
+        let Ok(tools) = discover_media_tools() else { return; };
+        if !hc_cuda_runtime_ready() { return; }
+        let dir = std::env::temp_dir().join(format!("hc_au2_e2e_vid_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let inp = dir.join("src_480p.mp4");
+        let out = dir.join("out_4k60_au2.mp4");
+        let ok_gen = Command::new(&tools.ffmpeg)
+            .args([
+                "-v", "error", "-y",
+                "-f", "lavfi", "-i", "testsrc2=size=854x480:rate=30:duration=0.6",
+                "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=0.6",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-b:v", "900k",
+                "-c:a", "aac", "-b:a", "128k",
+            ])
+            .arg(&inp)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ok_gen {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let mut cfg = VideoConvertConfig::youtube_4k60_hdr10_preset();
+        cfg.sr_mode = VideoSrMode::AnalyticCuda;
+        cfg.presr_mode = VideoPreSrMode::ForceOn;
+        cfg.stream_ada_ofa = true;
+        cfg.face_restore_mode = VideoFaceRestoreMode::Off;
+        let rep = convert_videos_to_4k60_mp4(&[inp], None, &out, &cfg, &mut |_, _| {})
+            .expect("analytic ultra 2.0 e2e 4k60 hdr10");
+        println!(
+            "AU2_E2E_VID|cuda={}|zc={}|frames={}/{}|fps={:.1}|ofa10={}|tsr={}|presr={}|aud_ticks={}|aud_fixes={}|verify={}|{}",
+            rep.cuda_used, rep.direct_nvenc_zero_copy, rep.frames_in, rep.frames_out,
+            rep.avg_fps, rep.ofa_10bit_frames, rep.hypertsr_frames, rep.presr_frames_cleaned,
+            rep.online_audit_ticks, rep.online_audit_fixes, rep.verify.all_passed, rep.verify.summary
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(rep.cuda_used, "must use CUDA");
+        assert!(rep.presr_frames_cleaned > 0, "Pre-SR must clean frames");
+        assert!(rep.ofa_10bit_frames > 0, "Ada OFA 10-bit must run");
+        assert!(rep.online_audit_ticks > 0 || !rep.direct_nvenc_zero_copy, "online GPU audit must run on zero-copy NVENC");
+        assert!(rep.verify.all_passed, "verify failed: {}", rep.verify.summary);
     }
 }

@@ -15,6 +15,9 @@
 use std::ffi::c_void;
 use std::path::Path;
 
+pub use stackc::hf_linalg_ext::exact_hypervolume_3d;
+pub use stackc::hf_vision::measure_tile_seam_ratio;
+
 // ============================================================================
 // 1. Verified NVAPI QueryInterface & DRS Setting IDs
 // ============================================================================
@@ -28,6 +31,9 @@ pub const NVAPI_DRS_SAVE_SETTINGS: u32 = 0xFCBC_7E14;
 pub const NVAPI_DRS_GET_BASE_PROFILE: u32 = 0xDA84_66A0;
 pub const NVAPI_DRS_FIND_PROFILE_BY_NAME: u32 = 0x7E4A_9A0B;
 pub const NVAPI_DRS_FIND_APPLICATION_BY_NAME: u32 = 0xEEE5_66B2;
+pub const NVAPI_DRS_CREATE_PROFILE: u32 = 0xCC17_6068;
+pub const NVAPI_DRS_CREATE_APPLICATION: u32 = 0x4347_A9DE;
+pub const NVAPI_DRS_DELETE_PROFILE_SETTING: u32 = 0xE4A2_6362;
 pub const NVAPI_DRS_GET_SETTING: u32 = 0x73BF_8338;
 pub const NVAPI_DRS_SET_SETTING: u32 = 0x577D_D202;
 
@@ -41,6 +47,7 @@ pub const DRS_NGX_DLSS_FG_OVERRIDE: u32 = 0x10E4_1E03;
 pub const DRS_NGX_DLSS_SR_PRESET: u32 = 0x10E4_1DF3;
 pub const DRS_NGX_DLSS_SR_SCALING_RATIO: u32 = 0x10E4_1DF5;
 pub const DRS_NGX_DLSS_SR_MODE: u32 = 0x10AF_B768;
+pub const DRS_DLSS_SR_MODE_CUSTOM: u32 = 5;
 pub const DRS_NGX_DLSS_RR_MODE: u32 = 0x10BD_9423;
 pub const DRS_NGX_DLSS_FORCE_DLAA: u32 = 0x10E4_1DF4;
 pub const DRS_NGX_DLSS_RR_PRESET: u32 = 0x10E4_1DF7;
@@ -56,6 +63,8 @@ pub const DRS_VSYNC_FORCE_ON: u32 = 0x4781_4940;
 pub const DRS_LOW_LATENCY_MODE: u32 = 0x0005_F543;
 pub const DRS_LLM_ON: u32 = 1;
 pub const DRS_FRL_V3: u32 = 0x1083_5002;
+pub const DRS_POWER_MANAGEMENT_MODE: u32 = 0x1057_EB71;
+pub const DRS_PSTATE_PREFER_MAX_PERF: u32 = 1;
 
 pub const DRS_RBAR_ENABLE: u32 = 0x000F_00BA;
 pub const DRS_SHADER_CACHE_ENABLE: u32 = 0x0019_8FFF;
@@ -142,6 +151,38 @@ impl NvDrsApplicationV1 {
             user_friendly_name: [0u16; NVAPI_UNICODE_STRING_MAX],
             launcher: [0u16; NVAPI_UNICODE_STRING_MAX],
         }
+    }
+}
+
+/// Exact ABI layout for `NVDRS_PROFILE_V1` (4,116 bytes, `version = 0x0001_1014`).
+#[repr(C)]
+pub struct NvDrsProfileV1 {
+    pub version: u32,
+    pub profile_name: [u16; NVAPI_UNICODE_STRING_MAX],
+    pub gpu_support: u32,
+    pub is_predefined: u32,
+    pub num_of_apps: u32,
+    pub num_of_settings: u32,
+}
+
+impl NvDrsProfileV1 {
+    pub fn version_val() -> u32 {
+        (std::mem::size_of::<Self>() as u32) | (1u32 << 16)
+    }
+
+    pub fn new_named(name: &str) -> Self {
+        let mut p = Self {
+            version: Self::version_val(),
+            profile_name: [0u16; NVAPI_UNICODE_STRING_MAX],
+            gpu_support: 0x0000_0001, // NVDRS_GPU_SUPPORT_GEFORCE
+            is_predefined: 0,
+            num_of_apps: 0,
+            num_of_settings: 0,
+        };
+        for (i, u) in name.encode_utf16().take(NVAPI_UNICODE_STRING_MAX - 1).enumerate() {
+            p.profile_name[i] = u;
+        }
+        p
     }
 }
 
@@ -275,6 +316,11 @@ mod nvapi_ffi {
     pub type DrsFindProfileByNameFn = unsafe extern "C" fn(usize, *const u16, *mut usize) -> i32;
     pub type DrsFindAppByNameFn =
         unsafe extern "C" fn(usize, *const u16, *mut usize, *mut NvDrsApplicationV1) -> i32;
+    pub type DrsCreateProfileFn =
+        unsafe extern "C" fn(usize, *mut NvDrsProfileV1, *mut usize) -> i32;
+    pub type DrsCreateAppFn =
+        unsafe extern "C" fn(usize, usize, *mut NvDrsApplicationV1) -> i32;
+    pub type DrsDeleteSettingFn = unsafe extern "C" fn(usize, usize, u32) -> i32;
     pub type DrsGetSettingFn =
         unsafe extern "C" fn(usize, usize, u32, *mut NvDrsSettingV1) -> i32;
     pub type DrsSetSettingFn = unsafe extern "C" fn(usize, usize, *mut NvDrsSettingV1) -> i32;
@@ -316,6 +362,12 @@ pub struct NvApiDrsSession {
     find_profile: Option<nvapi_ffi::DrsFindProfileByNameFn>,
     #[cfg(windows)]
     find_app: Option<nvapi_ffi::DrsFindAppByNameFn>,
+    #[cfg(windows)]
+    create_profile: Option<nvapi_ffi::DrsCreateProfileFn>,
+    #[cfg(windows)]
+    create_app: Option<nvapi_ffi::DrsCreateAppFn>,
+    #[cfg(windows)]
+    delete_setting_fn: Option<nvapi_ffi::DrsDeleteSettingFn>,
     #[cfg(windows)]
     get_setting: nvapi_ffi::DrsGetSettingFn,
     #[cfg(windows)]
@@ -365,6 +417,9 @@ impl NvApiDrsSession {
                     nvapi_ffi::resolve(qi, NVAPI_DRS_SET_SETTING, "DRS_SetSetting")?;
                 let find_profile = nvapi_ffi::resolve(qi, NVAPI_DRS_FIND_PROFILE_BY_NAME, "FindProfile").ok();
                 let find_app = nvapi_ffi::resolve(qi, NVAPI_DRS_FIND_APPLICATION_BY_NAME, "FindApp").ok();
+                let create_profile = nvapi_ffi::resolve(qi, NVAPI_DRS_CREATE_PROFILE, "CreateProfile").ok();
+                let create_app = nvapi_ffi::resolve(qi, NVAPI_DRS_CREATE_APPLICATION, "CreateApp").ok();
+                let delete_setting_fn = nvapi_ffi::resolve(qi, NVAPI_DRS_DELETE_PROFILE_SETTING, "DeleteSetting").ok();
 
                 let mut session: usize = 0;
                 let rc_s = create(&mut session);
@@ -393,6 +448,9 @@ impl NvApiDrsSession {
                     save,
                     find_profile,
                     find_app,
+                    create_profile,
+                    create_app,
+                    delete_setting_fn,
                     get_setting,
                     set_setting,
                 })
@@ -447,7 +505,6 @@ impl NvApiDrsSession {
             if rc == NVAPI_OK && prof != 0 {
                 return Some(prof);
             }
-            let _ = &self.find_profile;
             None
         }
         #[cfg(not(windows))]
@@ -455,6 +512,106 @@ impl NvApiDrsSession {
             let _ = exe_name;
             None
         }
+    }
+
+    pub fn find_profile_by_name(&self, profile_name: &str) -> Option<usize> {
+        #[cfg(windows)]
+        {
+            let find_p = self.find_profile?;
+            let wname = nvapi_ffi::to_nv_unicode(profile_name);
+            let mut prof: usize = 0;
+            // SAFETY: Valid active session and null-terminated UTF-16 profile name.
+            let rc = unsafe { find_p(self.session, wname.as_ptr(), &mut prof) };
+            if rc == NVAPI_OK && prof != 0 {
+                Some(prof)
+            } else {
+                None
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = profile_name;
+            None
+        }
+    }
+
+    /// Finds an isolated per-game DRS profile for `exe_name`, or creates a new profile and
+    /// attaches `exe_name`. Never falls back silently to the global Base Profile.
+    pub fn find_or_create_app_profile(&self, exe_name: &str, profile_label: &str) -> Result<usize, i32> {
+        if let Some(p) = self.find_app_profile(exe_name) {
+            return Ok(p);
+        }
+        if let Some(p) = self.find_profile_by_name(profile_label) {
+            return Ok(p);
+        }
+        #[cfg(windows)]
+        {
+            let mk_prof = self.create_profile.ok_or(-1)?;
+            let mk_app = self.create_app.ok_or(-1)?;
+            let mut prof_desc = Box::new(NvDrsProfileV1::new_named(profile_label));
+            let mut prof_h: usize = 0;
+            // SAFETY: Valid active session and heap-allocated `NvDrsProfileV1`.
+            let rc_p = unsafe { mk_prof(self.session, &mut *prof_desc, &mut prof_h) };
+            if rc_p != NVAPI_OK || prof_h == 0 {
+                return Err(if rc_p != 0 { rc_p } else { -1 });
+            }
+            let mut app = Box::new(NvDrsApplicationV1::new_zeroed());
+            app.app_name = nvapi_ffi::to_nv_unicode(exe_name);
+            app.user_friendly_name = nvapi_ffi::to_nv_unicode(profile_label);
+            // SAFETY: Valid newly-created profile handle and heap-allocated `NvDrsApplicationV1`.
+            let rc_a = unsafe { mk_app(self.session, prof_h, &mut *app) };
+            if rc_a != NVAPI_OK {
+                return Err(rc_a);
+            }
+            Ok(prof_h)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (exe_name, profile_label);
+            Err(-1)
+        }
+    }
+
+    /// Removes a setting from a profile (treats "not found" as `NVAPI_OK`).
+    pub fn delete_setting(&self, profile: usize, setting_id: u32) -> i32 {
+        #[cfg(windows)]
+        {
+            let Some(del_fn) = self.delete_setting_fn else {
+                return -1;
+            };
+            // SAFETY: Valid active session and profile handle.
+            let rc = unsafe { del_fn(self.session, profile, setting_id) };
+            if rc == NVAPI_SETTING_NOT_FOUND_IN_PROFILE {
+                NVAPI_OK
+            } else {
+                rc
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (profile, setting_id);
+            -1
+        }
+    }
+
+    pub fn snapshot_profile_settings(&self, profile: usize, ids: &[u32]) -> Vec<(u32, Option<u32>)> {
+        ids.iter()
+            .map(|&id| (id, self.get_dword(profile, id).ok().flatten()))
+            .collect()
+    }
+
+    pub fn restore_profile_settings(&self, profile: usize, snap: &[(u32, Option<u32>)]) -> i32 {
+        let mut last_rc = NVAPI_OK;
+        for &(id, val_opt) in snap {
+            let rc = match val_opt {
+                Some(v) => self.set_dword(profile, id, v),
+                None => self.delete_setting(profile, id),
+            };
+            if rc != NVAPI_OK {
+                last_rc = rc;
+            }
+        }
+        last_rc
     }
 
     pub fn base_profile(&self) -> usize {
@@ -500,13 +657,21 @@ impl Drop for NvApiDrsSession {
 pub struct NvApiRtAuditReport {
     pub nvapi_loaded: bool,
     pub ngx: NgxDlss4Inventory,
+    pub ngx_full: NgxFullStackVersions,
     pub sr_override: Option<u32>,
     pub rr_override: Option<u32>,
     pub fg_override: Option<u32>,
+    pub fg_preset: Option<u32>,
     pub sr_preset: Option<u32>,
     pub rr_preset: Option<u32>,
+    pub sr_mode: Option<u32>,
+    pub sr_scaling_ratio: Option<u32>,
     pub shader_cache_enable: Option<u32>,
+    pub shader_cache_size: Option<u32>,
     pub prerender_limit: Option<u32>,
+    pub power_mgmt_mode: Option<u32>,
+    pub vsync_mode: Option<u32>,
+    pub frl_v3: Option<u32>,
     pub rbar_enable: Option<u32>,
     pub neg_lod_bias_clamp: Option<u32>,
     pub aniso_level: Option<u32>,
@@ -515,12 +680,14 @@ pub struct NvApiRtAuditReport {
 
 pub fn audit_nvapi_rt_drs_state() -> NvApiRtAuditReport {
     let ngx = probe_ngx_dlss4_payloads();
+    let ngx_full = probe_ngx_full_stack_versions();
     let sess = match NvApiDrsSession::connect_drs() {
         Ok(s) => s,
         Err(e) => {
             return NvApiRtAuditReport {
                 nvapi_loaded: false,
                 ngx,
+                ngx_full,
                 err_msg: e,
                 ..Default::default()
             };
@@ -542,18 +709,346 @@ pub fn audit_nvapi_rt_drs_state() -> NvApiRtAuditReport {
     NvApiRtAuditReport {
         nvapi_loaded: true,
         ngx,
+        ngx_full,
         sr_override: read_id(DRS_NGX_DLSS_SR_OVERRIDE),
         rr_override: read_id(DRS_NGX_DLSS_RR_OVERRIDE),
         fg_override: read_id(DRS_NGX_DLSS_FG_OVERRIDE),
+        fg_preset: read_id(DRS_NGX_DLSS_FG_PRESET),
         sr_preset: read_id(DRS_NGX_DLSS_SR_PRESET),
         rr_preset: read_id(DRS_NGX_DLSS_RR_PRESET),
+        sr_mode: read_id(DRS_NGX_DLSS_SR_MODE),
+        sr_scaling_ratio: read_id(DRS_NGX_DLSS_SR_SCALING_RATIO),
         shader_cache_enable: read_id(DRS_SHADER_CACHE_ENABLE),
+        shader_cache_size: read_id(DRS_SHADER_CACHE_SIZE),
         prerender_limit: read_id(DRS_PRERENDER_LIMIT),
+        power_mgmt_mode: read_id(DRS_POWER_MANAGEMENT_MODE),
+        vsync_mode: read_id(DRS_VSYNC_MODE),
+        frl_v3: read_id(DRS_FRL_V3),
         rbar_enable: read_id(DRS_RBAR_ENABLE),
         neg_lod_bias_clamp: read_id(DRS_TEXFILTER_NO_NEG_LODBIAS),
         aniso_level: read_id(DRS_ANISO_MODE_LEVEL),
         err_msg: err,
     }
+}
+
+/// Audits an isolated per-application NVIDIA DRS profile without falling back to the Base Profile.
+pub fn audit_nvapi_app_drs_profile(exe_name: &str) -> NvApiRtAuditReport {
+    let ngx = probe_ngx_dlss4_payloads();
+    let ngx_full = probe_ngx_full_stack_versions();
+    let sess = match NvApiDrsSession::connect_drs() {
+        Ok(s) => s,
+        Err(e) => {
+            return NvApiRtAuditReport {
+                nvapi_loaded: false,
+                ngx,
+                ngx_full,
+                err_msg: e,
+                ..Default::default()
+            };
+        }
+    };
+    let Some(prof) = sess.find_app_profile(exe_name) else {
+        return NvApiRtAuditReport {
+            nvapi_loaded: true,
+            ngx,
+            ngx_full,
+            err_msg: format!("app_profile_not_found:{exe_name}"),
+            ..Default::default()
+        };
+    };
+    let mut err = String::new();
+    let mut read_id = |id: u32| -> Option<u32> {
+        match sess.get_dword(prof, id) {
+            Ok(v) => v,
+            Err(rc) => {
+                if err.is_empty() {
+                    err = format!("DRS_GetSetting(0x{id:08X})_rc={rc}");
+                }
+                None
+            }
+        }
+    };
+    NvApiRtAuditReport {
+        nvapi_loaded: true,
+        ngx,
+        ngx_full,
+        sr_override: read_id(DRS_NGX_DLSS_SR_OVERRIDE),
+        rr_override: read_id(DRS_NGX_DLSS_RR_OVERRIDE),
+        fg_override: read_id(DRS_NGX_DLSS_FG_OVERRIDE),
+        fg_preset: read_id(DRS_NGX_DLSS_FG_PRESET),
+        sr_preset: read_id(DRS_NGX_DLSS_SR_PRESET),
+        rr_preset: read_id(DRS_NGX_DLSS_RR_PRESET),
+        sr_mode: read_id(DRS_NGX_DLSS_SR_MODE),
+        sr_scaling_ratio: read_id(DRS_NGX_DLSS_SR_SCALING_RATIO),
+        shader_cache_enable: read_id(DRS_SHADER_CACHE_ENABLE),
+        shader_cache_size: read_id(DRS_SHADER_CACHE_SIZE),
+        prerender_limit: read_id(DRS_PRERENDER_LIMIT),
+        power_mgmt_mode: read_id(DRS_POWER_MANAGEMENT_MODE),
+        vsync_mode: read_id(DRS_VSYNC_MODE),
+        frl_v3: read_id(DRS_FRL_V3),
+        rbar_enable: read_id(DRS_RBAR_ENABLE),
+        neg_lod_bias_clamp: read_id(DRS_TEXFILTER_NO_NEG_LODBIAS),
+        aniso_level: read_id(DRS_ANISO_MODE_LEVEL),
+        err_msg: err,
+    }
+}
+
+/// Builds the conflict-free RTX 4050 6 GB Full RT + DLSS 4.5 profile spec for *Black Myth: Wukong*.
+/// `dlss_fg_override_enable` is automatically forced to `fg_ovr=0` by
+/// `is_reflex_native_streamline_exe` to prevent Streamline `ngx.cpp:417` pacing stutter.
+pub fn build_wukong_rt_optimal_spec(scale_pct: u32) -> NvApiDlssFgProfileSpec {
+    NvApiDlssFgProfileSpec {
+        target_exe: Some("b1-Win64-Shipping.exe".to_string()),
+        profile_name: "Black Myth: Wukong".to_string(),
+        scale_pct: Some(scale_pct.clamp(50, 75)),
+        dlss_rr_enable: true,
+        dlss_fg_override_enable: true,
+        vrr_cap_fps: 0,
+        force_vsync_vrr: true,
+        per_game_max_perf_pstate: true,
+    }
+}
+
+/// Unified conflict-free specification for DLSS 4.5 Super Resolution + Ray Reconstruction +
+/// Frame Generation + Reflex + Per-Game P-State & Shader Cache DRS profiles.
+#[derive(Clone, Debug, Default)]
+pub struct NvApiDlssFgProfileSpec {
+    pub target_exe: Option<String>,
+    pub profile_name: String,
+    pub scale_pct: Option<u32>,
+    pub dlss_rr_enable: bool,
+    pub dlss_fg_override_enable: bool,
+    pub vrr_cap_fps: u32,
+    pub force_vsync_vrr: bool,
+    pub per_game_max_perf_pstate: bool,
+}
+
+fn is_reflex_native_streamline_exe(exe: Option<&str>) -> bool {
+    exe.map(|e| e.eq_ignore_ascii_case("b1-Win64-Shipping.exe") || e.eq_ignore_ascii_case("b1.exe"))
+        .unwrap_or(false)
+}
+
+/// Applies a unified, conflict-free DLSS 4.5 + FG + Reflex profile safely.
+/// When `spec.target_exe` is `Some(exe)`, creates/targets an isolated per-game profile and
+/// **never leaks** settings into the global Base Profile.
+pub fn apply_nvapi_dlss_fg_unified_profile(
+    dry_run: bool,
+    spec: &NvApiDlssFgProfileSpec,
+) -> NvApiRtApplyReport {
+    let inv = probe_ngx_dlss4_payloads();
+    let eff_scale = spec.scale_pct.unwrap_or(67).clamp(33, 100);
+    let (preset_hex, preset_lbl) = select_ada_optimal_dlss_preset(eff_scale, inv.dlss45_gen2_ok);
+    let (lod_steps, _lod_f) = exact_dlss_lod_bias_steps(eff_scale);
+    let reflex_native = spec.vrr_cap_fps == 0 || is_reflex_native_streamline_exe(spec.target_exe.as_deref());
+    let fg_ovr = u32::from(spec.dlss_fg_override_enable && !reflex_native);
+
+    let mut sets: Vec<(u32, u32)> = vec![
+        (DRS_NGX_DLSS_SR_OVERRIDE, 1),
+        (DRS_NGX_DLSS_SR_PRESET, preset_hex),
+        (DRS_NGX_DLSS_RR_OVERRIDE, u32::from(spec.dlss_rr_enable)),
+        (DRS_NGX_DLSS_RR_PRESET, DRS_DLSS_PRESET_K),
+        (DRS_NGX_DLSS_FG_OVERRIDE, fg_ovr),
+        (DRS_SHADER_CACHE_ENABLE, 1),
+        (DRS_SHADER_CACHE_SIZE, DRS_SHADER_CACHE_UNLIMITED),
+        (DRS_TEXFILTER_NO_NEG_LODBIAS, 0),
+        (DRS_ANISO_MODE_SELECTOR, 1),
+        (DRS_ANISO_MODE_LEVEL, 16),
+        (DRS_LOD_BIAS_ADJUST, lod_steps as u32),
+        (DRS_LOW_LATENCY_MODE, DRS_LLM_ON),
+    ];
+    let mut deletes: Vec<u32> = Vec::new();
+    match spec.scale_pct {
+        Some(100) => {
+            sets.push((DRS_NGX_DLSS_FORCE_DLAA, 1));
+            deletes.push(DRS_NGX_DLSS_SR_MODE);
+            deletes.push(DRS_NGX_DLSS_SR_SCALING_RATIO);
+        }
+        Some(pct) => {
+            deletes.push(DRS_NGX_DLSS_FORCE_DLAA);
+            sets.push((DRS_NGX_DLSS_SR_MODE, DRS_DLSS_SR_MODE_CUSTOM));
+            sets.push((DRS_NGX_DLSS_SR_SCALING_RATIO, pct.clamp(33, 99)));
+        }
+        None => {
+            deletes.push(DRS_NGX_DLSS_FORCE_DLAA);
+            deletes.push(DRS_NGX_DLSS_SR_MODE);
+            deletes.push(DRS_NGX_DLSS_SR_SCALING_RATIO);
+        }
+    }
+    if spec.vrr_cap_fps >= 30 && !reflex_native {
+        sets.push((DRS_FRL_V3, spec.vrr_cap_fps.clamp(30, 360)));
+    } else {
+        deletes.push(DRS_FRL_V3);
+    }
+    let scope = if let Some(ref exe) = spec.target_exe {
+        sets.push((DRS_RBAR_ENABLE, 1));
+        sets.push((DRS_PRERENDER_LIMIT, 1));
+        if spec.per_game_max_perf_pstate {
+            sets.push((DRS_POWER_MANAGEMENT_MODE, DRS_PSTATE_PREFER_MAX_PERF));
+        }
+        if spec.force_vsync_vrr {
+            sets.push((DRS_VSYNC_MODE, DRS_VSYNC_FORCE_ON));
+        }
+        format!("app:{exe}|preset={preset_lbl}|s={eff_scale}%|fg_ovr={fg_ovr}")
+    } else {
+        format!("base_profile|preset={preset_lbl}|s={eff_scale}%|fg_ovr={fg_ovr}")
+    };
+    let best_effort = [(DRS_NGX_DLSS_FG_PRESET, 0u32)];
+    let total_ops = sets.len() + deletes.len() + best_effort.len();
+
+    if dry_run {
+        return NvApiRtApplyReport {
+            dry_run: true,
+            target_scope: scope,
+            settings_attempted: total_ops,
+            settings_ok: total_ops,
+            saved: false,
+            needs_admin: false,
+            last_rc: 0,
+            note: format!("dry_run_ok|sets={}|dels={}", sets.len(), deletes.len()),
+        };
+    }
+
+    let sess = match NvApiDrsSession::connect_drs() {
+        Ok(s) => s,
+        Err(e) => {
+            return NvApiRtApplyReport {
+                dry_run: false,
+                target_scope: scope,
+                last_rc: -1,
+                note: e,
+                ..Default::default()
+            };
+        }
+    };
+    let profile = match spec.target_exe.as_deref() {
+        Some(exe) => match sess.find_or_create_app_profile(exe, &spec.profile_name) {
+            Ok(p) => p,
+            Err(rc) => {
+                return NvApiRtApplyReport {
+                    dry_run: false,
+                    target_scope: scope,
+                    last_rc: rc,
+                    note: format!("find_or_create_app_profile_rc={rc}"),
+                    ..Default::default()
+                };
+            }
+        },
+        None => sess.base_profile(),
+    };
+    let mut ok_cnt = 0usize;
+    let mut last_rc = 0i32;
+    for &(id, val) in &sets {
+        let rc = sess.set_dword(profile, id, val);
+        if rc == NVAPI_OK {
+            ok_cnt += 1;
+        } else {
+            last_rc = rc;
+        }
+    }
+    for &id in &deletes {
+        let rc = sess.delete_setting(profile, id);
+        if rc == NVAPI_OK {
+            ok_cnt += 1;
+        } else {
+            last_rc = rc;
+        }
+    }
+    for &(id, val) in &best_effort {
+        if sess.set_dword(profile, id, val) == NVAPI_OK {
+            ok_cnt += 1;
+        }
+    }
+    let save_rc = sess.save_settings();
+    let saved = save_rc == NVAPI_OK;
+    NvApiRtApplyReport {
+        dry_run: false,
+        target_scope: scope,
+        settings_attempted: total_ops,
+        settings_ok: ok_cnt,
+        saved,
+        needs_admin: !saved,
+        last_rc: if saved { 0 } else { save_rc },
+        note: if saved {
+            "drs_unified_master_saved_ok".to_string()
+        } else {
+            format!("save_rc={save_rc} (last_set_rc={last_rc})")
+        },
+    }
+}
+
+/// Generates a unified conflict-free NVIDIA Profile Inspector `.nip` XML for DLSS 4.5 + FG + Reflex.
+pub fn build_dlss_fg_master_nip_xml(spec: &NvApiDlssFgProfileSpec) -> String {
+    let inv = probe_ngx_dlss4_payloads();
+    let eff_scale = spec.scale_pct.unwrap_or(67).clamp(33, 100);
+    let (preset_hex, _lbl) = select_ada_optimal_dlss_preset(eff_scale, inv.dlss45_gen2_ok);
+    let (lod_steps, _lf) = exact_dlss_lod_bias_steps(eff_scale);
+    let reflex_native = spec.vrr_cap_fps == 0 || is_reflex_native_streamline_exe(spec.target_exe.as_deref());
+    let fg_ovr = u32::from(spec.dlss_fg_override_enable && !reflex_native);
+    let frl_val = if spec.vrr_cap_fps >= 30 && !reflex_native { spec.vrr_cap_fps.clamp(30, 360) } else { 0 };
+    let exe_xml = if let Some(ref exe) = spec.target_exe {
+        format!("    <Executeables>\r\n      <string>{exe}</string>\r\n    </Executeables>\r\n")
+    } else {
+        "    <Executeables />\r\n".to_string()
+    };
+    let mut extra = String::new();
+    match spec.scale_pct {
+        Some(100) => {
+            extra.push_str(&format!(
+                "      <ProfileSetting>\r\n        <SettingNameInfo>DLSS Force DLAA</SettingNameInfo>\r\n        <SettingID>{DRS_NGX_DLSS_FORCE_DLAA}</SettingID>\r\n        <SettingValue>1</SettingValue>\r\n        <ValueType>Dword</ValueType>\r\n      </ProfileSetting>\r\n"
+            ));
+        }
+        Some(pct) => {
+            extra.push_str(&format!(
+                "      <ProfileSetting>\r\n        <SettingNameInfo>DLSS-SR Mode (Custom=5)</SettingNameInfo>\r\n        <SettingID>{DRS_NGX_DLSS_SR_MODE}</SettingID>\r\n        <SettingValue>{DRS_DLSS_SR_MODE_CUSTOM}</SettingValue>\r\n        <ValueType>Dword</ValueType>\r\n      </ProfileSetting>\r\n      <ProfileSetting>\r\n        <SettingNameInfo>DLSS-SR Custom Scaling Ratio (%)</SettingNameInfo>\r\n        <SettingID>{DRS_NGX_DLSS_SR_SCALING_RATIO}</SettingID>\r\n        <SettingValue>{}</SettingValue>\r\n        <ValueType>Dword</ValueType>\r\n      </ProfileSetting>\r\n",
+                pct.clamp(33, 99)
+            ));
+        }
+        None => {}
+    }
+    if spec.target_exe.is_some() {
+        extra.push_str(&format!(
+            "      <ProfileSetting>\r\n        <SettingNameInfo>rBAR - Enable</SettingNameInfo>\r\n        <SettingID>{DRS_RBAR_ENABLE}</SettingID>\r\n        <SettingValue>1</SettingValue>\r\n        <ValueType>Dword</ValueType>\r\n      </ProfileSetting>\r\n      <ProfileSetting>\r\n        <SettingNameInfo>Maximum pre-rendered frames (1)</SettingNameInfo>\r\n        <SettingID>{DRS_PRERENDER_LIMIT}</SettingID>\r\n        <SettingValue>1</SettingValue>\r\n        <ValueType>Dword</ValueType>\r\n      </ProfileSetting>\r\n"
+        ));
+        if spec.per_game_max_perf_pstate {
+            extra.push_str(&format!(
+                "      <ProfileSetting>\r\n        <SettingNameInfo>Power management mode (Prefer Maximum Performance)</SettingNameInfo>\r\n        <SettingID>{DRS_POWER_MANAGEMENT_MODE}</SettingID>\r\n        <SettingValue>{DRS_PSTATE_PREFER_MAX_PERF}</SettingValue>\r\n        <ValueType>Dword</ValueType>\r\n      </ProfileSetting>\r\n"
+            ));
+        }
+        if spec.force_vsync_vrr {
+            extra.push_str(&format!(
+                "      <ProfileSetting>\r\n        <SettingNameInfo>Vertical Sync (Force On for VRR+FG)</SettingNameInfo>\r\n        <SettingID>{DRS_VSYNC_MODE}</SettingID>\r\n        <SettingValue>{DRS_VSYNC_FORCE_ON}</SettingValue>\r\n        <ValueType>Dword</ValueType>\r\n      </ProfileSetting>\r\n"
+            ));
+        }
+    }
+    format!(
+        "<?xml version=\"1.0\" encoding=\"utf-16\"?>\r\n\
+         <ArrayOfProfile xmlns:xsd=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\r\n\
+           <Profile>\r\n\
+             <ProfileName>{}</ProfileName>\r\n\
+         {exe_xml}\
+             <Settings>\r\n\
+               <ProfileSetting>\r\n        <SettingNameInfo>DLSS-SR Override Enable</SettingNameInfo>\r\n        <SettingID>{DRS_NGX_DLSS_SR_OVERRIDE}</SettingID>\r\n        <SettingValue>1</SettingValue>\r\n        <ValueType>Dword</ValueType>\r\n      </ProfileSetting>\r\n\
+               <ProfileSetting>\r\n        <SettingNameInfo>DLSS-SR Ada Optimal Preset</SettingNameInfo>\r\n        <SettingID>{DRS_NGX_DLSS_SR_PRESET}</SettingID>\r\n        <SettingValue>{preset_hex}</SettingValue>\r\n        <ValueType>Dword</ValueType>\r\n      </ProfileSetting>\r\n\
+               <ProfileSetting>\r\n        <SettingNameInfo>DLSS-RR Override Enable</SettingNameInfo>\r\n        <SettingID>{DRS_NGX_DLSS_RR_OVERRIDE}</SettingID>\r\n        <SettingValue>{}</SettingValue>\r\n        <ValueType>Dword</ValueType>\r\n      </ProfileSetting>\r\n\
+               <ProfileSetting>\r\n        <SettingNameInfo>DLSS-RR Preset K (Transformer)</SettingNameInfo>\r\n        <SettingID>{DRS_NGX_DLSS_RR_PRESET}</SettingID>\r\n        <SettingValue>{DRS_DLSS_PRESET_K}</SettingValue>\r\n        <ValueType>Dword</ValueType>\r\n      </ProfileSetting>\r\n\
+               <ProfileSetting>\r\n        <SettingNameInfo>DLSS-FG Override Enable</SettingNameInfo>\r\n        <SettingID>{DRS_NGX_DLSS_FG_OVERRIDE}</SettingID>\r\n        <SettingValue>{fg_ovr}</SettingValue>\r\n        <ValueType>Dword</ValueType>\r\n      </ProfileSetting>\r\n\
+               <ProfileSetting>\r\n        <SettingNameInfo>DLSS-FG Preset (Auto/Default=0)</SettingNameInfo>\r\n        <SettingID>{DRS_NGX_DLSS_FG_PRESET}</SettingID>\r\n        <SettingValue>0</SettingValue>\r\n        <ValueType>Dword</ValueType>\r\n      </ProfileSetting>\r\n\
+               <ProfileSetting>\r\n        <SettingNameInfo>Shader Cache - Enabled</SettingNameInfo>\r\n        <SettingID>{DRS_SHADER_CACHE_ENABLE}</SettingID>\r\n        <SettingValue>1</SettingValue>\r\n        <ValueType>Dword</ValueType>\r\n      </ProfileSetting>\r\n\
+               <ProfileSetting>\r\n        <SettingNameInfo>Shader Cache Size (Unlimited)</SettingNameInfo>\r\n        <SettingID>{DRS_SHADER_CACHE_SIZE}</SettingID>\r\n        <SettingValue>{DRS_SHADER_CACHE_UNLIMITED}</SettingValue>\r\n        <ValueType>Dword</ValueType>\r\n      </ProfileSetting>\r\n\
+               <ProfileSetting>\r\n        <SettingNameInfo>Texture filtering - Negative LOD bias (Allow=0)</SettingNameInfo>\r\n        <SettingID>{DRS_TEXFILTER_NO_NEG_LODBIAS}</SettingID>\r\n        <SettingValue>0</SettingValue>\r\n        <ValueType>Dword</ValueType>\r\n      </ProfileSetting>\r\n\
+               <ProfileSetting>\r\n        <SettingNameInfo>Texture filtering - LOD Bias (DX)</SettingNameInfo>\r\n        <SettingID>{DRS_LOD_BIAS_ADJUST}</SettingID>\r\n        <SettingValue>{}</SettingValue>\r\n        <ValueType>Dword</ValueType>\r\n      </ProfileSetting>\r\n\
+               <ProfileSetting>\r\n        <SettingNameInfo>Anisotropic filtering mode (User=1)</SettingNameInfo>\r\n        <SettingID>{DRS_ANISO_MODE_SELECTOR}</SettingID>\r\n        <SettingValue>1</SettingValue>\r\n        <ValueType>Dword</ValueType>\r\n      </ProfileSetting>\r\n\
+               <ProfileSetting>\r\n        <SettingNameInfo>Anisotropic filtering setting (16x)</SettingNameInfo>\r\n        <SettingID>{DRS_ANISO_MODE_LEVEL}</SettingID>\r\n        <SettingValue>16</SettingValue>\r\n        <ValueType>Dword</ValueType>\r\n      </ProfileSetting>\r\n\
+               <ProfileSetting>\r\n        <SettingNameInfo>Ultra Low Latency Mode (On)</SettingNameInfo>\r\n        <SettingID>{DRS_LOW_LATENCY_MODE}</SettingID>\r\n        <SettingValue>{DRS_LLM_ON}</SettingValue>\r\n        <ValueType>Dword</ValueType>\r\n      </ProfileSetting>\r\n\
+               <ProfileSetting>\r\n        <SettingNameInfo>Frame Rate Limiter V3</SettingNameInfo>\r\n        <SettingID>{DRS_FRL_V3}</SettingID>\r\n        <SettingValue>{frl_val}</SettingValue>\r\n        <ValueType>Dword</ValueType>\r\n      </ProfileSetting>\r\n\
+         {extra}\
+             </Settings>\r\n\
+           </Profile>\r\n\
+         </ArrayOfProfile>\r\n",
+        spec.profile_name,
+        u32::from(spec.dlss_rr_enable),
+        lod_steps as u32
+    )
 }
 
 /// Applies Ada-optimal DLSS 4 / 4.5 DRS settings including Negative LOD Bias Allow & 16x AF.
@@ -574,6 +1069,7 @@ pub fn apply_nvapi_dlss_optimal_profile(
         (DRS_NGX_DLSS_RR_PRESET, DRS_DLSS_PRESET_K),
         (DRS_NGX_DLSS_FG_OVERRIDE, 1),
         (DRS_SHADER_CACHE_ENABLE, 1),
+        (DRS_SHADER_CACHE_SIZE, DRS_SHADER_CACHE_UNLIMITED),
         (DRS_TEXFILTER_NO_NEG_LODBIAS, 0),
         (DRS_ANISO_MODE_SELECTOR, 1),
         (DRS_ANISO_MODE_LEVEL, 16),
@@ -581,7 +1077,8 @@ pub fn apply_nvapi_dlss_optimal_profile(
     if scale_pct.is_some() || target_exe.is_some() {
         entries.push((DRS_LOD_BIAS_ADJUST, lod_steps as u32));
         if let Some(pct) = scale_pct {
-            entries.push((DRS_NGX_DLSS_SR_SCALING_RATIO, pct.clamp(33, 100)));
+            entries.push((DRS_NGX_DLSS_SR_MODE, DRS_DLSS_SR_MODE_CUSTOM));
+            entries.push((DRS_NGX_DLSS_SR_SCALING_RATIO, pct.clamp(33, 99)));
         }
     }
     let scope = match target_exe {
@@ -617,7 +1114,18 @@ pub fn apply_nvapi_dlss_optimal_profile(
         }
     };
     let profile = match target_exe {
-        Some(exe) => sess.find_app_profile(exe).unwrap_or_else(|| sess.base_profile()),
+        Some(exe) => match sess.find_or_create_app_profile(exe, exe) {
+            Ok(p) => p,
+            Err(rc) => {
+                return NvApiRtApplyReport {
+                    dry_run: false,
+                    target_scope: scope,
+                    last_rc: rc,
+                    note: format!("find_or_create_app_profile_rc={rc}"),
+                    ..Default::default()
+                };
+            }
+        },
         None => sess.base_profile(),
     };
     let mut ok_cnt = 0usize;
@@ -747,7 +1255,18 @@ pub fn apply_nvapi_dlss4_rt_overrides(dry_run: bool, target_exe: Option<&str>) -
         }
     };
     let profile = match target_exe {
-        Some(exe) => sess.find_app_profile(exe).unwrap_or_else(|| sess.base_profile()),
+        Some(exe) => match sess.find_or_create_app_profile(exe, exe) {
+            Ok(p) => p,
+            Err(rc) => {
+                return NvApiRtApplyReport {
+                    dry_run: false,
+                    target_scope: scope,
+                    last_rc: rc,
+                    note: format!("find_or_create_app_profile_rc={rc}"),
+                    ..Default::default()
+                };
+            }
+        },
         None => sess.base_profile(),
     };
     let mut ok_cnt = 0usize;
@@ -854,6 +1373,141 @@ fn scan_latest_ngx_component(root: &Path, sub: &str) -> (u64, f32, usize) {
         }
     }
     (best_ver, (best_bytes as f32) / (1024.0 * 1024.0), count)
+}
+
+/// Decodes a packed NGX version integer (e.g. `20318480 -> "310.9.16"`, `134672 -> "2.14.16"`).
+pub fn decode_ngx_packed_version(raw: u64) -> String {
+    if raw == 0 {
+        return "none".to_string();
+    }
+    let major = raw >> 16;
+    let minor = (raw >> 8) & 0xFF;
+    let patch = raw & 0xFF;
+    format!("{major}.{minor}.{patch}")
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct NgxComponentVer {
+    pub raw: u64,
+    pub version: String,
+    pub size_mb: f32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct NgxFullStackVersions {
+    pub dlss_sr: NgxComponentVer,
+    pub dlss_rr: NgxComponentVer,
+    pub dlss_fg: NgxComponentVer,
+    pub sl_dlss: NgxComponentVer,
+    pub sl_dlss_d: NgxComponentVer,
+    pub sl_dlss_g: NgxComponentVer,
+    pub sl_reflex: NgxComponentVer,
+    pub sl_pcl: NgxComponentVer,
+    pub vsr: NgxComponentVer,
+}
+
+/// Scans all NGX / Streamline override payloads and decodes human-readable semantic versions.
+pub fn probe_ngx_full_stack_versions() -> NgxFullStackVersions {
+    let root = Path::new(r"C:\ProgramData\NVIDIA\NGX\models");
+    if !root.exists() {
+        return NgxFullStackVersions::default();
+    }
+    let scan = |sub: &str| -> NgxComponentVer {
+        let (raw, mb, _) = scan_latest_ngx_component(root, sub);
+        NgxComponentVer { raw, version: decode_ngx_packed_version(raw), size_mb: mb }
+    };
+    NgxFullStackVersions {
+        dlss_sr: scan("dlss"),
+        dlss_rr: scan("dlssd"),
+        dlss_fg: scan("dlssg"),
+        sl_dlss: scan("sl_dlss_override_0"),
+        sl_dlss_d: scan("sl_dlss_d_override_0"),
+        sl_dlss_g: scan("sl_dlss_g_override_0"),
+        sl_reflex: scan("sl_reflex_override_0"),
+        sl_pcl: scan("sl_pcl_override_0"),
+        vsr: scan("vsr"),
+    }
+}
+
+/// Parses a `VS_FIXEDFILEINFO` signature (`0xFEEF04BD`) directly from raw bytes.
+pub fn parse_vs_fixed_file_info_bytes(data: &[u8]) -> Option<(u16, u16, u16, u16)> {
+    const SIG: [u8; 4] = [0xBD, 0x04, 0xEF, 0xFE];
+    if data.len() < 16 {
+        return None;
+    }
+    let pos = data.windows(4).position(|w| w == SIG)?;
+    if pos + 16 > data.len() {
+        return None;
+    }
+    let ms = u32::from_le_bytes([data[pos + 8], data[pos + 9], data[pos + 10], data[pos + 11]]);
+    let ls = u32::from_le_bytes([data[pos + 12], data[pos + 13], data[pos + 14], data[pos + 15]]);
+    Some(((ms >> 16) as u16, (ms & 0xFFFF) as u16, (ls >> 16) as u16, (ls & 0xFFFF) as u16))
+}
+
+pub fn format_pe_version(v: Option<(u16, u16, u16, u16)>) -> String {
+    match v {
+        Some((a, b, c, d)) => format!("{a}.{b}.{c}.{d}"),
+        None => "unknown".to_string(),
+    }
+}
+
+/// Reads the PE `VS_FIXEDFILEINFO` version resource via dynamic `version.dll` (read-only,
+/// anti-cheat safe, zero external crates).
+pub fn read_pe_file_version(path: &Path) -> Option<(u16, u16, u16, u16)> {
+    #[cfg(windows)]
+    {
+        type GetSizeW = unsafe extern "system" fn(*const u16, *mut u32) -> u32;
+        type GetInfoW = unsafe extern "system" fn(*const u16, u32, u32, *mut u8) -> i32;
+        type VerQueryW = unsafe extern "system" fn(*const u8, *const u16, *mut *const u8, *mut u32) -> i32;
+
+        let mut wide: Vec<u16> = path.to_string_lossy().encode_utf16().collect();
+        wide.push(0);
+        // SAFETY: Dynamically loads standard Win32 `version.dll` read-only version query APIs.
+        unsafe {
+            let h = nvapi_ffi::LoadLibraryA(c"version.dll".as_ptr().cast());
+            if h == 0 {
+                return None;
+            }
+            let p_sz = nvapi_ffi::GetProcAddress(h, c"GetFileVersionInfoSizeW".as_ptr().cast());
+            let p_in = nvapi_ffi::GetProcAddress(h, c"GetFileVersionInfoW".as_ptr().cast());
+            let p_vq = nvapi_ffi::GetProcAddress(h, c"VerQueryValueW".as_ptr().cast());
+            if p_sz.is_null() || p_in.is_null() || p_vq.is_null() {
+                return None;
+            }
+            // SAFETY: p_sz is a non-null GetProcAddress pointer for GetFileVersionInfoSizeW.
+            let f_sz: GetSizeW = std::mem::transmute_copy(&p_sz);
+            // SAFETY: p_in is a non-null GetProcAddress pointer for GetFileVersionInfoW.
+            let f_in: GetInfoW = std::mem::transmute_copy(&p_in);
+            // SAFETY: p_vq is a non-null GetProcAddress pointer for VerQueryValueW.
+            let f_vq: VerQueryW = std::mem::transmute_copy(&p_vq);
+            let mut handle = 0u32;
+            let sz = f_sz(wide.as_ptr(), &mut handle) as usize;
+            if sz == 0 || sz > 4 * 1024 * 1024 {
+                return None;
+            }
+            let mut buf = vec![0u8; sz];
+            if f_in(wide.as_ptr(), handle, sz as u32, buf.as_mut_ptr()) == 0 {
+                return None;
+            }
+            let root: [u16; 2] = [b'\\' as u16, 0];
+            let mut val_ptr: *const u8 = std::ptr::null();
+            let mut val_len = 0u32;
+            if f_vq(buf.as_ptr(), root.as_ptr(), &mut val_ptr, &mut val_len) == 0
+                || val_ptr.is_null()
+                || val_len < 16
+            {
+                return parse_vs_fixed_file_info_bytes(&buf);
+            }
+            // SAFETY: val_ptr is non-null and VerQueryValueW reported val_len >= 16 bytes inside buf.
+            let sl = std::slice::from_raw_parts(val_ptr, val_len as usize);
+            parse_vs_fixed_file_info_bytes(sl)
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        None
+    }
 }
 
 /// Scans `C:\ProgramData\NVIDIA\NGX\models\` for the newest DLSS-G, Streamline FG, and Reflex payloads.
@@ -994,7 +1648,18 @@ pub fn apply_nvapi_fg_ultra_profile(
         }
     };
     let profile = match target_exe {
-        Some(exe) => sess.find_app_profile(exe).unwrap_or_else(|| sess.base_profile()),
+        Some(exe) => match sess.find_or_create_app_profile(exe, exe) {
+            Ok(p) => p,
+            Err(rc) => {
+                return NvApiRtApplyReport {
+                    dry_run: false,
+                    target_scope: scope,
+                    last_rc: rc,
+                    note: format!("find_or_create_app_profile_rc={rc}"),
+                    ..Default::default()
+                };
+            }
+        },
         None => sess.base_profile(),
     };
     let mut ok_cnt = 0usize;
@@ -1097,6 +1762,58 @@ mod tests {
     }
 
     #[test]
+    fn nvdrs_profile_v1_abi_ngx_decoder_pe_version_and_unified_master_nip() {
+        assert_eq!(std::mem::size_of::<NvDrsProfileV1>(), 4116);
+        assert_eq!(NvDrsProfileV1::version_val(), 0x0001_1014);
+        assert_eq!(decode_ngx_packed_version(0), "none");
+        assert_eq!(decode_ngx_packed_version(20318480), "310.9.16");
+        assert_eq!(decode_ngx_packed_version(134672), "2.14.16");
+
+        // Synthetic VS_FIXEDFILEINFO bytes (version 3.10.2.1)
+        let mut fake = vec![0u8; 20];
+        fake[4..8].copy_from_slice(&[0xBD, 0x04, 0xEF, 0xFE]);
+        fake[12..16].copy_from_slice(&((3u32 << 16) | 10).to_le_bytes());
+        fake[16..20].copy_from_slice(&((2u32 << 16) | 1).to_le_bytes());
+        assert_eq!(parse_vs_fixed_file_info_bytes(&fake), Some((3, 10, 2, 1)));
+        assert_eq!(format_pe_version(Some((3, 10, 2, 1))), "3.10.2.1");
+
+        let spec = NvApiDlssFgProfileSpec {
+            target_exe: Some("b1-Win64-Shipping.exe".to_string()),
+            profile_name: "Black Myth Wukong".to_string(),
+            scale_pct: Some(58),
+            dlss_rr_enable: true,
+            dlss_fg_override_enable: true,
+            vrr_cap_fps: 0,
+            force_vsync_vrr: true,
+            per_game_max_perf_pstate: true,
+        };
+        let dry = apply_nvapi_dlss_fg_unified_profile(true, &spec);
+        assert!(dry.dry_run);
+        assert!(dry.target_scope.contains("fg_ovr=0"), "Wukong must respect Reflex-native FG: {}", dry.target_scope);
+        assert!(dry.note.contains("dels=2"), "must delete FORCE_DLAA + FRL_V3: {}", dry.note);
+        let nip = build_dlss_fg_master_nip_xml(&spec);
+        assert!(nip.contains(&DRS_NGX_DLSS_SR_MODE.to_string()));
+        assert!(nip.contains(&DRS_NGX_DLSS_SR_SCALING_RATIO.to_string()));
+        assert!(nip.contains(&DRS_SHADER_CACHE_SIZE.to_string()));
+        assert!(nip.contains(&DRS_POWER_MANAGEMENT_MODE.to_string()));
+        assert!(nip.contains("<string>b1-Win64-Shipping.exe</string>"));
+
+        #[cfg(windows)]
+        {
+            let k32_ver = read_pe_file_version(Path::new(r"C:\Windows\System32\kernel32.dll"));
+            assert!(k32_ver.is_some(), "expected readable kernel32.dll PE version");
+            let full = probe_ngx_full_stack_versions();
+            println!(
+                "NGX_FULL|sr={}({:.1}MB)|rr={}|fg={}|sl_fg={}|sl_rfx={}|sl_pcl={}|k32={}",
+                full.dlss_sr.version, full.dlss_sr.size_mb, full.dlss_rr.version,
+                full.dlss_fg.version, full.sl_dlss_g.version, full.sl_reflex.version,
+                full.sl_pcl.version, format_pe_version(k32_ver)
+            );
+            assert!(full.dlss_sr.raw > 0);
+        }
+    }
+
+    #[test]
     fn nvapi_live_audit_and_dry_run() {
         let audit = audit_nvapi_rt_drs_state();
         #[cfg(windows)]
@@ -1139,5 +1856,28 @@ mod tests {
             assert!(fg_audit.nvapi_loaded, "fg audit err: {}", fg_audit.err_msg);
             assert!(fg_audit.ngx_fg.latest_dlssg_version > 0);
         }
+    }
+
+    #[test]
+    fn wukong_rt_optimal_spec_and_app_audit_verify() {
+        let spec = build_wukong_rt_optimal_spec(60);
+        assert_eq!(spec.target_exe.as_deref(), Some("b1-Win64-Shipping.exe"));
+        assert_eq!(spec.scale_pct, Some(60));
+        assert!(spec.dlss_rr_enable);
+        assert_eq!(spec.vrr_cap_fps, 0);
+        assert!(spec.force_vsync_vrr);
+        assert!(spec.per_game_max_perf_pstate);
+
+        let (lod_steps, lod_f) = exact_dlss_lod_bias_steps(60);
+        assert_eq!(lod_steps, -6);
+        assert!((lod_f - (-0.750)).abs() < 1e-6);
+        assert_eq!(select_ada_optimal_dlss_preset(60, true).0, DRS_DLSS_PRESET_M);
+
+        let dry = apply_nvapi_dlss_fg_unified_profile(true, &spec);
+        assert!(dry.dry_run);
+        assert!(dry.target_scope.contains("fg_ovr=0"), "scope={}", dry.target_scope);
+        assert!(dry.note.contains("dels=2"), "note={}", dry.note);
+
+        let _app_audit = audit_nvapi_app_drs_profile("b1-Win64-Shipping.exe");
     }
 }

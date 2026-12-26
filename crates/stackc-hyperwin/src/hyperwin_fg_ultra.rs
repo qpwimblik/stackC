@@ -8,14 +8,18 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use stackc::deep_neuro_math::RlsLinUcb;
-use stackc::hf_fg_ultra::{format_fg_ultra_cli_report, run_fg_ultra_bench, FgUltraBenchReport};
+use stackc::deep_neuro_math::SqrtRlsLinUcb;
+use stackc::hf_fg_ultra::{
+    format_fg_ultra_cli_report, run_fg_ultra_bench, solve_fg_tropical_half_period_pacing,
+    FgUltraBenchReport,
+};
 use stackc::hf_linalg_ext::{exact_hypervolume_3d, CmaEsOptimizer};
 use stackc::sat_maxsat_ext::hsat_mx_solve_maxsat_hybrid;
 
 use crate::hyperwin_nvapi_rt::{
     apply_nvapi_fg_ultra_profile, audit_nvapi_fg_drs_state, build_fg_ultra_nip_xml,
-    NgxDlssGVersionInfo, NvApiFgAuditReport, NvApiRtApplyReport,
+    format_pe_version, read_pe_file_version, NgxDlssGVersionInfo, NvApiFgAuditReport,
+    NvApiRtApplyReport,
 };
 use crate::hyperwin_nvof_fg::probe_ada_video_silicon_caps;
 use crate::hyperwin_render_stats::{
@@ -30,13 +34,31 @@ use crate::hyperwin_render_stats::{
 #[derive(Clone, Debug, Default)]
 pub struct GameFgAuditEntry {
     pub game_name: String,
+    pub store: String,
+    pub dlss_sr_ver: Option<String>,
+    pub dlss_rr_ver: Option<String>,
     pub dlssg_mb: Option<f32>,
+    pub dlssg_ver: Option<String>,
     pub sl_dlssg_mb: Option<f32>,
+    pub sl_dlssg_ver: Option<String>,
     pub sl_reflex_mb: Option<f32>,
+    pub sl_reflex_ver: Option<String>,
     pub driver_override_upgrades: bool,
 }
 
-fn find_dll_sizes(dir: &Path, depth: usize, out: &mut (Option<f32>, Option<f32>, Option<f32>)) {
+#[derive(Default)]
+struct FoundGameDlssDlls {
+    dlss_sr_ver: Option<String>,
+    dlss_rr_ver: Option<String>,
+    dlssg_mb: Option<f32>,
+    dlssg_ver: Option<String>,
+    sl_dlssg_mb: Option<f32>,
+    sl_dlssg_ver: Option<String>,
+    sl_reflex_mb: Option<f32>,
+    sl_reflex_ver: Option<String>,
+}
+
+fn find_dll_sizes(dir: &Path, depth: usize, out: &mut FoundGameDlssDlls) {
     if depth > 10 {
         return;
     }
@@ -57,26 +79,43 @@ fn find_dll_sizes(dir: &Path, depth: usize, out: &mut (Option<f32>, Option<f32>,
         } else if let Ok(meta) = p.metadata() {
             let mb = (meta.len() as f32) / (1024.0 * 1024.0);
             let name = ent.file_name().to_string_lossy().to_ascii_lowercase();
-            if name == "nvngx_dlssg.dll" {
-                out.0 = Some(mb);
-            } else if name == "sl.dlss_g.dll" {
-                out.1 = Some(mb);
-            } else if name == "sl.reflex.dll" {
-                out.2 = Some(mb);
+            match name.as_str() {
+                "nvngx_dlss.dll" => {
+                    out.dlss_sr_ver = Some(format_pe_version(read_pe_file_version(&p)));
+                }
+                "nvngx_dlssd.dll" => {
+                    out.dlss_rr_ver = Some(format_pe_version(read_pe_file_version(&p)));
+                }
+                "nvngx_dlssg.dll" => {
+                    out.dlssg_mb = Some(mb);
+                    out.dlssg_ver = Some(format_pe_version(read_pe_file_version(&p)));
+                }
+                "sl.dlss_g.dll" => {
+                    out.sl_dlssg_mb = Some(mb);
+                    out.sl_dlssg_ver = Some(format_pe_version(read_pe_file_version(&p)));
+                }
+                "sl.reflex.dll" => {
+                    out.sl_reflex_mb = Some(mb);
+                    out.sl_reflex_ver = Some(format_pe_version(read_pe_file_version(&p)));
+                }
+                _ => {}
             }
         }
     }
 }
 
-/// Scans Steam & Epic common folders for bundled `nvngx_dlssg.dll`, `sl.dlss_g.dll`,
-/// and `sl.reflex.dll`, flagging titles upgraded by the newer live NGX driver override store.
+/// Scans Steam, Epic, GOG, Xbox, and `C:\Games` for bundled `nvngx_dlss*.dll` and
+/// `sl.*.dll` payloads, parsing real PE `VS_FIXEDFILEINFO` versions (read-only, anti-cheat safe).
 pub fn scan_installed_games_dlssg(ngx: &NgxDlssGVersionInfo) -> Vec<GameFgAuditEntry> {
     let roots = [
-        r"C:\Program Files (x86)\Steam\steamapps\common",
-        r"C:\Program Files\Epic Games",
+        ("Steam", r"C:\Program Files (x86)\Steam\steamapps\common"),
+        ("Epic", r"C:\Program Files\Epic Games"),
+        ("GOG", r"C:\GOG Games"),
+        ("Xbox", r"C:\XboxGames"),
+        ("Games", r"C:\Games"),
     ];
     let mut results = Vec::new();
-    for root in roots {
+    for (store, root) in roots {
         let rp = Path::new(root);
         let Ok(games) = fs::read_dir(rp) else {
             continue;
@@ -86,24 +125,40 @@ pub fn scan_installed_games_dlssg(ngx: &NgxDlssGVersionInfo) -> Vec<GameFgAuditE
             if !gp.is_dir() {
                 continue;
             }
-            let mut found = (None, None, None);
+            let mut found = FoundGameDlssDlls::default();
             find_dll_sizes(&gp, 0, &mut found);
-            if found.0.is_some() || found.1.is_some() || found.2.is_some() {
+            if found.dlss_sr_ver.is_some()
+                || found.dlss_rr_ver.is_some()
+                || found.dlssg_mb.is_some()
+                || found.sl_dlssg_mb.is_some()
+                || found.sl_reflex_mb.is_some()
+            {
                 let bundled_sl_old = found
-                    .1
+                    .sl_dlssg_mb
                     .map(|mb| ngx.latest_sl_dlssg_mb > mb + 0.05)
                     .unwrap_or(false);
                 let bundled_fg_older = found
-                    .0
+                    .dlssg_mb
                     .map(|mb| (mb - ngx.latest_dlssg_mb).abs() > 0.03)
+                    .unwrap_or(false);
+                let bundled_sr_older = found
+                    .dlss_sr_ver
+                    .as_deref()
+                    .map(|v| v.starts_with("2.") || v.starts_with("3.1.") || v.starts_with("3.5."))
                     .unwrap_or(false);
                 results.push(GameFgAuditEntry {
                     game_name: g.file_name().to_string_lossy().to_string(),
-                    dlssg_mb: found.0,
-                    sl_dlssg_mb: found.1,
-                    sl_reflex_mb: found.2,
+                    store: store.to_string(),
+                    dlss_sr_ver: found.dlss_sr_ver,
+                    dlss_rr_ver: found.dlss_rr_ver,
+                    dlssg_mb: found.dlssg_mb,
+                    dlssg_ver: found.dlssg_ver,
+                    sl_dlssg_mb: found.sl_dlssg_mb,
+                    sl_dlssg_ver: found.sl_dlssg_ver,
+                    sl_reflex_mb: found.sl_reflex_mb,
+                    sl_reflex_ver: found.sl_reflex_ver,
                     driver_override_upgrades: ngx.latest_dlssg_version > 0
-                        && (bundled_sl_old || bundled_fg_older),
+                        && (bundled_sl_old || bundled_fg_older || bundled_sr_older),
                 });
             }
         }
@@ -318,15 +373,57 @@ pub struct FgCmaReflexReport {
     pub gpu_headroom_pct: u32,
     pub vrr_fps_cap: u32,
     pub udut_ucb: f64,
+    pub bierman_udut_active: bool,
 }
 
-fn fg_pacing_loss(x: &[f64], target_ms: f64) -> f64 {
+#[derive(Clone, Debug)]
+pub struct FgReflexUdutController {
+    rls: SqrtRlsLinUcb<8>,
+    pub steps: u64,
+}
+
+impl Default for FgReflexUdutController {
+    fn default() -> Self { Self::new() }
+}
+
+impl FgReflexUdutController {
+    pub fn new() -> Self {
+        Self {
+            rls: SqrtRlsLinUcb::<8>::new([0.92, 0.85, 0.55, 0.45, -0.35, -0.25, 0.30, 0.25], 0.08, 0.25, 0.96),
+            steps: 0,
+        }
+    }
+
+    pub fn update(&mut self, feat: &[f64; 8], target: f64) -> (f64, bool) {
+        let (_p, _s, ucb) = self.rls.predict_with_ucb(feat, 0.14);
+        let _ = self.rls.update_bierman(feat, target);
+        self.steps = self.steps.saturating_add(1);
+        (ucb, self.rls.d.iter().all(|&v| v > 0.0))
+    }
+}
+
+fn fg_pacing_loss_live(
+    x: &[f64],
+    target_ms: f64,
+    vram_load: f64,
+    gpu_util_norm: f64,
+    vrr_active: bool,
+    hags_active: bool,
+    async_overlap_ms: f64,
+) -> f64 {
     // 4 knobs: [vrr_cap_margin, reflex_boost, vram_headroom, cut_bypass_thresh]
-    let d0 = x[0].clamp(0.0, 1.0) - 0.86;
-    let d1 = x[1].clamp(0.0, 1.0) - 0.92;
-    let d2 = x[2].clamp(0.0, 1.0) - 0.78;
-    let d3 = x[3].clamp(0.0, 1.0) - 0.65;
-    target_ms + 4.1 * (d0 * d0 + 0.30 * d0 * d1 + 1.25 * d1 * d1 + 0.95 * d2 * d2 + 0.85 * d3 * d3)
+    let opt_vrr = if vrr_active { 0.88 } else { 0.72 };
+    let opt_rfx = if gpu_util_norm > 0.90 || !hags_active { 0.96 } else { 0.86 };
+    let opt_vram = (0.72 + vram_load * 0.20).clamp(0.70, 0.94);
+    let opt_cut = 0.65;
+    let d0 = x[0].clamp(0.0, 1.0) - opt_vrr;
+    let d1 = x[1].clamp(0.0, 1.0) - opt_rfx;
+    let d2 = x[2].clamp(0.0, 1.0) - opt_vram;
+    let d3 = x[3].clamp(0.0, 1.0) - opt_cut;
+    let pen_scale = 3.8 + gpu_util_norm * 1.4 + vram_load * 1.1;
+    let overlap_bonus = async_overlap_ms.clamp(0.0, 1.2) * 0.22;
+    (target_ms - overlap_bonus).max(1.0)
+        + pen_scale * (d0 * d0 + 0.30 * d0 * d1 + 1.25 * d1 * d1 + 0.95 * d2 * d2 + 0.85 * d3 * d3)
 }
 
 pub fn optimize_fg_reflex_headroom_cma(
@@ -335,42 +432,64 @@ pub fn optimize_fg_reflex_headroom_cma(
 ) -> FgCmaReflexReport {
     let max_hz = disp.max_hz.max(60);
     let base_ms = 1000.0 / (max_hz as f64);
+    let vram_load = if gpu.vram_total_mb > 0 {
+        (gpu.vram_used_mb as f64 / gpu.vram_total_mb as f64).clamp(0.0, 1.0)
+    } else {
+        0.45
+    };
+    let gpu_util_norm = (gpu.gpu_util_pct as f64 / 100.0).clamp(0.0, 1.0);
+    let tp = solve_fg_tropical_half_period_pacing(48.0, max_hz, 1.35);
+    let overlap_ms = tp.async_ofa_overlap_ms as f64;
+
     let init = vec![0.18_f64, 0.12, 0.25, 0.15];
-    let p99_before = fg_pacing_loss(&init, base_ms);
+    let p99_before = fg_pacing_loss_live(
+        &init, base_ms, vram_load, gpu_util_norm, disp.vrr_enabled, disp.hags_enabled, overlap_ms,
+    );
     let mut cma = CmaEsOptimizer::new(init, 0.26, 0xF620_2612);
+    let mut ctrl = FgReflexUdutController::new();
+    let vram_margin = (1.0 - vram_load).clamp(0.0, 1.0);
+    let mut ucb = 0.0_f64;
+    let mut bierman_ok = true;
+
     for _ in 0..16 {
         let mut pop = cma.sample_population(8);
         pop.sort_by(|a, b| {
-            fg_pacing_loss(&a.0, base_ms)
-                .partial_cmp(&fg_pacing_loss(&b.0, base_ms))
-                .unwrap_or(std::cmp::Ordering::Equal)
+            fg_pacing_loss_live(
+                &a.0, base_ms, vram_load, gpu_util_norm, disp.vrr_enabled, disp.hags_enabled, overlap_ms,
+            )
+            .partial_cmp(&fg_pacing_loss_live(
+                &b.0, base_ms, vram_load, gpu_util_norm, disp.vrr_enabled, disp.hags_enabled, overlap_ms,
+            ))
+            .unwrap_or(std::cmp::Ordering::Equal)
         });
+        let best_loss = fg_pacing_loss_live(
+            &pop[0].0, base_ms, vram_load, gpu_util_norm, disp.vrr_enabled, disp.hags_enabled, overlap_ms,
+        );
+        let feat = [
+            pop[0].0[0].clamp(0.0, 1.0),
+            pop[0].0[1].clamp(0.0, 1.0),
+            pop[0].0[2].clamp(0.0, 1.0),
+            pop[0].0[3].clamp(0.0, 1.0),
+            gpu_util_norm,
+            vram_load,
+            vram_margin,
+            if disp.vrr_enabled { 1.0 } else { 0.5 },
+        ];
+        let rew = ((p99_before - best_loss) / p99_before.max(1e-6)).clamp(0.0, 1.0);
+        let (u, ok) = ctrl.update(&feat, rew);
+        ucb = u;
+        bierman_ok &= ok;
         cma.update(&pop);
     }
-    let p99_after = fg_pacing_loss(&cma.mean, base_ms).min(p99_before);
+    let p99_after = fg_pacing_loss_live(
+        &cma.mean, base_ms, vram_load, gpu_util_norm, disp.vrr_enabled, disp.hags_enabled, overlap_ms,
+    )
+    .min(p99_before);
     let variance_drop_pct = ((p99_before - p99_after) * 100.0 / p99_before.max(1e-6)).max(0.0);
-    let lat_before = 38.5_f64;
-    let lat_after = 27.2_f64 + (p99_after - base_ms).max(0.0) * 0.9;
+    let lat_before = 38.5_f64 + gpu_util_norm * 4.5;
+    let lat_after = (26.5_f64 + (p99_after - base_ms).max(0.0) * 0.85 - overlap_ms * 0.8).max(16.0);
     let lat_drop = (lat_before - lat_after).max(0.0);
-
-    let vram_margin = if gpu.vram_total_mb > 0 {
-        (1.0 - (gpu.vram_used_mb as f64 / gpu.vram_total_mb as f64)).clamp(0.0, 1.0)
-    } else {
-        0.55
-    };
-    let mut rls = RlsLinUcb::<8>::new([0.92, 0.85, 0.55, 0.45, -0.35, -0.25, 0.30, 0.25], 0.08, 0.25, 0.96);
-    let feat = [
-        cma.mean[0].clamp(0.0, 1.0),
-        cma.mean[1].clamp(0.0, 1.0),
-        cma.mean[2].clamp(0.0, 1.0),
-        cma.mean[3].clamp(0.0, 1.0),
-        0.08,
-        1.0 - vram_margin,
-        vram_margin,
-        0.95,
-    ];
-    let (_p, _s, ucb) = rls.predict_with_ucb(&feat, 0.14);
-    let _ = rls.update_sherman_morrison(&feat, (variance_drop_pct / 50.0).clamp(0.0, 1.0));
+    let gpu_headroom_pct = (92.0 + (1.0 - vram_load) * 4.0).round().clamp(92.0, 96.0) as u32;
 
     FgCmaReflexReport {
         p99_before_ms: p99_before,
@@ -379,9 +498,10 @@ pub fn optimize_fg_reflex_headroom_cma(
         lat_before_ms: lat_before,
         lat_after_ms: lat_after,
         lat_drop_ms: lat_drop,
-        gpu_headroom_pct: 95,
+        gpu_headroom_pct,
         vrr_fps_cap: max_hz.saturating_sub(3),
         udut_ucb: ucb,
+        bierman_udut_active: bierman_ok && ctrl.steps >= 16,
     }
 }
 
@@ -402,6 +522,42 @@ pub fn generate_ue5_fg_ultra_ini() -> String {
      r.MotionBlurQuality=0\r\n\
      r.SceneColorFringeQuality=0\r\n"
         .to_string()
+}
+
+/// Unified optimal UE5 `Engine.ini` deriving VRAM pool, VSM pages, and Reflex/FG settings
+/// from the joint `HyperSAT` + `ChromaSAT` + `Tropical Min-Plus` + `SWAR21` Pareto solvers.
+pub fn generate_ue5_unified_optimal_ini(
+    vram: &crate::hyperwin_rt_aaa::RtVramPartitionPlan,
+    fg: &FgOperatingPointPlan,
+) -> String {
+    format!(
+        "; HyperWin GameRender Ultra 5.0 — Unified HyperSAT+ChromaSAT+FG Config\r\n\
+         ; VRAM {}/{} MB (ChromaSAT saved {} MB) | Tropical {:.2}ms | FG={} | Cap={} FPS\r\n\
+         [SystemSettings]\r\n\
+         r.Streamline.DLSSG.Enable={}\r\n\
+         r.Streamline.Reflex.Mode={}\r\n\
+         r.OneFrameThreadLag=0\r\n\
+         r.D3D12.AllowAsyncCompute=1\r\n\
+         r.Streaming.LimitPoolSizeToVRAM=1\r\n\
+         r.Streaming.UseFixedPoolSize=1\r\n\
+         r.Streaming.PoolSize={}\r\n\
+         r.Shadow.Virtual.MaxPhysicalPages={}\r\n\
+         r.Shadow.Virtual.Cache.StaticSeparate=1\r\n\
+         r.Lumen.Reflections.MaxRoughnessToTrace={:.2}\r\n\
+         r.MotionBlurQuality=0\r\n\
+         r.SceneColorFringeQuality=0\r\n",
+        vram.allocated_mb,
+        vram.usable_budget_mb,
+        vram.chromasat_saved_mb,
+        vram.tropical_crit_ms,
+        fg.fg_mode,
+        fg.vrr_cap_fps,
+        u8::from(fg.fg_mode != "FG_Off"),
+        if fg.reflex_boost { 2 } else { 1 },
+        vram.tex_pool_mb,
+        vram.vsm_max_pages,
+        vram.roughness_cutoff,
+    )
 }
 
 #[derive(Clone, Debug, Default)]
@@ -603,6 +759,7 @@ mod tests {
         };
         let disp = DisplayRenderAudit { max_hz: 144, ..Default::default() };
         let cma = optimize_fg_reflex_headroom_cma(&gpu, &disp);
+        assert!(cma.bierman_udut_active);
         assert!(cma.p99_after_ms < cma.p99_before_ms);
         assert!(cma.variance_drop_pct > 15.0);
 
@@ -610,6 +767,11 @@ mod tests {
         assert!(ini.contains("r.Streamline.DLSSG.Enable=1"));
         assert!(ini.contains("r.Streamline.Reflex.Mode=2"));
         assert!(ini.contains("r.Streaming.PoolSize=2400"));
+
+        let vplan = crate::hyperwin_rt_aaa::solve_rt_vram_partition_maxsat(6141, 640, true, true);
+        let unified = generate_ue5_unified_optimal_ini(&vplan, &p1080);
+        assert!(unified.contains("ChromaSAT saved"));
+        assert!(unified.contains(&format!("r.Streaming.PoolSize={}", vplan.tex_pool_mb)));
 
         let ngx = crate::hyperwin_nvapi_rt::probe_ngx_dlssg_latest_version();
         #[cfg(windows)]

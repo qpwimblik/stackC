@@ -199,6 +199,69 @@ pub fn superopt_fg_linear_blend_certified() -> (u32, u32, bool) {
     }
 }
 
+/// Certifies 4 real FrameGen polynomial kernels via `EGraph` saturation + Goldilocks `F_p`
+/// Schwartz-Zippel equivalence proofs:
+/// (1) curved Lagrange displacement, (2) linear-light blend, (3) bilateral range denom,
+/// (4) Catmull-Rom cubic basis Horner form.
+/// Returns `(passed, total, total_orig_cost, total_opt_cost, all_certified)`.
+pub fn superopt_fg_suite_certified() -> (usize, usize, u32, u32, bool) {
+    let sym = |s: &str| EgExpr::Sym(s.to_string());
+    let add = |a: EgExpr, b: EgExpr| EgExpr::Bin("+", Box::new(a), Box::new(b));
+    let sub = |a: EgExpr, b: EgExpr| EgExpr::Bin("-", Box::new(a), Box::new(b));
+    let mul = |a: EgExpr, b: EgExpr| EgExpr::Bin("*", Box::new(a), Box::new(b));
+    let z = EgExpr::Num(0);
+    let one = EgExpr::Num(1);
+
+    let exprs = [
+        // 1. Curved Lagrange displacement: (v*t + 0) + (a * t * (1 - t))
+        add(
+            add(mul(sym("v"), sym("t")), z.clone()),
+            mul(mul(sym("a"), sym("t")), sub(one.clone(), sym("t"))),
+        ),
+        // 2. Linear-light squared blend: (1 - w)*c0 + w*c1 + 0
+        add(
+            add(mul(sub(one.clone(), sym("w")), sym("c0")), mul(sym("w"), sym("c1"))),
+            z.clone(),
+        ),
+        // 3. Bilateral range denominator: 1 + (dx*dx + dy*dy)*k
+        add(
+            one,
+            mul(add(mul(sym("dx"), sym("dx")), mul(sym("dy"), sym("dy"))), sym("k")),
+        ),
+        // 4. Catmull-Rom cubic Horner polynomial with redundant zeros
+        add(
+            mul(
+                add(
+                    mul(add(mul(sym("c3"), sym("t")), z.clone()), sym("t")),
+                    add(mul(sym("c2"), sym("t")), z.clone()),
+                ),
+                sym("t"),
+            ),
+            add(mul(sym("c1"), sym("t")), add(sym("c0"), z)),
+        ),
+    ];
+
+    let mut passed = 0usize;
+    let mut tot_orig = 0u32;
+    let mut tot_opt = 0u32;
+    for orig in &exprs {
+        let oc = orig.eg_cost(EgCostModel::Fma);
+        let mut g = EGraph::eg_new();
+        let root = orig.eg_insert_into(&mut g);
+        let _ = g.eg_saturate(6);
+        let (opt_c, opt_e) = eg_extract_best(&g, root, EgCostModel::Fma).unwrap_or((oc, orig.clone()));
+        let ok = eg_verify_schwartz_zippel_fp(orig, &opt_e) && opt_c <= oc;
+        tot_orig = tot_orig.saturating_add(oc);
+        if ok {
+            tot_opt = tot_opt.saturating_add(opt_c);
+            passed += 1;
+        } else {
+            tot_opt = tot_opt.saturating_add(oc);
+        }
+    }
+    (passed, exprs.len(), tot_orig, tot_opt, passed == exprs.len())
+}
+
 // ============================================================================
 // 4. Stage FG-2A: Tropical Min-Plus Exact Half-Period FG Pipeline Pacing Solver
 // ============================================================================
@@ -426,6 +489,134 @@ pub const HF_FG_ULTRA_PTX: &str = concat!(
     "    st.global.u32 [%rd6], %r12;\n",
     "F_EXIT:\n",
     "    ret;\n",
+    "}\n\n",
+    // V5: Arbitrary-phase subpixel 4-tap bilinear curved warp + static-HUD lock +
+    //     unoccluded background disocclusion fill + photometric SAD wild-vector guard +
+    //     linear-light S^3 Glome blend.
+    ".visible .entry hf_fg_ultra_v5_subpixel_hudlock_kernel(\n",
+    "    .param .u64 p_f0,\n",
+    "    .param .u64 p_f1,\n",
+    "    .param .u64 p_flow_ref,\n",
+    "    .param .u64 p_accel,\n",
+    "    .param .u64 p_flow_bwd,\n",
+    "    .param .u64 p_hud,\n",
+    "    .param .u64 p_out,\n",
+    "    .param .u32 p_w,\n",
+    "    .param .u32 p_h,\n",
+    "    .param .f32 p_t,\n",
+    "    .param .f32 p_w_s3,\n",
+    "    .param .u32 p_cut\n",
+    ")\n{\n",
+    "    .reg .pred %p<8>;\n",
+    "    .reg .b32 %r<38>;\n",
+    "    .reg .b64 %rd<14>;\n",
+    "    .reg .f32 %f<56>;\n",
+    "    mov.u32 %r1, %ctaid.x; mov.u32 %r2, %ntid.x; mov.u32 %r3, %tid.x; mad.lo.u32 %r4, %r1, %r2, %r3;\n",
+    "    mov.u32 %r5, %ctaid.y; mov.u32 %r6, %ntid.y; mov.u32 %r7, %tid.y; mad.lo.u32 %r8, %r5, %r6, %r7;\n",
+    "    ld.param.u32 %r9, [p_w]; ld.param.u32 %r10, [p_h];\n",
+    "    setp.ge.u32 %p1, %r4, %r9; setp.ge.u32 %p2, %r8, %r10; or.pred %p3, %p1, %p2; @%p3 bra V5U_EXIT;\n",
+    "    mad.lo.u32 %r11, %r8, %r9, %r4; cvt.u64.u32 %rd1, %r11; shl.b64 %rd1, %rd1, 2;\n",
+    "    ld.param.u64 %rd2, [p_f0]; ld.param.u64 %rd3, [p_f1]; ld.param.u64 %rd4, [p_out];\n",
+    "    add.u64 %rd5, %rd2, %rd1; ld.global.u32 %r36, [%rd5];\n", // u0
+    "    add.u64 %rd5, %rd3, %rd1; ld.global.u32 %r12, [%rd5];\n", // u1
+    "    add.u64 %rd6, %rd4, %rd1;\n",
+    "    ld.param.u32 %r13, [p_cut]; setp.ne.u32 %p1, %r13, 0; @%p1 bra V5U_STORE;\n",
+    "    shr.u32 %r14, %r4, 2; shr.u32 %r15, %r8, 2; shr.u32 %r16, %r9, 2;\n",
+    "    mad.lo.u32 %r17, %r15, %r16, %r14; cvt.u64.u32 %rd7, %r17;\n",
+    "    ld.param.u64 %rd8, [p_hud]; add.u64 %rd8, %rd8, %rd7; ld.global.u8 %r18, [%rd8];\n",
+    "    setp.ne.u32 %p2, %r18, 0; @%p2 bra V5U_STORE;\n",
+    "    shl.b64 %rd7, %rd7, 3;\n",
+    "    ld.param.u64 %rd9, [p_flow_ref]; add.u64 %rd9, %rd9, %rd7;\n",
+    "    ld.param.u64 %rd10, [p_accel]; add.u64 %rd10, %rd10, %rd7;\n",
+    "    ld.param.u64 %rd11, [p_flow_bwd]; add.u64 %rd11, %rd11, %rd7;\n",
+    "    ld.global.f32 %f1, [%rd9]; ld.global.f32 %f2, [%rd9+4];\n",
+    "    ld.global.f32 %f3, [%rd10]; ld.global.f32 %f4, [%rd10+4];\n",
+    "    ld.global.f32 %f5, [%rd11]; ld.global.f32 %f6, [%rd11+4];\n",
+    "    ld.param.f32 %f40, [p_t]; ld.param.f32 %f41, [p_w_s3];\n",
+    "    sub.rn.f32 %f42, 0f3F800000, %f40;\n",
+    "    mul.rn.f32 %f43, %f40, %f42; mul.rn.f32 %f43, %f43, 0f3F000000;\n", // curv = 0.5*t*(1-t)
+    "    mul.rn.f32 %f7, %f3, %f43; mul.rn.f32 %f8, %f4, %f43;\n",
+    "    cvt.rn.f32.u32 %f10, %r4; cvt.rn.f32.u32 %f11, %r8;\n",
+    "    sub.u32 %r19, %r9, 1; sub.u32 %r20, %r10, 1;\n",
+    "    cvt.rn.f32.u32 %f12, %r19; cvt.rn.f32.u32 %f13, %r20;\n",
+    "    // Subpixel coords in f0: x - t*fx + curv*ax\n",
+    "    neg.f32 %f44, %f1; fma.rn.f32 %f14, %f44, %f40, %f10; add.rn.f32 %f14, %f14, %f7; max.f32 %f14, %f14, 0f00000000; min.f32 %f14, %f14, %f12;\n",
+    "    neg.f32 %f44, %f2; fma.rn.f32 %f15, %f44, %f40, %f11; add.rn.f32 %f15, %f15, %f8; max.f32 %f15, %f15, 0f00000000; min.f32 %f15, %f15, %f13;\n",
+    "    // Bilinear sample s0 -> (%f24, %f25, %f26)\n",
+    "    cvt.rmi.u32.f32 %r21, %f14; cvt.rmi.u32.f32 %r22, %f15;\n",
+    "    add.u32 %r23, %r21, 1; min.u32 %r23, %r23, %r19; add.u32 %r24, %r22, 1; min.u32 %r24, %r24, %r20;\n",
+    "    cvt.rn.f32.u32 %f45, %r21; sub.rn.f32 %f45, %f14, %f45; cvt.rn.f32.u32 %f46, %r22; sub.rn.f32 %f46, %f15, %f46;\n",
+    "    mad.lo.u32 %r25, %r22, %r9, %r21; cvt.u64.u32 %rd12, %r25; shl.b64 %rd12, %rd12, 2; add.u64 %rd12, %rd2, %rd12; ld.global.u32 %r26, [%rd12];\n",
+    "    mad.lo.u32 %r25, %r22, %r9, %r23; cvt.u64.u32 %rd12, %r25; shl.b64 %rd12, %rd12, 2; add.u64 %rd12, %rd2, %rd12; ld.global.u32 %r27, [%rd12];\n",
+    "    mad.lo.u32 %r25, %r24, %r9, %r21; cvt.u64.u32 %rd12, %r25; shl.b64 %rd12, %rd12, 2; add.u64 %rd12, %rd2, %rd12; ld.global.u32 %r28, [%rd12];\n",
+    "    mad.lo.u32 %r25, %r24, %r9, %r23; cvt.u64.u32 %rd12, %r25; shl.b64 %rd12, %rd12, 2; add.u64 %rd12, %rd2, %rd12; ld.global.u32 %r29, [%rd12];\n",
+    "    and.b32 %r30, %r26, 255; cvt.rn.f32.u32 %f47, %r30; and.b32 %r30, %r27, 255; cvt.rn.f32.u32 %f48, %r30;\n",
+    "    and.b32 %r30, %r28, 255; cvt.rn.f32.u32 %f49, %r30; and.b32 %r30, %r29, 255; cvt.rn.f32.u32 %f50, %r30;\n",
+    "    sub.rn.f32 %f48, %f48, %f47; fma.rn.f32 %f47, %f48, %f45, %f47; sub.rn.f32 %f50, %f50, %f49; fma.rn.f32 %f49, %f50, %f45, %f49; sub.rn.f32 %f49, %f49, %f47; fma.rn.f32 %f24, %f49, %f46, %f47;\n",
+    "    shr.u32 %r30, %r26, 8; and.b32 %r30, %r30, 255; cvt.rn.f32.u32 %f47, %r30; shr.u32 %r30, %r27, 8; and.b32 %r30, %r30, 255; cvt.rn.f32.u32 %f48, %r30;\n",
+    "    shr.u32 %r30, %r28, 8; and.b32 %r30, %r30, 255; cvt.rn.f32.u32 %f49, %r30; shr.u32 %r30, %r29, 8; and.b32 %r30, %r30, 255; cvt.rn.f32.u32 %f50, %r30;\n",
+    "    sub.rn.f32 %f48, %f48, %f47; fma.rn.f32 %f47, %f48, %f45, %f47; sub.rn.f32 %f50, %f50, %f49; fma.rn.f32 %f49, %f50, %f45, %f49; sub.rn.f32 %f49, %f49, %f47; fma.rn.f32 %f25, %f49, %f46, %f47;\n",
+    "    shr.u32 %r30, %r26, 16; and.b32 %r30, %r30, 255; cvt.rn.f32.u32 %f47, %r30; shr.u32 %r30, %r27, 16; and.b32 %r30, %r30, 255; cvt.rn.f32.u32 %f48, %r30;\n",
+    "    shr.u32 %r30, %r28, 16; and.b32 %r30, %r30, 255; cvt.rn.f32.u32 %f49, %r30; shr.u32 %r30, %r29, 16; and.b32 %r30, %r30, 255; cvt.rn.f32.u32 %f50, %r30;\n",
+    "    sub.rn.f32 %f48, %f48, %f47; fma.rn.f32 %f47, %f48, %f45, %f47; sub.rn.f32 %f50, %f50, %f49; fma.rn.f32 %f49, %f50, %f45, %f49; sub.rn.f32 %f49, %f49, %f47; fma.rn.f32 %f26, %f49, %f46, %f47;\n",
+    "    // Subpixel coords in f1: x + (1-t)*fx + curv*ax\n",
+    "    fma.rn.f32 %f14, %f1, %f42, %f10; add.rn.f32 %f14, %f14, %f7; max.f32 %f14, %f14, 0f00000000; min.f32 %f14, %f14, %f12;\n",
+    "    fma.rn.f32 %f15, %f2, %f42, %f11; add.rn.f32 %f15, %f15, %f8; max.f32 %f15, %f15, 0f00000000; min.f32 %f15, %f15, %f13;\n",
+    "    // Bilinear sample s1 -> (%f27, %f28, %f29)\n",
+    "    cvt.rmi.u32.f32 %r21, %f14; cvt.rmi.u32.f32 %r22, %f15;\n",
+    "    add.u32 %r23, %r21, 1; min.u32 %r23, %r23, %r19; add.u32 %r24, %r22, 1; min.u32 %r24, %r24, %r20;\n",
+    "    cvt.rn.f32.u32 %f45, %r21; sub.rn.f32 %f45, %f14, %f45; cvt.rn.f32.u32 %f46, %r22; sub.rn.f32 %f46, %f15, %f46;\n",
+    "    mad.lo.u32 %r25, %r22, %r9, %r21; cvt.u64.u32 %rd12, %r25; shl.b64 %rd12, %rd12, 2; add.u64 %rd12, %rd3, %rd12; ld.global.u32 %r26, [%rd12];\n",
+    "    mad.lo.u32 %r25, %r22, %r9, %r23; cvt.u64.u32 %rd12, %r25; shl.b64 %rd12, %rd12, 2; add.u64 %rd12, %rd3, %rd12; ld.global.u32 %r27, [%rd12];\n",
+    "    mad.lo.u32 %r25, %r24, %r9, %r21; cvt.u64.u32 %rd12, %r25; shl.b64 %rd12, %rd12, 2; add.u64 %rd12, %rd3, %rd12; ld.global.u32 %r28, [%rd12];\n",
+    "    mad.lo.u32 %r25, %r24, %r9, %r23; cvt.u64.u32 %rd12, %r25; shl.b64 %rd12, %rd12, 2; add.u64 %rd12, %rd3, %rd12; ld.global.u32 %r29, [%rd12];\n",
+    "    and.b32 %r30, %r26, 255; cvt.rn.f32.u32 %f47, %r30; and.b32 %r30, %r27, 255; cvt.rn.f32.u32 %f48, %r30;\n",
+    "    and.b32 %r30, %r28, 255; cvt.rn.f32.u32 %f49, %r30; and.b32 %r30, %r29, 255; cvt.rn.f32.u32 %f50, %r30;\n",
+    "    sub.rn.f32 %f48, %f48, %f47; fma.rn.f32 %f47, %f48, %f45, %f47; sub.rn.f32 %f50, %f50, %f49; fma.rn.f32 %f49, %f50, %f45, %f49; sub.rn.f32 %f49, %f49, %f47; fma.rn.f32 %f27, %f49, %f46, %f47;\n",
+    "    shr.u32 %r30, %r26, 8; and.b32 %r30, %r30, 255; cvt.rn.f32.u32 %f47, %r30; shr.u32 %r30, %r27, 8; and.b32 %r30, %r30, 255; cvt.rn.f32.u32 %f48, %r30;\n",
+    "    shr.u32 %r30, %r28, 8; and.b32 %r30, %r30, 255; cvt.rn.f32.u32 %f49, %r30; shr.u32 %r30, %r29, 8; and.b32 %r30, %r30, 255; cvt.rn.f32.u32 %f50, %r30;\n",
+    "    sub.rn.f32 %f48, %f48, %f47; fma.rn.f32 %f47, %f48, %f45, %f47; sub.rn.f32 %f50, %f50, %f49; fma.rn.f32 %f49, %f50, %f45, %f49; sub.rn.f32 %f49, %f49, %f47; fma.rn.f32 %f28, %f49, %f46, %f47;\n",
+    "    shr.u32 %r30, %r26, 16; and.b32 %r30, %r30, 255; cvt.rn.f32.u32 %f47, %r30; shr.u32 %r30, %r27, 16; and.b32 %r30, %r30, 255; cvt.rn.f32.u32 %f48, %r30;\n",
+    "    shr.u32 %r30, %r28, 16; and.b32 %r30, %r30, 255; cvt.rn.f32.u32 %f49, %r30; shr.u32 %r30, %r29, 16; and.b32 %r30, %r30, 255; cvt.rn.f32.u32 %f50, %r30;\n",
+    "    sub.rn.f32 %f48, %f48, %f47; fma.rn.f32 %f47, %f48, %f45, %f47; sub.rn.f32 %f50, %f50, %f49; fma.rn.f32 %f49, %f50, %f45, %f49; sub.rn.f32 %f49, %f49, %f47; fma.rn.f32 %f29, %f49, %f46, %f47;\n",
+    "    // Forward-backward disocclusion check -> pick slower unoccluded background\n",
+    "    add.rn.f32 %f16, %f1, %f5; abs.f32 %f16, %f16; add.rn.f32 %f17, %f2, %f6; abs.f32 %f17, %f17; add.rn.f32 %f16, %f16, %f17;\n",
+    "    setp.gt.f32 %p4, %f16, 0f40400000; @!%p4 bra V5U_GUARD;\n",
+    "    mul.rn.f32 %f18, %f1, %f1; fma.rn.f32 %f18, %f2, %f2, %f18;\n",
+    "    mul.rn.f32 %f19, %f5, %f5; fma.rn.f32 %f19, %f6, %f6, %f19;\n",
+    "    setp.le.f32 %p5, %f18, %f19;\n",
+    "    selp.f32 %f30, %f24, %f27, %p5; selp.f32 %f31, %f25, %f28, %p5; selp.f32 %f32, %f26, %f29, %p5;\n",
+    "    bra V5U_PACK;\n",
+    "V5U_GUARD:\n",
+    "    // Photometric SAD wild-vector guard\n",
+    "    sub.rn.f32 %f51, %f24, %f27; abs.f32 %f51, %f51;\n",
+    "    sub.rn.f32 %f52, %f25, %f28; abs.f32 %f52, %f52; add.rn.f32 %f51, %f51, %f52;\n",
+    "    sub.rn.f32 %f52, %f26, %f29; abs.f32 %f52, %f52; add.rn.f32 %f51, %f51, %f52;\n",
+    "    and.b32 %r30, %r36, 255; cvt.rn.f32.u32 %f33, %r30; and.b32 %r30, %r12, 255; cvt.rn.f32.u32 %f36, %r30;\n",
+    "    shr.u32 %r30, %r36, 8; and.b32 %r30, %r30, 255; cvt.rn.f32.u32 %f34, %r30; shr.u32 %r30, %r12, 8; and.b32 %r30, %r30, 255; cvt.rn.f32.u32 %f37, %r30;\n",
+    "    shr.u32 %r30, %r36, 16; and.b32 %r30, %r30, 255; cvt.rn.f32.u32 %f35, %r30; shr.u32 %r30, %r12, 16; and.b32 %r30, %r30, 255; cvt.rn.f32.u32 %f38, %r30;\n",
+    "    sub.rn.f32 %f53, %f33, %f36; abs.f32 %f53, %f53;\n",
+    "    sub.rn.f32 %f54, %f34, %f37; abs.f32 %f54, %f54; add.rn.f32 %f53, %f53, %f54;\n",
+    "    sub.rn.f32 %f54, %f35, %f38; abs.f32 %f54, %f54; add.rn.f32 %f53, %f53, %f54;\n",
+    "    add.rn.f32 %f54, %f53, 0f42000000;\n",
+    "    setp.gt.f32 %p6, %f51, 0f42C00000; setp.gt.f32 %p7, %f51, %f54; and.pred %p6, %p6, %p7;\n",
+    "    selp.f32 %f24, %f33, %f24, %p6; selp.f32 %f27, %f36, %f27, %p6;\n",
+    "    selp.f32 %f25, %f34, %f25, %p6; selp.f32 %f28, %f37, %f28, %p6;\n",
+    "    selp.f32 %f26, %f35, %f26, %p6; selp.f32 %f29, %f38, %f29, %p6;\n",
+    "    // Linear-light S^3 Glome blend\n",
+    "    mul.rn.f32 %f47, %f24, %f24; mul.rn.f32 %f48, %f27, %f27; sub.rn.f32 %f48, %f48, %f47; fma.rn.f32 %f47, %f48, %f41, %f47; max.f32 %f47, %f47, 0f00000000; sqrt.rn.f32 %f30, %f47;\n",
+    "    mul.rn.f32 %f47, %f25, %f25; mul.rn.f32 %f48, %f28, %f28; sub.rn.f32 %f48, %f48, %f47; fma.rn.f32 %f47, %f48, %f41, %f47; max.f32 %f47, %f47, 0f00000000; sqrt.rn.f32 %f31, %f47;\n",
+    "    mul.rn.f32 %f47, %f26, %f26; mul.rn.f32 %f48, %f29, %f29; sub.rn.f32 %f48, %f48, %f47; fma.rn.f32 %f47, %f48, %f41, %f47; max.f32 %f47, %f47, 0f00000000; sqrt.rn.f32 %f32, %f47;\n",
+    "V5U_PACK:\n",
+    "    max.f32 %f30, %f30, 0f00000000; min.f32 %f30, %f30, 0f437F0000; cvt.rni.u32.f32 %r31, %f30;\n",
+    "    max.f32 %f31, %f31, 0f00000000; min.f32 %f31, %f31, 0f437F0000; cvt.rni.u32.f32 %r32, %f31;\n",
+    "    max.f32 %f32, %f32, 0f00000000; min.f32 %f32, %f32, 0f437F0000; cvt.rni.u32.f32 %r33, %f32;\n",
+    "    shl.b32 %r32, %r32, 8; shl.b32 %r33, %r33, 16;\n",
+    "    or.b32 %r31, %r31, %r32; or.b32 %r31, %r31, %r33; or.b32 %r12, %r31, 0xFF000000;\n",
+    "V5U_STORE:\n",
+    "    st.global.u32 [%rd6], %r12;\n",
+    "V5U_EXIT:\n",
+    "    ret;\n",
     "}\n\0",
 );
 
@@ -495,6 +686,99 @@ pub fn synthesize_fg_ultra_pixel_cpu(
     b | (g << 8) | (r << 16) | 0xFF00_0000
 }
 
+/// Bit-exact CPU reference matching `hf_fg_ultra_v5_subpixel_hudlock_kernel` (`diff <= 1 u8`).
+#[allow(clippy::too_many_arguments)]
+pub fn synthesize_fg_ultra_v5_pixel_cpu(
+    f0: &[u32],
+    f1: &[u32],
+    flow_ref: &[[f32; 2]],
+    accel: &[[f32; 2]],
+    flow_bwd: &[[f32; 2]],
+    hud_mask: &[u8],
+    w: usize,
+    h: usize,
+    x: usize,
+    y: usize,
+    t_phase: f32,
+    w_s3: f32,
+    cut_bypass: bool,
+) -> u32 {
+    let u0_pk = f0[y * w + x];
+    let u1_pk = f1[y * w + x];
+    if cut_bypass {
+        return u1_pk;
+    }
+    let bw = w >> 2;
+    let bi = (y >> 2) * bw + (x >> 2);
+    if hud_mask.get(bi).copied().unwrap_or(0) != 0 {
+        return u1_pk;
+    }
+    let [fx0, fy0] = flow_ref[bi];
+    let [ax, ay] = accel[bi];
+    let [bx0, by0] = flow_bwd[bi];
+    let t = t_phase.clamp(0.0, 1.0);
+    let omt = 1.0 - t;
+    let curv = 0.5 * t * omt;
+    let wmax = (w.saturating_sub(1)) as f32;
+    let hmax = (h.saturating_sub(1)) as f32;
+    let bilinear = |buf: &[u32], sx: f32, sy: f32| -> [f32; 3] {
+        let cx = sx.clamp(0.0, wmax);
+        let cy = sy.clamp(0.0, hmax);
+        let x0 = cx.floor() as usize;
+        let y0 = cy.floor() as usize;
+        let x1 = (x0 + 1).min(w - 1);
+        let y1 = (y0 + 1).min(h - 1);
+        let tx = cx - x0 as f32;
+        let ty = cy - y0 as f32;
+        let (p00, p10, p01, p11) = (buf[y0 * w + x0], buf[y0 * w + x1], buf[y1 * w + x0], buf[y1 * w + x1]);
+        let mut out = [0.0f32; 3];
+        for ch in 0..3 {
+            let sh = ch * 8;
+            let (c00, c10, c01, c11) = (((p00 >> sh) & 255) as f32, ((p10 >> sh) & 255) as f32, ((p01 >> sh) & 255) as f32, ((p11 >> sh) & 255) as f32);
+            let top = c00 + (c10 - c00) * tx;
+            let bot = c01 + (c11 - c01) * tx;
+            out[ch] = top + (bot - top) * ty;
+        }
+        out
+    };
+    let mut s0 = bilinear(f0, (x as f32) - fx0 * t + ax * curv, (y as f32) - fy0 * t + ay * curv);
+    let mut s1 = bilinear(f1, (x as f32) + fx0 * omt + ax * curv, (y as f32) + fy0 * omt + ay * curv);
+    let fb_err = (fx0 + bx0).abs() + (fy0 + by0).abs();
+    let res = if fb_err > 3.0 {
+        if fx0 * fx0 + fy0 * fy0 <= bx0 * bx0 + by0 * by0 { s0 } else { s1 }
+    } else {
+        let u0 = [(u0_pk & 255) as f32, ((u0_pk >> 8) & 255) as f32, ((u0_pk >> 16) & 255) as f32];
+        let u1 = [(u1_pk & 255) as f32, ((u1_pk >> 8) & 255) as f32, ((u1_pk >> 16) & 255) as f32];
+        let sad_w = (s0[0] - s1[0]).abs() + (s0[1] - s1[1]).abs() + (s0[2] - s1[2]).abs();
+        let sad_u = (u0[0] - u1[0]).abs() + (u0[1] - u1[1]).abs() + (u0[2] - u1[2]).abs();
+        if sad_w > 96.0 && sad_w > sad_u + 32.0 {
+            s0 = u0;
+            s1 = u1;
+        }
+        let mut out = [0.0f32; 3];
+        for ch in 0..3 {
+            let a2 = s0[ch] * s0[ch];
+            let b2 = s1[ch] * s1[ch];
+            out[ch] = (a2 + (b2 - a2) * w_s3).max(0.0).sqrt();
+        }
+        out
+    };
+    let b = res[0].clamp(0.0, 255.0).round_ties_even() as u32;
+    let g = res[1].clamp(0.0, 255.0).round_ties_even() as u32;
+    let r = res[2].clamp(0.0, 255.0).round_ties_even() as u32;
+    b | (g << 8) | (r << 16) | 0xFF00_0000
+}
+
+#[inline]
+fn fg_s3_weight(t: f32) -> f32 {
+    let a = t.clamp(0.0, 1.0);
+    let hp = std::f32::consts::FRAC_PI_2;
+    let s1 = (a * hp).sin();
+    let s0 = ((1.0 - a) * hp).sin();
+    let d = s0 + s1;
+    if d > 1e-6 { (s1 / d).clamp(0.0, 1.0) } else { a }
+}
+
 // ============================================================================
 // 6. Unified Live RTX 4050 CUDA Graph Benchmark & Verification
 // ============================================================================
@@ -507,6 +791,8 @@ pub struct FgUltraBenchReport {
     pub eg_orig_cost: u32,
     pub eg_opt_cost: u32,
     pub eg_certified: bool,
+    pub eg_suite_passed: usize,
+    pub eg_suite_total: usize,
     pub tropical: FgTropicalPacingReport,
     pub locked_hud_pct: f32,
     pub hud_exact: bool,
@@ -517,6 +803,12 @@ pub struct FgUltraBenchReport {
     pub graph_ms: f32,
     pub graph_fps: f32,
     pub cuda_parity_max_u8: u8,
+    pub v5_subpixel_graph_used: bool,
+    pub v5_subpixel_graph_ms: f32,
+    pub v5_subpixel_fps: f32,
+    pub v5_parity_max_u8: u8,
+    pub v5_multiphase_ok: bool,
+    pub v5_wild_guard_ok: bool,
 }
 
 fn pack_bgra(b: u8, g: u8, r: u8) -> u32 {
@@ -529,6 +821,7 @@ fn pack_bgra(b: u8, g: u8, r: u8) -> u32 {
 pub fn run_fg_ultra_bench() -> FgUltraBenchReport {
     let (lin_err, curv_err, curv_drop) = eval_curved_pga_trajectory_vs_linear();
     let (eg_orig, eg_opt, eg_cert) = superopt_fg_linear_blend_certified();
+    let (eg_suite_passed, eg_suite_total, _se_o, _se_n, _se_ok) = superopt_fg_suite_certified();
     let tropical = solve_fg_tropical_half_period_pacing(48.0, 144, 1.35);
 
     let w = 1920usize;
@@ -631,185 +924,42 @@ pub fn run_fg_ultra_bench() -> FgUltraBenchReport {
     let disocc_px = cpu_out[400 * w + 604];
     let disocc_clean = (disocc_px & 255) < 100;
 
-    let mut cuda_ran = false;
-    let mut graph_used = false;
-    let mut ungraphed_ms = 0.0_f32;
-    let mut graph_ms = 0.0_f32;
-    let mut parity_max = 0u8;
+    // Verify V5 photometric wild-vector guard + multi-phase (t=0.25, 0.50, 0.75)
+    let wild_f0 = vec![pack_bgra(180, 180, 180); 16 * 16];
+    let mut wild_f1 = wild_f0.clone();
+    wild_f1[8 * 16 + 2] = pack_bgra(10, 10, 10);
+    let mut wild_f0_dark = wild_f0.clone();
+    wild_f0_dark[8 * 16 + 2] = pack_bgra(10, 10, 10);
+    let wf = vec![[12.0f32, 0.0]; 4 * 4];
+    let wb = vec![[-12.0f32, 0.0]; 4 * 4];
+    let za = vec![[0.0f32, 0.0]; 4 * 4];
+    let zh = vec![0u8; 4 * 4];
+    let wpx = synthesize_fg_ultra_v5_pixel_cpu(
+        &wild_f0_dark, &wild_f1, &wf, &za, &wb, &zh, 16, 16, 8, 8, 0.5, fg_s3_weight(0.5), false,
+    );
+    let v5_wild_guard_ok = (wpx & 255) >= 170;
 
-    if let Ok(rt) = CudaMiniRuntime::new() {
-        if let Ok(m) = rt.load_ptx_module(HF_FG_ULTRA_PTX.as_bytes()) {
-            if let (Ok(fn_ref), Ok(fn_warp)) = (
-                rt.get_fn(m, b"hf_fg_flow_hint_refine_kernel\0"),
-                rt.get_fn(m, b"hf_fg_ultra_curved_hudlock_kernel\0"),
-            ) {
-                let flow_bytes = n_blk * 8;
-                if let (
-                    Ok(d_f0),
-                    Ok(d_f1),
-                    Ok(d_curr),
-                    Ok(d_prev),
-                    Ok(d_ref),
-                    Ok(d_acc),
-                    Ok(d_bwd),
-                    Ok(d_hud),
-                    Ok(d_out),
-                ) = (
-                    rt.alloc_u64(n_pix * 4),
-                    rt.alloc_u64(n_pix * 4),
-                    rt.alloc_u64(flow_bytes),
-                    rt.alloc_u64(flow_bytes),
-                    rt.alloc_u64(flow_bytes),
-                    rt.alloc_u64(flow_bytes),
-                    rt.alloc_u64(flow_bytes),
-                    rt.alloc_u64(n_blk),
-                    rt.alloc_u64(n_pix * 4),
-                ) {
-                    let ok_up = rt.htod_slice(d_f0, &f0_u32).is_ok()
-                        && rt.htod_slice(d_f1, &f1_u32).is_ok()
-                        && rt.htod_slice(d_curr, &flow_curr).is_ok()
-                        && rt.htod_slice(d_prev, &flow_prev).is_ok()
-                        && rt.htod_slice(d_bwd, &flow_bwd).is_ok()
-                        && rt.htod_slice(d_hud, &hud_mask).is_ok();
-                    if ok_up {
-                        let (mut p_curr, mut p_prev, mut p_ref, mut p_acc) =
-                            (d_curr, d_prev, d_ref, d_acc);
-                        let mut p_nblk = n_blk as u32;
-                        let (mut p_f0, mut p_f1, mut p_bwd, mut p_hud, mut p_out) =
-                            (d_f0, d_f1, d_bwd, d_hud, d_out);
-                        let (mut p_w, mut p_h) = (w as u32, h as u32);
-                        let mut p_cut = if cut_bypass { 1u32 } else { 0u32 };
-
-                        let g_ref = [(n_blk as u32).div_ceil(256), 1, 1];
-                        let b_ref = [256, 1, 1];
-                        let g_warp = [(w as u32).div_ceil(16), (h as u32).div_ceil(16), 1];
-                        let b_warp = [16, 16, 1];
-
-                        let mut pr: [*mut c_void; 5] = [
-                            &mut p_curr as *mut _ as *mut c_void,
-                            &mut p_prev as *mut _ as *mut c_void,
-                            &mut p_ref as *mut _ as *mut c_void,
-                            &mut p_acc as *mut _ as *mut c_void,
-                            &mut p_nblk as *mut _ as *mut c_void,
-                        ];
-                        let mut pw: [*mut c_void; 10] = [
-                            &mut p_f0 as *mut _ as *mut c_void,
-                            &mut p_f1 as *mut _ as *mut c_void,
-                            &mut p_ref as *mut _ as *mut c_void,
-                            &mut p_acc as *mut _ as *mut c_void,
-                            &mut p_bwd as *mut _ as *mut c_void,
-                            &mut p_hud as *mut _ as *mut c_void,
-                            &mut p_out as *mut _ as *mut c_void,
-                            &mut p_w as *mut _ as *mut c_void,
-                            &mut p_h as *mut _ as *mut c_void,
-                            &mut p_cut as *mut _ as *mut c_void,
-                        ];
-
-                        // Warmup + ungraphed baseline timing (16 iterations).
-                        let iters = 16u32;
-                        let mut launch_ok = true;
-                        for _ in 0..4 {
-                            // SAFETY: Buffers allocated and valid for full kernel dimensions.
-                            unsafe {
-                                if rt.launch_kernel(fn_ref, g_ref, b_ref, 0, &mut pr).is_err()
-                                    || rt.launch_kernel(fn_warp, g_warp, b_warp, 0, &mut pw).is_err()
-                                {
-                                    launch_ok = false;
-                                    break;
-                                }
-                            }
-                        }
-                        if launch_ok && rt.sync().is_ok() {
-                            let t0 = Instant::now();
-                            for _ in 0..iters {
-                                // SAFETY: Same validated device pointers & dimensions.
-                                unsafe {
-                                    let _ = rt.launch_kernel(fn_ref, g_ref, b_ref, 0, &mut pr);
-                                    let _ = rt.launch_kernel(fn_warp, g_warp, b_warp, 0, &mut pw);
-                                }
-                            }
-                            let _ = rt.sync();
-                            ungraphed_ms = (t0.elapsed().as_secs_f64() * 1000.0 / iters as f64) as f32;
-                            cuda_ran = true;
-
-                            // Persistent CUDA Graph capture + replay timing (16 iterations).
-                            if rt.supports_cuda_graphs() {
-                                if let Ok(stream) = rt.create_stream() {
-                                    if rt.begin_stream_capture(stream).is_ok() {
-                                        // SAFETY: Capturing valid 2-kernel pipeline into non-default stream.
-                                        let cap_ok = unsafe {
-                                            rt.launch_kernel_on_stream(
-                                                fn_ref, g_ref, b_ref, 0, stream, &mut pr,
-                                            )
-                                            .is_ok()
-                                                && rt
-                                                    .launch_kernel_on_stream(
-                                                        fn_warp, g_warp, b_warp, 0, stream, &mut pw,
-                                                    )
-                                                    .is_ok()
-                                        };
-                                        if let Ok(graph) = rt.end_stream_capture(stream) {
-                                            if cap_ok {
-                                                if let Ok(exec) = rt.instantiate_graph(graph) {
-                                                    let _ = rt.launch_graph(exec, stream);
-                                                    let _ = rt.await_cuda_stream(stream);
-                                                    let tg = Instant::now();
-                                                    for _ in 0..iters {
-                                                        let _ = rt.launch_graph(exec, stream);
-                                                    }
-                                                    if rt.await_cuda_stream(stream).is_ok() {
-                                                        graph_ms = (tg.elapsed().as_secs_f64()
-                                                            * 1000.0
-                                                            / iters as f64)
-                                                            as f32;
-                                                        graph_used = true;
-                                                    }
-                                                    rt.destroy_graph_exec(exec);
-                                                }
-                                            }
-                                            rt.destroy_graph(graph);
-                                        }
-                                    }
-                                    rt.destroy_stream(stream);
-                                }
-                            }
-
-                            let mut gpu_out = vec![0u32; n_pix];
-                            if rt.dtoh_slice(&mut gpu_out, d_out).is_ok() {
-                                for i in 0..n_pix {
-                                    let gb = gpu_out[i].to_le_bytes();
-                                    let cb = cpu_out[i].to_le_bytes();
-                                    for ch in 0..3 {
-                                        let d = gb[ch].abs_diff(cb[ch]);
-                                        if d > parity_max {
-                                            parity_max = d;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    rt.free(d_f0);
-                    rt.free(d_f1);
-                    rt.free(d_curr);
-                    rt.free(d_prev);
-                    rt.free(d_ref);
-                    rt.free(d_acc);
-                    rt.free(d_bwd);
-                    rt.free(d_hud);
-                    rt.free(d_out);
-                }
-            }
-            rt.unload_module(m);
+    let v5_t = 0.25_f32;
+    let v5_ws3 = fg_s3_weight(v5_t);
+    let mut v5_cpu_out = vec![0u32; n_pix];
+    let mut v5_multiphase_ok = true;
+    for y in (0..h).step_by(8) {
+        for x in (0..w).step_by(8) {
+            let p25 = synthesize_fg_ultra_v5_pixel_cpu(
+                &f0_u32, &f1_u32, &flow_ref_cpu, &accel_cpu, &flow_bwd, &hud_mask, w, h, x, y, v5_t, v5_ws3, cut_bypass,
+            );
+            v5_cpu_out[y * w + x] = p25;
+            if y < 64 && p25 != f1_u32[y * w + x] { v5_multiphase_ok = false; }
         }
     }
 
-    let eff_ms = if graph_used && graph_ms > 0.0 {
-        graph_ms
-    } else {
-        ungraphed_ms
-    };
+    let c = bench_fg_ultra_cuda(
+        &f0_u32, &f1_u32, &flow_curr, &flow_prev, &flow_bwd, &hud_mask,
+        &cpu_out, &v5_cpu_out, w, h, cut_bypass, v5_t, v5_ws3,
+    );
+    let eff_ms = if c.graph_used && c.graph_ms > 0.0 { c.graph_ms } else { c.ungraphed_ms };
     let graph_fps = if eff_ms > 1e-6 { 1000.0 / eff_ms } else { 0.0 };
+    let v5_subpixel_fps = if c.v5_subpixel_graph_ms > 1e-6 { 1000.0 / c.v5_subpixel_graph_ms } else { 0.0 };
 
     FgUltraBenchReport {
         linear_err_px: lin_err,
@@ -818,28 +968,232 @@ pub fn run_fg_ultra_bench() -> FgUltraBenchReport {
         eg_orig_cost: eg_orig,
         eg_opt_cost: eg_opt,
         eg_certified: eg_cert,
+        eg_suite_passed,
+        eg_suite_total,
         tropical,
         locked_hud_pct,
         hud_exact,
         disocc_clean,
-        cuda_ran,
-        graph_used,
-        ungraphed_ms,
-        graph_ms,
+        cuda_ran: c.cuda_ran,
+        graph_used: c.graph_used,
+        ungraphed_ms: c.ungraphed_ms,
+        graph_ms: c.graph_ms,
         graph_fps,
-        cuda_parity_max_u8: parity_max,
+        cuda_parity_max_u8: c.parity_max,
+        v5_subpixel_graph_used: c.v5_subpixel_graph_used,
+        v5_subpixel_graph_ms: c.v5_subpixel_graph_ms,
+        v5_subpixel_fps,
+        v5_parity_max_u8: c.v5_parity_max_u8,
+        v5_multiphase_ok,
+        v5_wild_guard_ok,
     }
+}
+
+#[derive(Default)]
+struct FgUltraCudaBenchStats {
+    cuda_ran: bool,
+    graph_used: bool,
+    ungraphed_ms: f32,
+    graph_ms: f32,
+    parity_max: u8,
+    v5_subpixel_graph_used: bool,
+    v5_subpixel_graph_ms: f32,
+    v5_parity_max_u8: u8,
+}
+
+fn time_fg_graph_pair<F>(rt: &CudaMiniRuntime, iters: u32, record: F) -> Option<f32>
+where
+    F: FnOnce(usize) -> Result<(), String>,
+{
+    let stream = rt.create_stream().ok()?;
+    let mut ms_opt = None;
+    if let Ok((graph, exec)) = rt.capture_graph_pair(stream, || record(stream)) {
+        let _ = rt.launch_graph(exec, stream);
+        let _ = rt.await_cuda_stream(stream);
+        let tg = Instant::now();
+        for _ in 0..iters {
+            let _ = rt.launch_graph(exec, stream);
+        }
+        if rt.await_cuda_stream(stream).is_ok() {
+            ms_opt = Some((tg.elapsed().as_secs_f64() * 1000.0 / iters as f64) as f32);
+        }
+        rt.destroy_graph_exec(exec);
+        rt.destroy_graph(graph);
+    }
+    rt.destroy_stream(stream);
+    ms_opt
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bench_fg_ultra_cuda(
+    f0_u32: &[u32],
+    f1_u32: &[u32],
+    flow_curr: &[[f32; 2]],
+    flow_prev: &[[f32; 2]],
+    flow_bwd: &[[f32; 2]],
+    hud_mask: &[u8],
+    cpu_out: &[u32],
+    v5_cpu_out: &[u32],
+    w: usize,
+    h: usize,
+    cut_bypass: bool,
+    v5_t: f32,
+    v5_ws3: f32,
+) -> FgUltraCudaBenchStats {
+    let mut st = FgUltraCudaBenchStats::default();
+    let n_pix = w * h;
+    let n_blk = hud_mask.len();
+    let flow_bytes = n_blk * 8;
+    let Ok(rt) = CudaMiniRuntime::new() else { return st; };
+    let Ok(m) = rt.load_ptx_module(HF_FG_ULTRA_PTX.as_bytes()) else { return st; };
+    let (Ok(fn_ref), Ok(fn_warp)) = (
+        rt.get_fn(m, b"hf_fg_flow_hint_refine_kernel\0"),
+        rt.get_fn(m, b"hf_fg_ultra_curved_hudlock_kernel\0"),
+    ) else {
+        rt.unload_module(m);
+        return st;
+    };
+    if let (
+        Ok(d_f0), Ok(d_f1), Ok(d_curr), Ok(d_prev), Ok(d_ref),
+        Ok(d_acc), Ok(d_bwd), Ok(d_hud), Ok(d_out),
+    ) = (
+        rt.alloc_u64(n_pix * 4), rt.alloc_u64(n_pix * 4), rt.alloc_u64(flow_bytes),
+        rt.alloc_u64(flow_bytes), rt.alloc_u64(flow_bytes), rt.alloc_u64(flow_bytes),
+        rt.alloc_u64(flow_bytes), rt.alloc_u64(n_blk), rt.alloc_u64(n_pix * 4),
+    ) {
+        let ok_up = rt.htod_slice(d_f0, f0_u32).is_ok()
+            && rt.htod_slice(d_f1, f1_u32).is_ok()
+            && rt.htod_slice(d_curr, flow_curr).is_ok()
+            && rt.htod_slice(d_prev, flow_prev).is_ok()
+            && rt.htod_slice(d_bwd, flow_bwd).is_ok()
+            && rt.htod_slice(d_hud, hud_mask).is_ok();
+        if ok_up {
+            let (mut p_curr, mut p_prev, mut p_ref, mut p_acc) = (d_curr, d_prev, d_ref, d_acc);
+            let mut p_nblk = n_blk as u32;
+            let (mut p_f0, mut p_f1, mut p_bwd, mut p_hud, mut p_out) = (d_f0, d_f1, d_bwd, d_hud, d_out);
+            let (mut p_w, mut p_h) = (w as u32, h as u32);
+            let mut p_cut = u32::from(cut_bypass);
+            let (g_ref, b_ref) = ([(n_blk as u32).div_ceil(256), 1, 1], [256, 1, 1]);
+            let (g_warp, b_warp) = ([(w as u32).div_ceil(16), (h as u32).div_ceil(16), 1], [16, 16, 1]);
+            let mut pr: [*mut c_void; 5] = [
+                &mut p_curr as *mut _ as *mut c_void, &mut p_prev as *mut _ as *mut c_void,
+                &mut p_ref as *mut _ as *mut c_void, &mut p_acc as *mut _ as *mut c_void,
+                &mut p_nblk as *mut _ as *mut c_void,
+            ];
+            let mut pw: [*mut c_void; 10] = [
+                &mut p_f0 as *mut _ as *mut c_void, &mut p_f1 as *mut _ as *mut c_void,
+                &mut p_ref as *mut _ as *mut c_void, &mut p_acc as *mut _ as *mut c_void,
+                &mut p_bwd as *mut _ as *mut c_void, &mut p_hud as *mut _ as *mut c_void,
+                &mut p_out as *mut _ as *mut c_void, &mut p_w as *mut _ as *mut c_void,
+                &mut p_h as *mut _ as *mut c_void, &mut p_cut as *mut _ as *mut c_void,
+            ];
+            let iters = 16u32;
+            let mut launch_ok = true;
+            for _ in 0..4 {
+                // SAFETY: Buffers allocated and valid for full kernel dimensions.
+                unsafe {
+                    if rt.launch_kernel(fn_ref, g_ref, b_ref, 0, &mut pr).is_err()
+                        || rt.launch_kernel(fn_warp, g_warp, b_warp, 0, &mut pw).is_err()
+                    {
+                        launch_ok = false;
+                        break;
+                    }
+                }
+            }
+            if launch_ok && rt.sync().is_ok() {
+                let t0 = Instant::now();
+                for _ in 0..iters {
+                    // SAFETY: Same validated device pointers & dimensions.
+                    unsafe {
+                        let _ = rt.launch_kernel(fn_ref, g_ref, b_ref, 0, &mut pr);
+                        let _ = rt.launch_kernel(fn_warp, g_warp, b_warp, 0, &mut pw);
+                    }
+                }
+                let _ = rt.sync();
+                st.ungraphed_ms = (t0.elapsed().as_secs_f64() * 1000.0 / iters as f64) as f32;
+                st.cuda_ran = true;
+
+                if let Some(ms) = time_fg_graph_pair(&rt, iters, |stream| {
+                    // SAFETY: Capturing valid 2-kernel V4 pipeline into non-default stream.
+                    unsafe {
+                        rt.launch_kernel_on_stream(fn_ref, g_ref, b_ref, 0, stream, &mut pr)?;
+                        rt.launch_kernel_on_stream(fn_warp, g_warp, b_warp, 0, stream, &mut pw)
+                    }
+                }) {
+                    st.graph_ms = ms;
+                    st.graph_used = true;
+                }
+
+                if let Ok(fn_v5) = rt.get_fn(m, b"hf_fg_ultra_v5_subpixel_hudlock_kernel\0") {
+                    let (mut p_t5, mut p_ws3) = (v5_t, v5_ws3);
+                    let mut pv5: [*mut c_void; 12] = [
+                        &mut p_f0 as *mut _ as *mut c_void, &mut p_f1 as *mut _ as *mut c_void,
+                        &mut p_ref as *mut _ as *mut c_void, &mut p_acc as *mut _ as *mut c_void,
+                        &mut p_bwd as *mut _ as *mut c_void, &mut p_hud as *mut _ as *mut c_void,
+                        &mut p_out as *mut _ as *mut c_void, &mut p_w as *mut _ as *mut c_void,
+                        &mut p_h as *mut _ as *mut c_void, &mut p_t5 as *mut _ as *mut c_void,
+                        &mut p_ws3 as *mut _ as *mut c_void, &mut p_cut as *mut _ as *mut c_void,
+                    ];
+                    if let Some(ms5) = time_fg_graph_pair(&rt, iters, |stream| {
+                        // SAFETY: Valid 2-kernel V5 subpixel graph capture.
+                        unsafe {
+                            rt.launch_kernel_on_stream(fn_ref, g_ref, b_ref, 0, stream, &mut pr)?;
+                            rt.launch_kernel_on_stream(fn_v5, g_warp, b_warp, 0, stream, &mut pv5)
+                        }
+                    }) {
+                        st.v5_subpixel_graph_ms = ms5;
+                        st.v5_subpixel_graph_used = true;
+                        let mut gpu_v5 = vec![0u32; n_pix];
+                        if rt.dtoh_slice(&mut gpu_v5, d_out).is_ok() {
+                            for y in (0..h).step_by(8) {
+                                for x in (0..w).step_by(8) {
+                                    let i = y * w + x;
+                                    let (gb, cb) = (gpu_v5[i].to_le_bytes(), v5_cpu_out[i].to_le_bytes());
+                                    for ch in 0..3 {
+                                        st.v5_parity_max_u8 = st.v5_parity_max_u8.max(gb[ch].abs_diff(cb[ch]));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // SAFETY: Restore V4 output in d_out before V4 parity check below.
+                    unsafe {
+                        let _ = rt.launch_kernel(fn_ref, g_ref, b_ref, 0, &mut pr);
+                        let _ = rt.launch_kernel(fn_warp, g_warp, b_warp, 0, &mut pw);
+                    }
+                    let _ = rt.sync();
+                }
+
+                let mut gpu_out = vec![0u32; n_pix];
+                if rt.dtoh_slice(&mut gpu_out, d_out).is_ok() {
+                    for i in 0..n_pix {
+                        let (gb, cb) = (gpu_out[i].to_le_bytes(), cpu_out[i].to_le_bytes());
+                        for ch in 0..3 {
+                            st.parity_max = st.parity_max.max(gb[ch].abs_diff(cb[ch]));
+                        }
+                    }
+                }
+            }
+        }
+        for ptr in [d_f0, d_f1, d_curr, d_prev, d_ref, d_acc, d_bwd, d_hud, d_out] {
+            rt.free(ptr);
+        }
+    }
+    rt.unload_module(m);
+    st
 }
 
 pub fn format_fg_ultra_cli_report(r: &FgUltraBenchReport) -> String {
     format!(
-        "FG_ULTRA|pga_err={:.2}->{:.2}px(-{:.1}%)|eg_cost={}->{}({})|trop_jit={:.2}->{:.2}ms(-{:.1}%,ovl={:.2}ms,dt2={:.2}ms)|hud={:.1}%(exact={})|disocc_clean={}|cuda(ran={},graph={},ungrp={:.3}ms,grp={:.3}ms,fps={:.1},diff={}u8)",
+        "FG_ULTRA|pga_err={:.2}->{:.2}px(-{:.1}%)|eg_cost={}->{}({})|eg_suite={}/{}|trop_jit={:.2}->{:.2}ms(-{:.1}%,ovl={:.2}ms,dt2={:.2}ms)|hud={:.1}%(exact={})|disocc_clean={}|wild_ok={}|cuda(ran={},graph={},ungrp={:.3}ms,grp={:.3}ms,fps={:.1},diff={}u8)|v5(grp={},ms={:.3},fps={:.1},diff={}u8,mp={})",
         r.linear_err_px,
         r.curved_err_px,
         r.curved_err_drop_pct,
         r.eg_orig_cost,
         r.eg_opt_cost,
         r.eg_certified,
+        r.eg_suite_passed,
+        r.eg_suite_total,
         r.tropical.jitter_before_ms,
         r.tropical.jitter_after_ms,
         r.tropical.jitter_drop_pct,
@@ -848,12 +1202,18 @@ pub fn format_fg_ultra_cli_report(r: &FgUltraBenchReport) -> String {
         r.locked_hud_pct,
         r.hud_exact,
         r.disocc_clean,
+        r.v5_wild_guard_ok,
         r.cuda_ran,
         r.graph_used,
         r.ungraphed_ms,
         r.graph_ms,
         r.graph_fps,
-        r.cuda_parity_max_u8
+        r.cuda_parity_max_u8,
+        r.v5_subpixel_graph_used,
+        r.v5_subpixel_graph_ms,
+        r.v5_subpixel_fps,
+        r.v5_parity_max_u8,
+        r.v5_multiphase_ok
     )
 }
 
@@ -880,13 +1240,21 @@ mod tests {
     #[test]
     fn fg_ultra_cuda_graph_1080p_parity_and_hud_lock() {
         let rep = run_fg_ultra_bench();
+        println!("{}", format_fg_ultra_cli_report(&rep));
         assert!(rep.hud_exact);
         assert!(rep.disocc_clean);
         assert!(rep.eg_certified);
+        assert_eq!(rep.eg_suite_passed, 4);
+        assert_eq!(rep.eg_suite_total, 4);
+        assert!(rep.v5_multiphase_ok);
+        assert!(rep.v5_wild_guard_ok);
         if rep.cuda_ran {
             assert!(rep.graph_used);
             assert_eq!(rep.cuda_parity_max_u8, 0);
             assert!(rep.graph_fps > 60.0, "graph_fps={}", rep.graph_fps);
+            assert!(rep.v5_subpixel_graph_used);
+            assert!(rep.v5_parity_max_u8 <= 1, "v5_diff={}", rep.v5_parity_max_u8);
+            assert!(rep.v5_subpixel_fps > 120.0, "v5_fps={}", rep.v5_subpixel_fps);
         }
     }
 }

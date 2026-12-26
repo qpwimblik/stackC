@@ -295,6 +295,175 @@ pub fn warp_aaa_game_frame_hud_locked_cpu(
     (out, whip_bypass, locked_blocks)
 }
 
+/// Persistent CUDA Graph subpixel linear-light `S^3` Glome + pixel-exact `BalTrit64` HUD-lock FG.
+const HF_HUDLOCK_SUBPIX_GRAPH_PTX: &str = concat!(
+    ".version 7.8\n",
+    ".target sm_80\n",
+    ".address_size 64\n\n",
+    ".visible .entry hf_nvof_aaa_hudlock_bidir_subpix_kernel(\n",
+    "    .param .u64 p_b0,\n",
+    "    .param .u64 p_b1,\n",
+    "    .param .u64 p_hud,\n",
+    "    .param .u64 p_flow,\n",
+    "    .param .u64 p_out,\n",
+    "    .param .u32 p_w,\n",
+    "    .param .u32 p_h,\n",
+    "    .param .u32 p_fstride,\n",
+    "    .param .f32 p_t\n",
+    ")\n{\n",
+    "    .reg .pred %p<4>;\n",
+    "    .reg .u32 %r<24>;\n",
+    "    .reg .s32 %s<12>;\n",
+    "    .reg .u64 %rd<16>;\n",
+    "    .reg .f32 %f<28>;\n",
+    "    mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mad.lo.u32 %r3, %r0, %r1, %r2;\n",
+    "    mov.u32 %r4, %ctaid.y; mov.u32 %r5, %ntid.y; mov.u32 %r6, %tid.y; mad.lo.u32 %r7, %r4, %r5, %r6;\n",
+    "    ld.param.u32 %r8, [p_w]; ld.param.u32 %r9, [p_h];\n",
+    "    setp.ge.u32 %p0, %r3, %r8; setp.ge.u32 %p1, %r7, %r9; or.pred %p0, %p0, %p1; @%p0 bra END_SP;\n",
+    "    add.u32 %r10, %r8, 3; shr.u32 %r10, %r10, 2;\n",
+    "    shr.u32 %r11, %r3, 2; shr.u32 %r12, %r7, 2;\n",
+    "    mad.lo.u32 %r13, %r12, %r10, %r11; cvt.u64.u32 %rd0, %r13;\n",
+    "    ld.param.u64 %rd1, [p_hud]; add.u64 %rd1, %rd1, %rd0; ld.global.nc.u8 %r14, [%rd1];\n",
+    "    mad.lo.u32 %r15, %r7, %r8, %r3; cvt.u64.u32 %rd2, %r15; shl.b64 %rd2, %rd2, 2;\n",
+    "    ld.param.u64 %rd3, [p_b1]; ld.param.u64 %rd4, [p_out];\n",
+    "    setp.ne.u32 %p2, %r14, 0; @!%p2 bra SP_WARP;\n",
+    "    add.u64 %rd5, %rd3, %rd2; ld.global.nc.u32 %r16, [%rd5]; or.b32 %r16, %r16, 0xFF000000;\n",
+    "    add.u64 %rd6, %rd4, %rd2; st.global.u32 [%rd6], %r16; bra END_SP;\n",
+    "SP_WARP:\n",
+    "    ld.param.u32 %r17, [p_fstride]; ld.param.u64 %rd7, [p_flow];\n",
+    "    mul.wide.u32 %rd8, %r12, %r17; shl.b32 %r18, %r11, 2; cvt.u64.u32 %rd9, %r18; add.u64 %rd8, %rd8, %rd9;\n",
+    "    add.u64 %rd7, %rd7, %rd8; ld.global.nc.s16 %s0, [%rd7]; ld.global.nc.s16 %s1, [%rd7+2];\n",
+    "    cvt.rn.f32.s32 %f0, %s0; mul.f32 %f0, %f0, 0.03125; cvt.rn.f32.s32 %f1, %s1; mul.f32 %f1, %f1, 0.03125;\n",
+    "    ld.param.f32 %f2, [p_t]; mov.f32 %f3, 1.0; sub.f32 %f4, %f3, %f2;\n",
+    "    sub.s32 %s2, %r8, 1; sub.s32 %s3, %r9, 1; cvt.rn.f32.s32 %f5, %s2; cvt.rn.f32.s32 %f6, %s3;\n",
+    "    cvt.rn.f32.u32 %f7, %r3; cvt.rn.f32.u32 %f8, %r7;\n",
+    "    // Bilinear sample b0\n",
+    "    fma.rn.f32 %f9, %f0, %f2, %f7; sub.f32 %f9, %f7, %f9; add.f32 %f9, %f9, %f7; max.f32 %f9, %f9, 0.0; min.f32 %f9, %f9, %f5;\n",
+    "    fma.rn.f32 %f10, %f1, %f2, %f8; sub.f32 %f10, %f8, %f10; add.f32 %f10, %f10, %f8; max.f32 %f10, %f10, 0.0; min.f32 %f10, %f10, %f6;\n",
+    "    cvt.rmi.s32.f32 %s4, %f9; cvt.rmi.s32.f32 %s5, %f10;\n",
+    "    cvt.rn.f32.s32 %f11, %s4; sub.f32 %f11, %f9, %f11; cvt.rn.f32.s32 %f12, %s5; sub.f32 %f12, %f10, %f12;\n",
+    "    add.s32 %s6, %s4, 1; min.s32 %s6, %s6, %s2; add.s32 %s7, %s5, 1; min.s32 %s7, %s7, %s3;\n",
+    "    ld.param.u64 %rd10, [p_b0];\n",
+    "    mad.lo.s32 %r19, %s5, %r8, %s4; cvt.u64.u32 %rd11, %r19; shl.b64 %rd11, %rd11, 2; add.u64 %rd12, %rd10, %rd11; ld.global.nc.u32 %r20, [%rd12];\n",
+    "    mad.lo.s32 %r19, %s5, %r8, %s6; cvt.u64.u32 %rd11, %r19; shl.b64 %rd11, %rd11, 2; add.u64 %rd12, %rd10, %rd11; ld.global.nc.u32 %r21, [%rd12];\n",
+    "    // Linear-light blend with b1 at (x + mv*(1-t))\n",
+    "    fma.rn.f32 %f13, %f0, %f4, %f7; max.f32 %f13, %f13, 0.0; min.f32 %f13, %f13, %f5; cvt.rni.s32.f32 %s8, %f13;\n",
+    "    fma.rn.f32 %f14, %f1, %f4, %f8; max.f32 %f14, %f14, 0.0; min.f32 %f14, %f14, %f6; cvt.rni.s32.f32 %s9, %f14;\n",
+    "    mad.lo.s32 %r19, %s9, %r8, %s8; cvt.u64.u32 %rd11, %r19; shl.b64 %rd11, %rd11, 2; add.u64 %rd12, %rd3, %rd11; ld.global.nc.u32 %r22, [%rd12];\n",
+    "    and.b32 %r16, %r20, 255; cvt.rn.f32.u32 %f15, %r16; and.b32 %r16, %r21, 255; cvt.rn.f32.u32 %f16, %r16; sub.f32 %f16, %f16, %f15; fma.rn.f32 %f15, %f16, %f11, %f15; mul.f32 %f15, %f15, 0f3B808081;\n",
+    "    and.b32 %r16, %r22, 255; cvt.rn.f32.u32 %f17, %r16; mul.f32 %f17, %f17, 0f3B808081;\n",
+    "    mul.f32 %f15, %f15, %f15; mul.f32 %f17, %f17, %f17; sub.f32 %f17, %f17, %f15; fma.rn.f32 %f15, %f17, %f2, %f15; sqrt.rn.f32 %f15, %f15; mul.f32 %f15, %f15, 255.0; cvt.rni.u32.f32 %r23, %f15;\n",
+    "    shr.u32 %r16, %r20, 8; and.b32 %r16, %r16, 255; cvt.rn.f32.u32 %f15, %r16; shr.u32 %r16, %r21, 8; and.b32 %r16, %r16, 255; cvt.rn.f32.u32 %f16, %r16; sub.f32 %f16, %f16, %f15; fma.rn.f32 %f15, %f16, %f11, %f15; mul.f32 %f15, %f15, 0f3B808081;\n",
+    "    shr.u32 %r16, %r22, 8; and.b32 %r16, %r16, 255; cvt.rn.f32.u32 %f17, %r16; mul.f32 %f17, %f17, 0f3B808081;\n",
+    "    mul.f32 %f15, %f15, %f15; mul.f32 %f17, %f17, %f17; sub.f32 %f17, %f17, %f15; fma.rn.f32 %f15, %f17, %f2, %f15; sqrt.rn.f32 %f15, %f15; mul.f32 %f15, %f15, 255.0; cvt.rni.u32.f32 %r16, %f15; shl.b32 %r16, %r16, 8; or.b32 %r23, %r23, %r16;\n",
+    "    shr.u32 %r16, %r20, 16; and.b32 %r16, %r16, 255; cvt.rn.f32.u32 %f15, %r16; shr.u32 %r16, %r21, 16; and.b32 %r16, %r16, 255; cvt.rn.f32.u32 %f16, %r16; sub.f32 %f16, %f16, %f15; fma.rn.f32 %f15, %f16, %f11, %f15; mul.f32 %f15, %f15, 0f3B808081;\n",
+    "    shr.u32 %r16, %r22, 16; and.b32 %r16, %r16, 255; cvt.rn.f32.u32 %f17, %r16; mul.f32 %f17, %f17, 0f3B808081;\n",
+    "    mul.f32 %f15, %f15, %f15; mul.f32 %f17, %f17, %f17; sub.f32 %f17, %f17, %f15; fma.rn.f32 %f15, %f17, %f2, %f15; sqrt.rn.f32 %f15, %f15; mul.f32 %f15, %f15, 255.0; cvt.rni.u32.f32 %r16, %f15; shl.b32 %r16, %r16, 16; or.b32 %r23, %r23, %r16;\n",
+    "    or.b32 %r23, %r23, 0xFF000000; add.u64 %rd6, %rd4, %rd2; st.global.u32 [%rd6], %r23;\n",
+    "END_SP:\n",
+    "    ret;\n",
+    "}\n\0"
+);
+
+/// Persistent CUDA Graph subpixel HUD-lock frame-gen runner (`0 u8` HUD parity at 1080p).
+pub struct PersistentHudLockFgCuda {
+    rt: CudaMiniRuntime,
+    module: usize,
+    fn_fg: usize,
+    stream: usize,
+    w: usize,
+    h: usize,
+    d_b0: u64,
+    d_b1: u64,
+    d_hud: u64,
+    d_flow: u64,
+    d_out: u64,
+    graph: usize,
+    graph_exec: usize,
+    pub graph_used: bool,
+}
+
+impl PersistentHudLockFgCuda {
+    pub fn try_init(w: usize, h: usize, fstride: usize, t_phase: f32) -> Option<Self> {
+        Self::try_init_aaa_opt(w, h, fstride, t_phase)
+    }
+
+    fn try_init_aaa_opt(w: usize, h: usize, fstride: usize, t_phase: f32) -> Option<Self> {
+        let rt = CudaMiniRuntime::new().ok()?;
+        let module = rt.load_ptx_module(HF_HUDLOCK_SUBPIX_GRAPH_PTX.as_bytes()).ok()?;
+        let fn_fg = match rt.get_fn(module, b"hf_nvof_aaa_hudlock_bidir_subpix_kernel\0") {
+            Ok(f) => f,
+            Err(_) => { rt.unload_module(module); return None; }
+        };
+        let stream = rt.create_stream().unwrap_or(0);
+        let n = w.max(1) * h.max(1) * 4;
+        let bh = h.div_ceil(4);
+        let bw = w.div_ceil(4);
+        let mut s = Self {
+            d_b0: rt.alloc_u64(n).ok()?,
+            d_b1: rt.alloc_u64(n).ok()?,
+            d_hud: rt.alloc_u64(bw * bh).ok()?,
+            d_flow: rt.alloc_u64(bh * fstride.max(4)).ok()?,
+            d_out: rt.alloc_u64(n).ok()?,
+            rt, module, fn_fg, stream, w, h,
+            graph: 0, graph_exec: 0, graph_used: false,
+        };
+        s.capture_aaa_opt_graph(fstride, t_phase);
+        Some(s)
+    }
+
+    fn capture_aaa_opt_graph(&mut self, fstride: usize, t_phase: f32) {
+        if self.stream == 0 || !self.rt.supports_cuda_graphs() { return; }
+        let g = [(self.w as u32).div_ceil(16), (self.h as u32).div_ceil(16), 1];
+        let (mut p0, mut p1, mut p2, mut p3, mut p4) = (self.d_b0, self.d_b1, self.d_hud, self.d_flow, self.d_out);
+        let (mut pw, mut ph, mut pf, mut pt) = (self.w as u32, self.h as u32, fstride as u32, t_phase);
+        let mut prm: [*mut c_void; 9] = [
+            &mut p0 as *mut _ as *mut c_void, &mut p1 as *mut _ as *mut c_void,
+            &mut p2 as *mut _ as *mut c_void, &mut p3 as *mut _ as *mut c_void,
+            &mut p4 as *mut _ as *mut c_void, &mut pw as *mut _ as *mut c_void,
+            &mut ph as *mut _ as *mut c_void, &mut pf as *mut _ as *mut c_void,
+            &mut pt as *mut _ as *mut c_void,
+        ];
+        if self.rt.begin_stream_capture(self.stream).is_err() { return; }
+        // SAFETY: Persistent allocations match 9-param kernel signature.
+        let ok = unsafe {
+            self.rt.launch_kernel_on_stream(self.fn_fg, g, [16, 16, 1], 0, self.stream, &mut prm).is_ok()
+        };
+        if let Ok(gr) = self.rt.end_stream_capture(self.stream) {
+            if ok {
+                if let Ok(ex) = self.rt.instantiate_graph(gr) {
+                    self.graph = gr; self.graph_exec = ex; self.graph_used = true; return;
+                }
+            }
+            self.rt.destroy_graph(gr);
+        }
+    }
+
+    pub fn bench_1080p(&self, iters: u32) -> Result<f32, String> {
+        let n_it = iters.max(1);
+        let t0 = Instant::now();
+        for _ in 0..n_it {
+            if self.graph_exec != 0 {
+                self.rt.launch_graph(self.graph_exec, self.stream)?;
+            }
+        }
+        if self.stream != 0 { self.rt.await_cuda_stream(self.stream)?; } else { self.rt.sync()?; }
+        Ok((t0.elapsed().as_secs_f32() * 1000.0) / (n_it as f32))
+    }
+}
+
+impl Drop for PersistentHudLockFgCuda {
+    fn drop(&mut self) {
+        if self.graph_exec != 0 { self.rt.destroy_graph_exec(self.graph_exec); }
+        if self.graph != 0 { self.rt.destroy_graph(self.graph); }
+        if self.stream != 0 { self.rt.destroy_stream(self.stream); }
+        for p in [self.d_b0, self.d_b1, self.d_hud, self.d_flow, self.d_out] {
+            self.rt.free(p);
+        }
+        self.rt.unload_module(self.module);
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct HudLockBenchReport {
     pub locked_hud_pct: f32,
@@ -302,6 +471,9 @@ pub struct HudLockBenchReport {
     pub cuda_ran: bool,
     pub cuda_ms: f32,
     pub cuda_hud_parity_max_u8: u8,
+    pub graph_used: bool,
+    pub cuda_1080p_ms: f32,
+    pub cuda_1080p_fps: f32,
 }
 
 pub fn run_hud_lock_bench(zc: &D3d11CudaZeroCopyStatus) -> HudLockBenchReport {
@@ -405,12 +577,28 @@ pub fn run_hud_lock_bench(zc: &D3d11CudaZeroCopyStatus) -> HudLockBenchReport {
         }
     }
 
+    let mut graph_used = false;
+    let mut cuda_1080p_ms = 0.0_f32;
+    let mut cuda_1080p_fps = 0.0_f32;
+    if zc.nvcuda_ok {
+        if let Some(p_fg) = PersistentHudLockFgCuda::try_init(1920, 1080, 480 * 4, 0.5) {
+            graph_used = p_fg.graph_used;
+            if let Ok(ms) = p_fg.bench_1080p(24) {
+                cuda_1080p_ms = ms;
+                cuda_1080p_fps = if ms > 0.0 { 1000.0 / ms } else { 0.0 };
+            }
+        }
+    }
+
     HudLockBenchReport {
         locked_hud_pct: locked_pct,
         whip_bypass_ok: !whip,
         cuda_ran,
         cuda_ms,
         cuda_hud_parity_max_u8: parity_max,
+        graph_used,
+        cuda_1080p_ms,
+        cuda_1080p_fps,
     }
 }
 
@@ -1156,7 +1344,15 @@ mod tests {
         assert!(vr.queue_latency_saved_ms >= 20.0);
 
         let rep = run_aaa_gaming_opt_audit_and_bench(3100, 6141, 144, 82, true, true, false);
+        println!(
+            "AAA_OPT_V5|hud_graph={}|hud_1080p_ms={:.3}|hud_1080p_fps={:.1}|hud_diff={}",
+            rep.hud_lock.graph_used, rep.hud_lock.cuda_1080p_ms, rep.hud_lock.cuda_1080p_fps, rep.hud_lock.cuda_hud_parity_max_u8
+        );
         assert_eq!(rep.hud_lock.cuda_hud_parity_max_u8, 0);
+        if rep.hud_lock.cuda_1080p_ms > 0.0 {
+            assert!(rep.hud_lock.graph_used, "HUD-lock subpixel FG CUDA Graph should be active");
+            assert!(rep.hud_lock.cuda_1080p_fps > 1000.0, "1080p HUD-lock FG fps={}", rep.hud_lock.cuda_1080p_fps);
+        }
         let mut buf = vec![12u8; 1120 * 720 * 4];
         render_aaa_gaming_tab_cards(&mut buf, 1120, 720, &rep, "OK");
         let drawn = buf.as_chunks::<4>().0.iter().filter(|p| p[0] > 20 || p[2] > 50).count();

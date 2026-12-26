@@ -21,6 +21,7 @@ use std::time::Instant;
 
 use stackc::hf_tspline_cuda::CudaMiniRuntime;
 
+pub use crate::hyper_pic_clarity_analytic::*;
 pub use crate::hyper_pic_clarity_img::*;
 pub use crate::hyper_pic_clarity_vsr::*;
 
@@ -1323,6 +1324,64 @@ pub const HC_CLARITY_4K_PTX: &str = concat!(
     "    atom.global.add.u64 %rd6, [%rd5], %rd4;\n",
     "AI_DONE:\n",
     "    ret;\n",
+    "}\n\n",
+    "// Stage A5: GPU PTX Temporal Shimmer & Edge-Energy Retention Auditor (2x2 strided)\n",
+    ".visible .entry hc_audit_y10_temporal(\n",
+    "    .param .u64 p_y10_cur,\n",
+    "    .param .u64 p_y10_prev,\n",
+    "    .param .u64 p_tstats,\n",
+    "    .param .u32 p_w,\n",
+    "    .param .u32 p_h\n",
+    ")\n{\n",
+    "    .shared .align 4 .u32 s_t[4];\n",
+    "    .reg .pred %p<6>;\n",
+    "    .reg .u32 %r<22>;\n",
+    "    .reg .s32 %s<6>;\n",
+    "    .reg .u64 %rd<8>;\n",
+    "    mov.u32 %r0, %tid.x; mov.u32 %r1, %tid.y; mad.lo.u32 %r2, %r1, 16, %r0;\n",
+    "    mov.u32 %r3, s_t;\n",
+    "    setp.lt.u32 %p0, %r2, 4;\n",
+    "    @!%p0 bra AT_INIT_DONE;\n",
+    "    shl.b32 %r4, %r2, 2; add.u32 %r4, %r3, %r4; st.shared.u32 [%r4], 0;\n",
+    "AT_INIT_DONE:\n",
+    "    bar.sync 0;\n",
+    "    ld.param.u64 %rd0, [p_y10_cur]; ld.param.u64 %rd1, [p_y10_prev]; ld.param.u64 %rd2, [p_tstats];\n",
+    "    ld.param.u32 %r5, [p_w]; ld.param.u32 %r6, [p_h];\n",
+    "    mov.u32 %r7, %ctaid.x; mad.lo.u32 %r7, %r7, 16, %r0; shl.b32 %r7, %r7, 1; add.u32 %r7, %r7, 1;\n",
+    "    mov.u32 %r8, %ctaid.y; mad.lo.u32 %r8, %r8, 16, %r1; shl.b32 %r8, %r8, 1; add.u32 %r8, %r8, 1;\n",
+    "    sub.u32 %r9, %r5, 1; sub.u32 %r10, %r6, 1;\n",
+    "    setp.lt.u32 %p1, %r7, %r9; setp.lt.u32 %p2, %r8, %r10; and.pred %p1, %p1, %p2;\n",
+    "    @!%p1 bra AT_REDUCE;\n",
+    "    mad.lo.u32 %r11, %r8, %r5, %r7; shl.b32 %r11, %r11, 1; cvt.u64.u32 %rd3, %r11;\n",
+    "    add.u64 %rd4, %rd0, %rd3; ld.global.nc.u16 %r12, [%rd4]; shr.u32 %r12, %r12, 6;\n",
+    "    ld.global.nc.u16 %r13, [%rd4+2]; shr.u32 %r13, %r13, 6;\n",
+    "    shl.b32 %r14, %r5, 1; cvt.u64.u32 %rd5, %r14; add.u64 %rd5, %rd4, %rd5;\n",
+    "    ld.global.nc.u16 %r15, [%rd5]; shr.u32 %r15, %r15, 6;\n",
+    "    add.u64 %rd4, %rd1, %rd3; ld.global.nc.u16 %r16, [%rd4]; shr.u32 %r16, %r16, 6;\n",
+    "    sub.s32 %s0, %r13, %r12; abs.s32 %s0, %s0;\n",
+    "    sub.s32 %s1, %r15, %r12; abs.s32 %s1, %s1;\n",
+    "    add.s32 %s2, %s0, %s1;\n", // spatial grad
+    "    sub.s32 %s3, %r12, %r16; abs.s32 %s3, %s3;\n", // temporal diff
+    "    setp.le.s32 %p2, %s2, 16;\n",
+    "    @!%p2 bra AT_CHK_EDGE;\n",
+    "    atom.shared.add.u32 %r17, [%r3+4], 1;\n",
+    "    setp.gt.s32 %p3, %s3, 14;\n",
+    "    @%p3 atom.shared.add.u32 %r17, [%r3], 1;\n",
+    "    bra AT_REDUCE;\n",
+    "AT_CHK_EDGE:\n",
+    "    setp.ge.s32 %p4, %s2, 48;\n",
+    "    @!%p4 bra AT_REDUCE;\n",
+    "    atom.shared.add.u32 %r17, [%r3+8], %s2;\n",
+    "    atom.shared.add.u32 %r17, [%r3+12], 1;\n",
+    "AT_REDUCE:\n",
+    "    bar.sync 0;\n",
+    "    @!%p0 bra AT_DONE;\n",
+    "    shl.b32 %r4, %r2, 2; add.u32 %r4, %r3, %r4; ld.shared.u32 %r18, [%r4];\n",
+    "    setp.eq.u32 %p1, %r18, 0; @%p1 bra AT_DONE;\n",
+    "    cvt.u64.u32 %rd6, %r18; shl.b32 %r19, %r2, 3; cvt.u64.u32 %rd7, %r19; add.u64 %rd7, %rd2, %rd7;\n",
+    "    atom.global.add.u64 %rd6, [%rd7], %rd6;\n",
+    "AT_DONE:\n",
+    "    ret;\n",
     "}\n\0",
 );
 
@@ -1616,13 +1675,15 @@ pub fn hc_clarity_run_live_bench() -> Result<ClarityBenchReport, String> {
     })
 }
 
-/// Stage A4: Visual-artifact metrics computed on GPU over a 10-bit `P010LE` luma plane.
+/// Stage A4/A5: Visual-artifact metrics computed on GPU over a 10-bit `P010LE` luma plane.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct GpuFrameAuditMetrics {
     pub seam_odd_ratio: f32,
     pub seam_all_ratio: f32,
     pub block_island_pct: f32,
     pub illegal_px_pct: f32,
+    pub temporal_shimmer_pct: f32,
+    pub edge_energy_ratio: f32,
     pub block_size: u32,
     pub cuda_used: bool,
 }
@@ -1642,21 +1703,29 @@ fn finalize_audit_stats(s: &[u64; 10], blk: u32, cuda_used: bool) -> GpuFrameAud
         seam_all_ratio,
         block_island_pct,
         illegal_px_pct,
+        temporal_shimmer_pct: 0.0,
+        edge_energy_ratio: 1.0,
         block_size: blk,
         cuda_used,
     }
 }
 
-/// Reusable CUDA PTX auditor detecting `4x4`/`8x8` block seams and detached floating patch artifacts.
+/// Reusable CUDA PTX auditor detecting `4x4`/`8x8` block seams, floating patch artifacts,
+/// temporal flat-region shimmer, and high-frequency edge retention.
 pub struct GpuArtifactAuditor {
     rt: CudaMiniRuntime,
     module: usize,
     fn_seams: usize,
     fn_islands: usize,
+    fn_temporal: usize,
     d_y10: u64,
+    d_prev_y10: u64,
     d_stats: u64,
+    d_tstats: u64,
     alloc_w: usize,
     alloc_h: usize,
+    has_prev_y10: std::cell::Cell<bool>,
+    prev_dims: std::cell::Cell<(usize, usize)>,
 }
 
 impl GpuArtifactAuditor {
@@ -1669,9 +1738,98 @@ impl GpuArtifactAuditor {
         let module = rt.load_ptx_module(HC_CLARITY_4K_PTX.as_bytes()).ok()?;
         let fn_seams = rt.get_fn(module, b"hc_audit_y10_seams\0").ok()?;
         let fn_islands = rt.get_fn(module, b"hc_audit_y10_islands\0").ok()?;
-        let d_y10 = rt.alloc_u64(w.max(16) * h.max(16) * 2).ok()?;
+        let fn_temporal = rt.get_fn(module, b"hc_audit_y10_temporal\0").ok()?;
+        let y_bytes = w.max(16) * h.max(16) * 2;
+        let d_y10 = rt.alloc_u64(y_bytes).ok()?;
+        let d_prev_y10 = match rt.alloc_u64(y_bytes) {
+            Ok(p) => p,
+            Err(_) => {
+                rt.free(d_y10);
+                rt.unload_module(module);
+                return None;
+            }
+        };
         let d_stats = rt.alloc_u64(10 * 8).ok()?;
-        Some(Self { rt, module, fn_seams, fn_islands, d_y10, d_stats, alloc_w: w.max(16), alloc_h: h.max(16) })
+        let d_tstats = match rt.alloc_u64(4 * 8) {
+            Ok(p) => p,
+            Err(_) => {
+                rt.free(d_stats);
+                rt.free(d_prev_y10);
+                rt.free(d_y10);
+                rt.unload_module(module);
+                return None;
+            }
+        };
+        Some(Self {
+            rt,
+            module,
+            fn_seams,
+            fn_islands,
+            fn_temporal,
+            d_y10,
+            d_prev_y10,
+            d_stats,
+            d_tstats,
+            alloc_w: w.max(16),
+            alloc_h: h.max(16),
+            has_prev_y10: std::cell::Cell::new(false),
+            prev_dims: std::cell::Cell::new((0, 0)),
+        })
+    }
+
+    pub fn audit_y10_dev_ptr_temporal(
+        &self,
+        d_y10: u64,
+        w: usize,
+        h: usize,
+        scene_cut: bool,
+    ) -> Result<GpuFrameAuditMetrics, String> {
+        let mut m = self.audit_y10_dev_ptr(d_y10, w, h)?;
+        if w <= self.alloc_w && h <= self.alloc_h {
+            if !scene_cut && self.has_prev_y10.get() && self.prev_dims.get() == (w, h) {
+                let zeros = [0u8; 32];
+                self.rt.htod_slice(self.d_tstats, &zeros)?;
+                let (mut p_c, mut p_p, mut p_ts) = (d_y10, self.d_prev_y10, self.d_tstats);
+                let (mut w_u, mut h_u) = (w as u32, h as u32);
+                let mut params: [*mut c_void; 5] = [
+                    &mut p_c as *mut _ as *mut c_void,
+                    &mut p_p as *mut _ as *mut c_void,
+                    &mut p_ts as *mut _ as *mut c_void,
+                    &mut w_u as *mut _ as *mut c_void,
+                    &mut h_u as *mut _ as *mut c_void,
+                ];
+                let grid = [w_u.div_ceil(32), h_u.div_ceil(32), 1];
+                // SAFETY: Exact 5-param PTX signature; d_y10 and d_prev_y10 cover w*h*2 bytes.
+                unsafe {
+                    self.rt.launch_kernel(self.fn_temporal, grid, [16, 16, 1], 0, &mut params)?;
+                }
+                self.rt.sync()?;
+                let mut raw = [0u8; 32];
+                self.rt.dtoh_slice(&mut raw, self.d_tstats)?;
+                let mut ts = [0u64; 4];
+                for i in 0..4 {
+                    ts[i] = u64::from_le_bytes([
+                        raw[i * 8], raw[i * 8 + 1], raw[i * 8 + 2], raw[i * 8 + 3],
+                        raw[i * 8 + 4], raw[i * 8 + 5], raw[i * 8 + 6], raw[i * 8 + 7],
+                    ]);
+                }
+                m.temporal_shimmer_pct = if ts[1] > 0 {
+                    (ts[0] as f64 * 100.0 / ts[1] as f64) as f32
+                } else {
+                    0.0
+                };
+                m.edge_energy_ratio = if ts[3] > 0 {
+                    ((ts[2] as f64 / ts[3] as f64) / 96.0).clamp(0.0, 2.0) as f32
+                } else {
+                    1.0
+                };
+            }
+            if self.rt.memcpy_dtod(self.d_prev_y10, d_y10, w * h * 2).is_ok() {
+                self.has_prev_y10.set(true);
+                self.prev_dims.set((w, h));
+            }
+        }
+        Ok(m)
     }
 
     pub fn audit_y10_dev_ptr(&self, d_y10: u64, w: usize, h: usize) -> Result<GpuFrameAuditMetrics, String> {
@@ -1716,11 +1874,22 @@ impl GpuArtifactAuditor {
         self.rt.htod_slice(self.d_y10, &y10_bytes[..need])?;
         self.audit_y10_dev_ptr(self.d_y10, w, h)
     }
+
+    pub fn audit_y10_frame_temporal(&self, y10_bytes: &[u8], w: usize, h: usize, scene_cut: bool) -> Result<GpuFrameAuditMetrics, String> {
+        let need = w * h * 2;
+        if y10_bytes.len() < need || w > self.alloc_w || h > self.alloc_h {
+            return Err("audit_y10_frame_temporal buffer mismatch".to_string());
+        }
+        self.rt.htod_slice(self.d_y10, &y10_bytes[..need])?;
+        self.audit_y10_dev_ptr_temporal(self.d_y10, w, h, scene_cut)
+    }
 }
 
 impl Drop for GpuArtifactAuditor {
     fn drop(&mut self) {
+        self.rt.free(self.d_tstats);
         self.rt.free(self.d_stats);
+        self.rt.free(self.d_prev_y10);
         self.rt.free(self.d_y10);
         self.rt.unload_module(self.module);
     }
@@ -2057,6 +2226,28 @@ mod tests {
             assert!((g_bad.seam_odd_ratio - cpu_bad.seam_odd_ratio).abs() < 0.01);
             assert!((g_bad.block_island_pct - cpu_bad.block_island_pct).abs() < 0.01);
             assert!(g_bad.seam_odd_ratio > 1.50 && g_bad.block_island_pct > 0.05);
+
+            // Verify Stage A5 temporal shimmer detection on flat region
+            let mut shimmer = clean.clone();
+            for y in 4..(h - 4) {
+                for x in 4..(w - 4) {
+                    let o = (y * w + x) * 2;
+                    let q0 = u16::from_le_bytes([clean[o], clean[o + 1]]) >> 6;
+                    let q1 = (q0 + 28).min(940);
+                    let b = (q1 << 6).to_le_bytes();
+                    shimmer[o] = b[0];
+                    shimmer[o + 1] = b[1];
+                }
+            }
+            let _ = aud.audit_y10_frame_temporal(&clean, w, h, true).expect("prime temporal");
+            let t_stable = aud.audit_y10_frame_temporal(&clean, w, h, false).expect("stable temporal");
+            let t_shim = aud.audit_y10_frame_temporal(&shimmer, w, h, false).expect("shimmer temporal");
+            println!(
+                "GPU_TEMP_AUDIT|stable={:.2}%|shimmer={:.2}%|edge={:.3}",
+                t_stable.temporal_shimmer_pct, t_shim.temporal_shimmer_pct, t_stable.edge_energy_ratio
+            );
+            assert!(t_stable.temporal_shimmer_pct < 0.5);
+            assert!(t_shim.temporal_shimmer_pct > 25.0);
         }
     }
 

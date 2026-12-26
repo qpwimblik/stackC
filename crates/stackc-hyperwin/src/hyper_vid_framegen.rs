@@ -19,8 +19,9 @@ use stackc::hf_tspline_cuda::CudaMiniRuntime;
 use crate::hyper_conv_media::{discover_media_tools, probe_media};
 use crate::hyper_vid_physics::GpuColorLockParams;
 use crate::hyperwin_nvof_fg::{
-    nvof_advance_bidir_frame_1080p, nvof_prepare_bidir_pair_1080p, nvof_synthesize_bgra_1080p,
-    nvof_synthesize_only_warp_1080p, nvof_warp_bidir_shutter_1080p,
+    nvof_advance_bidir_dev_bgra_1080p, nvof_advance_bidir_frame_1080p,
+    nvof_prepare_bidir_dev_pair_1080p, nvof_prepare_bidir_pair_1080p, nvof_synthesize_bgra_1080p,
+    nvof_synthesize_only_warp_1080p, nvof_warp_bidir_shutter_1080p, nvof_warp_bidir_v5_dev_1080p,
 };
 
 pub const FG_OW: usize = 1920;
@@ -221,9 +222,11 @@ pub struct PreOfaCudaBridge {
     d_su: u64,
     d_sv: u64,
     d_bgra: u64,
+    d_bgra_prev: u64,
     d_oy: u64,
     d_ou: u64,
     d_ov: u64,
+    stream: usize,
     alloc_sw: usize,
     alloc_sh: usize,
 }
@@ -244,29 +247,42 @@ impl PreOfaCudaBridge {
         let d_su = rt.alloc_u64(suv_sz).ok()?;
         let d_sv = rt.alloc_u64(suv_sz).ok()?;
         let d_bgra = rt.alloc_u64(FG_BGRA_BYTES).ok()?;
+        let d_bgra_prev = rt.alloc_u64(FG_BGRA_BYTES).ok()?;
         let d_oy = rt.alloc_u64(FG_YUV_Y_BYTES).ok()?;
         let d_ou = rt.alloc_u64(FG_YUV_UV_BYTES).ok()?;
         let d_ov = rt.alloc_u64(FG_YUV_UV_BYTES).ok()?;
-        Some(Self { rt, module, fn_pre, fn_b2y, d_sy, d_su, d_sv, d_bgra, d_oy, d_ou, d_ov, alloc_sw: sw, alloc_sh: sh })
+        let stream = rt.create_stream().unwrap_or(0);
+        Some(Self {
+            rt, module, fn_pre, fn_b2y,
+            d_sy, d_su, d_sv, d_bgra, d_bgra_prev, d_oy, d_ou, d_ov,
+            stream, alloc_sw: sw, alloc_sh: sh,
+        })
     }
 
-    pub fn pre_ofa_yuv_to_bgra_1080p(
+    fn slot_ptr(&self, slot: usize) -> u64 {
+        if slot == 0 { self.d_bgra } else { self.d_bgra_prev }
+    }
+
+    /// Uploads only native YUV420p (`sw*sh*3/2` bytes) and writes color-locked `1920x1080` BGRA
+    /// directly into VRAM slot `0` or `1` (**0 bytes BGRA PCIe readback**).
+    pub fn pre_ofa_yuv_to_dev_bgra_1080p(
         &self,
         yuv: &[u8],
         sw: usize,
         sh: usize,
         lock: &GpuColorLockParams,
-        out_bgra: &mut [u8],
-    ) -> Result<(), String> {
+        slot: usize,
+    ) -> Result<u64, String> {
         let sy_sz = sw * sh;
         let suv_sz = (sw / 2) * (sh / 2);
-        if yuv.len() < sy_sz + suv_sz * 2 || out_bgra.len() < FG_BGRA_BYTES {
-            return Err("pre_ofa buffer too small".to_string());
+        if yuv.len() < sy_sz + suv_sz * 2 {
+            return Err("pre_ofa dev buffer too small".to_string());
         }
         self.rt.htod_slice(self.d_sy, &yuv[..sy_sz])?;
         self.rt.htod_slice(self.d_su, &yuv[sy_sz..sy_sz + suv_sz])?;
         self.rt.htod_slice(self.d_sv, &yuv[sy_sz + suv_sz..sy_sz + suv_sz * 2])?;
-        let (mut p_y, mut p_u, mut p_v, mut p_b) = (self.d_sy, self.d_su, self.d_sv, self.d_bgra);
+        let d_dst = self.slot_ptr(slot);
+        let (mut p_y, mut p_u, mut p_v, mut p_b) = (self.d_sy, self.d_su, self.d_sv, d_dst);
         let (mut sw_u, mut sh_u, mut dw_u, mut dh_u) = (sw as u32, sh as u32, FG_OW as u32, FG_OH as u32);
         let (mut gr, mut gg, mut gb) = (lock.gain_r, lock.gain_g, lock.gain_b);
         let (mut cr, mut cg, mut cb) = (lock.cont_r, lock.cont_g, lock.cont_b);
@@ -283,18 +299,23 @@ impl PreOfaCudaBridge {
             &mut le as *mut _ as *mut c_void,
         ];
         unsafe {
-            self.rt.launch_kernel(self.fn_pre, [dw_u.div_ceil(16), dh_u.div_ceil(16), 1], [16, 16, 1], 0, &mut params)?;
+            if self.stream != 0 {
+                self.rt.launch_kernel_on_stream(self.fn_pre, [dw_u.div_ceil(16), dh_u.div_ceil(16), 1], [16, 16, 1], 0, self.stream, &mut params)?;
+            } else {
+                self.rt.launch_kernel(self.fn_pre, [dw_u.div_ceil(16), dh_u.div_ceil(16), 1], [16, 16, 1], 0, &mut params)?;
+            }
         }
-        self.rt.sync()?;
-        self.rt.dtoh_slice(&mut out_bgra[..FG_BGRA_BYTES], self.d_bgra)
+        if self.stream != 0 { self.rt.await_cuda_stream(self.stream)?; } else { self.rt.sync()?; }
+        Ok(d_dst)
     }
 
-    pub fn bgra_1080p_to_yuv420p(&self, bgra: &[u8], out_yuv: &mut [u8]) -> Result<(), String> {
-        if bgra.len() < FG_BGRA_BYTES || out_yuv.len() < FG_YUV_FRAME_BYTES {
-            return Err("bgra_to_yuv buffer too small".to_string());
+    /// Converts a GPU-resident `1920x1080` BGRA device pointer directly to `yuv420p`
+    /// and downloads only the compact YUV output (**0 bytes BGRA HtoD**).
+    pub fn bgra_dev_1080p_to_yuv420p(&self, d_bgra: u64, out_yuv: &mut [u8]) -> Result<(), String> {
+        if d_bgra == 0 || out_yuv.len() < FG_YUV_FRAME_BYTES {
+            return Err("bgra_dev_to_yuv invalid ptr or small buffer".to_string());
         }
-        self.rt.htod_slice(self.d_bgra, &bgra[..FG_BGRA_BYTES])?;
-        let (mut p_b, mut p_y, mut p_u, mut p_v) = (self.d_bgra, self.d_oy, self.d_ou, self.d_ov);
+        let (mut p_b, mut p_y, mut p_u, mut p_v) = (d_bgra, self.d_oy, self.d_ou, self.d_ov);
         let (mut w_u, mut h_u) = (FG_OW as u32, FG_OH as u32);
         let mut params: [*mut c_void; 6] = [
             &mut p_b as *mut _ as *mut c_void, &mut p_y as *mut _ as *mut c_void,
@@ -302,12 +323,39 @@ impl PreOfaCudaBridge {
             &mut w_u as *mut _ as *mut c_void, &mut h_u as *mut _ as *mut c_void,
         ];
         unsafe {
-            self.rt.launch_kernel(self.fn_b2y, [w_u.div_ceil(16), h_u.div_ceil(16), 1], [16, 16, 1], 0, &mut params)?;
+            if self.stream != 0 {
+                self.rt.launch_kernel_on_stream(self.fn_b2y, [w_u.div_ceil(16), h_u.div_ceil(16), 1], [16, 16, 1], 0, self.stream, &mut params)?;
+            } else {
+                self.rt.launch_kernel(self.fn_b2y, [w_u.div_ceil(16), h_u.div_ceil(16), 1], [16, 16, 1], 0, &mut params)?;
+            }
         }
-        self.rt.sync()?;
+        if self.stream != 0 { self.rt.await_cuda_stream(self.stream)?; } else { self.rt.sync()?; }
         self.rt.dtoh_slice(&mut out_yuv[..FG_YUV_Y_BYTES], self.d_oy)?;
         self.rt.dtoh_slice(&mut out_yuv[FG_YUV_Y_BYTES..FG_YUV_Y_BYTES + FG_YUV_UV_BYTES], self.d_ou)?;
         self.rt.dtoh_slice(&mut out_yuv[FG_YUV_Y_BYTES + FG_YUV_UV_BYTES..FG_YUV_FRAME_BYTES], self.d_ov)
+    }
+
+    pub fn pre_ofa_yuv_to_bgra_1080p(
+        &self,
+        yuv: &[u8],
+        sw: usize,
+        sh: usize,
+        lock: &GpuColorLockParams,
+        out_bgra: &mut [u8],
+    ) -> Result<(), String> {
+        if out_bgra.len() < FG_BGRA_BYTES {
+            return Err("pre_ofa buffer too small".to_string());
+        }
+        let d_dst = self.pre_ofa_yuv_to_dev_bgra_1080p(yuv, sw, sh, lock, 0)?;
+        self.rt.dtoh_slice(&mut out_bgra[..FG_BGRA_BYTES], d_dst)
+    }
+
+    pub fn bgra_1080p_to_yuv420p(&self, bgra: &[u8], out_yuv: &mut [u8]) -> Result<(), String> {
+        if bgra.len() < FG_BGRA_BYTES || out_yuv.len() < FG_YUV_FRAME_BYTES {
+            return Err("bgra_to_yuv buffer too small".to_string());
+        }
+        self.rt.htod_slice(self.d_bgra, &bgra[..FG_BGRA_BYTES])?;
+        self.bgra_dev_1080p_to_yuv420p(self.d_bgra, out_yuv)
     }
 
     pub fn matches_src(&self, sw: usize, sh: usize) -> bool {
@@ -317,7 +365,10 @@ impl PreOfaCudaBridge {
 
 impl Drop for PreOfaCudaBridge {
     fn drop(&mut self) {
-        for p in [self.d_sy, self.d_su, self.d_sv, self.d_bgra, self.d_oy, self.d_ou, self.d_ov] {
+        if self.stream != 0 {
+            self.rt.destroy_stream(self.stream);
+        }
+        for p in [self.d_sy, self.d_su, self.d_sv, self.d_bgra, self.d_bgra_prev, self.d_oy, self.d_ou, self.d_ov] {
             self.rt.free(p);
         }
         self.rt.unload_module(self.module);
@@ -402,15 +453,46 @@ impl Default for StreamingOfaConfig {
     }
 }
 
-fn hv_fg_detect_cut(f0: &[u8], f1: &[u8]) -> bool {
-    let mut probe = [0.0f32; 64];
-    let stride = (FG_BGRA_BYTES / 64).max(4);
-    for (i, slot) in probe.iter_mut().enumerate() {
-        let off = (i * stride).min(FG_BGRA_BYTES - 1);
-        *slot = (f1[off] as f32 - f0[off] as f32) / 255.0;
+/// Multi-block `BalTrit64` Y-plane scene-cut & flash detector (zero BGRA needed).
+pub fn hv_fg_detect_cut_yuv(y0: &[u8], y1: &[u8], sw: usize, sh: usize) -> bool {
+    let need = sw.saturating_mul(sh);
+    if sw < 16 || sh < 16 || y0.len() < need || y1.len() < need {
+        return false;
     }
-    let bt = BalTrit64::from_f32_deadzone(&probe, 0.14);
-    bt.pos.count_ones() + bt.neg.count_ones() > 42
+    let mut prev_luma = [0.0f32; 64];
+    let mut delta_luma = [0.0f32; 64];
+    for gy in 0..8usize {
+        let py = ((gy * sh) / 8 + sh / 16).min(sh - 2);
+        for gx in 0..8usize {
+            let px = ((gx * sw) / 8 + sw / 16).min(sw - 2);
+            let k0 = py * sw + px;
+            let k1 = (py + 1) * sw + px;
+            let l0 = ((y0[k0] as u32) + (y0[k0 + 1] as u32) + (y0[k1] as u32) + (y0[k1 + 1] as u32)) as f32 / (4.0 * 255.0);
+            let l1 = ((y1[k0] as u32) + (y1[k0 + 1] as u32) + (y1[k1] as u32) + (y1[k1 + 1] as u32)) as f32 / (4.0 * 255.0);
+            let idx = (gy << 3) | gx;
+            prev_luma[idx] = l0 - 0.5;
+            delta_luma[idx] = l1 - l0;
+        }
+    }
+    let tr_prev = BalTrit64::from_f32_deadzone(&prev_luma, 0.03);
+    let tr_cut = BalTrit64::from_f32_deadzone(&delta_luma, 0.09);
+    tr_cut.active_count() >= 48 && tr_prev.sign_conflict_mask(tr_cut).count_ones() >= 18
+}
+
+fn hv_fg_detect_cut(f0: &[u8], f1: &[u8]) -> bool {
+    let mut prev_luma = [0.0f32; 64];
+    let mut delta_luma = [0.0f32; 64];
+    let stride = (FG_BGRA_BYTES / 64).max(4) & !3;
+    for i in 0..64usize {
+        let off = (i * stride).min(FG_BGRA_BYTES - 4);
+        let l0 = (19 * (f0[off] as u32) + 183 * (f0[off + 1] as u32) + 54 * (f0[off + 2] as u32)) as f32 / (256.0 * 255.0);
+        let l1 = (19 * (f1[off] as u32) + 183 * (f1[off + 1] as u32) + 54 * (f1[off + 2] as u32)) as f32 / (256.0 * 255.0);
+        prev_luma[i] = l0 - 0.5;
+        delta_luma[i] = l1 - l0;
+    }
+    let tr_prev = BalTrit64::from_f32_deadzone(&prev_luma, 0.03);
+    let tr_cut = BalTrit64::from_f32_deadzone(&delta_luma, 0.09);
+    tr_cut.active_count() >= 48 && tr_prev.sign_conflict_mask(tr_cut).count_ones() >= 18
 }
 
 /// Zero-disk-I/O streaming frame generator: decodes native `yuv420p`, runs Pre-OFA CUDA clarity
@@ -489,15 +571,101 @@ pub fn hv_fg_stream_clip_to_yuv420p_1080p(
         let _ = th.join(); let _ = dec.wait();
         return Err("empty clip in streaming OFA".to_string());
     };
+    let mut yuv_out = vec![0u8; FG_YUV_FRAME_BYTES];
+    let (mut frames_in, mut frames_out) = (1u64, 0u64);
+    let mut phase = *carry_phase;
+
+    // Fast path: 100% GPU-resident zero-BGRA-roundtrip streaming (YUV HtoD -> CUDA -> Ada OFA V5 -> YUV DtoH)
+    let mut use_dev_path = bridge.is_some() && cfg.enable_bidir_ofa && cfg.enable_pre_ofa_clarity;
+    let mut dev_prev_slot = 0usize;
+    let mut dev_prev_ptr = 0u64;
+    let mut prev_y = vec![0u8; sw * sh];
+    if use_dev_path {
+        if let Some(ref br) = bridge {
+            match br.pre_ofa_yuv_to_dev_bgra_1080p(&y0, sw, sh, color_lock, dev_prev_slot) {
+                Ok(ptr) => {
+                    dev_prev_ptr = ptr;
+                    prev_y.copy_from_slice(&y0[..sw * sh]);
+                }
+                Err(_) => { use_dev_path = false; }
+            }
+        }
+    }
+
+    if use_dev_path {
+        let mut gpu_prev_is_f0 = false;
+        while let Ok(yn) = rx.recv() {
+            frames_in += 1;
+            let cut = hv_fg_detect_cut_yuv(&prev_y, &yn[..sw * sh], sw, sh);
+            let dev_curr_slot = dev_prev_slot ^ 1;
+            let dev_curr_ptr = match bridge.as_ref() {
+                Some(br) => match br.pre_ofa_yuv_to_dev_bgra_1080p(&yn, sw, sh, color_lock, dev_curr_slot) {
+                    Ok(p) => p,
+                    Err(_) => { let _ = free_tx.send(yn); break; }
+                },
+                None => { let _ = free_tx.send(yn); break; }
+            };
+            let mut primed = false;
+            let mut used_bidir_pair = false;
+            while phase < 1.0 {
+                let t = phase.clamp(0.0, 0.9999) as f32;
+                let force_raw = cut || (t < 0.02 && cfg.shutter_strength <= 0.01);
+                let out_ptr = if force_raw {
+                    dev_prev_ptr
+                } else {
+                    if !primed {
+                        primed = true;
+                        let prep = if gpu_prev_is_f0 {
+                            nvof_advance_bidir_dev_bgra_1080p(dev_curr_ptr, cut)
+                        } else {
+                            nvof_prepare_bidir_dev_pair_1080p(dev_prev_ptr, dev_curr_ptr, cut)
+                        };
+                        used_bidir_pair = prep.is_some();
+                    }
+                    if used_bidir_pair {
+                        nvof_warp_bidir_v5_dev_1080p(t, cut, cfg.shutter_strength, 0.18, true)
+                            .map(|x| x.0)
+                            .unwrap_or(dev_prev_ptr)
+                    } else {
+                        dev_prev_ptr
+                    }
+                };
+                if let Some(ref br) = bridge {
+                    br.bgra_dev_1080p_to_yuv420p(out_ptr, &mut yuv_out)?;
+                }
+                emit_yuv(&yuv_out, frames_out == 0 || cut)?;
+                frames_out += 1;
+                phase += step;
+            }
+            phase -= 1.0;
+            prev_y.copy_from_slice(&yn[..sw * sh]);
+            let _ = free_tx.send(yn);
+            dev_prev_slot = dev_curr_slot;
+            dev_prev_ptr = dev_curr_ptr;
+            gpu_prev_is_f0 = used_bidir_pair;
+        }
+        if frames_out == 0 || phase < step * 0.5 {
+            if let Some(ref br) = bridge {
+                br.bgra_dev_1080p_to_yuv420p(dev_prev_ptr, &mut yuv_out)?;
+            }
+            emit_yuv(&yuv_out, frames_out == 0)?;
+            frames_out += 1;
+        }
+        *carry_phase = phase.clamp(0.0, 0.9999);
+        let _ = free_tx.send(y0);
+        drop(free_tx);
+        drop(rx);
+        let _ = th.join();
+        let _ = dec.wait();
+        return Ok((frames_in, frames_out));
+    }
+
     let mut f0 = vec![0u8; FG_BGRA_BYTES];
     let mut f1 = vec![0u8; FG_BGRA_BYTES];
     let mut warp = vec![0u8; FG_BGRA_BYTES];
-    let mut yuv_out = vec![0u8; FG_YUV_FRAME_BYTES];
     to_bgra(&y0, &mut f0, bridge);
     let _ = free_tx.send(y0);
 
-    let (mut frames_in, mut frames_out) = (1u64, 0u64);
-    let mut phase = *carry_phase;
     let mut bidir_ok = cfg.enable_bidir_ofa;
     let mut unidir_ok = true;
     let mut gpu_prev_is_f0 = false;
@@ -640,6 +808,25 @@ mod tests {
             assert!(n_out >= min_out && n_out == count, "fps={} got {}", fps, n_out);
         }
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn yuv_baltrit64_scene_cut_detector_classifies_static_motion_and_cut() {
+        let (sw, sh) = (64usize, 32usize);
+        let y_dark = vec![32u8; sw * sh];
+        let y_same = y_dark.clone();
+        assert!(!hv_fg_detect_cut_yuv(&y_dark, &y_same, sw, sh));
+
+        let mut y_motion = y_dark.clone();
+        for y in 8..20 {
+            for x in 16..28 {
+                y_motion[y * sw + x] = 200;
+            }
+        }
+        assert!(!hv_fg_detect_cut_yuv(&y_dark, &y_motion, sw, sh));
+
+        let y_bright = vec![232u8; sw * sh];
+        assert!(hv_fg_detect_cut_yuv(&y_dark, &y_bright, sw, sh));
     }
 
     #[test]

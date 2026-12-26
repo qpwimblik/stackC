@@ -27,8 +27,8 @@ use crate::hyper_conv_media::{discover_media_tools, probe_media, ConversionVerif
 use crate::hyper_conv_opt_ctrl::SceneOptController;
 use crate::hyper_conv_vsr::{hc_vsr_runtime_active_cached, hc_vsr_upscale_rgb24_image};
 use crate::hyper_pic_clarity::{
-    audit_y10_frame_cpu_fallback, hc_img_gpu_stats_and_fuse_hdr48be, GpuArtifactAuditor,
-    ImgHdr16FuseParams, HC_CLARITY_IMG_PTX,
+    audit_y10_frame_cpu_fallback, hc_img_gpu_stats_and_fuse_hdr48be, AnalyticUltra2Cuda,
+    AnalyticUltra2Params, GpuArtifactAuditor, ImgHdr16FuseParams, HC_CLARITY_IMG_PTX,
 };
 
 pub const HC_IMG_MAX_PIXELS: u64 = 24_000_000;
@@ -868,6 +868,421 @@ fn hc_img_audit_rgb48be(rgb48be: &[u8], dw: usize, dh: usize) -> (f32, f32, bool
     (m.seam_odd_ratio, m.block_island_pct, passed)
 }
 
+struct ImageSrStageResult {
+    dst_rgb48be: Vec<u8>,
+    cuda_used: bool,
+    vsr_confirmed_active: bool,
+    d4_views: u8,
+    tiles_used: u32,
+    sr_engine_used: String,
+    precomputed_audit: Option<(f32, f32, bool)>,
+    max_cll: u32,
+    max_fall: u32,
+}
+
+fn decode_input_rgb24(ffmpeg: &Path, input: &Path, sw: usize, sh: usize) -> Result<Vec<u8>, String> {
+    let dec = Command::new(ffmpeg)
+        .args(["-v", "error", "-i"])
+        .arg(input)
+        .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"])
+        .output()
+        .map_err(|e| format!("ffmpeg image decode failed: {}", e))?;
+    if !dec.status.success() || dec.stdout.len() < sw * sh * 3 {
+        return Err(format!(
+            "ffmpeg image decode incomplete: {}",
+            String::from_utf8_lossy(&dec.stderr).trim()
+        ));
+    }
+    let mut src_rgb24 = dec.stdout;
+    src_rgb24.truncate(sw * sh * 3);
+    Ok(src_rgb24)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_image_neural_sr_branch(
+    src_rgb24: &[u8],
+    sw: usize,
+    sh: usize,
+    dw: usize,
+    dh: usize,
+    choice: ImageSrMode,
+    fuse_on_gpu: &dyn Fn(&[u16], Option<(&[u8], usize, usize)>, f32, f32, &mut [u8]) -> Result<(), String>,
+    run_esrgan_only: &dyn Fn(&mut [u8]) -> Result<(String, bool), String>,
+    dst_rgb48be: &mut [u8],
+    on_progress: &mut dyn FnMut(f32, &str),
+) -> (bool, bool, bool, u8, u32, String) {
+    let mut cuda_used = false;
+    let mut vsr_confirmed_active = false;
+    let mut d4_views = 0u8;
+    let mut tiles_used = 1u32;
+    let mut sr_engine_used = "Analytic CUDA".to_string();
+    let mut handled_neural = false;
+
+    match choice {
+        ImageSrMode::RtxVsrFast | ImageSrMode::RtxVsrEnsemble => {
+            let use_d4 = choice == ImageSrMode::RtxVsrEnsemble;
+            on_progress(
+                0.32,
+                &format!(
+                    "Upscaling {}x{} -> {}x{} via RTX VSR{} (4:4:4 chroma)...",
+                    sw, sh, dw, dh, if use_d4 { " D4 Ensemble" } else { " 1x" }
+                ),
+            );
+            match hc_vsr_upscale_rgb24_image(src_rgb24, sw, sh, dw, dh, use_d4, true) {
+                Ok(vr) => {
+                    if fuse_on_gpu(&vr.rgb16, None, 1.0, 0.0, dst_rgb48be).is_ok() {
+                        cuda_used = true;
+                        vsr_confirmed_active = vr.vsr_confirmed_active;
+                        d4_views = vr.d4_views;
+                        tiles_used = vr.tiles_used;
+                        sr_engine_used = if use_d4 {
+                            format!("RTX VSR D4 ({}t)", vr.tiles_used)
+                        } else {
+                            format!("RTX VSR 1x ({}t)", vr.tiles_used)
+                        };
+                        handled_neural = true;
+                    }
+                }
+                Err(e) => {
+                    if hc_esr_runtime_ready() {
+                        on_progress(0.36, &format!("RTX VSR standby ({}) -> Real-ESRGAN DML 4x", e));
+                        if let Ok((lbl, ok_c)) = run_esrgan_only(dst_rgb48be) {
+                            cuda_used = ok_c;
+                            sr_engine_used = format!("{} (VSR standby)", lbl);
+                            handled_neural = true;
+                        }
+                    } else {
+                        on_progress(0.36, &format!("RTX VSR standby ({}) -> CUDA Super-Clarity", e));
+                        sr_engine_used = "Analytic CUDA (VSR standby)".to_string();
+                    }
+                }
+            }
+        }
+        ImageSrMode::HybridVsrEsrgan => {
+            on_progress(0.28, &format!("Hybrid pass 1/2: RTX VSR D4 ({}x{} -> {}x{})...", sw, sh, dw, dh));
+            match hc_vsr_upscale_rgb24_image(src_rgb24, sw, sh, dw, dh, true, true) {
+                Ok(vr) => {
+                    let esr_opt = if hc_esr_runtime_ready() {
+                        on_progress(0.50, "Hybrid pass 2/2: Real-ESRGAN DML texture reinforcement...");
+                        let mut esr_buf = Vec::new();
+                        let ok = EsrganFrameEngine::try_init(sw, sh)
+                            .and_then(|mut eng| {
+                                let _ = eng.upscale_frame_4x(src_rgb24, sw, sh, true, &mut esr_buf)?;
+                                Ok(())
+                            })
+                            .is_ok();
+                        if ok { Some((esr_buf, sw * ESR_SCALE, sh * ESR_SCALE)) } else { None }
+                    } else {
+                        None
+                    };
+                    let hyb_str = if esr_opt.is_some() { 0.42 } else { 0.0 };
+                    let esr_ref = esr_opt.as_ref().map(|(b, w, h)| (b.as_slice(), *w, *h));
+                    if fuse_on_gpu(&vr.rgb16, esr_ref, 1.0, hyb_str, dst_rgb48be).is_ok() {
+                        cuda_used = true;
+                        vsr_confirmed_active = vr.vsr_confirmed_active;
+                        d4_views = vr.d4_views;
+                        tiles_used = vr.tiles_used;
+                        sr_engine_used = if esr_opt.is_some() {
+                            format!("Hybrid VSR-D4+ESRGAN ({}t)", vr.tiles_used)
+                        } else {
+                            format!("RTX VSR D4 ({}t)", vr.tiles_used)
+                        };
+                        handled_neural = true;
+                    }
+                }
+                Err(e) => {
+                    if hc_esr_runtime_ready() {
+                        on_progress(0.38, &format!("Hybrid VSR standby ({}) -> Real-ESRGAN DML 4x", e));
+                        if let Ok((lbl, ok_c)) = run_esrgan_only(dst_rgb48be) {
+                            cuda_used = ok_c;
+                            sr_engine_used = format!("{} (VSR standby)", lbl);
+                            handled_neural = true;
+                        }
+                    } else {
+                        sr_engine_used = "Analytic CUDA (VSR standby)".to_string();
+                    }
+                }
+            }
+        }
+        ImageSrMode::RealEsrganGpu => {
+            if hc_esr_runtime_ready() {
+                on_progress(0.34, &format!("Upscaling {}x{} -> {}x{} via Real-ESRGAN DML 4x...", sw, sh, dw, dh));
+                if let Ok((lbl, ok_c)) = run_esrgan_only(dst_rgb48be) {
+                    cuda_used = ok_c;
+                    sr_engine_used = lbl;
+                    handled_neural = true;
+                }
+            }
+        }
+        _ => {}
+    }
+
+    (handled_neural, cuda_used, vsr_confirmed_active, d4_views, tiles_used, sr_engine_used)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_image_sr_stage(
+    src_rgb24: &mut [u8],
+    sw: usize,
+    sh: usize,
+    dw: usize,
+    dh: usize,
+    cfg: &ImageConvertConfig,
+    on_progress: &mut dyn FnMut(f32, &str),
+) -> ImageSrStageResult {
+    let is_upscale = dw > sw || dh > sh;
+    let choice = if is_upscale {
+        let want_vsr_probe = matches!(
+            cfg.sr_mode,
+            ImageSrMode::AutoSmart | ImageSrMode::RtxVsrFast | ImageSrMode::RtxVsrEnsemble | ImageSrMode::HybridVsrEsrgan
+        );
+        let vsr_active = if want_vsr_probe { hc_vsr_runtime_active_cached() } else { false };
+        hc_img_pareto_select_sr(sw, sh, dw, dh, cfg.sr_mode, vsr_active, hc_esr_runtime_ready())
+    } else {
+        ImageSrMode::AnalyticCuda
+    };
+    let mut cpu_deblocked = false;
+    if cfg.deblock_jpeg && is_upscale && choice != ImageSrMode::AnalyticCuda {
+        hc_img_deblock_8x8_soft(src_rgb24, sw, sh);
+        cpu_deblocked = true;
+    }
+
+    let hdr_kind = match cfg.hdr_mode {
+        ImageHdrMode::HdrPqBt2020_16 => 0u32,
+        ImageHdrMode::HdrHlgBt2020_16 => 1u32,
+        ImageHdrMode::SdrRgb16 => 2u32,
+    };
+    let mut dst_rgb48be = vec![0u8; dw * dh * 6];
+    let (handled_neural, mut cuda_used, vsr_confirmed_active, d4_views, tiles_used, mut sr_engine_used) = {
+        let src_ref: &[u8] = src_rgb24;
+        let fuse_on_gpu = |n16: &[u16], esr: Option<(&[u8], usize, usize)>, c444: f32, hyb: f32, dst: &mut [u8]| -> Result<(), String> {
+            let (esr_opt, ew, eh) = match esr {
+                Some((buf, w, h)) => (Some(buf), w, h),
+                None => (None, 0, 0),
+            };
+            hc_img_gpu_stats_and_fuse_hdr48be(
+                n16,
+                Some(src_ref), sw, sh,
+                esr_opt, ew, eh,
+                dw, dh, dst,
+                |sums, hist| {
+                    let (gain_rgb, contrast_rgb, mean_rgb) = hc_img_compute_asinh_lock(src_ref, sw, sh, sums);
+                    let mut ctrl = SceneOptController::new(cfg.peak_nits);
+                    let (itm, _, _, _) = ctrl.update_from_hist64(hist, true);
+                    ImgHdr16FuseParams {
+                        peak_nits: itm.effective_peak_nits,
+                        knee_start: itm.knee_start,
+                        knee_inv_w: itm.knee_inv_width,
+                        sat_roll: itm.sat_rolloff,
+                        hdr_kind,
+                        chroma_444_str: c444,
+                        hybrid_str: hyb,
+                        gain_rgb,
+                        contrast_rgb,
+                        mean_rgb,
+                    }
+                },
+            ).map(|_| ())
+        };
+        let run_esrgan_only = |dst: &mut [u8]| -> Result<(String, bool), String> {
+            let mut eng = EsrganFrameEngine::try_init(sw, sh)?;
+            let mut esr_buf = Vec::new();
+            let _ = eng.upscale_frame_4x(src_ref, sw, sh, true, &mut esr_buf)?;
+            drop(eng);
+            let (ew, eh) = (sw * ESR_SCALE, sh * ESR_SCALE);
+            let n16 = hc_img_resize_rgb24_to_rgb16(&esr_buf, ew, eh, dw, dh);
+            fuse_on_gpu(&n16, None, 0.35, 0.0, dst)?;
+            Ok(("Real-ESRGAN DML 4x".to_string(), true))
+        };
+        if is_upscale {
+            run_image_neural_sr_branch(
+                src_ref, sw, sh, dw, dh, choice, &fuse_on_gpu, &run_esrgan_only, &mut dst_rgb48be, on_progress,
+            )
+        } else {
+            (false, false, false, 0u8, 1u32, "Analytic CUDA".to_string())
+        }
+    };
+
+    let mut precomputed_audit: Option<(f32, f32, bool)> = None;
+    let (max_cll, max_fall) = if handled_neural {
+        hc_img_measure_luma_stats(src_rgb24, sw, sh, cfg)
+    } else if is_upscale {
+        let mut au_done = false;
+        if let Some(au2) = AnalyticUltra2Cuda::try_init_image(sw, sh, dw, dh) {
+            on_progress(
+                0.40,
+                &format!(
+                    "Scaling {}x{} -> {}x{} ({:.2} MP) Analytic Ultra 2.0 CUDA HDR 16-bit...",
+                    sw, sh, dw, dh, (dw as f64 * dh as f64) / 1_000_000.0
+                ),
+            );
+            let mut rgb16 = vec![0u16; dw * dh * 3];
+            let base_params = AnalyticUltra2Params {
+                deblock_str: if cfg.deblock_jpeg && !cpu_deblocked { 0.55 } else { 0.0 },
+                dering_str: if cfg.deblock_jpeg && !cpu_deblocked { 0.28 } else { 0.0 },
+                w158_gain: if cfg.micro_cas { 0.24 } else { 0.0 },
+                deband_str: 0.55,
+                ibp_lambda: if cfg.micro_cas { 0.40 } else { 0.22 },
+                micro_contrast: if cfg.micro_cas { 0.14 } else { 0.0 },
+                cfl_str: 0.72,
+                ..Default::default()
+            };
+            let fuse_au = |r16: &[u16], dst: &mut [u8]| -> bool {
+                hc_img_gpu_stats_and_fuse_hdr48be(
+                    r16, Some(src_rgb24), sw, sh, None, 0, 0, dw, dh, dst,
+                    |sums, hist| {
+                        let (gain_rgb, contrast_rgb, mean_rgb) = hc_img_compute_asinh_lock(src_rgb24, sw, sh, sums);
+                        let mut ctrl = SceneOptController::new(cfg.peak_nits);
+                        let (itm, _, _, _) = ctrl.update_from_hist64(hist, true);
+                        ImgHdr16FuseParams {
+                            peak_nits: itm.effective_peak_nits,
+                            knee_start: itm.knee_start,
+                            knee_inv_w: itm.knee_inv_width,
+                            sat_roll: itm.sat_rolloff,
+                            hdr_kind,
+                            chroma_444_str: 0.30,
+                            hybrid_str: 0.0,
+                            gain_rgb,
+                            contrast_rgb,
+                            mean_rgb,
+                        }
+                    },
+                ).is_ok()
+            };
+            if au2.upscale_rgb24_to_rgb16(src_rgb24, &base_params, &mut rgb16).is_ok()
+                && fuse_au(&rgb16, &mut dst_rgb48be)
+            {
+                let mut aud = hc_img_audit_rgb48be(&dst_rgb48be, dw, dh);
+                if aud.0 > 1.20 || aud.1 > 0.08 {
+                    let heal_params = AnalyticUltra2Params {
+                        deblock_str: 0.92,
+                        dering_str: 0.45,
+                        w158_gain: 0.12,
+                        deband_str: 0.65,
+                        ibp_lambda: 0.20,
+                        micro_contrast: 0.05,
+                        cfl_str: 0.60,
+                        ..Default::default()
+                    };
+                    if au2.upscale_rgb24_to_rgb16(src_rgb24, &heal_params, &mut rgb16).is_ok()
+                        && fuse_au(&rgb16, &mut dst_rgb48be)
+                    {
+                        aud = hc_img_audit_rgb48be(&dst_rgb48be, dw, dh);
+                    }
+                }
+                precomputed_audit = Some(aud);
+                cuda_used = true;
+                sr_engine_used = if sr_engine_used.contains("VSR standby") {
+                    "Analytic Ultra 2.0 CUDA (VSR standby)".to_string()
+                } else {
+                    "Analytic Ultra 2.0 CUDA".to_string()
+                };
+                au_done = true;
+            }
+        }
+        if au_done {
+            hc_img_measure_luma_stats(src_rgb24, sw, sh, cfg)
+        } else {
+            if cfg.deblock_jpeg && !cpu_deblocked {
+                hc_img_deblock_8x8_soft(src_rgb24, sw, sh);
+            }
+            let ok_c = hc_img_try_cuda_upscale(src_rgb24, sw, sh, dw, dh, cfg, &mut dst_rgb48be);
+            cuda_used = ok_c;
+            if !ok_c {
+                sr_engine_used = "CPU Fallback".to_string();
+            }
+            if ok_c {
+                hc_img_measure_luma_stats(src_rgb24, sw, sh, cfg)
+            } else {
+                hc_img_process_cpu(src_rgb24, sw, sh, dw, dh, cfg, &mut dst_rgb48be)
+            }
+        }
+    } else {
+        on_progress(
+            0.40,
+            &format!(
+                "Scaling {}x{} -> {}x{} ({:.2} MP) Super-Clarity HDR 16-bit...",
+                sw, sh, dw, dh, (dw as f64 * dh as f64) / 1_000_000.0
+            ),
+        );
+        let ok_c = hc_img_try_cuda_upscale(src_rgb24, sw, sh, dw, dh, cfg, &mut dst_rgb48be);
+        cuda_used = ok_c;
+        sr_engine_used = if ok_c { "Box Downscale CUDA".to_string() } else { "Box Downscale CPU".to_string() };
+        if ok_c {
+            hc_img_measure_luma_stats(src_rgb24, sw, sh, cfg)
+        } else {
+            hc_img_process_cpu(src_rgb24, sw, sh, dw, dh, cfg, &mut dst_rgb48be)
+        }
+    };
+
+    ImageSrStageResult {
+        dst_rgb48be,
+        cuda_used,
+        vsr_confirmed_active,
+        d4_views,
+        tiles_used,
+        sr_engine_used,
+        precomputed_audit,
+        max_cll,
+        max_fall,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_rgb48be_to_hdr_png(
+    ffmpeg: &Path,
+    output: &Path,
+    dw: usize,
+    dh: usize,
+    dst_rgb48be: &[u8],
+    cfg: &ImageConvertConfig,
+    max_cll: u32,
+    max_fall: u32,
+    on_progress: &mut dyn FnMut(f32, &str),
+) -> Result<(), String> {
+    on_progress(0.78, "Encoding lossless 16-bit PNG via FFmpeg...");
+    let mut enc = Command::new(ffmpeg)
+        .args([
+            "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb48be",
+            "-s", &format!("{}x{}", dw, dh), "-i", "pipe:0", "-frames:v", "1",
+            "-c:v", "png", "-pix_fmt", "rgb48be", "-compression_level", "3", "-pred", "paeth",
+        ])
+        .arg(output)
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("ffmpeg png encode spawn failed: {}", e))?;
+
+    let enc_err_pipe = enc.stderr.take();
+    let enc_err_buf = Arc::new(Mutex::new(String::new()));
+    let ee_c = Arc::clone(&enc_err_buf);
+    let th_err = thread::spawn(move || {
+        if let Some(mut e) = enc_err_pipe {
+            let mut s = String::new();
+            let _ = e.read_to_string(&mut s);
+            if let Ok(mut g) = ee_c.lock() {
+                *g = s;
+            }
+        }
+    });
+
+    if let Some(mut stdin) = enc.stdin.take() {
+        for chunk in dst_rgb48be.chunks(4 * 1024 * 1024) {
+            stdin.write_all(chunk).map_err(|e| format!("png pipe write failed: {}", e))?;
+        }
+        let _ = stdin.flush();
+    }
+    let status = enc.wait().map_err(|e| format!("ffmpeg png wait failed: {}", e))?;
+    let _ = th_err.join();
+    if !status.success() {
+        let msg = enc_err_buf.lock().map(|g| g.clone()).unwrap_or_default();
+        return Err(format!("ffmpeg png encode failed: {}", msg.trim()));
+    }
+
+    on_progress(0.92, "Writing W3C PNG 3rd Ed. cICP / mDCv / cLLi HDR chunks...");
+    hc_img_inject_png_hdr_chunks(output, cfg.hdr_mode, cfg.peak_nits, max_cll, max_fall)
+}
+
 /// Converts JPG (or any FFmpeg-readable image) into a 16-bit HDR PNG with locked aspect ratio up to 24 MP.
 pub fn convert_image_to_hdr_png(
     input: &Path,
@@ -895,281 +1310,20 @@ pub fn convert_image_to_hdr_png(
     }
 
     on_progress(0.10, &format!("Decoding {}x{} image to RGB24...", sw, sh));
-    let dec = Command::new(&tools.ffmpeg)
-        .args(["-v", "error", "-i"])
-        .arg(input)
-        .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"])
-        .output()
-        .map_err(|e| format!("ffmpeg image decode failed: {}", e))?;
-    if !dec.status.success() || dec.stdout.len() < sw * sh * 3 {
-        return Err(format!(
-            "ffmpeg image decode incomplete: {}",
-            String::from_utf8_lossy(&dec.stderr).trim()
-        ));
-    }
-    let mut src_rgb24 = dec.stdout;
-    src_rgb24.truncate(sw * sh * 3);
+    let mut src_rgb24 = decode_input_rgb24(&tools.ffmpeg, input, sw, sh)?;
+    let sr = run_image_sr_stage(&mut src_rgb24, sw, sh, dw, dh, cfg, on_progress);
 
-    let is_upscale = dw > sw || dh > sh;
-    if cfg.deblock_jpeg && is_upscale {
-        hc_img_deblock_8x8_soft(&mut src_rgb24, sw, sh);
-    }
-    let choice = if is_upscale {
-        let want_vsr_probe = matches!(
-            cfg.sr_mode,
-            ImageSrMode::AutoSmart | ImageSrMode::RtxVsrFast | ImageSrMode::RtxVsrEnsemble | ImageSrMode::HybridVsrEsrgan
-        );
-        let vsr_active = if want_vsr_probe { hc_vsr_runtime_active_cached() } else { false };
-        hc_img_pareto_select_sr(sw, sh, dw, dh, cfg.sr_mode, vsr_active, hc_esr_runtime_ready())
-    } else {
-        ImageSrMode::AnalyticCuda
-    };
-
-    let mut dst_rgb48be = vec![0u8; dw * dh * 6];
-    let mut cuda_used = false;
-    let mut vsr_confirmed_active = false;
-    let mut d4_views = 0u8;
-    let mut tiles_used = 1u32;
-    let mut sr_engine_used = "Analytic CUDA".to_string();
-
-    let hdr_kind = match cfg.hdr_mode {
-        ImageHdrMode::HdrPqBt2020_16 => 0u32,
-        ImageHdrMode::HdrHlgBt2020_16 => 1u32,
-        ImageHdrMode::SdrRgb16 => 2u32,
-    };
-
-    let fuse_on_gpu = |n16: &[u16], esr: Option<(&[u8], usize, usize)>, c444: f32, hyb: f32, dst: &mut [u8]| -> Result<(), String> {
-        let (esr_opt, ew, eh) = match esr {
-            Some((buf, w, h)) => (Some(buf), w, h),
-            None => (None, 0, 0),
-        };
-        hc_img_gpu_stats_and_fuse_hdr48be(
-            n16,
-            Some(&src_rgb24), sw, sh,
-            esr_opt, ew, eh,
-            dw, dh, dst,
-            |sums, hist| {
-                let (gain_rgb, contrast_rgb, mean_rgb) = hc_img_compute_asinh_lock(&src_rgb24, sw, sh, sums);
-                let mut ctrl = SceneOptController::new(cfg.peak_nits);
-                let (itm, _, _, _) = ctrl.update_from_hist64(hist, true);
-                ImgHdr16FuseParams {
-                    peak_nits: itm.effective_peak_nits,
-                    knee_start: itm.knee_start,
-                    knee_inv_w: itm.knee_inv_width,
-                    sat_roll: itm.sat_rolloff,
-                    hdr_kind,
-                    chroma_444_str: c444,
-                    hybrid_str: hyb,
-                    gain_rgb,
-                    contrast_rgb,
-                    mean_rgb,
-                }
-            },
-        ).map(|_| ())
-    };
-
-    let run_esrgan_only = |dst: &mut [u8]| -> Result<(String, bool), String> {
-        let mut eng = EsrganFrameEngine::try_init(sw, sh)?;
-        let mut esr_buf = Vec::new();
-        let _ = eng.upscale_frame_4x(&src_rgb24, sw, sh, true, &mut esr_buf)?;
-        drop(eng);
-        let (ew, eh) = (sw * ESR_SCALE, sh * ESR_SCALE);
-        let n16 = hc_img_resize_rgb24_to_rgb16(&esr_buf, ew, eh, dw, dh);
-        fuse_on_gpu(&n16, None, 0.35, 0.0, dst)?;
-        Ok(("Real-ESRGAN DML 4x".to_string(), true))
-    };
-
-    let mut handled_neural = false;
-    if is_upscale {
-        match choice {
-            ImageSrMode::RtxVsrFast | ImageSrMode::RtxVsrEnsemble => {
-                let use_d4 = choice == ImageSrMode::RtxVsrEnsemble;
-                on_progress(
-                    0.32,
-                    &format!(
-                        "Upscaling {}x{} -> {}x{} via RTX VSR{} (4:4:4 chroma)...",
-                        sw, sh, dw, dh, if use_d4 { " D4 Ensemble" } else { " 1x" }
-                    ),
-                );
-                match hc_vsr_upscale_rgb24_image(&src_rgb24, sw, sh, dw, dh, use_d4, true) {
-                    Ok(vr) => {
-                        if fuse_on_gpu(&vr.rgb16, None, 1.0, 0.0, &mut dst_rgb48be).is_ok() {
-                            cuda_used = true;
-                            vsr_confirmed_active = vr.vsr_confirmed_active;
-                            d4_views = vr.d4_views;
-                            tiles_used = vr.tiles_used;
-                            sr_engine_used = if use_d4 {
-                                format!("RTX VSR D4 ({}t)", vr.tiles_used)
-                            } else {
-                                format!("RTX VSR 1x ({}t)", vr.tiles_used)
-                            };
-                            handled_neural = true;
-                        }
-                    }
-                    Err(e) => {
-                        if hc_esr_runtime_ready() {
-                            on_progress(0.36, &format!("RTX VSR standby ({}) -> Real-ESRGAN DML 4x", e));
-                            if let Ok((lbl, ok_c)) = run_esrgan_only(&mut dst_rgb48be) {
-                                cuda_used = ok_c;
-                                sr_engine_used = format!("{} (VSR standby)", lbl);
-                                handled_neural = true;
-                            }
-                        } else {
-                            on_progress(0.36, &format!("RTX VSR standby ({}) -> CUDA Super-Clarity", e));
-                            sr_engine_used = "Analytic CUDA (VSR standby)".to_string();
-                        }
-                    }
-                }
-            }
-            ImageSrMode::HybridVsrEsrgan => {
-                on_progress(0.28, &format!("Hybrid pass 1/2: RTX VSR D4 ({}x{} -> {}x{})...", sw, sh, dw, dh));
-                let vsr_res = hc_vsr_upscale_rgb24_image(&src_rgb24, sw, sh, dw, dh, true, true);
-                match vsr_res {
-                    Ok(vr) => {
-                        let esr_opt = if hc_esr_runtime_ready() {
-                            on_progress(0.50, "Hybrid pass 2/2: Real-ESRGAN DML texture reinforcement...");
-                            let mut esr_buf = Vec::new();
-                            let ok = EsrganFrameEngine::try_init(sw, sh)
-                                .and_then(|mut eng| {
-                                    let _ = eng.upscale_frame_4x(&src_rgb24, sw, sh, true, &mut esr_buf)?;
-                                    Ok(())
-                                })
-                                .is_ok();
-                            if ok { Some((esr_buf, sw * ESR_SCALE, sh * ESR_SCALE)) } else { None }
-                        } else {
-                            None
-                        };
-                        let hyb_str = if esr_opt.is_some() { 0.42 } else { 0.0 };
-                        let esr_ref = esr_opt.as_ref().map(|(b, w, h)| (b.as_slice(), *w, *h));
-                        if fuse_on_gpu(&vr.rgb16, esr_ref, 1.0, hyb_str, &mut dst_rgb48be).is_ok() {
-                            cuda_used = true;
-                            vsr_confirmed_active = vr.vsr_confirmed_active;
-                            d4_views = vr.d4_views;
-                            tiles_used = vr.tiles_used;
-                            sr_engine_used = if esr_opt.is_some() {
-                                format!("Hybrid VSR-D4+ESRGAN ({}t)", vr.tiles_used)
-                            } else {
-                                format!("RTX VSR D4 ({}t)", vr.tiles_used)
-                            };
-                            handled_neural = true;
-                        }
-                    }
-                    Err(e) => {
-                        if hc_esr_runtime_ready() {
-                            on_progress(0.38, &format!("Hybrid VSR standby ({}) -> Real-ESRGAN DML 4x", e));
-                            if let Ok((lbl, ok_c)) = run_esrgan_only(&mut dst_rgb48be) {
-                                cuda_used = ok_c;
-                                sr_engine_used = format!("{} (VSR standby)", lbl);
-                                handled_neural = true;
-                            }
-                        } else {
-                            sr_engine_used = "Analytic CUDA (VSR standby)".to_string();
-                        }
-                    }
-                }
-            }
-            ImageSrMode::RealEsrganGpu => {
-                if hc_esr_runtime_ready() {
-                    on_progress(0.34, &format!("Upscaling {}x{} -> {}x{} via Real-ESRGAN DML 4x...", sw, sh, dw, dh));
-                    if let Ok((lbl, ok_c)) = run_esrgan_only(&mut dst_rgb48be) {
-                        cuda_used = ok_c;
-                        sr_engine_used = lbl;
-                        handled_neural = true;
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    let (max_cll, max_fall) = if handled_neural {
-        hc_img_measure_luma_stats(&src_rgb24, sw, sh, cfg)
-    } else {
-        on_progress(
-            0.40,
-            &format!(
-                "Scaling {}x{} -> {}x{} ({:.2} MP) Super-Clarity HDR 16-bit...",
-                sw, sh, dw, dh, (dw as f64 * dh as f64) / 1_000_000.0
-            ),
-        );
-        let ok_c = hc_img_try_cuda_upscale(&src_rgb24, sw, sh, dw, dh, cfg, &mut dst_rgb48be);
-        cuda_used = ok_c;
-        if !is_upscale {
-            sr_engine_used = if ok_c { "Box Downscale CUDA".to_string() } else { "Box Downscale CPU".to_string() };
-        } else if !ok_c {
-            sr_engine_used = "CPU Fallback".to_string();
-        }
-        if ok_c {
-            hc_img_measure_luma_stats(&src_rgb24, sw, sh, cfg)
-        } else {
-            hc_img_process_cpu(&src_rgb24, sw, sh, dw, dh, cfg, &mut dst_rgb48be)
+    let (audit_seam_ratio, audit_island_pct, audit_passed) = match sr.precomputed_audit {
+        Some(a) => a,
+        None => {
+            on_progress(0.70, "Running GPU visual-artifact audit (seams / islands)...");
+            hc_img_audit_rgb48be(&sr.dst_rgb48be, dw, dh)
         }
     };
 
-    on_progress(0.70, "Running GPU visual-artifact audit (seams / islands)...");
-    let (audit_seam_ratio, audit_island_pct, audit_passed) = hc_img_audit_rgb48be(&dst_rgb48be, dw, dh);
-
-    on_progress(0.78, "Encoding lossless 16-bit PNG via FFmpeg...");
-    let mut enc = Command::new(&tools.ffmpeg)
-        .args([
-            "-v",
-            "error",
-            "-y",
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "rgb48be",
-            "-s",
-            &format!("{}x{}", dw, dh),
-            "-i",
-            "pipe:0",
-            "-frames:v",
-            "1",
-            "-c:v",
-            "png",
-            "-pix_fmt",
-            "rgb48be",
-            "-compression_level",
-            "3",
-            "-pred",
-            "paeth",
-        ])
-        .arg(output)
-        .stdin(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("ffmpeg png encode spawn failed: {}", e))?;
-
-    let enc_err_pipe = enc.stderr.take();
-    let enc_err_buf = Arc::new(Mutex::new(String::new()));
-    let ee_c = Arc::clone(&enc_err_buf);
-    let th_err = thread::spawn(move || {
-        if let Some(mut e) = enc_err_pipe {
-            let mut s = String::new();
-            let _ = e.read_to_string(&mut s);
-            if let Ok(mut g) = ee_c.lock() {
-                *g = s;
-            }
-        }
-    });
-
-    if let Some(mut stdin) = enc.stdin.take() {
-        for chunk in dst_rgb48be.chunks(4 * 1024 * 1024) {
-            stdin
-                .write_all(chunk)
-                .map_err(|e| format!("png pipe write failed: {}", e))?;
-        }
-        let _ = stdin.flush();
-    }
-    let status = enc.wait().map_err(|e| format!("ffmpeg png wait failed: {}", e))?;
-    let _ = th_err.join();
-    if !status.success() {
-        let msg = enc_err_buf.lock().map(|g| g.clone()).unwrap_or_default();
-        return Err(format!("ffmpeg png encode failed: {}", msg.trim()));
-    }
-
-    on_progress(0.92, "Writing W3C PNG 3rd Ed. cICP / mDCv / cLLi HDR chunks...");
-    hc_img_inject_png_hdr_chunks(output, cfg.hdr_mode, cfg.peak_nits, max_cll, max_fall)?;
+    encode_rgb48be_to_hdr_png(
+        &tools.ffmpeg, output, dw, dh, &sr.dst_rgb48be, cfg, sr.max_cll, sr.max_fall, on_progress,
+    )?;
 
     let src_ar = sw as f64 / sh as f64;
     let dst_ar = dw as f64 / dh as f64;
@@ -1189,14 +1343,14 @@ pub fn convert_image_to_hdr_png(
         aspect_err_pct,
         hdr_mode: cfg.hdr_mode.hc_img_hdr_label().to_string(),
         bits_per_channel: 16,
-        max_cll_nits: max_cll,
-        max_fall_nits: max_fall,
+        max_cll_nits: sr.max_cll,
+        max_fall_nits: sr.max_fall,
         has_cicp_hdr: cfg.hdr_mode != ImageHdrMode::SdrRgb16,
-        cuda_used,
-        sr_engine_used,
-        vsr_confirmed_active,
-        d4_views,
-        tiles_used,
+        cuda_used: sr.cuda_used,
+        sr_engine_used: sr.sr_engine_used,
+        vsr_confirmed_active: sr.vsr_confirmed_active,
+        d4_views: sr.d4_views,
+        tiles_used: sr.tiles_used,
         audit_seam_ratio,
         audit_island_pct,
         audit_passed,
@@ -1318,5 +1472,50 @@ mod tests {
         assert_eq!(hc_img_pareto_select_sr(640, 360, 3840, 2160, ImageSrMode::AutoSmart, false, true), ImageSrMode::RealEsrganGpu);
         assert_eq!(hc_img_pareto_select_sr(640, 360, 3840, 2160, ImageSrMode::AutoSmart, false, false), ImageSrMode::AnalyticCuda);
         assert_eq!(hc_img_pareto_select_sr(640, 360, 3840, 2160, ImageSrMode::HybridVsrEsrgan, true, true), ImageSrMode::HybridVsrEsrgan);
+    }
+
+    #[test]
+    fn analytic_ultra2_e2e_hdr16_png_smoke() {
+        let Ok(tools) = discover_media_tools() else { return; };
+        if CudaMiniRuntime::new().is_err() { return; }
+        let dir = std::env::temp_dir().join(format!("hc_au2_e2e_img_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let inp = dir.join("src_640x360.jpg");
+        let out = dir.join("out_au2_hdr16.png");
+        let ok_gen = Command::new(&tools.ffmpeg)
+            .args([
+                "-v", "error", "-y",
+                "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=1",
+                "-frames:v", "1", "-q:v", "6",
+            ])
+            .arg(&inp)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ok_gen {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let cfg = ImageConvertConfig {
+            hdr_mode: ImageHdrMode::HdrPqBt2020_16,
+            scale_target: ImageScaleTarget::Megapixels(8.3),
+            sr_mode: ImageSrMode::AnalyticCuda,
+            peak_nits: 1000,
+            deblock_jpeg: true,
+            micro_cas: true,
+        };
+        let rep = convert_image_to_hdr_png(&inp, &out, &cfg, &mut |_, _| {})
+            .expect("analytic ultra 2.0 image hdr16");
+        let ver = hc_img_verify_png_output(&out).expect("verify png");
+        println!(
+            "AU2_E2E_IMG|engine={}|cuda={}|{}x{}->{}x{}|seam={:.3}|isl={:.3}%|audit={}|elapsed={:.2}s|{}",
+            rep.sr_engine_used, rep.cuda_used, rep.src_w, rep.src_h, rep.dst_w, rep.dst_h,
+            rep.audit_seam_ratio, rep.audit_island_pct, rep.audit_passed, rep.elapsed_s, ver.summary
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(rep.cuda_used, "must use CUDA");
+        assert!(rep.sr_engine_used.contains("Analytic Ultra 2.0"), "engine={}", rep.sr_engine_used);
+        assert!(rep.audit_passed, "image audit failed: seam={} isl={}", rep.audit_seam_ratio, rep.audit_island_pct);
+        assert!(ver.all_passed, "png verify failed: {}", ver.summary);
     }
 }

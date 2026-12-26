@@ -184,6 +184,7 @@ mod ort_face {
 
             let res = (|| -> Result<Self, String> {
                 let api = unsafe {
+                    // SAFETY: proc_base is a non-null GetProcAddress pointer for OrtGetApiBase with extern "system" ABI.
                     let get_base: extern "system" fn() -> *const OrtApiBase = std::mem::transmute_copy(&proc_base);
                     let base = get_base();
                     if base.is_null() {
@@ -231,6 +232,7 @@ mod ort_face {
                         let _ = Self::check_status(api, set_exec(opts, ORT_SEQUENTIAL), "SetExecMode");
                         let _ = Self::check_status(api, dis_mem(opts), "DisableMemPattern");
                         let append_dml: unsafe extern "system" fn(*mut c_void, i32) -> *mut c_void =
+                            // SAFETY: dml_sym is a non-null GetProcAddress pointer matching extern "system" ABI.
                             std::mem::transmute_copy(&dml_sym);
                         if Self::check_status(api, append_dml(opts, adapter_id), "AppendDML").is_ok() {
                             using_dml = true;
@@ -371,8 +373,22 @@ mod ort_face {
                         for &rem in &out_vals[idx..] { if !rem.is_null() { rel_val(rem); } }
                         return Err(e);
                     }
-                    let sl = std::slice::from_raw_parts(raw as *const f32, cnt);
-                    outs.push((dims, sl.to_vec()));
+                    if cnt > 0 && raw.is_null() {
+                        for &rem in &out_vals[idx..] {
+                            if !rem.is_null() {
+                                rel_val(rem);
+                            }
+                        }
+                        return Err("ORT null tensor data pointer".to_string());
+                    }
+                    let out_vec = if cnt == 0 {
+                        Vec::new()
+                    } else {
+                        // SAFETY: raw is non-null and points to cnt valid f32 elements owned by live OrtValue po.
+                        let sl = std::slice::from_raw_parts(raw as *const f32, cnt);
+                        sl.to_vec()
+                    };
+                    outs.push((dims, out_vec));
                     rel_val(po);
                 }
                 Ok(outs)

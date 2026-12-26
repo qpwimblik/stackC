@@ -27,8 +27,9 @@ pub use crate::hyper_conv_vsr::{
     VsrFrameInfo,
 };
 pub use crate::hyper_pic_clarity::{
-    audit_y10_frame_cpu_fallback, hc_esr_rgb4x_to_p010_cpu_fallback, EsrganRgbToP010Cuda,
-    GpuArtifactAuditor, VsrR10ToP010Cuda, VsrV2RenderParams, HC_CLARITY_4K_PTX,
+    audit_y10_frame_cpu_fallback, hc_esr_rgb4x_to_p010_cpu_fallback, AnalyticAdaptiveTuning,
+    AnalyticUltra2Cuda, EsrganRgbToP010Cuda, GpuArtifactAuditor, VsrR10ToP010Cuda,
+    VsrV2RenderParams, HC_CLARITY_4K_PTX,
 };
 pub use crate::hyper_vid_physics::{GpuColorLockParams, GpuFilmFinishParams};
 use crate::hyperwin_nv12_cadence::{s3_glome_blend_weight, FractionalCadencePll};
@@ -796,6 +797,9 @@ fn build_esr_v2_params(
         cost_stride: f.cost_stride,
         alpha,
         tsr_str,
+        tsr_gamma: itm.tsr_gamma,
+        tsr_s3_knee: itm.tsr_s3_knee,
+        tsr_cas: itm.tsr_cas,
         peak_nits: itm.effective_peak_nits,
         knee_start: itm.knee_start,
         knee_inv_w: itm.knee_inv_width,
@@ -916,7 +920,7 @@ fn hc_esr_emit_frame(
     let eff_alpha = if flash { 1.0 } else { alpha };
     let mut eff_itm = itm;
     if flash { eff_itm.tsr_strength = 0.0; }
-    if !cut && !flash && (eff_alpha >= 0.999 || eff_alpha <= 0.001) && eff_itm.tsr_strength > 0.001 {
+    if !cut && !flash && eff_itm.tsr_strength > 0.001 {
         *hypertsr_frames += 1;
     }
     sink.set_face_rois(faces);
@@ -926,7 +930,7 @@ fn hc_esr_emit_frame(
             let d_p010 = s2.render_to_device_p010(eff_alpha, &eff_itm, ctx.hdr_en, cut || s2_inf.lock.skipped, &s2_inf.lock, fi)?;
             if cut || fi % 30 == 0 {
                 if let Some(ref aud) = ctx.auditor {
-                    if let Ok(m) = aud.audit_y10_dev_ptr(d_p010, ctx.dw, ctx.dh) {
+                    if let Ok(m) = aud.audit_y10_dev_ptr_temporal(d_p010, ctx.dw, ctx.dh, cut) {
                         let _ = ctrl.observe_online_audit(apl, p99, if cut { 1.0 } else { 0.35 }, ctx.br_norm, &m);
                     }
                 }
@@ -945,7 +949,7 @@ fn hc_esr_emit_frame(
             let d_p010 = gc.render_v2_to_device_p010(&p)?;
             if cut || fi % 30 == 0 {
                 if let Some(ref aud) = ctx.auditor {
-                    if let Ok(m) = aud.audit_y10_dev_ptr(d_p010, ctx.dw, ctx.dh) {
+                    if let Ok(m) = aud.audit_y10_dev_ptr_temporal(d_p010, ctx.dw, ctx.dh, cut) {
                         let _ = ctrl.observe_online_audit(apl, p99, if cut { 1.0 } else { 0.35 }, ctx.br_norm, &m);
                     }
                 }
@@ -1406,7 +1410,7 @@ pub(crate) fn hc_e1_process_vsr_clip(
         let eff_alpha = if flash { 1.0 } else { alpha };
         let mut eff_itm = itm;
         if flash { eff_itm.tsr_strength = 0.0; }
-        if !cut && !flash && (eff_alpha >= 0.999 || eff_alpha <= 0.001) && eff_itm.tsr_strength > 0.001 {
+        if !cut && !flash && eff_itm.tsr_strength > 0.001 {
             hypertsr_frames += 1;
         }
         sink.set_face_rois(faces);
@@ -1414,7 +1418,7 @@ pub(crate) fn hc_e1_process_vsr_clip(
             let d_p010 = e.render_to_device_p010(eff_alpha, &eff_itm, hdr_en, cut || info.lock.skipped, &info.lock, fi)?;
             if cut || fi % 30 == 0 {
                 if let Some(ref aud) = auditor {
-                    if let Ok(m) = aud.audit_y10_dev_ptr(d_p010, dw, dh) {
+                    if let Ok(m) = aud.audit_y10_dev_ptr_temporal(d_p010, dw, dh, cut) {
                         let _ = ctrl.observe_online_audit(apl, p99, if cut { 1.0 } else { 0.35 }, br_norm, &m);
                     }
                 }
@@ -1562,6 +1566,490 @@ pub(crate) fn hc_e1_process_vsr_clip(
         strobe_flashes_guarded,
         deinterlaced,
         kept_vsr_engine: Some(eng),
+    })
+}
+
+pub(crate) struct AnalyticClipOutcome {
+    pub cuda_used: bool,
+    pub hypertsr_frames: u64,
+    pub ofa_10bit_frames: u64,
+    pub faces_restored: u64,
+    pub presr_frames_cleaned: u64,
+    pub strobe_flashes_guarded: u64,
+    pub deinterlaced: bool,
+    pub kept_vsr_conv: Option<VsrR10ToP010Cuda>,
+}
+
+struct Au2EmitCtx<'a> {
+    sw: usize,
+    sh: usize,
+    dw: usize,
+    dh: usize,
+    hdr_en: bool,
+    br_norm: f32,
+    peak_nits: f32,
+    clip_idx: usize,
+    total_clips: usize,
+    total_est_out: u64,
+    out_fps_num: u32,
+    out_fps_den: u32,
+    res_tag: &'static str,
+    t0: Instant,
+    auditor: &'a Option<GpuArtifactAuditor>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hc_au2_push_nv12_to_gpu(
+    au2: &AnalyticUltra2Cuda,
+    gc: &mut VsrR10ToP010Cuda,
+    nv12: &[u8],
+    sw: usize,
+    sh: usize,
+    dw: usize,
+    dh: usize,
+    tuning: &AnalyticAdaptiveTuning,
+    film: &GpuFilmFinishParams,
+    frame_idx: u32,
+    use_ofa: bool,
+    cut_flag: bool,
+    flash_flag: bool,
+    face_restorer: &mut Option<FaceRestoreEngine>,
+    roi_cuda: &Option<R10FaceRoiCuda>,
+    flow_opt: &mut Option<GpuOfaFlowBuffers>,
+    ofa_cnt: &mut u64,
+) -> Result<([u32; 64], [u8; 768], Vec<[f32; 4]>, u64, bool), String> {
+    let mut ap = tuning.to_params(frame_idx);
+    if film.enabled {
+        ap.film_enabled = true;
+        ap.film_contrast = film.film_contrast;
+        ap.grain_amp = film.grain_amp;
+        ap.vig_str = film.vig_str;
+        ap.hal_str = film.hal_str;
+        ap.warm_u = film.warm_u_bias;
+        ap.warm_v = film.warm_v_bias;
+    }
+    let dst_r10 = gc.next_write_r10_ptr();
+    au2.upscale_nv12_to_r10_dev(nv12, dst_r10, &ap)?;
+    let (_sums, hist, luma) = gc.commit_written_r10_v2()?;
+
+    let mut mfsr_applied = false;
+    if use_ofa {
+        let dp = gc.d_r10_prev_ptr();
+        let dc = gc.d_r10_cur_ptr();
+        if dp != 0 && dc != 0 {
+            let fb = if flow_opt.is_none() || cut_flag {
+                nvof_gpu_prepare_r10_pair(dp, dc, dw as u32, dh as u32, cut_flag)
+            } else {
+                nvof_gpu_advance_r10_frame(dc, dw as u32, dh as u32, cut_flag)
+            };
+            if let Some(f) = fb {
+                *ofa_cnt += 1;
+                *flow_opt = Some(f);
+                if !cut_flag && !flash_flag && ap.mfsr_str > 0.01 {
+                    if au2
+                        .refine_mfsr_r10_in_place(
+                            dp,
+                            dc,
+                            f.d_flow_fwd,
+                            f.d_cost_fwd,
+                            f.d_flow_bwd,
+                            f.d_cost_bwd,
+                            f.grid_w,
+                            f.grid_h,
+                            f.flow_stride,
+                            f.cost_stride,
+                            ap.mfsr_str,
+                        )
+                        .is_ok()
+                    {
+                        mfsr_applied = true;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut restored_cnt = 0u64;
+    let faces = if let (Some(ref mut fr), Some(ref rc)) = (face_restorer, roi_cuda) {
+        let d_r10 = gc.d_r10_cur_ptr();
+        let (fb, n) = fr.restore_faces_in_r10_dev(nv12, sw, sh, d_r10, dw, dh, rc, cut_flag);
+        restored_cnt = n;
+        fb
+    } else {
+        Vec::new()
+    };
+
+    Ok((hist, luma, faces, restored_cnt, mfsr_applied))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hc_au2_emit_frame(
+    ctx: &Au2EmitCtx<'_>,
+    gc: &mut VsrR10ToP010Cuda,
+    sink: &mut dyn VideoP010Sink,
+    ctrl: &mut SceneOptController,
+    tuning: &mut AnalyticAdaptiveTuning,
+    alpha: f32,
+    trans: FrameTransition,
+    hist: &[u32; 64],
+    luma_g: &[u8; 768],
+    faces: &[[f32; 4]],
+    p_n: &[u8],
+    c_n: &[u8],
+    fi: u32,
+    stats_vec: &mut Vec<PqL1Stats>,
+    bar_frac: f32,
+    flow_cur: Option<GpuOfaFlowBuffers>,
+    mfsr_applied: bool,
+    hypertsr_frames: &mut u64,
+    on_progress: &mut dyn FnMut(f32, &str),
+) -> Result<(), String> {
+    let y_sz = ctx.sw * ctx.sh;
+    let cut = trans == FrameTransition::SceneCut;
+    let flash = trans == FrameTransition::StrobeFlash;
+    let (itm, mut st, apl, p99) = if hist.iter().any(|&c| c > 0) {
+        ctrl.update_from_hist64_masked(hist, bar_frac, cut, flash)
+    } else {
+        let (s, _) = classify_frame_transition_y(
+            &p_n[..y_sz],
+            &c_n[..y_sz],
+            ctx.sw,
+            ctx.sh,
+            ActiveRect::full(ctx.sw, ctx.sh),
+            ctx.peak_nits,
+        );
+        (ctrl.current(), s, 0.35, 0.90)
+    };
+    st.scene_refresh = cut || stats_vec.is_empty();
+    stats_vec.push(st);
+    let eff_alpha = if flash { 1.0 } else { alpha };
+    let mut eff_itm = itm;
+    if flash {
+        eff_itm.tsr_strength = 0.0;
+    } else if mfsr_applied {
+        // Gentle HyperTSR blend on top of MFSR-refined frame preserves crispness without over-smoothing.
+        eff_itm.tsr_strength *= 0.55;
+    }
+    if !cut && !flash && (eff_itm.tsr_strength > 0.001 || mfsr_applied) {
+        *hypertsr_frames += 1;
+    }
+    sink.set_face_rois(faces);
+
+    if cut {
+        gc.reset_prev();
+    }
+    let id_lock = EsrganColorLock {
+        gain_rgb: [1.0; 3],
+        contrast_rgb: [1.0; 3],
+        mean_rgb: [0.5; 3],
+    };
+    let p = build_esr_v2_params(flow_cur, eff_alpha, eff_itm.tsr_strength, &eff_itm, ctx.hdr_en, &id_lock, fi);
+    if sink.is_direct_nvenc() {
+        let d_p010 = gc.render_v2_to_device_p010(&p)?;
+        if cut || fi % 30 == 0 {
+            if let Some(ref aud) = ctx.auditor {
+                if let Ok(m) = aud.audit_y10_dev_ptr_temporal(d_p010, ctx.dw, ctx.dh, cut) {
+                    let _ = ctrl.observe_online_audit(apl, p99, if cut { 1.0 } else { 0.35 }, ctx.br_norm, &m);
+                    let _ = tuning.observe_audit(m.seam_odd_ratio, m.block_island_pct);
+                }
+            }
+        }
+        let ci = ctrl.current();
+        sink.submit_dev_p010(d_p010, luma_g, 32, 24, cut, ci.roi_qp_delta, ci.bg_qp_delta)?;
+    } else {
+        let mut out_buf = sink.take_host_buf()?;
+        gc.render_v2_to_host_p010(&p, &mut out_buf)?;
+        sink.submit_host_buf(out_buf, luma_g, 32, 24, cut, eff_itm.roi_qp_delta, eff_itm.bg_qp_delta)?;
+    }
+
+    if ctx.total_est_out > 0 && (fi + 1) % 5 == 0 {
+        let frac = (0.05 + 0.65 * ((fi + 1) as f64 / ctx.total_est_out as f64)).clamp(0.05, 0.70) as f32;
+        let fps_now = (fi + 1) as f64 / ctx.t0.elapsed().as_secs_f64().max(0.01);
+        on_progress(
+            frac,
+            &format!(
+                "Clip {}/{} | {}{} ANALYTIC-U2+OFA{} | {} frames ({:.1} fps)",
+                ctx.clip_idx + 1,
+                ctx.total_clips,
+                ctx.res_tag,
+                hc_fmt_fps_tag(ctx.out_fps_num, ctx.out_fps_den),
+                if sink.is_direct_nvenc() { "+ZC" } else { "" },
+                fi + 1,
+                fps_now
+            ),
+        );
+    }
+    Ok(())
+}
+
+/// Full 4-Stage Analytic Ultra 2.0 CUDA Video Runner:
+/// Pre-SR conditioning -> 2x cascaded anisotropic structure-tensor EWA + steerable `W1.58A8` +
+/// 1-step IBP + frequency-separated `asinh` micro-contrast + AV1-style CfL chroma ->
+/// Ada OFA sub-pixel MFSR + HyperTSR 2.0 + Curved PGA3D cadence -> `GpuArtifactAuditor` +
+/// `SceneOptController` closed-loop self-healing + optional `FaceRestoreEngine` -> zero-copy NVENC.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn hc_e1_process_analytic_ultra_clip(
+    ffmpeg: &Path,
+    clip_idx: usize,
+    total_clips: usize,
+    inp: &Path,
+    vp: &crate::hyper_conv_media::VideoStreamProbe,
+    duration_s: f64,
+    file_bytes: u64,
+    out_fps_num: u32,
+    out_fps_den: u32,
+    cfg: &VideoConvertConfig,
+    hdr_en: bool,
+    src_is_hdr: bool,
+    sink: &mut dyn VideoP010Sink,
+    opt_ctrl: &mut SceneOptController,
+    auditor: &Option<GpuArtifactAuditor>,
+    l1_stats: &mut Vec<PqL1Stats>,
+    frames_in: &mut u64,
+    frames_out: &mut u64,
+    total_est_out: u64,
+    t0: Instant,
+    on_progress: &mut dyn FnMut(f32, &str),
+) -> Result<AnalyticClipOutcome, String> {
+    let sw = (vp.width as usize).max(2) & !1;
+    let sh = (vp.height as usize).max(2) & !1;
+    let (dw, dh) = cfg.resolution.dims();
+    let y_sz = sw * sh;
+    let src_bytes = y_sz * 3 / 2;
+    let src_bitrate = vp.bit_rate;
+    let br_norm = if src_bitrate == 0 { 0.55 } else { (src_bitrate as f32 / 8_000_000.0).clamp(0.05, 1.0) };
+
+    let au2 = AnalyticUltra2Cuda::try_init_video(sw, sh, dw, dh)
+        .ok_or_else(|| "analytic_ultra2_unavailable".to_string())?;
+    let mut vsr_conv = VsrR10ToP010Cuda::try_init(dw, dh)
+        .ok_or_else(|| "analytic_ultra2_vsr_conv_unavailable".to_string())?;
+
+    let cond = hc_probe_lowres_source_conditioning(
+        ffmpeg, inp, vp, duration_s, file_bytes, cfg.presr_mode.force_i8(),
+    );
+    let deinterlaced = cond.deinterlace == DeinterlaceMode::BwdifFrame;
+    let mut tuning = AnalyticAdaptiveTuning::new(sh, br_norm, cond.deblock_strength > 0.01);
+
+    let mut face_restorer = if should_enable_face_restore(cfg.face_restore_mode, sh) {
+        FaceRestoreEngine::try_init_face_engine().ok()
+    } else {
+        None
+    };
+    let roi_cuda = if face_restorer.is_some() {
+        R10FaceRoiCuda::try_init_r10_face_roi(1024)
+    } else {
+        None
+    };
+    let use_ofa = cfg.stream_ada_ofa && dw >= 640 && dh >= 360;
+
+    let (src_fps_num, src_fps_den) = vp.effective_fps_ratio();
+    let fps_s = format!("{}/{}", src_fps_num, src_fps_den);
+    let mut dec_cmd = Command::new(ffmpeg);
+    dec_cmd.args(["-v", "error", "-threads", "0", "-copyts", "-start_at_zero", "-i"]).arg(inp).arg("-an");
+    let vf_prefix = match (cond.ffmpeg_vf_prefix.as_deref(), src_is_hdr && !hdr_en) {
+        (Some(pre), true) => Some(format!(
+            "{},zscale=t=linear:npl=100,format=gbrpf32le,tonemap=hable:desat=0,zscale=p=bt709:t=bt709:m=bt709:r=tv,format=nv12",
+            pre
+        )),
+        (Some(pre), false) => Some(pre.to_string()),
+        (None, true) => Some(
+            "zscale=t=linear:npl=100,format=gbrpf32le,tonemap=hable:desat=0,zscale=p=bt709:t=bt709:m=bt709:r=tv,format=nv12"
+                .to_string(),
+        ),
+        (None, false) => None,
+    };
+    if let Some(ref vf) = vf_prefix {
+        dec_cmd.args(["-vf", vf]);
+    }
+    let mut dec = dec_cmd
+        .args(["-fps_mode", "cfr", "-r", &fps_s, "-f", "rawvideo", "-pix_fmt", "nv12", "pipe:1"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("ffmpeg analytic nv12 decode spawn failed: {}", e))?;
+    let mut dec_out = dec.stdout.take().ok_or_else(|| "missing analytic nv12 stdout".to_string())?;
+    let (dec_tx, dec_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(4);
+    let th_dec = thread::spawn(move || loop {
+        let mut f = vec![0u8; src_bytes];
+        if dec_out.read_exact(&mut f).is_err() || dec_tx.send(f).is_err() {
+            break;
+        }
+    });
+    let mut reader = PreSrFrameReader::new(dec_rx, cond, sw, sh, false);
+
+    let Some(mut prev_nv12) = reader.next_frame() else {
+        drop(reader);
+        let _ = th_dec.join();
+        let _ = dec.wait();
+        return Ok(AnalyticClipOutcome {
+            cuda_used: true,
+            hypertsr_frames: 0,
+            ofa_10bit_frames: 0,
+            faces_restored: 0,
+            presr_frames_cleaned: 0,
+            strobe_flashes_guarded: 0,
+            deinterlaced,
+            kept_vsr_conv: Some(vsr_conv),
+        });
+    };
+    *frames_in += 1;
+
+    let mut faces_restored = 0u64;
+    let mut strobe_flashes_guarded = 0u64;
+    let mut hypertsr_frames = 0u64;
+    let mut ofa_10bit_frames = 0u64;
+    let mut ofa_flow: Option<GpuOfaFlowBuffers> = None;
+
+    let (mut hist_prev, mut luma_prev, mut faces_prev, fr0, mut mfsr_prev) = hc_au2_push_nv12_to_gpu(
+        &au2, &mut vsr_conv, &prev_nv12, sw, sh, dw, dh, &tuning, &cfg.film_finish, 0,
+        use_ofa, true, false, &mut face_restorer, &roi_cuda, &mut ofa_flow, &mut ofa_10bit_frames,
+    )?;
+    faces_restored += fr0;
+
+    let native_exact = cfg.fps_mode == VideoFpsMode::PuristNativeFps
+        && hc_fps_ratios_match(src_fps_num, src_fps_den, out_fps_num, out_fps_den);
+    let emit_ctx = Au2EmitCtx {
+        sw, sh, dw, dh, hdr_en, br_norm, peak_nits: cfg.peak_nits as f32,
+        clip_idx, total_clips, total_est_out, out_fps_num, out_fps_den,
+        res_tag: cfg.resolution.short_tag(), t0, auditor,
+    };
+
+    if native_exact {
+        hc_au2_emit_frame(
+            &emit_ctx, &mut vsr_conv, sink, opt_ctrl, &mut tuning, 1.0, FrameTransition::SceneCut,
+            &hist_prev, &luma_prev, &faces_prev, &prev_nv12, &prev_nv12, *frames_out as u32,
+            l1_stats, reader.black_bar_frac(), ofa_flow, mfsr_prev, &mut hypertsr_frames, on_progress,
+        )?;
+        *frames_out += 1;
+        while let Some(next_f) = reader.next_frame() {
+            *frames_in += 1;
+            let (_, tr) = classify_frame_transition_y(&prev_nv12[..y_sz], &next_f[..y_sz], sw, sh, reader.active_rect(), cfg.peak_nits as f32);
+            let cut = tr == FrameTransition::SceneCut;
+            let flash = tr == FrameTransition::StrobeFlash;
+            if flash { strobe_flashes_guarded += 1; }
+            let (hist_cur, luma_cur, faces_cur, frn, mfsr_cur) = hc_au2_push_nv12_to_gpu(
+                &au2, &mut vsr_conv, &next_f, sw, sh, dw, dh, &tuning, &cfg.film_finish, *frames_out as u32,
+                use_ofa, cut, flash, &mut face_restorer, &roi_cuda, &mut ofa_flow, &mut ofa_10bit_frames,
+            )?;
+            faces_restored += frn;
+            hc_au2_emit_frame(
+                &emit_ctx, &mut vsr_conv, sink, opt_ctrl, &mut tuning, 1.0, tr,
+                &hist_cur, &luma_cur, &faces_cur, &prev_nv12, &next_f, *frames_out as u32,
+                l1_stats, reader.black_bar_frac(), ofa_flow, mfsr_cur, &mut hypertsr_frames, on_progress,
+            )?;
+            *frames_out += 1;
+            prev_nv12 = next_f;
+        }
+    } else {
+        let mut hist_cur = hist_prev;
+        let mut luma_cur = luma_prev;
+        let mut faces_cur = faces_prev.clone();
+        let mut mfsr_cur = mfsr_prev;
+        let mut cur_loaded = false;
+        let mut cur_nv12 = match reader.next_frame() {
+            Some(f) => {
+                *frames_in += 1;
+                cur_loaded = true;
+                let (_, tr0) = classify_frame_transition_y(&prev_nv12[..y_sz], &f[..y_sz], sw, sh, reader.active_rect(), cfg.peak_nits as f32);
+                let cut0 = tr0 == FrameTransition::SceneCut;
+                let flash0 = tr0 == FrameTransition::StrobeFlash;
+                let (hc, lc, fc, frn, mf) = hc_au2_push_nv12_to_gpu(
+                    &au2, &mut vsr_conv, &f, sw, sh, dw, dh, &tuning, &cfg.film_finish, 1,
+                    use_ofa, cut0, flash0, &mut face_restorer, &roi_cuda, &mut ofa_flow, &mut ofa_10bit_frames,
+                )?;
+                hist_cur = hc;
+                luma_cur = lc;
+                faces_cur = fc;
+                mfsr_cur = mf;
+                faces_restored += frn;
+                f
+            }
+            None => prev_nv12.clone(),
+        };
+
+        let mut pll = FractionalCadencePll::new(src_fps_num, src_fps_den, out_fps_num, out_fps_den);
+        loop {
+            let (_, tr) = classify_frame_transition_y(&prev_nv12[..y_sz], &cur_nv12[..y_sz], sw, sh, reader.active_rect(), cfg.peak_nits as f32);
+            let cut = tr == FrameTransition::SceneCut;
+            let flash = tr == FrameTransition::StrobeFlash;
+            if flash { strobe_flashes_guarded += 1; }
+            let curr_sig = if cut { BalTrit64 { pos: u64::MAX, neg: 0 } } else { BalTrit64 { pos: 0, neg: 0 } };
+            let tick = pll.step_tick(BalTrit64 { pos: 0, neg: 0 }, curr_sig);
+            let a = if cut || flash || !cur_loaded {
+                1.0
+            } else if tick.alpha <= 0.02 {
+                0.0
+            } else {
+                s3_glome_blend_weight(tick.alpha).clamp(0.002, 0.998)
+            };
+            let (hg, lg, fbs, mf) = if a < 0.5 {
+                (&hist_prev, &luma_prev, &faces_prev, mfsr_prev)
+            } else {
+                (&hist_cur, &luma_cur, &faces_cur, mfsr_cur)
+            };
+            hc_au2_emit_frame(
+                &emit_ctx, &mut vsr_conv, sink, opt_ctrl, &mut tuning, a, tr,
+                hg, lg, fbs, &prev_nv12, &cur_nv12, *frames_out as u32,
+                l1_stats, reader.black_bar_frac(), ofa_flow, mf, &mut hypertsr_frames, on_progress,
+            )?;
+            *frames_out += 1;
+            let mut eof = false;
+            for _ in 0..tick.advance_src_frames {
+                std::mem::swap(&mut prev_nv12, &mut cur_nv12);
+                std::mem::swap(&mut faces_prev, &mut faces_cur);
+                hist_prev = hist_cur;
+                luma_prev = luma_cur;
+                mfsr_prev = mfsr_cur;
+                if !cur_loaded {
+                    eof = true;
+                    break;
+                }
+                match reader.next_frame() {
+                    Some(next_f) => {
+                        *frames_in += 1;
+                        let (_, ntr) = classify_frame_transition_y(&prev_nv12[..y_sz], &next_f[..y_sz], sw, sh, reader.active_rect(), cfg.peak_nits as f32);
+                        let ncut = ntr == FrameTransition::SceneCut;
+                        let nflash = ntr == FrameTransition::StrobeFlash;
+                        let (hc, lc, fc, frn, mf) = hc_au2_push_nv12_to_gpu(
+                            &au2, &mut vsr_conv, &next_f, sw, sh, dw, dh, &tuning, &cfg.film_finish, *frames_out as u32,
+                            use_ofa, ncut, nflash, &mut face_restorer, &roi_cuda, &mut ofa_flow, &mut ofa_10bit_frames,
+                        )?;
+                        hist_cur = hc;
+                        luma_cur = lc;
+                        faces_cur = fc;
+                        mfsr_cur = mf;
+                        faces_restored += frn;
+                        cur_nv12 = next_f;
+                    }
+                    None => {
+                        cur_loaded = false;
+                        cur_nv12.clone_from(&prev_nv12);
+                        faces_cur = faces_prev.clone();
+                        hist_cur = hist_prev;
+                        luma_cur = luma_prev;
+                        mfsr_cur = mfsr_prev;
+                    }
+                }
+            }
+            if eof {
+                break;
+            }
+        }
+    }
+
+    let presr_frames_cleaned = reader.frames_cleaned;
+    drop(reader);
+    let _ = th_dec.join();
+    let _ = dec.wait();
+    Ok(AnalyticClipOutcome {
+        cuda_used: true,
+        hypertsr_frames,
+        ofa_10bit_frames,
+        faces_restored,
+        presr_frames_cleaned,
+        strobe_flashes_guarded,
+        deinterlaced,
+        kept_vsr_conv: Some(vsr_conv),
     })
 }
 
