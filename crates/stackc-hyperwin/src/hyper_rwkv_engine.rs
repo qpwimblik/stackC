@@ -706,11 +706,15 @@ pub fn generate_latent_reply_with_opts(
         branches,
         if wkv_was_live { "LIVE" } else { "NEW" }
     ));
+    let sfb_barriers = stackc_lm::deep_sfb_jspace::SfbBarrierField::from_forbidden_vecs(
+        &r16.superseded_barriers,
+        0.62,
+    );
     let out = rwkv7_native_latent_chat_generate_with_state(
         root,
         &prompt,
         ponder_steps,
-        |h, _| bridge.compute_ponder_delta(h, Some(&thought.glome_vec), 0.03),
+        |h, _| bridge.compute_ponder_delta_iwhp_shielded(h, Some(&thought.glome_vec), 0.03, &sfb_barriers),
         &steers,
         max_toks,
         0.60,

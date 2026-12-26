@@ -116,6 +116,8 @@ pub struct Recall16mResult {
     pub active_facts: usize,
     pub superseded_facts: usize,
     pub recall_us: u128,
+    pub superseded_barriers: Vec<[f32; AISAT_STATE_DIM]>,
+    pub phase_interrupt_hits: usize,
 }
 
 impl Default for Recall16mResult {
@@ -131,6 +133,8 @@ impl Default for Recall16mResult {
             active_facts: 0,
             superseded_facts: 0,
             recall_us: 0,
+            superseded_barriers: Vec::new(),
+            phase_interrupt_hits: 0,
         }
     }
 }
@@ -1323,6 +1327,7 @@ pub fn recall_16m_coherent_before(
 
     let mut active_facts = 0usize;
     let mut superseded_facts = 0usize;
+    let mut superseded_barriers: Vec<[f32; AISAT_STATE_DIM]> = Vec::new();
     let mut scored: Vec<(usize, f32)> = Vec::new();
     let mut latest_epoch: Option<usize> = None;
     let mut latest_chapter: Option<usize> = None;
@@ -1331,6 +1336,9 @@ pub fn recall_16m_coherent_before(
     for i in 0..scan_n {
         if (idx.flags[i] & FLAG_SUPERSEDED) != 0 {
             superseded_facts += 1;
+            if superseded_barriers.len() < 16 {
+                superseded_barriers.push(q8_to_f32(&idx.glome_q8[i]));
+            }
             continue;
         }
         if (idx.flags[i] & FLAG_ACTIVE) == 0 {
@@ -1418,6 +1426,22 @@ pub fn recall_16m_coherent_before(
         });
     }
 
+    // SFB-J Bottom-Up Phase Interrupt: promote high-leverage Tier-0 micro-details directly.
+    let q_glome = q8_to_f32(&q_pkt.glome_q8);
+    let tier0_cands: Vec<(usize, f32, [f32; AISAT_STATE_DIM])> = pool
+        .iter()
+        .enumerate()
+        .filter(|(_, h)| matches!(h.kind, Mem16mKind::UserFact | Mem16mKind::AttachedDoc))
+        .map(|(pi, h)| (pi, h.score.clamp(0.0, 2.0), h.glome64))
+        .collect();
+    let int_hits = stackc_lm::deep_sfb_jspace::sfb_check_phase_interrupt(&q_glome, &tier0_cands, 0.35);
+    let phase_interrupt_hits = int_hits.len();
+    for (pi, sigma) in int_hits.into_iter().take(2) {
+        if let Some(item) = pool.get_mut(pi) {
+            item.score += (sigma * 0.12).clamp(0.0, 0.35);
+        }
+    }
+
     let mut chosen: Vec<Recall16mHit> = Vec::with_capacity(top_k);
     while chosen.len() < top_k && !pool.is_empty() {
         let mut best_pos = 0usize;
@@ -1499,6 +1523,8 @@ pub fn recall_16m_coherent_before(
         active_facts,
         superseded_facts,
         recall_us: t0.elapsed().as_micros(),
+        superseded_barriers,
+        phase_interrupt_hits,
     }
 }
 

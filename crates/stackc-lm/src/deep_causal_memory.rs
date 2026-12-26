@@ -16,6 +16,8 @@
 
 use std::path::{Path, PathBuf};
 
+pub use crate::deep_sfb_jspace;
+
 use stackc::altbt_swar::{baltrit64_text_signature, BalTrit64};
 use crate::deep_aisat_encoder::aisat_solve_sc_plan_sat;
 use stackc::deep_io::{now_secs, read_text_lossy, read_text_with_backup, sanitize_field, write_durable_with_backup};

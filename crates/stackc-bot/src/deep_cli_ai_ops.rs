@@ -397,6 +397,17 @@ pub fn dispatch_lm4_op(idx: usize, inner: &str) -> (bool, String) {
                 p_steps, p_ms, p_sps, if p_steps > 0 { p_ms / (p_steps as f64) } else { 0.0 }, p_cos
             ))
         }
+        "sfb_j" | "sfb_bench" | "sfb_status" => {
+            let rep = deep_causal_memory::deep_sfb_jspace::run_sfb_jspace_audit_and_bench(ws);
+            (
+                false,
+                format!(
+                    "{}|U|SFB_JSPACE|OK|{}",
+                    idx,
+                    deep_causal_memory::deep_sfb_jspace::format_sfb_jspace_cli_report(&rep)
+                ),
+            )
+        }
         "ndb_status" | "ndb_evolve" | "ndb_query" | "ndb_web_search" | "ndb_reason" | "mind_status" | "mind_sync" | "html_gen" => {
             dispatch_lm4_mind_and_html_op(ws, &cfg, idx, &cmd, arg_raw)
         }

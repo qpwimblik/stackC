@@ -8,17 +8,17 @@
 
 ## Downloads (Windows 10/11 x64)
 
-[![Download HyperWin Governor v4.7.1 (MSI)](https://img.shields.io/badge/Download-HyperWin_Governor_v4.7.1_(x64_.msi)-6f42c1?style=for-the-badge&logo=windows)](https://github.com/qpwimblik/stackC/releases/latest/download/HyperWin_Governor_Setup_x64.msi)
+[![Download HyperWin Governor v4.8.0 (MSI)](https://img.shields.io/badge/Download-HyperWin_Governor_v4.8.0_(x64_.msi)-6f42c1?style=for-the-badge&logo=windows)](https://github.com/qpwimblik/stackC/releases/latest/download/HyperWin_Governor_Setup_x64.msi)
 [![Download HyperDOS 4+ v4.23.0 (MSI)](https://img.shields.io/badge/Download-HyperDOS_4%2B_v4.23.0_(x64_.msi)-0d6efd?style=for-the-badge&logo=windows)](https://github.com/qpwimblik/stackC/releases/latest/download/HyperDOS4_Setup_x64.msi)
 
 Every link below always points directly to the **latest** published GitHub Release asset:
 
 | Installer | Version | Size | What's Included |
 | --- | --- | --- | --- |
-| **[HyperWin_Governor_Setup_x64.msi](https://github.com/qpwimblik/stackC/releases/latest/download/HyperWin_Governor_Setup_x64.msi)** | `v4.7.1` | `20.09 MB` | **HyperWin Governor**, **HyperConverter** (4K HDR10 / DoVi 8.1 / AV1 / HEVC, 60 Hz & Native FPS), **HyperRWKV** (RWKV-7 3B 16M-token coherent memory latent chat + `4×256 MiB` Assistant Bot), and **Sniffnet** |
+| **[HyperWin_Governor_Setup_x64.msi](https://github.com/qpwimblik/stackC/releases/latest/download/HyperWin_Governor_Setup_x64.msi)** | `v4.8.0` | `20.14 MB` | **HyperWin Governor**, **HyperConverter** (4K HDR10 / DoVi 8.1 / AV1 / HEVC, 60 Hz & Native FPS), **HyperRWKV** (RWKV-7 3B 16M-token coherent memory + **SFB-J** `IWHP`/`ZCBF`/`POSSM` + `4×256 MiB` Assistant Bot), and **Sniffnet** |
 | **[HyperDOS4_Setup_x64.msi](https://github.com/qpwimblik/stackC/releases/latest/download/HyperDOS4_Setup_x64.msi)** | `v4.23.0` | `1.16 MB` | **HyperDOS 4+ Workstation** — retro DOS, 3Dfx, Mode 13h runtime, and ZPT Studio |
 | [sae_sai_installer.msi](https://github.com/qpwimblik/stackC/releases/latest/download/sae_sai_installer.msi) | `v1.2.0` | `3.89 MB` | stackC SAE Library & Auto-Updater |
-| [sc_top_runs_deep_calc.msi](https://github.com/qpwimblik/stackC/releases/latest/download/sc_top_runs_deep_calc.msi) | `v1.5.0` | `3.14 MB` | SC Bot / Deep Calc Research Engine |
+| [sc_top_runs_deep_calc.msi](https://github.com/qpwimblik/stackC/releases/latest/download/sc_top_runs_deep_calc.msi) | `v1.5.0` | `3.15 MB` | SC Bot / Deep Calc Research Engine (**SFB-J** CUDA Graph + `U:arch(scan)=100/100`) |
 | [PTZ_Archiver_Setup_x64.msi](https://github.com/qpwimblik/stackC/releases/latest/download/PTZ_Archiver_Setup_x64.msi) | `v2.2.0` | `0.58 MB` | PTZ Archiver CLI & GUI |
 | [HyperSing_Studio_Setup_x64.msi](https://github.com/qpwimblik/stackC/releases/latest/download/HyperSing_Studio_Setup_x64.msi) | `v1.0.0` | `0.26 MB` | HyperSing / HyperMIDI Studio |
 
@@ -38,7 +38,7 @@ Verify integrity with [SHA256SUMS.txt](https://github.com/qpwimblik/stackC/relea
   - Direct NVIDIA NVENC GPU encoding with a pre-registered CUDA input surface ring and per-slot `qpDeltaMap` ring.
   - NVIDIA Video Super Resolution (VSR) and Real-ESRGAN upscaling paths targeting `240p`/`360p`/`480p` and higher inputs up to 4K 60 Hz HDR10 / Dolby Vision 8.1.
   - Pure-Rust streaming MPEG-TS muxer preserving exact 90 kHz PTS/DTS for B-frame HEVC, paired with CFR and async audio resampling for frame-accurate A/V synchronization across all output formats.
-- **HyperWin Governor & HyperDroid Governor**: Real-time Windows performance, GPU/DLSS, frame-generation, ray-tracing, and VSR optimization daemon, **HyperRWKV** (isolated RWKV-7 3B 16M-token coherent memory latent chat with `4×256 MiB` Assistant Bot and multi-format document RAG), plus an Android companion app (`hyperdroid_app/`) powered by a Rust `aarch64-linux-android` core.
+- **HyperWin Governor & HyperDroid Governor**: Real-time Windows performance, GPU/DLSS, frame-generation, ray-tracing, and VSR optimization daemon, **HyperRWKV** (isolated RWKV-7 3B 16M-token coherent memory latent chat with `4×256 MiB` Assistant Bot, multi-format document RAG, and **Symplectic Fiber-Bundle J-Space (SFB-J)** `IWHP`/`ZCBF`/`POSSM`/`LoHA` CUDA PTX Graph shielding), plus an Android companion app (`hyperdroid_app/`) powered by a Rust `aarch64-linux-android` core.
 - **HyperDOS 4+ & ZPT Studio**: Retro DOS, 3Dfx, and Mode 13h runtime environment alongside ZPT graphics studio tools.
 - **PTZ Archiver & Media Synthesis**: Custom `PTZ` compression archiver (`ptz`, `ptz_gui`) and **HyperSing** / **HyperMIDI** Klatt-LF speech and music synthesis tools.
 - **Formal Proofs & Research**: Autonomous codebase audit and deep-calculation engine (`sc_top_runs`, `sc_top_runs_deep_calc`), Lean 4 formal proofs, and technical manuals/papers.

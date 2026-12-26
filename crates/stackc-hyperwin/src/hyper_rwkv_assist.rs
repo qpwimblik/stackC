@@ -807,13 +807,8 @@ impl AssistBot4x256 {
             hs[w] = hw;
             lg[w] = lw;
         }
-        let mut z_shared = hs[0];
-        let mut wsum = conf[0].max(0.05);
-        for w in 1..ASSIST_WAYS {
-            let ww = conf[w].max(0.05);
-            slerp_4d_glome_slice(&mut z_shared, &hs[w], (ww / (wsum + ww)).clamp(0.1, 0.5), 1.25, 2.0);
-            wsum += ww;
-        }
+        let possm = stackc_lm::deep_sfb_jspace::sfb_possm_resonance_fuse(&hs, &conf, 0.20);
+        let mut z_shared = possm.fused;
         normalize_s3_64(&mut z_shared);
         let mut loops_done = 1u8;
         let mut agreement = 0.5_f32;

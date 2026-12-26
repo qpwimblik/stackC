@@ -15,10 +15,14 @@ use std::time::Instant;
 use stackc::altbt_swar::{baltrit64_text_signature, BalTrit64};
 use crate::deep_aisat_encoder::aisat_workspace_packet;
 pub use crate::deep_causal_memory;
-use crate::deep_causal_memory::{cm_load_store, cm_record_episode, cm_save_store};
+use crate::deep_causal_memory::{cm_load_store, cm_record_episode, cm_save_store, deep_sfb_jspace};
 pub use crate::deep_extended_mind;
 pub use crate::deep_inkling_sidecar;
 pub use crate::deep_lm4_256m;
+use deep_sfb_jspace::{
+    sfb_iwhp_invert_2560, sfb_iwhp_lift_2560, sfb_possm_orthogonal_steers,
+    sfb_possm_resonance_fuse, sfb_symplectic_zcbf_step, SfbBarrierField,
+};
 use stackc::deep_io::{backup_sibling_path, now_secs, splitmix64, write_durable_with_backup};
 use crate::deep_lm4_256m::{
     encode_text_features, Lm4ClusterState, LM_OUT_CLASSES, LM_STATE_DIM,
@@ -256,6 +260,25 @@ impl SharedLatentBridge {
         out
     }
 
+    /// Computes the zero-KL-init continuous ponder delta shielded by bijective `IWHP`
+    /// (`2560 <-> (s64, r_perp)`) + Symplectic `ZCBF` tangential barrier deflection.
+    pub fn compute_ponder_delta_iwhp_shielded(
+        &self,
+        h2560: &[f32],
+        steer64: Option<&[f32; LT_DIM]>,
+        steer_alpha: f32,
+        barriers: &SfbBarrierField,
+    ) -> Vec<f32> {
+        let raw_delta = self.compute_ponder_delta(h2560, steer64, steer_alpha);
+        if barriers.barriers.is_empty() {
+            return raw_delta;
+        }
+        let h_lift = sfb_iwhp_lift_2560(h2560);
+        let d_lift = sfb_iwhp_lift_2560(&raw_delta);
+        let zc = sfb_symplectic_zcbf_step(&h_lift.s64, &d_lift.s64, 1.0, barriers);
+        sfb_iwhp_invert_2560(&zc.deflected_v, &d_lift.r_perp)
+    }
+
     pub fn score_latent_critic(&self, z64: &[f32; LT_DIM], thought: &LatentThoughtPacket64) -> f32 {
         let mut z_mix = [0.0_f32; LT_DIM];
         for i in 0..LT_DIM {
@@ -274,26 +297,17 @@ impl SharedLatentBridge {
         d
     }
 
-    /// Builds `n_branches` orthogonal 2560-D latent steering vectors from LM4 + AI-SAT conflict lanes.
+    /// Builds `n_branches` prime-orthogonal 2560-D latent steering vectors via `POSSM`.
     pub fn build_orthogonal_branch_steers(
         &self,
         thought: &LatentThoughtPacket64,
         n_branches: usize,
     ) -> Vec<Vec<f32>> {
         let n = n_branches.clamp(1, 8);
-        let mut out = Vec::with_capacity(n);
-        for bi in 0..n {
-            let mut z = thought.glome_vec;
-            let sign = if (bi & 1) == 0 { 1.0_f32 } else { -1.0_f32 };
-            let phase = (bi as f32 + 1.0) * std::f32::consts::FRAC_PI_4;
-            for j in 0..LT_DIM {
-                let rot = if (j & 3) == (bi & 3) { sign * 0.35 } else { 0.15 * ((j as f32) + phase).sin() };
-                z[j] = z[j] * 0.85 + rot;
-            }
-            lt_normalize_s3_64(&mut z);
-            out.push(self.project_64_to_rwkv(&z, 0.04));
-        }
-        out
+        sfb_possm_orthogonal_steers(&thought.glome_vec, n)
+            .into_iter()
+            .map(|z| self.project_64_to_rwkv(&z, 0.04))
+            .collect()
     }
 
     pub fn record_verified_thought(
@@ -537,19 +551,27 @@ pub fn lm4_shared_latent_think(
         slerp_4d_glome_slice(&mut z_shared, &em_consensus, 0.22, 1.25, 2.0);
         rag_prior_hits = rag_prior_hits.saturating_add(em_hits);
     }
+    let cm_nogoods = cm_load_store(ws);
+    let ng_vecs: Vec<[f32; LT_DIM]> = cm_nogoods
+        .nogoods
+        .iter()
+        .take(12)
+        .map(|ng| encode_text_features(&ng.pattern, 0))
+        .collect();
+    let sfb_barriers = SfbBarrierField::from_forbidden_vecs(&ng_vecs, 0.72);
     let mut prev_sig = BalTrit64::from_f32_deadzone(&z_shared, 0.05);
     let mut conflict_bits = 64u32;
     let mut loops_executed = 1u8;
 
     for loop_i in 1..=max_l {
-        // Confidence-weighted S^3 fusion across all 4 LM4 banks into one shared blackboard.
-        let mut w_sum = 0.25_f32;
-        for b in 0..4usize {
-            let wb = conf[b].max(0.05);
-            let frac = (wb / (w_sum + wb)).clamp(0.05, 0.65);
-            slerp_4d_glome_slice(&mut z_shared, &h[b], frac, 1.25, 2.0);
-            w_sum += wb;
+        // Prime-orthogonal POSSM spectral fusion + Symplectic ZCBF nogood deflection.
+        let possm = sfb_possm_resonance_fuse(&h, &conf, 0.25);
+        let mut v_step = [0.0_f32; LT_DIM];
+        for j in 0..LT_DIM {
+            v_step[j] = possm.fused[j] - z_shared[j];
         }
+        let zc = sfb_symplectic_zcbf_step(&z_shared, &v_step, 0.72, &sfb_barriers);
+        z_shared = zc.next_f;
         lt_normalize_s3_64(&mut z_shared);
         let t01 = BalTrit64::from_f32_deadzone(&h[0], 0.06);
         let t23 = BalTrit64::from_f32_deadzone(&h[2], 0.06);

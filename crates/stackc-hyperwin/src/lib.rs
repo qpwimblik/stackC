@@ -77,3 +77,4 @@ pub mod hyperwin_video_fps;
 pub mod hyperwin_video_sync;
 pub mod hyperwin_vlc_opt;
 pub mod hyperwin_web_fs_opt;
+pub mod hyperwin_wukong_facade;

@@ -40,4 +40,5 @@ pub mod deep_rwkv7_train;
 pub mod deep_rwkv7_train_ptx;
 pub mod deep_rwkv7_v6_state;
 pub mod deep_rwkv7_v9_opt;
+pub mod deep_sfb_jspace;
 pub mod deep_work_brew;
