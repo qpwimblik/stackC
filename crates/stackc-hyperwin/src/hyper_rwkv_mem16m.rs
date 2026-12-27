@@ -997,6 +997,36 @@ pub fn append_doc_chunks_16m(
         }
     }
     let _ = maybe_rollup_pyramid(&mut pack_f, &mut pack_off, &mut idx);
+    // Stage 3: Build an immediate full-span document skeleton (opening / middle / closing)
+    // so even short (< 4096-token) attached documents have instant macro overview coverage.
+    if added >= 2 {
+        let mut picks: Vec<usize> = vec![0];
+        if chunks.len() >= 3 {
+            picks.push(chunks.len() / 2);
+        }
+        if chunks.len() >= 2 {
+            picks.push(chunks.len() - 1);
+        }
+        picks.dedup();
+        let per_pick = (520usize / picks.len().max(1)).max(80);
+        let mut skel_parts: Vec<String> = Vec::with_capacity(picks.len());
+        for ci in picks {
+            let flat: String = chunks[ci].split_whitespace().collect::<Vec<_>>().join(" ");
+            let snip: String = flat.chars().take(per_pick).collect();
+            if !snip.trim().is_empty() {
+                skel_parts.push(snip.trim().to_string());
+            }
+        }
+        let skel = skel_parts.join(" ... ");
+        if skel.len() >= 24 {
+            let skel_lbl = format!("doc_skel:{}", file_name);
+            let ts = idx.total_tokens;
+            let _ = push_record_into_shard(
+                &mut pack_f, &mut pack_off, &mut idx, Mem16mKind::SectionSummary, &skel_lbl, &skel,
+                ts, ((skel.len() + 3) / 4).max(1) as u32, dh, 1.35, "", "",
+            );
+        }
+    }
     pack_f.flush().map_err(|e| format!("flush pack: {}", e))?;
     save_idx(root, chat_id, &idx)?;
     Ok(added)
@@ -1332,6 +1362,7 @@ pub fn recall_16m_coherent_before(
     let mut latest_epoch: Option<usize> = None;
     let mut latest_chapter: Option<usize> = None;
     let mut latest_section: Option<usize> = None;
+    let mut doc_skel_indices: Vec<usize> = Vec::new();
 
     for i in 0..scan_n {
         if (idx.flags[i] & FLAG_SUPERSEDED) != 0 {
@@ -1349,7 +1380,13 @@ pub fn recall_16m_coherent_before(
         match kind {
             Mem16mKind::EpochSummary => latest_epoch = Some(i),
             Mem16mKind::ChapterSummary => latest_chapter = Some(i),
-            Mem16mKind::SectionSummary => latest_section = Some(i),
+            Mem16mKind::SectionSummary => {
+                if idx.labels[i].starts_with("doc_skel:") {
+                    doc_skel_indices.push(i);
+                } else {
+                    latest_section = Some(i);
+                }
+            }
             _ => {}
         }
         let bm = bm25_scores.get(&i).copied().unwrap_or(0.0);
@@ -1390,11 +1427,25 @@ pub fn recall_16m_coherent_before(
     };
 
     let mut macro_parts: Vec<String> = Vec::new();
+    let mut macro_len = 0usize;
+    for si in doc_skel_indices.into_iter().rev().take(2) {
+        if let Some(txt) = read_pack_text(&mut pack_f, idx.pack_offsets[si], idx.pack_lens[si], idx.raw_lens[si], idx.codecs[si]) {
+            let line = format!("{}: {}", idx.labels[si], txt);
+            if macro_len + line.len() <= 900 || macro_parts.is_empty() {
+                macro_len += line.len() + 1;
+                macro_parts.push(line);
+            }
+        }
+    }
     if idx.total_tokens >= TIER1_SECTION_TOKENS {
         for opt_i in [latest_epoch, latest_chapter, latest_section] {
             if let Some(si) = opt_i {
                 if let Some(txt) = read_pack_text(&mut pack_f, idx.pack_offsets[si], idx.pack_lens[si], idx.raw_lens[si], idx.codecs[si]) {
-                    macro_parts.push(format!("{}: {}", idx.labels[si], txt));
+                    let line = format!("{}: {}", idx.labels[si], txt);
+                    if macro_len + line.len() <= 900 || macro_parts.is_empty() {
+                        macro_len += line.len() + 1;
+                        macro_parts.push(line);
+                    }
                 }
             }
         }
@@ -1455,7 +1506,8 @@ pub fn recall_16m_coherent_before(
                     d.clamp(0.0, 1.0)
                 })
                 .fold(0.0_f32, f32::max);
-            let mmr = 0.82 * cand.score - 0.18 * max_sim;
+            let dup_pen = if max_sim > 0.88 { 0.25 } else { 0.0 };
+            let mmr = 0.72 * cand.score - 0.28 * max_sim - dup_pen;
             if mmr > best_mmr {
                 best_mmr = mmr;
                 best_pos = pi;
@@ -1652,6 +1704,26 @@ mod tests {
         delete_thread_16m(&dir, "chatA");
         assert!(!thread_pack_path(&dir, "chatA").exists());
         assert!(!thread_idx_path(&dir, "chatA").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mem16m_immediate_doc_skeleton_and_mmr_diversity() {
+        let dir = std::env::temp_dir().join(format!("hrwkv_skel16_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let chunks = vec![
+            "Opening chapter introduces the optical flow architecture and frame pacing goals.".to_string(),
+            "Middle section details the CUDA PTX kernel scheduling and shared memory ring buffers.".to_string(),
+            "Closing conclusion summarizes measured latency reductions and recommended presets.".to_string(),
+        ];
+        let added = append_doc_chunks_16m(&dir, "skel_chat", "doc1", "report.pdf", &chunks).expect("append");
+        assert_eq!(added, 3);
+        let idx = load_idx(&dir, "skel_chat");
+        assert!(idx.labels.iter().any(|l| l == "doc_skel:report.pdf"), "expected immediate doc_skel");
+        let r = recall_16m_coherent(&dir, "skel_chat", "Summarize report architecture and conclusion", 3, 1024);
+        assert!(r.macro_summary.contains("doc_skel:report.pdf"), "expected doc_skel in macro_summary: {}", r.macro_summary);
+        assert!(r.macro_summary.contains("Opening chapter") && r.macro_summary.contains("Closing conclusion"));
+        assert_eq!(r.hits.len(), 3);
         let _ = fs::remove_dir_all(&dir);
     }
 }

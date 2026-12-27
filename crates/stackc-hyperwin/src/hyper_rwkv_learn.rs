@@ -8,26 +8,28 @@
 //! - Automatically yields while the user is actively chatting (`user_busy` atomic guard).
 
 use std::collections::{HashSet, VecDeque};
-use std::io::Read;
 use std::path::Path;
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
-
-use stackc_lm::deep_latent_think::{
-    lm4_shared_latent_think, lt_load_or_init_bridge, lt_save_bridge, lt_train_bridge_and_ties,
-};
-use stackc_lm::deep_lm4_256m::{load_or_seed_lm4, save_lm4_checkpoint};
-use stackc_lm::deep_rwkv7_train::{rwkv_tr_load_or_init_lora, RWKV_TR_HIDDEN_DIM};
 
 use crate::hyper_rwkv_assist::{
     assist_bot_score_topic, assist_ingest_memory_with_cap, format_tps, load_assist_bot_status,
     train_and_judge_assist_bot, HYPER_RWKV_ASSIST_MEM_CAP_BYTES,
 };
 use crate::hyper_rwkv_engine::{coherence_score, consolidate_online_learning_now};
+use crate::hyper_rwkv_lm_bridge::{
+    lm4_shared_latent_think, load_or_seed_lm4, lt_load_or_init_bridge, lt_save_bridge,
+    lt_train_bridge_and_ties, rwkv7_native_extract_hidden_and_logits, rwkv_tr_load_or_init_lora,
+    save_lm4_checkpoint,
+};
 use crate::hyper_rwkv_memory::{
     consolidate_web_knowledge_with_cap, list_chats, load_chat, HYPER_RWKV_EXT_MEM_CAP_BYTES,
+};
+use crate::hyper_rwkv_profile::{
+    extract_phrase_concepts, fetch_public_knowledge_card, frontier_is_fresh,
+    frontier_record_fetch, load_learn_frontier, load_user_flow_profile, profile_priority_topics,
+    record_web_topic_wormhole, save_learn_frontier, DEFAULT_FRONTIER_TTL_SECS,
 };
 use crate::hyper_rwkv_setup::{init_isolated_rwkv_vault, rwkv_model_ready};
 
@@ -216,167 +218,59 @@ fn is_safe_public_topic(raw: &str) -> bool {
     !STOP_WORDS.contains(&low.as_str())
 }
 
-/// Extracts clean, non-private candidate knowledge topics from recent conversations.
+/// Extracts clean, non-private multi-word & technical knowledge topics combining recent
+/// conversations with `user_info_flow.profile` momentum, skipping fresh `LearnFrontier` entries.
 pub fn extract_learning_topics(root: &Path, visited: &HashSet<String>, max_topics: usize) -> Vec<String> {
     if max_topics == 0 {
         return Vec::new();
     }
+    let profile = load_user_flow_profile(root);
+    let frontier = load_learn_frontier(root);
+    let now = stackc::deep_io::now_secs();
     let chats = list_chats(root);
-    let mut scores: Vec<(String, usize)> = Vec::new();
+    let mut scores: Vec<(String, f32)> = Vec::new();
+    let mut push_topic = |phrase: String, pts: f32| {
+        let key = phrase.to_ascii_lowercase();
+        if visited.contains(&key)
+            || frontier_is_fresh(&frontier, &key, now, DEFAULT_FRONTIER_TTL_SECS)
+            || profile.blocked_topics.iter().any(|b| !b.is_empty() && key.contains(b.as_str()))
+        {
+            return;
+        }
+        if let Some(entry) = scores.iter_mut().find(|(k, _)| k.to_ascii_lowercase() == key) {
+            entry.1 += pts;
+        } else {
+            scores.push((phrase, pts));
+        }
+    };
+
+    // Priority 1: evolving user information-flow profile interests (multi-word & momentum-weighted).
+    for (phrase, prio) in profile_priority_topics(&profile, max_topics.saturating_mul(2)) {
+        push_topic(phrase, prio * 2.5);
+    }
+
+    // Priority 2: fresh multi-word phrases & technical terms from recent user turns.
     for cs in chats.into_iter().take(8) {
         let Ok(sess) = load_chat(root, &cs.id) else { continue; };
         for msg in sess.messages.iter().rev().take(12) {
-            if msg.role != "user" {
-                continue;
-            }
-            for raw_ws in msg.text.split_whitespace() {
-                let raw_trim = raw_ws.trim_matches(|c: char| matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>'));
-                if raw_trim.is_empty()
-                    || raw_trim.contains('@')
-                    || raw_trim.contains("://")
-                    || raw_trim.contains('\\')
-                    || raw_trim.contains('/')
-                    || raw_trim.contains('.')
-                {
+            if msg.role != "user" { continue; }
+            for ph in extract_phrase_concepts(&msg.text, 5) {
+                if !is_safe_public_topic(&ph.replace(' ', "-")) && !ph.contains(' ') {
                     continue;
                 }
-                let clean = raw_trim.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-');
-                let clean = clean.trim_matches('-');
-                if !is_safe_public_topic(clean) {
-                    continue;
-                }
-                let key = clean.to_ascii_lowercase();
-                if visited.contains(&key) {
-                    continue;
-                }
-                // Slight preference for capitalized proper nouns/technical terms.
-                let bonus = if clean.chars().next().map(|c| c.is_ascii_uppercase()).unwrap_or(false) {
-                    2
-                } else {
-                    1
-                };
-                if let Some(entry) = scores.iter_mut().find(|(k, _)| k == &key) {
-                    entry.1 = entry.1.saturating_add(bonus);
-                } else {
-                    scores.push((clean.to_string(), bonus));
-                }
+                let cap_bonus = if ph.chars().next().is_some_and(|c| c.is_ascii_uppercase()) { 1.5 } else { 1.0 };
+                let phrase_bonus = if ph.contains(' ') { 1.8 } else { 1.0 };
+                push_topic(ph, cap_bonus * phrase_bonus);
             }
         }
     }
-    scores.sort_by(|a, b| b.1.cmp(&a.1));
+    scores.sort_by(|a, b| b.1.total_cmp(&a.1));
     scores.into_iter().take(max_topics).map(|(k, _)| k).collect()
-}
-
-fn percent_encode_component(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() * 2);
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else if b == b' ' {
-            out.push('_');
-        } else {
-            out.push('%');
-            let hi = (b >> 4) & 0x0F;
-            let lo = b & 0x0F;
-            out.push(char::from(if hi < 10 { b'0' + hi } else { b'A' + hi - 10 }));
-            out.push(char::from(if lo < 10 { b'0' + lo } else { b'A' + lo - 10 }));
-        }
-    }
-    out
 }
 
 pub use stackc::deep_io::extract_json_string_field;
 
-fn extract_opensearch_first_title(json: &str) -> Option<String> {
-    // OpenSearch JSON format: ["query", ["Title 1", ...], ...]
-    let start = json.find('[')?;
-    let rest = &json[start + 1..];
-    let list_start = rest.find('[')?;
-    let inside = &rest[list_start + 1..];
-    let q1 = inside.find('"')?;
-    let after_q1 = &inside[q1 + 1..];
-    let mut out = String::new();
-    let mut chars = after_q1.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' => {
-                let t = out.trim();
-                return if t.is_empty() { None } else { Some(t.to_string()) };
-            }
-            '\\' => {
-                if let Some(n) = chars.next() {
-                    if n == '"' || n == '\\' { out.push(n); } else { out.push(' '); }
-                }
-            }
-            other => out.push(other),
-        }
-    }
-    None
-}
-
-use crate::hyper_rwkv_common::{configure_hidden_command, find_curl_exe};
-
-fn curl_get_throttled(url: &str, cancel: &AtomicBool) -> Result<Option<Vec<u8>>, String> {
-    if cancel.load(Ordering::Relaxed) {
-        return Ok(None);
-    }
-    let curl = find_curl_exe();
-    let mut cmd = Command::new(&curl);
-    configure_hidden_command(&mut cmd, true);
-    let mut child = cmd
-        .args([
-            "-L",
-            "-f",
-            "-s",
-            "-S",
-            "--limit-rate",
-            HYPER_RWKV_LEARN_CURL_LIMIT,
-            "--max-filesize",
-            "262144",
-            "--max-time",
-            "15",
-            "--connect-timeout",
-            "8",
-            "-A",
-            "HyperRWKV-ContinuousLearn/1.0",
-            url,
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("curl spawn failed: {}", e))?;
-
-    let mut stdout = child.stdout.take();
-    loop {
-        if cancel.load(Ordering::Relaxed) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Ok(None);
-        }
-        match child.try_wait() {
-            Ok(Some(st)) => {
-                if !st.success() {
-                    return Ok(None);
-                }
-                let mut buf = Vec::new();
-                if let Some(mut so) = stdout.take() {
-                    let mut limited = so.by_ref().take(HYPER_RWKV_LEARN_MAX_FETCH_BYTES as u64);
-                    let _ = limited.read_to_end(&mut buf);
-                }
-                return Ok(Some(buf));
-            }
-            Ok(None) => thread::sleep(Duration::from_millis(40)),
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("curl wait error: {}", e));
-            }
-        }
-    }
-}
-
-/// Fetches a concise public Wikipedia summary for `topic` strictly throttled to `<= 1 MB/s`.
+/// Fetches a concise public Wikipedia/MediaWiki/arXiv knowledge card strictly throttled to `<= 1 MB/s`.
 /// Returns `Ok(None)` if offline, cancelled, or no article matched.
 pub fn fetch_topic_knowledge_throttled(
     topic: &str,
@@ -387,55 +281,13 @@ pub fn fetch_topic_knowledge_throttled(
     if clean.is_empty() || cancel.load(Ordering::Relaxed) {
         return Ok(None);
     }
-    let mut bytes_total = 0u64;
-    let enc = percent_encode_component(clean);
-    let summary_url = format!("https://en.wikipedia.org/api/rest_v1/page/summary/{}", enc);
-    let mut body_opt = curl_get_throttled(&summary_url, cancel)?;
-    if let Some(ref b) = body_opt {
-        bytes_total = bytes_total.saturating_add(b.len() as u64);
-        if !limiter.acquire_bytes(b.len() as u64, cancel) {
-            return Ok(None);
-        }
-    }
-
-    if body_opt.is_none() && !cancel.load(Ordering::Relaxed) {
-        let search_url = format!(
-            "https://en.wikipedia.org/w/api.php?action=opensearch&search={}&limit=1&format=json",
-            enc
-        );
-        if let Some(sb) = curl_get_throttled(&search_url, cancel)? {
-            bytes_total = bytes_total.saturating_add(sb.len() as u64);
-            if !limiter.acquire_bytes(sb.len() as u64, cancel) {
-                return Ok(None);
-            }
-            let s_txt = String::from_utf8_lossy(&sb);
-            if let Some(canonical) = extract_opensearch_first_title(&s_txt) {
-                let c_url = format!(
-                    "https://en.wikipedia.org/api/rest_v1/page/summary/{}",
-                    percent_encode_component(&canonical)
-                );
-                body_opt = curl_get_throttled(&c_url, cancel)?;
-                if let Some(ref b2) = body_opt {
-                    bytes_total = bytes_total.saturating_add(b2.len() as u64);
-                    if !limiter.acquire_bytes(b2.len() as u64, cancel) {
-                        return Ok(None);
-                    }
-                }
-            }
-        }
-    }
-
-    let Some(body) = body_opt else { return Ok(None); };
-    let text = String::from_utf8_lossy(&body);
-    let Some(extract) = extract_json_string_field(&text, "extract") else {
+    let Some(card) = fetch_public_knowledge_card(clean, true, 12, cancel)? else {
         return Ok(None);
     };
-    let clean_extract = extract.split_whitespace().collect::<Vec<_>>().join(" ");
-    if clean_extract.len() < 30 {
+    if !limiter.acquire_bytes(card.bytes_used, cancel) {
         return Ok(None);
     }
-    let title = extract_json_string_field(&text, "title").unwrap_or_else(|| clean.to_string());
-    Ok(Some((title, clean_extract, bytes_total)))
+    Ok(Some((card.title, card.extract, card.bytes_used)))
 }
 
 /// Executes one throttled (`<= 1 MB/s`) continuous-learning cycle:
@@ -490,13 +342,21 @@ pub fn run_continuous_learn_cycle(
 
     if !topic.is_empty() && !cancel.load(Ordering::Relaxed) && !user_busy.load(Ordering::Relaxed) {
         visited.insert(topic.to_ascii_lowercase());
-        if let Some((title, extract, net_b)) = fetch_topic_knowledge_throttled(&topic, limiter, cancel)? {
-            bytes_used = bytes_used.saturating_add(net_b);
-            chosen_label = title.clone();
+        if let Some(card) = fetch_public_knowledge_card(&topic, true, 12, cancel)? {
+            if !limiter.acquire_bytes(card.bytes_used, cancel) {
+                return Ok(LearnCycleReport {
+                    topic: chosen_label,
+                    rate_kbps: limiter.current_kbps().min(1024.0),
+                    summary: "Yielded during throttled web fetch.".to_string(),
+                    ..Default::default()
+                });
+            }
+            bytes_used = bytes_used.saturating_add(card.bytes_used);
+            chosen_label = card.title.clone();
             let written_b = consolidate_web_knowledge_with_cap(
                 root,
-                &title,
-                &extract,
+                &card.title,
+                &card.extract,
                 HYPER_RWKV_EXT_MEM_CAP_BYTES,
             );
             if written_b > 0 {
@@ -506,14 +366,29 @@ pub fn run_continuous_learn_cycle(
             }
             let assist_b = assist_ingest_memory_with_cap(
                 root,
-                &format!("web:{}", title),
-                &format!("{}: {}", title, extract),
+                &format!("web:{}", card.title),
+                &format!("{}: {}", card.title, card.extract),
                 0.50,
                 HYPER_RWKV_ASSIST_MEM_CAP_BYTES,
             );
             if assist_b > 0 {
                 bytes_used = bytes_used.saturating_add(assist_b);
                 let _ = limiter.acquire_bytes(assist_b, cancel);
+            }
+            // Persist into LearnFrontier & wire semantic wormholes into SfbSimplicialBase.
+            let mut frontier = load_learn_frontier(root);
+            let now = stackc::deep_io::now_secs();
+            frontier_record_fetch(&mut frontier, &topic, "", &card.source, 0.85, now);
+            if !card.title.eq_ignore_ascii_case(&topic) {
+                frontier_record_fetch(&mut frontier, &card.title, "", &card.source, 0.85, now);
+            }
+            let _ = save_learn_frontier(root, &frontier);
+            let prof = load_user_flow_profile(root);
+            if let Some(top_dom) = prof.interests.first() {
+                record_web_topic_wormhole(root, &top_dom.phrase, &card.title, 0.72);
+            }
+            for rel in card.related_topics.iter().take(2) {
+                record_web_topic_wormhole(root, &card.title, rel, 0.58);
             }
             web_fetched = true;
         }
@@ -541,13 +416,22 @@ pub fn run_continuous_learn_cycle(
             if let Ok(sess) = load_chat(root, &cs.id) {
                 if let Some(w) = sess.messages.windows(2).rev().find(|w| w[0].role == "user" && w[1].role == "assistant") {
                     if coherence_score(&w[1].text) >= 0.45 {
-                        let _th = lm4_shared_latent_think(root, &lm4, &bridge, &w[0].text, 2);
-                        let h_zero = vec![0.0_f32; RWKV_TR_HIDDEN_DIM];
+                        let th = lm4_shared_latent_think(root, &lm4, &bridge, &w[0].text, 2);
+                        // Stage 4 fix: align SharedLatentBridge using real RWKV hidden state (when GPU ready)
+                        // or projected S^3 glome thought vector — never an all-zero dummy vector!
+                        let pair_prompt = format!("User: {}\n\nAssistant: ", w[0].text.chars().take(280).collect::<String>());
+                        let h_real = if rwkv_model_ready(root) {
+                            rwkv7_native_extract_hidden_and_logits(root, &pair_prompt)
+                                .map(|(h, _, _)| h)
+                                .unwrap_or_else(|| bridge.project_64_to_rwkv(&th.glome_vec, 1.0))
+                        } else {
+                            bridge.project_64_to_rwkv(&th.glome_vec, 1.0)
+                        };
                         let _ = lt_train_bridge_and_ties(
                             root,
                             &mut bridge,
                             &mut lm4,
-                            &[(h_zero, w[0].text.clone(), 0usize, true)],
+                            &[(h_real, w[0].text.clone(), 0usize, true)],
                         );
                         let _ = lt_save_bridge(root, &bridge);
                         let _ = save_lm4_checkpoint(root, &lm4, "hyper_rwkv_cont_learn");
@@ -641,9 +525,6 @@ mod tests {
         let ex = extract_json_string_field(j, "extract").expect("extract");
         assert!(ex.contains("\"sixth\""));
         assert!(ex.contains('&'));
-
-        let os = r#"["jupiter",["Jupiter","Juno"],[],[]]"#;
-        assert_eq!(extract_opensearch_first_title(os).as_deref(), Some("Jupiter"));
 
         let dir = std::env::temp_dir().join(format!("hrwkv_learn_topic_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

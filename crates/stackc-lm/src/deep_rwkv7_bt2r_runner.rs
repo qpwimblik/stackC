@@ -31,8 +31,8 @@ use crate::deep_rwkv7_cuda_graph::{
     BT7M_V3_MAGIC, BT7M_V4_MAGIC, BT7M_V5_MAGIC, BT7M_V6_MAGIC, BT7M_V7_MAGIC,
 };
 use crate::deep_rwkv7_v6_state::{
-    find_structural_prefix_split, PersistentDraftTable, PersistentPrefixDiskCache,
-    RwkvJsonFsm, RwkvStopDetector, StopKind,
+    find_structural_prefix_split, state_bytes_are_finite, ChatStopDetector,
+    PersistentDraftTable, PersistentPrefixDiskCache, RwkvJsonFsm, RwkvStopDetector, StopKind,
 };
 // =============================================================================
 // 5. Resident 32-Layer Engine & Zero-Alloc Forward Pass (Exact WKV7)
@@ -1573,150 +1573,6 @@ pub struct Rwkv7LatentChatOutcome {
     pub vram_mb: f64,
 }
 
-#[derive(Clone, Debug)]
-struct ChatStopDetector {
-    buf: String,
-}
-
-const CHAT_STOP_PATTERNS: &[&str] = &[
-    "\n\nUser:",
-    "\nUser:",
-    "\n\nHuman:",
-    "\nHuman:",
-    "\n\nAssistant:",
-    "\nAssistant:",
-    "\n\nContext:",
-    "\nContext:",
-    "\n\nSystem:",
-    "\nSystem:",
-    "\n\nQuestion:",
-    "\nQuestion:",
-    " Question:",
-    "\nDocument:",
-    " Document:",
-    "Read this note:",
-    "[Reference Notes]",
-    "[Instructions]",
-    "[Message]",
-    "<|end|>",
-    "<|im_end|>",
-    "<|end_message|>",
-    "</s>",
-];
-
-impl ChatStopDetector {
-    fn new() -> Self {
-        Self { buf: String::with_capacity(512) }
-    }
-
-    fn push_piece(&mut self, piece: &str) -> bool {
-        if piece.is_empty() { return false; }
-        self.buf.push_str(piece);
-        for pat in CHAT_STOP_PATTERNS {
-            if self.buf.contains(pat) {
-                return true;
-            }
-        }
-        if self.buf.matches("</think>").count() >= 2 {
-            return true;
-        }
-        if !self.buf.contains("<think>") {
-            if let Some(pos) = self.buf.find("</think>") {
-                if self.buf[..pos].chars().filter(|c| c.is_alphanumeric()).count() >= 12 {
-                    return true;
-                }
-            }
-        }
-        // Runaway hyphen-chain breaker (e.g. "hyper-virtual-memory-system-for-...").
-        for tok in self.buf.split_whitespace() {
-            if tok.bytes().filter(|&b| b == b'-').count() >= 5 {
-                if let Some(pos) = self.buf.rfind(tok) {
-                    let keep = self.buf[..pos].trim_end().len();
-                    if keep >= 4 {
-                        self.buf.truncate(keep);
-                    }
-                }
-                return true;
-            }
-        }
-        // Repeating-tail loop breaker (UTF-8 char-boundary safe).
-        let len = self.buf.len();
-        if len >= 12 {
-            let bytes = self.buf.as_bytes();
-            for pat_len in 4..=64usize {
-                if len < 3 * pat_len { break; }
-                let (b1, b2, b3) = (len - pat_len, len - 2 * pat_len, len - 3 * pat_len);
-                if self.buf.is_char_boundary(b1)
-                    && self.buf.is_char_boundary(b2)
-                    && self.buf.is_char_boundary(b3)
-                    && bytes[b1..len] == bytes[b2..b1]
-                    && bytes[b2..b1] == bytes[b3..b2]
-                {
-                    self.buf.truncate(b2);
-                    return true;
-                }
-            }
-            for u in 1..=3usize {
-                if len < 8 * u { break; }
-                let mut ok = true;
-                for k in 0..=8usize {
-                    if !self.buf.is_char_boundary(len - k * u) {
-                        ok = false;
-                        break;
-                    }
-                }
-                if !ok { continue; }
-                let unit = &bytes[len - u..len];
-                let mut all_eq = true;
-                for k in 2..=8usize {
-                    let s = len - k * u;
-                    if &bytes[s..s + u] != unit {
-                        all_eq = false;
-                        break;
-                    }
-                }
-                if all_eq {
-                    self.buf.truncate(len - 7 * u);
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
-    fn finalize_text(&self) -> String {
-        let mut s = self.buf.as_str();
-        for pat in CHAT_STOP_PATTERNS {
-            if let Some(pos) = s.find(pat) {
-                s = &s[..pos];
-            }
-        }
-        let mut cleaned = String::with_capacity(s.len());
-        let mut rest = s;
-        while let Some(st) = rest.find("<think>") {
-            cleaned.push_str(&rest[..st]);
-            if let Some(en) = rest[st + 7..].find("</think>") {
-                rest = &rest[st + 7 + en + 8..];
-            } else {
-                // Drop unclosed `<think>` tail only if we already have real output before it.
-                if !cleaned.trim().is_empty() {
-                    rest = "";
-                } else {
-                    rest = &rest[st + 7..];
-                }
-                break;
-            }
-        }
-        cleaned.push_str(rest);
-        let out = cleaned.replace("</think>", "");
-        let mut t = out.trim();
-        while let Some(r) = t.strip_prefix(": ").or_else(|| t.strip_prefix("- ")) {
-            t = r.trim_start();
-        }
-        t.to_string()
-    }
-}
-
 /// Builds a Soft-Thinking (Coconut) continuous embedding as a probability-weighted convex
 /// combination of top-K `LN0(Emb[t])` vectors, optionally steered by a small norm-bounded delta.
 fn build_soft_thought_embedding(
@@ -1835,38 +1691,6 @@ pub fn rwkv7_native_latent_chat_generate(
     )
 }
 
-/// Validates packed GPU SoA state bytes for NaN/Inf:
-/// `[att_prev: nl*d f32][ffn_prev: nl*d f32][wkv: nl*d*hs f16 (V4+) or f32 (V3)]`.
-fn state_bytes_are_finite(bytes: &[u8], nl: usize, d: usize, hs: usize, is_v4: bool) -> bool {
-    if bytes.is_empty() || bytes.len() % 4 != 0 {
-        return false;
-    }
-    if is_v4 {
-        let prev_bytes = nl.saturating_mul(2).saturating_mul(d).saturating_mul(4);
-        let wkv_bytes = nl.saturating_mul(d).saturating_mul(hs).saturating_mul(2);
-        if bytes.len() == prev_bytes.saturating_add(wkv_bytes) {
-            for f in bytes[..prev_bytes].chunks_exact(4) {
-                if !f32::from_le_bytes([f[0], f[1], f[2], f[3]]).is_finite() {
-                    return false;
-                }
-            }
-            for h in bytes[prev_bytes..].chunks_exact(2) {
-                let bits = u16::from_le_bytes([h[0], h[1]]);
-                if (bits & 0x7C00) == 0x7C00 {
-                    return false;
-                }
-            }
-            return true;
-        }
-    }
-    for f in bytes.chunks_exact(4) {
-        if !f32::from_le_bytes([f[0], f[1], f[2], f[3]]).is_finite() {
-            return false;
-        }
-    }
-    true
-}
-
 /// Streams `delta_text` incrementally onto an optional per-thread `base_state` on the live
 /// resident `BT7M0007` GPU graph (chunked `O(delta)` prefill in constant WKV VRAM) and returns
 /// `(new_state_bytes, tokens_added)`.
@@ -1916,6 +1740,111 @@ pub fn rwkv7_native_latent_chat_generate_with_state(
     enable_lora: bool,
     base_state: Option<&[u8]>,
 ) -> Option<Rwkv7LatentChatOutcome> {
+    rwkv7_native_latent_chat_generate_rich(
+        ws,
+        prompt,
+        ponder_steps,
+        step_fn,
+        branch_steers,
+        max_tokens,
+        0,
+        rep_pen,
+        enable_lora,
+        base_state,
+    )
+}
+
+/// Continues an assistant response directly from a live GPU WKV state (`O(delta)` prefill)
+/// using full repetition penalty and a `+32`-token sentence-complete grace window.
+pub fn rwkv7_native_continue_chat_from_state(
+    ws: &Path,
+    base_state: Option<&[u8]>,
+    prefix_text: &str,
+    continuation_cue: &str,
+    max_tokens: usize,
+    rep_pen: f32,
+    enable_lora: bool,
+) -> Option<(String, Vec<u8>, f64)> {
+    let _ = RWKV7_WS_ROOT.set(ws.to_path_buf());
+    let cache = RWKV7_ENGINE_CACHE.get_or_init(|| Mutex::new(None));
+    let mut guard = cache.lock().ok()?;
+    let eng = ensure_cached_engine(&mut guard)?;
+    let g = eng.gpu_graph.as_ref()?;
+    if !g.is_v3() { return None; }
+    let eff_pen = rep_pen.clamp(0.0, 1.5);
+    g.set_coder_lora_enabled(enable_lora);
+    g.set_recent_tokens_and_pen(&[], eff_pen);
+
+    let use_base = matches!(base_state, Some(b) if b.len() == g.state_bytes());
+    let mut toks: Vec<u32> = if use_base { Vec::new() } else { vec![0u32] };
+    if !prefix_text.is_empty() {
+        toks.extend(eng.tokenizer.encode(prefix_text).into_iter().map(|t| t as u32));
+    }
+    if !continuation_cue.is_empty() {
+        toks.extend(eng.tokenizer.encode(continuation_cue).into_iter().map(|t| t as u32));
+    }
+    if toks.is_empty() { return None; }
+    if use_base {
+        if !g.import_state_bytes(base_state?) { return None; }
+    } else if !g.reset_state() {
+        return None;
+    }
+    let mut cur = g.prefill_tokens_v3(&toks, false, false)?;
+    let lim = max_tokens.clamp(32, 384);
+    let grace = 32usize;
+    let mut det = ChatStopDetector::new();
+    let mut recent: Vec<u32> = toks.iter().copied().rev().take(64).rev().collect();
+    let mut total_toks = 0u64;
+    let t0 = Instant::now();
+    for step in 0..(lim + grace) {
+        if cur == 0 { break; }
+        let piece = eng.tokenizer.decode_tokens(&[cur as usize]);
+        total_toks += 1;
+        recent.push(cur);
+        if det.push_piece(&piece) { break; }
+        if step >= lim {
+            let trimmed = det.buf.trim_end();
+            if trimmed.ends_with('.') || trimmed.ends_with('!') || trimmed.ends_with('?') || det.buf.ends_with('\n') {
+                break;
+            }
+        }
+        if eff_pen > 0.0 {
+            let start = recent.len().saturating_sub(64);
+            g.set_recent_tokens_and_pen(&recent[start..], eff_pen);
+        }
+        if let Some(nt) = g.decode_token_v3(cur, false) {
+            cur = nt;
+        } else {
+            break;
+        }
+    }
+    let secs = t0.elapsed().as_secs_f64();
+    let new_state = g.export_state_bytes()?;
+    if !state_bytes_are_finite(&new_state, eng.n_layers, eng.n_embd, eng.head_size, g.is_v4()) {
+        return None;
+    }
+    Some((det.finalize_text(), new_state, (total_toks as f64) / secs.max(1e-6)))
+}
+
+/// Rich multi-paragraph latent chat generator (Stage 1 + Stage 2):
+/// - Allows normal `\n\n` paragraph breaks (no early stop on token `261`).
+/// - Supports up to `1024` output tokens with a `+32`-token sentence-complete grace window.
+/// - Optional hybrid `<think>` discrete outline (`outline_tokens = 48..=96`) after SFB-J latent pondering.
+/// - Applies full GPU repetition penalty across every decoded branch so pondered SFB-J branches
+///   compete fairly on long-form responses.
+#[allow(clippy::too_many_arguments)]
+pub fn rwkv7_native_latent_chat_generate_rich(
+    ws: &Path,
+    prompt: &str,
+    ponder_steps: usize,
+    step_fn: impl Fn(&[f32], usize) -> Vec<f32>,
+    branch_steers: &[Vec<f32>],
+    max_tokens: usize,
+    outline_tokens: usize,
+    rep_pen: f32,
+    enable_lora: bool,
+    base_state: Option<&[u8]>,
+) -> Option<Rwkv7LatentChatOutcome> {
     let _ = RWKV7_WS_ROOT.set(ws.to_path_buf());
     let cache = RWKV7_ENGINE_CACHE.get_or_init(|| Mutex::new(None));
     let mut guard = cache.lock().ok()?;
@@ -1925,6 +1854,8 @@ pub fn rwkv7_native_latent_chat_generate_with_state(
     let g = eng.gpu_graph.as_ref()?;
     if !g.is_v3() { return None; }
     let eff_pen = rep_pen.clamp(0.0, 1.5);
+    let max_lim = max_tokens.clamp(16, 1024);
+    let grace_toks = 32usize;
     g.set_coder_lora_enabled(enable_lora);
     g.set_recent_tokens_and_pen(&[], eff_pen);
 
@@ -1953,17 +1884,23 @@ pub fn rwkv7_native_latent_chat_generate_with_state(
 
     let decode_single = |start_tok: u32, lim_in: usize, det: &mut ChatStopDetector| -> u64 {
         let mut cur = start_tok;
-        let mut recent: Vec<u32> = Vec::with_capacity(64);
+        let mut recent: Vec<u32> = Vec::with_capacity(128);
         let mut total_toks = 0u64;
         g.set_recent_tokens_and_pen(&[], eff_pen);
-        for step in 0..lim_in {
-            if cur == 0 || (cur == 261 && step >= 16 && det.buf.trim().len() >= 20) {
+        for step in 0..(lim_in + grace_toks) {
+            if cur == 0 {
                 break;
             }
             let piece = eng.tokenizer.decode_tokens(&[cur as usize]);
             total_toks += 1;
             recent.push(cur);
             if det.push_piece(&piece) { break; }
+            if step >= lim_in {
+                let trimmed = det.buf.trim_end();
+                if trimmed.ends_with('.') || trimmed.ends_with('!') || trimmed.ends_with('?') || det.buf.ends_with('\n') {
+                    break;
+                }
+            }
             if eff_pen > 0.0 {
                 let start = recent.len().saturating_sub(64);
                 g.set_recent_tokens_and_pen(&recent[start..], eff_pen);
@@ -1981,7 +1918,7 @@ pub fn rwkv7_native_latent_chat_generate_with_state(
     if ponder_steps == 0 {
         let t0 = Instant::now();
         let mut det = ChatStopDetector::new();
-        let total_toks = decode_single(clean_tok0, max_tokens.clamp(16, 512), &mut det);
+        let total_toks = decode_single(clean_tok0, max_lim, &mut det);
         let secs = t0.elapsed().as_secs_f64();
         return Some(Rwkv7LatentChatOutcome {
             candidates: vec![det.finalize_text()],
@@ -2032,95 +1969,114 @@ pub fn rwkv7_native_latent_chat_generate_with_state(
     let pondered_logits = logits;
     let pondered_h = h;
 
-    // Multi-branch parallel decode:
-    // - Branch 0: pure soft-thought -> think_close
-    // - Branch 1 (& 3 if bn==4): +1 orthogonal S^3-steered soft-thought step -> think_close
-    // - Branch 2: clean unpondered anchor from clean_state (guaranteed coherent baseline)
-    if branch_steers.len() >= 2 {
-        let bn = branch_steers.len().clamp(2, 4);
-        let bs = g.alloc_batch_state(bn)?;
-        let mut cur = vec![0u32; bn];
-        let mut branch_hs: Vec<Vec<f32>> = Vec::with_capacity(bn);
-        let mut e_b = vec![0.0_f32; d];
-        for b in 0..bn {
-            if b == 2 {
-                if !g.import_state_bytes(&clean_state) { g.free_batch_state(bs); return None; }
-                if !g.scatter_current_state_to_batch_slot(b, bn, bs) { g.free_batch_state(bs); return None; }
-                cur[b] = clean_tok0;
-                branch_hs.push(h_prompt.clone());
-            } else if b == 0 {
-                if !g.import_state_bytes(&pondered_pre_close) { g.free_batch_state(bs); return None; }
-                let tok0 = if !think_close.is_empty() {
-                    let Some(t) = g.prefill_tokens_v3(&think_close, true, false) else {
-                        g.free_batch_state(bs); return None;
-                    };
-                    t
-                } else {
-                    pondered_logits.iter().enumerate().skip(1)
-                        .filter(|(_, lv)| lv.is_finite())
-                        .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
-                        .map(|(i, _)| i as u32).unwrap_or(clean_tok0)
-                };
-                if !g.scatter_current_state_to_batch_slot(b, bn, bs) { g.free_batch_state(bs); return None; }
-                cur[b] = tok0;
-                branch_hs.push(pondered_h.clone());
+    // Optional Stage 2 hybrid discrete `<think>` outline tokens (stripped from UI output).
+    let mut outline_tok_count = 0u64;
+    let mut outline_closed_state: Option<(Vec<u8>, u32)> = None;
+    let out_lim = outline_tokens.min(96);
+    if out_lim >= 16 && !think_close.is_empty() {
+        let mut o_cur = pondered_logits
+            .iter()
+            .enumerate()
+            .skip(1)
+            .filter(|(_, lv)| lv.is_finite())
+            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|(i, _)| i as u32)
+            .unwrap_or(clean_tok0);
+        let mut o_buf = String::with_capacity(256);
+        let mut o_recent: Vec<u32> = Vec::with_capacity(64);
+        let mut closed = false;
+        g.set_recent_tokens_and_pen(&[], eff_pen);
+        for _ in 0..out_lim {
+            if o_cur == 0 { break; }
+            let piece = eng.tokenizer.decode_tokens(&[o_cur as usize]);
+            o_buf.push_str(&piece);
+            o_recent.push(o_cur);
+            outline_tok_count += 1;
+            if o_buf.contains("</think>") {
+                closed = true;
+                break;
+            }
+            let start = o_recent.len().saturating_sub(64);
+            g.set_recent_tokens_and_pen(&o_recent[start..], eff_pen);
+            if let Some(nt) = g.decode_token_v3(o_cur, false) {
+                o_cur = nt;
             } else {
-                if !g.import_state_bytes(&pondered_pre_close) { g.free_batch_state(bs); return None; }
-                let _ = build_soft_thought_embedding(
-                    eng, &pondered_logits, 16, 0.85, &banned, Some(&branch_steers[b]), &mut e_b,
-                );
-                let mut hb = vec![0.0_f32; d];
-                if g.latent_ponder_step_v3(&e_b, false, &mut hb).is_none() {
-                    g.free_batch_state(bs); return None;
-                }
+                break;
+            }
+        }
+        let next_tok0 = if closed {
+            if let Some(nt) = g.decode_token_v3(o_cur, false) { Some(nt) } else { Some(clean_tok0) }
+        } else {
+            g.prefill_tokens_v3(&think_close, true, false)
+        };
+        if let (Some(t0), Some(st)) = (next_tok0, g.export_state_bytes()) {
+            outline_closed_state = Some((st, t0));
+        }
+    }
+
+    // Multi-branch decode with FULL per-branch GPU repetition penalty so SFB-J pondered branches
+    // compete fairly with the clean baseline across long multi-paragraph answers:
+    // - Branch 0: SFB-J soft-thought (+ hybrid `<think>` outline when enabled) -> answer
+    // - Branch 1: Orthogonal S^3 POSSM-steered soft-thought -> answer
+    // - Branch 2: Clean unpondered anchor from clean_state
+    if branch_steers.len() >= 2 {
+        let bn = branch_steers.len().clamp(2, 3);
+        let mut dets: Vec<ChatStopDetector> = (0..bn).map(|_| ChatStopDetector::new()).collect();
+        let mut branch_hs: Vec<Vec<f32>> = Vec::with_capacity(bn);
+        let mut total_toks = outline_tok_count;
+        let t0 = Instant::now();
+
+        // Branch 0
+        if let Some((ref o_st, o_t0)) = outline_closed_state {
+            if g.import_state_bytes(o_st) {
+                total_toks += decode_single(o_t0, max_lim, &mut dets[0]);
+            }
+            branch_hs.push(pondered_h.clone());
+        } else if g.import_state_bytes(&pondered_pre_close) {
+            let tok0 = if !think_close.is_empty() {
+                g.prefill_tokens_v3(&think_close, true, false).unwrap_or(clean_tok0)
+            } else {
+                pondered_logits.iter().enumerate().skip(1)
+                    .filter(|(_, lv)| lv.is_finite())
+                    .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+                    .map(|(i, _)| i as u32).unwrap_or(clean_tok0)
+            };
+            total_toks += decode_single(tok0, max_lim, &mut dets[0]);
+            branch_hs.push(pondered_h.clone());
+        } else {
+            branch_hs.push(h_prompt.clone());
+        }
+
+        // Branch 1: orthogonal S^3 POSSM-steered soft-thought with full rep_pen
+        let mut e_b = vec![0.0_f32; d];
+        if g.import_state_bytes(&pondered_pre_close) {
+            let _ = build_soft_thought_embedding(
+                eng, &pondered_logits, 16, 0.85, &banned, Some(&branch_steers[1]), &mut e_b,
+            );
+            let mut hb = vec![0.0_f32; d];
+            if g.latent_ponder_step_v3(&e_b, false, &mut hb).is_some() {
                 let tok0 = if !think_close.is_empty() {
-                    let Some(t) = g.prefill_tokens_v3(&think_close, true, false) else {
-                        g.free_batch_state(bs); return None;
-                    };
-                    t
+                    g.prefill_tokens_v3(&think_close, true, false).unwrap_or(clean_tok0)
                 } else {
                     clean_tok0
                 };
-                if !g.scatter_current_state_to_batch_slot(b, bn, bs) { g.free_batch_state(bs); return None; }
-                cur[b] = tok0;
+                total_toks += decode_single(tok0, max_lim, &mut dets[1]);
                 branch_hs.push(hb);
+            } else {
+                branch_hs.push(pondered_h.clone());
             }
+        } else {
+            branch_hs.push(pondered_h.clone());
         }
-        let lim = max_tokens.clamp(16, 384);
-        let mut done = vec![false; bn];
-        done[2] = true; // Branch 2 (clean_state) is decoded separately below with full rep_pen!
-        let mut dets: Vec<ChatStopDetector> = (0..bn).map(|_| ChatStopDetector::new()).collect();
-        let mut total_toks = 0u64;
-        let t0 = Instant::now();
-        let temps: Vec<f32> = (0..bn).map(|i| match i {
-            0 => 0.0,
-            1 => 0.18,
-            2 => 0.0,
-            _ => 0.24,
-        }).collect();
-        for step in 0..lim {
-            let mut any_live = false;
-            for i in 0..bn {
-                if !done[i] {
-                    any_live = true;
-                    let tok = cur[i];
-                    if tok == 0 || (tok == 261 && step >= 16 && dets[i].buf.trim().len() >= 20) {
-                        done[i] = true;
-                        continue;
-                    }
-                    let piece = eng.tokenizer.decode_tokens(&[tok as usize]);
-                    total_toks += 1;
-                    if dets[i].push_piece(&piece) { done[i] = true; }
-                }
+
+        // Branch 2 (if bn >= 3): clean unpondered anchor with full rep_pen
+        if bn >= 3 {
+            if g.import_state_bytes(&clean_state) {
+                total_toks += decode_single(clean_tok0, max_lim, &mut dets[2]);
             }
-            if !any_live { break; }
-            let seed = ((step as u32).wrapping_mul(0x9E37_79B1)) ^ 0xC0DE_7007;
-            if let Some(nv) = g.decode_batch_streams_v3_diverse(&cur, bs, Some(&temps), seed) { cur = nv; } else { break; }
+            branch_hs.push(h_prompt.clone());
         }
-        g.free_batch_state(bs);
-        if g.import_state_bytes(&clean_state) {
-            total_toks += decode_single(clean_tok0, lim, &mut dets[2]);
-        }
+
         let secs = t0.elapsed().as_secs_f64();
         let cands: Vec<String> = dets.iter().map(ChatStopDetector::finalize_text).collect();
         return Some(Rwkv7LatentChatOutcome {
@@ -2136,9 +2092,12 @@ pub fn rwkv7_native_latent_chat_generate_with_state(
 
     // Single-branch soft-thought decode with guaranteed clean fallback if empty.
     let t0 = Instant::now();
-    let lim = max_tokens.clamp(16, 512);
     let mut det = ChatStopDetector::new();
-    let tok0 = if !think_close.is_empty() {
+    let mut total_toks = outline_tok_count;
+    let tok0 = if let Some((ref o_st, o_t0)) = outline_closed_state {
+        if !g.import_state_bytes(o_st) { return None; }
+        o_t0
+    } else if !think_close.is_empty() {
         g.prefill_tokens_v3(&think_close, true, false)?
     } else {
         pondered_logits.iter().enumerate().skip(1)
@@ -2146,13 +2105,13 @@ pub fn rwkv7_native_latent_chat_generate_with_state(
             .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
             .map(|(i, _)| i as u32).unwrap_or(clean_tok0)
     };
-    let mut total_toks = decode_single(tok0, lim, &mut det);
+    total_toks += decode_single(tok0, max_lim, &mut det);
     let mut final_text = det.finalize_text();
     let mut final_h = pondered_h;
     if final_text.trim().is_empty() || final_text.chars().filter(|c| c.is_alphanumeric()).count() < 2 {
         if g.import_state_bytes(&clean_state) {
             let mut det_fb = ChatStopDetector::new();
-            total_toks += decode_single(clean_tok0, lim, &mut det_fb);
+            total_toks += decode_single(clean_tok0, max_lim, &mut det_fb);
             final_text = det_fb.finalize_text();
             final_h = h_prompt;
         }

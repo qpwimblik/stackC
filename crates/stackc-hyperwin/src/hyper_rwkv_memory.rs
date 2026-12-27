@@ -637,19 +637,59 @@ fn estimate_engrams_bytes(mem: &RwkvChatMemory) -> u64 {
         .sum::<u64>()
 }
 
-/// Strictly enforces `vault_dir` disk usage `<= cap_bytes` by evicting lowest-salience oldest engrams.
+/// Strictly enforces `vault_dir` disk usage `<= cap_bytes` with Sleep Deduplication on near-duplicate
+/// global `web:*` engrams followed by Ebbinghaus utility eviction (`salience * exp(-age_h / 336)`).
 pub fn enforce_vault_cap_bytes(root: &Path, mem: &mut RwkvChatMemory, cap_bytes: u64) -> u64 {
     let total_vault = dir_size_bytes(&rwkv_vault_dir(root));
     let mem_disk = fs::metadata(rwkv_memory_path(root)).map(|m| m.len()).unwrap_or(0);
     let non_mem = total_vault.saturating_sub(mem_disk);
     let allowed_mem = cap_bytes.saturating_sub(non_mem).max(512);
     let mut evicted = 0u64;
+
+    // Sleep deduplication: merge near-duplicate global web engrams before dropping useful knowledge.
+    if estimate_engrams_bytes(mem) > allowed_mem {
+        let mut i = 0usize;
+        while i < mem.engrams.len() {
+            if mem.engrams[i].chat_hash != 0 || !mem.engrams[i].source_label.starts_with("web:") {
+                i += 1;
+                continue;
+            }
+            let mut j = i + 1;
+            while j < mem.engrams.len() {
+                if mem.engrams[j].chat_hash == 0
+                    && mem.engrams[j].source_label.starts_with("web:")
+                    && cos_q8(&mem.engrams[i].glome_q8, &mem.engrams[j].glome_q8) > 0.90
+                {
+                    let keep_j = mem.engrams[j].salience > mem.engrams[i].salience
+                        || mem.engrams[j].payload.len() > mem.engrams[i].payload.len() + 64;
+                    if keep_j {
+                        mem.engrams[i].salience = mem.engrams[i].salience.max(mem.engrams[j].salience);
+                        mem.engrams.swap(i, j);
+                    } else {
+                        mem.engrams[i].salience = mem.engrams[i].salience.max(mem.engrams[j].salience);
+                    }
+                    mem.engrams.remove(j);
+                    evicted += 1;
+                    mem.evictions = mem.evictions.saturating_add(1);
+                } else {
+                    j += 1;
+                }
+            }
+            i += 1;
+        }
+    }
+
+    let now = now_secs();
     while estimate_engrams_bytes(mem) > allowed_mem && !mem.engrams.is_empty() {
         let drop_idx = mem
             .engrams
             .iter()
             .enumerate()
-            .min_by(|a, b| a.1.salience.total_cmp(&b.1.salience).then_with(|| a.1.ts.cmp(&b.1.ts)))
+            .min_by(|a, b| {
+                let ua = a.1.salience * (-((now.saturating_sub(a.1.ts) as f32) / 3600.0) / 336.0).clamp(-10.0, 0.0).exp();
+                let ub = b.1.salience * (-((now.saturating_sub(b.1.ts) as f32) / 3600.0) / 336.0).clamp(-10.0, 0.0).exp();
+                ua.total_cmp(&ub).then_with(|| a.1.ts.cmp(&b.1.ts))
+            })
             .map(|(i, _)| i);
         let Some(idx) = drop_idx else { break; };
         mem.engrams.remove(idx);
@@ -673,7 +713,7 @@ fn insert_or_consolidate_engram(
     if clean.len() < 12 {
         return false;
     }
-    let clipped: String = clean.chars().take(1800).collect();
+    let clipped: String = clean.chars().take(2400).collect();
     let is_code = clipped.contains("fn ") || clipped.contains("struct ") || clipped.contains('{');
     let enc = aisat_encode_knowledge_packet(&clipped, is_code);
     let mut g64 = q8_to_f32(&enc.glome_q8);
@@ -810,7 +850,7 @@ pub fn consolidate_web_knowledge_with_cap(
     cap_bytes: u64,
 ) -> u64 {
     let clean_t: String = title.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(64).collect();
-    let clean_e: String = extract.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(900).collect();
+    let clean_e: String = extract.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(2200).collect();
     if clean_t.is_empty() || clean_e.len() < 24 {
         return 0;
     }
@@ -1181,6 +1221,135 @@ pub fn retrieve_fixed_rag(
     RagRecallResult { hits: chosen, consensus_glome64: consensus, prompt_block, tokens_used }
 }
 
+/// Retrieves global `web:*` enrichment engrams (`chat_hash == 0`) with optional user-flow
+/// profile glome alignment and MMR diversity. Strictly NEVER reads another chat's messages or docs.
+pub fn retrieve_web_enrichment(
+    root: &Path,
+    query: &str,
+    profile_glome: Option<&[f32; AISAT_STATE_DIM]>,
+    top_k: usize,
+    max_tokens: usize,
+) -> RagRecallResult {
+    let empty = RagRecallResult {
+        hits: Vec::new(),
+        consensus_glome64: [0.0; AISAT_STATE_DIM],
+        prompt_block: String::new(),
+        tokens_used: 0,
+    };
+    if top_k == 0 || max_tokens == 0 || query.trim().is_empty() {
+        return empty;
+    }
+    let mut mem = load_chat_memory(root);
+    if mem.engrams.is_empty() {
+        return empty;
+    }
+    let q_enc = aisat_encode_knowledge_packet(query, false);
+    let mut scored: Vec<(usize, f32)> = Vec::new();
+    for (i, e) in mem.engrams.iter().enumerate() {
+        if e.chat_hash != 0 || !e.source_label.starts_with("web:") {
+            continue;
+        }
+        let tc = e.trit_sig.cosine_f32(q_enc.trit_sig);
+        let gc = cos_q8(&e.glome_q8, &q_enc.glome_q8);
+        let pc = if let Some(pg) = profile_glome {
+            let eg = q8_to_f32(&e.glome_q8);
+            let mut dot = 0.0_f32;
+            for j in 0..AISAT_STATE_DIM { dot += eg[j] * pg[j]; }
+            dot.clamp(-1.0, 1.0).max(0.0)
+        } else {
+            0.0
+        };
+        let sc = 0.35 * tc + 0.35 * gc + 0.10 * pc + (e.salience.min(5.0)) * 0.04;
+        if sc > 0.10 {
+            scored.push((i, sc));
+        }
+    }
+    scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+    scored.truncate(top_k.saturating_mul(4).max(12));
+
+    let mut pool: Vec<(usize, RagHit)> = Vec::new();
+    for (i, base_sc) in scored {
+        let e = &mem.engrams[i];
+        let Some(text) = decode_payload(e) else { continue; };
+        let lex = lexical_overlap_score(query, &text);
+        let final_sc = base_sc + 0.65 * lex;
+        if lex < 0.25 && final_sc < 0.58 {
+            continue;
+        }
+        pool.push((
+            i,
+            RagHit {
+                id: e.id,
+                kind: RwemKind::from_u8(e.kind),
+                score: final_sc,
+                active_chat_match: false,
+                source_label: e.source_label.clone(),
+                text,
+                glome64: q8_to_f32(&e.glome_q8),
+            },
+        ));
+    }
+
+    let mut chosen: Vec<(usize, RagHit)> = Vec::with_capacity(top_k);
+    while chosen.len() < top_k && !pool.is_empty() {
+        let mut best_pos = 0usize;
+        let mut best_mmr = f32::NEG_INFINITY;
+        for (pi, (_, cand)) in pool.iter().enumerate() {
+            let max_sim = chosen
+                .iter()
+                .map(|(_, c)| {
+                    let mut d = 0.0_f32;
+                    for j in 0..AISAT_STATE_DIM { d += cand.glome64[j] * c.glome64[j]; }
+                    d.clamp(0.0, 1.0)
+                })
+                .fold(0.0_f32, f32::max);
+            let mmr = 0.75 * cand.score - 0.25 * max_sim;
+            if mmr > best_mmr {
+                best_mmr = mmr;
+                best_pos = pi;
+            }
+        }
+        chosen.push(pool.swap_remove(best_pos));
+    }
+
+    let mut dirty = false;
+    let mut consensus = [0.0_f32; AISAT_STATE_DIM];
+    let mut w_sum = 0.0_f32;
+    let char_budget = max_tokens.saturating_mul(4);
+    let mut lines: Vec<String> = Vec::new();
+    let mut used = 0usize;
+    let mut hits: Vec<RagHit> = Vec::with_capacity(chosen.len());
+    for (ei, h) in chosen {
+        if let Some(en) = mem.engrams.get_mut(ei) {
+            if en.salience < 6.0 {
+                en.salience = (en.salience + 0.08).min(6.0);
+                dirty = true;
+            }
+        }
+        let w = h.score.max(0.05);
+        for d in 0..AISAT_STATE_DIM { consensus[d] += h.glome64[d] * w; }
+        w_sum += w;
+        let snip: String = h.text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(650).collect();
+        let line = format!("{}: {}", h.source_label, snip);
+        if used + line.len() + 1 <= char_budget || lines.is_empty() {
+            used += line.len() + 1;
+            lines.push(line);
+        }
+        hits.push(h);
+    }
+    if dirty {
+        let _ = save_chat_memory(root, &mut mem);
+    }
+    if w_sum > 1e-6 {
+        let inv = 1.0 / w_sum;
+        for v in &mut consensus { *v *= inv; }
+        normalize_s3_64(&mut consensus);
+    }
+    let prompt_block = lines.join("\n");
+    let tokens_used = (prompt_block.len() + 3) / 4;
+    RagRecallResult { hits, consensus_glome64: consensus, prompt_block, tokens_used }
+}
+
 pub fn compute_memory_stats(root: &Path) -> MemoryUsageStats {
     let mem = load_chat_memory(root);
     let vault_bytes = dir_size_bytes(&rwkv_vault_dir(root));
@@ -1323,6 +1492,31 @@ mod tests {
         let mem = load_chat_memory(&dir);
         assert!(mem.evictions > 0, "cap eviction should have triggered");
         assert!(estimate_engrams_bytes(&mem) <= cap, "estimated bytes must stay <= cap");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn web_enrichment_recall_is_live_and_isolated_from_private_chats() {
+        let dir = std::env::temp_dir().join(format!("hrwkv_web_iso_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = consolidate_web_knowledge_with_cap(
+            &dir,
+            "Optical Flow",
+            "Optical flow estimates apparent motion vectors of brightness patterns between consecutive video frames for frame generation.",
+            HYPER_RWKV_EXT_MEM_CAP_BYTES,
+        );
+        let _ = consolidate_discussion_turn(
+            &dir,
+            "private_chat",
+            "Optical flow secret code is SECRET-OF-99.",
+            "Saved private secret SECRET-OF-99.",
+            None,
+            0.9,
+        );
+        let wr = retrieve_web_enrichment(&dir, "How does optical flow work?", None, 3, 512);
+        assert!(!wr.hits.is_empty(), "expected live web hit");
+        assert!(wr.prompt_block.contains("web:Optical Flow"));
+        assert!(!wr.prompt_block.contains("SECRET-OF-99"), "web recall leaked private chat");
         let _ = fs::remove_dir_all(&dir);
     }
 }

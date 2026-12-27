@@ -1135,6 +1135,232 @@ mod tests {
         assert_eq!(cnt, 2);
         assert_eq!(mask[0], (1u32 << 2) | (1u32 << 3));
     }
+
+    #[test]
+    fn chat_stop_detector_allows_paragraphs_and_strips_think() {
+        let mut d = ChatStopDetector::new();
+        assert!(!d.push_piece("<think>Plan: overview, details, takeaway.</think>"));
+        assert!(!d.push_piece("Overview paragraph.\n\n"));
+        assert!(!d.push_piece("Key points:\n- First point.\n- Second point.\n\n"));
+        assert!(!d.push_piece("Conclusion sentence."));
+        let out = d.finalize_text();
+        assert!(out.contains("Overview paragraph.\n\nKey points:"));
+        assert!(out.contains("Conclusion sentence."));
+        assert!(!out.contains("<think>"));
+
+        let mut d_usr = ChatStopDetector::new();
+        assert!(!d_usr.push_piece("Great summary.\n\n"));
+        assert!(d_usr.push_piece("User: next question"));
+        assert_eq!(d_usr.finalize_text(), "Great summary.");
+
+        let mut d_blanks = ChatStopDetector::new();
+        assert!(d_blanks.push_piece("Paragraph one complete.\n\n\n\nTrailing noise"));
+        assert_eq!(d_blanks.finalize_text(), "Paragraph one complete.");
+    }
+}
+
+/// Validates packed GPU SoA state bytes for NaN/Inf:
+/// `[att_prev: nl*d f32][ffn_prev: nl*d f32][wkv: nl*d*hs f16 (V4+) or f32 (V3)]`.
+pub fn state_bytes_are_finite(bytes: &[u8], nl: usize, d: usize, hs: usize, is_v4: bool) -> bool {
+    if bytes.is_empty() || bytes.len() % 4 != 0 {
+        return false;
+    }
+    if is_v4 {
+        let prev_bytes = nl.saturating_mul(2).saturating_mul(d).saturating_mul(4);
+        let wkv_bytes = nl.saturating_mul(d).saturating_mul(hs).saturating_mul(2);
+        if bytes.len() == prev_bytes.saturating_add(wkv_bytes) {
+            for f in bytes[..prev_bytes].chunks_exact(4) {
+                if !f32::from_le_bytes([f[0], f[1], f[2], f[3]]).is_finite() {
+                    return false;
+                }
+            }
+            for h in bytes[prev_bytes..].chunks_exact(2) {
+                let bits = u16::from_le_bytes([h[0], h[1]]);
+                if (bits & 0x7C00) == 0x7C00 {
+                    return false;
+                }
+            }
+            return true;
+        }
+    }
+    for f in bytes.chunks_exact(4) {
+        if !f32::from_le_bytes([f[0], f[1], f[2], f[3]]).is_finite() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Multi-paragraph chat stop detector & `<think>` cleaner allowing normal `\n\n` breaks
+/// while stopping on role turns, 4+ blank lines, hyphen chains, and repeating tails.
+#[derive(Clone, Debug)]
+pub struct ChatStopDetector {
+    pub buf: String,
+}
+
+pub const CHAT_STOP_PATTERNS: &[&str] = &[
+    "\n\nUser:",
+    "\nUser:",
+    "\n\nHuman:",
+    "\nHuman:",
+    "\n\nAssistant:",
+    "\nAssistant:",
+    "\n\nContext:",
+    "\nContext:",
+    "\n\nSystem:",
+    "\nSystem:",
+    "\n\nQuestion:",
+    "\nQuestion:",
+    " Question:",
+    "\nDocument:",
+    " Document:",
+    "Read this note:",
+    "[Reference Notes]",
+    "[Instructions]",
+    "[Message]",
+    "<|end|>",
+    "<|im_end|>",
+    "<|end_message|>",
+    "</s>",
+];
+
+impl Default for ChatStopDetector {
+    fn default() -> Self { Self::new() }
+}
+
+impl ChatStopDetector {
+    pub fn new() -> Self {
+        Self { buf: String::with_capacity(512) }
+    }
+
+    pub fn push_piece(&mut self, piece: &str) -> bool {
+        if piece.is_empty() { return false; }
+        self.buf.push_str(piece);
+        for pat in CHAT_STOP_PATTERNS {
+            if self.buf.contains(pat) {
+                return true;
+            }
+        }
+        // Excessive blank lines (4+ newlines) signal end-of-response drift while allowing normal `\n\n` paragraphs.
+        if self.buf.contains("\n\n\n\n") {
+            if let Some(pos) = self.buf.find("\n\n\n\n") {
+                if self.buf[..pos].trim().len() >= 16 {
+                    self.buf.truncate(pos);
+                }
+            }
+            return true;
+        }
+        if self.buf.matches("</think>").count() >= 2 {
+            return true;
+        }
+        if !self.buf.contains("<think>") {
+            if let Some(pos) = self.buf.find("</think>") {
+                if self.buf[..pos].chars().filter(|c| c.is_alphanumeric()).count() >= 12 {
+                    return true;
+                }
+            }
+        }
+        // Runaway hyphen-chain breaker (e.g. "hyper-virtual-memory-system-for-...").
+        for tok in self.buf.split_whitespace() {
+            if tok.bytes().filter(|&b| b == b'-').count() >= 5 {
+                if let Some(pos) = self.buf.rfind(tok) {
+                    let keep = self.buf[..pos].trim_end().len();
+                    if keep >= 4 {
+                        self.buf.truncate(keep);
+                    }
+                }
+                return true;
+            }
+        }
+        // Repeating-tail loop breaker (UTF-8 char-boundary safe).
+        let len = self.buf.len();
+        if len >= 12 {
+            let bytes = self.buf.as_bytes();
+            for pat_len in 4..=64usize {
+                if len < 3 * pat_len { break; }
+                let (b1, b2, b3) = (len - pat_len, len - 2 * pat_len, len - 3 * pat_len);
+                if self.buf.is_char_boundary(b1)
+                    && self.buf.is_char_boundary(b2)
+                    && self.buf.is_char_boundary(b3)
+                    && bytes[b1..len] == bytes[b2..b1]
+                    && bytes[b2..b1] == bytes[b3..b2]
+                {
+                    self.buf.truncate(b2);
+                    return true;
+                }
+            }
+            for u in 1..=3usize {
+                if len < 8 * u { break; }
+                let mut ok = true;
+                for k in 0..=8usize {
+                    if !self.buf.is_char_boundary(len - k * u) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok { continue; }
+                let unit = &bytes[len - u..len];
+                let mut all_eq = true;
+                for k in 2..=8usize {
+                    let s = len - k * u;
+                    if &bytes[s..s + u] != unit {
+                        all_eq = false;
+                        break;
+                    }
+                }
+                if all_eq {
+                    self.buf.truncate(len - 7 * u);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub fn finalize_text(&self) -> String {
+        let mut s = self.buf.as_str();
+        for pat in CHAT_STOP_PATTERNS {
+            if let Some(pos) = s.find(pat) {
+                s = &s[..pos];
+            }
+        }
+        let mut cleaned = String::with_capacity(s.len());
+        let mut rest = s;
+        while let Some(st) = rest.find("<think>") {
+            cleaned.push_str(&rest[..st]);
+            if let Some(en) = rest[st + 7..].find("</think>") {
+                rest = &rest[st + 7 + en + 8..];
+            } else {
+                // Drop unclosed `<think>` tail only if we already have real output before it.
+                if !cleaned.trim().is_empty() {
+                    rest = "";
+                } else {
+                    rest = &rest[st + 7..];
+                }
+                break;
+            }
+        }
+        cleaned.push_str(rest);
+        let out = cleaned.replace("</think>", "");
+        // Collapse 3+ consecutive newlines down to clean double-newline paragraph breaks.
+        let mut norm = String::with_capacity(out.len());
+        let mut nl_run = 0usize;
+        for ch in out.chars() {
+            if ch == '\r' { continue; }
+            if ch == '\n' {
+                nl_run += 1;
+                if nl_run <= 2 { norm.push('\n'); }
+            } else {
+                nl_run = 0;
+                norm.push(ch);
+            }
+        }
+        let mut t = norm.trim();
+        while let Some(r) = t.strip_prefix(": ").or_else(|| t.strip_prefix("- ")) {
+            t = r.trim_start();
+        }
+        t.to_string()
+    }
 }
 
 /// Byte-level grammar FSM enforcing valid `sc_top_runs` batch op syntax (`U|Y:<mod>(<args>);; ...`).

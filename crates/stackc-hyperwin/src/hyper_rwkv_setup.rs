@@ -22,6 +22,7 @@ use stackc_lm::deep_rwkv7_train::{rwkv_tr_load_or_init_lora, rwkv_tr_lora_path, 
 use crate::hyper_rwkv_memory::{
     load_chat_memory, rwkv_chats_dir, rwkv_memory_path, rwkv_vault_dir, save_chat_memory,
 };
+use crate::hyper_rwkv_profile::ensure_user_flow_profile_initialized;
 
 pub const RWKV7_G1L_GGUF_URL: &str =
     "https://huggingface.co/shoumenchougou/RWKV7-G1l-2.9B-GGUF/resolve/main/rwkv7-g1l-2.9b-Q4_K_M.gguf";
@@ -101,6 +102,7 @@ pub fn init_isolated_rwkv_vault(root: &Path) -> Result<(), String> {
         let mut mem = load_chat_memory(root);
         save_chat_memory(root, &mut mem)?;
     }
+    let _ = ensure_user_flow_profile_initialized(root)?;
     Ok(())
 }
 
@@ -272,6 +274,7 @@ mod tests {
         assert!(lt_bridge_path(&dir).is_file());
         assert!(rwkv_tr_lora_path(&dir).is_file());
         assert!(rwkv_memory_path(&dir).is_file());
+        assert!(crate::hyper_rwkv_profile::user_flow_profile_path(&dir).is_file());
         assert!(!rwkv_model_ready(&dir));
 
         let fake = rwkv_bt7_path(&dir);
