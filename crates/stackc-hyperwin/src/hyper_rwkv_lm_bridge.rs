@@ -3,7 +3,7 @@
 //! Keeps `hyper_rwkv_engine.rs` and `bin/hyper_rwkv_chat.rs` well below `fan_out <= 10`
 //! (`cycles = 0`, zero `.unwrap()`).
 
-pub use stackc_lm::deep_aisat_encoder::AISAT_STATE_DIM;
+pub use stackc_lm::deep_aisat_encoder::{aisat_encode_knowledge_packet, AISAT_STATE_DIM};
 pub use stackc_lm::deep_causal_memory::{
     cm_check_nogood, cm_load_store, cm_record_episode, cm_record_nogood, cm_save_store,
     cm_verify_consistency_sat,

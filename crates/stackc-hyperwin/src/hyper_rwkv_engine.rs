@@ -38,14 +38,15 @@ use crate::hyper_rwkv_memory::{
 use crate::hyper_rwkv_profile::{
     extract_phrase_concepts, fetch_public_knowledge_card, frontier_is_fresh,
     frontier_record_fetch, load_learn_frontier, load_user_flow_profile, observe_user_flow_turn,
-    profile_guidance_line, record_web_topic_wormhole, save_learn_frontier,
-    DEFAULT_FRONTIER_TTL_SECS,
+    record_web_topic_wormhole, save_learn_frontier, DEFAULT_FRONTIER_TTL_SECS,
 };
 use crate::hyper_rwkv_setup::init_isolated_rwkv_vault;
 use crate::hyper_rwkv_synth::{
-    apply_user_flow_to_plan, build_intent_user_turn, classify_response_plan,
-    fuse_thought_with_profile_possm, inject_profile_cue_into_turn, needs_continuation,
-    score_candidate_v2, update_rich_rolling_summary, SYNTH_SKIP_KEY_QUERY,
+    apply_sampler_fluency_adjustment, apply_user_flow_to_plan, build_intent_user_turn,
+    classify_response_plan, dedup_semantic_loops, fuse_thought_with_profile_possm,
+    inject_profile_cue_into_turn, natural_profile_instruction, needs_continuation,
+    score_candidate_v2, topic_glome_similarity, update_rich_rolling_summary,
+    SYNTH_SKIP_KEY_QUERY,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -573,7 +574,11 @@ pub fn generate_latent_reply_with_opts(
     );
     let user_profile = load_user_flow_profile(root);
     apply_user_flow_to_plan(&mut plan, &user_profile);
-    let profile_cue = profile_guidance_line(&user_profile, clean_msg);
+    let profile_cue = if matches!(plan.intent, crate::hyper_rwkv_synth::ResponseIntent::SummarizeSynthesize | crate::hyper_rwkv_synth::ResponseIntent::ExplainAnalyze) {
+        natural_profile_instruction(&user_profile)
+    } else {
+        String::new()
+    };
     on_status("Retrieving 16M-token coherent memory (BalTrit64 + BM25 + MMR + SAT gate)...");
     let r16 = recall_16m_coherent_before(
         root,
@@ -658,9 +663,19 @@ pub fn generate_latent_reply_with_opts(
         .collect::<Vec<_>>()
         .join(", ");
 
-    // Reuse persistent per-thread WKV state only when this thread already has prior turns
-    // and no facts were superseded on this turn.
-    let base_wkv = if !session.messages.is_empty() && superseded_now == 0 {
+    // Reuse persistent per-thread WKV state only when prior turns exist, no facts were
+    // superseded, the previous assistant reply was coherent, and no sharp topic jump occurred.
+    let last_user_text = session.messages.iter().rev().find(|m| m.role == "user").map(|m| m.text.as_str());
+    let last_asst_text = session.messages.iter().rev().find(|m| m.role == "assistant").map(|m| m.text.as_str());
+    let topic_shifted = if let Some(lu) = last_user_text {
+        clean_msg.split_whitespace().count() >= 4
+            && lu.split_whitespace().count() >= 4
+            && topic_glome_similarity(clean_msg, lu) < 0.22
+    } else {
+        false
+    };
+    let prev_low_coh = last_asst_text.is_some_and(|la| coherence_score(la) < 0.52);
+    let base_wkv = if !session.messages.is_empty() && superseded_now == 0 && !topic_shifted && !prev_low_coh {
         load_thread_wkv_state(root, &session.id)
     } else {
         None
@@ -782,8 +797,14 @@ pub fn generate_latent_reply_with_opts(
         let h_ref = out.branch_hiddens.get(i).map(Vec::as_slice).unwrap_or(&[]);
         let c_coh = coherence_score(cand);
         let c_echo = is_echo_or_fragment(clean_msg, cand);
-        let ev = score_candidate_v2(
+        let mut ev = score_candidate_v2(
             root, &bridge, h_ref, &thought, &plan, cand, &rag_block, clean_msg, c_coh, c_echo,
+        );
+        apply_sampler_fluency_adjustment(
+            &mut ev,
+            out.branch_mean_logprobs.get(i).copied(),
+            out.branch_dry_hits.get(i).copied().unwrap_or(0),
+            cand.split_whitespace().count(),
         );
         let mut sc = ev.score;
         // Slight tie-break favoring SFB-J pondered branches when coherence & grounding are strong.
@@ -876,6 +897,15 @@ pub fn generate_latent_reply_with_opts(
                     }
                 }
             }
+        }
+    }
+
+    // Stage 4: Deterministic semantic-loop deduplication before display, summary, and .wkvstate write.
+    if !bad_echo && reply_coh >= 0.45 {
+        let deduped = dedup_semantic_loops(&final_reply);
+        if !deduped.trim().is_empty() {
+            final_reply = deduped;
+            reply_coh = coherence_score(&final_reply);
         }
     }
 
@@ -988,13 +1018,17 @@ pub fn generate_latent_reply_with_opts(
         record_rwkv_tps(root, reply_toks, dec_secs);
     }
 
+    let win_dry = out.branch_dry_hits.get(best_i).copied().unwrap_or(0);
+    let win_mlp = out.branch_mean_logprobs.get(best_i).copied().unwrap_or(-1.0);
     let meta_line = format!(
-        "int={} | ponder={} | br={} | cov={:.0}% | nov={:.0}% | cos={:.3} | rag={} | ctx={} | ctx16m={}/16.7M | wkv={} | {:.1} tok/s | sc={:.2} | bot={}",
+        "int={} | ponder={} | br={} | cov={:.0}% | nov={:.0}% | lp={:.2} | dry={} | cos={:.3} | rag={} | ctx={} | ctx16m={}/16.7M | wkv={} | {:.1} tok/s | sc={:.2} | bot={}",
         plan.intent.synth_intent_label(),
         out.ponder_steps_done,
         out.candidates.len(),
         best_eval.aspect_coverage * 100.0,
         best_eval.sentence_novelty * 100.0,
+        win_mlp,
+        win_dry,
         out.last_cos,
         rag_hits_count,
         prompt_tokens,

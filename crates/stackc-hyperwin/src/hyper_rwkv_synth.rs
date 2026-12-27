@@ -11,11 +11,11 @@ use std::path::Path;
 
 use stackc_lm::deep_rag::is_stopword;
 
-use crate::hyper_rwkv_common::{fnv64, normalize_s3_64};
+use crate::hyper_rwkv_common::{cos_q8, fnv64, normalize_s3_64};
 use crate::hyper_rwkv_lm_bridge::{
-    cm_check_nogood, cm_load_store, sfb_load_or_init_base, sfb_possm_orthogonal_steers,
-    sfb_possm_resonance_fuse, sfb_route_top_k_wormholes, HolographicSkipBus,
-    LatentThoughtPacket64, SharedLatentBridge, AISAT_STATE_DIM,
+    aisat_encode_knowledge_packet, cm_check_nogood, cm_load_store, sfb_load_or_init_base,
+    sfb_possm_orthogonal_steers, sfb_possm_resonance_fuse, sfb_route_top_k_wormholes,
+    HolographicSkipBus, LatentThoughtPacket64, SharedLatentBridge, AISAT_STATE_DIM,
 };
 use crate::hyper_rwkv_memory::lexical_overlap_score;
 use crate::hyper_rwkv_profile::UserInfoFlowProfile;
@@ -357,6 +357,71 @@ pub fn fuse_thought_with_sfb_possm(
     }
 }
 
+/// Strips internal storage prefixes (`web:`, `doc_skel:`, `sec_*k:`, `chap_*k:`, `epoch_*m:`)
+/// from retrieved context lines so RWKV-7 G1 never mimics internal metadata labels.
+pub fn sanitize_context_for_prompt(raw: &str) -> String {
+    let mut out_lines: Vec<String> = Vec::new();
+    for line in raw.lines() {
+        let mut s = line.trim();
+        for pfx in ["web:", "doc_skel:", "fact:", "reply:"] {
+            if let Some(rest) = s.strip_prefix(pfx) {
+                s = rest.trim_start();
+            }
+        }
+        // Strip pyramid tags like `sec_4k: ...`, `chap_64k: ...`, `epoch_1m: ...`
+        if let Some((tag, rest)) = s.split_once(':') {
+            let tl = tag.trim().to_ascii_lowercase();
+            if (tl.starts_with("sec_") || tl.starts_with("chap_") || tl.starts_with("epoch_"))
+                && tl.len() <= 14
+            {
+                s = rest.trim_start();
+            }
+        }
+        if !s.is_empty() {
+            out_lines.push(s.to_string());
+        }
+    }
+    out_lines.join("\n")
+}
+
+/// Generates a subtle, natural single-sentence style instruction (zero echoable meta-tags)
+/// for `ExplainAnalyze` and `SummarizeSynthesize` turns.
+pub fn natural_profile_instruction(profile: &UserInfoFlowProfile) -> String {
+    if profile.turns_observed == 0 {
+        return String::new();
+    }
+    let depth = if profile.preferred_depth >= 0.72 {
+        "thorough and detailed"
+    } else if profile.preferred_depth <= 0.35 {
+        "concise and direct"
+    } else {
+        "clear and well-balanced"
+    };
+    let structure = if profile.prefer_bullets >= 0.65 {
+        "a brief overview followed by structured bullet points"
+    } else {
+        "clean, well-organized paragraphs"
+    };
+    let level = if profile.prefer_technical >= 0.68 {
+        "precise technical terminology"
+    } else {
+        "accessible explanations"
+    };
+    format!("Please respond in a {} style using {} and {}.", depth, structure, level)
+}
+
+/// Computes `S^3` 64-D glome cosine similarity between two texts for topic-shift detection.
+pub fn topic_glome_similarity(a: &str, b: &str) -> f32 {
+    if a.trim().is_empty() || b.trim().is_empty() {
+        return 0.0;
+    }
+    let pa = aisat_encode_knowledge_packet(a, false);
+    let pb = aisat_encode_knowledge_packet(b, false);
+    let gc = cos_q8(&pa.glome_q8, &pb.glome_q8);
+    let tc = pa.trit_sig.cosine_f32(pb.trit_sig);
+    (0.55 * gc + 0.45 * tc).clamp(-1.0, 1.0)
+}
+
 /// Computes an intent-aware RWKV-7 G1 `User: ...\n\nAssistant:` turn block incorporating
 /// document skeletons / macro summaries and clear structural instructions on deep/summary prompts.
 pub fn build_intent_user_turn(
@@ -368,8 +433,10 @@ pub fn build_intent_user_turn(
 ) -> String {
     let user_clipped = synth_clip_chars(user_msg.trim(), 1400);
     let rag_chars = plan.rag_budget.saturating_mul(4);
-    let has_rag = !rag_block.trim().is_empty();
-    let has_macro = !macro_summary.trim().is_empty();
+    let clean_rag = sanitize_context_for_prompt(rag_block);
+    let clean_macro = sanitize_context_for_prompt(macro_summary);
+    let has_rag = !clean_rag.trim().is_empty();
+    let has_macro = !clean_macro.trim().is_empty();
     let has_docs = !doc_names.trim().is_empty();
 
     match plan.intent {
@@ -378,8 +445,8 @@ pub fn build_intent_user_turn(
             body.push_str("User: Write a clear, thorough, well-structured summary grounded strictly in the context below. Organize it with a concise overview paragraph, bulleted key points, and practical takeaways.\n\n");
             if has_macro {
                 body.push_str(&format!(
-                    "Overview Skeleton:\n{}\n\n",
-                    synth_clip_chars(macro_summary.trim(), 850)
+                    "Overview:\n{}\n\n",
+                    synth_clip_chars(clean_macro.trim(), 850)
                 ));
             }
             if has_rag {
@@ -391,7 +458,7 @@ pub fn build_intent_user_turn(
                 body.push_str(&format!(
                     "{}:\n{}\n\n",
                     hdr,
-                    synth_clip_chars(rag_block.trim(), rag_chars)
+                    synth_clip_chars(clean_rag.trim(), rag_chars)
                 ));
             }
             body.push_str(&format!("Request: {}\n\nAssistant:", user_clipped));
@@ -402,8 +469,8 @@ pub fn build_intent_user_turn(
             body.push_str("User: Give a thorough, intelligent, multi-paragraph answer addressing every part of the question clearly.\n\n");
             if has_macro {
                 body.push_str(&format!(
-                    "Background Summary:\n{}\n\n",
-                    synth_clip_chars(macro_summary.trim(), 600)
+                    "Background:\n{}\n\n",
+                    synth_clip_chars(clean_macro.trim(), 600)
                 ));
             }
             if has_rag {
@@ -415,7 +482,7 @@ pub fn build_intent_user_turn(
                 body.push_str(&format!(
                     "{}:\n{}\n\n",
                     hdr,
-                    synth_clip_chars(rag_block.trim(), rag_chars)
+                    synth_clip_chars(clean_rag.trim(), rag_chars)
                 ));
             }
             body.push_str(&format!("Question: {}\n\nAssistant:", user_clipped));
@@ -431,7 +498,7 @@ pub fn build_intent_user_turn(
                 format!(
                     "User: {}:\n{}\n\nQuestion: {}\n\nAssistant:",
                     hdr,
-                    synth_clip_chars(rag_block.trim(), rag_chars),
+                    synth_clip_chars(clean_rag.trim(), rag_chars),
                     user_clipped
                 )
             } else {
@@ -463,32 +530,144 @@ pub fn update_rich_rolling_summary(prev_summary: &str, user_msg: &str, reply: &s
     synth_clip_chars(&joined, 720)
 }
 
-/// Computes average pairwise sentence uniqueness (`0.0..=1.0`) to penalize padded, repetitive prose.
+/// Computes average pairwise sentence uniqueness (`0.0..=1.0`) combining lexical Jaccard
+/// and `BalTrit64`/`S^3` semantic cosine similarity to catch both verbatim and paraphrase loops.
 pub fn sentence_novelty_score(text: &str) -> f32 {
-    let sents: Vec<HashSet<String>> = text
+    let raw_sents: Vec<(String, HashSet<String>, [i8; AISAT_STATE_DIM])> = text
         .split(['.', '!', '?', '\n'])
-        .map(extract_synth_content_terms)
-        .filter(|ts| ts.len() >= 3)
-        .map(|ts| ts.into_iter().collect())
+        .filter_map(|raw| {
+            let ts = extract_synth_content_terms(raw);
+            if ts.len() < 3 { return None; }
+            let tr = raw.trim().to_string();
+            let q = aisat_encode_knowledge_packet(&tr, false).glome_q8;
+            Some((tr, ts.into_iter().collect(), q))
+        })
         .collect();
-    if sents.len() <= 1 {
+    if raw_sents.len() <= 1 {
         return 1.0;
     }
     let mut dup_pen = 0.0_f32;
     let mut pairs = 0usize;
-    for i in 0..sents.len() {
-        for j in (i + 1)..sents.len() {
-            let inter = sents[i].intersection(&sents[j]).count() as f32;
-            let union = sents[i].union(&sents[j]).count().max(1) as f32;
+    for i in 0..raw_sents.len() {
+        for j in (i + 1)..raw_sents.len() {
+            let inter = raw_sents[i].1.intersection(&raw_sents[j].1).count() as f32;
+            let union = raw_sents[i].1.union(&raw_sents[j].1).count().max(1) as f32;
             let jac = inter / union;
+            let sem = cos_q8(&raw_sents[i].2, &raw_sents[j].2);
             if jac > 0.55 {
                 dup_pen += (jac - 0.55) / 0.45;
+            } else if sem > 0.85 {
+                dup_pen += ((sem - 0.85) / 0.15) * 0.85;
             }
             pairs += 1;
         }
     }
     let avg = if pairs > 0 { dup_pen / (pairs as f32) } else { 0.0 };
     (1.0 - avg * 2.5).clamp(0.0, 1.0)
+}
+
+/// Folds exact sampler fluency (`mean_logprob`) and DRY loop triggers into `CandidateEvalV2`.
+pub fn apply_sampler_fluency_adjustment(
+    eval: &mut CandidateEvalV2,
+    mean_logprob: Option<f32>,
+    dry_hits: u32,
+    word_count: usize,
+) {
+    if let Some(mlp) = mean_logprob {
+        if mlp.is_finite() {
+            if (-2.2..=-0.15).contains(&mlp) {
+                eval.score += 0.04;
+            } else if mlp < -3.0 {
+                eval.score -= ((mlp.abs() - 3.0) * 0.12).min(0.28);
+            }
+        }
+    }
+    if dry_hits >= 4 {
+        let ratio = (dry_hits as f32) / (word_count.max(16) as f32);
+        eval.score -= (0.04 + ratio * 0.30).min(0.22);
+    }
+}
+
+fn split_sentences_preserve(para: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for ch in para.chars() {
+        cur.push(ch);
+        if matches!(ch, '.' | '!' | '?') {
+            let t = cur.trim();
+            if !t.is_empty() {
+                out.push(t.to_string());
+            }
+            cur.clear();
+        }
+    }
+    let tail = cur.trim();
+    if !tail.is_empty() {
+        out.push(tail.to_string());
+    }
+    out
+}
+
+/// Deterministically removes consecutive or trailing duplicate / paraphrased sentences
+/// (`cos_q8 > 0.88` or lexical Jaccard `> 0.68` on `>= 5`-word sentences) while preserving
+/// clean multi-paragraph and bulleted formatting.
+pub fn dedup_semantic_loops(text: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.len() < 40 {
+        return trimmed.to_string();
+    }
+    let mut seen_vecs: Vec<(HashSet<String>, [i8; AISAT_STATE_DIM])> = Vec::new();
+    let mut out_paras: Vec<String> = Vec::new();
+
+    for raw_para in trimmed.split("\n\n") {
+        let p_trim = raw_para.trim();
+        if p_trim.is_empty() {
+            continue;
+        }
+        // Keep bullet/numbered list lines individually checked by line.
+        let is_list = p_trim.lines().all(|l| {
+            let lt = l.trim_start();
+            lt.starts_with("- ") || lt.starts_with("* ") || lt.bytes().next().is_some_and(|b| b.is_ascii_digit())
+        }) && p_trim.contains('\n');
+        let units: Vec<String> = if is_list {
+            p_trim.lines().map(|l| l.trim_end().to_string()).collect()
+        } else {
+            split_sentences_preserve(p_trim)
+        };
+        let mut kept: Vec<String> = Vec::new();
+        for u in units {
+            let wc = u.split_whitespace().count();
+            if wc < 5 {
+                kept.push(u);
+                continue;
+            }
+            let terms: HashSet<String> = extract_synth_content_terms(&u).into_iter().collect();
+            let q = aisat_encode_knowledge_packet(&u, false).glome_q8;
+            let mut is_dup = false;
+            for (st, sq) in &seen_vecs {
+                let inter = terms.intersection(st).count() as f32;
+                let union = terms.union(st).count().max(1) as f32;
+                let jac = inter / union;
+                let sem = cos_q8(&q, sq);
+                if jac > 0.68 || sem > 0.88 {
+                    is_dup = true;
+                    break;
+                }
+            }
+            if !is_dup {
+                seen_vecs.push((terms, q));
+                kept.push(u);
+            }
+        }
+        if !kept.is_empty() {
+            out_paras.push(if is_list { kept.join("\n") } else { kept.join(" ") });
+        }
+    }
+    if out_paras.is_empty() {
+        trimmed.to_string()
+    } else {
+        out_paras.join("\n\n")
+    }
 }
 
 fn ends_with_clean_punct(text: &str) -> bool {
@@ -720,5 +899,31 @@ mod tests {
         assert!(thought.glome_vec.iter().all(|v| v.is_finite()));
         assert!(res.skip_bus.bound_count >= 2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prompt_hygiene_strips_internal_prefixes_and_dedups_loops() {
+        let dirty = "doc_skel:report.pdf: Opening summary.\nweb:Optical Flow: Motion vectors across frames.\nsec_4k: Earlier section.";
+        let clean = sanitize_context_for_prompt(dirty);
+        assert!(!clean.contains("doc_skel:") && !clean.contains("web:") && !clean.contains("sec_4k:"));
+        assert!(clean.contains("Opening summary.") && clean.contains("Motion vectors across frames."));
+
+        let looped = "Optical flow estimates pixel motion between consecutive video frames accurately.\n\n\
+            CUDA ring buffers eliminate redundant host-to-device memory copies during encoding.\n\n\
+            Optical flow estimates pixel motion between consecutive video frames accurately.";
+        let pruned = dedup_semantic_loops(looped);
+        assert_eq!(pruned.matches("Optical flow estimates pixel motion").count(), 1);
+        assert!(pruned.contains("CUDA ring buffers eliminate redundant"));
+
+        let mut ev_good = CandidateEvalV2 { score: 0.70, ..Default::default() };
+        let mut ev_bad = CandidateEvalV2 { score: 0.70, ..Default::default() };
+        apply_sampler_fluency_adjustment(&mut ev_good, Some(-1.1), 0, 80);
+        apply_sampler_fluency_adjustment(&mut ev_bad, Some(-3.8), 10, 80);
+        assert!(ev_good.score > ev_bad.score);
+
+        let mut prof = UserInfoFlowProfile::default();
+        prof.turns_observed = 3;
+        let nat = natural_profile_instruction(&prof);
+        assert!(nat.starts_with("Please respond") && !nat.contains("User style:"));
     }
 }

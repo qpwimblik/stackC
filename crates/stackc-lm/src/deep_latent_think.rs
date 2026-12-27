@@ -270,13 +270,26 @@ impl SharedLatentBridge {
         barriers: &SfbBarrierField,
     ) -> Vec<f32> {
         let raw_delta = self.compute_ponder_delta(h2560, steer64, steer_alpha);
-        if barriers.barriers.is_empty() {
-            return raw_delta;
+        let mut out = if barriers.barriers.is_empty() {
+            raw_delta
+        } else {
+            let h_lift = sfb_iwhp_lift_2560(h2560);
+            let d_lift = sfb_iwhp_lift_2560(&raw_delta);
+            let zc = sfb_symplectic_zcbf_step(&h_lift.s64, &d_lift.s64, 1.0, barriers);
+            sfb_iwhp_invert_2560(&zc.deflected_v, &d_lift.r_perp)
+        };
+        // Manifold-safe energy clamp: cap ponder delta at <= 2.5% of ||h2560|| so steering
+        // never pushes RWKV-7's hidden state off the natural English manifold.
+        let h_norm = h2560.iter().map(|x| x * x).sum::<f32>().sqrt();
+        let d_norm = out.iter().map(|x| x * x).sum::<f32>().sqrt();
+        let max_norm = 0.025 * h_norm;
+        if h_norm > 1e-4 && d_norm.is_finite() && d_norm > max_norm {
+            let sc = max_norm / d_norm;
+            for v in &mut out {
+                *v *= sc;
+            }
         }
-        let h_lift = sfb_iwhp_lift_2560(h2560);
-        let d_lift = sfb_iwhp_lift_2560(&raw_delta);
-        let zc = sfb_symplectic_zcbf_step(&h_lift.s64, &d_lift.s64, 1.0, barriers);
-        sfb_iwhp_invert_2560(&zc.deflected_v, &d_lift.r_perp)
+        out
     }
 
     pub fn score_latent_critic(&self, z64: &[f32; LT_DIM], thought: &LatentThoughtPacket64) -> f32 {

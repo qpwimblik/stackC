@@ -9,6 +9,10 @@ use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+pub use crate::deep_rwkv7_sampler::{
+    BranchSampleStats, CoherentSamplerConfig, Rwkv7CoherentSampler,
+};
+
 const DRAFT_FILE_REL: &str = "target/deep_lm_vault/rwkv_draft_ngrams.bin";
 const STATE_CACHE_DIR_REL: &str = "target/deep_lm_vault/rwkv_states";
 const DRAFT_MAGIC: &[u8; 8] = b"RWKDRAF5";

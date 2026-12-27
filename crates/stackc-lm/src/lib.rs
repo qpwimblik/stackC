@@ -35,6 +35,7 @@ pub mod deep_rwkv7_ptx_v6;
 pub mod deep_rwkv7_ptx_v7;
 pub mod deep_rwkv7_ptx_v8;
 pub mod deep_rwkv7_quant;
+pub mod deep_rwkv7_sampler;
 pub mod deep_rwkv7_stage2_opt;
 pub mod deep_rwkv7_train;
 pub mod deep_rwkv7_train_ptx;
