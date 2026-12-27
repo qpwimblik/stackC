@@ -97,6 +97,10 @@ mod cuda_ffi {
     pub type CuMemcpy2dV2Fn = unsafe extern "system" fn(*const CuMemcpy2d) -> i32;
     pub type CuMemcpyDtoDFn = unsafe extern "system" fn(u64, u64, usize) -> i32;
     pub type CuMemcpyDtoHAsyncFn = unsafe extern "system" fn(*mut c_void, u64, usize, usize) -> i32;
+    pub type CuMemcpyHtoDAsyncFn =
+        unsafe extern "system" fn(u64, *const c_void, usize, usize) -> i32;
+    pub type CuMemHostAllocFn = unsafe extern "system" fn(*mut *mut c_void, usize, u32) -> i32;
+    pub type CuMemFreeHostFn = unsafe extern "system" fn(*mut c_void) -> i32;
 
     #[inline]
     pub unsafe fn load_sym<T: Copy>(lib: isize, name: &[u8]) -> Result<T, String> {
@@ -178,6 +182,12 @@ pub struct CudaMiniRuntime {
     cu_dtod: Option<cuda_ffi::CuMemcpyDtoDFn>,
     #[cfg(windows)]
     cu_dtoh_async: Option<cuda_ffi::CuMemcpyDtoHAsyncFn>,
+    #[cfg(windows)]
+    cu_htod_async: Option<cuda_ffi::CuMemcpyHtoDAsyncFn>,
+    #[cfg(windows)]
+    cu_host_alloc: Option<cuda_ffi::CuMemHostAllocFn>,
+    #[cfg(windows)]
+    cu_host_free: Option<cuda_ffi::CuMemFreeHostFn>,
 }
 
 impl CudaMiniRuntime {
@@ -287,6 +297,21 @@ impl CudaMiniRuntime {
                         b"cuMemcpyDtoHAsync_v2\0",
                     )
                     .ok();
+                    let cu_htod_async = cuda_ffi::load_sym::<cuda_ffi::CuMemcpyHtoDAsyncFn>(
+                        lib,
+                        b"cuMemcpyHtoDAsync_v2\0",
+                    )
+                    .ok();
+                    let cu_host_alloc = cuda_ffi::load_sym::<cuda_ffi::CuMemHostAllocFn>(
+                        lib,
+                        b"cuMemHostAlloc\0",
+                    )
+                    .ok();
+                    let cu_host_free = cuda_ffi::load_sym::<cuda_ffi::CuMemFreeHostFn>(
+                        lib,
+                        b"cuMemFreeHost\0",
+                    )
+                    .ok();
 
                     if cu_init(0) != 0 {
                         return Err("cuInit_failed".to_string());
@@ -336,6 +361,9 @@ impl CudaMiniRuntime {
                         cu_memcpy2d,
                         cu_dtod,
                         cu_dtoh_async,
+                        cu_htod_async,
+                        cu_host_alloc,
+                        cu_host_free,
                     })
                 })()
             }
@@ -364,6 +392,7 @@ impl CudaMiniRuntime {
             if !ptx_nul.ends_with(&[0]) {
                 return Err("ptx_not_nul_terminated".to_string());
             }
+            let _ctx_guard = cuda_ffi::CUDA_CTX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             // SAFETY: Valid CUDA context + NUL-terminated PTX source buffer.
             unsafe {
                 if (self.cu_ctx_set)(self.ctx) != 0 {
@@ -404,8 +433,12 @@ impl CudaMiniRuntime {
             if !fn_name_nul.ends_with(&[0]) {
                 return Err("fn_name_not_nul_terminated".to_string());
             }
+            let _ctx_guard = cuda_ffi::CUDA_CTX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             // SAFETY: `module` was returned by `load_ptx_module` on the active CUDA context.
             unsafe {
+                if (self.cu_ctx_set)(self.ctx) != 0 {
+                    return Err("cuCtxSetCurrent_failed".to_string());
+                }
                 let mut f = 0usize;
                 let rc = (self.cu_mod_fn)(&mut f, module, fn_name_nul.as_ptr());
                 if rc != 0 || f == 0 {
@@ -424,9 +457,12 @@ impl CudaMiniRuntime {
     pub fn unload_module(&self, module: usize) {
         #[cfg(windows)]
         if module != 0 {
+            let _ctx_guard = cuda_ffi::CUDA_CTX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             // SAFETY: Valid loaded module handle.
             unsafe {
-                let _ = (self.cu_mod_unload)(module);
+                if (self.cu_ctx_set)(self.ctx) == 0 {
+                    let _ = (self.cu_mod_unload)(module);
+                }
             }
         }
         #[cfg(not(windows))]
@@ -438,8 +474,12 @@ impl CudaMiniRuntime {
     pub fn alloc_u64(&self, bytes: usize) -> Result<u64, String> {
         #[cfg(windows)]
         {
+            let _ctx_guard = cuda_ffi::CUDA_CTX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             // SAFETY: Active CUDA context; allocates device buffer of `bytes.max(16)`.
             unsafe {
+                if (self.cu_ctx_set)(self.ctx) != 0 {
+                    return Err("cuCtxSetCurrent_failed".to_string());
+                }
                 let mut ptr = 0u64;
                 let rc = (self.cu_alloc)(&mut ptr, bytes.max(16));
                 if rc != 0 || ptr == 0 {
@@ -458,9 +498,12 @@ impl CudaMiniRuntime {
     pub fn free(&self, ptr: u64) {
         #[cfg(windows)]
         if ptr != 0 {
+            let _ctx_guard = cuda_ffi::CUDA_CTX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             // SAFETY: `ptr` allocated by `alloc_u64`.
             unsafe {
-                let _ = (self.cu_free)(ptr);
+                if (self.cu_ctx_set)(self.ctx) == 0 {
+                    let _ = (self.cu_free)(ptr);
+                }
             }
         }
         #[cfg(not(windows))]
@@ -475,8 +518,12 @@ impl CudaMiniRuntime {
             if src.is_empty() {
                 return Ok(());
             }
+            let _ctx_guard = cuda_ffi::CUDA_CTX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             // SAFETY: `dst` has >= `size_of_val(src)` bytes allocated on device.
             unsafe {
+                if (self.cu_ctx_set)(self.ctx) != 0 {
+                    return Err("cuCtxSetCurrent_failed".to_string());
+                }
                 let rc = (self.cu_htod)(dst, src.as_ptr() as *const c_void, std::mem::size_of_val(src));
                 if rc != 0 {
                     return Err(format!("cuMemcpyHtoD_rc={}", rc));
@@ -497,8 +544,12 @@ impl CudaMiniRuntime {
             if dst.is_empty() {
                 return Ok(());
             }
+            let _ctx_guard = cuda_ffi::CUDA_CTX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             // SAFETY: `src` has >= `size_of_val(dst)` bytes allocated on device.
             unsafe {
+                if (self.cu_ctx_set)(self.ctx) != 0 {
+                    return Err("cuCtxSetCurrent_failed".to_string());
+                }
                 let rc = (self.cu_dtoh)(dst.as_mut_ptr() as *mut c_void, src, std::mem::size_of_val(dst));
                 if rc != 0 {
                     return Err(format!("cuMemcpyDtoH_rc={}", rc));
@@ -509,6 +560,116 @@ impl CudaMiniRuntime {
         #[cfg(not(windows))]
         {
             let _ = (dst, src);
+            Err("nvcuda_windows_only".to_string())
+        }
+    }
+
+    /// Allocates portable page-locked host memory (`CU_MEMHOSTALLOC_PORTABLE = 0x01`) for DMA.
+    pub fn alloc_pinned_host(&self, bytes: usize) -> Result<*mut u8, String> {
+        #[cfg(windows)]
+        {
+            let f = self.cu_host_alloc.ok_or_else(|| "missing_cuMemHostAlloc".to_string())?;
+            let _ctx_guard = cuda_ffi::CUDA_CTX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let mut ptr: *mut c_void = std::ptr::null_mut();
+            // SAFETY: Active CUDA context; allocates `bytes.max(16)` portable pinned host bytes.
+            let rc = unsafe {
+                if (self.cu_ctx_set)(self.ctx) != 0 {
+                    return Err("cuCtxSetCurrent_failed".to_string());
+                }
+                f(&mut ptr, bytes.max(16), 0x01)
+            };
+            if rc != 0 || ptr.is_null() {
+                return Err(format!("cuMemHostAlloc_rc={}", rc));
+            }
+            Ok(ptr.cast::<u8>())
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = bytes;
+            Err("nvcuda_windows_only".to_string())
+        }
+    }
+
+    /// Frees page-locked host memory previously returned by `alloc_pinned_host`.
+    ///
+    /// # Safety
+    /// `ptr` must be null or a live pointer returned by `alloc_pinned_host` on this runtime.
+    pub unsafe fn free_pinned_host(&self, ptr: *mut u8) {
+        #[cfg(windows)]
+        if !ptr.is_null() {
+            if let Some(f) = self.cu_host_free {
+                let _ctx_guard = cuda_ffi::CUDA_CTX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                if (self.cu_ctx_set)(self.ctx) == 0 {
+                    let _ = f(ptr.cast::<c_void>());
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = ptr;
+        }
+    }
+
+    /// Asynchronous host-to-device copy on `stream` (falls back cleanly to `htod_slice` if unavailable).
+    pub fn htod_async<T: Copy>(&self, dst: u64, src: &[T], stream: usize) -> Result<(), String> {
+        #[cfg(windows)]
+        {
+            if src.is_empty() {
+                return Ok(());
+            }
+            if stream != 0 {
+                if let Some(f) = self.cu_htod_async {
+                    let _ctx_guard = cuda_ffi::CUDA_CTX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                    // SAFETY: `dst` has >= `size_of_val(src)` bytes allocated; `stream` is valid.
+                    let rc = unsafe {
+                        if (self.cu_ctx_set)(self.ctx) != 0 {
+                            return Err("cuCtxSetCurrent_failed".to_string());
+                        }
+                        f(dst, src.as_ptr() as *const c_void, std::mem::size_of_val(src), stream)
+                    };
+                    if rc != 0 {
+                        return Err(format!("cuMemcpyHtoDAsync_rc={}", rc));
+                    }
+                    return Ok(());
+                }
+            }
+            self.htod_slice(dst, src)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (dst, src, stream);
+            Err("nvcuda_windows_only".to_string())
+        }
+    }
+
+    /// Asynchronous device-to-host copy on `stream` (falls back cleanly to `dtoh_slice` if unavailable).
+    pub fn dtoh_async<T: Copy>(&self, dst: &mut [T], src: u64, stream: usize) -> Result<(), String> {
+        #[cfg(windows)]
+        {
+            if dst.is_empty() {
+                return Ok(());
+            }
+            if stream != 0 {
+                if let Some(f) = self.cu_dtoh_async {
+                    let _ctx_guard = cuda_ffi::CUDA_CTX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                    // SAFETY: `src` has >= `size_of_val(dst)` bytes allocated; `stream` is valid.
+                    let rc = unsafe {
+                        if (self.cu_ctx_set)(self.ctx) != 0 {
+                            return Err("cuCtxSetCurrent_failed".to_string());
+                        }
+                        f(dst.as_mut_ptr() as *mut c_void, src, std::mem::size_of_val(dst), stream)
+                    };
+                    if rc != 0 {
+                        return Err(format!("cuMemcpyDtoHAsync_rc={}", rc));
+                    }
+                    return Ok(());
+                }
+            }
+            self.dtoh_slice(dst, src)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (dst, src, stream);
             Err("nvcuda_windows_only".to_string())
         }
     }
@@ -1124,8 +1285,12 @@ impl CudaMiniRuntime {
     pub fn sync(&self) -> Result<(), String> {
         #[cfg(windows)]
         {
+            let _ctx_guard = cuda_ffi::CUDA_CTX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             // SAFETY: Active CUDA context.
             unsafe {
+                if (self.cu_ctx_set)(self.ctx) != 0 {
+                    return Err("cuCtxSetCurrent_failed".to_string());
+                }
                 let rc = (self.cu_ctx_sync)();
                 if rc != 0 {
                     return Err(format!("cuCtxSynchronize_rc={}", rc));
@@ -1473,6 +1638,65 @@ impl CudaMiniRuntime {
                 self.destroy_graph(g);
                 Err(e)
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_cuda_mini_runtime_parallel_threads_safe() {
+        if CudaMiniRuntime::new().is_err() {
+            return;
+        }
+        let handles: Vec<_> = (0..4u8)
+            .map(|tid| {
+                std::thread::spawn(move || -> Result<(), String> {
+                    let rt = CudaMiniRuntime::new()?;
+                    let stream = rt.create_stream().unwrap_or(0);
+                    let len = 4096usize;
+                    let src: Vec<u8> = (0..len).map(|i| ((i as u8).wrapping_mul(13)).wrapping_add(tid.wrapping_mul(41))).collect();
+                    let mut dst = vec![0u8; len];
+                    let dev = rt.alloc_u64(len)?;
+                    let pin = rt.alloc_pinned_host(len).ok();
+                    if let Some(p) = pin {
+                        // SAFETY: `p` was allocated with `len` bytes by `alloc_pinned_host`.
+                        let pslice = unsafe { std::slice::from_raw_parts_mut(p, len) };
+                        pslice.copy_from_slice(&src);
+                        rt.htod_async(dev, pslice, stream)?;
+                        rt.dtoh_async(pslice, dev, stream)?;
+                        if stream != 0 {
+                            rt.await_cuda_stream(stream)?;
+                        } else {
+                            rt.sync()?;
+                        }
+                        dst.copy_from_slice(pslice);
+                        // SAFETY: `p` came from `alloc_pinned_host` on `rt`.
+                        unsafe { rt.free_pinned_host(p) };
+                    } else {
+                        rt.htod_async(dev, &src, stream)?;
+                        rt.dtoh_async(&mut dst, dev, stream)?;
+                        if stream != 0 {
+                            rt.await_cuda_stream(stream)?;
+                        } else {
+                            rt.sync()?;
+                        }
+                    }
+                    rt.sync()?;
+                    rt.free(dev);
+                    if stream != 0 {
+                        rt.destroy_stream(stream);
+                    }
+                    assert_eq!(dst, src, "parallel CUDA roundtrip mismatch on thread {}", tid);
+                    Ok(())
+                })
+            })
+            .collect();
+        for h in handles {
+            let res = h.join().expect("worker panicked");
+            assert!(res.is_ok(), "parallel CUDA worker error: {:?}", res);
         }
     }
 }

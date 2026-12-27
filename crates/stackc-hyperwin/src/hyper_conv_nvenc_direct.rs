@@ -40,7 +40,9 @@ const NV_ENC_BUFFER_FORMAT_YUV420_10BIT: u32 = 0x0001_0000;
 const NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR: u32 = 1;
 const NV_ENC_INPUT_IMAGE: u32 = 0;
 const NV_ENC_TUNING_INFO_HIGH_QUALITY: u32 = 1;
+const NV_ENC_TUNING_INFO_LOW_LATENCY: u32 = 2;
 const NV_ENC_PARAMS_RC_VBR: u32 = 1;
+const NV_ENC_TWO_PASS_QUARTER_RESOLUTION: u32 = 1;
 const NV_ENC_TWO_PASS_FULL_RESOLUTION: u32 = 2;
 const NV_ENC_QP_MAP_DELTA: u32 = 2;
 const NV_ENC_BFRAME_REF_MODE_MIDDLE: u32 = 2;
@@ -71,6 +73,14 @@ const GUID_HEVC_MAIN10: [u8; 16] = [
 const GUID_AV1_MAIN: [u8; 16] = [
     0xF5, 0x39, 0x2A, 0x5F, 0x4E, 0xF1, 0x95, 0x4F,
     0x9A, 0x9E, 0xB7, 0x6D, 0x56, 0x8F, 0xCF, 0x97,
+];
+const GUID_PRESET_P4: [u8; 16] = [
+    0x26, 0xB8, 0xA7, 0x90, 0x06, 0xDF, 0x62, 0x48,
+    0xB9, 0xD2, 0xCD, 0x6D, 0x73, 0xA0, 0x86, 0x81,
+];
+const GUID_PRESET_P5: [u8; 16] = [
+    0xB4, 0xE6, 0xC6, 0x21, 0x7A, 0x29, 0xBA, 0x4C,
+    0x99, 0x8F, 0xB6, 0xCB, 0xDE, 0x72, 0xAD, 0xE3,
 ];
 const GUID_PRESET_P7: [u8; 16] = [
     0x12, 0x8C, 0x84, 0x84, 0x71, 0x6F, 0x13, 0x4C,
@@ -436,13 +446,40 @@ unsafe impl Send for NvEncDirectSession {}
 impl NvEncDirectSession {
     /// Opens and initializes a direct zero-copy CUDA NVENC v13.1 hardware encoding session.
     pub fn open(out_path: &Path, cfg: NvEncDirectConfig) -> Result<Self, String> {
-        Self::open_nvenc_session(out_path, cfg)
+        Self::open_nvenc_session(out_path, cfg, false, None)
     }
 
-    fn open_nvenc_session(out_path: &Path, cfg: NvEncDirectConfig) -> Result<Self, String> {
+    /// Opens an ultra-low-VRAM, low-latency Ada NVENC session tailored for live 60 Hz game recording
+    /// (Preset P4/P5 Low-Latency, IPPP, lookahead=0, quarter-res multipass, 3..6-slot CUDA ring).
+    pub fn open_low_latency_game_rec(
+        out_path: &Path,
+        cfg: NvEncDirectConfig,
+        ring_slots: usize,
+    ) -> Result<Self, String> {
+        Self::open_nvenc_session(out_path, cfg, true, Some(ring_slots.clamp(3, 6)))
+    }
+
+    /// Returns total device memory bytes allocated for the NVENC input ring.
+    pub fn vram_ring_bytes(&self) -> usize {
+        #[cfg(windows)]
+        {
+            self.d_in_ring.len().saturating_mul(self.surface_bytes)
+        }
         #[cfg(not(windows))]
         {
-            let _ = (out_path, cfg);
+            0
+        }
+    }
+
+    fn open_nvenc_session(
+        out_path: &Path,
+        cfg: NvEncDirectConfig,
+        low_latency_game_rec: bool,
+        max_ring_slots: Option<usize>,
+    ) -> Result<Self, String> {
+        #[cfg(not(windows))]
+        {
+            let _ = (out_path, cfg, low_latency_game_rec, max_ring_slots);
             Err("direct_nvenc_windows_only".to_string())
         }
         #[cfg(windows)]
@@ -475,21 +512,42 @@ impl NvEncDirectSession {
                 (NvEncCodec::Av1, _) => GUID_AV1_MAIN,
             };
             let codec_guid = NvGuid::from_bytes(codec_bytes);
-            let preset_guid = NvGuid::from_bytes(GUID_PRESET_P7);
+
+            let preset_trials: &[([u8; 16], u32)] = if low_latency_game_rec {
+                &[
+                    (GUID_PRESET_P4, NV_ENC_TUNING_INFO_LOW_LATENCY),
+                    (GUID_PRESET_P5, NV_ENC_TUNING_INFO_LOW_LATENCY),
+                    (GUID_PRESET_P7, NV_ENC_TUNING_INFO_HIGH_QUALITY),
+                ]
+            } else {
+                &[(GUID_PRESET_P7, NV_ENC_TUNING_INFO_HIGH_QUALITY)]
+            };
 
             let mut preset_cfg = RawBuf::<5128>::zeroed();
-            preset_cfg.set_u32(0, NV_ENC_PRESET_CONFIG_VER);
-            preset_cfg.set_u32(8, NV_ENC_CONFIG_VER);
-            // SAFETY: Valid encoder handle + preset/tuning GUIDs.
-            let rc_p = unsafe {
-                (api.get_preset_cfg_ex)(
-                    encoder,
-                    &codec_guid,
-                    &preset_guid,
-                    NV_ENC_TUNING_INFO_HIGH_QUALITY,
-                    preset_cfg.as_mut_ptr(),
-                )
-            };
+            let mut chosen_preset = GUID_PRESET_P7;
+            let mut chosen_tuning = NV_ENC_TUNING_INFO_HIGH_QUALITY;
+            let mut rc_p = -1i32;
+            for &(pg, tun) in preset_trials {
+                preset_cfg = RawBuf::<5128>::zeroed();
+                preset_cfg.set_u32(0, NV_ENC_PRESET_CONFIG_VER);
+                preset_cfg.set_u32(8, NV_ENC_CONFIG_VER);
+                let p_guid = NvGuid::from_bytes(pg);
+                // SAFETY: Valid encoder handle + preset/tuning GUIDs.
+                rc_p = unsafe {
+                    (api.get_preset_cfg_ex)(
+                        encoder,
+                        &codec_guid,
+                        &p_guid,
+                        tun,
+                        preset_cfg.as_mut_ptr(),
+                    )
+                };
+                if rc_p == NV_ENC_SUCCESS {
+                    chosen_preset = pg;
+                    chosen_tuning = tun;
+                    break;
+                }
+            }
             if rc_p != NV_ENC_SUCCESS {
                 unsafe {
                     let _ = (api.destroy_enc)(encoder);
@@ -499,7 +557,12 @@ impl NvEncDirectSession {
 
             let fps_num = cfg.fps_num.max(1);
             let fps_den = cfg.fps_den.max(1);
-            let gop = ((fps_num as f64 / fps_den as f64).round() as u32).clamp(12, 120);
+            let base_fps = (fps_num as f64 / fps_den as f64).round() as u32;
+            let gop = if low_latency_game_rec {
+                base_fps.saturating_mul(2).clamp(24, 240)
+            } else {
+                base_fps.clamp(12, 120)
+            };
             let fmt = if cfg.is_10bit {
                 NV_ENC_BUFFER_FORMAT_YUV420_10BIT
             } else {
@@ -507,11 +570,19 @@ impl NvEncDirectSession {
             };
             let pitch = if cfg.is_10bit { cfg.width * 2 } else { cfg.width };
             let surface_bytes = (pitch as usize) * (cfg.height as usize) * 3 / 2;
-            let frame_interval_p: u32 = if cfg.youtube_strict_gop { 3 } else { 4 };
+            let frame_interval_p: u32 = if low_latency_game_rec {
+                1
+            } else if cfg.youtube_strict_gop {
+                3
+            } else {
+                4
+            };
             let num_bframes = frame_interval_p.saturating_sub(1);
             let max_la = (31u32.saturating_sub(num_bframes)) as u16;
             let free_mb = probe_lm4_gpu_status().free_vram_mb;
-            let initial_la: u16 = if surface_bytes <= 10 * 1024 * 1024 {
+            let initial_la: u16 = if low_latency_game_rec {
+                0
+            } else if surface_bytes <= 10 * 1024 * 1024 {
                 16
             } else if free_mb == 0 || free_mb >= 2800 {
                 12
@@ -542,13 +613,13 @@ impl NvEncDirectSession {
                 ec.set_u32(60, 0); // averageBitRate
                 ec.set_u32(64, 0); // maxBitRate
                 let mut bf76 = ec.get_u32(76);
-                bf76 |= 0x0000_0008 | 0x0000_0100; // spatialAQ + temporalAQ
+                bf76 |= 0x0000_0008; // spatialAQ
                 if la_depth > 0 {
-                    bf76 |= 0x0000_0020; // enableLookahead
+                    bf76 |= 0x0000_0020 | 0x0000_0100; // enableLookahead + temporalAQ
                 } else {
-                    bf76 &= !0x0000_0020;
+                    bf76 &= !(0x0000_0020 | 0x0000_0100);
                 }
-                if cfg.youtube_strict_gop {
+                if cfg.youtube_strict_gop && !low_latency_game_rec {
                     bf76 |= 0x0000_0800; // strictGOPTarget
                 }
                 bf76 = (bf76 & !0x0000_F000) | ((aq & 15) << 12);
@@ -557,7 +628,14 @@ impl NvEncDirectSession {
                 ec.set_u8(129, 0); // targetQualityLSB
                 ec.set_u16(130, la_depth); // lookaheadDepth <= 31 - num_bframes
                 ec.set_u32(136, if use_qp_map { NV_ENC_QP_MAP_DELTA } else { 0 });
-                ec.set_u32(140, NV_ENC_TWO_PASS_FULL_RESOLUTION);
+                ec.set_u32(
+                    140,
+                    if low_latency_game_rec {
+                        NV_ENC_TWO_PASS_QUARTER_RESOLUTION
+                    } else {
+                        NV_ENC_TWO_PASS_FULL_RESOLUTION
+                    },
+                );
                 ec.set_i8(148, chroma_qp);
                 ec.set_i8(149, chroma_qp);
 
@@ -566,7 +644,7 @@ impl NvEncDirectSession {
                         ec.set_u32(188, gop); // idrPeriod
                         let mut h184 = ec.get_u32(184);
                         h184 |= 0x0000_0080 | 0x0000_0200; // repeatSPSPPS | chromaFormatIDC=1
-                        if cfg.youtube_strict_gop {
+                        if cfg.youtube_strict_gop && !low_latency_game_rec {
                             h184 |= 0x0000_0010; // outputAUD
                         }
                         ec.set_u32(184, h184);
@@ -612,7 +690,7 @@ impl NvEncDirectSession {
                 let mut init_p = RawBuf::<1800>::zeroed();
                 init_p.set_u32(0, NV_ENC_INITIALIZE_PARAMS_VER);
                 init_p.set_bytes(4, &codec_bytes);
-                init_p.set_bytes(20, &GUID_PRESET_P7);
+                init_p.set_bytes(20, &chosen_preset);
                 init_p.set_u32(36, cfg.width);
                 init_p.set_u32(40, cfg.height);
                 init_p.set_u32(44, cfg.width);
@@ -624,7 +702,7 @@ impl NvEncDirectSession {
                 init_p.set_u64(88, ec.as_mut_ptr() as u64);
                 init_p.set_u32(96, cfg.width);
                 init_p.set_u32(100, cfg.height);
-                init_p.set_u32(136, NV_ENC_TUNING_INFO_HIGH_QUALITY);
+                init_p.set_u32(136, chosen_tuning);
                 init_p.set_u32(140, fmt);
                 // SAFETY: Valid encoder handle & initialized config pointer alive for call duration.
                 unsafe { (api.init_enc)(encoder, init_p.as_mut_ptr()) }
@@ -659,7 +737,8 @@ impl NvEncDirectSession {
                 if rc_i != NV_ENC_SUCCESS {
                     break;
                 }
-                let need_ring = (cand_la as usize) + (frame_interval_p as usize) + 6;
+                let need_ring = max_ring_slots
+                    .unwrap_or((cand_la as usize) + (frame_interval_p as usize) + 6);
                 match init_nvenc_input_ring(&rt, &api, encoder, cfg.width, cfg.height, pitch, fmt, surface_bytes, need_ring) {
                     Ok((dr, rr)) => {
                         d_in_ring = dr;
@@ -670,8 +749,6 @@ impl NvEncDirectSession {
                         break;
                     }
                     Err(_) if cand_la > 0 => {
-                        // VRAM tight: step down lookahead depth cleanly and retry on a fresh session?
-                        // Note: once init_enc succeeded on `encoder`, continue fallback only if ring alloc failed before any encode.
                         continue;
                     }
                     Err(e) => {
@@ -686,7 +763,11 @@ impl NvEncDirectSession {
             }
 
             // Allocate bitstream buffers matching ring depth + margin.
-            let bs_count = (ring_len + 4).max(16);
+            let bs_count = if low_latency_game_rec {
+                ring_len + 2
+            } else {
+                (ring_len + 4).max(16)
+            };
             let mut bs_pool = Vec::with_capacity(bs_count);
             for _ in 0..bs_count {
                 let mut cb = RawBuf::<776>::zeroed();
@@ -1108,6 +1189,79 @@ mod tests {
             );
         }
         rt.free(d_p010);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn nvenc_direct_low_latency_game_rec_1080p60_av1_and_hevc() {
+        let Ok(rt) = CudaMiniRuntime::new() else {
+            return;
+        };
+        let (w, h) = (1920u32, 1080u32);
+        let tmp = std::env::temp_dir().join("hc_nvenc_ll_gamerec_test");
+        let _ = std::fs::create_dir_all(&tmp);
+
+        for (codec, is_10bit) in [
+            (NvEncCodec::Av1, true),
+            (NvEncCodec::Hevc, true),
+            (NvEncCodec::Hevc, false),
+        ] {
+            let pitch = if is_10bit { w * 2 } else { w };
+            let bytes = (pitch as usize) * (h as usize) * 3 / 2;
+            let d_surf = rt.alloc_u64(bytes).expect("alloc d_surf");
+            let ext = if codec == NvEncCodec::Av1 { "ivf" } else { "hevc" };
+            let out = tmp.join(format!("ll_{}_{}b.{}", codec.name(), if is_10bit { 10 } else { 8 }, ext));
+            let cfg = NvEncDirectConfig {
+                codec,
+                width: w,
+                height: h,
+                fps_num: 60,
+                fps_den: 1,
+                is_10bit,
+                hdr_bt2020_pq: false,
+                cq: 20,
+                aq_strength: 8,
+                youtube_strict_gop: false,
+                enable_qp_delta_map: true,
+            };
+            let mut enc = NvEncDirectSession::open_low_latency_game_rec(&out, cfg, 3)
+                .expect("open low_latency_game_rec");
+            let vram_mb = enc.vram_ring_bytes() as f64 / (1024.0 * 1024.0);
+            assert!(
+                enc.vram_ring_bytes() <= 20 * 1024 * 1024,
+                "vram ring too large: {:.2} MB",
+                vram_mb
+            );
+            let bs = codec.block_size();
+            let bw = ((w + bs - 1) / bs) as usize;
+            let bh = ((h + bs - 1) / bs) as usize;
+            let qp_map = vec![-2i8; bw * bh];
+            let mut host_frame = vec![128u8; bytes];
+            let t0 = std::time::Instant::now();
+            for fi in 0..30u32 {
+                let y_off = (fi * 3) as u8;
+                host_frame[0] = y_off;
+                host_frame[1024] = y_off.wrapping_add(40);
+                rt.htod_slice(d_surf, &host_frame).expect("htod ll frame");
+                enc.encode_dev_p010(d_surf, Some(&qp_map), fi == 0).expect("encode ll frame");
+            }
+            let st = enc.finish().expect("finish ll nvenc");
+            let per_frame_ms = t0.elapsed().as_secs_f64() * 1000.0 / 30.0;
+            assert_eq!(st.frames_submitted, 30);
+            assert!(st.bytes_written > 64, "{}: tiny output {}", codec.name(), st.bytes_written);
+            let data = std::fs::read(&out).expect("read ll out");
+            if codec == NvEncCodec::Av1 {
+                assert_eq!(&data[0..4], b"DKIF");
+                assert_eq!(&data[8..12], b"AV01");
+            } else {
+                assert!(data.windows(4).any(|s| s == [0, 0, 0, 1]), "missing HEVC Annex-B start code");
+            }
+            println!(
+                "NVENC_LL_OK|codec={}|10b={}|vram_mb={:.2}|qp_delta={}|ms_per_f={:.2}|bytes={}",
+                codec.name(), is_10bit, vram_mb, st.qp_delta_active, per_frame_ms, st.bytes_written
+            );
+            rt.free(d_surf);
+        }
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

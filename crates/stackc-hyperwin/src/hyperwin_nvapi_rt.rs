@@ -998,6 +998,117 @@ pub fn apply_nvapi_dlss_fg_unified_profile(
     }
 }
 
+/// Applies a conflict-free, TSR-native NVAPI DRS profile strictly isolated to
+/// `b1-Win64-Shipping.exe` ("Black Myth: Wukong"): strips stale DLSS SR/RR/FG overrides
+/// and enables NVIDIA Driver Frame Rate Limiter v3 (`DRS_FRL_V3`) for flat Ada OFA v5 pacing.
+pub fn apply_nvapi_wukong_tsr_profile(dry_run: bool, base_fps_cap: u32) -> NvApiRtApplyReport {
+    let mut sets: Vec<(u32, u32)> = vec![
+        (DRS_SHADER_CACHE_ENABLE, 1),
+        (DRS_SHADER_CACHE_SIZE, DRS_SHADER_CACHE_UNLIMITED),
+        (DRS_TEXFILTER_NO_NEG_LODBIAS, 0),
+        (DRS_ANISO_MODE_SELECTOR, 1),
+        (DRS_ANISO_MODE_LEVEL, 16),
+        (DRS_LOW_LATENCY_MODE, DRS_LLM_ON),
+        (DRS_RBAR_ENABLE, 1),
+        (DRS_PRERENDER_LIMIT, 1),
+        (DRS_POWER_MANAGEMENT_MODE, DRS_PSTATE_PREFER_MAX_PERF),
+    ];
+    let mut deletes: Vec<u32> = vec![
+        DRS_NGX_DLSS_SR_OVERRIDE,
+        DRS_NGX_DLSS_SR_PRESET,
+        DRS_NGX_DLSS_SR_MODE,
+        DRS_NGX_DLSS_SR_SCALING_RATIO,
+        DRS_NGX_DLSS_FORCE_DLAA,
+        DRS_NGX_DLSS_RR_OVERRIDE,
+        DRS_NGX_DLSS_RR_PRESET,
+        DRS_NGX_DLSS_RR_MODE,
+        DRS_NGX_DLSS_FG_OVERRIDE,
+        DRS_NGX_DLSS_FG_PRESET,
+        DRS_LOD_BIAS_ADJUST,
+        DRS_VSYNC_MODE,
+    ];
+    if base_fps_cap >= 30 {
+        sets.push((DRS_FRL_V3, base_fps_cap.clamp(30, 360)));
+    } else {
+        deletes.push(DRS_FRL_V3);
+    }
+    let scope = format!(
+        "app:b1-Win64-Shipping.exe|mode=TSR_NATIVE|frl_v3={}",
+        if base_fps_cap >= 30 { base_fps_cap.clamp(30, 360) } else { 0 }
+    );
+    let total_ops = sets.len() + deletes.len();
+    if dry_run {
+        return NvApiRtApplyReport {
+            dry_run: true,
+            target_scope: scope,
+            settings_attempted: total_ops,
+            settings_ok: total_ops,
+            saved: false,
+            needs_admin: false,
+            last_rc: 0,
+            note: format!("dry_run_ok|sets={}|dels={}", sets.len(), deletes.len()),
+        };
+    }
+    let sess = match NvApiDrsSession::connect_drs() {
+        Ok(s) => s,
+        Err(e) => {
+            return NvApiRtApplyReport {
+                dry_run: false,
+                target_scope: scope,
+                last_rc: -1,
+                note: e,
+                ..Default::default()
+            };
+        }
+    };
+    let profile = match sess.find_or_create_app_profile("b1-Win64-Shipping.exe", "Black Myth: Wukong") {
+        Ok(p) => p,
+        Err(rc) => {
+            return NvApiRtApplyReport {
+                dry_run: false,
+                target_scope: scope,
+                last_rc: rc,
+                note: format!("find_or_create_app_profile_rc={rc}"),
+                ..Default::default()
+            };
+        }
+    };
+    let mut ok_cnt = 0usize;
+    let mut last_rc = 0i32;
+    for &(id, val) in &sets {
+        let rc = sess.set_dword(profile, id, val);
+        if rc == NVAPI_OK {
+            ok_cnt += 1;
+        } else {
+            last_rc = rc;
+        }
+    }
+    for &id in &deletes {
+        let rc = sess.delete_setting(profile, id);
+        if rc == NVAPI_OK || rc == NVAPI_SETTING_NOT_FOUND_IN_PROFILE {
+            ok_cnt += 1;
+        } else {
+            last_rc = rc;
+        }
+    }
+    let save_rc = sess.save_settings();
+    let saved = save_rc == NVAPI_OK;
+    NvApiRtApplyReport {
+        dry_run: false,
+        target_scope: scope,
+        settings_attempted: total_ops,
+        settings_ok: ok_cnt,
+        saved,
+        needs_admin: !saved,
+        last_rc: if saved { 0 } else { save_rc },
+        note: if saved {
+            "drs_tsr_native_saved_ok".to_string()
+        } else {
+            format!("save_rc={save_rc} (last_set_rc={last_rc})")
+        },
+    }
+}
+
 const DLSS_OVERRIDE_SETTING_IDS: [u32; 11] = [
     DRS_NGX_DLSS_SR_OVERRIDE,
     DRS_NGX_DLSS_RR_OVERRIDE,

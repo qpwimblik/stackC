@@ -552,16 +552,22 @@ fn scan_rust_file(workspace: &Path, abs_path: &Path) -> Vec<RawFinding> {
             });
         }
 
-        if (code.contains(".lock().unwrap()") || code.contains(".unwrap()"))
+        let is_expect_panic = code.contains(".expect(") && !code.contains("self.expect(");
+        if (code.contains(".lock().unwrap()") || code.contains(".unwrap()") || is_expect_panic)
             && !code.contains("partial_cmp(")
             && !trimmed.starts_with("assert")
         {
             if panic_hits_in_file < 3 {
                 panic_hits_in_file += 1;
-                let (sev, fix) = if code.contains(".lock().unwrap()") {
+                let (sev, fix) = if code.contains(".lock().unwrap()") || code.contains(".lock().expect(") {
                     (
                         "MEDIUM",
                         "Use `.lock().unwrap_or_else(|e| e.into_inner())` or handle LockResult cleanly",
+                    )
+                } else if is_expect_panic {
+                    (
+                        "LOW",
+                        "Replace `.expect(...)` with `?`, `let ... else`, or explicit `Err(...)` to prevent panic",
                     )
                 } else {
                     (
@@ -569,13 +575,18 @@ fn scan_rust_file(workspace: &Path, abs_path: &Path) -> Vec<RawFinding> {
                         "Replace `.unwrap()` with `?`, `let ... else`, or `.unwrap_or_default()` to prevent panic",
                     )
                 };
+                let symptom = if is_expect_panic && !code.contains(".unwrap()") {
+                    format!("Unchecked expect in runtime path: `{}`", trimmed)
+                } else {
+                    format!("Unchecked unwrap in runtime path: `{}`", trimmed)
+                };
                 out.push(RawFinding {
                     category: "rust_panic_risk".into(),
                     severity: sev.into(),
                     file: rel.clone(),
                     line: lineno,
                     sig: trimmed.chars().take(64).collect(),
-                    symptom: format!("Unchecked unwrap in runtime path: `{}`", trimmed),
+                    symptom,
                     fix_proposal: fix.into(),
                     verify_oracle: "cargo test --release".into(),
                 });
@@ -1168,5 +1179,31 @@ pub fn eval_bug_hunt_unit(
         oracle,
         new_open_bugs: new_open,
         newly_fixed_bugs: newly_fixed,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_scan_rust_file_catches_expect_ignores_self_expect() {
+        let tmp = std::env::temp_dir().join(format!("stackc_bug_hunt_expect_{}.rs", std::process::id()));
+        let sample = "\
+pub fn bad_one(opt: Option<u32>) -> u32 { opt.expect(\"boom\") }\n\
+pub fn ok_parser(p: &mut P) -> u32 { p.expect(tok) }\n\
+pub fn ok_self(self: &mut P) -> u32 { self.expect(tok) }\n\
+pub fn ok_safe(opt: Option<u32>) -> u32 { opt.unwrap_or_else(|| 0) }\n";
+        let _ = fs::write(&tmp, sample);
+        let findings = scan_rust_file(&std::env::temp_dir(), &tmp);
+        let _ = fs::remove_file(&tmp);
+        let panic_lines: Vec<usize> = findings
+            .iter()
+            .filter(|f| f.category == "rust_panic_risk")
+            .map(|f| f.line)
+            .collect();
+        assert!(panic_lines.contains(&1), "expected line 1 .expect to be flagged: {:?}", findings);
+        assert!(!panic_lines.contains(&3), "self.expect should not be flagged: {:?}", findings);
+        assert!(!panic_lines.contains(&4), "unwrap_or_else should not be flagged: {:?}", findings);
     }
 }

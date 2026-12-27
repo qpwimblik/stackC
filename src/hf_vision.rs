@@ -27,11 +27,11 @@ impl Default for HfVisionConfig {
     fn default() -> Self {
         Self {
             foveal_focus: 8.0444,
-            glome_scale: 0.7715,
-            trit_deadzone: 0.2200,
-            seam_weight: 0.5351,
+            glome_scale: 0.8273,
+            trit_deadzone: 0.1948,
+            seam_weight: 0.6147,
             dual_pole_sep: 0.4500,
-            snake_ring_bias: 0.3157,
+            snake_ring_bias: 0.7123,
         }
     }
 }
@@ -209,26 +209,6 @@ fn sample_bilinear_rgba(rgba8: &[u8], w: usize, h: usize, nx: f32, ny: f32) -> [
         out[ch] = top + ty * (bot - top);
     }
     out
-}
-
-fn sample_grid_16(grid: &[[f32; 3]; 256], u: f32, v: f32) -> [f32; 3] {
-    let fx = (u.clamp(0.0, 1.0) * 15.0).clamp(0.0, 15.0);
-    let fy = (v.clamp(0.0, 1.0) * 15.0).clamp(0.0, 15.0);
-    let x0 = fx.floor() as usize;
-    let y0 = fy.floor() as usize;
-    let x1 = (x0 + 1).min(15);
-    let y1 = (y0 + 1).min(15);
-    let tx = fx - x0 as f32;
-    let ty = fy - y0 as f32;
-    let c00 = grid[y0 * 16 + x0];
-    let c10 = grid[y0 * 16 + x1];
-    let c01 = grid[y1 * 16 + x0];
-    let c11 = grid[y1 * 16 + x1];
-    [
-        (c00[0] + tx * (c10[0] - c00[0])) * (1.0 - ty) + (c01[0] + tx * (c11[0] - c01[0])) * ty,
-        (c00[1] + tx * (c10[1] - c00[1])) * (1.0 - ty) + (c01[1] + tx * (c11[1] - c01[1])) * ty,
-        (c00[2] + tx * (c10[2] - c00[2])) * (1.0 - ty) + (c01[2] + tx * (c11[2] - c01[2])) * ty,
-    ]
 }
 
 // ===========================================================================
@@ -416,15 +396,33 @@ fn eval_foveal_vs_uniform(
         }
     }
 
-    // Compare weighted reconstruction fidelity centered around the fovea (precomputed 1D warp LUTs)
+    // Compare weighted reconstruction fidelity centered around the fovea (precomputed 1D warp & bilinear coord LUTs)
     let sw = w.min(80);
     let sh = h.min(48);
+    let wm1 = (w - 1) as f32;
+    let hm1 = (h - 1) as f32;
     let mut nx_lut = [0.0_f32; 80];
     let mut u_lut = [0.0_f32; 80];
+    let mut rx_lut = [(0usize, 0usize, 0.0_f32); 80];
+    let mut fx_lut = [(0usize, 0usize, 0.0_f32); 80];
+    let mut ux_lut = [(0usize, 0usize, 0.0_f32); 80];
     for sx in 0..sw {
         let nx = (sx as f32 + 0.5) / sw as f32;
+        let u_fov = hf_foveal_warp_1d(nx, pole1[0], focus);
         nx_lut[sx] = nx;
-        u_lut[sx] = hf_foveal_warp_1d(nx, pole1[0], focus);
+        u_lut[sx] = u_fov;
+
+        let rfx = (nx.clamp(0.0, 1.0) * wm1).clamp(0.0, wm1);
+        let rx0 = rfx.floor() as usize;
+        rx_lut[sx] = (rx0, (rx0 + 1).min(w - 1), rfx - rx0 as f32);
+
+        let ffx = (u_fov.clamp(0.0, 1.0) * 15.0).clamp(0.0, 15.0);
+        let fx0 = ffx.floor() as usize;
+        fx_lut[sx] = (fx0, (fx0 + 1).min(15), ffx - fx0 as f32);
+
+        let ufx = (nx.clamp(0.0, 1.0) * 15.0).clamp(0.0, 15.0);
+        let ux0 = ufx.floor() as usize;
+        ux_lut[sx] = (ux0, (ux0 + 1).min(15), ufx - ux0 as f32);
     }
     let mut fov_mse = 0.0_f32;
     let mut uni_mse = 0.0_f32;
@@ -435,16 +433,60 @@ fn eval_foveal_vs_uniform(
         let ny = (sy as f32 + 0.5) / sh as f32;
         let v_fov = hf_foveal_warp_1d(ny, pole1[1], focus);
         let dy = ny - pole1[1];
+        let dy2 = dy * dy;
+
+        let rfy = (ny.clamp(0.0, 1.0) * hm1).clamp(0.0, hm1);
+        let ry0 = rfy.floor() as usize;
+        let ry1 = (ry0 + 1).min(h - 1);
+        let rty = rfy - ry0 as f32;
+
+        let ffy = (v_fov.clamp(0.0, 1.0) * 15.0).clamp(0.0, 15.0);
+        let fy0 = ffy.floor() as usize;
+        let fy1 = (fy0 + 1).min(15);
+        let fty = ffy - fy0 as f32;
+
+        let ufy = (ny.clamp(0.0, 1.0) * 15.0).clamp(0.0, 15.0);
+        let uy0 = ufy.floor() as usize;
+        let uy1 = (uy0 + 1).min(15);
+        let uty = ufy - uy0 as f32;
+
         for sx in 0..sw {
-            let nx = nx_lut[sx];
-            let u_fov = u_lut[sx];
-            let dx = nx - pole1[0];
-            let r2 = dx * dx + dy * dy;
+            let dx = nx_lut[sx] - pole1[0];
+            let r2 = dx * dx + dy2;
             let fov_wt = 1.0 / (1.0 + r2 * 24.0);
 
-            let gt = sample_bilinear_rgba(rgba8, w, h, nx, ny);
-            let rf = sample_grid_16(&fov_grid, u_fov, v_fov);
-            let ru = sample_grid_16(&uni_grid, nx, ny);
+            let (rx0, rx1, rtx) = rx_lut[sx];
+            let rc00 = px_rgb_only(rgba8, w, h, rx0, ry0);
+            let rc10 = px_rgb_only(rgba8, w, h, rx1, ry0);
+            let rc01 = px_rgb_only(rgba8, w, h, rx0, ry1);
+            let rc11 = px_rgb_only(rgba8, w, h, rx1, ry1);
+            let gt = [
+                (rc00[0] + rtx * (rc10[0] - rc00[0])) + rty * ((rc01[0] + rtx * (rc11[0] - rc01[0])) - (rc00[0] + rtx * (rc10[0] - rc00[0]))),
+                (rc00[1] + rtx * (rc10[1] - rc00[1])) + rty * ((rc01[1] + rtx * (rc11[1] - rc01[1])) - (rc00[1] + rtx * (rc10[1] - rc00[1]))),
+                (rc00[2] + rtx * (rc10[2] - rc00[2])) + rty * ((rc01[2] + rtx * (rc11[2] - rc01[2])) - (rc00[2] + rtx * (rc10[2] - rc00[2]))),
+            ];
+
+            let (fx0, fx1, ftx) = fx_lut[sx];
+            let fc00 = fov_grid[fy0 * 16 + fx0];
+            let fc10 = fov_grid[fy0 * 16 + fx1];
+            let fc01 = fov_grid[fy1 * 16 + fx0];
+            let fc11 = fov_grid[fy1 * 16 + fx1];
+            let rf = [
+                (fc00[0] + ftx * (fc10[0] - fc00[0])) * (1.0 - fty) + (fc01[0] + ftx * (fc11[0] - fc01[0])) * fty,
+                (fc00[1] + ftx * (fc10[1] - fc00[1])) * (1.0 - fty) + (fc01[1] + ftx * (fc11[1] - fc01[1])) * fty,
+                (fc00[2] + ftx * (fc10[2] - fc00[2])) * (1.0 - fty) + (fc01[2] + ftx * (fc11[2] - fc01[2])) * fty,
+            ];
+
+            let (ux0, ux1, utx) = ux_lut[sx];
+            let uc00 = uni_grid[uy0 * 16 + ux0];
+            let uc10 = uni_grid[uy0 * 16 + ux1];
+            let uc01 = uni_grid[uy1 * 16 + ux0];
+            let uc11 = uni_grid[uy1 * 16 + ux1];
+            let ru = [
+                (uc00[0] + utx * (uc10[0] - uc00[0])) * (1.0 - uty) + (uc01[0] + utx * (uc11[0] - uc01[0])) * uty,
+                (uc00[1] + utx * (uc10[1] - uc00[1])) * (1.0 - uty) + (uc01[1] + utx * (uc11[1] - uc01[1])) * uty,
+                (uc00[2] + utx * (uc10[2] - uc00[2])) * (1.0 - uty) + (uc01[2] + utx * (uc11[2] - uc01[2])) * uty,
+            ];
 
             let ef = ((gt[0] - rf[0]).powi(2) + (gt[1] - rf[1]).powi(2) + (gt[2] - rf[2]).powi(2)) * (1.0 / 3.0);
             let eu = ((gt[0] - ru[0]).powi(2) + (gt[1] - ru[1]).powi(2) + (gt[2] - ru[2]).powi(2)) * (1.0 / 3.0);
@@ -556,8 +598,8 @@ fn compute_tile_seam_stats(
     let mut bkt_cnt = [0usize; 64];
 
     let step_delta = |x0: usize, y0: usize, x1: usize, y1: usize| -> f64 {
-        let (a, _) = px_rgb_luma(rgba8, w, h, x0, y0);
-        let (b, _) = px_rgb_luma(rgba8, w, h, x1, y1);
+        let a = px_rgb_only(rgba8, w, h, x0, y0);
+        let b = px_rgb_only(rgba8, w, h, x1, y1);
         let mut d = ((a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs()) as f64;
         if has_z && (hf_zbuf[y0 * w + x0] - hf_zbuf[y1 * w + x1]).abs() > 8.0 {
             d *= 0.25;
@@ -764,41 +806,72 @@ fn render_probe_scene_into(
     stats.total_ms
 }
 
+struct CachedVisionProbes {
+    rgba_tp: Vec<u8>,
+    z_tp: Vec<f32>,
+    ms_tp: f32,
+    rgba_mb: Vec<u8>,
+    z_mb: Vec<f32>,
+    ms_mb: f32,
+    rgba_art: Vec<u8>,
+}
+
+fn get_cached_vision_probes(pool: &ParallelPool) -> &'static CachedVisionProbes {
+    static CACHE: std::sync::OnceLock<CachedVisionProbes> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        let mut st = ModelSceneState::new(0, 0);
+        let mut grid = TileGrid::new(160, 90);
+        let mut cpu = CpuEcstaticaRenderer::new(160, 90);
+        // Warm-start thread pool and LUT caches once before timing so cold init does not skew tp_ms.
+        let _ = render_probe_scene_into(pool, &mut st, &mut grid, &mut cpu, ModelKind::SteamingTeapot, 160, 90);
+
+        let ms_tp = render_probe_scene_into(pool, &mut st, &mut grid, &mut cpu, ModelKind::SteamingTeapot, 160, 90);
+        let rgba_tp = cpu.rgba8.clone();
+        let z_tp = cpu.hf_zbuf.clone();
+
+        let ms_mb = render_probe_scene_into(pool, &mut st, &mut grid, &mut cpu, ModelKind::MaleUpperBody, 160, 90);
+        let rgba_mb = cpu.rgba8.clone();
+        let z_mb = cpu.hf_zbuf.clone();
+
+        // Inject calibrated 8x8 tile checker perturbation onto copy of teapot frame to verify detector ROC
+        let mut rgba_art = rgba_tp.clone();
+        for y in 0..90 {
+            for x in 0..160 {
+                let parity = ((x / 8) ^ (y / 8)) & 1;
+                if parity == 1 {
+                    let idx = (y * 160 + x) * 4;
+                    if idx + 2 < rgba_art.len() {
+                        rgba_art[idx] = rgba_art[idx].saturating_add(16);
+                        rgba_art[idx + 1] = rgba_art[idx + 1].saturating_sub(10);
+                    }
+                }
+            }
+        }
+
+        CachedVisionProbes {
+            rgba_tp,
+            z_tp,
+            ms_tp,
+            rgba_mb,
+            z_mb,
+            ms_mb,
+            rgba_art,
+        }
+    })
+}
+
 /// Evaluates an AlphaEvolve `evo_hf_vision_optics` genome against live EcstaticaHF frames
 /// (`SteamingTeapot` + `MaleUpperBody`) AND a synthetic `8x8` tile-seam perturbation oracle.
 pub fn eval_hf_vision_alpha_oracle(pool: &ParallelPool, genome: &[f64; 6]) -> HfVisionOracleReport {
     let t0 = Instant::now();
     let cfg = HfVisionConfig::from_genome(genome);
+    let probes = get_cached_vision_probes(pool);
 
-    let mut st = ModelSceneState::new(0, 0);
-    let mut grid = TileGrid::new(160, 90);
-    let mut cpu = CpuEcstaticaRenderer::new(160, 90);
-    // Warm-start thread pool and LUT caches once before timing so cold init does not skew tp_ms.
-    let _ = render_probe_scene_into(pool, &mut st, &mut grid, &mut cpu, ModelKind::SteamingTeapot, 160, 90);
-
-    let ms_tp = render_probe_scene_into(pool, &mut st, &mut grid, &mut cpu, ModelKind::SteamingTeapot, 160, 90);
-    let m_tp = eval_hf_vision_frame_quality(&cpu.rgba8, &cpu.hf_zbuf, 160, 90, &cfg);
-    let rgba_tp = cpu.rgba8.clone();
-    let z_tp = cpu.hf_zbuf.clone();
-
-    let ms_mb = render_probe_scene_into(pool, &mut st, &mut grid, &mut cpu, ModelKind::MaleUpperBody, 160, 90);
-    let m_mb = eval_hf_vision_frame_quality(&cpu.rgba8, &cpu.hf_zbuf, 160, 90, &cfg);
-
-    // Inject calibrated 8x8 tile checker perturbation onto copy of teapot frame to verify detector ROC
-    let mut rgba_art = rgba_tp;
-    for y in 0..90 {
-        for x in 0..160 {
-            let parity = ((x / 8) ^ (y / 8)) & 1;
-            if parity == 1 {
-                let idx = (y * 160 + x) * 4;
-                if idx + 2 < rgba_art.len() {
-                    rgba_art[idx] = rgba_art[idx].saturating_add(16);
-                    rgba_art[idx + 1] = rgba_art[idx + 1].saturating_sub(10);
-                }
-            }
-        }
-    }
-    let m_art = eval_hf_vision_frame_quality(&rgba_art, &z_tp, 160, 90, &cfg);
+    let m_tp = eval_hf_vision_frame_quality(&probes.rgba_tp, &probes.z_tp, 160, 90, &cfg);
+    let m_mb = eval_hf_vision_frame_quality(&probes.rgba_mb, &probes.z_mb, 160, 90, &cfg);
+    let m_art = eval_hf_vision_frame_quality(&probes.rgba_art, &probes.z_tp, 160, 90, &cfg);
+    let ms_tp = probes.ms_tp;
+    let ms_mb = probes.ms_mb;
 
     let foveal_gain_db = 0.5 * (m_tp.foveal_gain_db + m_mb.foveal_gain_db);
     let clean_seam_free = 0.5 * (m_tp.seam_free_score + m_mb.seam_free_score);

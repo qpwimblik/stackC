@@ -8,16 +8,77 @@ use std::process::ExitCode;
 use crate::hyperwin_av_sync::handle_av_sync_cli_flags;
 use crate::hyperwin_core::yield_background_ai_vram;
 use crate::hyperwin_dlss_opt::{apply_wukong_rt_optimal_profile, reset_wukong_dlss_to_pure_native};
+use crate::hyper_conv_nvenc_direct::NvEncCodec;
 use crate::hyperwin_live_fg::LiveFrameGenHandle;
+use crate::hyperwin_rec_60hz::{
+    audit_ms_screen_recorder_60hz, format_ms_recorder_audit, format_rec_60hz_report,
+    format_rec_bench_report, optimize_ms_screen_recorder_60hz, record_wukong_60hz_session,
+    run_wukong_rec_60hz_benchmark, WukongRec60HzConfig,
+};
+use crate::hyperwin_tsr_session::{
+    boost_and_pin_wukong_auto, format_wukong_tsr_session_cli, prepare_wukong_tsr_session,
+};
 use crate::hyperwin_tsr_ultra::{
     apply_wukong_tsr_optimal_profile, format_tsr_ultra_cli_report,
-    run_tsr_ultra_4stage_audit_and_bench,
+    guard_wukong_tsr_config_if_drifted, run_tsr_ultra_4stage_audit_and_bench,
 };
 use stackc_lm::deep_sfb_jspace::{format_sfb_jspace_cli_report, run_sfb_jspace_audit_and_bench};
 
 pub fn handle_wukong_and_av_cli_flags(args: &[String]) -> Option<ExitCode> {
     if let Some(rc) = handle_av_sync_cli_flags(args) {
         return Some(rc);
+    }
+    if args.iter().any(|a| a == "--audit-ms-recorder") {
+        let a = audit_ms_screen_recorder_60hz();
+        println!("MS_RECORDER_AUDIT|{}", format_ms_recorder_audit(&a));
+        return Some(ExitCode::SUCCESS);
+    }
+    if args.iter().any(|a| a == "--optimize-ms-recorder") {
+        let r = optimize_ms_screen_recorder_60hz();
+        println!(
+            "MS_RECORDER_OPT|ok={}/{}|errs_cleared={}|e_mask=0x{:x}|pinned={}|note={}|{}",
+            r.applied_ok, r.applied_total, r.errors_cleared, r.e_core_mask, r.pinned_helpers,
+            r.note, format_ms_recorder_audit(&r.audit_after)
+        );
+        return Some(ExitCode::SUCCESS);
+    }
+    if args.iter().any(|a| a == "--bench-wukong-rec-60hz") {
+        let rep = run_wukong_rec_60hz_benchmark();
+        println!("{}", format_rec_bench_report(&rep));
+        return Some(ExitCode::SUCCESS);
+    }
+    if args.iter().any(|a| a == "--record-wukong-60hz") {
+        let mut cfg = WukongRec60HzConfig::default();
+        if let Some(c) = args.iter().find_map(|a| a.strip_prefix("--codec=")) {
+            cfg.codec = if c.eq_ignore_ascii_case("hevc") { NvEncCodec::Hevc } else { NvEncCodec::Av1 };
+        }
+        if let Some(v) = args.iter().find_map(|a| a.strip_prefix("--cq=")).and_then(|s| s.parse::<u8>().ok()) {
+            cfg.cq = v;
+        }
+        if let Some(d) = args.iter().find_map(|a| a.strip_prefix("--duration-s=")).and_then(|s| s.parse::<u64>().ok()) {
+            cfg.duration_secs = Some(d);
+        }
+        if let Some(o) = args.iter().find_map(|a| a.strip_prefix("--out=")) {
+            cfg.out_dir = std::path::PathBuf::from(o);
+        }
+        if args.iter().any(|a| a == "--no-audio") {
+            cfg.record_audio = false;
+        }
+        if args.iter().any(|a| a == "--8bit") {
+            cfg.is_10bit = false;
+        }
+        println!("WUKONG_REC60_STARTING|codec={}|10b={}|cq={}|audio={}|hotkey=Ctrl+Alt+R|out_dir={}",
+            cfg.codec.name(), cfg.is_10bit, cfg.cq, cfg.record_audio, cfg.out_dir.display());
+        return match record_wukong_60hz_session(&cfg) {
+            Ok(rep) => {
+                println!("{}", format_rec_60hz_report(&rep));
+                Some(ExitCode::SUCCESS)
+            }
+            Err(e) => {
+                eprintln!("WUKONG_REC60_ERR|{}", e);
+                Some(ExitCode::FAILURE)
+            }
+        };
     }
     if args.iter().any(|a| a == "--sfb-j-bench") {
         let ws = std::env::current_dir().unwrap_or_default();
@@ -28,6 +89,28 @@ pub fn handle_wukong_and_av_cli_flags(args: &[String]) -> Option<ExitCode> {
     if args.iter().any(|a| a == "--tsr-ultra-bench") {
         let rep = run_tsr_ultra_4stage_audit_and_bench();
         println!("{}", format_tsr_ultra_cli_report(&rep));
+        return Some(ExitCode::SUCCESS);
+    }
+    if args.iter().any(|a| a == "--prepare-wukong-tsr-session") {
+        let scale = args.iter().find_map(|a| a.strip_prefix("--tsr-scale=")).and_then(|s| s.parse::<u32>().ok()).unwrap_or(60);
+        let cap = args.iter().find_map(|a| a.strip_prefix("--base-cap=")).and_then(|s| s.parse::<u32>().ok()).unwrap_or(60);
+        let rep = prepare_wukong_tsr_session(scale, cap);
+        println!("{}", format_wukong_tsr_session_cli(&rep));
+        return Some(ExitCode::SUCCESS);
+    }
+    if args.iter().any(|a| a == "--guard-wukong-tsr") {
+        let scale = args.iter().find_map(|a| a.strip_prefix("--tsr-scale=")).and_then(|s| s.parse::<u32>().ok()).unwrap_or(60);
+        let cap = args.iter().find_map(|a| a.strip_prefix("--base-cap=")).and_then(|s| s.parse::<u32>().ok()).unwrap_or(60);
+        let yld = yield_background_ai_vram();
+        let (audit, repaired) = guard_wukong_tsr_config_if_drifted(scale, cap);
+        println!(
+            "WUKONG_TSR_GUARD|yield={}|files={}|drifted={}|repaired={}|reasons={}",
+            yld,
+            audit.files_present,
+            audit.drifted,
+            repaired,
+            if audit.reasons.is_empty() { "none".to_string() } else { audit.reasons.join(",") }
+        );
         return Some(ExitCode::SUCCESS);
     }
     if args.iter().any(|a| a == "--apply-wukong-tsr-optimal") {
@@ -62,9 +145,23 @@ pub fn handle_wukong_and_av_cli_flags(args: &[String]) -> Option<ExitCode> {
                 h.set_tsr_s3_enhance(true);
                 println!("WUKONG_TSR_FG_STARTED|mult={}|s3_enhance=true|hotkey=Ctrl+Alt+F", mult);
                 let t0 = std::time::Instant::now();
+                let mut last_pin_check = std::time::Instant::now()
+                    .checked_sub(std::time::Duration::from_secs(10))
+                    .unwrap_or_else(std::time::Instant::now);
+                let mut pinned_pid: Option<u32> = None;
                 while h.is_running() {
                     if let Some(lim) = dur_s {
                         if t0.elapsed().as_secs() >= lim { break; }
+                    }
+                    if last_pin_check.elapsed() >= std::time::Duration::from_secs(5) {
+                        let (wpid, thr, prio) = boost_and_pin_wukong_auto();
+                        if wpid != pinned_pid {
+                            pinned_pid = wpid;
+                            if let Some(p) = wpid {
+                                println!("WUKONG_TSR_FG_PINNED|pid={}|threads={}|prio_above_normal={}", p, thr, prio);
+                            }
+                        }
+                        last_pin_check = std::time::Instant::now();
                     }
                     std::thread::sleep(std::time::Duration::from_millis(250));
                 }

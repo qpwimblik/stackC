@@ -8,16 +8,16 @@
 
 ## Downloads (Windows 10/11 x64)
 
-[![Download HyperWin Governor v4.8.4 (MSI)](https://img.shields.io/badge/Download-HyperWin_Governor_v4.8.4_(x64_.msi)-6f42c1?style=for-the-badge&logo=windows)](https://github.com/qpwimblik/stackC/releases/latest/download/HyperWin_Governor_Setup_x64.msi)
+[![Download HyperWin Governor v4.8.5 (MSI)](https://img.shields.io/badge/Download-HyperWin_Governor_v4.8.5_(x64_.msi)-6f42c1?style=for-the-badge&logo=windows)](https://github.com/qpwimblik/stackC/releases/latest/download/HyperWin_Governor_Setup_x64.msi)
 [![Download HyperDOS 4+ v4.23.0 (MSI)](https://img.shields.io/badge/Download-HyperDOS_4%2B_v4.23.0_(x64_.msi)-0d6efd?style=for-the-badge&logo=windows)](https://github.com/qpwimblik/stackC/releases/latest/download/HyperDOS4_Setup_x64.msi)
 
 Every link below always points directly to the **latest** published GitHub Release asset:
 
 | Installer | Version | Size | What's Included |
 | --- | --- | --- | --- |
-| **[HyperWin_Governor_Setup_x64.msi](https://github.com/qpwimblik/stackC/releases/latest/download/HyperWin_Governor_Setup_x64.msi)** | `v4.8.4` | `20.27 MB` | **HyperWin Governor**, **HyperConverter** (4K HDR10 / DoVi 8.1 / AV1 / HEVC, 60 Hz & Native FPS), **HyperRWKV** (RWKV-7 3B 16M-token coherent memory, on-manifold chat protocol, DRY + colon/line-start loop guards, strict web RAG & WKV state hygiene, long-form **SFB-J** summarizer, evolving `user_info_flow.profile`, `4×256 MiB` Assistant Bot), and **Sniffnet** |
+| **[HyperWin_Governor_Setup_x64.msi](https://github.com/qpwimblik/stackC/releases/latest/download/HyperWin_Governor_Setup_x64.msi)** | `v4.8.5` | `20.34 MB` | **HyperWin Governor** (Wukong **TSR-Ultra 2.0–6.0**, **60 Hz Ada NVENC 10-bit AV1/HEVC** low-VRAM `31.65 MB` recorder + **MS GameDVR 60 Hz Optimizer**, thread-safe CUDA runtime), **HyperConverter** (4K HDR10 / DoVi 8.1 / AV1 / HEVC, 60 Hz & Native FPS), **HyperRWKV** (RWKV-7 3B 16M-token coherent memory, on-manifold chat protocol, DRY + loop guards, strict web RAG, **SFB-J** summarizer, `user_info_flow.profile`, `4×256 MiB` Assistant Bot), and **Sniffnet** |
 | **[HyperDOS4_Setup_x64.msi](https://github.com/qpwimblik/stackC/releases/latest/download/HyperDOS4_Setup_x64.msi)** | `v4.23.0` | `1.16 MB` | **HyperDOS 4+ Workstation** — retro DOS, 3Dfx, Mode 13h runtime, and ZPT Studio |
-| [sae_sai_installer.msi](https://github.com/qpwimblik/stackC/releases/latest/download/sae_sai_installer.msi) | `v1.2.0` | `3.89 MB` | stackC SAE Library & Auto-Updater |
+| [sae_sai_installer.msi](https://github.com/qpwimblik/stackC/releases/latest/download/sae_sai_installer.msi) | `v1.2.0` | `3.94 MB` | stackC SAE Library & Auto-Updater |
 | [sc_top_runs_deep_calc.msi](https://github.com/qpwimblik/stackC/releases/latest/download/sc_top_runs_deep_calc.msi) | `v1.5.0` | `3.14 MB` | SC Bot / Deep Calc Research Engine (**SFB-J** CUDA Graph + `U:arch(scan)=100/100`) |
 | [PTZ_Archiver_Setup_x64.msi](https://github.com/qpwimblik/stackC/releases/latest/download/PTZ_Archiver_Setup_x64.msi) | `v2.2.0` | `0.58 MB` | PTZ Archiver CLI & GUI |
 | [HyperSing_Studio_Setup_x64.msi](https://github.com/qpwimblik/stackC/releases/latest/download/HyperSing_Studio_Setup_x64.msi) | `v1.0.0` | `0.26 MB` | HyperSing / HyperMIDI Studio |

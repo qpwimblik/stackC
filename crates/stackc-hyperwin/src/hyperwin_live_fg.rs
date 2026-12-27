@@ -15,7 +15,8 @@ use stackc::hf_fg_ultra::solve_fg_tropical_half_period_pacing;
 use stackc::hf_tspline_cuda::CudaMiniRuntime;
 use crate::hyperwin_nv12_cadence::s3_glome_blend_weight;
 use crate::hyperwin_nvof_fg::{
-    nvof_advance_bidir_frame_1080p, nvof_prepare_bidir_pair_1080p,
+    nvof_advance_bidir_dev_bgra_1080p, nvof_advance_bidir_frame_1080p,
+    nvof_get_bidir_resident_ptrs_1080p, nvof_prepare_bidir_pair_1080p,
     nvof_synthesize_bgra_1080p_roi, nvof_synthesize_only_warp_1080p, nvof_warp_bidir_v5_1080p,
 };
 use crate::hyperwin_portrait_fast::detect_portrait_video_roi_baltrit64;
@@ -518,7 +519,8 @@ pub fn lfg_detect_unique_and_cut(prev_bgra: &[u8], curr_bgra: &[u8], w: usize, h
 mod win32_live_fg {
     use super::{
         detect_portrait_video_roi_baltrit64, lfg_detect_unique_and_cut_roi,
-        nvof_advance_bidir_frame_1080p, nvof_prepare_bidir_pair_1080p,
+        nvof_advance_bidir_dev_bgra_1080p, nvof_advance_bidir_frame_1080p,
+        nvof_get_bidir_resident_ptrs_1080p, nvof_prepare_bidir_pair_1080p,
         nvof_synthesize_bgra_1080p_roi, nvof_synthesize_only_warp_1080p,
         nvof_warp_bidir_v5_1080p, probe_dwm_vblank_timing, resize_bgra_bilinear,
         BalTrit64, CudaMiniRuntime, DxgiDupAudit, LiveFgSyncPacer, SharedLiveFgCounters,
@@ -781,7 +783,23 @@ mod win32_live_fg {
         }
     }
 
-    struct DxgiDupSession {
+    struct DxgiCudaDirectCapture {
+        rt: CudaMiniRuntime,
+        interop_tex: *mut c_void,
+        cu_res: usize,
+        d_bgra: u64,
+    }
+
+    impl Drop for DxgiCudaDirectCapture {
+        fn drop(&mut self) {
+            self.rt.free(self.d_bgra);
+            self.rt.d3d11_unregister_resource(self.cu_res);
+            // SAFETY: Releases owned D3D11 interop texture once.
+            unsafe { lfg_com_release(self.interop_tex); }
+        }
+    }
+
+    pub(super) struct DxgiDupSession {
         dev: *mut c_void,
         ctx: *mut c_void,
         dupl: *mut c_void,
@@ -792,6 +810,7 @@ mod win32_live_fg {
         width: usize,
         height: usize,
         adapter_name: String,
+        cuda_direct: Option<DxgiCudaDirectCapture>,
     }
 
     impl DxgiDupSession {
@@ -807,6 +826,8 @@ mod win32_live_fg {
 
     impl Drop for DxgiDupSession {
         fn drop(&mut self) {
+            // Unregister/free CUDA interop before releasing the D3D11 device.
+            self.cuda_direct = None;
             // SAFETY: Releases held D3D11/DXGI COM objects cleanly.
             unsafe {
                 lfg_com_release(self.staging);
@@ -852,7 +873,7 @@ mod win32_live_fg {
         }
     }
 
-    unsafe fn open_dxgi_dup_session() -> Result<DxgiDupSession, String> {
+    pub(super) unsafe fn open_dxgi_dup_session() -> Result<DxgiDupSession, String> {
         open_dxgi_dup_session_for(None)
     }
 
@@ -978,6 +999,46 @@ mod win32_live_fg {
                                 }
                                 lfg_com_release(factory);
                                 if trc == 0 && !staging.is_null() {
+                                    // Optimus-safe: only enable direct DXGI->CUDA interop on same-adapter NVIDIA 1080p displays.
+                                    let cuda_direct = if adp_name.to_ascii_uppercase().contains("NVIDIA") && ow == 1920 && oh == 1080 {
+                                        let idesc = D3d11Texture2dDesc {
+                                            width: ow as u32,
+                                            height: oh as u32,
+                                            mip_levels: 1,
+                                            array_size: 1,
+                                            format: 87,
+                                            sample_count: 1,
+                                            sample_quality: 0,
+                                            usage: 0, // D3D11_USAGE_DEFAULT
+                                            bind_flags: 0x20 | 0x08,
+                                            cpu_access_flags: 0,
+                                            misc_flags: 0,
+                                        };
+                                        let mut itex: *mut c_void = std::ptr::null_mut();
+                                        if mk_tex(dev, &idesc, std::ptr::null(), &mut itex) == 0 && !itex.is_null() {
+                                            if let Ok(rt) = CudaMiniRuntime::new() {
+                                                if let Ok(cu_res) = rt.d3d11_register_resource(itex) {
+                                                    if let Ok(d_bgra) = rt.alloc_u64(ow * oh * 4) {
+                                                        Some(DxgiCudaDirectCapture { rt, interop_tex: itex, cu_res, d_bgra })
+                                                    } else {
+                                                        rt.d3d11_unregister_resource(cu_res);
+                                                        lfg_com_release(itex);
+                                                        None
+                                                    }
+                                                } else {
+                                                    lfg_com_release(itex);
+                                                    None
+                                                }
+                                            } else {
+                                                lfg_com_release(itex);
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    };
                                     if let (Some(f), Some(p)) = (set_dpi, prev_dpi) {
                                         if p != 0 { let _ = f(p); }
                                     }
@@ -992,6 +1053,7 @@ mod win32_live_fg {
                                         width: ow,
                                         height: oh,
                                         adapter_name: adp_name,
+                                        cuda_direct,
                                     });
                                 }
                                 lfg_com_release(output1);
@@ -1044,7 +1106,7 @@ mod win32_live_fg {
     type FnDeleteDc = unsafe extern "system" fn(isize) -> i32;
     type FnDeleteObject = unsafe extern "system" fn(isize) -> i32;
 
-    struct GdiRoiCapturer {
+    pub(super) struct GdiRoiCapturer {
         screen_dc: isize,
         mem_dc: isize,
         hbmp: isize,
@@ -1059,7 +1121,7 @@ mod win32_live_fg {
     }
 
     impl GdiRoiCapturer {
-        unsafe fn open() -> Result<Self, String> {
+        pub(super) unsafe fn open() -> Result<Self, String> {
             let f_metrics = lfg_user32_sym::<FnGetSysMetrics>(b"user32.dll\0", b"GetSystemMetrics\0")
                 .ok_or_else(|| "GetSystemMetrics unavailable".to_string())?;
             let f_compat = lfg_user32_sym::<FnCreateCompatDc>(b"gdi32.dll\0", b"CreateCompatibleDC\0")
@@ -1192,27 +1254,34 @@ mod win32_live_fg {
         }
     }
 
-    enum CaptureBackend {
+    pub(super) enum CaptureBackend {
         Dxgi(DxgiDupSession),
         Gdi(GdiRoiCapturer),
     }
 
     impl CaptureBackend {
-        fn width(&self) -> usize {
+        pub(super) fn width(&self) -> usize {
             match self {
                 Self::Dxgi(s) => s.width,
                 Self::Gdi(g) => g.width,
             }
         }
 
-        fn height(&self) -> usize {
+        pub(super) fn height(&self) -> usize {
             match self {
                 Self::Dxgi(s) => s.height,
                 Self::Gdi(g) => g.height,
             }
         }
 
-        unsafe fn grab(&self, dst: &mut [u8], timeout_ms: u32) -> i32 {
+        pub(super) fn cuda_direct_dev_bgra(&self) -> Option<u64> {
+            match self {
+                Self::Dxgi(s) => s.cuda_direct.as_ref().map(|c| c.d_bgra),
+                Self::Gdi(_) => None,
+            }
+        }
+
+        pub(super) unsafe fn grab(&self, dst: &mut [u8], timeout_ms: u32) -> i32 {
             match self {
                 Self::Dxgi(s) => grab_bgra_frame(s, dst, timeout_ms),
                 Self::Gdi(g) => g.grab(dst),
@@ -1482,6 +1551,10 @@ mod win32_live_fg {
             let map_fn: MapFn = lfg_vtable_fn(sess.ctx, 14);
             let unmap_fn: UnmapFn = lfg_vtable_fn(sess.ctx, 15);
             copy_fn(sess.ctx, sess.staging, tex);
+            if let Some(ref cd) = sess.cuda_direct {
+                copy_fn(sess.ctx, cd.interop_tex, tex);
+                let _ = cd.rt.d3d11_copy_subresource_to_dev(cd.cu_res, cd.d_bgra, sess.width * 4, sess.height);
+            }
             let mut mapped: D3d11MappedSubresource = std::mem::zeroed();
             if map_fn(sess.ctx, sess.staging, 0, D3D11_MAP_READ, 0, &mut mapped) == 0 && !mapped.p_data.is_null() {
                 let row_bytes = sess.width * 4;
@@ -1575,6 +1648,30 @@ mod win32_live_fg {
             })
         }
 
+        unsafe fn bits_slice_mut(&mut self) -> &mut [u8] {
+            let need = self.width.saturating_mul(self.height).saturating_mul(4);
+            if self.bits.is_null() || need == 0 {
+                return &mut [];
+            }
+            // SAFETY: `self.bits` is a live DIB section owned exclusively by `&mut self` with `width * height * 4` writable bytes.
+            std::slice::from_raw_parts_mut(self.bits, need)
+        }
+
+        unsafe fn present_vsync_inplace(&self, dst_hdc: isize) {
+            let _ = DwmFlush();
+            let _ = (self.f_bitblt)(
+                dst_hdc,
+                0,
+                0,
+                self.width as i32,
+                self.height as i32,
+                self.mem_dc,
+                0,
+                0,
+                SRCCOPY,
+            );
+        }
+
         unsafe fn present_vsync(&self, dst_hdc: isize, bgra: &[u8]) {
             let need = self.width * self.height * 4;
             if bgra.len() < need {
@@ -1617,7 +1714,7 @@ mod win32_live_fg {
     unsafe fn present_subframes_paced(
         counters: &SharedLiveFgCounters,
         pacer: &mut LiveFgSyncPacer,
-        backbuf: &OverlayBackbuffer,
+        backbuf: &mut OverlayBackbuffer,
         hdc: isize,
         prev_bgra: &[u8],
         curr_bgra: &[u8],
@@ -1628,6 +1725,8 @@ mod win32_live_fg {
         mon_w: usize,
         mon_h: usize,
         bidir_primed: &mut bool,
+        tsr_gov: &mut crate::hyperwin_tsr_ultra::TsrLiveGovernorState,
+        dev_next_bgra: Option<u64>,
         active_roi: Option<(u32, u32, u32, u32)>,
         phases: &[(u32, f32)],
         is_cut: bool,
@@ -1638,6 +1737,9 @@ mod win32_live_fg {
         let is_1080 = mon_w == 1920 && mon_h == 1080;
         let p_ref = if is_1080 { prev_bgra } else { resize_bgra_bilinear(prev_bgra, mon_w, mon_h, prev_1080, 1920, 1080); prev_1080 };
         let c_ref = if is_1080 { curr_bgra } else { resize_bgra_bilinear(curr_bgra, mon_w, mon_h, curr_1080, 1920, 1080); curr_1080 };
+        let enhance = is_1080 && counters.tsr_s3_enhance.load(Ordering::Relaxed);
+        let live_t = if enhance { Some(tsr_gov.poll_live_tuning()) } else { None };
+        let (warp_clarity, warp_hud_lock) = live_t.as_ref().map(|lt| (lt.clarity, lt.hud_lock)).unwrap_or((0.20, true));
         let mut use_bidir = true;
 
         for (idx, &(wait_vblanks, t_phase)) in phases.iter().enumerate() {
@@ -1653,13 +1755,32 @@ mod win32_live_fg {
                     }
                     let _ = DwmFlush();
                 }
-                let enhance = is_1080 && counters.tsr_s3_enhance.load(Ordering::Relaxed);
-                let frame_buf = if enhance && crate::hyperwin_tsr_ultra::apply_live_tsr_s3_post_1080p(prev_bgra, curr_bgra, synth_1080, 0.20, true).is_some() {
-                    synth_1080
+                let mut did_inplace = false;
+                if let Some(ref lt) = live_t {
+                    if *bidir_primed && !is_cut {
+                        if let Some((d_prev, d_curr, d_flow, f_stride)) = nvof_get_bidir_resident_ptrs_1080p() {
+                            if crate::hyperwin_tsr_ultra::apply_live_tsr_ultra5_ofafused_anchor_1080p(
+                                d_prev, d_curr, d_flow, f_stride, backbuf.bits_slice_mut(),
+                                lt.clarity, lt.firefly_ratio, 0.55, lt.hud_lock,
+                            ).is_some() {
+                                did_inplace = true;
+                            }
+                        }
+                    }
+                    if !did_inplace
+                        && crate::hyperwin_tsr_ultra::apply_live_tsr_ultra3_streaming_frame(
+                            curr_bgra, backbuf.bits_slice_mut(), 1920, 1080,
+                            lt.clarity, lt.firefly_ratio, 0.55, lt.hud_lock, is_cut,
+                        ).is_some()
+                    {
+                        did_inplace = true;
+                    }
+                }
+                if did_inplace {
+                    backbuf.present_vsync_inplace(hdc);
                 } else {
-                    curr_bgra
-                };
-                backbuf.present_vsync(hdc, frame_buf);
+                    backbuf.present_vsync(hdc, curr_bgra);
+                }
                 pacer.anchor_presented = true;
                 presented += 1;
                 break;
@@ -1673,7 +1794,9 @@ mod win32_live_fg {
             let synth_ok = if use_bidir {
                 if idx == 0 {
                     let prep = if *bidir_primed && !is_cut {
-                        nvof_advance_bidir_frame_1080p(c_ref, is_cut)
+                        dev_next_bgra
+                            .and_then(|dn| nvof_advance_bidir_dev_bgra_1080p(dn, is_cut).map(|(o, p, _)| (o, p)))
+                            .or_else(|| nvof_advance_bidir_frame_1080p(c_ref, is_cut))
                     } else {
                         nvof_prepare_bidir_pair_1080p(p_ref, c_ref, is_cut)
                     };
@@ -1686,7 +1809,8 @@ mod win32_live_fg {
                     }
                 }
                 if use_bidir {
-                    if let Some(warp_ms) = nvof_warp_bidir_v5_1080p(t_phase, is_cut, 0.0, 0.20, true, synth_1080) {
+                    let dst = if is_1080 { backbuf.bits_slice_mut() } else { &mut *synth_1080 };
+                    if let Some(warp_ms) = nvof_warp_bidir_v5_1080p(t_phase, is_cut, 0.0, warp_clarity, warp_hud_lock, dst) {
                         counters.last_warp_us.store((warp_ms * 1000.0) as u32, Ordering::Relaxed);
                         true
                     } else {
@@ -1729,7 +1853,11 @@ mod win32_live_fg {
                 let _ = DwmFlush();
             }
             if is_1080 {
-                backbuf.present_vsync(hdc, synth_1080);
+                if use_bidir {
+                    backbuf.present_vsync_inplace(hdc);
+                } else {
+                    backbuf.present_vsync(hdc, synth_1080);
+                }
             } else {
                 resize_bgra_bilinear(synth_1080, 1920, 1080, synth_out, mon_w, mon_h);
                 backbuf.present_vsync(hdc, synth_out);
@@ -1833,7 +1961,7 @@ mod win32_live_fg {
             let _ = RegisterHotKey(hwnd, 9001, MOD_CONTROL | MOD_ALT, 0x46); // Ctrl+Alt+F
 
             let hdc = GetDC(hwnd);
-            let Some(backbuf) = OverlayBackbuffer::open(hdc, mon_w, mon_h) else {
+            let Some(mut backbuf) = OverlayBackbuffer::open(hdc, mon_w, mon_h) else {
                 let _ = ReleaseDC(hwnd, hdc);
                 let _ = UnregisterHotKey(hwnd, 9001);
                 let _ = fn_destroy_wnd(hwnd);
@@ -1850,8 +1978,37 @@ mod win32_live_fg {
             let mut synth_1080 = vec![0u8; n_1080];
             let mut delayed_bgra = vec![0u8; n_bytes];
             let mut bidir_primed = false;
-
+            struct FgTimerPriorityGuard {
+                timer_on: bool,
+                f_end: Option<unsafe extern "system" fn(u32) -> u32>,
+            }
+            impl Drop for FgTimerPriorityGuard {
+                fn drop(&mut self) {
+                    if self.timer_on {
+                        if let Some(f) = self.f_end {
+                            // SAFETY: Pairs with `timeBeginPeriod(1)` acquired in this thread.
+                            unsafe { let _ = f(1); }
+                        }
+                    }
+                }
+            }
+            let _fg_prio_guard = {
+                type FnTimePeriod = unsafe extern "system" fn(u32) -> u32;
+                type FnCurThr = unsafe extern "system" fn() -> isize;
+                type FnSetPrio = unsafe extern "system" fn(isize, i32) -> i32;
+                let f_beg = lfg_user32_sym::<FnTimePeriod>(b"winmm.dll\0", b"timeBeginPeriod\0");
+                let f_end = lfg_user32_sym::<FnTimePeriod>(b"winmm.dll\0", b"timeEndPeriod\0");
+                let timer_on = f_beg.map(|f| f(1) == 0).unwrap_or(false);
+                if let (Some(fc), Some(fs)) = (
+                    lfg_user32_sym::<FnCurThr>(b"kernel32.dll\0", b"GetCurrentThread\0"),
+                    lfg_user32_sym::<FnSetPrio>(b"kernel32.dll\0", b"SetThreadPriority\0"),
+                ) {
+                    let _ = fs(fc(), 1); // THREAD_PRIORITY_ABOVE_NORMAL
+                }
+                FgTimerPriorityGuard { timer_on, f_end }
+            };
             let dwm_hz = probe_dwm_vblank_timing().exact_hz;
+            let mut tsr_gov = crate::hyperwin_tsr_ultra::TsrLiveGovernorState::new(60, dwm_hz);
             let mut pacer = LiveFgSyncPacer::new(dwm_hz);
             let mut delay_ring = super::AvDelayRingBuffer::new(n_bytes, 0);
             delay_ring.set_delay_ms(counters.audio_delay_ms.load(Ordering::Relaxed), pacer.vblank_ms);
@@ -1913,6 +2070,7 @@ mod win32_live_fg {
                             let dt_src_ms = prev_t.elapsed().as_secs_f64() * 1000.0;
                             pacer.observe_source_interval(dt_src_ms, last_work_ms);
                             let cur_rat = pacer.canonical_src_rational();
+                            tsr_gov.update_source_fps(cur_rat.0 as f32 / cur_rat.1.max(1) as f32);
                             if cur_rat != last_src_rat {
                                 last_src_rat = cur_rat;
                                 cadence_pll = FractionalCadencePll::new(cur_rat.0, cur_rat.1, dwm_hz.round().max(60.0) as u32, 1);
@@ -1948,7 +2106,7 @@ mod win32_live_fg {
                         out_cnt += present_subframes_paced(
                             &counters,
                             &mut pacer,
-                            &backbuf,
+                            &mut backbuf,
                             hdc,
                             &prev_bgra,
                             &curr_bgra,
@@ -1959,6 +2117,8 @@ mod win32_live_fg {
                             mon_w,
                             mon_h,
                             &mut bidir_primed,
+                            &mut tsr_gov,
+                            if mon_w == 1920 && mon_h == 1080 { backend.cuda_direct_dev_bgra() } else { None },
                             active_roi,
                             &phases,
                             is_cut || tick0.scene_cut_snapped,
@@ -2038,6 +2198,61 @@ pub fn request_enable_hags_admin() -> String {
     #[cfg(not(windows))]
     {
         "Windows-only HAGS registry toggle".to_string()
+    }
+}
+
+/// Public non-blocking desktop capture handle reusing the Optimus-safe DXGI / GDI fallback stack.
+pub struct LiveDesktopCapture {
+    #[cfg(windows)]
+    inner: win32_live_fg::CaptureBackend,
+}
+
+impl LiveDesktopCapture {
+    pub fn open_desktop_capture() -> Result<Self, String> {
+        #[cfg(windows)]
+        {
+            // SAFETY: Initializes DXGI Desktop Duplication (or GDI fallback) cleanly on the calling thread.
+            let inner = unsafe {
+                match win32_live_fg::open_dxgi_dup_session() {
+                    Ok(s) => win32_live_fg::CaptureBackend::Dxgi(s),
+                    Err(_) => win32_live_fg::CaptureBackend::Gdi(win32_live_fg::GdiRoiCapturer::open()?),
+                }
+            };
+            Ok(Self { inner })
+        }
+        #[cfg(not(windows))]
+        {
+            Err("live_desktop_capture_windows_only".to_string())
+        }
+    }
+
+    pub fn capture_dims(&self) -> (usize, usize) {
+        #[cfg(windows)]
+        { (self.inner.width(), self.inner.height()) }
+        #[cfg(not(windows))]
+        { (0, 0) }
+    }
+
+    pub fn is_dxgi(&self) -> bool {
+        #[cfg(windows)]
+        { matches!(self.inner, win32_live_fg::CaptureBackend::Dxgi(_)) }
+        #[cfg(not(windows))]
+        { false }
+    }
+
+    pub fn cuda_direct_dev_bgra(&self) -> Option<u64> {
+        #[cfg(windows)]
+        { self.inner.cuda_direct_dev_bgra() }
+        #[cfg(not(windows))]
+        { None }
+    }
+
+    pub fn grab_nonblocking(&self, dst: &mut [u8], timeout_ms: u32) -> i32 {
+        #[cfg(windows)]
+        // SAFETY: `self.inner` is a valid live capture backend and `dst` is caller-owned writable slice.
+        { unsafe { self.inner.grab(dst, timeout_ms) } }
+        #[cfg(not(windows))]
+        { let _ = (dst, timeout_ms); -1 }
     }
 }
 

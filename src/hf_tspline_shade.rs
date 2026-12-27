@@ -906,7 +906,8 @@ pub fn shade_tspline_hyperfocal(
     let hf4 = eval_hf_4d_glome_lighting_fast_f32(p, mn, v, rp.sun_dir, rp.kart_pos, rp.ecc, foc, need_hopf);
     let ndl_raw = dot3(mn, rp.sun_dir);
     let ndl = ndl_raw.max(0.0);
-    let ndv = dot3(mn, v).max(0.001);
+    let ndv_raw = dot3(mn, v);
+    let ndv = ndv_raw.max(0.001);
     let inv_pi = INV_PI;
     let f0 = mix3([0.04, 0.04, 0.04], malb, mmetal);
 
@@ -943,9 +944,9 @@ pub fn shade_tspline_hyperfocal(
 
         // 2. Porcelain/Eye/Lacquer Fresnel Clearcoat
         if clearcoat > 0.02 {
-            let cc_a2 = 0.040_f32.powi(4);
-            let cc_den = (ndh * ndh) * (cc_a2 - 1.0) + 1.0;
-            let cc_d = cc_a2 / (PI * cc_den * cc_den).max(1e-5);
+            const CC_A2: f32 = 0.040 * 0.040 * 0.040 * 0.040;
+            let cc_den = (ndh * ndh) * (CC_A2 - 1.0) + 1.0;
+            let cc_d = CC_A2 * inv_pi / (cc_den * cc_den).max(1e-5);
             let cc_val = (cc_d * (0.04 + 0.96 * om5) * 0.30 * clearcoat).min(3.8);
             spec[0] += cc_val;
             spec[1] += cc_val;
@@ -1023,7 +1024,7 @@ pub fn shade_tspline_hyperfocal(
         0.0
     };
     if env_gloss > 0.05 {
-        let refl_dir = sub3(mul3(mn, 2.0 * dot3(mn, v)), v);
+        let refl_dir = sub3(mul3(mn, 2.0 * ndv_raw), v);
         let env_refl = if refl_dir[1] < 0.0 && rp.showcase_env != 0 {
             let gnd_refl = match rp.showcase_env {
                 1 => [0.20, 0.18, 0.16],

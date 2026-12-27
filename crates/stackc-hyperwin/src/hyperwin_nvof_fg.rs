@@ -1795,6 +1795,16 @@ mod win32_nvof {
         Some(rt.d_bgra0)
     }
 
+    pub fn get_bidir_resident_ptrs_1080p() -> Option<(u64, u64, u64, u32)> {
+        let guard = acquire_rt()?.lock().ok()?;
+        let rt = guard.as_ref()?;
+        if rt.d_bgra0 != 0 && rt.d_bgra1 != 0 && rt.d_flow_bwd_smooth != 0 {
+            Some((rt.d_bgra0, rt.d_bgra1, rt.d_flow_bwd_smooth, rt.flow_stride))
+        } else {
+            None
+        }
+    }
+
     pub fn active_perf_and_graph_caps() -> (u32, bool) {
         let Some(m) = acquire_rt() else { return (0, false); };
         let Ok(g) = m.lock() else { return (0, false); };
@@ -2088,6 +2098,14 @@ pub fn nvof_warp_bidir_v5_1080p(
 pub fn nvof_get_slot0_dev_bgra_1080p() -> Option<u64> {
     #[cfg(windows)]
     { win32_nvof::get_slot0_dev_bgra_1080p() }
+    #[cfg(not(windows))]
+    { None }
+}
+
+/// Returns resident `(d_prev_bgra, d_curr_bgra, d_flow_bwd, flow_stride)` after `nvof_advance_bidir_frame_1080p`.
+pub fn nvof_get_bidir_resident_ptrs_1080p() -> Option<(u64, u64, u64, u32)> {
+    #[cfg(windows)]
+    { win32_nvof::get_bidir_resident_ptrs_1080p() }
     #[cfg(not(windows))]
     { None }
 }
