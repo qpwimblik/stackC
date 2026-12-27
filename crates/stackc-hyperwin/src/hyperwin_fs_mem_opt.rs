@@ -504,8 +504,11 @@ pub fn build_ntfs_pagefile_device_uac_script(fixed_pagefile_mb: u64) -> String {
          fsutil 8dot3name set C: 1\n\
          fsutil behavior set disabledeletenotify 0\n\
          Enable-MMAgent -MemoryCompression -PageCombining -ErrorAction SilentlyContinue\n\
+         Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management' -Name DisablePagingExecutive -Type DWord -Value 1 -Force\n\
          Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management' -Name PagingFiles -Type MultiString -Value @('C:\\pagefile.sys {0} {0}') -Force\n\
          powercfg /setacvalueindex SCHEME_CURRENT 2a737441-1930-4402-8d77-b2bebba308a3 48e6b7a6-50f5-4782-a5d4-53bb8f07e226 0 2>$null\n\
+         powercfg /setacvalueindex SCHEME_CURRENT 501a4d13-42af-4429-9fd1-a8218c268e20 ee12f906-d277-404b-b6da-e5fa1a576df5 0 2>$null\n\
+         powercfg /setacvalueindex SCHEME_CURRENT 0012ee47-9041-4b5d-9b77-535fba8b1442 0b2d69d7-a2a1-449c-9680-f91c70521c60 0 2>$null\n\
          powercfg /setactive SCHEME_CURRENT 2>$null\n\
          Optimize-Volume -DriveLetter C -ReTrim -ErrorAction SilentlyContinue\n",
         pf

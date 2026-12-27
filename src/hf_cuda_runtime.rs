@@ -101,6 +101,11 @@ mod cuda_ffi {
         unsafe extern "system" fn(u64, *const c_void, usize, usize) -> i32;
     pub type CuMemHostAllocFn = unsafe extern "system" fn(*mut *mut c_void, usize, u32) -> i32;
     pub type CuMemFreeHostFn = unsafe extern "system" fn(*mut c_void) -> i32;
+    pub type CuDeviceGetAttributeFn = unsafe extern "system" fn(*mut i32, u32, i32) -> i32;
+    pub type CuLinkCreateV2Fn = unsafe extern "system" fn(u32, *mut u32, *mut *mut c_void, *mut usize) -> i32;
+    pub type CuLinkAddDataV2Fn = unsafe extern "system" fn(usize, u32, *const c_void, usize, *const u8, u32, *mut u32, *mut *mut c_void) -> i32;
+    pub type CuLinkCompleteFn = unsafe extern "system" fn(usize, *mut *mut c_void, *mut usize) -> i32;
+    pub type CuLinkDestroyFn = unsafe extern "system" fn(usize) -> i32;
 
     #[inline]
     pub unsafe fn load_sym<T: Copy>(lib: isize, name: &[u8]) -> Result<T, String> {
@@ -188,6 +193,16 @@ pub struct CudaMiniRuntime {
     cu_host_alloc: Option<cuda_ffi::CuMemHostAllocFn>,
     #[cfg(windows)]
     cu_host_free: Option<cuda_ffi::CuMemFreeHostFn>,
+    #[cfg(windows)]
+    sm_arch: u32,
+    #[cfg(windows)]
+    cu_link_create: Option<cuda_ffi::CuLinkCreateV2Fn>,
+    #[cfg(windows)]
+    cu_link_add: Option<cuda_ffi::CuLinkAddDataV2Fn>,
+    #[cfg(windows)]
+    cu_link_complete: Option<cuda_ffi::CuLinkCompleteFn>,
+    #[cfg(windows)]
+    cu_link_destroy: Option<cuda_ffi::CuLinkDestroyFn>,
 }
 
 impl CudaMiniRuntime {
@@ -312,6 +327,31 @@ impl CudaMiniRuntime {
                         b"cuMemFreeHost\0",
                     )
                     .ok();
+                    let cu_dev_attr = cuda_ffi::load_sym::<cuda_ffi::CuDeviceGetAttributeFn>(
+                        lib,
+                        b"cuDeviceGetAttribute\0",
+                    )
+                    .ok();
+                    let cu_link_create = cuda_ffi::load_sym::<cuda_ffi::CuLinkCreateV2Fn>(
+                        lib,
+                        b"cuLinkCreate_v2\0",
+                    )
+                    .ok();
+                    let cu_link_add = cuda_ffi::load_sym::<cuda_ffi::CuLinkAddDataV2Fn>(
+                        lib,
+                        b"cuLinkAddData_v2\0",
+                    )
+                    .ok();
+                    let cu_link_complete = cuda_ffi::load_sym::<cuda_ffi::CuLinkCompleteFn>(
+                        lib,
+                        b"cuLinkComplete\0",
+                    )
+                    .ok();
+                    let cu_link_destroy = cuda_ffi::load_sym::<cuda_ffi::CuLinkDestroyFn>(
+                        lib,
+                        b"cuLinkDestroy\0",
+                    )
+                    .ok();
 
                     if cu_init(0) != 0 {
                         return Err("cuInit_failed".to_string());
@@ -320,6 +360,16 @@ impl CudaMiniRuntime {
                     if cu_dev_get(&mut dev, 0) != 0 {
                         return Err("cuDeviceGet_failed".to_string());
                     }
+                    let sm_arch = if let Some(f) = cu_dev_attr {
+                        let (mut maj, mut min) = (0i32, 0i32);
+                        if f(&mut maj, 75, dev) == 0 && f(&mut min, 76, dev) == 0 && maj > 0 {
+                            (maj * 10 + min) as u32
+                        } else {
+                            80
+                        }
+                    } else {
+                        80
+                    };
                     let mut ctx = 0usize;
                     if cu_ctx_retain(&mut ctx, dev) != 0 || ctx == 0 {
                         return Err("cuDevicePrimaryCtxRetain_failed".to_string());
@@ -364,6 +414,11 @@ impl CudaMiniRuntime {
                         cu_htod_async,
                         cu_host_alloc,
                         cu_host_free,
+                        sm_arch,
+                        cu_link_create,
+                        cu_link_add,
+                        cu_link_complete,
+                        cu_link_destroy,
                     })
                 })()
             }
@@ -397,6 +452,64 @@ impl CudaMiniRuntime {
             unsafe {
                 if (self.cu_ctx_set)(self.ctx) != 0 {
                     return Err("cuCtxSetCurrent_failed".to_string());
+                }
+                let cache_path = cubin_cache_path(self.sm_arch, fnv1a64_ptx_bytes(ptx_nul));
+                if let Some(ref cp) = cache_path {
+                    if let Ok(cubin) = std::fs::read(cp) {
+                        if !cubin.is_empty() {
+                            let mut module = 0usize;
+                            let rc = (self.cu_mod_load)(&mut module, cubin.as_ptr(), 0, std::ptr::null_mut(), std::ptr::null_mut());
+                            if rc == 0 && module != 0 {
+                                return Ok(module);
+                            }
+                            let _ = std::fs::remove_file(cp);
+                        }
+                    }
+                }
+                if let (Some(lc), Some(la), Some(lcmp), Some(ld)) = (
+                    self.cu_link_create,
+                    self.cu_link_add,
+                    self.cu_link_complete,
+                    self.cu_link_destroy,
+                ) {
+                    let mut link = 0usize;
+                    if lc(0, std::ptr::null_mut(), std::ptr::null_mut(), &mut link) == 0 && link != 0 {
+                        let add_rc = la(
+                            link,
+                            1,
+                            ptx_nul.as_ptr().cast(),
+                            ptx_nul.len(),
+                            c"kernel.ptx".as_ptr().cast(),
+                            0,
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                        );
+                        let (mut cubin_ptr, mut cubin_sz) = (std::ptr::null_mut::<c_void>(), 0usize);
+                        let ok = add_rc == 0 && lcmp(link, &mut cubin_ptr, &mut cubin_sz) == 0 && !cubin_ptr.is_null() && cubin_sz > 0;
+                        let cubin_owned = if ok {
+                            // SAFETY: `cuLinkComplete` returned non-null `cubin_ptr` of `cubin_sz` bytes valid until `cuLinkDestroy`.
+                            Some(std::slice::from_raw_parts(cubin_ptr as *const u8, cubin_sz).to_vec())
+                        } else {
+                            None
+                        };
+                        let _ = ld(link);
+                        if let Some(cubin) = cubin_owned {
+                            if let Some(ref cp) = cache_path {
+                                if let Some(parent) = cp.parent() {
+                                    let _ = std::fs::create_dir_all(parent);
+                                }
+                                let tmp = cp.with_extension(format!("{}.tmp", std::process::id()));
+                                if std::fs::write(&tmp, &cubin).is_ok() {
+                                    let _ = std::fs::rename(&tmp, cp);
+                                }
+                            }
+                            let mut module = 0usize;
+                            let rc = (self.cu_mod_load)(&mut module, cubin.as_ptr(), 0, std::ptr::null_mut(), std::ptr::null_mut());
+                            if rc == 0 && module != 0 {
+                                return Ok(module);
+                            }
+                        }
+                    }
                 }
                 let mut err_log = vec![0u8; 4096];
                 let mut opts: [u32; 2] = [5, 6];
@@ -1699,4 +1812,71 @@ mod tests {
             assert!(res.is_ok(), "parallel CUDA worker error: {:?}", res);
         }
     }
+
+    #[test]
+    fn test_cuda_cubin_disk_cache_roundtrip_speedup() {
+        let rt = match CudaMiniRuntime::new() {
+            Ok(r) => r,
+            Err(_) => return,
+        };
+        let ptx = b".version 7.8\n.target sm_80\n.address_size 64\n.visible .entry hf_cubin_noop_test(.param .u64 p) { ret; }\n\0";
+        let hash = fnv1a64_ptx_bytes(ptx);
+        #[cfg(windows)]
+        let cache = cubin_cache_path(rt.sm_arch, hash);
+        #[cfg(windows)]
+        if let Some(ref p) = cache {
+            let _ = std::fs::remove_file(p);
+        }
+        let t0 = Instant::now();
+        let m1 = rt.load_ptx_module(ptx).expect("cold load_ptx_module failed");
+        let cold_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert!(rt.get_fn(m1, b"hf_cubin_noop_test\0").is_ok());
+        rt.unload_module(m1);
+
+        let t1 = Instant::now();
+        let m2 = rt.load_ptx_module(ptx).expect("warm cubin load_ptx_module failed");
+        let warm_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        assert!(rt.get_fn(m2, b"hf_cubin_noop_test\0").is_ok());
+        rt.unload_module(m2);
+        #[cfg(windows)]
+        {
+            if let Some(ref p) = cache {
+                assert!(p.exists(), "expected cubin cache file at {}", p.display());
+            }
+            println!("CUBIN_CACHE|sm={}|cold_ms={:.3}|warm_ms={:.3}", rt.sm_arch, cold_ms, warm_ms);
+        }
+        #[cfg(not(windows))]
+        let _ = (cold_ms, warm_ms, hash);
+    }
+}
+
+#[cfg(windows)]
+fn fnv1a64_ptx_bytes(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x1000_0000_01b3);
+    }
+    h
+}
+
+#[cfg(windows)]
+fn cubin_cache_path(sm_arch: u32, hash: u64) -> Option<std::path::PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA")?;
+    Some(
+        std::path::PathBuf::from(base)
+            .join("HyperWinGovernor")
+            .join("cubin_cache")
+            .join(format!("sm{}_{:016x}.cubin", sm_arch, hash)),
+    )
+}
+
+#[cfg(not(windows))]
+fn fnv1a64_ptx_bytes(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x1000_0000_01b3);
+    }
+    h
 }

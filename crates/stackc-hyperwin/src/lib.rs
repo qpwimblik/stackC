@@ -71,6 +71,7 @@ pub mod hyperwin_render_stats;
 pub mod hyperwin_rt_aaa;
 pub mod hyperwin_rtx_vsr;
 pub mod hyperwin_security;
+pub mod hyperwin_shader_load_opt;
 pub mod hyperwin_sniffnet_watch;
 pub mod hyperwin_social_master;
 pub mod hyperwin_stream4k60;

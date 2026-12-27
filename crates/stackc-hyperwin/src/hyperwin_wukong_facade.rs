@@ -16,7 +16,8 @@ use crate::hyperwin_rec_60hz::{
     run_wukong_rec_60hz_benchmark, WukongRec60HzConfig,
 };
 use crate::hyperwin_tsr_session::{
-    boost_and_pin_wukong_auto, format_wukong_tsr_session_cli, prepare_wukong_tsr_session,
+    boost_and_pin_wukong_phase_aware, format_wukong_tsr_session_cli, handle_shader_load_cli_flags,
+    prepare_wukong_tsr_session,
 };
 use crate::hyperwin_tsr_ultra::{
     apply_wukong_tsr_optimal_profile, format_tsr_ultra_cli_report,
@@ -26,6 +27,9 @@ use stackc_lm::deep_sfb_jspace::{format_sfb_jspace_cli_report, run_sfb_jspace_au
 
 pub fn handle_wukong_and_av_cli_flags(args: &[String]) -> Option<ExitCode> {
     if let Some(rc) = handle_av_sync_cli_flags(args) {
+        return Some(rc);
+    }
+    if let Some(rc) = handle_shader_load_cli_flags(args) {
         return Some(rc);
     }
     if args.iter().any(|a| a == "--audit-ms-recorder") {
@@ -149,16 +153,20 @@ pub fn handle_wukong_and_av_cli_flags(args: &[String]) -> Option<ExitCode> {
                     .checked_sub(std::time::Duration::from_secs(10))
                     .unwrap_or_else(std::time::Instant::now);
                 let mut pinned_pid: Option<u32> = None;
+                let mut prev_io_bytes: Option<u64> = None;
+                let mut last_phase: Option<crate::hyperwin_tsr_session::LoadPhase> = None;
                 while h.is_running() {
                     if let Some(lim) = dur_s {
                         if t0.elapsed().as_secs() >= lim { break; }
                     }
-                    if last_pin_check.elapsed() >= std::time::Duration::from_secs(5) {
-                        let (wpid, thr, prio) = boost_and_pin_wukong_auto();
-                        if wpid != pinned_pid {
+                    let dt = last_pin_check.elapsed().as_secs_f32();
+                    if dt >= 5.0 {
+                        let (wpid, phase, thr, aff_ok) = boost_and_pin_wukong_phase_aware(&mut prev_io_bytes, dt);
+                        if wpid != pinned_pid || last_phase != Some(phase) {
                             pinned_pid = wpid;
+                            last_phase = Some(phase);
                             if let Some(p) = wpid {
-                                println!("WUKONG_TSR_FG_PINNED|pid={}|threads={}|prio_above_normal={}", p, thr, prio);
+                                println!("WUKONG_TSR_FG_PHASE|pid={}|phase={}|pinned_pcores={}|aff_ok={}", p, phase.label(), thr, aff_ok);
                             }
                         }
                         last_pin_check = std::time::Instant::now();

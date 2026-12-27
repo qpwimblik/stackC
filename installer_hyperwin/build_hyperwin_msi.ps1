@@ -123,7 +123,7 @@ $props = [ordered]@{
     'ProductCode'            = ('{' + [guid]::NewGuid().ToString().ToUpper() + '}')
     'UpgradeCode'            = '{9C42E801-7D3A-4B18-9F11-8811223344FF}'
     'ProductName'            = 'HyperWin Governor'
-    'ProductVersion'         = '4.8.5'
+    'ProductVersion'         = '4.8.6'
     'Manufacturer'           = 'HyperWin Governor / stackC Project'
     'ProductLanguage'        = '1033'
     'REINSTALLMODE'          = 'amus'
@@ -224,7 +224,7 @@ foreach ($s in $shortcuts) {
     Exec-Sql $db ('INSERT INTO `Shortcut` (`Shortcut`, `Directory_`, `Name`, `Component_`, `Target`, `Arguments`, `Description`, `Hotkey`, `Icon_`, `IconIndex`, `ShowCmd`, `WkDir`) VALUES ({0}, {1}, {2}, {3}, {4}, {5}, {6}, NULL, {7}, {8}, 1, {9})' -f (SqlStr $s[0]), (SqlStr $s[1]), (SqlStr $s[2]), (SqlStr $s[3]), (SqlStr $s[4]), (SqlStr $s[5]), (SqlStr $s[6]), (SqlStr $s[7]), $s[8], (SqlStr $s[9]))
 }
 
-Exec-Sql $db 'INSERT INTO `Upgrade` (`UpgradeCode`, `VersionMin`, `VersionMax`, `Language`, `Attributes`, `Remove`, `ActionProperty`) VALUES (''{9C42E801-7D3A-4B18-9F11-8811223344FF}'', ''0.0.0'', ''4.8.5'', NULL, 768, NULL, ''OLD_VERSION_FOUND'')'
+Exec-Sql $db 'INSERT INTO `Upgrade` (`UpgradeCode`, `VersionMin`, `VersionMax`, `Language`, `Attributes`, `Remove`, `ActionProperty`) VALUES (''{9C42E801-7D3A-4B18-9F11-8811223344FF}'', ''0.0.0'', ''4.8.6'', NULL, 768, NULL, ''OLD_VERSION_FOUND'')'
 Exec-Sql $db 'INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES (''StopHyperWinDaemon'', 82, ''FileHwExe'', ''--stop-daemon'')'
 Exec-Sql $db 'INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES (''LaunchHyperWinNow'', 210, ''FileHwExe'', ''--from-installer'')'
 Exec-Sql $db 'INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES (''LaunchRwkvSetupNow'', 210, ''FileHwRwkvChat'', ''--from-installer'')'

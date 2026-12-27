@@ -14,6 +14,11 @@ use crate::hyperwin_aaa_opt::{audit_and_pin_aaa_game_threads, audit_and_prewarm_
 use crate::hyperwin_aaa_render::{apply_nvapi_shader_cache_unlimited, solve_hybrid_core_coloring};
 use crate::hyperwin_core::{yield_background_ai_vram, ABOVE_NORMAL_PRIORITY_CLASS};
 use crate::hyperwin_fs_mem_opt::audit_ntfs_and_memory;
+use crate::hyperwin_render_stats::probe_deep_gpu_telemetry;
+pub use crate::hyperwin_shader_load_opt::{
+    apply_loading_phase_cpu_policy, detect_loading_vs_gameplay_phase,
+    handle_shader_load_cli_flags, sample_process_io_read_bytes, LoadPhase,
+};
 use crate::hyperwin_tsr_ultra::guard_wukong_tsr_config_if_drifted;
 use crate::hyperwin_universal_opt::trim_idle_background_working_sets;
 
@@ -162,6 +167,36 @@ pub fn boost_and_pin_wukong_if_running(p_core_mask: u64) -> (Option<u32>, usize,
 pub fn boost_and_pin_wukong_auto() -> (Option<u32>, usize, bool) {
     let cores = solve_hybrid_core_coloring();
     boost_and_pin_wukong_if_running(cores.p_core_mask)
+}
+
+/// 2-phase loading-aware governor: unlocks all logical cores (`p|e`, EcoQoS OFF) during
+/// loading/shader bursts and restores `ChromaSAT` P-core isolation during active gameplay.
+pub fn boost_and_pin_wukong_phase_aware(
+    prev_io_bytes: &mut Option<u64>,
+    dt_secs: f32,
+) -> (Option<u32>, LoadPhase, usize, bool) {
+    let Some(pid) = find_wukong_pid() else {
+        *prev_io_bytes = None;
+        return (None, LoadPhase::Transition, 0, false);
+    };
+    let cur_io = sample_process_io_read_bytes(pid);
+    let io_mb_s = match (cur_io, *prev_io_bytes) {
+        (Some(now), Some(prev)) if dt_secs > 0.05 => {
+            now.saturating_sub(prev) as f32 / (1024.0 * 1024.0) / dt_secs
+        }
+        _ => 0.0,
+    };
+    *prev_io_bytes = cur_io;
+    let cores = solve_hybrid_core_coloring();
+    let gpu_util = probe_deep_gpu_telemetry().gpu_util_pct;
+    let decision = detect_loading_vs_gameplay_phase(gpu_util, io_mb_s, cores.p_core_mask, cores.e_core_mask);
+    let (aff_ok, _qos_ok) = apply_loading_phase_cpu_policy(pid, &decision);
+    let pinned = if decision.phase == LoadPhase::ActiveGameplay {
+        audit_and_pin_aaa_game_threads(Some(pid), cores.p_core_mask as usize, false).pinned_top_pcores
+    } else {
+        0
+    };
+    (Some(pid), decision.phase, pinned, aff_ok)
 }
 
 /// Sequentially reads `%LOCALAPPDATA%\b1\Saved\*.ushaderprecache` (up to 768 MB) in 4 MB chunks

@@ -495,16 +495,26 @@ pub fn build_wukong_tsr_engine_ini_settings(plan: &WukongTsrOperatingPlan) -> Ve
         ("gc.IncrementalBeginDestroyEnabled", "1".to_string()),
         ("fx.Niagara.QualityLevel", "2".to_string()),
         // TSR-Ultra 4.0 CPU/RHI parallelism, async-compute Lumen, VSM static-cache & velocity
-        ("r.RHIThread.Enable", "1".to_string()),
+        // Note: `r.RHIThread.Enable` is a UE5.0 IConsoleCommand (not a CVar) and crashes startup
+        // if placed in `[SystemSettings]`; RHIThread is already enabled by default in Shipping builds.
         ("r.RHICmdBypass", "0".to_string()),
         ("r.ParallelBasePass", "1".to_string()),
         ("r.ParallelShadows", "1".to_string()),
         ("r.ParallelTranslucency", "1".to_string()),
         ("r.ParallelVelocity", "1".to_string()),
         ("r.D3D12.EnablePSOCache", "1".to_string()),
+        ("D3D12.PSO.DiskCache", "1".to_string()),
         ("r.ShaderPipelineCache.Enabled", "1".to_string()),
+        ("r.ShaderPipelineCache.StartupMode", "3".to_string()),
         ("r.ShaderPipelineCache.BatchTime", "3.0".to_string()),
-        ("r.ShaderPipelineCache.PrecompileBatchTime", "5.0".to_string()),
+        ("r.ShaderPipelineCache.BackgroundBatchTime", "2.0".to_string()),
+        ("r.ShaderPipelineCache.PrecompileBatchTime", "33.0".to_string()),
+        ("r.ShaderPipelineCache.SaveUserCache", "1".to_string()),
+        ("r.ShaderPipelineCache.AutoSaveTime", "30".to_string()),
+        ("s.AsyncLoadingTimeLimit", "10.0".to_string()),
+        ("s.PriorityAsyncLoadingExtraTime", "20.0".to_string()),
+        ("s.LevelStreamingActorsUpdateTimeLimit", "10.0".to_string()),
+        ("s.UnregisterComponentsTimeLimit", "2.0".to_string()),
         ("r.EarlyZPass", "2".to_string()),
         ("r.EarlyZPassOnlyMaterialMasking", "1".to_string()),
         ("r.HZBOcclusion", "1".to_string()),
@@ -1014,8 +1024,16 @@ pub fn format_tsr_ultra_cli_report(r: &TsrUltra4StageReport) -> String {
 // 4. Stage 4 — Safe Wukong INI Patcher & Isolated Profile Applier
 // ============================================================================
 
+/// UE5.0 Console Commands (`IConsoleCommand`) or hazardous keys that cause fatal
+/// startup crashes or broken RT if present in `[SystemSettings]`.
+const FORBIDDEN_UE5_SYSTEM_SETTINGS_KEYS: &[&str] = &[
+    "r.RHIThread.Enable",
+    "r.Lumen.HardwareRayTracing",
+];
+
 /// Patches Wukong `Engine.ini` preserving `[Core.System]` and plugin sections verbatim,
-/// removing conflicting DLSS-FG lines, and upserting Stage 1 TSR + Stage 2 NRD/RT CVars.
+/// removing conflicting DLSS-FG lines and forbidden UE5.0 console commands, and upserting
+/// Stage 1 TSR + Stage 2 NRD/RT CVars.
 pub fn patch_wukong_engine_ini_tsr(src: &str, plan: &WukongTsrOperatingPlan) -> String {
     let settings = build_wukong_tsr_engine_ini_settings(plan);
     let mut out_lines: Vec<String> = Vec::new();
@@ -1048,8 +1066,13 @@ pub fn patch_wukong_engine_ini_tsr(src: &str, plan: &WukongTsrOperatingPlan) -> 
         if in_sys {
             if let Some((k, _)) = trimmed.split_once('=') {
                 let key = k.trim();
-                // Drop conflicting DLSS-only overrides when in TSR-Ultra mode.
-                if key.starts_with("r.NGX.DLSS.") || key == "r.Streamline.DLSSG.Enable" {
+                // Drop conflicting DLSS-only overrides and forbidden UE5.0 console commands when in TSR-Ultra mode.
+                if key.starts_with("r.NGX.DLSS.")
+                    || key == "r.Streamline.DLSSG.Enable"
+                    || FORBIDDEN_UE5_SYSTEM_SETTINGS_KEYS
+                        .iter()
+                        .any(|bad| bad.eq_ignore_ascii_case(key))
+                {
                     continue;
                 }
                 if let Some((idx, (_, nv))) = settings.iter().enumerate().find(|(_, (sk, _))| sk.eq_ignore_ascii_case(key)) {
@@ -1266,10 +1289,20 @@ pub fn audit_wukong_tsr_config_drift_str(eng: &str, gus: &str) -> WukongTsrDrift
         "r.SkinCache.CompileShaders=1",
         "r.GTSyncType=1",
         "r.TSR.ShadingRejection.Flickering.AdjustToFrameRate=1",
+        "r.ShaderPipelineCache.PrecompileBatchTime=33.0",
+        "s.AsyncLoadingTimeLimit=10.0",
     ] {
         if !eng.contains(needle) {
             reasons.push(format!("eng_missing:{needle}"));
         }
+    }
+    if eng.lines().any(|line| {
+        line.trim()
+            .split_once('=')
+            .map(|(k, _)| k.trim().eq_ignore_ascii_case("r.RHIThread.Enable"))
+            .unwrap_or(false)
+    }) {
+        reasons.push("eng_forbidden:r.RHIThread.Enable".to_string());
     }
     if eng.contains("r.Lumen.HardwareRayTracing=1") {
         reasons.push("eng_forbidden:r.Lumen.HardwareRayTracing=1".to_string());
@@ -1548,7 +1581,7 @@ mod tests {
         assert_eq!(p_16g.rt_refl_screen_pct, 100);
 
         // Round-trip Engine.ini & GameUserSettings.ini patcher checks.
-        let eng_sample = "[Core.System]\r\nPaths=%GAMEDIR%Content\r\n\r\n[SystemSettings]\r\nr.NGX.DLSS.DenoiserMode=1\r\nr.Streamline.DLSSG.Enable=1\r\nr.MipMapLODBias=-0.750\r\n";
+        let eng_sample = "[Core.System]\r\nPaths=%GAMEDIR%Content\r\n\r\n[SystemSettings]\r\nr.NGX.DLSS.DenoiserMode=1\r\nr.Streamline.DLSSG.Enable=1\r\nr.RHIThread.Enable=1\r\nr.MipMapLODBias=-0.750\r\n";
         let eng_out = patch_wukong_engine_ini_tsr(eng_sample, &p_8g);
         assert!(eng_out.contains("r.TSR.AsyncCompute=3"));
         assert!(eng_out.contains("r.TSR.History.SampleCount=16"));
@@ -1568,7 +1601,7 @@ mod tests {
         assert!(eng_out.contains("s.AsyncLoadingThreadEnabled=1"));
         assert!(eng_out.contains("gc.MultithreadedDestructionEnabled=1"));
         assert!(eng_out.contains("gc.IncrementalBeginDestroyEnabled=1"));
-        assert!(eng_out.contains("r.RHIThread.Enable=1"));
+        assert!(!eng_out.contains("r.RHIThread.Enable"));
         assert!(eng_out.contains("r.ParallelBasePass=1"));
         assert!(eng_out.contains("r.Shadow.Virtual.Cache.StaticSeparate=1"));
         assert!(eng_out.contains("r.Lumen.DiffuseIndirect.AsyncCompute=1"));
@@ -1589,6 +1622,16 @@ mod tests {
         assert!(eng_out.contains("a.URO.Enable=1"));
         assert!(eng_out.contains("r.GTSyncType=1"));
         assert!(eng_out.contains("r.TSR.ShadingRejection.Flickering.AdjustToFrameRate=1"));
+        assert!(eng_out.contains("r.ShaderPipelineCache.StartupMode=3"));
+        assert!(eng_out.contains("r.ShaderPipelineCache.PrecompileBatchTime=33.0"));
+        assert!(eng_out.contains("r.ShaderPipelineCache.BackgroundBatchTime=2.0"));
+        assert!(eng_out.contains("r.ShaderPipelineCache.SaveUserCache=1"));
+        assert!(eng_out.contains("r.ShaderPipelineCache.AutoSaveTime=30"));
+        assert!(eng_out.contains("D3D12.PSO.DiskCache=1"));
+        assert!(eng_out.contains("s.AsyncLoadingTimeLimit=10.0"));
+        assert!(eng_out.contains("s.PriorityAsyncLoadingExtraTime=20.0"));
+        assert!(eng_out.contains("s.LevelStreamingActorsUpdateTimeLimit=10.0"));
+        assert!(eng_out.contains("s.UnregisterComponentsTimeLimit=2.0"));
         assert!(!eng_out.contains("r.NGX.DLSS."));
         assert!(!eng_out.contains("r.Streamline.DLSSG.Enable"));
         assert!(!eng_out.contains("r.Lumen.HardwareRayTracing=1"));
@@ -1627,5 +1670,16 @@ mod tests {
         assert!(missing_rdg.drifted && missing_rdg.reasons.iter().any(|r| r.contains("TransientAllocator")));
         let good = audit_wukong_tsr_config_drift_str(&eng_out, &gus_out);
         assert!(!good.drifted, "expected clean audit, got {:?}", good.reasons);
+        let eng_with_rhi_cmd = format!("{eng_out}r.RHIThread.Enable=1\r\n");
+        let rhi_bad = audit_wukong_tsr_config_drift_str(&eng_with_rhi_cmd, &gus_out);
+        assert!(
+            rhi_bad.drifted
+                && rhi_bad
+                    .reasons
+                    .iter()
+                    .any(|r| r == "eng_forbidden:r.RHIThread.Enable"),
+            "expected forbidden r.RHIThread.Enable drift, got {:?}",
+            rhi_bad.reasons
+        );
     }
 }

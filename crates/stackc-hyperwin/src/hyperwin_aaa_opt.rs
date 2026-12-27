@@ -9,8 +9,7 @@
 //! 6. Unified `RaytracingAaaBenchReport` + `PhysicsAaaBenchReport` Live Dashboard
 
 use std::ffi::c_void;
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -654,53 +653,24 @@ pub struct PsoCacheAudit {
 }
 
 pub fn audit_and_prewarm_pso_caches(do_prewarm: bool) -> PsoCacheAudit {
-    let mut dirs: Vec<PathBuf> = Vec::new();
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        let base = PathBuf::from(local);
-        dirs.push(base.join("NVIDIA").join("DXCache"));
-        dirs.push(base.join("NVIDIA").join("GLCache"));
-        dirs.push(base.join("D3DSCache"));
-    }
-    let t0 = Instant::now();
-    let mut files = 0usize;
-    let mut tot_bytes = 0u64;
-    let mut warmed_bytes = 0u64;
-    const MAX_PREWARM_BYTES: u64 = 32 * 1024 * 1024;
-    let mut scratch = vec![0u8; 65536];
-
-    for dir in dirs {
-        if let Ok(rd) = fs::read_dir(&dir) {
-            for ent in rd.flatten() {
-                if let Ok(md) = ent.metadata() {
-                    if md.is_file() {
-                        files += 1;
-                        tot_bytes = tot_bytes.saturating_add(md.len());
-                        if do_prewarm && warmed_bytes < MAX_PREWARM_BYTES {
-                            if let Ok(mut f) = File::open(ent.path()) {
-                                let mut read_so_far = 0u64;
-                                while read_so_far < 512 * 1024 && warmed_bytes < MAX_PREWARM_BYTES {
-                                    match f.read(&mut scratch) {
-                                        Ok(0) | Err(_) => break,
-                                        Ok(n) => {
-                                            read_so_far += n as u64;
-                                            warmed_bytes += n as u64;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+    if do_prewarm {
+        let rep = crate::hyperwin_shader_load_opt::prewarm_all_shader_caches_parallel(None, 6);
+        PsoCacheAudit {
+            files_scanned: rep.inventory_files,
+            total_mb: rep.inventory_mb,
+            prewarmed_mb: rep.warmed_mb,
+            prewarm_ms: rep.elapsed_ms as f32,
+            status: rep.status,
         }
-    }
-    let ms = t0.elapsed().as_secs_f32() * 1000.0;
-    PsoCacheAudit {
-        files_scanned: files,
-        total_mb: (tot_bytes as f32) / (1024.0 * 1024.0),
-        prewarmed_mb: (warmed_bytes as f32) / (1024.0 * 1024.0),
-        prewarm_ms: ms,
-        status: if do_prewarm { "STANDBY_WARM_OK" } else { "AUDITED" }.to_string(),
+    } else {
+        let inv = crate::hyperwin_shader_load_opt::inventory_all_shader_caches();
+        PsoCacheAudit {
+            files_scanned: inv.total_files,
+            total_mb: inv.total_mb,
+            prewarmed_mb: 0.0,
+            prewarm_ms: 0.0,
+            status: "AUDITED".to_string(),
+        }
     }
 }
 
