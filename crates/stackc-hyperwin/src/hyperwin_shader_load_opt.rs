@@ -1093,11 +1093,11 @@ mod tests {
 
     #[test]
     fn test_system_loading_uac_scripts_reversible() {
-        let apply = build_ntfs_pagefile_device_uac_script(8192);
+        let apply = build_ntfs_pagefile_device_uac_script(16384);
         assert!(apply.contains("disablelastaccess 1"));
         assert!(apply.contains("memoryusage 2"));
         assert!(apply.contains("DisablePagingExecutive"));
-        assert!(apply.contains("C:\\pagefile.sys 8192 8192"));
+        assert!(apply.contains("C:\\pagefile.sys 16384 24576"));
 
         let restore = build_system_loading_restore_script();
         assert!(restore.contains("disablelastaccess 2"));

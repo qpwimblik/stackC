@@ -504,14 +504,9 @@ pub fn build_wukong_tsr_engine_ini_settings(plan: &WukongTsrOperatingPlan) -> Ve
         ("r.ParallelTranslucency", "1".to_string()),
         ("r.ParallelVelocity", "1".to_string()),
         ("r.D3D12.EnablePSOCache", "1".to_string()),
-        ("D3D12.PSO.DiskCache", "1".to_string()),
         ("r.ShaderPipelineCache.Enabled", "1".to_string()),
-        ("r.ShaderPipelineCache.StartupMode", "3".to_string()),
         ("r.ShaderPipelineCache.BatchTime", "3.0".to_string()),
-        ("r.ShaderPipelineCache.BackgroundBatchTime", "2.0".to_string()),
-        ("r.ShaderPipelineCache.PrecompileBatchTime", "33.0".to_string()),
-        ("r.ShaderPipelineCache.SaveUserCache", "1".to_string()),
-        ("r.ShaderPipelineCache.AutoSaveTime", "30".to_string()),
+        ("r.ShaderPipelineCache.PrecompileBatchTime", "5.0".to_string()),
         ("s.AsyncLoadingTimeLimit", "10.0".to_string()),
         ("s.PriorityAsyncLoadingExtraTime", "20.0".to_string()),
         ("s.LevelStreamingActorsUpdateTimeLimit", "10.0".to_string()),
@@ -1035,6 +1030,11 @@ const FORBIDDEN_UE5_SYSTEM_SETTINGS_KEYS: &[&str] = &[
     "r.RayTracing.UseTextureLod",
     "r.VT.AnisotropicFiltering",
     "r.HairStrands.SkyLighting.IntegrationType",
+    "r.ShaderPipelineCache.StartupMode",
+    "r.ShaderPipelineCache.BackgroundBatchTime",
+    "r.ShaderPipelineCache.SaveUserCache",
+    "r.ShaderPipelineCache.AutoSaveTime",
+    "D3D12.PSO.DiskCache",
 ];
 
 /// Patches Wukong `Engine.ini` preserving `[Core.System]` and plugin sections verbatim,
@@ -1290,7 +1290,7 @@ pub fn audit_wukong_tsr_config_drift_str(eng: &str, gus: &str) -> WukongTsrDrift
         "r.Shadow.Virtual.NonNanite.IncludeInCoarsePages=0",
         "r.GTSyncType=1",
         "r.TSR.ShadingRejection.Flickering.AdjustToFrameRate=1",
-        "r.ShaderPipelineCache.PrecompileBatchTime=33.0",
+        "r.ShaderPipelineCache.PrecompileBatchTime=5.0",
         "s.AsyncLoadingTimeLimit=10.0",
     ] {
         if !eng.contains(needle) {
@@ -1617,12 +1617,7 @@ mod tests {
         assert!(eng_out.contains("a.URO.Enable=1"));
         assert!(eng_out.contains("r.GTSyncType=1"));
         assert!(eng_out.contains("r.TSR.ShadingRejection.Flickering.AdjustToFrameRate=1"));
-        assert!(eng_out.contains("r.ShaderPipelineCache.StartupMode=3"));
-        assert!(eng_out.contains("r.ShaderPipelineCache.PrecompileBatchTime=33.0"));
-        assert!(eng_out.contains("r.ShaderPipelineCache.BackgroundBatchTime=2.0"));
-        assert!(eng_out.contains("r.ShaderPipelineCache.SaveUserCache=1"));
-        assert!(eng_out.contains("r.ShaderPipelineCache.AutoSaveTime=30"));
-        assert!(eng_out.contains("D3D12.PSO.DiskCache=1"));
+        assert!(eng_out.contains("r.ShaderPipelineCache.PrecompileBatchTime=5.0"));
         assert!(eng_out.contains("s.AsyncLoadingTimeLimit=10.0"));
         assert!(eng_out.contains("s.PriorityAsyncLoadingExtraTime=20.0"));
         assert!(eng_out.contains("s.LevelStreamingActorsUpdateTimeLimit=10.0"));

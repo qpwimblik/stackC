@@ -258,9 +258,11 @@ pub fn compute_pagefile_and_slc_metrics(
     let rec_pf = if ram_total_mb >= 28_000 {
         8192
     } else if ram_total_mb >= 14_000 {
-        8192
+        // 16 GB RAM running UE5 AAA games needs >=32 GB total commit to prevent
+        // fatal OOM / DWM STATUS_COMMITMENT_LIMIT (0xc00001ad) crashes.
+        16384
     } else {
-        6144
+        12288
     };
     let reclaim_mb = pagefile_disk_mb.saturating_sub(rec_pf);
     let free_pct = if c_total_gb > 0.1 {
@@ -496,22 +498,23 @@ pub fn scan_safe_user_duplicates(root: &Path, max_files: usize) -> DuplicateScan
 
 /// Builds the reversible elevated PowerShell script for NTFS + Fixed 8GB Pagefile + Device Bus optimality.
 pub fn build_ntfs_pagefile_device_uac_script(fixed_pagefile_mb: u64) -> String {
-    let pf = fixed_pagefile_mb.clamp(4096, 16384);
+    let pf = fixed_pagefile_mb.clamp(8192, 24576);
+    let max_pf = pf.max(24576);
     format!(
-        "# HyperWin Governor 3.8 Reversible NTFS, Memory & All-Device Optimizer\n\
+        "# HyperWin Governor Reversible NTFS, Memory & All-Device Optimizer\n\
          fsutil behavior set disablelastaccess 1\n\
          fsutil behavior set memoryusage 2\n\
          fsutil 8dot3name set C: 1\n\
          fsutil behavior set disabledeletenotify 0\n\
          Enable-MMAgent -MemoryCompression -PageCombining -ErrorAction SilentlyContinue\n\
          Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management' -Name DisablePagingExecutive -Type DWord -Value 1 -Force\n\
-         Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management' -Name PagingFiles -Type MultiString -Value @('C:\\pagefile.sys {0} {0}') -Force\n\
+         Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management' -Name PagingFiles -Type MultiString -Value @('C:\\pagefile.sys {0} {1}') -Force\n\
          powercfg /setacvalueindex SCHEME_CURRENT 2a737441-1930-4402-8d77-b2bebba308a3 48e6b7a6-50f5-4782-a5d4-53bb8f07e226 0 2>$null\n\
          powercfg /setacvalueindex SCHEME_CURRENT 501a4d13-42af-4429-9fd1-a8218c268e20 ee12f906-d277-404b-b6da-e5fa1a576df5 0 2>$null\n\
          powercfg /setacvalueindex SCHEME_CURRENT 0012ee47-9041-4b5d-9b77-535fba8b1442 0b2d69d7-a2a1-449c-9680-f91c70521c60 0 2>$null\n\
          powercfg /setactive SCHEME_CURRENT 2>$null\n\
          Optimize-Volume -DriveLetter C -ReTrim -ErrorAction SilentlyContinue\n",
-        pf
+        pf, max_pf
     )
 }
 
@@ -551,11 +554,15 @@ mod tests {
 
     #[test]
     fn pagefile_and_slc_metrics_detect_bloat_and_projection() {
-        let (slc_risk, rec_pf, reclaim_mb, proj_pct) =
+        let (slc_risk, rec_pf_16g, reclaim_16g, _) =
             compute_pagefile_and_slc_metrics(62.7, 444.8, 16104, 16720);
         assert!(slc_risk);
-        assert_eq!(rec_pf, 8192);
-        assert_eq!(reclaim_mb, 8528);
+        assert_eq!(rec_pf_16g, 16384);
+        assert_eq!(reclaim_16g, 336);
+        let (_, rec_pf_32g, reclaim_32g, proj_pct) =
+            compute_pagefile_and_slc_metrics(62.7, 444.8, 32768, 16720);
+        assert_eq!(rec_pf_32g, 8192);
+        assert_eq!(reclaim_32g, 8528);
         assert!(proj_pct > 15.8 && proj_pct < 17.0, "proj={}", proj_pct);
     }
 
