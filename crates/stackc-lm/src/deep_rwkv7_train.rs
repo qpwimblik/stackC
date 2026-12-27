@@ -24,7 +24,7 @@ use crate::deep_aisat_encoder::{
 use crate::deep_alpha_evolve_tools::{
     probe_desktop_ai, query_desktop_ai_opt, sanitize_sc_batch_ops,
 };
-use stackc::deep_io::{now_secs, read_text_with_backup, splitmix64, write_durable_with_backup};
+use stackc::deep_io::{configure_hidden_command, now_secs, read_text_with_backup, splitmix64, write_durable_with_backup};
 pub use crate::deep_latent_think;
 use crate::deep_latent_think::{
     lm4_shared_latent_think, lt_load_or_init_bridge, lt_save_bridge, lt_train_bridge_and_ties,
@@ -341,10 +341,13 @@ pub fn rwkv_tr_verify_rust_with_rustc(code: &str) -> Result<(), String> {
         let _ = fs::remove_dir_all(&dir);
         return Err(format!("rustc_tmp_write: {}", e));
     }
-    let out = std::process::Command::new("rustc")
+    let mut cmd = std::process::Command::new("rustc");
+    configure_hidden_command(&mut cmd, true);
+    let out = cmd
         .args(["--edition", "2021", "--crate-type", "lib", "--emit=metadata", "-A", "dead_code", "-D", "unused_variables", "--out-dir"])
         .arg(&dir)
         .arg(&src_p)
+        .stdin(std::process::Stdio::null())
         .output();
     let _ = fs::remove_dir_all(&dir);
     match out {
@@ -1618,17 +1621,25 @@ pub fn rwkv_tr_verify_rust_behavior(prompt: &str, code: &str) -> Result<(), Stri
         let _ = fs::remove_dir_all(&dir);
         return Err(format!("bhv_write: {}", e));
     }
-    let build = std::process::Command::new("rustc")
+    let mut bcmd = std::process::Command::new("rustc");
+    configure_hidden_command(&mut bcmd, true);
+    let build = bcmd
         .args(["--edition", "2021", "-A", "dead_code", "-o"])
         .arg(&exe_p)
         .arg(&src_p)
+        .stdin(std::process::Stdio::null())
         .output();
     let res = match build {
-        Ok(o) if o.status.success() => match std::process::Command::new(&exe_p).output() {
-            Ok(ro) if ro.status.success() => Ok(()),
-            Ok(ro) => Err(format!("behavior_fail: {}", String::from_utf8_lossy(&ro.stderr).lines().next().unwrap_or("assert failed").trim())),
-            Err(e) => Err(format!("bhv_run: {}", e)),
-        },
+        Ok(o) if o.status.success() => {
+            let mut rcmd = std::process::Command::new(&exe_p);
+            configure_hidden_command(&mut rcmd, true);
+            rcmd.stdin(std::process::Stdio::null());
+            match rcmd.output() {
+                Ok(ro) if ro.status.success() => Ok(()),
+                Ok(ro) => Err(format!("behavior_fail: {}", String::from_utf8_lossy(&ro.stderr).lines().next().unwrap_or("assert failed").trim())),
+                Err(e) => Err(format!("bhv_run: {}", e)),
+            }
+        }
         Ok(_) => Err("behavior_compile_fail".to_string()),
         Err(_) => Ok(()),
     };

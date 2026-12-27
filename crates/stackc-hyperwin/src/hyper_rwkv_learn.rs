@@ -314,14 +314,16 @@ fn extract_opensearch_first_title(json: &str) -> Option<String> {
     None
 }
 
-use crate::hyper_rwkv_common::find_curl_exe;
+use crate::hyper_rwkv_common::{configure_hidden_command, find_curl_exe};
 
 fn curl_get_throttled(url: &str, cancel: &AtomicBool) -> Result<Option<Vec<u8>>, String> {
     if cancel.load(Ordering::Relaxed) {
         return Ok(None);
     }
     let curl = find_curl_exe();
-    let mut child = Command::new(&curl)
+    let mut cmd = Command::new(&curl);
+    configure_hidden_command(&mut cmd, true);
+    let mut child = cmd
         .args([
             "-L",
             "-f",
@@ -339,6 +341,7 @@ fn curl_get_throttled(url: &str, cancel: &AtomicBool) -> Result<Option<Vec<u8>>,
             "HyperRWKV-ContinuousLearn/1.0",
             url,
         ])
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()

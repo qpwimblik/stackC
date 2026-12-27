@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use stackc::hyperfocal::hf_asinh_fast_f32;
 use stackc::ptz_codecs::{ptz_crans_encode, ptz_lz2_encode, ptz_o1rans_encode};
 
-pub use stackc::deep_io::fnv1a_64 as fnv64;
+pub use stackc::deep_io::{configure_hidden_command, fnv1a_64 as fnv64};
 
 /// Quantizes a 64-D float vector clamped to `[-1, 1]` into symmetric `i8` Q8 coordinates.
 #[inline]

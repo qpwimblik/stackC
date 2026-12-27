@@ -104,7 +104,7 @@ pub fn init_isolated_rwkv_vault(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
-use crate::hyper_rwkv_common::find_curl_exe;
+use crate::hyper_rwkv_common::{configure_hidden_command, find_curl_exe};
 
 fn download_gguf_with_progress(
     url: &str,
@@ -117,10 +117,14 @@ fn download_gguf_with_progress(
     }
     let curl = find_curl_exe();
     on_progress(0.02, "Downloading RWKV-7 2.9B GGUF from HuggingFace...");
-    let mut child = Command::new(&curl)
+    let mut cmd = Command::new(&curl);
+    configure_hidden_command(&mut cmd, false);
+    let mut child = cmd
         .args(["-L", "-f", "--retry", "3", "-C", "-", "-s", "-S", "-o"])
         .arg(dst)
         .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("curl spawn failed: {}", e))?;
