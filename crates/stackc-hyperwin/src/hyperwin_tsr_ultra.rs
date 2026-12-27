@@ -413,7 +413,6 @@ pub fn build_wukong_tsr_engine_ini_settings(plan: &WukongTsrOperatingPlan) -> Ve
         ("r.SceneColorFringeQuality", "0".to_string()),
         ("r.MipMapLODBias", format!("{lod_eff:.3}")),
         ("r.MaxAnisotropy", "16".to_string()),
-        ("r.AnisotropicMaterials", "1".to_string()),
         ("r.Tonemapper.Sharpen", "0".to_string()),
         // Stage 1: Full-precision UE5 TSR with async compute, thin-geo & anti-flicker resurrection
         ("r.AntiAliasingMethod", "4".to_string()),
@@ -471,8 +470,11 @@ pub fn build_wukong_tsr_engine_ini_settings(plan: &WukongTsrOperatingPlan) -> Ve
         ("r.Lumen.ScreenProbeGather.DownsampleFactor", "16".to_string()),
         ("r.Lumen.ScreenProbeGather.Temporal.MaxFramesAccumulated", "10".to_string()),
         // TSR-Ultra 3.0 deep UE5 memory compression, RDG heap aliasing & zero-hitch async GC
-        ("r.SceneColorFormat", plan.scene_color_fmt.to_string()),
-        ("r.GBufferFormat", "1".to_string()),
+        // Note: cook-time shader-permutation CVars (r.SceneColorFormat, r.GBufferFormat,
+        // r.AnisotropicMaterials, r.EarlyZPass*, r.VelocityOutputPass, r.BasePassForceOutputsVelocity,
+        // r.SkinCache.CompileShaders, r.RayTracing.UseTextureLod, r.VT.AnisotropicFiltering,
+        // r.HairStrands.SkyLighting.IntegrationType) are intentionally omitted to avoid
+        // WorldGridMaterial shader-map hash mismatches in cooked UE5.0 Shipping builds.
         ("r.RDG.TransientAllocator", "1".to_string()),
         ("r.RDG.AsyncComputeBudget", "2".to_string()),
         ("r.Nanite.Streaming.StreamingPoolSize", plan.nanite_pool_mb.to_string()),
@@ -485,7 +487,6 @@ pub fn build_wukong_tsr_engine_ini_settings(plan: &WukongTsrOperatingPlan) -> Ve
         ("r.Streaming.DefragDynamicBounds", "1".to_string()),
         ("r.Streaming.HLODStrategy", "2".to_string()),
         ("r.Streaming.FramesForFullUpdate", "5".to_string()),
-        ("r.RayTracing.UseTextureLod", "1".to_string()),
         ("r.RayTracing.PSOCacheSize", "2048".to_string()),
         ("r.RayTracing.Geometry.InstancedStaticMeshes.CullClusterRadius", "4000".to_string()),
         ("s.AsyncLoadingThreadEnabled", "1".to_string()),
@@ -515,8 +516,6 @@ pub fn build_wukong_tsr_engine_ini_settings(plan: &WukongTsrOperatingPlan) -> Ve
         ("s.PriorityAsyncLoadingExtraTime", "20.0".to_string()),
         ("s.LevelStreamingActorsUpdateTimeLimit", "10.0".to_string()),
         ("s.UnregisterComponentsTimeLimit", "2.0".to_string()),
-        ("r.EarlyZPass", "2".to_string()),
-        ("r.EarlyZPassOnlyMaterialMasking", "1".to_string()),
         ("r.HZBOcclusion", "1".to_string()),
         ("r.Shadow.Virtual.Cache.StaticSeparate", "1".to_string()),
         ("r.Lumen.DiffuseIndirect.AsyncCompute", "1".to_string()),
@@ -530,8 +529,6 @@ pub fn build_wukong_tsr_engine_ini_settings(plan: &WukongTsrOperatingPlan) -> Ve
         ("r.DepthOfFieldQuality", "1".to_string()),
         ("r.LensFlareQuality", "0".to_string()),
         ("r.Tonemapper.GrainQuantization", "0".to_string()),
-        ("r.VelocityOutputPass", "1".to_string()),
-        ("r.BasePassForceOutputsVelocity", "1".to_string()),
         ("r.TemporalAA.Upsampling", "1".to_string()),
         // TSR-Ultra 5.0 DXGI flip-model tearing, Nanite async, hero fur/mist/contact shadows & LODs
         ("r.D3D12.UseAllowTearing", "1".to_string()),
@@ -540,8 +537,6 @@ pub fn build_wukong_tsr_engine_ini_settings(plan: &WukongTsrOperatingPlan) -> Ve
         ("r.Nanite.MaxNodes", "1048576".to_string()),
         ("r.TSR.Translucency.EnableResurrection", "1".to_string()),
         ("r.TSR.ShadingRejection.Flickering.MaxLuminance", "4.0".to_string()),
-        ("r.VT.AnisotropicFiltering", "1".to_string()),
-        ("r.HairStrands.SkyLighting.IntegrationType", "2".to_string()),
         ("r.HairStrands.DeepShadow.SuperSampling", "0".to_string()),
         ("r.ContactShadows", "1".to_string()),
         ("r.ContactShadows.NonShadowCastingIntensity", "0.35".to_string()),
@@ -565,7 +560,6 @@ pub fn build_wukong_tsr_engine_ini_settings(plan: &WukongTsrOperatingPlan) -> Ve
         ("r.RayTracing.GlobalIllumination.MaxBounces", "1".to_string()),
         ("r.Shadow.Virtual.NonNanite.IncludeInCoarsePages", "0".to_string()),
         ("r.Shadow.Virtual.SMRT.SamplesPerRayLocal", "2".to_string()),
-        ("r.SkinCache.CompileShaders", "1".to_string()),
         ("r.SkinCache.SceneMemoryLimitInMB", "128".to_string()),
         ("a.URO.Enable", "1".to_string()),
         ("fx.Niagara.AllowComputeShaders", "1".to_string()),
@@ -1024,11 +1018,23 @@ pub fn format_tsr_ultra_cli_report(r: &TsrUltra4StageReport) -> String {
 // 4. Stage 4 — Safe Wukong INI Patcher & Isolated Profile Applier
 // ============================================================================
 
-/// UE5.0 Console Commands (`IConsoleCommand`) or hazardous keys that cause fatal
-/// startup crashes or broken RT if present in `[SystemSettings]`.
+/// UE5.0 Console Commands (`IConsoleCommand`) and cook-time / `ECVF_ReadOnly`
+/// shader-permutation keys that cause fatal startup crashes (`WorldGridMaterial`
+/// shader-map mismatch) or broken RT if present in `[SystemSettings]`.
 const FORBIDDEN_UE5_SYSTEM_SETTINGS_KEYS: &[&str] = &[
     "r.RHIThread.Enable",
     "r.Lumen.HardwareRayTracing",
+    "r.SceneColorFormat",
+    "r.GBufferFormat",
+    "r.AnisotropicMaterials",
+    "r.EarlyZPass",
+    "r.EarlyZPassOnlyMaterialMasking",
+    "r.VelocityOutputPass",
+    "r.BasePassForceOutputsVelocity",
+    "r.SkinCache.CompileShaders",
+    "r.RayTracing.UseTextureLod",
+    "r.VT.AnisotropicFiltering",
+    "r.HairStrands.SkyLighting.IntegrationType",
 ];
 
 /// Patches Wukong `Engine.ini` preserving `[Core.System]` and plugin sections verbatim,
@@ -1273,20 +1279,15 @@ pub fn audit_wukong_tsr_config_drift_str(eng: &str, gus: &str) -> WukongTsrDrift
         "r.TSR.AsyncCompute=3",
         "r.NRD.FireflySuppression=1",
         "r.DynamicRes.OperationMode=2",
-        "r.SceneColorFormat=3",
         "r.RDG.TransientAllocator=1",
-        "r.RayTracing.UseTextureLod=1",
         "gc.MultithreadedDestructionEnabled=1",
         "r.Shadow.Virtual.Cache.StaticSeparate=1",
         "r.Lumen.DiffuseIndirect.AsyncCompute=1",
-        "r.VelocityOutputPass=1",
         "r.ParallelBasePass=1",
         "r.D3D12.UseAllowTearing=1",
         "r.Nanite.AllowAsyncCompute=1",
         "r.TSR.Translucency.EnableResurrection=1",
-        "r.VT.AnisotropicFiltering=1",
         "r.Shadow.Virtual.NonNanite.IncludeInCoarsePages=0",
-        "r.SkinCache.CompileShaders=1",
         "r.GTSyncType=1",
         "r.TSR.ShadingRejection.Flickering.AdjustToFrameRate=1",
         "r.ShaderPipelineCache.PrecompileBatchTime=33.0",
@@ -1296,16 +1297,15 @@ pub fn audit_wukong_tsr_config_drift_str(eng: &str, gus: &str) -> WukongTsrDrift
             reasons.push(format!("eng_missing:{needle}"));
         }
     }
-    if eng.lines().any(|line| {
-        line.trim()
-            .split_once('=')
-            .map(|(k, _)| k.trim().eq_ignore_ascii_case("r.RHIThread.Enable"))
-            .unwrap_or(false)
-    }) {
-        reasons.push("eng_forbidden:r.RHIThread.Enable".to_string());
-    }
-    if eng.contains("r.Lumen.HardwareRayTracing=1") {
-        reasons.push("eng_forbidden:r.Lumen.HardwareRayTracing=1".to_string());
+    for &bad in FORBIDDEN_UE5_SYSTEM_SETTINGS_KEYS {
+        if eng.lines().any(|line| {
+            line.trim()
+                .split_once('=')
+                .map(|(k, _)| k.trim().eq_ignore_ascii_case(bad))
+                .unwrap_or(false)
+        }) {
+            reasons.push(format!("eng_forbidden:{bad}"));
+        }
     }
     if gus.contains("sg.AntiAliasingQuality=0") || !gus.contains("sg.AntiAliasingQuality=3") {
         reasons.push("gus_bad:sg.AntiAliasingQuality".to_string());
@@ -1581,8 +1581,11 @@ mod tests {
         assert_eq!(p_16g.rt_refl_screen_pct, 100);
 
         // Round-trip Engine.ini & GameUserSettings.ini patcher checks.
-        let eng_sample = "[Core.System]\r\nPaths=%GAMEDIR%Content\r\n\r\n[SystemSettings]\r\nr.NGX.DLSS.DenoiserMode=1\r\nr.Streamline.DLSSG.Enable=1\r\nr.RHIThread.Enable=1\r\nr.MipMapLODBias=-0.750\r\n";
+        let eng_sample = "[Core.System]\r\nPaths=%GAMEDIR%Content\r\n\r\n[SystemSettings]\r\nr.NGX.DLSS.DenoiserMode=1\r\nr.Streamline.DLSSG.Enable=1\r\nr.RHIThread.Enable=1\r\nr.AnisotropicMaterials=1\r\nr.GBufferFormat=1\r\nr.SceneColorFormat=3\r\nr.EarlyZPass=2\r\nr.EarlyZPassOnlyMaterialMasking=1\r\nr.VelocityOutputPass=1\r\nr.BasePassForceOutputsVelocity=1\r\nr.SkinCache.CompileShaders=1\r\nr.RayTracing.UseTextureLod=1\r\nr.VT.AnisotropicFiltering=1\r\nr.HairStrands.SkyLighting.IntegrationType=2\r\nr.MipMapLODBias=-0.750\r\n";
         let eng_out = patch_wukong_engine_ini_tsr(eng_sample, &p_8g);
+        for &bad in FORBIDDEN_UE5_SYSTEM_SETTINGS_KEYS {
+            assert!(!eng_out.contains(bad), "forbidden key leaked: {bad}");
+        }
         assert!(eng_out.contains("r.TSR.AsyncCompute=3"));
         assert!(eng_out.contains("r.TSR.History.SampleCount=16"));
         assert!(eng_out.contains("r.TSR.Velocity.Extrapolation=1"));
@@ -1592,33 +1595,25 @@ mod tests {
         assert!(eng_out.contains("r.NRD.FireflySuppression=1"));
         assert!(eng_out.contains("r.NRD.Specular.AntiFirefly=1"));
         assert!(eng_out.contains("r.Lumen.Reflections.RadianceCache=1"));
-        assert!(eng_out.contains("r.SceneColorFormat=3"));
-        assert!(eng_out.contains("r.GBufferFormat=1"));
         assert!(eng_out.contains("r.RDG.TransientAllocator=1"));
         assert!(eng_out.contains("r.Nanite.Streaming.StreamingPoolSize=512"));
         assert!(eng_out.contains("r.LumenScene.SurfaceCache.AtlasSize=2048"));
-        assert!(eng_out.contains("r.RayTracing.UseTextureLod=1"));
         assert!(eng_out.contains("s.AsyncLoadingThreadEnabled=1"));
         assert!(eng_out.contains("gc.MultithreadedDestructionEnabled=1"));
         assert!(eng_out.contains("gc.IncrementalBeginDestroyEnabled=1"));
-        assert!(!eng_out.contains("r.RHIThread.Enable"));
         assert!(eng_out.contains("r.ParallelBasePass=1"));
         assert!(eng_out.contains("r.Shadow.Virtual.Cache.StaticSeparate=1"));
         assert!(eng_out.contains("r.Lumen.DiffuseIndirect.AsyncCompute=1"));
         assert!(eng_out.contains("r.SSR.Quality=0"));
-        assert!(eng_out.contains("r.VelocityOutputPass=1"));
-        assert!(eng_out.contains("r.BasePassForceOutputsVelocity=1"));
         assert!(eng_out.contains("r.D3D12.UseAllowTearing=1"));
         assert!(eng_out.contains("r.Nanite.AllowAsyncCompute=1"));
         assert!(eng_out.contains("r.TSR.Translucency.EnableResurrection=1"));
-        assert!(eng_out.contains("r.VT.AnisotropicFiltering=1"));
         assert!(eng_out.contains("r.ContactShadows=1"));
         assert!(eng_out.contains("r.GTAO.UseNormals=1"));
         assert!(eng_out.contains("r.SSS.Checkerboard=2"));
         assert!(eng_out.contains("r.TranslucencyLightingVolumeDim=48"));
         assert!(eng_out.contains("r.RayTracing.Reflections.ScreenPercentage=75"));
         assert!(eng_out.contains("r.Shadow.Virtual.NonNanite.IncludeInCoarsePages=0"));
-        assert!(eng_out.contains("r.SkinCache.CompileShaders=1"));
         assert!(eng_out.contains("a.URO.Enable=1"));
         assert!(eng_out.contains("r.GTSyncType=1"));
         assert!(eng_out.contains("r.TSR.ShadingRejection.Flickering.AdjustToFrameRate=1"));
@@ -1680,6 +1675,17 @@ mod tests {
                     .any(|r| r == "eng_forbidden:r.RHIThread.Enable"),
             "expected forbidden r.RHIThread.Enable drift, got {:?}",
             rhi_bad.reasons
+        );
+        let eng_with_gb = format!("{eng_out}r.GBufferFormat=1\r\n");
+        let gb_bad = audit_wukong_tsr_config_drift_str(&eng_with_gb, &gus_out);
+        assert!(
+            gb_bad.drifted
+                && gb_bad
+                    .reasons
+                    .iter()
+                    .any(|r| r == "eng_forbidden:r.GBufferFormat"),
+            "expected forbidden r.GBufferFormat drift, got {:?}",
+            gb_bad.reasons
         );
     }
 }
