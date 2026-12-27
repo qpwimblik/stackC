@@ -1,9 +1,12 @@
 //! RWKV-7 Native Coherent Sampler (Exact Full-Vocab Logits):
 //! - Exponentially-decaying full-history presence + frequency penalties (`decay = 0.996`)
-//!   with grammar, punctuation, and newline exemption (eliminates the 64-token cliff and
-//!   prevents corrupting `" the"`, `"."`, `"\n"`, etc.).
+//!   with *gentle* `0.30x` scaling for short English glue words / basic prose punctuation
+//!   and *full* `1.00x` penalty for content words, colons (`:`), and newlines (`\n`) so
+//!   neither `the / for / example` nor `Simple:\nLight:` escape loops can survive.
+//! - Anti-echo prompt sequence matcher: stores trailing prompt token IDs separately from
+//!   `occ` so topic words are NEVER suppressed while verbatim 4+-token prompt echoes are blocked.
 //! - Full-history **DRY** (Don't Repeat Yourself) n-gram continuation blocker (`k >= 2`),
-//!   exponentially suppressing the exact token that would continue any repeated phrase.
+//!   plus a recent-window colon-spam guard (`>= 2` colon tokens in last 8 generated tokens).
 //! - **Entropy-Adaptive Min-P + Top-P** nucleus sampling with deterministic SplitMix64 RNG
 //!   and per-branch fluency (`mean_logprob`) + `dry_hits` telemetry.
 //!
@@ -34,14 +37,14 @@ pub struct CoherentSamplerConfig {
 impl Default for CoherentSamplerConfig {
     fn default() -> Self {
         Self {
-            base_temp: 0.56,
+            base_temp: 0.60,
             min_p: 0.06,
-            top_p: 0.88,
+            top_p: 0.85,
             alpha_presence: 0.35,
             alpha_frequency: 0.35,
             penalty_decay: 0.996,
-            dry_multiplier: 0.85,
-            dry_base: 1.75,
+            dry_multiplier: 1.25,
+            dry_base: 1.85,
             dry_min_match: 2,
             dry_max_match: 16,
         }
@@ -67,38 +70,61 @@ fn sampler_rand01(seed: u64) -> f32 {
     (bits as f32) / ((1u32 << 24) as f32)
 }
 
-fn is_glue_or_punct_token(bytes: &[u8]) -> bool {
+/// Returns the per-token penalty multiplier (`0.30` for light glue/basic prose punctuation,
+/// `1.0` for all content words, colons, and newlines so escape loops cannot hide behind exemptions).
+fn token_penalty_scale(bytes: &[u8]) -> f32 {
     if bytes.is_empty() {
-        return true;
+        return 1.0;
     }
-    if bytes.iter().all(|b| b.is_ascii_whitespace()) {
-        return true;
+    if bytes.contains(&b':') || bytes.contains(&b'\n') || bytes.contains(&b'\r') {
+        return 1.0;
+    }
+    if bytes.iter().all(|&b| b == b' ' || b == b'\t') {
+        return 0.30;
     }
     if bytes.len() == 1 {
-        return matches!(
+        return if matches!(
             bytes[0],
-            b'.' | b',' | b';' | b':' | b'!' | b'?' | b'(' | b')' | b'"' | b'\'' | b'-' | b'/'
-        );
+            b'.' | b',' | b';' | b'!' | b'?' | b'(' | b')' | b'"' | b'\'' | b'-' | b'/'
+        ) {
+            0.30
+        } else {
+            1.0
+        };
     }
     if bytes.len() <= 8 && bytes.is_ascii() {
-        let Ok(s) = std::str::from_utf8(bytes) else { return false; };
+        let Ok(s) = std::str::from_utf8(bytes) else { return 1.0; };
         let t = s.trim_start_matches(' ');
         if !t.is_empty() && t.len() <= 6 && t.bytes().all(|b| b.is_ascii_alphabetic()) {
             let low = t.to_ascii_lowercase();
-            return GLUE_WORDS.contains(&low.as_str());
+            if GLUE_WORDS.contains(&low.as_str()) {
+                return 0.30;
+            }
         }
     }
-    false
+    1.0
 }
 
-/// Exact-logit coherent sampler combining decaying presence/frequency penalties,
-/// full-history DRY n-gram blocking, and entropy-adaptive Min-P + Top-P sampling.
+fn token_ends_with_colon(bytes: &[u8]) -> bool {
+    let mut end = bytes.len();
+    while end > 0 && matches!(bytes[end - 1], b' ' | b'\t' | b'\r' | b'\n') {
+        end -= 1;
+    }
+    end > 0 && bytes[end - 1] == b':'
+}
+
+/// Exact-logit coherent sampler combining scaled decaying presence/frequency penalties,
+/// full-history DRY n-gram blocking, verbatim prompt-echo blocking, colon-spam guarding,
+/// and entropy-adaptive Min-P + Top-P sampling.
 pub struct Rwkv7CoherentSampler {
     cfg: CoherentSamplerConfig,
-    exempt: Vec<bool>,
+    pen_scale: Vec<f32>,
     has_hyphen: Vec<bool>,
+    ends_with_colon: Vec<bool>,
+    ends_with_newline: Vec<bool>,
     occ: Vec<f32>,
     history: Vec<u32>,
+    prompt_echo_history: Vec<u32>,
     logprob_sum: f64,
     dry_hits: u32,
     tokens_sampled: u32,
@@ -107,35 +133,37 @@ pub struct Rwkv7CoherentSampler {
 impl Rwkv7CoherentSampler {
     pub fn new(vocab_bytes: &[Vec<u8>], cfg: CoherentSamplerConfig) -> Self {
         let n = vocab_bytes.len();
-        let mut exempt = Vec::with_capacity(n);
+        let mut pen_scale = Vec::with_capacity(n);
         let mut has_hyphen = Vec::with_capacity(n);
+        let mut ends_with_colon = Vec::with_capacity(n);
+        let mut ends_with_newline = Vec::with_capacity(n);
         for vb in vocab_bytes {
-            exempt.push(is_glue_or_punct_token(vb));
+            pen_scale.push(token_penalty_scale(vb));
             has_hyphen.push(vb.contains(&b'-'));
+            ends_with_colon.push(token_ends_with_colon(vb));
+            ends_with_newline.push(vb.contains(&b'\n'));
         }
         Self {
             cfg,
-            exempt,
+            pen_scale,
             has_hyphen,
+            ends_with_colon,
+            ends_with_newline,
             occ: vec![0.0_f32; n],
             history: Vec::with_capacity(256),
+            prompt_echo_history: Vec::new(),
             logprob_sum: 0.0,
             dry_hits: 0,
             tokens_sampled: 0,
         }
     }
 
-    /// Adds light initial presence (`0.15`) for non-exempt tokens in the trailing prompt window
-    /// to discourage verbatim prompt echoing without polluting DRY sequence history.
+    /// Records the trailing prompt tokens (up to 96) ONLY for 4+-token verbatim echo detection.
+    /// Does NOT populate `self.occ`, so the user's topic words are never suppressed!
     pub fn seed_prompt_tail(&mut self, tail: &[u32]) {
-        let start = tail.len().saturating_sub(48);
-        let vlim = self.occ.len();
-        for &tok in &tail[start..] {
-            let ti = tok as usize;
-            if ti > 0 && ti < vlim && !self.exempt[ti] {
-                self.occ[ti] = (self.occ[ti] + 0.15).min(0.45);
-            }
-        }
+        let start = tail.len().saturating_sub(96);
+        self.prompt_echo_history.clear();
+        self.prompt_echo_history.extend_from_slice(&tail[start..]);
     }
 
     /// Seeds already-generated assistant tokens (used by `O(delta)` continuation) into both
@@ -150,50 +178,119 @@ impl Rwkv7CoherentSampler {
                 }
             }
             let ti = tok as usize;
-            if ti > 0 && ti < vlim && !self.exempt[ti] {
+            if ti > 0 && ti < vlim {
                 self.occ[ti] = (self.occ[ti] + 1.0).min(12.0);
             }
             self.history.push(tok);
         }
     }
 
-    /// Computes exact per-token DRY continuation penalties matching trailing suffixes of `self.history`.
+    /// Computes exact per-token DRY continuation penalties matching trailing suffixes of
+    /// `self.history` AND 4+-token verbatim echoes of `self.prompt_echo_history`.
     fn collect_dry_penalties(&self) -> Vec<(usize, f32)> {
         let n = self.history.len();
         let min_m = self.cfg.dry_min_match.max(2);
-        if self.cfg.dry_multiplier <= 0.0 || n < min_m + 1 {
-            return Vec::new();
-        }
-        let max_m = self.cfg.dry_max_match.max(min_m).min(n - 1);
         let vlim = self.occ.len();
-        let last_tok = self.history[n - 1];
         let mut pens: Vec<(usize, f32)> = Vec::new();
+        let mut push_pen = |tok: usize, pen: f32| {
+            if tok == 0 || tok >= vlim {
+                return;
+            }
+            if let Some(ex) = pens.iter_mut().find(|(t, _)| *t == tok) {
+                if pen > ex.1 {
+                    ex.1 = pen;
+                }
+            } else {
+                pens.push((tok, pen));
+            }
+        };
 
-        // Scan backwards across all prior occurrences of `last_tok`.
-        let mut pos = n - 1;
-        while pos >= min_m {
-            pos -= 1;
-            if self.history[pos] != last_tok {
-                continue;
-            }
-            let mut k = 1usize;
-            while k < max_m && pos >= k && self.history[pos - k] == self.history[n - 1 - k] {
-                k += 1;
-            }
-            if k >= min_m {
-                let next_tok = self.history[pos + 1] as usize;
-                if next_tok > 0 && next_tok < vlim {
+        if self.cfg.dry_multiplier > 0.0 && n >= min_m + 1 {
+            let max_m = self.cfg.dry_max_match.max(min_m).min(n - 1);
+            let last_tok = self.history[n - 1];
+            let mut pos = n - 1;
+            while pos >= min_m {
+                pos -= 1;
+                if self.history[pos] != last_tok {
+                    continue;
+                }
+                let mut k = 1usize;
+                while k < max_m && pos >= k && self.history[pos - k] == self.history[n - 1 - k] {
+                    k += 1;
+                }
+                if k >= min_m {
+                    let next_tok = self.history[pos + 1] as usize;
                     let exp_p = ((k - 1) as f32).min(8.0);
                     let pen = self.cfg.dry_multiplier * self.cfg.dry_base.powf(exp_p);
-                    if let Some(ex) = pens.iter_mut().find(|(t, _)| *t == next_tok) {
-                        if pen > ex.1 { ex.1 = pen; }
-                    } else {
-                        pens.push((next_tok, pen));
-                    }
+                    push_pen(next_tok, pen);
+                }
+            }
+        }
+
+        // Block 4+-token verbatim echoes of the user prompt without penalizing individual words.
+        if self.cfg.dry_multiplier > 0.0 && n >= 4 && self.prompt_echo_history.len() >= 5 {
+            let pn = self.prompt_echo_history.len();
+            let last_tok = self.history[n - 1];
+            let max_k = n.min(pn - 1).min(16);
+            for pos in 3..(pn - 1) {
+                if self.prompt_echo_history[pos] != last_tok {
+                    continue;
+                }
+                let mut k = 1usize;
+                while k < max_k
+                    && pos >= k
+                    && self.prompt_echo_history[pos - k] == self.history[n - 1 - k]
+                {
+                    k += 1;
+                }
+                if k >= 4 {
+                    let next_tok = self.prompt_echo_history[pos + 1] as usize;
+                    let pen = (3.5_f32 + 0.75 * ((k - 4) as f32)).min(8.0);
+                    push_pen(next_tok, pen);
                 }
             }
         }
         pens
+    }
+
+    fn recent_colon_count(&self) -> usize {
+        let start = self.history.len().saturating_sub(8);
+        let lim = self.ends_with_colon.len();
+        self.history[start..]
+            .iter()
+            .filter(|&&t| (t as usize) < lim && self.ends_with_colon[t as usize])
+            .count()
+    }
+
+    /// Returns tokens that have already opened `>= 2` lines within the last 48 generated tokens
+    /// whenever the most recent token ended with a newline.
+    fn collect_repeated_line_openers(&self) -> Vec<u32> {
+        let n = self.history.len();
+        let lim = self.ends_with_newline.len();
+        if n < 3 {
+            return Vec::new();
+        }
+        let last = self.history[n - 1] as usize;
+        if last >= lim || !self.ends_with_newline[last] {
+            return Vec::new();
+        }
+        let start = n.saturating_sub(48);
+        let mut counts: Vec<(u32, u8)> = Vec::new();
+        for i in (start + 1)..n {
+            let prev = self.history[i - 1] as usize;
+            if prev < lim && self.ends_with_newline[prev] {
+                let opener = self.history[i];
+                if let Some(ex) = counts.iter_mut().find(|(t, _)| *t == opener) {
+                    ex.1 = ex.1.saturating_add(1);
+                } else {
+                    counts.push((opener, 1));
+                }
+            }
+        }
+        counts
+            .into_iter()
+            .filter_map(|(t, c)| if c >= 2 { Some(t) } else { None })
+            .collect()
     }
 
     /// Samples the next token ID from full exact raw logits and updates state & telemetry.
@@ -209,6 +306,8 @@ impl Rwkv7CoherentSampler {
             return 0;
         }
         let dry_pens = self.collect_dry_penalties();
+        let block_colon_spam = self.recent_colon_count() >= 2;
+        let line_open_block = self.collect_repeated_line_openers();
 
         // Find raw top-1 for DRY telemetry & compute top-64 adjusted logits.
         let mut raw_best_id = 0usize;
@@ -229,14 +328,19 @@ impl Rwkv7CoherentSampler {
                 continue;
             }
             let mut adj = raw;
-            if !self.exempt[tid] {
-                let oc = self.occ[tid];
-                if oc > 0.01 {
-                    adj -= self.cfg.alpha_presence + self.cfg.alpha_frequency * oc;
-                }
+            let oc = self.occ[tid];
+            if oc > 0.01 {
+                adj -= self.pen_scale[tid]
+                    * (self.cfg.alpha_presence + self.cfg.alpha_frequency * oc);
             }
             if avoid_hyphen && self.has_hyphen[tid] {
                 adj -= 4.0;
+            }
+            if block_colon_spam && self.ends_with_colon[tid] {
+                adj -= 2.5;
+            }
+            if !line_open_block.is_empty() && line_open_block.contains(&(tid as u32)) {
+                adj -= 2.5;
             }
             if !dry_pens.is_empty() {
                 if let Some(&(_, dp)) = dry_pens.iter().find(|(t, _)| *t == tid) {
@@ -285,14 +389,14 @@ impl Rwkv7CoherentSampler {
             }
         }
 
-        // Entropy-adaptive temperature, Min-P, and Top-P nucleus thresholds.
+        // Smooth entropy-adaptive temperature, Min-P, and Top-P nucleus thresholds.
         let (eff_temp, eff_min_p, eff_top_p) = if entropy < 0.70 {
-            ((self.cfg.base_temp * 0.55).max(0.20), self.cfg.min_p, self.cfg.top_p)
+            ((self.cfg.base_temp * 0.70).max(0.30), self.cfg.min_p, self.cfg.top_p)
         } else if entropy > 2.20 {
             (
                 self.cfg.base_temp,
-                (self.cfg.min_p * 1.60).min(0.14),
-                (self.cfg.top_p - 0.08).max(0.75),
+                (self.cfg.min_p * 1.40).min(0.14),
+                (self.cfg.top_p - 0.06).max(0.75),
             )
         } else {
             (self.cfg.base_temp, self.cfg.min_p, self.cfg.top_p)
@@ -363,7 +467,7 @@ impl Rwkv7CoherentSampler {
                 *c *= dec;
             }
         }
-        if chosen < self.occ.len() && !self.exempt[chosen] {
+        if chosen > 0 && chosen < self.occ.len() {
             self.occ[chosen] = (self.occ[chosen] + 1.0).min(12.0);
         }
         self.history.push(chosen as u32);
@@ -400,23 +504,78 @@ mod tests {
             b" motion".to_vec(),
             b"vectors".to_vec(),
             b"hyper-loop".to_vec(),
-            b" frames".to_vec(),
+            b":".to_vec(),
+            b"Simple:".to_vec(),
         ]
     }
 
     #[test]
-    fn grammar_glue_exempt_and_long_range_decay_works() {
+    fn scaled_glue_penalties_and_full_colon_newline_penalties_work() {
         let vocab = mk_vocab();
-        let mut s = Rwkv7CoherentSampler::new(&vocab, CoherentSamplerConfig { base_temp: 0.0, ..Default::default() });
-        assert!(s.exempt[1] && s.exempt[2] && s.exempt[3]);
-        assert!(!s.exempt[4] && !s.exempt[5]);
+        let mut s = Rwkv7CoherentSampler::new(
+            &vocab,
+            CoherentSamplerConfig { base_temp: 0.0, ..Default::default() },
+        );
+        assert!((s.pen_scale[1] - 0.30).abs() < 1e-4, "glue word gets light 0.30x scale");
+        assert!((s.pen_scale[2] - 0.30).abs() < 1e-4, "period gets light 0.30x scale");
+        assert!((s.pen_scale[3] - 1.0).abs() < 1e-4, "newline must get full 1.0x penalty");
+        assert!((s.pen_scale[10] - 1.0).abs() < 1e-4, "colon must get full 1.0x penalty");
+        assert!((s.pen_scale[11] - 1.0).abs() < 1e-4, "word: must get full 1.0x penalty");
+        assert!(s.ends_with_colon[10] && s.ends_with_colon[11]);
 
         // Seed token 4 (" optical") then 110 unrelated tokens — occurrence must persist past 64!
         let mut prior = vec![4u32];
         prior.extend(std::iter::repeat(1u32).take(110));
         s.seed_generated_history(&prior);
         assert!(s.occ[4] > 0.50, "expected long-range penalty persistence > 0.50, got {}", s.occ[4]);
-        assert_eq!(s.occ[1], 0.0, "glue token ' the' must remain exempt");
+        assert!(s.occ[1] > 0.0, "glue token ' the' tracks occ at light 0.30x scale to break loops");
+    }
+
+    #[test]
+    fn seed_prompt_tail_preserves_topic_words_and_blocks_verbatim_echo() {
+        let vocab = mk_vocab();
+        let mut s = Rwkv7CoherentSampler::new(
+            &vocab,
+            CoherentSamplerConfig {
+                base_temp: 0.0,
+                alpha_presence: 0.0,
+                alpha_frequency: 0.0,
+                ..Default::default()
+            },
+        );
+        // Prompt contains [4, 5, 6, 7, 8] (" optical flow estimates motion vectors").
+        s.seed_prompt_tail(&[4, 5, 6, 7, 8]);
+        assert_eq!(s.occ[4], 0.0, "topic words must not be pre-penalized in occ");
+
+        // Repeating 4 tokens from prompt should strongly block the 5th echoed token (8).
+        s.seed_generated_history(&[4, 5, 6, 7]);
+        let mut logits = vec![-5.0_f32; vocab.len()];
+        logits[8] = 3.0; // verbatim echo token
+        logits[1] = 2.0; // alternative natural continuation
+        let pick = s.sample_next(&logits, &[], true, 77);
+        assert_eq!(pick, 1, "4+-token verbatim prompt echo must be blocked");
+        assert_eq!(s.stats().dry_hits, 1);
+    }
+
+    #[test]
+    fn colon_spam_guard_suppresses_repeated_colon_tokens() {
+        let vocab = mk_vocab();
+        let mut s = Rwkv7CoherentSampler::new(
+            &vocab,
+            CoherentSamplerConfig {
+                base_temp: 0.0,
+                alpha_presence: 0.0,
+                alpha_frequency: 0.0,
+                dry_multiplier: 0.0,
+                ..Default::default()
+            },
+        );
+        s.seed_generated_history(&[11, 3, 10, 4]); // 2 colon tokens in last 8
+        let mut logits = vec![-5.0_f32; vocab.len()];
+        logits[10] = 3.0; // ":"
+        logits[7] = 1.5;  // " motion"
+        let pick = s.sample_next(&logits, &[], true, 12);
+        assert_eq!(pick, 7, "colon-spam guard must suppress repeated ':' tokens");
     }
 
     #[test]
@@ -454,5 +613,27 @@ mod tests {
         let st = s.stats();
         assert_eq!(st.tokens_sampled, 1);
         assert!(st.mean_logprob.is_finite() && st.mean_logprob <= 0.0);
+    }
+
+    #[test]
+    fn line_start_guard_suppresses_repeated_line_openers() {
+        let vocab = mk_vocab();
+        let mut s = Rwkv7CoherentSampler::new(
+            &vocab,
+            CoherentSamplerConfig {
+                base_temp: 0.0,
+                alpha_presence: 0.0,
+                alpha_frequency: 0.0,
+                dry_multiplier: 0.0,
+                ..Default::default()
+            },
+        );
+        // Two recent lines opened with token 4 (" optical"), now right after newline token 3.
+        s.seed_generated_history(&[3, 4, 5, 3, 4, 6, 3]);
+        let mut logits = vec![-5.0_f32; vocab.len()];
+        logits[4] = 3.0; // repeated line opener
+        logits[7] = 1.5; // fresh opener
+        let pick = s.sample_next(&logits, &[], true, 55);
+        assert_eq!(pick, 7, "line-start guard must suppress repeated line opener token 4");
     }
 }

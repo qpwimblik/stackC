@@ -237,16 +237,19 @@ pub fn ensure_user_flow_profile_initialized(root: &Path) -> Result<PathBuf, Stri
 
 const PHRASE_NOISE: &[&str] = &[
     "about", "after", "again", "also", "always", "answer", "because", "before", "being",
-    "between", "briefly", "build", "could", "doing", "during", "email", "every", "explain",
-    "first", "found", "great", "hello", "having", "hyperrwkv", "hyperwin", "important",
-    "include", "into", "just", "know", "large", "learn", "learning", "like", "longer",
-    "make", "many", "maybe", "more", "most", "much", "need", "never", "notes", "only",
-    "other", "over", "please", "question", "really", "right", "same", "second", "short",
-    "shorter", "should", "since", "small", "some", "something", "still", "such", "tell",
-    "thank", "thanks", "that", "their", "them", "then", "there", "these", "they", "thing",
-    "think", "this", "those", "through", "time", "turn", "under", "using", "very", "want",
-    "well", "were", "what", "when", "where", "which", "while", "with", "within", "without",
-    "work", "working", "would", "write", "your", "better", "relative", "summarize", "summary",
+    "between", "briefly", "build", "chat", "cool", "could", "doing", "during", "email",
+    "every", "explain", "first", "found", "going", "good", "great", "hello", "having",
+    "hyperrwkv", "hyperwin", "important", "include", "into", "just", "know", "large",
+    "learn", "learning", "like", "longer", "make", "many", "maybe", "more", "most",
+    "much", "need", "never", "next", "nice", "nope", "notes", "okay", "only", "other",
+    "over", "phase", "please", "question", "really", "right", "same", "say", "second",
+    "short", "shorter", "should", "since", "small", "some", "something", "still", "stuff",
+    "such", "sure", "talk", "tell", "thank", "thanks", "that", "their", "them", "then",
+    "there", "these", "they", "thing", "think", "this", "those", "through", "time",
+    "turn", "under", "understand", "understanding", "using", "very", "want", "well",
+    "were", "what", "when", "where", "which", "while", "with", "within", "without",
+    "work", "working", "would", "write", "yeah", "yep", "your", "better", "relative",
+    "summarize", "summary",
 ];
 
 fn clean_concept_token(raw: &str) -> Option<String> {

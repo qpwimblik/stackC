@@ -1268,12 +1268,23 @@ pub fn retrieve_web_enrichment(
     scored.truncate(top_k.saturating_mul(4).max(12));
 
     let mut pool: Vec<(usize, RagHit)> = Vec::new();
+    let q_low = query.to_ascii_lowercase();
+    let q_content: HashSet<&str> = q_low
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|t| t.len() >= 3 && !stackc_lm::deep_rag::is_stopword(t))
+        .collect();
     for (i, base_sc) in scored {
         let e = &mem.engrams[i];
         let Some(text) = decode_payload(e) else { continue; };
-        let lex = lexical_overlap_score(query, &text);
+        let lex = if q_content.is_empty() {
+            0.0
+        } else {
+            let d_low = text.to_ascii_lowercase();
+            let hits_c = q_content.iter().filter(|t| d_low.contains(*t)).count();
+            (hits_c as f32) / (q_content.len() as f32)
+        };
         let final_sc = base_sc + 0.65 * lex;
-        if lex < 0.25 && final_sc < 0.58 {
+        if lex < 0.35 || final_sc < 0.58 {
             continue;
         }
         pool.push((

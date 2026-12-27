@@ -1207,6 +1207,14 @@ pub const CHAT_STOP_PATTERNS: &[&str] = &[
     "\nUser:",
     "\n\nHuman:",
     "\nHuman:",
+    "\n\nYou:",
+    "\nYou:",
+    "\n\nI:",
+    "\nI:",
+    "\n\nQ:",
+    "\nQ:",
+    "\n\nA:",
+    "\nA:",
     "\n\nAssistant:",
     "\nAssistant:",
     "\n\nContext:",
@@ -1222,6 +1230,8 @@ pub const CHAT_STOP_PATTERNS: &[&str] = &[
     "[Reference Notes]",
     "[Instructions]",
     "[Message]",
+    "[INST",
+    " [INST",
     "<|end|>",
     "<|im_end|>",
     "<|end_message|>",
@@ -1253,6 +1263,29 @@ impl ChatStopDetector {
                 }
             }
             return true;
+        }
+        // Colon-list degeneration breaker: 3 consecutive short lines ending with ':' (e.g. "Simple:\nLight:\nA:").
+        {
+            let mut run = 0usize;
+            let mut run_start = 0usize;
+            let mut off = 0usize;
+            for line in self.buf.split_inclusive('\n') {
+                let lt = line.trim();
+                if !lt.is_empty() && lt.len() <= 24 && lt.ends_with(':') {
+                    if run == 0 {
+                        run_start = off;
+                    }
+                    run += 1;
+                    if run >= 3 {
+                        let keep = self.buf[..run_start].trim_end().len();
+                        self.buf.truncate(keep);
+                        return true;
+                    }
+                } else if !lt.is_empty() {
+                    run = 0;
+                }
+                off += line.len();
+            }
         }
         if self.buf.matches("</think>").count() >= 2 {
             return true;
@@ -1360,8 +1393,19 @@ impl ChatStopDetector {
             }
         }
         let mut t = norm.trim();
-        while let Some(r) = t.strip_prefix(": ").or_else(|| t.strip_prefix("- ")) {
-            t = r.trim_start();
+        loop {
+            let next = t
+                .strip_prefix("Assistant:")
+                .or_else(|| t.strip_prefix("assistant:"))
+                .or_else(|| t.strip_prefix("[Assistant:"))
+                .or_else(|| t.strip_prefix("AI:"))
+                .or_else(|| t.strip_prefix(": "))
+                .or_else(|| t.strip_prefix("- "));
+            if let Some(r) = next {
+                t = r.trim_start();
+            } else {
+                break;
+            }
         }
         t.to_string()
     }

@@ -106,18 +106,39 @@ pub fn classify_response_plan(
     is_fast_or_off: bool,
 ) -> ResponsePlan {
     let low = user_msg.trim().to_ascii_lowercase();
+    let low_clean = low
+        .trim_end_matches(|c: char| matches!(c, '!' | '.' | '?' | ','))
+        .trim();
     let words = low.split_whitespace().count();
 
-    let is_greeting = words <= 4
-        && (low.starts_with("hi")
-            || low.starts_with("hello")
-            || low.starts_with("hey")
-            || low.starts_with("yo")
-            || low.starts_with("thanks")
-            || low.starts_with("thank you")
-            || low.starts_with("bye")
-            || low == "how are you"
-            || low == "how are u");
+    let is_small_talk = matches!(
+        low_clean,
+        "hi" | "hello" | "hey" | "yo" | "sup" | "thanks" | "thank you" | "bye"
+            | "good morning" | "good afternoon" | "good evening"
+            | "how are you" | "how are u" | "how are you doing" | "how are u doing"
+            | "how's it going" | "hows it going" | "whats up" | "what's up"
+            | "so" | "ok" | "okay" | "cool" | "nice" | "yeah" | "yes" | "no"
+    ) || (words <= 4
+        && (low_clean.starts_with("hi ")
+            || low_clean.starts_with("hello ")
+            || low_clean.starts_with("hey ")
+            || low_clean.starts_with("thanks ")
+            || low_clean.starts_with("thank you ")
+            || low_clean.starts_with("bye ")));
+
+    let has_task_verb = [
+        "what", "who", "where", "when", "why", "how", "define", "list", "explain",
+        "summarize", "summarise", "compare", "write", "code", "create", "fix",
+        "calculate", "tell me about",
+    ]
+    .iter()
+    .any(|k| {
+        low_clean == *k
+            || low_clean.starts_with(&format!("{} ", k))
+            || low_clean.contains(&format!(" {} ", k))
+    });
+    let is_casual_short = !has_docs && words <= 8 && !user_msg.contains('?') && !has_task_verb;
+    let is_greeting = is_small_talk || is_casual_short;
 
     let wants_summary = [
         "summarize", "summarise", "summary", "overview", "recap", "tldr", "tl;dr",
@@ -384,30 +405,10 @@ pub fn sanitize_context_for_prompt(raw: &str) -> String {
     out_lines.join("\n")
 }
 
-/// Generates a subtle, natural single-sentence style instruction (zero echoable meta-tags)
-/// for `ExplainAnalyze` and `SummarizeSynthesize` turns.
-pub fn natural_profile_instruction(profile: &UserInfoFlowProfile) -> String {
-    if profile.turns_observed == 0 {
-        return String::new();
-    }
-    let depth = if profile.preferred_depth >= 0.72 {
-        "thorough and detailed"
-    } else if profile.preferred_depth <= 0.35 {
-        "concise and direct"
-    } else {
-        "clear and well-balanced"
-    };
-    let structure = if profile.prefer_bullets >= 0.65 {
-        "a brief overview followed by structured bullet points"
-    } else {
-        "clean, well-organized paragraphs"
-    };
-    let level = if profile.prefer_technical >= 0.68 {
-        "precise technical terminology"
-    } else {
-        "accessible explanations"
-    };
-    format!("Please respond in a {} style using {} and {}.", depth, structure, level)
+/// Disabled verbose meta-style injection: RWKV-7 2.9B echoes phrases like
+/// "clear and well-balanced style using clean, well-organized paragraphs" into its output.
+pub fn natural_profile_instruction(_profile: &UserInfoFlowProfile) -> String {
+    String::new()
 }
 
 /// Computes `S^3` 64-D glome cosine similarity between two texts for topic-shift detection.
@@ -422,8 +423,9 @@ pub fn topic_glome_similarity(a: &str, b: &str) -> f32 {
     (0.55 * gc + 0.45 * tc).clamp(-1.0, 1.0)
 }
 
-/// Computes an intent-aware RWKV-7 G1 `User: ...\n\nAssistant:` turn block incorporating
-/// document skeletons / macro summaries and clear structural instructions on deep/summary prompts.
+/// Computes an intent-aware RWKV-7 G1 `User: ...\n\nAssistant:` turn block.
+/// When no RAG/macro context is attached, emits pure native `User: <msg>\n\nAssistant:` so
+/// RWKV7-G1l never mimics synthetic colon headers or echoed instruction boilerplate.
 pub fn build_intent_user_turn(
     plan: &ResponsePlan,
     user_msg: &str,
@@ -439,72 +441,33 @@ pub fn build_intent_user_turn(
     let has_macro = !clean_macro.trim().is_empty();
     let has_docs = !doc_names.trim().is_empty();
 
-    match plan.intent {
-        ResponseIntent::SummarizeSynthesize => {
-            let mut body = String::new();
-            body.push_str("User: Write a clear, thorough, well-structured summary grounded strictly in the context below. Organize it with a concise overview paragraph, bulleted key points, and practical takeaways.\n\n");
-            if has_macro {
-                body.push_str(&format!(
-                    "Overview:\n{}\n\n",
-                    synth_clip_chars(clean_macro.trim(), 850)
-                ));
-            }
-            if has_rag {
-                let hdr = if has_docs {
-                    format!("Source Excerpts ({})", doc_names.trim())
-                } else {
-                    "Relevant Context".to_string()
-                };
-                body.push_str(&format!(
-                    "{}:\n{}\n\n",
-                    hdr,
-                    synth_clip_chars(clean_rag.trim(), rag_chars)
-                ));
-            }
-            body.push_str(&format!("Request: {}\n\nAssistant:", user_clipped));
-            body
+    if !has_rag && !has_macro {
+        return format!("User: {}\n\nAssistant:", user_clipped);
+    }
+
+    let mut notes = String::new();
+    if has_macro {
+        notes.push_str(&synth_clip_chars(clean_macro.trim(), 800));
+    }
+    if has_rag {
+        if !notes.is_empty() {
+            notes.push_str("\n\n");
         }
-        ResponseIntent::ExplainAnalyze => {
-            let mut body = String::new();
-            body.push_str("User: Give a thorough, intelligent, multi-paragraph answer addressing every part of the question clearly.\n\n");
-            if has_macro {
-                body.push_str(&format!(
-                    "Background:\n{}\n\n",
-                    synth_clip_chars(clean_macro.trim(), 600)
-                ));
-            }
-            if has_rag {
-                let hdr = if has_docs {
-                    format!("Document Context ({})", doc_names.trim())
-                } else {
-                    "Context".to_string()
-                };
-                body.push_str(&format!(
-                    "{}:\n{}\n\n",
-                    hdr,
-                    synth_clip_chars(clean_rag.trim(), rag_chars)
-                ));
-            }
-            body.push_str(&format!("Question: {}\n\nAssistant:", user_clipped));
-            body
-        }
-        ResponseIntent::QuickChat | ResponseIntent::DirectFact => {
-            if has_rag {
-                let hdr = if has_docs {
-                    format!("Based on ({})", doc_names.trim())
-                } else {
-                    "Context".to_string()
-                };
-                format!(
-                    "User: {}:\n{}\n\nQuestion: {}\n\nAssistant:",
-                    hdr,
-                    synth_clip_chars(clean_rag.trim(), rag_chars),
-                    user_clipped
-                )
-            } else {
-                format!("User: {}\n\nAssistant:", user_clipped)
-            }
-        }
+        notes.push_str(&synth_clip_chars(clean_rag.trim(), rag_chars));
+    }
+    if has_docs {
+        format!(
+            "User: Based on the attached document ({}):\n\n{}\n\n{}\n\nAssistant:",
+            doc_names.trim(),
+            notes,
+            user_clipped
+        )
+    } else {
+        format!(
+            "User: Based on the following reference notes:\n\n{}\n\n{}\n\nAssistant:",
+            notes,
+            user_clipped
+        )
     }
 }
 
@@ -736,9 +699,16 @@ pub fn score_candidate_v2(
 
     // 6. Hard safety/artifact penalties
     let echo_pen = if is_echo { 0.90 } else { 0.0 };
+    let colon_stub = (words <= 4 && trimmed.contains(':'))
+        || trimmed.lines().filter(|l| l.trim().ends_with(':') && l.trim().len() <= 24).count() >= 3;
     let artifact_pen = if trimmed.contains("Assistant:")
         || trimmed.contains("User:")
+        || trimmed.contains("<think")
+        || trimmed.contains("</think")
+        || trimmed.contains("\nYou:")
+        || trimmed.contains("\nI:")
         || trimmed.ends_with('-')
+        || colon_stub
     {
         0.90
     } else {
@@ -771,7 +741,7 @@ pub fn score_candidate_v2(
 }
 
 /// Detects whether an `ExplainAnalyze` or `SummarizeSynthesize` reply stopped too early or
-/// skipped major sub-topics, returning a concise continuation cue for `O(delta)` WKV completion.
+/// skipped major sub-topics, returning a clean natural continuation cue (no colon headers).
 pub fn needs_continuation(
     plan: &ResponsePlan,
     user_msg: &str,
@@ -782,6 +752,9 @@ pub fn needs_continuation(
         return None;
     }
     let words = reply.split_whitespace().count();
+    if (eval.complete_ending && words >= 36) || eval.sentence_novelty < 0.75 {
+        return None;
+    }
     let q_terms = extract_synth_content_terms(user_msg);
     let r_low = reply.to_ascii_lowercase();
     let missed: Vec<String> = q_terms
@@ -794,19 +767,10 @@ pub fn needs_continuation(
         return Some(" ".to_string());
     }
     if words < plan.min_target_words.saturating_mul(2) / 3 {
-        if !missed.is_empty() {
-            return Some(format!(
-                "\n\nAdditionally, covering {}:",
-                missed.join(", ")
-            ));
-        }
-        return Some("\n\nIn more detail:".to_string());
+        return Some("\n\n".to_string());
     }
     if eval.aspect_coverage < 0.60 && !missed.is_empty() {
-        return Some(format!(
-            "\n\nRegarding {}:",
-            missed.join(", ")
-        ));
+        return Some("\n\n".to_string());
     }
     None
 }
@@ -924,6 +888,14 @@ mod tests {
         let mut prof = UserInfoFlowProfile::default();
         prof.turns_observed = 3;
         let nat = natural_profile_instruction(&prof);
-        assert!(nat.starts_with("Please respond") && !nat.contains("User style:"));
+        assert!(nat.is_empty(), "verbose meta-style injection must stay disabled for RWKV-7 2.9B");
+        assert_eq!(
+            classify_response_plan("how are u doing", false, false, false).intent,
+            ResponseIntent::QuickChat
+        );
+        assert_eq!(
+            classify_response_plan("i like coding bots", false, false, false).intent,
+            ResponseIntent::QuickChat
+        );
     }
 }

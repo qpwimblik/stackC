@@ -360,11 +360,30 @@ pub fn is_echo_or_fragment(user_msg: &str, reply: &str) -> bool {
 }
 
 /// Measures non-repetition coherence (`0.0..=1.0`) penalizing repeated 3-grams, hyphen chains,
-/// symbol spam, and empty outputs.
+/// `<think>` leakage, colon-list degeneration, short fragments, and empty outputs.
 pub fn coherence_score(text: &str) -> f32 {
+    if text.contains("<think") || text.contains("</think") {
+        return 0.10;
+    }
+    let colon_lines = text
+        .lines()
+        .filter(|l| {
+            let lt = l.trim();
+            !lt.is_empty() && lt.ends_with(':')
+        })
+        .count();
+    if colon_lines >= 3 {
+        return 0.10;
+    }
     let words: Vec<&str> = text.split_whitespace().collect();
     if words.is_empty() {
         return 0.0;
+    }
+    if words.len() >= 4 {
+        let colon_toks = words.iter().filter(|w| w.contains(':')).count();
+        if (colon_toks as f32) / (words.len() as f32) >= 0.35 {
+            return 0.10;
+        }
     }
     if words.iter().any(|t| t.bytes().filter(|&b| b == b'-').count() >= 4) {
         return 0.15;
@@ -375,6 +394,9 @@ pub fn coherence_score(text: &str) -> f32 {
         return 0.05;
     }
     if words.len() < 4 {
+        if text.contains(':') || text.contains('\n') {
+            return 0.15;
+        }
         if alnum < 2 {
             return 0.10;
         }
@@ -600,10 +622,10 @@ pub fn generate_latent_reply_with_opts(
     } else {
         (String::new(), 0, [0.0; AISAT_STATE_DIM])
     };
-    // Stage 3: Live global web enrichment (chat_hash == 0) always joins non-document chats
+    // Stage 3: Live global web enrichment (chat_hash == 0) only on non-casual, non-document chats
     // with zero cross-thread chat/document leakage.
     let mut web_hits_count = 0usize;
-    if session.docs.is_empty() {
+    if session.docs.is_empty() && plan.intent != crate::hyper_rwkv_synth::ResponseIntent::QuickChat {
         let wr = retrieve_web_enrichment(
             root,
             clean_msg,
@@ -623,7 +645,12 @@ pub fn generate_latent_reply_with_opts(
         }
     }
     // Optional fast knowledge-gap lookup when Continuous Learning is ON and local recall missed.
-    if continuous_learning_on && session.docs.is_empty() && rag_hits_count == 0 && web_hits_count == 0 {
+    if continuous_learning_on
+        && session.docs.is_empty()
+        && plan.intent != crate::hyper_rwkv_synth::ResponseIntent::QuickChat
+        && rag_hits_count == 0
+        && web_hits_count == 0
+    {
         if let Some(gap_topic) = extract_phrase_concepts(clean_msg, 1).into_iter().next() {
             let mut frontier = load_learn_frontier(root);
             let now_ts = now_secs();
@@ -757,7 +784,12 @@ pub fn generate_latent_reply_with_opts(
     let steers = possm.branch_steers;
     let q_anchor_64 = possm.skip_bus.unbind(SYNTH_SKIP_KEY_QUERY);
     let lora_cfg = rwkv_tr_load_or_init_lora(root);
-    let lora_on = lora_cfg.step > 0 && lora_cfg.anchor_kl <= 0.02;
+    let looks_like_code = clean_msg.contains("```")
+        || clean_msg.contains("fn ")
+        || clean_msg.contains("struct ")
+        || clean_msg.contains("impl ")
+        || clean_msg.contains("def ");
+    let lora_on = looks_like_code && lora_cfg.step > 0 && lora_cfg.anchor_kl <= 0.015;
 
     on_status(&format!(
         "RWKV-7 GPU latent ponder (intent={}, steps={}, outl={}, max={}, wkv={})...",
@@ -863,8 +895,9 @@ pub fn generate_latent_reply_with_opts(
         }
     }
 
+    let best_dry_pre_cont = out.branch_dry_hits.get(best_i).copied().unwrap_or(0);
     // Stage 4: Optional O(delta) WKV continuation if a deep/summary answer stopped short or missed aspects.
-    if !bad_echo && reply_coh >= 0.45 && mode != LatentThinkMode::Off {
+    if !bad_echo && reply_coh >= 0.45 && mode != LatentThinkMode::Off && best_dry_pre_cont < 8 {
         if let Some(cue) = needs_continuation(&plan, clean_msg, &final_reply, &best_eval) {
             on_status("Continuing summary from live WKV state to cover remaining points...");
             let pref = format!("{} {}", prompt, final_reply);
@@ -913,8 +946,14 @@ pub fn generate_latent_reply_with_opts(
     let salience = if pos_fb { 0.25 } else { 0.65 };
     let glome64_arr: [f32; AISAT_STATE_DIM] = thought.glome_vec;
     let coherent_reply = reply_coh >= 0.45 && !bad_echo;
-    // Strict WKV poisoning gate: never bake an echo, fragment, or low-score reply into .wkvstate.
-    let wkv_coherent = reply_coh >= 0.55 && !bad_echo && best_sc >= 0.25;
+    // Strict WKV poisoning gate: never bake an echo, fragment, tag leak, colon-stub, or low-score reply into .wkvstate.
+    let wkv_coherent = reply_coh >= 0.65
+        && !bad_echo
+        && best_sc >= 0.30
+        && !final_reply.contains("<think")
+        && !final_reply.contains("</think")
+        && (final_reply.split_whitespace().count() >= 3
+            || plan.intent == crate::hyper_rwkv_synth::ResponseIntent::QuickChat);
     if coherent_reply {
         let _ = consolidate_discussion_turn(root, &session.id, clean_msg, &final_reply, Some(&glome64_arr), salience);
     }
@@ -1162,5 +1201,9 @@ mod tests {
         assert_eq!(normalize_prompt_for_rwkv("what is dos"), "What is DOS?");
         assert_eq!(normalize_prompt_for_rwkv("what is a file"), "What is a file?");
         assert_eq!(normalize_prompt_for_rwkv("fn main() { let x = 1; }"), "fn main() { let x = 1; }");
+        assert!(coherence_score("You\n\nSo") < 0.30);
+        assert!(coherence_score("I: So") < 0.30);
+        assert!(coherence_score("Simple:\nLight:\nA:\nIt:") < 0.20);
+        assert!(coherence_score("</think> hello") < 0.20);
     }
 }
