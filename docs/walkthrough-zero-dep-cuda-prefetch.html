@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Zero-Dependency Rust FFI on Windows: Dynamic CUDA .cubin Caching and Parallel PrefetchVirtualMemory</title>
+  <meta name="description" content="A code-level walkthrough of calling nvcuda.dll and Win32 PrefetchVirtualMemory directly from pure std Rust with zero third-party crates, atomic .cubin caching, and QD=6 Standby RAM shader warming." />
+  <style>
+    :root { --bg:#0b0e14; --surface:#121722; --code:#0e131d; --border:#252f42; --text:#e6edf3; --muted:#9aa7b8; --accent:#2dd4bf; --link:#9fc0ff; }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); line-height: 1.7; }
+    .wrap { max-width: 820px; margin: 0 auto; padding: 36px 20px 72px; }
+    a { color: var(--link); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    nav { font-size: 0.92rem; color: var(--muted); margin-bottom: 24px; }
+    h1 { font-size: clamp(1.75rem, 3.2vw, 2.35rem); line-height: 1.2; margin-bottom: 10px; }
+    .meta { color: var(--muted); font-size: 0.93rem; margin-bottom: 26px; padding-bottom: 18px; border-bottom: 1px solid var(--border); }
+    h2 { font-size: 1.38rem; margin: 36px 0 12px; color: var(--accent); }
+    p { margin-bottom: 15px; }
+    ul { margin: 0 0 18px 22px; }
+    li { margin-bottom: 6px; }
+    pre { background: var(--code); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; overflow-x: auto; margin: 14px 0 20px; font-size: 0.87rem; line-height: 1.52; }
+    code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.9em; }
+    p code, li code, td code { background: #1a2233; padding: 2px 6px; border-radius: 4px; }
+    .callout { background: var(--surface); border-left: 3px solid var(--accent); border-radius: 0 10px 10px 0; padding: 14px 18px; margin: 18px 0; font-size: 0.95rem; }
+    table { width: 100%; border-collapse: collapse; background: var(--surface); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; margin: 16px 0 22px; }
+    th, td { padding: 10px 14px; border-bottom: 1px solid var(--border); text-align: left; font-size: 0.92rem; }
+    th { color: var(--muted); }
+    tr:last-child td { border-bottom: none; }
+    footer { margin-top: 48px; padding-top: 18px; border-top: 1px solid var(--border); font-size: 0.9rem; color: var(--muted); }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <nav><a href="index.html">← stackC Showcase</a> · <a href="https://github.com/qpwimblik/stackC">GitHub Repository</a> · <a href="press-kit.html">Press Kit</a></nav>
+
+    <h1>Zero-Dependency Rust FFI on Windows: Dynamic CUDA <code>.cubin</code> Caching and Parallel <code>PrefetchVirtualMemory</code></h1>
+    <div class="meta">By Quoss Pliagiaous Wimblik (<code>qpwimblik</code>) · December 2026 · MIT License · Pure <code>std</code> Rust (0 external crates)</div>
+
+    <p>
+      In <a href="https://github.com/qpwimblik/stackC">stackC</a>, the root <code>Cargo.toml</code> leaves <code>[dependencies]</code> completely empty—no <code>windows</code>, no <code>cudarc</code>, no <code>rayon</code>. Everything from the compiler and GPU video upscaler to the Windows performance governor talks directly to <code>std</code> and OS driver DLLs.
+    </p>
+    <p>
+      This walkthrough walks through two real subsystems from the codebase that solve concrete Windows GPU loading bottlenecks using nothing beyond <code>std</code>, dynamic <code>nvcuda.dll</code> FFI, and Win32 virtual memory APIs:
+    </p>
+    <ul>
+      <li><strong>Thread-safe dynamic <code>nvcuda.dll</code> loading + native <code>.cubin</code> disk caching</strong> (<code>49.440 ms → 5.498 ms</code> on Ada <code>sm_89</code>, <strong>9.0× faster</strong>).</li>
+      <li><strong>Parallel <code>QD=6</code> Win32 <code>PrefetchVirtualMemory</code> Standby RAM shader warming</strong> (<code>32 MB → 2,560.0 MB</code> at <strong><code>508.6 MB/s</code></strong>, zero user-space <code>memcpy</code>).</li>
+    </ul>
+
+    <h2>1. Dynamic <code>nvcuda.dll</code> FFI Without Build-Time SDK Coupling</h2>
+    <p>
+      Linking statically against <code>cuda.lib</code> ties a binary to an installed CUDA Toolkit version and breaks builds on GPU-less CI runners. Instead, <a href="https://github.com/qpwimblik/stackC/blob/main/src/hf_cuda_runtime.rs"><code>src/hf_cuda_runtime.rs</code></a> loads <code>nvcuda.dll</code> once via <code>LoadLibraryA</code> + <code>OnceLock</code> and resolves driver symbols with <code>GetProcAddress</code>:
+    </p>
+<pre><code>pub static NVCUDA_LIB: std::sync::OnceLock&lt;isize&gt; = std::sync::OnceLock::new();
+pub static CUDA_CTX_LOCK: std::sync::Mutex&lt;()&gt; = std::sync::Mutex::new(());
+
+#[inline]
+pub unsafe fn load_sym&lt;T: Copy&gt;(lib: isize, name: &amp;[u8]) -&gt; Result&lt;T, String&gt; {
+    let p = GetProcAddress(lib, name.as_ptr());
+    if p.is_null() {
+        let s = String::from_utf8_lossy(name).trim_end_matches('\0').to_string();
+        return Err(format!("missing_cuda_sym:{}", s));
+    }
+    if std::mem::size_of::&lt;T&gt;() != std::mem::size_of::&lt;*const c_void&gt;() {
+        return Err("cuda_sym_ptr_size_mismatch".to_string());
+    }
+    // SAFETY: `p` is non-null from `GetProcAddress` on live `nvcuda.dll`,
+    // and `T` is verified pointer-sized.
+    Ok(std::mem::transmute_copy(&amp;p))
+}</code></pre>
+    <p>
+      Two practical lessons from running this across parallel worker threads on Windows:
+    </p>
+    <ul>
+      <li><strong>Always serialize context activation:</strong> CUDA's current context is thread-local, and unsynchronized <code>cuCtxSetCurrent</code> / primary-context initialization across threads caused intermittent <code>0xc0000005</code> crashes inside <code>nvcuda64.dll</code>. Guarding driver context transitions with <code>CUDA_CTX_LOCK</code> and re-asserting <code>cuCtxSetCurrent(self.ctx)</code> fixed parallel execution cleanly (verified by <code>test_cuda_mini_runtime_parallel_threads_safe</code>).</li>
+      <li><strong>Keep optional symbols optional:</strong> Older drivers may lack CUDA Graphs or linker entry points. Wrapping those lookups in <code>.ok()</code> lets the runtime degrade gracefully while staying CI-clean on machines without an NVIDIA GPU.</li>
+    </ul>
+
+    <h2>2. Native Ada <code>.cubin</code> Disk Caching (9.0× Faster Module Startup)</h2>
+    <p>
+      Calling <code>cuModuleLoadDataEx</code> directly with embedded PTX forces the driver to re-JIT PTX into GPU SASS machine code whenever a module loads cold. In <a href="https://github.com/qpwimblik/stackC/blob/main/src/hf_cuda_runtime.rs"><code>src/hf_cuda_runtime.rs</code></a>, <code>CudaMiniRuntime::new</code> queries the device compute capability via <code>cuDeviceGetAttribute</code> (attributes <code>75</code> = major, <code>76</code> = minor → <code>sm_89</code> on RTX 4050) and resolves the CUDA Driver linker API:
+    </p>
+<pre><code>pub type CuLinkCreateV2Fn =
+    unsafe extern "system" fn(u32, *mut u32, *mut *mut c_void, *mut usize) -&gt; i32;
+pub type CuLinkAddDataV2Fn =
+    unsafe extern "system" fn(usize, u32, *const c_void, usize, *const u8, u32, *mut u32, *mut *mut c_void) -&gt; i32;
+pub type CuLinkCompleteFn =
+    unsafe extern "system" fn(usize, *mut *mut c_void, *mut usize) -&gt; i32;
+pub type CuLinkDestroyFn =
+    unsafe extern "system" fn(usize) -&gt; i32;</code></pre>
+    <p>
+      Each PTX buffer is keyed by <code>(sm_arch, fnv1a64(ptx_nul))</code> under <code>%LOCALAPPDATA%\HyperWinGovernor\cubin_cache\</code>:
+    </p>
+    <ul>
+      <li><strong>Cache hit:</strong> read the pre-linked <code>.cubin</code> bytes and call <code>cuModuleLoadDataEx</code> directly. If a driver update invalidates the binary, delete the stale file and fall through cleanly.</li>
+      <li><strong>Cache miss:</strong> invoke <code>cuLinkCreate_v2</code> → <code>cuLinkAddData_v2(CU_JIT_INPUT_PTX = 1)</code> → <code>cuLinkComplete</code>, copy the linked SASS bytes <em>before</em> calling <code>cuLinkDestroy</code>, persist atomically via a PID-scoped <code>.tmp</code> + <code>rename</code>, and load the module.</li>
+      <li><strong>Fallback:</strong> if linker symbols are absent or linking fails, fall back transparently to loading the original PTX string.</li>
+    </ul>
+    <div class="callout">
+      <strong>Safety invariant:</strong> the pointer returned by <code>cuLinkComplete</code> is owned by the linker state and becomes dangling after <code>cuLinkDestroy(link)</code>. Always copy it into a <code>Vec&lt;u8&gt;</code> immediately before destroying the link handle.
+    </div>
+    <p>
+      Measured by <code>test_cuda_cubin_disk_cache_roundtrip_speedup</code> on RTX 4050 (<code>sm_89</code>):
+    </p>
+    <pre><code>CUBIN_CACHE|sm=89|cold_ms=49.440|warm_ms=5.498   // 9.0x faster warm module load</code></pre>
+
+    <h2>3. Zero-Copy Standby Shader Warming with <code>PrefetchVirtualMemory</code></h2>
+    <p>
+      Previously, warming GPU PSO caches used a single-threaded 64 KB <code>File::read</code> loop capped at <code>32 MB</code>—which covered less than <code>0.8%</code> of the <code>4,221.5 MB</code> sitting across Windows, NVIDIA, and UE5 shader stores (<code>NVIDIA\DXCache</code>, <code>D3DSCache</code>, <code>*.ushaderprecache</code>, <code>NVIDIA\ComputeCache</code>, <code>NVIDIA\GLCache</code>, and <code>cubin_cache</code>).
+    </p>
+    <p>
+      In <a href="https://github.com/qpwimblik/stackC/blob/main/crates/stackc-hyperwin/src/hyperwin_shader_load_opt.rs"><code>hyperwin_shader_load_opt.rs</code></a>, we replaced user-space reads with mapped 64 MB views and clustered Win32 <code>PrefetchVirtualMemory</code> hints in 4 MB <code>Win32MemoryRangeEntry</code> chunks:
+    </p>
+<pre><code>#[repr(C)]
+struct Win32MemoryRangeEntry {
+    virtual_address: *mut c_void,
+    number_of_bytes: usize,
+}
+
+// 1. Share flags keep active NVIDIA DXCache/D3DSCache files readable while games or DWM hold handles.
+let hf = CreateFileW(
+    wp.as_ptr(),
+    GENERIC_READ,
+    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+    std::ptr::null_mut(),
+    OPEN_EXISTING,
+    FILE_FLAG_SEQUENTIAL_SCAN,
+    std::ptr::null_mut(),
+);
+// 2. Slide 64 MB read-only views (always aligned to Windows' 64 KB allocation granularity).
+let base = MapViewOfFile(hmap, FILE_MAP_READ, off_hi, off_lo, view_len);
+// 3. Submit 4 MB range hints so Windows issues clustered async NVMe reads straight into Standby RAM.
+pf(cur_proc, ranges.len(), ranges.as_mut_ptr(), 0);</code></pre>
+    <p>
+      On top of the mapper, <code>prewarm_all_shader_caches_parallel</code> uses <code>std::thread::scope</code> and a shared <code>AtomicUsize</code> index across up to 6 worker threads (no <code>rayon</code> required), selecting the hottest blobs first within a RAM-safe budget of <code>min(45% available RAM, 2,560 MB)</code>.
+    </p>
+
+    <h2>4. Measured Results (RTX 4050 6 GB · i5-12450H · Phison E19T NVMe · Win 11)</h2>
+    <table>
+      <thead><tr><th>Metric</th><th>Before</th><th>After</th></tr></thead>
+      <tbody>
+        <tr><td>External Rust crates in root <code>Cargo.toml</code></td><td><code>0</code></td><td><code>0</code></td></tr>
+        <tr><td>CUDA module startup (<code>sm_89</code>)</td><td><code>49.440 ms</code> (PTX JIT)</td><td><strong><code>5.498 ms</code></strong> (<code>.cubin</code> hit, <strong>9.0×</strong>)</td></tr>
+        <tr><td>Shader Standby pre-warm coverage</td><td><code>32 MB</code> (&lt; 0.8%, <code>QD=1</code>)</td><td><strong><code>2,560.0 MB</code> (60.6%, <code>QD=6</code>)</strong></td></tr>
+        <tr><td>Clustered NVMe Standby throughput</td><td>Single-thread <code>File::read</code></td><td><strong><code>508.6 MB/s</code></strong> (<code>48/48</code> API hits, <code>5.03 s</code>)</td></tr>
+        <tr><td>User-space memory copy during pre-warm</td><td>Yes (buffer copy)</td><td><strong>None</strong> (<code>MapViewOfFile</code> + kernel Standby)</td></tr>
+      </tbody>
+    </table>
+
+    <h2>Explore the Code</h2>
+    <ul>
+      <li>CUDA runtime &amp; <code>.cubin</code> cache: <a href="https://github.com/qpwimblik/stackC/blob/main/src/hf_cuda_runtime.rs"><code>src/hf_cuda_runtime.rs</code></a></li>
+      <li>Parallel <code>PrefetchVirtualMemory</code> pre-loader: <a href="https://github.com/qpwimblik/stackC/blob/main/crates/stackc-hyperwin/src/hyperwin_shader_load_opt.rs"><code>crates/stackc-hyperwin/src/hyperwin_shader_load_opt.rs</code></a></li>
+      <li>Zero-dependency CI check (<code>windows-latest</code>): <a href="https://github.com/qpwimblik/stackC/blob/main/.github/workflows/ci.yml"><code>.github/workflows/ci.yml</code></a></li>
+      <li>Full showcase &amp; downloads: <a href="https://qpwimblik.github.io/stackC/">qpwimblik.github.io/stackC</a></li>
+    </ul>
+
+    <footer>
+      MIT License · © 2026 Quoss Pliagiaous Wimblik (<code>qpwimblik</code>) · Questions welcome in <a href="https://github.com/qpwimblik/stackC/discussions">GitHub Discussions</a>.
+    </footer>
+  </div>
+</body>
+</html>
