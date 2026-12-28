@@ -20,7 +20,7 @@ use crate::hyperwin_nvof_fg::{
     nvof_synthesize_bgra_1080p_roi, nvof_synthesize_only_warp_1080p, nvof_warp_bidir_v5_1080p,
 };
 use crate::hyperwin_portrait_fast::detect_portrait_video_roi_baltrit64;
-use crate::hyperwin_video_sync::probe_dwm_vblank_timing;
+pub use crate::hyperwin_video_sync::probe_dwm_vblank_timing;
 
 #[derive(Clone, Debug, Default)]
 pub struct DxgiDupAudit {
@@ -308,7 +308,7 @@ impl LiveFgSyncPacer {
             60.0
         };
         let vb = 1000.0 / hz;
-        let tp = solve_fg_tropical_half_period_pacing(30.0, hz.round().max(60.0) as u32, 3.0);
+        let tp = solve_fg_tropical_half_period_pacing(30.0, hz.round().clamp(24.0, 480.0) as u32, 3.0);
         Self {
             dwm_hz: hz,
             vblank_ms: vb,
@@ -384,7 +384,7 @@ impl LiveFgSyncPacer {
         }
         let tp = solve_fg_tropical_half_period_pacing(
             (1000.0 / self.src_period_ms.max(8.0)) as f32,
-            self.dwm_hz.round().max(60.0) as u32,
+            self.dwm_hz.round().clamp(24.0, 480.0) as u32,
             self.overhead_ms as f32,
         );
         self.tropical_half_period_ms = tp.half_period_ms as f64;
@@ -2013,7 +2013,7 @@ mod win32_live_fg {
             let mut delay_ring = super::AvDelayRingBuffer::new(n_bytes, 0);
             delay_ring.set_delay_ms(counters.audio_delay_ms.load(Ordering::Relaxed), pacer.vblank_ms);
             let mut last_src_rat = pacer.canonical_src_rational();
-            let mut cadence_pll = FractionalCadencePll::new(last_src_rat.0, last_src_rat.1, dwm_hz.round().max(60.0) as u32, 1);
+            let mut cadence_pll = FractionalCadencePll::new(last_src_rat.0, last_src_rat.1, dwm_hz.round().clamp(24.0, 480.0) as u32, 1);
             cadence_pll.dwm_slew_adjust(pacer.dwm_hz);
 
             let mut win_start = Instant::now();
@@ -2073,7 +2073,7 @@ mod win32_live_fg {
                             tsr_gov.update_source_fps(cur_rat.0 as f32 / cur_rat.1.max(1) as f32);
                             if cur_rat != last_src_rat {
                                 last_src_rat = cur_rat;
-                                cadence_pll = FractionalCadencePll::new(cur_rat.0, cur_rat.1, dwm_hz.round().max(60.0) as u32, 1);
+                                cadence_pll = FractionalCadencePll::new(cur_rat.0, cur_rat.1, dwm_hz.round().clamp(24.0, 480.0) as u32, 1);
                                 cadence_pll.dwm_slew_adjust(pacer.dwm_hz);
                             }
                         }
@@ -2390,5 +2390,13 @@ mod tests {
             pacer.recommended_ofa_perf_tier(),
             pacer.tropical_jitter_drop_pct
         );
+    }
+
+    #[test]
+    fn live_fg_pacer_30hz_tv_clean_passthrough_and_24p_cadence() {
+        let pacer = LiveFgSyncPacer::new(30.0);
+        assert!((pacer.vblank_ms - 33.3333).abs() < 0.05, "vb={}", pacer.vblank_ms);
+        assert!((pacer.tropical_half_period_ms - 33.3333).abs() < 0.2, "tp={}", pacer.tropical_half_period_ms);
+        assert_eq!(pacer.plan_subframe_phases(2, false), vec![(1, 1.0)]);
     }
 }

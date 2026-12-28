@@ -23,8 +23,8 @@ use crate::hyperwin_nvapi_rt::{
 };
 use crate::hyperwin_nvof_fg::probe_ada_video_silicon_caps;
 use crate::hyperwin_render_stats::{
-    probe_deep_gpu_telemetry, probe_display_and_render_pipeline, DeepGpuTelemetry,
-    DisplayRenderAudit,
+    effective_display_fps_cap, probe_deep_gpu_telemetry, probe_display_and_render_pipeline,
+    DeepGpuTelemetry, DisplayRenderAudit,
 };
 
 // ============================================================================
@@ -227,7 +227,7 @@ fn eval_fg_cand(
     let res_factor = px_ratio.max(0.5).powf(0.56);
     let rt_mult = if spec.rt_heavy { 1.0 } else { 1.48 };
     let base_fps = (sc.base_1080_rt * rt_mult) / res_factor;
-    let cap_hz = spec.target_hz.max(60).saturating_sub(3) as f32;
+    let cap_hz = effective_display_fps_cap(spec.target_hz) as f32;
     let (mult, fg_mb, fg_lat_ms, qual_bonus) = match fg_mode {
         1 => (1.76_f32, 240u64, 5.5_f32, 4.0_f32),
         2 => (1.62_f32, 180u64, 7.2_f32, 1.0_f32),
@@ -247,7 +247,14 @@ fn eval_fg_cand(
 /// RC2 MaxSAT under hard 6 GB VRAM (`<= total - 640 MB`) and base FPS latency floors.
 pub fn solve_fg_optimal_operating_point(spec: &FgTargetSpec) -> FgOperatingPointPlan {
     let usable_mb = spec.total_vram_mb.saturating_sub(640).max(2048);
-    let min_base_fps = if spec.display_w >= 3000 { 28.0_f32 } else { 38.0_f32 };
+    let fixed_30hz = spec.target_hz > 0 && spec.target_hz <= 35;
+    let min_base_fps = if fixed_30hz {
+        24.0_f32
+    } else if spec.display_w >= 3000 {
+        28.0_f32
+    } else {
+        38.0_f32
+    };
 
     // Vars 1..=6: scale; 7=FG_Off, 8=DLSS4_AI_FG_2x, 9=Adaptive_OFA_FG; 10=Reflex_Off, 11=Reflex_Boost
     let mut hard: Vec<Vec<i32>> = Vec::new();
@@ -264,7 +271,10 @@ pub fn solve_fg_optimal_operating_point(spec: &FgTargetSpec) -> FgOperatingPoint
     hard.push(vec![-8, -9]);
     hard.push(vec![10, 11]);
     hard.push(vec![-10, -11]);
-    if !spec.dlss4_fg_ok {
+    if fixed_30hz {
+        hard.push(vec![-8]);
+        hard.push(vec![-9]);
+    } else if !spec.dlss4_fg_ok {
         hard.push(vec![-8]);
     }
     for (i, sc) in FG_SCALES.iter().enumerate() {
@@ -273,11 +283,14 @@ pub fn solve_fg_optimal_operating_point(spec: &FgTargetSpec) -> FgOperatingPoint
             soft.push((regret, vec![-((i + 1) as i32)]));
         }
     }
-    soft.push((32, vec![-7]));
-    soft.push((18, vec![-9]));
+    if !fixed_30hz {
+        soft.push((32, vec![-7]));
+        soft.push((18, vec![-9]));
+    }
     soft.push((22, vec![-10]));
 
-    let mut chosen = (1usize, if spec.dlss4_fg_ok { 1usize } else { 2usize }, true);
+    let default_fg = if fixed_30hz { 0usize } else if spec.dlss4_fg_ok { 1usize } else { 2usize };
+    let mut chosen = (1usize, default_fg, true);
     let mut solved = false;
     for _ in 0..64 {
         let out = hsat_mx_solve_maxsat_hybrid(11, &hard, &soft, 4000);
@@ -321,17 +334,18 @@ pub fn solve_fg_optimal_operating_point(spec: &FgTargetSpec) -> FgOperatingPoint
     // Exact 3D Pareto Hypervolume [fluidity, low_latency, quality] vs stock unpaced legacy OFA FG.
     let mut adapt_pts = Vec::with_capacity(FG_SCALES.len());
     let mut stock_pts = Vec::with_capacity(FG_SCALES.len());
+    let norm_hz = spec.target_hz.clamp(24, 480) as f32;
+    let best_fg = if fixed_30hz { 0 } else if spec.dlss4_fg_ok { 1 } else { 2 };
     for cand in FG_SCALES {
-        let (_b, d_a, l_a, _v_a, q_a) =
-            eval_fg_cand(spec, cand, if spec.dlss4_fg_ok { 1 } else { 2 }, true);
+        let (_b, d_a, l_a, _v_a, q_a) = eval_fg_cand(spec, cand, best_fg, true);
         adapt_pts.push([
-            (d_a / spec.target_hz.max(60) as f32).clamp(0.01, 1.0) as f64,
+            (d_a / norm_hz).clamp(0.01, 1.0) as f64,
             (1.0 - (l_a / 90.0)).clamp(0.01, 1.0) as f64,
             (q_a / 112.0).clamp(0.01, 1.0) as f64,
         ]);
-        let (_bs, d_s, l_s, _vs, q_s) = eval_fg_cand(spec, cand, 2, false);
+        let (_bs, d_s, l_s, _vs, q_s) = eval_fg_cand(spec, cand, if fixed_30hz { 0 } else { 2 }, false);
         stock_pts.push([
-            ((d_s * 0.85) / spec.target_hz.max(60) as f32).clamp(0.01, 1.0) as f64,
+            ((d_s * 0.85) / norm_hz).clamp(0.01, 1.0) as f64,
             (1.0 - ((l_s + 9.0) / 90.0)).clamp(0.01, 1.0) as f64,
             ((q_s - 9.0).max(1.0) / 112.0).clamp(0.01, 1.0) as f64,
         ]);
@@ -345,7 +359,7 @@ pub fn solve_fg_optimal_operating_point(spec: &FgTargetSpec) -> FgOperatingPoint
         scale_pct: sc.pct,
         fg_mode: fg_name.to_string(),
         reflex_boost: chosen.2,
-        vrr_cap_fps: spec.target_hz.max(60).saturating_sub(3),
+        vrr_cap_fps: effective_display_fps_cap(spec.target_hz),
         est_base_fps: bf,
         est_display_fps: df,
         est_latency_ms: lat,
@@ -430,15 +444,19 @@ pub fn optimize_fg_reflex_headroom_cma(
     gpu: &DeepGpuTelemetry,
     disp: &DisplayRenderAudit,
 ) -> FgCmaReflexReport {
-    let max_hz = disp.max_hz.max(60);
-    let base_ms = 1000.0 / (max_hz as f64);
+    let eff_hz = if disp.current_hz > 0 && disp.current_hz <= 48 && disp.hdr_active {
+        disp.current_hz
+    } else {
+        disp.max_hz.max(60)
+    };
+    let base_ms = 1000.0 / (eff_hz as f64);
     let vram_load = if gpu.vram_total_mb > 0 {
         (gpu.vram_used_mb as f64 / gpu.vram_total_mb as f64).clamp(0.0, 1.0)
     } else {
         0.45
     };
     let gpu_util_norm = (gpu.gpu_util_pct as f64 / 100.0).clamp(0.0, 1.0);
-    let tp = solve_fg_tropical_half_period_pacing(48.0, max_hz, 1.35);
+    let tp = solve_fg_tropical_half_period_pacing(48.0, eff_hz, 1.35);
     let overlap_ms = tp.async_ofa_overlap_ms as f64;
 
     let init = vec![0.18_f64, 0.12, 0.25, 0.15];
@@ -499,7 +517,7 @@ pub fn optimize_fg_reflex_headroom_cma(
         lat_after_ms: lat_after,
         lat_drop_ms: lat_drop,
         gpu_headroom_pct,
-        vrr_fps_cap: max_hz.saturating_sub(3),
+        vrr_fps_cap: effective_display_fps_cap(eff_hz),
         udut_ucb: ucb,
         bierman_udut_active: bierman_ok && ctrl.steps >= 16,
     }
@@ -567,6 +585,7 @@ pub struct FgUltra4StageReport {
     pub games: Vec<GameFgAuditEntry>,
     pub plan_1080p: FgOperatingPointPlan,
     pub plan_4k60: FgOperatingPointPlan,
+    pub plan_4k30_hdr: FgOperatingPointPlan,
     pub cma_reflex: FgCmaReflexReport,
     pub ultra: FgUltraBenchReport,
 }
@@ -599,12 +618,22 @@ pub fn run_fg_4stage_audit_and_bench() -> FgUltra4StageReport {
         rt_heavy: true,
         dlss4_fg_ok,
     });
+    let plan_4k30_hdr = solve_fg_optimal_operating_point(&FgTargetSpec {
+        display_label: "4K_30Hz_HDR_TV".to_string(),
+        display_w: 3840,
+        display_h: 2160,
+        target_hz: 30,
+        total_vram_mb: vtot,
+        rt_heavy: true,
+        dlss4_fg_ok,
+    });
     FgUltra4StageReport {
         nvapi_fg,
         ofa_api_ver: silicon.nvof_api_ver,
         games,
         plan_1080p,
         plan_4k60,
+        plan_4k30_hdr,
         cma_reflex: optimize_fg_reflex_headroom_cma(&gpu, &disp),
         ultra: run_fg_ultra_bench(),
     }
@@ -629,7 +658,7 @@ pub fn format_fg_4stage_cli_report(r: &FgUltra4StageReport) -> String {
             .join(",")
     };
     format!(
-        "HYPERWIN_FG_ULTRA|nvapi={}|ngx_dlssg=v{}({:.2}MB)|ofa={}|drs(fg={:?},fg_p={:?},llm={:?},frl={:?})|games=[{}]\n  1080p(s={}%,{},rfx={},cap={},base={:.1},disp={:.1},lat={:.1}ms,vram={}/{}MB,hv=+{:.1}%)\n  4K60(s={}%,{},rfx={},cap={},base={:.1},disp={:.1},lat={:.1}ms,vram={}/{}MB,hv=+{:.1}%)\n  CMA_REFLEX(p99={:.2}->{:.2}ms(-{:.1}%),lat={:.1}->{:.1}ms(-{:.1}ms),hr={}%,cap={})\n  {}",
+        "HYPERWIN_FG_ULTRA|nvapi={}|ngx_dlssg=v{}({:.2}MB)|ofa={}|drs(fg={:?},fg_p={:?},llm={:?},frl={:?})|games=[{}]\n  1080p(s={}%,{},rfx={},cap={},base={:.1},disp={:.1},lat={:.1}ms,vram={}/{}MB,hv=+{:.1}%)\n  4K60(s={}%,{},rfx={},cap={},base={:.1},disp={:.1},lat={:.1}ms,vram={}/{}MB,hv=+{:.1}%)\n  4K30_HDR(s={}%,{},rfx={},cap={},base={:.1},disp={:.1},lat={:.1}ms,vram={}/{}MB,hv=+{:.1}%)\n  CMA_REFLEX(p99={:.2}->{:.2}ms(-{:.1}%),lat={:.1}->{:.1}ms(-{:.1}ms),hr={}%,cap={})\n  {}",
         r.nvapi_fg.nvapi_loaded,
         r.nvapi_fg.ngx_fg.latest_dlssg_version,
         r.nvapi_fg.ngx_fg.latest_dlssg_mb,
@@ -659,6 +688,16 @@ pub fn format_fg_4stage_cli_report(r: &FgUltra4StageReport) -> String {
         r.plan_4k60.est_vram_mb,
         r.plan_4k60.usable_vram_mb,
         r.plan_4k60.hv_gain_pct,
+        r.plan_4k30_hdr.scale_pct,
+        r.plan_4k30_hdr.fg_mode,
+        r.plan_4k30_hdr.reflex_boost,
+        r.plan_4k30_hdr.vrr_cap_fps,
+        r.plan_4k30_hdr.est_base_fps,
+        r.plan_4k30_hdr.est_display_fps,
+        r.plan_4k30_hdr.est_latency_ms,
+        r.plan_4k30_hdr.est_vram_mb,
+        r.plan_4k30_hdr.usable_vram_mb,
+        r.plan_4k30_hdr.hv_gain_pct,
         r.cma_reflex.p99_before_ms,
         r.cma_reflex.p99_after_ms,
         r.cma_reflex.variance_drop_pct,
@@ -750,6 +789,20 @@ mod tests {
         assert!(p4k.est_vram_mb <= 5501);
         assert!(p4k.est_base_fps >= 28.0);
         assert!(p4k.hv_gain_pct > 10.0);
+
+        let p4k30 = solve_fg_optimal_operating_point(&FgTargetSpec {
+            display_label: "4K30_HDR".into(),
+            display_w: 3840,
+            display_h: 2160,
+            target_hz: 30,
+            total_vram_mb: 6141,
+            rt_heavy: true,
+            dlss4_fg_ok: true,
+        });
+        assert!(p4k30.maxsat_ok);
+        assert_eq!(p4k30.fg_mode, "FG_Off");
+        assert_eq!(p4k30.vrr_cap_fps, 30);
+        assert!(p4k30.est_display_fps <= 30.0);
 
         let gpu = DeepGpuTelemetry {
             present: true,

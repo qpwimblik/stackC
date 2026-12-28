@@ -16,6 +16,7 @@ use stackc::hyperwin_hifi_audio::run_hifi_audio_audit_and_bench;
 
 use crate::hyperwin_net_gpu::probe_wifi_and_gateway;
 use crate::hyperwin_nvof_fg::probe_ada_video_silicon_caps;
+use crate::hyperwin_render_stats::probe_all_displays_hdr_status;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DisplayMonitorInfo {
@@ -31,6 +32,9 @@ pub struct DisplayMonitorInfo {
     pub exact_24p_hz: Option<u32>,
     pub exact_60p_hz: Option<u32>,
     pub stuck_low_hz: bool,
+    pub hdr_active: bool,
+    pub hdr_supported: bool,
+    pub intentional_4k30_hdr: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -191,6 +195,15 @@ pub fn choose_optimal_display_hz(disp: &DisplayMonitorInfo, src_fps: f64) -> (u3
         return (disp.current_hz, "EXACT_6X_24P_OR_FRACTIONAL_OFA_144HZ");
     }
     let has = |h: u32| disp.avail_native_hz.contains(&h);
+    if disp.intentional_4k30_hdr {
+        if (src_fps - 24.0).abs() < 0.01 && has(24) {
+            return (24, "NATIVE_24P_ZERO_PULLDOWN");
+        }
+        if (src_fps - 23.976).abs() < 0.025 && has(23) {
+            return (23, "NATIVE_23_976P_ZERO_PULLDOWN");
+        }
+        return (disp.current_hz.max(30), "4K30_HDR10_EXACT_VSYNC_LOCK");
+    }
     if (src_fps - 24.0).abs() < 0.01 && has(24) {
         return (24, "NATIVE_24P_ZERO_PULLDOWN");
     }
@@ -437,6 +450,7 @@ mod win32_av {
     }
 
     pub fn enum_displays() -> Vec<DisplayMonitorInfo> {
+        let hdr_list = super::probe_all_displays_hdr_status();
         let mut out = Vec::new();
         for idx in 0..16u32 {
             let mut dd = [0u8; 840];
@@ -496,7 +510,15 @@ mod win32_av {
             let exact_60p_hz = [60u32, 120, 240, 59]
                 .into_iter()
                 .find(|h| modes.contains(h));
-            let stuck_low_hz = current_hz <= 30 && modes.iter().any(|&h| h >= 59);
+            let hdr_info = hdr_list
+                .iter()
+                .find(|h| h.device_name.eq_ignore_ascii_case(&dev_name));
+            let hdr_active = hdr_info.map(|h| h.hdr_active).unwrap_or(false);
+            let hdr_supported = hdr_info.map(|h| h.hdr_supported).unwrap_or(false);
+            let intentional_4k30_hdr =
+                width >= 3840 && height >= 2160 && (29..=31).contains(&current_hz) && hdr_active;
+            let stuck_low_hz =
+                current_hz <= 30 && modes.iter().any(|&h| h >= 59) && !intentional_4k30_hdr;
 
             out.push(DisplayMonitorInfo {
                 device_name: dev_name,
@@ -511,6 +533,9 @@ mod win32_av {
                 exact_24p_hz,
                 exact_60p_hz,
                 stuck_low_hz,
+                hdr_active,
+                hdr_supported,
+                intentional_4k30_hdr,
             });
         }
         out
@@ -686,7 +711,13 @@ pub fn run_av_sync_suite_audit() -> AvSyncSuiteReport {
 
     let primary_disp = displays.iter().find(|d| d.is_primary).or_else(|| displays.first());
     let tv_disp = displays.iter().find(|d| !d.is_primary);
-    let active_hz = tv_disp.or(primary_disp).map(|d| d.current_hz).unwrap_or(60);
+    let active_disp = tv_disp.or(primary_disp);
+    let active_hz = active_disp.map(|d| d.current_hz).unwrap_or(60);
+    let active_src_fps = if tv_disp.map(|d| d.intentional_4k30_hdr).unwrap_or(false) {
+        30.0
+    } else {
+        60.0
+    };
 
     let saved = load_av_sync_profiles();
     let matched = saved.iter().find(|p| p.endpoint.eq_ignore_ascii_case(&ep_name));
@@ -695,7 +726,7 @@ pub fn run_av_sync_suite_audit() -> AvSyncSuiteReport {
     } else {
         (prior_ms + min_ms.min(20.0), false)
     };
-    let (video_ms, net_offset_ms) = compute_net_av_offset_ms(est_audio_ms, active_hz, false, 60.0);
+    let (video_ms, net_offset_ms) = compute_net_av_offset_ms(est_audio_ms, active_hz, false, active_src_fps);
 
     let wifi = probe_wifi_and_gateway(false);
     let wifi_5ghz = !wifi.connected || wifi.band_label.contains("5") || wifi.band_label.contains("6");
@@ -713,7 +744,7 @@ pub fn run_av_sync_suite_audit() -> AvSyncSuiteReport {
     );
 
     let recommended_tv_hz = tv_disp
-        .map(|d| choose_optimal_display_hz(d, 60.0).0)
+        .map(|d| choose_optimal_display_hz(d, active_src_fps as f64).0)
         .unwrap_or(60);
     let recommended_laptop_hint = primary_disp
         .map(|d| format!("{}Hz ({})", d.current_hz, choose_optimal_display_hz(d, 60.0).1))
@@ -751,7 +782,7 @@ pub fn format_av_sync_cli_report(r: &AvSyncSuiteReport) -> String {
     for d in &r.displays {
         let _ = writeln!(
             out,
-            "Display          : {} ({}) | {}x{} @ {}Hz | pos=({},{}) | primary={} | stuck30={} | modes={:?}",
+            "Display          : {} ({}) | {}x{} @ {}Hz | pos=({},{}) | primary={} | hdr={} | hdr4k30={} | stuck30={} | modes={:?}",
             d.device_name,
             d.friendly_name,
             d.width,
@@ -760,6 +791,8 @@ pub fn format_av_sync_cli_report(r: &AvSyncSuiteReport) -> String {
             d.pos_x,
             d.pos_y,
             d.is_primary,
+            d.hdr_active,
+            d.intentional_4k30_hdr,
             d.stuck_low_hz,
             d.avail_native_hz
         );
@@ -830,6 +863,20 @@ pub fn export_av_sync_calibrator_kit(rep: &AvSyncSuiteReport) -> Result<String, 
          input-ipc-server=\\\\.\\pipe\\hyperwin_mpv\n",
         bt_delay_s
     );
+    let (_vid_30, net_30_ms) = compute_net_av_offset_ms(rep.audio.estimated_audio_ms, 30, false, 30.0);
+    let mpv_tv30_hdr = format!(
+        "# HyperWin v4.6 — Samsung QLED TV 4K30 HDR10 + Bluetooth/HDMI A/V Sync\n\
+         hwdec=d3d11va-copy\n\
+         vo=gpu-next\n\
+         gpu-api=d3d11\n\
+         target-colorspace-hint=yes\n\
+         video-sync=display-resample\n\
+         override-display-fps=30\n\
+         interpolation=no\n\
+         audio-delay={:.4}\n\
+         input-ipc-server=\\\\.\\pipe\\hyperwin_mpv\n",
+        -(net_30_ms / 1000.0)
+    );
     let mpv_tv24 = "# HyperWin v4.6 — Samsung QLED TV 4K24 Native Cinema (Zero Pulldown)\n\
                     hwdec=d3d11va-copy\n\
                     vo=gpu-next\n\
@@ -880,6 +927,7 @@ pub fn export_av_sync_calibrator_kit(rep: &AvSyncSuiteReport) -> Result<String, 
 
     fs::write(dir.join("mpv_laptop_144hz_bt.conf"), mpv_laptop).map_err(|e| format!("write laptop conf: {}", e))?;
     fs::write(dir.join("mpv_tv_4k60_bt.conf"), mpv_tv60).map_err(|e| format!("write tv60 conf: {}", e))?;
+    fs::write(dir.join("mpv_tv_4k30_hdr_bt.conf"), mpv_tv30_hdr).map_err(|e| format!("write tv30 hdr conf: {}", e))?;
     fs::write(dir.join("mpv_tv_4k24_cinema.conf"), mpv_tv24).map_err(|e| format!("write tv24 conf: {}", e))?;
     fs::write(dir.join("HYPERWIN_AV_SYNC_CALIBRATOR.html"), html).map_err(|e| format!("write html: {}", e))?;
     fs::write(dir.join("AV_SYNC_AUDIT.txt"), format_av_sync_cli_report(rep)).map_err(|e| format!("write audit: {}", e))?;
@@ -1001,6 +1049,23 @@ mod tests {
         assert_eq!(choose_optimal_display_hz(&tv, 24.0).0, 24);
         assert_eq!(choose_optimal_display_hz(&tv, 50.0).0, 50);
         assert_eq!(choose_optimal_display_hz(&tv, 60.0).0, 60);
+
+        let tv_4k30_hdr = DisplayMonitorInfo {
+            device_name: r"\\.\DISPLAY5".into(),
+            width: 3840,
+            height: 2160,
+            current_hz: 30,
+            avail_native_hz: vec![23, 24, 25, 29, 30, 50, 59, 60],
+            hdr_active: true,
+            hdr_supported: true,
+            intentional_4k30_hdr: true,
+            stuck_low_hz: false,
+            ..Default::default()
+        };
+        assert!(!tv_4k30_hdr.stuck_low_hz);
+        assert_eq!(choose_optimal_display_hz(&tv_4k30_hdr, 30.0), (30, "4K30_HDR10_EXACT_VSYNC_LOCK"));
+        assert_eq!(choose_optimal_display_hz(&tv_4k30_hdr, 60.0), (30, "4K30_HDR10_EXACT_VSYNC_LOCK"));
+        assert_eq!(choose_optimal_display_hz(&tv_4k30_hdr, 24.0).0, 24);
 
         let profs = vec![AvSyncProfile {
             display: r"\\.\DISPLAY2".into(),

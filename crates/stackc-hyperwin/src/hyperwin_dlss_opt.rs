@@ -31,8 +31,8 @@ use crate::hyperwin_nvapi_rt::{
     NvApiRtAuditReport,
 };
 use crate::hyperwin_render_stats::{
-    probe_deep_gpu_telemetry, probe_display_and_render_pipeline, scan_installed_dlss_summary,
-    DeepGpuTelemetry, DisplayRenderAudit,
+    effective_display_fps_cap, probe_deep_gpu_telemetry, probe_display_and_render_pipeline,
+    scan_installed_dlss_summary, DeepGpuTelemetry, DisplayRenderAudit,
 };
 use crate::hyperwin_rt_aaa::solve_rt_vram_partition_maxsat;
 
@@ -117,9 +117,9 @@ fn eval_candidate(
     };
     let base_fps = (sc.base_fps_1080_rt * rt_mult * rr_fps_mult * preset_fps_mult) / res_factor;
     let disp_fps = if use_fg {
-        (base_fps * 1.72).min(spec.target_hz.saturating_sub(3) as f32)
+        (base_fps * 1.72).min(effective_display_fps_cap(spec.target_hz) as f32)
     } else {
-        base_fps.min(spec.target_hz.saturating_sub(3) as f32)
+        base_fps.min(effective_display_fps_cap(spec.target_hz) as f32)
     };
     let base_scene_mb = if spec.rt_heavy { 3650u64 } else { 2900u64 };
     let disp_extra_mb = ((px_ratio - 1.0).max(0.0) * 320.0) as u64;
@@ -135,7 +135,10 @@ fn eval_candidate(
 /// and compares the Ada-adaptive Pareto frontier vs stock static DLSS using exact 3D Hypervolume.
 pub fn solve_dlss_optimal_operating_point(spec: &DlssTargetSpec) -> DlssOperatingPointPlan {
     let usable_mb = spec.total_vram_mb.saturating_sub(640).max(2048);
-    let min_base_fps = if spec.display_w >= 3000 {
+    let fixed_30hz = spec.target_hz > 0 && spec.target_hz <= 35;
+    let min_base_fps = if fixed_30hz {
+        24.0_f32
+    } else if spec.display_w >= 3000 {
         28.0_f32
     } else if spec.rt_heavy {
         36.0_f32
@@ -156,7 +159,7 @@ pub fn solve_dlss_optimal_operating_point(spec: &DlssTargetSpec) -> DlssOperatin
     hard.push(vec![-9, -10]);
     hard.push(vec![11, 12]);
     hard.push(vec![-11, -12]);
-    if !spec.dlss4_fg_ok {
+    if fixed_30hz || !spec.dlss4_fg_ok {
         hard.push(vec![-10]);
     }
     if !spec.dlss4_rr_ok {
@@ -169,7 +172,9 @@ pub fn solve_dlss_optimal_operating_point(spec: &DlssTargetSpec) -> DlssOperatin
             soft.push((regret, vec![-((i + 1) as i32)]));
         }
     }
-    soft.push((28, vec![-9])); // prefer DLSS4 FG when affordable
+    if !fixed_30hz {
+        soft.push((28, vec![-9])); // prefer DLSS4 FG when affordable
+    }
     soft.push((24, vec![-11])); // prefer DLSS4 RR when affordable
 
     let mut chosen = (2usize, false, spec.dlss4_rr_ok);
@@ -204,19 +209,20 @@ pub fn solve_dlss_optimal_operating_point(spec: &DlssTargetSpec) -> DlssOperatin
     // Compare exact 3D Pareto Hypervolume [clarity, disp_fps, vram_headroom] adaptive vs stock.
     let mut adaptive_pts = Vec::with_capacity(SCALE_CANDIDATES.len());
     let mut stock_pts = Vec::with_capacity(SCALE_CANDIDATES.len());
+    let norm_hz = spec.target_hz.clamp(24, 480) as f32;
     for cand in SCALE_CANDIDATES {
-        let (_bf, df, vm, cl) = eval_candidate(spec, cand, spec.dlss4_fg_ok, spec.dlss4_rr_ok);
+        let (_bf, df, vm, cl) = eval_candidate(spec, cand, !fixed_30hz && spec.dlss4_fg_ok, spec.dlss4_rr_ok);
         let hr = (usable_mb.saturating_sub(vm) as f64 / usable_mb as f64).clamp(0.01, 1.0);
         adaptive_pts.push([
             ((cl + 4.0) / 120.0).clamp(0.01, 1.0) as f64,
-            (df / spec.target_hz.max(60) as f32).clamp(0.01, 1.0) as f64,
+            (df / norm_hz).clamp(0.01, 1.0) as f64,
             hr,
         ]);
         // Stock baseline: no log2(s) LOD fix (-0.11 clarity), legacy denoiser (+180 MB VRAM, lower FPS).
         let hr_s = (usable_mb.saturating_sub(vm + 180) as f64 / usable_mb as f64).clamp(0.01, 1.0);
         stock_pts.push([
             ((cl - 11.0).max(1.0) / 120.0).clamp(0.01, 1.0) as f64,
-            ((df * 0.86) / spec.target_hz.max(60) as f32).clamp(0.01, 1.0) as f64,
+            ((df * 0.86) / norm_hz).clamp(0.01, 1.0) as f64,
             hr_s,
         ]);
     }
@@ -325,7 +331,7 @@ fn eval_joint_cand(
     let (_, preset_lbl) = select_ada_optimal_dlss_preset(sc.pct, spec.dlss45_gen2_ok);
     let preset_mult = if preset_lbl.starts_with('M') || preset_lbl.starts_with('L') { 0.96 } else { 1.0 };
     let base_fps = (sc.base_fps_1080_rt * rt_mult * rr_fps_mult * preset_mult * tdp_scale * mem_pen) / res_factor;
-    let cap_hz = spec.target_hz.max(60).saturating_sub(3) as f32;
+    let cap_hz = effective_display_fps_cap(spec.target_hz) as f32;
     let (fg_mult, fg_mb, fg_lat_ms, fg_q) = match fg_mode {
         1 => (1.76_f32, 280u64, 5.2_f32, 4.0_f32),
         2 => (1.64_f32, 180u64, 6.8_f32, 2.0_f32),
@@ -350,7 +356,16 @@ pub fn solve_joint_dlss_fg_optimal_plan(spec: &JointDlssFgSpec) -> JointDlssFgPl
     let usable_mb = spec.total_vram_mb.saturating_sub(640).max(2048);
     let vpart = solve_rt_vram_partition_maxsat(spec.total_vram_mb, 640, true, spec.rt_heavy);
     let chroma_saved = vpart.chromasat_saved_mb;
-    let min_base_fps = if spec.display_w >= 3000 { 29.0_f32 } else if spec.rt_heavy { 38.0_f32 } else { 52.0_f32 };
+    let fixed_30hz = spec.target_hz > 0 && spec.target_hz <= 35;
+    let min_base_fps = if fixed_30hz {
+        24.0_f32
+    } else if spec.display_w >= 3000 {
+        29.0_f32
+    } else if spec.rt_heavy {
+        38.0_f32
+    } else {
+        52.0_f32
+    };
 
     // 15 vars: 1..=8 scale, 9=FG_Off, 10=DLSS4_AI_FG_2x, 11=Adaptive_OFA_V5, 12=RR_Off, 13=RR_On, 14=Rfx_On, 15=Rfx_Boost
     let mut hard: Vec<Vec<i32>> = Vec::new();
@@ -363,19 +378,27 @@ pub fn solve_joint_dlss_fg_optimal_plan(spec: &JointDlssFgSpec) -> JointDlssFgPl
     hard.push(vec![-9, -10]); hard.push(vec![-9, -11]); hard.push(vec![-10, -11]);
     hard.push(vec![12, 13]); hard.push(vec![-12, -13]);
     hard.push(vec![14, 15]); hard.push(vec![-14, -15]);
-    if !spec.dlss4_fg_ok || !spec.hags_enabled { hard.push(vec![-10]); }
+    if fixed_30hz {
+        hard.push(vec![-10]);
+        hard.push(vec![-11]);
+    } else if !spec.dlss4_fg_ok || !spec.hags_enabled {
+        hard.push(vec![-10]);
+    }
     if !spec.dlss4_rr_ok { hard.push(vec![-13]); }
 
     for (i, sc) in SCALE_CANDIDATES.iter().enumerate() {
         let regret = 100u64.saturating_sub(sc.clarity_q);
         if regret > 0 { soft.push((regret, vec![-((i + 1) as i32)])); }
     }
-    soft.push((32, vec![-9]));
-    soft.push((14, vec![-11]));
+    if !fixed_30hz {
+        soft.push((32, vec![-9]));
+        soft.push((14, vec![-11]));
+    }
     soft.push((24, vec![-12]));
     soft.push((20, vec![-14]));
 
-    let mut chosen = (2usize, if spec.dlss4_fg_ok && spec.hags_enabled { 1usize } else { 2usize }, spec.dlss4_rr_ok, true);
+    let default_fg = if fixed_30hz { 0usize } else if spec.dlss4_fg_ok && spec.hags_enabled { 1usize } else { 2usize };
+    let mut chosen = (2usize, default_fg, spec.dlss4_rr_ok, true);
     let mut maxsat_ok = false;
     for _ in 0..96 {
         let out = hsat_mx_solve_maxsat_hybrid(15, &hard, &soft, 4000);
@@ -403,16 +426,17 @@ pub fn solve_joint_dlss_fg_optimal_plan(spec: &JointDlssFgSpec) -> JointDlssFgPl
     let (lod_steps, lod_f) = exact_dlss_lod_bias_steps(sc.pct);
     let (bf, df, lat, vm, _q) = eval_joint_cand(spec, sc, chosen.1, chosen.2, chosen.3, chroma_saved);
     let fg_name = match chosen.1 { 1 => "DLSS4_AI_FG_2x", 2 => "Adaptive_OFA_V5", _ => "FG_Off" };
-    let tp = solve_fg_tropical_half_period_pacing(bf, spec.target_hz.max(60), 1.35);
+    let norm_hz = spec.target_hz.clamp(24, 480);
+    let tp = solve_fg_tropical_half_period_pacing(bf, norm_hz, 1.35);
 
     let mut swar_packed = Vec::with_capacity(SCALE_CANDIDATES.len());
     let mut joint_pts = Vec::with_capacity(SCALE_CANDIDATES.len());
     let mut stock_pts = Vec::with_capacity(SCALE_CANDIDATES.len());
-    let best_fg = if spec.dlss4_fg_ok && spec.hags_enabled { 1 } else { 2 };
+    let best_fg = if fixed_30hz { 0 } else if spec.dlss4_fg_ok && spec.hags_enabled { 1 } else { 2 };
     for cand in SCALE_CANDIDATES {
         let (_b, d_a, l_a, v_a, q_a) = eval_joint_cand(spec, cand, best_fg, spec.dlss4_rr_ok, true, chroma_saved);
         let clarity_n = ((q_a + 4.0) / 124.0).clamp(0.01, 1.0);
-        let fluid_n = (d_a / spec.target_hz.max(60) as f32).clamp(0.01, 1.0);
+        let fluid_n = (d_a / norm_hz as f32).clamp(0.01, 1.0);
         let lat_vram_n = (0.55 * (1.0 - (l_a / 90.0)) + 0.45 * (usable_mb.saturating_sub(v_a) as f32 / usable_mb as f32)).clamp(0.01, 1.0);
         joint_pts.push([clarity_n as f64, fluid_n as f64, lat_vram_n as f64]);
         swar_packed.push(swar21_pack_objectives(
@@ -420,9 +444,9 @@ pub fn solve_joint_dlss_fg_optimal_plan(spec: &JointDlssFgSpec) -> JointDlssFgPl
             fluid_n as f64,
             lat_vram_n as f64,
         ));
-        let (_bs, d_s, l_s, v_s, q_s) = eval_joint_cand(spec, cand, 2, false, false, 0);
+        let (_bs, d_s, l_s, v_s, q_s) = eval_joint_cand(spec, cand, if fixed_30hz { 0 } else { 2 }, false, false, 0);
         let cl_s = ((q_s - 11.0).max(1.0) / 124.0).clamp(0.01, 1.0);
-        let fl_s = ((d_s * 0.85) / spec.target_hz.max(60) as f32).clamp(0.01, 1.0);
+        let fl_s = ((d_s * 0.85) / norm_hz as f32).clamp(0.01, 1.0);
         let lv_s = (0.55 * (1.0 - ((l_s + 9.0) / 90.0)) + 0.45 * (usable_mb.saturating_sub(v_s + 180) as f32 / usable_mb as f32)).clamp(0.01, 1.0);
         stock_pts.push([cl_s as f64, fl_s as f64, lv_s as f64]);
     }
@@ -454,7 +478,7 @@ pub fn solve_joint_dlss_fg_optimal_plan(spec: &JointDlssFgSpec) -> JointDlssFgPl
         use_dlss4_rr: chosen.2,
         fg_mode: fg_name.to_string(),
         reflex_boost: chosen.3,
-        vrr_cap_fps: spec.target_hz.max(60).saturating_sub(3),
+        vrr_cap_fps: effective_display_fps_cap(spec.target_hz),
         est_base_fps: bf,
         est_display_fps: df,
         est_latency_ms: lat,
@@ -805,8 +829,10 @@ pub struct Dlss4StageReport {
     pub games_audited: usize,
     pub plan_1080p144: DlssOperatingPointPlan,
     pub plan_4k60_tv: DlssOperatingPointPlan,
+    pub plan_4k30_hdr_tv: DlssOperatingPointPlan,
     pub joint_1080p144: JointDlssFgPlan,
     pub joint_4k60_tv: JointDlssFgPlan,
+    pub joint_4k30_hdr_tv: JointDlssFgPlan,
     pub conflicts: Vec<DlssFgConflictEntry>,
     pub pacer: DlssUdutPacerReport,
     pub oracle: DlssS3OracleReport,
@@ -881,14 +907,43 @@ pub fn run_dlss_4stage_audit_and_bench() -> Dlss4StageReport {
         vrr_enabled: disp.vrr_enabled,
         hags_enabled: true,
     });
+    let spec_4k30_hdr = DlssTargetSpec {
+        display_label: "4K_30Hz_HDR_TV".to_string(),
+        display_w: 3840,
+        display_h: 2160,
+        target_hz: 30,
+        total_vram_mb: vram_tot,
+        rt_heavy: true,
+        dlss45_gen2_ok: nvapi.ngx.dlss45_gen2_ok,
+        dlss4_fg_ok: fg_ok,
+        dlss4_rr_ok: rr_ok,
+    };
+    let j_4k30_hdr = solve_joint_dlss_fg_optimal_plan(&JointDlssFgSpec {
+        display_label: "4K_30Hz_HDR_TV".to_string(),
+        display_w: 3840,
+        display_h: 2160,
+        target_hz: 30,
+        total_vram_mb: vram_tot,
+        vram_used_mb: gpu.vram_used_mb,
+        gpu_power_limit_w: gpu.power_limit_w,
+        mem_ctrl_util_pct: gpu.mem_ctrl_util_pct,
+        rt_heavy: true,
+        dlss45_gen2_ok: nvapi.ngx.dlss45_gen2_ok,
+        dlss4_fg_ok: fg_ok,
+        dlss4_rr_ok: rr_ok,
+        vrr_enabled: false,
+        hags_enabled: true,
+    });
     Dlss4StageReport {
         nvapi,
         dlss_dll_count: dlss_cnt,
         games_audited: games.len(),
         plan_1080p144: solve_dlss_optimal_operating_point(&spec_1080),
         plan_4k60_tv: solve_dlss_optimal_operating_point(&spec_4k),
+        plan_4k30_hdr_tv: solve_dlss_optimal_operating_point(&spec_4k30_hdr),
         joint_1080p144: j_1080,
         joint_4k60_tv: j_4k,
+        joint_4k30_hdr_tv: j_4k30_hdr,
         conflicts,
         pacer: compute_dlss_udut_bandwidth_pacer(&gpu, &disp),
         oracle: eval_dlss_s3_halo_ghost_oracle(),
@@ -903,6 +958,7 @@ pub fn format_dlss_4stage_cli_report(r: &Dlss4StageReport) -> String {
         "HYPERWIN_DLSS_OPT|nvapi_ok={}|ngx(sr={},rr={},fg={},sl_fg={},sl_rfx={},sl_pcl={})|neg_lod={:?}|af={:?}|sc_sz={:?}|dlls={}|games={}|conflicts={}\n  \
          JOINT_1080p(s={}%,{},fg={},rr={},rfx={},lod={:.3},vram={}/{}MB,cs_save={}MB,base={:.1},disp={:.1},lat={:.1}ms,pareto={},hv=+{:.1}%)\n  \
          JOINT_4K60(s={}%,{},fg={},rr={},rfx={},lod={:.3},vram={}/{}MB,cs_save={}MB,base={:.1},disp={:.1},lat={:.1}ms,pareto={},hv=+{:.1}%)\n  \
+         JOINT_4K30_HDR(s={}%,{},fg={},rr={},rfx={},cap={},lod={:.3},vram={}/{}MB,cs_save={}MB,base={:.1},disp={:.1},lat={:.1}ms,pareto={},hv=+{:.1}%)\n  \
          PACER={}({},{},udut={})|ORACLE(halo={:.2}->{:.2}%,ghost={:.1}->{:.1}%,shimmer={:.3}->{:.3},tsr3_grp={},tsr3={:.3}ms/{:.1}fps)\n  \
          {}\n  {}",
         r.nvapi.nvapi_loaded,
@@ -946,6 +1002,21 @@ pub fn format_dlss_4stage_cli_report(r: &Dlss4StageReport) -> String {
         r.joint_4k60_tv.est_latency_ms,
         r.joint_4k60_tv.swar21_pareto_count,
         r.joint_4k60_tv.hv_gain_pct,
+        r.joint_4k30_hdr_tv.scale_pct,
+        r.joint_4k30_hdr_tv.preset_label,
+        r.joint_4k30_hdr_tv.fg_mode,
+        r.joint_4k30_hdr_tv.use_dlss4_rr,
+        r.joint_4k30_hdr_tv.reflex_boost,
+        r.joint_4k30_hdr_tv.vrr_cap_fps,
+        r.joint_4k30_hdr_tv.lod_bias_f32,
+        r.joint_4k30_hdr_tv.est_vram_mb,
+        r.joint_4k30_hdr_tv.usable_vram_mb,
+        r.joint_4k30_hdr_tv.chromasat_saved_mb,
+        r.joint_4k30_hdr_tv.est_base_fps,
+        r.joint_4k30_hdr_tv.est_display_fps,
+        r.joint_4k30_hdr_tv.est_latency_ms,
+        r.joint_4k30_hdr_tv.swar21_pareto_count,
+        r.joint_4k30_hdr_tv.hv_gain_pct,
         r.pacer.selected_arm,
         r.pacer.recommended_preset,
         r.pacer.target_scale_pct,
@@ -1314,6 +1385,12 @@ mod tests {
         assert!(rep.joint_1080p144.hv_gain_pct > 20.0, "joint_hv_1080={}", rep.joint_1080p144.hv_gain_pct);
         assert!(rep.joint_4k60_tv.maxsat_ok && rep.joint_4k60_tv.est_vram_mb <= rep.joint_4k60_tv.usable_vram_mb);
         assert!(rep.joint_4k60_tv.hv_gain_pct > 20.0, "joint_hv_4k={}", rep.joint_4k60_tv.hv_gain_pct);
+        assert!(rep.joint_4k30_hdr_tv.maxsat_ok && rep.joint_4k30_hdr_tv.est_vram_mb <= rep.joint_4k30_hdr_tv.usable_vram_mb);
+        assert_eq!(rep.joint_4k30_hdr_tv.vrr_cap_fps, 30);
+        assert!(rep.joint_4k30_hdr_tv.est_display_fps <= 30.0);
+        assert_eq!(rep.joint_4k30_hdr_tv.fg_mode, "FG_Off");
+        assert!(!rep.plan_4k30_hdr_tv.use_dlss4_fg);
+        assert!(rep.plan_4k30_hdr_tv.est_display_fps <= 30.0);
 
         // Stateful Bierman-Thornton UDU^T pacer
         assert!(rep.pacer.bierman_udut_active);

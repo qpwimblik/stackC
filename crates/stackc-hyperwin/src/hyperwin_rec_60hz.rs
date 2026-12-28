@@ -79,6 +79,7 @@ pub struct WukongRec60HzConfig {
     pub is_10bit: bool,
     pub cq: u8,
     pub fps: u32,
+    pub explicit_fps: bool,
     pub enable_roi_qp: bool,
     pub record_audio: bool,
     pub duration_secs: Option<u64>,
@@ -100,6 +101,7 @@ impl Default for WukongRec60HzConfig {
             is_10bit: true,
             cq: 20,
             fps: 60,
+            explicit_fps: false,
             enable_roi_qp: true,
             record_audio: true,
             duration_secs: None,
@@ -1048,13 +1050,22 @@ pub fn record_wukong_60hz_session(cfg: &WukongRec60HzConfig) -> Result<WukongRec
     }
 
     let mut conv = RecCudaConvertSession::init_converter(w as usize, h as usize, eff_10bit)?;
+    let fps = if cfg.explicit_fps {
+        cfg.fps.clamp(24, 120)
+    } else {
+        let dwm_hz = crate::hyperwin_live_fg::probe_dwm_vblank_timing().exact_hz;
+        if (23.0..=35.0).contains(&dwm_hz) {
+            dwm_hz.round().clamp(24.0, 30.0) as u32
+        } else {
+            cfg.fps.clamp(24, 120)
+        }
+    };
     let tag = timestamp_tag();
     let ext = if cfg.codec == NvEncCodec::Av1 { "ivf" } else { "hevc" };
-    let raw_vid = cfg.out_dir.join(format!("wukong_60hz_{}.{}", tag, ext));
-    let wav_path = cfg.out_dir.join(format!("wukong_60hz_{}.wav", tag));
-    let out_mp4 = cfg.out_dir.join(format!("wukong_60hz_{}.mp4", tag));
+    let raw_vid = cfg.out_dir.join(format!("wukong_{}hz_{}.{}", fps, tag, ext));
+    let wav_path = cfg.out_dir.join(format!("wukong_{}hz_{}.wav", fps, tag));
+    let out_mp4 = cfg.out_dir.join(format!("wukong_{}hz_{}.mp4", fps, tag));
 
-    let fps = cfg.fps.clamp(24, 120);
     let nv_cfg = NvEncDirectConfig {
         codec: cfg.codec,
         width: w,

@@ -716,8 +716,15 @@ impl HyperWinGuiState {
         fill_rect_rgba(&mut self.rgba, HW_W, HW_H, 0, 55, HW_W as i32, 56, [48, 86, 120, 255], false);
         draw_text_rgba(&mut self.rgba, HW_W, HW_H, 16, 12, 2, "HYPERWIN GOVERNOR 3.3", [110, 240, 200, 255], true, true, false);
         let pwr = if self.report.hw.on_ac_power { "AC" } else { "BATT" };
+        let hdr_tag = if self.display_audit.hdr_active {
+            " | HDR10"
+        } else if self.display_audit.has_4k30_hdr_tv {
+            " | TV 4K30 HDR"
+        } else {
+            ""
+        };
         let hdr_sub = format!(
-            "{} | {}% RAM {}MB FREE | GPU {} @ {}MHz | {}x{} {}Hz | P=0X{:X} E=0X{:X}",
+            "{} | {}% RAM {}MB FREE | GPU {} @ {}MHz | {}x{} {}Hz{} | P=0X{:X} E=0X{:X}",
             pwr,
             self.report.hw.ram_used_pct,
             self.report.hw.ram_avail_mb,
@@ -726,6 +733,7 @@ impl HyperWinGuiState {
             self.display_audit.width,
             self.display_audit.height,
             self.display_audit.current_hz,
+            hdr_tag,
             self.report.p_core_mask,
             self.report.e_core_mask
         );

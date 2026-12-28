@@ -25,8 +25,8 @@ use crate::hyperwin_nvapi_rt::{
     exact_hypervolume_3d, NvApiRtApplyReport, NvApiRtAuditReport,
 };
 use crate::hyperwin_render_stats::{
-    probe_deep_gpu_telemetry, probe_display_and_render_pipeline, DeepGpuTelemetry,
-    DisplayRenderAudit,
+    effective_display_fps_cap, probe_deep_gpu_telemetry, probe_display_and_render_pipeline,
+    DeepGpuTelemetry, DisplayRenderAudit,
 };
 use crate::hyperwin_rt_aaa::RtUdutController;
 pub use crate::hyperwin_tsr_ptx::{
@@ -89,6 +89,8 @@ pub struct WukongTsrOperatingPlan {
     pub lod_bias_steps: i32,
     pub lod_bias_f32: f32,
     pub aa_quality: u32,
+    pub target_hz: u32,
+    pub hdr_4k30_mode: bool,
     pub base_fps_cap: u32,
     pub ofa_mult: u32,
     pub est_base_fps: f32,
@@ -163,7 +165,7 @@ fn eval_tsr_candidate(
         base_fps
     };
     let mult = if use_ofa { spec.ofa_fg_mult.clamp(2, 4) as f32 } else { 1.0 };
-    let out_fps = (capped_base * mult).min(spec.target_hz.max(60).saturating_sub(3) as f32);
+    let out_fps = (capped_base * mult).min(effective_display_fps_cap(spec.target_hz) as f32);
     let base_scene_mb = if spec.rt_enabled { 3680u64 } else { 2920u64 };
     let aa_mb = if high_aa { 110u64 } else { 60u64 };
     let ofa_mb = if use_ofa { 180u64 } else { 0u64 };
@@ -177,7 +179,14 @@ fn eval_tsr_candidate(
 /// MaxSAT and proves exact 3D Pareto Hypervolume improvement vs stock Low-AA TSR.
 pub fn solve_wukong_tsr_optimal_point(spec: &WukongTsrTargetSpec) -> WukongTsrOperatingPlan {
     let usable_mb = spec.total_vram_mb.saturating_sub(640).max(2048);
-    let min_base_fps = if spec.display_w >= 3000 { 30.0_f32 } else { 45.0_f32 };
+    let fixed_30hz = spec.target_hz > 0 && spec.target_hz <= 35;
+    let min_base_fps = if fixed_30hz {
+        24.0_f32
+    } else if spec.display_w >= 3000 {
+        30.0_f32
+    } else {
+        45.0_f32
+    };
 
     // Vars: 1..=6 TSR scales, 7=AA_Low(0), 8=AA_High(3), 9=OFA_Off(1x), 10=OFA_On(2x).
     let mut hard: Vec<Vec<i32>> = Vec::new();
@@ -192,7 +201,7 @@ pub fn solve_wukong_tsr_optimal_point(spec: &WukongTsrTargetSpec) -> WukongTsrOp
     hard.push(vec![-7, -8]);
     hard.push(vec![9, 10]);
     hard.push(vec![-9, -10]);
-    if spec.ofa_fg_mult < 2 {
+    if fixed_30hz || spec.ofa_fg_mult < 2 {
         hard.push(vec![-10]);
     }
     for (i, sc) in TSR_SCALE_CANDIDATES.iter().enumerate() {
@@ -204,9 +213,11 @@ pub fn solve_wukong_tsr_optimal_point(spec: &WukongTsrTargetSpec) -> WukongTsrOp
         }
     }
     soft.push((32, vec![-7])); // Strongly prefer sg.AntiAliasingQuality=3 TSR High.
-    soft.push((36, vec![-9])); // Strongly prefer Ada OFA v5 FG restoration.
+    if !fixed_30hz {
+        soft.push((36, vec![-9])); // Strongly prefer Ada OFA v5 FG restoration on >=60Hz displays.
+    }
 
-    let mut chosen = (2usize, true, spec.ofa_fg_mult >= 2);
+    let mut chosen = (2usize, true, !fixed_30hz && spec.ofa_fg_mult >= 2);
     let mut solved = false;
     for _iter in 0..48 {
         let out = hsat_mx_solve_maxsat_hybrid(10, &hard, &soft, 4000);
@@ -236,12 +247,13 @@ pub fn solve_wukong_tsr_optimal_point(spec: &WukongTsrTargetSpec) -> WukongTsrOp
 
     let mut adaptive_pts = Vec::with_capacity(TSR_SCALE_CANDIDATES.len());
     let mut stock_pts = Vec::with_capacity(TSR_SCALE_CANDIDATES.len());
+    let norm_hz = spec.target_hz.clamp(24, 480) as f32;
     for cand in TSR_SCALE_CANDIDATES {
-        let (_bf, of_a, vm_a, cl_a) = eval_tsr_candidate(spec, cand, true, spec.ofa_fg_mult >= 2);
+        let (_bf, of_a, vm_a, cl_a) = eval_tsr_candidate(spec, cand, true, !fixed_30hz && spec.ofa_fg_mult >= 2);
         let hr_a = (usable_mb.saturating_sub(vm_a) as f64 / usable_mb as f64).clamp(0.01, 1.0);
         adaptive_pts.push([
             ((cl_a + 4.0) / 115.0).clamp(0.01, 1.0) as f64,
-            (of_a / spec.target_hz.max(60) as f32).clamp(0.01, 1.0) as f64,
+            (of_a / norm_hz).clamp(0.01, 1.0) as f64,
             hr_a,
         ]);
         // Stock Wukong TSR: AA=0, InsertFrame=0, untuned NRD, missing log2(s) LOD bias.
@@ -249,7 +261,7 @@ pub fn solve_wukong_tsr_optimal_point(spec: &WukongTsrTargetSpec) -> WukongTsrOp
         let hr_s = (usable_mb.saturating_sub(vm_s + 120) as f64 / usable_mb as f64).clamp(0.01, 1.0);
         stock_pts.push([
             ((cl_s - 10.0).max(1.0) / 115.0).clamp(0.01, 1.0) as f64,
-            (of_s / spec.target_hz.max(60) as f32).clamp(0.01, 1.0) as f64,
+            (of_s / norm_hz).clamp(0.01, 1.0) as f64,
             hr_s,
         ]);
     }
@@ -341,10 +353,14 @@ pub fn solve_wukong_tsr_optimal_point(spec: &WukongTsrTargetSpec) -> WukongTsrOp
             14.0_f32,
         )
     };
-    let eff_cap = spec.base_fps_cap.clamp(30, 144);
+    let eff_cap = if fixed_30hz {
+        spec.base_fps_cap.clamp(24, spec.target_hz.max(30))
+    } else {
+        spec.base_fps_cap.clamp(30, 144)
+    };
     let dyn_res_min_pct = sc.pct.saturating_sub(5).max(50);
     let dyn_res_max_pct = (sc.pct + 12).min(80);
-    let dyn_res_budget_ms = ((1000.0 / eff_cap as f32) - 0.65).clamp(6.0, 32.0);
+    let dyn_res_budget_ms = ((1000.0 / eff_cap as f32) - if fixed_30hz { 1.33 } else { 0.65 }).clamp(6.0, 32.0);
 
     WukongTsrOperatingPlan {
         scale_pct: sc.pct,
@@ -353,6 +369,8 @@ pub fn solve_wukong_tsr_optimal_point(spec: &WukongTsrTargetSpec) -> WukongTsrOp
         lod_bias_steps: lod_steps,
         lod_bias_f32: lod_f,
         aa_quality: if chosen.1 { 3 } else { 0 },
+        target_hz: spec.target_hz,
+        hdr_4k30_mode: fixed_30hz && spec.display_w >= 3000,
         base_fps_cap: eff_cap,
         ofa_mult: if chosen.2 { spec.ofa_fg_mult.clamp(2, 4) } else { 1 },
         est_base_fps: base_fps,
@@ -681,14 +699,15 @@ pub fn compute_tsr_udut_live_tuning(
         power_limit_w: 75.0,
         ..Default::default()
     };
+    let eff_hz = dwm_hz.round().clamp(24.0, 480.0) as u32;
     let disp = DisplayRenderAudit {
         width: 1920,
         height: 1080,
-        current_hz: dwm_hz.round().max(60.0) as u32,
-        max_hz: dwm_hz.round().max(60.0) as u32,
+        current_hz: eff_hz,
+        max_hz: eff_hz,
         ..Default::default()
     };
-    let base = base_fps_cap.clamp(30, 144) as f32;
+    let base = base_fps_cap.clamp(24, 144) as f32;
     let est_ms = 1000.0 / base;
     let pacer = ctrl.step_frame(&gpu, &disp, est_ms, 0.14);
     let trop = solve_fg_tropical_half_period_pacing(base, disp.max_hz, 1.45);
@@ -706,7 +725,7 @@ pub fn compute_tsr_udut_live_tuning(
         clarity,
         firefly_ratio,
         hud_lock: true,
-        pacing_ok: trop.half_period_ms > 0.0 && trop.paced_display_fps >= base,
+        pacing_ok: trop.half_period_ms > 0.0 && trop.paced_display_fps >= base.min(disp.max_hz as f32),
         half_period_ms: trop.half_period_ms,
         jitter_drop_pct: trop.jitter_drop_pct,
         vrrt_roughness_cutoff: pacer.vrrt_roughness_cutoff,
@@ -727,9 +746,10 @@ pub struct TsrLiveGovernorState {
 
 impl TsrLiveGovernorState {
     pub fn new(base_fps_cap: u32, dwm_hz: f64) -> Self {
+        let clamped_hz = dwm_hz.clamp(24.0, 480.0);
         Self {
-            base_fps_cap: base_fps_cap.clamp(30, 144),
-            dwm_hz: dwm_hz.max(60.0),
+            base_fps_cap: base_fps_cap.clamp(24, 144),
+            dwm_hz: clamped_hz,
             last_poll: None,
             vram_guard: VramSpilloverGuard::new(),
             cached: TsrUdutLiveTuning {
@@ -1370,8 +1390,17 @@ pub struct WukongTsrApplySummary {
 /// Applies all 4 stages live to *Black Myth: Wukong* with one-time `.pre_tsr_opt.bak` backups,
 /// isolated NVAPI DRS profile verification, and `%LOCALAPPDATA%\HyperWinGovernor\wukong_tsr_kit\` export.
 pub fn apply_wukong_tsr_optimal_profile(scale_pct: u32, base_fps_cap: u32) -> WukongTsrApplySummary {
+    apply_wukong_tsr_optimal_profile_for_mode(scale_pct, base_fps_cap, false)
+}
+
+/// Applies all 4 stages live to *Black Myth: Wukong*, automatically optimizing for
+/// native `4K @ 30 Hz HDR10` when `force_4k30_hdr` is set or a `4K30` display is active.
+pub fn apply_wukong_tsr_optimal_profile_for_mode(
+    scale_pct: u32,
+    base_fps_cap: u32,
+    force_4k30_hdr: bool,
+) -> WukongTsrApplySummary {
     let eff_scale = scale_pct.clamp(50, 75);
-    let eff_cap = base_fps_cap.clamp(30, 144);
     let gpu = probe_deep_gpu_telemetry();
     let vram_pct = if gpu.vram_total_mb > 0 {
         ((gpu.vram_used_mb * 100) / gpu.vram_total_mb) as u32
@@ -1383,16 +1412,36 @@ pub fn apply_wukong_tsr_optimal_profile(scale_pct: u32, base_fps_cap: u32) -> Wu
         if gpu.temp_c > 10.0 { gpu.temp_c } else { 58.0 },
         vram_pct,
     );
+    let use_4k30_hdr = force_4k30_hdr
+        || (disp.width >= 3840 && disp.current_hz > 0 && disp.current_hz <= 35);
+    let eff_cap = if use_4k30_hdr {
+        base_fps_cap.clamp(24, 30)
+    } else {
+        base_fps_cap.clamp(30, 144)
+    };
     let mut report = run_tsr_ultra_4stage_audit_and_bench();
-    let spec = WukongTsrTargetSpec {
-        display_w: disp.width.max(1920),
-        display_h: disp.height.max(1080),
-        target_hz: disp.max_hz.max(60),
-        total_vram_mb: if gpu.vram_total_mb >= 2048 { gpu.vram_total_mb } else { 6141 },
-        scale_pct: eff_scale,
-        base_fps_cap: eff_cap,
-        rt_enabled: true,
-        ofa_fg_mult: 2,
+    let spec = if use_4k30_hdr {
+        WukongTsrTargetSpec {
+            display_w: 3840,
+            display_h: 2160,
+            target_hz: 30,
+            total_vram_mb: if gpu.vram_total_mb >= 2048 { gpu.vram_total_mb } else { 6141 },
+            scale_pct: eff_scale,
+            base_fps_cap: eff_cap,
+            rt_enabled: true,
+            ofa_fg_mult: 1,
+        }
+    } else {
+        WukongTsrTargetSpec {
+            display_w: disp.width.max(1920),
+            display_h: disp.height.max(1080),
+            target_hz: disp.max_hz.max(60),
+            total_vram_mb: if gpu.vram_total_mb >= 2048 { gpu.vram_total_mb } else { 6141 },
+            scale_pct: eff_scale,
+            base_fps_cap: eff_cap,
+            rt_enabled: true,
+            ofa_fg_mult: 2,
+        }
     };
     let mut plan = solve_wukong_tsr_optimal_point(&spec);
     // Honor explicit user CLI scale/cap overrides cleanly and recompute DynamicRes envelope.
@@ -1403,9 +1452,15 @@ pub fn apply_wukong_tsr_optimal_profile(scale_pct: u32, base_fps_cap: u32) -> Wu
     plan.lod_bias_steps = ls;
     plan.lod_bias_f32 = lf;
     plan.base_fps_cap = eff_cap;
+    plan.target_hz = spec.target_hz;
+    plan.hdr_4k30_mode = use_4k30_hdr;
     plan.dyn_res_min_pct = eff_scale.saturating_sub(5).max(50);
     plan.dyn_res_max_pct = (eff_scale + 12).min(80);
-    plan.dyn_res_budget_ms = ((1000.0 / eff_cap as f32) - 0.65).clamp(6.0, 32.0);
+    plan.dyn_res_budget_ms = if use_4k30_hdr {
+        32.0
+    } else {
+        ((1000.0 / eff_cap as f32) - 0.65).clamp(6.0, 32.0)
+    };
     report.plan = plan.clone();
 
     let mut ini_updated = false;
@@ -1476,6 +1531,14 @@ pub fn apply_wukong_tsr_optimal_profile(scale_pct: u32, base_fps_cap: u32) -> Wu
         );
         fs::write(kit_dir.join("launch_wukong_tsr_ofa_fg.ps1"), launch_ps1)
             .map_err(|e| format!("write launch ps1: {e}"))?;
+        let launch_4k30_ps1 = format!(
+            "# Prepares Wukong TSR-Ultra 3.0 for native 4K @ 30 Hz HDR10 (exact 30 FPS lock, zero FG overhead)\r\n\
+             Write-Host 'Preparing Wukong TSR-Ultra 4K30 HDR10 session...' -ForegroundColor Green\r\n\
+             & '{exe_path}' --prepare-wukong-tsr-session --tsr-scale=65 --base-cap=30\r\n\
+             Write-Host 'Session ready. Launch Black Myth: Wukong natively in 4K30 HDR10.' -ForegroundColor Cyan\r\n"
+        );
+        fs::write(kit_dir.join("launch_wukong_tsr_4k30_hdr.ps1"), launch_4k30_ps1)
+            .map_err(|e| format!("write launch 4k30 ps1: {e}"))?;
         let restore_ps1 = format!(
             "# Switches Black Myth: Wukong back to DLSS 4.5 Preset M + Ray Reconstruction Preset K\r\n\
              Write-Host 'Restoring Wukong DLSS 4.5 + Ray Reconstruction profile...' -ForegroundColor Yellow\r\n\
@@ -1553,6 +1616,25 @@ mod tests {
         assert_eq!(p_6g.scalability.ray_tracing, 1);
         assert_eq!(p_6g.rt_refl_screen_pct, 75);
         assert!(p_6g.est_vram_saved_mb >= 700);
+
+        let p_4k30 = solve_wukong_tsr_optimal_point(&WukongTsrTargetSpec {
+            display_w: 3840,
+            display_h: 2160,
+            target_hz: 30,
+            base_fps_cap: 30,
+            total_vram_mb: 6141,
+            scale_pct: 65,
+            rt_enabled: true,
+            ofa_fg_mult: 2,
+        });
+        assert!(p_4k30.maxsat_ok);
+        assert_eq!(p_4k30.ofa_mult, 1);
+        assert!(p_4k30.est_output_fps <= 30.0);
+        assert!(p_4k30.dyn_res_budget_ms >= 31.5);
+        assert!(p_4k30.hdr_4k30_mode);
+        let udut30 = compute_tsr_udut_live_tuning(64.0, 75, 4200, 6141, 30, 30.0);
+        assert!(udut30.pacing_ok);
+        assert!((udut30.half_period_ms - 33.333).abs() < 0.2, "hp={}", udut30.half_period_ms);
 
         let p_8g = solve_wukong_tsr_optimal_point(&WukongTsrTargetSpec {
             total_vram_mb: 8192,

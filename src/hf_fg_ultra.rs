@@ -287,7 +287,12 @@ pub fn solve_fg_tropical_half_period_pacing(
     fg_pass_ms: f32,
 ) -> FgTropicalPacingReport {
     let base = base_fps.clamp(20.0, 240.0);
-    let cap_hz = target_hz.max(60).saturating_sub(3) as f32;
+    let fixed_low_hz = target_hz > 0 && target_hz <= 48;
+    let cap_hz = if fixed_low_hz {
+        target_hz.max(24) as f32 // Fixed-rate 24/25/30Hz HDMI TV: exact VBlank lock (no -3 VRR margin)
+    } else {
+        target_hz.max(60).saturating_sub(3) as f32
+    };
     let frame_ms = 1000.0 / base;
     let fg_ms = fg_pass_ms.clamp(0.25, 6.0);
     let cpu_ms = (frame_ms * 0.22).clamp(1.5, 6.5);
@@ -313,7 +318,11 @@ pub fn solve_fg_tropical_half_period_pacing(
     let serial: f32 = dur.iter().sum();
     let overlap = (serial - crit).max(0.0);
 
-    let paced_fps = (base * 1.78).min(cap_hz);
+    let paced_fps = if fixed_low_hz && base >= cap_hz {
+        cap_hz // Already saturates 30Hz VBlank natively — no framegen above display Hz
+    } else {
+        (base * 1.78).min(cap_hz)
+    };
     let half_period_ms = 1000.0 / paced_fps.max(1.0);
     // Unpaced alternating real/generated frames suffer ~(frame_ms - half_period_ms) * 0.55 jitter.
     let jitter_before = ((frame_ms - half_period_ms).abs() * 0.55 + fg_ms * 0.35).max(0.8);
@@ -1235,6 +1244,11 @@ mod tests {
         assert!(tp.jitter_after_ms < tp.jitter_before_ms);
         assert!(tp.async_ofa_overlap_ms > 0.0);
         assert!(tp.paced_display_fps > 60.0);
+        assert!(tp.paced_display_fps <= 141.0);
+
+        let tp30 = solve_fg_tropical_half_period_pacing(30.0, 30, 1.45);
+        assert_eq!(tp30.paced_display_fps, 30.0);
+        assert!((tp30.half_period_ms - 33.333).abs() < 0.2, "half_period={}", tp30.half_period_ms);
     }
 
     #[test]

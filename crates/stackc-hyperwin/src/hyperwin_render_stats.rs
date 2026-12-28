@@ -56,6 +56,25 @@ pub use crate::hyperwin_universal_opt::{
 use crate::hyperwin_net_gpu::{DnsResolverBench, GpuPrefEntry, GpuPrefMode, StorageShaderAudit, ThermalVramForecast, WifiNetTelemetry};
 use crate::hyperwin_security::SecurityShieldSnapshot;
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DisplayHdrInfo {
+    pub device_name: String,
+    pub hdr_active: bool,
+    pub hdr_supported: bool,
+    pub bpc: u32,
+    pub color_encoding: u32,
+}
+
+/// Canonical FPS cap: fixed-rate <=48 Hz TVs (24/25/30 Hz) lock to exact VBlank Hz
+/// (avoiding -3 VRR drop-frame judder); >=60 Hz panels keep the VRR -3 margin.
+pub fn effective_display_fps_cap(target_hz: u32) -> u32 {
+    if target_hz > 0 && target_hz <= 48 {
+        target_hz.max(24)
+    } else {
+        target_hz.max(60).saturating_sub(3)
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct DisplayRenderAudit {
     pub width: u32,
@@ -66,6 +85,10 @@ pub struct DisplayRenderAudit {
     pub hags_enabled: bool,
     pub windowed_opt_enabled: bool,
     pub vrr_enabled: bool,
+    pub hdr_active: bool,
+    pub hdr_supported: bool,
+    pub has_4k30_hdr_tv: bool,
+    pub tv_4k30_hdr_device: String,
     pub mmcss_gpu_priority: u32,
     pub mmcss_priority: u32,
     pub mmcss_sched_cat: String,
@@ -224,7 +247,7 @@ fn push_ring(ring: &mut VecDeque<f32>, val: f32) {
     ring.push_back(val);
 }
 
-pub fn compute_display_stability_index(
+pub fn compute_display_stability_index_with_hdr(
     current_hz: u32,
     max_hz: u32,
     hags_enabled: bool,
@@ -232,12 +255,15 @@ pub fn compute_display_stability_index(
     smooth_score: f32,
     temp_c: f32,
     vram_pct: u32,
+    intentional_hdr_low_hz: bool,
 ) -> (bool, u32, u32) {
-    let hz_suboptimal = max_hz > current_hz && current_hz > 0;
+    let hz_suboptimal = max_hz > current_hz && current_hz > 0 && !intentional_hdr_low_hz;
     let recommended_fps_cap = if current_hz >= 75 {
         current_hz - 3
     } else if current_hz >= 48 {
         current_hz - 2
+    } else if current_hz >= 23 {
+        current_hz
     } else {
         60
     };
@@ -264,6 +290,27 @@ pub fn compute_display_stability_index(
         score -= 8;
     }
     (hz_suboptimal, recommended_fps_cap, score.clamp(0, 100) as u32)
+}
+
+pub fn compute_display_stability_index(
+    current_hz: u32,
+    max_hz: u32,
+    hags_enabled: bool,
+    windowed_opt_enabled: bool,
+    smooth_score: f32,
+    temp_c: f32,
+    vram_pct: u32,
+) -> (bool, u32, u32) {
+    compute_display_stability_index_with_hdr(
+        current_hz,
+        max_hz,
+        hags_enabled,
+        windowed_opt_enabled,
+        smooth_score,
+        temp_c,
+        vram_pct,
+        false,
+    )
 }
 
 pub fn parse_nvidia_deep_csv(line: &str) -> DeepGpuTelemetry {
@@ -324,6 +371,26 @@ mod win32_render {
             i_mode_num: u32,
             lp_dev_mode: *mut u8,
         ) -> i32;
+        fn EnumDisplayDevicesW(
+            lp_device: *const u16,
+            i_dev_num: u32,
+            lp_display_device: *mut u8,
+            dw_flags: u32,
+        ) -> i32;
+        fn GetDisplayConfigBufferSizes(
+            flags: u32,
+            num_path_array_elements: *mut u32,
+            num_mode_info_array_elements: *mut u32,
+        ) -> i32;
+        fn QueryDisplayConfig(
+            flags: u32,
+            num_path_array_elements: *mut u32,
+            path_array: *mut u8,
+            num_mode_info_array_elements: *mut u32,
+            mode_info_array: *mut u8,
+            current_topology_id: *mut c_void,
+        ) -> i32;
+        fn DisplayConfigGetDeviceInfo(request_packet: *mut u8) -> i32;
     }
 
     #[link(name = "advapi32")]
@@ -418,6 +485,134 @@ mod win32_render {
             }
         }
         (width, height, current_hz, max_hz)
+    }
+
+    pub fn probe_primary_device_name() -> String {
+        for idx in 0..16u32 {
+            let mut dd = [0u8; 840];
+            dd[0..4].copy_from_slice(&840u32.to_le_bytes());
+            // SAFETY: Stack 840-byte `DISPLAY_DEVICEW` with `cb = 840`.
+            if unsafe { EnumDisplayDevicesW(std::ptr::null(), idx, dd.as_mut_ptr(), 0) } == 0 {
+                break;
+            }
+            let flags = u32::from_le_bytes([dd[324], dd[325], dd[326], dd[327]]);
+            if (flags & 0x0000_0004) != 0 {
+                let mut u16s = Vec::with_capacity(32);
+                for i in 0..32usize {
+                    let k = 4 + i * 2;
+                    let ch = u16::from_le_bytes([dd[k], dd[k + 1]]);
+                    if ch == 0 {
+                        break;
+                    }
+                    u16s.push(ch);
+                }
+                return String::from_utf16_lossy(&u16s);
+            }
+        }
+        String::new()
+    }
+
+    pub fn probe_device_res_hz(device_name: &str) -> Option<(u32, u32, u32)> {
+        let dev_w = to_wide_z(device_name);
+        let mut dm = [0u8; 220];
+        dm[68..70].copy_from_slice(&220u16.to_le_bytes());
+        // SAFETY: Valid UTF-16 display device name and 220-byte `DEVMODEW`.
+        if unsafe { EnumDisplaySettingsW(dev_w.as_ptr(), ENUM_CURRENT_SETTINGS, dm.as_mut_ptr()) } == 0 {
+            return None;
+        }
+        let w = u32::from_le_bytes([dm[172], dm[173], dm[174], dm[175]]);
+        let h = u32::from_le_bytes([dm[176], dm[177], dm[178], dm[179]]);
+        let hz = u32::from_le_bytes([dm[184], dm[185], dm[186], dm[187]]);
+        Some((w, h, hz))
+    }
+
+    pub fn probe_all_displays_hdr_status() -> Vec<DisplayHdrInfo> {
+        let mut out = Vec::new();
+        let mut np = 0u32;
+        let mut nm = 0u32;
+        // SAFETY: Queries active DisplayConfig buffer sizes (`QDC_ONLY_ACTIVE_PATHS = 2`).
+        if unsafe { GetDisplayConfigBufferSizes(2, &mut np, &mut nm) } != 0 || np == 0 {
+            return out;
+        }
+        let mut paths = vec![0u8; (np as usize) * 72];
+        let mut modes = vec![0u8; (nm as usize) * 64];
+        // SAFETY: Buffers sized directly from `GetDisplayConfigBufferSizes` (`72`/`64` byte structs).
+        if unsafe {
+            QueryDisplayConfig(
+                2,
+                &mut np,
+                paths.as_mut_ptr(),
+                &mut nm,
+                modes.as_mut_ptr(),
+                std::ptr::null_mut(),
+            )
+        } != 0
+        {
+            return out;
+        }
+        for i in 0..(np as usize) {
+            let p = &paths[i * 72..(i + 1) * 72];
+            // Source header: type=1, size=84, sourceInfo.adapterId @ 0..8, sourceInfo.id @ 8..12
+            let mut sn = [0u8; 84];
+            sn[0..4].copy_from_slice(&1u32.to_le_bytes());
+            sn[4..8].copy_from_slice(&84u32.to_le_bytes());
+            sn[8..16].copy_from_slice(&p[0..8]);
+            sn[16..20].copy_from_slice(&p[8..12]);
+            // SAFETY: Stack 84-byte `DISPLAYCONFIG_SOURCE_DEVICE_NAME`.
+            if unsafe { DisplayConfigGetDeviceInfo(sn.as_mut_ptr()) } != 0 {
+                continue;
+            }
+            let mut u16s = Vec::with_capacity(32);
+            for k in 0..32usize {
+                let off = 20 + k * 2;
+                let ch = u16::from_le_bytes([sn[off], sn[off + 1]]);
+                if ch == 0 {
+                    break;
+                }
+                u16s.push(ch);
+            }
+            let device_name = String::from_utf16_lossy(&u16s);
+
+            // Target advanced color info v2 (Win11 24H2+): type=15, size=36, targetInfo.adapterId @ 20..28, targetInfo.id @ 28..32
+            let mut ac2 = [0u8; 36];
+            ac2[0..4].copy_from_slice(&15u32.to_le_bytes());
+            ac2[4..8].copy_from_slice(&36u32.to_le_bytes());
+            ac2[8..16].copy_from_slice(&p[20..28]);
+            ac2[16..20].copy_from_slice(&p[28..32]);
+            // SAFETY: Stack 36-byte `DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2`.
+            let rc2 = unsafe { DisplayConfigGetDeviceInfo(ac2.as_mut_ptr()) };
+            let (hdr_active, hdr_supported, bpc, color_encoding) = if rc2 == 0 {
+                let value = u32::from_le_bytes([ac2[20], ac2[21], ac2[22], ac2[23]]);
+                let enc = u32::from_le_bytes([ac2[24], ac2[25], ac2[26], ac2[27]]);
+                let b = u32::from_le_bytes([ac2[28], ac2[29], ac2[30], ac2[31]]);
+                let mode = u32::from_le_bytes([ac2[32], ac2[33], ac2[34], ac2[35]]);
+                ((value & 2) != 0 && mode == 2, (value & 16) != 0, b, enc)
+            } else {
+                // Fallback for older Windows 10: type=9, size=32.
+                let mut ac1 = [0u8; 32];
+                ac1[0..4].copy_from_slice(&9u32.to_le_bytes());
+                ac1[4..8].copy_from_slice(&32u32.to_le_bytes());
+                ac1[8..16].copy_from_slice(&p[20..28]);
+                ac1[16..20].copy_from_slice(&p[28..32]);
+                // SAFETY: Stack 32-byte `DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO`.
+                if unsafe { DisplayConfigGetDeviceInfo(ac1.as_mut_ptr()) } == 0 {
+                    let value = u32::from_le_bytes([ac1[20], ac1[21], ac1[22], ac1[23]]);
+                    let enc = u32::from_le_bytes([ac1[24], ac1[25], ac1[26], ac1[27]]);
+                    let b = u32::from_le_bytes([ac1[28], ac1[29], ac1[30], ac1[31]]);
+                    ((value & 2) != 0, (value & 1) != 0, b, enc)
+                } else {
+                    (false, false, 8, 0)
+                }
+            };
+            out.push(DisplayHdrInfo {
+                device_name,
+                hdr_active,
+                hdr_supported,
+                bpc,
+                color_encoding,
+            });
+        }
+        out
     }
 
     pub fn read_dword(hklm: bool, subkey: &str, name: &str) -> Option<u32> {
@@ -612,10 +807,44 @@ pub fn probe_net_total_octets() -> (u64, u64) {
     }
 }
 
+pub fn probe_all_displays_hdr_status() -> Vec<DisplayHdrInfo> {
+    #[cfg(windows)]
+    {
+        win32_render::probe_all_displays_hdr_status()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
 pub fn probe_display_and_render_pipeline(smooth_score: f32, temp_c: f32, vram_pct: u32) -> DisplayRenderAudit {
     #[cfg(windows)]
     {
         let (width, height, current_hz, max_hz) = win32_render::probe_display_modes();
+        let hdr_list = win32_render::probe_all_displays_hdr_status();
+        let primary_name = win32_render::probe_primary_device_name();
+        let primary_hdr = hdr_list
+            .iter()
+            .find(|h| !primary_name.is_empty() && h.device_name.eq_ignore_ascii_case(&primary_name))
+            .or_else(|| hdr_list.first());
+        let hdr_active = primary_hdr.map(|h| h.hdr_active).unwrap_or(false);
+        let hdr_supported = primary_hdr.map(|h| h.hdr_supported).unwrap_or(false);
+        let mut has_4k30_hdr_tv = false;
+        let mut tv_4k30_hdr_device = String::new();
+        for h in &hdr_list {
+            if h.hdr_active {
+                if let Some((dw, dh, dhz)) = win32_render::probe_device_res_hz(&h.device_name) {
+                    if dw >= 3840 && dh >= 2160 && (29..=31).contains(&dhz) {
+                        has_4k30_hdr_tv = true;
+                        tv_4k30_hdr_device = h.device_name.clone();
+                        break;
+                    }
+                }
+            }
+        }
+        let intentional_hdr_low_hz =
+            width >= 3840 && height >= 2160 && (29..=31).contains(&current_hz) && hdr_active;
         let hags = win32_render::read_dword(
             true,
             "SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers",
@@ -658,7 +887,7 @@ pub fn probe_display_and_render_pipeline(smooth_score: f32, temp_c: f32, vram_pc
         )
         .unwrap_or_else(|| "Medium".to_string());
 
-        let (hz_suboptimal, cap, idx) = compute_display_stability_index(
+        let (hz_suboptimal, cap, idx) = compute_display_stability_index_with_hdr(
             current_hz,
             max_hz,
             hags,
@@ -666,6 +895,7 @@ pub fn probe_display_and_render_pipeline(smooth_score: f32, temp_c: f32, vram_pc
             smooth_score,
             temp_c,
             vram_pct,
+            intentional_hdr_low_hz,
         );
         DisplayRenderAudit {
             width,
@@ -676,6 +906,10 @@ pub fn probe_display_and_render_pipeline(smooth_score: f32, temp_c: f32, vram_pc
             hags_enabled: hags,
             windowed_opt_enabled: windowed_opt,
             vrr_enabled: vrr_en,
+            hdr_active,
+            hdr_supported,
+            has_4k30_hdr_tv,
+            tv_4k30_hdr_device,
             mmcss_gpu_priority: mmcss_gpu_prio,
             mmcss_priority: mmcss_prio,
             mmcss_sched_cat: mmcss_cat,
@@ -980,6 +1214,15 @@ mod tests {
         assert!(!sub_ok);
         assert_eq!(cap_ok, 141);
         assert!(idx_ok > idx_sub);
+
+        assert_eq!(effective_display_fps_cap(30), 30);
+        assert_eq!(effective_display_fps_cap(60), 57);
+        assert_eq!(effective_display_fps_cap(144), 141);
+        let (sub_4k30, cap_4k30, idx_4k30) =
+            compute_display_stability_index_with_hdr(30, 60, true, true, 0.95, 62.0, 45, true);
+        assert!(!sub_4k30);
+        assert_eq!(cap_4k30, 30);
+        assert!(idx_4k30 >= 90, "idx_4k30={}", idx_4k30);
     }
 
     #[test]
