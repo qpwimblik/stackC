@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  windows-check:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Verify zero external dependencies in root Cargo.toml
+        shell: pwsh
+        run: |
+          $lines = Get-Content Cargo.toml
+          $inDeps = $false
+          $found = @()
+          foreach ($line in $lines) {
+            $t = $line.Trim()
+            if ($t -match '^\[.*\]$') {
+              $inDeps = ($t -eq '[dependencies]')
+              continue
+            }
+            if ($inDeps -and $t -and -not $t.StartsWith('#')) {
+              $found += $t
+            }
+          }
+          if ($found.Count -gt 0) {
+            Write-Error ("Unexpected root dependencies: " + ($found -join ', '))
+            exit 1
+          }
+          Write-Host "OK: Root Cargo.toml [dependencies] is empty (0 external crates)."
+
+      - name: Cargo check workspace (all targets)
+        run: cargo check --workspace --all-targets
+
+      - name: Run CPU-safe HyperWin unit tests
+        run: cargo test -p stackc-hyperwin -- hyperwin_shader_load hyperwin_fs_mem hyperwin_tsr_session

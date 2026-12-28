@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>stackC — Zero-Dependency Rust, CUDA PTX, NVENC &amp; HyperWin Governor</title>
+  <meta name="description" content="Zero-dependency Rust workspace uniting the stackC compiler, HyperWin Governor, HyperConverter 4K60 HDR10/Dolby Vision/AV1 upscaler, HyperRWKV, HyperDOS 4+, PTZ archiver, HyperSing, and Lean 4 proofs." />
+  <meta property="og:title" content="stackC — Zero-Dependency Rust Workspace" />
+  <meta property="og:description" content="Compiler, Windows GPU governor, 4K60 HDR10/AV1 NVENC upscaler, HyperRWKV, HyperDOS 4+, and Lean 4 proofs — zero external Rust crates." />
+  <meta property="og:image" content="https://qpwimblik.github.io/stackC/assets/social_preview.png" />
+  <style>
+    :root {
+      --bg: #0b0e14;
+      --surface: #121722;
+      --border: #252f42;
+      --text: #e6edf3;
+      --muted: #9aa7b8;
+      --accent: #7c5cff;
+      --accent2: #2dd4bf;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Oxygen, Ubuntu, sans-serif;
+      background: radial-gradient(circle at 18% 0%, #1c1b36 0%, var(--bg) 52%);
+      color: var(--text);
+      line-height: 1.6;
+    }
+    .wrap { max-width: 1120px; margin: 0 auto; padding: 28px 20px 64px; }
+    header { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding-bottom: 24px; flex-wrap: wrap; }
+    .brand { font-weight: 800; font-size: 1.25rem; letter-spacing: 0.02em; }
+    .brand span { color: var(--accent2); }
+    nav a { color: var(--muted); text-decoration: none; margin-left: 18px; font-size: 0.95rem; }
+    nav a:hover { color: var(--text); }
+    .hero {
+      background: linear-gradient(135deg, rgba(124,92,255,0.16), rgba(45,212,191,0.08));
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 36px 28px;
+      margin-bottom: 28px;
+    }
+    .hero img.banner { width: 100%; height: auto; border-radius: 12px; border: 1px solid var(--border); margin-top: 22px; display: block; }
+    h1 { font-size: clamp(2rem, 4vw, 3rem); line-height: 1.12; margin-bottom: 12px; }
+    .lead { color: var(--muted); font-size: 1.08rem; max-width: 780px; }
+    .cta { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 22px; }
+    .btn {
+      display: inline-block; padding: 11px 18px; border-radius: 10px; font-weight: 600;
+      text-decoration: none; font-size: 0.95rem; border: 1px solid var(--border);
+      color: var(--text); background: var(--surface);
+    }
+    .btn.primary { background: linear-gradient(90deg, var(--accent), #5b7cff); border-color: transparent; color: #fff; }
+    .btn.teal { background: rgba(45,212,191,0.14); border-color: rgba(45,212,191,0.45); color: #b6fff2; }
+    .btn:hover { filter: brightness(1.1); }
+    h2 { font-size: 1.45rem; margin: 36px 0 14px; }
+    .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 14px; }
+    .card {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 18px;
+    }
+    .metric { font-size: 1.6rem; font-weight: 800; color: var(--accent2); margin-bottom: 4px; }
+    .label { font-size: 0.88rem; color: var(--muted); }
+    .gallery { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; }
+    .shot { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; overflow: hidden; }
+    .shot img { width: 100%; height: auto; display: block; }
+    .shot figcaption { padding: 10px 14px; font-size: 0.9rem; color: var(--muted); }
+    table { width: 100%; border-collapse: collapse; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; overflow: hidden; }
+    th, td { padding: 11px 14px; text-align: left; border-bottom: 1px solid var(--border); font-size: 0.93rem; }
+    th { color: var(--muted); font-weight: 600; background: rgba(255,255,255,0.02); }
+    tr:last-child td { border-bottom: none; }
+    td a { color: #9fc0ff; text-decoration: none; }
+    td a:hover { text-decoration: underline; }
+    footer { margin-top: 48px; padding-top: 20px; border-top: 1px solid var(--border); color: var(--muted); font-size: 0.88rem; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 12px; }
+    footer a { color: var(--text); text-decoration: none; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div class="brand">stack<span>C</span></div>
+      <nav>
+        <a href="#downloads">Downloads</a>
+        <a href="#benchmarks">Benchmarks</a>
+        <a href="#gallery">Gallery</a>
+        <a href="hyper_focal_neural_optimization_paper.html">Research Paper</a>
+        <a href="https://github.com/qpwimblik/stackC">GitHub</a>
+        <a href="https://github.com/qpwimblik/stackC/discussions">Discussions</a>
+      </nav>
+    </header>
+
+    <section class="hero">
+      <h1>Zero-Dependency Rust. Raw GPU Power.</h1>
+      <p class="lead">
+        A self-contained Windows &amp; Android engineering workspace by <strong>qpwimblik</strong>:
+        the <strong>stackC</strong> compiler &amp; IDE, <strong>HyperWin Governor</strong>,
+        <strong>HyperConverter</strong> 4K60 HDR10 / Dolby Vision 8.1 / AV1 NVENC upscaler,
+        <strong>HyperRWKV</strong> 3B latent chat, <strong>HyperDOS 4+</strong>, <strong>PTZ</strong> archiver,
+        <strong>HyperSing</strong> synthesis, and formal Lean 4 proofs — with <strong>zero third-party Rust crates</strong>.
+      </p>
+      <div class="cta">
+        <a class="btn primary" href="https://github.com/qpwimblik/stackC/releases/latest/download/HyperWin_Governor_Setup_x64.msi">Download HyperWin Governor v4.8.8 (.msi)</a>
+        <a class="btn teal" href="https://github.com/qpwimblik/stackC/releases/latest/download/HyperDOS4_Setup_x64.msi">Download HyperDOS 4+ v4.23.0 (.msi)</a>
+        <a class="btn" href="https://github.com/qpwimblik/stackC">View Source on GitHub</a>
+      </div>
+      <img class="banner" src="assets/social_preview.png" alt="stackC zero-dependency Rust showcase banner" />
+    </section>
+
+    <h2 id="benchmarks">Measured Benchmarks (RTX 4050 6 GB · i5-12450H · Windows 11)</h2>
+    <div class="stats">
+      <div class="card"><div class="metric">0 Crates</div><div class="label">External dependencies in root <code>Cargo.toml</code> (pure std + Win32 / CUDA PTX / NVENC FFI)</div></div>
+      <div class="card"><div class="metric">508.6 MB/s</div><div class="label">Parallel QD=6 <code>PrefetchVirtualMemory</code> shader pre-loader (2,560 MB / 60.6% coverage)</div></div>
+      <div class="card"><div class="metric">9.0× Faster</div><div class="label">Native Ada <code>sm_89</code> <code>.cubin</code> disk cache (49.4 ms cold → 5.5 ms warm)</div></div>
+      <div class="card"><div class="metric">31.65 MB</div><div class="label">Total VRAM for 60 Hz 10-bit AV1/HEVC Ada NVENC recorder (4.02 ms/frame)</div></div>
+    </div>
+
+    <h2 id="gallery">Visual Gallery</h2>
+    <div class="gallery">
+      <figure class="shot"><img src="assets/hyperwin_governor.png" alt="HyperWin Governor dashboard" /><figcaption>HyperWin Governor — AAA ray-tracing, VRAM guard, and real-time GPU/frame telemetry</figcaption></figure>
+      <figure class="shot"><img src="assets/hyperdos_3dfx.png" alt="HyperDOS 4+ 3Dfx runtime" /><figcaption>HyperDOS 4+ — native 1080p 3Dfx &amp; Mode 13h retro runtime (1.16 MB MSI)</figcaption></figure>
+      <figure class="shot"><img src="assets/raytracer_starlight.png" alt="Zero-dependency Rust ray tracer" /><figcaption>stackC Games — pure-Rust real-time hyper-focal 3D rendering demo</figcaption></figure>
+      <figure class="shot"><img src="assets/hypersing_studio.png" alt="HyperSing Studio UI" /><figcaption>HyperSing / HyperMIDI — Klatt-LF vocal synthesis and high-resolution MIDI studio</figcaption></figure>
+    </div>
+
+    <h2 id="downloads">Windows x64 Installers (Latest Release)</h2>
+    <table>
+      <thead><tr><th>Installer</th><th>Version</th><th>Size</th><th>Description</th></tr></thead>
+      <tbody>
+        <tr><td><a href="https://github.com/qpwimblik/stackC/releases/latest/download/HyperWin_Governor_Setup_x64.msi">HyperWin_Governor_Setup_x64.msi</a></td><td>v4.8.8</td><td>20.36 MB</td><td>HyperWin Governor, TSR-Ultra 6.0, 60 Hz AV1/HEVC Recorder, HyperConverter, HyperRWKV, Sniffnet</td></tr>
+        <tr><td><a href="https://github.com/qpwimblik/stackC/releases/latest/download/HyperDOS4_Setup_x64.msi">HyperDOS4_Setup_x64.msi</a></td><td>v4.23.0</td><td>1.16 MB</td><td>HyperDOS 4+ Workstation, 3Dfx, Mode 13h, ZPT Studio</td></tr>
+        <tr><td><a href="https://github.com/qpwimblik/stackC/releases/latest/download/sae_sai_installer.msi">sae_sai_installer.msi</a></td><td>v1.2.0</td><td>3.94 MB</td><td>stackC SAE Library &amp; Auto-Updater</td></tr>
+        <tr><td><a href="https://github.com/qpwimblik/stackC/releases/latest/download/sc_top_runs_deep_calc.msi">sc_top_runs_deep_calc.msi</a></td><td>v1.5.0</td><td>3.14 MB</td><td>SC Bot / Deep Calc Research Engine</td></tr>
+        <tr><td><a href="https://github.com/qpwimblik/stackC/releases/latest/download/PTZ_Archiver_Setup_x64.msi">PTZ_Archiver_Setup_x64.msi</a></td><td>v2.2.0</td><td>0.58 MB</td><td>PTZ Compression Archiver CLI &amp; GUI</td></tr>
+        <tr><td><a href="https://github.com/qpwimblik/stackC/releases/latest/download/HyperSing_Studio_Setup_x64.msi">HyperSing_Studio_Setup_x64.msi</a></td><td>v1.0.0</td><td>0.26 MB</td><td>HyperSing / HyperMIDI Studio</td></tr>
+      </tbody>
+    </table>
+    <p class="label" style="margin-top:10px">Verify checksums with <a style="color:#9fc0ff" href="https://github.com/qpwimblik/stackC/releases/latest/download/SHA256SUMS.txt">SHA256SUMS.txt</a> · SmartScreen: click <strong>More info → Run anyway</strong> after verifying hashes.</p>
+
+    <footer>
+      <div>MIT License · © 2026 Quoss Pliagiaous Wimblik (qpwimblik)</div>
+      <div><a href="https://github.com/qpwimblik/stackC/issues">Issues</a> · <a href="https://github.com/qpwimblik/stackC/discussions">Discussions</a> · <a href="https://github.com/qpwimblik/stackC/blob/main/LICENSE">License</a></div>
+    </footer>
+  </div>
+</body>
+</html>

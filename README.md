@@ -1,8 +1,45 @@
-# stackC
+<p align="center">
+  <img src="docs/assets/social_preview.png" alt="stackC — Zero-Dependency Rust, CUDA PTX, NVENC & HyperWin Governor" width="100%" />
+</p>
+
+<h1 align="center">stackC</h1>
+
+<p align="center">
+  <a href="https://github.com/qpwimblik/stackC/actions/workflows/ci.yml"><img src="https://github.com/qpwimblik/stackC/actions/workflows/ci.yml/badge.svg" alt="CI Status" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-2dd4bf?style=flat-square" alt="MIT License" /></a>
+  <a href="Cargo.toml"><img src="https://img.shields.io/badge/External_Crates-0-6f42c1?style=flat-square" alt="Zero External Crates" /></a>
+  <a href="https://qpwimblik.github.io/stackC/"><img src="https://img.shields.io/badge/Showcase-GitHub_Pages-0d6efd?style=flat-square" alt="Live Showcase Site" /></a>
+  <a href="https://github.com/qpwimblik/stackC/releases/latest"><img src="https://img.shields.io/github/v/release/qpwimblik/stackC?style=flat-square" alt="Latest Release" /></a>
+  <a href="https://github.com/qpwimblik/stackC/discussions"><img src="https://img.shields.io/badge/Community-Discussions-238636?style=flat-square" alt="GitHub Discussions" /></a>
+</p>
 
 **stackC** is a zero-external-dependency Rust workspace (`edition = "2021"`) by `qpwimblik` uniting the **stackC** compiler and IDE, real-time Windows and Android system governors (**HyperWin Governor** & **HyperDroid Governor**), a GPU-accelerated 4K 60 Hz HDR10 / Dolby Vision / AV1 upscaler (**HyperConverter**), **HyperDOS 4+**, the **PTZ** archiver, **HyperSing** / **HyperMIDI** audio synthesis, deep-research engines (**sc_top_runs**), interactive 3D ray-tracing demos, and formal Lean 4 mathematical proofs.
 
-> Zero third-party Rust crate dependencies are used across the workspace — the root `Cargo.toml` leaves `[dependencies]` empty and every crate links strictly to internal path crates.
+> Zero third-party Rust crate dependencies are used across the workspace — the root `Cargo.toml` leaves `[dependencies]` empty and every crate links strictly to internal path crates. Browse the live **[stackC Showcase Site](https://qpwimblik.github.io/stackC/)**.
+
+---
+
+## Visual Gallery
+
+| HyperWin Governor | HyperDOS 4+ (3Dfx) |
+| :---: | :---: |
+| <img src="docs/assets/hyperwin_governor.png" alt="HyperWin Governor dashboard" width="460" /> | <img src="docs/assets/hyperdos_3dfx.png" alt="HyperDOS 4+ 3Dfx runtime" width="460" /> |
+| **Pure-Rust Hyper-Focal Ray Tracer** | **HyperSing / HyperMIDI Studio** |
+| <img src="docs/assets/raytracer_starlight.png" alt="Pure-Rust ray tracer starlight render" width="460" /> | <img src="docs/assets/hypersing_studio.png" alt="HyperSing Studio UI" width="460" /> |
+
+---
+
+## Measured Benchmarks
+
+Measured on **NVIDIA RTX 4050 Laptop (6 GB VRAM) · Intel Core i5-12450H (4P+4E) · 16 GB RAM · Windows 11**:
+
+| Subsystem | Metric | Result |
+| --- | --- | --- |
+| **Workspace Dependencies** | Third-party crates in root `Cargo.toml` | **`0`** (pure `std` + Win32 / CUDA PTX / NVENC FFI) |
+| **Shader Standby Pre-Loader** | Parallel `QD=6` Win32 `PrefetchVirtualMemory` | **`2,560 MB` (`60.6%`) @ `508.6 MB/s`** (up from `32 MB` / `< 0.8%`) |
+| **CUDA Module Startup** | Native Ada `sm_89` `.cubin` disk cache | **`49.44 ms` cold → `5.50 ms` warm (`9.0×` faster)** |
+| **60 Hz 10-bit AV1/HEVC Recorder** | Total VRAM & per-frame pipeline time | **`31.65 MB` VRAM · `4.02 ms/frame`** (zero game hitch) |
+| **Architecture & Bug Audit** | `sc_top_runs` (`U:arch(scan)` / `U:deep(bug_hunt)`) | **`100/100` (`monoliths=0, dups=0, cycles=0`) · `open=0`** |
 
 ---
 
@@ -157,4 +194,12 @@ stackC/
 Thoughts, feedback, questions, and suggestions on **stackC** are very welcome:
 
 - **Email:** [qpwimblik@hotmail.co.uk](mailto:qpwimblik@hotmail.co.uk)
+- **GitHub Discussions:** [qpwimblik/stackC/discussions](https://github.com/qpwimblik/stackC/discussions)
 - **GitHub Issues:** [qpwimblik/stackC/issues](https://github.com/qpwimblik/stackC/issues)
+- **Showcase Site:** [qpwimblik.github.io/stackC](https://qpwimblik.github.io/stackC/)
+
+---
+
+## License
+
+This project is licensed under the **[MIT License](LICENSE)** — Copyright (c) 2026 Quoss Pliagiaous Wimblik (`qpwimblik`).
