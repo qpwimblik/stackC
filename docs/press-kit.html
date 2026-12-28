@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>stackC Press &amp; Reviewer Kit</title>
+  <meta name="description" content="Official press and reviewer kit for stackC &amp; HyperWin Governor — verified benchmarks, descriptions, screenshots, and MIT-licensed Windows x64 downloads." />
+  <style>
+    :root { --bg:#0b0e14; --surface:#121722; --border:#252f42; --text:#e6edf3; --muted:#9aa7b8; --accent:#2dd4bf; --link:#9fc0ff; }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); line-height: 1.65; }
+    .wrap { max-width: 980px; margin: 0 auto; padding: 32px 20px 64px; }
+    a { color: var(--link); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 28px; flex-wrap: wrap; gap: 12px; }
+    h1 { font-size: 2rem; margin-bottom: 6px; }
+    h2 { font-size: 1.3rem; margin: 30px 0 10px; color: var(--accent); }
+    .card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 18px 20px; margin-bottom: 14px; }
+    .muted { color: var(--muted); font-size: 0.94rem; }
+    table { width: 100%; border-collapse: collapse; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; overflow: hidden; }
+    th, td { padding: 10px 14px; text-align: left; border-bottom: 1px solid var(--border); font-size: 0.93rem; }
+    th { color: var(--muted); }
+    tr:last-child td { border-bottom: none; }
+    .shots { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px; }
+    .shot { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
+    .shot img { width: 100%; height: auto; display: block; }
+    .shot div { padding: 8px 12px; font-size: 0.88rem; color: var(--muted); }
+    code { background: #1a2233; padding: 2px 6px; border-radius: 5px; font-size: 0.9em; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div>
+        <h1>stackC — Press &amp; Reviewer Kit</h1>
+        <p class="muted">Zero-dependency Rust workspace · MIT License · Windows x64 MSI suite</p>
+      </div>
+      <div><a href="index.html">← Back to Showcase</a> · <a href="https://github.com/qpwimblik/stackC">GitHub Repo</a></div>
+    </header>
+
+    <h2>One-Sentence Pitch</h2>
+    <div class="card">
+      <strong>stackC</strong> is an MIT-licensed, zero-external-dependency Rust workspace uniting a self-hosted compiler &amp; IDE, the <strong>HyperWin Governor</strong> Windows GPU/gaming optimizer, a 4K60 HDR10/Dolby Vision/AV1 NVENC upscaler, a 3B local RWKV chat studio, the <strong>HyperDOS 4+</strong> 3Dfx/Mode 13h runtime, and formal Lean 4 proofs.
+    </div>
+
+    <h2>Fact Sheet</h2>
+    <table>
+      <tbody>
+        <tr><th>Project</th><td>stackC / HyperWin Governor</td></tr>
+        <tr><th>Author</th><td>Quoss Pliagiaous Wimblik (<code>qpwimblik</code>)</td></tr>
+        <tr><th>License</th><td><a href="https://github.com/qpwimblik/stackC/blob/main/LICENSE">MIT License</a></td></tr>
+        <tr><th>Dependencies</th><td><strong>0 third-party Rust crates</strong> in root <code>Cargo.toml</code> (pure <code>std</code> + Win32 / CUDA PTX / NVENC FFI)</td></tr>
+        <tr><th>Latest Release</th><td><a href="https://github.com/qpwimblik/stackC/releases/tag/v4.8.8">v4.8.8</a> (<a href="https://github.com/qpwimblik/stackC/releases/latest/download/SHA256SUMS.txt">SHA256SUMS.txt</a>)</td></tr>
+        <tr><th>CI Status</th><td><a href="https://github.com/qpwimblik/stackC/actions/workflows/ci.yml">GitHub Actions (windows-latest)</a></td></tr>
+        <tr><th>Contact</th><td><a href="mailto:qpwimblik@hotmail.co.uk">qpwimblik@hotmail.co.uk</a> · <a href="https://github.com/qpwimblik/stackC/discussions">GitHub Discussions</a></td></tr>
+      </tbody>
+    </table>
+
+    <h2>Verified Benchmarks (RTX 4050 Laptop 6 GB · i5-12450H · 16 GB RAM · Win 11)</h2>
+    <table>
+      <thead><tr><th>Component</th><th>Measurement</th><th>Result</th></tr></thead>
+      <tbody>
+        <tr><td>Shader Pre-Loader</td><td>Parallel <code>QD=6</code> Win32 <code>PrefetchVirtualMemory</code></td><td><strong>2,560 MB (60.6%) @ 508.6 MB/s</strong> (up from 32 MB / &lt; 0.8%)</td></tr>
+        <tr><td>CUDA Module Cache</td><td>Native Ada <code>sm_89</code> <code>.cubin</code> disk cache</td><td><strong>49.44 ms cold → 5.50 ms warm (9.0× faster)</strong></td></tr>
+        <tr><td>60 Hz 10-bit AV1/HEVC Recorder</td><td>VRAM footprint &amp; per-frame latency</td><td><strong>31.65 MB total VRAM · 4.02 ms/frame</strong></td></tr>
+        <tr><td>Automated Code Audit</td><td><code>sc_top_runs</code> arch &amp; bug scans</td><td><strong>100/100 arch (0 monoliths, 0 dups, 0 cycles) · 0 open bugs</strong></td></tr>
+        <tr><td>HyperDOS 4+ MSI</td><td>Native x64 installer size</td><td><strong>1.16 MB</strong></td></tr>
+      </tbody>
+    </table>
+
+    <h2>Direct Downloads (Latest Release)</h2>
+    <div class="card">
+      <ul>
+        <li><a href="https://github.com/qpwimblik/stackC/releases/latest/download/HyperWin_Governor_Setup_x64.msi">HyperWin_Governor_Setup_x64.msi</a> (v4.8.8, 20.36 MB)</li>
+        <li><a href="https://github.com/qpwimblik/stackC/releases/latest/download/HyperDOS4_Setup_x64.msi">HyperDOS4_Setup_x64.msi</a> (v4.23.0, 1.16 MB)</li>
+        <li><a href="https://github.com/qpwimblik/stackC/releases/latest/download/sae_sai_installer.msi">sae_sai_installer.msi</a> (v1.2.0, 3.94 MB)</li>
+        <li><a href="https://github.com/qpwimblik/stackC/releases/latest/download/sc_top_runs_deep_calc.msi">sc_top_runs_deep_calc.msi</a> (v1.5.0, 3.14 MB)</li>
+        <li><a href="https://github.com/qpwimblik/stackC/releases/latest/download/PTZ_Archiver_Setup_x64.msi">PTZ_Archiver_Setup_x64.msi</a> (v2.2.0, 0.58 MB)</li>
+        <li><a href="https://github.com/qpwimblik/stackC/releases/latest/download/HyperSing_Studio_Setup_x64.msi">HyperSing_Studio_Setup_x64.msi</a> (v1.0.0, 0.26 MB)</li>
+        <li><a href="https://github.com/qpwimblik/stackC/releases/latest/download/SHA256SUMS.txt">SHA256SUMS.txt</a></li>
+      </ul>
+    </div>
+
+    <h2>Downloadable Screenshots &amp; Banner (MIT — Free to Use with Attribution)</h2>
+    <div class="shots">
+      <div class="shot"><a href="assets/social_preview.png"><img src="assets/social_preview.png" alt="Social preview banner" /></a><div>social_preview.png (1280×640)</div></div>
+      <div class="shot"><a href="assets/hyperwin_governor.png"><img src="assets/hyperwin_governor.png" alt="HyperWin Governor" /></a><div>hyperwin_governor.png</div></div>
+      <div class="shot"><a href="assets/hyperdos_3dfx.png"><img src="assets/hyperdos_3dfx.png" alt="HyperDOS 4+ 3Dfx" /></a><div>hyperdos_3dfx.png</div></div>
+      <div class="shot"><a href="assets/raytracer_starlight.png"><img src="assets/raytracer_starlight.png" alt="Pure-Rust ray tracer" /></a><div>raytracer_starlight.png</div></div>
+      <div class="shot"><a href="assets/hypersing_studio.png"><img src="assets/hypersing_studio.png" alt="HyperSing Studio" /></a><div>hypersing_studio.png</div></div>
+    </div>
+  </div>
+</body>
+</html>

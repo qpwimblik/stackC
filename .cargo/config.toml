@@ -2,8 +2,7 @@
 jobs = 6
 
 [target.x86_64-pc-windows-msvc]
-linker = "C:/Users/qpwim/.rustup/toolchains/stable-x86_64-pc-windows-msvc/lib/rustlib/x86_64-pc-windows-msvc/bin/rust-lld.exe"
-rustflags = ["-C", "target-cpu=native", "-C", "linker-flavor=lld-link", "-C", "link-arg=/OPT:REF", "-C", "link-arg=/OPT:ICF"]
+rustflags = ["-C", "link-arg=/OPT:REF", "-C", "link-arg=/OPT:ICF"]
 
 [alias]
 t = "test --workspace --profile fast-rel --lib -- --test-threads=8"
