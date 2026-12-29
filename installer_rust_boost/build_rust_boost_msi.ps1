@@ -96,7 +96,7 @@ foreach ($stmt in $ddl) { Exec-Sql $db $stmt }
 $si = $db.SummaryInformation(20)
 $si.Property(1)  = 1252
 $si.Property(2)  = 'RustBoost Installation Database'
-$si.Property(3)  = 'RustBoost v2.0.0 — Portable Rust Compile-Speed, E-Graph & SIMD Toolkit (x64)'
+$si.Property(3)  = 'RustBoost v2.1.0 — Portable Rust Compile-Speed, E-Graph & SIMD Toolkit (x64)'
 $si.Property(4)  = 'stackC / RustBoost Project'
 $si.Property(5)  = 'Rust;rust-lld;Cargo;PGO;E-Graph;AVX2;BMI2;FastMod;x64;Installer'
 $si.Property(6)  = 'Portable Windows x64 installer adding verified rust-lld, linker GC, parallel build tuning, certified E-Graph superoptimizer, and zero-dep SIMD/bit-op toolkit to any PC.'
@@ -112,7 +112,7 @@ $props = [ordered]@{
     'ProductCode'            = ('{' + [guid]::NewGuid().ToString().ToUpper() + '}')
     'UpgradeCode'            = '{B7F4E291-6C38-4D15-A82E-9104C5D7E3A1}'
     'ProductName'            = 'RustBoost'
-    'ProductVersion'         = '2.0.0'
+    'ProductVersion'         = '2.1.0'
     'Manufacturer'           = 'stackC / RustBoost Project'
     'ProductLanguage'        = '1033'
     'REINSTALLMODE'          = 'amus'
@@ -141,7 +141,7 @@ foreach ($d in $dirs) {
     Exec-Sql $db ('INSERT INTO `Directory` (`Directory`, `Directory_Parent`, `DefaultDir`) VALUES ({0}, {1}, {2})' -f (SqlStr $d[0]), (SqlStr $d[1]), (SqlStr $d[2]))
 }
 
-Exec-Sql $db 'INSERT INTO `Feature` (`Feature`, `Feature_Parent`, `Title`, `Description`, `Display`, `Level`, `Directory_`, `Attributes`) VALUES (''RustBoostMain'', NULL, ''RustBoost v2.0.0 (64-bit)'', ''Installs rust_boost.exe, adds it to PATH, and safely optimizes Cargo builds on this PC.'', 1, 1, ''INSTALLFOLDER'', 16)'
+Exec-Sql $db 'INSERT INTO `Feature` (`Feature`, `Feature_Parent`, `Title`, `Description`, `Display`, `Level`, `Directory_`, `Attributes`) VALUES (''RustBoostMain'', NULL, ''RustBoost v2.1.0 (64-bit)'', ''Installs rust_boost.exe, adds it to PATH, and safely optimizes Cargo builds on this PC.'', 1, 1, ''INSTALLFOLDER'', 16)'
 
 $comps = @(
     @('CompRbExe',         '{B7F40001-6C38-4D15-A82E-9104C5D70001}', 'INSTALLFOLDER',      256, $null,                           'FileRbExe'),
@@ -189,18 +189,18 @@ Exec-Sql $db 'INSERT INTO `CreateFolder` (`Directory_`, `Component_`) VALUES (''
 Exec-Sql $db 'INSERT INTO `RemoveFile` (`FileKey`, `Component_`, `FileName`, `DirProperty`, `InstallMode`) VALUES (''RemRbStart'', ''CompRbStart'', ''*'', ''StartMenuSubFolder'', 2)'
 
 $shortcuts = @(
-    @('ScRbAudit',   'StartMenuSubFolder', 'AUDIT|RustBoost Audit',        'CompRbStart', '[#FileRbExe]', 'audit',   'Probe rustc, rust-lld, CPU topology, ISA & Cargo config', 'RustBoost.ico', 0, 'INSTALLFOLDER'),
-    @('ScRbDoctor',  'StartMenuSubFolder', 'DOCTOR|RustBoost Doctor',      'CompRbStart', '[#FileRbExe]', 'doctor',  'Diagnose shadowing configs, Defender, RAM & tools',       'RustBoost.ico', 0, 'INSTALLFOLDER'),
-    @('ScRbApply',   'StartMenuSubFolder', 'APPLY|Apply RustBoost',        'CompRbStart', '[#FileRbExe]', 'apply',   'Verify and apply portable RustBoost settings to Cargo',   'RustBoost.ico', 0, 'INSTALLFOLDER'),
-    @('ScRbRestore', 'StartMenuSubFolder', 'RESTORE|Restore Cargo Config', 'CompRbStart', '[#FileRbExe]', 'restore', 'Restore Cargo config backup or remove managed lines',     'RustBoost.ico', 0, 'INSTALLFOLDER'),
+    @('ScRbAudit',   'StartMenuSubFolder', 'AUDIT|RustBoost Audit',        'CompRbStart', '[#FileRbExe]', 'audit --pause',   'Probe rustc, rust-lld, CPU topology, ISA & Cargo config', 'RustBoost.ico', 0, 'INSTALLFOLDER'),
+    @('ScRbDoctor',  'StartMenuSubFolder', 'DOCTOR|RustBoost Doctor',      'CompRbStart', '[#FileRbExe]', 'doctor --pause',  'Diagnose shadowing configs, Defender, RAM & tools',       'RustBoost.ico', 0, 'INSTALLFOLDER'),
+    @('ScRbApply',   'StartMenuSubFolder', 'APPLY|Apply RustBoost',        'CompRbStart', '[#FileRbExe]', 'apply --pause',   'Verify and apply portable RustBoost settings to Cargo',   'RustBoost.ico', 0, 'INSTALLFOLDER'),
+    @('ScRbRestore', 'StartMenuSubFolder', 'RESTORE|Restore Cargo Config', 'CompRbStart', '[#FileRbExe]', 'restore --pause', 'Restore Cargo config backup or remove managed lines',     'RustBoost.ico', 0, 'INSTALLFOLDER'),
     @('ScRbReadme',  'StartMenuSubFolder', 'README|Quick Start Guide',     'CompRbStart', '[#FileRbReadme]', $null,  'Open RustBoost Quick Start Guide',                        $null,           0, 'INSTALLFOLDER')
 )
 foreach ($s in $shortcuts) {
     Exec-Sql $db ('INSERT INTO `Shortcut` (`Shortcut`, `Directory_`, `Name`, `Component_`, `Target`, `Arguments`, `Description`, `Hotkey`, `Icon_`, `IconIndex`, `ShowCmd`, `WkDir`) VALUES ({0}, {1}, {2}, {3}, {4}, {5}, {6}, NULL, {7}, {8}, 1, {9})' -f (SqlStr $s[0]), (SqlStr $s[1]), (SqlStr $s[2]), (SqlStr $s[3]), (SqlStr $s[4]), (SqlStr $s[5]), (SqlStr $s[6]), (SqlStr $s[7]), $s[8], (SqlStr $s[9]))
 }
 
-Exec-Sql $db 'INSERT INTO `Upgrade` (`UpgradeCode`, `VersionMin`, `VersionMax`, `Language`, `Attributes`, `Remove`, `ActionProperty`) VALUES (''{B7F4E291-6C38-4D15-A82E-9104C5D7E3A1}'', ''0.0.0'', ''2.0.0'', NULL, 768, NULL, ''OLD_VERSION_FOUND'')'
-Exec-Sql $db 'INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES (''ApplyRustBoostOnInstall'', 210, ''FileRbExe'', ''--from-installer'')'
+Exec-Sql $db 'INSERT INTO `Upgrade` (`UpgradeCode`, `VersionMin`, `VersionMax`, `Language`, `Attributes`, `Remove`, `ActionProperty`) VALUES (''{B7F4E291-6C38-4D15-A82E-9104C5D7E3A1}'', ''0.0.0'', ''2.1.0'', NULL, 768, NULL, ''OLD_VERSION_FOUND'')'
+Exec-Sql $db 'INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES (''ApplyRustBoostOnInstall'', 82, ''FileRbExe'', ''--from-installer'')'
 Exec-Sql $db 'INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES (''RestoreRustBoostOnRemove'', 82, ''FileRbExe'', ''restore --quiet'')'
 
 Exec-Sql $db 'INSERT INTO `TextStyle` (`TextStyle`, `FaceName`, `Size`, `Color`, `StyleBits`) VALUES (''DlgFont8'', ''Segoe UI'', 9, 0, 0)'
@@ -218,7 +218,7 @@ foreach ($a in @(@('CostFinalize','Computing disk space...',$null),@('InstallVal
 Exec-Sql $db 'INSERT INTO `Error` (`Error`, `Message`) VALUES (1707, ''Installation completed successfully.'')'
 
 $dialogs = @(
-    @('SetupDlg',       50, 50, 384, 280, 3, 'RustBoost v2.0.0 Setup (64-bit)', 'InstallFolderEdit', 'InstallBtn', 'CancelBtn'),
+    @('SetupDlg',       50, 50, 384, 280, 3, 'RustBoost v2.1.0 Setup (64-bit)', 'InstallFolderEdit', 'InstallBtn', 'CancelBtn'),
     @('BrowseDlg',      50, 50, 370, 250, 3, 'Change Installation Folder',      'PathEdit',          'OKBtn',      'CancelBtn'),
     @('MaintenanceDlg', 50, 50, 360, 180, 3, 'RustBoost Maintenance',           'RepairBtn',         'RepairBtn',  'CancelBtn'),
     @('ProgressDlg',    50, 50, 360, 150, 1, 'Installing RustBoost...',         'CancelBtn',         'CancelBtn',  'CancelBtn'),
@@ -232,7 +232,7 @@ foreach ($dlg in $dialogs) {
 }
 
 $controls = @(
-    @('SetupDlg', 'TitleBanner',       'Text',       18,  14, 348, 22, 65539, $null,               '{\DlgTitle}RustBoost v2.0.0 Setup (x64)', $null, $null),
+    @('SetupDlg', 'TitleBanner',       'Text',       18,  14, 348, 22, 65539, $null,               '{\DlgTitle}RustBoost v2.1.0 Setup (x64)', $null, $null),
     @('SetupDlg', 'SubText',           'Text',       18,  38, 348, 30, 65539, $null,               'Portable Rust compile-speed (4-tier LLD proxy, GC, jobs), E-Graph .rs optimizer, Standby pre-warmer && zero-dep SIMD/IT-sec toolkit.', $null, $null),
     @('SetupDlg', 'FolderLbl',         'Text',       18,  76, 300, 14, 65539, $null,               '&Install Location:', $null, $null),
     @('SetupDlg', 'InstallFolderEdit', 'PathEdit',   18,  92, 278, 18, 7,     'INSTALLFOLDER',     $null, 'BrowseBtn', $null),
@@ -266,7 +266,7 @@ $controls = @(
     @('ProgressDlg', 'CancelBtn',  'PushButton', 280,116,  64, 18, 3,     $null, 'Cancel', 'CancelBtn', $null),
 
     @('ExitDlg',       'DoneTitle',  'Text',       18, 18, 324, 22, 65539, $null, '{\DlgTitle}RustBoost Setup Complete', $null, $null),
-    @('ExitDlg',       'DoneText',   'Text',       18, 46, 324, 48, 65539, $null, 'RustBoost v2.0.0 is installed. Open a new terminal and run rust_boost audit, rust_boost doctor, or rust_boost measure.', $null, $null),
+    @('ExitDlg',       'DoneText',   'Text',       18, 46, 324, 48, 65539, $null, 'RustBoost v2.1.0 is installed. Open a new terminal and run rust_boost audit, rust_boost doctor, or rust_boost measure.', $null, $null),
     @('ExitDlg',       'FinishBtn',  'PushButton',280,116,  64, 18, 3,     $null, '&Finish', 'FinishBtn', $null),
     @('UserExitDlg',   'UE_Text',    'Text',       18, 22, 324, 48, 65539, $null, 'RustBoost Setup was cancelled.', $null, $null),
     @('UserExitDlg',   'FinishBtn',  'PushButton',280,104,  64, 18, 3,     $null, '&Finish', 'FinishBtn', $null),

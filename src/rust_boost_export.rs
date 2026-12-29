@@ -14,7 +14,7 @@ use std::path::Path;
 
 const CARGO_TOML_V2: &str = r#"[package]
 name = "rust_boost_rt"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2021"
 description = "Zero-dependency runtime-dispatched AVX2+FMA math, EFT Dot2, BalTrit64 SWAR, BMI2 Morton, FastModU32, align(64), and optional IT-sec primitives exported by RustBoost v2."
 
@@ -132,13 +132,16 @@ unsafe fn fast_rsqrt_avx2_inner(src: &[f32], dst: &mut [f32]) {
     let n = src.len();
     let half = _mm256_set1_ps(0.5);
     let one_five = _mm256_set1_ps(1.5);
+    let zero = _mm256_setzero_ps();
     let mut i = 0usize;
     while i + 8 <= n {
         let vx = _mm256_loadu_ps(src.as_ptr().add(i));
+        let gt0 = _mm256_cmp_ps(vx, zero, _CMP_GT_OQ);
         let y0 = _mm256_rsqrt_ps(vx);
         let hx = _mm256_mul_ps(vx, half);
         let nr = _mm256_fnmadd_ps(_mm256_mul_ps(y0, y0), hx, one_five);
-        _mm256_storeu_ps(dst.as_mut_ptr().add(i), _mm256_mul_ps(y0, nr));
+        let res = _mm256_and_ps(_mm256_mul_ps(y0, nr), gt0);
+        _mm256_storeu_ps(dst.as_mut_ptr().add(i), res);
         i += 8;
     }
     while i < n {
@@ -185,6 +188,8 @@ unsafe fn fast_asinh_avx2_inner(src: &[f32], dst: &mut [f32]) {
     let sign_mask = _mm256_set1_ps(-0.0);
     let abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFF_FFFFu32 as i32));
     let one = _mm256_set1_ps(1.0);
+    let big_thresh = _mm256_set1_ps(1e18);
+    let ln2 = _mm256_set1_ps(std::f32::consts::LN_2);
     let mut i = 0usize;
     while i + 8 <= n {
         let vx = _mm256_loadu_ps(src.as_ptr().add(i));
@@ -192,7 +197,11 @@ unsafe fn fast_asinh_avx2_inner(src: &[f32], dst: &mut [f32]) {
         let ax = _mm256_and_ps(vx, abs_mask);
         let sq = _mm256_sqrt_ps(_mm256_fmadd_ps(ax, ax, one));
         let arg = _mm256_add_ps(ax, sq);
-        _mm256_storeu_ps(dst.as_mut_ptr().add(i), _mm256_or_ps(avx2_fast_ln_pos(arg), sgn));
+        let normal = avx2_fast_ln_pos(arg);
+        let large = _mm256_add_ps(avx2_fast_ln_pos(ax), ln2);
+        let big = _mm256_cmp_ps(ax, big_thresh, _CMP_GT_OQ);
+        let res = _mm256_blendv_ps(normal, large, big);
+        _mm256_storeu_ps(dst.as_mut_ptr().add(i), _mm256_or_ps(res, sgn));
         i += 8;
     }
     while i < n {
@@ -203,9 +212,9 @@ unsafe fn fast_asinh_avx2_inner(src: &[f32], dst: &mut [f32]) {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn fast_exp_avx2_inner(src: &[f32], dst: &mut [f32]) {
+#[inline]
+unsafe fn avx2_fast_exp_vec(x: core::arch::x86_64::__m256) -> core::arch::x86_64::__m256 {
     use core::arch::x86_64::*;
-    let n = src.len();
     let clamp_lo = _mm256_set1_ps(-80.0);
     let clamp_hi = _mm256_set1_ps(80.0);
     let log2e = _mm256_set1_ps(std::f32::consts::LOG2_E);
@@ -218,19 +227,28 @@ unsafe fn fast_exp_avx2_inner(src: &[f32], dst: &mut [f32]) {
     let c5 = _mm256_set1_ps(1.0 / 120.0);
     let bias = _mm256_set1_epi32(127);
 
+    let vx = _mm256_min_ps(_mm256_max_ps(x, clamp_lo), clamp_hi);
+    let kf = _mm256_round_ps(_mm256_mul_ps(vx, log2e), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    let r = _mm256_fnmadd_ps(kf, ln2_lo, _mm256_fnmadd_ps(kf, ln2_hi, vx));
+    let mut p = _mm256_fmadd_ps(r, c5, c4);
+    p = _mm256_fmadd_ps(r, p, c3);
+    p = _mm256_fmadd_ps(r, p, c2);
+    p = _mm256_fmadd_ps(r, p, one);
+    let exp_r = _mm256_fmadd_ps(r, p, one);
+    let ki = _mm256_add_epi32(_mm256_cvtps_epi32(kf), bias);
+    let scale = _mm256_castsi256_ps(_mm256_slli_epi32(ki, 23));
+    _mm256_mul_ps(exp_r, scale)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn fast_exp_avx2_inner(src: &[f32], dst: &mut [f32]) {
+    use core::arch::x86_64::*;
+    let n = src.len();
     let mut i = 0usize;
     while i + 8 <= n {
-        let vx = _mm256_min_ps(_mm256_max_ps(_mm256_loadu_ps(src.as_ptr().add(i)), clamp_lo), clamp_hi);
-        let kf = _mm256_round_ps(_mm256_mul_ps(vx, log2e), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
-        let r = _mm256_fnmadd_ps(kf, ln2_lo, _mm256_fnmadd_ps(kf, ln2_hi, vx));
-        let mut p = _mm256_fmadd_ps(r, c5, c4);
-        p = _mm256_fmadd_ps(r, p, c3);
-        p = _mm256_fmadd_ps(r, p, c2);
-        p = _mm256_fmadd_ps(r, p, one);
-        let exp_r = _mm256_fmadd_ps(r, p, one);
-        let ki = _mm256_add_epi32(_mm256_cvtps_epi32(kf), bias);
-        let scale = _mm256_castsi256_ps(_mm256_slli_epi32(ki, 23));
-        _mm256_storeu_ps(dst.as_mut_ptr().add(i), _mm256_mul_ps(exp_r, scale));
+        let vx = _mm256_loadu_ps(src.as_ptr().add(i));
+        _mm256_storeu_ps(dst.as_mut_ptr().add(i), avx2_fast_exp_vec(vx));
         i += 8;
     }
     while i < n {
@@ -309,7 +327,9 @@ unsafe fn fast_atan2_avx2_inner(ys: &[f32], xs: &[f32], dst: &mut [f32]) {
         let ax = _mm256_and_ps(x, abs_m);
         let swap = _mm256_cmp_ps(ay, ax, _CMP_GT_OQ);
         let num = _mm256_blendv_ps(ay, ax, swap);
-        let den = _mm256_max_ps(_mm256_blendv_ps(ax, ay, swap), _mm256_set1_ps(1e-30));
+        let den_raw = _mm256_blendv_ps(ax, ay, swap);
+        let den_zero = _mm256_cmp_ps(den_raw, zero, _CMP_EQ_OQ);
+        let den = _mm256_blendv_ps(den_raw, _mm256_set1_ps(1.0), den_zero);
         let t = _mm256_div_ps(num, den);
         let t2 = _mm256_mul_ps(t, t);
         let mut p = _mm256_fmadd_ps(p11, t2, p9);
@@ -359,16 +379,12 @@ unsafe fn fast_tanh_avx2_inner(src: &[f32], dst: &mut [f32]) {
     let one = _mm256_set1_ps(1.0);
     let neg_two = _mm256_set1_ps(-2.0);
     let lim = _mm256_set1_ps(9.0);
-    let mut tmp_in = [0.0f32; 8];
-    let mut tmp_ex = [0.0f32; 8];
     let mut i = 0usize;
     while i + 8 <= n {
         let x = _mm256_loadu_ps(src.as_ptr().add(i));
         let sgn = _mm256_and_ps(x, sgn_m);
         let ax = _mm256_min_ps(_mm256_and_ps(x, abs_m), lim);
-        _mm256_storeu_ps(tmp_in.as_mut_ptr(), _mm256_mul_ps(ax, neg_two));
-        fast_exp_avx2_inner(&tmp_in, &mut tmp_ex);
-        let e = _mm256_loadu_ps(tmp_ex.as_ptr());
+        let e = avx2_fast_exp_vec(_mm256_mul_ps(ax, neg_two));
         let t = _mm256_div_ps(_mm256_sub_ps(one, e), _mm256_add_ps(one, e));
         _mm256_storeu_ps(dst.as_mut_ptr().add(i), _mm256_or_ps(t, sgn));
         i += 8;
@@ -861,7 +877,11 @@ fn rdtsc_jitter_word(iter: u64) -> u64 {
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
-        std::time::Instant::now().elapsed().as_nanos() as u64 ^ iter
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0)
+            ^ iter
     }
 }
 
@@ -1046,7 +1066,7 @@ pub fn cw_gf128_verify(
     ct_eq_bytes(&expected, tag)
 }
 
-/// A single Shamir `(k, n)` secret share over `GF(2^8)`.
+/// A single Shamir `(k, n)` secret share over `GF(2^8)` (zeroized on `Drop`).
 #[derive(Clone, Debug)]
 pub struct ShamirShare {
     pub x: u8,
@@ -1054,6 +1074,12 @@ pub struct ShamirShare {
     pub total: u8,
     pub data: Vec<u8>,
     pub sha256: [u8; 32],
+}
+
+impl Drop for ShamirShare {
+    fn drop(&mut self) {
+        secure_zeroize(&mut self.data);
+    }
 }
 
 /// Branchless constant-time multiplication in `GF(2^8)` modulo `0x11B`.
@@ -1179,6 +1205,8 @@ pub fn shamir_split_gf256(
         let digest = sha256_bytes(&out);
         shares.push(ShamirShare { x, threshold, total, data: out, sha256: digest });
     }
+    secure_zeroize(&mut acc);
+    secure_zeroize(&mut tmp);
     Ok(shares)
 }
 
@@ -1188,6 +1216,9 @@ pub fn shamir_reconstruct_gf256(shares: &[ShamirShare]) -> Result<LockedSecretBu
         return Err("No Shamir shares provided".to_string());
     };
     let k = first.threshold as usize;
+    if k < 2 {
+        return Err("Invalid Shamir threshold (must be >= 2)".to_string());
+    }
     let slen = first.data.len();
     if shares.len() < k {
         return Err("Insufficient Shamir shares for threshold".to_string());
@@ -1226,7 +1257,7 @@ pub fn shamir_reconstruct_gf256(shares: &[ShamirShare]) -> Result<LockedSecretBu
 
 fn build_lib_rs(with_itsec: bool) -> String {
     let mut s = String::from(
-        "//! Standalone zero-dependency runtime library exported by RustBoost v2.0.0.\n\
+        "//! Standalone zero-dependency runtime library exported by RustBoost v2.1.0.\n\
          \n\
          pub mod bitops;\n\
          pub mod math;\n",
@@ -1300,6 +1331,33 @@ mod tests {
             assert!((out[i] - signed[i].tanh()).abs() < 2e-5);
         }
 
+        // Edge-case guards: rsqrt(<=0), asinh(+-1e25), atan2(0,0) & atan2(1e-35,1e-35).
+        let rs_edge = [-1.0f32, 0.0, -0.0, f32::NAN, 4.0, 9.0, 16.0, 25.0];
+        let mut rs_out = [0.0f32; 8];
+        fast_rsqrt_8x_slice(&rs_edge, &mut rs_out);
+        assert_eq!(rs_out[0], 0.0);
+        assert_eq!(rs_out[1], 0.0);
+        assert_eq!(rs_out[2], 0.0);
+        assert_eq!(rs_out[3], 0.0);
+        assert!((rs_out[4] - 0.5).abs() < 1e-4);
+
+        let as_edge = [1e25f32, -1e25, 1e20, -1e20, 0.0, 1.0, -1.0, 1e30];
+        let mut as_out = [0.0f32; 8];
+        fast_asinh_8x_slice(&as_edge, &mut as_out);
+        for i in 0..8 {
+            assert!(as_out[i].is_finite(), "asinh non-finite at {i}: {}", as_out[i]);
+            assert!((as_out[i] - as_edge[i].asinh()).abs() < 1e-3);
+        }
+
+        let at_y = [0.0f32, 1e-35, -1e-35, 1e-35, 0.0, 1.0, -1.0, 2.0];
+        let at_x = [0.0f32, 1e-35, 1e-35, -1e-35, -1.0, 0.0, 0.0, 2.0];
+        let mut at_out = [0.0f32; 8];
+        fast_atan2_8x_slice(&at_y, &at_x, &mut at_out);
+        assert_eq!(at_out[0], 0.0);
+        assert!((at_out[1] - std::f32::consts::FRAC_PI_4).abs() < 1e-4);
+        assert!((at_out[2] + std::f32::consts::FRAC_PI_4).abs() < 1e-4);
+        assert!((at_out[3] - 3.0 * std::f32::consts::FRAC_PI_4).abs() < 1e-4);
+
         // EFT Sum2/Dot2 exact catastrophic cancellation test.
         let vals = [1e16_f64, 1.0, -1e16, 2.0];
         assert!((compensated_sum2_f64(&vals) - 3.0).abs() < 1e-12);
@@ -1313,6 +1371,12 @@ mod tests {
         let fm = FastModU32::new(65521);
         for x in (0..50_000u32).step_by(73) {
             assert_eq!(fm.rem_u32(x), x % 65521);
+        }
+        for d in [1u32, 2, 3, 255, 65535, 65537, u32::MAX - 1, u32::MAX] {
+            let fmd = FastModU32::new(d);
+            for n in [0u32, 1, d.saturating_sub(1), d, u32::MAX - 1, u32::MAX] {
+                assert_eq!(fmd.rem_u32(n), n % d, "d={d} n={n}");
+            }
         }
         assert_eq!(std::mem::align_of::<AlignedCounter>(), 64);
 
@@ -1394,6 +1458,11 @@ pub fn export_rust_boost_rt_crate(out_dir: &Path, with_itsec: bool) -> Result<St
     if with_itsec {
         fs::write(src_dir.join("itsec.rs"), ITSEC_RS)
             .map_err(|e| format!("write src/itsec.rs: {e}"))?;
+    } else {
+        let stale = src_dir.join("itsec.rs");
+        if stale.exists() {
+            let _ = fs::remove_file(stale);
+        }
     }
     fs::write(src_dir.join("lib.rs"), build_lib_rs(with_itsec))
         .map_err(|e| format!("write src/lib.rs: {e}"))?;

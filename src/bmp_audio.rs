@@ -187,8 +187,46 @@ impl HiFi96kUpsampler {
         let mut src_r = Vec::with_capacity(frames);
         for f in 0..frames {
             let base = f * ch;
-            let l = interleaved[base];
-            let r = if ch >= 2 { interleaved[base + 1] } else { l };
+            let (l, r) = match ch {
+                1 => (interleaved[base], interleaved[base]),
+                2 => (interleaved[base], interleaved[base + 1]),
+                3 => {
+                    let c = 0.707 * interleaved[base + 2];
+                    (interleaved[base] * 0.707 + c, interleaved[base + 1] * 0.707 + c)
+                }
+                4 => {
+                    let sl = interleaved[base + 2];
+                    let sr = interleaved[base + 3];
+                    (
+                        0.707 * interleaved[base] + 0.5 * sl,
+                        0.707 * interleaved[base + 1] + 0.5 * sr,
+                    )
+                }
+                5 => {
+                    let fc = interleaved[base + 2];
+                    let sl = interleaved[base + 3];
+                    let sr = interleaved[base + 4];
+                    (
+                        0.707 * interleaved[base] + 0.5 * fc + 0.5 * sl,
+                        0.707 * interleaved[base + 1] + 0.5 * fc + 0.5 * sr,
+                    )
+                }
+                _ => {
+                    // ITU-R BS.775 5.1 / 7.1 downmix (FL, FR, FC, LFE, SL/BL, SR/BR[, BL, BR]).
+                    let fl = interleaved[base];
+                    let fr = interleaved[base + 1];
+                    let fc = interleaved[base + 2];
+                    let sl = interleaved[base + 4];
+                    let sr = interleaved[base + 5];
+                    let mut l = 0.707 * fl + 0.5 * fc + 0.5 * sl;
+                    let mut r = 0.707 * fr + 0.5 * fc + 0.5 * sr;
+                    if ch >= 8 {
+                        l += 0.35 * interleaved[base + 6];
+                        r += 0.35 * interleaved[base + 7];
+                    }
+                    (l.clamp(-1.0, 1.0), r.clamp(-1.0, 1.0))
+                }
+            };
             src_l.push(l);
             src_r.push(r);
         }
@@ -516,6 +554,12 @@ impl WavFileReader {
         if sample_rate == 0 || channels == 0 || data_bytes == 0 {
             return Err("Invalid or incomplete WAV chunks".to_string());
         }
+        if fmt_tag != 1 && fmt_tag != 3 {
+            return Err(format!("Unsupported compressed WAV format tag: 0x{fmt_tag:04X}"));
+        }
+        if !matches!(bits, 8 | 16 | 24 | 32) {
+            return Err(format!("Unsupported WAV bit depth: {bits}"));
+        }
         Ok(Self {
             file: f,
             sample_rate_hz: sample_rate,
@@ -552,6 +596,10 @@ impl WavFileReader {
         if self.is_float && self.bits_per_sample == 32 {
             for c in raw.chunks_exact(4) {
                 out.push(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+            }
+        } else if self.bits_per_sample == 8 {
+            for &b in &raw {
+                out.push(((b as f32) - 128.0) / 128.0);
             }
         } else if self.bits_per_sample == 16 {
             for c in raw.chunks_exact(2) {
@@ -823,6 +871,7 @@ mod wasapi_win32 {
         pub buffer_frames: u32,
         pub clock_freq: u64,
         pub is_pcm24_in_32: bool,
+        pub output_rate_hz: u32,
         pub mode_label: String,
     }
 
@@ -850,6 +899,7 @@ mod wasapi_win32 {
                 let init_fn: FnInit = vfn(ac, 3);
                 let mut is_pcm24_in_32 = false;
                 let mut initialized = false;
+                let mut output_rate_hz = 96_000u32;
                 let mut mode_label = String::new();
 
                 if prefer_exclusive {
@@ -906,6 +956,7 @@ mod wasapi_win32 {
                         }
                         if hr == 0 {
                             initialized = true;
+                            output_rate_hz = mr.max(8_000);
                             mode_label = format!("WASAPI Shared {}Hz", mr);
                         }
                     }
@@ -944,6 +995,7 @@ mod wasapi_win32 {
                     buffer_frames,
                     clock_freq,
                     is_pcm24_in_32,
+                    output_rate_hz,
                     mode_label,
                 })
             }
@@ -1113,6 +1165,14 @@ impl WasapiPlayer {
 
     pub fn mode_label(&self) -> &str {
         &self.mode_label
+    }
+
+    pub fn output_rate_hz(&self) -> u32 {
+        #[cfg(windows)]
+        if let Some(ref w) = self.inner {
+            return w.output_rate_hz;
+        }
+        96_000
     }
 
     pub fn start(&mut self) {

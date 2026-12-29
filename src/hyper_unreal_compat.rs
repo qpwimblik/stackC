@@ -95,26 +95,56 @@ fn extract_json_str_after(s: &str, key: &str) -> Option<String> {
     None
 }
 
-/// Parses Epic Games Launcher `LauncherInstalled.dat` JSON entries without external crates.
+/// Parses Epic Games Launcher `LauncherInstalled.dat` JSON entries regardless of key order.
 pub fn parse_launcher_installed_dat(json: &str) -> Vec<UeEngineEntry> {
+    let json = json.strip_prefix('\u{feff}').unwrap_or(json);
     let mut out = Vec::new();
-    let mut rest = json;
-    while let Some(loc_pos) = rest.find("\"InstallLocation\"") {
-        let block = &rest[loc_pos..];
-        let end = block.find('}').unwrap_or(block.len());
-        let chunk = &block[..end];
-        if let Some(loc) = extract_json_str_after(chunk, "\"InstallLocation\"") {
-            let app = extract_json_str_after(chunk, "\"AppName\"").unwrap_or_default();
-            if app.starts_with("UE_5.") || app.starts_with("UE_4.27") || loc.contains("UE_5.") {
-                let id = app.strip_prefix("UE_").unwrap_or(&app).to_string();
-                out.push(UeEngineEntry {
-                    id: if id.is_empty() { "UE5".to_string() } else { id },
-                    source: "EpicLauncher".to_string(),
-                    path: PathBuf::from(loc),
-                });
+    let bytes = json.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            let start = i;
+            let mut depth = 1usize;
+            let mut in_str = false;
+            i += 1;
+            while i < bytes.len() && depth > 0 {
+                if in_str {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'"' {
+                        in_str = false;
+                    }
+                } else if bytes[i] == b'"' {
+                    in_str = true;
+                } else if bytes[i] == b'{' {
+                    depth += 1;
+                } else if bytes[i] == b'}' {
+                    depth -= 1;
+                }
+                i += 1;
             }
+            let obj = &json[start..i];
+            // Only inspect leaf installation objects (skip outer wrapper containing nested objects).
+            if obj[1..obj.len().saturating_sub(1)].contains('{') {
+                i = start + 1;
+                continue;
+            }
+            if let Some(loc) = extract_json_str_after(obj, "\"InstallLocation\"") {
+                let app = extract_json_str_after(obj, "\"AppName\"").unwrap_or_default();
+                if app.starts_with("UE_5.") || app.starts_with("UE_4.27") || loc.contains("UE_5.") {
+                    let id = app.strip_prefix("UE_").unwrap_or(&app).to_string();
+                    out.push(UeEngineEntry {
+                        id: if id.is_empty() { "UE5".to_string() } else { id },
+                        source: "EpicLauncher".to_string(),
+                        path: PathBuf::from(loc),
+                    });
+                }
+            }
+        } else {
+            i += 1;
         }
-        rest = &block[end.min(block.len())..];
     }
     out
 }
@@ -175,14 +205,20 @@ pub fn discover_all_ue_engines() -> Vec<UeEngineEntry> {
         }
     }
 
-    for root in [
-        r"C:\Program Files\Epic Games",
-        r"D:\Epic Games",
-        r"E:\Epic Games",
-        r"F:\Epic Games",
-        r"G:\Epic Games",
-    ] {
-        if let Ok(rd) = fs::read_dir(root) {
+    let mut scan_roots: Vec<PathBuf> = vec![PathBuf::from(r"C:\Program Files\Epic Games")];
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        if !local.trim().is_empty() {
+            scan_roots.push(PathBuf::from(local).join("Programs").join("Epic Games"));
+        }
+    }
+    for drv in b'C'..=b'Z' {
+        let root = PathBuf::from(format!("{}:\\Epic Games", drv as char));
+        if root.is_dir() {
+            scan_roots.push(root);
+        }
+    }
+    for root in scan_roots {
+        if let Ok(rd) = fs::read_dir(&root) {
             for ent in rd.flatten() {
                 let nm = ent.file_name().to_string_lossy().to_string();
                 if nm.starts_with("UE_5.") || nm.starts_with("UE_4.27") {
@@ -224,21 +260,35 @@ pub fn parse_uproject_in_dir(project_dir: &Path) -> Option<UProjectInfo> {
         }
     }
     let path = uproj?;
-    let txt = fs::read_to_string(&path).ok()?;
+    let raw_txt = fs::read_to_string(&path).ok()?;
+    let txt = raw_txt.strip_prefix('\u{feff}').unwrap_or(&raw_txt);
     let name = path
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "Project".to_string());
-    let engine_association = extract_json_str_after(&txt, "\"EngineAssociation\"").unwrap_or_default();
+    let engine_association = extract_json_str_after(txt, "\"EngineAssociation\"").unwrap_or_default();
     let version_caps = parse_engine_version(&engine_association)
         .map(|(mj, mn)| UeVersionCaps::from_version(mj, mn));
 
     let engines = discover_all_ue_engines();
+    let norm_assoc = engine_association
+        .trim()
+        .trim_start_matches('{')
+        .trim_end_matches('}');
+    let assoc_no_prefix = norm_assoc
+        .strip_prefix("UE_")
+        .or_else(|| norm_assoc.strip_prefix("ue_"))
+        .unwrap_or(norm_assoc);
     let matched_engine = engines
         .iter()
         .find(|e| {
-            e.id.eq_ignore_ascii_case(&engine_association)
-                || e.id.eq_ignore_ascii_case(&format!("UE_{engine_association}"))
+            let eid = e.id.trim().trim_start_matches('{').trim_end_matches('}');
+            let eid_no_prefix = eid
+                .strip_prefix("UE_")
+                .or_else(|| eid.strip_prefix("ue_"))
+                .unwrap_or(eid);
+            eid.eq_ignore_ascii_case(norm_assoc)
+                || eid_no_prefix.eq_ignore_ascii_case(assoc_no_prefix)
         })
         .map(|e| e.path.clone());
 
@@ -325,28 +375,91 @@ pub fn probe_vs_and_sdk() -> VsToolchainInfo {
     info
 }
 
-fn extract_xml_block(src: &str, tag: &str) -> Option<String> {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    let s = src.find(&open)?;
-    let e = src[s..].find(&close)?;
-    Some(src[s..s + e + close.len()].to_string())
+fn extract_unmanaged_xml_siblings(existing: &str) -> String {
+    let clean = existing.strip_prefix('\u{feff}').unwrap_or(existing);
+    let Some(cfg_start) = clean.find("<Configuration") else {
+        return String::new();
+    };
+    let Some(open_end) = clean[cfg_start..].find('>') else {
+        return String::new();
+    };
+    let inner_start = cfg_start + open_end + 1;
+    let Some(cfg_end_rel) = clean[inner_start..].rfind("</Configuration>") else {
+        return String::new();
+    };
+    let inner = &clean[inner_start..inner_start + cfg_end_rel];
+    let bytes = inner.as_bytes();
+    let managed = ["ParallelExecutor", "BuildConfiguration", "WindowsPlatform"];
+    let mut preserved = String::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let Some(lt_rel) = inner[i..].find('<') else {
+            break;
+        };
+        let lt = i + lt_rel;
+        if inner[lt..].starts_with("<!--") {
+            if let Some(ce) = inner[lt + 4..].find("-->") {
+                i = lt + 4 + ce + 3;
+                continue;
+            }
+            break;
+        }
+        if inner[lt..].starts_with("</") || inner[lt..].starts_with("<?") {
+            if let Some(gt) = inner[lt..].find('>') {
+                i = lt + gt + 1;
+                continue;
+            }
+            break;
+        }
+        let name_start = lt + 1;
+        let mut name_end = name_start;
+        while name_end < bytes.len()
+            && (bytes[name_end].is_ascii_alphanumeric()
+                || bytes[name_end] == b'_'
+                || bytes[name_end] == b'-'
+                || bytes[name_end] == b'.'
+                || bytes[name_end] == b':')
+        {
+            name_end += 1;
+        }
+        let tag = &inner[name_start..name_end];
+        if tag.is_empty() {
+            i = lt + 1;
+            continue;
+        }
+        let Some(gt_rel) = inner[name_end..].find('>') else {
+            break;
+        };
+        let gt = name_end + gt_rel;
+        let self_closing = gt > lt && bytes[gt - 1] == b'/';
+        let block_end = if self_closing {
+            gt + 1
+        } else {
+            let close_pat = format!("</{tag}>");
+            if let Some(ce_rel) = inner[gt + 1..].find(&close_pat) {
+                gt + 1 + ce_rel + close_pat.len()
+            } else {
+                gt + 1
+            }
+        };
+        if !managed.iter().any(|m| m.eq_ignore_ascii_case(tag)) {
+            let _ = writeln!(preserved, "  {}", inner[lt..block_end].trim());
+        }
+        i = block_end;
+    }
+    preserved
 }
 
-/// Non-destructively merges HyperUnreal UBT XML while preserving studio sibling blocks
-/// (`<Horde>`, `<XGE>`, `<FASTBuild>`, `<SourceFileWorkingSet>`, `<SNDBS>`).
+/// Non-destructively merges HyperUnreal UBT XML while preserving ALL unknown top-level
+/// sibling blocks inside `<Configuration>` (e.g. `<Horde>`, `<XGE>`, `<FASTBuild>`,
+/// `<RemoteToolChain>`, `<AndroidPlatform>`, `<SourceFileWorkingSet>`, `<SNDBS>`).
 pub fn merge_ubt_xml_preserving_siblings(
     existing: &str,
     jobs: usize,
     mem_per_action_bytes: u64,
     use_lld: bool,
 ) -> String {
-    let mut preserved = String::new();
-    for tag in ["Horde", "XGE", "FASTBuild", "SourceFileWorkingSet", "SNDBS"] {
-        if let Some(blk) = extract_xml_block(existing, tag) {
-            let _ = writeln!(preserved, "  {blk}");
-        }
-    }
+    let preserved = extract_unmanaged_xml_siblings(existing);
     let lld_tag = if use_lld {
         "    <bUseLLD>true</bUseLLD>\n"
     } else {
@@ -386,7 +499,8 @@ pub fn merge_ini_section_managed(
 ) -> String {
     let begin = format!("; >>> hyper_unreal {tag} >>>");
     let end = format!("; <<< hyper_unreal {tag} <<<");
-    let norm = existing.replace("\r\n", "\n");
+    let clean = existing.strip_prefix('\u{feff}').unwrap_or(existing);
+    let norm = clean.replace("\r\n", "\n");
     let mut lines: Vec<String> = Vec::new();
     let mut in_blk = false;
     for raw in norm.lines() {
@@ -412,7 +526,10 @@ pub fn merge_ini_section_managed(
     block.extend(kv_lines.iter().cloned());
     block.push(end);
 
-    if let Some(pos) = lines.iter().position(|l| l.trim() == section_header) {
+    if let Some(pos) = lines
+        .iter()
+        .position(|l| l.trim().eq_ignore_ascii_case(section_header))
+    {
         let mut ins = pos + 1;
         for b in block {
             lines.insert(ins, b);
@@ -439,22 +556,27 @@ pub fn export_uat_shipping_script(project_dir: &Path, gold: bool) -> Result<Stri
     let uproj = parse_uproject_in_dir(project_dir);
     let default_proj = uproj
         .as_ref()
-        .map(|u| u.path.to_string_lossy().to_string())
+        .map(|u| u.path.to_string_lossy().replace('\'', "''"))
         .unwrap_or_else(|| "MyGame.uproject".to_string());
     let default_eng = uproj
         .and_then(|u| u.matched_engine)
-        .map(|p| p.to_string_lossy().to_string())
+        .map(|p| p.to_string_lossy().replace('\'', "''"))
         .unwrap_or_default();
     let pack_flag = if gold { "--max" } else { "" };
     let out_path = project_dir.join("package_ue5_shipping.ps1");
     let script = format!(
-        "# HyperUnreal v3.0.0 — Turnkey UE5 RunUAT.bat Shipping Packager\n\
+        "# HyperUnreal v3.1.0 — Turnkey UE5 RunUAT.bat Shipping Packager\n\
          param(\n\
              [string]$EngineDir = '{default_eng}',\n\
              [string]$UProjectPath = '{default_proj}',\n\
-             [string]$ArchiveDir = (Join-Path (Split-Path -Parent '{default_proj}') 'PackagedShipping')\n\
+             [string]$ArchiveDir = ''\n\
          )\n\
          $ErrorActionPreference = 'Stop'\n\
+         if (-not $ArchiveDir) {{\n\
+             $parent = Split-Path -Parent $UProjectPath\n\
+             if (-not $parent) {{ $parent = (Get-Location).Path }}\n\
+             $ArchiveDir = Join-Path $parent 'PackagedShipping'\n\
+         }}\n\
          if (-not $EngineDir -or -not (Test-Path $EngineDir)) {{ throw 'Pass -EngineDir pointing to your UE5 installation.' }}\n\
          $uat = Join-Path $EngineDir 'Engine\\Build\\BatchFiles\\RunUAT.bat'\n\
          if (-not (Test-Path $uat)) {{ throw \"RunUAT.bat not found at $uat\" }}\n\
@@ -587,7 +709,7 @@ pub fn audit_vcs_and_precook(project_dir: &Path, init_templates: bool) -> Result
 
 pub fn format_vcs_precook(r: &VcsPrecookAudit) -> String {
     let mut s = String::with_capacity(512);
-    let _ = writeln!(s, "=== HyperUnreal v3.0.0 VCS & Pre-Cook Hygiene Audit ===");
+    let _ = writeln!(s, "=== HyperUnreal v3.1.0 VCS & Pre-Cook Hygiene Audit ===");
     let _ = writeln!(s, "Root: {} | findings={} | templates_written={}", r.root, r.findings.len(), r.templates_written.len());
     for t in &r.templates_written {
         let _ = writeln!(s, "  [CREATED] {t}");
@@ -652,5 +774,40 @@ mod tests {
         assert_eq!(vcs.templates_written.len(), 2);
         assert!(vcs.findings.iter().any(|f| f.contains("bCookAll=True")));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn launcher_key_order_xml_arbitrary_siblings_and_ini_bom_case() {
+        // AppName appearing BEFORE InstallLocation must still parse.
+        let json = "\u{feff}{\"InstallationList\":[{\"AppName\":\"UE_5.5\",\"InstallLocation\":\"E:\\\\UE_5.5\"}]}";
+        let list = parse_launcher_installed_dat(json);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, "5.5");
+        assert!(list[0].path.to_string_lossy().contains("UE_5.5"));
+
+        // Arbitrary studio/platform sibling blocks must be preserved.
+        let xml = "\u{feff}<Configuration><RemoteToolChain><Server>mac01</Server></RemoteToolChain><AndroidPlatform><SDK>34</SDK></AndroidPlatform><ParallelExecutor><MaxProcessorCount>2</MaxProcessorCount></ParallelExecutor></Configuration>";
+        let merged = merge_ubt_xml_preserving_siblings(xml, 10, 1_610_612_736, false);
+        assert!(merged.contains("<RemoteToolChain><Server>mac01</Server></RemoteToolChain>"));
+        assert!(merged.contains("<AndroidPlatform><SDK>34</SDK></AndroidPlatform>"));
+        assert!(merged.contains("<MaxProcessorCount>10</MaxProcessorCount>"));
+
+        // BOM + lowercase INI section must merge without duplicate header.
+        let ini = "\u{feff}[/script/engine.renderersettings]\nr.Lumen=1\n";
+        let out = merge_ini_section_managed(
+            ini,
+            "[/Script/Engine.RendererSettings]",
+            "tsr",
+            &["r.AntiAliasingMethod=4".to_string()],
+        );
+        assert_eq!(
+            out.to_ascii_lowercase()
+                .matches("[/script/engine.renderersettings]")
+                .count(),
+            1,
+            "must not emit duplicate section:\n{out}"
+        );
+        assert!(out.contains("r.Lumen=1"));
+        assert!(out.contains("r.AntiAliasingMethod=4"));
     }
 }

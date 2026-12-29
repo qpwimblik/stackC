@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::ecstatica_core::ParallelPool;
+use crate::hyper_unreal_compat::merge_ini_section_managed;
 use crate::ptz_archive::{ptz_compress_inputs, ptz_verify_archive, PtzLevel};
 use crate::ptz_parallel_rans::{scan_file_entropy_class, EntropyClass};
 
@@ -200,43 +201,25 @@ pub fn apply_pkg_size_config(project_dir: &Path, gold_shipping: bool) -> Result<
     } else {
         String::new()
     };
-    let mut cleaned = Vec::new();
-    let mut in_blk = false;
-    let norm = existing.replace("\r\n", "\n");
-    for raw in norm.lines() {
-        let t = raw.trim();
-        if t == "; >>> hyper_unreal pkg >>>" {
-            in_blk = true;
-            continue;
-        }
-        if t == "; <<< hyper_unreal pkg <<<" {
-            in_blk = false;
-            continue;
-        }
-        if !in_blk {
-            cleaned.push(raw);
-        }
-    }
-    let mut out = cleaned.join("\n");
-    if !out.trim().is_empty() {
-        out.push_str("\n\n");
-    } else {
-        out.clear();
-    }
     let oodle_lvl = if gold_shipping { "Optimal4" } else { "Optimal2" };
-    let _ = writeln!(out, "; >>> hyper_unreal pkg >>>");
-    let _ = writeln!(out, "[/Script/UnrealEd.ProjectPackagingSettings]");
-    let _ = writeln!(out, "bUseIoStore=True");
-    let _ = writeln!(out, "bCompressed=True");
-    let _ = writeln!(out, "PakFileCompressionFormats=Oodle");
-    let _ = writeln!(out, "OodleCompressor=Kraken");
-    let _ = writeln!(out, "OodleCompressionLevel={oodle_lvl}");
-    let _ = writeln!(out, "bShareMaterialShaderCode=True");
-    let _ = writeln!(out, "bSharedMaterialNativeLibraries=True");
-    let _ = writeln!(out, "bDeterministicShaderCodeOrder=True");
-    let _ = writeln!(out, "bCookAll=False");
-    let _ = writeln!(out, "bIncludeDebugFiles=False");
-    let _ = writeln!(out, "; <<< hyper_unreal pkg <<<");
+    let kvs = vec![
+        "bUseIoStore=True".to_string(),
+        "bCompressed=True".to_string(),
+        "PakFileCompressionFormats=Oodle".to_string(),
+        "OodleCompressor=Kraken".to_string(),
+        format!("OodleCompressionLevel={oodle_lvl}"),
+        "bShareMaterialShaderCode=True".to_string(),
+        "bSharedMaterialNativeLibraries=True".to_string(),
+        "bDeterministicShaderCodeOrder=True".to_string(),
+        "bCookAll=False".to_string(),
+        "bIncludeDebugFiles=False".to_string(),
+    ];
+    let out = merge_ini_section_managed(
+        &existing,
+        "[/Script/UnrealEd.ProjectPackagingSettings]",
+        "pkg",
+        &kvs,
+    );
 
     fs::write(&game_ini, out).map_err(|e| format!("write DefaultGame.ini: {e}"))?;
     Ok(game_ini.to_string_lossy().to_string())

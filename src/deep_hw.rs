@@ -1238,6 +1238,22 @@ pub fn read_defender_exclusions_lower() -> String {
     }
 }
 
+/// Parses `--flag=value` or `--flag value` from CLI arguments without external crates.
+pub fn cli_opt_value(args: &[String], flag: &str) -> Option<String> {
+    let prefix = format!("{flag}=");
+    let mut i = 0usize;
+    while i < args.len() {
+        if let Some(val) = args[i].strip_prefix(&prefix) {
+            return Some(val.to_string());
+        }
+        if args[i] == flag {
+            return args.get(i + 1).cloned();
+        }
+        i += 1;
+    }
+    None
+}
+
 #[cfg(not(windows))]
 pub fn detect_foreground_build_tool() -> Option<&'static str> {
     None

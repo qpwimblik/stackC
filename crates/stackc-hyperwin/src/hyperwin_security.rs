@@ -12,8 +12,9 @@
 //! 6. Zero-Kernel Canary Ransomware Early Warning + Safe Clipboard Clear
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::fs;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
@@ -156,11 +157,10 @@ pub fn count_hosts_file_redirects(raw: &str) -> usize {
         if hl == "localhost"
             || hl == "localhost.localdomain"
             || hl == "broadcasthost"
-            || ip == "::1"
         {
             continue;
         }
-        if ip != "127.0.0.1" && ip != "0.0.0.0" {
+        if ip != "127.0.0.1" && ip != "0.0.0.0" && ip != "::1" {
             count += 1;
         } else if !hl.starts_with("localhost") {
             // Flag non-standard loopback redirects (skip localhost aliases)
@@ -189,19 +189,23 @@ pub fn compute_byte_entropy(data: &[u8]) -> f64 {
     ent
 }
 
-pub fn detect_masquerade_or_dropper(name: &str, exe_path: &str) -> Option<(&'static str, &'static str)> {
-    let stem = name
-        .trim()
+fn system_root_lower() -> String {
+    std::env::var("SystemRoot")
+        .or_else(|_| std::env::var("WINDIR"))
+        .unwrap_or_else(|_| "C:\\Windows".to_string())
+        .trim_end_matches('\\')
         .to_ascii_lowercase()
-        .strip_suffix(".exe")
-        .unwrap_or(&name.trim().to_ascii_lowercase())
-        .to_string();
+}
+
+pub fn detect_masquerade_or_dropper(name: &str, exe_path: &str) -> Option<(&'static str, &'static str)> {
+    let low_name = name.trim().to_ascii_lowercase();
+    let stem = low_name.strip_suffix(".exe").unwrap_or(&low_name);
     let path_low = exe_path.trim().to_ascii_lowercase();
     if path_low.is_empty() {
         return None;
     }
     let is_win_sys_name = matches!(
-        stem.as_str(),
+        stem,
         "svchost"
             | "lsass"
             | "csrss"
@@ -219,18 +223,32 @@ pub fn detect_masquerade_or_dropper(name: &str, exe_path: &str) -> Option<(&'sta
             | "dllhost"
             | "spoolsv"
             | "lsaiso"
-            | "RuntimeBroker"
+            | "runtimebroker"
+            | "smartscreen"
+            | "wmiprvse"
+            | "werfault"
+            | "fontdrvhost"
+            | "searchindexer"
+            | "securityhealthservice"
+            | "taskmgr"
     );
     if is_win_sys_name {
-        let valid_dir = path_low.starts_with("c:\\windows\\system32\\")
-            || path_low.starts_with("c:\\windows\\syswow64\\")
-            || path_low.starts_with("c:\\windows\\");
+        let sr = system_root_lower();
+        let sys32 = format!("{sr}\\system32\\");
+        let syswow = format!("{sr}\\syswow64\\");
+        let valid_dir = path_low.starts_with(&sys32)
+            || path_low.starts_with(&syswow)
+            || (stem == "explorer" && path_low == format!("{sr}\\explorer.exe"));
         if !valid_dir {
             return Some(("HIGH", "SYSTEM_MASQUERADE"));
         }
     }
     if path_low.contains("\\appdata\\local\\temp\\")
+        || path_low.contains("\\appdata\\roaming\\")
         || path_low.contains("\\windows\\temp\\")
+        || path_low.contains("\\windows\\tasks\\")
+        || path_low.contains("\\perflogs\\")
+        || path_low.contains("\\$recycle.bin\\")
         || path_low.contains("\\downloads\\")
         || path_low.contains("\\users\\public\\")
     {
@@ -400,6 +418,7 @@ mod win32_sec {
     const REG_DWORD: u32 = 4;
 
     const AF_INET: u32 = 2;
+    const AF_INET6: u32 = 23;
     const TCP_TABLE_OWNER_PID_ALL: u32 = 5;
 
     const WTD_UI_NONE: u32 = 2;
@@ -489,7 +508,6 @@ mod win32_sec {
     #[link(name = "kernel32")]
     extern "system" {
         fn LoadLibraryA(lp_lib_file_name: *const u8) -> isize;
-        fn FreeLibrary(h_lib_module: isize) -> i32;
         fn GetProcAddress(h_module: isize, lp_proc_name: *const u8) -> *const c_void;
     }
 
@@ -627,19 +645,48 @@ mod win32_sec {
     }
 
     pub fn verify_authenticode_offline(exe_path: &str) -> BinaryTrustLevel {
-        static CACHE: OnceLock<Mutex<HashMap<String, BinaryTrustLevel>>> = OnceLock::new();
-        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-        let key = exe_path.trim().to_ascii_lowercase();
-        if key.is_empty() || !Path::new(exe_path).is_file() {
+        type CacheKey = (String, u64, u64);
+        type WinVerifyTrustFn = unsafe extern "system" fn(HANDLE, *mut Guid, *mut WintrustData) -> i32;
+        static CACHE: OnceLock<Mutex<HashMap<CacheKey, BinaryTrustLevel>>> = OnceLock::new();
+        static WVT_FN: OnceLock<usize> = OnceLock::new();
+
+        let p = Path::new(exe_path);
+        let Ok(meta) = fs::metadata(p) else {
+            return BinaryTrustLevel::Unknown;
+        };
+        if !meta.is_file() {
             return BinaryTrustLevel::Unknown;
         }
+        let mtime_secs = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let key = (exe_path.trim().to_ascii_lowercase(), meta.len(), mtime_secs);
+
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
         if let Ok(g) = cache.lock() {
             if let Some(&cached) = g.get(&key) {
                 return cached;
             }
         }
 
-        type WinVerifyTrustFn = unsafe extern "system" fn(HANDLE, *mut Guid, *mut WintrustData) -> i32;
+        let fn_addr = *WVT_FN.get_or_init(|| {
+            // SAFETY: Loads `wintrust.dll` once for process lifetime and resolves `WinVerifyTrust`.
+            unsafe {
+                let hmod = LoadLibraryA(b"wintrust.dll\0".as_ptr());
+                if hmod == 0 {
+                    return 0;
+                }
+                let p_fn = GetProcAddress(hmod, b"WinVerifyTrust\0".as_ptr());
+                p_fn as usize
+            }
+        });
+        if fn_addr == 0 {
+            return BinaryTrustLevel::Unknown;
+        }
+
         let path_w = to_wide_z(exe_path);
         let mut action = Guid {
             data1: 0x00AA_C56B,
@@ -669,29 +716,20 @@ mod win32_sec {
             p_signature_settings: std::ptr::null_mut(),
         };
 
-        let mut res = BinaryTrustLevel::Unknown;
-        // SAFETY: Dynamically loads `wintrust.dll`, checks non-null `WinVerifyTrust`, runs offline verify + close, frees DLL.
-        unsafe {
-            let hmod = LoadLibraryA(b"wintrust.dll\0".as_ptr());
-            if hmod != 0 {
-                let p_fn = GetProcAddress(hmod, b"WinVerifyTrust\0".as_ptr());
-                if !p_fn.is_null() {
-                    // SAFETY: `p_fn` is non-null `GetProcAddress` entrypoint for standard Win32 `WinVerifyTrust`.
-                    let win_verify: WinVerifyTrustFn = std::mem::transmute(p_fn);
-                    let status = win_verify((-1isize) as HANDLE, &mut action, &mut wdata);
-                    wdata.dw_state_action = WTD_STATEACTION_CLOSE;
-                    let _ = win_verify((-1isize) as HANDLE, &mut action, &mut wdata);
-                    res = if status == 0 {
-                        BinaryTrustLevel::SignedValid
-                    } else if status == TRUST_E_NOSIGNATURE {
-                        BinaryTrustLevel::Unsigned
-                    } else {
-                        BinaryTrustLevel::InvalidOrUntrusted
-                    };
-                }
-                FreeLibrary(hmod);
+        let res = unsafe {
+            // SAFETY: `fn_addr` is non-null cached `WinVerifyTrust` from loaded `wintrust.dll`; verify is paired with close.
+            let win_verify: WinVerifyTrustFn = std::mem::transmute(fn_addr);
+            let status = win_verify((-1isize) as HANDLE, &mut action, &mut wdata);
+            wdata.dw_state_action = WTD_STATEACTION_CLOSE;
+            let _ = win_verify((-1isize) as HANDLE, &mut action, &mut wdata);
+            if status == 0 {
+                BinaryTrustLevel::SignedValid
+            } else if status == TRUST_E_NOSIGNATURE {
+                BinaryTrustLevel::Unsigned
+            } else {
+                BinaryTrustLevel::InvalidOrUntrusted
             }
-        }
+        };
         if let Ok(mut g) = cache.lock() {
             if g.len() < 512 {
                 g.insert(key, res);
@@ -700,91 +738,159 @@ mod win32_sec {
         res
     }
 
+    fn tcp_state_label(state: u32) -> String {
+        match state {
+            5 => "ESTAB",
+            3 => "SYN_SENT",
+            4 => "SYN_RCVD",
+            8 => "CLOSE_WAIT",
+            11 => "TIME_WAIT",
+            _ => "OTHER",
+        }
+        .to_string()
+    }
+
+    fn classify_tcp_conn(proc_name: &str, exe_path: &str) -> (bool, String) {
+        if !is_protected_os_process(proc_name) {
+            if is_lolbin_process_name(proc_name) {
+                return (true, "LOLBIN_EXTERNAL_NET".to_string());
+            }
+            if let Some((_, why)) = detect_masquerade_or_dropper(proc_name, exe_path) {
+                if verify_authenticode_offline(exe_path) != BinaryTrustLevel::SignedValid {
+                    return (true, format!("{}+NET", why));
+                }
+            }
+        }
+        (false, "normal".to_string())
+    }
+
+    fn is_external_ipv6(oct: [u8; 16]) -> bool {
+        let addr = Ipv6Addr::from(oct);
+        if addr.is_loopback() || addr.is_unspecified() || addr.is_multicast() {
+            return false;
+        }
+        // Exclude link-local fe80::/10
+        !(oct[0] == 0xFE && (oct[1] & 0xC0) == 0x80)
+    }
+
     pub fn enumerate_external_tcp(procs: &[ProcessSnapshot]) -> Vec<OutboundTcpConn> {
+        let proc_map: HashMap<u32, &ProcessSnapshot> =
+            procs.iter().map(|p| (p.pid, p)).collect();
         let mut out = Vec::new();
-        let mut sz = 0u32;
-        // SAFETY: Standard Win32 two-call `GetExtendedTcpTable` sizing + read within returned buffer length.
+        // SAFETY: Standard Win32 two-call `GetExtendedTcpTable` sizing + bounds-checked row iteration for IPv4 & IPv6.
         unsafe {
+            let mut sz4 = 0u32;
             let _ = GetExtendedTcpTable(
                 std::ptr::null_mut(),
-                &mut sz,
+                &mut sz4,
                 1,
                 AF_INET,
                 TCP_TABLE_OWNER_PID_ALL,
                 0,
             );
-            if sz < 4 || sz > 4 * 1024 * 1024 {
-                return out;
-            }
-            let mut buf = vec![0u8; sz as usize + 64];
-            let mut cap = buf.len() as u32;
-            if GetExtendedTcpTable(
-                buf.as_mut_ptr(),
-                &mut cap,
-                1,
-                AF_INET,
-                TCP_TABLE_OWNER_PID_ALL,
-                0,
-            ) != 0
-            {
-                return out;
-            }
-            let n = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
-            let max_rows = buf.len().saturating_sub(4) / 24;
-            let count = n.min(max_rows);
-            for i in 0..count {
-                let off = 4 + i * 24;
-                let state = u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
-                let rem_ip_le = u32::from_le_bytes([buf[off + 12], buf[off + 13], buf[off + 14], buf[off + 15]]);
-                let rem_port_be = u16::from_be_bytes([buf[off + 16], buf[off + 17]]);
-                let pid = u32::from_le_bytes([buf[off + 20], buf[off + 21], buf[off + 22], buf[off + 23]]);
-                if state == 2 || rem_ip_le == 0 {
-                    continue;
-                }
-                let oct = rem_ip_le.to_le_bytes();
-                if oct[0] == 127 || oct[0] == 0 {
-                    continue;
-                }
-                let remote_ip = Ipv4Addr::new(oct[0], oct[1], oct[2], oct[3]).to_string();
-                let proc_match = procs.iter().find(|p| p.pid == pid);
-                let proc_name = proc_match
-                    .map(|p| p.name.clone())
-                    .unwrap_or_else(|| format!("pid_{}", pid));
-                let exe_path = proc_match.map(|p| p.exe_path.clone()).unwrap_or_default();
-                let state_label = match state {
-                    5 => "ESTAB",
-                    3 => "SYN_SENT",
-                    4 => "SYN_RCVD",
-                    8 => "CLOSE_WAIT",
-                    11 => "TIME_WAIT",
-                    _ => "OTHER",
-                }
-                .to_string();
-
-                let mut suspicious = false;
-                let mut reason = "normal".to_string();
-                if !is_protected_os_process(&proc_name) {
-                    if is_lolbin_process_name(&proc_name) {
-                        suspicious = true;
-                        reason = "LOLBIN_EXTERNAL_NET".to_string();
-                    } else if let Some((_, why)) = detect_masquerade_or_dropper(&proc_name, &exe_path) {
-                        if verify_authenticode_offline(&exe_path) != BinaryTrustLevel::SignedValid {
-                            suspicious = true;
-                            reason = format!("{}+NET", why);
+            if (4..=(4 * 1024 * 1024)).contains(&sz4) {
+                let mut buf = vec![0u8; sz4 as usize + 64];
+                let mut cap = buf.len() as u32;
+                if GetExtendedTcpTable(
+                    buf.as_mut_ptr(),
+                    &mut cap,
+                    1,
+                    AF_INET,
+                    TCP_TABLE_OWNER_PID_ALL,
+                    0,
+                ) == 0
+                {
+                    let n = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+                    let max_rows = buf.len().saturating_sub(4) / 24;
+                    for i in 0..n.min(max_rows) {
+                        let off = 4 + i * 24;
+                        let state = u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
+                        let rem_ip_le = u32::from_le_bytes([buf[off + 12], buf[off + 13], buf[off + 14], buf[off + 15]]);
+                        let rem_port_be = u16::from_be_bytes([buf[off + 16], buf[off + 17]]);
+                        let pid = u32::from_le_bytes([buf[off + 20], buf[off + 21], buf[off + 22], buf[off + 23]]);
+                        if state == 2 || rem_ip_le == 0 {
+                            continue;
                         }
+                        let oct = rem_ip_le.to_le_bytes();
+                        if oct[0] == 127 || oct[0] == 0 {
+                            continue;
+                        }
+                        let remote_ip = Ipv4Addr::new(oct[0], oct[1], oct[2], oct[3]).to_string();
+                        let pm = proc_map.get(&pid).copied();
+                        let proc_name = pm
+                            .map(|p| p.name.clone())
+                            .unwrap_or_else(|| format!("pid_{}", pid));
+                        let exe_path = pm.map(|p| p.exe_path.clone()).unwrap_or_default();
+                        let (suspicious, reason) = classify_tcp_conn(&proc_name, &exe_path);
+                        out.push(OutboundTcpConn {
+                            pid,
+                            proc_name,
+                            exe_path,
+                            remote_ip,
+                            remote_port: rem_port_be,
+                            state_label: tcp_state_label(state),
+                            suspicious,
+                            reason,
+                        });
                     }
                 }
+            }
 
-                out.push(OutboundTcpConn {
-                    pid,
-                    proc_name,
-                    exe_path,
-                    remote_ip,
-                    remote_port: rem_port_be,
-                    state_label,
-                    suspicious,
-                    reason,
-                });
+            let mut sz6 = 0u32;
+            let _ = GetExtendedTcpTable(
+                std::ptr::null_mut(),
+                &mut sz6,
+                1,
+                AF_INET6,
+                TCP_TABLE_OWNER_PID_ALL,
+                0,
+            );
+            if (4..=(4 * 1024 * 1024)).contains(&sz6) {
+                let mut buf = vec![0u8; sz6 as usize + 64];
+                let mut cap = buf.len() as u32;
+                if GetExtendedTcpTable(
+                    buf.as_mut_ptr(),
+                    &mut cap,
+                    1,
+                    AF_INET6,
+                    TCP_TABLE_OWNER_PID_ALL,
+                    0,
+                ) == 0
+                {
+                    let n = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+                    let max_rows = buf.len().saturating_sub(4) / 56;
+                    for i in 0..n.min(max_rows) {
+                        let off = 4 + i * 56;
+                        let state = u32::from_le_bytes([buf[off + 48], buf[off + 49], buf[off + 50], buf[off + 51]]);
+                        if state == 2 {
+                            continue;
+                        }
+                        let mut oct = [0u8; 16];
+                        oct.copy_from_slice(&buf[off + 24..off + 40]);
+                        if !is_external_ipv6(oct) {
+                            continue;
+                        }
+                        let rem_port_be = u16::from_be_bytes([buf[off + 44], buf[off + 45]]);
+                        let pid = u32::from_le_bytes([buf[off + 52], buf[off + 53], buf[off + 54], buf[off + 55]]);
+                        let remote_ip = Ipv6Addr::from(oct).to_string();
+                        let pm = proc_map.get(&pid).copied();
+                        let proc_name = pm
+                            .map(|p| p.name.clone())
+                            .unwrap_or_else(|| format!("pid_{}", pid));
+                        let exe_path = pm.map(|p| p.exe_path.clone()).unwrap_or_default();
+                        let (suspicious, reason) = classify_tcp_conn(&proc_name, &exe_path);
+                        out.push(OutboundTcpConn {
+                            pid,
+                            proc_name,
+                            exe_path,
+                            remote_ip,
+                            remote_port: rem_port_be,
+                            state_label: tcp_state_label(state),
+                            suspicious,
+                            reason,
+                        });
+                    }
+                }
             }
         }
         out.sort_by(|a, b| b.suspicious.cmp(&a.suspicious).then_with(|| a.proc_name.cmp(&b.proc_name)));
@@ -850,6 +956,25 @@ mod win32_sec {
         (count, sample)
     }
 
+    pub fn firewall_remove_rule(rule_name: &str) -> Result<String, String> {
+        let mut cmd = Command::new("netsh");
+        cmd.args([
+            "advfirewall",
+            "firewall",
+            "delete",
+            "rule",
+            &format!("name={}", rule_name),
+        ]);
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        let out = cmd.output().map_err(|e| format!("netsh: {}", e))?;
+        if out.status.success() {
+            Ok(format!("Removed Windows Firewall rule: {}", rule_name))
+        } else {
+            let txt = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            Err(format!("Failed to remove rule ({})", txt))
+        }
+    }
+
     pub fn firewall_block_exe(rule_name: &str, exe_path: &str) -> Result<String, String> {
         let mut cmd = Command::new("netsh");
         cmd.args([
@@ -907,6 +1032,19 @@ pub fn audit_win11_security_posture() -> SecurityPostureReport {
             "DisableRealtimeMonitoring",
         )
         .unwrap_or(0);
+        let def_pol_as = win32_sec::reg_read_dword(
+            true,
+            "SOFTWARE\\Policies\\Microsoft\\Windows Defender",
+            "DisableAntiSpyware",
+        )
+        .unwrap_or(0);
+        let def_pol_rtp = win32_sec::reg_read_dword(
+            true,
+            "SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Real-Time Protection",
+            "DisableRealtimeMonitoring",
+        )
+        .unwrap_or(0);
+        let def_ok = def_dis == 0 && def_pol_as == 0 && def_pol_rtp == 0;
         let fw_dom = win32_sec::reg_read_dword(
             true,
             "SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\DomainProfile",
@@ -943,22 +1081,57 @@ pub fn audit_win11_security_posture() -> SecurityPostureReport {
             "SmartScreenEnabled",
         )
         .unwrap_or_else(|| "Warn".to_string());
+        let ss_pol = win32_sec::reg_read_dword(
+            true,
+            "SOFTWARE\\Policies\\Microsoft\\Windows\\System",
+            "EnableSmartScreen",
+        )
+        .unwrap_or(1);
+        let ss_ok = !smartscreen.eq_ignore_ascii_case("Off") && ss_pol != 0;
         let smb1 = win32_sec::reg_read_dword(
             true,
             "SYSTEM\\CurrentControlSet\\Services\\LanmanServer\\Parameters",
             "SMB1",
         )
         .unwrap_or(0);
+        let secure_boot = win32_sec::reg_read_dword(
+            true,
+            "SYSTEM\\CurrentControlSet\\Control\\SecureBoot\\State",
+            "UEFISecureBootEnabled",
+        )
+        .unwrap_or(0);
+        let lsa_ppl = win32_sec::reg_read_dword(
+            true,
+            "SYSTEM\\CurrentControlSet\\Control\\Lsa",
+            "RunAsPPL",
+        )
+        .unwrap_or(0);
+        let tamper_prot = win32_sec::reg_read_dword(
+            true,
+            "SOFTWARE\\Microsoft\\Windows Defender\\Features",
+            "TamperProtection",
+        )
+        .unwrap_or(0);
+        let wdigest = win32_sec::reg_read_dword(
+            true,
+            "SYSTEM\\CurrentControlSet\\Control\\SecurityProviders\\WDigest",
+            "UseLogonCredential",
+        )
+        .unwrap_or(0);
 
-        let hosts_raw = fs::read_to_string("C:\\Windows\\System32\\drivers\\etc\\hosts").unwrap_or_default();
+        let sr = std::env::var("SystemRoot")
+            .or_else(|_| std::env::var("WINDIR"))
+            .unwrap_or_else(|_| "C:\\Windows".to_string());
+        let hosts_path = PathBuf::from(sr).join("System32\\drivers\\etc\\hosts");
+        let hosts_raw = fs::read_to_string(&hosts_path).unwrap_or_default();
         let hosts_redirects = count_hosts_file_redirects(&hosts_raw);
 
         let items = vec![
             SecurityPostureItem {
                 id: "defender_rtp".into(),
                 label: "Windows Defender RTP".into(),
-                passed: def_dis == 0,
-                detail: if def_dis == 0 { "Real-Time Active".into() } else { "DISABLED!".into() },
+                passed: def_ok,
+                detail: if def_ok { "Real-Time Active (No Policy Override)".into() } else { "DISABLED OR OVERRIDDEN!".into() },
             },
             SecurityPostureItem {
                 id: "firewall_all".into(),
@@ -981,14 +1154,38 @@ pub fn audit_win11_security_posture() -> SecurityPostureReport {
             SecurityPostureItem {
                 id: "smartscreen".into(),
                 label: "Windows SmartScreen".into(),
-                passed: !smartscreen.eq_ignore_ascii_case("Off"),
-                detail: smartscreen,
+                passed: ss_ok,
+                detail: if ss_pol == 0 { "Policy Disabled!".into() } else { smartscreen },
             },
             SecurityPostureItem {
                 id: "smb1_disabled".into(),
                 label: "Legacy SMB1 Off".into(),
                 passed: smb1 == 0,
                 detail: if smb1 == 0 { "SMB1 Blocked".into() } else { "SMB1 ENABLED!".into() },
+            },
+            SecurityPostureItem {
+                id: "secure_boot".into(),
+                label: "UEFI Secure Boot".into(),
+                passed: secure_boot == 1,
+                detail: if secure_boot == 1 { "Enabled".into() } else { "OFF / Unsupported".into() },
+            },
+            SecurityPostureItem {
+                id: "lsa_ppl".into(),
+                label: "LSASS RunAsPPL".into(),
+                passed: lsa_ppl >= 1,
+                detail: if lsa_ppl >= 1 { format!("Protected (RunAsPPL={lsa_ppl})") } else { "Unprotected (0)".into() },
+            },
+            SecurityPostureItem {
+                id: "tamper_prot".into(),
+                label: "Defender Tamper Prot".into(),
+                passed: tamper_prot == 1 || tamper_prot == 5,
+                detail: if tamper_prot == 1 || tamper_prot == 5 { format!("ON (state={tamper_prot})") } else { format!("OFF (state={tamper_prot})") },
+            },
+            SecurityPostureItem {
+                id: "wdigest_off".into(),
+                label: "WDigest Cleartext Off".into(),
+                passed: wdigest != 1,
+                detail: if wdigest != 1 { "Safe (Disabled)".into() } else { "EXPOSED (UseLogonCredential=1)!".into() },
             },
         ];
         evaluate_security_posture_hypersat(items, hosts_redirects)
@@ -1070,20 +1267,70 @@ pub fn enumerate_persistence_entries() -> (Vec<PersistenceEntry>, Vec<String>) {
         win32_sec::reg_enum_run_values(false, "Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce", "HKCU:RunOnce", &mut entries);
         win32_sec::reg_enum_run_values(true, "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run", "HKLM:Run", &mut entries);
         win32_sec::reg_enum_run_values(true, "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\RunOnce", "HKLM:RunOnce", &mut entries);
-        for img in ["sethc.exe", "utilman.exe", "osk.exe", "taskmgr.exe", "cmd.exe"] {
+        win32_sec::reg_enum_run_values(true, "SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Run", "HKLM32:Run", &mut entries);
+        win32_sec::reg_enum_run_values(true, "SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\RunOnce", "HKLM32:RunOnce", &mut entries);
+        for img in [
+            "sethc.exe",
+            "utilman.exe",
+            "osk.exe",
+            "taskmgr.exe",
+            "cmd.exe",
+            "magnify.exe",
+            "narrator.exe",
+            "displayswitch.exe",
+            "atbroker.exe",
+            "msmpeng.exe",
+            "explorer.exe",
+            "powershell.exe",
+            "regedit.exe",
+        ] {
             let key = format!(
                 "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\{}",
                 img
             );
             if let Some(dbg) = win32_sec::reg_read_sz(true, &key, "Debugger") {
                 if !dbg.trim().is_empty() {
-                    ifeo_hijacks.push(format!("{} -> {}", img, dbg));
+                    ifeo_hijacks.push(format!("IFEO:{} -> {}", img, dbg));
                 }
             }
         }
+        if let Some(shell) = win32_sec::reg_read_sz(
+            true,
+            "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon",
+            "Shell",
+        ) {
+            let sh_low = shell.trim().to_ascii_lowercase();
+            if !sh_low.is_empty() && sh_low != "explorer.exe" && !sh_low.ends_with("\\explorer.exe") {
+                ifeo_hijacks.push(format!("Winlogon:Shell -> {}", shell));
+            }
+        }
+        if let Some(ui) = win32_sec::reg_read_sz(
+            true,
+            "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon",
+            "Userinit",
+        ) {
+            let ui_norm = ui.trim().trim_end_matches(',').trim().to_ascii_lowercase();
+            let sr = system_root_lower();
+            let exp = format!("{sr}\\system32\\userinit.exe");
+            if !ui_norm.is_empty() && ui_norm != exp {
+                ifeo_hijacks.push(format!("Winlogon:Userinit -> {}", ui));
+            }
+        }
     }
+    let mut startup_dirs = Vec::new();
     if let Ok(appdata) = std::env::var("APPDATA") {
-        let startup = PathBuf::from(appdata).join("Microsoft\\Windows\\Start Menu\\Programs\\Startup");
+        startup_dirs.push((
+            "StartupDir",
+            PathBuf::from(appdata).join("Microsoft\\Windows\\Start Menu\\Programs\\Startup"),
+        ));
+    }
+    if let Ok(progdata) = std::env::var("ProgramData") {
+        startup_dirs.push((
+            "CommonStartup",
+            PathBuf::from(progdata).join("Microsoft\\Windows\\Start Menu\\Programs\\Startup"),
+        ));
+    }
+    for (src_lbl, startup) in startup_dirs {
         if let Ok(rd) = fs::read_dir(&startup) {
             for ent in rd.flatten() {
                 let p = ent.path();
@@ -1093,7 +1340,7 @@ pub fn enumerate_persistence_entries() -> (Vec<PersistenceEntry>, Vec<String>) {
                     let bt = baltrit64_text_signature(&cmd);
                     let sig = format!("{:016x}", (bt.pos ^ bt.neg.rotate_left(17)) ^ fnv64_bytes(cmd.as_bytes()));
                     entries.push(PersistenceEntry {
-                        source: "StartupDir".into(),
+                        source: src_lbl.into(),
                         name,
                         command: cmd,
                         sig_hex: sig,
@@ -1216,7 +1463,12 @@ pub fn trust_current_wifi_network(wifi: &WifiNetTelemetry) -> Result<String, Str
     for (s, b, a) in &recs {
         body.push_str(&format!("{}|{}|{}\n", s, b, a));
     }
-    fs::write(&path, body.as_bytes()).map_err(|e| format!("write trusted_wifi: {}", e))?;
+    let tmp = path.with_extension("txt.tmp");
+    fs::write(&tmp, body.as_bytes()).map_err(|e| format!("write trusted_wifi: {}", e))?;
+    if path.exists() {
+        let _ = fs::remove_file(&path);
+    }
+    fs::rename(&tmp, &path).map_err(|e| format!("rename trusted_wifi: {}", e))?;
     Ok(format!("Pinned trusted AP {} ({} | {})", wifi.ssid, wifi.bssid, wifi.wifi_auth_label))
 }
 
@@ -1228,7 +1480,9 @@ pub fn evaluate_wifi_trust(wifi: &WifiNetTelemetry) -> WifiTrustReport {
 pub fn arm_or_check_canary_watch(arm_if_missing: bool) -> CanaryWatchReport {
     let dir = hyperwin_data_dir().join("canary");
     let p1 = dir.join("_hyperwin_guard_01.txt");
-    let expected = b"HYPERWIN_CANARY_V21_INTEGRITY_SENTINEL_DOCUMENT_ZERO_MODIFY_0000111122223333";
+    let p2 = dir.join("_hyperwin_guard_02.dat");
+    let expected1 = b"HYPERWIN_CANARY_V21_INTEGRITY_SENTINEL_DOCUMENT_ZERO_MODIFY_0000111122223333";
+    let expected2 = b"HW_GUARD_CANARY_02_BINARY_DECOY_INTEGRITY_BLOCK_99887766554433221100AABBCCDD";
     if !p1.is_file() {
         if !arm_if_missing {
             return CanaryWatchReport {
@@ -1238,13 +1492,16 @@ pub fn arm_or_check_canary_watch(arm_if_missing: bool) -> CanaryWatchReport {
                 detail: "Canary unarmed (click ARM/CHECK CANARY to enable)".into(),
             };
         }
-        if fs::create_dir_all(&dir).is_ok() && fs::write(&p1, expected).is_ok() {
-            let ent = compute_byte_entropy(expected);
+        if fs::create_dir_all(&dir).is_ok()
+            && fs::write(&p1, expected1).is_ok()
+            && fs::write(&p2, expected2).is_ok()
+        {
+            let ent = compute_byte_entropy(expected1);
             return CanaryWatchReport {
                 armed: true,
                 intact: true,
                 entropy_bits: ent,
-                detail: format!("ARMED OK ({:.2} bits entropy)", ent),
+                detail: format!("ARMED OK (2 decoys, {:.2} bits entropy)", ent),
             };
         }
         return CanaryWatchReport {
@@ -1257,12 +1514,19 @@ pub fn arm_or_check_canary_watch(arm_if_missing: bool) -> CanaryWatchReport {
     match fs::read(&p1) {
         Ok(bytes) => {
             let ent = compute_byte_entropy(&bytes);
-            if bytes == expected {
+            let p2_ok = if p2.is_file() {
+                fs::read(&p2)
+                    .map(|b2| ct_eq_bytes(&b2, expected2))
+                    .unwrap_or(false)
+            } else {
+                true
+            };
+            if ct_eq_bytes(&bytes, expected1) && p2_ok {
                 CanaryWatchReport {
                     armed: true,
                     intact: true,
                     entropy_bits: ent,
-                    detail: format!("INTACT (H={:.2}b, exact SHA/bytes match)", ent),
+                    detail: format!("INTACT (H={:.2}b, ct_eq verified)", ent),
                 }
             } else {
                 CanaryWatchReport {
@@ -1282,27 +1546,109 @@ pub fn arm_or_check_canary_watch(arm_if_missing: bool) -> CanaryWatchReport {
     }
 }
 
-pub fn block_exe_outbound_firewall(exe_path: &str) -> Result<String, String> {
-    let clean = exe_path.trim();
+fn validate_firewall_target_path(clean: &str) -> Result<(String, String), String> {
     if clean.is_empty() {
         return Err("Missing target exe path".to_string());
     }
-    let name = Path::new(clean)
+    if clean
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '"' | '\'' | '|' | '&' | ';' | '<' | '>'))
+    {
+        return Err("Refusing firewall rule: path contains invalid shell/control characters".to_string());
+    }
+    let p = Path::new(clean);
+    if !p.is_file() {
+        return Err(format!("Refusing firewall rule: file not found ({})", clean));
+    }
+    let name = p
         .file_name()
         .and_then(|s| s.to_str())
-        .unwrap_or("unknown.exe");
-    if is_protected_os_process(name) {
+        .unwrap_or("unknown.exe")
+        .to_string();
+    if is_protected_os_process(&name) {
         return Err(format!("Refusing to firewall-block protected OS binary {}", name));
     }
+    let hash8 = format!("{:08x}", (fnv64_bytes(clean.to_ascii_lowercase().as_bytes()) & 0xFFFF_FFFF) as u32);
+    let rule = format!("HyperWin Block {} [{}]", name, hash8);
+    Ok((name, rule))
+}
+
+pub fn block_exe_outbound_firewall(exe_path: &str) -> Result<String, String> {
+    let clean = exe_path.trim();
+    let (_name, rule) = validate_firewall_target_path(clean)?;
     #[cfg(windows)]
     {
-        let rule = format!("HyperWin Block {}", name);
         win32_sec::firewall_block_exe(&rule, clean)
     }
     #[cfg(not(windows))]
     {
+        let _ = rule;
         Err("Windows only".to_string())
     }
+}
+
+pub fn unblock_exe_outbound_firewall(exe_path: &str) -> Result<String, String> {
+    let clean = exe_path.trim();
+    let (_name, rule) = validate_firewall_target_path(clean)?;
+    #[cfg(windows)]
+    {
+        win32_sec::firewall_remove_rule(&rule)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = rule;
+        Err("Windows only".to_string())
+    }
+}
+
+pub fn format_security_shield_cli_report(snap: &SecurityShieldSnapshot) -> String {
+    let mut s = String::with_capacity(1024);
+    let _ = writeln!(s, "=== HYPERWIN WINDOWS 11 SECURITY SHIELD AUDIT ===");
+    let _ = writeln!(
+        s,
+        "Posture HyperSAT : {} ({}/{}) | hosts_redirects={}",
+        snap.posture.unsat_summary,
+        snap.posture.passed_count,
+        snap.posture.total_count,
+        snap.posture.hosts_redirects
+    );
+    for it in &snap.posture.items {
+        let tag = if it.passed { "[PASS]" } else { "[FAIL]" };
+        let _ = writeln!(s, "  {tag} {:22} : {}", it.label, it.detail);
+    }
+    let _ = writeln!(
+        s,
+        "Process Radar    : {} alert(s) ({} HIGH masquerade)",
+        snap.process_alerts.len(),
+        snap.masquerade_count
+    );
+    for a in snap.process_alerts.iter().take(8) {
+        let _ = writeln!(s, "  [{}] pid={} {} ({}) {}", a.severity, a.pid, a.name, a.reason, a.exe_path);
+    }
+    let _ = writeln!(
+        s,
+        "Persistence      : {} entries | added={} | removed={} | ifeo_winlogon_hijacks={} | baseline={}",
+        snap.persistence.entries.len(),
+        snap.persistence.added.len(),
+        snap.persistence.removed.len(),
+        snap.persistence.ifeo_hijacks.len(),
+        snap.persistence.baseline_exists
+    );
+    for h in &snap.persistence.ifeo_hijacks {
+        let _ = writeln!(s, "  [HIJACK] {h}");
+    }
+    let _ = writeln!(
+        s,
+        "External TCP(4+6): {} conns | {} suspicious",
+        snap.outbound_tcp.len(),
+        snap.suspect_tcp_count
+    );
+    for c in snap.outbound_tcp.iter().filter(|c| c.suspicious).take(6) {
+        let _ = writeln!(s, "  [SUSPECT] pid={} {} -> {}:{} ({} | {})", c.pid, c.proc_name, c.remote_ip, c.remote_port, c.state_label, c.reason);
+    }
+    let _ = writeln!(s, "Wi-Fi Trust      : {}", snap.wifi_trust.detail);
+    let _ = writeln!(s, "Canary Watch     : {}", snap.canary.detail);
+    s
 }
 
 pub fn clear_windows_clipboard_now() -> Result<String, String> {
@@ -1390,8 +1736,30 @@ mod tests {
             Some(("WATCH", "TEMP_OR_DOWNLOAD_EXEC"))
         );
 
-        let hosts = "# comment\n127.0.0.1 localhost\n::1 localhost\n127.0.0.1 windowsdefender.com\n192.168.1.99 update.example\n";
-        assert_eq!(count_hosts_file_redirects(hosts), 2);
+        let hosts = "# comment\n127.0.0.1 localhost\n::1 localhost\n::1 windowsupdate.microsoft.com\n127.0.0.1 windowsdefender.com\n192.168.1.99 update.example\n";
+        assert_eq!(count_hosts_file_redirects(hosts), 3);
+
+        // RuntimeBroker case fix + C:\Windows\Temp\svchost.exe must NOT be allowlisted.
+        assert_eq!(
+            detect_masquerade_or_dropper("RuntimeBroker.exe", "C:\\Windows\\System32\\RuntimeBroker.exe"),
+            None
+        );
+        assert_eq!(
+            detect_masquerade_or_dropper("RuntimeBroker.exe", "C:\\Users\\me\\AppData\\Local\\Temp\\RuntimeBroker.exe"),
+            Some(("HIGH", "SYSTEM_MASQUERADE"))
+        );
+        assert_eq!(
+            detect_masquerade_or_dropper("svchost.exe", "C:\\Windows\\Temp\\svchost.exe"),
+            Some(("HIGH", "SYSTEM_MASQUERADE"))
+        );
+        assert_eq!(
+            detect_masquerade_or_dropper("explorer.exe", "C:\\Windows\\explorer.exe"),
+            None
+        );
+
+        // Firewall target validator must reject metacharacters and non-existent paths.
+        assert!(block_exe_outbound_firewall("C:\\bad.exe\" & calc").is_err());
+        assert!(block_exe_outbound_firewall("C:\\does_not_exist_12345.exe").is_err());
         let low_ent = compute_byte_entropy(b"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
         let hi_ent = compute_byte_entropy(&(0u8..=255u8).collect::<Vec<u8>>());
         assert!(low_ent < 0.1 && hi_ent > 7.9);

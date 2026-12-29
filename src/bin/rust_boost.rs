@@ -5,6 +5,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use stackc::deep_hw::cli_opt_value;
 use stackc::rust_boost_core::{
     apply_rust_boost_to_config, default_cargo_config_path, default_rust_boost_data_dir,
     export_defender_script, export_pgo_script, format_audit_report, format_bench_report,
@@ -14,8 +15,8 @@ use stackc::rust_boost_core::{
 };
 use stackc::rust_boost_export::export_rust_boost_rt_crate;
 use stackc::rust_boost_opt::{
-    format_measure_report, format_opt_rs_report, format_prewarm_report, measure_ab_link_and_disasm,
-    opt_rust_source_file, prewarm_rust_toolchain_and_project,
+    format_measure_report, format_opt_rs_batch_report, format_prewarm_report,
+    measure_ab_link_and_disasm, opt_rust_path, prewarm_rust_toolchain_and_project,
 };
 
 fn print_rb_help() {
@@ -34,18 +35,45 @@ fn print_rb_help() {
            rust_boost restore [--config=<path>]        Restore backup or strip RustBoost lines\n\
            rust_boost bench                            Run SIMD/BMI2/FastMod/align(64) benchmarks\n\
            rust_boost egraph \"<expr>\" [--cost=fma|latency|size]\n\
-           rust_boost opt-rs <file.rs> [--cost=fma|latency|size]\n\
+           rust_boost opt-rs <file.rs|dir> [--cost=fma|latency|size]\n\
            rust_boost prewarm [project_dir] [--budget-mb=N]\n\
            rust_boost measure [project_dir]            Real A/B link time & llvm-objdump instruction audit\n\
            rust_boost export-crate <dir> [--with-itsec]\n\
            rust_boost pgo [project_dir]                Write portable llvm-profdata PGO script\n\
            rust_boost defender-script [project_dir]    Write auditable Defender exclusion script\n\
+           rust_boost --pause ...                      Wait for Enter before exiting\n\
            rust_boost --version | --help"
     );
 }
 
-fn opt_value(args: &[String], prefix: &str) -> Option<String> {
-    args.iter().find_map(|a| a.strip_prefix(prefix).map(|s| s.to_string()))
+fn collect_positionals(args: &[String]) -> Vec<&str> {
+    let value_flags = ["--config", "--jobs", "--cost", "--budget-mb"];
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if value_flags.contains(&a) {
+            i += 2;
+            continue;
+        }
+        if a.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        out.push(a);
+        i += 1;
+    }
+    out
+}
+
+fn maybe_pause(should_pause: bool) {
+    if should_pause {
+        use std::io::Write as _;
+        print!("\nPress Enter to exit...");
+        let _ = std::io::stdout().flush();
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
+    }
 }
 
 fn main() -> ExitCode {
@@ -59,16 +87,19 @@ fn main() -> ExitCode {
         return ExitCode::from(code.clamp(0, 255) as u8);
     }
 
+    let pause = args.iter().any(|a| a == "--pause");
     if args.iter().any(|a| a == "--help" || a == "-h" || a == "help") {
         print_rb_help();
+        maybe_pause(pause);
         return ExitCode::SUCCESS;
     }
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("rust_boost {RUST_BOOST_VERSION}");
+        maybe_pause(pause);
         return ExitCode::SUCCESS;
     }
 
-    let cfg_override = opt_value(&args, "--config=").map(PathBuf::from);
+    let cfg_override = cli_opt_value(&args, "--config").map(PathBuf::from);
     let target_cfg = cfg_override
         .clone()
         .unwrap_or_else(default_cargo_config_path);
@@ -108,26 +139,24 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let cmd = args.first().map(|s| s.as_str()).unwrap_or("audit");
-    match cmd {
+    let pos = collect_positionals(&args);
+    let cmd = pos.first().copied().unwrap_or("audit");
+    let arg1 = pos.get(1).copied();
+    let code = match cmd {
         "audit" => {
             let audit = probe_rust_boost_host(cfg_override.as_deref());
             print!("{}", format_audit_report(&audit));
             ExitCode::SUCCESS
         }
         "doctor" => {
-            let dir = args
-                .get(1)
-                .filter(|a| !a.starts_with("--"))
+            let dir = arg1
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("."));
             print!("{}", run_rust_boost_doctor(&dir, cfg_override.as_deref()));
             ExitCode::SUCCESS
         }
         "project-init" => {
-            let dir = args
-                .get(1)
-                .filter(|a| !a.starts_with("--"))
+            let dir = arg1
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("."));
             let v3 = args.iter().any(|a| a == "--v3");
@@ -149,7 +178,7 @@ fn main() -> ExitCode {
                 native_cpu: args.iter().any(|a| a == "--native-cpu"),
                 x86_64_v3: args.iter().any(|a| a == "--v3"),
                 x86_64_v4: args.iter().any(|a| a == "--v4"),
-                jobs: opt_value(&args, "--jobs=").and_then(|s| s.parse::<usize>().ok()),
+                jobs: cli_opt_value(&args, "--jobs").and_then(|s| s.parse::<usize>().ok()),
                 quiet,
             };
             match apply_rust_boost_to_config(&target_cfg, &opts) {
@@ -201,32 +230,34 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         "egraph" => {
-            let expr = args.get(1).map(|s| s.as_str()).unwrap_or("");
-            let cost = opt_value(&args, "--cost=").unwrap_or_else(|| "fma".to_string());
+            let expr = arg1.unwrap_or("");
+            let cost = cli_opt_value(&args, "--cost").unwrap_or_else(|| "fma".to_string());
             if expr.is_empty() {
                 eprintln!("Usage: rust_boost egraph \"<expr>\" [--cost=fma|latency|size]");
-                return ExitCode::FAILURE;
-            }
-            match run_egraph_superopt(expr, &cost) {
-                Ok(res) => {
-                    print!("{}", format_egraph_report(&res));
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    eprintln!("RUST_BOOST_EGRAPH_ERR|{e}");
-                    ExitCode::FAILURE
+                ExitCode::FAILURE
+            } else {
+                match run_egraph_superopt(expr, &cost) {
+                    Ok(res) => {
+                        print!("{}", format_egraph_report(&res));
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("RUST_BOOST_EGRAPH_ERR|{e}");
+                        ExitCode::FAILURE
+                    }
                 }
             }
         }
         "opt-rs" => {
-            let Some(file) = args.get(1).filter(|a| !a.starts_with("--")) else {
-                eprintln!("Usage: rust_boost opt-rs <file.rs> [--cost=fma|latency|size]");
+            let Some(file) = arg1 else {
+                eprintln!("Usage: rust_boost opt-rs <file.rs|dir> [--cost=fma|latency|size]");
+                maybe_pause(pause);
                 return ExitCode::FAILURE;
             };
-            let cost = opt_value(&args, "--cost=").unwrap_or_else(|| "fma".to_string());
-            match opt_rust_source_file(&PathBuf::from(file), &cost) {
-                Ok(rep) => {
-                    print!("{}", format_opt_rs_report(&rep));
+            let cost = cli_opt_value(&args, "--cost").unwrap_or_else(|| "fma".to_string());
+            match opt_rust_path(&PathBuf::from(file), &cost) {
+                Ok(reps) => {
+                    print!("{}", format_opt_rs_batch_report(&reps));
                     ExitCode::SUCCESS
                 }
                 Err(e) => {
@@ -236,12 +267,10 @@ fn main() -> ExitCode {
             }
         }
         "prewarm" => {
-            let dir = args
-                .get(1)
-                .filter(|a| !a.starts_with("--"))
+            let dir = arg1
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("."));
-            let budget_mb = opt_value(&args, "--budget-mb=")
+            let budget_mb = cli_opt_value(&args, "--budget-mb")
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or(512);
             let rep = prewarm_rust_toolchain_and_project(&dir, budget_mb);
@@ -249,9 +278,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         "measure" => {
-            let dir = args
-                .get(1)
-                .filter(|a| !a.starts_with("--"))
+            let dir = arg1
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("."));
             match measure_ab_link_and_disasm(&dir) {
@@ -266,9 +293,7 @@ fn main() -> ExitCode {
             }
         }
         "export-crate" => {
-            let dir = args
-                .get(1)
-                .filter(|a| !a.starts_with("--"))
+            let dir = arg1
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("rust_boost_rt"));
             let with_itsec = args.iter().any(|a| a == "--with-itsec");
@@ -284,9 +309,7 @@ fn main() -> ExitCode {
             }
         }
         "pgo" => {
-            let dir = args
-                .get(1)
-                .filter(|a| !a.starts_with("--"))
+            let dir = arg1
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("."));
             match export_pgo_script(&dir) {
@@ -301,9 +324,7 @@ fn main() -> ExitCode {
             }
         }
         "defender-script" => {
-            let dir = args
-                .get(1)
-                .filter(|a| !a.starts_with("--"))
+            let dir = arg1
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("."));
             match export_defender_script(&dir) {
@@ -322,5 +343,7 @@ fn main() -> ExitCode {
             print_rb_help();
             ExitCode::FAILURE
         }
-    }
+    };
+    maybe_pause(pause);
+    code
 }

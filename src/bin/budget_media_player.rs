@@ -40,6 +40,7 @@ fn print_bmp_help() {
            budget_media_player --demo           Play built-in 24fps HDR/Optical-Flow/96kHz demo\n\
            budget_media_player --audit          Probe GPU, display Hz/HDR10, WASAPI & Media Foundation\n\
            budget_media_player --bench          Live D3D11 1080p->4K HDR10 + 96k/24b benchmark\n\
+           budget_media_player --probe <file>   Open & decode first packets to verify playback\n\
            budget_media_player --version | --help\n\
          Controls:\n\
            Space        Play / Pause            O / Ctrl+O   Open File\n\
@@ -90,6 +91,69 @@ fn run_bmp_bench() -> ExitCode {
             eprintln!("BENCH_ERR|{e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+fn run_bmp_probe(path: &Path) -> ExitCode {
+    let mut dec = match open_media_file(path) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("PROBE_ERR|file={}|err={e}", path.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    let info = dec.info().clone();
+    let mut vid_cnt = 0usize;
+    let mut aud_cnt = 0usize;
+    let mut aud_samples = 0usize;
+    let mut first_pts: Option<f64> = None;
+    let mut last_err = String::new();
+    for _ in 0..16 {
+        match dec.read_next_packet() {
+            Ok(MediaPacket::Video(v)) => {
+                if first_pts.is_none() {
+                    first_pts = Some(v.pts_s);
+                }
+                vid_cnt += 1;
+            }
+            Ok(MediaPacket::Audio(a)) => {
+                if first_pts.is_none() {
+                    first_pts = Some(a.pts_s);
+                }
+                aud_samples += a.interleaved_f32.len();
+                aud_cnt += 1;
+            }
+            Ok(MediaPacket::Eof) => break,
+            Err(e) => {
+                last_err = e;
+                break;
+            }
+        }
+        if (vid_cnt >= 2 || !info.has_video) && (aud_cnt >= 2 || !info.has_audio) {
+            break;
+        }
+    }
+    println!(
+        "PROBE_OK|backend={}|video={}({}x{}@{:.2}fps)|audio={}({}Hz/{}ch)|dur={:.2}s|vid_pkts={}|aud_pkts={}|aud_samples={}|first_pts={:.3}s|err={}",
+        info.backend_name,
+        info.has_video,
+        info.width,
+        info.height,
+        info.fps_f64(),
+        info.has_audio,
+        info.audio_rate_hz,
+        info.audio_channels,
+        info.duration_s,
+        vid_cnt,
+        aud_cnt,
+        aud_samples,
+        first_pts.unwrap_or(0.0),
+        if last_err.is_empty() { "none" } else { last_err.as_str() }
+    );
+    if vid_cnt == 0 && aud_cnt == 0 {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
     }
 }
 
@@ -164,6 +228,8 @@ impl PlaybackSession {
             let mut pause_accum = Duration::ZERO;
             let mut pause_at: Option<Instant> = None;
             let mut clock_origin_wasapi = 0.0_f64;
+            let mut audio_frames_written = 0u64;
+            let mut first_pts_offset: Option<f64> = None;
 
             while !st_c.load(Ordering::Relaxed) {
                 if pa_c.load(Ordering::Relaxed) {
@@ -187,6 +253,8 @@ impl PlaybackSession {
                         let _ = dec.seek_seconds(target_s);
                         upsampler.reset();
                         clock_base_s = target_s.max(0.0);
+                        audio_frames_written = 0;
+                        first_pts_offset = None;
                         if let Some(ref mut w) = wasapi {
                             w.stop();
                             w.reset();
@@ -211,8 +279,17 @@ impl PlaybackSession {
                     upsampler.set_preset(*ap);
                 }
 
-                let cur_clock = if let Some(ref w) = wasapi {
-                    clock_base_s + (w.clock_seconds() - clock_origin_wasapi).max(0.0)
+                let cur_clock = if info.has_audio && audio_frames_written > 0 {
+                    if let Some(ref w) = wasapi {
+                        let wc = w.clock_seconds();
+                        if wc > clock_origin_wasapi {
+                            clock_base_s + (wc - clock_origin_wasapi)
+                        } else {
+                            clock_base_s + wall_start.elapsed().saturating_sub(pause_accum).as_secs_f64()
+                        }
+                    } else {
+                        clock_base_s + wall_start.elapsed().saturating_sub(pause_accum).as_secs_f64()
+                    }
                 } else {
                     clock_base_s + wall_start.elapsed().saturating_sub(pause_accum).as_secs_f64()
                 };
@@ -220,20 +297,25 @@ impl PlaybackSession {
                     s.audio_clock_s = cur_clock;
                 }
 
-                // Backpressure: keep bounded low-RAM queue (max 4 decoded NV12 frames).
+                // Backpressure: keep bounded queue of 16 decoded NV12 frames so audio bursts never starve.
                 let q_len = sh_c.lock().map(|s| s.video_q.len()).unwrap_or(0);
-                if q_len >= 4 {
+                if q_len >= 16 {
                     thread::sleep(Duration::from_millis(4));
                     continue;
                 }
 
                 match dec.read_next_packet() {
-                    Ok(MediaPacket::Video(vf)) => {
+                    Ok(MediaPacket::Video(mut vf)) => {
+                        let off = *first_pts_offset.get_or_insert(vf.pts_s);
+                        vf.pts_s = (vf.pts_s - off).max(0.0);
                         if let Ok(mut s) = sh_c.lock() {
                             s.video_q.push_back(vf);
                         }
                     }
                     Ok(MediaPacket::Audio(ac)) => {
+                        if first_pts_offset.is_none() {
+                            first_pts_offset = Some(ac.pts_s);
+                        }
                         upsampler.set_source_rate(ac.sample_rate_hz);
                         let blk = upsampler.process_interleaved(&ac.interleaved_f32, ac.channels);
                         if let Ok(mut s) = sh_c.lock() {
@@ -248,6 +330,7 @@ impl PlaybackSession {
                                     thread::sleep(Duration::from_millis(2));
                                 } else {
                                     off += wrote;
+                                    audio_frames_written = audio_frames_written.saturating_add(wrote as u64);
                                 }
                             }
                         } else {
@@ -514,7 +597,7 @@ mod gui {
 
     fn show_open_dialog(hwnd: HWND) -> Option<PathBuf> {
         let mut buf = vec![0u16; 1024];
-        let mut filter: Vec<u16> = "Media Files (*.mp4;*.mkv;*.mov;*.avi;*.wmv;*.mp3;*.flac;*.wav;*.m4a)\0*.mp4;*.m4v;*.mov;*.mkv;*.avi;*.wmv;*.mp3;*.flac;*.wav;*.m4a;*.aac;*.wma\0All Files (*.*)\0*.*\0\0"
+        let mut filter: Vec<u16> = "Media Files (*.mp4;*.mkv;*.mov;*.webm;*.avi;*.wmv;*.flv;*.ts;*.mp3;*.flac;*.wav;*.m4a;*.ogg;*.opus)\0*.mp4;*.m4v;*.mov;*.mkv;*.webm;*.avi;*.wmv;*.flv;*.ts;*.m2ts;*.mpg;*.mpeg;*.vob;*.3gp;*.ogv;*.mp3;*.flac;*.wav;*.m4a;*.aac;*.wma;*.ogg;*.opus;*.aiff;*.alac;*.ac3;*.dts;*.mka\0All Files (*.*)\0*.*\0\0"
             .encode_utf16()
             .collect();
         let title = to_wide("Open Video or Audio File");
@@ -615,9 +698,16 @@ mod gui {
         let mut saved_rect = RECT::default();
         let mut saved_style = 0i32;
 
+        let mut last_status = String::new();
         if let Some(p) = initial_file {
-            if let Ok(dec) = open_media_file(&p) {
-                session = Some(PlaybackSession::start_source(dec, vol, muted, air));
+            match open_media_file(&p) {
+                Ok(dec) => session = Some(PlaybackSession::start_source(dec, vol, muted, air)),
+                Err(e) => {
+                    eprintln!("OPEN_ERR|{}: {e}", p.display());
+                    last_status = format!("ERROR opening {}: {e}", p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
+                    let wt = to_wide(&format!("Budget Media Player | {last_status}"));
+                    unsafe { SetWindowTextW(hwnd, wt.as_ptr()) };
+                }
             }
         } else if start_demo {
             let demo = Box::new(SyntheticMediaSource::new(1280, 720, 24));
@@ -655,8 +745,20 @@ mod gui {
                         }
                         prev_vid = None;
                         curr_vid = None;
-                        if let Ok(dec) = open_media_file(&p) {
-                            session = Some(PlaybackSession::start_source(dec, vol, muted, air));
+                        match open_media_file(&p) {
+                            Ok(dec) => {
+                                last_status.clear();
+                                session = Some(PlaybackSession::start_source(dec, vol, muted, air));
+                            }
+                            Err(e) => {
+                                eprintln!("OPEN_ERR|{}: {e}", p.display());
+                                last_status = format!(
+                                    "ERROR opening {}: {e}",
+                                    p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
+                                );
+                                let wt = to_wide(&format!("Budget Media Player | {last_status}"));
+                                unsafe { SetWindowTextW(hwnd, wt.as_ptr()) };
+                            }
                         }
                     }
                     UiCmd::OpenDialog => {
@@ -823,6 +925,7 @@ mod gui {
                 }
                 renderer.render_audio_vis(&idle_bands, 0.0, t);
                 renderer.present(1);
+                let _ = &last_status;
             }
         }
 
@@ -848,6 +951,13 @@ fn main() -> ExitCode {
     }
     if args.iter().any(|a| a == "--bench") {
         return run_bmp_bench();
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--probe") {
+        let Some(p) = args.get(pos + 1) else {
+            eprintln!("Usage: budget_media_player --probe <media_file>");
+            return ExitCode::FAILURE;
+        };
+        return run_bmp_probe(Path::new(p));
     }
     let start_demo = args.iter().any(|a| a == "--demo");
     let init_file = args

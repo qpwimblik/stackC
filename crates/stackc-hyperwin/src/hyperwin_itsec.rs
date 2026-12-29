@@ -197,7 +197,11 @@ fn rdtsc_jitter_word(iter: u64) -> u64 {
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
-        Instant::now().elapsed().as_nanos() as u64 ^ iter
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0)
+            ^ iter
     }
 }
 
@@ -212,14 +216,19 @@ pub fn generate_its_random_bytes(len: usize) -> Result<LockedSecretBuf, String> 
     let mut raw = LockedSecretBuf::new_zeroed(raw_len);
     fill_os_csprng(raw.as_mut_slice())?;
 
-    let mut hw = LockedSecretBuf::new_zeroed(raw_len);
     #[cfg(target_arch = "x86_64")]
     let has_rdseed = std::is_x86_feature_detected!("rdseed");
     #[cfg(not(target_arch = "x86_64"))]
     let has_rdseed = false;
 
-    for (idx, chunk8) in hw.as_mut_slice().chunks_exact_mut(8).enumerate() {
-        let j = rdtsc_jitter_word(idx as u64);
+    let mut out = LockedSecretBuf::new_zeroed(len);
+    let mut mix_block = [0u8; 72];
+    for c in 0..chunks {
+        let off = c * 64;
+        mix_block[..64].copy_from_slice(&raw.as_slice()[off..off + 64]);
+        // Mix 1 fresh hardware entropy word (RDSEED ^ RDTSC jitter) per 64B LHL block
+        // to eliminate 8x serial RDSEED stalls while keeping multi-source seeding.
+        let j = rdtsc_jitter_word(c as u64);
         #[cfg(target_arch = "x86_64")]
         let hw_word = if has_rdseed {
             // SAFETY: guarded by `std::is_x86_feature_detected!("rdseed")`.
@@ -229,21 +238,16 @@ pub fn generate_its_random_bytes(len: usize) -> Result<LockedSecretBuf, String> 
         };
         #[cfg(not(target_arch = "x86_64"))]
         let hw_word = j;
-        chunk8.copy_from_slice(&hw_word.to_le_bytes());
-    }
-
-    let mut out = LockedSecretBuf::new_zeroed(len);
-    let mut mix_block = [0u8; 72];
-    for c in 0..chunks {
-        let off = c * 64;
-        for i in 0..64 {
-            mix_block[i] = raw.as_slice()[off + i] ^ hw.as_slice()[off + i];
+        let hw_bytes = hw_word.to_le_bytes();
+        for i in 0..8 {
+            mix_block[i] ^= hw_bytes[i];
         }
         mix_block[64..72].copy_from_slice(&(c as u64).to_le_bytes());
-        let extracted = sha256_bytes(&mix_block);
+        let mut extracted = sha256_bytes(&mix_block);
         let dst_off = c * 32;
         let take = (len - dst_off).min(32);
         out.as_mut_slice()[dst_off..dst_off + take].copy_from_slice(&extracted[..take]);
+        secure_zeroize(&mut extracted);
     }
     secure_zeroize(&mut mix_block);
     Ok(out)
@@ -364,10 +368,13 @@ unsafe fn mm128_to_u128_le(v: core::arch::x86_64::__m128i) -> u128 {
 #[inline]
 unsafe fn gf128_mul_rev_step(ax: u128, b: core::arch::x86_64::__m128i) -> u128 {
     use core::arch::x86_64::*;
+    // 3-multiply Karatsuba carryless multiplication (25% fewer PCLMULQDQ ops than 4-multiply).
     let a = _mm_set_epi64x((ax >> 64) as i64, ax as i64);
     let p00 = _mm_clmulepi64_si128(a, b, 0x00);
     let p11 = _mm_clmulepi64_si128(a, b, 0x11);
-    let pm = _mm_xor_si128(_mm_clmulepi64_si128(a, b, 0x01), _mm_clmulepi64_si128(a, b, 0x10));
+    let a_xor = _mm_xor_si128(a, _mm_srli_si128::<8>(a));
+    let b_xor = _mm_xor_si128(b, _mm_srli_si128::<8>(b));
+    let pm = _mm_xor_si128(_mm_xor_si128(_mm_clmulepi64_si128(a_xor, b_xor, 0x00), p00), p11);
     let v00 = mm128_to_u128_le(p00);
     let v11 = mm128_to_u128_le(p11);
     let vm = mm128_to_u128_le(pm);
@@ -431,7 +438,7 @@ fn ghash_update_padded(acc: &mut u128, h: u128, data: &[u8]) {
     for chunk in data.chunks(16) {
         let mut blk = [0u8; 16];
         blk[..chunk.len()].copy_from_slice(chunk);
-        *acc = gf128_mul_fast(*acc ^ u128::from_be_bytes(blk), h);
+        *acc = gf128_mul_scalar_ct(*acc ^ u128::from_be_bytes(blk), h);
     }
 }
 
@@ -484,6 +491,12 @@ pub struct ShamirShare {
     pub sha256: [u8; 32],
 }
 
+impl Drop for ShamirShare {
+    fn drop(&mut self) {
+        secure_zeroize(&mut self.data);
+    }
+}
+
 /// Branchless constant-time multiplication in GF(2^8) modulo `x^8 + x^4 + x^3 + x + 1` (`0x11B`).
 #[inline]
 pub fn gf256_mul_ct(mut a: u8, mut b: u8) -> u8 {
@@ -498,18 +511,15 @@ pub fn gf256_mul_ct(mut a: u8, mut b: u8) -> u8 {
     p
 }
 
-/// Constant-time multiplicative inverse in GF(2^8) (`a^254`) via binary exponentiation.
+/// 100% branchless constant-time multiplicative inverse in GF(2^8) (`a^254`, yielding `0` for `0`).
 pub fn gf256_inv_ct(a: u8) -> u8 {
-    if a == 0 {
-        return 0;
-    }
     let mut base = a;
     let mut acc = 1u8;
     let mut exp = 254u8;
     for _ in 0..8 {
-        if (exp & 1) != 0 {
-            acc = gf256_mul_ct(acc, base);
-        }
+        let bit = 0u8.wrapping_sub(exp & 1);
+        let mul = gf256_mul_ct(acc, base);
+        acc = (mul & bit) | (acc & !bit);
         base = gf256_mul_ct(base, base);
         exp >>= 1;
     }
@@ -576,7 +586,8 @@ pub fn shamir_split_gf256(
         return Err("Invalid Shamir threshold/total".to_string());
     }
     let degree = (threshold - 1) as usize;
-    let coeffs = generate_fast_drbg_bytes(degree * secret.len())?;
+    // Use true multi-source LHL TRNG (not computational DRBG) for strict I(M; S) = 0 secrecy.
+    let coeffs = generate_its_random_bytes(degree * secret.len())?;
     let mut shares = Vec::with_capacity(total as usize);
 
     if degree == 1 {
@@ -608,6 +619,8 @@ pub fn shamir_split_gf256(
         let digest = sha256_bytes(&out);
         shares.push(ShamirShare { x, threshold, total, data: out, sha256: digest });
     }
+    secure_zeroize(&mut acc);
+    secure_zeroize(&mut tmp);
     Ok(shares)
 }
 
@@ -617,6 +630,9 @@ pub fn shamir_reconstruct_gf256(shares: &[ShamirShare]) -> Result<LockedSecretBu
         return Err("No Shamir shares provided".to_string());
     };
     let k = first.threshold as usize;
+    if k < 2 {
+        return Err("Invalid Shamir threshold (must be >= 2)".to_string());
+    }
     let slen = first.data.len();
     if shares.len() < k {
         return Err("Insufficient Shamir shares for threshold".to_string());
@@ -696,7 +712,7 @@ impl OtpPadLedger {
     /// Compresses with PTZ-LZ2, pads to power-of-2 bucket, OTP-encrypts, seals with CW-GF(2^128), and shreds used pad.
     pub fn seal(&mut self, aad: &[u8], plaintext: &[u8]) -> Result<ItsOtpEnvelope, String> {
         let comp = ptz_lz2_encode(plaintext, 1);
-        let (compressed, payload) = if comp.len() < plaintext.len() {
+        let (compressed, mut payload) = if comp.len() < plaintext.len() {
             (true, comp)
         } else {
             (false, plaintext.to_vec())
@@ -705,17 +721,17 @@ impl OtpPadLedger {
         let bucket_len = frame_min.next_power_of_two().max(256);
         let need = bucket_len + 32;
         if self.cursor + need > self.total_bytes {
+            secure_zeroize(&mut payload);
             return Err("OTP pad exhausted (zero-reuse invariant prevents reuse)".to_string());
         }
 
-        let mut frame = LockedSecretBuf::from_vec(
-            generate_its_random_bytes(bucket_len)?.as_slice().to_vec(),
-        );
+        let mut frame = generate_its_random_bytes(bucket_len)?;
         let f = frame.as_mut_slice();
         f[0] = u8::from(compressed);
         f[1..5].copy_from_slice(&(plaintext.len() as u32).to_le_bytes());
         f[5..9].copy_from_slice(&(payload.len() as u32).to_le_bytes());
         f[9..9 + payload.len()].copy_from_slice(&payload);
+        secure_zeroize(&mut payload);
 
         let offset = self.cursor;
         let pad_seg = &mut self.pad.as_mut_slice()[offset..offset + need];
@@ -753,7 +769,7 @@ pub fn its_otp_open_with_slice(
     pad_slice: &[u8],
 ) -> Result<Vec<u8>, String> {
     let blen = env.bucket_len;
-    if env.ciphertext.len() != blen || pad_slice.len() < blen + 32 {
+    if blen < 256 || env.ciphertext.len() != blen || pad_slice.len() < blen + 32 {
         return Err("OTP envelope/pad size mismatch".to_string());
     }
     let mut r_key = [0u8; 16];
@@ -767,7 +783,8 @@ pub fn its_otp_open_with_slice(
         return Err("Carter-Wegman IT-MAC verification failed".to_string());
     }
 
-    let mut frame = vec![0u8; blen];
+    let mut frame_buf = LockedSecretBuf::new_zeroed(blen);
+    let frame = frame_buf.as_mut_slice();
     for i in 0..blen {
         frame[i] = env.ciphertext[i] ^ pad_slice[i];
     }
@@ -782,7 +799,11 @@ pub fn its_otp_open_with_slice(
     }
     let payload = &frame[9..9 + pay_len];
     if compressed {
-        ptz_lz2_decode(payload, orig_len.saturating_add(64))
+        let dec = ptz_lz2_decode(payload, orig_len.saturating_add(64))?;
+        if dec.len() != orig_len {
+            return Err("Decompressed OTP length mismatch".to_string());
+        }
+        Ok(dec)
     } else {
         Ok(payload.to_vec())
     }
@@ -850,7 +871,7 @@ fn xtime(x: u8) -> u8 {
 }
 
 pub fn aes256_encrypt_block_scalar(key: &[u8; 32], block: &[u8; 16]) -> [u8; 16] {
-    let rks = aes256_expand_keys(key);
+    let mut rks = aes256_expand_keys(key);
     let mut s = *block;
     for i in 0..16 {
         s[i] ^= rks[0][i];
@@ -878,6 +899,9 @@ pub fn aes256_encrypt_block_scalar(key: &[u8; 32], block: &[u8; 16]) -> [u8; 16]
             s[i] ^= rks[r][i];
         }
     }
+    for rk in &mut rks {
+        secure_zeroize(rk);
+    }
     s
 }
 
@@ -902,9 +926,13 @@ unsafe fn aes256_encrypt_block_ni_hw(rks: &[[u8; 16]; 15], block: &[u8; 16]) -> 
 pub fn aes256_encrypt_block(key: &[u8; 32], block: &[u8; 16]) -> [u8; 16] {
     #[cfg(target_arch = "x86_64")]
     if std::is_x86_feature_detected!("aes") {
-        let rks = aes256_expand_keys(key);
+        let mut rks = aes256_expand_keys(key);
         // SAFETY: guarded by `std::is_x86_feature_detected!("aes")`.
-        return unsafe { aes256_encrypt_block_ni_hw(&rks, block) };
+        let out = unsafe { aes256_encrypt_block_ni_hw(&rks, block) };
+        for rk in &mut rks {
+            secure_zeroize(rk);
+        }
+        return out;
     }
     aes256_encrypt_block_scalar(key, block)
 }
@@ -913,7 +941,7 @@ pub fn aes256_encrypt_block(key: &[u8; 32], block: &[u8; 16]) -> [u8; 16] {
 #[target_feature(enable = "aes,sse2")]
 unsafe fn aes256_ctr_xor_ni_hw(key: &[u8; 32], nonce: &[u8; 12], data: &mut [u8]) {
     use core::arch::x86_64::*;
-    let rks_arr = aes256_expand_keys(key);
+    let mut rks_arr = aes256_expand_keys(key);
     let mut rk_v = [_mm_setzero_si128(); 15];
     for i in 0..15 {
         rk_v[i] = _mm_loadu_si128(rks_arr[i].as_ptr() as *const __m128i);
@@ -922,6 +950,29 @@ unsafe fn aes256_ctr_xor_ni_hw(key: &[u8; 32], nonce: &[u8; 12], data: &mut [u8]
     ctr_blk[..12].copy_from_slice(nonce);
     let mut ctr = 1u32;
     let mut i = 0usize;
+    // 8-way pipelined AES-NI hides AESENC latency completely on Skylake+/Alder Lake.
+    while i + 128 <= data.len() {
+        let mut s = [_mm_setzero_si128(); 8];
+        for lane in 0..8 {
+            ctr_blk[12..16].copy_from_slice(&ctr.wrapping_add(lane as u32).to_be_bytes());
+            s[lane] = _mm_xor_si128(_mm_loadu_si128(ctr_blk.as_ptr() as *const __m128i), rk_v[0]);
+        }
+        for r in 1..14 {
+            let rk = rk_v[r];
+            for lane in 0..8 {
+                s[lane] = _mm_aesenc_si128(s[lane], rk);
+            }
+        }
+        let rk14 = rk_v[14];
+        for lane in 0..8 {
+            let ks = _mm_aesenclast_si128(s[lane], rk14);
+            let d_ptr = data.as_mut_ptr().add(i + lane * 16) as *mut __m128i;
+            let xored = _mm_xor_si128(_mm_loadu_si128(d_ptr), ks);
+            _mm_storeu_si128(d_ptr, xored);
+        }
+        ctr = ctr.wrapping_add(8);
+        i += 128;
+    }
     while i + 64 <= data.len() {
         let mut s = [_mm_setzero_si128(); 4];
         for lane in 0..4 {
@@ -929,12 +980,14 @@ unsafe fn aes256_ctr_xor_ni_hw(key: &[u8; 32], nonce: &[u8; 12], data: &mut [u8]
             s[lane] = _mm_xor_si128(_mm_loadu_si128(ctr_blk.as_ptr() as *const __m128i), rk_v[0]);
         }
         for r in 1..14 {
+            let rk = rk_v[r];
             for lane in 0..4 {
-                s[lane] = _mm_aesenc_si128(s[lane], rk_v[r]);
+                s[lane] = _mm_aesenc_si128(s[lane], rk);
             }
         }
+        let rk14 = rk_v[14];
         for lane in 0..4 {
-            let ks = _mm_aesenclast_si128(s[lane], rk_v[14]);
+            let ks = _mm_aesenclast_si128(s[lane], rk14);
             let d_ptr = data.as_mut_ptr().add(i + lane * 16) as *mut __m128i;
             let xored = _mm_xor_si128(_mm_loadu_si128(d_ptr), ks);
             _mm_storeu_si128(d_ptr, xored);
@@ -950,6 +1003,10 @@ unsafe fn aes256_ctr_xor_ni_hw(key: &[u8; 32], nonce: &[u8; 12], data: &mut [u8]
         }
         ctr = ctr.wrapping_add(1);
     }
+    for rk in &mut rks_arr {
+        secure_zeroize(rk);
+    }
+    secure_zeroize(&mut ctr_blk);
 }
 
 pub fn aes256_ctr_xor(key: &[u8; 32], nonce: &[u8; 12], data: &mut [u8]) {
@@ -1053,7 +1110,9 @@ pub fn hybrid_pq_open_with_shamir(
     aes256_ctr_xor(&aes_key, &env.nonce, &mut plain);
     secure_zeroize(&mut aes_key);
     if env.compressed {
-        ptz_lz2_decode(&plain, env.raw_len.saturating_add(64))
+        let dec = ptz_lz2_decode(&plain, env.raw_len.saturating_add(64));
+        secure_zeroize(&mut plain);
+        dec
     } else {
         Ok(plain)
     }
@@ -1168,9 +1227,13 @@ pub fn verify_itsec_equilibrium_hypersat(
     let l3 = if mem_locked { "3" } else { "-3" };
     let l4 = if ct_parity_ok { "4" } else { "-4" };
     let l5 = if ecore_isolated { "5" } else { "-5" };
-    let cnf = format!("p cnf 5 6\n{l1} 0\n{l2} 0\n{l3} 0\n{l4} 0\n{l5} 0\n1 2 3 4 5 0\n");
+    // Conjunction of 5 required unit targets paired with observed polarities:
+    // ANY single false invariant yields a genuine UNSAT proof inside HyperSAT.
+    let cnf = format!(
+        "p cnf 5 10\n1 0\n2 0\n3 0\n4 0\n5 0\n{l1} 0\n{l2} 0\n{l3} 0\n{l4} 0\n{l5} 0\n"
+    );
     let res = solve_text(&cnf, "cdcl", true);
-    res.verdict == "SAT" && res.ok && trng_ok && zero_pad_reuse && mem_locked && ct_parity_ok && ecore_isolated
+    res.verdict == "SAT" && res.ok
 }
 
 #[derive(Clone, Debug)]
@@ -1225,7 +1288,10 @@ Add-MpPreference -ExclusionPath \"$env:LOCALAPPDATA\\NVIDIA\\DXCache\" -ErrorAct
 Add-MpPreference -ExclusionPath \"$env:LOCALAPPDATA\\NVIDIA\\GLCache\" -ErrorAction SilentlyContinue\n\
 Write-Host '=== 3/4 Enabling Process ASLR & DEP Mitigations Globally ===' -ForegroundColor Cyan\n\
 Set-ProcessMitigation -System -Enable BottomUp,HighEntropy,ForceRelocateImages -ErrorAction SilentlyContinue\n\
-Write-Host '=== 4/4 Checking BitLocker / Device Encryption Status ===' -ForegroundColor Cyan\n\
+Write-Host '=== 4/4 Checking SecureBoot, LSASS PPL, WDigest & BitLocker ===' -ForegroundColor Cyan\n\
+Write-Host ('SecureBoot : ' + (Get-ItemProperty 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\SecureBoot\\State' -Name UEFISecureBootEnabled -ErrorAction SilentlyContinue).UEFISecureBootEnabled)\n\
+Write-Host ('RunAsPPL   : ' + (Get-ItemProperty 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Lsa' -Name RunAsPPL -ErrorAction SilentlyContinue).RunAsPPL)\n\
+Write-Host ('WDigest    : ' + (Get-ItemProperty 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\SecurityProviders\\WDigest' -Name UseLogonCredential -ErrorAction SilentlyContinue).UseLogonCredential)\n\
 manage-bde -status C:\n\
 Write-Host 'DONE: Windows 11 ITSEC Equilibrium Hardening Complete.' -ForegroundColor Green\n\
 Pause\n";
@@ -1571,5 +1637,50 @@ mod tests {
         let scalar_acc = cw_gf128_acc_scalar(u128::from_be_bytes(r_key), aad, &msg);
         let scalar_mac = (scalar_acc ^ u128::from_be_bytes(s_mask)).to_be_bytes();
         assert_eq!(fast_mac, scalar_mac);
+    }
+
+    #[test]
+    fn gf256_inv_all_values_hypersat_unsat_and_aes_8way_parity() {
+        assert_eq!(gf256_inv_ct(0), 0);
+        for a in 1u8..=255 {
+            assert_eq!(gf256_mul_ct(a, gf256_inv_ct(a)), 1, "inv failed for {a}");
+        }
+        assert!(verify_itsec_equilibrium_hypersat(true, true, true, true, true));
+        for idx in 0..5 {
+            let mut flags = [true; 5];
+            flags[idx] = false;
+            assert!(
+                !verify_itsec_equilibrium_hypersat(flags[0], flags[1], flags[2], flags[3], flags[4]),
+                "expected UNSAT when invariant {idx} is false"
+            );
+        }
+        let bad_share = ShamirShare {
+            x: 1,
+            threshold: 1,
+            total: 1,
+            data: vec![0x42],
+            sha256: sha256_bytes(&[0x42]),
+        };
+        assert!(shamir_reconstruct_gf256(&[bad_share]).is_err());
+
+        // 8-way pipelined AES-NI CTR must match scalar AES-256-CTR on non-aligned 300-byte buffer.
+        let key = [0x2Au8; 32];
+        let nonce = [0x07u8; 12];
+        let orig: Vec<u8> = (0..300).map(|i| ((i * 37) ^ 0x5A) as u8).collect();
+        let mut ct_ni = orig.clone();
+        aes256_ctr_xor(&key, &nonce, &mut ct_ni);
+        let mut ct_sc = orig.clone();
+        let mut ctr_blk = [0u8; 16];
+        ctr_blk[..12].copy_from_slice(&nonce);
+        let mut ctr = 1u32;
+        for chunk in ct_sc.chunks_mut(16) {
+            ctr_blk[12..16].copy_from_slice(&ctr.to_be_bytes());
+            let ks = aes256_encrypt_block_scalar(&key, &ctr_blk);
+            for (b, &k) in chunk.iter_mut().zip(ks.iter()) {
+                *b ^= k;
+            }
+            ctr = ctr.wrapping_add(1);
+        }
+        assert_eq!(ct_ni, ct_sc);
     }
 }

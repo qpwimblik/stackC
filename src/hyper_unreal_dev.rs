@@ -17,10 +17,9 @@ use std::thread;
 use std::time::Duration;
 
 use crate::deep_hw::detect_cpu_topology;
+use crate::hyper_unreal_compat::{merge_ini_section_managed, parse_uproject_in_dir};
 use crate::hyper_unreal_core::HYPER_UNREAL_VERSION;
-use crate::hyper_unreal_tsr::{
-    backup_ini_once, opt_hlsl_or_cpp_file, strip_managed_ini_block, HlslOptReport,
-};
+use crate::hyper_unreal_tsr::{backup_ini_once, opt_hlsl_or_cpp_file, HlslOptReport};
 
 // ============================================================================
 // Stage 1A: Live 2-Phase Compile-vs-PIE Hybrid Process Governor (`watch`)
@@ -157,9 +156,9 @@ pub fn govern_ue_processes_once() -> UeGovernorTickReport {
     {
         for (pid, name) in gov_win32::list_processes_lower() {
             match name.as_str() {
-                "unrealeditor.exe" | "ue4editor.exe" => editor_pids.push(pid),
-                "shadercompileworker.exe" => shader_worker_pids.push(pid),
-                "unrealbuildtool.exe" | "cl.exe" | "clang-cl.exe" | "lld-link.exe" | "link.exe" | "unrealpak.exe" => {
+                "unrealeditor.exe" | "unrealeditor-cmd.exe" | "ue4editor.exe" => editor_pids.push(pid),
+                "shadercompileworker.exe" | "unreallightmass.exe" => shader_worker_pids.push(pid),
+                "unrealbuildtool.exe" | "cl.exe" | "clang-cl.exe" | "lld-link.exe" | "link.exe" | "unrealpak.exe" | "zenserver.exe" => {
                     build_pids.push(pid)
                 }
                 _ => {}
@@ -168,7 +167,7 @@ pub fn govern_ue_processes_once() -> UeGovernorTickReport {
     }
 
     let mut tuned_count = 0usize;
-    let phase = if !editor_pids.is_empty() && !shader_worker_pids.is_empty() {
+    let phase = if !editor_pids.is_empty() && (!shader_worker_pids.is_empty() || !build_pids.is_empty()) {
         #[cfg(windows)]
         {
             for &pid in &editor_pids {
@@ -181,7 +180,7 @@ pub fn govern_ue_processes_once() -> UeGovernorTickReport {
             } else {
                 full_mask
             };
-            for &pid in &shader_worker_pids {
+            for &pid in shader_worker_pids.iter().chain(build_pids.iter()) {
                 if gov_win32::tune_process(pid, worker_mask, gov_win32::BELOW_NORMAL_PRIORITY_CLASS, false) {
                     tuned_count += 1;
                 }
@@ -253,46 +252,51 @@ pub fn apply_pso_kit(project_dir: &Path) -> Result<(String, String), String> {
     } else {
         String::new()
     };
-    let clean = strip_managed_ini_block(&existing, "pso");
-    let mut out = clean;
-    if !out.is_empty() {
-        out.push('\n');
+    let allow_precaching = parse_uproject_in_dir(project_dir)
+        .and_then(|u| u.version_caps)
+        .map(|c| c.supports_pso_precaching)
+        .unwrap_or(true);
+    let mut kvs = Vec::new();
+    if allow_precaching {
+        kvs.push("r.PSOPrecaching=1".to_string());
     }
-    let _ = writeln!(out, "; >>> hyper_unreal pso >>>");
-    let _ = writeln!(out, "[/Script/Engine.RendererSettings]");
-    let _ = writeln!(out, "r.PSOPrecaching=1");
-    let _ = writeln!(out, "r.ShaderPipelineCache.Enabled=1");
-    let _ = writeln!(out, "r.ShaderPipelineCache.AutoSaveTime=30");
-    let _ = writeln!(out, "r.ShaderPipelineCache.BatchTime=16.0");
-    let _ = writeln!(out, "r.ShaderPipelineCache.PrecompileBatchTime=0");
-    let _ = writeln!(out, "r.ShaderPipelineCache.StartupMode=3");
-    let _ = writeln!(out, "r.D3D12.PSO.DriverOptimizedDiskCache=1");
-    let _ = writeln!(out, "; <<< hyper_unreal pso <<<");
+    kvs.extend([
+        "r.ShaderPipelineCache.Enabled=1".to_string(),
+        "r.ShaderPipelineCache.AutoSaveTime=30".to_string(),
+        "r.ShaderPipelineCache.BatchTime=16.0".to_string(),
+        "r.ShaderPipelineCache.PrecompileBatchTime=0".to_string(),
+        "r.ShaderPipelineCache.StartupMode=3".to_string(),
+        "r.D3D12.PSO.DriverOptimizedDiskCache=1".to_string(),
+    ]);
+    let out = merge_ini_section_managed(&existing, "[/Script/Engine.RendererSettings]", "pso", &kvs);
     fs::write(&ini_path, out).map_err(|e| format!("write DefaultEngine.ini: {e}"))?;
 
     let ps1_path = project_dir.join("build_ue5_pso_cache.ps1");
-    let ps1 = r#"# HyperUnreal v2.0.0 — Automated UE5 PSO Pipeline Cache Bundler
-param(
-    [Parameter(Mandatory=$true)][string]$EngineDir,
-    [Parameter(Mandatory=$true)][string]$UProjectPath,
-    [string]$ProjectName = "MyGame"
-)
-$ErrorActionPreference = 'Stop'
-$cmd = Join-Path $EngineDir 'Engine\Binaries\Win64\UnrealEditor-Cmd.exe'
-if (-not (Test-Path $cmd)) { throw "UnrealEditor-Cmd.exe not found at $cmd" }
-$projDir = Split-Path -Parent $UProjectPath
-$outDir = Join-Path $projDir 'Content\PipelineCaches\Windows'
-New-Item -ItemType Directory -Force -Path $outDir | Out-Null
-$recFiles = Get-ChildItem -Path (Join-Path $projDir 'Saved\CollectedPSOs') -Filter '*.rec.upipelinecache' -Recurse -ErrorAction SilentlyContinue
-if (-not $recFiles) {
-    Write-Host "No .rec.upipelinecache files found in Saved\CollectedPSOs yet. Run a capture session with -logpso first." -ForegroundColor Yellow
-    exit 0
-}
-$shk = Get-ChildItem -Path (Join-Path $projDir 'Saved\Cooked') -Filter '*.shk' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-if (-not $shk) { throw "No .shk shader hash key file found in Saved\Cooked." }
-& $cmd $UProjectPath -run=ShaderPipelineCacheTools expand ($recFiles.FullName -join ' ') $shk.FullName (Join-Path $outDir "$ProjectName`_PCD3D_SM6.spc")
-Write-Host "PSO cache bundle written to $outDir" -ForegroundColor Green
-"#;
+    let ps1 = format!(
+        "# HyperUnreal v{HYPER_UNREAL_VERSION} — Automated UE5 PSO Pipeline Cache Bundler\n\
+         param(\n\
+             [Parameter(Mandatory=$true)][string]$EngineDir,\n\
+             [Parameter(Mandatory=$true)][string]$UProjectPath,\n\
+             [string]$ProjectName = \"MyGame\"\n\
+         )\n\
+         $ErrorActionPreference = 'Stop'\n\
+         $cmd = Join-Path $EngineDir 'Engine\\Binaries\\Win64\\UnrealEditor-Cmd.exe'\n\
+         if (-not (Test-Path $cmd)) {{ throw \"UnrealEditor-Cmd.exe not found at $cmd\" }}\n\
+         $projDir = Split-Path -Parent $UProjectPath\n\
+         if (-not $projDir) {{ $projDir = (Get-Location).Path }}\n\
+         $outDir = Join-Path $projDir 'Content\\PipelineCaches\\Windows'\n\
+         New-Item -ItemType Directory -Force -Path $outDir | Out-Null\n\
+         $recFiles = @(Get-ChildItem -Path (Join-Path $projDir 'Saved\\CollectedPSOs') -Filter '*.rec.upipelinecache' -Recurse -ErrorAction SilentlyContinue)\n\
+         if ($recFiles.Count -eq 0) {{\n\
+             Write-Host 'No .rec.upipelinecache files found in Saved\\CollectedPSOs yet. Run a capture session with -logpso first.' -ForegroundColor Yellow\n\
+             exit 0\n\
+         }}\n\
+         $shk = Get-ChildItem -Path (Join-Path $projDir 'Saved\\Cooked') -Filter '*.shk' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1\n\
+         if (-not $shk) {{ throw 'No .shk shader hash key file found in Saved\\Cooked.' }}\n\
+         $recArgs = @($recFiles | ForEach-Object {{ $_.FullName }})\n\
+         & $cmd $UProjectPath -run=ShaderPipelineCacheTools expand @recArgs $shk.FullName (Join-Path $outDir \"$ProjectName`_PCD3D_SM6.spc\")\n\
+         Write-Host \"PSO cache bundle written to $outDir\" -ForegroundColor Green\n"
+    );
     fs::write(&ps1_path, ps1).map_err(|e| format!("write pso script: {e}"))?;
     Ok((
         ini_path.to_string_lossy().to_string(),
@@ -426,7 +430,8 @@ pub fn audit_cpp_project(project_dir: &Path) -> Result<CppAuditReport, String> {
                     .to_string();
                 let mut deps = Vec::new();
                 let mut in_dep = false;
-                for line in txt.lines() {
+                for raw_line in txt.lines() {
+                    let line = raw_line.split("//").next().unwrap_or("").trim();
                     if line.contains("PublicDependencyModuleNames") || line.contains("PrivateDependencyModuleNames") {
                         in_dep = true;
                     }
@@ -442,8 +447,11 @@ pub fn audit_cpp_project(project_dir: &Path) -> Result<CppAuditReport, String> {
             }
 
             let mut prev_line = "";
-            for (idx, line) in txt.lines().enumerate() {
-                let t = line.trim();
+            for (idx, raw_line) in txt.lines().enumerate() {
+                let t = raw_line.split("//").next().unwrap_or("").trim();
+                if t.is_empty() {
+                    continue;
+                }
                 if is_header && t.starts_with("#include") {
                     let is_heavy = heavy_names.iter().any(|h| t.contains(h))
                         || (t.contains("Components/") && t.ends_with(".h\""));
@@ -624,8 +632,9 @@ fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
 }
 
 pub fn analyze_ue_perf_csv(csv_path: &Path) -> Result<UePerfCsvReport, String> {
-    let txt = fs::read_to_string(csv_path)
+    let raw_txt = fs::read_to_string(csv_path)
         .map_err(|e| format!("read csv {}: {e}", csv_path.display()))?;
+    let txt = raw_txt.strip_prefix('\u{feff}').unwrap_or(&raw_txt);
     let mut lines = txt.lines();
     let Some(header_line) = lines.next() else {
         return Err("Empty CSV file".to_string());
@@ -638,7 +647,7 @@ pub fn analyze_ue_perf_csv(csv_path: &Path) -> Result<UePerfCsvReport, String> {
         headers.iter().position(|h| keys.iter().any(|k| h.contains(k)))
     };
 
-    let c_frame = find_col(&["frametime", "frame_ms", "frame ms"])
+    let c_frame = find_col(&["frametime", "frame_ms", "frame ms", "total", "frame"])
         .ok_or_else(|| "CSV missing FrameTime column".to_string())?;
     let c_gt = find_col(&["gamethread", "game thread"]);
     let c_rt = find_col(&["renderthread", "render thread"]);

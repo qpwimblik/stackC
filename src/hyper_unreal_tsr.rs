@@ -9,11 +9,14 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::bmp_d3d11_video::probe_display_and_gpu;
 use crate::deep_egraph::{eg_parse_expr, egraph_saturate_and_extract, EgCostModel};
 use crate::deep_egraph_opt::eg_verify_certified;
+use crate::deep_hw::detect_cpu_topology;
 use crate::hyper_unreal_compat::{merge_ini_section_managed, parse_uproject_in_dir};
-use crate::hyper_unreal_core::{GpuVendor, HYPER_UNREAL_VERSION};
+use crate::hyper_unreal_core::{
+    probe_ue_display_and_best_gpu, recommended_shader_unused_threads, GpuVendor,
+    HYPER_UNREAL_VERSION,
+};
 
 pub const HU_INI_BEGIN: &str = "; >>> hyper_unreal managed >>>";
 pub const HU_INI_END: &str = "; <<< hyper_unreal managed <<<";
@@ -67,10 +70,11 @@ pub struct UeTsrPlan {
 }
 
 pub fn solve_ue_tsr_plan(preset: TsrPreset) -> UeTsrPlan {
-    let disp = probe_display_and_gpu();
+    let disp = probe_ue_display_and_best_gpu();
     let vendor = GpuVendor::from_vendor_id(disp.vendor_id);
+    let topo = detect_cpu_topology();
     let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8);
-    solve_ue_tsr_plan_for(
+    let mut plan = solve_ue_tsr_plan_for(
         preset,
         vendor,
         disp.dedicated_vram_mb,
@@ -78,7 +82,9 @@ pub fn solve_ue_tsr_plan(preset: TsrPreset) -> UeTsrPlan {
         disp.display_height,
         disp.exact_hz,
         cpus,
-    )
+    );
+    plan.shader_unused_threads = recommended_shader_unused_threads(cpus, topo.is_hybrid);
+    plan
 }
 
 pub fn solve_ue_tsr_plan_for(
@@ -316,19 +322,22 @@ pub struct HlslOptReport {
 
 fn normalize_hlsl_expr(raw: &str) -> String {
     let mut s = raw.trim().trim_end_matches(';').trim().to_string();
-    // Strip trailing `f` float suffix only on simple `1.0f` -> `1`? Keep integer expressions intact.
-    for suf in ["ull", "ll", "ul", "u", "f"] {
-        let mut out = String::with_capacity(s.len());
-        let bytes = s.as_bytes();
-        let mut i = 0usize;
-        while i < bytes.len() {
-            let prev_id = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
-            if !prev_id && bytes[i].is_ascii_digit() {
-                let st = i;
-                while i < bytes.len() && bytes[i].is_ascii_digit() {
-                    i += 1;
+    let suffixes = ["ull", "ll", "ul", "u", "U", "f", "F"];
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let prev_id = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        if !prev_id && bytes[i].is_ascii_digit() {
+            let st = i;
+            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+                if bytes[i] == b'.' && bytes.get(i + 1).copied() == Some(b'.') {
+                    break;
                 }
-                out.push_str(&s[st..i]);
+                i += 1;
+            }
+            out.push_str(&s[st..i]);
+            for suf in suffixes {
                 if let Some(rest) = s[i..].strip_prefix(suf) {
                     let ok = rest
                         .as_bytes()
@@ -337,16 +346,70 @@ fn normalize_hlsl_expr(raw: &str) -> String {
                         .unwrap_or(true);
                     if ok {
                         i += suf.len();
+                        break;
                     }
+                }
+            }
+            continue;
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    s = out;
+    s
+}
+
+fn strip_hlsl_comments_and_strings(src: &str) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    let mut in_block = false;
+    for (idx, line) in src.lines().enumerate() {
+        let b = line.as_bytes();
+        let mut clean = String::with_capacity(line.len());
+        let mut i = 0usize;
+        let mut quote: u8 = 0;
+        while i < b.len() {
+            if in_block {
+                if i + 1 < b.len() && b[i] == b'*' && b[i + 1] == b'/' {
+                    in_block = false;
+                    i += 2;
+                } else {
+                    i += 1;
                 }
                 continue;
             }
-            out.push(bytes[i] as char);
+            if quote != 0 {
+                if b[i] == b'\\' && i + 1 < b.len() {
+                    i += 2;
+                    continue;
+                }
+                if b[i] == quote {
+                    quote = 0;
+                }
+                i += 1;
+                continue;
+            }
+            if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'/' {
+                break;
+            }
+            if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'*' {
+                in_block = true;
+                i += 2;
+                continue;
+            }
+            if b[i] == b'"' || b[i] == b'\'' {
+                quote = b[i];
+                i += 1;
+                continue;
+            }
+            clean.push(b[i] as char);
             i += 1;
         }
-        s = out;
+        let t = clean.trim();
+        if !t.is_empty() && !t.starts_with('#') {
+            out.push((idx + 1, t.to_string()));
+        }
     }
-    s
+    out
 }
 
 pub fn opt_hlsl_or_cpp_file(path: &Path, cost_mode: &str) -> Result<HlslOptReport, String> {
@@ -362,36 +425,13 @@ pub fn opt_hlsl_or_cpp_file(path: &Path, cost_mode: &str) -> Result<HlslOptRepor
         lines_scanned: src.lines().count(),
         hits: Vec::new(),
     };
-    let mut in_block = false;
-    for (idx, raw) in src.lines().enumerate() {
-        let mut line = raw.trim();
-        if in_block {
-            if let Some(end) = line.find("*/") {
-                in_block = false;
-                line = line[end + 2..].trim();
-            } else {
-                continue;
-            }
-        }
-        if let Some(st) = line.find("/*") {
-            if let Some(en) = line[st + 2..].find("*/") {
-                let _ = en;
-            } else {
-                in_block = true;
-                line = line[..st].trim();
-            }
-        }
-        if let Some(cc) = line.find("//") {
-            line = line[..cc].trim();
-        }
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
+    for (line_no, line) in strip_hlsl_comments_and_strings(&src) {
+        let line = line.as_str();
 
         // Flag `1.0 / sqrt(...)` -> `rsqrt(...)`.
         if line.contains("/ sqrt(") || line.contains("/sqrt(") {
             rep.hits.push(HlslOptHit {
-                line: idx + 1,
+                line: line_no,
                 kind: "RSQRT".to_string(),
                 detail: format!("replace `1.0 / sqrt(x)` with hardware `rsqrt(x)` | {}", line.chars().take(80).collect::<String>()),
             });
@@ -414,7 +454,7 @@ pub fn opt_hlsl_or_cpp_file(path: &Path, cost_mode: &str) -> Result<HlslOptRepor
                     if let Ok(d) = line[st..j].parse::<u32>() {
                         if d >= 3 && !d.is_power_of_two() {
                             rep.hits.push(HlslOptHit {
-                                line: idx + 1,
+                                line: line_no,
                                 kind: "FASTMOD".to_string(),
                                 detail: format!("`% {d}` -> HyperUnreal::FastModU32({d}) (3.5x faster, div-free)"),
                             });
@@ -425,6 +465,33 @@ pub fn opt_hlsl_or_cpp_file(path: &Path, cost_mode: &str) -> Result<HlslOptRepor
                 continue;
             }
             i += 1;
+        }
+
+        // Skip declarations and compound assignments before E-Graph RHS scan.
+        if line.starts_with("using ")
+            || line.starts_with("typedef ")
+            || line.starts_with("class ")
+            || line.starts_with("struct ")
+            || line.starts_with("enum ")
+            || line.starts_with("namespace ")
+            || line.starts_with("template")
+            || line.starts_with("if ")
+            || line.starts_with("for ")
+            || line.starts_with("while ")
+            || line.contains("==")
+            || line.contains("!=")
+            || line.contains("+=")
+            || line.contains("-=")
+            || line.contains("*=")
+            || line.contains("/=")
+            || line.contains("%=")
+            || line.contains("&=")
+            || line.contains("|=")
+            || line.contains("^=")
+            || line.contains("<<=")
+            || line.contains(">>=")
+        {
+            continue;
         }
 
         // Certified E-Graph rewrite on RHS expressions.
@@ -443,7 +510,7 @@ pub fn opt_hlsl_or_cpp_file(path: &Path, cost_mode: &str) -> Result<HlslOptRepor
                                 let (method, ok) = eg_verify_certified(&orig_ast, &opt_ast);
                                 if ok {
                                     rep.hits.push(HlslOptHit {
-                                        line: idx + 1,
+                                        line: line_no,
                                         kind: "EGRAPH".to_string(),
                                         detail: format!(
                                             "{} ==> {} (cost {}->{}, -{:.1}%, cert={})",
@@ -480,9 +547,9 @@ pub fn format_hlsl_opt_report(r: &HlslOptReport) -> String {
 
 const UPLUGIN_JSON: &str = r#"{
   "FileVersion": 3,
-  "Version": 3,
-  "VersionName": "3.0.0",
-  "FriendlyName": "HyperUnreal Boost v3",
+  "Version": 4,
+  "VersionName": "3.1.0",
+  "FriendlyName": "HyperUnreal Boost v3.1",
   "Description": "Compile-ready cross-vendor AMD/NVIDIA UE5 plugin (MSVC cl.exe + clang-cl) with virtual shader directory mapping, Blueprint library, SM6 TSR/SDF HLSL, and zero-dep C++20 SIMD/SWAR/PGA3D/EFT/XPBD/AudioDSP/IT-Sec headers.",
   "Category": "Rendering",
   "CanContainContent": false,
@@ -575,7 +642,9 @@ const HYPER_UNREAL_MATH_H: &str = r#"// HyperUnrealBoost — Zero-Dependency C++
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
+#endif
 #if defined(_MSC_VER) && !defined(__clang__)
 #include <intrin.h>
 #endif
@@ -583,9 +652,16 @@ const HYPER_UNREAL_MATH_H: &str = r#"// HyperUnrealBoost — Zero-Dependency C++
 namespace HyperUnreal {
 
 // Cache-line padded counter eliminating false sharing across UE5 TaskGraph workers.
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable: 4324)
+#endif
 struct alignas(64) AlignedCounter {
     std::atomic<uint64_t> Value{0};
 };
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
 
 // Lemire/Barrett division-free 32-bit modulo (`divisor >= 2`). MSVC _umul128 + Clang/GCC __uint128 safe.
 struct FastModU32 {
@@ -654,7 +730,7 @@ inline double CompensatedDot2F64(const double* a, const double* b, size_t n) noe
 
 // BMI2 Morton Z-order helpers (fallback portable bit-interleave).
 inline uint64_t MortonEncode64(uint32_t x, uint32_t y) noexcept {
-#if defined(__BMI2__)
+#if defined(__BMI2__) || (defined(_MSC_VER) && defined(__AVX2__))
     return _pdep_u64(x, 0x5555555555555555ull) | _pdep_u64(y, 0xAAAAAAAAAAAAAAAAull);
 #else
     auto part = [](uint64_t v) -> uint64_t {
@@ -669,17 +745,19 @@ inline uint64_t MortonEncode64(uint32_t x, uint32_t y) noexcept {
 #endif
 }
 
-// 8-wide AVX2+FMA fast rsqrt (1 Newton-Raphson step) with scalar fallback.
+// 8-wide AVX2+FMA fast rsqrt (1 Newton-Raphson step) with <=0/NaN mask matching scalar.
 inline void FastRsqrt8x(const float* src, float* dst, size_t n) noexcept {
     size_t i = 0;
 #if defined(__AVX2__) && defined(__FMA__)
     const __m256 half = _mm256_set1_ps(0.5f);
     const __m256 oneFive = _mm256_set1_ps(1.5f);
+    const __m256 zero = _mm256_setzero_ps();
     for (; i + 8 <= n; i += 8) {
         __m256 x = _mm256_loadu_ps(src + i);
+        __m256 gt0 = _mm256_cmp_ps(x, zero, _CMP_GT_OQ);
         __m256 y0 = _mm256_rsqrt_ps(x);
         __m256 nr = _mm256_fnmadd_ps(_mm256_mul_ps(y0, y0), _mm256_mul_ps(x, half), oneFive);
-        _mm256_storeu_ps(dst + i, _mm256_mul_ps(y0, nr));
+        _mm256_storeu_ps(dst + i, _mm256_and_ps(_mm256_mul_ps(y0, nr), gt0));
     }
 #endif
     for (; i < n; ++i) {
@@ -829,7 +907,17 @@ const HYPER_UNREAL_ITSEC_H: &str = r#"// HyperUnrealBoost v2.0 — Information-T
 #include <cstddef>
 #include <cstdint>
 #include <vector>
-#if defined(_WIN32)
+#if defined(PLATFORM_WINDOWS)
+#include "Windows/AllowWindowsPlatformTypes.h"
+#include "Windows/WindowsHWrapper.h"
+#include "Windows/HideWindowsPlatformTypes.h"
+#elif defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #endif
 
@@ -893,7 +981,10 @@ void FHyperUnrealBoostModule::StartupModule()
     if (TSharedPtr<IPlugin> Plugin = IPluginManager::Get().FindPlugin(TEXT("HyperUnrealBoost")))
     {
         const FString ShaderDir = FPaths::Combine(Plugin->GetBaseDir(), TEXT("Shaders"));
-        AddShaderSourceDirectoryMapping(TEXT("/Plugin/HyperUnrealBoost"), ShaderDir);
+        if (FPaths::DirectoryExists(ShaderDir) && !AllShaderSourceDirectoryMappings().Contains(TEXT("/Plugin/HyperUnrealBoost")))
+        {
+            AddShaderSourceDirectoryMapping(TEXT("/Plugin/HyperUnrealBoost"), ShaderDir);
+        }
     }
 }
 
@@ -1007,7 +1098,8 @@ pub fn install_plugin_to_project(project_dir: &Path) -> Result<String, String> {
         if !bak.exists() {
             let _ = fs::copy(&up.path, &bak);
         }
-        let txt = fs::read_to_string(&up.path).map_err(|e| format!("read uproject: {e}"))?;
+        let raw_txt = fs::read_to_string(&up.path).map_err(|e| format!("read uproject: {e}"))?;
+        let txt = raw_txt.strip_prefix('\u{feff}').unwrap_or(&raw_txt).to_string();
         if !txt.contains("\"HyperUnrealBoost\"") {
             let entry = "{\"Name\": \"HyperUnrealBoost\", \"Enabled\": true}";
             let updated = if let Some(ppos) = txt.find("\"Plugins\"") {
@@ -1104,5 +1196,21 @@ mod tests {
         let _ = install_plugin_to_project(&uproj_dir).expect("install plugin");
         assert!(fs::read_to_string(uproj_dir.join("Demo.uproject")).expect("read").contains("HyperUnrealBoost"));
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn opt_hlsl_ignores_inline_comments_and_strings() {
+        let d = std::env::temp_dir().join(format!("hu_hlsl_cmt_{}", std::process::id()));
+        let _ = fs::create_dir_all(&d);
+        let usf = d.join("clean.usf");
+        fs::write(
+            &usf,
+            "float a = 1.0f; /* 1.0 / sqrt(x) % 13 */ // 1.0 / sqrt(y) % 17\n\
+             const char* msg = \"1.0 / sqrt(z) % 19 ((x * 1) + 0)\";\n",
+        )
+        .expect("write clean usf");
+        let rep = opt_hlsl_or_cpp_file(&usf, "fma").expect("opt-hlsl clean");
+        let _ = fs::remove_dir_all(&d);
+        assert!(rep.hits.is_empty(), "expected zero false hits, got {:?}", rep.hits);
     }
 }

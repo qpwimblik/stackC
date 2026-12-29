@@ -1,4 +1,4 @@
-RustBoost v2.0.0 — Portable Rust Compile-Speed, E-Graph & SIMD Toolkit
+RustBoost v2.1.0 — Portable Rust Compile-Speed, E-Graph & SIMD Toolkit
 =======================================================================
 
 What RustBoost Installs
@@ -32,10 +32,10 @@ Common Commands
   rust_boost restore                   # Restore backup or remove RustBoost-managed lines
   rust_boost bench                     # Run SIMD, BMI2 Morton, FastMod & align(64) benchmarks
   rust_boost egraph "((x * 1) + 0) + ((x * 1) + 0)" --cost=fma
-  rust_boost opt-rs path\to\file.rs    # Certified E-Graph scan + FastModU32 candidates
+  rust_boost opt-rs path\to\file_or_dir # Certified E-Graph scan + FastModU32 candidates
   rust_boost prewarm . --budget-mb=512 # Parallel QD=6 Standby RAM build pre-warmer
   rust_boost measure .                 # Real A/B link-time & llvm-objdump instruction audit
-  rust_boost export-crate my_rt        # Export standalone zero-dep rust_boost_rt v2 crate
+  rust_boost export-crate my_rt        # Export standalone zero-dep rust_boost_rt v2.1 crate
   rust_boost export-crate my_rt --with-itsec  # Include ITS TRNG, CW-MAC & Shamir (k,n)
   rust_boost pgo .                     # Generate portable llvm-profdata PGO build script
   rust_boost defender-script .         # Generate auditable Windows Defender exclusion script

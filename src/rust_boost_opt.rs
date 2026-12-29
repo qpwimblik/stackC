@@ -58,16 +58,38 @@ pub struct RustSourceOptReport {
 
 fn strip_comments_and_strings(src: &str) -> Vec<(usize, String)> {
     let mut out = Vec::new();
-    let mut in_block = false;
+    let mut block_depth = 0usize;
+    let mut raw_hashes: Option<usize> = None;
     for (idx, line) in src.lines().enumerate() {
         let bytes = line.as_bytes();
         let mut clean = String::with_capacity(line.len());
         let mut i = 0usize;
         let mut in_str = false;
         while i < bytes.len() {
-            if in_block {
-                if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                    in_block = false;
+            if let Some(nh) = raw_hashes {
+                if bytes[i] == b'"' {
+                    let mut matched = true;
+                    for k in 0..nh {
+                        if bytes.get(i + 1 + k).copied() != Some(b'#') {
+                            matched = false;
+                            break;
+                        }
+                    }
+                    if matched {
+                        raw_hashes = None;
+                        i += 1 + nh;
+                        continue;
+                    }
+                }
+                i += 1;
+                continue;
+            }
+            if block_depth > 0 {
+                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    block_depth += 1;
+                    i += 2;
+                } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    block_depth -= 1;
                     i += 2;
                 } else {
                     i += 1;
@@ -89,9 +111,31 @@ fn strip_comments_and_strings(src: &str) -> Vec<(usize, String)> {
                 break;
             }
             if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                in_block = true;
+                block_depth = 1;
                 i += 2;
                 continue;
+            }
+            // Detect Rust raw strings: r"...", r#"..."#, r##"..."## (and br"...", br#"..."#)
+            let prev_is_ident =
+                i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            if bytes[i] == b'r'
+                && (!prev_is_ident
+                    || (i > 0
+                        && bytes[i - 1] == b'b'
+                        && (i == 1
+                            || !(bytes[i - 2].is_ascii_alphanumeric() || bytes[i - 2] == b'_'))))
+            {
+                let mut j = i + 1;
+                let mut nh = 0usize;
+                while j < bytes.len() && bytes[j] == b'#' {
+                    nh += 1;
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'"' {
+                    raw_hashes = Some(nh);
+                    i = j + 1;
+                    continue;
+                }
             }
             if bytes[i] == b'"' {
                 in_str = true;
@@ -155,9 +199,10 @@ fn normalize_rust_expr_for_egraph(raw: &str) -> String {
             s = next;
         }
     }
-    // Strip integer type suffixes from bare literals (e.g., `1u64` -> `1`, `0usize` -> `0`).
+    // Strip numeric type suffixes from bare literals (e.g., `1u64` -> `1`, `1.0_f32` -> `1.0`).
     let suffixes = [
         "usize", "isize", "u128", "i128", "u64", "i64", "u32", "i32", "u16", "i16", "u8", "i8",
+        "f64", "f32",
     ];
     let bytes = s.as_bytes();
     let mut out = String::with_capacity(s.len());
@@ -166,7 +211,12 @@ fn normalize_rust_expr_for_egraph(raw: &str) -> String {
         let prev_is_ident = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
         if !prev_is_ident && bytes[i].is_ascii_digit() {
             let start = i;
-            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+            while i < bytes.len()
+                && (bytes[i].is_ascii_digit() || bytes[i] == b'_' || bytes[i] == b'.')
+            {
+                if bytes[i] == b'.' && bytes.get(i + 1).copied() == Some(b'.') {
+                    break;
+                }
                 i += 1;
             }
             let digits: String = s[start..i].chars().filter(|&c| c != '_').collect();
@@ -231,17 +281,30 @@ fn extract_candidate_expr(line: &str) -> Option<&str> {
     let t = line.trim();
     if t.starts_with("use ")
         || t.starts_with("pub use ")
+        || t.starts_with("pub(")
         || t.starts_with("fn ")
         || t.starts_with("pub fn ")
+        || t.starts_with("async ")
+        || t.starts_with("unsafe ")
         || t.starts_with("const ")
+        || t.starts_with("pub const ")
+        || t.starts_with("extern ")
         || t.starts_with("static ")
+        || t.starts_with("pub static ")
         || t.starts_with("struct ")
+        || t.starts_with("pub struct ")
         || t.starts_with("enum ")
+        || t.starts_with("pub enum ")
         || t.starts_with("impl ")
+        || t.starts_with("trait ")
+        || t.starts_with("mod ")
         || t.starts_with("type ")
+        || t.starts_with("pub type ")
+        || t.starts_with("where ")
         || t.starts_with("for ")
         || t.starts_with("while ")
         || t.starts_with("if ")
+        || t.starts_with("else if ")
         || t.starts_with("match ")
         || t.contains("==")
         || t.contains("!=")
@@ -250,6 +313,16 @@ fn extract_candidate_expr(line: &str) -> Option<&str> {
         || t.contains("->")
         || t.contains("=>")
         || t.contains("::")
+        || t.contains("+=")
+        || t.contains("-=")
+        || t.contains("*=")
+        || t.contains("/=")
+        || t.contains("%=")
+        || t.contains("&=")
+        || t.contains("|=")
+        || t.contains("^=")
+        || t.contains("<<=")
+        || t.contains(">>=")
     {
         return None;
     }
@@ -330,6 +403,78 @@ pub fn opt_rust_source_file(path: &Path, cost_mode: &str) -> Result<RustSourceOp
         }
     }
     Ok(rep)
+}
+
+fn collect_rs_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    for ent in rd.flatten() {
+        let p = ent.path();
+        let name = p
+            .file_name()
+            .map(|n| n.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        if p.is_dir() {
+            if matches!(name.as_str(), "target" | ".git" | "node_modules" | ".cargo") {
+                continue;
+            }
+            collect_rs_files_recursive(&p, out);
+        } else if p.extension().map(|e| e.eq_ignore_ascii_case("rs")).unwrap_or(false) {
+            out.push(p);
+        }
+    }
+}
+
+/// Scans a single `.rs` file or recursively scans all `.rs` files in a directory.
+pub fn opt_rust_path(path: &Path, cost_mode: &str) -> Result<Vec<RustSourceOptReport>, String> {
+    if path.is_file() {
+        return Ok(vec![opt_rust_source_file(path, cost_mode)?]);
+    }
+    if !path.is_dir() {
+        return Err(format!("Path not found: {}", path.display()));
+    }
+    let mut files = Vec::new();
+    collect_rs_files_recursive(path, &mut files);
+    files.sort();
+    let mut reports = Vec::with_capacity(files.len());
+    for f in files {
+        if let Ok(r) = opt_rust_source_file(&f, cost_mode) {
+            reports.push(r);
+        }
+    }
+    Ok(reports)
+}
+
+pub fn format_opt_rs_batch_report(reports: &[RustSourceOptReport]) -> String {
+    if reports.len() == 1 {
+        return format_opt_rs_report(&reports[0]);
+    }
+    let total_lines: usize = reports.iter().map(|r| r.lines_scanned).sum();
+    let total_parsed: usize = reports.iter().map(|r| r.candidates_checked).sum();
+    let total_wins: usize = reports.iter().map(|r| r.hits.len()).sum();
+    let total_fm: usize = reports.iter().map(|r| r.fastmod_candidates.len()).sum();
+    let mut s = String::with_capacity(1024);
+    let _ = writeln!(
+        s,
+        "=== RustBoost v{} E-Graph Directory Scan ===",
+        RUST_BOOST_VERSION
+    );
+    let _ = writeln!(
+        s,
+        "Files: {} | lines={} | parsed_exprs={} | certified_wins={} | fastmod_hits={}",
+        reports.len(),
+        total_lines,
+        total_parsed,
+        total_wins,
+        total_fm
+    );
+    for r in reports {
+        if !r.hits.is_empty() || !r.fastmod_candidates.is_empty() {
+            let _ = write!(s, "{}", format_opt_rs_report(r));
+        }
+    }
+    s
 }
 
 pub fn format_opt_rs_report(r: &RustSourceOptReport) -> String {
@@ -556,6 +701,8 @@ pub struct DisasmStats {
     pub avx_insns: usize,
     pub bmi2_insns: usize,
     pub div_insns: usize,
+    pub fastmod_div_insns: usize,
+    pub stdmod_div_insns: usize,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -686,8 +833,13 @@ fn count_disasm_insns(objdump: &Path, obj_path: &Path, label: &str) -> DisasmSta
         return st;
     }
     let txt = String::from_utf8_lossy(&out.stdout);
+    let mut cur_fn = String::new();
     for line in txt.lines() {
         let t = line.trim();
+        if t.ends_with(':') && t.contains('<') && t.contains('>') {
+            cur_fn = t.to_ascii_lowercase();
+            continue;
+        }
         let Some(colon) = t.find(':') else {
             continue;
         };
@@ -719,9 +871,25 @@ fn count_disasm_insns(objdump: &Path, obj_path: &Path, label: &str) -> DisasmSta
         }
         if matches!(m.as_str(), "div" | "divb" | "divw" | "divl" | "divq" | "idiv" | "idivb" | "idivw" | "idivl" | "idivq") {
             st.div_insns += 1;
+            if cur_fn.contains("rb_fastmod_kernel") {
+                st.fastmod_div_insns += 1;
+            } else if cur_fn.contains("rb_stdmod_kernel") {
+                st.stdmod_div_insns += 1;
+            }
         }
     }
     st
+}
+
+fn measure_median_ms(args: &[String], trials: usize) -> Option<u128> {
+    // 1 warmup run to neutralize cold OS cache & first-run AV scanning skew.
+    run_rustc_silent(args)?;
+    let mut times = Vec::with_capacity(trials);
+    for _ in 0..trials {
+        times.push(run_rustc_silent(args)?);
+    }
+    times.sort_unstable();
+    Some(times[times.len() / 2])
 }
 
 /// Runs a real A/B link-time benchmark + `llvm-objdump` machine-code instruction audit.
@@ -753,21 +921,23 @@ pub fn measure_ab_link_and_disasm(_project_dir: &Path) -> Result<RustBoostMeasur
         ..Default::default()
     };
 
-    // Baseline link (host default linker)
+    // Baseline link (host default linker, multi-CU, warmed median of 3)
     let base_args = vec![
         "--edition=2021".to_string(),
         "--crate-type".to_string(),
         "bin".to_string(),
+        "-C".to_string(),
+        "codegen-units=16".to_string(),
         "-o".to_string(),
         exe_base.to_string_lossy().to_string(),
         probe_rs.to_string_lossy().to_string(),
     ];
-    if let Some(ms) = run_rustc_silent(&base_args) {
+    if let Some(ms) = measure_median_ms(&base_args, 3) {
         rep.baseline_link_ms = ms;
         rep.baseline_exe_bytes = fs::metadata(&exe_base).map(|m| m.len()).unwrap_or(0);
     }
 
-    // LLD + GC link
+    // LLD + GC link (multi-CU, warmed median of 3)
     if let Some((lld_path, host)) = resolve_active_rust_lld() {
         let flavor = if host.contains("windows-gnu") {
             "linker-flavor=gnu-lld"
@@ -778,6 +948,8 @@ pub fn measure_ab_link_and_disasm(_project_dir: &Path) -> Result<RustBoostMeasur
             "--edition=2021".to_string(),
             "--crate-type".to_string(),
             "bin".to_string(),
+            "-C".to_string(),
+            "codegen-units=16".to_string(),
             "-C".to_string(),
             format!("linker={}", lld_path.to_string_lossy().replace('\\', "/")),
             "-C".to_string(),
@@ -796,7 +968,7 @@ pub fn measure_ab_link_and_disasm(_project_dir: &Path) -> Result<RustBoostMeasur
         lld_args.push(exe_lld.to_string_lossy().to_string());
         lld_args.push(probe_rs.to_string_lossy().to_string());
 
-        if let Some(ms) = run_rustc_silent(&lld_args) {
+        if let Some(ms) = measure_median_ms(&lld_args, 3) {
             rep.lld_available = true;
             rep.lld_link_ms = ms;
             rep.lld_exe_bytes = fs::metadata(&exe_lld).map(|m| m.len()).unwrap_or(0);
@@ -878,23 +1050,27 @@ pub fn format_measure_report(r: &RustBoostMeasureReport) -> String {
     if r.objdump_available {
         let _ = writeln!(
             s,
-            "Disasm [{}]  : insns={} | fma={} | avx={} | bmi2={} | div/idiv={}",
+            "Disasm [{}]  : insns={} | fma={} | avx={} | bmi2={} | div/idiv={} (fastmod_div={} vs stdmod_div={})",
             r.baseline_disasm.label,
             r.baseline_disasm.total_insns,
             r.baseline_disasm.fma_insns,
             r.baseline_disasm.avx_insns,
             r.baseline_disasm.bmi2_insns,
-            r.baseline_disasm.div_insns
+            r.baseline_disasm.div_insns,
+            r.baseline_disasm.fastmod_div_insns,
+            r.baseline_disasm.stdmod_div_insns
         );
         let _ = writeln!(
             s,
-            "Disasm [{}]: insns={} | fma={} | avx={} | bmi2={} | div/idiv={}",
+            "Disasm [{}]: insns={} | fma={} | avx={} | bmi2={} | div/idiv={} (fastmod_div={} vs stdmod_div={})",
             r.tuned_disasm.label,
             r.tuned_disasm.total_insns,
             r.tuned_disasm.fma_insns,
             r.tuned_disasm.avx_insns,
             r.tuned_disasm.bmi2_insns,
-            r.tuned_disasm.div_insns
+            r.tuned_disasm.div_insns,
+            r.tuned_disasm.fastmod_div_insns,
+            r.tuned_disasm.stdmod_div_insns
         );
     } else if !r.note.is_empty() {
         let _ = writeln!(s, "Disasm           : {}", r.note);
@@ -927,5 +1103,30 @@ fn demo(x: u64, n: u32) -> u32 {
         assert!(rep.fastmod_candidates.iter().any(|c| c.divisor == 65521));
         assert!(rep.fastmod_candidates.iter().any(|c| c.divisor == 13));
         assert!(!rep.fastmod_candidates.iter().any(|c| c.divisor == 8));
+    }
+
+    #[test]
+    fn opt_rs_skips_raw_strings_and_nested_block_comments() {
+        let path = std::env::temp_dir().join(format!("rb_opt_rs_raw_{}.rs", std::process::id()));
+        let sample = r###"
+const RAW: &str = r#"
+let x = ((a * 1) + 0) + ((a * 1) + 0);
+let y = n % 13;
+"#;
+/* outer comment /* nested ((z * 1) + 0) + ((z * 1) + 0) */ still comment % 17 */
+fn clean(x: f32) -> f32 {
+    x.mul_add(1.0f32, 0.0_f64 as f32)
+}
+"###;
+        fs::write(&path, sample).expect("write raw temp rs");
+        let rep = opt_rust_source_file(&path, "fma").expect("opt-rs raw");
+        let _ = fs::remove_file(&path);
+
+        assert!(rep.hits.is_empty(), "expected zero false hits, got {:?}", rep.hits);
+        assert!(
+            rep.fastmod_candidates.is_empty(),
+            "expected zero false fastmod hits, got {:?}",
+            rep.fastmod_candidates
+        );
     }
 }

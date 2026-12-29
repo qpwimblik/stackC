@@ -6,6 +6,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use stackc::deep_hw::cli_opt_value;
 use stackc::hyper_unreal_compat::{
     apply_zen_ddc_config, audit_vcs_and_precook, export_uat_shipping_script, format_vcs_precook,
 };
@@ -63,8 +64,43 @@ fn print_hu_help() {
     );
 }
 
-fn opt_value(args: &[String], prefix: &str) -> Option<String> {
-    args.iter().find_map(|a| a.strip_prefix(prefix).map(|s| s.to_string()))
+fn collect_hu_positionals(args: &[String]) -> Vec<&str> {
+    let value_flags = [
+        "--ubt-config",
+        "--jobs",
+        "--ticks",
+        "--interval-ms",
+        "--preset",
+        "--ddc-dir",
+        "--cost",
+        "--budget-mb",
+    ];
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if value_flags.contains(&a) {
+            i += 2;
+            continue;
+        }
+        if a.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        out.push(a);
+        i += 1;
+    }
+    out
+}
+
+fn maybe_hu_pause(should_pause: bool) {
+    if should_pause {
+        use std::io::Write as _;
+        print!("\nPress Enter to exit...");
+        let _ = std::io::stdout().flush();
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
+    }
 }
 
 fn handle_hu_installer_mode(ubt_cfg: &PathBuf) {
@@ -88,34 +124,34 @@ fn handle_hu_installer_mode(ubt_cfg: &PathBuf) {
 
 fn dispatch_hu_core_and_tsr_cmd(
     cmd: &str,
+    pos: &[&str],
     args: &[String],
     ubt_override: Option<&PathBuf>,
     ubt_cfg: &PathBuf,
 ) -> Option<ExitCode> {
+    let arg1 = pos.get(1).copied();
     let code = match cmd {
         "audit" => {
             print!("{}", format_hu_audit(&probe_hyper_unreal_host(ubt_override.map(|p| p.as_path()))));
             ExitCode::SUCCESS
         }
         "doctor" => {
-            let dir = args
-                .get(1)
-                .filter(|a| !a.starts_with("--"))
+            let dir = arg1
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("."));
             print!("{}", run_hyper_unreal_doctor(&dir, ubt_override.map(|p| p.as_path())));
             ExitCode::SUCCESS
         }
         "watch" => {
-            let ticks = opt_value(args, "--ticks=").and_then(|s| s.parse::<u32>().ok());
-            let interval = opt_value(args, "--interval-ms=")
+            let ticks = cli_opt_value(args, "--ticks").and_then(|s| s.parse::<u32>().ok());
+            let interval = cli_opt_value(args, "--interval-ms")
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or(1000);
             let _ = watch_ue_processes(ticks, interval);
             ExitCode::SUCCESS
         }
         "boost-ubt" => {
-            let jobs = opt_value(args, "--jobs=").and_then(|s| s.parse::<usize>().ok());
+            let jobs = cli_opt_value(args, "--jobs").and_then(|s| s.parse::<usize>().ok());
             match apply_ubt_boost(ubt_cfg, jobs) {
                 Ok(r) => {
                     println!(
@@ -148,18 +184,18 @@ fn dispatch_hu_core_and_tsr_cmd(
             }
         }
         "tsr-solve" => {
-            let p = opt_value(args, "--preset=")
+            let p = cli_opt_value(args, "--preset")
                 .map(|s| TsrPreset::from_str(&s))
                 .unwrap_or(TsrPreset::Balanced);
             print!("{}", format_tsr_plan(&solve_ue_tsr_plan(p)));
             ExitCode::SUCCESS
         }
         "apply-tsr" => {
-            let Some(dir) = args.get(1).filter(|a| !a.starts_with("--")) else {
+            let Some(dir) = arg1 else {
                 eprintln!("Usage: hyper_unreal apply-tsr <project_dir> [--preset=quality|balanced|perf|ultra]");
                 return Some(ExitCode::FAILURE);
             };
-            let p = opt_value(args, "--preset=")
+            let p = cli_opt_value(args, "--preset")
                 .map(|s| TsrPreset::from_str(&s))
                 .unwrap_or(TsrPreset::Balanced);
             let plan = solve_ue_tsr_plan(p);
@@ -182,7 +218,7 @@ fn dispatch_hu_core_and_tsr_cmd(
             }
         }
         "pso-kit" => {
-            let Some(dir) = args.get(1).filter(|a| !a.starts_with("--")) else {
+            let Some(dir) = arg1 else {
                 eprintln!("Usage: hyper_unreal pso-kit <project_dir>");
                 return Some(ExitCode::FAILURE);
             };
@@ -198,7 +234,7 @@ fn dispatch_hu_core_and_tsr_cmd(
             }
         }
         "restore-project" => {
-            let Some(dir) = args.get(1).filter(|a| !a.starts_with("--")) else {
+            let Some(dir) = arg1 else {
                 eprintln!("Usage: hyper_unreal restore-project <project_dir>");
                 return Some(ExitCode::FAILURE);
             };
@@ -214,9 +250,7 @@ fn dispatch_hu_core_and_tsr_cmd(
             }
         }
         "export-plugin" => {
-            let dir = args
-                .get(1)
-                .filter(|a| !a.starts_with("--"))
+            let dir = arg1
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("."));
             match export_ue5_plugin(&dir) {
@@ -231,7 +265,7 @@ fn dispatch_hu_core_and_tsr_cmd(
             }
         }
         "install-plugin" => {
-            let Some(dir) = args.get(1).filter(|a| !a.starts_with("--")) else {
+            let Some(dir) = arg1 else {
                 eprintln!("Usage: hyper_unreal install-plugin <project_dir>");
                 return Some(ExitCode::FAILURE);
             };
@@ -251,10 +285,12 @@ fn dispatch_hu_core_and_tsr_cmd(
     Some(code)
 }
 
-fn dispatch_hu_dev_and_pkg_cmd(cmd: &str, args: &[String]) -> Option<ExitCode> {
+fn dispatch_hu_dev_and_pkg_cmd(cmd: &str, pos: &[&str], args: &[String]) -> Option<ExitCode> {
+    let arg1 = pos.get(1).copied();
+    let arg2 = pos.get(2).copied();
     let code = match cmd {
         "export-uat" => {
-            let Some(dir) = args.get(1).filter(|a| !a.starts_with("--")) else {
+            let Some(dir) = arg1 else {
                 eprintln!("Usage: hyper_unreal export-uat <project_dir> [--gold]");
                 return Some(ExitCode::FAILURE);
             };
@@ -271,11 +307,11 @@ fn dispatch_hu_dev_and_pkg_cmd(cmd: &str, args: &[String]) -> Option<ExitCode> {
             }
         }
         "zen-tune" => {
-            let Some(dir) = args.get(1).filter(|a| !a.starts_with("--")) else {
+            let Some(dir) = arg1 else {
                 eprintln!("Usage: hyper_unreal zen-tune <project_dir> [--ddc-dir=<path>]");
                 return Some(ExitCode::FAILURE);
             };
-            let ddc = opt_value(args, "--ddc-dir=")
+            let ddc = cli_opt_value(args, "--ddc-dir")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from(dir).join("DerivedDataCache"));
             match apply_zen_ddc_config(&PathBuf::from(dir), &ddc) {
@@ -290,9 +326,7 @@ fn dispatch_hu_dev_and_pkg_cmd(cmd: &str, args: &[String]) -> Option<ExitCode> {
             }
         }
         "audit-vcs" => {
-            let dir = args
-                .get(1)
-                .filter(|a| !a.starts_with("--"))
+            let dir = arg1
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("."));
             let init = args.iter().any(|a| a == "--init");
@@ -308,9 +342,7 @@ fn dispatch_hu_dev_and_pkg_cmd(cmd: &str, args: &[String]) -> Option<ExitCode> {
             }
         }
         "audit-cpp" => {
-            let dir = args
-                .get(1)
-                .filter(|a| !a.starts_with("--"))
+            let dir = arg1
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("."));
             match audit_cpp_project(&dir) {
@@ -325,11 +357,11 @@ fn dispatch_hu_dev_and_pkg_cmd(cmd: &str, args: &[String]) -> Option<ExitCode> {
             }
         }
         "opt-hlsl" => {
-            let Some(file) = args.get(1).filter(|a| !a.starts_with("--")) else {
+            let Some(file) = arg1 else {
                 eprintln!("Usage: hyper_unreal opt-hlsl <file.usf|.ush|.cpp> [--cost=fma|latency|size]");
                 return Some(ExitCode::FAILURE);
             };
-            let cost = opt_value(args, "--cost=").unwrap_or_else(|| "fma".to_string());
+            let cost = cli_opt_value(args, "--cost").unwrap_or_else(|| "fma".to_string());
             match opt_hlsl_or_cpp_file(&PathBuf::from(file), &cost) {
                 Ok(rep) => {
                     print!("{}", format_hlsl_opt_report(&rep));
@@ -342,12 +374,10 @@ fn dispatch_hu_dev_and_pkg_cmd(cmd: &str, args: &[String]) -> Option<ExitCode> {
             }
         }
         "opt-tree" => {
-            let dir = args
-                .get(1)
-                .filter(|a| !a.starts_with("--"))
+            let dir = arg1
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("."));
-            let cost = opt_value(args, "--cost=").unwrap_or_else(|| "fma".to_string());
+            let cost = cli_opt_value(args, "--cost").unwrap_or_else(|| "fma".to_string());
             match opt_project_tree(&dir, &cost) {
                 Ok(rep) => {
                     print!("{}", format_tree_opt(&rep));
@@ -360,7 +390,7 @@ fn dispatch_hu_dev_and_pkg_cmd(cmd: &str, args: &[String]) -> Option<ExitCode> {
             }
         }
         "analyze-perf" => {
-            let Some(csv) = args.get(1).filter(|a| !a.starts_with("--")) else {
+            let Some(csv) = arg1 else {
                 eprintln!("Usage: hyper_unreal analyze-perf <csv_path>");
                 return Some(ExitCode::FAILURE);
             };
@@ -376,12 +406,10 @@ fn dispatch_hu_dev_and_pkg_cmd(cmd: &str, args: &[String]) -> Option<ExitCode> {
             }
         }
         "prewarm" => {
-            let dir = args
-                .get(1)
-                .filter(|a| !a.starts_with("--"))
+            let dir = arg1
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("."));
-            let budget = opt_value(args, "--budget-mb=")
+            let budget = cli_opt_value(args, "--budget-mb")
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or(512);
             let r = prewarm_unreal_workspace(&dir, budget);
@@ -395,9 +423,7 @@ fn dispatch_hu_dev_and_pkg_cmd(cmd: &str, args: &[String]) -> Option<ExitCode> {
             ExitCode::SUCCESS
         }
         "audit-pkg" => {
-            let dir = args
-                .get(1)
-                .filter(|a| !a.starts_with("--"))
+            let dir = arg1
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("."));
             match audit_ue_package_dir(&dir) {
@@ -412,7 +438,7 @@ fn dispatch_hu_dev_and_pkg_cmd(cmd: &str, args: &[String]) -> Option<ExitCode> {
             }
         }
         "optimize-pkg" => {
-            let Some(dir) = args.get(1).filter(|a| !a.starts_with("--")) else {
+            let Some(dir) = arg1 else {
                 eprintln!("Usage: hyper_unreal optimize-pkg <project_dir> [--gold]");
                 return Some(ExitCode::FAILURE);
             };
@@ -429,9 +455,7 @@ fn dispatch_hu_dev_and_pkg_cmd(cmd: &str, args: &[String]) -> Option<ExitCode> {
             }
         }
         "compact-dev" => {
-            let dir = args
-                .get(1)
-                .filter(|a| !a.starts_with("--"))
+            let dir = arg1
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("."));
             let apply = args.iter().any(|a| a == "--apply");
@@ -450,10 +474,7 @@ fn dispatch_hu_dev_and_pkg_cmd(cmd: &str, args: &[String]) -> Option<ExitCode> {
             }
         }
         "pack-ptz" => {
-            let (Some(in_dir), Some(out_ptz)) = (
-                args.get(1).filter(|a| !a.starts_with("--")),
-                args.get(2).filter(|a| !a.starts_with("--")),
-            ) else {
+            let (Some(in_dir), Some(out_ptz)) = (arg1, arg2) else {
                 eprintln!("Usage: hyper_unreal pack-ptz <dir> <out.ptz> [--max]");
                 return Some(ExitCode::FAILURE);
             };
@@ -473,9 +494,7 @@ fn dispatch_hu_dev_and_pkg_cmd(cmd: &str, args: &[String]) -> Option<ExitCode> {
             }
         }
         "defender-script" => {
-            let dir = args
-                .get(1)
-                .filter(|a| !a.starts_with("--"))
+            let dir = arg1
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("."));
             match export_ue_defender_script(&dir) {
@@ -490,9 +509,7 @@ fn dispatch_hu_dev_and_pkg_cmd(cmd: &str, args: &[String]) -> Option<ExitCode> {
             }
         }
         "pgo-script" => {
-            let dir = args
-                .get(1)
-                .filter(|a| !a.starts_with("--"))
+            let dir = arg1
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("."));
             match export_ue_pgo_script(&dir) {
@@ -513,12 +530,15 @@ fn dispatch_hu_dev_and_pkg_cmd(cmd: &str, args: &[String]) -> Option<ExitCode> {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let pause = args.iter().any(|a| a == "--pause");
     if args.iter().any(|a| a == "--help" || a == "-h" || a == "help") {
         print_hu_help();
+        maybe_hu_pause(pause);
         return ExitCode::SUCCESS;
     }
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("hyper_unreal {HYPER_UNREAL_VERSION}");
+        maybe_hu_pause(pause);
         return ExitCode::SUCCESS;
     }
     if args.iter().any(|a| a == "--gui" || a == "gui") {
@@ -526,7 +546,7 @@ fn main() -> ExitCode {
         return ExitCode::from(rc.clamp(0, 255) as u8);
     }
 
-    let ubt_override = opt_value(&args, "--ubt-config=").map(PathBuf::from);
+    let ubt_override = cli_opt_value(&args, "--ubt-config").map(PathBuf::from);
     let ubt_cfg = ubt_override.clone().unwrap_or_else(default_ubt_config_path);
 
     if args.iter().any(|a| a == "--from-installer") {
@@ -534,14 +554,19 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let cmd = args.first().map(|s| s.as_str()).unwrap_or("audit");
-    if let Some(rc) = dispatch_hu_core_and_tsr_cmd(cmd, &args, ubt_override.as_ref(), &ubt_cfg) {
-        return rc;
-    }
-    if let Some(rc) = dispatch_hu_dev_and_pkg_cmd(cmd, &args) {
-        return rc;
-    }
-    eprintln!("Unknown command: {cmd}");
-    print_hu_help();
-    ExitCode::FAILURE
+    let pos = collect_hu_positionals(&args);
+    let cmd = pos.first().copied().unwrap_or("audit");
+    let res = if let Some(rc) =
+        dispatch_hu_core_and_tsr_cmd(cmd, &pos, &args, ubt_override.as_ref(), &ubt_cfg)
+    {
+        rc
+    } else if let Some(rc) = dispatch_hu_dev_and_pkg_cmd(cmd, &pos, &args) {
+        rc
+    } else {
+        eprintln!("Unknown command: {cmd}");
+        print_hu_help();
+        ExitCode::FAILURE
+    };
+    maybe_hu_pause(pause);
+    res
 }

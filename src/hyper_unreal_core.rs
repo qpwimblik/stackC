@@ -13,9 +13,10 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::bmp_d3d11_video::{probe_display_and_gpu, BudgetGpuDisplayAudit};
+use crate::bmp_shaders::{com_vfn, release_com};
 use crate::deep_hw::{
-    detect_cpu_topology, prefetch_file_standby_win32, query_total_ram_gb,
-    read_defender_exclusions_lower, run_quiet_stdout, CpuTopologyInfo,
+    detect_cpu_topology, prefetch_file_standby_win32, query_total_ram_gb, query_total_ram_mb,
+    read_defender_exclusions_lower, CpuTopologyInfo,
 };
 use crate::hyper_unreal_compat::{
     discover_all_ue_engines, merge_ubt_xml_preserving_siblings, parse_uproject_in_dir,
@@ -23,7 +24,7 @@ use crate::hyper_unreal_compat::{
 };
 use crate::hyperwin_math_compiler_opt::{detect_host_cpu_isa_caps, HostCpuIsaCaps};
 
-pub const HYPER_UNREAL_VERSION: &str = "3.0.0";
+pub const HYPER_UNREAL_VERSION: &str = "3.1.0";
 const UBT_MANAGED_MARKER: &str = "<!-- hyper_unreal managed -->";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -119,10 +120,6 @@ pub fn default_hyper_unreal_data_dir() -> PathBuf {
 }
 
 
-fn probe_total_ram_gb() -> usize {
-    query_total_ram_gb()
-}
-
 pub fn recommended_ubt_jobs(logical_cpus: usize, ram_gb: usize) -> usize {
     let cpus = logical_cpus.max(1);
     let ram_cap = if ram_gb > 0 { (ram_gb / 2).max(2) } else { cpus };
@@ -139,20 +136,172 @@ pub fn recommended_shader_unused_threads(logical_cpus: usize, is_hybrid: bool) -
     }
 }
 
+#[cfg(windows)]
+fn probe_best_ue_gpu() -> Option<(u32, String, u64)> {
+    use std::ffi::c_void;
+    const IID_IDXGIFACTORY1: [u8; 16] = [
+        0x78, 0xae, 0x0a, 0x77, 0x6f, 0xf2, 0xba, 0x4d, 0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87,
+    ];
+    #[repr(C)]
+    struct DxgiAdapterDesc1 {
+        description: [u16; 128],
+        vendor_id: u32,
+        device_id: u32,
+        sub_sys_id: u32,
+        revision: u32,
+        dedicated_video_memory: usize,
+        dedicated_system_memory: usize,
+        shared_system_memory: usize,
+        adapter_luid: [u32; 2],
+        flags: u32,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryA(name: *const u8) -> isize;
+        fn GetProcAddress(hmod: isize, sym: *const u8) -> *const c_void;
+    }
+    // SAFETY: Valid dynamic DXGI factory & adapter enumeration with guaranteed Release calls.
+    unsafe {
+        let h_dxgi = LoadLibraryA(b"dxgi.dll\0".as_ptr());
+        if h_dxgi == 0 {
+            return None;
+        }
+        let p_create = GetProcAddress(h_dxgi, b"CreateDXGIFactory1\0".as_ptr());
+        if p_create.is_null() {
+            return None;
+        }
+        type FnCreateDxgi = unsafe extern "system" fn(*const [u8; 16], *mut *mut c_void) -> i32;
+        // SAFETY: `p_create` is non-null `CreateDXGIFactory1` from `dxgi.dll` matching `FnCreateDxgi`.
+        let create_fn: FnCreateDxgi = std::mem::transmute_copy(&p_create);
+        let mut fac: *mut c_void = std::ptr::null_mut();
+        if create_fn(&IID_IDXGIFACTORY1, &mut fac) < 0 || fac.is_null() {
+            return None;
+        }
+        type FnEnum = unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32;
+        type FnDesc = unsafe extern "system" fn(*mut c_void, *mut DxgiAdapterDesc1) -> i32;
+        let enum_fn: FnEnum = com_vfn(fac, 12);
+        let mut best: Option<(u32, String, u64)> = None;
+        for idx in 0..16u32 {
+            let mut adp: *mut c_void = std::ptr::null_mut();
+            if enum_fn(fac, idx, &mut adp) < 0 || adp.is_null() {
+                break;
+            }
+            let desc_fn: FnDesc = com_vfn(adp, 10);
+            let mut desc = std::mem::zeroed::<DxgiAdapterDesc1>();
+            if desc_fn(adp, &mut desc) == 0 && (desc.flags & 2) == 0 {
+                let end = desc.description.iter().position(|&c| c == 0).unwrap_or(128);
+                let name = String::from_utf16_lossy(&desc.description[..end])
+                    .trim()
+                    .to_string();
+                let vram_mb = (desc.dedicated_video_memory as u64) / (1024 * 1024);
+                let is_discrete_vendor = matches!(desc.vendor_id, 0x10DE | 0x1002);
+                let take = match &best {
+                    None => true,
+                    Some((bv, _, bm)) => {
+                        vram_mb > *bm
+                            || (vram_mb == *bm
+                                && is_discrete_vendor
+                                && !matches!(*bv, 0x10DE | 0x1002))
+                    }
+                };
+                if take {
+                    best = Some((desc.vendor_id, name, vram_mb));
+                }
+            }
+            release_com(adp);
+        }
+        release_com(fac);
+        best
+    }
+}
+
+#[cfg(not(windows))]
+fn probe_best_ue_gpu() -> Option<(u32, String, u64)> {
+    None
+}
+
+/// Returns monitor display metrics paired with the highest-VRAM hardware GPU (for hybrid laptops).
+pub fn probe_ue_display_and_best_gpu() -> BudgetGpuDisplayAudit {
+    let mut display = probe_display_and_gpu();
+    if let Some((vid, name, vram_mb)) = probe_best_ue_gpu() {
+        if vram_mb > display.dedicated_vram_mb
+            || (vram_mb == display.dedicated_vram_mb
+                && matches!(vid, 0x10DE | 0x1002)
+                && !matches!(display.vendor_id, 0x10DE | 0x1002))
+        {
+            display.vendor_id = vid;
+            display.adapter_name = name;
+            display.dedicated_vram_mb = vram_mb;
+            display.is_integrated = vram_mb < 1024 && !matches!(vid, 0x10DE | 0x1002);
+            display.detail = format!(
+                "{} ({} MiB VRAM) | {}x{} @ {:.2} Hz | HDR10={} ({} bpc, {:.0} nits) | SM5.0={}",
+                display.adapter_name,
+                display.dedicated_vram_mb,
+                display.display_width,
+                display.display_height,
+                display.exact_hz,
+                display.hdr10_active,
+                display.bits_per_color,
+                display.max_luminance_nits,
+                display.d3dcompiler_ok
+            );
+        }
+    }
+    display
+}
 
 fn tool_on_path(exe: &str) -> bool {
-    run_quiet_stdout("where", &[exe]).is_some()
+    let Some(path_os) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path_os).any(|d| !d.as_os_str().is_empty() && d.join(exe).is_file())
+}
+
+fn detect_vs_msvc_cl(vs_path: &str) -> bool {
+    if vs_path.is_empty() {
+        return false;
+    }
+    let msvc_root = Path::new(vs_path).join("VC").join("Tools").join("MSVC");
+    let Ok(rd) = fs::read_dir(&msvc_root) else {
+        return false;
+    };
+    rd.flatten()
+        .any(|e| e.path().join("bin").join("Hostx64").join("x64").join("cl.exe").is_file())
+}
+
+fn detect_llvm_tool(vs_path: &str, exe: &str) -> bool {
+    if tool_on_path(exe) {
+        return true;
+    }
+    if !vs_path.is_empty() {
+        let vs_llvm = Path::new(vs_path)
+            .join("VC")
+            .join("Tools")
+            .join("Llvm")
+            .join("x64")
+            .join("bin")
+            .join(exe);
+        if vs_llvm.is_file() {
+            return true;
+        }
+    }
+    Path::new(r"C:\Program Files\LLVM\bin").join(exe).is_file()
 }
 
 pub fn probe_hyper_unreal_host(ubt_cfg: Option<&Path>) -> HyperUnrealAudit {
-    let display = probe_display_and_gpu();
+    let display = probe_ue_display_and_best_gpu();
     let gpu_vendor = GpuVendor::from_vendor_id(display.vendor_id);
     let topology = detect_cpu_topology();
     let isa = detect_host_cpu_isa_caps();
     let logical_cpus = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
-    let total_ram_gb = probe_total_ram_gb();
+    let mb = query_total_ram_mb();
+    let total_ram_gb = if mb > 0 {
+        ((mb + 512) / 1024) as usize
+    } else {
+        query_total_ram_gb()
+    };
     let recommended_compile_jobs = recommended_ubt_jobs(logical_cpus, total_ram_gb);
     let recommended_shader_unused_threads =
         recommended_shader_unused_threads(logical_cpus, topology.is_hybrid);
@@ -161,9 +310,9 @@ pub fn probe_hyper_unreal_host(ubt_cfg: Option<&Path>) -> HyperUnrealAudit {
         .map(|e| e.path)
         .collect();
     let vs_info = probe_vs_and_sdk();
-    let lld_link_available = tool_on_path("lld-link.exe");
-    let clang_cl_available = tool_on_path("clang-cl.exe");
-    let msvc_cl_available = tool_on_path("cl.exe");
+    let lld_link_available = detect_llvm_tool(&vs_info.vs_path, "lld-link.exe");
+    let clang_cl_available = detect_llvm_tool(&vs_info.vs_path, "clang-cl.exe");
+    let msvc_cl_available = tool_on_path("cl.exe") || detect_vs_msvc_cl(&vs_info.vs_path);
 
     let cfg_path = ubt_cfg.map(PathBuf::from).unwrap_or_else(default_ubt_config_path);
     let ubt_config_exists = cfg_path.is_file();
@@ -502,27 +651,39 @@ pub fn prewarm_unreal_workspace(project_dir: &Path, budget_mb: u64) -> UePrewarm
 pub fn export_ue_defender_script(out_dir: &Path) -> Result<String, String> {
     fs::create_dir_all(out_dir).map_err(|e| format!("create dir: {e}"))?;
     let p = out_dir.join("add_ue5_defender_exclusions.ps1");
-    let script = r#"# HyperUnreal v1.0.0 — Auditable Windows Defender Exclusion Script for UE5
-# Run in an elevated PowerShell prompt ONLY for trusted Unreal Engine / project folders.
-param([string]$ProjectDir = (Get-Location).Path)
-$ErrorActionPreference = 'Stop'
-$paths = @(
-    (Join-Path $ProjectDir 'Intermediate'),
-    (Join-Path $ProjectDir 'DerivedDataCache'),
-    (Join-Path $ProjectDir 'Saved'),
-    (Join-Path $ProjectDir 'Binaries')
-)
-foreach ($r in @('C:\Program Files\Epic Games', 'D:\Epic Games')) {
-    if (Test-Path $r) { $paths += $r }
-}
-foreach ($p in $paths) {
-    if (Test-Path $p) {
-        Write-Host "Adding Defender exclusion: $p" -ForegroundColor Cyan
-        Add-MpPreference -ExclusionPath $p
+    let mut extra_engines = String::new();
+    for e in discover_all_ue_engines() {
+        let esc = e.path.to_string_lossy().replace('\'', "''");
+        let _ = writeln!(extra_engines, "    '{esc}',");
     }
-}
-Write-Host "Done. Verify with: (Get-MpPreference).ExclusionPath" -ForegroundColor Green
-"#;
+    let script = format!(
+        "# HyperUnreal v{HYPER_UNREAL_VERSION} — Auditable Windows Defender Exclusion Script for UE5\n\
+         # Run in an elevated PowerShell prompt ONLY for trusted Unreal Engine / project folders.\n\
+         param([string]$ProjectDir = (Get-Location).Path)\n\
+         $ErrorActionPreference = 'Stop'\n\
+         $paths = @(\n\
+             (Join-Path $ProjectDir 'Intermediate'),\n\
+             (Join-Path $ProjectDir 'DerivedDataCache'),\n\
+             (Join-Path $ProjectDir 'Saved'),\n\
+             (Join-Path $ProjectDir 'Binaries'),\n\
+             (Join-Path $env:LOCALAPPDATA 'UnrealEngine\\Common\\DerivedDataCache'),\n\
+         {extra_engines}\
+             'C:\\Program Files\\Epic Games'\n\
+         )\n\
+         foreach ($drv in @('C','D','E','F','G')) {{\n\
+             $r = \"${{drv}}:\\Epic Games\"\n\
+             if (Test-Path $r) {{ $paths += $r }}\n\
+         }}\n\
+         $seen = @{{}}\n\
+         foreach ($p in $paths) {{\n\
+             if ($p -and (Test-Path $p) -and -not $seen.ContainsKey($p.ToLowerInvariant())) {{\n\
+                 $seen[$p.ToLowerInvariant()] = $true\n\
+                 Write-Host \"Adding Defender exclusion: $p\" -ForegroundColor Cyan\n\
+                 Add-MpPreference -ExclusionPath $p\n\
+             }}\n\
+         }}\n\
+         Write-Host 'Done. Verify with: (Get-MpPreference).ExclusionPath' -ForegroundColor Green\n"
+    );
     fs::write(&p, script).map_err(|e| format!("write script: {e}"))?;
     Ok(p.to_string_lossy().to_string())
 }
@@ -530,23 +691,24 @@ Write-Host "Done. Verify with: (Get-MpPreference).ExclusionPath" -ForegroundColo
 pub fn export_ue_pgo_script(out_dir: &Path) -> Result<String, String> {
     fs::create_dir_all(out_dir).map_err(|e| format!("create dir: {e}"))?;
     let p = out_dir.join("run_ue5_shipping_pgo.ps1");
-    let script = r#"# HyperUnreal v1.0.0 — Portable UE5 Shipping PGO Workflow Script
-param(
-    [Parameter(Mandatory=$true)][string]$EngineDir,
-    [Parameter(Mandatory=$true)][string]$UProjectPath,
-    [string]$TargetName = "MyGame"
-)
-$ErrorActionPreference = 'Stop'
-$ubt = Join-Path $EngineDir 'Engine\Build\BatchFiles\Build.bat'
-if (-not (Test-Path $ubt)) { throw "Build.bat not found at $ubt" }
-Write-Host "[1/3] Building Shipping binary with PGO Instrumentation (/GENPROFILE)..." -ForegroundColor Cyan
-& $ubt "$TargetName" Win64 Shipping "-Project=$UProjectPath" -WaitMutex -FromMsBuild -AdditionalCompilerArguments="/GL /Gw /Gy" -AdditionalLinkerArguments="/GENPROFILE /OPT:REF /OPT:ICF"
-Write-Host "[2/3] Run your packaged Shipping exe through representative gameplay scenes to generate .pgc files." -ForegroundColor Yellow
-Read-Host "Press Enter once .pgc profile runs are finished"
-Write-Host "[3/3] Rebuilding Shipping binary with PGO Optimization (/USEPROFILE)..." -ForegroundColor Green
-& $ubt "$TargetName" Win64 Shipping "-Project=$UProjectPath" -WaitMutex -FromMsBuild -AdditionalCompilerArguments="/GL /Gw /Gy" -AdditionalLinkerArguments="/USEPROFILE /OPT:REF /OPT:ICF /LTCG"
-Write-Host "UE5 Shipping PGO build complete." -ForegroundColor Green
-"#;
+    let script = format!(
+        "# HyperUnreal v{HYPER_UNREAL_VERSION} — Portable UE5 Shipping PGO Workflow Script\n\
+         param(\n\
+             [Parameter(Mandatory=$true)][string]$EngineDir,\n\
+             [Parameter(Mandatory=$true)][string]$UProjectPath,\n\
+             [string]$TargetName = \"MyGame\"\n\
+         )\n\
+         $ErrorActionPreference = 'Stop'\n\
+         $ubt = Join-Path $EngineDir 'Engine\\Build\\BatchFiles\\Build.bat'\n\
+         if (-not (Test-Path $ubt)) {{ throw \"Build.bat not found at $ubt\" }}\n\
+         Write-Host '[1/3] Building Shipping binary with PGO Instrumentation (/GENPROFILE)...' -ForegroundColor Cyan\n\
+         & $ubt \"$TargetName\" Win64 Shipping \"-Project=$UProjectPath\" -WaitMutex -FromMsBuild -AdditionalCompilerArguments=\"/GL /Gw /Gy\" -AdditionalLinkerArguments=\"/GENPROFILE /OPT:REF /OPT:ICF\"\n\
+         Write-Host '[2/3] Run your packaged Shipping exe through representative gameplay scenes to generate .pgc files.' -ForegroundColor Yellow\n\
+         Read-Host 'Press Enter once .pgc profile runs are finished'\n\
+         Write-Host '[3/3] Rebuilding Shipping binary with PGO Optimization (/USEPROFILE)...' -ForegroundColor Green\n\
+         & $ubt \"$TargetName\" Win64 Shipping \"-Project=$UProjectPath\" -WaitMutex -FromMsBuild -AdditionalCompilerArguments=\"/GL /Gw /Gy\" -AdditionalLinkerArguments=\"/USEPROFILE /OPT:REF /OPT:ICF /LTCG\"\n\
+         Write-Host 'UE5 Shipping PGO build complete.' -ForegroundColor Green\n"
+    );
     fs::write(&p, script).map_err(|e| format!("write pgo script: {e}"))?;
     Ok(p.to_string_lossy().to_string())
 }

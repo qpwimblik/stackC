@@ -8,6 +8,7 @@ mod win_gui {
     use std::ffi::c_void;
     use std::path::PathBuf;
     use std::ptr::{null, null_mut};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use crate::hyper_unreal_compat::{
         apply_zen_ddc_config, audit_vcs_and_precook, export_uat_shipping_script,
@@ -15,7 +16,7 @@ mod win_gui {
     };
     use crate::hyper_unreal_core::{
         apply_ubt_boost, default_ubt_config_path, format_hu_audit, prewarm_unreal_workspace,
-        probe_hyper_unreal_host, restore_ubt_config, run_hyper_unreal_doctor,
+        probe_hyper_unreal_host, restore_ubt_config, run_hyper_unreal_doctor, HYPER_UNREAL_VERSION,
     };
     use crate::hyper_unreal_dev::{
         apply_pso_kit, audit_cpp_project, format_cpp_audit, format_tree_opt,
@@ -38,6 +39,7 @@ mod win_gui {
     const ES_READONLY: u32 = 0x0800;
     const ES_AUTOHSCROLL: u32 = 0x0080;
     const WM_DESTROY: u32 = 0x0002;
+    const WM_SIZE: u32 = 0x0005;
     const WM_COMMAND: u32 = 0x0111;
     const WM_SETFONT: u32 = 0x0030;
     const CW_USEDEFAULT: i32 = 0x8000_0000u32 as i32;
@@ -105,6 +107,7 @@ mod win_gui {
         fn SendMessageW(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT;
         fn GetSysColorBrush(idx: i32) -> *mut c_void;
         fn LoadCursorW(inst: *mut c_void, name: *const u16) -> *mut c_void;
+        fn MoveWindow(hwnd: HWND, x: i32, y: i32, w: i32, h: i32, repaint: i32) -> i32;
     }
 
     #[link(name = "gdi32")]
@@ -120,15 +123,21 @@ mod win_gui {
 
     #[link(name = "ole32")]
     extern "system" {
+        fn CoInitializeEx(reserved: *mut c_void, coinit: u32) -> i32;
         fn CoTaskMemFree(p: *mut c_void);
     }
 
-    static mut H_PATH: HWND = null_mut();
-    static mut H_LOG: HWND = null_mut();
+    static H_PATH: AtomicUsize = AtomicUsize::new(0);
+    static H_BROWSE: AtomicUsize = AtomicUsize::new(0);
+    static H_LOG: AtomicUsize = AtomicUsize::new(0);
 
     unsafe fn get_project_dir() -> PathBuf {
+        let hp = H_PATH.load(Ordering::Relaxed) as HWND;
+        if hp.is_null() {
+            return std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        }
         let mut buf = [0u16; 1024];
-        let n = GetWindowTextW(H_PATH, buf.as_mut_ptr(), 1024);
+        let n = GetWindowTextW(hp, buf.as_mut_ptr(), 1024);
         if n > 0 {
             let s = String::from_utf16_lossy(&buf[..n as usize]).trim().to_string();
             if !s.is_empty() {
@@ -139,15 +148,39 @@ mod win_gui {
     }
 
     unsafe fn set_log(text: &str) {
+        let hl = H_LOG.load(Ordering::Relaxed) as HWND;
+        if hl.is_null() {
+            return;
+        }
         let norm = text.replace('\n', "\r\n");
         let w = to_wide(&norm);
-        SetWindowTextW(H_LOG, w.as_ptr());
+        SetWindowTextW(hl, w.as_ptr());
     }
 
     unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         match msg {
             WM_DESTROY => {
                 PostQuitMessage(0);
+                0
+            }
+            WM_SIZE => {
+                let cw = (lp as usize & 0xFFFF) as i32;
+                let ch = ((lp as usize >> 16) & 0xFFFF) as i32;
+                if cw >= 320 && ch >= 260 {
+                    let hp = H_PATH.load(Ordering::Relaxed) as HWND;
+                    let hb = H_BROWSE.load(Ordering::Relaxed) as HWND;
+                    let hl = H_LOG.load(Ordering::Relaxed) as HWND;
+                    let edit_w = (cw - 200 - 110).max(100);
+                    if !hp.is_null() {
+                        MoveWindow(hp, 200, 12, edit_w, 26, 1);
+                    }
+                    if !hb.is_null() {
+                        MoveWindow(hb, 208 + edit_w, 12, 86, 26, 1);
+                    }
+                    if !hl.is_null() {
+                        MoveWindow(hl, 14, 156, (cw - 28).max(200), (ch - 170).max(80), 1);
+                    }
+                }
                 0
             }
             WM_COMMAND => {
@@ -174,7 +207,10 @@ mod win_gui {
                                 let end = out.iter().position(|&c| c == 0).unwrap_or(1024);
                                 let s = String::from_utf16_lossy(&out[..end]);
                                 let ws = to_wide(&s);
-                                SetWindowTextW(H_PATH, ws.as_ptr());
+                                let hp = H_PATH.load(Ordering::Relaxed) as HWND;
+                                if !hp.is_null() {
+                                    SetWindowTextW(hp, ws.as_ptr());
+                                }
                             }
                             CoTaskMemFree(pidl);
                         }
@@ -197,7 +233,7 @@ mod win_gui {
                         Err(e) => set_log(&format!("PSO Kit Error: {e}")),
                     },
                     ID_PLUGIN => match install_plugin_to_project(&dir) {
-                        Ok(p) => set_log(&format!("Installed HyperUnrealBoost v3.0 (13 files):\n{p}")),
+                        Ok(p) => set_log(&format!("Installed HyperUnrealBoost v3.1 (13 files):\n{p}")),
                         Err(e) => set_log(&format!("Install Plugin Error: {e}")),
                     },
                     ID_VCS => match audit_vcs_and_precook(&dir, false) {
@@ -244,6 +280,7 @@ mod win_gui {
 
     pub fn launch_hyper_unreal_gui() -> i32 {
         unsafe {
+            let _ = CoInitializeEx(null_mut(), 2); // COINIT_APARTMENTTHREADED for SHBrowseForFolderW
             let inst = GetModuleHandleW(null());
             let cls = to_wide("HyperUnrealDashWnd");
             let wc = WNDCLASSEXW {
@@ -261,7 +298,9 @@ mod win_gui {
                 hIconSm: null_mut(),
             };
             RegisterClassExW(&wc);
-            let title = to_wide("HyperUnreal v3.0.0 — AMD & NVIDIA UE5 Optimizer Dashboard");
+            let title = to_wide(&format!(
+                "HyperUnreal v{HYPER_UNREAL_VERSION} — AMD & NVIDIA UE5 Optimizer Dashboard"
+            ));
             let hwnd = CreateWindowExW(
                 0,
                 cls.as_ptr(),
@@ -291,11 +330,13 @@ mod win_gui {
             let cur_dir = std::env::current_dir()
                 .map(|p| p.to_string_lossy().to_string())
                 .unwrap_or_else(|_| ".".to_string());
-            H_PATH = CreateWindowExW(0, edit_cls.as_ptr(), to_wide(&cur_dir).as_ptr(), WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL, 200, 12, 600, 26, hwnd, ID_PATH as *mut c_void, inst, null_mut());
-            SendMessageW(H_PATH, WM_SETFONT, ui_font as usize, 1);
+            let hp = CreateWindowExW(0, edit_cls.as_ptr(), to_wide(&cur_dir).as_ptr(), WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL, 200, 12, 600, 26, hwnd, ID_PATH as *mut c_void, inst, null_mut());
+            SendMessageW(hp, WM_SETFONT, ui_font as usize, 1);
+            H_PATH.store(hp as usize, Ordering::Relaxed);
 
             let browse = CreateWindowExW(0, btn_cls.as_ptr(), to_wide("Browse...").as_ptr(), WS_CHILD | WS_VISIBLE, 808, 12, 86, 26, hwnd, ID_BROWSE as *mut c_void, inst, null_mut());
             SendMessageW(browse, WM_SETFONT, ui_font as usize, 1);
+            H_BROWSE.store(browse as usize, Ordering::Relaxed);
 
             let buttons: [(usize, &str, i32, i32); 15] = [
                 (ID_AUDIT,   "Audit Host",      14,  50),
@@ -319,10 +360,13 @@ mod win_gui {
                 SendMessageW(b, WM_SETFONT, ui_font as usize, 1);
             }
 
-            H_LOG = CreateWindowExW(
+            let hl = CreateWindowExW(
                 0,
                 edit_cls.as_ptr(),
-                to_wide("HyperUnreal v3.0.0 ready.\r\nSelect a UE5 project folder and click any tool button above.").as_ptr(),
+                to_wide(&format!(
+                    "HyperUnreal v{HYPER_UNREAL_VERSION} ready.\r\nSelect a UE5 project folder and click any tool button above."
+                ))
+                .as_ptr(),
                 WS_CHILD | WS_VISIBLE | WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY,
                 14,
                 156,
@@ -333,7 +377,8 @@ mod win_gui {
                 inst,
                 null_mut(),
             );
-            SendMessageW(H_LOG, WM_SETFONT, mono_font as usize, 1);
+            SendMessageW(hl, WM_SETFONT, mono_font as usize, 1);
+            H_LOG.store(hl as usize, Ordering::Relaxed);
 
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {

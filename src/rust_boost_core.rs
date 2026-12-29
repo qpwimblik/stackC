@@ -18,7 +18,7 @@ use crate::hyperwin_math_compiler_opt::{
     detect_host_cpu_isa_caps, run_extreme_math_bench, ExtremeMathBench, HostCpuIsaCaps,
 };
 
-pub const RUST_BOOST_VERSION: &str = "2.0.0";
+pub const RUST_BOOST_VERSION: &str = "2.1.0";
 const MANAGED_BEGIN: &str = "# >>> rust_boost managed >>>";
 const MANAGED_END: &str = "# <<< rust_boost managed <<<";
 const MANAGED_TAG: &str = "# rust_boost managed";
@@ -174,20 +174,76 @@ pub fn active_rustc_sysroot_and_host() -> (String, String) {
     (sysroot, host)
 }
 
+fn strip_verbatim_prefix(p: &Path) -> String {
+    let s = p.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        s.to_string()
+    }
+}
+
 fn find_exe_on_path(name: &str) -> Option<PathBuf> {
-    let out = run_quiet_stdout("where", &[name])?;
-    out.lines()
-        .map(|l| l.trim())
-        .find(|l| !l.is_empty() && Path::new(l).is_file())
-        .map(PathBuf::from)
+    let path_os = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_os) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let cand = dir.join(name);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn resolve_lld_from_path_toolchains() -> Option<(PathBuf, String)> {
+    let path_os = std::env::var_os("PATH")?;
+    let triples = [
+        "x86_64-pc-windows-msvc",
+        "x86_64-pc-windows-gnu",
+        "aarch64-pc-windows-msvc",
+    ];
+    for dir in std::env::split_paths(&path_os) {
+        let is_bin = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().eq_ignore_ascii_case("bin"))
+            .unwrap_or(false);
+        if !is_bin {
+            continue;
+        }
+        let Some(parent) = dir.parent() else {
+            continue;
+        };
+        let rustlib = parent.join("lib").join("rustlib");
+        if !rustlib.is_dir() {
+            continue;
+        }
+        for triple in triples {
+            let cand = rustlib.join(triple).join("bin").join("rust-lld.exe");
+            if cand.is_file() {
+                return Some((cand, triple.to_string()));
+            }
+        }
+    }
+    None
 }
 
 /// Dynamically resolves the active toolchain's `rust-lld.exe` (or `lld-link.exe` on `PATH`).
 pub fn resolve_active_rust_lld() -> Option<(PathBuf, String)> {
+    if let Some(hit) = resolve_lld_from_path_toolchains() {
+        return Some(hit);
+    }
     let (sysroot, host) = active_rustc_sysroot_and_host();
     if !sysroot.is_empty() {
         let mut candidates = vec![host.clone()];
-        for alt in ["x86_64-pc-windows-msvc", "x86_64-pc-windows-gnu"] {
+        for alt in [
+            "x86_64-pc-windows-msvc",
+            "x86_64-pc-windows-gnu",
+            "aarch64-pc-windows-msvc",
+        ] {
             if alt != host {
                 candidates.push(alt.to_string());
             }
@@ -200,21 +256,82 @@ pub fn resolve_active_rust_lld() -> Option<(PathBuf, String)> {
                 .join("bin")
                 .join("rust-lld.exe");
             if p.is_file() {
-                return Some((p, host));
+                return Some((p, triple));
             }
         }
     }
-    find_exe_on_path("lld-link.exe").map(|p| (p, host))
+    if let Some(p) = find_exe_on_path("lld-link.exe") {
+        return Some((p, host));
+    }
+    let llvm_def = PathBuf::from(r"C:\Program Files\LLVM\bin\lld-link.exe");
+    if llvm_def.is_file() {
+        return Some((llvm_def, host));
+    }
+    None
+}
+
+fn is_known_cli_arg(arg: &str) -> bool {
+    matches!(
+        arg,
+        "audit"
+            | "doctor"
+            | "project-init"
+            | "apply"
+            | "restore"
+            | "bench"
+            | "egraph"
+            | "opt-rs"
+            | "prewarm"
+            | "measure"
+            | "export-crate"
+            | "pgo"
+            | "defender-script"
+            | "help"
+            | "-h"
+            | "--help"
+            | "-V"
+            | "--version"
+            | "--from-installer"
+            | "--pause"
+            | "--config"
+            | "--jobs"
+            | "--cost"
+            | "--budget-mb"
+    ) || arg.starts_with("--config=")
+        || arg.starts_with("--jobs=")
+        || arg.starts_with("--cost=")
+        || arg.starts_with("--budget-mb=")
+}
+
+fn looks_like_linker_arg(first: &str) -> bool {
+    if first == "--lld-proxy" || first == "-flavor" || first == "-o" {
+        return true;
+    }
+    if first.starts_with('@')
+        || (first.starts_with('/') && first.len() > 1)
+        || first.starts_with("-Wl,")
+        || first.starts_with("-L")
+        || first.starts_with("-l")
+        || first.starts_with("-m")
+        || first.starts_with("--rsp-quoting=")
+        || first == "--gc-sections"
+        || first.starts_with("--entry")
+    {
+        return true;
+    }
+    let low = first.to_ascii_lowercase();
+    [".o", ".obj", ".lib", ".a", ".rlib", ".def", ".res"]
+        .iter()
+        .any(|ext| low.ends_with(ext))
 }
 
 /// Returns true when `rust_boost` is being invoked as a dynamic `rust-lld` linker proxy.
 pub fn is_lld_proxy_invocation(exe_arg: Option<&str>, args: &[String]) -> bool {
     if let Some(first) = args.first() {
-        if first == "--lld-proxy"
-            || first == "-flavor"
-            || first.starts_with('@')
-            || (first.starts_with('/') && first.len() > 1)
-        {
+        if is_known_cli_arg(first) {
+            return false;
+        }
+        if looks_like_linker_arg(first) {
             return true;
         }
     }
@@ -248,12 +365,12 @@ pub fn run_lld_proxy(args: &[String]) -> i32 {
     let needs_flavor = fname.starts_with("rust-lld")
         && fwd.first().map(|s| s.as_str()) != Some("-flavor");
     if needs_flavor {
+        let is_gnu = host.contains("windows-gnu")
+            || fwd
+                .iter()
+                .any(|a| a.starts_with("-Wl,") || a.starts_with("-m") || a == "-o");
         cmd.arg("-flavor");
-        if host.contains("windows-gnu") {
-            cmd.arg("gnu");
-        } else {
-            cmd.arg("link");
-        }
+        cmd.arg(if is_gnu { "gnu" } else { "link" });
     }
     cmd.args(fwd)
         .stdin(Stdio::inherit())
@@ -274,7 +391,12 @@ pub fn run_lld_proxy(args: &[String]) -> i32 {
 }
 
 fn probe_total_ram_gb() -> usize {
-    crate::deep_hw::query_total_ram_gb()
+    let mb = crate::deep_hw::query_total_ram_mb();
+    if mb > 0 {
+        ((mb + 512) / 1024) as usize
+    } else {
+        crate::deep_hw::query_total_ram_gb()
+    }
 }
 
 
@@ -498,25 +620,41 @@ pub fn verify_rustc_flags_smoke_link(extra_args: &[String]) -> Result<u128, Stri
     let res = cmd.output();
     let elapsed_ms = t0.elapsed().as_millis();
 
-    let _ = fs::remove_file(&rs);
-    let _ = fs::remove_file(&exe);
-    let _ = fs::remove_file(&pdb);
-
-    match res {
-        Ok(out) if out.status.success() => Ok(elapsed_ms),
+    let run_res = match res {
+        Ok(out) if out.status.success() => {
+            let mut exec = Command::new(&exe);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                exec.creation_flags(CREATE_NO_WINDOW);
+            }
+            match exec.status() {
+                Ok(st) if st.success() => Ok(elapsed_ms),
+                Ok(st) => Err(format!(
+                    "smoke-link binary failed to execute ({st})"
+                )),
+                Err(e) => Err(format!("smoke-link binary spawn failed: {e}")),
+            }
+        }
         Ok(out) => Err(format!(
             "rustc smoke-link failed ({}): {}",
             out.status,
             String::from_utf8_lossy(&out.stderr).trim()
         )),
         Err(e) => Err(format!("spawn rustc failed: {e}")),
-    }
+    };
+
+    let _ = fs::remove_file(&rs);
+    let _ = fs::remove_file(&exe);
+    let _ = fs::remove_file(&pdb);
+    run_res
 }
 
 /// Removes all `rust_boost`-managed blocks/lines while preserving every user setting verbatim.
 pub fn strip_rust_boost_managed_toml(src: &str) -> String {
     let mut out = Vec::new();
     let mut in_block = false;
+    let src = src.strip_prefix('\u{feff}').unwrap_or(src);
     let norm = src.replace("\r\n", "\n");
     for raw in norm.lines() {
         let trimmed = raw.trim();
@@ -553,14 +691,28 @@ fn toml_string_array(items: &[String]) -> String {
     format!("[{}]", quoted.join(", "))
 }
 
-/// Merges `rust_boost` settings into an existing Cargo `config.toml` under `[target.<triple>]`.
-pub fn merge_cargo_config_toml(
+fn normalize_target_section_header(line: &str) -> Option<String> {
+    let t = line.trim();
+    let inner = t.strip_prefix("[target.")?.strip_suffix(']')?.trim();
+    let unquoted = inner
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| inner.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+        .unwrap_or(inner);
+    if unquoted.is_empty() {
+        None
+    } else {
+        Some(unquoted.to_string())
+    }
+}
+
+fn merge_cargo_config_toml_ex(
     existing: &str,
     target_triple: &str,
     jobs: usize,
     lld_path: Option<&str>,
     rustflags: &[String],
-) -> String {
+) -> (String, Vec<&'static str>) {
     let clean = strip_rust_boost_managed_toml(existing);
     let target_header = format!("[target.{target_triple}]");
     let jobs_line = format!("jobs = {}  {}", jobs, MANAGED_TAG);
@@ -590,27 +742,32 @@ pub fn merge_cargo_config_toml(
     let mut has_build = false;
     let mut build_has_jobs = false;
     let mut has_target = false;
+    let mut target_pos: Option<usize> = None;
     let mut target_has_linker = false;
     let mut target_has_flags = false;
-    let mut cur_sec = String::new();
-    for line in &lines {
+    let mut in_build = false;
+    let mut in_target = false;
+    for (idx, line) in lines.iter().enumerate() {
         let t = line.trim();
         if t.starts_with('[') && t.ends_with(']') {
-            cur_sec = t.to_string();
-            if cur_sec == "[build]" {
+            in_build = t == "[build]";
+            in_target = normalize_target_section_header(t).as_deref() == Some(target_triple);
+            if in_build {
                 has_build = true;
-            } else if cur_sec == target_header {
+            }
+            if in_target {
                 has_target = true;
+                target_pos = Some(idx);
             }
             continue;
         }
         if t.is_empty() || t.starts_with('#') {
             continue;
         }
-        if cur_sec == "[build]" && t.starts_with("jobs") && t.contains('=') {
+        if in_build && t.starts_with("jobs") && t.contains('=') {
             build_has_jobs = true;
         }
-        if cur_sec == target_header {
+        if in_target {
             if t.starts_with("linker") && t.contains('=') {
                 target_has_linker = true;
             }
@@ -620,13 +777,29 @@ pub fn merge_cargo_config_toml(
         }
     }
 
+    let mut preserved = Vec::new();
+    if build_has_jobs {
+        preserved.push("jobs");
+    }
+    if target_has_linker && linker_line.is_some() {
+        preserved.push("linker");
+    }
+    if target_has_flags && flags_line.is_some() {
+        preserved.push("rustflags");
+    }
+
     if has_build && !build_has_jobs {
         if let Some(pos) = lines.iter().position(|l| l.trim() == "[build]") {
             lines.insert(pos + 1, jobs_line.clone());
+            if let Some(tp) = target_pos.as_mut() {
+                if *tp > pos {
+                    *tp += 1;
+                }
+            }
         }
     }
     if has_target {
-        if let Some(pos) = lines.iter().position(|l| l.trim() == target_header) {
+        if let Some(pos) = target_pos {
             let mut ins = pos + 1;
             if let Some(ref ll) = linker_line {
                 if !target_has_linker {
@@ -673,7 +846,18 @@ pub fn merge_cargo_config_toml(
         }
         let _ = writeln!(out, "{MANAGED_END}");
     }
-    out
+    (out, preserved)
+}
+
+/// Merges `rust_boost` settings into an existing Cargo `config.toml` under `[target.<triple>]`.
+pub fn merge_cargo_config_toml(
+    existing: &str,
+    target_triple: &str,
+    jobs: usize,
+    lld_path: Option<&str>,
+    rustflags: &[String],
+) -> String {
+    merge_cargo_config_toml_ex(existing, target_triple, jobs, lld_path, rustflags).0
 }
 
 fn backup_cargo_config_once(path: &Path) -> Result<(bool, String), String> {
@@ -720,6 +904,25 @@ pub fn apply_rust_boost_to_config(
         .jobs
         .map(|j| j.clamp(1, 64))
         .unwrap_or(audit.recommended_jobs);
+
+    if opts.x86_64_v3 || opts.x86_64_v4 {
+        if !host.starts_with("x86_64") {
+            return Err(format!(
+                "--v3/--v4 require an x86_64 host triple (got {host}); use portable mode or --native-cpu"
+            ));
+        }
+    }
+    if opts.x86_64_v4 && !audit.avx512 {
+        return Err(
+            "Host CPU does not support x86-64-v4 (AVX-512); use --v3 or portable mode".to_string(),
+        );
+    }
+    if opts.x86_64_v3 && !(audit.isa.avx2 && audit.isa.fma && audit.isa.bmi2 && audit.isa.popcnt) {
+        return Err(format!(
+            "Host CPU does not support x86-64-v3 (tier={}); use portable mode",
+            audit.isa_tier
+        ));
+    }
 
     let mut base_flags = base_gc_flags_for_host(&host);
     let target_cpu_mode = if opts.native_cpu {
@@ -841,7 +1044,16 @@ pub fn apply_rust_boost_to_config(
     } else {
         String::new()
     };
-    let merged = merge_cargo_config_toml(&existing, &host, jobs, lld_selected.as_deref(), &base_flags);
+    let (merged, preserved) = merge_cargo_config_toml_ex(&existing, &host, jobs, lld_selected.as_deref(), &base_flags);
+    if !preserved.is_empty() {
+        let pnote = format!("preserved existing unmanaged keys: {}", preserved.join(", "));
+        if fallback_note.is_empty() {
+            fallback_note = pnote;
+        } else {
+            fallback_note.push_str("; ");
+            fallback_note.push_str(&pnote);
+        }
+    }
     fs::write(config_path, merged).map_err(|e| format!("write {}: {e}", config_path.display()))?;
 
     Ok(RustBoostApplyReport {
@@ -948,8 +1160,19 @@ pub fn run_rust_boost_doctor(project_dir: &Path, config_path: Option<&Path>) -> 
             let _ = writeln!(
                 s,
                 "[WARN] Local config shadows global rustflags: {}",
-                p.display()
+                strip_verbatim_prefix(&p)
             );
+        }
+    }
+
+    for env_key in ["RUSTFLAGS", "CARGO_BUILD_RUSTFLAGS"] {
+        if let Ok(val) = std::env::var(env_key) {
+            if !val.trim().is_empty() {
+                let _ = writeln!(
+                    s,
+                    "[WARN] Environment variable {env_key} is set and overrides config.toml rustflags"
+                );
+            }
         }
     }
 
@@ -961,7 +1184,8 @@ pub fn run_rust_boost_doctor(project_dir: &Path, config_path: Option<&Path>) -> 
     }
     let tgt = project_dir.join("target");
     if tgt.is_dir() {
-        let tgt_low = tgt.to_string_lossy().to_ascii_lowercase();
+        let tgt_resolved = fs::canonicalize(&tgt).unwrap_or(tgt);
+        let tgt_low = strip_verbatim_prefix(&tgt_resolved).to_ascii_lowercase();
         if !def_list.is_empty() && def_list.contains(&tgt_low) {
             let _ = writeln!(s, "[OK]   Windows Defender excludes project target\\");
         } else {
@@ -1152,7 +1376,7 @@ pub fn export_pgo_script(project_dir: &Path) -> Result<String, String> {
     fs::create_dir_all(project_dir)
         .map_err(|e| format!("create dir {}: {e}", project_dir.display()))?;
     let out = project_dir.join("run_rust_boost_pgo.ps1");
-    let script = r#"# RustBoost v2.0.0 Portable PGO Script (Windows x64)
+    let script = r#"# RustBoost v2.1.0 Portable PGO Script (Windows x64)
 # Locates llvm-profdata.exe dynamically from rustc --print sysroot & host triple.
 param(
     [string]$BinName = ""
@@ -1170,11 +1394,12 @@ $pgoDir = Join-Path (Get-Location) 'target\pgo-data'
 if (Test-Path $pgoDir) { Remove-Item -Recurse -Force $pgoDir }
 New-Item -ItemType Directory -Force -Path $pgoDir | Out-Null
 
-$env:RUSTFLAGS = "-C target-cpu=native -C profile-generate=$pgoDir"
+$sep = [string][char]0x1f
+$env:CARGO_ENCODED_RUSTFLAGS = (@('-C', 'target-cpu=native', '-C', "profile-generate=$pgoDir") -join $sep)
 if ($BinName) {
     cargo build --release --bin $BinName
     $exe = Join-Path (Get-Location) "target\release\$BinName.exe"
-    Write-Host "Run your representative workload with: $exe <args>" -ForegroundColor Cyan
+    Write-Host "Run your representative workload with: `"$exe`" <args>" -ForegroundColor Cyan
 } else {
     cargo build --release
     Write-Host "Run your representative workload binaries now to emit .profraw files in $pgoDir" -ForegroundColor Cyan
@@ -1182,7 +1407,7 @@ if ($BinName) {
 Read-Host "Press Enter after completing your workload run"
 $merged = Join-Path $pgoDir 'merged.profdata'
 & $profdata merge -o $merged $pgoDir
-$env:RUSTFLAGS = "-C target-cpu=native -C profile-use=$merged"
+$env:CARGO_ENCODED_RUSTFLAGS = (@('-C', 'target-cpu=native', '-C', "profile-use=$merged") -join $sep)
 if ($BinName) {
     cargo build --release --bin $BinName
 } else {
@@ -1199,12 +1424,14 @@ pub fn export_defender_script(project_dir: &Path) -> Result<String, String> {
     fs::create_dir_all(project_dir)
         .map_err(|e| format!("create dir {}: {e}", project_dir.display()))?;
     let out = project_dir.join("add_rust_defender_exclusions.ps1");
-    let script = r#"# RustBoost v2.0.0 Auditable Windows Defender Exclusion Script
+    let script = r#"# RustBoost v2.1.0 Auditable Windows Defender Exclusion Script
 # Run in an elevated PowerShell prompt ONLY if you trust the excluded Rust directories.
 $ErrorActionPreference = 'Stop'
+$cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+$rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $env:USERPROFILE '.rustup' }
 $paths = @(
-    (Join-Path $env:USERPROFILE '.cargo'),
-    (Join-Path $env:USERPROFILE '.rustup'),
+    $cargoHome,
+    $rustupHome,
     (Join-Path (Get-Location) 'target')
 )
 foreach ($p in $paths) {
@@ -1289,5 +1516,79 @@ mod tests {
         assert!(cfg.contains("[target.x86_64-pc-windows-gnu]"));
         assert!(cfg.contains("x86-64-v3"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quoted_target_table_merges_without_duplicates() {
+        let existing = "[target.\"x86_64-pc-windows-msvc\"]\nlinker = \"my-link.exe\"\n";
+        let flags = vec!["-C".to_string(), "link-arg=/OPT:REF".to_string()];
+        let (merged, preserved) = merge_cargo_config_toml_ex(
+            existing,
+            "x86_64-pc-windows-msvc",
+            8,
+            Some("rust_boost.exe"),
+            &flags,
+        );
+        assert_eq!(
+            merged.matches("[target.").count(),
+            1,
+            "must not emit duplicate target table:\n{merged}"
+        );
+        assert!(merged.contains("linker = \"my-link.exe\""));
+        assert!(merged.contains("rustflags ="));
+        assert!(preserved.contains(&"linker"));
+
+        let sq_existing = "[target.'x86_64-pc-windows-msvc']\nrustflags = [\"-C\", \"opt-level=2\"]\n";
+        let (sq_merged, sq_preserved) = merge_cargo_config_toml_ex(
+            sq_existing,
+            "x86_64-pc-windows-msvc",
+            8,
+            Some("rust_boost.exe"),
+            &flags,
+        );
+        assert_eq!(sq_merged.matches("[target.").count(), 1);
+        assert!(sq_preserved.contains(&"rustflags"));
+
+        // Windows PowerShell 5.1 / Notepad UTF-8 BOM prefix must not hide [target.*].
+        let bom_existing = "\u{feff}[target.\"x86_64-pc-windows-msvc\"]\nlinker = \"custom-link.exe\"\n";
+        let (bom_merged, bom_preserved) = merge_cargo_config_toml_ex(
+            bom_existing,
+            "x86_64-pc-windows-msvc",
+            8,
+            Some("rust_boost.exe"),
+            &flags,
+        );
+        assert_eq!(
+            bom_merged.matches("[target.").count(),
+            1,
+            "BOM must not cause duplicate target table:\n{bom_merged}"
+        );
+        assert!(bom_preserved.contains(&"linker"));
+    }
+
+    #[test]
+    fn gnu_linker_proxy_and_verbatim_strip_work() {
+        for arg in ["-m64", "-Wl,--gc-sections", "foo.o", "-LC:/mingw/lib", "-o"] {
+            assert!(
+                is_lld_proxy_invocation(Some("rust_boost.exe"), &[arg.to_string()]),
+                "expected proxy detection for {arg}"
+            );
+        }
+        assert!(!is_lld_proxy_invocation(
+            Some("rust_boost.exe"),
+            &["--config=foo.toml".to_string()]
+        ));
+        assert!(!is_lld_proxy_invocation(
+            Some("rust_boost.exe"),
+            &["doctor".to_string()]
+        ));
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\C:\src\stackC\.cargo\config.toml")),
+            r"C:\src\stackC\.cargo\config.toml"
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\UNC\srv\share\file.toml")),
+            r"\\srv\share\file.toml"
+        );
     }
 }
