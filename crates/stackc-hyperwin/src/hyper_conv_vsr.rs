@@ -497,16 +497,23 @@ mod d3d_vsr {
                     return Err(format!("Map NV12 staging hr=0x{:08X}", hr as u32));
                 }
                 let pitch = ms.row_pitch as usize;
+                let copy_w = self.sw.min(pitch);
+                if nv12.len() < y_bytes + (self.sh / 2) * self.sw {
+                    unmap_fn(self.ctx, self.in_stg, 0);
+                    return Err("nv12 input shorter than frame".into());
+                }
                 for y in 0..self.sh {
                     let src_off = y * self.sw;
                     let dst_ptr = ms.p_data.add(y * pitch);
-                    std::ptr::copy_nonoverlapping(nv12.as_ptr().add(src_off), dst_ptr, self.sw);
+                    // SAFETY: Verified `nv12.len()` covers Y+UV planes and `copy_w <= self.sw.min(pitch)`.
+                    std::ptr::copy_nonoverlapping(nv12.as_ptr().add(src_off), dst_ptr, copy_w);
                 }
                 let uv_base = self.sh * pitch;
                 for y in 0..(self.sh / 2) {
                     let src_off = y_bytes + y * self.sw;
                     let dst_ptr = ms.p_data.add(uv_base + y * pitch);
-                    std::ptr::copy_nonoverlapping(nv12.as_ptr().add(src_off), dst_ptr, self.sw);
+                    // SAFETY: Verified `nv12.len()` covers Y+UV planes and `copy_w <= self.sw.min(pitch)`.
+                    std::ptr::copy_nonoverlapping(nv12.as_ptr().add(src_off), dst_ptr, copy_w);
                 }
                 unmap_fn(self.ctx, self.in_stg, 0);
                 copy_res(self.ctx, self.in_tex, self.in_stg);
@@ -613,8 +620,14 @@ mod d3d_vsr {
                     return Err("Map full staging readback failed".to_string());
                 }
                 let pitch = ms.row_pitch as usize;
+                if dst.len() < self.dh * row_bytes {
+                    unmap_fn(self.ctx, self.out_stg, 0);
+                    return Err("readback dst shorter than frame".into());
+                }
+                let copy_row = row_bytes.min(pitch);
                 for y in 0..self.dh {
-                    std::ptr::copy_nonoverlapping(ms.p_data.add(y * pitch), dst.as_mut_ptr().add(y * row_bytes), row_bytes);
+                    // SAFETY: Verified `dst.len() >= self.dh * row_bytes` and `copy_row <= row_bytes.min(pitch)`.
+                    std::ptr::copy_nonoverlapping(ms.p_data.add(y * pitch), dst.as_mut_ptr().add(y * row_bytes), copy_row);
                 }
                 unmap_fn(self.ctx, self.out_stg, 0);
             }

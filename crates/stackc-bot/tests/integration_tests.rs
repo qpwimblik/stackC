@@ -6749,7 +6749,14 @@ fn test_sc_top_runs_deep_calc_and_msi_installer() {
         .output()
         .expect("run sc_top_runs_deep_calc --once");
     let cyc_out = String::from_utf8_lossy(&cyc.stdout);
-    assert!(cyc.status.success() && cyc_out.contains("DEEP_CALC_CYCLE_OK|"), "{}", cyc_out);
+    let cyc_err = String::from_utf8_lossy(&cyc.stderr);
+    assert!(
+        cyc.status.success() && cyc_out.contains("DEEP_CALC_CYCLE_OK|"),
+        "status={:?}\nstdout={}\nstderr={}",
+        cyc.status,
+        cyc_out,
+        cyc_err
+    );
 
     let cfg = load_config(None);
     let kb = read_deep_calc_kb(&cfg);

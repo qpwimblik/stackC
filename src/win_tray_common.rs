@@ -702,6 +702,7 @@ pub fn copy_text_to_clipboard(hwnd: ffi::HWND, s: &str) {
     #[link(name = "kernel32")]
     extern "system" {
         fn GlobalAlloc(flags: u32, bytes: usize) -> HGLOBAL;
+        fn GlobalFree(hm: HGLOBAL) -> HGLOBAL;
         fn GlobalLock(hm: HGLOBAL) -> *mut c_void;
         fn GlobalUnlock(hm: HGLOBAL) -> i32;
     }
@@ -715,9 +716,14 @@ pub fn copy_text_to_clipboard(hwnd: ffi::HWND, s: &str) {
         if !hm.is_null() {
             let p = GlobalLock(hm) as *mut u16;
             if !p.is_null() {
+                // SAFETY: p is non-null GlobalLock pointer of w.len()*2 bytes from GlobalAlloc.
                 std::ptr::copy_nonoverlapping(w.as_ptr(), p, w.len());
                 GlobalUnlock(hm);
-                SetClipboardData(13, hm);
+                if SetClipboardData(13, hm).is_null() {
+                    GlobalFree(hm);
+                }
+            } else {
+                GlobalFree(hm);
             }
         }
         CloseClipboard();

@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use stackc::deep_hw::HardwareProfile;
+use stackc::deep_hw::{dir_size_bytes_bounded, HardwareProfile};
 use stackc::deep_neuro_math::{swar21_pack_objectives, swar21_pareto_nondominated};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -670,29 +670,36 @@ mod win32_net_gpu {
         }
     }
 
+    type WlanOpenHandleFn = unsafe extern "system" fn(u32, *const c_void, *mut u32, *mut HANDLE) -> u32;
+    type WlanCloseHandleFn = unsafe extern "system" fn(HANDLE, *const c_void) -> u32;
+    type WlanEnumInterfacesFn = unsafe extern "system" fn(HANDLE, *const c_void, *mut *mut c_void) -> u32;
+    type WlanFreeMemoryFn = unsafe extern "system" fn(*mut c_void);
+    type WlanQueryInterfaceFn = unsafe extern "system" fn(
+        HANDLE,
+        *const [u8; 16],
+        u32,
+        *const c_void,
+        *mut u32,
+        *mut *mut c_void,
+        *mut u32,
+    ) -> u32;
+    type WlanSetInterfaceFn = unsafe extern "system" fn(
+        HANDLE,
+        *const [u8; 16],
+        u32,
+        u32,
+        *const c_void,
+        *const c_void,
+    ) -> u32;
+
     struct WlanApi {
         hmod: isize,
-        open_handle: unsafe extern "system" fn(u32, *const c_void, *mut u32, *mut HANDLE) -> u32,
-        close_handle: unsafe extern "system" fn(HANDLE, *const c_void) -> u32,
-        enum_ifaces: unsafe extern "system" fn(HANDLE, *const c_void, *mut *mut c_void) -> u32,
-        free_mem: unsafe extern "system" fn(*mut c_void),
-        query_iface: unsafe extern "system" fn(
-            HANDLE,
-            *const [u8; 16],
-            u32,
-            *const c_void,
-            *mut u32,
-            *mut *mut c_void,
-            *mut u32,
-        ) -> u32,
-        set_iface: unsafe extern "system" fn(
-            HANDLE,
-            *const [u8; 16],
-            u32,
-            u32,
-            *const c_void,
-            *const c_void,
-        ) -> u32,
+        open_handle: WlanOpenHandleFn,
+        close_handle: WlanCloseHandleFn,
+        enum_ifaces: WlanEnumInterfacesFn,
+        free_mem: WlanFreeMemoryFn,
+        query_iface: WlanQueryInterfaceFn,
+        set_iface: WlanSetInterfaceFn,
     }
 
     impl WlanApi {
@@ -722,17 +729,17 @@ mod win32_net_gpu {
                 Some(Self {
                     hmod,
                     // SAFETY: Non-null `GetProcAddress` pointers for documented `wlanapi.dll` ABI entrypoints.
-                    open_handle: std::mem::transmute(p_open),
+                    open_handle: std::mem::transmute::<*const c_void, WlanOpenHandleFn>(p_open),
                     // SAFETY: Non-null `GetProcAddress` pointer for `WlanCloseHandle`.
-                    close_handle: std::mem::transmute(p_close),
+                    close_handle: std::mem::transmute::<*const c_void, WlanCloseHandleFn>(p_close),
                     // SAFETY: Non-null `GetProcAddress` pointer for `WlanEnumInterfaces`.
-                    enum_ifaces: std::mem::transmute(p_enum),
+                    enum_ifaces: std::mem::transmute::<*const c_void, WlanEnumInterfacesFn>(p_enum),
                     // SAFETY: Non-null `GetProcAddress` pointer for `WlanFreeMemory`.
-                    free_mem: std::mem::transmute(p_free),
+                    free_mem: std::mem::transmute::<*const c_void, WlanFreeMemoryFn>(p_free),
                     // SAFETY: Non-null `GetProcAddress` pointer for `WlanQueryInterface`.
-                    query_iface: std::mem::transmute(p_query),
+                    query_iface: std::mem::transmute::<*const c_void, WlanQueryInterfaceFn>(p_query),
                     // SAFETY: Non-null `GetProcAddress` pointer for `WlanSetInterface`.
-                    set_iface: std::mem::transmute(p_set),
+                    set_iface: std::mem::transmute::<*const c_void, WlanSetInterfaceFn>(p_set),
                 })
             }
         }
@@ -1382,35 +1389,6 @@ pub fn reset_dns_dhcp_on_wifi(iface_hint: &str) -> Result<String, String> {
     }
 }
 
-fn dir_size_bytes_bounded(dir: &Path, depth: usize, budget: &mut usize) -> (u64, usize) {
-    if depth > 4 || *budget == 0 || !dir.is_dir() {
-        return (0, 0);
-    }
-    let Ok(rd) = fs::read_dir(dir) else {
-        return (0, 0);
-    };
-    let mut tot = 0u64;
-    let mut cnt = 0usize;
-    for ent in rd.flatten() {
-        if *budget == 0 {
-            break;
-        }
-        *budget -= 1;
-        let p = ent.path();
-        if let Ok(md) = ent.metadata() {
-            if md.is_file() {
-                tot = tot.saturating_add(md.len());
-                cnt += 1;
-            } else if md.is_dir() {
-                let (sub_b, sub_c) = dir_size_bytes_bounded(&p, depth + 1, budget);
-                tot = tot.saturating_add(sub_b);
-                cnt += sub_c;
-            }
-        }
-    }
-    (tot, cnt)
-}
-
 pub fn audit_nvme_and_shader_caches() -> StorageShaderAudit {
     #[cfg(windows)]
     let (free_gb, tot_gb, free_pct) = win32_net_gpu::sys_drive_free_space();
@@ -1425,10 +1403,10 @@ pub fn audit_nvme_and_shader_caches() -> StorageShaderAudit {
     if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
         let la = PathBuf::from(local_app);
         let mut b1 = 1200usize;
-        nv_bytes = nv_bytes.saturating_add(dir_size_bytes_bounded(&la.join("NVIDIA\\DXCache"), 0, &mut b1).0);
-        nv_bytes = nv_bytes.saturating_add(dir_size_bytes_bounded(&la.join("NVIDIA\\GLCache"), 0, &mut b1).0);
+        nv_bytes = nv_bytes.saturating_add(dir_size_bytes_bounded(&la.join("NVIDIA\\DXCache"), 0, 4, &mut b1).0);
+        nv_bytes = nv_bytes.saturating_add(dir_size_bytes_bounded(&la.join("NVIDIA\\GLCache"), 0, 4, &mut b1).0);
         let mut b2 = 800usize;
-        d3d_bytes = d3d_bytes.saturating_add(dir_size_bytes_bounded(&la.join("D3DSCache"), 0, &mut b2).0);
+        d3d_bytes = d3d_bytes.saturating_add(dir_size_bytes_bounded(&la.join("D3DSCache"), 0, 4, &mut b2).0);
 
         for rel in [
             "Google\\Chrome\\User Data\\Crashpad\\reports",
@@ -1436,7 +1414,7 @@ pub fn audit_nvme_and_shader_caches() -> StorageShaderAudit {
             "BraveSoftware\\Brave-Browser\\User Data\\Crashpad\\reports",
         ] {
             let mut b3 = 400usize;
-            let (cb, cc) = dir_size_bytes_bounded(&la.join(rel), 0, &mut b3);
+            let (cb, cc) = dir_size_bytes_bounded(&la.join(rel), 0, 4, &mut b3);
             crash_bytes = crash_bytes.saturating_add(cb);
             crash_files += cc;
         }

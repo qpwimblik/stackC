@@ -36,6 +36,7 @@ mod win_daemon_ffi {
         pub fn GetFileType(hFile: HANDLE) -> u32;
         pub fn AttachConsole(dwProcessId: u32) -> i32;
         pub fn GlobalAlloc(uFlags: u32, dwBytes: usize) -> HGLOBAL;
+        pub fn GlobalFree(hMem: HGLOBAL) -> HGLOBAL;
         pub fn GlobalLock(hMem: HGLOBAL) -> *mut c_void;
         pub fn GlobalUnlock(hMem: HGLOBAL) -> i32;
     }
@@ -335,10 +336,17 @@ pub unsafe fn copy_utf16_clipboard(hwnd: *mut std::ffi::c_void, text: &str) -> b
     if !hmem.is_null() {
         let ptr = win_daemon_ffi::GlobalLock(hmem) as *mut u16;
         if !ptr.is_null() {
+            // SAFETY: ptr is non-null GlobalLock pointer of w.len()*2 bytes from GlobalAlloc.
             std::ptr::copy_nonoverlapping(w.as_ptr(), ptr, w.len());
             win_daemon_ffi::GlobalUnlock(hmem);
-            win_daemon_ffi::SetClipboardData(win_daemon_ffi::CF_UNICODETEXT, hmem);
-            copied = true;
+            let set_ok = !win_daemon_ffi::SetClipboardData(win_daemon_ffi::CF_UNICODETEXT, hmem).is_null();
+            if set_ok {
+                copied = true;
+            } else {
+                win_daemon_ffi::GlobalFree(hmem);
+            }
+        } else {
+            win_daemon_ffi::GlobalFree(hmem);
         }
     }
     win_daemon_ffi::CloseClipboard();

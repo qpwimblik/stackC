@@ -200,11 +200,27 @@ pub fn collect_sc_cache(pool: &ParallelPool) -> (Vec<ScFileMetrics>, usize) {
     collect_sc_cache_for_dirs(pool, &["games", "examples", "selfhost"])
 }
 
+fn resolve_msop_workspace_root() -> PathBuf {
+    if let Ok(cwd) = std::env::current_dir() {
+        let mut cur = cwd.as_path();
+        for _ in 0..=4 {
+            if cur.join("stdlib").is_dir() && cur.join("games").is_dir() {
+                return cur.to_path_buf();
+            }
+            let Some(parent) = cur.parent() else { break };
+            cur = parent;
+        }
+    }
+    PathBuf::from(".")
+}
+
 pub fn collect_sc_cache_for_dirs(pool: &ParallelPool, dirs: &[&str]) -> (Vec<ScFileMetrics>, usize) {
+    let ws = resolve_msop_workspace_root();
     let mut expected_neg = 0usize;
     let mut target_files: Vec<(bool, PathBuf)> = Vec::new();
     for d in dirs {
-        if let Ok(rd) = fs::read_dir(d) {
+        let dir_path = if Path::new(d).is_dir() { PathBuf::from(d) } else { ws.join(d) };
+        if let Ok(rd) = fs::read_dir(&dir_path) {
             let mut files: Vec<PathBuf> = rd
                 .flatten()
                 .map(|e| e.path())
@@ -535,6 +551,7 @@ pub fn audit_html_file(p: &Path) -> Result<HtmlAuditOne, String> {
 }
 
 pub fn audit_html_scope(pool: &ParallelPool, target: &str) -> Vec<HtmlAuditOne> {
+    let ws = resolve_msop_workspace_root();
     let dirs: &[&str] = match target {
         "games" => &["games"],
         "examples" => &["examples"],
@@ -542,7 +559,8 @@ pub fn audit_html_scope(pool: &ParallelPool, target: &str) -> Vec<HtmlAuditOne> 
     };
     let mut paths: Vec<PathBuf> = Vec::new();
     for d in dirs {
-        if let Ok(rd) = fs::read_dir(d) {
+        let dir_path = if Path::new(d).is_dir() { PathBuf::from(d) } else { ws.join(d) };
+        if let Ok(rd) = fs::read_dir(&dir_path) {
             let mut sub: Vec<PathBuf> = rd
                 .flatten()
                 .map(|e| e.path())
@@ -574,9 +592,11 @@ pub fn audit_html_scope(pool: &ParallelPool, target: &str) -> Vec<HtmlAuditOne> 
 }
 
 pub fn scan_sae_bundles(pool: &ParallelPool, full_verify: bool) -> SaeScanSummary {
+    let ws = resolve_msop_workspace_root();
     let mut all_paths: Vec<(bool, PathBuf)> = Vec::new();
     for d in ["games", "examples"] {
-        if let Ok(rd) = fs::read_dir(d) {
+        let dir_path = if Path::new(d).is_dir() { PathBuf::from(d) } else { ws.join(d) };
+        if let Ok(rd) = fs::read_dir(&dir_path) {
             let mut sub: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
             sub.sort();
             for p in sub {
@@ -987,17 +1007,18 @@ fn scan_knowledge_subsystem(
     subsystems: &mut Vec<SubsystemStatus>,
 ) {
     let t0 = Instant::now();
-    let note_cnt = fs::read_to_string("DYNAVEN_NEURAL_NOTES.txt")
+    let ws = resolve_msop_workspace_root();
+    let note_cnt = fs::read_to_string(ws.join("DYNAVEN_NEURAL_NOTES.txt"))
         .map(|s| s.lines().filter(|l| l.starts_with("N|")).count())
         .unwrap_or(0);
-    let sclib_cnt = fs::read_dir("stdlib")
+    let sclib_cnt = fs::read_dir(ws.join("stdlib"))
         .map(|rd| {
             rd.flatten()
                 .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("sclib"))
                 .count()
         })
         .unwrap_or(0);
-    let fiber_exports = fs::read_to_string("stdlib/fiber.sclib")
+    let fiber_exports = fs::read_to_string(ws.join("stdlib/fiber.sclib"))
         .ok()
         .and_then(|s| parse_library_or_unit_source(&s, "fiber").ok())
         .map(|lib| lib.component_order.len())

@@ -878,9 +878,9 @@ mod nv12_cuda_ffi {
                     return None;
                 }
                 let (mut stream, mut stream_kern, mut stream_d2h) = (0usize, 0usize, 0usize);
-                if f_stream_create(&mut stream, 0) != 0
-                    || f_stream_create(&mut stream_kern, 0) != 0
-                    || f_stream_create(&mut stream_d2h, 0) != 0
+                if f_stream_create(&mut stream, 1) != 0
+                    || f_stream_create(&mut stream_kern, 1) != 0
+                    || f_stream_create(&mut stream_d2h, 1) != 0 // CU_STREAM_NON_BLOCKING
                 {
                     for s in [stream, stream_kern, stream_d2h] {
                         if s != 0 {
@@ -1246,6 +1246,7 @@ mod nv12_cuda_ffi {
                 if (self.f_ctx_set)(self.ctx) != 0 {
                     return false;
                 }
+                // SAFETY: `y_next`/`uv_next` bounds-checked above against `h_y_cap`/`h_uv_cap` (up to 4K).
                 std::ptr::copy_nonoverlapping(y_next.as_ptr(), self.h_y_in, y_next.len());
                 std::ptr::copy_nonoverlapping(uv_next.as_ptr(), self.h_uv_in, uv_next.len());
 

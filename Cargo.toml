@@ -61,6 +61,10 @@ name = "rust_boost"
 path = "src/bin/rust_boost.rs"
 
 [[bin]]
+name = "blood_booster"
+path = "src/bin/blood_booster.rs"
+
+[[bin]]
 name = "budget_media_player"
 path = "src/bin/budget_media_player.rs"
 

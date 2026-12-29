@@ -382,7 +382,8 @@ impl ProjQuadric3D {
         let mut out = [f32::INFINITY; 8];
         _mm256_storeu_ps(out.as_mut_ptr(), res);
         // Handle degenerate near-linear rays (parabolic axis-aligned rays) cleanly on scalar lane
-        let a_arr: [f32; 8] = core::mem::transmute(a);
+        let mut a_arr = [0.0f32; 8];
+        _mm256_storeu_ps(a_arr.as_mut_ptr(), a);
         for i in 0..8 {
             if a_arr[i].abs() <= 1e-7 {
                 if let Some((t, _)) = self.intersect_ray_scalar(ro, [rdx[i], rdy[i], rdz[i]], t_min, t_max) {

@@ -516,8 +516,6 @@ pub fn compute_camera_matrices(st: &StudioState, w: usize, h: usize) -> ([f32; 3
 // 3. Zero-Crate Win32 + WGL + WinMM FFI
 // ===========================================================================
 
-#[cfg(windows)]
-
 // ===========================================================================
 // 5. Multi-Threaded CPU PBR Z-Buffer Fallback Rasterizer
 // ===========================================================================

@@ -566,7 +566,7 @@ fn probe_defender_excluded(cargo_cfg: &Path) -> bool {
     !needle.is_empty() && out.contains(&needle)
 }
 
-fn detect_avx512_v4() -> bool {
+pub fn detect_avx512_v4() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
         std::is_x86_feature_detected!("avx512f")
@@ -770,6 +770,24 @@ pub fn format_audit_report(a: &RustBoostAudit) -> String {
     );
     let _ = writeln!(s, "Defender Excl.   : {}", a.defender_excluded);
     s
+}
+
+pub fn print_cli_err(json: bool, tag: &str, msg: &str) {
+    if json {
+        println!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(msg));
+    } else {
+        eprintln!("{tag}|{msg}");
+    }
+}
+
+pub fn maybe_pause(should_pause: bool) {
+    if should_pause {
+        use std::io::Write as _;
+        print!("\nPress Enter to exit...");
+        let _ = std::io::stdout().flush();
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
+    }
 }
 
 /// Runs a tiny `fn main() {}` compile+link probe with `extra_args` to verify flags on the live PC.

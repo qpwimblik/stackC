@@ -1911,8 +1911,8 @@ pub fn audit_y10_frame_cpu_fallback(y10_bytes: &[u8], w: usize, h: usize) -> Gpu
     for y in blk..(h - blk - 1) {
         for x in blk..(w - blk - 1) {
             let c = read_q(x, y);
-            let gx = (read_q(x + 1, y) - c).abs() as u64;
-            let gy = (read_q(x, y + 1) - c).abs() as u64;
+            let gx = (read_q(x + 1, y) - c).unsigned_abs() as u64;
+            let gy = (read_q(x, y + 1) - c).unsigned_abs() as u64;
             s[9] += 1;
             if c < 60 || c > 944 {
                 s[6] += 1;

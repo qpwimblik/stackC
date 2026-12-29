@@ -602,6 +602,7 @@ pub fn hc_audit_video_file_gpu(
         .video
         .as_ref()
         .ok_or_else(|| format!("No video stream in {}", video_path.display()))?;
+    let video_dur_s = if vp.duration_s > 0.0 { vp.duration_s } else { probe.duration_s };
     let w = (vp.width as usize).max(2) & !1;
     let h = (vp.height as usize).max(2) & !1;
     let y_bytes = w * h * 2;
@@ -616,6 +617,7 @@ pub fn hc_audit_video_file_gpu(
     let mut audited = 0usize;
     let mut raw = vec![0u8; frame_bytes];
 
+    let mut decoded_cnt = 0usize;
     let mut run_one = |buf: &[u8]| -> Result<(), String> {
         let m = if let Some(ref aud) = auditor {
             let mm = aud.audit_y10_frame(&buf[..y_bytes], w, h)?;
@@ -632,7 +634,7 @@ pub fn hc_audit_video_file_gpu(
         Ok(())
     };
 
-    if probe.duration_s < 0.6 {
+    if video_dur_s < 0.6 {
         let mut child = Command::new(&tools.ffmpeg)
             .args(["-v", "error", "-i"])
             .arg(video_path)
@@ -656,12 +658,13 @@ pub fn hc_audit_video_file_gpu(
                     break;
                 }
                 run_one(&raw)?;
+                decoded_cnt += 1;
             }
         }
         let _ = child.wait();
     } else {
         for i in 0..n {
-            let ts = probe.duration_s * ((i + 1) as f64) / ((n + 1) as f64);
+            let ts = video_dur_s * ((i + 1) as f64) / ((n + 1) as f64);
             let ts_s = format!("{:.3}", ts.max(0.0));
             let mut child = Command::new(&tools.ffmpeg)
                 .args(["-v", "error", "-ss", &ts_s, "-i"])
@@ -683,12 +686,29 @@ pub fn hc_audit_video_file_gpu(
             if let Some(mut stdout) = child.stdout.take() {
                 if stdout.read_exact(&mut raw).is_ok() {
                     run_one(&raw)?;
+                    decoded_cnt += 1;
                 }
             }
             let _ = child.wait();
         }
     }
 
+    if decoded_cnt == 0 {
+        let mut child = Command::new(&tools.ffmpeg)
+            .args(["-v", "error", "-i"])
+            .arg(video_path)
+            .args(["-an", "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "p010le", "pipe:1"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("audit ffmpeg fallback spawn failed: {}", e))?;
+        if let Some(mut stdout) = child.stdout.take() {
+            if stdout.read_exact(&mut raw).is_ok() {
+                run_one(&raw)?;
+            }
+        }
+        let _ = child.wait();
+    }
     if audited == 0 {
         return Err(format!("Could not decode any frames for GPU audit: {}", video_path.display()));
     }

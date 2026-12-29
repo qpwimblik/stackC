@@ -910,7 +910,7 @@ impl CudaMiniRuntime {
                 if (self.cu_ctx_set)(self.ctx) != 0 {
                     return Err("cuCtxSetCurrent_failed".to_string());
                 }
-                let rc = f(&mut s, 0);
+                let rc = f(&mut s, 1); // CU_STREAM_NON_BLOCKING
                 if rc != 0 || s == 0 {
                     return Err(format!("cuStreamCreate_rc={}", rc));
                 }

@@ -1188,7 +1188,7 @@ mod win32_uni_opt {
                 uni_load_fn::<CuStreamDestroyFn>(h_cu, b"cuStreamDestroy\0"),
             ) {
                 let mut stream = 0usize;
-                if c_sc(&mut stream, 0) == 0 {
+                if c_sc(&mut stream, 1) == 0 { // CU_STREAM_NON_BLOCKING
                     if let (Some(rf), Some(mf), Some(af), Some(uf), Some(ux)) =
                         (reg_opt, map_opt, arr_opt, unmap_opt, unreg_opt)
                     {

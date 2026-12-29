@@ -774,6 +774,7 @@ fn mux_final_mp4(
     cfg: &VideoConvertConfig,
     fps_num: u32,
     fps_den: u32,
+    trim_audio_to_video: bool,
 ) -> Result<(), String> {
     let ext = video_path
         .extension()
@@ -898,6 +899,9 @@ fn mux_final_mp4(
 
     if cfg.audio_profile != Mp4AudioProfile::Aac48k384YouTube {
         cmd.args(["-strict", "experimental"]);
+    }
+    if trim_audio_to_video {
+        cmd.arg("-shortest");
     }
     cmd.args(["-movflags", "+faststart"]).arg(out_mp4);
 
@@ -1721,6 +1725,7 @@ fn hc_vid_finalize_metadata_and_mux(
     hevc_au_pts: &[u64],
     out_fps_num: u32,
     out_fps_den: u32,
+    trim_audio_to_video: bool,
     on_progress: &mut dyn FnMut(f32, &str),
 ) -> Result<(u64, u32, u32), String> {
     let raw_is_ts = raw_video
@@ -1778,7 +1783,7 @@ fn hc_vid_finalize_metadata_and_mux(
         (mux_ts.as_path(), 0, 0, 0)
     };
     on_progress(0.93, "Muxing video + audio + faststart MP4...");
-    mux_final_mp4(ffmpeg, video_for_mux, master_flac, output_mp4, cfg, out_fps_num, out_fps_den)?;
+    mux_final_mp4(ffmpeg, video_for_mux, master_flac, output_mp4, cfg, out_fps_num, out_fps_den, trim_audio_to_video)?;
     if !is_av1 && cfg.hdr_mode == VideoHdrMode::DolbyVision81Hdr10 {
         inject_mp4_dvcc_box(output_mp4, 9)?;
     } else if hdr_en {
@@ -2077,9 +2082,12 @@ pub fn convert_videos_to_4k60_mp4(
     on_progress(0.84, "Collecting parallel 24-bit / 96 kHz FLAC master...");
     let audio_report = th_audio.join().map_err(|_| "parallel audio mastering thread panicked".to_string())??;
 
+    let video_dur_s = (frames_out as f64) / out_fps_f64.max(1.0);
+    let audio_dur_s = probe_media(&master_flac).ok().map(|p| p.duration_s).unwrap_or(0.0);
+    let trim_audio_to_video = video_dur_s > 0.05 && audio_dur_s > video_dur_s + 0.10;
     let (dovi_rpus, max_cll, max_fall) = hc_vid_finalize_metadata_and_mux(
         &tools.ffmpeg, &encoded_video_path, &dovi_hevc, &master_flac, output_mp4, cfg,
-        is_av1, hdr_en, &l1_stats, &hevc_au_pts, out_fps_num, out_fps_den, on_progress,
+        is_av1, hdr_en, &l1_stats, &hevc_au_pts, out_fps_num, out_fps_den, trim_audio_to_video, on_progress,
     )?;
     on_progress(0.96, "Verifying output with ffprobe + GPU visual audit...");
     let mut verify = verify_converted_output_with_expected_fps(output_mp4, Some(out_fps_f64))?;

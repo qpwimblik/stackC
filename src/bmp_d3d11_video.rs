@@ -1183,21 +1183,25 @@ mod d3d11_win32 {
                 let mut mp = std::mem::zeroed::<D3d11Mapped>();
                 if map(self.ctx, self.tex_y.tex, 0, D3D11_MAP_WRITE_DISCARD, 0, &mut mp) == 0 && !mp.p_data.is_null() {
                     let dst_pitch = mp.row_pitch as usize;
+                    let cw = sw.min(dst_pitch);
                     for row in 0..sh {
                         let s0 = row * sw;
-                        if s0 + sw <= y.len() {
-                            std::ptr::copy_nonoverlapping(y.as_ptr().add(s0), mp.p_data.add(row * dst_pitch), sw);
+                        if s0 + cw <= y.len() {
+                            // SAFETY: Mapped D3D11 Y plane row has `dst_pitch` bytes and `cw <= sw.min(dst_pitch)`.
+                            std::ptr::copy_nonoverlapping(y.as_ptr().add(s0), mp.p_data.add(row * dst_pitch), cw);
                         }
                     }
                     unmap(self.ctx, self.tex_y.tex, 0);
                 }
                 if map(self.ctx, self.tex_uv.tex, 0, D3D11_MAP_WRITE_DISCARD, 0, &mut mp) == 0 && !mp.p_data.is_null() {
                     let dst_pitch = mp.row_pitch as usize;
+                    let cw = sw.min(dst_pitch);
                     let uvh = sh / 2;
                     for row in 0..uvh {
                         let s0 = row * sw;
-                        if s0 + sw <= uv.len() {
-                            std::ptr::copy_nonoverlapping(uv.as_ptr().add(s0), mp.p_data.add(row * dst_pitch), sw);
+                        if s0 + cw <= uv.len() {
+                            // SAFETY: Mapped D3D11 UV plane row has `dst_pitch` bytes and `cw <= sw.min(dst_pitch)`.
+                            std::ptr::copy_nonoverlapping(uv.as_ptr().add(s0), mp.p_data.add(row * dst_pitch), cw);
                         }
                     }
                     unmap(self.ctx, self.tex_uv.tex, 0);

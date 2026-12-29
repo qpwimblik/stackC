@@ -11,9 +11,9 @@ use stackc::rust_boost_core::{
     export_defender_script, export_pgo_script, format_apply_json, format_audit_json,
     format_audit_report, format_bench_json, format_bench_report, format_doctor_json,
     format_egraph_json, format_egraph_report, init_project_cargo_config_ex,
-    inspect_rust_boost_doctor, is_lld_proxy_invocation, json_escape, probe_rust_boost_host,
-    restore_rust_boost_config, run_egraph_superopt, run_lld_proxy, run_rust_boost_bench,
-    run_rust_boost_doctor, RustBoostApplyOpts, RUST_BOOST_VERSION,
+    inspect_rust_boost_doctor, is_lld_proxy_invocation, json_escape, maybe_pause, print_cli_err,
+    probe_rust_boost_host, restore_rust_boost_config, run_egraph_superopt, run_lld_proxy,
+    run_rust_boost_bench, run_rust_boost_doctor, RustBoostApplyOpts, RUST_BOOST_VERSION,
 };
 use stackc::rust_boost_export::export_rust_boost_rt_crate;
 use stackc::rust_boost_opt::{
@@ -132,21 +132,7 @@ fn collect_positionals(args: &[String]) -> Vec<&str> {
 }
 
 fn print_err(json: bool, tag: &str, msg: &str) {
-    if json {
-        println!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(msg));
-    } else {
-        eprintln!("{tag}|{msg}");
-    }
-}
-
-fn maybe_pause(should_pause: bool) {
-    if should_pause {
-        use std::io::Write as _;
-        print!("\nPress Enter to exit...");
-        let _ = std::io::stdout().flush();
-        let mut line = String::new();
-        let _ = std::io::stdin().read_line(&mut line);
-    }
+    print_cli_err(json, tag, msg);
 }
 
 fn main() -> ExitCode {

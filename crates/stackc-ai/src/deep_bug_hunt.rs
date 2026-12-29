@@ -15,8 +15,14 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use stackc::blood_boost_core::is_blood_cpu_compatible;
+use stackc::compiler_facade::altbt_swar::BalTrit64;
 use stackc::compiler_facade::optimizer::optimize_program;
 use stackc::compiler_facade::parser::{parse_library_or_unit_source, parse_source};
+use stackc::compiler_facade::poly_swar::{
+    poly4_cheb_dec16, poly4_cheb_enc16, poly4_snake_dec16, poly4_snake_enc16, poly_tower16_down,
+    poly_tower16_up,
+};
 use stackc::compiler_facade::verifier::verify_program;
 use stackc::deep_io::{
     append_progress_log_entry, collect_sorted_ext_files as collect_sorted_files,
@@ -28,6 +34,7 @@ use stackc::engine_facade::ecstatica_models::{ModelKind, ModelSceneState};
 use stackc::engine_facade::hf_tspline_analytic::TSplineTileGrid;
 use stackc::engine_facade::hf_tspline_gpu::{audit_tspline_gpu_shaders, TSplineGpuPackedTextures};
 use stackc::engine_facade::hyperfocal::{hf_4d_glome_lift_f32, pn_pack_2to1, pn_unpack_2to1};
+use stackc::hyperwin_math_compiler_opt::HostCpuIsaCaps;
 use crate::msop_planner::{audit_html_file, extract_json_val_field};
 use stackc::sae;
 
@@ -588,17 +595,23 @@ fn scan_rust_file(workspace: &Path, abs_path: &Path) -> Vec<RawFinding> {
             });
         }
 
+        let is_lock_poison = code.contains(".lock().unwrap()")
+            || code.contains(".lock().expect(")
+            || code.contains(".read().unwrap()")
+            || code.contains(".write().unwrap()")
+            || code.contains(".read().expect(")
+            || code.contains(".write().expect(");
         let is_expect_panic = code.contains(".expect(") && !code.contains("self.expect(");
-        if (code.contains(".lock().unwrap()") || code.contains(".unwrap()") || is_expect_panic)
+        if (is_lock_poison || code.contains(".unwrap()") || is_expect_panic)
             && !code.contains("partial_cmp(")
             && !trimmed.starts_with("assert")
         {
             if panic_hits_in_file < 3 {
                 panic_hits_in_file += 1;
-                let (sev, fix) = if code.contains(".lock().unwrap()") || code.contains(".lock().expect(") {
+                let (sev, fix) = if is_lock_poison {
                     (
                         "MEDIUM",
-                        "Use `.lock().unwrap_or_else(|e| e.into_inner())` or handle LockResult cleanly",
+                        "Use `.lock()/.read()/.write().unwrap_or_else(|e| e.into_inner())` or handle LockResult cleanly",
                     )
                 } else if is_expect_panic {
                     (
@@ -650,11 +663,46 @@ fn scan_rust_file(workspace: &Path, abs_path: &Path) -> Vec<RawFinding> {
             }
         }
 
-        if (code.contains("std::mem::transmute") || code.contains("from_raw_parts"))
-            && !raw_line.contains("SAFETY")
+        let is_cuda_default_stream = (code.contains("cu_stream_create(")
+            || code.contains("f_stream_create(")
+            || code.contains("cu_st_new(")
+            || code.contains("cuStreamCreate(")
+            || code.contains("c_sc(&mut stream"))
+            && code.contains(", 0)");
+        let is_cuda_global_cap = (code.contains("cu_begin_cap(")
+            || code.contains("cuStreamBeginCapture")
+            || code.contains("f_beg(stream")
+            || code.contains("bc(self.stream, 0)"))
+            && code.contains(", 0)");
+        if is_cuda_default_stream || is_cuda_global_cap {
+            let fix = if is_cuda_global_cap {
+                "Use CU_STREAM_CAPTURE_MODE_THREAD_LOCAL (1) instead of GLOBAL (0) in stream capture"
+            } else {
+                "Use CU_STREAM_NON_BLOCKING (1) instead of DEFAULT (0) when creating CUDA streams"
+            };
+            out.push(RawFinding {
+                category: "cuda_stream_concurrency".into(),
+                severity: "HIGH".into(),
+                file: rel.clone(),
+                line: lineno,
+                sig: trimmed.chars().take(64).collect(),
+                symptom: format!("CUDA stream concurrency hazard: `{}`", trimmed),
+                fix_proposal: fix.into(),
+                verify_oracle: "cargo test -p stackc --lib -- --test-threads=4".into(),
+            });
+        }
+
+        if (code.contains("std::mem::transmute")
+            || code.contains("core::mem::transmute")
+            || code.contains("from_raw_parts")
+            || code.contains("copy_nonoverlapping("))
+            && !raw_line.to_ascii_uppercase().contains("SAFETY")
         {
-            let prev_has_safety = idx > 0 && lines[idx - 1].to_ascii_uppercase().contains("SAFETY");
-            if !prev_has_safety {
+            let start = idx.saturating_sub(5);
+            let near_has_safety = lines[start..=idx]
+                .iter()
+                .any(|l| l.to_ascii_uppercase().contains("SAFETY"));
+            if !near_has_safety {
                 out.push(RawFinding {
                     category: "rust_unsafe_ffi".into(),
                     severity: "MEDIUM".into(),
@@ -671,6 +719,7 @@ fn scan_rust_file(workspace: &Path, abs_path: &Path) -> Vec<RawFinding> {
         if code.contains("let _ = fs::write(")
             || code.contains("let _ = std::fs::write(")
             || code.contains("let _ = fs::rename(")
+            || code.contains("let _ = std::fs::rename(")
         {
             out.push(RawFinding {
                 category: "rust_error_swallow".into(),
@@ -965,6 +1014,64 @@ fn run_runtime_invariant_probes(pool: &ParallelPool) -> Vec<RawFinding> {
         });
     }
 
+    // 5. Poly-SWAR bijection invariant
+    let poly_ok = [0u64, u64::MAX, 0x0123_4567_89AB_CDEF, 0xFEDC_BA98_7654_3210]
+        .iter()
+        .all(|&w| poly4_snake_dec16(poly4_snake_enc16(w)) == w && poly4_cheb_dec16(poly4_cheb_enc16(w)) == w)
+        && [0u16, u16::MAX, 0x5A3C, 0xA5C3]
+            .iter()
+            .all(|&v| poly_tower16_up(poly_tower16_down(v)) == v);
+    if !poly_ok {
+        out.push(RawFinding {
+            category: "runtime_invariant".into(),
+            severity: "CRITICAL".into(),
+            file: "src/poly_swar.rs".into(),
+            line: 1,
+            sig: "poly_swar_bijection".into(),
+            symptom: "Poly-SWAR enc/dec bijection identity failed".into(),
+            fix_proposal: "Verify poly4_snake/poly4_cheb/poly_tower16 inverse bit masks".into(),
+            verify_oracle: "cargo test -p stackc --lib poly_swar".into(),
+        });
+    }
+
+    // 6. BalTrit64 dead-zone algebra invariant
+    let mut vals = [0.0f32; 64];
+    for (i, slot) in vals.iter_mut().enumerate() {
+        *slot = if i < 16 { 1.0 } else if i < 32 { -1.0 } else { 0.0 };
+    }
+    let bt = BalTrit64::from_f32_deadzone(&vals, 0.25);
+    if bt.pos != 0xFFFF || bt.neg != 0xFFFF_0000 || bt.dot_i32(bt) != 32 {
+        out.push(RawFinding {
+            category: "runtime_invariant".into(),
+            severity: "CRITICAL".into(),
+            file: "src/altbt_swar.rs".into(),
+            line: 220,
+            sig: "baltrit64_algebra".into(),
+            symptom: format!("BalTrit64 identity failed: pos=0x{:x} neg=0x{:x} dot={}", bt.pos, bt.neg, bt.dot_i32(bt)),
+            fix_proposal: "Check BalTrit64::from_f32_deadzone and dot_i32 bit masks".into(),
+            verify_oracle: "cargo test -p stackc --lib altbt_swar".into(),
+        });
+    }
+
+    // 7. BloodBooster BLOOD_CPU SIGILL guard invariant
+    let isa_v3 = HostCpuIsaCaps {
+        avx2: true, fma: true, bmi2: true, popcnt: true, ..HostCpuIsaCaps::default()
+    };
+    if is_blood_cpu_compatible("x86-64-v4", &isa_v3, false)
+        || !is_blood_cpu_compatible("x86-64-v3", &isa_v3, false)
+    {
+        out.push(RawFinding {
+            category: "runtime_invariant".into(),
+            severity: "HIGH".into(),
+            file: "src/blood_boost_core.rs".into(),
+            line: 438,
+            sig: "blood_cpu_sigill_guard".into(),
+            symptom: "is_blood_cpu_compatible misclassified x86-64-v3/v4 host safety".into(),
+            fix_proposal: "Check AVX-512/AVX2 feature gating in is_blood_cpu_compatible".into(),
+            verify_oracle: "cargo test -p stackc --lib blood_boost".into(),
+        });
+    }
+
     out
 }
 
@@ -1256,5 +1363,60 @@ pub fn template() -> &'static str {\n\
         let findings = scan_rust_file(&std::env::temp_dir(), &tmp);
         let _ = fs::remove_file(&tmp);
         assert!(findings.is_empty(), "raw template should not trigger findings: {:?}", findings);
+    }
+
+    #[test]
+    fn test_scan_rust_file_new_cuda_rwlock_unsafe_and_rename_detectors() {
+        let tmp = std::env::temp_dir().join(format!("stackc_bug_hunt_new_{}.rs", std::process::id()));
+        let sample = "\
+pub fn bad_cuda(mut s: usize) {\n\
+    let _ = cu_stream_create(&mut s, 0);\n\
+    let _ = cu_begin_cap(s, 0);\n\
+    let _ = cu_stream_create(&mut s, 1);\n\
+    let _ = cu_begin_cap(s, 1);\n\
+}\n\
+pub fn bad_locks(r: std::sync::RwLock<u32>) {\n\
+    let _a = r.read().unwrap();\n\
+    let _b = r.write().expect(\"lock\");\n\
+}\n\
+pub unsafe fn copy_checks(src: *const u8, dst: *mut u8) {\n\
+    std::ptr::copy_nonoverlapping(src, dst, 4);\n\
+    // SAFETY: caller guarantees valid non-overlapping 4 bytes.\n\
+    std::ptr::copy_nonoverlapping(src, dst, 4);\n\
+}\n\
+pub fn bad_rename(a: &std::path::Path, b: &std::path::Path) {\n\
+    let _ = std::fs::rename(a, b);\n\
+}\n";
+        let _ = fs::write(&tmp, sample);
+        let findings = scan_rust_file(&std::env::temp_dir(), &tmp);
+        let _ = fs::remove_file(&tmp);
+
+        let cuda_lines: Vec<usize> = findings
+            .iter()
+            .filter(|f| f.category == "cuda_stream_concurrency")
+            .map(|f| f.line)
+            .collect();
+        assert_eq!(cuda_lines, vec![2, 3], "findings={:?}", findings);
+
+        let lock_med: Vec<usize> = findings
+            .iter()
+            .filter(|f| f.category == "rust_panic_risk" && f.severity == "MEDIUM")
+            .map(|f| f.line)
+            .collect();
+        assert_eq!(lock_med, vec![8, 9], "findings={:?}", findings);
+
+        let unsafe_lines: Vec<usize> = findings
+            .iter()
+            .filter(|f| f.category == "rust_unsafe_ffi")
+            .map(|f| f.line)
+            .collect();
+        assert_eq!(unsafe_lines, vec![12], "findings={:?}", findings);
+
+        let rename_lines: Vec<usize> = findings
+            .iter()
+            .filter(|f| f.category == "rust_error_swallow")
+            .map(|f| f.line)
+            .collect();
+        assert_eq!(rename_lines, vec![17], "findings={:?}", findings);
     }
 }

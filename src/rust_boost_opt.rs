@@ -59,7 +59,7 @@ pub struct RustSourceOptReport {
     pub fastmod_candidates: Vec<FastModCandidate>,
 }
 
-fn strip_comments_and_strings(src: &str) -> Vec<(usize, String)> {
+pub fn strip_c_like_comments_and_strings(src: &str) -> Vec<(usize, String)> {
     let mut out = Vec::new();
     let mut block_depth = 0usize;
     let mut raw_hashes: Option<usize> = None;
@@ -179,7 +179,7 @@ fn has_arith_or_bit_op(s: &str) -> bool {
         || s.contains(">>")
 }
 
-fn normalize_rust_expr_for_egraph(raw: &str) -> String {
+pub fn normalize_expr_for_egraph(raw: &str) -> String {
     let mut s = raw.trim().trim_end_matches(';').trim().to_string();
     // Rewrite simple `ident.sqrt()`, `ident.abs()`, `ident.asinh()` to functional form.
     for method in ["sqrt", "abs", "asinh", "sinh", "cosh"] {
@@ -246,7 +246,7 @@ fn normalize_rust_expr_for_egraph(raw: &str) -> String {
     out
 }
 
-fn find_fastmod_candidates(line_no: usize, line: &str) -> Vec<FastModCandidate> {
+pub fn find_fastmod_candidates(line_no: usize, line: &str) -> Vec<FastModCandidate> {
     let mut out = Vec::new();
     let bytes = line.as_bytes();
     let mut i = 0usize;
@@ -382,7 +382,7 @@ pub fn opt_rust_source_file(path: &Path, cost_mode: &str) -> Result<RustSourceOp
         _ => EgCostModel::Fma,
     };
 
-    let cleaned = strip_comments_and_strings(&src);
+    let cleaned = strip_c_like_comments_and_strings(&src);
     let mut rep = RustSourceOptReport {
         path: path.to_string_lossy().to_string(),
         cost_model: model.eg_model_name().to_string(),
@@ -397,7 +397,7 @@ pub fn opt_rust_source_file(path: &Path, cost_mode: &str) -> Result<RustSourceOp
         let Some(raw_expr) = extract_candidate_expr(line) else {
             continue;
         };
-        let norm = normalize_rust_expr_for_egraph(raw_expr);
+        let norm = normalize_expr_for_egraph(raw_expr);
         let Ok(orig_ast) = eg_parse_expr(&norm) else {
             continue;
         };
@@ -900,7 +900,7 @@ fn run_rustc_silent(args: &[String]) -> Option<u128> {
     Some(t0.elapsed().as_millis().max(1))
 }
 
-fn count_disasm_insns(objdump: &Path, obj_path: &Path, label: &str) -> DisasmStats {
+pub fn count_disasm_insns(objdump: &Path, obj_path: &Path, label: &str) -> DisasmStats {
     let mut st = DisasmStats {
         label: label.to_string(),
         ..Default::default()
@@ -983,9 +983,9 @@ fn count_disasm_insns(objdump: &Path, obj_path: &Path, label: &str) -> DisasmSta
                 | "sdiv"
         ) {
             st.div_insns += 1;
-            if cur_fn.contains("rb_fastmod_kernel") {
+            if cur_fn.contains("fastmod") {
                 st.fastmod_div_insns += 1;
-            } else if cur_fn.contains("rb_stdmod_kernel") {
+            } else if cur_fn.contains("stdmod") {
                 st.stdmod_div_insns += 1;
             }
         }

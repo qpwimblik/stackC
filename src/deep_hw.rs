@@ -1383,6 +1383,46 @@ pub fn enable_per_monitor_dpi_v2() {
     }
 }
 
+/// Bounded recursive directory size and file-count walk (skips symlinks to avoid cycles).
+pub fn dir_size_bytes_bounded(
+    dir: &std::path::Path,
+    depth: usize,
+    max_depth: usize,
+    budget: &mut usize,
+) -> (u64, usize) {
+    if depth > max_depth || *budget == 0 || !dir.is_dir() {
+        return (0, 0);
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return (0, 0);
+    };
+    let mut tot = 0u64;
+    let mut cnt = 0usize;
+    for ent in rd.flatten() {
+        if *budget == 0 {
+            break;
+        }
+        *budget = budget.saturating_sub(1);
+        let Ok(ft) = ent.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_file() {
+            if let Ok(md) = ent.metadata() {
+                tot = tot.saturating_add(md.len());
+                cnt += 1;
+            }
+        } else if ft.is_dir() {
+            let (sub_b, sub_c) = dir_size_bytes_bounded(&ent.path(), depth + 1, max_depth, budget);
+            tot = tot.saturating_add(sub_b);
+            cnt += sub_c;
+        }
+    }
+    (tot, cnt)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

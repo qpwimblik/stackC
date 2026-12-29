@@ -906,7 +906,7 @@ pub(crate) mod cuda_rt {
                 let (Some(bc), Some(ec), Some(gl_d)) = (api.cu_begin_cap, api.cu_end_cap, api.cu_graph_destroy) else {
                     return None;
                 };
-                if bc(self.stream, 0) != 0 { return None; }
+                if bc(self.stream, 1) != 0 { return None; } // CU_STREAM_CAPTURE_MODE_THREAD_LOCAL
                 let ok = self.enqueue_forward_ex(api, self.stream, 1, true, false, false, self.d_state, true);
                 let mut graph = 0usize;
                 if ec(self.stream, &mut graph) != 0 || !ok || graph == 0 {
@@ -972,7 +972,7 @@ pub(crate) mod cuda_rt {
             let push_flag: u32 = if self.rep_pen.lock().ok().map(|g| *g).unwrap_or(0.0) > 0.0 { 1 } else { 0 };
             let cap = with_api(|api| unsafe {
                 let (Some(bc), Some(ec), Some(gl_d)) = (api.cu_begin_cap, api.cu_end_cap, api.cu_graph_destroy) else { return None; };
-                if bc(self.stream, 0) != 0 { return None; }
+                if bc(self.stream, 1) != 0 { return None; } // CU_STREAM_CAPTURE_MODE_THREAD_LOCAL
                 let mut ok = true;
                 for step in 0u32..n_steps {
                     if !self.enqueue_forward_ex(api, self.stream, 1, true, false, false, self.d_state, false) { ok = false; break; }
@@ -1008,6 +1008,7 @@ pub(crate) mod cuda_rt {
         }
 
         pub fn decode_chain_n_v3(&self, first_tok: u32, n_steps: usize, exec_slot: &Mutex<usize>, out: &mut [u32]) -> bool {
+            if n_steps == 0 || n_steps > out.len() || n_steps > 16 { return false; }
             if !self.ensure_chain_n_graph(n_steps as u32, exec_slot) { return false; }
             let exec = exec_slot.lock().ok().map(|g| *g).unwrap_or(0);
             if exec == 0 { return false; }
@@ -1027,6 +1028,7 @@ pub(crate) mod cuda_rt {
                         if dtoh_a(self.pinned_out_h as *mut c_void, ly.p_chain_out, nbytes, self.stream) != 0 { return None; }
                     } else if (api.cu_dtoh)(self.pinned_out_h as *mut c_void, ly.p_chain_out, nbytes) != 0 { return None; }
                     if !sync_stream(api, self.stream) { return None; }
+                    // SAFETY: n_steps <= out.len() and n_steps <= 16 (64B pinned_out_h); stream synchronized above.
                     std::ptr::copy_nonoverlapping(self.pinned_out_h, out.as_mut_ptr(), n_steps);
                 } else {
                     if !sync_stream(api, self.stream) { return None; }
@@ -1134,7 +1136,7 @@ pub(crate) mod cuda_rt {
             if sg[b - 1] != 0 { return sg[b - 1]; }
             let cap = with_api(|api| unsafe {
                 let (Some(bc), Some(ec), Some(gl_d)) = (api.cu_begin_cap, api.cu_end_cap, api.cu_graph_destroy) else { return None; };
-                if bc(self.stream, 0) != 0 { return None; }
+                if bc(self.stream, 1) != 0 { return None; } // CU_STREAM_CAPTURE_MODE_THREAD_LOCAL
                 let ok = self.enqueue_forward(api, self.stream, b, true, false, true, self.d_state);
                 let mut graph = 0usize;
                 if ec(self.stream, &mut graph) != 0 || !ok || graph == 0 {
@@ -1458,7 +1460,7 @@ pub(crate) mod cuda_rt {
             let _ = self.decode_batch_streams_v3(&cur, batch_state_ptr)?;
             let exec = with_api(|api| unsafe {
                 let (Some(bc), Some(ec), Some(gd)) = (api.cu_begin_cap, api.cu_end_cap, api.cu_graph_destroy) else { return None; };
-                if bc(self.stream, 0) != 0 { return None; }
+                if bc(self.stream, 1) != 0 { return None; } // CU_STREAM_CAPTURE_MODE_THREAD_LOCAL
                 let ok = self.enqueue_batch_streams_v3(api, self.stream, bn, batch_state_ptr);
                 let mut g = 0usize;
                 if ec(self.stream, &mut g) != 0 || !ok || g == 0 {

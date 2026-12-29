@@ -1065,7 +1065,7 @@ mod win32_ultra_cuda {
 
         let mut streams = [0usize; 3];
         for s in &mut streams {
-            if cu_stream_create(s, 0) != 0 {
+            if cu_stream_create(s, 1) != 0 { // CU_STREAM_NON_BLOCKING
                 return None;
             }
         }

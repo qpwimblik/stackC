@@ -1677,6 +1677,7 @@ mod win32_live_fg {
             if bgra.len() < need {
                 return;
             }
+            // SAFETY: bgra.len() >= need and self.bits backs an initialized width*height*4 DIBSection.
             std::ptr::copy_nonoverlapping(bgra.as_ptr(), self.bits, need);
             let _ = DwmFlush();
             let _ = (self.f_bitblt)(

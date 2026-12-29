@@ -2,6 +2,10 @@
 
 pub mod altbt_swar;
 pub mod ast;
+pub mod blood_boost_core;
+pub mod blood_boost_ext;
+pub mod blood_boost_ffi;
+pub mod blood_boost_opt;
 pub mod bmp_audio;
 pub mod bmp_d3d11_video;
 pub mod bmp_media;

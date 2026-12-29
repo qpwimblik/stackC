@@ -1622,7 +1622,7 @@ mod cuda_s4k60 {
             let mut stream: usize = 0;
             let mut ev0: usize = 0;
             let mut ev1: usize = 0;
-            let _ = cu_st_new(&mut stream, 0);
+            let _ = cu_st_new(&mut stream, 1); // CU_STREAM_NON_BLOCKING
             let _ = cu_ev_new(&mut ev0, 0);
             let _ = cu_ev_new(&mut ev1, 0);
 

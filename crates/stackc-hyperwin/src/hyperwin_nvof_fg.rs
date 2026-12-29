@@ -1079,7 +1079,7 @@ mod win32_nvof {
 
         let mut stream_ofa = 0usize;
         let mut stream_warp = 0usize;
-        if cu_stream_create(&mut stream_ofa, 0) != 0 || cu_stream_create(&mut stream_warp, 0) != 0 {
+        if cu_stream_create(&mut stream_ofa, 1) != 0 || cu_stream_create(&mut stream_warp, 1) != 0 { // CU_STREAM_NON_BLOCKING
             return None;
         }
         let _ = of_api.nv_of_set_io_cuda_streams?(h_of, stream_ofa, stream_ofa);
@@ -1128,7 +1128,7 @@ mod win32_nvof {
         let k_med = if fn_flow_med9_sh != 0 { fn_flow_med9_sh } else { fn_flow_med9 };
         let k_bilat = if fn_flow_bilat_sh != 0 { fn_flow_bilat_sh } else { fn_flow_smooth };
         if let (Some(f_beg), Some(f_end), Some(_f_lnch)) = (cu_begin_cap, cu_end_cap, cu_graph_launch) {
-            if f_beg(stream_ofa, 0) == 0 {
+            if f_beg(stream_ofa, 1) == 0 { // CU_STREAM_CAPTURE_MODE_THREAD_LOCAL
                 let (mut gw_u, mut gh_u) = (gw, gh);
                 let (mgx, mgy) = (gw.div_ceil(16), gh.div_ceil(16));
                 let (mut fs_u, mut cs_u) = (
@@ -1286,6 +1286,7 @@ mod win32_nvof {
         // SAFETY: All pinned host buffers (`N1080_BGRA`) and Ada OFA GPU buffers are persistent & valid.
         unsafe {
             let _ = (rt.cu_ctx_set)(rt.ctx);
+            // SAFETY: bgra0/bgra1 verified >= N1080_BGRA; h_bgra0/h_bgra1 allocated N1080_BGRA pinned bytes.
             std::ptr::copy_nonoverlapping(bgra0.as_ptr(), rt.h_bgra0, N1080_BGRA);
             std::ptr::copy_nonoverlapping(bgra1.as_ptr(), rt.h_bgra1, N1080_BGRA);
             let _ = (rt.cu_h2d_async)(rt.d_bgra0, rt.h_bgra0 as *const c_void, N1080_BGRA, rt.stream_ofa);
@@ -1387,6 +1388,7 @@ mod win32_nvof {
             let _ = (rt.cu_d2h_async)(rt.h_cost as *mut c_void, rt.d_cost, rt.cost_size_bytes, rt.stream_warp);
             let _ = (rt.cu_sync_stream)(rt.stream_warp);
 
+            // SAFETY: out_bgra verified >= N1080_BGRA; h_bgra_out holds N1080_BGRA synchronized bytes.
             std::ptr::copy_nonoverlapping(rt.h_bgra_out, out_bgra.as_mut_ptr(), N1080_BGRA);
             // SAFETY: `rt.h_flow` and `rt.h_cost` hold initialized synchronized Ada OFA output bytes.
             let flow_sl = std::slice::from_raw_parts(rt.h_flow, rt.flow_size_bytes);
@@ -1444,6 +1446,7 @@ mod win32_nvof {
             }
             let _ = (rt.cu_d2h_async)(rt.h_bgra_out as *mut c_void, rt.d_bgra_out, N1080_BGRA, rt.stream_warp);
             let _ = (rt.cu_sync_stream)(rt.stream_warp);
+            // SAFETY: out_bgra verified >= N1080_BGRA; h_bgra_out holds N1080_BGRA synchronized bytes.
             std::ptr::copy_nonoverlapping(rt.h_bgra_out, out_bgra.as_mut_ptr(), N1080_BGRA);
             Some(ms)
         }
@@ -1596,6 +1599,7 @@ mod win32_nvof {
         let (gx, gy) = (W1080.div_ceil(16) as u32, H1080.div_ceil(16) as u32);
         unsafe {
             let _ = (rt.cu_ctx_set)(rt.ctx);
+            // SAFETY: bgra0/bgra1 verified >= N1080_BGRA; h_bgra0/h_bgra1 allocated N1080_BGRA pinned bytes.
             std::ptr::copy_nonoverlapping(bgra0.as_ptr(), rt.h_bgra0, N1080_BGRA);
             std::ptr::copy_nonoverlapping(bgra1.as_ptr(), rt.h_bgra1, N1080_BGRA);
             let _ = (rt.cu_h2d_async)(rt.d_bgra0, rt.h_bgra0 as *const c_void, N1080_BGRA, rt.stream_ofa);
@@ -1632,6 +1636,7 @@ mod win32_nvof {
             std::mem::swap(&mut rt.d_bgra0, &mut rt.d_bgra1);
             std::mem::swap(&mut rt.of_in0, &mut rt.of_in1);
             std::mem::swap(&mut rt.d_in0, &mut rt.d_in1);
+            // SAFETY: next_bgra verified >= N1080_BGRA; h_bgra1 allocated N1080_BGRA pinned bytes.
             std::ptr::copy_nonoverlapping(next_bgra.as_ptr(), rt.h_bgra1, N1080_BGRA);
             let _ = (rt.cu_h2d_async)(rt.d_bgra1, rt.h_bgra1 as *const c_void, N1080_BGRA, rt.stream_ofa);
             let (mut w_u, mut h_u, mut st_u) = (W1080 as u32, H1080 as u32, rt.in_stride);
@@ -1832,6 +1837,7 @@ mod win32_nvof {
             let _ = (rt.cu_d2h_async)(rt.h_bgra_out as *mut c_void, rt.d_bgra_out, N1080_BGRA, rt.stream_warp);
             let _ = (rt.cu_sync_stream)(rt.stream_warp);
             let ms = ((t0.elapsed().as_secs_f64() * 1000.0) as f32).max(0.005);
+            // SAFETY: out_bgra verified >= N1080_BGRA; h_bgra_out holds N1080_BGRA synchronized bytes.
             std::ptr::copy_nonoverlapping(rt.h_bgra_out, out_bgra.as_mut_ptr(), N1080_BGRA);
             Some(ms)
         }
