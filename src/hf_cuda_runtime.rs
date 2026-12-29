@@ -500,7 +500,9 @@ impl CudaMiniRuntime {
                                 }
                                 let tmp = cp.with_extension(format!("{}.tmp", std::process::id()));
                                 if std::fs::write(&tmp, &cubin).is_ok() {
-                                    let _ = std::fs::rename(&tmp, cp);
+                                    if std::fs::rename(&tmp, cp).is_err() {
+                                        let _ = std::fs::remove_file(&tmp);
+                                    }
                                 }
                             }
                             let mut module = 0usize;

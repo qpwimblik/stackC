@@ -659,6 +659,205 @@ fn total_edge_jump(ord: &[usize], undir_edges: &[(usize, usize)], pos_buf: &mut 
     total
 }
 
+#[allow(clippy::too_many_arguments)]
+fn refine_linear_arrangement_focal(
+    n: usize,
+    undir_edges: &[(usize, usize)],
+    undir_adj: &[Vec<usize>],
+    edge_weights: &HashMap<(usize, usize), usize>,
+    hyp_r: &[f64],
+    ordered_indices: &mut Vec<usize>,
+    pos_in_ord: &mut [usize],
+    best_jump: &mut usize,
+) {
+    let mut undir_wadj: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
+    for &(u, v) in undir_edges {
+        let key = if u < v { (u, v) } else { (v, u) };
+        let raw_w = edge_weights.get(&key).copied().unwrap_or(1) as f64;
+        undir_wadj[u].push((v, raw_w / (1.0 + 0.15 * hyp_r[v])));
+        undir_wadj[v].push((u, raw_w / (1.0 + 0.15 * hyp_r[u])));
+    }
+
+    let mut sift_nodes: Vec<usize> = (0..n).collect();
+    sift_nodes.sort_by(|&a, &b| {
+        hyp_r[b]
+            .partial_cmp(&hyp_r[a])
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(undir_adj[a].len().cmp(&undir_adj[b].len()))
+            .then(a.cmp(&b))
+    });
+
+    let mut cand_pos_seen = vec![0usize; n];
+    let mut mark_id = 0usize;
+    let mut bary_scored: Vec<(f64, usize)> = Vec::with_capacity(n);
+    let mut nb_pos: Vec<usize> = Vec::with_capacity(n);
+    let mut cands: Vec<usize> = Vec::with_capacity(64);
+    let mut base_ord: Vec<usize> = Vec::with_capacity(n);
+    let mut diff = vec![0i64; n + 1];
+    let mut split_delta = vec![0usize; n];
+
+    for _pass in 0..6 {
+        let mut improved = false;
+
+        // (a) Hyperbolic-weighted barycenter reorder pass (zero HashMap lookups in hot loop)
+        for (p, &orig) in ordered_indices.iter().enumerate() {
+            pos_in_ord[orig] = p;
+        }
+        bary_scored.clear();
+        for u in 0..n {
+            if undir_wadj[u].is_empty() {
+                bary_scored.push((pos_in_ord[u] as f64, u));
+            } else {
+                let mut sum_wp = 0.0f64;
+                let mut sum_w = 0.0f64;
+                for &(v, w) in &undir_wadj[u] {
+                    sum_wp += w * (pos_in_ord[v] as f64);
+                    sum_w += w;
+                }
+                bary_scored.push((sum_wp / sum_w.max(1e-9), u));
+            }
+        }
+        bary_scored.sort_by(|a, b| {
+            a.0.partial_cmp(&b.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.1.cmp(&b.1))
+        });
+        let bary_ord: Vec<usize> = bary_scored.iter().map(|&(_, u)| u).collect();
+        let bary_jump = total_edge_jump(&bary_ord, undir_edges, pos_in_ord);
+        if bary_jump < *best_jump {
+            *ordered_indices = bary_ord;
+            *best_jump = bary_jump;
+            improved = true;
+        }
+
+        // (b) Exact O(E + |C|*deg(u)) incremental single-node sifting around neighbor median
+        for &u in &sift_nodes {
+            if undir_adj[u].is_empty() { continue; }
+            for (p, &orig) in ordered_indices.iter().enumerate() {
+                pos_in_ord[orig] = p;
+            }
+            let cur_p = pos_in_ord[u];
+            nb_pos.clear();
+            nb_pos.extend(undir_adj[u].iter().map(|&v| pos_in_ord[v]));
+            nb_pos.sort_unstable();
+            let med = nb_pos[nb_pos.len() / 2];
+
+            mark_id += 1;
+            cands.clear();
+            let mut add_cand = |cp: usize| {
+                let c = cp.min(n - 1);
+                if cand_pos_seen[c] != mark_id {
+                    cand_pos_seen[c] = mark_id;
+                    cands.push(c);
+                }
+            };
+            if n <= 48 {
+                for p in 0..n { add_cand(p); }
+            } else {
+                for &np in &nb_pos {
+                    let adj_p = if np > cur_p { np - 1 } else { np };
+                    add_cand(adj_p);
+                    if adj_p + 1 < n { add_cand(adj_p + 1); }
+                    if adj_p > 0 { add_cand(adj_p - 1); }
+                }
+                let lo = med.saturating_sub(12);
+                let hi = (med + 12).min(n - 1);
+                for p in lo..=hi { add_cand(p); }
+            }
+
+            base_ord.clear();
+            base_ord.extend_from_slice(ordered_indices);
+            base_ord.remove(cur_p);
+            for (p, &orig) in base_ord.iter().enumerate() {
+                pos_in_ord[orig] = p;
+            }
+            let base_len = base_ord.len();
+            diff[..=n].fill(0);
+            let mut base_jump_no_u = 0usize;
+            for &(x, y) in undir_edges {
+                if x == u || y == u { continue; }
+                let px = pos_in_ord[x];
+                let py = pos_in_ord[y];
+                let (lo, hi) = if px < py { (px, py) } else { (py, px) };
+                base_jump_no_u += hi - lo;
+                diff[lo + 1] += 1;
+                diff[hi + 1] -= 1;
+            }
+            let mut acc = 0i64;
+            for p in 0..=base_len {
+                acc += diff[p];
+                split_delta[p] = acc as usize;
+            }
+
+            let mut best_target = cur_p;
+            let mut best_u_jump = *best_jump;
+            for &tp in &cands {
+                let insert_p = tp.min(base_len);
+                if insert_p == cur_p { continue; }
+                let mut u_dist = 0usize;
+                for &v in &undir_adj[u] {
+                    let pv = pos_in_ord[v];
+                    u_dist += if pv >= insert_p { pv + 1 - insert_p } else { insert_p - pv };
+                }
+                let cand_jump = base_jump_no_u + split_delta[insert_p] + u_dist;
+                if cand_jump < best_u_jump {
+                    best_u_jump = cand_jump;
+                    best_target = insert_p;
+                }
+            }
+
+            if best_u_jump < *best_jump {
+                base_ord.insert(best_target, u);
+                ordered_indices.clear();
+                ordered_indices.extend_from_slice(&base_ord);
+                *best_jump = best_u_jump;
+                improved = true;
+            }
+        }
+
+        if !improved {
+            break;
+        }
+    }
+
+    // (c) Deterministic windowed 2-opt pairwise swap refinement (radius 8)
+    for _swap_pass in 0..3 {
+        let mut swapped = false;
+        for (p, &orig) in ordered_indices.iter().enumerate() {
+            pos_in_ord[orig] = p;
+        }
+        for i in 0..n.saturating_sub(1) {
+            let lim = (i + 8).min(n - 1);
+            for j in (i + 1)..=lim {
+                let u = ordered_indices[i];
+                let v = ordered_indices[j];
+                let mut before_uv = 0isize;
+                let mut after_uv = 0isize;
+                for &nb in &undir_adj[u] {
+                    let pn = if nb == v { i } else { pos_in_ord[nb] };
+                    before_uv += pos_in_ord[nb].abs_diff(i) as isize;
+                    after_uv += pn.abs_diff(j) as isize;
+                }
+                for &nb in &undir_adj[v] {
+                    let pn = if nb == u { j } else { pos_in_ord[nb] };
+                    before_uv += pos_in_ord[nb].abs_diff(j) as isize;
+                    after_uv += pn.abs_diff(i) as isize;
+                }
+                if after_uv < before_uv {
+                    ordered_indices.swap(i, j);
+                    pos_in_ord[u] = j;
+                    pos_in_ord[v] = i;
+                    *best_jump = (*best_jump as isize - (before_uv - after_uv)) as usize;
+                    swapped = true;
+                }
+            }
+        }
+        if !swapped {
+            break;
+        }
+    }
+}
+
 pub fn analyze_program_hyperbolic_focal(program: &Program) -> HyperbolicProgramReport {
     let n = program.functions.len();
     if n == 0 {
@@ -800,194 +999,18 @@ pub fn analyze_program_hyperbolic_focal(program: &Program) -> HyperbolicProgramR
     let mut pos_in_ord = vec![0usize; n];
     let mut best_jump = total_edge_jump(&ordered_indices, &undir_edges, &mut pos_in_ord);
 
-    // Focal-weighted Linear Arrangement Refinement (barycenter + greedy sifting around neighbor median)
+    // Focal-weighted Linear Arrangement Refinement (barycenter + greedy sifting + 2-opt)
     if n > 2 && !undir_edges.is_empty() {
-        let mut undir_wadj: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
-        for &(u, v) in &undir_edges {
-            let key = if u < v { (u, v) } else { (v, u) };
-            let raw_w = edge_weights.get(&key).copied().unwrap_or(1) as f64;
-            undir_wadj[u].push((v, raw_w / (1.0 + 0.15 * hyp_r[v])));
-            undir_wadj[v].push((u, raw_w / (1.0 + 0.15 * hyp_r[u])));
-        }
-
-        let mut sift_nodes: Vec<usize> = (0..n).collect();
-        sift_nodes.sort_by(|&a, &b| {
-            hyp_r[b]
-                .partial_cmp(&hyp_r[a])
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(undir_adj[a].len().cmp(&undir_adj[b].len()))
-                .then(a.cmp(&b))
-        });
-
-        let mut cand_pos_seen = vec![0usize; n];
-        let mut mark_id = 0usize;
-        let mut bary_scored: Vec<(f64, usize)> = Vec::with_capacity(n);
-        let mut nb_pos: Vec<usize> = Vec::with_capacity(n);
-        let mut cands: Vec<usize> = Vec::with_capacity(64);
-        let mut base_ord: Vec<usize> = Vec::with_capacity(n);
-        let mut diff = vec![0i64; n + 1];
-        let mut split_delta = vec![0usize; n];
-
-        for _pass in 0..6 {
-            let mut improved = false;
-
-            // (a) Hyperbolic-weighted barycenter reorder pass (zero HashMap lookups in hot loop)
-            for (p, &orig) in ordered_indices.iter().enumerate() {
-                pos_in_ord[orig] = p;
-            }
-            bary_scored.clear();
-            for u in 0..n {
-                if undir_wadj[u].is_empty() {
-                    bary_scored.push((pos_in_ord[u] as f64, u));
-                } else {
-                    let mut sum_wp = 0.0f64;
-                    let mut sum_w = 0.0f64;
-                    for &(v, w) in &undir_wadj[u] {
-                        sum_wp += w * (pos_in_ord[v] as f64);
-                        sum_w += w;
-                    }
-                    bary_scored.push((sum_wp / sum_w.max(1e-9), u));
-                }
-            }
-            bary_scored.sort_by(|a, b| {
-                a.0.partial_cmp(&b.0)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then(a.1.cmp(&b.1))
-            });
-            let bary_ord: Vec<usize> = bary_scored.iter().map(|&(_, u)| u).collect();
-            let bary_jump = total_edge_jump(&bary_ord, &undir_edges, &mut pos_in_ord);
-            if bary_jump < best_jump {
-                ordered_indices = bary_ord;
-                best_jump = bary_jump;
-                improved = true;
-            }
-
-            // (b) Exact O(E + |C|*deg(u)) incremental single-node sifting around neighbor median
-            for &u in &sift_nodes {
-                if undir_adj[u].is_empty() { continue; }
-                for (p, &orig) in ordered_indices.iter().enumerate() {
-                    pos_in_ord[orig] = p;
-                }
-                let cur_p = pos_in_ord[u];
-                nb_pos.clear();
-                nb_pos.extend(undir_adj[u].iter().map(|&v| pos_in_ord[v]));
-                nb_pos.sort_unstable();
-                let med = nb_pos[nb_pos.len() / 2];
-
-                mark_id += 1;
-                cands.clear();
-                let mut add_cand = |cp: usize| {
-                    let c = cp.min(n - 1);
-                    if cand_pos_seen[c] != mark_id {
-                        cand_pos_seen[c] = mark_id;
-                        cands.push(c);
-                    }
-                };
-                if n <= 48 {
-                    for p in 0..n { add_cand(p); }
-                } else {
-                    for &np in &nb_pos {
-                        let adj_p = if np > cur_p { np - 1 } else { np };
-                        add_cand(adj_p);
-                        if adj_p + 1 < n { add_cand(adj_p + 1); }
-                        if adj_p > 0 { add_cand(adj_p - 1); }
-                    }
-                    let lo = med.saturating_sub(12);
-                    let hi = (med + 12).min(n - 1);
-                    for p in lo..=hi { add_cand(p); }
-                }
-
-                base_ord.clear();
-                base_ord.extend_from_slice(&ordered_indices);
-                base_ord.remove(cur_p);
-                for (p, &orig) in base_ord.iter().enumerate() {
-                    pos_in_ord[orig] = p;
-                }
-                let base_len = base_ord.len();
-                diff[..=n].fill(0);
-                let mut base_jump_no_u = 0usize;
-                for &(x, y) in &undir_edges {
-                    if x == u || y == u { continue; }
-                    let px = pos_in_ord[x];
-                    let py = pos_in_ord[y];
-                    let (lo, hi) = if px < py { (px, py) } else { (py, px) };
-                    base_jump_no_u += hi - lo;
-                    diff[lo + 1] += 1;
-                    diff[hi + 1] -= 1;
-                }
-                let mut acc = 0i64;
-                for p in 0..=base_len {
-                    acc += diff[p];
-                    split_delta[p] = acc as usize;
-                }
-
-                let mut best_target = cur_p;
-                let mut best_u_jump = best_jump;
-                for &tp in &cands {
-                    let insert_p = tp.min(base_len);
-                    if insert_p == cur_p { continue; }
-                    let mut u_dist = 0usize;
-                    for &v in &undir_adj[u] {
-                        let pv = pos_in_ord[v];
-                        u_dist += if pv >= insert_p { pv + 1 - insert_p } else { insert_p - pv };
-                    }
-                    let cand_jump = base_jump_no_u + split_delta[insert_p] + u_dist;
-                    if cand_jump < best_u_jump {
-                        best_u_jump = cand_jump;
-                        best_target = insert_p;
-                    }
-                }
-
-                if best_u_jump < best_jump {
-                    base_ord.insert(best_target, u);
-                    ordered_indices.clear();
-                    ordered_indices.extend_from_slice(&base_ord);
-                    best_jump = best_u_jump;
-                    improved = true;
-                }
-            }
-
-            if !improved {
-                break;
-            }
-        }
-
-        // (c) Deterministic windowed 2-opt pairwise swap refinement (radius 8)
-        for _swap_pass in 0..3 {
-            let mut swapped = false;
-            for (p, &orig) in ordered_indices.iter().enumerate() {
-                pos_in_ord[orig] = p;
-            }
-            for i in 0..n.saturating_sub(1) {
-                let lim = (i + 8).min(n - 1);
-                for j in (i + 1)..=lim {
-                    let u = ordered_indices[i];
-                    let v = ordered_indices[j];
-                    let mut before_uv = 0isize;
-                    let mut after_uv = 0isize;
-                    for &nb in &undir_adj[u] {
-                        let pn = if nb == v { i } else { pos_in_ord[nb] };
-                        before_uv += pos_in_ord[nb].abs_diff(i) as isize;
-                        after_uv += pn.abs_diff(j) as isize;
-                    }
-                    for &nb in &undir_adj[v] {
-                        let pn = if nb == u { j } else { pos_in_ord[nb] };
-                        before_uv += pos_in_ord[nb].abs_diff(j) as isize;
-                        after_uv += pn.abs_diff(i) as isize;
-                    }
-                    if after_uv < before_uv {
-                        ordered_indices.swap(i, j);
-                        pos_in_ord[u] = j;
-                        pos_in_ord[v] = i;
-                        best_jump = (best_jump as isize - (before_uv - after_uv)) as usize;
-                        swapped = true;
-                    }
-                }
-            }
-            if !swapped {
-                break;
-            }
-        }
+        refine_linear_arrangement_focal(
+            n,
+            &undir_edges,
+            &undir_adj,
+            &edge_weights,
+            &hyp_r,
+            &mut ordered_indices,
+            &mut pos_in_ord,
+            &mut best_jump,
+        );
     }
 
     if best_jump >= jump_before {

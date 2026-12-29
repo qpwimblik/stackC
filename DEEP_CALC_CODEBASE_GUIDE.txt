@@ -1,7 +1,7 @@
 ============================================================================
-CODEBASE GUIDE — WEEK 1969 | Updated: 2026-12-25 21:29 UTC | Rust: 318 files (331437 LOC)
+CODEBASE GUIDE — WEEK 2011 | Updated: 2026-12-29 17:32 UTC | Rust: 363 files (388883 LOC)
 ============================================================================
-HEADLINE: Week 1969 tour: 318 Rust modules (331437 LOC), arch 100/100, open
+HEADLINE: Week 2011 tour: 363 Rust modules (388883 LOC), arch 100/100, open
           bugs 0, top track evo_arch_boilerplate_dedup (99.43).
 
 [1] ARCHITECTURE MAP (7 CORE LAYERS)
@@ -399,37 +399,74 @@ HEADLINE: Week 1969 tour: 318 Rust modules (331437 LOC), arch 100/100, open
                                                         Android Game Mode,
                                                         16KB ELF
                                                         extractNativeLibs=false).
+  * Standalone Boost & Media Suites: RustBoost v2.0.0
+                                     (src/rust_boost_core.rs,
+                                     rust_boost_opt.rs,
+                                     rust_boost_export.rs,
+                                     src/bin/rust_boost.rs, rust_boost.msi:
+                                     LLD proxy, RAM-guarded parallel build,
+                                     E-Graph/FastMod source audit,
+                                     standalone rust_boost_rt export);
+                                     Budget Media Player v1.0.0
+                                     (src/bmp_audio.rs, bmp_media.rs,
+                                     bmp_d3d11_video.rs, bmp_shaders.rs,
+                                     src/bin/budget_media_player.rs,
+                                     budget_media_player.msi: zero-CUDA
+                                     D3D11 SM5.0 HyperTSR + 1/8-res
+                                     bidirectional optical flow + 4K HDR10 +
+                                     96kHz/24-bit AVX2 audio); HyperUnreal
+                                     v3.0.0 (src/hyper_unreal_compat.rs,
+                                     hyper_unreal_core.rs,
+                                     hyper_unreal_tsr.rs,
+                                     hyper_unreal_dev.rs,
+                                     hyper_unreal_pkg.rs,
+                                     hyper_unreal_gui.rs,
+                                     src/bin/hyper_unreal.rs,
+                                     hyper_unreal.msi: UE5 discovery, UBT
+                                     BuildConfiguration.xml boost,
+                                     TSR/PSO/Zen DDC tuning, C++ & package
+                                     audits, HyperUnrealBoost plugin v3.0).
 
 [2] KEY ENTRY POINTS & CORE FILES
-  - Workspace Inventory: 318 .rs files, 6 selfhost/*.sc files, 11
+  - Workspace Inventory: 363 .rs files, 6 selfhost/*.sc files, 11
     games/*.sc|.sai assets.
   - Consolidated SAE App: src/bin/sae_updater.rs (tray + SAE Library UI +
                           Weekly Update + Codebase Guide).
   - Deep Calc Companion: crates/stackc-bot/src/bin/sc_top_runs_deep_calc.rs
                          (tray icon + live Stats Dashboard + AlphaEvolve +
                          checkpoint).
-  - Largest Hotspots: crates/stackc-lm/src/deep_rwkv7_cuda_graph.rs (4022L),
-                      crates/stackc-lm/src/deep_lm4_256m.rs (2941L),
+  - Largest Hotspots: crates/stackc-lm/src/deep_rwkv7_cuda_v3.rs (3106L),
+                      crates/stackc-lm/src/deep_lm4_256m.rs (2940L),
                       crates/stackc-lm/src/deep_ai_router.rs (2509L),
-                      crates/stackc-lm/src/deep_rwkv7_bt2r_runner.rs
-                      (2507L), crates/stackc-ai/src/deep_brains.rs (2393L)
+                      crates/stackc-hyperwin/src/hyperwin_nvof_fg.rs
+                      (2493L),
+                      crates/stackc-lm/src/deep_rwkv7_bt2r_runner.rs (2430L)
 
 [3] THIS WEEK'S EVOLUTION, AUDITS & SOTA COMPARISON
-  * AlphaEvolve: Week #1969 | Verified Gains=69 | Proposals=145 |
+  * AlphaEvolve: Week #2011 | Verified Gains=69 | Proposals=145 |
                  Top=evo_arch_boilerplate_dedup (99.43) |
                  Source=DEEP_CALC_ALPHA_EVOLVE.txt.
-  * Health & Audits: Arch health=100/100 (open=0, cycles=0, upgraded=25) |
-                     Bug hunt open=0 (C=0 H=0) fixed=17 | 8-Brains
-                     gens=350819 elo=2012.9.
-  * Daily SOTA Note: [2026-12-25;alphaevolve_rans_cdcl_opt;UNIFIED_2MB/s]
-                     Feed AlphaEvolve MAP-Elites telemetry, rANS archive
-                     coding (`src/sae.rs`), and CDCL LBD clauses
-                     (`src/hypersat.rs`) into MSOP proof gates. (OK_ONLINE)
+  * Health & Audits: Arch health=100/100 (open=1, cycles=0, upgraded=33) |
+                     Bug hunt open=0 (C=0 H=0) fixed=35 | 8-Brains
+                     gens=357944 elo=2044.8.
+  * Next Arch Priority: [P2] crates/stackc-hyperwin/src/hyper_rwkv_engine.rs
+                        -> Decompose 374 LOC function
+                        `generate_latent_reply_with_opts` in
+                        crates/stackc-hyperwin/src/hyper_rwkv_engine.rs into
+                        cohesive stage helpers
+  * Daily SOTA Note: [2026-12-27;hyperfocal_conic_geometry;UNIFIED_2MB/s]
+                     Add a minimal HyperFocalConic classifier +
+                     synthetic-data eval harness in AlphaEvolve, then
+                     compare against the arXiv/DB baselines and log
+                     precision/recall (OK_ONLINE)
 
 [4] QUICK COMMANDS
   * sae_updater.exe --open         : Open SAE Library, Weekly Update & Guide
   * sc_top_runs_deep_calc.exe --dashboard : Open Live Deep Calc Stats UI
   * sc_top_runs.exe --batch "C3:satbench_pro;; U:arch(scan);; U:deep(bug_hunt);; Q:all"
+  * rust_boost.exe audit           : Rust toolchain, LLD, RAM & E-Graph audit
+  * budget_media_player.exe --bench : D3D11 4K HyperTSR + 96kHz/24-bit bench
+  * hyper_unreal.exe audit         : UE5 GPU/UBT/TSR/VS/SDK compatibility audit
 
 ----------------------------------------------------------------------------
-META: epoch=1798234160|week=1969|rs_files=318|loc=331437|bytes=31583
+META: epoch=1798565567|week=2011|rs_files=363|loc=388883|bytes=34046

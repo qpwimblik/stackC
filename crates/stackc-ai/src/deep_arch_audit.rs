@@ -14,8 +14,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use stackc::deep_io::{
-    append_progress_log_entry, compute_workspace_fingerprint, now_secs,
-    read_text_lossy, sanitize_slash, write_atomic_str,
+    append_progress_log_entry, compute_workspace_fingerprint, now_secs, read_text_lossy,
+    rust_raw_str_prefix, sanitize_slash, write_atomic_str,
 };
 use stackc::sae;
 
@@ -400,7 +400,11 @@ fn norm_rel_path(workspace: &Path, path: &Path) -> String {
     rel.to_string_lossy().replace('\\', "/")
 }
 
-fn strip_line_braces(s: &str, in_block_comment: &mut bool) -> (i32, i32, String) {
+fn strip_line_braces(
+    s: &str,
+    in_block_comment: &mut bool,
+    in_raw_hashes: &mut Option<usize>,
+) -> (i32, i32, String) {
     let bytes = s.as_bytes();
     let mut i = 0usize;
     let mut opens = 0i32;
@@ -408,6 +412,19 @@ fn strip_line_braces(s: &str, in_block_comment: &mut bool) -> (i32, i32, String)
     let mut code = String::with_capacity(s.len());
 
     while i < bytes.len() {
+        if let Some(h) = *in_raw_hashes {
+            if bytes[i] == b'"'
+                && i + 1 + h <= bytes.len()
+                && bytes[i + 1..i + 1 + h].iter().all(|&c| c == b'#')
+            {
+                *in_raw_hashes = None;
+                code.push('"');
+                i += 1 + h;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
         if *in_block_comment {
             if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
                 *in_block_comment = false;
@@ -425,7 +442,25 @@ fn strip_line_braces(s: &str, in_block_comment: &mut bool) -> (i32, i32, String)
         if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
             break;
         }
+        if let Some((h, next_i)) = rust_raw_str_prefix(bytes, i) {
+            *in_raw_hashes = Some(h);
+            code.push('"');
+            i = next_i;
+            continue;
+        }
         let b = bytes[i];
+        if b == b'\'' {
+            if i + 3 < bytes.len() && bytes[i + 1] == b'\\' && bytes[i + 3] == b'\'' {
+                code.push_str(&s[i..i + 4]);
+                i += 4;
+                continue;
+            }
+            if i + 2 < bytes.len() && bytes[i + 2] == b'\'' {
+                code.push_str(&s[i..i + 3]);
+                i += 3;
+                continue;
+            }
+        }
         if b == b'"' {
             code.push('"');
             i += 1;
@@ -500,6 +535,13 @@ fn is_trivial_fn_name(name: &str) -> bool {
             | "index"
             | "name"
             | "label"
+            | "open"
+            | "start"
+            | "stop"
+            | "resize"
+            | "as_str"
+            | "from_str"
+            | "cycle"
     )
 }
 
@@ -603,6 +645,7 @@ fn inspect_rust_file_arch(workspace: &Path, abs_path: &Path) -> Option<ParsedRus
     let mut hot_allocs = Vec::new();
 
     let mut in_block_comment = false;
+    let mut in_raw_hashes: Option<usize> = None;
     let mut pending_cfg_test = false;
     let mut test_brace_depth = 0i32;
     let mut brace_depth = 0i32;
@@ -614,7 +657,8 @@ fn inspect_rust_file_arch(workspace: &Path, abs_path: &Path) -> Option<ParsedRus
 
     for (idx, raw) in txt.lines().enumerate() {
         let lineno = idx + 1;
-        let (opens, closes, code) = strip_line_braces(raw, &mut in_block_comment);
+        let (opens, closes, code) =
+            strip_line_braces(raw, &mut in_block_comment, &mut in_raw_hashes);
         let trimmed = code.trim();
 
         if test_brace_depth > 0 {
@@ -1289,6 +1333,21 @@ pub fn compute_affected_modules(workspace: &Path, changed_path: &str) -> (Vec<St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strip_line_braces_ignores_multiline_raw_strings() {
+        let mut bc = false;
+        let mut raw = None;
+        let (o1, c1, s1) = strip_line_braces("let tpl = r#\"", &mut bc, &mut raw);
+        assert_eq!((o1, c1, raw), (0, 0, Some(1)));
+        assert!(!s1.contains("fake_dup"));
+        let (o2, c2, s2) = strip_line_braces("pub fn fake_dup() { let x = 1; }", &mut bc, &mut raw);
+        assert_eq!((o2, c2, raw), (0, 0, Some(1)));
+        assert!(!s2.contains("fake_dup"));
+        let (o3, c3, s3) = strip_line_braces("\"#; let ok = { 1 };", &mut bc, &mut raw);
+        assert_eq!((o3, c3, raw), (1, 1, None));
+        assert!(s3.contains("let ok"));
+    }
 
     #[test]
     fn arch_compute_affected_modules_finds_reverse_dependents() {

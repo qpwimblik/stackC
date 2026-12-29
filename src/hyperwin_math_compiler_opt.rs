@@ -290,7 +290,6 @@ unsafe fn fast_exp_avx2_inner(src: &[f32], dst: &mut [f32]) {
         _mm256_storeu_ps(dst.as_mut_ptr().add(i), _mm256_mul_ps(exp_r, scale));
         i += 8;
     }
-    let mut i = 0usize;
     while i < n {
         dst[i] = src[i].clamp(-80.0, 80.0).exp();
         i += 1;

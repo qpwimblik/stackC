@@ -963,6 +963,32 @@ pub fn extract_json_string_field(json: &str, key: &str) -> Option<String> {
     None
 }
 
+/// If `bytes[i..]` starts a Rust raw string literal (`r"..."`, `r#"..."#`, `br#"..."#`),
+/// returns `Some((hash_count, body_start_index))`.
+pub fn rust_raw_str_prefix(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    if bytes[i] != b'r' {
+        return None;
+    }
+    let valid_start = if i == 0 || !is_ident(bytes[i - 1]) {
+        true
+    } else {
+        bytes[i - 1] == b'b' && (i == 1 || !is_ident(bytes[i - 2]))
+    };
+    if !valid_start {
+        return None;
+    }
+    let mut j = i + 1;
+    while j < bytes.len() && bytes[j] == b'#' {
+        j += 1;
+    }
+    if j < bytes.len() && bytes[j] == b'"' {
+        Some((j - (i + 1), j + 1))
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

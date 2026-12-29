@@ -26,7 +26,7 @@ use crate::hyper_rwkv_lm_bridge::{
 use crate::hyper_rwkv_mem16m::{
     build_active_state_seed_text, delete_thread_wkv_state, load_thread_16m_stats,
     load_thread_wkv_state, recall_16m_coherent_before, record_assistant_turn_16m,
-    record_user_turn_16m, save_thread_wkv_state, HYPER_RWKV_16M_MAX_TOKENS,
+    record_user_turn_16m, save_thread_wkv_state, Recall16mResult, HYPER_RWKV_16M_MAX_TOKENS,
     HYPER_RWKV_16M_RAG_BUDGET,
 };
 use crate::hyper_rwkv_memory::{
@@ -38,14 +38,14 @@ use crate::hyper_rwkv_memory::{
 use crate::hyper_rwkv_profile::{
     extract_phrase_concepts, fetch_public_knowledge_card, frontier_is_fresh,
     frontier_record_fetch, load_learn_frontier, load_user_flow_profile, observe_user_flow_turn,
-    record_web_topic_wormhole, save_learn_frontier, DEFAULT_FRONTIER_TTL_SECS,
+    record_web_topic_wormhole, save_learn_frontier, UserInfoFlowProfile, DEFAULT_FRONTIER_TTL_SECS,
 };
 use crate::hyper_rwkv_setup::init_isolated_rwkv_vault;
 use crate::hyper_rwkv_synth::{
     apply_sampler_fluency_adjustment, apply_user_flow_to_plan, build_intent_user_turn,
     classify_response_plan, dedup_semantic_loops, fuse_thought_with_profile_possm,
     inject_profile_cue_into_turn, natural_profile_instruction, needs_continuation,
-    score_candidate_v2, topic_glome_similarity, update_rich_rolling_summary,
+    score_candidate_v2, topic_glome_similarity, update_rich_rolling_summary, ResponsePlan,
     SYNTH_SKIP_KEY_QUERY,
 };
 
@@ -553,6 +553,435 @@ pub fn generate_latent_reply(
     generate_latent_reply_with_opts(root, session, user_msg, mode, false, on_status)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn gather_rag_and_web_context(
+    root: &Path,
+    session: &ChatSession,
+    clean_msg: &str,
+    plan: &ResponsePlan,
+    user_profile: &UserInfoFlowProfile,
+    pre_chunk_count: usize,
+    continuous_learning_on: bool,
+    on_status: &mut dyn FnMut(&str),
+) -> (Recall16mResult, String, usize, [f32; AISAT_STATE_DIM]) {
+    on_status("Retrieving 16M-token coherent memory (BalTrit64 + BM25 + MMR + SAT gate)...");
+    let r16 = recall_16m_coherent_before(
+        root,
+        &session.id,
+        clean_msg,
+        plan.rag_top_k,
+        plan.rag_budget.max(HYPER_RWKV_16M_RAG_BUDGET),
+        Some(pre_chunk_count),
+    );
+    let fallback_rag =
+        if r16.hits.is_empty() && (!session.docs.is_empty() || r16.scanned_chunks == 0) {
+            Some(retrieve_fixed_rag(
+                root,
+                &session.id,
+                clean_msg,
+                plan.rag_top_k.min(8),
+                HYPER_RWKV_RAG_TOKEN_BUDGET,
+            ))
+        } else {
+            None
+        };
+    let (mut rag_block, mut rag_hits_count, rag_consensus) = if !r16.hits.is_empty() {
+        (r16.prompt_block.clone(), r16.hits.len(), r16.consensus_glome64)
+    } else if let Some(ref fr) = fallback_rag {
+        (fr.prompt_block.clone(), fr.hits.len(), fr.consensus_glome64)
+    } else {
+        (String::new(), 0, [0.0; AISAT_STATE_DIM])
+    };
+    // Stage 3: Live global web enrichment (chat_hash == 0) only on non-casual, non-document chats
+    // with zero cross-thread chat/document leakage.
+    let mut web_hits_count = 0usize;
+    if session.docs.is_empty() && plan.intent != crate::hyper_rwkv_synth::ResponseIntent::QuickChat {
+        let wr = retrieve_web_enrichment(
+            root,
+            clean_msg,
+            Some(&user_profile.profile_glome64),
+            3,
+            512,
+        );
+        if !wr.hits.is_empty() {
+            web_hits_count = wr.hits.len();
+            rag_hits_count = rag_hits_count.saturating_add(web_hits_count);
+            if rag_block.trim().is_empty() {
+                rag_block = wr.prompt_block;
+            } else {
+                rag_block.push_str("\nBackground Knowledge:\n");
+                rag_block.push_str(&wr.prompt_block);
+            }
+        }
+    }
+    // Optional fast knowledge-gap lookup when Continuous Learning is ON and local recall missed.
+    if continuous_learning_on
+        && session.docs.is_empty()
+        && plan.intent != crate::hyper_rwkv_synth::ResponseIntent::QuickChat
+        && rag_hits_count == 0
+        && web_hits_count == 0
+    {
+        if let Some(gap_topic) = extract_phrase_concepts(clean_msg, 1).into_iter().next() {
+            let mut frontier = load_learn_frontier(root);
+            let now_ts = now_secs();
+            let blocked = user_profile
+                .blocked_topics
+                .iter()
+                .any(|b| !b.is_empty() && gap_topic.to_ascii_lowercase().contains(b.as_str()));
+            if !blocked
+                && !frontier_is_fresh(&frontier, &gap_topic, now_ts, DEFAULT_FRONTIER_TTL_SECS)
+            {
+                let no_cancel = std::sync::atomic::AtomicBool::new(false);
+                if let Ok(Some(card)) =
+                    fetch_public_knowledge_card(&gap_topic, false, 3, &no_cancel)
+                {
+                    let _ = consolidate_web_knowledge_with_cap(
+                        root,
+                        &card.title,
+                        &card.extract,
+                        HYPER_RWKV_EXT_MEM_CAP_BYTES,
+                    );
+                    frontier_record_fetch(&mut frontier, &gap_topic, "", &card.source, 0.80, now_ts);
+                    let _ = save_learn_frontier(root, &frontier);
+                    if let Some(top_dom) = user_profile.interests.first() {
+                        record_web_topic_wormhole(root, &top_dom.phrase, &card.title, 0.68);
+                    }
+                    rag_hits_count = 1;
+                    rag_block = format!(
+                        "web:{}: {}",
+                        card.title,
+                        clip_to_chars(&card.extract, 650)
+                    );
+                }
+            }
+        }
+    }
+    (r16, rag_block, rag_hits_count, rag_consensus)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn persist_wkv_and_16m_turn(
+    root: &Path,
+    session_id: &str,
+    base_wkv: Option<&(Vec<u8>, u64)>,
+    r16_total_tokens: u64,
+    wkv_was_live: bool,
+    clean_msg: &str,
+    prompt_msg: &str,
+    final_reply: &str,
+    reply_coh: f32,
+    bad_echo: bool,
+    best_sc: f32,
+    is_quick_chat: bool,
+    superseded_now: usize,
+) -> (bool, u64) {
+    let coherent_reply = reply_coh >= 0.45 && !bad_echo;
+    // Strict WKV poisoning gate: never bake an echo, fragment, tag leak, colon-stub, or low-score reply into .wkvstate.
+    let wkv_coherent = reply_coh >= 0.65
+        && !bad_echo
+        && best_sc >= 0.30
+        && !final_reply.contains("<think")
+        && !final_reply.contains("</think")
+        && (final_reply.split_whitespace().count() >= 3 || is_quick_chat);
+
+    let mut wkv_saved = wkv_was_live;
+    let mut delta_toks_u64 = ((clean_msg.len() + final_reply.len() + 6) / 4) as u64;
+    if wkv_coherent || superseded_now > 0 {
+        let clean_turn = format!(
+            "User: {}\n\nAssistant: {}\n\n",
+            clip_to_chars(prompt_msg, 1400),
+            clip_to_chars(final_reply, 2400)
+        );
+        let (seed_base, advance_text) = if superseded_now > 0 {
+            let seed = build_active_state_seed_text(root, session_id, 1800);
+            let clean_seed = if seed.trim().is_empty() {
+                format!(
+                    "User: {}\n\nAssistant: Noted.\n\n",
+                    clip_to_chars(clean_msg, 1200)
+                )
+            } else {
+                seed
+            };
+            (None, clean_seed)
+        } else {
+            (base_wkv.map(|(b, _)| b.as_slice()), clean_turn)
+        };
+        if let Some((new_st, dt)) =
+            rwkv7_native_advance_state_bytes(root, seed_base, &advance_text)
+        {
+            delta_toks_u64 = dt as u64;
+            let new_total = if superseded_now > 0 {
+                r16_total_tokens.max(delta_toks_u64)
+            } else {
+                base_wkv
+                    .map(|(_, t)| *t)
+                    .unwrap_or(0)
+                    .saturating_add(delta_toks_u64)
+            }
+            .min(HYPER_RWKV_16M_MAX_TOKENS);
+            if save_thread_wkv_state(root, session_id, &new_st, new_total).is_ok() {
+                wkv_saved = true;
+            }
+        }
+    }
+    let est_added = ((clean_msg.len() + final_reply.len() + 6) / 4) as u64;
+    let extra_delta = if superseded_now > 0 {
+        0
+    } else {
+        delta_toks_u64.saturating_sub(est_added)
+    };
+    let total_ctx16m_tokens = record_assistant_turn_16m(
+        root,
+        session_id,
+        final_reply,
+        coherent_reply && superseded_now == 0,
+        extra_delta,
+    )
+    .unwrap_or(r16_total_tokens);
+    (wkv_saved, total_ctx16m_tokens)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_turn_prompt_and_wkv(
+    root: &Path,
+    session: &ChatSession,
+    clean_msg: &str,
+    prompt_msg: &str,
+    plan: &ResponsePlan,
+    rag_block: &str,
+    macro_sum: &str,
+    doc_names: &str,
+    profile_cue: &str,
+    superseded_now: usize,
+) -> (Option<(Vec<u8>, u64)>, bool, String, usize) {
+    let last_user_text = session
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.role == "user")
+        .map(|m| m.text.as_str());
+    let last_asst_text = session
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.role == "assistant")
+        .map(|m| m.text.as_str());
+    let topic_shifted = if let Some(lu) = last_user_text {
+        clean_msg.split_whitespace().count() >= 4
+            && lu.split_whitespace().count() >= 4
+            && topic_glome_similarity(clean_msg, lu) < 0.22
+    } else {
+        false
+    };
+    let prev_low_coh = last_asst_text.is_some_and(|la| coherence_score(la) < 0.52);
+    let base_wkv = if !session.messages.is_empty()
+        && superseded_now == 0
+        && !topic_shifted
+        && !prev_low_coh
+    {
+        load_thread_wkv_state(root, &session.id)
+    } else {
+        None
+    };
+    let wkv_was_live = base_wkv.is_some();
+    let (prompt, prompt_tokens) = if wkv_was_live {
+        let p = inject_profile_cue_into_turn(
+            &build_intent_user_turn(plan, prompt_msg, rag_block, macro_sum, doc_names),
+            profile_cue,
+        );
+        let pt = estimate_tokens(root, &p);
+        (p, pt)
+    } else if superseded_now > 0 {
+        let seed = build_active_state_seed_text(root, &session.id, 1800);
+        let turn = inject_profile_cue_into_turn(
+            &build_intent_user_turn(plan, prompt_msg, rag_block, macro_sum, doc_names),
+            profile_cue,
+        );
+        let p = format!("{}{}", seed, turn);
+        let pt = estimate_tokens(root, &p);
+        (p, pt)
+    } else if matches!(
+        plan.intent,
+        crate::hyper_rwkv_synth::ResponseIntent::SummarizeSynthesize
+            | crate::hyper_rwkv_synth::ResponseIntent::ExplainAnalyze
+    ) {
+        let turn = inject_profile_cue_into_turn(
+            &build_intent_user_turn(plan, prompt_msg, rag_block, macro_sum, doc_names),
+            profile_cue,
+        );
+        let (hist_prompt, _) = build_fixed_context_prompt(root, session, prompt_msg, "");
+        let hist_prefix = hist_prompt
+            .rsplit_once("User:")
+            .map(|(pre, _)| pre)
+            .unwrap_or("");
+        let p = format!("{}{}", hist_prefix, turn);
+        let pt = estimate_tokens(root, &p);
+        if pt <= HYPER_RWKV_FIXED_CTX_TOKENS + 256 {
+            (p, pt)
+        } else {
+            let pt_only = estimate_tokens(root, &turn);
+            (turn, pt_only)
+        }
+    } else {
+        build_fixed_context_prompt(root, session, prompt_msg, rag_block)
+    };
+    (base_wkv, wkv_was_live, prompt, prompt_tokens)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_and_save_chat_turn(
+    root: &Path,
+    session: &mut ChatSession,
+    clean_msg: &str,
+    final_reply: &str,
+    meta_line: &str,
+    rag_hits_count: usize,
+    decode_tps: f64,
+    pos_fb: bool,
+    best_sc: f32,
+) -> Result<(), String> {
+    let now = now_secs();
+    if session.messages.is_empty() && (session.title == "New Chat" || session.title.is_empty()) {
+        session.title = build_auto_title(clean_msg);
+    }
+    session.messages.push(ChatMessage {
+        role: "user".into(),
+        text: clean_msg.to_string(),
+        ts: now,
+        latent_meta: String::new(),
+        rag_hits: 0,
+    });
+    let reply_toks = ((final_reply.len() + 3) / 4).max(1) as u64;
+    let dec_secs = if decode_tps > 1e-3 {
+        (reply_toks as f64) / decode_tps
+    } else {
+        0.0
+    };
+    if dec_secs > 1e-5 {
+        record_rwkv_tps(root, reply_toks, dec_secs);
+    }
+    session.messages.push(ChatMessage {
+        role: "assistant".into(),
+        text: final_reply.to_string(),
+        ts: now,
+        latent_meta: meta_line.to_string(),
+        rag_hits: rag_hits_count as u32,
+    });
+    session.rolling_summary =
+        update_rich_rolling_summary(&session.rolling_summary, clean_msg, final_reply);
+    let _ = observe_user_flow_turn(root, clean_msg, final_reply, pos_fb, best_sc.max(0.0));
+    session.updated_ts = now;
+    save_chat(root, session)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_unpondered_fallback(
+    root: &Path,
+    plan: &ResponsePlan,
+    prompt_msg: &str,
+    rag_block: &str,
+    macro_sum: &str,
+    doc_names: &str,
+    clean_msg: &str,
+    max_toks: usize,
+    lora_on: bool,
+) -> Option<(String, f32)> {
+    let fb_prompt = build_intent_user_turn(plan, prompt_msg, rag_block, macro_sum, doc_names);
+    let fb_out = rwkv7_native_latent_chat_generate_with_state(
+        root,
+        &fb_prompt,
+        0,
+        |_, _| Vec::new(),
+        &[],
+        max_toks,
+        0.65,
+        lora_on,
+        None,
+    )?;
+    let fb_clean = fb_out.candidates.first()?.trim();
+    let fb_coh = coherence_score(fb_clean);
+    let fb_echo = is_echo_or_fragment(clean_msg, fb_clean);
+    if !fb_clean.is_empty() && !fb_echo && fb_coh >= 0.45 {
+        Some((fb_clean.to_string(), fb_coh))
+    } else {
+        None
+    }
+}
+
+fn format_turn_meta_line(
+    intent_label: &str,
+    ponder_steps: usize,
+    candidates: usize,
+    aspect_coverage: f32,
+    sentence_novelty: f32,
+    win_mlp: f32,
+    win_dry: u32,
+    last_cos: f32,
+    rag_hits_count: usize,
+    prompt_tokens: usize,
+    total_ctx16m_tokens: u64,
+    wkv_saved: bool,
+    decode_tps: f64,
+    best_sc: f32,
+    assist_stage: &str,
+) -> String {
+    format!(
+        "int={} | ponder={} | br={} | cov={:.0}% | nov={:.0}% | lp={:.2} | dry={} | cos={:.3} | rag={} | ctx={} | ctx16m={}/16.7M | wkv={} | {:.1} tok/s | sc={:.2} | bot={}",
+        intent_label,
+        ponder_steps,
+        candidates,
+        aspect_coverage * 100.0,
+        sentence_novelty * 100.0,
+        win_mlp,
+        win_dry,
+        last_cos,
+        rag_hits_count,
+        prompt_tokens,
+        total_ctx16m_tokens,
+        if wkv_saved { "LIVE" } else { "NEW" },
+        decode_tps,
+        best_sc.max(0.0),
+        assist_stage
+    )
+}
+
+fn maybe_run_wkv_continuation(
+    root: &Path,
+    base_wkv: Option<&[u8]>,
+    prompt: &str,
+    final_reply: &str,
+    cue: &str,
+    lora_on: bool,
+) -> Option<(String, f32)> {
+    let pref = format!("{} {}", prompt, final_reply);
+    let (cont_raw, _cst, _ctps) =
+        rwkv7_native_continue_chat_from_state(root, base_wkv, &pref, cue, 256, 0.62, lora_on)?;
+    let cont_trim = cont_raw.trim();
+    if cont_trim.len() < 20 {
+        return None;
+    }
+    let merged = if cue == " " {
+        format!("{} {}", final_reply.trim_end(), cont_trim)
+    } else {
+        format!(
+            "{}{}{}",
+            final_reply.trim_end(),
+            cue,
+            if cue.ends_with(':') {
+                format!(" {}", cont_trim)
+            } else {
+                cont_trim.to_string()
+            }
+        )
+    };
+    let m_coh = coherence_score(&merged);
+    if m_coh >= 0.45 {
+        Some((merged, m_coh))
+    } else {
+        None
+    }
+}
+
 /// Generates a grounded latent-space reply with explicit opt-in `continuous_learning_on` gating.
 pub fn generate_latent_reply_with_opts(
     root: &Path,
@@ -601,87 +1030,16 @@ pub fn generate_latent_reply_with_opts(
     } else {
         String::new()
     };
-    on_status("Retrieving 16M-token coherent memory (BalTrit64 + BM25 + MMR + SAT gate)...");
-    let r16 = recall_16m_coherent_before(
+    let (r16, rag_block, rag_hits_count, rag_consensus) = gather_rag_and_web_context(
         root,
-        &session.id,
+        session,
         clean_msg,
-        plan.rag_top_k,
-        plan.rag_budget.max(HYPER_RWKV_16M_RAG_BUDGET),
-        Some(pre_chunk_count),
+        &plan,
+        &user_profile,
+        pre_chunk_count,
+        continuous_learning_on,
+        on_status,
     );
-    let fallback_rag = if r16.hits.is_empty() && (!session.docs.is_empty() || r16.scanned_chunks == 0) {
-        Some(retrieve_fixed_rag(root, &session.id, clean_msg, plan.rag_top_k.min(8), HYPER_RWKV_RAG_TOKEN_BUDGET))
-    } else {
-        None
-    };
-    let (mut rag_block, mut rag_hits_count, rag_consensus) = if !r16.hits.is_empty() {
-        (r16.prompt_block.clone(), r16.hits.len(), r16.consensus_glome64)
-    } else if let Some(ref fr) = fallback_rag {
-        (fr.prompt_block.clone(), fr.hits.len(), fr.consensus_glome64)
-    } else {
-        (String::new(), 0, [0.0; AISAT_STATE_DIM])
-    };
-    // Stage 3: Live global web enrichment (chat_hash == 0) only on non-casual, non-document chats
-    // with zero cross-thread chat/document leakage.
-    let mut web_hits_count = 0usize;
-    if session.docs.is_empty() && plan.intent != crate::hyper_rwkv_synth::ResponseIntent::QuickChat {
-        let wr = retrieve_web_enrichment(
-            root,
-            clean_msg,
-            Some(&user_profile.profile_glome64),
-            3,
-            512,
-        );
-        if !wr.hits.is_empty() {
-            web_hits_count = wr.hits.len();
-            rag_hits_count = rag_hits_count.saturating_add(web_hits_count);
-            if rag_block.trim().is_empty() {
-                rag_block = wr.prompt_block;
-            } else {
-                rag_block.push_str("\nBackground Knowledge:\n");
-                rag_block.push_str(&wr.prompt_block);
-            }
-        }
-    }
-    // Optional fast knowledge-gap lookup when Continuous Learning is ON and local recall missed.
-    if continuous_learning_on
-        && session.docs.is_empty()
-        && plan.intent != crate::hyper_rwkv_synth::ResponseIntent::QuickChat
-        && rag_hits_count == 0
-        && web_hits_count == 0
-    {
-        if let Some(gap_topic) = extract_phrase_concepts(clean_msg, 1).into_iter().next() {
-            let mut frontier = load_learn_frontier(root);
-            let now_ts = now_secs();
-            let blocked = user_profile
-                .blocked_topics
-                .iter()
-                .any(|b| !b.is_empty() && gap_topic.to_ascii_lowercase().contains(b.as_str()));
-            if !blocked && !frontier_is_fresh(&frontier, &gap_topic, now_ts, DEFAULT_FRONTIER_TTL_SECS) {
-                let no_cancel = std::sync::atomic::AtomicBool::new(false);
-                if let Ok(Some(card)) = fetch_public_knowledge_card(&gap_topic, false, 3, &no_cancel) {
-                    let _ = consolidate_web_knowledge_with_cap(
-                        root,
-                        &card.title,
-                        &card.extract,
-                        HYPER_RWKV_EXT_MEM_CAP_BYTES,
-                    );
-                    frontier_record_fetch(&mut frontier, &gap_topic, "", &card.source, 0.80, now_ts);
-                    let _ = save_learn_frontier(root, &frontier);
-                    if let Some(top_dom) = user_profile.interests.first() {
-                        record_web_topic_wormhole(root, &top_dom.phrase, &card.title, 0.68);
-                    }
-                    rag_hits_count = 1;
-                    rag_block = format!(
-                        "web:{}: {}",
-                        card.title,
-                        clip_to_chars(&card.extract, 650)
-                    );
-                }
-            }
-        }
-    }
     let macro_sum = r16.macro_summary.clone();
     let doc_names = session
         .docs
@@ -692,60 +1050,19 @@ pub fn generate_latent_reply_with_opts(
 
     // Reuse persistent per-thread WKV state only when prior turns exist, no facts were
     // superseded, the previous assistant reply was coherent, and no sharp topic jump occurred.
-    let last_user_text = session.messages.iter().rev().find(|m| m.role == "user").map(|m| m.text.as_str());
-    let last_asst_text = session.messages.iter().rev().find(|m| m.role == "assistant").map(|m| m.text.as_str());
-    let topic_shifted = if let Some(lu) = last_user_text {
-        clean_msg.split_whitespace().count() >= 4
-            && lu.split_whitespace().count() >= 4
-            && topic_glome_similarity(clean_msg, lu) < 0.22
-    } else {
-        false
-    };
-    let prev_low_coh = last_asst_text.is_some_and(|la| coherence_score(la) < 0.52);
-    let base_wkv = if !session.messages.is_empty() && superseded_now == 0 && !topic_shifted && !prev_low_coh {
-        load_thread_wkv_state(root, &session.id)
-    } else {
-        None
-    };
-    let wkv_was_live = base_wkv.is_some();
     let prompt_msg = normalize_prompt_for_rwkv(clean_msg);
-    let (prompt, prompt_tokens) = if wkv_was_live {
-        let p = inject_profile_cue_into_turn(
-            &build_intent_user_turn(&plan, &prompt_msg, &rag_block, &macro_sum, &doc_names),
-            &profile_cue,
-        );
-        let pt = estimate_tokens(root, &p);
-        (p, pt)
-    } else if superseded_now > 0 {
-        let seed = build_active_state_seed_text(root, &session.id, 1800);
-        let turn = inject_profile_cue_into_turn(
-            &build_intent_user_turn(&plan, &prompt_msg, &rag_block, &macro_sum, &doc_names),
-            &profile_cue,
-        );
-        let p = format!("{}{}", seed, turn);
-        let pt = estimate_tokens(root, &p);
-        (p, pt)
-    } else if matches!(plan.intent, crate::hyper_rwkv_synth::ResponseIntent::SummarizeSynthesize | crate::hyper_rwkv_synth::ResponseIntent::ExplainAnalyze) {
-        let turn = inject_profile_cue_into_turn(
-            &build_intent_user_turn(&plan, &prompt_msg, &rag_block, &macro_sum, &doc_names),
-            &profile_cue,
-        );
-        let (hist_prompt, _) = build_fixed_context_prompt(root, session, &prompt_msg, "");
-        let hist_prefix = hist_prompt
-            .rsplit_once("User:")
-            .map(|(pre, _)| pre)
-            .unwrap_or("");
-        let p = format!("{}{}", hist_prefix, turn);
-        let pt = estimate_tokens(root, &p);
-        if pt <= HYPER_RWKV_FIXED_CTX_TOKENS + 256 {
-            (p, pt)
-        } else {
-            let pt_only = estimate_tokens(root, &turn);
-            (turn, pt_only)
-        }
-    } else {
-        build_fixed_context_prompt(root, session, &prompt_msg, &rag_block)
-    };
+    let (base_wkv, wkv_was_live, prompt, prompt_tokens) = build_turn_prompt_and_wkv(
+        root,
+        session,
+        clean_msg,
+        &prompt_msg,
+        &plan,
+        &rag_block,
+        &macro_sum,
+        &doc_names,
+        &profile_cue,
+        superseded_now,
+    );
 
     on_status("Thinking in 64-D S^3 latent blackboard (SFB-J POSSM + Wormholes)...");
     let mut lm4 = load_or_seed_lm4(root);
@@ -866,32 +1183,16 @@ pub fn generate_latent_reply_with_opts(
 
     // One clean unpondered fallback if all branches echoed, fragmented, or emitted a hyphen chain.
     if (bad_echo || reply_coh < 0.35) && mode != LatentThinkMode::Off && session.docs.is_empty() {
-        let fb_prompt = build_intent_user_turn(&plan, &prompt_msg, &rag_block, &macro_sum, &doc_names);
-        if let Some(fb_out) = rwkv7_native_latent_chat_generate_with_state(
-            root,
-            &fb_prompt,
-            0,
-            |_, _| Vec::new(),
-            &[],
-            max_toks,
-            0.65,
-            lora_on,
-            None,
+        if let Some((fb_txt, fb_coh)) = try_unpondered_fallback(
+            root, &plan, &prompt_msg, &rag_block, &macro_sum, &doc_names, clean_msg, max_toks, lora_on,
         ) {
-            if let Some(fb_txt) = fb_out.candidates.first() {
-                let fb_clean = fb_txt.trim();
-                let fb_coh = coherence_score(fb_clean);
-                let fb_echo = is_echo_or_fragment(clean_msg, fb_clean);
-                if !fb_clean.is_empty() && !fb_echo && fb_coh >= 0.45 {
-                    final_reply = fb_clean.to_string();
-                    reply_coh = fb_coh;
-                    bad_echo = false;
-                    best_eval = score_candidate_v2(
-                        root, &bridge, &[], &thought, &plan, &final_reply, &rag_block, clean_msg, fb_coh, false,
-                    );
-                    best_sc = best_eval.score;
-                }
-            }
+            final_reply = fb_txt;
+            reply_coh = fb_coh;
+            bad_echo = false;
+            best_eval = score_candidate_v2(
+                root, &bridge, &[], &thought, &plan, &final_reply, &rag_block, clean_msg, fb_coh, false,
+            );
+            best_sc = best_eval.score;
         }
     }
 
@@ -900,34 +1201,23 @@ pub fn generate_latent_reply_with_opts(
     if !bad_echo && reply_coh >= 0.45 && mode != LatentThinkMode::Off && best_dry_pre_cont < 8 {
         if let Some(cue) = needs_continuation(&plan, clean_msg, &final_reply, &best_eval) {
             on_status("Continuing summary from live WKV state to cover remaining points...");
-            let pref = format!("{} {}", prompt, final_reply);
-            if let Some((cont_raw, _cst, _ctps)) = rwkv7_native_continue_chat_from_state(
+            if let Some((merged, m_coh)) = maybe_run_wkv_continuation(
                 root,
                 base_wkv.as_ref().map(|(b, _)| b.as_slice()),
-                &pref,
+                &prompt,
+                &final_reply,
                 &cue,
-                256,
-                0.62,
                 lora_on,
             ) {
-                let cont_trim = cont_raw.trim();
-                if cont_trim.len() >= 20 {
-                    let merged = if cue == " " {
-                        format!("{} {}", final_reply.trim_end(), cont_trim)
-                    } else {
-                        format!("{}{}{}", final_reply.trim_end(), cue, if cue.ends_with(':') { format!(" {}", cont_trim) } else { cont_trim.to_string() })
-                    };
-                    let m_coh = coherence_score(&merged);
-                    let m_ev = score_candidate_v2(
-                        root, &bridge, out.branch_hiddens.get(best_i).map(Vec::as_slice).unwrap_or(&[]),
-                        &thought, &plan, &merged, &rag_block, clean_msg, m_coh, false,
-                    );
-                    if m_coh >= 0.45 && m_ev.score > best_eval.score {
-                        final_reply = merged;
-                        reply_coh = m_coh;
-                        best_eval = m_ev;
-                        best_sc = best_eval.score;
-                    }
+                let h_slice = out.branch_hiddens.get(best_i).map(Vec::as_slice).unwrap_or(&[]);
+                let m_ev = score_candidate_v2(
+                    root, &bridge, h_slice, &thought, &plan, &merged, &rag_block, clean_msg, m_coh, false,
+                );
+                if m_ev.score > best_eval.score {
+                    final_reply = merged;
+                    reply_coh = m_coh;
+                    best_eval = m_ev;
+                    best_sc = best_eval.score;
                 }
             }
         }
@@ -946,72 +1236,25 @@ pub fn generate_latent_reply_with_opts(
     let salience = if pos_fb { 0.25 } else { 0.65 };
     let glome64_arr: [f32; AISAT_STATE_DIM] = thought.glome_vec;
     let coherent_reply = reply_coh >= 0.45 && !bad_echo;
-    // Strict WKV poisoning gate: never bake an echo, fragment, tag leak, colon-stub, or low-score reply into .wkvstate.
-    let wkv_coherent = reply_coh >= 0.65
-        && !bad_echo
-        && best_sc >= 0.30
-        && !final_reply.contains("<think")
-        && !final_reply.contains("</think")
-        && (final_reply.split_whitespace().count() >= 3
-            || plan.intent == crate::hyper_rwkv_synth::ResponseIntent::QuickChat);
     if coherent_reply {
         let _ = consolidate_discussion_turn(root, &session.id, clean_msg, &final_reply, Some(&glome64_arr), salience);
     }
 
-    let mut wkv_saved = wkv_was_live;
-    let mut delta_toks_u64 = ((clean_msg.len() + final_reply.len() + 6) / 4) as u64;
-    if wkv_coherent || superseded_now > 0 {
-        let clean_turn = format!(
-            "User: {}\n\nAssistant: {}\n\n",
-            clip_to_chars(&prompt_msg, 1400),
-            clip_to_chars(&final_reply, 2400)
-        );
-        let (seed_base, advance_text) = if superseded_now > 0 {
-            let seed = build_active_state_seed_text(root, &session.id, 1800);
-            let clean_seed = if seed.trim().is_empty() {
-                format!("User: {}\n\nAssistant: Noted.\n\n", clip_to_chars(clean_msg, 1200))
-            } else {
-                seed
-            };
-            (None, clean_seed)
-        } else {
-            (base_wkv.as_ref().map(|(b, _)| b.as_slice()), clean_turn)
-        };
-        if let Some((new_st, dt)) = rwkv7_native_advance_state_bytes(
-            root,
-            seed_base,
-            &advance_text,
-        ) {
-            delta_toks_u64 = dt as u64;
-            let new_total = if superseded_now > 0 {
-                r16.total_thread_tokens.max(delta_toks_u64)
-            } else {
-                base_wkv
-                    .as_ref()
-                    .map(|(_, t)| *t)
-                    .unwrap_or(0)
-                    .saturating_add(delta_toks_u64)
-            }
-            .min(HYPER_RWKV_16M_MAX_TOKENS);
-            if save_thread_wkv_state(root, &session.id, &new_st, new_total).is_ok() {
-                wkv_saved = true;
-            }
-        }
-    }
-    let est_added = ((clean_msg.len() + final_reply.len() + 6) / 4) as u64;
-    let extra_delta = if superseded_now > 0 {
-        0
-    } else {
-        delta_toks_u64.saturating_sub(est_added)
-    };
-    let total_ctx16m_tokens = record_assistant_turn_16m(
+    let (wkv_saved, total_ctx16m_tokens) = persist_wkv_and_16m_turn(
         root,
         &session.id,
+        base_wkv.as_ref(),
+        r16.total_thread_tokens,
+        wkv_was_live,
+        clean_msg,
+        &prompt_msg,
         &final_reply,
-        coherent_reply && superseded_now == 0,
-        extra_delta,
-    )
-    .unwrap_or(r16.total_thread_tokens);
+        reply_coh,
+        bad_echo,
+        best_sc,
+        plan.intent == crate::hyper_rwkv_synth::ResponseIntent::QuickChat,
+        superseded_now,
+    );
     let total_superseded = r16.superseded_facts.max(superseded_now);
 
     let win_h = out.branch_hiddens.get(best_i).cloned().unwrap_or_else(|| vec![0.0_f32; RWKV_TR_HIDDEN_DIM]);
@@ -1036,59 +1279,36 @@ pub fn generate_latent_reply_with_opts(
     }
 
     // Save chat history & rolling summary
-    let now = now_secs();
-    if session.messages.is_empty() && (session.title == "New Chat" || session.title.is_empty()) {
-        session.title = build_auto_title(clean_msg);
-    }
-    session.messages.push(ChatMessage {
-        role: "user".into(),
-        text: clean_msg.to_string(),
-        ts: now,
-        latent_meta: String::new(),
-        rag_hits: 0,
-    });
-    let reply_toks = ((final_reply.len() + 3) / 4).max(1) as u64;
-    let dec_secs = if out.decode_tps > 1e-3 {
-        (reply_toks as f64) / out.decode_tps
-    } else {
-        0.0
-    };
-    if dec_secs > 1e-5 {
-        record_rwkv_tps(root, reply_toks, dec_secs);
-    }
-
     let win_dry = out.branch_dry_hits.get(best_i).copied().unwrap_or(0);
     let win_mlp = out.branch_mean_logprobs.get(best_i).copied().unwrap_or(-1.0);
-    let meta_line = format!(
-        "int={} | ponder={} | br={} | cov={:.0}% | nov={:.0}% | lp={:.2} | dry={} | cos={:.3} | rag={} | ctx={} | ctx16m={}/16.7M | wkv={} | {:.1} tok/s | sc={:.2} | bot={}",
+    let meta_line = format_turn_meta_line(
         plan.intent.synth_intent_label(),
         out.ponder_steps_done,
         out.candidates.len(),
-        best_eval.aspect_coverage * 100.0,
-        best_eval.sentence_novelty * 100.0,
+        best_eval.aspect_coverage,
+        best_eval.sentence_novelty,
         win_mlp,
         win_dry,
         out.last_cos,
         rag_hits_count,
         prompt_tokens,
         total_ctx16m_tokens,
-        if wkv_saved { "LIVE" } else { "NEW" },
+        wkv_saved,
         out.decode_tps,
-        best_sc.max(0.0),
-        assist_stage
+        best_sc,
+        &assist_stage,
     );
-    session.messages.push(ChatMessage {
-        role: "assistant".into(),
-        text: final_reply.clone(),
-        ts: now,
-        latent_meta: meta_line.clone(),
-        rag_hits: rag_hits_count as u32,
-    });
-    session.rolling_summary = update_rich_rolling_summary(&session.rolling_summary, clean_msg, &final_reply);
-    // Stage 1 + 4: continuously adapt user_info_flow.profile, CausalMemory, and SFB-J wormholes.
-    let _ = observe_user_flow_turn(root, clean_msg, &final_reply, pos_fb, best_sc.max(0.0));
-    session.updated_ts = now;
-    save_chat(root, session)?;
+    append_and_save_chat_turn(
+        root,
+        session,
+        clean_msg,
+        &final_reply,
+        &meta_line,
+        rag_hits_count,
+        out.decode_tps,
+        pos_fb,
+        best_sc,
+    )?;
 
     // Tier 3 periodic Rank-16 QLoRA + Assistant Bot training ONLY when Continuous Learning is ON.
     let user_turns = session.messages.iter().filter(|m| m.role == "user").count();

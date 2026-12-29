@@ -1339,7 +1339,7 @@ pub fn run_inkling_native_bench(ws: &Path, effort: f32) -> Result<InkNativeBench
 // 5. CLI Dispatcher (`U:lm4(inkling_native*)`)
 // =============================================================================
 
-fn parse_kv_usize(arg_raw: &str, key: &str, default: usize) -> usize {
+fn parse_inkling_kv_usize(arg_raw: &str, key: &str, default: usize) -> usize {
     for tok in arg_raw.split(',') {
         if let Some((k, v)) = tok.trim().split_once('=') {
             if k.trim().eq_ignore_ascii_case(key) {
@@ -1375,7 +1375,7 @@ pub fn dispatch_inkling_native_cli(
 ) -> (bool, String) {
     match cmd {
         "inkling_native_pack" => {
-            let hot_k = parse_kv_usize(arg_raw, "k", 4).clamp(1, 16);
+            let hot_k = parse_inkling_kv_usize(arg_raw, "k", 4).clamp(1, 16);
             match pack_hot_coding_experts_slab(ws, hot_k) {
                 Ok(r) => (
                     false,

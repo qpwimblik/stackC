@@ -56,6 +56,18 @@ path = "src/bin/hypersing.rs"
 name = "hypermidi"
 path = "src/bin/hypermidi.rs"
 
+[[bin]]
+name = "rust_boost"
+path = "src/bin/rust_boost.rs"
+
+[[bin]]
+name = "budget_media_player"
+path = "src/bin/budget_media_player.rs"
+
+[[bin]]
+name = "hyper_unreal"
+path = "src/bin/hyper_unreal.rs"
+
 [dependencies]
 
 [profile.dev]

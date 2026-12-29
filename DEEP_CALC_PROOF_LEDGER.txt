@@ -1,13 +1,13 @@
-PROOF1|passed=12|total=12|score=100.0|cert=7340787bad02641e|ts=1798137554|ws_fp=files=206_bytes=16627066_mt=1798132383
+PROOF1|passed=12|total=12|score=100.0|cert=60ac9ad6edd52b5e|ts=1798315333|ws_fp=files=442_bytes=29054214_mt=1798314826
 GATE|id=binary_pe_sha256_parity|pass=true|detail=upd_pe=true,runs_pe=true,reason=up_to_date,target=C:\Users\qpwim\AppData\Local\Programs\sc_top_runs_deep_calc\sc_top_runs_deep_calc.exe
-GATE|id=checkpoint_durability|pass=true|detail=cycle=138694,phase=17,recov=211
+GATE|id=checkpoint_durability|pass=true|detail=cycle=140362,phase=17,recov=220
 GATE|id=ui_tray_chat_assets|pass=true|detail=tray_ok=true,stats_ui_ok=true
 GATE|id=arch_dag_health|pass=true|detail=health=100/100,open=0,monoliths=0,dups=0,cycles=0
-GATE|id=bug_hunt_zero_open|pass=true|detail=open=0,C=0,H=0,scans=23160
-GATE|id=lm4_checkpoint_fnv64|pass=true|detail=steps=2934394,val=0.8536,anc=0.8691,recov=1
-GATE|id=vault_balance_simhash|pass=true|detail=shards=1512,bytes=154195400,max_share=25.6%,anc_min=13,trit=1512/1512,rag_ok=true,notes=31(7.8KB)
+GATE|id=bug_hunt_zero_open|pass=true|detail=open=0,C=0,H=0,scans=23465
+GATE|id=lm4_checkpoint_fnv64|pass=true|detail=steps=3054462,val=0.8541,anc=0.8681,recov=1
+GATE|id=vault_balance_simhash|pass=true|detail=shards=1512,bytes=162760350,max_share=25.6%,anc_min=13,trit=1512/1512,rag_ok=true,notes=32(8.1KB)
 GATE|id=learning_handbook_parity|pass=true|detail=bytes=34320,mirror_ok=true
-GATE|id=unified_net_budget|pass=true|detail=enabled=true,cap_bps=2000000,avg_bps=1220.6,ok_req=51158/52779
-GATE|id=neural_pipe_liveness|pass=true|detail=tasks=35,admit=2,stale_arch=0,stale_bug=0,bias=-1.50
+GATE|id=unified_net_budget|pass=true|detail=enabled=true,cap_bps=2000000,avg_bps=1041.4,ok_req=60828/62900
+GATE|id=neural_pipe_liveness|pass=true|detail=tasks=47,admit=3,stale_arch=0,stale_bug=0,bias=-1.50
 GATE|id=sae_library_integrity|pass=true|detail=disk=25/25,paired=25/25,kb_sae=Some((25, 25)),avg_ratio=1.86,rans=Some((25, 25)),dup_grp=0
 GATE|id=simd_and_conic_math|pass=true|detail=simd_diff=0.00e0,solver_ok=true,conic_err=0.00000,m14_ok=true

@@ -1,11 +1,11 @@
 # sc_top_runs_deep_calc Hyper-Focal & Conical Ecstatica Research (HFCR1, <=8KB)
-HFCR1|runs=113783|evals=2730616|ts=1798236504|best=106.289|ecc=2.2963|ha=38.17|foc=1.229|cull_pct=51.91|err=0.00000|tile_us=13.40|regime=HYPERBOLIC
+HFCR1|runs=116379|evals=2792920|ts=1798404772|best=106.289|ecc=2.2963|ha=38.17|foc=1.229|cull_pct=51.91|err=0.00000|tile_us=13.40|regime=HYPERBOLIC
 GUIDANCE|Conic HYPERBOLIC (e=2.296, ha=38.2deg, f=1.23): cone_cull=51.9% conic_err=0.0000 tile=13.4us
 PARETO|score=106.289|ecc=2.2963|ha=38.17|foc=1.229|err=0.00000|cull=51.91|us=13.40|reg=HYPERBOLIC
 PARETO|score=106.243|ecc=2.2936|ha=37.24|foc=1.273|err=0.00000|cull=51.66|us=13.10|reg=HYPERBOLIC
 PARETO|score=106.109|ecc=2.4023|ha=64.06|foc=0.823|err=0.00000|cull=51.15|us=13.00|reg=HYPERBOLIC
-PARETO|score=105.832|ecc=2.3810|ha=42.43|foc=1.248|err=0.00000|cull=50.13|us=12.90|reg=HYPERBOLIC
-NOTE|run=113780 best=104.41 e=2.650 ha=30.3 cull=48.2% err=0.0000 us=23.7
-NOTE|run=113781 best=105.86 e=2.650 ha=42.4 cull=50.8% err=0.0000 us=14.7
-NOTE|run=113782 best=104.85 e=2.542 ha=64.1 cull=49.9% err=0.0000 us=23.9
-NOTE|run=113783 best=104.16 e=2.296 ha=38.2 cull=46.9% err=0.0000 us=22.3
+PARETO|score=105.849|ecc=2.6270|ha=31.49|foc=0.700|err=0.00000|cull=50.13|us=12.70|reg=HYPERBOLIC
+NOTE|run=116376 best=105.56 e=2.601 ha=55.0 cull=49.2% err=0.0000 us=13.2
+NOTE|run=116377 best=105.46 e=2.601 ha=55.0 cull=49.2% err=0.0000 us=14.3
+NOTE|run=116378 best=104.32 e=2.403 ha=36.5 cull=47.4% err=0.0000 us=22.1
+NOTE|run=116379 best=105.42 e=2.601 ha=55.0 cull=49.2% err=0.0000 us=14.8

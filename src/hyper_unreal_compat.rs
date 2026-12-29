@@ -1,0 +1,656 @@
+//! HyperUnreal v3.0.0 — Leaf Compatibility Module (`fan_out = 0`, `cycles = 0`).
+//!
+//! Provides:
+//! - Multi-source UE5 discovery (`LauncherInstalled.dat`, `HKCU` GitHub source builds, `HKLM`, drives)
+//! - `.uproject` parser & UE 5.0–5.5+ feature version gating (`UeVersionCaps`)
+//! - `vswhere.exe` Visual Studio / MSVC toolset & Windows SDK detector
+//! - Non-destructive sibling-preserving `BuildConfiguration.xml` merger
+//! - Section-aware INI merger (zero duplicate `[Section]` headers)
+//! - Turnkey `RunUAT.bat` BuildCookRun shipping pipeline script (`export-uat`)
+//! - Zen / Local DDC SSD relocation tuner (`zen-tune`)
+//! - Git / Git LFS / Perforce VCS hygiene & pre-cook packaging auditor (`audit-vcs`)
+//!
+//! Zero external crates, zero hardcoded user paths, zero `.unwrap()`/`.expect()` outside `#[cfg(test)]`.
+
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+pub const UBT_MARKER: &str = "<!-- hyper_unreal managed -->";
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UeEngineEntry {
+    pub id: String,
+    pub source: String,
+    pub path: PathBuf,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UeVersionCaps {
+    pub major: u32,
+    pub minor: u32,
+    pub supports_tsr_resurrection: bool,
+    pub supports_pso_precaching: bool,
+    pub supports_cpp20_default: bool,
+}
+
+impl UeVersionCaps {
+    pub fn from_version(major: u32, minor: u32) -> Self {
+        Self {
+            major,
+            minor,
+            supports_tsr_resurrection: major > 5 || (major == 5 && minor >= 3),
+            supports_pso_precaching: major > 5 || (major == 5 && minor >= 2),
+            supports_cpp20_default: major > 5 || (major == 5 && minor >= 3),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct UProjectInfo {
+    pub path: PathBuf,
+    pub name: String,
+    pub engine_association: String,
+    pub version_caps: Option<UeVersionCaps>,
+    pub matched_engine: Option<PathBuf>,
+    pub plugins: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct VsToolchainInfo {
+    pub vs_found: bool,
+    pub vs_version: String,
+    pub vs_path: String,
+    pub win_sdk_version: String,
+}
+
+fn run_quiet(bin: &str, args: &[&str]) -> Option<String> {
+    crate::deep_hw::run_quiet_stdout(bin, args)
+}
+
+fn extract_json_str_after(s: &str, key: &str) -> Option<String> {
+    let pos = s.find(key)?;
+    let after = &s[pos + key.len()..];
+    let colon = after.find(':')?;
+    let q1 = after[colon + 1..].find('"')?;
+    let rest = &after[colon + 1 + q1 + 1..];
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(esc) = chars.next() {
+                match esc {
+                    '\\' => out.push('\\'),
+                    '"' => out.push('"'),
+                    '/' => out.push('/'),
+                    other => out.push(other),
+                }
+            }
+        } else if c == '"' {
+            return Some(out);
+        } else {
+            out.push(c);
+        }
+    }
+    None
+}
+
+/// Parses Epic Games Launcher `LauncherInstalled.dat` JSON entries without external crates.
+pub fn parse_launcher_installed_dat(json: &str) -> Vec<UeEngineEntry> {
+    let mut out = Vec::new();
+    let mut rest = json;
+    while let Some(loc_pos) = rest.find("\"InstallLocation\"") {
+        let block = &rest[loc_pos..];
+        let end = block.find('}').unwrap_or(block.len());
+        let chunk = &block[..end];
+        if let Some(loc) = extract_json_str_after(chunk, "\"InstallLocation\"") {
+            let app = extract_json_str_after(chunk, "\"AppName\"").unwrap_or_default();
+            if app.starts_with("UE_5.") || app.starts_with("UE_4.27") || loc.contains("UE_5.") {
+                let id = app.strip_prefix("UE_").unwrap_or(&app).to_string();
+                out.push(UeEngineEntry {
+                    id: if id.is_empty() { "UE5".to_string() } else { id },
+                    source: "EpicLauncher".to_string(),
+                    path: PathBuf::from(loc),
+                });
+            }
+        }
+        rest = &block[end.min(block.len())..];
+    }
+    out
+}
+
+/// Discovers UE5 engines across Epic Launcher manifest, HKCU GitHub source builds, HKLM, and drives.
+pub fn discover_all_ue_engines() -> Vec<UeEngineEntry> {
+    let mut out: Vec<UeEngineEntry> = Vec::new();
+    let mut push_unique = |e: UeEngineEntry| {
+        if !out.iter().any(|x| x.path.to_string_lossy().eq_ignore_ascii_case(&e.path.to_string_lossy())) {
+            out.push(e);
+        }
+    };
+
+    let manifest = Path::new(r"C:\ProgramData\Epic\UnrealEngineLauncher\LauncherInstalled.dat");
+    if let Ok(txt) = fs::read_to_string(manifest) {
+        for e in parse_launcher_installed_dat(&txt) {
+            if e.path.join("Engine").is_dir() {
+                push_unique(e);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        if let Some(reg_out) = run_quiet("reg", &["query", r"HKCU\SOFTWARE\Epic Games\Unreal Engine\Builds"]) {
+            for line in reg_out.lines() {
+                let t = line.trim();
+                if let Some((left, right)) = t.split_once("REG_SZ") {
+                    let id = left.trim().to_string();
+                    let p = PathBuf::from(right.trim());
+                    if p.join("Engine").is_dir() {
+                        push_unique(UeEngineEntry {
+                            id,
+                            source: "SourceBuild(HKCU)".to_string(),
+                            path: p,
+                        });
+                    }
+                }
+            }
+        }
+        if let Some(reg_out) = run_quiet("reg", &["query", r"HKLM\SOFTWARE\EpicGames\Unreal Engine", "/s"]) {
+            for line in reg_out.lines() {
+                let t = line.trim();
+                if t.contains("InstalledDirectory") && t.contains("REG_SZ") {
+                    if let Some(val) = t.split("REG_SZ").nth(1) {
+                        let p = PathBuf::from(val.trim());
+                        if p.join("Engine").is_dir() {
+                            let id = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "UE5".to_string());
+                            push_unique(UeEngineEntry {
+                                id,
+                                source: "Registry(HKLM)".to_string(),
+                                path: p,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for root in [
+        r"C:\Program Files\Epic Games",
+        r"D:\Epic Games",
+        r"E:\Epic Games",
+        r"F:\Epic Games",
+        r"G:\Epic Games",
+    ] {
+        if let Ok(rd) = fs::read_dir(root) {
+            for ent in rd.flatten() {
+                let nm = ent.file_name().to_string_lossy().to_string();
+                if nm.starts_with("UE_5.") || nm.starts_with("UE_4.27") {
+                    let p = ent.path();
+                    if p.join("Engine").is_dir() {
+                        push_unique(UeEngineEntry {
+                            id: nm.strip_prefix("UE_").unwrap_or(&nm).to_string(),
+                            source: "FolderScan".to_string(),
+                            path: p,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn parse_engine_version(assoc: &str) -> Option<(u32, u32)> {
+    let trimmed = assoc.trim().strip_prefix("UE_").unwrap_or(assoc.trim());
+    let mut parts = trimmed.split('.');
+    let maj = parts.next()?.parse::<u32>().ok()?;
+    let min = parts.next()?.parse::<u32>().ok()?;
+    Some((maj, min))
+}
+
+/// Finds and parses the first `*.uproject` in `project_dir`.
+pub fn parse_uproject_in_dir(project_dir: &Path) -> Option<UProjectInfo> {
+    let rd = fs::read_dir(project_dir).ok()?;
+    let mut uproj: Option<PathBuf> = None;
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if p.extension()
+            .map(|e| e.to_string_lossy().eq_ignore_ascii_case("uproject"))
+            .unwrap_or(false)
+        {
+            uproj = Some(p);
+            break;
+        }
+    }
+    let path = uproj?;
+    let txt = fs::read_to_string(&path).ok()?;
+    let name = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "Project".to_string());
+    let engine_association = extract_json_str_after(&txt, "\"EngineAssociation\"").unwrap_or_default();
+    let version_caps = parse_engine_version(&engine_association)
+        .map(|(mj, mn)| UeVersionCaps::from_version(mj, mn));
+
+    let engines = discover_all_ue_engines();
+    let matched_engine = engines
+        .iter()
+        .find(|e| {
+            e.id.eq_ignore_ascii_case(&engine_association)
+                || e.id.eq_ignore_ascii_case(&format!("UE_{engine_association}"))
+        })
+        .map(|e| e.path.clone());
+
+    let mut plugins = Vec::new();
+    if let Some(ppos) = txt.find("\"Plugins\"") {
+        let mut rest = &txt[ppos..];
+        while let Some(np) = rest.find("\"Name\"") {
+            let chunk = &rest[np..];
+            if let Some(nm) = extract_json_str_after(chunk, "\"Name\"") {
+                plugins.push(nm);
+            }
+            rest = &chunk[6..];
+        }
+    }
+    Some(UProjectInfo {
+        path,
+        name,
+        engine_association,
+        version_caps,
+        matched_engine,
+        plugins,
+    })
+}
+
+/// Probes Visual Studio 2022 / MSVC toolset via `vswhere.exe` and highest Windows 10/11 SDK.
+pub fn probe_vs_and_sdk() -> VsToolchainInfo {
+    let mut info = VsToolchainInfo::default();
+    #[cfg(windows)]
+    {
+        let vswhere = Path::new(r"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe");
+        if vswhere.is_file() {
+            let vs_s = vswhere.to_string_lossy();
+            if let Some(p) = run_quiet(
+                &vs_s,
+                &[
+                    "-latest",
+                    "-products",
+                    "*",
+                    "-requires",
+                    "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+                    "-property",
+                    "installationPath",
+                ],
+            ) {
+                if !p.is_empty() {
+                    info.vs_found = true;
+                    info.vs_path = p;
+                }
+            }
+            if let Some(v) = run_quiet(
+                &vs_s,
+                &[
+                    "-latest",
+                    "-products",
+                    "*",
+                    "-requires",
+                    "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+                    "-property",
+                    "catalog_productDisplayVersion",
+                ],
+            ) {
+                info.vs_version = v;
+            }
+        }
+        let kits_inc = Path::new(r"C:\Program Files (x86)\Windows Kits\10\Include");
+        if let Ok(rd) = fs::read_dir(kits_inc) {
+            let mut vers: Vec<String> = rd
+                .flatten()
+                .filter_map(|e| {
+                    let s = e.file_name().to_string_lossy().to_string();
+                    if s.starts_with("10.0.") && e.path().is_dir() {
+                        Some(s)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            vers.sort();
+            if let Some(best) = vers.pop() {
+                info.win_sdk_version = best;
+            }
+        }
+    }
+    info
+}
+
+fn extract_xml_block(src: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let s = src.find(&open)?;
+    let e = src[s..].find(&close)?;
+    Some(src[s..s + e + close.len()].to_string())
+}
+
+/// Non-destructively merges HyperUnreal UBT XML while preserving studio sibling blocks
+/// (`<Horde>`, `<XGE>`, `<FASTBuild>`, `<SourceFileWorkingSet>`, `<SNDBS>`).
+pub fn merge_ubt_xml_preserving_siblings(
+    existing: &str,
+    jobs: usize,
+    mem_per_action_bytes: u64,
+    use_lld: bool,
+) -> String {
+    let mut preserved = String::new();
+    for tag in ["Horde", "XGE", "FASTBuild", "SourceFileWorkingSet", "SNDBS"] {
+        if let Some(blk) = extract_xml_block(existing, tag) {
+            let _ = writeln!(preserved, "  {blk}");
+        }
+    }
+    let lld_tag = if use_lld {
+        "    <bUseLLD>true</bUseLLD>\n"
+    } else {
+        ""
+    };
+    format!(
+        "<?xml version=\"1.0\" encoding=\"utf-8\" ?>\n\
+         {UBT_MARKER}\n\
+         <Configuration xmlns=\"https://www.unrealengine.com/BuildConfiguration\">\n\
+           <ParallelExecutor>\n\
+             <MaxProcessorCount>{jobs}</MaxProcessorCount>\n\
+             <MemoryPerActionBytes>{mem_per_action_bytes}</MemoryPerActionBytes>\n\
+           </ParallelExecutor>\n\
+           <BuildConfiguration>\n\
+             <MaxParallelActions>{jobs}</MaxParallelActions>\n\
+             <bUseUnityBuild>true</bUseUnityBuild>\n\
+             <bAdaptiveUnityBuild>true</bAdaptiveUnityBuild>\n\
+             <bUsePCHFiles>true</bUsePCHFiles>\n\
+             <bUseSharedPCHs>true</bUseSharedPCHs>\n\
+             <bAllowLTCG>true</bAllowLTCG>\n\
+           </BuildConfiguration>\n\
+           <WindowsPlatform>\n\
+         {lld_tag}\
+           </WindowsPlatform>\n\
+         {preserved}\
+         </Configuration>\n"
+    )
+}
+
+/// Section-aware INI merger: inserts managed block under an existing `[Section]` header
+/// (zero duplicate section headers), or appends a new `[Section]` cleanly.
+pub fn merge_ini_section_managed(
+    existing: &str,
+    section_header: &str,
+    tag: &str,
+    kv_lines: &[String],
+) -> String {
+    let begin = format!("; >>> hyper_unreal {tag} >>>");
+    let end = format!("; <<< hyper_unreal {tag} <<<");
+    let norm = existing.replace("\r\n", "\n");
+    let mut lines: Vec<String> = Vec::new();
+    let mut in_blk = false;
+    for raw in norm.lines() {
+        let t = raw.trim();
+        if t == begin {
+            in_blk = true;
+            continue;
+        }
+        if t == end {
+            in_blk = false;
+            continue;
+        }
+        if !in_blk {
+            lines.push(raw.to_string());
+        }
+    }
+    while lines.last().map(|l| l.trim().is_empty()).unwrap_or(false) {
+        lines.pop();
+    }
+
+    let mut block = Vec::with_capacity(kv_lines.len() + 2);
+    block.push(begin);
+    block.extend(kv_lines.iter().cloned());
+    block.push(end);
+
+    if let Some(pos) = lines.iter().position(|l| l.trim() == section_header) {
+        let mut ins = pos + 1;
+        for b in block {
+            lines.insert(ins, b);
+            ins += 1;
+        }
+        let mut out = lines.join("\n");
+        out.push('\n');
+        out
+    } else {
+        if !lines.is_empty() {
+            lines.push(String::new());
+        }
+        lines.push(section_header.to_string());
+        lines.extend(block);
+        let mut out = lines.join("\n");
+        out.push('\n');
+        out
+    }
+}
+
+/// Exports turnkey `RunUAT.bat BuildCookRun` Shipping script (`package_ue5_shipping.ps1`).
+pub fn export_uat_shipping_script(project_dir: &Path, gold: bool) -> Result<String, String> {
+    fs::create_dir_all(project_dir).map_err(|e| format!("create dir: {e}"))?;
+    let uproj = parse_uproject_in_dir(project_dir);
+    let default_proj = uproj
+        .as_ref()
+        .map(|u| u.path.to_string_lossy().to_string())
+        .unwrap_or_else(|| "MyGame.uproject".to_string());
+    let default_eng = uproj
+        .and_then(|u| u.matched_engine)
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let pack_flag = if gold { "--max" } else { "" };
+    let out_path = project_dir.join("package_ue5_shipping.ps1");
+    let script = format!(
+        "# HyperUnreal v3.0.0 — Turnkey UE5 RunUAT.bat Shipping Packager\n\
+         param(\n\
+             [string]$EngineDir = '{default_eng}',\n\
+             [string]$UProjectPath = '{default_proj}',\n\
+             [string]$ArchiveDir = (Join-Path (Split-Path -Parent '{default_proj}') 'PackagedShipping')\n\
+         )\n\
+         $ErrorActionPreference = 'Stop'\n\
+         if (-not $EngineDir -or -not (Test-Path $EngineDir)) {{ throw 'Pass -EngineDir pointing to your UE5 installation.' }}\n\
+         $uat = Join-Path $EngineDir 'Engine\\Build\\BatchFiles\\RunUAT.bat'\n\
+         if (-not (Test-Path $uat)) {{ throw \"RunUAT.bat not found at $uat\" }}\n\
+         Write-Host '[1/3] Running BuildCookRun (IoStore + Oodle + NoDebugInfo)...' -ForegroundColor Cyan\n\
+         & $uat BuildCookRun \"-project=$UProjectPath\" -noP4 -platform=Win64 -clientconfig=Shipping -serverconfig=Shipping -build -cook -stage -pak -iostore -compressed -prereqs -nodebuginfo -archive \"-archivedirectory=$ArchiveDir\" -utf8output\n\
+         if ($LASTEXITCODE -ne 0) {{ throw \"RunUAT failed ($LASTEXITCODE)\" }}\n\
+         Write-Host '[2/3] Running HyperUnreal Package Audit...' -ForegroundColor Cyan\n\
+         if (Get-Command hyper_unreal.exe -ErrorAction SilentlyContinue) {{\n\
+             & hyper_unreal.exe audit-pkg $ArchiveDir\n\
+             Write-Host '[3/3] Optional PTZ2 release archive command:' -ForegroundColor Green\n\
+             Write-Host \"  hyper_unreal pack-ptz `\"$ArchiveDir`\" release.ptz {pack_flag}\"\n\
+         }}\n"
+    );
+    fs::write(&out_path, script).map_err(|e| format!("write uat script: {e}"))?;
+    Ok(out_path.to_string_lossy().to_string())
+}
+
+/// Configures Local DDC / Zen Storage Server path relocation cleanly in `Config/DefaultEngine.ini`.
+pub fn apply_zen_ddc_config(project_dir: &Path, ddc_dir: &Path) -> Result<String, String> {
+    let cfg_dir = project_dir.join("Config");
+    fs::create_dir_all(&cfg_dir).map_err(|e| format!("create Config: {e}"))?;
+    let ini_path = cfg_dir.join("DefaultEngine.ini");
+    let bak = PathBuf::from(format!("{}.pre_hyper_unreal.bak", ini_path.display()));
+    if ini_path.is_file() && !bak.exists() {
+        let _ = fs::copy(&ini_path, &bak);
+    }
+    let existing = if ini_path.is_file() {
+        fs::read_to_string(&ini_path).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let clean_path = ddc_dir.to_string_lossy().replace('\\', "/");
+    let kvs = vec![
+        format!("Local=(Type=FileSystem, ReadOnly=false, Clean=false, Flush=false, PurgeTransient=true, DeleteUnused=true, UnusedFileAge=34, FoldersToClean=-1, Path={clean_path})"),
+    ];
+    let out = merge_ini_section_managed(&existing, "[DerivedDataBackendGraph]", "ddc", &kvs);
+    fs::write(&ini_path, out).map_err(|e| format!("write DefaultEngine.ini: {e}"))?;
+    Ok(ini_path.to_string_lossy().to_string())
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct VcsPrecookAudit {
+    pub root: String,
+    pub findings: Vec<String>,
+    pub templates_written: Vec<String>,
+}
+
+const UE_GITIGNORE_TEMPLATE: &str = "\
+# HyperUnreal UE5 .gitignore
+Binaries/
+DerivedDataCache/
+Intermediate/
+Saved/
+Build/
+.vs/
+.idea/
+*.VC.db
+*.opensdf
+*.sdf
+*.sln
+*.suo
+*.pdb
+*.pre_hyper_unreal.bak
+";
+
+const UE_GITATTRIBUTES_TEMPLATE: &str = "\
+# HyperUnreal UE5 Git LFS .gitattributes
+*.uasset filter=lfs diff=lfs merge=lfs -text
+*.umap filter=lfs diff=lfs merge=lfs -text
+*.fbx filter=lfs diff=lfs merge=lfs -text
+*.wav filter=lfs diff=lfs merge=lfs -text
+*.png filter=lfs diff=lfs merge=lfs -text
+*.tga filter=lfs diff=lfs merge=lfs -text
+*.exr filter=lfs diff=lfs merge=lfs -text
+*.ucas filter=lfs diff=lfs merge=lfs -text
+";
+
+pub fn audit_vcs_and_precook(project_dir: &Path, init_templates: bool) -> Result<VcsPrecookAudit, String> {
+    if !project_dir.is_dir() {
+        return Err(format!("Directory not found: {}", project_dir.display()));
+    }
+    let mut rep = VcsPrecookAudit {
+        root: project_dir.to_string_lossy().to_string(),
+        ..Default::default()
+    };
+
+    let gi = project_dir.join(".gitignore");
+    if gi.is_file() {
+        let txt = fs::read_to_string(&gi).unwrap_or_default();
+        for req in ["Intermediate", "Saved", "DerivedDataCache", "*.pdb", "pre_hyper_unreal.bak"] {
+            if !txt.contains(req) {
+                rep.findings.push(format!("[VCS] .gitignore missing rule for `{req}`"));
+            }
+        }
+    } else if init_templates {
+        fs::write(&gi, UE_GITIGNORE_TEMPLATE).map_err(|e| format!("write .gitignore: {e}"))?;
+        rep.templates_written.push(".gitignore".to_string());
+    } else {
+        rep.findings.push("[VCS] Missing .gitignore (run with --init to create UE5 template)".to_string());
+    }
+
+    let ga = project_dir.join(".gitattributes");
+    if ga.is_file() {
+        let txt = fs::read_to_string(&ga).unwrap_or_default();
+        if !txt.contains("filter=lfs") {
+            rep.findings.push("[VCS] .gitattributes present but missing Git LFS rules for UE5 binary assets".to_string());
+        }
+    } else if init_templates {
+        fs::write(&ga, UE_GITATTRIBUTES_TEMPLATE).map_err(|e| format!("write .gitattributes: {e}"))?;
+        rep.templates_written.push(".gitattributes".to_string());
+    } else {
+        rep.findings.push("[VCS] Missing .gitattributes Git LFS config (run with --init)".to_string());
+    }
+
+    let game_ini = project_dir.join("Config").join("DefaultGame.ini");
+    if game_ini.is_file() {
+        let txt = fs::read_to_string(&game_ini).unwrap_or_default();
+        if txt.contains("bCookAll=True") {
+            rep.findings.push("[PRECOOK] bCookAll=True wastes cook time & shipping size — switch to False".to_string());
+        }
+        if txt.contains("bUseIoStore=False") {
+            rep.findings.push("[PRECOOK] bUseIoStore=False disables compact UE5 IoStore (.ucas/.utoc)".to_string());
+        }
+        if txt.contains("bIncludeDebugFiles=True") {
+            rep.findings.push("[PRECOOK] bIncludeDebugFiles=True ships .pdb files inside your game!".to_string());
+        }
+    }
+    Ok(rep)
+}
+
+pub fn format_vcs_precook(r: &VcsPrecookAudit) -> String {
+    let mut s = String::with_capacity(512);
+    let _ = writeln!(s, "=== HyperUnreal v3.0.0 VCS & Pre-Cook Hygiene Audit ===");
+    let _ = writeln!(s, "Root: {} | findings={} | templates_written={}", r.root, r.findings.len(), r.templates_written.len());
+    for t in &r.templates_written {
+        let _ = writeln!(s, "  [CREATED] {t}");
+    }
+    for f in &r.findings {
+        let _ = writeln!(s, "  {f}");
+    }
+    if r.findings.is_empty() {
+        let _ = writeln!(s, "  [OK] VCS & Pre-Cook hygiene looks clean.");
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launcher_manifest_and_ubt_sibling_preservation_work() {
+        let json = r#"{"InstallationList":[{"InstallLocation":"D:\\Games\\UE_5.4","AppName":"UE_5.4"}]}"#;
+        let list = parse_launcher_installed_dat(json);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, "5.4");
+
+        let existing = "<Configuration><Horde><Server>https://horde.local</Server></Horde><ParallelExecutor><MaxProcessorCount>2</MaxProcessorCount></ParallelExecutor></Configuration>";
+        let merged = merge_ubt_xml_preserving_siblings(existing, 12, 1_610_612_736, true);
+        assert!(merged.contains("<Horde><Server>https://horde.local</Server></Horde>"));
+        assert!(merged.contains("<MaxProcessorCount>12</MaxProcessorCount>"));
+        assert!(merged.contains("<bUseLLD>true</bUseLLD>"));
+    }
+
+    #[test]
+    fn ini_section_merge_zen_uat_and_vcs_work() {
+        let existing = "[/Script/Engine.RendererSettings]\nr.Lumen=1\n";
+        let m1 = merge_ini_section_managed(
+            existing,
+            "[/Script/Engine.RendererSettings]",
+            "tsr",
+            &["r.AntiAliasingMethod=4".to_string()],
+        );
+        assert_eq!(m1.matches("[/Script/Engine.RendererSettings]").count(), 1);
+        assert!(m1.contains("r.Lumen=1"));
+        assert!(m1.contains("r.AntiAliasingMethod=4"));
+        let m2 = merge_ini_section_managed(
+            &m1,
+            "[/Script/Engine.RendererSettings]",
+            "tsr",
+            &["r.AntiAliasingMethod=4".to_string()],
+        );
+        assert_eq!(m1, m2);
+
+        let dir = std::env::temp_dir().join(format!("hu_compat_ut_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("Config")).expect("mkdir");
+        fs::write(dir.join("Demo.uproject"), r#"{"EngineAssociation":"5.4","Plugins":[]}"#).expect("uproj");
+        fs::write(dir.join("Config/DefaultGame.ini"), "bCookAll=True\nbIncludeDebugFiles=True\n").expect("gi");
+
+        let _ = apply_zen_ddc_config(&dir, Path::new(r"D:\UE_DDC")).expect("zen");
+        let uat = export_uat_shipping_script(&dir, true).expect("uat");
+        assert!(Path::new(&uat).is_file());
+        let vcs = audit_vcs_and_precook(&dir, true).expect("vcs");
+        assert_eq!(vcs.templates_written.len(), 2);
+        assert!(vcs.findings.iter().any(|f| f.contains("bCookAll=True")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

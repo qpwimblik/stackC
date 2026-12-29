@@ -106,7 +106,46 @@ mod win32_hw {
         ) -> i32;
         pub fn TerminateProcess(hProcess: HANDLE, uExitCode: u32) -> i32;
         pub fn WaitForSingleObject(hHandle: HANDLE, dwMilliseconds: u32) -> u32;
+        pub fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *mut std::ffi::c_void,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: HANDLE,
+        ) -> HANDLE;
+        pub fn GetFileSizeEx(h_file: HANDLE, lp_file_size: *mut i64) -> i32;
+        pub fn CreateFileMappingW(
+            h_file: HANDLE,
+            lp_attrs: *mut std::ffi::c_void,
+            fl_protect: u32,
+            dw_max_size_high: u32,
+            dw_max_size_low: u32,
+            lp_name: *const u16,
+        ) -> HANDLE;
+        pub fn MapViewOfFile(
+            h_file_mapping_object: HANDLE,
+            dw_desired_access: u32,
+            dw_file_offset_high: u32,
+            dw_file_offset_low: u32,
+            dw_number_of_bytes_to_map: usize,
+        ) -> *mut std::ffi::c_void;
+        pub fn UnmapViewOfFile(lp_base_address: *const std::ffi::c_void) -> i32;
     }
+
+    #[repr(C)]
+    pub struct Win32MemoryRangeEntry {
+        pub virtual_address: *mut std::ffi::c_void,
+        pub number_of_bytes: usize,
+    }
+
+    pub type FnPrefetchVm = unsafe extern "system" fn(
+        HANDLE,
+        usize,
+        *mut Win32MemoryRangeEntry,
+        u32,
+    ) -> i32;
 
     #[link(name = "user32")]
     extern "system" {
@@ -1001,8 +1040,202 @@ pub fn detect_foreground_build_tool() -> Option<&'static str> {
         "link.exe" => Some("link.exe"),
         "lld-link.exe" => Some("lld-link.exe"),
         "cl.exe" => Some("cl.exe"),
+        "clang-cl.exe" => Some("clang-cl.exe"),
+        "unrealbuildtool.exe" => Some("unrealbuildtool.exe"),
+        "shadercompileworker.exe" => Some("shadercompileworker.exe"),
+        "unrealpak.exe" => Some("unrealpak.exe"),
+        "zenserver.exe" => Some("zenserver.exe"),
         _ => None,
     })
+}
+
+/// Returns total physical RAM in MiB via `GlobalMemoryStatusEx` (0 on non-Windows).
+#[cfg(windows)]
+pub fn query_total_ram_mb() -> u64 {
+    let mut ms = win32_hw::MemoryStatusEx {
+        dw_length: std::mem::size_of::<win32_hw::MemoryStatusEx>() as u32,
+        ..win32_hw::MemoryStatusEx::default()
+    };
+    // SAFETY: Valid initialized `MEMORYSTATUSEX` with `dw_length = size_of`.
+    if unsafe { win32_hw::GlobalMemoryStatusEx(&mut ms) } != 0 {
+        ms.ull_total_phys / (1024 * 1024)
+    } else {
+        0
+    }
+}
+
+#[cfg(not(windows))]
+pub fn query_total_ram_mb() -> u64 {
+    0
+}
+
+/// Returns total physical RAM in GiB via `GlobalMemoryStatusEx` (0 on non-Windows).
+pub fn query_total_ram_gb() -> usize {
+    (query_total_ram_mb() / 1024) as usize
+}
+
+/// Maps `path` read-only in 64 MiB views and warms up to `max_bytes` into Windows Standby RAM
+/// using clustered 4 MiB `PrefetchVirtualMemory` calls (with sequential 4 KiB touch fallback).
+/// Returns `Some((bytes_warmed, used_prefetch_vm_api))`, or `None` if unavailable/unopenable.
+#[cfg(windows)]
+pub fn prefetch_file_standby_win32(path: &Path, max_bytes: u64) -> Option<(u64, bool)> {
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
+    const PAGE_READONLY: u32 = 0x02;
+    const FILE_MAP_READ: u32 = 0x0004;
+    const VIEW_BYTES: u64 = 64 * 1024 * 1024;
+    const CHUNK_BYTES: usize = 4 * 1024 * 1024;
+
+    let wp = win32_hw::to_wide(&path.to_string_lossy());
+    // SAFETY: Valid UTF-16 path, shared read access, handles closed on every return path.
+    unsafe {
+        let hf = win32_hw::CreateFileW(
+            wp.as_ptr(),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null_mut(),
+            OPEN_EXISTING,
+            FILE_FLAG_SEQUENTIAL_SCAN,
+            std::ptr::null_mut(),
+        );
+        if hf.is_null() || (hf as isize) == -1 {
+            return None;
+        }
+        let mut fsize = 0i64;
+        if win32_hw::GetFileSizeEx(hf, &mut fsize) == 0 || fsize <= 0 {
+            let _ = win32_hw::CloseHandle(hf);
+            return Some((0, false));
+        }
+        let target = (fsize as u64).min(max_bytes);
+        if target == 0 {
+            let _ = win32_hw::CloseHandle(hf);
+            return Some((0, false));
+        }
+        let hmap = win32_hw::CreateFileMappingW(
+            hf,
+            std::ptr::null_mut(),
+            PAGE_READONLY,
+            0,
+            0,
+            std::ptr::null(),
+        );
+        if hmap.is_null() {
+            let _ = win32_hw::CloseHandle(hf);
+            return None;
+        }
+        let hk32 = win32_hw::LoadLibraryA(b"kernel32.dll\0".as_ptr());
+        let pf_fn: Option<win32_hw::FnPrefetchVm> = if hk32 != 0
+            && std::mem::size_of::<win32_hw::FnPrefetchVm>()
+                == std::mem::size_of::<*const std::ffi::c_void>()
+        {
+            let p = win32_hw::GetProcAddress(hk32, b"PrefetchVirtualMemory\0".as_ptr());
+            if p.is_null() {
+                None
+            } else {
+                // SAFETY: `p` is non-null from `kernel32.dll` and matches pointer size.
+                Some(std::mem::transmute_copy(&p))
+            }
+        } else {
+            None
+        };
+        let cur_proc = win32_hw::GetCurrentProcess();
+        let mut offset = 0u64;
+        let mut api_hit = false;
+        let mut warmed = 0u64;
+        while offset < target {
+            let view_len = (target - offset).min(VIEW_BYTES) as usize;
+            let base = win32_hw::MapViewOfFile(
+                hmap,
+                FILE_MAP_READ,
+                (offset >> 32) as u32,
+                (offset & 0xFFFF_FFFF) as u32,
+                view_len,
+            );
+            if base.is_null() {
+                break;
+            }
+            let mut used_api = false;
+            if let Some(pf) = pf_fn {
+                let mut ranges = Vec::with_capacity(16);
+                let mut pos = 0usize;
+                while pos < view_len {
+                    let len = (view_len - pos).min(CHUNK_BYTES);
+                    ranges.push(win32_hw::Win32MemoryRangeEntry {
+                        virtual_address: (base as *mut u8).add(pos) as *mut std::ffi::c_void,
+                        number_of_bytes: len,
+                    });
+                    pos += len;
+                }
+                if pf(cur_proc, ranges.len(), ranges.as_mut_ptr(), 0) != 0 {
+                    used_api = true;
+                    api_hit = true;
+                }
+            }
+            if !used_api {
+                let bytes = base as *const u8;
+                let mut p = 0usize;
+                let mut acc = 0u8;
+                while p < view_len {
+                    acc ^= std::ptr::read_volatile(bytes.add(p));
+                    p += 4096;
+                }
+                std::hint::black_box(acc);
+            }
+            warmed = warmed.saturating_add(view_len as u64);
+            let _ = win32_hw::UnmapViewOfFile(base);
+            offset = offset.saturating_add(VIEW_BYTES);
+        }
+        let _ = win32_hw::CloseHandle(hmap);
+        let _ = win32_hw::CloseHandle(hf);
+        Some((warmed, api_hit))
+    }
+}
+
+#[cfg(not(windows))]
+pub fn prefetch_file_standby_win32(_path: &Path, _max_bytes: u64) -> Option<(u64, bool)> {
+    None
+}
+
+/// Runs `bin` with `args` silently (`CREATE_NO_WINDOW` on Windows) and returns trimmed stdout on success.
+pub fn run_quiet_stdout(bin: &str, args: &[&str]) -> Option<String> {
+    let mut cmd = std::process::Command::new(bin);
+    cmd.args(args);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Returns semicolon-joined Windows Defender exclusion paths in lowercase (empty on non-Windows).
+pub fn read_defender_exclusions_lower() -> String {
+    #[cfg(windows)]
+    {
+        run_quiet_stdout(
+            "powershell",
+            &[
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "(Get-MpPreference -ErrorAction SilentlyContinue).ExclusionPath -join ';'",
+            ],
+        )
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        String::new()
+    }
 }
 
 #[cfg(not(windows))]
@@ -1118,7 +1351,10 @@ pub fn terminate_hung_exe_instances(_target_exe: &Path) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{detect_cpu_topology, probe_gpu_hardware, probe_hardware};
+    use super::{
+        detect_cpu_topology, prefetch_file_standby_win32, probe_gpu_hardware, probe_hardware,
+        query_total_ram_gb,
+    };
 
     #[test]
     fn hw_topology_and_gpu_probe_are_safe() {
@@ -1129,5 +1365,25 @@ mod tests {
         assert!(!gpu.nvidia_state.is_empty());
         let hw = probe_hardware(75, 45);
         assert!(hw.logical_cpus >= 1);
+    }
+
+    #[test]
+    fn unified_ram_and_prefetch_helpers_work() {
+        let gb = query_total_ram_gb();
+        #[cfg(windows)]
+        assert!(gb >= 1, "expected >= 1 GiB RAM on Windows");
+        let _ = gb;
+        let tmp = std::env::temp_dir().join(format!("deep_hw_pf_{}.bin", std::process::id()));
+        let payload = vec![0x5Au8; 64 * 1024];
+        std::fs::write(&tmp, &payload).expect("write temp prefetch file");
+        let res = prefetch_file_standby_win32(&tmp, payload.len() as u64);
+        let _ = std::fs::remove_file(&tmp);
+        #[cfg(windows)]
+        {
+            let (bytes, _api_hit) = res.expect("prefetch should succeed on Windows");
+            assert_eq!(bytes, payload.len() as u64);
+        }
+        #[cfg(not(windows))]
+        assert!(res.is_none());
     }
 }

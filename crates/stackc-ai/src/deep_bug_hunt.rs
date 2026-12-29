@@ -20,8 +20,8 @@ use stackc::compiler_facade::parser::{parse_library_or_unit_source, parse_source
 use stackc::compiler_facade::verifier::verify_program;
 use stackc::deep_io::{
     append_progress_log_entry, collect_sorted_ext_files as collect_sorted_files,
-    compute_workspace_fingerprint, now_secs, sanitize_slash as sanitize_field,
-    write_atomic_str as write_atomic,
+    compute_workspace_fingerprint, now_secs, rust_raw_str_prefix,
+    sanitize_slash as sanitize_field, write_atomic_str as write_atomic,
 };
 use stackc::engine_facade::ecstatica_engine::{CpuEcstaticaRenderer, ParallelPool, TileGrid};
 use stackc::engine_facade::ecstatica_models::{ModelKind, ModelSceneState};
@@ -390,7 +390,11 @@ fn collect_sae_files(workspace: &Path) -> Vec<PathBuf> {
     out
 }
 
-fn count_braces_outside_strings(s: &str, in_block_comment: &mut bool) -> (i32, i32, String, String) {
+fn count_braces_outside_strings(
+    s: &str,
+    in_block_comment: &mut bool,
+    in_raw_hashes: &mut Option<usize>,
+) -> (i32, i32, String, String) {
     let bytes = s.as_bytes();
     let mut i = 0usize;
     let mut opens = 0i32;
@@ -399,6 +403,19 @@ fn count_braces_outside_strings(s: &str, in_block_comment: &mut bool) -> (i32, i
     let mut comment_only = String::new();
 
     while i < bytes.len() {
+        if let Some(h) = *in_raw_hashes {
+            if bytes[i] == b'"'
+                && i + 1 + h <= bytes.len()
+                && bytes[i + 1..i + 1 + h].iter().all(|&c| c == b'#')
+            {
+                *in_raw_hashes = None;
+                code_only.push('"');
+                i += 1 + h;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
         if *in_block_comment {
             if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
                 *in_block_comment = false;
@@ -418,7 +435,25 @@ fn count_braces_outside_strings(s: &str, in_block_comment: &mut bool) -> (i32, i
             comment_only.push_str(&s[i..]);
             break;
         }
+        if let Some((h, next_i)) = rust_raw_str_prefix(bytes, i) {
+            *in_raw_hashes = Some(h);
+            code_only.push('"');
+            i = next_i;
+            continue;
+        }
         let b = bytes[i];
+        if b == b'\'' {
+            if i + 3 < bytes.len() && bytes[i + 1] == b'\\' && bytes[i + 3] == b'\'' {
+                code_only.push_str(&s[i..i + 4]);
+                i += 4;
+                continue;
+            }
+            if i + 2 < bytes.len() && bytes[i + 2] == b'\'' {
+                code_only.push_str(&s[i..i + 3]);
+                i += 3;
+                continue;
+            }
+        }
         if b == b'"' {
             code_only.push('"');
             i += 1;
@@ -460,6 +495,7 @@ fn scan_rust_file(workspace: &Path, abs_path: &Path) -> Vec<RawFinding> {
     let mut out = Vec::new();
     let lines: Vec<&str> = txt.lines().collect();
     let mut in_block_comment = false;
+    let mut in_raw_hashes: Option<usize> = None;
     let mut pending_cfg_test = false;
     let mut test_brace_depth = 0i32;
     let mut panic_hits_in_file = 0usize;
@@ -469,7 +505,7 @@ fn scan_rust_file(workspace: &Path, abs_path: &Path) -> Vec<RawFinding> {
     for (idx, raw_line) in lines.iter().enumerate() {
         let lineno = idx + 1;
         let (opens, closes, code, comment) =
-            count_braces_outside_strings(raw_line, &mut in_block_comment);
+            count_braces_outside_strings(raw_line, &mut in_block_comment, &mut in_raw_hashes);
         let trimmed = code.trim();
 
         if test_brace_depth > 0 {
@@ -1205,5 +1241,20 @@ pub fn ok_safe(opt: Option<u32>) -> u32 { opt.unwrap_or_else(|| 0) }\n";
         assert!(panic_lines.contains(&1), "expected line 1 .expect to be flagged: {:?}", findings);
         assert!(!panic_lines.contains(&3), "self.expect should not be flagged: {:?}", findings);
         assert!(!panic_lines.contains(&4), "unwrap_or_else should not be flagged: {:?}", findings);
+    }
+
+    #[test]
+    fn test_scan_rust_file_ignores_multiline_raw_string_templates() {
+        let tmp = std::env::temp_dir().join(format!("stackc_bug_hunt_raw_{}.rs", std::process::id()));
+        let sample = "\
+pub fn template() -> &'static str {\n\
+    r#\"\n\
+    fn embedded() { opt.unwrap(); let _ = fs::write(\"a\", \"b\"); }\n\
+    \"#\n\
+}\n";
+        let _ = fs::write(&tmp, sample);
+        let findings = scan_rust_file(&std::env::temp_dir(), &tmp);
+        let _ = fs::remove_file(&tmp);
+        assert!(findings.is_empty(), "raw template should not trigger findings: {:?}", findings);
     }
 }

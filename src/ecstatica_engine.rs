@@ -649,28 +649,28 @@ fn render_stage_primary_tiles(
                                         let v = (oy as f32) * inv7;
                                         let row = (py + oy) * w;
                                         let l = [
-                                            c00[0] + (c07[0] - c00[0]) * v,
-                                            c00[1] + (c07[1] - c00[1]) * v,
-                                            c00[2] + (c07[2] - c00[2]) * v,
-                                            c00[3] + (c07[3] - c00[3]) * v,
+                                            (c07[0] - c00[0]).mul_add(v, c00[0]),
+                                            (c07[1] - c00[1]).mul_add(v, c00[1]),
+                                            (c07[2] - c00[2]).mul_add(v, c00[2]),
+                                            (c07[3] - c00[3]).mul_add(v, c00[3]),
                                         ];
                                         let r = [
-                                            c70[0] + (c77[0] - c70[0]) * v,
-                                            c70[1] + (c77[1] - c70[1]) * v,
-                                            c70[2] + (c77[2] - c70[2]) * v,
-                                            c70[3] + (c77[3] - c70[3]) * v,
+                                            (c77[0] - c70[0]).mul_add(v, c70[0]),
+                                            (c77[1] - c70[1]).mul_add(v, c70[1]),
+                                            (c77[2] - c70[2]).mul_add(v, c70[2]),
+                                            (c77[3] - c70[3]).mul_add(v, c70[3]),
                                         ];
-                                        let lz = z00 + (z07 - z00) * v;
-                                        let rz = z70 + (z77 - z70) * v;
+                                        let lz = (z07 - z00).mul_add(v, z00);
+                                        let rz = (z77 - z70).mul_add(v, z70);
                                         for ox in 0..8usize {
                                             let u = (ox as f32) * inv7;
                                             let val = [
-                                                l[0] + (r[0] - l[0]) * u,
-                                                l[1] + (r[1] - l[1]) * u,
-                                                l[2] + (r[2] - l[2]) * u,
-                                                l[3] + (r[3] - l[3]) * u,
+                                                (r[0] - l[0]).mul_add(u, l[0]),
+                                                (r[1] - l[1]).mul_add(u, l[1]),
+                                                (r[2] - l[2]).mul_add(u, l[2]),
+                                                (r[3] - l[3]).mul_add(u, l[3]),
                                             ];
-                                            let zv = lz + (rz - lz) * u;
+                                            let zv = (rz - lz).mul_add(u, lz);
                                             unsafe {
                                                 hdr_ptr.write(row + px + ox, val);
                                                 z_ptr.write(row + px + ox, zv);
@@ -864,28 +864,28 @@ fn render_primary_empty_tile(
                 let v = (oy as f32) * inv15;
                 let row = (y0 + oy) * w;
                 let l = [
-                    s00[0] + (s01[0] - s00[0]) * v,
-                    s00[1] + (s01[1] - s00[1]) * v,
-                    s00[2] + (s01[2] - s00[2]) * v,
-                    s00[3] + (s01[3] - s00[3]) * v,
+                    (s01[0] - s00[0]).mul_add(v, s00[0]),
+                    (s01[1] - s00[1]).mul_add(v, s00[1]),
+                    (s01[2] - s00[2]).mul_add(v, s00[2]),
+                    (s01[3] - s00[3]).mul_add(v, s00[3]),
                 ];
                 let r = [
-                    s10[0] + (s11[0] - s10[0]) * v,
-                    s10[1] + (s11[1] - s10[1]) * v,
-                    s10[2] + (s11[2] - s10[2]) * v,
-                    s10[3] + (s11[3] - s10[3]) * v,
+                    (s11[0] - s10[0]).mul_add(v, s10[0]),
+                    (s11[1] - s10[1]).mul_add(v, s10[1]),
+                    (s11[2] - s10[2]).mul_add(v, s10[2]),
+                    (s11[3] - s10[3]).mul_add(v, s10[3]),
                 ];
-                let lz = sz00 + (sz01 - sz00) * v;
-                let rz = sz10 + (sz11 - sz10) * v;
+                let lz = (sz01 - sz00).mul_add(v, sz00);
+                let rz = (sz11 - sz10).mul_add(v, sz10);
                 for ox in 0..16usize {
                     let u = (ox as f32) * inv15;
                     let val = [
-                        l[0] + (r[0] - l[0]) * u,
-                        l[1] + (r[1] - l[1]) * u,
-                        l[2] + (r[2] - l[2]) * u,
-                        l[3] + (r[3] - l[3]) * u,
+                        (r[0] - l[0]).mul_add(u, l[0]),
+                        (r[1] - l[1]).mul_add(u, l[1]),
+                        (r[2] - l[2]).mul_add(u, l[2]),
+                        (r[3] - l[3]).mul_add(u, l[3]),
                     ];
-                    let zv = lz + (rz - lz) * u;
+                    let zv = (rz - lz).mul_add(u, lz);
                     unsafe {
                         hdr_ptr.write(row + x0 + ox, val);
                         z_ptr.write(row + x0 + ox, zv);
@@ -966,28 +966,28 @@ fn render_primary_empty_tile(
                     let v = (oy as f32) * inv7;
                     let row = (py + oy) * w;
                     let l = [
-                        c00[0] + (c07[0] - c00[0]) * v,
-                        c00[1] + (c07[1] - c00[1]) * v,
-                        c00[2] + (c07[2] - c00[2]) * v,
-                        c00[3] + (c07[3] - c00[3]) * v,
+                        (c07[0] - c00[0]).mul_add(v, c00[0]),
+                        (c07[1] - c00[1]).mul_add(v, c00[1]),
+                        (c07[2] - c00[2]).mul_add(v, c00[2]),
+                        (c07[3] - c00[3]).mul_add(v, c00[3]),
                     ];
                     let r = [
-                        c70[0] + (c77[0] - c70[0]) * v,
-                        c70[1] + (c77[1] - c70[1]) * v,
-                        c70[2] + (c77[2] - c70[2]) * v,
-                        c70[3] + (c77[3] - c70[3]) * v,
+                        (c77[0] - c70[0]).mul_add(v, c70[0]),
+                        (c77[1] - c70[1]).mul_add(v, c70[1]),
+                        (c77[2] - c70[2]).mul_add(v, c70[2]),
+                        (c77[3] - c70[3]).mul_add(v, c70[3]),
                     ];
-                    let lz = z00 + (z07 - z00) * v;
-                    let rz = z70 + (z77 - z70) * v;
+                    let lz = (z07 - z00).mul_add(v, z00);
+                    let rz = (z77 - z70).mul_add(v, z70);
                     for ox in 0..8usize {
                         let u = (ox as f32) * inv7;
                         let val = [
-                            l[0] + (r[0] - l[0]) * u,
-                            l[1] + (r[1] - l[1]) * u,
-                            l[2] + (r[2] - l[2]) * u,
-                            l[3] + (r[3] - l[3]) * u,
+                            (r[0] - l[0]).mul_add(u, l[0]),
+                            (r[1] - l[1]).mul_add(u, l[1]),
+                            (r[2] - l[2]).mul_add(u, l[2]),
+                            (r[3] - l[3]).mul_add(u, l[3]),
                         ];
-                        let zv = lz + (rz - lz) * u;
+                        let zv = (rz - lz).mul_add(u, lz);
                         unsafe {
                             hdr_ptr.write(row + px + ox, val);
                             z_ptr.write(row + px + ox, zv);

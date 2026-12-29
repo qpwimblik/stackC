@@ -122,17 +122,8 @@ pub struct SystemLoadingAuditReport {
 mod load_win32 {
     use super::to_wide;
     use std::ffi::c_void;
-    use std::path::Path;
     use std::process::Command;
 
-    const GENERIC_READ: u32 = 0x8000_0000;
-    const FILE_SHARE_READ: u32 = 0x0000_0001;
-    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
-    const FILE_SHARE_DELETE: u32 = 0x0000_0004;
-    const OPEN_EXISTING: u32 = 3;
-    const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
-    const PAGE_READONLY: u32 = 0x02;
-    const FILE_MAP_READ: u32 = 0x0004;
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
     const PROCESS_SET_INFORMATION: u32 = 0x0200;
     const PROCESS_POWER_THROTTLING_CURRENT_VERSION: u32 = 1;
@@ -141,12 +132,6 @@ mod load_win32 {
     const HKEY_LOCAL_MACHINE: *mut c_void = 0x8000_0002usize as *mut c_void;
     const KEY_READ: u32 = 0x20019;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-    #[repr(C)]
-    struct Win32MemoryRangeEntry {
-        virtual_address: *mut c_void,
-        number_of_bytes: usize,
-    }
 
     #[repr(C)]
     #[derive(Default)]
@@ -166,7 +151,6 @@ mod load_win32 {
         state_mask: u32,
     }
 
-    type FnPrefetchVm = unsafe extern "system" fn(*mut c_void, usize, *mut Win32MemoryRangeEntry, u32) -> i32;
     type FnGetIoCounters = unsafe extern "system" fn(*mut c_void, *mut IoCounters) -> i32;
     type FnSetProcInfo = unsafe extern "system" fn(*mut c_void, u32, *const c_void, u32) -> i32;
     type FnSetProcAff = unsafe extern "system" fn(*mut c_void, usize) -> i32;
@@ -175,33 +159,6 @@ mod load_win32 {
     extern "system" {
         fn LoadLibraryA(lp_lib_file_name: *const u8) -> isize;
         fn GetProcAddress(h_module: isize, lp_proc_name: *const u8) -> *const c_void;
-        fn GetCurrentProcess() -> *mut c_void;
-        fn CreateFileW(
-            lp_file_name: *const u16,
-            dw_desired_access: u32,
-            dw_share_mode: u32,
-            lp_security_attributes: *mut c_void,
-            dw_creation_disposition: u32,
-            dw_flags_and_attributes: u32,
-            h_template_file: *mut c_void,
-        ) -> *mut c_void;
-        fn GetFileSizeEx(h_file: *mut c_void, lp_file_size: *mut i64) -> i32;
-        fn CreateFileMappingW(
-            h_file: *mut c_void,
-            lp_attrs: *mut c_void,
-            fl_protect: u32,
-            dw_max_size_high: u32,
-            dw_max_size_low: u32,
-            lp_name: *const u16,
-        ) -> *mut c_void;
-        fn MapViewOfFile(
-            h_file_mapping_object: *mut c_void,
-            dw_desired_access: u32,
-            dw_file_offset_high: u32,
-            dw_file_offset_low: u32,
-            dw_number_of_bytes_to_map: usize,
-        ) -> *mut c_void;
-        fn UnmapViewOfFile(lp_base_address: *const c_void) -> i32;
         fn CloseHandle(h_object: *mut c_void) -> i32;
         fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> *mut c_void;
     }
@@ -237,101 +194,6 @@ mod load_win32 {
         }
         // SAFETY: `p` is non-null from `kernel32.dll` and `T` matches pointer size.
         Some(std::mem::transmute_copy(&p))
-    }
-
-    /// Maps a file read-only in 64 MB views and issues clustered `PrefetchVirtualMemory`
-    /// hints in 4 MB windows straight into Windows Standby RAM (zero user-space memcpy).
-    pub fn prefetch_standby_mapped(path: &Path, max_bytes: u64) -> Option<(u64, bool)> {
-        let wp = to_wide(&path.to_string_lossy());
-        // SAFETY: Valid UTF-16 path, shared read access so active GPU caches stay unlocked.
-        unsafe {
-            let hf = CreateFileW(
-                wp.as_ptr(),
-                GENERIC_READ,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                std::ptr::null_mut(),
-                OPEN_EXISTING,
-                FILE_FLAG_SEQUENTIAL_SCAN,
-                std::ptr::null_mut(),
-            );
-            if hf.is_null() || (hf as isize) == -1 {
-                return None;
-            }
-            let mut fsize_i64 = 0i64;
-            if GetFileSizeEx(hf, &mut fsize_i64) == 0 || fsize_i64 <= 0 {
-                let _ = CloseHandle(hf);
-                return Some((0, false));
-            }
-            let target = (fsize_i64 as u64).min(max_bytes);
-            if target == 0 {
-                let _ = CloseHandle(hf);
-                return Some((0, false));
-            }
-            let hmap = CreateFileMappingW(hf, std::ptr::null_mut(), PAGE_READONLY, 0, 0, std::ptr::null());
-            if hmap.is_null() {
-                let _ = CloseHandle(hf);
-                return None;
-            }
-            let prefetch_fn = k32_proc::<FnPrefetchVm>(b"PrefetchVirtualMemory\0");
-            let cur_proc = GetCurrentProcess();
-            const VIEW_BYTES: u64 = 64 * 1024 * 1024;
-            const CHUNK_BYTES: usize = 4 * 1024 * 1024;
-            let mut offset = 0u64;
-            let mut prefetched_via_api = false;
-            let mut touched_bytes = 0u64;
-
-            while offset < target {
-                let view_len = (target - offset).min(VIEW_BYTES) as usize;
-                let off_lo = (offset & 0xFFFF_FFFF) as u32;
-                let off_hi = (offset >> 32) as u32;
-                let base = MapViewOfFile(hmap, FILE_MAP_READ, off_hi, off_lo, view_len);
-                if base.is_null() {
-                    break;
-                }
-                if let Some(pf) = prefetch_fn {
-                    let mut ranges: Vec<Win32MemoryRangeEntry> = Vec::with_capacity(16);
-                    let mut pos = 0usize;
-                    while pos < view_len {
-                        let len = (view_len - pos).min(CHUNK_BYTES);
-                        ranges.push(Win32MemoryRangeEntry {
-                            virtual_address: (base as *mut u8).add(pos) as *mut c_void,
-                            number_of_bytes: len,
-                        });
-                        pos += len;
-                    }
-                    if pf(cur_proc, ranges.len(), ranges.as_mut_ptr(), 0) != 0 {
-                        prefetched_via_api = true;
-                        touched_bytes = touched_bytes.saturating_add(view_len as u64);
-                    } else {
-                        // Touch one byte per 4 KB page as fallback so Standby pages fault in.
-                        let bytes = base as *const u8;
-                        let mut p = 0usize;
-                        let mut acc = 0u8;
-                        while p < view_len {
-                            acc ^= std::ptr::read_volatile(bytes.add(p));
-                            p += 4096;
-                        }
-                        std::hint::black_box(acc);
-                        touched_bytes = touched_bytes.saturating_add(view_len as u64);
-                    }
-                } else {
-                    let bytes = base as *const u8;
-                    let mut p = 0usize;
-                    let mut acc = 0u8;
-                    while p < view_len {
-                        acc ^= std::ptr::read_volatile(bytes.add(p));
-                        p += 4096;
-                    }
-                    std::hint::black_box(acc);
-                    touched_bytes = touched_bytes.saturating_add(view_len as u64);
-                }
-                let _ = UnmapViewOfFile(base);
-                offset = offset.saturating_add(VIEW_BYTES);
-            }
-            let _ = CloseHandle(hmap);
-            let _ = CloseHandle(hf);
-            Some((touched_bytes, prefetched_via_api))
-        }
     }
 
     pub fn read_proc_io_read_bytes(pid: u32) -> Option<u64> {
@@ -624,7 +486,7 @@ pub fn select_hot_shader_blobs_baltrit(
 /// Returns `(bytes_warmed, used_prefetch_vm_api)`.
 pub fn prefetch_file_into_standby_win32(path: &Path, max_bytes: u64) -> (u64, bool) {
     #[cfg(windows)]
-    if let Some(res) = load_win32::prefetch_standby_mapped(path, max_bytes) {
+    if let Some(res) = stackc::deep_hw::prefetch_file_standby_win32(path, max_bytes) {
         return res;
     }
     let mut f = match File::open(path) {

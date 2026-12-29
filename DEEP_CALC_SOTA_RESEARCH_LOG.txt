@@ -2,70 +2,9 @@
 HYPER-FOCAL & CONICAL ECSTATICA RESEARCH LOG (20m/7h WINDOWED INTERNET)
 Free No-Key Feeds: export.arxiv.org + api.openalex.org (rolling <= 12 KB)
 ============================================================================
-SOTA1|day=2026-12-25|ts=1798236504|win_start=1798223419|win_q=3|net=UNIFIED_2MB/s|runs=5697|online=5463|topic=hyperfocal_foveal_vision_alphaevolve|papers=6|status=OK_ONLINE
-GUIDANCE|[2026-12-25;hyperfocal_foveal_vision_alphaevolve;UNIFIED_2MB/s] Couple confocal dual-pole caustic convergence with `hf_conic_polar_radius` normal modulation inside `src/ecstatica_ray_shade.rs`.
+SOTA1|day=2026-12-27|ts=1798404772|win_start=1798382286|win_q=115|net=UNIFIED_2MB/s|runs=6012|online=5772|topic=hyperfocal_conic_geometry|papers=6|status=OK_ONLINE
+GUIDANCE|[2026-12-27;hyperfocal_conic_geometry;UNIFIED_2MB/s] Add a minimal HyperFocalConic classifier + synthetic-data eval harness in AlphaEvolve, then compare against the arXiv/DB baselines and log precision/recall
 
-=== DAILY SOTA RESEARCH: 2026-12-22 UNIFIED_2MB/s | RWKV-7 Goose Generalized Delta Rule & Constant-Memory SLM Recurrence ===
-SourceStatus: OK_ONLINE (arXiv:OK, Crossref+8GB-DB:OK) | Papers: 6 | WinQ=1/4
-OUR WORK:   Week #1906 | Conic=HYPERBOLIC best=106.29 (cull=51.9%, e=2.296)
-            | Arch=98/100 | Bugs=0 | Elo=2016.6
-SOTA PAPERS:
-  1. [arXiv 2026-12-21 cs.LG] Linear Attention Is Not All You Need:
-                              Rethinking Field Memory for Stochastic PDEs
-                              (http://arxiv.org/abs/2612.33829v1)
-  2. [arXiv 2026-12-20 cs.LG] MemDelta: Learning Long-Term Parametric Memory
-                              for LLM Agents through Selective Delta-Rule
-                              Updates (http://arxiv.org/abs/2612.32931v1)
-  3. [arXiv 2026-12-17 cs.LG] FastRebase: Online Low-Rank State Compression
-                              for Linear-Attention Decoding
-                              (http://arxiv.org/abs/2612.28739v1)
-  4. [8GB-DB:codebase_research 2026 Source: arXiv | URL: http://arxiv.org/abs/2403.02308v3 | Query: ] Vision-RWKV:
-                                                                                                      Efficient and
-                                                                                                      Scalable Visual
-                                                                                                      Perception with
-                                                                                                      RWKV-Like
-                                                                                                      Architectures
-                                                                                                      (ndb://86e4eee86bcb33ff)
-COMPARISON: RWKV-7 Goose SLM recurrence targets constant-memory delta
-            updates; FastRe/MemDelta show low-rank/selective memory, but no
-            published proof of RSS+latency parity vs full-state baseline.
-            Gap: need measured deltas, not just
-ACTION HINT:Emit sc_top_runs probe with fixed budget and compare
-            rwkv7_goose_slm_recurrence against full-state baseline for
-            RSS/latency deltas; gate on RSS reduction >= target with no
-            quality
-----------------------------------------------------------------------------
-----------------------------------------------------------------------------
-=== DAILY SOTA RESEARCH: 2026-12-23 UNIFIED_2MB/s | RWKV-7 Goose Generalized Delta Rule & Constant-Memory SLM Recurrence ===
-SourceStatus: OK_ONLINE (arXiv:OK, Crossref+8GB-DB:OK) | Papers: 6 | WinQ=51/4
-OUR WORK:   Week #1935 | Conic=HYPERBOLIC best=106.29 (cull=51.9%, e=2.296)
-            | Arch=100/100 | Bugs=0 | Elo=2018.0
-SOTA PAPERS:
-  1. [arXiv 2026-12-21 cs.LG] Linear Attention Is Not All You Need:
-                              Rethinking Field Memory for Stochastic PDEs
-                              (http://arxiv.org/abs/2612.33829v1)
-  2. [arXiv 2026-12-20 cs.LG] MemDelta: Learning Long-Term Parametric Memory
-                              for LLM Agents through Selective Delta-Rule
-                              Updates (http://arxiv.org/abs/2612.32931v1)
-  3. [arXiv 2026-12-17 cs.LG] FastRebase: Online Low-Rank State Compression
-                              for Linear-Attention Decoding
-                              (http://arxiv.org/abs/2612.28739v1)
-  4. [8GB-DB:codebase_research 2026 Source: arXiv | URL: http://arxiv.org/abs/2403.02308v3 | Query: ] Vision-RWKV:
-                                                                                                      Efficient and
-                                                                                                      Scalable Visual
-                                                                                                      Perception with
-                                                                                                      RWKV-Like
-                                                                                                      Architectures
-                                                                                                      (ndb://86e4eee86bcb33ff)
-COMPARISON: We match RWKV-7's generalized delta rule but lack the
-            stochastic-PDE field memory and selective parametric updates;
-            gap is constant-memory SLM recurrence with explicit state
-            compression.
-ACTION HINT:Implement sc_top_runs probe emitting threshold+latency deltas
-            for AlphaEvolve against the arXiv URLs, validate pass/fail, log
-            to vault.
-----------------------------------------------------------------------------
-----------------------------------------------------------------------------
 === DAILY SOTA RESEARCH: 2026-12-24 UNIFIED_2MB/s | Ecstatica Analytic Implicit / T-Spline & Conic Ray-Surface Intersection ===
 SourceStatus: OK_ONLINE (arXiv:OK, 8GB-DB:FAST_HIT) | Papers: 6 | WinQ=54/4
 OUR WORK:   Week #1953 | Conic=HYPERBOLIC best=106.29 (cull=51.9%, e=2.296)
@@ -92,10 +31,40 @@ ACTION HINT:Tighten 4-span frustum quadratics & conical cap bounds inside
             `src/hf_tspline_analytic.rs` for zero-march Ecstatica rendering.
 ----------------------------------------------------------------------------
 ----------------------------------------------------------------------------
-=== DAILY SOTA RESEARCH: 2026-12-25 UNIFIED_2MB/s | Hyper-Focal Foveal Retinotopy, S^3 Conformal Vision & AlphaEvolve Visual Oracles ===
-SourceStatus: OK_ONLINE (arXiv:OK, 8GB-DB:FAST_HIT) | Papers: 6 | WinQ=3/4
+=== DAILY SOTA RESEARCH: 2026-12-25 UNIFIED_2MB/s | Hyper-Focal & Conical Section Geometry (Elliptic / Parabolic / Hyperbolic) ===
+SourceStatus: OK_ONLINE (arXiv:OK, 8GB-DB:FAST_HIT) | Papers: 6 | WinQ=4/4
 OUR WORK:   Week #1969 | Conic=HYPERBOLIC best=106.29 (cull=51.9%, e=2.296)
-            | Arch=100/100 | Bugs=3 | Elo=2006.4
+            | Arch=100/100 | Bugs=3 | Elo=1992.4
+SOTA PAPERS:
+  1. [arXiv 2026-12-24 cs.RO] Minimum-Time Escape from the Conic Field of
+                              View of a Differential-Drive Pursuer
+                              (http://arxiv.org/abs/2612.40310v1)
+  2. [arXiv 2026-12-23 math.AG] On flatness of conic fibrations over
+                                singular bases
+                                (http://arxiv.org/abs/2612.38841v1)
+  3. [arXiv 2026-12-23 math.OC] Joint First--Order Sensitivity Analysis of
+                                Two--Stage Wasserstein Distributionally
+                                Robust Optimization with Conic Recourse
+                                (http://arxiv.org/abs/2612.38542v1)
+  4. [8GB-DB:codebase_research 2026 Source: Crossref | URL: https://doi.org/10.12677/pm.2012.22016 |] Metrical Geometry
+                                                                                                      Classification of
+                                                                                                      Conic Section in
+                                                                                                      Hyperbolic Space
+                                                                                                      Form
+                                                                                                      (ndb://9639d5a2dc8eeb28)
+COMPARISON: Papers cover escape timing, flatness of fibrations, and
+            Wasserstein sensitivity; we add hyperfocal fold-pair emission +
+            caustics PBR smoke vs baseline. Gap: no shared metric linking
+            conic geometry to pursuit/robust optim
+ACTION HINT:Add unit tests for elliptic/parabolic fold-pair emission plus a
+            conical_caustics_pbr_shading smoke pass against baseline and
+            record delta in AlphaEvolve metrics.
+----------------------------------------------------------------------------
+----------------------------------------------------------------------------
+=== DAILY SOTA RESEARCH: 2026-12-26 UNIFIED_2MB/s | Hyper-Focal Foveal Retinotopy, S^3 Conformal Vision & AlphaEvolve Visual Oracles ===
+SourceStatus: OK_ONLINE (arXiv:OK, 8GB-DB:FAST_HIT) | Papers: 6 | WinQ=46/4
+OUR WORK:   Week #1972 | Conic=HYPERBOLIC best=106.29 (cull=51.9%, e=2.296)
+            | Arch=52/100 | Bugs=4 | Elo=2034.4
 SOTA PAPERS:
   1. [arXiv 2026-12-21 cs.RO] FOVI-Dex: Foveation enables efficient
                               perceptive learning of dexterous manipulation
@@ -113,13 +82,39 @@ SOTA PAPERS:
                                                                                                       retinotopic visual
                                                                                                       field asymmetries
                                                                                                       (ndb://1cf5ab8de73870c8)
-COMPARISON: stackC (top=evo_arch_boilerplate_dedup 99.43, arch=100/100,
-            bugs=3, elo=2006.4) benchmarked vs "FOVI-Dex: Foveation enables
-            efficient perceptive learning of dexterous manipulation in
-            simulation" (arXiv 2026-12-21): Compare `stackC` AlphaEvolve
-            tracks (`crates/stackc-ai/src/deep_alpha_evolve.rs`), rANS
-            compression (`src/sae.rs`), and CDCL heuristics against SOTA
-            search.
-ACTION HINT:Couple confocal dual-pole caustic convergence with
-            `hf_conic_polar_radius` normal modulation inside
-            `src/ecstatica_ray_shade.rs`.
+COMPARISON: Closest to FOVI-Dex/FOVIS but lacks formal E-graph equivalence +
+            oracle scoring; current sim is gaze→gain only, no S^3 conformal
+            metric or verified visual-oracle reward.
+ACTION HINT:Add a tiny .sc middle-end pass that lowers foveal gain into
+            AlphaEvolve score with an explicit equivalence check and one
+            baseline comparison against ecst.
+----------------------------------------------------------------------------
+----------------------------------------------------------------------------
+=== DAILY SOTA RESEARCH: 2026-12-27 UNIFIED_2MB/s | Hyper-Focal & Conical Section Geometry (Elliptic / Parabolic / Hyperbolic) ===
+SourceStatus: OK_ONLINE (arXiv:OK, 8GB-DB:FAST_HIT) | Papers: 6 | WinQ=115/4
+OUR WORK:   Week #2011 | Conic=HYPERBOLIC best=106.29 (cull=51.9%, e=2.296)
+            | Arch=100/100 | Bugs=0 | Elo=2044.8
+SOTA PAPERS:
+  1. [arXiv 2026-12-24 cs.RO] Minimum-Time Escape from the Conic Field of
+                              View of a Differential-Drive Pursuer
+                              (http://arxiv.org/abs/2612.40310v1)
+  2. [arXiv 2026-12-23 math.AG] On flatness of conic fibrations over
+                                singular bases
+                                (http://arxiv.org/abs/2612.38841v1)
+  3. [arXiv 2026-12-23 math.OC] Joint First--Order Sensitivity Analysis of
+                                Two--Stage Wasserstein Distributionally
+                                Robust Optimization with Conic Recourse
+                                (http://arxiv.org/abs/2612.38542v1)
+  4. [8GB-DB:codebase_research 2026 Source: Crossref | URL: https://doi.org/10.12677/pm.2012.22016 |] Metrical Geometry
+                                                                                                      Classification of
+                                                                                                      Conic Section in
+                                                                                                      Hyperbolic Space
+                                                                                                      Form
+                                                                                                      (ndb://9639d5a2dc8eeb28)
+COMPARISON: Papers cover pursuit timing, flatness of conic fibrations and
+            robust optimization; we target hyperfocal section classification
+            in hyperbolic space form — no direct overlap yet. Gap: map our
+            metrics to a falsifiable geome
+ACTION HINT:Add a minimal HyperFocalConic classifier + synthetic-data eval
+            harness in AlphaEvolve, then compare against the arXiv/DB
+            baselines and log precision/recall per conic type.

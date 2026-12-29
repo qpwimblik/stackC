@@ -2,8 +2,6 @@
 sc_top_runs_deep_calc — 4-DAY (96h / 28,800-UNIT) DESIGN PHILOSOPHY FINDINGS
 Initialized at epoch=1796501418 across 12 stages (Days 1..=4, 8.0h target/stage)
 ================================================================================
-FIND1|ts=1797016138|day=3|stage=d3_polynum_swar_bijection_search|pillar=Pillar3_SWARExecution|unit=2400/2400|reason=STAGE_DONE|score=120.0000|sides=64|pow2_d=false|err=0.00495|pk=32755|score=120.00
-FIND1|ts=1797029968|day=3|stage=d3_compiler_cache_inline_frontier|pillar=Pillar3_6_CacheIR|unit=2397/2400|reason=NEW_BEST|score=129.1529|file=whisker_isle.sc|fold=291|inl=18|icache=61.8%|bank_eff=0.31
 FIND1|ts=1797029970|day=3|stage=d3_compiler_cache_inline_frontier|pillar=Pillar3_6_CacheIR|unit=2400/2400|reason=STAGE_DONE|score=0.0000|file=03_region_auto_wipe.sc|fold=0|inl=0|icache=0.0%|bank_eff=0.00
 FIND1|ts=1797031894|day=4|stage=d4_solver_phase_transition_map|pillar=Pillar3_ExactKernels|unit=542/2400|reason=NEW_BEST|score=357.6538|probe=preset=k4_bridge|ok=true|ms=0.03|cull_neg=1
 FIND1|ts=1797038582|day=4|stage=d4_solver_phase_transition_map|pillar=Pillar3_ExactKernels|unit=2400/2400|reason=STAGE_DONE|score=140.9443|probe=preset=xor120|ok=true|ms=0.46|cull_neg=1
@@ -22,47 +20,17 @@ FIND1|ts=1797543976|day=1|stage=d1_philosophy_tension_matrix|pillar=Pillar1_8_Al
 FIND1|ts=1797580428|day=2|stage=d2_fiber_aniso_pareto_10x|pillar=Pillar5_ScaleContinuity|unit=2400/2400|reason=STAGE_DONE|score=25.5192|e=0.627|f=2.049|aniso=24.41x|line=0.92|grain=0.5457
 FIND1|ts=1797648285|day=1|stage=d1_thread_eccentricity_atlas|pillar=Pillar8_ProductiveEcc|unit=2400/2400|reason=STAGE_DONE|score=88.0889|bridge=Combinatorial/SATxVocal/Klatt-LF|notes=90|synergy=88.09
 FIND1|ts=1797712375|day=1|stage=d1_monolith_cohesion_decomp|pillar=Pillar6_LowTokenClarity|unit=2400/2400|reason=STAGE_DONE|score=77.4000|file=src/deep_alpha_evolve.rs|loc=2067|fns=34|seam=fn eval_hf_vision_optics@19
-FIND1|ts=1797718897|day=1|stage=d1_philosophy_tension_matrix|pillar=Pillar1_8_Alignment|unit=818/2400|reason=NEW_BEST|score=112.4456|weights=(0.60,0.50,-0.10)|sc_cache=39/39|score=112.45
 FIND1|ts=1797731956|day=1|stage=d1_philosophy_tension_matrix|pillar=Pillar1_8_Alignment|unit=2400/2400|reason=STAGE_DONE|score=108.8764|weights=(0.50,0.25,0.25)|sc_cache=39/39|score=108.88
-FIND1|ts=1797742235|day=2|stage=d2_fiber_aniso_pareto_10x|pillar=Pillar5_ScaleContinuity|unit=1267/2400|reason=NEW_BEST|score=35.5111|e=0.513|f=1.951|aniso=34.41x|line=0.92|grain=0.5175
 FIND1|ts=1797773763|day=2|stage=d2_fiber_aniso_pareto_10x|pillar=Pillar5_ScaleContinuity|unit=2400/2400|reason=STAGE_DONE|score=11.4186|e=1.865|f=1.216|aniso=10.33x|line=0.90|grain=0.8418
 FIND1|ts=1797834692|day=2|stage=d2_hyperfocal_multidim_metric|pillar=Pillar2_CoordTruth|unit=2034/2400|reason=NEW_BEST|score=4.6105|dim=10|ecc=2.49|focus=0.61|ratio=3.57x|err=2.93e-4|ok=true
 FIND1|ts=1797839428|day=2|stage=d2_hyperfocal_multidim_metric|pillar=Pillar2_CoordTruth|unit=2400/2400|reason=STAGE_DONE|score=4.3410|dim=7|ecc=1.98|focus=1.13|ratio=3.54x|err=3.84e-4|ok=true
 FIND1|ts=1797840312|day=2|stage=d2_tspline_c2_seam_stability|pillar=Pillar5_ScaleContinuity|unit=60/2400|reason=NEW_BEST|score=103.7878|ecc=1.62|focus=1.14|line=0.95|g0=1.0000|smooth=1.0000
 FIND1|ts=1797856999|day=1|stage=d1_thread_eccentricity_atlas|pillar=Pillar8_ProductiveEcc|unit=909/2400|reason=NEW_BEST|score=99.6856|bridge=PolyNum/SWARxParticulate/Lineiness|notes=90|synergy=99.69
 FIND1|ts=1797897260|day=1|stage=d1_thread_eccentricity_atlas|pillar=Pillar8_ProductiveEcc|unit=2400/2400|reason=STAGE_DONE|score=85.2138|bridge=Hyperfocal/ConicxVocal/Klatt-LF|notes=90|synergy=85.21
-FIND1|ts=1797897373|day=1|stage=d1_monolith_cohesion_decomp|pillar=Pillar6_LowTokenClarity|unit=9/2400|reason=NEW_BEST|score=78.5504|file=src/hf_particulate.rs|loc=2084|fns=36|seam=pub fn step_parallel@29
-FIND1|ts=1797897438|day=1|stage=d1_monolith_cohesion_decomp|pillar=Pillar6_LowTokenClarity|unit=18/2400|reason=NEW_BEST|score=78.5978|file=crates/stackc-ai/src/deep_brains.rs|loc=2102|fns=55|seam=fn serialize_brain@46
-FIND1|ts=1797897630|day=1|stage=d1_monolith_cohesion_decomp|pillar=Pillar6_LowTokenClarity|unit=45/2400|reason=NEW_BEST|score=78.6492|file=src/hf_particulate.rs|loc=2084|fns=36|seam=pub fn bench_strands_vs_naive_pbd@35
-FIND1|ts=1797900510|day=1|stage=d1_monolith_cohesion_decomp|pillar=Pillar6_LowTokenClarity|unit=240/2400|reason=CHECKPOINT|score=78.2302|file=crates/stackc-ai/src/deep_brains.rs|loc=2102|fns=55|seam=pub fn train_batch_parallel@28
-FIND1|ts=1797901756|day=1|stage=d1_monolith_cohesion_decomp|pillar=Pillar6_LowTokenClarity|unit=369/2400|reason=NEW_BEST|score=78.6602|file=src/hf_particulate.rs|loc=2084|fns=36|seam=pub fn sample_velocity_linear_fast@17
-FIND1|ts=1797902888|day=1|stage=d1_monolith_cohesion_decomp|pillar=Pillar6_LowTokenClarity|unit=480/2400|reason=CHECKPOINT|score=78.0107|file=crates/stackc-ai/src/deep_brains.rs|loc=2102|fns=55|seam=pub fn addressable_bytes@13
-FIND1|ts=1797905626|day=1|stage=d1_monolith_cohesion_decomp|pillar=Pillar6_LowTokenClarity|unit=720/2400|reason=CHECKPOINT|score=78.5716|file=crates/stackc-ai/src/deep_brains.rs|loc=2102|fns=55|seam=pub fn run_brains_cycle@53
-FIND1|ts=1797908909|day=1|stage=d1_monolith_cohesion_decomp|pillar=Pillar6_LowTokenClarity|unit=960/2400|reason=CHECKPOINT|score=78.3521|file=crates/stackc-ai/src/deep_brains.rs|loc=2102|fns=55|seam=fn oracle_best_action@38
-FIND1|ts=1797911607|day=1|stage=d1_monolith_cohesion_decomp|pillar=Pillar6_LowTokenClarity|unit=1200/2400|reason=CHECKPOINT|score=78.1326|file=crates/stackc-ai/src/deep_brains.rs|loc=2102|fns=55|seam=pub fn infer_o1@23
 FIND1|ts=1797912901|day=1|stage=d1_monolith_cohesion_decomp|pillar=Pillar6_LowTokenClarity|unit=1341/2400|reason=NEW_BEST|score=78.6614|file=src/hf_particulate.rs|loc=2084|fns=36|seam=pub fn bench_strands_vs_naive_pbd@35
-FIND1|ts=1797913848|day=1|stage=d1_monolith_cohesion_decomp|pillar=Pillar6_LowTokenClarity|unit=1440/2400|reason=CHECKPOINT|score=78.4984|file=crates/stackc-ai/src/deep_brains.rs|loc=2102|fns=55|seam=fn dot_f32@8
-FIND1|ts=1797916087|day=1|stage=d1_monolith_cohesion_decomp|pillar=Pillar6_LowTokenClarity|unit=1680/2400|reason=CHECKPOINT|score=78.2789|file=crates/stackc-ai/src/deep_brains.rs|loc=2102|fns=55|seam=pub fn save_brain_system@48
-FIND1|ts=1797918702|day=1|stage=d1_monolith_cohesion_decomp|pillar=Pillar6_LowTokenClarity|unit=1920/2400|reason=CHECKPOINT|score=78.0595|file=crates/stackc-ai/src/deep_brains.rs|loc=2102|fns=55|seam=pub fn distill_verified_grid@33
-FIND1|ts=1797923196|day=1|stage=d1_monolith_cohesion_decomp|pillar=Pillar6_LowTokenClarity|unit=2160/2400|reason=CHECKPOINT|score=78.4253|file=crates/stackc-ai/src/deep_brains.rs|loc=2102|fns=55|seam=fn read_slot_slice@18
 FIND1|ts=1797928522|day=1|stage=d1_monolith_cohesion_decomp|pillar=Pillar6_LowTokenClarity|unit=2400/2400|reason=STAGE_DONE|score=78.2058|file=crates/stackc-ai/src/deep_brains.rs|loc=2102|fns=55|seam=pub fn domain_label@3
-FIND1|ts=1797928522|day=1|stage=d1_philosophy_tension_matrix|pillar=Pillar1_8_Alignment|unit=1/2400|reason=NEW_BEST|score=108.7638|weights=(0.53,0.17,0.30)|sc_cache=39/39|score=108.76
-FIND1|ts=1797928544|day=1|stage=d1_philosophy_tension_matrix|pillar=Pillar1_8_Alignment|unit=3/2400|reason=NEW_BEST|score=109.4856|weights=(0.49,0.40,0.11)|sc_cache=39/39|score=109.49
-FIND1|ts=1797928596|day=1|stage=d1_philosophy_tension_matrix|pillar=Pillar1_8_Alignment|unit=5/2400|reason=NEW_BEST|score=109.7919|weights=(0.58,0.32,0.10)|sc_cache=39/39|score=109.79
-FIND1|ts=1797928648|day=1|stage=d1_philosophy_tension_matrix|pillar=Pillar1_8_Alignment|unit=9/2400|reason=NEW_BEST|score=110.9719|weights=(0.56,0.48,-0.04)|sc_cache=39/39|score=110.97
-FIND1|ts=1797929364|day=1|stage=d1_philosophy_tension_matrix|pillar=Pillar1_8_Alignment|unit=45/2400|reason=NEW_BEST|score=112.2236|weights=(0.59,0.50,-0.09)|sc_cache=39/39|score=112.22
-FIND1|ts=1798006046|day=1|stage=d1_philosophy_tension_matrix|pillar=Pillar1_8_Alignment|unit=240/2400|reason=CHECKPOINT|score=108.5355|weights=(0.35,0.43,0.22)|sc_cache=39/39|score=108.54
-FIND1|ts=1798011631|day=1|stage=d1_philosophy_tension_matrix|pillar=Pillar1_8_Alignment|unit=480/2400|reason=CHECKPOINT|score=108.4088|weights=(0.35,0.39,0.26)|sc_cache=39/39|score=108.41
-FIND1|ts=1798017998|day=1|stage=d1_philosophy_tension_matrix|pillar=Pillar1_8_Alignment|unit=720/2400|reason=CHECKPOINT|score=108.7620|weights=(0.34,0.49,0.17)|sc_cache=39/39|score=108.76
 FIND1|ts=1798022316|day=1|stage=d1_philosophy_tension_matrix|pillar=Pillar1_8_Alignment|unit=909/2400|reason=NEW_BEST|score=112.3211|weights=(0.60,0.49,-0.09)|sc_cache=39/39|score=112.32
-FIND1|ts=1798023535|day=1|stage=d1_philosophy_tension_matrix|pillar=Pillar1_8_Alignment|unit=960/2400|reason=CHECKPOINT|score=108.6969|weights=(0.36,0.45,0.19)|sc_cache=39/39|score=108.70
-FIND1|ts=1798029029|day=1|stage=d1_philosophy_tension_matrix|pillar=Pillar1_8_Alignment|unit=1200/2400|reason=CHECKPOINT|score=108.4394|weights=(0.34,0.41,0.24)|sc_cache=39/39|score=108.44
-FIND1|ts=1798035749|day=1|stage=d1_philosophy_tension_matrix|pillar=Pillar1_8_Alignment|unit=1440/2400|reason=CHECKPOINT|score=108.7736|weights=(0.35,0.48,0.17)|sc_cache=39/39|score=108.77
-FIND1|ts=1798041059|day=1|stage=d1_philosophy_tension_matrix|pillar=Pillar1_8_Alignment|unit=1680/2400|reason=CHECKPOINT|score=108.5104|weights=(0.34,0.44,0.22)|sc_cache=39/39|score=108.51
-FIND1|ts=1798045821|day=1|stage=d1_philosophy_tension_matrix|pillar=Pillar1_8_Alignment|unit=1920/2400|reason=CHECKPOINT|score=108.4760|weights=(0.36,0.40,0.24)|sc_cache=39/39|score=108.48
-FIND1|ts=1798050161|day=1|stage=d1_philosophy_tension_matrix|pillar=Pillar1_8_Alignment|unit=2160/2400|reason=CHECKPOINT|score=108.6795|weights=(0.35,0.46,0.19)|sc_cache=39/39|score=108.68
 FIND1|ts=1798054018|day=1|stage=d1_philosophy_tension_matrix|pillar=Pillar1_8_Alignment|unit=2400/2400|reason=STAGE_DONE|score=108.5528|weights=(0.35,0.42,0.22)|sc_cache=39/39|score=108.55
-FIND1|ts=1798054043|day=2|stage=d2_fiber_aniso_pareto_10x|pillar=Pillar5_ScaleContinuity|unit=1/2400|reason=CHECKPOINT|score=11.4153|e=2.040|f=0.720|aniso=10.34x|line=0.90|grain=0.8692
 FIND1|ts=1798057023|day=2|stage=d2_fiber_aniso_pareto_10x|pillar=Pillar5_ScaleContinuity|unit=206/2400|reason=NEW_BEST|score=34.8705|e=0.524|f=2.045|aniso=33.76x|line=0.92|grain=0.5206
 FIND1|ts=1798057512|day=2|stage=d2_fiber_aniso_pareto_10x|pillar=Pillar5_ScaleContinuity|unit=240/2400|reason=CHECKPOINT|score=20.2965|e=1.029|f=2.353|aniso=19.19x|line=0.92|grain=0.6449
 FIND1|ts=1798060965|day=2|stage=d2_fiber_aniso_pareto_10x|pillar=Pillar5_ScaleContinuity|unit=480/2400|reason=CHECKPOINT|score=12.7315|e=1.062|f=2.111|aniso=11.63x|line=0.92|grain=0.6522
@@ -92,3 +60,35 @@ FIND1|ts=1798189912|day=1|stage=d1_monolith_cohesion_decomp|pillar=Pillar6_LowTo
 FIND1|ts=1798192087|day=1|stage=d1_monolith_cohesion_decomp|pillar=Pillar6_LowTokenClarity|unit=82/2400|reason=NEW_BEST|score=78.6544|file=src/hf_particulate.rs|loc=2084|fns=36|seam=fn advect_index@26
 FIND1|ts=1798195589|day=1|stage=d1_monolith_cohesion_decomp|pillar=Pillar6_LowTokenClarity|unit=240/2400|reason=CHECKPOINT|score=77.2362|file=crates/stackc-hyperwin/src/hyperwin_stream4k60.rs|loc=2128|fns=35|seam=fn default@10
 FIND1|ts=1798200338|day=1|stage=d1_monolith_cohesion_decomp|pillar=Pillar6_LowTokenClarity|unit=406/2400|reason=NEW_BEST|score=78.6581|file=src/hf_particulate.rs|loc=2084|fns=36|seam=pub fn tspline_basis_pou_f32@8
+FIND1|ts=1798249951|day=1|stage=d1_monolith_cohesion_decomp|pillar=Pillar6_LowTokenClarity|unit=480/2400|reason=CHECKPOINT|score=77.0167|file=crates/stackc-hyperwin/src/hyperwin_stream4k60.rs|loc=2128|fns=35|seam=fn EnumDisplaySettingsW@15
+FIND1|ts=1798299736|day=1|stage=d1_monolith_cohesion_decomp|pillar=Pillar6_LowTokenClarity|unit=720/2400|reason=CHECKPOINT|score=77.3898|file=crates/stackc-hyperwin/src/hyperwin_stream4k60.rs|loc=2128|fns=35|seam=fn build_synthetic_stream_pair@20
+FIND1|ts=1798357212|day=1|stage=d1_monolith_cohesion_decomp|pillar=Pillar6_LowTokenClarity|unit=892/2400|reason=NEW_BEST|score=78.7147|file=crates/stackc-hyperwin/src/hyperwin_nvof_fg.rs|loc=2092|fns=51|seam=pub fn sample_bgra_bilinear_cpu@2
+FIND1|ts=1798358282|day=1|stage=d1_monolith_cohesion_decomp|pillar=Pillar6_LowTokenClarity|unit=960/2400|reason=CHECKPOINT|score=77.1595|file=crates/stackc-hyperwin/src/hyperwin_stream4k60.rs|loc=2128|fns=35|seam=pub fn stream4k60_kit_default_dir@25
+FIND1|ts=1798360135|day=1|stage=d1_thread_eccentricity_atlas|pillar=Pillar8_ProductiveEcc|unit=1/2400|reason=CHECKPOINT|score=91.5610|bridge=Combinatorial/SATxParticulate/Lineiness|notes=90|synergy=91.56
+FIND1|ts=1798360273|day=1|stage=d1_thread_eccentricity_atlas|pillar=Pillar8_ProductiveEcc|unit=11/2400|reason=NEW_BEST|score=97.7514|bridge=PolyNum/SWARxCompression/SAE|notes=90|synergy=97.75
+FIND1|ts=1798360648|day=1|stage=d1_thread_eccentricity_atlas|pillar=Pillar8_ProductiveEcc|unit=35/2400|reason=NEW_BEST|score=98.5006|bridge=PolyNum/SWARxHyperfocal/Conic|notes=90|synergy=98.50
+FIND1|ts=1798363101|day=1|stage=d1_thread_eccentricity_atlas|pillar=Pillar8_ProductiveEcc|unit=227/2400|reason=NEW_BEST|score=99.2292|bridge=PolyNum/SWARxCombinatorial/SAT|notes=90|synergy=99.23
+FIND1|ts=1798363189|day=1|stage=d1_thread_eccentricity_atlas|pillar=Pillar8_ProductiveEcc|unit=240/2400|reason=CHECKPOINT|score=77.8245|bridge=Vocal/Klatt-LFxCombinatorial/SAT|notes=90|synergy=77.82
+FIND1|ts=1798364986|day=1|stage=d1_thread_eccentricity_atlas|pillar=Pillar8_ProductiveEcc|unit=480/2400|reason=CHECKPOINT|score=77.0109|bridge=Vocal/Klatt-LFxPolyNum/SWAR|notes=90|synergy=77.01
+FIND1|ts=1798365283|day=1|stage=d1_thread_eccentricity_atlas|pillar=Pillar8_ProductiveEcc|unit=515/2400|reason=NEW_BEST|score=99.3538|bridge=PolyNum/SWARxCompression/SAE|notes=90|synergy=99.35
+FIND1|ts=1798366781|day=1|stage=d1_thread_eccentricity_atlas|pillar=Pillar8_ProductiveEcc|unit=720/2400|reason=CHECKPOINT|score=78.2558|bridge=Vocal/Klatt-LFxCompiler/DualStack|notes=90|synergy=78.26
+FIND1|ts=1798367729|day=1|stage=d1_thread_eccentricity_atlas|pillar=Pillar8_ProductiveEcc|unit=960/2400|reason=CHECKPOINT|score=78.0834|bridge=Vocal/Klatt-LFxParticulate/Lineiness|notes=90|synergy=78.08
+FIND1|ts=1798368425|day=1|stage=d1_thread_eccentricity_atlas|pillar=Pillar8_ProductiveEcc|unit=1091/2400|reason=NEW_BEST|score=99.9027|bridge=PolyNum/SWARxCompiler/DualStack|notes=90|synergy=99.90
+FIND1|ts=1798369315|day=1|stage=d1_thread_eccentricity_atlas|pillar=Pillar8_ProductiveEcc|unit=1200/2400|reason=CHECKPOINT|score=76.4672|bridge=Vocal/Klatt-LFxCompression/SAE|notes=90|synergy=76.47
+FIND1|ts=1798370701|day=1|stage=d1_thread_eccentricity_atlas|pillar=Pillar8_ProductiveEcc|unit=1440/2400|reason=CHECKPOINT|score=79.4414|bridge=Vocal/Klatt-LFxWin32/ZeroCrate|notes=90|synergy=79.44
+FIND1|ts=1798371689|day=1|stage=d1_thread_eccentricity_atlas|pillar=Pillar8_ProductiveEcc|unit=1680/2400|reason=CHECKPOINT|score=77.8716|bridge=Vocal/Klatt-LFxHyperfocal/Conic|notes=90|synergy=77.87
+FIND1|ts=1798373401|day=1|stage=d1_thread_eccentricity_atlas|pillar=Pillar8_ProductiveEcc|unit=1920/2400|reason=CHECKPOINT|score=77.4337|bridge=Vocal/Klatt-LFxCombinatorial/SAT|notes=90|synergy=77.43
+FIND1|ts=1798375124|day=1|stage=d1_thread_eccentricity_atlas|pillar=Pillar8_ProductiveEcc|unit=2160/2400|reason=CHECKPOINT|score=78.6786|bridge=Vocal/Klatt-LFxPolyNum/SWAR|notes=90|synergy=78.68
+FIND1|ts=1798377562|day=1|stage=d1_thread_eccentricity_atlas|pillar=Pillar8_ProductiveEcc|unit=2400/2400|reason=STAGE_DONE|score=77.8998|bridge=Vocal/Klatt-LFxCompiler/DualStack|notes=90|synergy=77.90
+FIND1|ts=1798377562|day=1|stage=d1_monolith_cohesion_decomp|pillar=Pillar6_LowTokenClarity|unit=1/2400|reason=NEW_BEST|score=77.3611|file=crates/stackc-hyperwin/src/hyperwin_stream4k60.rs|loc=2128|fns=35|seam=pub fn step@12
+FIND1|ts=1798377575|day=1|stage=d1_monolith_cohesion_decomp|pillar=Pillar6_LowTokenClarity|unit=2/2400|reason=NEW_BEST|score=78.2377|file=crates/stackc-hyperwin/src/hyperwin_gui_core.rs|loc=2104|fns=28|seam=fn render_math_compiler_opt@26
+FIND1|ts=1798377721|day=1|stage=d1_monolith_cohesion_decomp|pillar=Pillar6_LowTokenClarity|unit=11/2400|reason=NEW_BEST|score=78.6695|file=crates/stackc-hyperwin/src/hyperwin_nvof_fg.rs|loc=2092|fns=51|seam=pub fn nvof_synthesize_only_warp_1080p@32
+FIND1|ts=1798379059|day=1|stage=d1_monolith_cohesion_decomp|pillar=Pillar6_LowTokenClarity|unit=119/2400|reason=NEW_BEST|score=78.7025|file=crates/stackc-hyperwin/src/hyperwin_nvof_fg.rs|loc=2092|fns=51|seam=pub fn format_nvof_fg_cli_report@50
+FIND1|ts=1798380844|day=1|stage=d1_monolith_cohesion_decomp|pillar=Pillar6_LowTokenClarity|unit=240/2400|reason=CHECKPOINT|score=77.0563|file=crates/stackc-hyperwin/src/hyperwin_live_fg.rs|loc=2090|fns=50|seam=fn GetDC@31
+FIND1|ts=1798383935|day=1|stage=d1_monolith_cohesion_decomp|pillar=Pillar6_LowTokenClarity|unit=443/2400|reason=NEW_BEST|score=78.7134|file=crates/stackc-hyperwin/src/hyperwin_nvof_fg.rs|loc=2092|fns=51|seam=pub fn sample_bgra_bilinear_cpu@2
+FIND1|ts=1798384532|day=1|stage=d1_monolith_cohesion_decomp|pillar=Pillar6_LowTokenClarity|unit=480/2400|reason=CHECKPOINT|score=76.8295|file=crates/stackc-hyperwin/src/hyperwin_live_fg.rs|loc=2090|fns=50|seam=pub fn lfg_detect_unique_and_cut@21
+FIND1|ts=1798388003|day=1|stage=d1_monolith_cohesion_decomp|pillar=Pillar6_LowTokenClarity|unit=720/2400|reason=CHECKPOINT|score=77.2026|file=crates/stackc-hyperwin/src/hyperwin_live_fg.rs|loc=2090|fns=50|seam=pub fn stop@11
+FIND1|ts=1798390413|day=1|stage=d1_monolith_cohesion_decomp|pillar=Pillar6_LowTokenClarity|unit=960/2400|reason=CHECKPOINT|score=76.9831|file=crates/stackc-hyperwin/src/hyperwin_live_fg.rs|loc=2090|fns=50|seam=pub fn new@1
+FIND1|ts=1798392957|day=1|stage=d1_monolith_cohesion_decomp|pillar=Pillar6_LowTokenClarity|unit=1200/2400|reason=CHECKPOINT|score=76.7539|file=crates/stackc-hyperwin/src/hyperwin_live_fg.rs|loc=2090|fns=50|seam=fn drop@41
+FIND1|ts=1798395690|day=1|stage=d1_monolith_cohesion_decomp|pillar=Pillar6_LowTokenClarity|unit=1440/2400|reason=CHECKPOINT|score=77.3245|file=crates/stackc-hyperwin/src/hyperwin_live_fg.rs|loc=2090|fns=50|seam=fn GetDC@31
+FIND1|ts=1798400214|day=1|stage=d1_monolith_cohesion_decomp|pillar=Pillar6_LowTokenClarity|unit=1680/2400|reason=CHECKPOINT|score=77.1051|file=crates/stackc-hyperwin/src/hyperwin_live_fg.rs|loc=2090|fns=50|seam=pub fn lfg_detect_unique_and_cut@21
