@@ -1,0 +1,453 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>RustBoost v2.0 — Technical Paper</title>
+<style>
+  @page {
+    size: A4;
+    margin: 14mm 14mm 14mm 14mm;
+  }
+  * { box-sizing: border-box; }
+  body {
+    font-family: Georgia, "Times New Roman", Times, serif;
+    font-size: 9.0pt;
+    line-height: 1.38;
+    color: #16181d;
+    margin: 0;
+    padding: 0;
+    background: #fff;
+  }
+  header.title-block {
+    text-align: center;
+    border-bottom: 1.5px solid #1e293b;
+    padding-bottom: 12px;
+    margin-bottom: 14px;
+  }
+  .doc-tag {
+    font-family: "Segoe UI", Arial, sans-serif;
+    font-size: 7.5pt;
+    font-weight: 700;
+    letter-spacing: 1.2px;
+    text-transform: uppercase;
+    color: #0f4c81;
+    margin-bottom: 6px;
+  }
+  h1.title {
+    font-size: 16.5pt;
+    line-height: 1.22;
+    margin: 0 0 8px 0;
+    color: #0f172a;
+    font-weight: 700;
+  }
+  .authors {
+    font-size: 10.2pt;
+    font-weight: 600;
+    color: #1e293b;
+    margin: 2px 0;
+  }
+  .meta {
+    font-family: "Segoe UI", Arial, sans-serif;
+    font-size: 8.1pt;
+    color: #475569;
+    margin: 2px 0 0 0;
+  }
+  .abstract-box {
+    background: #f8fafc;
+    border: 0.8px solid #cbd5e1;
+    border-left: 3.2px solid #0f4c81;
+    padding: 9px 13px;
+    margin: 12px 0 15px 0;
+    font-size: 8.95pt;
+    line-height: 1.4;
+    break-inside: avoid;
+  }
+  .abstract-box strong.abs-label {
+    font-family: "Segoe UI", Arial, sans-serif;
+    text-transform: uppercase;
+    letter-spacing: 0.8px;
+    font-size: 7.8pt;
+    color: #0f4c81;
+  }
+  .keywords {
+    margin-top: 6px;
+    font-size: 8.3pt;
+    color: #334155;
+  }
+  h2 {
+    font-family: "Segoe UI", Arial, sans-serif;
+    font-size: 11.4pt;
+    font-weight: 700;
+    color: #0f172a;
+    border-bottom: 0.8px solid #cbd5e1;
+    padding-bottom: 2px;
+    margin: 15px 0 6px 0;
+    break-after: avoid;
+  }
+  h3 {
+    font-family: "Segoe UI", Arial, sans-serif;
+    font-size: 9.6pt;
+    font-weight: 700;
+    color: #1e3a5f;
+    margin: 10px 0 4px 0;
+    break-after: avoid;
+  }
+  p {
+    margin: 0 0 6.5px 0;
+    text-align: justify;
+    hyphens: auto;
+  }
+  ul, ol {
+    margin: 4px 0 7px 0;
+    padding-left: 19px;
+  }
+  li {
+    margin-bottom: 3px;
+  }
+  code {
+    font-family: Consolas, "Courier New", monospace;
+    font-size: 8.3pt;
+    background: #f1f5f9;
+    padding: 0.5px 3px;
+    border-radius: 2px;
+    color: #0f172a;
+  }
+  pre {
+    font-family: Consolas, "Courier New", monospace;
+    font-size: 7.9pt;
+    line-height: 1.36;
+    background: #f8fafc;
+    border: 0.8px solid #cbd5e1;
+    border-radius: 3px;
+    padding: 8px 10px;
+    overflow-x: auto;
+    margin: 7px 0 10px 0;
+    break-inside: avoid;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 6px 0 9px 0;
+    font-family: "Segoe UI", Arial, sans-serif;
+    font-size: 7.9pt;
+    break-inside: avoid;
+  }
+  table th {
+    background: #0f172a;
+    color: #f8fafc;
+    font-weight: 600;
+    text-align: left;
+    padding: 4px 6px;
+    border: 0.5px solid #0f172a;
+  }
+  table th code {
+    background: rgba(255, 255, 255, 0.16);
+    color: #f8fafc;
+    padding: 0 3px;
+  }
+  table td {
+    padding: 4px 6px;
+    border-bottom: 0.5px solid #cbd5e1;
+    vertical-align: top;
+  }
+  table tr:nth-child(even) td {
+    background: #f8fafc;
+  }
+  table tr.summary-row td {
+    background: #e2e8f0;
+    font-weight: 700;
+    border-top: 1px solid #475569;
+    border-bottom: 1px solid #0f172a;
+  }
+  .num { text-align: right; font-variant-numeric: tabular-nums; }
+  .caption {
+    font-family: "Segoe UI", Arial, sans-serif;
+    font-size: 7.8pt;
+    color: #334155;
+    margin: 2px 0 8px 0;
+    font-style: italic;
+  }
+  .figure {
+    border: 0.7px solid #cbd5e1;
+    background: #fcfdff;
+    padding: 8px 10px;
+    margin: 8px 0 10px 0;
+    break-inside: avoid;
+  }
+  .formula {
+    text-align: center;
+    font-family: "Cambria Math", Georgia, serif;
+    font-size: 10pt;
+    background: #f8fafc;
+    border: 0.6px dashed #94a3b8;
+    padding: 6px 10px;
+    margin: 6px 0 8px 0;
+    break-inside: avoid;
+  }
+  .callout {
+    background: #fefce8;
+    border: 0.7px solid #eab308;
+    border-left: 3px solid #ca8a04;
+    padding: 7px 11px;
+    font-size: 8.6pt;
+    margin: 8px 0;
+    break-inside: avoid;
+  }
+  ol.refs {
+    font-size: 8.3pt;
+    line-height: 1.38;
+    padding-left: 18px;
+  }
+  ol.refs li { margin-bottom: 3.5px; }
+  footer.paper-foot {
+    margin-top: 14px;
+    border-top: 0.8px solid #cbd5e1;
+    padding-top: 5px;
+    font-family: "Segoe UI", Arial, sans-serif;
+    font-size: 7.4pt;
+    color: #64748b;
+    display: flex;
+    justify-content: space-between;
+  }
+</style>
+</head>
+<body>
+
+<header class="title-block">
+  <div class="doc-tag">Technical Note &bull; Open Source Systems &amp; Compilers Preprint</div>
+  <h1 class="title">RustBoost v2.0: A Zero-Dependency Toolchain Accelerator, Certified E-Graph Superoptimizer, and Runtime-Dispatched SIMD/IT-Security Library for 64-Bit Rust</h1>
+  <div class="authors">Quoss Pliagiaous Wimblik</div>
+  <div class="meta">GitHub: https://github.com/qpwimblik/stackC (commit <code>d068d91</code>, MIT License) &bull; December 29, 2026</div>
+</header>
+
+<section class="abstract-box">
+  <strong class="abs-label">Abstract.</strong>
+  We present <strong>RustBoost v2.0</strong>, a portable, zero-external-crate toolchain accelerator, certified E-Graph source superoptimizer, and runtime-dispatched runtime library (<code>rust_boost_rt</code>) for 64-bit Rust. Without patching <code>rustc</code> or LLVM, RustBoost operates through four cycle-free modules: (1) an idempotent, reversible <code>.cargo/config.toml</code> manager pairing a four-tier verified <code>rust-lld</code> proxy ladder with RAM-guarded parallel job sizing for hybrid P/E-core CPUs; (2) a parallel <code>PrefetchVirtualMemory</code> Standby RAM pre-warmer; (3) <code>opt-rs</code>, a Rust-source E-Graph equality-saturation scanner with Schwartz–Zippel finite-field and multi-point verification plus Lemire 64-bit reciprocal modulo detection (<code>FastModU32</code>); and (4) a standalone zero-dependency exporter emitting runtime-dispatched AVX2+FMA transcendental kernels, 106-bit Ogita–Rump–Oishi <code>Dot2</code> error-free transformations, <code>BalTrit64</code> 64-lane SWAR operations, <code>align(64)</code> cache-line isolation, and optional constant-time / information-theoretic security primitives. Evaluated on an Intel Core i5-12450H (8P/4E, 12 threads, 15 GiB RAM, Windows 11 x64, <code>rustc 1.98.1</code>), RustBoost delivers <strong>17.65&times; median</strong> speedup for 8-wide <code>asinh</code>, <strong>8.17&times; peak / 4.90&times; median</strong> for <code>exp</code>, <strong>3.62&times; exact median</strong> for <code>FastModU32</code>, <strong>2.43&times; median</strong> for <code>rsqrt</code>, <strong>2,090 Mops/s median</strong> on 8-thread <code>align(64)</code>, <strong>&minus;18.1% instruction count</strong> (<code>182 &rarr; 149</code>; <code>fma: 0 &rarr; 10</code>, <code>avx: 0 &rarr; 34</code>, <code>bmi2: 0 &rarr; 3</code>) under <code>x86-64-v3</code>, <strong>1.11&times; median / 1.60&times; peak</strong> warm link speedup with <strong>&minus;2.2% size</strong> using <code>rust-lld</code> + GC, <strong>131/363 (36.1%) certified rewrite wins</strong> across 8 real Rust modules (13,108 LOC), and <strong>22,091.8 MiB/s</strong> warm Standby pre-warming.
+  <div class="keywords"><strong>Keywords:</strong> Rust, compiler optimization, e-graph, equality saturation, superoptimization, SIMD, AVX2, LLVM LLD, FastMod, PrefetchVirtualMemory</div>
+</section>
+
+<h2>1. Introduction &amp; Motivation</h2>
+<p>Rust&rsquo;s monomorphization model generates substantial LLVM bitcode, resulting in slow linking—particularly on Windows MSVC hosts where <code>link.exe</code> frequently lags behind <code>rust-lld</code>. Four recurring engineering tensions limit practical build and runtime efficiency on consumer and workstation PCs:</p>
+<ol>
+  <li><strong>Linker fragility and hardcoded paths.</strong> Hardcoding <code>rust-lld</code> paths into Cargo configuration breaks CI pipelines or fails silently after <code>rustup</code> toolchain updates.</li>
+  <li><strong>Hybrid-core memory thrashing.</strong> Modern hybrid laptops mix P-cores and E-cores with 15–16 GiB RAM. Setting <code>build.jobs = logical_cpus</code> routinely triggers page-file thrashing during parallel LLVM codegen.</li>
+  <li><strong>Portable binary vs. ISA density gap.</strong> Default <code>x86-64</code> targets emit SSE2-only code, leaving AVX2, FMA, and BMI2 idle unless developers either sacrifice portability (<code>target-cpu=native</code>) or hand-maintain runtime-dispatched intrinsics.</li>
+  <li><strong>Dependency bloat.</strong> Adding third-party optimizer, SIMD, or crypto crates expands build graphs and supply-chain surface.</li>
+</ol>
+<p><strong>RustBoost v2.0</strong> solves these constraints in a single zero-external-crate toolkit (empty <code>[dependencies]</code>) packaged as both a portable CLI (<code>rust_boost.exe</code>) and an installer (<code>rust_boost.msi</code>, 442,368 B). Every configuration mutation is marker-delimited and backed up prior to editing.</p>
+
+<h2>2. System Architecture</h2>
+<p>RustBoost obeys a strict cycle-free DAG inside the <code>stackC</code> workspace (<code>fan_out &le; 4</code>, zero non-test <code>.unwrap()</code>/<code>.expect()</code>, zero compiler warnings):</p>
+<ul>
+  <li><code>src/deep_hw.rs</code> (<code>fan_out = 0</code>): OS leaf providing hybrid P/E-core topology detection (<code>GetLogicalProcessorInformationEx</code>), physical RAM probing (<code>GlobalMemoryStatusEx</code>), hidden-window command execution (<code>CREATE_NO_WINDOW</code>), Defender exclusion inspection, and unified Win32 <code>PrefetchVirtualMemory</code> Standby pre-warming.</li>
+  <li><code>src/rust_boost_core.rs</code> (<code>fan_out = 4</code>): Host ISA/toolchain auditor, RAM-guarded job calculator, reversible <code>.cargo/config.toml</code> merger, dynamic zero-path <code>rust-lld</code> proxy, four-tier LLD verification ladder, PGO/Defender script exporters, and benchmark harness.</li>
+  <li><code>src/rust_boost_opt.rs</code> (<code>fan_out = 4</code>): Rust-source E-Graph superoptimizer (<code>opt-rs</code>), <code>FastModU32</code> detector, <code>QD=6</code> Standby RAM pre-warmer (<code>prewarm</code>), and A/B link-time + <code>llvm-objdump</code> analyzer (<code>measure</code>).</li>
+  <li><code>src/rust_boost_export.rs</code> (<code>fan_out = 0</code>): Standalone zero-dependency <code>rust_boost_rt</code> v2.0.0 crate exporter (<code>math.rs</code>, <code>bitops.rs</code>, and optional <code>itsec.rs</code>).</li>
+</ul>
+
+<h3>2.1 Four-Tier Verified LLD Proxy Ladder &amp; RAM-Guarded Jobs</h3>
+<p>When invoked as a dynamic linker proxy (<code>run_lld_proxy</code>), RustBoost queries the active <code>rustc --print sysroot</code> at link time so no toolchain version string is ever hardcoded in <code>.cargo/config.toml</code>. During <code>apply</code>, it validates linkability via a four-tier fallback ladder: (1) direct <code>rust-lld</code>, (2) <code>rust_boost</code> dynamic proxy, (3) compiler-bundled LLD, and (4) safe baseline MSVC/GNU linker fallback. Managed lines sit strictly inside <code># &gt;&gt;&gt; rust_boost managed &gt;&gt;&gt;</code> &hellip; <code># &lt;&lt;&lt; rust_boost managed &lt;&lt;&lt;</code> markers for clean reversal via <code>rust_boost restore</code>.</p>
+<div class="formula">jobs = clamp( min( C<sub>logical</sub> , max( 2 , &lfloor; R<sub>GiB</sub> / 2 &rfloor; ) ) , 2 , 24 )</div>
+<p>On the 12-thread, 15 GiB test laptop, this yields <code>jobs = 7</code>, keeping concurrent LLVM peak memory inside physical RAM without starving compilation throughput.</p>
+
+<h3>2.2 Parallel Standby RAM Pre-Warming</h3>
+<p><code>prewarm</code> maps the newest active toolchain binaries and project <code>.rlib</code> artifacts read-only in 64 MiB views across up to 6 worker threads (<code>QD=6</code>) and issues clustered 4 MiB <code>PrefetchVirtualMemory</code> range hints directly into Windows Standby RAM (zero user-space <code>memcpy</code>), falling back to sequential 4 KiB volatile touches if the API is unavailable.</p>
+
+<h2>3. Certified E-Graph Superoptimization &amp; FastModU32</h2>
+<p>The <code>opt-rs</code> scanner extracts arithmetic, shift, and transcendental expressions directly from Rust source and saturates them inside the workspace&rsquo;s E-Graph engine (<code>deep_egraph.rs</code> / <code>deep_egraph_opt.rs</code>). It supports three extraction cost models (<code>fma</code>, <code>latency</code>, <code>size</code>) and gates every emitted suggestion behind <code>eg_verify_certified</code> using either <code>multi_point</code> integer/shift testing or <code>schwartz_zippel_fp</code> finite-field/numeric equivalence checking. Separately, it flags runtime unsigned modulo operations <code>% d</code> with non-power-of-two constants for Lemire 64-bit reciprocal replacement via <code>FastModU32::new(d)</code>.</p>
+
+<table>
+  <thead>
+    <tr><th>Cost Model</th><th>Original Expression (cost)</th><th>Extracted Equivalent (cost, &Delta;)</th><th>Graph Space</th><th>Certificate</th></tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code>fma</code></td>
+      <td><code>(((x * 1) + 0) + ((a * b) + c))</code> (13)</td>
+      <td><code>(x + fma(a, b, c))</code> (6, <strong>&minus;53.8%</strong>)</td>
+      <td>9 e-classes, 14 e-nodes, ~2<sup>5.0</sup>, 3 iters</td>
+      <td><code>schwartz_zippel_fp</code> (PASS)</td>
+    </tr>
+    <tr>
+      <td><code>latency</code></td>
+      <td><code>((x * 8) + (y * 16))</code> (9)</td>
+      <td><code>(shl(x, 3) + shl(y, 4))</code> (7, <strong>&minus;22.2%</strong>)</td>
+      <td>9 e-classes, 13 e-nodes, ~2<sup>4.5</sup>, 2 iters</td>
+      <td><code>multi_point</code> (PASS)</td>
+    </tr>
+  </tbody>
+</table>
+<div class="caption">Table 1. Live verified E-Graph equality-saturation outputs from <code>rust_boost.exe egraph</code>.</div>
+
+<h2>4. Zero-Dependency Runtime Crate Export (<code>rust_boost_rt</code>)</h2>
+<ul>
+  <li><strong><code>src/math.rs</code>:</strong> Runtime-dispatched AVX2+FMA 8-wide kernels (<code>rsqrt</code> + 1 NR step, branchless <code>asinh</code>, Cody–Waite + Horner <code>exp</code>, <code>sincos</code>, <code>atan2</code>, <code>log2</code>, <code>tanh</code>) with portable scalar fallbacks, plus 106-bit Error-Free Transformations (<code>two_sum_f64</code>, <code>two_prod_fma_f64</code>, <code>Dot2</code>).</li>
+  <li><strong><code>src/bitops.rs</code>:</strong> <code>BalTrit64</code> 64-lane balanced-ternary SWAR (<code>from_signs_i8</code>, Kleene <code>and</code>/<code>or</code>/<code>not</code>, <code>majority3</code>), exact divisionless <code>FastModU32</code>, BMI2 Morton bit interleaving, and cache-line-isolated <code>AlignedCounter</code> (<code>#[repr(align(64))]</code>).</li>
+  <li><strong><code>src/itsec.rs</code> (<code>--with-itsec</code>):</strong> <code>VirtualLock</code>-backed <code>LockedSecretBuf</code>, <code>ct_eq_bytes</code>, <code>secure_zeroize</code>, FIPS 180-4 <code>sha256_bytes</code>, multi-source TRNG (<code>BCryptGenRandom</code> + <code>RDSEED</code> + <code>RDTSC</code> + 2:1 SHA-256 leftover-hash extraction), <code>PCLMULQDQ</code> <code>GF(2<sup>128</sup>)</code> Carter–Wegman MAC, and constant-time AVX2 <code>pshufb</code> Shamir <code>(k, n)</code> over <code>GF(2<sup>8</sup>)</code>.</li>
+</ul>
+
+<h2>5. Experimental Evaluation</h2>
+<p><strong>Test Platform:</strong> 12th Gen Intel Core i5-12450H (8P/4E hybrid, 12 logical CPUs; <code>avx2</code>, <code>fma</code>, <code>bmi2</code>, <code>f16c</code>, <code>aes</code>, <code>sha</code>, <code>avxvnni</code>, <code>gfni</code>; <code>avx512=false</code>), 15 GiB RAM (16,104 MB), Windows 11 x64, <code>rustc 1.98.1 (48a229cea 2026-09-01)</code>, host <code>x86_64-pc-windows-msvc</code>, commit <code>d068d91</code>.</p>
+
+<h3>5.1 SIMD, FastModU32, BMI2 &amp; Cache-Line Benchmarks</h3>
+<table>
+  <thead>
+    <tr><th>Kernel / Primitive</th><th class="num">Run 0</th><th class="num">Run 1</th><th class="num">Run 2</th><th class="num">Run 3</th><th class="num">Median</th><th>Accuracy / Exactness</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>asinh 8x</code> (AVX2+FMA)</td><td class="num">17.66&times;</td><td class="num">17.64&times;</td><td class="num">18.83&times;</td><td class="num">6.40&times;</td><td class="num"><strong>17.65&times;</strong></td><td>max abs err <code>4.77e-7</code></td></tr>
+    <tr><td><code>exp 8x</code> (AVX2+FMA)</td><td class="num">8.17&times;</td><td class="num">8.00&times;</td><td class="num">1.79&times;</td><td class="num">1.76&times;</td><td class="num"><strong>4.90&times;</strong></td><td>max rel err <code>3.29e-6</code></td></tr>
+    <tr><td><code>FastModU32</code></td><td class="num">3.61&times;</td><td class="num">3.62&times;</td><td class="num">3.62&times;</td><td class="num">3.61&times;</td><td class="num"><strong>3.62&times;</strong></td><td><strong>exact = true</strong></td></tr>
+    <tr><td><code>rsqrt 8x</code> (AVX2+FMA)</td><td class="num">2.48&times;</td><td class="num">2.41&times;</td><td class="num">2.44&times;</td><td class="num">0.88&times;</td><td class="num"><strong>2.43&times;</strong></td><td>max rel err <code>2.20e-7</code></td></tr>
+    <tr><td><code>BMI2 Morton</code></td><td class="num">1.13&times;</td><td class="num">1.02&times;</td><td class="num">1.01&times;</td><td class="num">1.00&times;</td><td class="num"><strong>1.02&times;</strong></td><td>exact bit permutation</td></tr>
+    <tr><td><code>align(64)</code> (8 threads)</td><td class="num">2,145.2</td><td class="num">2,035.3</td><td class="num">2,154.0</td><td class="num">552.2</td><td class="num"><strong>2,090.3</strong></td><td>Mops/s (0.74–1.11 ms)</td></tr>
+  </tbody>
+</table>
+<div class="caption">Table 2. Four consecutive runs of <code>rust_boost.exe bench</code>. Note Run 3 hybrid P/E-core migration variance on FP/MT kernels while integer <code>FastModU32</code> remains tightly clustered (3.61&times;–3.62&times;).</div>
+
+<div class="figure">
+  <svg viewBox="0 0 668 165" width="100%" height="auto" role="img" aria-label="RustBoost Median and Peak Speedups plus x86-64-v3 Instruction Reduction">
+    <text x="12" y="18" font-family="Segoe UI, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#0f172a">Figure 1. Measured Kernel Speedups (Peak vs. Median) &amp; x86-64-v3 Code Density</text>
+    <!-- Left panel: Horizontal bar chart of speedups (max scale = 20x -> width 240px) -->
+    <g font-family="Segoe UI, Arial, sans-serif" font-size="8.6" fill="#1e293b">
+      <text x="12" y="42">asinh 8x</text>
+      <rect x="85" y="33" width="225.96" height="6" fill="#93c5fd" rx="1"/>
+      <rect x="85" y="40" width="211.80" height="6" fill="#0f4c81" rx="1"/>
+      <text x="316" y="42" font-size="7.8">18.83x peak / 17.65x med</text>
+
+      <text x="12" y="68">exp 8x</text>
+      <rect x="85" y="59" width="98.04" height="6" fill="#93c5fd" rx="1"/>
+      <rect x="85" y="66" width="58.80" height="6" fill="#0f4c81" rx="1"/>
+      <text x="188" y="68" font-size="7.8">8.17x peak / 4.90x med</text>
+
+      <text x="12" y="94">FastModU32</text>
+      <rect x="85" y="85" width="43.44" height="6" fill="#93c5fd" rx="1"/>
+      <rect x="85" y="92" width="43.44" height="6" fill="#0f4c81" rx="1"/>
+      <text x="134" y="94" font-size="7.8">3.62x exact</text>
+
+      <text x="12" y="120">rsqrt 8x</text>
+      <rect x="85" y="111" width="29.76" height="6" fill="#93c5fd" rx="1"/>
+      <rect x="85" y="118" width="29.16" height="6" fill="#0f4c81" rx="1"/>
+      <text x="120" y="120" font-size="7.8">2.48x peak / 2.43x med</text>
+
+      <text x="12" y="146">BMI2 Morton</text>
+      <rect x="85" y="137" width="13.56" height="6" fill="#93c5fd" rx="1"/>
+      <rect x="85" y="144" width="12.24" height="6" fill="#0f4c81" rx="1"/>
+      <text x="104" y="146" font-size="7.8">1.13x peak / 1.02x med</text>
+
+      <rect x="85" y="156" width="10" height="5" fill="#93c5fd"/><text x="98" y="161" font-size="7.4" fill="#475569">Peak</text>
+      <rect x="130" y="156" width="10" height="5" fill="#0f4c81"/><text x="143" y="161" font-size="7.4" fill="#475569">Median (4 runs)</text>
+    </g>
+
+    <!-- Divider -->
+    <line x1="428" y1="28" x2="428" y2="158" stroke="#cbd5e1" stroke-width="1"/>
+
+    <!-- Right panel: llvm-objdump instruction count -->
+    <g font-family="Segoe UI, Arial, sans-serif" font-size="8.6" fill="#1e293b">
+      <text x="444" y="38" font-weight="700" font-size="8.5" fill="#0f172a">llvm-objdump (64-fn probe)</text>
+      <text x="444" y="59">x86-64</text>
+      <rect x="498" y="50" width="105" height="12" fill="#64748b" rx="1"/>
+      <text x="607" y="59" font-size="8">182</text>
+
+      <text x="444" y="81">x86-64-v3</text>
+      <rect x="498" y="72" width="82" height="12" fill="#0f4c81" rx="1"/>
+      <text x="584" y="81" font-size="8" font-weight="700" fill="#0f4c81">149 (-18.1%)</text>
+
+      <text x="444" y="108" font-size="7.9" fill="#334155">New ISA ops in x86-64-v3:</text>
+      <text x="444" y="123" font-size="7.9" fill="#0f4c81">&#9632; FMA: 0 &rarr; 10</text>
+      <text x="444" y="137" font-size="7.9" fill="#0f4c81">&#9632; AVX: 0 &rarr; 34</text>
+      <text x="444" y="151" font-size="7.9" fill="#0f4c81">&#9632; BMI2: 0 &rarr; 3</text>
+    </g>
+  </svg>
+</div>
+
+<h3>5.2 A/B Link Time &amp; Machine-Code Density</h3>
+<table>
+  <thead>
+    <tr><th>Run</th><th class="num">Baseline (<code>link.exe</code>)</th><th class="num"><code>rust-lld</code> + GC</th><th class="num">Speedup</th><th class="num">Baseline Size</th><th class="num"><code>rust-lld</code> Size</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>Cold Run 0</td><td class="num">449 ms</td><td class="num">1,726 ms</td><td class="num">0.26&times;</td><td class="num">211,968 B</td><td class="num">207,360 B</td></tr>
+    <tr><td>Warm Run 1</td><td class="num">482 ms</td><td class="num">302 ms</td><td class="num"><strong>1.60&times;</strong></td><td class="num">211,968 B</td><td class="num">207,360 B</td></tr>
+    <tr><td>Warm Run 2</td><td class="num">302 ms</td><td class="num">306 ms</td><td class="num">0.99&times;</td><td class="num">211,968 B</td><td class="num">207,360 B</td></tr>
+    <tr><td>Warm Run 3</td><td class="num">334 ms</td><td class="num">298 ms</td><td class="num"><strong>1.12&times;</strong></td><td class="num">211,968 B</td><td class="num">207,360 B</td></tr>
+    <tr class="summary-row"><td>Warm Median</td><td class="num">334 ms</td><td class="num">302 ms</td><td class="num">1.11&times;</td><td class="num">211,968 B</td><td class="num">207,360 B (&minus;2.2%)</td></tr>
+  </tbody>
+</table>
+<div class="caption">Table 3. A/B link-time measurements from <code>rust_boost.exe measure .</code> on the 64-function probe binary. Cold Run 0 includes first-touch OS loading of <code>rust-lld.exe</code>.</div>
+
+<h3>5.3 Certified E-Graph Corpus Audit (<code>opt-rs</code>)</h3>
+<table>
+  <thead>
+    <tr><th>Source Module</th><th class="num">LOC</th><th class="num">Parsed Exprs</th><th class="num">Certified Wins</th><th class="num">Win Rate</th><th class="num"><code>FastModU32</code> Hits</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>src/ecstatica_tspline_pass.rs</code></td><td class="num">2,100</td><td class="num">97</td><td class="num">28</td><td class="num">28.9%</td><td class="num">1</td></tr>
+    <tr><td><code>src/ecstatica_ray_shade.rs</code></td><td class="num">2,111</td><td class="num">44</td><td class="num">20</td><td class="num">45.5%</td><td class="num">0</td></tr>
+    <tr><td><code>src/ecstatica_engine.rs</code></td><td class="num">1,739</td><td class="num">58</td><td class="num">7</td><td class="num">12.1%</td><td class="num">0</td></tr>
+    <tr><td><code>src/hf_tspline_analytic.rs</code></td><td class="num">2,201</td><td class="num">131</td><td class="num">67</td><td class="num">51.1%</td><td class="num">0</td></tr>
+    <tr><td><code>src/hyper_unreal_tsr.rs</code></td><td class="num">1,108</td><td class="num">24</td><td class="num">6</td><td class="num">25.0%</td><td class="num">0</td></tr>
+    <tr><td><code>src/bmp_audio.rs</code></td><td class="num">1,229</td><td class="num">6</td><td class="num">2</td><td class="num">33.3%</td><td class="num">0</td></tr>
+    <tr><td><code>src/deep_egraph.rs</code></td><td class="num">1,689</td><td class="num">0</td><td class="num">0</td><td class="num">&mdash;</td><td class="num">3</td></tr>
+    <tr><td><code>src/rust_boost_opt.rs</code></td><td class="num">931</td><td class="num">3</td><td class="num">1</td><td class="num">33.3%</td><td class="num">2</td></tr>
+    <tr class="summary-row"><td>Total</td><td class="num">13,108</td><td class="num">363</td><td class="num">131</td><td class="num">36.1%</td><td class="num">6</td></tr>
+  </tbody>
+</table>
+<div class="caption">Table 4. Live <code>rust_boost.exe opt-rs</code> scan across 8 real production Rust modules in <code>stackC</code>.</div>
+
+<h3>5.4 Standby RAM Pre-Warming (<code>PrefetchVirtualMemory</code>)</h3>
+<table>
+  <thead>
+    <tr><th>Command</th><th class="num">Budget</th><th class="num">Files</th><th class="num">Elapsed</th><th class="num">Throughput</th><th class="num">API Hits</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>rust_boost prewarm . --budget-mb=128</code></td><td class="num">128 MiB</td><td class="num">6 / 6</td><td class="num">5.79 ms</td><td class="num"><strong>22,091.8 MiB/s</strong></td><td class="num">6 / 6</td></tr>
+    <tr><td><code>rust_boost prewarm target\release --budget-mb=32</code></td><td class="num">32 MiB</td><td class="num">2 / 2</td><td class="num">12.61 ms</td><td class="num"><strong>2,536.9 MiB/s</strong></td><td class="num">2 / 2</td></tr>
+  </tbody>
+</table>
+<div class="caption">Table 5. Measured Windows Standby RAM pre-warming throughput using clustered 4 MiB <code>PrefetchVirtualMemory</code> hints.</div>
+
+<h2>6. Soundness Scope, Threats to Validity &amp; Limitations</h2>
+<ul>
+  <li><strong>Floating-point FMA rounding:</strong> Fusing <code>a * b + c</code> into <code>fma(a, b, c)</code> removes intermediate rounding. While typically more accurate, it is not bit-identical to two-step IEEE-754 rounding and should be gated when strict cross-ISA bit-reproducibility is required.</li>
+  <li><strong>Probabilistic vs. formal verification:</strong> <code>schwartz_zippel_fp</code> and <code>multi_point</code> provide fast equivalence checks with high confidence rather than exhaustive <code>2<sup>64</sup></code> SMT/bitvector proofs (though <code>stackC</code> separately ships HyperSAT bitvector miters).</li>
+  <li><strong>Micro-crate probe scope:</strong> Our A/B link benchmark uses a 64-function synthetic probe; benchmarking large external crates (<code>ripgrep</code>, <code>tokio</code>, <code>rustc-perf</code>) across multiple CPU vendors is primary future work.</li>
+  <li><strong>Single-host hybrid-core variance:</strong> Unpinned Alder Lake P/E-core scheduling explains Table 2 Run 3&rsquo;s regression on FP and multi-threaded benchmarks; thread pinning reduces noise.</li>
+  <li><strong>OS specificity:</strong> <code>PrefetchVirtualMemory</code> is Windows-only; POSIX hosts cleanly skip it.</li>
+</ul>
+
+<h2>7. Reproducibility &amp; Artifact Availability</h2>
+<p>All code, unit tests, MSI builders, and paper sources are released under the <strong>MIT License</strong> at <code>https://github.com/qpwimblik/stackC</code> (commit <code>d068d91</code>). Every table is reproducible via:</p>
+<pre>cargo build --release --bin rust_boost
+cargo test --lib rust_boost
+.\target\release\rust_boost.exe audit
+.\target\release\rust_boost.exe bench
+.\target\release\rust_boost.exe measure .
+.\target\release\rust_boost.exe prewarm . --budget-mb=128
+.\target\release\rust_boost.exe egraph "((x * 1) + 0) + ((a * b) + c)" --cost=fma
+.\target\release\rust_boost.exe egraph "(x * 8) + (y * 16)" --cost=latency
+.\target\release\rust_boost.exe opt-rs src\hf_tspline_analytic.rs</pre>
+
+<div class="callout">
+  <strong>AI-Assistance Disclosure:</strong> In accordance with open-science transparency norms, the author discloses that Antigravity AI assisted with software engineering, benchmark automation, code auditing, and manuscript drafting under human authorship, direction, review, and responsibility. All reported benchmark numbers were executed directly against commit <code>d068d91</code> on the author&rsquo;s hardware and reported verbatim, including cold-start and hybrid-core variance runs.
+</div>
+
+<h2>References</h2>
+<ol class="refs">
+  <li>D. Lemire, O. Kaser, and N. Kurz. &ldquo;Faster Remainder by Direct Computation: Applications to Compilers and Software Libraries.&rdquo; <em>Software: Practice and Experience</em>, 49(6):953–970, 2019.</li>
+  <li>M. Willsey, C. Nandi, Y. R. Wang, O. Flatt, Z. Tatlock, and P. Panchekha. &ldquo;egg: Fast and Extensible Equality Saturation.&rdquo; <em>Proc. ACM Program. Lang.</em> (POPL), 5(1):1–29, 2021.</li>
+  <li>T. Ogita, S. M. Rump, and S. Oishi. &ldquo;Accurate Sum and Dot Product.&rdquo; <em>SIAM Journal on Scientific Computing</em>, 26(6):1955–1988, 2005.</li>
+  <li>W. J. Cody and W. Waite. <em>Software Manual for the Elementary Functions</em>. Prentice-Hall, 1980.</li>
+  <li>J. L. Carter and M. N. Wegman. &ldquo;Universal Classes of Hash Functions.&rdquo; <em>Journal of Computer and System Sciences</em>, 18(2):143–154, 1979.</li>
+  <li>A. Shamir. &ldquo;How to Share a Secret.&rdquo; <em>Communications of the ACM</em>, 22(11):612–613, 1979.</li>
+  <li>LLVM Project. <em>LLD — The LLVM Linker</em>. https://lld.llvm.org/</li>
+  <li>Microsoft Learn. <em>PrefetchVirtualMemory function (memoryapi.h)</em>. https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-prefetchvirtualmemory</li>
+</ol>
+
+<footer class="paper-foot">
+  <span>RustBoost v2.0 Technical Note &bull; MIT License</span>
+  <span>github.com/qpwimblik/stackC &bull; commit d068d91</span>
+</footer>
+
+</body>
+</html>
