@@ -36,9 +36,9 @@ struct VsOut {
 };
 VsOut main(uint vid : SV_VertexID) {
     VsOut o;
-    float2 p = float2((vid << 1) & 2, vid & 2);
-    o.uv = float2(p.x, 1.0 - p.y);
-    o.pos = float4(p * 2.0 - 1.0, 0.0, 1.0);
+    float2 uv = float2((vid << 1) & 2, vid & 2);
+    o.uv = uv;
+    o.pos = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
     return o;
 }
 "#;
@@ -182,13 +182,16 @@ struct PsIn {
 };
 
 float4 main(PsIn i) : SV_TARGET {
-    float4 c1 = framePrev1.SampleLevel(linS, i.uv, 0);
-    if (flowEnabled < 0.5 || tFrac <= 0.01) {
-        return c1;
-    }
     float4 c2 = frameCurr.SampleLevel(linS, i.uv, 0);
     if (tFrac >= 0.99) {
         return c2;
+    }
+    float4 c1 = framePrev1.SampleLevel(linS, i.uv, 0);
+    if (flowEnabled < 0.5) {
+        return (tFrac >= 0.5) ? c2 : c1;
+    }
+    if (tFrac <= 0.01) {
+        return c1;
     }
 
     float4 fl = flowTex.SampleLevel(linS, i.uv, 0);
@@ -208,8 +211,9 @@ float4 main(PsIn i) : SV_TARGET {
     float3 w2 = frameCurr.SampleLevel(linS, uv2, 0).rgb;
 
     // Cut / low-confidence safeguard blends cleanly without warped ghosts.
-    float wBlend = lerp(tFrac, tFrac, conf);
-    float3 lin = lerp(w1, w2, wBlend);
+    float3 warped = lerp(w1, w2, tFrac);
+    float3 unwarped = lerp(c1.rgb, c2.rgb, tFrac);
+    float3 lin = lerp(unwarped, warped, conf);
     float3 c0 = framePrev2.SampleLevel(linS, clamp(i.uv - mv * (1.0 + tFrac), 0.0, 1.0), 0).rgb;
     float curveWeight = saturate(conf * 0.25 * (1.0 - abs(tFrac * 2.0 - 1.0)));
     float3 curved = -0.125 * c0 + 0.75 * w1 + 0.375 * w2;
@@ -219,8 +223,8 @@ float4 main(PsIn i) : SV_TARGET {
 }
 "#;
 
-// Stage 2 + HDR10: 5-tap E-Graph Catmull-Rom + 4D Glome S^3 Temporal + Clamped Micro-Clarity
-// + Fused SDR->4K HDR10 (BT.2020 + asinh highlight lift + ST.2084 PQ).
+// Stage 2: 5-tap E-Graph Catmull-Rom + 4D Glome S^3 Temporal + Clamped Micro-Clarity.
+// Outputs clean linear/sRGB BT.709 into temporal history buffer (no PQ inside feedback loop).
 pub(crate) const HLSL_PS_HYPERTSR_4K_HDR: &str = r#"
 Texture2D<float4> srcTex  : register(t0);
 Texture2D<float4> histTex : register(t1);
@@ -281,6 +285,59 @@ float4 liftToS3(float3 c) {
     return float4(2.0 * c * inv, (s - 1.0) * inv);
 }
 
+float4 main(PsIn i) : SV_TARGET {
+    float3 curr = (hyperTsrOn > 0.5) ? sampleCatmullRom5Tap(i.uv) : srcTex.SampleLevel(linS, i.uv, 0).rgb;
+
+    // 3x3 neighborhood envelope (clamps both temporal history & micro-clarity -> zero halo).
+    float3 n0 = srcTex.SampleLevel(linS, i.uv + srcTexel * float2(-1.0,  0.0), 0).rgb;
+    float3 n1 = srcTex.SampleLevel(linS, i.uv + srcTexel * float2( 1.0,  0.0), 0).rgb;
+    float3 n2 = srcTex.SampleLevel(linS, i.uv + srcTexel * float2( 0.0, -1.0), 0).rgb;
+    float3 n3 = srcTex.SampleLevel(linS, i.uv + srcTexel * float2( 0.0,  1.0), 0).rgb;
+    float3 minNb = min(curr, min(min(n0, n1), min(n2, n3)));
+    float3 maxNb = max(curr, max(max(n0, n1), max(n2, n3)));
+
+    float3 outRgb = curr;
+    if (hyperTsrOn > 0.5) {
+        // Zero-halo W1.58A8-style clamped micro-clarity sharpening.
+        float3 avgNb = 0.25 * (n0 + n1 + n2 + n3);
+        float3 sharp = curr + (curr - avgNb) * clarity;
+        outRgb = clamp(sharp, minNb, maxNb);
+
+        // Conformal 4D Glome S^3 temporal history rectification.
+        if (resetHist < 0.5) {
+            float2 mv = flowTex.SampleLevel(linS, i.uv, 0).xy;
+            float2 histUv = clamp(i.uv - mv, 0.0, 1.0);
+            float3 hist = histTex.SampleLevel(linS, histUv, 0).rgb;
+            float4 qc = liftToS3(outRgb);
+            float4 qh = liftToS3(hist);
+            float cosSim = dot(qc, qh);
+            float3 histClamped = clamp(hist, minNb, maxNb);
+            float wHist = (cosSim > 0.90) ? 0.42 : 0.08;
+            outRgb = lerp(outRgb, histClamped, wHist);
+        }
+    }
+
+    return float4(saturate(outRgb), 1.0);
+}
+"#;
+
+// Stage 3 Present Pass: single-pass optional SDR->HDR10 (BT.2020 + ST.2084 PQ) + triangular dither.
+pub(crate) const HLSL_PS_PRESENT: &str = r#"
+Texture2D<float4> srcTex : register(t0);
+SamplerState      linS   : register(s0);
+
+cbuffer PresentParams : register(b0) {
+    float hdr10On;
+    float peakNits;
+    float frameIdx;
+    float pad0;
+};
+
+struct PsIn {
+    float4 pos : SV_POSITION;
+    float2 uv  : TEXCOORD0;
+};
+
 // ST.2084 PQ OETF (nits normalized to 10,000 nits).
 float3 linearToPQ(float3 lNorm) {
     float3 x = saturate(lNorm);
@@ -314,38 +371,7 @@ float3 sdr709ToHdr2020PQ(float3 srgb) {
 }
 
 float4 main(PsIn i) : SV_TARGET {
-    float3 curr = (hyperTsrOn > 0.5) ? sampleCatmullRom5Tap(i.uv) : srcTex.SampleLevel(linS, i.uv, 0).rgb;
-
-    // 3x3 neighborhood envelope (clamps both temporal history & micro-clarity -> zero halo).
-    float3 n0 = srcTex.SampleLevel(linS, i.uv + srcTexel * float2(-1.0,  0.0), 0).rgb;
-    float3 n1 = srcTex.SampleLevel(linS, i.uv + srcTexel * float2( 1.0,  0.0), 0).rgb;
-    float3 n2 = srcTex.SampleLevel(linS, i.uv + srcTexel * float2( 0.0, -1.0), 0).rgb;
-    float3 n3 = srcTex.SampleLevel(linS, i.uv + srcTexel * float2( 0.0,  1.0), 0).rgb;
-    float3 minNb = min(curr, min(min(n0, n1), min(n2, n3)));
-    float3 maxNb = max(curr, max(max(n0, n1), max(n2, n3)));
-
-    float3 outRgb = curr;
-    if (hyperTsrOn > 0.5) {
-        // Zero-halo W1.58A8-style clamped micro-clarity sharpening.
-        float3 avgNb = 0.25 * (n0 + n1 + n2 + n3);
-        float3 sharp = curr + (curr - avgNb) * clarity;
-        outRgb = clamp(sharp, minNb, maxNb);
-
-        // Conformal 4D Glome S^3 temporal history rectification.
-        if (resetHist < 0.5) {
-            float2 mv = flowTex.SampleLevel(linS, i.uv, 0).xy;
-            float2 histUv = clamp(i.uv - mv, 0.0, 1.0);
-            float3 hist = histTex.SampleLevel(linS, histUv, 0).rgb;
-            float4 qc = liftToS3(outRgb);
-            float4 qh = liftToS3(hist);
-            float cosSim = dot(qc, qh);
-            float3 histClamped = clamp(hist, minNb, maxNb);
-            float wHist = (cosSim > 0.90) ? 0.42 : 0.08;
-            outRgb = lerp(outRgb, histClamped, wHist);
-        }
-    }
-
-    // Subtle triangular dither prevents 8/10-bit gradient banding on sky/dark scenes.
+    float3 outRgb = saturate(srcTex.SampleLevel(linS, i.uv, 0).rgb);
     float dither = (frac(sin(dot(i.pos.xy + frameIdx, float2(12.9898, 78.233))) * 43758.5453) - 0.5) / 1023.0;
     if (hdr10On > 0.5) {
         float3 pq = sdr709ToHdr2020PQ(outRgb);

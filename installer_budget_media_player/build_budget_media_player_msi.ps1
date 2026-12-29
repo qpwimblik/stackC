@@ -93,7 +93,7 @@ foreach ($stmt in $ddl) { Exec-Sql $db $stmt }
 $si = $db.SummaryInformation(20)
 $si.Property(1)  = 1252
 $si.Property(2)  = 'Budget Media Player Installation Database'
-$si.Property(3)  = 'Budget Media Player v1.0.0 — 4K HDR10 HyperTSR + Optical Flow + 96kHz/24-bit (x64)'
+$si.Property(3)  = 'Budget Media Player v1.1.0 — 4K HDR10 HyperTSR + Optical Flow + 96kHz/24-bit (x64)'
 $si.Property(4)  = 'stackC / Budget Media Player'
 $si.Property(5)  = 'Media Player;4K HDR10;HyperTSR;Optical Flow;96kHz;24-bit;WASAPI;D3D11;x64'
 $si.Property(6)  = 'Ultra-low-budget 64-bit Windows video & audio player with D3D11 HyperTSR 4K HDR10 upscaling, any-Hz Optical Flow, and 96 kHz / 24-bit WASAPI audio.'
@@ -109,7 +109,7 @@ $props = [ordered]@{
     'ProductCode'            = ('{' + [guid]::NewGuid().ToString().ToUpper() + '}')
     'UpgradeCode'            = '{C84A91F2-5D37-4B61-9A14-83F2B0D6E419}'
     'ProductName'            = 'Budget Media Player'
-    'ProductVersion'         = '1.0.0'
+    'ProductVersion'         = '1.1.0'
     'Manufacturer'           = 'stackC / Budget Media Player'
     'ProductLanguage'        = '1033'
     'REINSTALLMODE'          = 'amus'

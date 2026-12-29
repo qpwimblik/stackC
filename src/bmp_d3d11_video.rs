@@ -12,7 +12,7 @@ use std::time::Instant;
 use crate::bmp_audio::{AudioAirPreset, HiFi96kUpsampler};
 use crate::bmp_shaders::{
     HLSL_PS_AUDIO_VIS, HLSL_PS_DOWNSAMPLE_LUMA, HLSL_PS_FLOW_INTERP, HLSL_PS_HYPERTSR_4K_HDR,
-    HLSL_PS_NV12_TO_RGB, HLSL_PS_OPTICAL_FLOW, HLSL_VS_FULLSCREEN,
+    HLSL_PS_NV12_TO_RGB, HLSL_PS_OPTICAL_FLOW, HLSL_PS_PRESENT, HLSL_VS_FULLSCREEN,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,12 +106,15 @@ pub struct BudgetBenchReport {
 #[cfg(windows)]
 mod d3d11_win32 {
     use super::{
-        BudgetGpuDisplayAudit, BudgetVideoConfig, HLSL_PS_AUDIO_VIS, HLSL_PS_DOWNSAMPLE_LUMA,
-        HLSL_PS_FLOW_INTERP, HLSL_PS_HYPERTSR_4K_HDR, HLSL_PS_NV12_TO_RGB, HLSL_PS_OPTICAL_FLOW,
-        HLSL_VS_FULLSCREEN,
+        BudgetGpuDisplayAudit, BudgetQualityTier, BudgetVideoConfig, HLSL_PS_AUDIO_VIS,
+        HLSL_PS_DOWNSAMPLE_LUMA, HLSL_PS_FLOW_INTERP, HLSL_PS_HYPERTSR_4K_HDR,
+        HLSL_PS_NV12_TO_RGB, HLSL_PS_OPTICAL_FLOW, HLSL_PS_PRESENT, HLSL_VS_FULLSCREEN,
     };
     use std::ffi::c_void;
 
+    const IID_IDXGIDEVICE: [u8; 16] = [
+        0xfa, 0x77, 0xec, 0x54, 0x77, 0x13, 0xe6, 0x44, 0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c,
+    ];
     const IID_IDXGIFACTORY2: [u8; 16] = [
         0x1c, 0x3a, 0xc8, 0x50, 0x72, 0xe0, 0x48, 0x4c, 0x87, 0xb0, 0x36, 0x30, 0xfa, 0x36, 0xa6, 0xd0,
     ];
@@ -131,23 +134,47 @@ mod d3d11_win32 {
     const DXGI_FORMAT_R10G10B10A2_UNORM: u32 = 24;
     const DXGI_FORMAT_R16G16B16A16_FLOAT: u32 = 10;
     const DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020: u32 = 12;
+    const DXGI_SWAP_EFFECT_DISCARD: u32 = 0;
+    const DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL: u32 = 3;
     const DXGI_SWAP_EFFECT_FLIP_DISCARD: u32 = 4;
     const DXGI_USAGE_RENDER_TARGET_OUTPUT: u32 = 0x20;
     const D3D11_USAGE_DEFAULT: u32 = 0;
     const D3D11_USAGE_DYNAMIC: u32 = 2;
+    const D3D11_USAGE_STAGING: u32 = 3;
     const D3D11_BIND_SHADER_RESOURCE: u32 = 0x8;
     const D3D11_BIND_RENDER_TARGET: u32 = 0x20;
     const D3D11_BIND_CONSTANT_BUFFER: u32 = 0x4;
     const D3D11_CPU_ACCESS_WRITE: u32 = 0x10000;
+    const D3D11_CPU_ACCESS_READ: u32 = 0x20000;
+    const D3D11_MAP_READ: u32 = 1;
     const D3D11_MAP_WRITE_DISCARD: u32 = 4;
     const D3D11_SDK_VERSION: u32 = 7;
     const D3D_DRIVER_TYPE_HARDWARE: u32 = 1;
     const D3D_DRIVER_TYPE_WARP: u32 = 5;
+    const D3D_FEATURE_LEVEL_11_1: u32 = 0xB100;
     const D3D_FEATURE_LEVEL_11_0: u32 = 0xB000;
+    const D3D_FEATURE_LEVEL_10_1: u32 = 0xA100;
+    const D3D_FEATURE_LEVEL_10_0: u32 = 0xA000;
     const D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST: u32 = 4;
     const D3D11_FILTER_MIN_MAG_MIP_LINEAR: u32 = 0x15;
     const D3D11_TEXTURE_ADDRESS_CLAMP: u32 = 3;
     const D3D11_COMPARISON_NEVER: u32 = 1;
+    const D3D11_FILL_SOLID: u32 = 3;
+    const D3D11_CULL_NONE: u32 = 1;
+
+    #[repr(C)]
+    struct D3d11RasterizerDesc {
+        fill_mode: u32,
+        cull_mode: u32,
+        front_counter_clockwise: i32,
+        depth_bias: i32,
+        depth_bias_clamp: f32,
+        slope_scaled_depth_bias: f32,
+        depth_clip_enable: i32,
+        scissor_enable: i32,
+        multisample_enable: i32,
+        antialiased_line_enable: i32,
+    }
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -313,17 +340,17 @@ mod d3d11_win32 {
     ) -> i32;
 
     unsafe fn load_d3dcompile() -> Option<FnD3dCompile> {
-        let h = LoadLibraryA(b"d3dcompiler_47.dll\0".as_ptr());
-        if h == 0 {
-            return None;
+        for dll in [b"d3dcompiler_47.dll\0".as_ptr(), b"d3dcompiler_43.dll\0".as_ptr()] {
+            let h = LoadLibraryA(dll);
+            if h != 0 {
+                let p = GetProcAddress(h, b"D3DCompile\0".as_ptr());
+                if !p.is_null() {
+                    // SAFETY: `p` is non-null `D3DCompile` from `d3dcompiler_*.dll` matching `FnD3dCompile`.
+                    return Some(std::mem::transmute_copy(&p));
+                }
+            }
         }
-        let p = GetProcAddress(h, b"D3DCompile\0".as_ptr());
-        if p.is_null() {
-            None
-        } else {
-            // SAFETY: `p` is non-null `D3DCompile` from `d3dcompiler_47.dll` matching `FnD3dCompile`.
-            Some(std::mem::transmute_copy(&p))
-        }
+        None
     }
 
     unsafe fn compile_hlsl(
@@ -447,37 +474,51 @@ mod d3d11_win32 {
             type FnOutDesc1 = unsafe extern "system" fn(*mut c_void, *mut DxgiOutputDesc1) -> i32;
 
             let ea: FnEnumA = vfn(fac, 12);
-            let mut ad: *mut c_void = std::ptr::null_mut();
-            if ea(fac, 0, &mut ad) == 0 && !ad.is_null() {
-                let gd: FnDesc1 = vfn(ad, 10);
-                let mut desc = std::mem::zeroed::<DxgiAdapterDesc1>();
-                if gd(ad, &mut desc) == 0 {
-                    audit.adapter_name = utf16_arr_to_string(&desc.description);
-                    audit.vendor_id = desc.vendor_id;
-                    audit.dedicated_vram_mb = (desc.dedicated_video_memory as u64) / (1024 * 1024);
-                    audit.shared_ram_mb = (desc.shared_system_memory as u64) / (1024 * 1024);
-                    audit.is_integrated = audit.dedicated_vram_mb < 1024;
+            let mut got_primary = false;
+            let mut got_output = false;
+            for idx in 0..8u32 {
+                let mut ad: *mut c_void = std::ptr::null_mut();
+                if ea(fac, idx, &mut ad) != 0 || ad.is_null() {
+                    break;
                 }
-                let eo: FnEnumO = vfn(ad, 7);
-                let mut out: *mut c_void = std::ptr::null_mut();
-                if eo(ad, 0, &mut out) == 0 && !out.is_null() {
-                    let qi: FnQi = vfn(out, 0);
-                    let mut out6: *mut c_void = std::ptr::null_mut();
-                    if qi(out, &IID_IDXGI_OUTPUT6, &mut out6) == 0 && !out6.is_null() {
-                        let od: FnOutDesc1 = vfn(out6, 27);
-                        let mut d1 = std::mem::zeroed::<DxgiOutputDesc1>();
-                        if od(out6, &mut d1) == 0 {
-                            audit.display_width = (d1.desktop_coords.right - d1.desktop_coords.left).max(1) as u32;
-                            audit.display_height = (d1.desktop_coords.bottom - d1.desktop_coords.top).max(1) as u32;
-                            audit.bits_per_color = d1.bits_per_color;
-                            audit.hdr10_active = d1.color_space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
-                            audit.max_luminance_nits = d1.max_luminance;
-                        }
-                        release_com(out6);
+                if !got_primary {
+                    let gd: FnDesc1 = vfn(ad, 10);
+                    let mut desc = std::mem::zeroed::<DxgiAdapterDesc1>();
+                    if gd(ad, &mut desc) == 0 {
+                        audit.adapter_name = utf16_arr_to_string(&desc.description);
+                        audit.vendor_id = desc.vendor_id;
+                        audit.dedicated_vram_mb = (desc.dedicated_video_memory as u64) / (1024 * 1024);
+                        audit.shared_ram_mb = (desc.shared_system_memory as u64) / (1024 * 1024);
+                        audit.is_integrated = audit.dedicated_vram_mb < 1024;
+                        got_primary = true;
                     }
-                    release_com(out);
+                }
+                if !got_output {
+                    let eo: FnEnumO = vfn(ad, 7);
+                    let mut out: *mut c_void = std::ptr::null_mut();
+                    if eo(ad, 0, &mut out) == 0 && !out.is_null() {
+                        let qi: FnQi = vfn(out, 0);
+                        let mut out6: *mut c_void = std::ptr::null_mut();
+                        if qi(out, &IID_IDXGI_OUTPUT6, &mut out6) == 0 && !out6.is_null() {
+                            let od: FnOutDesc1 = vfn(out6, 27);
+                            let mut d1 = std::mem::zeroed::<DxgiOutputDesc1>();
+                            if od(out6, &mut d1) == 0 {
+                                audit.display_width = (d1.desktop_coords.right - d1.desktop_coords.left).max(1) as u32;
+                                audit.display_height = (d1.desktop_coords.bottom - d1.desktop_coords.top).max(1) as u32;
+                                audit.bits_per_color = d1.bits_per_color;
+                                audit.hdr10_active = d1.color_space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+                                audit.max_luminance_nits = d1.max_luminance;
+                                got_output = true;
+                            }
+                            release_com(out6);
+                        }
+                        release_com(out);
+                    }
                 }
                 release_com(ad);
+                if got_primary && got_output {
+                    break;
+                }
             }
             release_com(fac);
         }
@@ -522,23 +563,47 @@ mod d3d11_win32 {
         }
     }
 
+    fn fit_aspect_viewport(src_w: u32, src_h: u32, out_w: u32, out_h: u32) -> (f32, f32, f32, f32) {
+        let ow = out_w.max(1) as f32;
+        let oh = out_h.max(1) as f32;
+        if src_w == 0 || src_h == 0 {
+            return (0.0, 0.0, ow, oh);
+        }
+        let sa = (src_w as f32) / (src_h as f32);
+        let da = ow / oh;
+        if (sa - da).abs() < 0.005 {
+            (0.0, 0.0, ow, oh)
+        } else if sa > da {
+            let vh = (ow / sa).max(1.0);
+            (0.0, (oh - vh) * 0.5, ow, vh)
+        } else {
+            let vw = (oh * sa).max(1.0);
+            ((ow - vw) * 0.5, 0.0, vw, oh)
+        }
+    }
+
     pub struct NativeD3d11Renderer {
         dev: *mut c_void,
         ctx: *mut c_void,
         swapchain: *mut c_void,
         back_rtv: *mut c_void,
+        swapchain_fmt: u32,
+        swapchain_buffers: u32,
         sampler: *mut c_void,
+        rs_nocull: *mut c_void,
         vs_fs: *mut c_void,
         ps_nv12: *mut c_void,
         ps_down: *mut c_void,
         ps_flow: *mut c_void,
         ps_interp: *mut c_void,
         ps_hypertsr: *mut c_void,
+        ps_present: *mut c_void,
         ps_vis: *mut c_void,
         cb_down: *mut c_void,
         cb_flow: *mut c_void,
         cb_interp: *mut c_void,
         cb_hyper: *mut c_void,
+        cb_present: *mut c_void,
         cb_vis: *mut c_void,
         tex_y: TexView,
         tex_uv: TexView,
@@ -548,8 +613,10 @@ mod d3d11_win32 {
         interp_tex: TexView,
         hist_tex: [TexView; 2],
         offscreen_out: TexView,
+        offscreen_fmt: u32,
         ring_idx: usize,
         hist_idx: usize,
+        is_integrated_gpu: bool,
         pub src_w: u32,
         pub src_h: u32,
         pub out_w: u32,
@@ -621,10 +688,47 @@ mod d3d11_win32 {
             }
         }
 
+        unsafe fn get_factory_from_device(dev: *mut c_void) -> *mut c_void {
+            type FnQi = unsafe extern "system" fn(*mut c_void, *const [u8; 16], *mut *mut c_void) -> i32;
+            type FnGetAd = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32;
+            type FnGetPar = unsafe extern "system" fn(*mut c_void, *const [u8; 16], *mut *mut c_void) -> i32;
+            let qi: FnQi = vfn(dev, 0);
+            let mut dxgi_dev: *mut c_void = std::ptr::null_mut();
+            if qi(dev, &IID_IDXGIDEVICE, &mut dxgi_dev) == 0 && !dxgi_dev.is_null() {
+                let get_ad: FnGetAd = vfn(dxgi_dev, 7);
+                let mut adapter: *mut c_void = std::ptr::null_mut();
+                if get_ad(dxgi_dev, &mut adapter) == 0 && !adapter.is_null() {
+                    let get_par: FnGetPar = vfn(adapter, 6);
+                    let mut fac: *mut c_void = std::ptr::null_mut();
+                    let hr = get_par(adapter, &IID_IDXGIFACTORY2, &mut fac);
+                    release_com(adapter);
+                    release_com(dxgi_dev);
+                    if hr == 0 && !fac.is_null() {
+                        return fac;
+                    }
+                } else {
+                    release_com(dxgi_dev);
+                }
+            }
+            let mut fac: *mut c_void = std::ptr::null_mut();
+            let _ = CreateDXGIFactory1(&IID_IDXGIFACTORY2, &mut fac);
+            fac
+        }
+
         pub fn new(hwnd: *mut c_void, out_w: u32, out_h: u32, want_hdr10: bool) -> Result<Self, String> {
             unsafe {
-                let compile = load_d3dcompile().ok_or("d3dcompiler_47.dll unavailable")?;
-                let fl = D3D_FEATURE_LEVEL_11_0;
+                let compile = load_d3dcompile().ok_or("d3dcompiler_47.dll / d3dcompiler_43.dll unavailable")?;
+                let fls_11_1 = [
+                    D3D_FEATURE_LEVEL_11_1,
+                    D3D_FEATURE_LEVEL_11_0,
+                    D3D_FEATURE_LEVEL_10_1,
+                    D3D_FEATURE_LEVEL_10_0,
+                ];
+                let fls_11_0 = [
+                    D3D_FEATURE_LEVEL_11_0,
+                    D3D_FEATURE_LEVEL_10_1,
+                    D3D_FEATURE_LEVEL_10_0,
+                ];
                 let mut dev: *mut c_void = std::ptr::null_mut();
                 let mut ctx: *mut c_void = std::ptr::null_mut();
                 let mut out_fl = 0u32;
@@ -633,8 +737,8 @@ mod d3d11_win32 {
                     D3D_DRIVER_TYPE_HARDWARE,
                     std::ptr::null_mut(),
                     0,
-                    &fl,
-                    1,
+                    fls_11_1.as_ptr(),
+                    fls_11_1.len() as u32,
                     D3D11_SDK_VERSION,
                     &mut dev,
                     &mut out_fl,
@@ -643,11 +747,11 @@ mod d3d11_win32 {
                 if hr < 0 || dev.is_null() {
                     hr = D3D11CreateDevice(
                         std::ptr::null_mut(),
-                        D3D_DRIVER_TYPE_WARP,
+                        D3D_DRIVER_TYPE_HARDWARE,
                         std::ptr::null_mut(),
                         0,
-                        &fl,
-                        1,
+                        fls_11_0.as_ptr(),
+                        fls_11_0.len() as u32,
                         D3D11_SDK_VERSION,
                         &mut dev,
                         &mut out_fl,
@@ -655,36 +759,88 @@ mod d3d11_win32 {
                     );
                 }
                 if hr < 0 || dev.is_null() {
+                    hr = D3D11CreateDevice(
+                        std::ptr::null_mut(),
+                        D3D_DRIVER_TYPE_WARP,
+                        std::ptr::null_mut(),
+                        0,
+                        fls_11_0.as_ptr(),
+                        fls_11_0.len() as u32,
+                        D3D11_SDK_VERSION,
+                        &mut dev,
+                        &mut out_fl,
+                        &mut ctx,
+                    );
+                }
+                if hr < 0 || dev.is_null() || ctx.is_null() {
                     return Err(format!("D3D11CreateDevice failed hr=0x{:08X}", hr as u32));
                 }
 
-                // Compile all 7 SM5.0 shaders live.
-                let b_vs = compile_hlsl(compile, HLSL_VS_FULLSCREEN, b"main\0", b"vs_5_0\0")?;
-                let b_nv = compile_hlsl(compile, HLSL_PS_NV12_TO_RGB, b"main\0", b"ps_5_0\0")?;
-                let b_dn = compile_hlsl(compile, HLSL_PS_DOWNSAMPLE_LUMA, b"main\0", b"ps_5_0\0")?;
-                let b_fl = compile_hlsl(compile, HLSL_PS_OPTICAL_FLOW, b"main\0", b"ps_5_0\0")?;
-                let b_in = compile_hlsl(compile, HLSL_PS_FLOW_INTERP, b"main\0", b"ps_5_0\0")?;
-                let b_ht = compile_hlsl(compile, HLSL_PS_HYPERTSR_4K_HDR, b"main\0", b"ps_5_0\0")?;
-                let b_vi = compile_hlsl(compile, HLSL_PS_AUDIO_VIS, b"main\0", b"ps_5_0\0")?;
+                // Determine if adapter is integrated (< 1 GiB dedicated VRAM).
+                let mut is_integrated_gpu = false;
+                {
+                    type FnQi = unsafe extern "system" fn(*mut c_void, *const [u8; 16], *mut *mut c_void) -> i32;
+                    type FnGetAd = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32;
+                    type FnDesc1 = unsafe extern "system" fn(*mut c_void, *mut DxgiAdapterDesc1) -> i32;
+                    let qi: FnQi = vfn(dev, 0);
+                    let mut dxgi_dev: *mut c_void = std::ptr::null_mut();
+                    if qi(dev, &IID_IDXGIDEVICE, &mut dxgi_dev) == 0 && !dxgi_dev.is_null() {
+                        let ga: FnGetAd = vfn(dxgi_dev, 7);
+                        let mut ad: *mut c_void = std::ptr::null_mut();
+                        if ga(dxgi_dev, &mut ad) == 0 && !ad.is_null() {
+                            let gd: FnDesc1 = vfn(ad, 10);
+                            let mut desc = std::mem::zeroed::<DxgiAdapterDesc1>();
+                            if gd(ad, &mut desc) == 0 {
+                                is_integrated_gpu = (desc.dedicated_video_memory as u64) < (1024 * 1024 * 1024);
+                            }
+                            release_com(ad);
+                        }
+                        release_com(dxgi_dev);
+                    }
+                }
+
+                // Compile all 8 shaders live (SM5.0 for FL11+, SM4.0 fallback for FL10.x).
+                let (vs_tgt, ps_tgt): (&[u8], &[u8]) = if out_fl >= D3D_FEATURE_LEVEL_11_0 {
+                    (b"vs_5_0\0", b"ps_5_0\0")
+                } else {
+                    (b"vs_4_0\0", b"ps_4_0\0")
+                };
+                let b_vs = compile_hlsl(compile, HLSL_VS_FULLSCREEN, b"main\0", vs_tgt)?;
+                let b_nv = compile_hlsl(compile, HLSL_PS_NV12_TO_RGB, b"main\0", ps_tgt)?;
+                let b_dn = compile_hlsl(compile, HLSL_PS_DOWNSAMPLE_LUMA, b"main\0", ps_tgt)?;
+                let b_fl = compile_hlsl(compile, HLSL_PS_OPTICAL_FLOW, b"main\0", ps_tgt)?;
+                let b_in = compile_hlsl(compile, HLSL_PS_FLOW_INTERP, b"main\0", ps_tgt)?;
+                let b_ht = compile_hlsl(compile, HLSL_PS_HYPERTSR_4K_HDR, b"main\0", ps_tgt)?;
+                let b_pr = compile_hlsl(compile, HLSL_PS_PRESENT, b"main\0", ps_tgt)?;
+                let b_vi = compile_hlsl(compile, HLSL_PS_AUDIO_VIS, b"main\0", ps_tgt)?;
 
                 type FnVs = unsafe extern "system" fn(*mut c_void, *const u8, usize, *mut c_void, *mut *mut c_void) -> i32;
                 type FnPs = unsafe extern "system" fn(*mut c_void, *const u8, usize, *mut c_void, *mut *mut c_void) -> i32;
                 let cvs: FnVs = vfn(dev, 12);
                 let cps: FnPs = vfn(dev, 15);
+                let create_ps = |label: &str, bytes: &[u8]| -> Result<*mut c_void, String> {
+                    let mut p: *mut c_void = std::ptr::null_mut();
+                    let shr = cps(dev, bytes.as_ptr(), bytes.len(), std::ptr::null_mut(), &mut p);
+                    if shr < 0 || p.is_null() {
+                        Err(format!("CreatePixelShader({label}) hr=0x{:08X}", shr as u32))
+                    } else {
+                        Ok(p)
+                    }
+                };
                 let mut vs_fs: *mut c_void = std::ptr::null_mut();
-                let mut ps_nv12: *mut c_void = std::ptr::null_mut();
-                let mut ps_down: *mut c_void = std::ptr::null_mut();
-                let mut ps_flow: *mut c_void = std::ptr::null_mut();
-                let mut ps_interp: *mut c_void = std::ptr::null_mut();
-                let mut ps_hypertsr: *mut c_void = std::ptr::null_mut();
-                let mut ps_vis: *mut c_void = std::ptr::null_mut();
-                cvs(dev, b_vs.as_ptr(), b_vs.len(), std::ptr::null_mut(), &mut vs_fs);
-                cps(dev, b_nv.as_ptr(), b_nv.len(), std::ptr::null_mut(), &mut ps_nv12);
-                cps(dev, b_dn.as_ptr(), b_dn.len(), std::ptr::null_mut(), &mut ps_down);
-                cps(dev, b_fl.as_ptr(), b_fl.len(), std::ptr::null_mut(), &mut ps_flow);
-                cps(dev, b_in.as_ptr(), b_in.len(), std::ptr::null_mut(), &mut ps_interp);
-                cps(dev, b_ht.as_ptr(), b_ht.len(), std::ptr::null_mut(), &mut ps_hypertsr);
-                cps(dev, b_vi.as_ptr(), b_vi.len(), std::ptr::null_mut(), &mut ps_vis);
+                let vhr = cvs(dev, b_vs.as_ptr(), b_vs.len(), std::ptr::null_mut(), &mut vs_fs);
+                if vhr < 0 || vs_fs.is_null() {
+                    release_com(ctx);
+                    release_com(dev);
+                    return Err(format!("CreateVertexShader hr=0x{:08X}", vhr as u32));
+                }
+                let ps_nv12 = create_ps("nv12", &b_nv)?;
+                let ps_down = create_ps("down", &b_dn)?;
+                let ps_flow = create_ps("flow", &b_fl)?;
+                let ps_interp = create_ps("interp", &b_in)?;
+                let ps_hypertsr = create_ps("hypertsr", &b_ht)?;
+                let ps_present = create_ps("present", &b_pr)?;
+                let ps_vis = create_ps("vis", &b_vi)?;
 
                 let samp_desc = D3d11SamplerDesc {
                     filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
@@ -701,57 +857,90 @@ mod d3d11_win32 {
                 type FnSamp = unsafe extern "system" fn(*mut c_void, *const D3d11SamplerDesc, *mut *mut c_void) -> i32;
                 let csamp: FnSamp = vfn(dev, 23);
                 let mut sampler: *mut c_void = std::ptr::null_mut();
-                csamp(dev, &samp_desc, &mut sampler);
+                let sm_hr = csamp(dev, &samp_desc, &mut sampler);
+                if sm_hr < 0 || sampler.is_null() {
+                    return Err(format!("CreateSamplerState hr=0x{:08X}", sm_hr as u32));
+                }
+
+                // Explicit no-cull rasterizer state so fullscreen triangles are never backface-culled.
+                let rs_desc = D3d11RasterizerDesc {
+                    fill_mode: D3D11_FILL_SOLID,
+                    cull_mode: D3D11_CULL_NONE,
+                    front_counter_clockwise: 0,
+                    depth_bias: 0,
+                    depth_bias_clamp: 0.0,
+                    slope_scaled_depth_bias: 0.0,
+                    depth_clip_enable: 1,
+                    scissor_enable: 0,
+                    multisample_enable: 0,
+                    antialiased_line_enable: 0,
+                };
+                type FnRs = unsafe extern "system" fn(*mut c_void, *const D3d11RasterizerDesc, *mut *mut c_void) -> i32;
+                let crs: FnRs = vfn(dev, 22);
+                let mut rs_nocull: *mut c_void = std::ptr::null_mut();
+                let rs_hr = crs(dev, &rs_desc, &mut rs_nocull);
+                if rs_hr < 0 || rs_nocull.is_null() {
+                    return Err(format!("CreateRasterizerState hr=0x{:08X}", rs_hr as u32));
+                }
 
                 let cb_down = Self::create_cb(dev, 16)?;
                 let cb_flow = Self::create_cb(dev, 16)?;
                 let cb_interp = Self::create_cb(dev, 16)?;
                 let cb_hyper = Self::create_cb(dev, 48)?;
+                let cb_present = Self::create_cb(dev, 16)?;
                 let cb_vis = Self::create_cb(dev, 144)?;
 
                 let mut swapchain: *mut c_void = std::ptr::null_mut();
                 let mut back_rtv: *mut c_void = std::ptr::null_mut();
                 let mut hdr_swapchain_active = false;
+                let mut swapchain_fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+                let mut swapchain_buffers = 2u32;
                 let mut offscreen_out = TexView::empty();
+                let mut offscreen_fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
 
                 if !hwnd.is_null() {
-                    let mut fac: *mut c_void = std::ptr::null_mut();
-                    CreateDXGIFactory1(&IID_IDXGIFACTORY2, &mut fac);
-                    if !fac.is_null() {
-                        let sc_fmt = if want_hdr10 {
-                            DXGI_FORMAT_R10G10B10A2_UNORM
-                        } else {
-                            DXGI_FORMAT_R8G8B8A8_UNORM
-                        };
+                    let fac = Self::get_factory_from_device(dev);
+                    if fac.is_null() {
+                        return Err("Failed to acquire IDXGIFactory2 from D3D11 device".to_string());
+                    }
+                    type FnCsc = unsafe extern "system" fn(
+                        *mut c_void,
+                        *mut c_void,
+                        *mut c_void,
+                        *const DxgiSwapChainDesc1,
+                        *const c_void,
+                        *mut c_void,
+                        *mut *mut c_void,
+                    ) -> i32;
+                    let csc: FnCsc = vfn(fac, 15);
+                    let mut attempts: Vec<(u32, u32, u32, bool)> = Vec::with_capacity(4);
+                    if want_hdr10 {
+                        attempts.push((DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_SWAP_EFFECT_FLIP_DISCARD, 2, true));
+                    }
+                    attempts.push((DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SWAP_EFFECT_FLIP_DISCARD, 2, false));
+                    attempts.push((DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, 2, false));
+                    attempts.push((DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SWAP_EFFECT_DISCARD, 1, false));
+
+                    let mut last_hr = -1i32;
+                    for (fmt, effect, bufs, try_hdr) in attempts {
                         let sc_desc = DxgiSwapChainDesc1 {
                             width: out_w.max(64),
                             height: out_h.max(64),
-                            format: sc_fmt,
+                            format: fmt,
                             stereo: 0,
                             sample_count: 1,
                             sample_quality: 0,
                             buffer_usage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                            buffer_count: 2,
+                            buffer_count: bufs,
                             scaling: 0,
-                            swap_effect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                            swap_effect: effect,
                             alpha_mode: 0,
                             flags: 0,
                         };
-                        type FnCsc = unsafe extern "system" fn(
-                            *mut c_void,
-                            *mut c_void,
-                            *mut c_void,
-                            *const DxgiSwapChainDesc1,
-                            *const c_void,
-                            *mut c_void,
-                            *mut *mut c_void,
-                        ) -> i32;
-                        let csc: FnCsc = vfn(fac, 15);
                         let mut sc1: *mut c_void = std::ptr::null_mut();
                         let rc = csc(fac, dev, hwnd, &sc_desc, std::ptr::null(), std::ptr::null_mut(), &mut sc1);
-                        release_com(fac);
                         if rc == 0 && !sc1.is_null() {
-                            if want_hdr10 {
+                            if try_hdr {
                                 type FnQi = unsafe extern "system" fn(*mut c_void, *const [u8; 16], *mut *mut c_void) -> i32;
                                 let qi: FnQi = vfn(sc1, 0);
                                 let mut sc3: *mut c_void = std::ptr::null_mut();
@@ -765,16 +954,24 @@ mod d3d11_win32 {
                                 }
                             }
                             swapchain = sc1;
+                            swapchain_fmt = fmt;
+                            swapchain_buffers = bufs;
                             back_rtv = Self::make_backbuffer_rtv(dev, swapchain)?;
+                            break;
                         }
+                        last_hr = rc;
+                    }
+                    release_com(fac);
+                    if swapchain.is_null() {
+                        return Err(format!("CreateSwapChainForHwnd failed on all 4 tiers hr=0x{:08X}", last_hr as u32));
                     }
                 } else {
-                    let fmt = if want_hdr10 {
+                    offscreen_fmt = if want_hdr10 {
                         DXGI_FORMAT_R10G10B10A2_UNORM
                     } else {
                         DXGI_FORMAT_R8G8B8A8_UNORM
                     };
-                    offscreen_out = Self::create_tex_view(dev, out_w.max(64), out_h.max(64), fmt, false, true)?;
+                    offscreen_out = Self::create_tex_view(dev, out_w.max(64), out_h.max(64), offscreen_fmt, false, true)?;
                     hdr_swapchain_active = want_hdr10;
                 }
 
@@ -783,18 +980,23 @@ mod d3d11_win32 {
                     ctx,
                     swapchain,
                     back_rtv,
+                    swapchain_fmt,
+                    swapchain_buffers,
                     sampler,
+                    rs_nocull,
                     vs_fs,
                     ps_nv12,
                     ps_down,
                     ps_flow,
                     ps_interp,
                     ps_hypertsr,
+                    ps_present,
                     ps_vis,
                     cb_down,
                     cb_flow,
                     cb_interp,
                     cb_hyper,
+                    cb_present,
                     cb_vis,
                     tex_y: TexView::empty(),
                     tex_uv: TexView::empty(),
@@ -804,15 +1006,17 @@ mod d3d11_win32 {
                     interp_tex: TexView::empty(),
                     hist_tex: [TexView::empty(), TexView::empty()],
                     offscreen_out,
+                    offscreen_fmt,
                     ring_idx: 0,
                     hist_idx: 0,
+                    is_integrated_gpu,
                     src_w: 0,
                     src_h: 0,
                     out_w: out_w.max(64),
                     out_h: out_h.max(64),
                     hdr_swapchain_active,
                     frame_counter: 0,
-                    shaders_compiled: 7,
+                    shaders_compiled: 8,
                 };
                 r.ensure_history_buffers(out_w.max(64), out_h.max(64))?;
                 Ok(r)
@@ -880,16 +1084,37 @@ mod d3d11_win32 {
             for t in &mut self.hist_tex {
                 t.release();
             }
-            let fmt = if self.hdr_swapchain_active {
-                DXGI_FORMAT_R10G10B10A2_UNORM
-            } else {
-                DXGI_FORMAT_R8G8B8A8_UNORM
-            };
+            // Keep temporal history in clean sRGB R8G8B8A8_UNORM (no PQ encoding inside feedback loop).
+            let fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
             self.hist_tex[0] = Self::create_tex_view(self.dev, ow, oh, fmt, false, true)?;
             self.hist_tex[1] = Self::create_tex_view(self.dev, ow, oh, fmt, false, true)?;
             self.out_w = ow;
             self.out_h = oh;
             Ok(())
+        }
+
+        pub fn reset_temporal_state(&mut self) {
+            self.frame_counter = 0;
+        }
+
+        unsafe fn set_viewport(&self, x: f32, y: f32, w: f32, h: f32) {
+            type FnVp = unsafe extern "system" fn(*mut c_void, u32, *const D3d11Viewport);
+            let vp: FnVp = vfn(self.ctx, 44);
+            let v = D3d11Viewport {
+                top_left_x: x,
+                top_left_y: y,
+                width: w.max(1.0),
+                height: h.max(1.0),
+                min_depth: 0.0,
+                max_depth: 1.0,
+            };
+            vp(self.ctx, 1, &v);
+        }
+
+        unsafe fn clear_rtv(&self, rtv: *mut c_void, rgba: [f32; 4]) {
+            type FnClr = unsafe extern "system" fn(*mut c_void, *mut c_void, *const [f32; 4]);
+            let clr: FnClr = vfn(self.ctx, 50);
+            clr(self.ctx, rtv, &rgba);
         }
 
         unsafe fn unbind_srvs(&self) {
@@ -901,7 +1126,9 @@ mod d3d11_win32 {
 
         unsafe fn set_pass_common(&self, rtv: *mut c_void, w: u32, h: u32, ps: *mut c_void) {
             type FnOm = unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void, *mut c_void);
-            type FnVp = unsafe extern "system" fn(*mut c_void, u32, *const D3d11Viewport);
+            type FnBlend = unsafe extern "system" fn(*mut c_void, *mut c_void, *const f32, u32);
+            type FnDs = unsafe extern "system" fn(*mut c_void, *mut c_void, u32);
+            type FnRs = unsafe extern "system" fn(*mut c_void, *mut c_void);
             type FnVs = unsafe extern "system" fn(*mut c_void, *mut c_void, *const *mut c_void, u32);
             type FnPs = unsafe extern "system" fn(*mut c_void, *mut c_void, *const *mut c_void, u32);
             type FnIa = unsafe extern "system" fn(*mut c_void, *mut c_void);
@@ -909,7 +1136,9 @@ mod d3d11_win32 {
             type FnSmp = unsafe extern "system" fn(*mut c_void, u32, u32, *const *mut c_void);
 
             let om: FnOm = vfn(self.ctx, 33);
-            let vp: FnVp = vfn(self.ctx, 44);
+            let blend: FnBlend = vfn(self.ctx, 35);
+            let ds: FnDs = vfn(self.ctx, 36);
+            let rs: FnRs = vfn(self.ctx, 43);
             let svs: FnVs = vfn(self.ctx, 11);
             let sps: FnPs = vfn(self.ctx, 9);
             let il: FnIa = vfn(self.ctx, 17);
@@ -917,15 +1146,10 @@ mod d3d11_win32 {
             let ssmp: FnSmp = vfn(self.ctx, 10);
 
             om(self.ctx, 1, &rtv, std::ptr::null_mut());
-            let v = D3d11Viewport {
-                top_left_x: 0.0,
-                top_left_y: 0.0,
-                width: w as f32,
-                height: h as f32,
-                min_depth: 0.0,
-                max_depth: 1.0,
-            };
-            vp(self.ctx, 1, &v);
+            blend(self.ctx, std::ptr::null_mut(), std::ptr::null(), 0xFFFF_FFFF);
+            ds(self.ctx, std::ptr::null_mut(), 0);
+            rs(self.ctx, self.rs_nocull);
+            self.set_viewport(0.0, 0.0, w as f32, h as f32);
             il(self.ctx, std::ptr::null_mut());
             top(self.ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             svs(self.ctx, self.vs_fs, std::ptr::null(), 0);
@@ -1009,7 +1233,8 @@ mod d3d11_win32 {
                 self.draw_fs();
 
                 // Pass 3: Optical flow at 1/8-res (once >= 2 frames uploaded).
-                let fl_cb = [1.0f32 / (fw as f32), 1.0f32 / (fh as f32), 4.0f32, 0.24f32 * 9.0];
+                let radius = if self.is_integrated_gpu { 3.0f32 } else { 4.0f32 };
+                let fl_cb = [1.0f32 / (fw as f32), 1.0f32 / (fh as f32), radius, 0.24f32 * 9.0];
                 self.unbind_srvs();
                 self.update_cb(self.cb_flow, &fl_cb);
                 self.set_pass_common(self.flow_tex.rtv, fw, fh, self.ps_flow);
@@ -1036,14 +1261,20 @@ mod d3d11_win32 {
 
                 type FnSrv = unsafe extern "system" fn(*mut c_void, u32, u32, *const *mut c_void);
                 type FnCb = unsafe extern "system" fn(*mut c_void, u32, u32, *const *mut c_void);
-                type FnCopy = unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void);
                 let ssrv: FnSrv = vfn(self.ctx, 8);
                 let scb: FnCb = vfn(self.ctx, 16);
-                let copy: FnCopy = vfn(self.ctx, 47);
+
+                let (allow_flow, clarity_scale) = match cfg.quality {
+                    BudgetQualityTier::Ultra4k => (true, 1.0f32),
+                    BudgetQualityTier::Auto => (true, 1.0f32),
+                    BudgetQualityTier::Balanced => (true, 0.85f32),
+                    BudgetQualityTier::Eco => (false, 0.65f32),
+                };
 
                 // Pass 4: Flow-Before-4K synthesis at continuous `t_frac` for ANY screen Hz.
-                let flow_on = cfg.optical_flow_enabled && self.frame_counter >= 3;
-                let in_cb = [t_frac.clamp(0.0, 1.0), if flow_on { 1.0f32 } else { 0.0f32 }, 0.0, 0.0];
+                let flow_on = cfg.optical_flow_enabled && allow_flow && self.frame_counter >= 3;
+                let safe_t = if self.frame_counter < 2 { 1.0f32 } else { t_frac.clamp(0.0, 1.0) };
+                let in_cb = [safe_t, if flow_on { 1.0f32 } else { 0.0f32 }, 0.0, 0.0];
                 self.unbind_srvs();
                 self.update_cb(self.cb_interp, &in_cb);
                 self.set_pass_common(self.interp_tex.rtv, self.src_w, self.src_h, self.ps_flow_interp_handle());
@@ -1052,7 +1283,7 @@ mod d3d11_win32 {
                 scb(self.ctx, 0, 1, &self.cb_interp);
                 self.draw_fs();
 
-                // Pass 5: HyperTSR 4K + HDR10 inverse tone-map directly into output history buffer.
+                // Pass 5: HyperTSR 4K clean sRGB into temporal history buffer (no PQ feedback!).
                 let use_hdr = cfg.hdr10_enabled && self.hdr_swapchain_active;
                 let hyp_cb: [f32; 12] = [
                     1.0 / (self.src_w as f32),
@@ -1060,9 +1291,9 @@ mod d3d11_win32 {
                     1.0 / (self.out_w as f32),
                     1.0 / (self.out_h as f32),
                     if cfg.hypertsr_enabled { 1.0 } else { 0.0 },
-                    if use_hdr { 1.0 } else { 0.0 },
+                    0.0,
                     cfg.hdr_peak_nits.clamp(250.0, 4000.0),
-                    cfg.clarity_strength.clamp(0.0, 1.2),
+                    (cfg.clarity_strength * clarity_scale).clamp(0.0, 1.2),
                     (self.frame_counter % 1024) as f32,
                     if self.frame_counter <= 2 { 1.0 } else { 0.0 },
                     0.0,
@@ -1076,19 +1307,31 @@ mod d3d11_win32 {
                 scb(self.ctx, 0, 1, &self.cb_hyper);
                 self.draw_fs();
 
-                // Blit to swapchain backbuffer (or offscreen output texture in headless mode).
-                self.unbind_srvs();
-                if !self.swapchain.is_null() {
-                    type FnGb = unsafe extern "system" fn(*mut c_void, u32, *const [u8; 16], *mut *mut c_void) -> i32;
-                    let gb: FnGb = vfn(self.swapchain, 9);
-                    let mut bb: *mut c_void = std::ptr::null_mut();
-                    if gb(self.swapchain, 0, &IID_ID3D11_TEXTURE2D, &mut bb) == 0 && !bb.is_null() {
-                        copy(self.ctx, bb, self.hist_tex[h_cur].tex);
-                        release_com(bb);
-                    }
-                } else if !self.offscreen_out.tex.is_null() {
-                    copy(self.ctx, self.offscreen_out.tex, self.hist_tex[h_cur].tex);
+                // Pass 6: Present to swapchain backbuffer (or offscreen texture) with aspect-preserving
+                // letterbox/pillarbox viewport and single-pass optional SDR->HDR10 BT.2020 PQ conversion.
+                let target_rtv = if !self.back_rtv.is_null() {
+                    self.back_rtv
+                } else {
+                    self.offscreen_out.rtv
+                };
+                if !target_rtv.is_null() {
+                    let pr_cb: [f32; 4] = [
+                        if use_hdr { 1.0 } else { 0.0 },
+                        cfg.hdr_peak_nits.clamp(250.0, 4000.0),
+                        (self.frame_counter % 1024) as f32,
+                        0.0,
+                    ];
+                    let (vx, vy, vw, vh) = fit_aspect_viewport(self.src_w, self.src_h, self.out_w, self.out_h);
+                    self.unbind_srvs();
+                    self.clear_rtv(target_rtv, [0.0, 0.0, 0.0, 1.0]);
+                    self.update_cb(self.cb_present, &pr_cb);
+                    self.set_pass_common(target_rtv, self.out_w, self.out_h, self.ps_present);
+                    self.set_viewport(vx, vy, vw, vh);
+                    ssrv(self.ctx, 0, 1, &self.hist_tex[h_cur].srv);
+                    scb(self.ctx, 0, 1, &self.cb_present);
+                    self.draw_fs();
                 }
+                self.unbind_srvs();
                 self.hist_idx = h_cur;
                 Ok(())
             }
@@ -1197,6 +1440,78 @@ mod d3d11_win32 {
             }
         }
 
+        pub fn readback_offscreen_rgba(&self) -> Result<(u32, u32, Vec<u8>), String> {
+            if self.offscreen_out.tex.is_null() {
+                return Err("Offscreen target not initialized".to_string());
+            }
+            unsafe {
+                let w = self.out_w.max(1);
+                let h = self.out_h.max(1);
+                let desc = D3d11Tex2dDesc {
+                    width: w,
+                    height: h,
+                    mip_levels: 1,
+                    array_size: 1,
+                    format: self.offscreen_fmt,
+                    sample_count: 1,
+                    sample_quality: 0,
+                    usage: D3D11_USAGE_STAGING,
+                    bind_flags: 0,
+                    cpu_access_flags: D3D11_CPU_ACCESS_READ,
+                    misc_flags: 0,
+                };
+                type FnTex = unsafe extern "system" fn(*mut c_void, *const D3d11Tex2dDesc, *const c_void, *mut *mut c_void) -> i32;
+                type FnCopy = unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void);
+                type FnMap = unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u32, u32, *mut D3d11Mapped) -> i32;
+                type FnUnmap = unsafe extern "system" fn(*mut c_void, *mut c_void, u32);
+                let ct: FnTex = vfn(self.dev, 5);
+                let mut staging: *mut c_void = std::ptr::null_mut();
+                let hr = ct(self.dev, &desc, std::ptr::null(), &mut staging);
+                if hr < 0 || staging.is_null() {
+                    return Err(format!("CreateTexture2D(staging) hr=0x{:08X}", hr as u32));
+                }
+                let copy: FnCopy = vfn(self.ctx, 47);
+                copy(self.ctx, staging, self.offscreen_out.tex);
+                let _ = self.wait_gpu_idle();
+
+                let map: FnMap = vfn(self.ctx, 14);
+                let unmap: FnUnmap = vfn(self.ctx, 15);
+                let mut mp = std::mem::zeroed::<D3d11Mapped>();
+                let mhr = map(self.ctx, staging, 0, D3D11_MAP_READ, 0, &mut mp);
+                if mhr < 0 || mp.p_data.is_null() {
+                    release_com(staging);
+                    return Err(format!("Map(staging) hr=0x{:08X}", mhr as u32));
+                }
+                let mut out = vec![0u8; (w as usize) * (h as usize) * 4];
+                let pitch = mp.row_pitch as usize;
+                let is_10bit = self.offscreen_fmt == DXGI_FORMAT_R10G10B10A2_UNORM;
+                for row in 0..(h as usize) {
+                    // SAFETY: `Map` succeeded with non-null `p_data` and valid `row_pitch` for `h` rows.
+                    let src_row = std::slice::from_raw_parts(mp.p_data.add(row * pitch), (w as usize) * 4);
+                    let dst_row = &mut out[row * (w as usize) * 4..(row + 1) * (w as usize) * 4];
+                    if is_10bit {
+                        for x in 0..(w as usize) {
+                            let v = u32::from_le_bytes([
+                                src_row[x * 4],
+                                src_row[x * 4 + 1],
+                                src_row[x * 4 + 2],
+                                src_row[x * 4 + 3],
+                            ]);
+                            dst_row[x * 4] = ((v & 0x3FF) >> 2) as u8;
+                            dst_row[x * 4 + 1] = (((v >> 10) & 0x3FF) >> 2) as u8;
+                            dst_row[x * 4 + 2] = (((v >> 20) & 0x3FF) >> 2) as u8;
+                            dst_row[x * 4 + 3] = 255;
+                        }
+                    } else {
+                        dst_row.copy_from_slice(src_row);
+                    }
+                }
+                unmap(self.ctx, staging, 0);
+                release_com(staging);
+                Ok((w, h, out))
+            }
+        }
+
         pub fn resize(&mut self, w: u32, h: u32) -> Result<(), String> {
             let nw = w.max(64);
             let nh = h.max(64);
@@ -1213,12 +1528,7 @@ mod d3d11_win32 {
 
                 type FnRz = unsafe extern "system" fn(*mut c_void, u32, u32, u32, u32, u32) -> i32;
                 let rz: FnRz = vfn(self.swapchain, 13);
-                let fmt = if self.hdr_swapchain_active {
-                    DXGI_FORMAT_R10G10B10A2_UNORM
-                } else {
-                    DXGI_FORMAT_R8G8B8A8_UNORM
-                };
-                let hr = rz(self.swapchain, 2, nw, nh, fmt, 0);
+                let hr = rz(self.swapchain, self.swapchain_buffers, nw, nh, self.swapchain_fmt, 0);
                 if hr < 0 {
                     return Err(format!("ResizeBuffers hr=0x{:08X}", hr as u32));
                 }
@@ -1247,12 +1557,15 @@ mod d3d11_win32 {
                 }
                 self.offscreen_out.release();
                 release_com(self.cb_vis);
+                release_com(self.cb_present);
                 release_com(self.cb_hyper);
                 release_com(self.cb_interp);
                 release_com(self.cb_flow);
                 release_com(self.cb_down);
+                release_com(self.rs_nocull);
                 release_com(self.sampler);
                 release_com(self.ps_vis);
+                release_com(self.ps_present);
                 release_com(self.ps_hypertsr);
                 release_com(self.ps_interp);
                 release_com(self.ps_flow);
@@ -1375,6 +1688,22 @@ impl D3d11BudgetRenderer {
         }
     }
 
+    pub fn reset_temporal_state(&mut self) {
+        #[cfg(windows)]
+        self.inner.reset_temporal_state();
+    }
+
+    pub fn readback_offscreen_rgba(&self) -> Result<(u32, u32, Vec<u8>), String> {
+        #[cfg(windows)]
+        {
+            self.inner.readback_offscreen_rgba()
+        }
+        #[cfg(not(windows))]
+        {
+            Err("D3D11 requires Windows".to_string())
+        }
+    }
+
     pub fn resize(&mut self, w: u32, h: u32) -> Result<(), String> {
         #[cfg(windows)]
         {
@@ -1451,6 +1780,35 @@ pub fn run_budget_player_benchmark() -> Result<BudgetBenchReport, String> {
     })
 }
 
+/// Renders a real NV12 video frame offscreen through the full D3D11 pipeline and reads back pixels
+/// to prove end-to-end visual output `(mean_luma, min_luma, max_luma)`.
+pub fn verify_video_render_nv12(w: u32, h: u32, y: &[u8], uv: &[u8]) -> Result<(f32, u8, u8), String> {
+    let mut r = D3d11BudgetRenderer::new(std::ptr::null_mut(), 640, 360, false)?;
+    let cfg = BudgetVideoConfig {
+        hdr10_enabled: false,
+        ..BudgetVideoConfig::default()
+    };
+    r.upload_nv12(w, h, y, uv)?;
+    r.render_video(1.0, &cfg)?;
+    let (_ow, _oh, rgba) = r.readback_offscreen_rgba()?;
+    let mut sum = 0.0f64;
+    let mut mn = 255u8;
+    let mut mx = 0u8;
+    let px_cnt = (rgba.len() / 4).max(1);
+    for px in rgba.chunks_exact(4) {
+        let l = (0.2126 * (px[0] as f32) + 0.7152 * (px[1] as f32) + 0.0722 * (px[2] as f32))
+            .clamp(0.0, 255.0) as u8;
+        sum += l as f64;
+        if l < mn {
+            mn = l;
+        }
+        if l > mx {
+            mx = l;
+        }
+    }
+    Ok(((sum / (px_cnt as f64)) as f32, mn, mx))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1458,9 +1816,69 @@ mod tests {
     #[test]
     fn gpu_display_probe_and_live_hlsl_4k_bench_pass() {
         let rep = run_budget_player_benchmark().expect("live D3D11 4K HyperTSR+flow bench");
-        assert_eq!(rep.shaders_compiled, 7);
+        assert_eq!(rep.shaders_compiled, 8);
         assert!(rep.gpu_4k_fps > 0.0);
         assert!(rep.audio_realtime_headroom_x > 2.0);
         assert!(rep.audio_peak_dbfs <= -0.45);
+    }
+
+    #[test]
+    fn live_d3d11_video_and_vis_render_nonblack_pixels() {
+        let sw = 320u32;
+        let sh = 180u32;
+        let y_buf = vec![200u8; (sw * sh) as usize];
+        let mut uv_buf = vec![0u8; (sw * (sh / 2)) as usize];
+        for p in uv_buf.chunks_exact_mut(2) {
+            p[0] = 90;  // U -> warm red-orange bias
+            p[1] = 210; // V
+        }
+        // 1) SDR video pipeline readback
+        let mut r_sdr = D3d11BudgetRenderer::new(std::ptr::null_mut(), 320, 180, false).expect("sdr init");
+        let cfg_sdr = BudgetVideoConfig {
+            hdr10_enabled: false,
+            ..BudgetVideoConfig::default()
+        };
+        for _ in 0..3 {
+            r_sdr.upload_nv12(sw, sh, &y_buf, &uv_buf).expect("upload sdr");
+        }
+        r_sdr.render_video(0.5, &cfg_sdr).expect("render sdr");
+        let (_, _, rgba_sdr) = r_sdr.readback_offscreen_rgba().expect("readback sdr");
+        let mut sum_l = 0.0f64;
+        let mut max_l = 0u8;
+        let mut sum_r = 0.0f64;
+        let mut sum_b = 0.0f64;
+        for px in rgba_sdr.chunks_exact(4) {
+            sum_r += px[0] as f64;
+            sum_b += px[2] as f64;
+            let l = (0.2126 * px[0] as f32 + 0.7152 * px[1] as f32 + 0.0722 * px[2] as f32) as u8;
+            sum_l += l as f64;
+            max_l = max_l.max(l);
+        }
+        let n = (rgba_sdr.len() / 4) as f64;
+        let mean_l = sum_l / n;
+        assert!(mean_l > 80.0, "SDR render too dark: mean_luma={mean_l}");
+        assert!(max_l > 150, "SDR render max_luma={max_l}");
+        assert!(sum_r > sum_b, "expected warm red bias (R={sum_r} > B={sum_b})");
+
+        // 2) HDR10 video pipeline readback (must not double-PQ or render black)
+        let mut r_hdr = D3d11BudgetRenderer::new(std::ptr::null_mut(), 320, 180, true).expect("hdr init");
+        let cfg_hdr = BudgetVideoConfig {
+            hdr10_enabled: true,
+            ..BudgetVideoConfig::default()
+        };
+        for _ in 0..3 {
+            r_hdr.upload_nv12(sw, sh, &y_buf, &uv_buf).expect("upload hdr");
+        }
+        r_hdr.render_video(0.5, &cfg_hdr).expect("render hdr");
+        let (_, _, rgba_hdr) = r_hdr.readback_offscreen_rgba().expect("readback hdr");
+        let max_hdr = rgba_hdr.chunks_exact(4).map(|p| p[0].max(p[1]).max(p[2])).max().unwrap_or(0);
+        assert!(max_hdr > 80, "HDR10 render too dark: max={max_hdr}");
+
+        // 3) Audio spectrum visualizer readback
+        let bands = [0.75f32; 32];
+        r_sdr.render_audio_vis(&bands, 0.5, 1.0);
+        let (_, _, rgba_vis) = r_sdr.readback_offscreen_rgba().expect("readback vis");
+        let max_vis = rgba_vis.chunks_exact(4).map(|p| p[0].max(p[1]).max(p[2])).max().unwrap_or(0);
+        assert!(max_vis > 120, "Audio vis render too dark: max={max_vis}");
     }
 }

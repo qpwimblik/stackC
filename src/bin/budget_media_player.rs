@@ -22,14 +22,15 @@ use stackc::bmp_audio::{
     probe_wasapi_default_endpoint, AudioAirPreset, HiFi96kUpsampler, WasapiPlayer,
 };
 use stackc::bmp_d3d11_video::{
-    probe_display_and_gpu, run_budget_player_benchmark, BudgetVideoConfig, D3d11BudgetRenderer,
+    probe_display_and_gpu, run_budget_player_benchmark, verify_video_render_nv12,
+    BudgetVideoConfig, D3d11BudgetRenderer,
 };
 use stackc::bmp_media::{
     open_media_file, probe_media_foundation, DecodedVideoFrame, MediaDecoder, MediaInfo,
     MediaPacket, SyntheticMediaSource,
 };
 
-const APP_VERSION: &str = "1.0.0";
+const APP_VERSION: &str = "1.1.0";
 
 fn print_bmp_help() {
     println!(
@@ -41,6 +42,7 @@ fn print_bmp_help() {
            budget_media_player --audit          Probe GPU, display Hz/HDR10, WASAPI & Media Foundation\n\
            budget_media_player --bench          Live D3D11 1080p->4K HDR10 + 96k/24b benchmark\n\
            budget_media_player --probe <file>   Open & decode first packets to verify playback\n\
+           budget_media_player --verify-render <file>  Decode + GPU render + pixel readback check\n\
            budget_media_player --version | --help\n\
          Controls:\n\
            Space        Play / Pause            O / Ctrl+O   Open File\n\
@@ -76,7 +78,10 @@ fn run_bmp_bench() -> ExitCode {
         Ok(b) => {
             println!("=== Budget Media Player v{APP_VERSION} Live 4K HDR10 + 96kHz/24-bit Benchmark ===");
             println!("Adapter          : {}", b.audit.detail);
-            println!("HLSL SM5.0       : {}/7 shaders compiled live via d3dcompiler_47.dll", b.shaders_compiled);
+            println!(
+                "HLSL SM5/4       : {}/8 shaders compiled live via d3dcompiler",
+                b.shaders_compiled
+            );
             println!(
                 "1080p->4K HDR10  : {}x{} | {:.2} ms/frame | {:.1} FPS (HyperTSR + 1/8-res Optical Flow)",
                 b.offscreen_w, b.offscreen_h, b.gpu_4k_frame_ms, b.gpu_4k_fps
@@ -157,6 +162,67 @@ fn run_bmp_probe(path: &Path) -> ExitCode {
     }
 }
 
+fn run_bmp_verify_render(path: &Path) -> ExitCode {
+    let mut dec = match open_media_file(path) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("RENDER_ERR|file={}|err={e}", path.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    let info = dec.info().clone();
+    let mut vid_frame: Option<DecodedVideoFrame> = None;
+    for _ in 0..32 {
+        match dec.read_next_packet() {
+            Ok(MediaPacket::Video(v)) => {
+                vid_frame = Some(v);
+                break;
+            }
+            Ok(MediaPacket::Audio(_)) => continue,
+            Ok(MediaPacket::Eof) => break,
+            Err(e) => {
+                eprintln!("RENDER_ERR|file={}|err={e}", path.display());
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    let Some(vf) = vid_frame else {
+        eprintln!("RENDER_ERR|file={}|err=no video frame decoded", path.display());
+        return ExitCode::FAILURE;
+    };
+    let y_mean = if vf.nv12_y.is_empty() {
+        0.0
+    } else {
+        vf.nv12_y.iter().map(|&b| b as f64).sum::<f64>() / (vf.nv12_y.len() as f64)
+    };
+    let y_max = vf.nv12_y.iter().copied().max().unwrap_or(0);
+    match verify_video_render_nv12(vf.width, vf.height, &vf.nv12_y, &vf.nv12_uv) {
+        Ok((mean_luma, min_luma, max_luma)) => {
+            println!(
+                "RENDER_OK|file={}|backend={}|src={}x{}|y_mean={:.1}|y_max={}|mean_luma={:.2}|min={}|max={}",
+                path.display(),
+                info.backend_name,
+                vf.width,
+                vf.height,
+                y_mean,
+                y_max,
+                mean_luma,
+                min_luma,
+                max_luma
+            );
+            if max_luma == 0 {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
+        Err(e) => {
+            eprintln!("RENDER_ERR|file={}|err={e}", path.display());
+            ExitCode::FAILURE
+        }
+    }
+}
+
 #[derive(Default)]
 struct SharedMediaState {
     info: MediaInfo,
@@ -222,14 +288,19 @@ impl PlaybackSession {
                 s.wasapi_mode = mode_str;
             }
 
-            let mut upsampler = HiFi96kUpsampler::new(info.audio_rate_hz.max(8_000), init_air);
+            let wasapi_rate = wasapi
+                .as_ref()
+                .map(|w| w.output_rate_hz())
+                .unwrap_or(96_000);
+            let mut upsampler =
+                HiFi96kUpsampler::with_target_rate(info.audio_rate_hz.max(8_000), wasapi_rate, init_air);
             let mut clock_base_s = 0.0_f64;
-            let wall_start = Instant::now();
+            let mut wall_origin = Instant::now();
             let mut pause_accum = Duration::ZERO;
             let mut pause_at: Option<Instant> = None;
             let mut clock_origin_wasapi = 0.0_f64;
             let mut audio_frames_written = 0u64;
-            let mut first_pts_offset: Option<f64> = None;
+            let mut media_pts_origin: Option<f64> = None;
 
             while !st_c.load(Ordering::Relaxed) {
                 if pa_c.load(Ordering::Relaxed) {
@@ -253,8 +324,9 @@ impl PlaybackSession {
                         let _ = dec.seek_seconds(target_s);
                         upsampler.reset();
                         clock_base_s = target_s.max(0.0);
+                        wall_origin = Instant::now();
+                        pause_accum = Duration::ZERO;
                         audio_frames_written = 0;
-                        first_pts_offset = None;
                         if let Some(ref mut w) = wasapi {
                             w.stop();
                             w.reset();
@@ -285,13 +357,13 @@ impl PlaybackSession {
                         if wc > clock_origin_wasapi {
                             clock_base_s + (wc - clock_origin_wasapi)
                         } else {
-                            clock_base_s + wall_start.elapsed().saturating_sub(pause_accum).as_secs_f64()
+                            clock_base_s + wall_origin.elapsed().saturating_sub(pause_accum).as_secs_f64()
                         }
                     } else {
-                        clock_base_s + wall_start.elapsed().saturating_sub(pause_accum).as_secs_f64()
+                        clock_base_s + wall_origin.elapsed().saturating_sub(pause_accum).as_secs_f64()
                     }
                 } else {
-                    clock_base_s + wall_start.elapsed().saturating_sub(pause_accum).as_secs_f64()
+                    clock_base_s + wall_origin.elapsed().saturating_sub(pause_accum).as_secs_f64()
                 };
                 if let Ok(mut s) = sh_c.lock() {
                     s.audio_clock_s = cur_clock;
@@ -306,15 +378,19 @@ impl PlaybackSession {
 
                 match dec.read_next_packet() {
                     Ok(MediaPacket::Video(mut vf)) => {
-                        let off = *first_pts_offset.get_or_insert(vf.pts_s);
+                        let off = *media_pts_origin.get_or_insert(vf.pts_s);
                         vf.pts_s = (vf.pts_s - off).max(0.0);
                         if let Ok(mut s) = sh_c.lock() {
+                            if vf.width > 0 && vf.height > 0 && (s.info.width != vf.width || s.info.height != vf.height) {
+                                s.info.width = vf.width;
+                                s.info.height = vf.height;
+                            }
                             s.video_q.push_back(vf);
                         }
                     }
                     Ok(MediaPacket::Audio(ac)) => {
-                        if first_pts_offset.is_none() {
-                            first_pts_offset = Some(ac.pts_s);
+                        if media_pts_origin.is_none() {
+                            media_pts_origin = Some(ac.pts_s);
                         }
                         upsampler.set_source_rate(ac.sample_rate_hz);
                         let blk = upsampler.process_interleaved(&ac.interleaved_f32, ac.channels);
@@ -324,6 +400,8 @@ impl PlaybackSession {
                         if let Some(ref mut w) = wasapi {
                             let mut off = 0usize;
                             let total = blk.left_i24.len();
+                            let out_sr = (w.output_rate_hz().max(8_000) as f64) / 1000.0;
+                            let _ = out_sr;
                             while off < total && !st_c.load(Ordering::Relaxed) && !pa_c.load(Ordering::Relaxed) {
                                 let wrote = w.write_block(&blk, off);
                                 if wrote == 0 {
@@ -334,7 +412,8 @@ impl PlaybackSession {
                                 }
                             }
                         } else {
-                            let dur_ms = (blk.left_i24.len() as f64 / 96.0).clamp(1.0, 40.0) as u64;
+                            let out_sr_ms = (wasapi_rate.max(8_000) as f64) / 1000.0;
+                            let dur_ms = (blk.left_i24.len() as f64 / out_sr_ms).clamp(1.0, 40.0) as u64;
                             thread::sleep(Duration::from_millis(dur_ms));
                         }
                     }
@@ -437,9 +516,20 @@ mod gui {
         flags_ex: u32,
     }
 
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct MonitorInfo {
+        cb_size: u32,
+        rc_monitor: RECT,
+        rc_work: RECT,
+        dw_flags: u32,
+    }
+
     #[link(name = "kernel32")]
     extern "system" {
         fn GetModuleHandleW(name: *const u16) -> *mut c_void;
+        fn LoadLibraryA(name: *const u8) -> isize;
+        fn GetProcAddress(hmod: isize, sym: *const u8) -> *const c_void;
     }
 
     #[link(name = "user32")]
@@ -475,6 +565,24 @@ mod gui {
         fn BeginPaint(hwnd: HWND, ps: *mut PAINTSTRUCT) -> *mut c_void;
         fn EndPaint(hwnd: HWND, ps: *const PAINTSTRUCT) -> i32;
         fn LoadCursorW(inst: *mut c_void, name: usize) -> *mut c_void;
+        fn IsIconic(hwnd: HWND) -> i32;
+        fn MonitorFromWindow(hwnd: HWND, flags: u32) -> *mut c_void;
+        fn GetMonitorInfoW(hmon: *mut c_void, info: *mut MonitorInfo) -> i32;
+        fn MessageBoxW(hwnd: HWND, text: *const u16, caption: *const u16, utype: u32) -> i32;
+    }
+
+    unsafe fn enable_per_monitor_dpi_v2() {
+        let h_u32 = LoadLibraryA(b"user32.dll\0".as_ptr());
+        if h_u32 == 0 {
+            return;
+        }
+        let p = GetProcAddress(h_u32, b"SetProcessDpiAwarenessContext\0".as_ptr());
+        if !p.is_null() {
+            type FnDpi = unsafe extern "system" fn(*mut c_void) -> i32;
+            // SAFETY: `p` is non-null `SetProcessDpiAwarenessContext` from `user32.dll`.
+            let f: FnDpi = std::mem::transmute_copy(&p);
+            let _ = f((-4isize) as *mut c_void); // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+        }
     }
 
     #[link(name = "shell32")]
@@ -623,6 +731,7 @@ mod gui {
     }
 
     pub fn run_bmp_gui(initial_file: Option<PathBuf>, start_demo: bool) -> ExitCode {
+        unsafe { enable_per_monitor_dpi_v2() };
         let _ = CMD_Q.set(Mutex::new(VecDeque::new()));
         let _ = PENDING_SIZE.set(Mutex::new(None));
 
@@ -634,7 +743,7 @@ mod gui {
         };
 
         let cls = to_wide("BudgetMediaPlayerWnd");
-        let title = to_wide("Budget Media Player v1.0.0 — Drop Video/Audio or Press D for Demo / O to Open");
+        let title = to_wide("Budget Media Player v1.1.0 — Drop Video/Audio or Press D for Demo / O to Open");
         let hwnd = unsafe {
             let inst = GetModuleHandleW(null());
             let wc = WNDCLASSEXW {
@@ -684,6 +793,9 @@ mod gui {
             Ok(r) => r,
             Err(e) => {
                 eprintln!("D3D11 init failed: {e}");
+                let cap = to_wide("Budget Media Player — Graphics Init Error");
+                let msg = to_wide(&format!("Direct3D 11 initialization failed:\n\n{e}"));
+                unsafe { MessageBoxW(hwnd, msg.as_ptr(), cap.as_ptr(), 0x10) };
                 return ExitCode::FAILURE;
             }
         };
@@ -745,6 +857,7 @@ mod gui {
                         }
                         prev_vid = None;
                         curr_vid = None;
+                        renderer.reset_temporal_state();
                         match open_media_file(&p) {
                             Ok(dec) => {
                                 last_status.clear();
@@ -772,6 +885,7 @@ mod gui {
                         }
                         prev_vid = None;
                         curr_vid = None;
+                        renderer.reset_temporal_state();
                         let demo = Box::new(SyntheticMediaSource::new(1280, 720, 24));
                         session = Some(PlaybackSession::start_source(demo, vol, muted, air));
                     }
@@ -788,9 +902,22 @@ mod gui {
                                 saved_style = GetWindowLongW(hwnd, GWL_STYLE);
                                 GetWindowRect(hwnd, &mut saved_rect);
                                 SetWindowLongW(hwnd, GWL_STYLE, (WS_POPUP | WS_VISIBLE) as i32);
-                                let sw = GetSystemMetrics(0);
-                                let sh = GetSystemMetrics(1);
-                                SetWindowPos(hwnd, null_mut(), 0, 0, sw, sh, SWP_FRAMECHANGED | SWP_NOZORDER);
+                                let hmon = MonitorFromWindow(hwnd, 2); // MONITOR_DEFAULTTONEAREST
+                                let mut mi = MonitorInfo {
+                                    cb_size: std::mem::size_of::<MonitorInfo>() as u32,
+                                    ..Default::default()
+                                };
+                                let (mx, my, mw, mh) = if !hmon.is_null() && GetMonitorInfoW(hmon, &mut mi) != 0 {
+                                    (
+                                        mi.rc_monitor.left,
+                                        mi.rc_monitor.top,
+                                        mi.rc_monitor.right - mi.rc_monitor.left,
+                                        mi.rc_monitor.bottom - mi.rc_monitor.top,
+                                    )
+                                } else {
+                                    (0, 0, GetSystemMetrics(0), GetSystemMetrics(1))
+                                };
+                                SetWindowPos(hwnd, null_mut(), mx, my, mw, mh, SWP_FRAMECHANGED | SWP_NOZORDER);
                             } else {
                                 SetWindowLongW(hwnd, GWL_STYLE, saved_style);
                                 SetWindowPos(
@@ -820,6 +947,7 @@ mod gui {
                             }
                             prev_vid = None;
                             curr_vid = None;
+                            renderer.reset_temporal_state();
                         }
                     }
                     UiCmd::VolDelta(dv) => {
@@ -851,27 +979,48 @@ mod gui {
                 }
             }
 
+            if unsafe { IsIconic(hwnd) } != 0 {
+                thread::sleep(Duration::from_millis(16));
+                continue;
+            }
+
             if let Some(ref s) = session {
-                let (has_video, bands, clock_s, info, wa_mode) = {
+                let is_paused = s.paused.load(Ordering::Relaxed);
+                let (has_video, bands, clock_s, info, wa_mode, err_str, due_frames) = {
                     let mut st = match s.shared.lock() {
                         Ok(g) => g,
                         Err(_) => continue,
                     };
                     let clk = st.audio_clock_s;
+                    let mut popped = Vec::new();
+                    let need_first = curr_vid.is_none();
                     while let Some(front) = st.video_q.front() {
-                        if front.pts_s <= clk + 0.005 {
-                            let f = st.video_q.pop_front();
-                            if let Some(nf) = f {
-                                let _ = renderer.upload_nv12(nf.width, nf.height, &nf.nv12_y, &nf.nv12_uv);
-                                prev_vid = curr_vid.take();
-                                curr_vid = Some(nf);
+                        if (need_first && popped.is_empty()) || front.pts_s <= clk + 0.005 {
+                            if let Some(nf) = st.video_q.pop_front() {
+                                popped.push(nf);
                             }
                         } else {
                             break;
                         }
                     }
-                    (st.info.has_video, st.spectrum_32, clk, st.info.clone(), st.wasapi_mode.clone())
+                    (
+                        st.info.has_video,
+                        st.spectrum_32,
+                        clk,
+                        st.info.clone(),
+                        st.wasapi_mode.clone(),
+                        st.last_error.clone(),
+                        popped,
+                    )
                 };
+
+                // Upload outside the mutex; keep at most the latest 2 due frames so UI stays responsive.
+                let start_idx = due_frames.len().saturating_sub(2);
+                for nf in due_frames.into_iter().skip(start_idx) {
+                    let _ = renderer.upload_nv12(nf.width, nf.height, &nf.nv12_y, &nf.nv12_uv);
+                    prev_vid = curr_vid.take();
+                    curr_vid = Some(nf);
+                }
 
                 if has_video && curr_vid.is_some() {
                     let t_frac = match (&prev_vid, &curr_vid) {
@@ -890,6 +1039,9 @@ mod gui {
                     renderer.render_audio_vis(&bands, prog, start_wall.elapsed().as_secs_f32());
                 }
                 renderer.present(1);
+                if is_paused {
+                    thread::sleep(Duration::from_millis(16));
+                }
 
                 if last_title.elapsed() >= Duration::from_millis(250) {
                     last_title = Instant::now();
@@ -898,8 +1050,13 @@ mod gui {
                     } else {
                         "SDR"
                     };
+                    let err_suffix = if err_str.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" | ERR: {err_str}")
+                    };
                     let title_s = format!(
-                        "Budget Media Player | {} | {}x{} -> {} | {:.0}Hz Flow:{} | HyperTSR:{} | {} ({}) | Vol:{:.0}%{} | {} / {}",
+                        "Budget Media Player | {} | {}x{} -> {} | {:.0}Hz Flow:{} | HyperTSR:{} | {} ({}) | Vol:{:.0}%{} | {} / {}{}",
                         info.display_name,
                         info.width,
                         info.height,
@@ -913,6 +1070,7 @@ mod gui {
                         if muted { "[M]" } else { "" },
                         fmt_time(clock_s),
                         fmt_time(info.duration_s),
+                        err_suffix,
                     );
                     let wtitle = to_wide(&title_s);
                     unsafe { SetWindowTextW(hwnd, wtitle.as_ptr()) };
@@ -958,6 +1116,13 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         };
         return run_bmp_probe(Path::new(p));
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--verify-render") {
+        let Some(p) = args.get(pos + 1) else {
+            eprintln!("Usage: budget_media_player --verify-render <media_file>");
+            return ExitCode::FAILURE;
+        };
+        return run_bmp_verify_render(Path::new(p));
     }
     let start_demo = args.iter().any(|a| a == "--demo");
     let init_file = args

@@ -63,6 +63,7 @@ pub struct Upsampled96kBlock {
 /// - `BalTrit64` silence gate, optional `S^3` harmonic air, `asinh` limiter, & 24-bit noise-shaped dither.
 pub struct HiFi96kUpsampler {
     src_rate_hz: u32,
+    target_rate_hz: u32,
     preset: AudioAirPreset,
     hist_l: Vec<f32>,
     hist_r: Vec<f32>,
@@ -112,9 +113,15 @@ fn kaiser_sinc_tap(dist: f64, half_width: f64, beta: f64, cutoff: f64) -> f64 {
 
 impl HiFi96kUpsampler {
     pub fn new(src_rate_hz: u32, preset: AudioAirPreset) -> Self {
+        Self::with_target_rate(src_rate_hz, TARGET_SAMPLE_RATE_HZ, preset)
+    }
+
+    pub fn with_target_rate(src_rate_hz: u32, target_rate_hz: u32, preset: AudioAirPreset) -> Self {
         let rate = src_rate_hz.max(8_000);
+        let target = target_rate_hz.max(8_000);
         Self {
             src_rate_hz: rate,
+            target_rate_hz: target,
             preset,
             hist_l: vec![0.0; 16],
             hist_r: vec![0.0; 16],
@@ -130,6 +137,18 @@ impl HiFi96kUpsampler {
             total_blocks: 0,
             last_avx2_used: false,
         }
+    }
+
+    pub fn set_target_rate(&mut self, target_rate_hz: u32) {
+        let target = target_rate_hz.max(8_000);
+        if target != self.target_rate_hz {
+            self.target_rate_hz = target;
+            self.reset();
+        }
+    }
+
+    pub fn target_rate_hz(&self) -> u32 {
+        self.target_rate_hz
     }
 
     pub fn set_source_rate(&mut self, src_rate_hz: u32) {
@@ -263,23 +282,23 @@ impl HiFi96kUpsampler {
             }
         }
 
-        let est_out = if self.src_rate_hz == 48_000 {
+        let tgt = self.target_rate_hz;
+        let est_out = if self.src_rate_hz == 48_000 && tgt == TARGET_SAMPLE_RATE_HZ {
             n * 2
-        } else if self.src_rate_hz == TARGET_SAMPLE_RATE_HZ {
+        } else if self.src_rate_hz == tgt {
             n
         } else {
-            (((n as f64) * (TARGET_SAMPLE_RATE_HZ as f64) / (self.src_rate_hz as f64)).ceil() as usize)
-                + 4
+            (((n as f64) * (tgt as f64) / (self.src_rate_hz as f64)).ceil() as usize) + 4
         };
 
         if silent {
             self.silence_blocks += 1;
-            let out_len = if self.src_rate_hz == 48_000 {
+            let out_len = if self.src_rate_hz == 48_000 && tgt == TARGET_SAMPLE_RATE_HZ {
                 n * 2
-            } else if self.src_rate_hz == TARGET_SAMPLE_RATE_HZ {
+            } else if self.src_rate_hz == tgt {
                 n
             } else {
-                let step = (self.src_rate_hz as f64) / (TARGET_SAMPLE_RATE_HZ as f64);
+                let step = (self.src_rate_hz as f64) / (tgt as f64);
                 let mut cnt = 0usize;
                 while self.phase < (n as f64) {
                     self.phase += step;
@@ -310,7 +329,7 @@ impl HiFi96kUpsampler {
         let mut out_r = Vec::with_capacity(est_out);
         let mut avx2_used = false;
 
-        if self.src_rate_hz == 48_000 {
+        if self.src_rate_hz == 48_000 && tgt == TARGET_SAMPLE_RATE_HZ {
             // Overlap-save 2x half-band AVX2+FMA fast path.
             let pad = self.hist_l.len(); // 16
             let mut ext_l = Vec::with_capacity(pad + n);
@@ -340,11 +359,11 @@ impl HiFi96kUpsampler {
                     out_r.push(nr);
                 }
             }
-        } else if self.src_rate_hz == TARGET_SAMPLE_RATE_HZ {
+        } else if self.src_rate_hz == tgt {
             out_l.extend_from_slice(&src_l[..n]);
             out_r.extend_from_slice(&src_r[..n]);
         } else {
-            // Streaming 16-tap Kaiser-windowed sinc resampler (handles 44.1 kHz -> 96 kHz cleanly).
+            // Streaming 16-tap Kaiser-windowed sinc resampler (handles 44.1 kHz -> 96/48 kHz cleanly).
             let pad = self.hist_l.len();
             let mut ext_l = Vec::with_capacity(pad + n);
             let mut ext_r = Vec::with_capacity(pad + n);
@@ -353,9 +372,9 @@ impl HiFi96kUpsampler {
             ext_r.extend_from_slice(&self.hist_r);
             ext_r.extend_from_slice(&src_r[..n]);
 
-            let step = (self.src_rate_hz as f64) / (TARGET_SAMPLE_RATE_HZ as f64);
-            let cutoff = if self.src_rate_hz > TARGET_SAMPLE_RATE_HZ {
-                0.92 * (TARGET_SAMPLE_RATE_HZ as f64) / (self.src_rate_hz as f64)
+            let step = (self.src_rate_hz as f64) / (tgt as f64);
+            let cutoff = if self.src_rate_hz > tgt {
+                0.92 * (tgt as f64) / (self.src_rate_hz as f64)
             } else {
                 0.94
             };
@@ -468,8 +487,8 @@ impl HiFi96kUpsampler {
         if n < 32 {
             return;
         }
-        // Goertzel-like 32 log-spaced bands (50 Hz .. 28 kHz) over first 1024 samples of block.
-        let sr = TARGET_SAMPLE_RATE_HZ as f32;
+        // Goertzel-like 32 log-spaced bands (55 Hz .. min(nyquist, 28 kHz)) over first 1024 samples of block.
+        let sr = self.target_rate_hz as f32;
         for b in 0..32usize {
             let frac = (b as f32) / 31.0;
             let freq = 55.0 * (512.0_f32).powf(frac); // ~55 Hz .. 28.1 kHz
@@ -872,6 +891,9 @@ mod wasapi_win32 {
         pub clock_freq: u64,
         pub is_pcm24_in_32: bool,
         pub output_rate_hz: u32,
+        pub output_channels: u16,
+        pub output_bits: u16,
+        pub output_is_float: bool,
         pub mode_label: String,
     }
 
@@ -900,6 +922,9 @@ mod wasapi_win32 {
                 let mut is_pcm24_in_32 = false;
                 let mut initialized = false;
                 let mut output_rate_hz = 96_000u32;
+                let mut output_channels = 2u16;
+                let mut output_bits = 32u16;
+                let mut output_is_float = true;
                 let mut mode_label = String::new();
 
                 if prefer_exclusive {
@@ -951,13 +976,24 @@ mod wasapi_win32 {
                             std::ptr::null(),
                         );
                         let mr = (*mix_p).n_samples_per_sec;
+                        let mc = (*mix_p).n_channels;
+                        let mb = (*mix_p).w_bits_per_sample;
+                        let mtag = (*mix_p).w_format_tag;
+                        let mut m_is_float = mtag == 3;
+                        if mtag == 0xFFFE {
+                            let ext = &*(mix_p as *const WaveFormatExtensible);
+                            m_is_float = ext.sub_format == SUBTYPE_FLOAT;
+                        }
                         if let Some(f) = co_free {
                             f(mix_p as *mut c_void);
                         }
                         if hr == 0 {
                             initialized = true;
                             output_rate_hz = mr.max(8_000);
-                            mode_label = format!("WASAPI Shared {}Hz", mr);
+                            output_channels = mc.max(1);
+                            output_bits = mb.max(16);
+                            output_is_float = m_is_float;
+                            mode_label = format!("WASAPI Shared {}Hz/{}ch/{}b", mr, mc, mb);
                         }
                     }
                 }
@@ -996,6 +1032,9 @@ mod wasapi_win32 {
                     clock_freq,
                     is_pcm24_in_32,
                     output_rate_hz,
+                    output_channels,
+                    output_bits,
+                    output_is_float,
                     mode_label,
                 })
             }
@@ -1057,6 +1096,7 @@ mod wasapi_win32 {
                 if fg(self.render, write_n as u32, &mut dst) != 0 || dst.is_null() {
                     return 0;
                 }
+                let ch = (self.output_channels as usize).max(1);
                 if self.is_pcm24_in_32 {
                     // SAFETY: `GetBuffer` returned non-null `dst` for `write_n` stereo 32-bit frames.
                     let out = std::slice::from_raw_parts_mut(dst as *mut i32, write_n * 2);
@@ -1064,8 +1104,41 @@ mod wasapi_win32 {
                         out[i * 2] = left_i24[i] << 8;
                         out[i * 2 + 1] = right_i24[i] << 8;
                     }
+                } else if self.output_is_float && self.output_bits == 32 {
+                    // SAFETY: `GetBuffer` returned non-null `dst` for `write_n * ch` f32 samples.
+                    let out = std::slice::from_raw_parts_mut(dst as *mut f32, write_n * ch);
+                    for i in 0..write_n {
+                        let base = i * ch;
+                        if ch == 1 {
+                            out[base] = 0.5 * (left_f32[i] + right_f32[i]);
+                        } else {
+                            out[base] = left_f32[i];
+                            out[base + 1] = right_f32[i];
+                            for c in 2..ch {
+                                out[base + c] = 0.0;
+                            }
+                        }
+                    }
+                } else if !self.output_is_float && self.output_bits == 16 {
+                    // SAFETY: `GetBuffer` returned non-null `dst` for `write_n * ch` i16 samples.
+                    let out = std::slice::from_raw_parts_mut(dst as *mut i16, write_n * ch);
+                    for i in 0..write_n {
+                        let base = i * ch;
+                        let li = (left_f32[i].clamp(-1.0, 1.0) * 32767.0) as i16;
+                        let ri = (right_f32[i].clamp(-1.0, 1.0) * 32767.0) as i16;
+                        if ch == 1 {
+                            out[base] = (((li as i32) + (ri as i32)) / 2) as i16;
+                        } else {
+                            out[base] = li;
+                            out[base + 1] = ri;
+                            for c in 2..ch {
+                                out[base + c] = 0;
+                            }
+                        }
+                    }
                 } else {
-                    // SAFETY: `GetBuffer` returned non-null `dst` for `write_n` stereo f32 frames.
+                    // Fallback: copy stereo f32 safely for 2ch layouts.
+                    // SAFETY: `GetBuffer` returned non-null `dst` for `write_n * 2` f32 samples.
                     let out = std::slice::from_raw_parts_mut(dst as *mut f32, write_n * 2);
                     for i in 0..write_n {
                         out[i * 2] = left_f32[i];
@@ -1278,6 +1351,18 @@ mod tests {
         let b44 = up44.process_stereo(&l44, &l44);
         assert!((b44.left_i24.len() as isize - 960).abs() <= 2, "got {}", b44.left_i24.len());
         assert!(b44.rms_l > 0.35);
+    }
+
+    #[test]
+    fn upsampler_target_rate_44k_to_48k_exact() {
+        let n44 = 441usize;
+        let l44: Vec<f32> = (0..n44)
+            .map(|i| 0.5 * (2.0 * std::f32::consts::PI * 440.0 * (i as f32) / 44_100.0).sin())
+            .collect();
+        let mut up = HiFi96kUpsampler::with_target_rate(44_100, 48_000, AudioAirPreset::Purist);
+        let blk = up.process_stereo(&l44, &l44);
+        assert!((blk.left_i24.len() as isize - 480).abs() <= 2, "got {}", blk.left_i24.len());
+        assert!(blk.rms_l > 0.25);
     }
 
     #[test]

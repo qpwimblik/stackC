@@ -319,6 +319,42 @@ impl MediaDecoder for WavDecoderBox {
 // ============================================================================
 
 #[cfg(windows)]
+fn mf_convert_i420_to_nv12(
+    slice: &[u8],
+    w: usize,
+    h: usize,
+    stride: i32,
+) -> (Vec<u8>, Vec<u8>) {
+    let abs_stride = (stride.unsigned_abs() as usize).max(w);
+    let y_bytes = abs_stride * h;
+    let c_stride = abs_stride / 2;
+    let c_h = h / 2;
+    let c_bytes = c_stride * c_h;
+    let mut y_out = vec![16u8; w * h];
+    let mut uv_out = vec![128u8; w * c_h];
+    for row in 0..h {
+        let src_off = row * abs_stride;
+        if src_off + w <= slice.len() {
+            y_out[row * w..row * w + w].copy_from_slice(&slice[src_off..src_off + w]);
+        }
+    }
+    let u_base = y_bytes;
+    let v_base = y_bytes + c_bytes;
+    for row in 0..c_h {
+        let u_off = u_base + row * c_stride;
+        let v_off = v_base + row * c_stride;
+        let dst = row * w;
+        for x in 0..(w / 2) {
+            if u_off + x < slice.len() && v_off + x < slice.len() {
+                uv_out[dst + x * 2] = slice[u_off + x];
+                uv_out[dst + x * 2 + 1] = slice[v_off + x];
+            }
+        }
+    }
+    (y_out, uv_out)
+}
+
+#[cfg(windows)]
 fn mf_convert_yuy2_to_nv12(
     slice: &[u8],
     w: usize,
@@ -438,8 +474,9 @@ pub struct MediaFoundationAudit {
 #[cfg(windows)]
 mod mf_win32 {
     use super::{
-        mf_convert_rgb32_to_nv12, mf_convert_yuy2_to_nv12, mf_decode_audio_pcm_to_f32, to_wide,
-        DecodedAudioChunk, DecodedVideoFrame, MediaInfo, MediaPacket,
+        discover_ffmpeg_exe, mf_convert_i420_to_nv12, mf_convert_rgb32_to_nv12,
+        mf_convert_yuy2_to_nv12, mf_decode_audio_pcm_to_f32, to_wide, DecodedAudioChunk,
+        DecodedVideoFrame, MediaInfo, MediaPacket,
     };
     use crate::bmp_shaders::{com_vfn as vfn, release_com};
     use std::ffi::c_void;
@@ -500,8 +537,18 @@ mod mf_win32 {
     const MF_VIDEO_FORMAT_YUY2: [u8; 16] = [
         b'Y', b'U', b'Y', b'2', 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
     ];
+    const MF_VIDEO_FORMAT_I420: [u8; 16] = [
+        b'I', b'4', b'2', b'0', 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
+    ];
+    const MF_VIDEO_FORMAT_IYUV: [u8; 16] = [
+        b'I', b'Y', b'U', b'V', 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
+    ];
     const MF_VIDEO_FORMAT_RGB32: [u8; 16] = [
         0x16, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
+    ];
+    // SDK-verified IID_IMF2DBuffer {7DC9D5F9-9ED9-44ec-9BBF-0600BB589FBB}
+    const IID_IMF2DBUFFER: [u8; 16] = [
+        0xf9, 0xd5, 0xc9, 0x7d, 0xd9, 0x9e, 0xec, 0x44, 0x9b, 0xbf, 0x06, 0x00, 0xbb, 0x58, 0x9f, 0xbb,
     ];
     const MF_AUDIO_FORMAT_FLOAT: [u8; 16] = [
         0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
@@ -514,6 +561,7 @@ mod mf_win32 {
     enum MfVidFmt {
         Nv12,
         Yuy2,
+        I420,
         Rgb32,
     }
 
@@ -590,6 +638,8 @@ mod mf_win32 {
             if gg(cur_v, &MF_MT_SUBTYPE, &mut sub) == 0 {
                 if sub == MF_VIDEO_FORMAT_YUY2 {
                     fmt = MfVidFmt::Yuy2;
+                } else if sub == MF_VIDEO_FORMAT_I420 || sub == MF_VIDEO_FORMAT_IYUV {
+                    fmt = MfVidFmt::I420;
                 } else if sub == MF_VIDEO_FORMAT_RGB32 {
                     fmt = MfVidFmt::Rgb32;
                 }
@@ -635,6 +685,32 @@ mod mf_win32 {
 
     type FnCreateMt = unsafe extern "system" fn(*mut *mut c_void) -> i32;
 
+    unsafe fn mf_has_native_video_stream(reader: *mut c_void) -> bool {
+        type FnGetNat = unsafe extern "system" fn(*mut c_void, u32, u32, *mut *mut c_void) -> i32;
+        type FnGetGuid = unsafe extern "system" fn(*mut c_void, *const [u8; 16], *mut [u8; 16]) -> i32;
+        let get_nat: FnGetNat = vfn(reader, 5);
+        let mut mt: *mut c_void = std::ptr::null_mut();
+        if get_nat(reader, MF_SOURCE_READER_FIRST_VIDEO, 0, &mut mt) != 0 || mt.is_null() {
+            return false;
+        }
+        let gg: FnGetGuid = vfn(mt, 10);
+        let mut major = [0u8; 16];
+        let ok = gg(mt, &MF_MT_MAJOR_TYPE, &mut major) == 0 && major == MF_MEDIA_TYPE_VIDEO;
+        release_com(mt);
+        ok
+    }
+
+    fn is_audio_only_extension(path: &Path) -> bool {
+        let ext = path
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        matches!(
+            ext.as_str(),
+            "mp3" | "m4a" | "flac" | "wav" | "ogg" | "opus" | "wma" | "aac" | "aiff" | "alac" | "ac3" | "dts" | "mka"
+        )
+    }
+
     unsafe fn mf_negotiate_video(
         reader: *mut c_void,
         mf_mt: FnCreateMt,
@@ -650,6 +726,8 @@ mod mf_win32 {
         let candidates = [
             (MF_VIDEO_FORMAT_NV12, MfVidFmt::Nv12),
             (MF_VIDEO_FORMAT_YUY2, MfVidFmt::Yuy2),
+            (MF_VIDEO_FORMAT_I420, MfVidFmt::I420),
+            (MF_VIDEO_FORMAT_IYUV, MfVidFmt::I420),
             (MF_VIDEO_FORMAT_RGB32, MfVidFmt::Rgb32),
         ];
         for (sub_guid, tag) in candidates {
@@ -707,6 +785,8 @@ mod mf_win32 {
         info: MediaInfo,
         vid_stride: i32,
         vid_fmt: MfVidFmt,
+        vid_stream_idx: Option<u32>,
+        aud_stream_idx: Option<u32>,
         aud_is_float: bool,
         aud_bits: u16,
         vid_eof: bool,
@@ -796,8 +876,50 @@ mod mf_win32 {
                     ..Default::default()
                 };
 
-                let (vid_stride, vid_fmt) = mf_negotiate_video(reader, mf_mt, &mut info);
-                let (aud_is_float, aud_bits) = mf_negotiate_audio(reader, mf_mt, &mut info);
+                let (mut vid_stride, mut vid_fmt) = mf_negotiate_video(reader, mf_mt, &mut info);
+                let (mut aud_is_float, mut aud_bits) = mf_negotiate_audio(reader, mf_mt, &mut info);
+
+                // If the container has a real video stream (non-audio ext) but HW MFT failed to
+                // negotiate video, retry with software-only video processing MFT.
+                if !is_audio_only_extension(path) && !info.has_video && mf_has_native_video_stream(reader) {
+                    release_com(reader);
+                    reader = std::ptr::null_mut();
+                    let mut sw_attrs: *mut c_void = std::ptr::null_mut();
+                    if mf_attr(&mut sw_attrs, 1) == 0 && !sw_attrs.is_null() {
+                        type FnSetU32 = unsafe extern "system" fn(*mut c_void, *const [u8; 16], u32) -> i32;
+                        let set_u32: FnSetU32 = vfn(sw_attrs, 21);
+                        let _ = set_u32(sw_attrs, &MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1);
+                    }
+                    let rc_sw = mf_sr(wp.as_ptr(), sw_attrs, &mut reader);
+                    release_com(sw_attrs);
+                    if rc_sw == 0 && !reader.is_null() {
+                        info.has_video = false;
+                        info.has_audio = false;
+                        let (st2, fm2) = mf_negotiate_video(reader, mf_mt, &mut info);
+                        let (af2, ab2) = mf_negotiate_audio(reader, mf_mt, &mut info);
+                        vid_stride = st2;
+                        vid_fmt = fm2;
+                        aud_is_float = af2;
+                        aud_bits = ab2;
+                    }
+                }
+
+                // Do NOT silently drop video to AudioOnly if FFmpeg is available to decode both streams.
+                if !is_audio_only_extension(path)
+                    && !info.has_video
+                    && !reader.is_null()
+                    && mf_has_native_video_stream(reader)
+                    && discover_ffmpeg_exe().is_some()
+                {
+                    release_com(reader);
+                    if let Some(sh) = fn_shutdown {
+                        let _ = sh();
+                    }
+                    return Err(
+                        "Media Foundation could not decode video stream (falling back to FFmpeg)"
+                            .to_string(),
+                    );
+                }
 
                 if !info.has_video && !info.has_audio {
                     release_com(reader);
@@ -813,6 +935,7 @@ mod mf_win32 {
                         match vid_fmt {
                             MfVidFmt::Nv12 => "NV12",
                             MfVidFmt::Yuy2 => "YUY2->NV12",
+                            MfVidFmt::I420 => "I420->NV12",
                             MfVidFmt::Rgb32 => "RGB32->NV12",
                         }
                     } else {
@@ -839,6 +962,8 @@ mod mf_win32 {
                     info,
                     vid_stride,
                     vid_fmt,
+                    vid_stream_idx: None,
+                    aud_stream_idx: None,
                     aud_is_float,
                     aud_bits,
                     vid_eof,
@@ -872,7 +997,13 @@ mod mf_win32 {
             }
         }
 
-        unsafe fn stream_is_video(&self, stream_idx: u32) -> Option<bool> {
+        unsafe fn stream_is_video(&mut self, stream_idx: u32) -> Option<bool> {
+            if self.vid_stream_idx == Some(stream_idx) {
+                return Some(true);
+            }
+            if self.aud_stream_idx == Some(stream_idx) {
+                return Some(false);
+            }
             type FnGetMt = unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32;
             type FnGetGuid = unsafe extern "system" fn(*mut c_void, *const [u8; 16], *mut [u8; 16]) -> i32;
             let get_mt: FnGetMt = vfn(self.reader, 6);
@@ -884,8 +1015,10 @@ mod mf_win32 {
             let mut major = [0u8; 16];
             let res = if gg(mt, &MF_MT_MAJOR_TYPE, &mut major) == 0 {
                 if major == MF_MEDIA_TYPE_VIDEO {
+                    self.vid_stream_idx = Some(stream_idx);
                     Some(true)
                 } else if major == MF_MEDIA_TYPE_AUDIO {
+                    self.aud_stream_idx = Some(stream_idx);
                     Some(false)
                 } else {
                     None
@@ -897,12 +1030,21 @@ mod mf_win32 {
             res
         }
 
-        unsafe fn decode_video_nv12(&self, slice: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        unsafe fn decode_video_nv12(&self, slice: &[u8], pitch_hint: i32) -> (Vec<u8>, Vec<u8>) {
             let w = self.info.width as usize;
             let h = self.info.height as usize;
+            let effective_stride = if self.vid_stride != 0 {
+                self.vid_stride
+            } else if pitch_hint != 0 {
+                pitch_hint
+            } else if h > 0 && slice.len() > w * h * 3 / 2 && (slice.len() * 2) % (3 * h) == 0 {
+                ((slice.len() * 2) / (3 * h)) as i32
+            } else {
+                w as i32
+            };
             match self.vid_fmt {
                 MfVidFmt::Nv12 => {
-                    let stride = (self.vid_stride.unsigned_abs() as usize).max(w);
+                    let stride = (effective_stride.unsigned_abs() as usize).max(w);
                     let mut y_out = vec![16u8; w * h];
                     let mut uv_out = vec![128u8; w * (h / 2)];
                     for row in 0..h {
@@ -912,7 +1054,14 @@ mod mf_win32 {
                                 .copy_from_slice(&slice[src_off..src_off + w]);
                         }
                     }
-                    let uv_base = stride * h;
+                    // Handle 16-row macroblock height alignment (e.g., 1080 -> 1088) when exact.
+                    let mut uv_base = stride * h;
+                    if stride > 0 {
+                        let cand_h = (slice.len() * 2) / (3 * stride);
+                        if cand_h >= h && cand_h <= h + 64 && cand_h % 2 == 0 && cand_h * stride * 3 / 2 == slice.len() {
+                            uv_base = stride * cand_h;
+                        }
+                    }
                     for row in 0..(h / 2) {
                         let src_off = uv_base + row * stride;
                         if src_off + w <= slice.len() {
@@ -922,8 +1071,9 @@ mod mf_win32 {
                     }
                     (y_out, uv_out)
                 }
-                MfVidFmt::Yuy2 => mf_convert_yuy2_to_nv12(slice, w, h, self.vid_stride),
-                MfVidFmt::Rgb32 => mf_convert_rgb32_to_nv12(slice, w, h, self.vid_stride),
+                MfVidFmt::Yuy2 => mf_convert_yuy2_to_nv12(slice, w, h, effective_stride),
+                MfVidFmt::I420 => mf_convert_i420_to_nv12(slice, w, h, effective_stride),
+                MfVidFmt::Rgb32 => mf_convert_rgb32_to_nv12(slice, w, h, effective_stride),
             }
         }
 
@@ -1010,6 +1160,23 @@ mod mf_win32 {
                         continue;
                     }
 
+                    let mut pitch_hint = 0i32;
+                    if is_video && self.vid_stride == 0 {
+                        type FnQi = unsafe extern "system" fn(*mut c_void, *const [u8; 16], *mut *mut c_void) -> i32;
+                        type FnGetScan = unsafe extern "system" fn(*mut c_void, *mut *mut u8, *mut i32) -> i32;
+                        let qi: FnQi = vfn(buf, 0);
+                        let mut b2d: *mut c_void = std::ptr::null_mut();
+                        if qi(buf, &IID_IMF2DBUFFER, &mut b2d) == 0 && !b2d.is_null() {
+                            let gs: FnGetScan = vfn(b2d, 5);
+                            let mut p0: *mut u8 = std::ptr::null_mut();
+                            let mut ph = 0i32;
+                            if gs(b2d, &mut p0, &mut ph) == 0 && ph != 0 {
+                                pitch_hint = ph;
+                            }
+                            release_com(b2d);
+                        }
+                    }
+
                     let lock_fn: FnLock = vfn(buf, 3);
                     let unlock_fn: FnUnlock = vfn(buf, 4);
                     let mut data_ptr: *mut u8 = std::ptr::null_mut();
@@ -1027,7 +1194,7 @@ mod mf_win32 {
                     let dur_s = (dur_100ns.max(0) as f64) / 10_000_000.0;
 
                     if is_video && self.info.has_video {
-                        let (y_out, uv_out) = self.decode_video_nv12(slice);
+                        let (y_out, uv_out) = self.decode_video_nv12(slice, pitch_hint);
                         let _ = unlock_fn(buf);
                         release_com(buf);
                         return Ok(MediaPacket::Video(DecodedVideoFrame {
@@ -1162,7 +1329,8 @@ fn parse_video_dims_fps(line: &str) -> Option<(u32, u32, u32, u32)> {
             }
         }
     }
-    if let Some(pos) = line.find(" fps") {
+    let fps_marker = line.find(" fps").or_else(|| line.find(" tbr"));
+    if let Some(pos) = fps_marker {
         let before = line[..pos].trim_end();
         if let Some(tok) = before.split(|c: char| c == ',' || c.is_whitespace()).next_back() {
             if let Ok(f) = tok.parse::<f64>() {
@@ -1211,13 +1379,22 @@ fn probe_ffmpeg_stream_info(ffmpeg: &Path, path: &Path) -> Result<MediaInfo, Str
         backend_name: "FFmpeg Pipe (Universal NV12+F32)".to_string(),
         ..Default::default()
     };
+    let mut swap_wh = false;
     for line in stderr.lines() {
         if let Some(d) = parse_hms_duration(line) {
             info.duration_s = d;
         }
+        let low = line.to_ascii_lowercase();
+        if (low.contains("displaymatrix: rotation of -90")
+            || low.contains("displaymatrix: rotation of 90")
+            || (low.contains("rotate") && (low.contains(": 90") || low.contains(": 270") || low.contains(": -90"))))
+            && info.has_video
+        {
+            swap_wh = true;
+        }
         if line.contains("Stream #")
             && line.contains("Video:")
-            && !line.to_ascii_lowercase().contains("(attached pic)")
+            && !low.contains("(attached pic)")
             && !info.has_video
         {
             if let Some((w, h, fnm, fdn)) = parse_video_dims_fps(line) {
@@ -1233,6 +1410,9 @@ fn probe_ffmpeg_stream_info(ffmpeg: &Path, path: &Path) -> Result<MediaInfo, Str
             info.audio_rate_hz = 48_000;
             info.audio_channels = 2;
         }
+    }
+    if swap_wh && info.has_video {
+        std::mem::swap(&mut info.width, &mut info.height);
     }
     if !info.has_video && !info.has_audio {
         return Err("FFmpeg found no playable video or audio streams".to_string());
@@ -1254,6 +1434,8 @@ fn spawn_ffmpeg_pipe(
     cmd.arg("-i").arg(path);
     if is_video {
         cmd.args([
+            "-map",
+            "0:v:0",
             "-an",
             "-vf",
             "scale=trunc(iw/2)*2:trunc(ih/2)*2",
@@ -1264,7 +1446,7 @@ fn spawn_ffmpeg_pipe(
             "pipe:1",
         ]);
     } else {
-        cmd.args(["-vn", "-ac", "2", "-ar", "48000", "-f", "f32le", "pipe:1"]);
+        cmd.args(["-map", "0:a:0", "-vn", "-ac", "2", "-ar", "48000", "-f", "f32le", "pipe:1"]);
     }
     cmd.stdout(Stdio::piped()).stderr(Stdio::null());
     apply_hidden_flag(&mut cmd);

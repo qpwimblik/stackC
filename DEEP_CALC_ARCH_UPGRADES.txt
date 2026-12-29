@@ -1,5 +1,5 @@
 # sc_top_runs_deep_calc automated codebase architectural optimization & upgrade ledger
-DCAU1|ver=1|updated=1798569994|ws_fp=files=469_bytes=30213958_mt=1798569952|scans=23907|files=363|health=100|p0=0|p1=0|p2=0|upgraded=36|cycles=0|dups=0|monoliths=0
+DCAU1|ver=1|updated=1798571751|ws_fp=files=469_bytes=30253128_mt=1798571676|scans=23908|files=363|health=100|p0=0|p1=0|p2=0|upgraded=36|cycles=0|dups=0|monoliths=0
 HUB|src/altbt_swar.rs:loc=1266,in=96,out=1,I=0.01
 HUB|src/hyperfocal.rs:loc=1630,in=70,out=1,I=0.01
 HUB|src/deep_io.rs:loc=879,in=70,out=1,I=0.01
