@@ -1,22 +1,22 @@
-//! Standalone zero-dependency `rust_boost_rt` v2.0.0 crate exporter (`fan_out = 0`).
+//! Standalone zero-dependency `rust_boost_rt` v2.2.0 crate exporter (`fan_out = 0`).
 //!
 //! Emits a multi-module crate containing:
-//! - `src/math.rs`: runtime-dispatched AVX2+FMA Remez/Estrin `asinh` (12.9x), `rsqrt`, `exp`,
-//!   `sincos`, `atan2`, `log2`, `tanh` + 106-bit EFT (`two_sum_f64`, `two_prod_fma_f64`, `Dot2`).
+//! - `src/math.rs`: runtime-dispatched AVX2+FMA Remez/Estrin `asinh`, `rsqrt`, `exp`,
+//!   `sincos`, `atan2`, `log2`, `tanh` (IEEE-754 `NaN`/`inf`/large-arg safe) + 106-bit EFT.
 //! - `src/bitops.rs`: `BalTrit64` 64-lane SWAR, `FastModU32`, BMI2 Morton, `AlignedCounter`.
-//! - `src/itsec.rs` (when `with_itsec = true`): `VirtualLock` `LockedSecretBuf`, `ct_eq_bytes`,
-//!   `secure_zeroize`, FIPS 180-4 `sha256_bytes`, multi-source ITS TRNG (`BCryptGenRandom` +
-//!   `RDSEED` + `RDTSC` + 2:1 SHA-256 LHL), `PCLMULQDQ` `GF(2^128)` Carter-Wegman MAC, and
-//!   constant-time `AVX2 pshufb` Shamir `(k, n)` over `GF(2^8)` using ITS TRNG coefficients.
+//! - `src/itsec.rs` (when `with_itsec = true`): `VirtualLock`/`mlock` `LockedSecretBuf`,
+//!   `ct_eq_bytes`, `secure_zeroize`, zero-heap stack-padded FIPS 180-4 `sha256_bytes`,
+//!   4:1 SHA-256 LHL ITS TRNG, `PCLMULQDQ` `GF(2^128)` Carter-Wegman MAC, and metadata-bound
+//!   constant-time `AVX2 pshufb` Shamir `(k, n)` over `GF(2^8)`.
 
 use std::fs;
 use std::path::Path;
 
 const CARGO_TOML_V2: &str = r#"[package]
 name = "rust_boost_rt"
-version = "2.1.0"
+version = "2.2.0"
 edition = "2021"
-description = "Zero-dependency runtime-dispatched AVX2+FMA math, EFT Dot2, BalTrit64 SWAR, BMI2 Morton, FastModU32, align(64), and optional IT-sec primitives exported by RustBoost v2."
+description = "Zero-dependency runtime-dispatched AVX2+FMA math (NaN/inf safe), EFT Dot2, BalTrit64 SWAR, BMI2 Morton, FastModU32, align(64), and optional IT-sec primitives exported by RustBoost v2.2.0."
 
 [dependencies]
 "#;
@@ -107,7 +107,11 @@ pub fn fast_log2_8x_slice(src: &[f32], dst: &mut [f32]) {
         return;
     }
     for i in 0..n {
-        dst[i] = src[i].max(1e-30).log2();
+        dst[i] = if src[i].is_nan() {
+            f32::NAN
+        } else {
+            src[i].max(1e-30).log2()
+        };
     }
 }
 
@@ -133,14 +137,18 @@ unsafe fn fast_rsqrt_avx2_inner(src: &[f32], dst: &mut [f32]) {
     let half = _mm256_set1_ps(0.5);
     let one_five = _mm256_set1_ps(1.5);
     let zero = _mm256_setzero_ps();
+    let pos_inf = _mm256_set1_ps(f32::INFINITY);
     let mut i = 0usize;
     while i + 8 <= n {
         let vx = _mm256_loadu_ps(src.as_ptr().add(i));
-        let gt0 = _mm256_cmp_ps(vx, zero, _CMP_GT_OQ);
+        let valid = _mm256_and_ps(
+            _mm256_cmp_ps(vx, zero, _CMP_GT_OQ),
+            _mm256_cmp_ps(vx, pos_inf, _CMP_LT_OQ),
+        );
         let y0 = _mm256_rsqrt_ps(vx);
         let hx = _mm256_mul_ps(vx, half);
         let nr = _mm256_fnmadd_ps(_mm256_mul_ps(y0, y0), hx, one_five);
-        let res = _mm256_and_ps(_mm256_mul_ps(y0, nr), gt0);
+        let res = _mm256_and_ps(_mm256_mul_ps(y0, nr), valid);
         _mm256_storeu_ps(dst.as_mut_ptr().add(i), res);
         i += 8;
     }
@@ -189,6 +197,7 @@ unsafe fn fast_asinh_avx2_inner(src: &[f32], dst: &mut [f32]) {
     let abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFF_FFFFu32 as i32));
     let one = _mm256_set1_ps(1.0);
     let big_thresh = _mm256_set1_ps(1e18);
+    let pos_inf = _mm256_set1_ps(f32::INFINITY);
     let ln2 = _mm256_set1_ps(std::f32::consts::LN_2);
     let mut i = 0usize;
     while i + 8 <= n {
@@ -200,8 +209,9 @@ unsafe fn fast_asinh_avx2_inner(src: &[f32], dst: &mut [f32]) {
         let normal = avx2_fast_ln_pos(arg);
         let large = _mm256_add_ps(avx2_fast_ln_pos(ax), ln2);
         let big = _mm256_cmp_ps(ax, big_thresh, _CMP_GT_OQ);
-        let res = _mm256_blendv_ps(normal, large, big);
-        _mm256_storeu_ps(dst.as_mut_ptr().add(i), _mm256_or_ps(res, sgn));
+        let res = _mm256_or_ps(_mm256_blendv_ps(normal, large, big), sgn);
+        let nonfinite = _mm256_cmp_ps(ax, pos_inf, _CMP_NLT_UQ);
+        _mm256_storeu_ps(dst.as_mut_ptr().add(i), _mm256_blendv_ps(res, vx, nonfinite));
         i += 8;
     }
     while i < n {
@@ -237,7 +247,9 @@ unsafe fn avx2_fast_exp_vec(x: core::arch::x86_64::__m256) -> core::arch::x86_64
     let exp_r = _mm256_fmadd_ps(r, p, one);
     let ki = _mm256_add_epi32(_mm256_cvtps_epi32(kf), bias);
     let scale = _mm256_castsi256_ps(_mm256_slli_epi32(ki, 23));
-    _mm256_mul_ps(exp_r, scale)
+    let res = _mm256_mul_ps(exp_r, scale);
+    let is_nan = _mm256_cmp_ps(x, x, _CMP_UNORD_Q);
+    _mm256_blendv_ps(res, x, is_nan)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -275,9 +287,21 @@ unsafe fn fast_sincos_avx2_inner(src: &[f32], dst_sin: &mut [f32], dst_cos: &mut
     let c6 = _mm256_set1_ps(-1.388_731_6e-3);
     let c8 = _mm256_set1_ps(2.443_315_7e-5);
     let sign_bit = _mm256_set1_epi32(0x8000_0000u32 as i32);
+    let abs_m = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFF_FFFFu32 as i32));
+    let large_lim = _mm256_set1_ps(32768.0);
     let mut i = 0usize;
     while i + 8 <= n {
         let x = _mm256_loadu_ps(src.as_ptr().add(i));
+        let bad = _mm256_cmp_ps(_mm256_and_ps(x, abs_m), large_lim, _CMP_NLT_UQ);
+        if _mm256_movemask_ps(bad) != 0 {
+            for j in i..i + 8 {
+                let (s, c) = src[j].sin_cos();
+                dst_sin[j] = s;
+                dst_cos[j] = c;
+            }
+            i += 8;
+            continue;
+        }
         let qf = _mm256_round_ps(_mm256_mul_ps(x, inv_pio2), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
         let q = _mm256_cvtps_epi32(qf);
         let mut r = _mm256_fnmadd_ps(qf, pio2_1, x);
@@ -319,12 +343,24 @@ unsafe fn fast_atan2_avx2_inner(ys: &[f32], xs: &[f32], dst: &mut [f32]) {
     let p7 = _mm256_set1_ps(-0.116_432_87);
     let p9 = _mm256_set1_ps(0.052_653_32);
     let p11 = _mm256_set1_ps(-0.011_721_20);
+    let pos_inf = _mm256_set1_ps(f32::INFINITY);
     let mut i = 0usize;
     while i + 8 <= n {
         let y = _mm256_loadu_ps(ys.as_ptr().add(i));
         let x = _mm256_loadu_ps(xs.as_ptr().add(i));
         let ay = _mm256_and_ps(y, abs_m);
         let ax = _mm256_and_ps(x, abs_m);
+        let bad = _mm256_or_ps(
+            _mm256_cmp_ps(ay, pos_inf, _CMP_NLT_UQ),
+            _mm256_cmp_ps(ax, pos_inf, _CMP_NLT_UQ),
+        );
+        if _mm256_movemask_ps(bad) != 0 {
+            for j in i..i + 8 {
+                dst[j] = ys[j].atan2(xs[j]);
+            }
+            i += 8;
+            continue;
+        }
         let swap = _mm256_cmp_ps(ay, ax, _CMP_GT_OQ);
         let num = _mm256_blendv_ps(ay, ax, swap);
         let den_raw = _mm256_blendv_ps(ax, ay, swap);
@@ -359,12 +395,19 @@ unsafe fn fast_log2_avx2_inner(src: &[f32], dst: &mut [f32]) {
     let min_x = _mm256_set1_ps(1e-30);
     let mut i = 0usize;
     while i + 8 <= n {
-        let x = _mm256_max_ps(_mm256_loadu_ps(src.as_ptr().add(i)), min_x);
-        _mm256_storeu_ps(dst.as_mut_ptr().add(i), _mm256_mul_ps(avx2_fast_ln_pos(x), l2e));
+        let raw = _mm256_loadu_ps(src.as_ptr().add(i));
+        let x = _mm256_max_ps(raw, min_x);
+        let res = _mm256_mul_ps(avx2_fast_ln_pos(x), l2e);
+        let is_nan = _mm256_cmp_ps(raw, raw, _CMP_UNORD_Q);
+        _mm256_storeu_ps(dst.as_mut_ptr().add(i), _mm256_blendv_ps(res, raw, is_nan));
         i += 8;
     }
     while i < n {
-        dst[i] = src[i].max(1e-30).log2();
+        dst[i] = if src[i].is_nan() {
+            f32::NAN
+        } else {
+            src[i].max(1e-30).log2()
+        };
         i += 1;
     }
 }
@@ -386,7 +429,9 @@ unsafe fn fast_tanh_avx2_inner(src: &[f32], dst: &mut [f32]) {
         let ax = _mm256_min_ps(_mm256_and_ps(x, abs_m), lim);
         let e = avx2_fast_exp_vec(_mm256_mul_ps(ax, neg_two));
         let t = _mm256_div_ps(_mm256_sub_ps(one, e), _mm256_add_ps(one, e));
-        _mm256_storeu_ps(dst.as_mut_ptr().add(i), _mm256_or_ps(t, sgn));
+        let signed_t = _mm256_or_ps(t, sgn);
+        let is_nan = _mm256_cmp_ps(x, x, _CMP_UNORD_Q);
+        _mm256_storeu_ps(dst.as_mut_ptr().add(i), _mm256_blendv_ps(signed_t, x, is_nan));
         i += 8;
     }
     while i < n {
@@ -456,7 +501,11 @@ impl FastModU32 {
         let d = if divisor == 0 { 1 } else { divisor };
         Self {
             divisor: d,
-            inv_m: (u64::MAX / (d as u64)).wrapping_add(1),
+            inv_m: if d <= 1 {
+                0
+            } else {
+                (u64::MAX / (d as u64)).wrapping_add(1)
+            },
         }
     }
 
@@ -464,6 +513,11 @@ impl FastModU32 {
     pub const fn rem_u32(self, n: u32) -> u32 {
         let lowbits = self.inv_m.wrapping_mul(n as u64);
         (((lowbits as u128) * (self.divisor as u128)) >> 64) as u32
+    }
+
+    #[inline(always)]
+    pub const fn is_divisible(self, n: u32) -> bool {
+        self.rem_u32(n) == 0
     }
 }
 
@@ -639,7 +693,7 @@ const ITSEC_RS: &str = r##"//! Information-Theoretic Security Primitives (Zero E
 
 use std::sync::atomic::{compiler_fence, Ordering};
 
-#[cfg(windows)]
+#[cfg(any(windows, unix))]
 use std::ffi::c_void;
 
 #[cfg(windows)]
@@ -653,6 +707,12 @@ extern "system" {
 extern "system" {
     fn VirtualLock(addr: *const c_void, size: usize) -> i32;
     fn VirtualUnlock(addr: *const c_void, size: usize) -> i32;
+}
+
+#[cfg(unix)]
+extern "C" {
+    fn mlock(addr: *const c_void, len: usize) -> i32;
+    fn munlock(addr: *const c_void, len: usize) -> i32;
 }
 
 #[cfg(windows)]
@@ -708,7 +768,12 @@ impl LockedSecretBuf {
             // SAFETY: `buf.as_ptr()` is valid for `buf.len()` bytes while `buf` lives.
             unsafe { VirtualLock(buf.as_ptr() as *const c_void, buf.len()) != 0 }
         }
-        #[cfg(not(windows))]
+        #[cfg(unix)]
+        {
+            // SAFETY: `buf.as_ptr()` is valid for `buf.len()` bytes while `buf` lives.
+            unsafe { mlock(buf.as_ptr() as *const c_void, buf.len()) == 0 }
+        }
+        #[cfg(not(any(windows, unix)))]
         {
             let _ = buf;
             false
@@ -744,11 +809,16 @@ impl Drop for LockedSecretBuf {
             // SAFETY: matches a prior successful `VirtualLock` on the same buffer.
             let _ = unsafe { VirtualUnlock(self.data.as_ptr() as *const c_void, self.data.len()) };
         }
+        #[cfg(unix)]
+        if self.locked && !self.data.is_empty() {
+            // SAFETY: matches a prior successful `mlock` on the same buffer.
+            let _ = unsafe { munlock(self.data.as_ptr() as *const c_void, self.data.len()) };
+        }
     }
 }
 
-/// Pure-Rust FIPS 180-4 SHA-256 digest (zero external crates).
-pub fn sha256_bytes(msg: &[u8]) -> [u8; 32] {
+/// Zero-heap streaming FIPS 180-4 SHA-256 digest over one or more slices (zeroizes stack tail).
+pub fn sha256_slices(slices: &[&[u8]]) -> [u8; 32] {
     const K: [u32; 64] = [
         0x428a_2f98, 0x7137_4491, 0xb5c0_fbcf, 0xe9b5_dba5, 0x3956_c25b, 0x59f1_11f1, 0x923f_82a4, 0xab1c_5ed5,
         0xd807_aa98, 0x1283_5b01, 0x2431_85be, 0x550c_7dc3, 0x72be_5d74, 0x80de_b1fe, 0x9bdc_06a7, 0xc19b_f174,
@@ -759,21 +829,9 @@ pub fn sha256_bytes(msg: &[u8]) -> [u8; 32] {
         0x19a4_c116, 0x1e37_6c08, 0x2748_774c, 0x34b0_bcb5, 0x391c_0cb3, 0x4ed8_aa4a, 0x5b9c_ca4f, 0x682e_6ff3,
         0x748f_82ee, 0x78a5_636f, 0x84c8_7814, 0x8cc7_0208, 0x90be_fffa, 0xa450_6ceb, 0xbef9_a3f7, 0xc671_78f2,
     ];
-    let mut h: [u32; 8] = [
-        0x6a09_e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a,
-        0x510e_527f, 0x9b05_688c, 0x1f83_d9ab, 0x5be0_cd19,
-    ];
-    let bit_len = (msg.len() as u64).wrapping_mul(8);
-    let mut padded = Vec::with_capacity(msg.len() + 72);
-    padded.extend_from_slice(msg);
-    padded.push(0x80);
-    while (padded.len() % 64) != 56 {
-        padded.push(0);
-    }
-    padded.extend_from_slice(&bit_len.to_be_bytes());
-
-    let mut w = [0u32; 64];
-    for chunk in padded.chunks_exact(64) {
+    #[inline(always)]
+    fn compress(h: &mut [u32; 8], chunk: &[u8]) {
+        let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([
                 chunk[i * 4],
@@ -787,7 +845,7 @@ pub fn sha256_bytes(msg: &[u8]) -> [u8; 32] {
             let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
             w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
         }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
         for i in 0..64 {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
@@ -813,11 +871,60 @@ pub fn sha256_bytes(msg: &[u8]) -> [u8; 32] {
         h[6] = h[6].wrapping_add(g);
         h[7] = h[7].wrapping_add(hh);
     }
+
+    let mut h: [u32; 8] = [
+        0x6a09_e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a,
+        0x510e_527f, 0x9b05_688c, 0x1f83_d9ab, 0x5be0_cd19,
+    ];
+    let mut block = [0u8; 64];
+    let mut blen = 0usize;
+    let mut total_bytes = 0u64;
+    for &sl in slices {
+        total_bytes = total_bytes.wrapping_add(sl.len() as u64);
+        let mut s = sl;
+        if blen > 0 {
+            let need = 64 - blen;
+            let take = need.min(s.len());
+            block[blen..blen + take].copy_from_slice(&s[..take]);
+            blen += take;
+            s = &s[take..];
+            if blen == 64 {
+                compress(&mut h, &block);
+                blen = 0;
+            }
+        }
+        let mut chunks = s.chunks_exact(64);
+        for c in chunks.by_ref() {
+            compress(&mut h, c);
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            block[..rem.len()].copy_from_slice(rem);
+            blen = rem.len();
+        }
+    }
+    let bit_len = total_bytes.wrapping_mul(8);
+    let mut tail = [0u8; 128];
+    tail[..blen].copy_from_slice(&block[..blen]);
+    tail[blen] = 0x80;
+    let pad_len = if blen + 1 <= 56 { 64 } else { 128 };
+    tail[pad_len - 8..pad_len].copy_from_slice(&bit_len.to_be_bytes());
+    compress(&mut h, &tail[..64]);
+    if pad_len == 128 {
+        compress(&mut h, &tail[64..128]);
+    }
+    secure_zeroize(&mut block);
+    secure_zeroize(&mut tail);
     let mut out = [0u8; 32];
     for (i, &val) in h.iter().enumerate() {
         out[i * 4..i * 4 + 4].copy_from_slice(&val.to_be_bytes());
     }
     out
+}
+
+/// Pure-Rust FIPS 180-4 SHA-256 digest (zero external crates, zero heap allocation).
+pub fn sha256_bytes(msg: &[u8]) -> [u8; 32] {
+    sha256_slices(&[msg])
 }
 
 fn fill_os_csprng(dst: &mut [u8]) -> Result<(), String> {
@@ -917,17 +1024,17 @@ pub fn generate_its_random_bytes(len: usize) -> Result<LockedSecretBuf, String> 
     }
 
     let mut out = LockedSecretBuf::new_zeroed(len);
-    let mut mix_block = [0u8; 72];
+    let mut mix_block = [0u8; 136];
     for c in 0..chunks {
         let off = c * 64;
-        for i in 0..64 {
-            mix_block[i] = raw.as_slice()[off + i] ^ hw.as_slice()[off + i];
-        }
-        mix_block[64..72].copy_from_slice(&(c as u64).to_le_bytes());
-        let extracted = sha256_bytes(&mix_block);
+        mix_block[0..64].copy_from_slice(&raw.as_slice()[off..off + 64]);
+        mix_block[64..128].copy_from_slice(&hw.as_slice()[off..off + 64]);
+        mix_block[128..136].copy_from_slice(&(c as u64).to_le_bytes());
+        let mut extracted = sha256_bytes(&mix_block);
         let dst_off = c * 32;
         let take = (len - dst_off).min(32);
         out.as_mut_slice()[dst_off..dst_off + take].copy_from_slice(&extracted[..take]);
+        secure_zeroize(&mut extracted);
     }
     secure_zeroize(&mut mix_block);
     Ok(out)
@@ -1096,22 +1203,25 @@ pub fn gf256_mul_ct(mut a: u8, mut b: u8) -> u8 {
     p
 }
 
-/// Constant-time multiplicative inverse in `GF(2^8)` (`a^254`).
+/// Branchless constant-time multiplicative inverse in `GF(2^8)` (`a^254`, `0^254 == 0`).
 pub fn gf256_inv_ct(a: u8) -> u8 {
-    if a == 0 {
-        return 0;
-    }
     let mut base = a;
     let mut acc = 1u8;
     let mut exp = 254u8;
     for _ in 0..8 {
-        if (exp & 1) != 0 {
-            acc = gf256_mul_ct(acc, base);
-        }
+        let bit = 0u8.wrapping_sub(exp & 1);
+        let prod = gf256_mul_ct(acc, base);
+        acc = (acc & !bit) | (prod & bit);
         base = gf256_mul_ct(base, base);
         exp >>= 1;
     }
     acc
+}
+
+fn shamir_share_digest(x: u8, threshold: u8, total: u8, data: &[u8]) -> [u8; 32] {
+    let meta = [x, threshold, total];
+    let len_le = (data.len() as u64).to_le_bytes();
+    sha256_slices(&[b"RB_SHAMIR_V2", &meta, &len_le, data])
 }
 
 pub fn gf256_mul_add_slice_scalar(dst: &mut [u8], src: &[u8], coeff: u8) {
@@ -1181,36 +1291,34 @@ pub fn shamir_split_gf256(
         for x in 1..=total {
             let mut out = secret.to_vec();
             gf256_mul_add_slice(&mut out, c_slice, x);
-            let digest = sha256_bytes(&out);
+            let digest = shamir_share_digest(x, threshold, total, &out);
             shares.push(ShamirShare { x, threshold, total, data: out, sha256: digest });
         }
         return Ok(shares);
     }
 
-    let mut acc = vec![0u8; secret.len()];
-    let mut tmp = vec![0u8; secret.len()];
+    let mut acc = LockedSecretBuf::new_zeroed(secret.len());
+    let mut tmp = LockedSecretBuf::new_zeroed(secret.len());
     for x in 1..=total {
-        acc.copy_from_slice(&coeffs.as_slice()[(degree - 1) * secret.len()..degree * secret.len()]);
+        acc.as_mut_slice().copy_from_slice(&coeffs.as_slice()[(degree - 1) * secret.len()..degree * secret.len()]);
         for d in (0..degree - 1).rev() {
-            tmp.fill(0);
-            gf256_mul_add_slice(&mut tmp, &acc, x);
+            tmp.as_mut_slice().fill(0);
+            gf256_mul_add_slice(tmp.as_mut_slice(), acc.as_slice(), x);
             let coeff_slice = &coeffs.as_slice()[d * secret.len()..(d + 1) * secret.len()];
-            for (t, &c) in tmp.iter_mut().zip(coeff_slice.iter()) {
+            for (t, &c) in tmp.as_mut_slice().iter_mut().zip(coeff_slice.iter()) {
                 *t ^= c;
             }
             std::mem::swap(&mut acc, &mut tmp);
         }
         let mut out = secret.to_vec();
-        gf256_mul_add_slice(&mut out, &acc, x);
-        let digest = sha256_bytes(&out);
+        gf256_mul_add_slice(&mut out, acc.as_slice(), x);
+        let digest = shamir_share_digest(x, threshold, total, &out);
         shares.push(ShamirShare { x, threshold, total, data: out, sha256: digest });
     }
-    secure_zeroize(&mut acc);
-    secure_zeroize(&mut tmp);
     Ok(shares)
 }
 
-/// Verifies integrity tags and reconstructs the secret into `LockedSecretBuf`.
+/// Verifies metadata-bound integrity tags and reconstructs the secret into `LockedSecretBuf`.
 pub fn shamir_reconstruct_gf256(shares: &[ShamirShare]) -> Result<LockedSecretBuf, String> {
     let Some(first) = shares.first() else {
         return Err("No Shamir shares provided".to_string());
@@ -1225,10 +1333,15 @@ pub fn shamir_reconstruct_gf256(shares: &[ShamirShare]) -> Result<LockedSecretBu
     }
     let subset = &shares[..k];
     for (i, s) in subset.iter().enumerate() {
-        if s.x == 0 || s.data.len() != slen || s.threshold != first.threshold {
+        if s.x == 0
+            || s.data.len() != slen
+            || s.threshold != first.threshold
+            || s.total != first.total
+        {
             return Err("Malformed Shamir share metadata".to_string());
         }
-        if !ct_eq_bytes(&sha256_bytes(&s.data), &s.sha256) {
+        let expected = shamir_share_digest(s.x, s.threshold, s.total, &s.data);
+        if !ct_eq_bytes(&expected, &s.sha256) {
             return Err("Shamir share integrity check failed".to_string());
         }
         for other in &subset[i + 1..] {
@@ -1257,7 +1370,7 @@ pub fn shamir_reconstruct_gf256(shares: &[ShamirShare]) -> Result<LockedSecretBu
 
 fn build_lib_rs(with_itsec: bool) -> String {
     let mut s = String::from(
-        "//! Standalone zero-dependency runtime library exported by RustBoost v2.1.0.\n\
+        "//! Standalone zero-dependency runtime library exported by RustBoost v2.2.0.\n\
          \n\
          pub mod bitops;\n\
          pub mod math;\n",
@@ -1278,7 +1391,7 @@ fn build_lib_rs(with_itsec: bool) -> String {
             "pub use itsec::{\n\
                  ct_eq_bytes, cw_gf128_mac, cw_gf128_verify, generate_its_random_bytes,\n\
                  gf128_mul_fast, gf128_mul_scalar_ct, gf256_inv_ct, gf256_mul_add_slice,\n\
-                 gf256_mul_ct, secure_zeroize, sha256_bytes, shamir_reconstruct_gf256,\n\
+                 gf256_mul_ct, secure_zeroize, sha256_bytes, sha256_slices, shamir_reconstruct_gf256,\n\
                  shamir_split_gf256, LockedSecretBuf, ShamirShare,\n\
              };\n",
         );
@@ -1331,7 +1444,29 @@ mod tests {
             assert!((out[i] - signed[i].tanh()).abs() < 2e-5);
         }
 
-        // Edge-case guards: rsqrt(<=0), asinh(+-1e25), atan2(0,0) & atan2(1e-35,1e-35).
+        // Edge-case guards: NaN, +/-inf, large angles, rsqrt(<=0), asinh(+-1e25), atan2.
+        let nf = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -0.0, 1e6, -1e6, 2.0];
+        let mut o1 = [0.0f32; 8];
+        let mut o2 = [0.0f32; 8];
+        fast_rsqrt_8x_slice(&nf, &mut o1);
+        assert_eq!(o1[0], 0.0);
+        assert_eq!(o1[1], 0.0);
+        assert_eq!(o1[2], 0.0);
+        fast_asinh_8x_slice(&nf, &mut o1);
+        assert!(o1[0].is_nan() && o1[1].is_infinite() && o1[1] > 0.0 && o1[2].is_infinite() && o1[2] < 0.0);
+        fast_exp_8x_slice(&nf, &mut o1);
+        assert!(o1[0].is_nan() && o1[1].is_finite() && o1[2].is_finite());
+        fast_log2_8x_slice(&nf, &mut o1);
+        assert!(o1[0].is_nan());
+        fast_tanh_8x_slice(&nf, &mut o1);
+        assert!(o1[0].is_nan() && o1[1] == 1.0 && o1[2] == -1.0);
+        fast_sincos_8x_slice(&nf, &mut o1, &mut o2);
+        assert!(o1[0].is_nan() && o2[0].is_nan());
+        let (es, ec) = (1e6_f32).sin_cos();
+        assert!((o1[5] - es).abs() < 1e-5 && (o2[5] - ec).abs() < 1e-5);
+        fast_atan2_8x_slice(&nf, &[1.0; 8], &mut o1);
+        assert!(o1[0].is_nan() && (o1[1] - std::f32::consts::FRAC_PI_2).abs() < 1e-5);
+
         let rs_edge = [-1.0f32, 0.0, -0.0, f32::NAN, 4.0, 9.0, 16.0, 25.0];
         let mut rs_out = [0.0f32; 8];
         fast_rsqrt_8x_slice(&rs_edge, &mut rs_out);
@@ -1372,10 +1507,12 @@ mod tests {
         for x in (0..50_000u32).step_by(73) {
             assert_eq!(fm.rem_u32(x), x % 65521);
         }
-        for d in [1u32, 2, 3, 255, 65535, 65537, u32::MAX - 1, u32::MAX] {
+        for d in [0u32, 1, 2, 3, 255, 65535, 65537, u32::MAX - 1, u32::MAX] {
             let fmd = FastModU32::new(d);
-            for n in [0u32, 1, d.saturating_sub(1), d, u32::MAX - 1, u32::MAX] {
-                assert_eq!(fmd.rem_u32(n), n % d, "d={d} n={n}");
+            let eff = d.max(1);
+            for n in [0u32, 1, eff.saturating_sub(1), eff, u32::MAX - 1, u32::MAX] {
+                assert_eq!(fmd.rem_u32(n), n % eff, "d={eff} n={n}");
+                assert_eq!(fmd.is_divisible(n), n % eff == 0);
             }
         }
         assert_eq!(std::mem::align_of::<AlignedCounter>(), 64);
@@ -1408,11 +1545,21 @@ mod tests {
         secure_zeroize(&mut sec);
         assert_eq!(sec, [0, 0, 0, 0]);
 
-        // NIST FIPS 180-4 empty vector
+        // NIST FIPS 180-4 empty, "abc", and block-boundary vectors (56, 64, 128 bytes).
         let empty = sha256_bytes(b"");
         assert_eq!(empty[0], 0xe3);
         assert_eq!(empty[1], 0xb0);
         assert_eq!(empty[31], 0x55);
+        let abc = sha256_bytes(b"abc");
+        assert_eq!(&abc[..4], &[0xba, 0x78, 0x16, 0xbf]);
+        assert_eq!(abc, sha256_slices(&[b"a", b"b", b"c"]));
+        let b56 = [0x41u8; 56];
+        let b64 = [0x42u8; 64];
+        let b128 = [0x43u8; 128];
+        assert_eq!(sha256_bytes(&b56), sha256_slices(&[&b56[..20], &b56[20..]]));
+        assert_eq!(sha256_bytes(&b64), sha256_slices(&[&b64[..31], &b64[31..]]));
+        assert_eq!(sha256_bytes(&b128), sha256_slices(&[&b128[..65], &b128[65..]]));
+        assert_eq!(gf256_inv_ct(0), 0);
 
         let r_buf = generate_its_random_bytes(32).expect("its trng");
         assert_eq!(r_buf.len(), 32);
@@ -1438,6 +1585,9 @@ mod tests {
         let mut bad = shares[0].clone();
         bad.data[0] ^= 0xFF;
         assert!(shamir_reconstruct_gf256(&[bad, shares[1].clone(), shares[2].clone()]).is_err());
+        let mut bad_x = shares[0].clone();
+        bad_x.x = 99;
+        assert!(shamir_reconstruct_gf256(&[bad_x, shares[1].clone(), shares[2].clone()]).is_err());
     }
 "#,
         );

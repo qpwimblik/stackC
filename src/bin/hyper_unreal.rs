@@ -1,5 +1,5 @@
-//! `hyper_unreal.exe` v2.0.0 — Cross-Vendor AMD & NVIDIA Unreal Engine 5 TSR, UBT Compiler,
-//! Live Hybrid Governor, PSO Kit, C++ Auditor, E-Graph Superoptimizer, UE5 Plugin v2 Exporter,
+//! `hyper_unreal.exe` v3.2.0 — Cross-Vendor AMD & NVIDIA Unreal Engine 5.0–5.7+ TSR, UBT Compiler,
+//! Live Hybrid Governor, PSO Kit, C++ Auditor, E-Graph Superoptimizer, UE5 Plugin v3.2 Exporter,
 //! CsvProfiler Classifier, Output Size Suite & Native Win32 GUI Dashboard.
 
 use std::fs;
@@ -38,13 +38,13 @@ fn print_hu_help() {
            hyper_unreal [audit]                                  Probe GPU vendor, CPU topology, RAM & UE5 installs\n\
            hyper_unreal doctor [project_dir]                     Check UBT, LLD, TSR, IoStore & Defender status\n\
            hyper_unreal watch [--ticks=N] [--interval-ms=M]      Live 2-phase Compile-vs-PIE hybrid governor\n\
-           hyper_unreal boost-ubt [--jobs=N] [--ubt-config=<p>]  Write RAM-guarded BuildConfiguration.xml\n\
+           hyper_unreal boost-ubt [--jobs=N] [--uba] [--ubt-config=<p>]  Write schema-valid BuildConfiguration.xml\n\
            hyper_unreal restore-ubt [--ubt-config=<p>]           Restore backup or remove managed XML\n\
            hyper_unreal tsr-solve [--preset=quality|balanced|perf|ultra]\n\
            hyper_unreal apply-tsr <project_dir> [--preset=...]   Apply reversible UE5 TSR tuning to DefaultEngine.ini\n\
            hyper_unreal pso-kit <project_dir>                    Apply PSO precaching CVars + bundler script\n\
            hyper_unreal restore-project <project_dir>            Restore project DefaultEngine/DefaultGame.ini\n\
-           hyper_unreal export-plugin <out_dir>                  Export HyperUnrealBoost v3.0 plugin (13 files)\n\
+           hyper_unreal export-plugin <out_dir>                  Export HyperUnrealBoost v3.2 plugin (13 files)\n\
            hyper_unreal install-plugin <project_dir>             Install plugin & register in *.uproject\n\
            hyper_unreal export-uat <project_dir> [--gold]        Write turnkey RunUAT.bat Shipping script\n\
            hyper_unreal zen-tune <project_dir> [--ddc-dir=<p>]   Configure Local/Zen DDC relocation\n\
@@ -106,11 +106,11 @@ fn maybe_hu_pause(should_pause: bool) {
 fn handle_hu_installer_mode(ubt_cfg: &PathBuf) {
     let audit = probe_hyper_unreal_host(Some(ubt_cfg));
     let mut summary = format_hu_audit(&audit);
-    match apply_ubt_boost(ubt_cfg, None) {
+    match apply_ubt_boost(ubt_cfg, None, false) {
         Ok(r) => {
             summary.push_str(&format!(
-                "\nUBT_APPLY_OK|cfg={}|jobs={}|mem_mb={}|lld={}\n",
-                r.config_path, r.jobs, r.memory_per_action_mb, r.use_lld
+                "\nUBT_APPLY_OK|cfg={}|jobs={}|mem_mb={}|uba={}\n",
+                r.config_path, r.jobs, r.memory_per_action_mb, r.enable_uba
             ));
         }
         Err(e) => summary.push_str(&format!("\nUBT_APPLY_SKIPPED|{e}\n")),
@@ -152,11 +152,12 @@ fn dispatch_hu_core_and_tsr_cmd(
         }
         "boost-ubt" => {
             let jobs = cli_opt_value(args, "--jobs").and_then(|s| s.parse::<usize>().ok());
-            match apply_ubt_boost(ubt_cfg, jobs) {
+            let enable_uba = args.iter().any(|a| a == "--uba");
+            match apply_ubt_boost(ubt_cfg, jobs, enable_uba) {
                 Ok(r) => {
                     println!(
-                        "HU_UBT_APPLIED|cfg={}|backup={}|jobs={}|mem_per_action_mb={}|use_lld={}",
-                        r.config_path, r.backup_created, r.jobs, r.memory_per_action_mb, r.use_lld
+                        "HU_UBT_APPLIED|cfg={}|backup={}|jobs={}|mem_per_action_mb={}|uba={}",
+                        r.config_path, r.backup_created, r.jobs, r.memory_per_action_mb, r.enable_uba
                     );
                     ExitCode::SUCCESS
                 }

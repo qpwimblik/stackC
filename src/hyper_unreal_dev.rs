@@ -17,7 +17,9 @@ use std::thread;
 use std::time::Duration;
 
 use crate::deep_hw::detect_cpu_topology;
-use crate::hyper_unreal_compat::{merge_ini_section_managed, parse_uproject_in_dir};
+use crate::hyper_unreal_compat::{
+    merge_ini_section_managed, parse_uproject_in_dir, write_text_checked,
+};
 use crate::hyper_unreal_core::HYPER_UNREAL_VERSION;
 use crate::hyper_unreal_tsr::{backup_ini_once, opt_hlsl_or_cpp_file, HlslOptReport};
 
@@ -152,15 +154,24 @@ pub fn govern_ue_processes_once() -> UeGovernorTickReport {
     let mut build_pids = Vec::new();
     let mut shader_worker_pids = Vec::new();
 
+    let mut zen_pids = Vec::new();
     #[cfg(windows)]
     {
         for (pid, name) in gov_win32::list_processes_lower() {
             match name.as_str() {
                 "unrealeditor.exe" | "unrealeditor-cmd.exe" | "ue4editor.exe" => editor_pids.push(pid),
+                "zenserver.exe" => zen_pids.push(pid),
                 "shadercompileworker.exe" | "unreallightmass.exe" => shader_worker_pids.push(pid),
-                "unrealbuildtool.exe" | "cl.exe" | "clang-cl.exe" | "lld-link.exe" | "link.exe" | "unrealpak.exe" | "zenserver.exe" => {
-                    build_pids.push(pid)
-                }
+                "unrealbuildtool.exe"
+                | "unrealheadertool.exe"
+                | "ubaagent.exe"
+                | "ubahost.exe"
+                | "ubacacheservice.exe"
+                | "cl.exe"
+                | "clang-cl.exe"
+                | "lld-link.exe"
+                | "link.exe"
+                | "unrealpak.exe" => build_pids.push(pid),
                 _ => {}
             }
         }
@@ -170,8 +181,13 @@ pub fn govern_ue_processes_once() -> UeGovernorTickReport {
     let phase = if !editor_pids.is_empty() && (!shader_worker_pids.is_empty() || !build_pids.is_empty()) {
         #[cfg(windows)]
         {
-            for &pid in &editor_pids {
-                if gov_win32::tune_process(pid, topo.p_core_mask, gov_win32::ABOVE_NORMAL_PRIORITY_CLASS, true) {
+            let editor_mask = if topo.is_hybrid && topo.p_core_mask != 0 {
+                topo.p_core_mask
+            } else {
+                full_mask
+            };
+            for &pid in editor_pids.iter().chain(zen_pids.iter()) {
+                if gov_win32::tune_process(pid, editor_mask, gov_win32::ABOVE_NORMAL_PRIORITY_CLASS, true) {
                     tuned_count += 1;
                 }
             }
@@ -202,9 +218,10 @@ pub fn govern_ue_processes_once() -> UeGovernorTickReport {
     };
 
     let summary = format!(
-        "phase={phase} | hybrid={} | editor={} | build={} | shader_workers={} | tuned={tuned_count}",
+        "phase={phase} | hybrid={} | editor={} | zen={} | build={} | shader_workers={} | tuned={tuned_count}",
         topo.is_hybrid,
         editor_pids.len(),
+        zen_pids.len(),
         build_pids.len(),
         shader_worker_pids.len()
     );
@@ -252,13 +269,19 @@ pub fn apply_pso_kit(project_dir: &Path) -> Result<(String, String), String> {
     } else {
         String::new()
     };
-    let allow_precaching = parse_uproject_in_dir(project_dir)
-        .and_then(|u| u.version_caps)
-        .map(|c| c.supports_pso_precaching)
-        .unwrap_or(true);
+    let uproj = parse_uproject_in_dir(project_dir);
+    let caps = uproj.as_ref().and_then(|u| u.version_caps);
+    let allow_precaching = caps.map(|c| c.supports_pso_precaching).unwrap_or(true);
+    let allow_proxy_delay = caps.map(|c| c.supports_pso_proxy_delay).unwrap_or(true);
     let mut kvs = Vec::new();
     if allow_precaching {
         kvs.push("r.PSOPrecaching=1".to_string());
+    }
+    if allow_proxy_delay {
+        kvs.push("r.PSOPrecache.Components=1".to_string());
+        kvs.push("r.PSOPrecache.ProxyCreationWhenPSOReady=1".to_string());
+        kvs.push("r.PSOPrecache.GlobalShaders=1".to_string());
+        kvs.push("r.SkipDrawOnPSOPrecaching=0".to_string());
     }
     kvs.extend([
         "r.ShaderPipelineCache.Enabled=1".to_string(),
@@ -269,17 +292,31 @@ pub fn apply_pso_kit(project_dir: &Path) -> Result<(String, String), String> {
         "r.D3D12.PSO.DriverOptimizedDiskCache=1".to_string(),
     ]);
     let out = merge_ini_section_managed(&existing, "[/Script/Engine.RendererSettings]", "pso", &kvs);
-    fs::write(&ini_path, out).map_err(|e| format!("write DefaultEngine.ini: {e}"))?;
+    write_text_checked(&ini_path, &out)?;
 
+    let default_proj = uproj
+        .as_ref()
+        .map(|u| u.path.to_string_lossy().replace('\'', "''"))
+        .unwrap_or_default();
+    let default_name = uproj
+        .as_ref()
+        .map(|u| u.name.replace('\'', "''"))
+        .unwrap_or_else(|| "MyGame".to_string());
+    let default_eng = uproj
+        .and_then(|u| u.matched_engine)
+        .map(|p| p.to_string_lossy().replace('\'', "''"))
+        .unwrap_or_default();
     let ps1_path = project_dir.join("build_ue5_pso_cache.ps1");
     let ps1 = format!(
         "# HyperUnreal v{HYPER_UNREAL_VERSION} — Automated UE5 PSO Pipeline Cache Bundler\n\
          param(\n\
-             [Parameter(Mandatory=$true)][string]$EngineDir,\n\
-             [Parameter(Mandatory=$true)][string]$UProjectPath,\n\
-             [string]$ProjectName = \"MyGame\"\n\
+             [string]$EngineDir = '{default_eng}',\n\
+             [string]$UProjectPath = '{default_proj}',\n\
+             [string]$ProjectName = '{default_name}'\n\
          )\n\
          $ErrorActionPreference = 'Stop'\n\
+         if (-not $EngineDir -or -not (Test-Path $EngineDir)) {{ throw 'Pass -EngineDir pointing to your UE5 installation.' }}\n\
+         if (-not $UProjectPath -or -not (Test-Path $UProjectPath)) {{ throw 'Pass -UProjectPath pointing to your .uproject file.' }}\n\
          $cmd = Join-Path $EngineDir 'Engine\\Binaries\\Win64\\UnrealEditor-Cmd.exe'\n\
          if (-not (Test-Path $cmd)) {{ throw \"UnrealEditor-Cmd.exe not found at $cmd\" }}\n\
          $projDir = Split-Path -Parent $UProjectPath\n\
@@ -297,7 +334,7 @@ pub fn apply_pso_kit(project_dir: &Path) -> Result<(String, String), String> {
          & $cmd $UProjectPath -run=ShaderPipelineCacheTools expand @recArgs $shk.FullName (Join-Path $outDir \"$ProjectName`_PCD3D_SM6.spc\")\n\
          Write-Host \"PSO cache bundle written to $outDir\" -ForegroundColor Green\n"
     );
-    fs::write(&ps1_path, ps1).map_err(|e| format!("write pso script: {e}"))?;
+    write_text_checked(&ps1_path, &ps1)?;
     Ok((
         ini_path.to_string_lossy().to_string(),
         ps1_path.to_string_lossy().to_string(),
@@ -315,6 +352,60 @@ pub struct CppAuditReport {
     pub heavy_header_includes: Vec<String>,
     pub unaligned_atomics: Vec<String>,
     pub module_cycles: Vec<String>,
+    pub legacy_target_warnings: Vec<String>,
+}
+
+fn strip_c_comments_lines(src: &str) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    let mut in_block = false;
+    for (idx, line) in src.lines().enumerate() {
+        let b = line.as_bytes();
+        let mut clean = String::with_capacity(line.len());
+        let mut i = 0usize;
+        let mut quote: u8 = 0;
+        while i < b.len() {
+            if in_block {
+                if i + 1 < b.len() && b[i] == b'*' && b[i + 1] == b'/' {
+                    in_block = false;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if quote != 0 {
+                clean.push(b[i] as char);
+                if b[i] == b'\\' && i + 1 < b.len() {
+                    clean.push(b[i + 1] as char);
+                    i += 2;
+                    continue;
+                }
+                if b[i] == quote {
+                    quote = 0;
+                }
+                i += 1;
+                continue;
+            }
+            if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'/' {
+                break;
+            }
+            if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'*' {
+                in_block = true;
+                i += 2;
+                continue;
+            }
+            if b[i] == b'"' || b[i] == b'\'' {
+                quote = b[i];
+            }
+            clean.push(b[i] as char);
+            i += 1;
+        }
+        let t = clean.trim();
+        if !t.is_empty() {
+            out.push((idx + 1, t.to_string()));
+        }
+    }
+    out
 }
 
 fn extract_quoted_items(line: &str) -> Vec<String> {
@@ -410,7 +501,8 @@ pub fn audit_cpp_project(project_dir: &Path) -> Result<CppAuditReport, String> {
             let is_header = flow.ends_with(".h") || flow.ends_with(".hpp");
             let is_cpp = flow.ends_with(".cpp");
             let is_build_cs = flow.ends_with(".build.cs");
-            if !is_header && !is_cpp && !is_build_cs {
+            let is_target_cs = flow.ends_with(".target.cs");
+            if !is_header && !is_cpp && !is_build_cs && !is_target_cs {
                 continue;
             }
             let Ok(txt) = fs::read_to_string(&p) else {
@@ -421,6 +513,21 @@ pub fn audit_cpp_project(project_dir: &Path) -> Result<CppAuditReport, String> {
                 .strip_prefix(project_dir)
                 .map(|r| r.to_string_lossy().to_string())
                 .unwrap_or_else(|_| fname.clone());
+            let clean_lines = strip_c_comments_lines(&txt);
+
+            if is_target_cs {
+                for (ln, line) in &clean_lines {
+                    if line.contains("BuildSettingsVersion.V2")
+                        || line.contains("BuildSettingsVersion.V3")
+                        || line.contains("BuildSettingsVersion.V4")
+                    {
+                        rep.legacy_target_warnings.push(format!(
+                            "{rel}:{ln}: {line} (consider BuildSettingsVersion.V5+ for UE 5.4-5.7)"
+                        ));
+                    }
+                }
+                continue;
+            }
 
             if is_build_cs {
                 let mod_name = fname
@@ -430,8 +537,7 @@ pub fn audit_cpp_project(project_dir: &Path) -> Result<CppAuditReport, String> {
                     .to_string();
                 let mut deps = Vec::new();
                 let mut in_dep = false;
-                for raw_line in txt.lines() {
-                    let line = raw_line.split("//").next().unwrap_or("").trim();
+                for (_ln, line) in &clean_lines {
                     if line.contains("PublicDependencyModuleNames") || line.contains("PrivateDependencyModuleNames") {
                         in_dep = true;
                     }
@@ -447,25 +553,21 @@ pub fn audit_cpp_project(project_dir: &Path) -> Result<CppAuditReport, String> {
             }
 
             let mut prev_line = "";
-            for (idx, raw_line) in txt.lines().enumerate() {
-                let t = raw_line.split("//").next().unwrap_or("").trim();
-                if t.is_empty() {
-                    continue;
-                }
+            for (ln, t) in &clean_lines {
                 if is_header && t.starts_with("#include") {
                     let is_heavy = heavy_names.iter().any(|h| t.contains(h))
                         || (t.contains("Components/") && t.ends_with(".h\""));
                     if is_heavy {
-                        rep.heavy_header_includes.push(format!("{rel}:{}: {t}", idx + 1));
+                        rep.heavy_header_includes.push(format!("{rel}:{ln}: {t}"));
                     }
                 }
                 if (t.contains("std::atomic<") || t.contains("TAtomic<"))
                     && !t.contains("alignas(64)")
                     && !prev_line.contains("alignas(64)")
                 {
-                    rep.unaligned_atomics.push(format!("{rel}:{}: {t}", idx + 1));
+                    rep.unaligned_atomics.push(format!("{rel}:{ln}: {t}"));
                 }
-                prev_line = t;
+                prev_line = t.as_str();
             }
         }
     }
@@ -485,13 +587,17 @@ pub fn format_cpp_audit(r: &CppAuditReport) -> String {
     let _ = writeln!(s, "=== HyperUnreal v{} C++ Include / Module Audit ===", HYPER_UNREAL_VERSION);
     let _ = writeln!(
         s,
-        "Root: {} | files={} | heavy_headers={} | unaligned_atomics={} | module_cycles={}",
+        "Root: {} | files={} | heavy_headers={} | unaligned_atomics={} | module_cycles={} | legacy_targets={}",
         r.root,
         r.files_scanned,
         r.heavy_header_includes.len(),
         r.unaligned_atomics.len(),
-        r.module_cycles.len()
+        r.module_cycles.len(),
+        r.legacy_target_warnings.len()
     );
+    for t in &r.legacy_target_warnings {
+        let _ = writeln!(s, "  [TARGET] {t}");
+    }
     for c in &r.module_cycles {
         let _ = writeln!(s, "  [CYCLE] {c}");
     }
@@ -641,23 +747,30 @@ pub fn analyze_ue_perf_csv(csv_path: &Path) -> Result<UePerfCsvReport, String> {
     };
     let headers: Vec<String> = header_line
         .split(',')
-        .map(|h| h.trim().to_ascii_lowercase())
+        .map(|h| h.trim().trim_matches('"').to_ascii_lowercase())
         .collect();
+    // Priority-ordered search: earlier keys always win over broader fallbacks (e.g. "frametime" before "total").
     let find_col = |keys: &[&str]| -> Option<usize> {
-        headers.iter().position(|h| keys.iter().any(|k| h.contains(k)))
+        for k in keys {
+            if let Some(pos) = headers.iter().position(|h| h.contains(k)) {
+                return Some(pos);
+            }
+        }
+        None
     };
 
     let c_frame = find_col(&["frametime", "frame_ms", "frame ms", "total", "frame"])
         .ok_or_else(|| "CSV missing FrameTime column".to_string())?;
     let c_gt = find_col(&["gamethread", "game thread"]);
     let c_rt = find_col(&["renderthread", "render thread"]);
+    let c_rhi = find_col(&["rhithread", "rhi thread", "rhit"]);
     let c_gpu = find_col(&["gpuframetime", "gputime", "gpu time"]);
     let c_gc = find_col(&["gctime", "gc time", "garbage"]);
     let c_pso = find_col(&["shadercompile", "pso", "pipeline"]);
 
     let mut frames = Vec::new();
-    let (mut gt_sum, mut rt_sum, mut gpu_sum) = (0.0f64, 0.0f64, 0.0f64);
-    let (mut gt_n, mut rt_n, mut gpu_n) = (0usize, 0usize, 0usize);
+    let (mut gt_sum, mut rt_sum, mut rhi_sum, mut gpu_sum) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    let (mut gt_n, mut rt_n, mut rhi_n, mut gpu_n) = (0usize, 0usize, 0usize, 0usize);
     let (mut gc_spikes, mut pso_spikes) = (0usize, 0usize);
     let (mut h25, mut h50) = (0usize, 0usize);
 
@@ -686,6 +799,12 @@ pub fn analyze_ue_perf_csv(csv_path: &Path) -> Result<UePerfCsvReport, String> {
             if let Some(v) = cols.get(i).and_then(|s| s.trim().parse::<f64>().ok()) {
                 rt_sum += v;
                 rt_n += 1;
+            }
+        }
+        if let Some(i) = c_rhi {
+            if let Some(v) = cols.get(i).and_then(|s| s.trim().parse::<f64>().ok()) {
+                rhi_sum += v;
+                rhi_n += 1;
             }
         }
         if let Some(i) = c_gpu {
@@ -723,14 +842,17 @@ pub fn analyze_ue_perf_csv(csv_path: &Path) -> Result<UePerfCsvReport, String> {
 
     let gt_avg = if gt_n > 0 { gt_sum / gt_n as f64 } else { 0.0 };
     let rt_avg = if rt_n > 0 { rt_sum / rt_n as f64 } else { 0.0 };
+    let rhi_avg = if rhi_n > 0 { rhi_sum / rhi_n as f64 } else { 0.0 };
     let gpu_avg = if gpu_n > 0 { gpu_sum / gpu_n as f64 } else { 0.0 };
 
     let (bottleneck, rec) = if pso_spikes > 0 {
         ("Shader/PSO Spike", "Run `hyper_unreal pso-kit <project>` and bundle .spc via ShaderPipelineCacheTools")
     } else if gc_spikes > 0 {
         ("GC Hitch", "Reduce UObject allocations in Tick(), pool actors, or tune incremental GC budget")
-    } else if gpu_avg > 0.0 && gpu_avg >= gt_avg * 1.15 && gpu_avg >= rt_avg * 1.15 {
+    } else if gpu_avg > 0.0 && gpu_avg >= gt_avg * 1.15 && gpu_avg >= rt_avg * 1.15 && gpu_avg >= rhi_avg * 1.15 {
         ("GPU Bound", "Lower TSR ScreenPercentage (`apply-tsr --preset=perf`), enable r.TSR.History.R11G11B10=1")
+    } else if rhi_avg > 0.0 && rhi_avg >= gt_avg * 1.15 && rhi_avg >= rt_avg * 1.15 && rhi_avg >= gpu_avg * 1.15 {
+        ("RHIThread Bound", "Reduce state/draw-call churn, enable PSO precaching & bindless/ISM batching")
     } else if rt_avg > 0.0 && rt_avg >= gt_avg * 1.15 && rt_avg >= gpu_avg * 1.15 {
         ("RenderThread Bound", "Audit draw calls/materials, enable Instanced Static Meshes & BalTrit64 culling")
     } else if gt_avg > 0.0 && gt_avg >= gpu_avg * 1.15 && gt_avg >= rt_avg * 1.15 {
@@ -785,29 +907,43 @@ mod tests {
         fs::create_dir_all(&mod_b).expect("mkdir b");
 
         let (ini, ps1) = apply_pso_kit(&base).expect("pso kit");
-        assert!(fs::read_to_string(&ini).expect("ini").contains("r.PSOPrecaching=1"));
+        let ini_txt = fs::read_to_string(&ini).expect("ini");
+        assert!(ini_txt.contains("r.PSOPrecaching=1"));
+        assert!(ini_txt.contains("r.PSOPrecache.ProxyCreationWhenPSOReady=1"));
+        assert!(ini_txt.contains("r.SkipDrawOnPSOPrecaching=0"));
         assert!(Path::new(&ps1).is_file());
 
         fs::write(mod_a.join("ModA.Build.cs"), "PublicDependencyModuleNames.AddRange(new string[] { \"ModB\" });\n").expect("a");
         fs::write(mod_b.join("ModB.Build.cs"), "PublicDependencyModuleNames.AddRange(new string[] { \"ModA\" });\n").expect("b");
-        fs::write(mod_a.join("Foo.h"), "#include \"Engine.h\"\nstd::atomic<int> Counter;\n").expect("h");
+        fs::write(
+            mod_a.join("Foo.h"),
+            "/* #include \"Engine.h\"\nstd::atomic<int> CommentedOut; */\n#include \"Engine.h\"\nstd::atomic<int> Counter;\n",
+        )
+        .expect("h");
+        fs::write(
+            base.join("Source/Demo.Target.cs"),
+            "public class DemoTarget : TargetRules { public DemoTarget(TargetInfo T) : base(T) { DefaultBuildSettings = BuildSettingsVersion.V2; } }\n",
+        )
+        .expect("target");
         fs::write(mod_a.join("Math.usf"), "float r = ((x * 1) + 0) + ((x * 1) + 0);\nfloat k = 1.0 / sqrt(y);\n").expect("usf");
 
         let cpp = audit_cpp_project(&base).expect("audit cpp");
-        assert!(!cpp.heavy_header_includes.is_empty());
-        assert!(!cpp.unaligned_atomics.is_empty());
+        assert_eq!(cpp.heavy_header_includes.len(), 1);
+        assert_eq!(cpp.unaligned_atomics.len(), 1);
         assert!(!cpp.module_cycles.is_empty());
+        assert_eq!(cpp.legacy_target_warnings.len(), 1);
 
         let to = opt_project_tree(&base, "fma").expect("opt tree");
         assert!(to.total_findings >= 2);
 
         let csv = base.join("perf.csv");
+        // Put "TotalMemory" BEFORE "FrameTime" to verify priority-ordered column matching.
         fs::write(
             &csv,
-            "FrameTime,GameThreadTime,RenderThreadTime,GPUFrameTime,GCTime,ShaderCompile\n\
-             16.5,8.0,7.0,15.5,0,0\n\
-             18.2,8.5,7.5,17.0,0,0\n\
-             28.0,9.0,8.0,26.5,0,0\n",
+            "\"TotalMemory\",\"FrameTime\",\"GameThreadTime\",\"RenderThreadTime\",\"RHIThreadTime\",\"GPUFrameTime\",\"GCTime\",\"ShaderCompile\"\n\
+             4096,16.5,8.0,7.0,6.0,15.5,0,0\n\
+             4100,18.2,8.5,7.5,6.2,17.0,0,0\n\
+             4200,28.0,9.0,8.0,7.0,26.5,0,0\n",
         )
         .expect("csv");
         let pr = analyze_ue_perf_csv(&csv).expect("analyze csv");

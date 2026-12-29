@@ -1,19 +1,23 @@
-HyperUnreal v3.1.0 — UE5 Compatibility Edition (AMD & NVIDIA, x64)
-===================================================================
+HyperUnreal v3.2.0 — UE 5.0-5.7+ Compatibility Edition (AMD & NVIDIA, x64)
+===========================================================================
 
-New in v3.1.0
+New in v3.2.0
 -------------
-- Discrete/hybrid GPU auto-selection via DXGI EnumAdapters1 (VRAM-ranked)
-- Accurate VS 2022 MSVC cl.exe, lld-link.exe & clang-cl.exe detection
-- Full C:\..Z:\ + %LOCALAPPDATA%\Programs\Epic Games UE5 discovery & key-order-safe
-  LauncherInstalled.dat parser
-- Dynamic BuildConfiguration.xml sibling preservation (ALL custom studio/platform blocks)
-- UTF-8 BOM + case-insensitive section-aware INI merging (zero duplicate [Section] headers)
-- UE5-safe HyperUnrealBoost v3.1 Plugin (13 files):
-  * ARM64-safe <immintrin.h> guard, <=0/NaN-safe FastRsqrt8x, MSVC AVX2 BMI2 Morton
-  * UE5 AllowWindowsPlatformTypes.h/WindowsHWrapper.h guard (no windows.h macro collision)
-  * Hot-reload-safe AddShaderSourceDirectoryMapping guard
-- Synchronous installer CustomAction, resizable COM-initialized GUI, --pause shortcuts
+- Schema-valid UE 5.0-5.7+ BuildConfiguration.xml merger:
+  * Preserves user <WindowsPlatform> (Compiler/CompilerVersion/WindowsSdkVersion) & unmanaged <BuildConfiguration> children
+  * Fixes <bUseAdaptiveUnityBuild>, removes invalid <bUseLLD> & global <bAllowLTCG>
+  * Optional UnrealBuildAccelerator (--uba) support for UE 5.5+
+  * RAM-adaptive MemoryPerActionBytes (1.0/1.25/1.5 GiB)
+- Modern UE 5.4-5.7+ ZenLocal + FileSystem DDC relocation ([Zen.AutoLaunch] + [DerivedDataBackendGraph])
+- Accurate Oodle IoStore packaging INI keys (PackageCompressionFormat, PackageAdditionalCompressionOptions, PackageCompressionLevel_Distribution)
+- UE 5.3-5.7+ TSR CVars (r.ViewTextureMipBias.Offset, r.TSR.History.UpdateQuality, r.ViewTextureMipBias.Quantization)
+- UE 5.3-5.7+ PSO Precaching CVars (Components, ProxyCreationWhenPSOReady, GlobalShaders, SkipDrawOnPSOPrecaching=0)
+- HyperUnrealBoost v3.2 Plugin (13 files, C++17 & C++20/AVX2+FMA MSVC /W4 /WX + live HLSL verified):
+  * Inherits project C++ standard, fixes FastModU32(d<=1) wraparound & MSVC FastRsqrt8x AVX2+FMA macro
+  * Updated Shipping Target.cs snippet (BuildSettingsVersion.V5)
+- Read-only/Perforce-checked writes, vswhere -prerelease & MSVC toolset detection, UE_ROOT/UE_6. discovery
+- Live Governor keeps zenserver.exe responsive & handles UBA workers; block-comment-safe C++ & Target.cs audit
+- Priority-ordered CsvProfiler column matching + RHIThread classification; Per-Monitor DPI v2 GUI
 
 Install Modes
 -------------

@@ -20,11 +20,11 @@ use crate::deep_hw::{
 };
 use crate::hyper_unreal_compat::{
     discover_all_ue_engines, merge_ubt_xml_preserving_siblings, parse_uproject_in_dir,
-    probe_vs_and_sdk, VsToolchainInfo,
+    probe_vs_and_sdk, write_text_checked, VsToolchainInfo,
 };
+pub use crate::hyper_unreal_compat::HYPER_UNREAL_VERSION;
 use crate::hyperwin_math_compiler_opt::{detect_host_cpu_isa_caps, HostCpuIsaCaps};
 
-pub const HYPER_UNREAL_VERSION: &str = "3.1.0";
 const UBT_MANAGED_MARKER: &str = "<!-- hyper_unreal managed -->";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -83,7 +83,7 @@ pub struct UbtApplyReport {
     pub backup_created: bool,
     pub jobs: usize,
     pub memory_per_action_mb: usize,
-    pub use_lld: bool,
+    pub enable_uba: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -124,6 +124,16 @@ pub fn recommended_ubt_jobs(logical_cpus: usize, ram_gb: usize) -> usize {
     let cpus = logical_cpus.max(1);
     let ram_cap = if ram_gb > 0 { (ram_gb / 2).max(2) } else { cpus };
     ram_cap.min(cpus).clamp(2, 24)
+}
+
+pub fn recommended_ubt_mem_per_action_bytes(ram_gb: usize) -> u64 {
+    if ram_gb >= 32 {
+        1_073_741_824 // 1.0 GiB prevents UBT from under-utilizing 32-64 GiB workstations
+    } else if ram_gb >= 20 {
+        1_342_177_280 // 1.25 GiB
+    } else {
+        1_610_612_736 // 1.5 GiB guards 16 GiB laptops against OOM link thrashing
+    }
 }
 
 pub fn recommended_shader_unused_threads(logical_cpus: usize, is_hybrid: bool) -> usize {
@@ -366,9 +376,10 @@ pub fn format_hu_audit(a: &HyperUnrealAudit) -> String {
     );
     let _ = writeln!(
         s,
-        "VS / WinSDK      : found={} ({}) | SDK={}",
+        "VS / WinSDK      : found={} ({}) | MSVC={} | SDK={}",
         a.vs_info.vs_found,
         if a.vs_info.vs_version.is_empty() { "n/a" } else { &a.vs_info.vs_version },
+        if a.vs_info.msvc_toolset_version.is_empty() { "n/a" } else { &a.vs_info.msvc_toolset_version },
         if a.vs_info.win_sdk_version.is_empty() { "n/a" } else { &a.vs_info.win_sdk_version }
     );
     let _ = writeln!(
@@ -392,43 +403,16 @@ pub fn format_hu_audit(a: &HyperUnrealAudit) -> String {
     s
 }
 
-/// Builds optimal, RAM-guarded `BuildConfiguration.xml` for UE5 UBT.
-pub fn build_ubt_xml(jobs: usize, mem_per_action_bytes: u64, use_lld: bool) -> String {
-    let lld_tag = if use_lld {
-        "    <bUseLLD>true</bUseLLD>\n"
-    } else {
-        ""
-    };
-    format!(
-        "<?xml version=\"1.0\" encoding=\"utf-8\" ?>\n\
-         {UBT_MANAGED_MARKER}\n\
-         <Configuration xmlns=\"https://www.unrealengine.com/BuildConfiguration\">\n\
-           <ParallelExecutor>\n\
-             <MaxProcessorCount>{jobs}</MaxProcessorCount>\n\
-             <MemoryPerActionBytes>{mem_per_action_bytes}</MemoryPerActionBytes>\n\
-           </ParallelExecutor>\n\
-           <BuildConfiguration>\n\
-             <MaxParallelActions>{jobs}</MaxParallelActions>\n\
-             <bUseUnityBuild>true</bUseUnityBuild>\n\
-             <bAdaptiveUnityBuild>true</bAdaptiveUnityBuild>\n\
-             <bUsePCHFiles>true</bUsePCHFiles>\n\
-             <bUseSharedPCHs>true</bUseSharedPCHs>\n\
-             <bAllowLTCG>true</bAllowLTCG>\n\
-           </BuildConfiguration>\n\
-           <WindowsPlatform>\n\
-         {lld_tag}\
-           </WindowsPlatform>\n\
-         </Configuration>\n"
-    )
-}
-
-pub fn apply_ubt_boost(cfg_path: &Path, jobs_override: Option<usize>) -> Result<UbtApplyReport, String> {
+pub fn apply_ubt_boost(
+    cfg_path: &Path,
+    jobs_override: Option<usize>,
+    enable_uba: bool,
+) -> Result<UbtApplyReport, String> {
     let audit = probe_hyper_unreal_host(Some(cfg_path));
     let jobs = jobs_override
         .map(|j| j.clamp(1, 64))
         .unwrap_or(audit.recommended_compile_jobs);
-    let mem_bytes: u64 = 1_610_612_736; // 1.5 GiB per action prevents OOM link thrashing
-    let use_lld = audit.lld_link_available;
+    let mem_bytes = recommended_ubt_mem_per_action_bytes(audit.total_ram_gb);
 
     if let Some(parent) = cfg_path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -447,14 +431,14 @@ pub fn apply_ubt_boost(cfg_path: &Path, jobs_override: Option<usize>) -> Result<
     } else {
         String::new()
     };
-    let xml = merge_ubt_xml_preserving_siblings(&existing, jobs, mem_bytes, use_lld);
-    fs::write(cfg_path, xml).map_err(|e| format!("write {}: {e}", cfg_path.display()))?;
+    let xml = merge_ubt_xml_preserving_siblings(&existing, jobs, mem_bytes, enable_uba);
+    write_text_checked(cfg_path, &xml)?;
     Ok(UbtApplyReport {
         config_path: cfg_path.to_string_lossy().to_string(),
         backup_created,
         jobs,
         memory_per_action_mb: (mem_bytes / (1024 * 1024)) as usize,
-        use_lld,
+        enable_uba,
     })
 }
 
@@ -499,14 +483,26 @@ pub fn run_hyper_unreal_doctor(project_dir: &Path, ubt_cfg: Option<&Path>) -> St
         a.recommended_shader_unused_threads
     );
     if a.hyper_unreal_ubt_active {
-        let _ = writeln!(s, "[OK]   UBT BuildConfiguration.xml optimized by HyperUnreal");
+        let ubt_txt = fs::read_to_string(&a.ubt_config_path).unwrap_or_default();
+        if ubt_txt.contains("<bUseLLD>") || ubt_txt.contains("<bAdaptiveUnityBuild>") {
+            let _ = writeln!(s, "[WARN] Legacy UBT tags (<bUseLLD>/<bAdaptiveUnityBuild>) detected — re-run: hyper_unreal boost-ubt");
+        } else {
+            let _ = writeln!(s, "[OK]   UBT BuildConfiguration.xml optimized by HyperUnreal v{HYPER_UNREAL_VERSION}");
+        }
     } else {
-        let _ = writeln!(s, "[TIP]  Run: hyper_unreal boost-ubt  (tunes parallel C++ builds & PCH/Unity)");
+        let _ = writeln!(s, "[TIP]  Run: hyper_unreal boost-ubt  (tunes parallel C++ builds & PCH/Unity; add --uba on UE 5.5+)");
     }
     if a.lld_link_available {
-        let _ = writeln!(s, "[OK]   lld-link.exe detected (fast C++ linking enabled)");
+        let _ = writeln!(s, "[OK]   lld-link.exe detected (available for Clang/cross-compile toolchains)");
     } else {
-        let _ = writeln!(s, "[TIP]  Install LLVM/Clang (winget install LLVM.LLVM) for 2-4x faster UE5 C++ linking");
+        let _ = writeln!(s, "[TIP]  Optional: install LLVM/Clang (winget install LLVM.LLVM) for clang-cl/lld toolchains");
+    }
+    let has_ue55_plus = a.ue_installs.iter().any(|p| {
+        let n = p.to_string_lossy();
+        n.contains("UE_5.5") || n.contains("UE_5.6") || n.contains("UE_5.7") || n.contains("UE_6.")
+    });
+    if has_ue55_plus {
+        let _ = writeln!(s, "[TIP]  UE 5.5+ detected — you can enable UnrealBuildAccelerator via: hyper_unreal boost-ubt --uba");
     }
     if a.ue_installs.is_empty() {
         let _ = writeln!(s, "[WARN] No UE 5.x install found in default Epic Games folders");
@@ -527,8 +523,10 @@ pub fn run_hyper_unreal_doctor(project_dir: &Path, ubt_cfg: Option<&Path>) -> St
     if a.vs_info.vs_found {
         let _ = writeln!(
             s,
-            "[OK]   Visual Studio MSVC found ({}) | WinSDK {}",
-            a.vs_info.vs_version, a.vs_info.win_sdk_version
+            "[OK]   Visual Studio MSVC found ({}) | toolset {} | WinSDK {}",
+            a.vs_info.vs_version,
+            if a.vs_info.msvc_toolset_version.is_empty() { "n/a" } else { &a.vs_info.msvc_toolset_version },
+            a.vs_info.win_sdk_version
         );
     } else {
         let _ = writeln!(s, "[TIP]  No VS2022 C++ toolchain detected via vswhere (required for UE5 C++ compile)");
@@ -665,12 +663,15 @@ pub fn export_ue_defender_script(out_dir: &Path) -> Result<String, String> {
              (Join-Path $ProjectDir 'Intermediate'),\n\
              (Join-Path $ProjectDir 'DerivedDataCache'),\n\
              (Join-Path $ProjectDir 'Saved'),\n\
+             (Join-Path $ProjectDir 'Saved\\UnrealBuildTool'),\n\
              (Join-Path $ProjectDir 'Binaries'),\n\
              (Join-Path $env:LOCALAPPDATA 'UnrealEngine\\Common\\DerivedDataCache'),\n\
+             (Join-Path $env:LOCALAPPDATA 'UnrealEngine\\Common\\Zen'),\n\
+             (Join-Path $env:LOCALAPPDATA 'UnrealBuildAccelerator'),\n\
          {extra_engines}\
              'C:\\Program Files\\Epic Games'\n\
          )\n\
-         foreach ($drv in @('C','D','E','F','G')) {{\n\
+         foreach ($drv in [char[]](67..90)) {{\n\
              $r = \"${{drv}}:\\Epic Games\"\n\
              if (Test-Path $r) {{ $paths += $r }}\n\
          }}\n\
@@ -678,9 +679,14 @@ pub fn export_ue_defender_script(out_dir: &Path) -> Result<String, String> {
          foreach ($p in $paths) {{\n\
              if ($p -and (Test-Path $p) -and -not $seen.ContainsKey($p.ToLowerInvariant())) {{\n\
                  $seen[$p.ToLowerInvariant()] = $true\n\
-                 Write-Host \"Adding Defender exclusion: $p\" -ForegroundColor Cyan\n\
+                 Write-Host \"Adding Defender path exclusion: $p\" -ForegroundColor Cyan\n\
                  Add-MpPreference -ExclusionPath $p\n\
              }}\n\
+         }}\n\
+         $procs = @('UnrealEditor.exe','UnrealBuildTool.exe','ShaderCompileWorker.exe','zenserver.exe','UbaAgent.exe','UbaHost.exe','cl.exe','link.exe','lld-link.exe','clang-cl.exe')\n\
+         foreach ($proc in $procs) {{\n\
+             Write-Host \"Adding Defender process exclusion: $proc\" -ForegroundColor Cyan\n\
+             Add-MpPreference -ExclusionProcess $proc\n\
          }}\n\
          Write-Host 'Done. Verify with: (Get-MpPreference).ExclusionPath' -ForegroundColor Green\n"
     );
@@ -690,15 +696,30 @@ pub fn export_ue_defender_script(out_dir: &Path) -> Result<String, String> {
 
 pub fn export_ue_pgo_script(out_dir: &Path) -> Result<String, String> {
     fs::create_dir_all(out_dir).map_err(|e| format!("create dir: {e}"))?;
+    let uproj = parse_uproject_in_dir(out_dir);
+    let default_proj = uproj
+        .as_ref()
+        .map(|u| u.path.to_string_lossy().replace('\'', "''"))
+        .unwrap_or_default();
+    let default_name = uproj
+        .as_ref()
+        .map(|u| u.name.replace('\'', "''"))
+        .unwrap_or_else(|| "MyGame".to_string());
+    let default_eng = uproj
+        .and_then(|u| u.matched_engine)
+        .map(|p| p.to_string_lossy().replace('\'', "''"))
+        .unwrap_or_default();
     let p = out_dir.join("run_ue5_shipping_pgo.ps1");
     let script = format!(
         "# HyperUnreal v{HYPER_UNREAL_VERSION} — Portable UE5 Shipping PGO Workflow Script\n\
          param(\n\
-             [Parameter(Mandatory=$true)][string]$EngineDir,\n\
-             [Parameter(Mandatory=$true)][string]$UProjectPath,\n\
-             [string]$TargetName = \"MyGame\"\n\
+             [string]$EngineDir = '{default_eng}',\n\
+             [string]$UProjectPath = '{default_proj}',\n\
+             [string]$TargetName = '{default_name}'\n\
          )\n\
          $ErrorActionPreference = 'Stop'\n\
+         if (-not $EngineDir -or -not (Test-Path $EngineDir)) {{ throw 'Pass -EngineDir pointing to your UE5 installation.' }}\n\
+         if (-not $UProjectPath -or -not (Test-Path $UProjectPath)) {{ throw 'Pass -UProjectPath pointing to your .uproject file.' }}\n\
          $ubt = Join-Path $EngineDir 'Engine\\Build\\BatchFiles\\Build.bat'\n\
          if (-not (Test-Path $ubt)) {{ throw \"Build.bat not found at $ubt\" }}\n\
          Write-Host '[1/3] Building Shipping binary with PGO Instrumentation (/GENPROFILE)...' -ForegroundColor Cyan\n\
@@ -721,12 +742,16 @@ mod tests {
     fn ubt_xml_apply_and_restore_work() {
         let p = std::env::temp_dir().join(format!("hu_ubt_ut_{}.xml", std::process::id()));
         let _ = fs::remove_file(&p);
-        let rep = apply_ubt_boost(&p, Some(8)).expect("apply ubt");
+        let rep = apply_ubt_boost(&p, Some(8), true).expect("apply ubt");
         assert_eq!(rep.jobs, 8);
+        assert!(rep.enable_uba);
         let xml = fs::read_to_string(&p).expect("read xml");
         assert!(xml.contains(UBT_MANAGED_MARKER));
         assert!(xml.contains("<MaxParallelActions>8</MaxParallelActions>"));
         assert!(xml.contains("<bUseUnityBuild>true</bUseUnityBuild>"));
+        assert!(xml.contains("<bUseAdaptiveUnityBuild>true</bUseAdaptiveUnityBuild>"));
+        assert!(xml.contains("<bAllowUBAExecutor>true</bAllowUBAExecutor>"));
+        assert!(!xml.contains("<bUseLLD>"));
         let _ = restore_ubt_config(&p).expect("restore ubt");
         assert!(!p.exists());
     }

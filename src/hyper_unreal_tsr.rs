@@ -12,7 +12,9 @@ use std::path::{Path, PathBuf};
 use crate::deep_egraph::{eg_parse_expr, egraph_saturate_and_extract, EgCostModel};
 use crate::deep_egraph_opt::eg_verify_certified;
 use crate::deep_hw::detect_cpu_topology;
-use crate::hyper_unreal_compat::{merge_ini_section_managed, parse_uproject_in_dir};
+use crate::hyper_unreal_compat::{
+    merge_ini_section_managed, parse_uproject_in_dir, write_text_checked,
+};
 use crate::hyper_unreal_core::{
     probe_ue_display_and_best_gpu, recommended_shader_unused_threads, GpuVendor,
     HYPER_UNREAL_VERSION,
@@ -108,8 +110,12 @@ pub fn solve_ue_tsr_plan_for(
     };
     let internal_w = ((display_w * base_pct) / 100).max(320);
     let internal_h = ((display_h * base_pct) / 100).max(180);
-    let raw_bias = -((100.0 / (base_pct as f32)).log2());
-    let mip_lod_bias = (raw_bias * 1000.0).round() / 1000.0;
+    let raw_bias: f32 = match preset {
+        TsrPreset::Quality => 0.0,
+        TsrPreset::Balanced => -0.125,
+        TsrPreset::Performance | TsrPreset::UltraPerf => -0.25,
+    };
+    let mip_lod_bias = raw_bias;
 
     let history_r11g11b10 = if vram_mb <= 12_500 { 1 } else { 0 };
     let history_screen_pct = if preset == TsrPreset::Quality && vram_mb >= 10_000 {
@@ -156,7 +162,7 @@ pub fn format_tsr_plan(p: &UeTsrPlan) -> String {
     format!(
         "=== HyperUnreal v{} TSR-Ultra Operating Plan ({}) ===\n\
          GPU / Display    : {} ({} MiB VRAM) | {}x{} @ {:.2} Hz\n\
-         Internal Scale   : {}% ({}x{}) | MipMapLODBias={:.3}\n\
+         Internal Scale   : {}% ({}x{}) | ViewMipBiasOffset={:.3}\n\
          TSR History      : R11G11B10={} | History.ScreenPercentage={}%\n\
          Async & Pacing   : r.TSR.AsyncCompute={} | DynamicRes Budget={:.2} ms\n\
          Shader Workers   : NumUnusedShaderCompilingThreads={}\n\
@@ -232,14 +238,18 @@ pub fn apply_tsr_to_project(project_dir: &Path, plan: &UeTsrPlan) -> Result<Stri
     } else {
         String::new()
     };
-    let allow_resurrection = parse_uproject_in_dir(project_dir)
-        .and_then(|u| u.version_caps)
-        .map(|c| c.supports_tsr_resurrection)
-        .unwrap_or(true);
+    let caps = parse_uproject_in_dir(project_dir).and_then(|u| u.version_caps);
+    let allow_resurrection = caps.map(|c| c.supports_tsr_resurrection).unwrap_or(true);
+    let allow_update_q = caps.map(|c| c.supports_tsr_update_quality).unwrap_or(true);
+    let allow_quantized_mip = caps.map(|c| c.supports_quantized_mip_bias).unwrap_or(false);
+    let update_q = match plan.preset {
+        TsrPreset::Quality | TsrPreset::Balanced => 3,
+        TsrPreset::Performance | TsrPreset::UltraPerf => 2,
+    };
     let mut kvs = vec![
         "r.AntiAliasingMethod=4".to_string(),
         format!("r.ScreenPercentage={}", plan.screen_pct),
-        format!("r.MipMapLODBias={:.3}", plan.mip_lod_bias),
+        format!("r.ViewTextureMipBias.Offset={:.3}", plan.mip_lod_bias),
         format!("r.TSR.History.R11G11B10={}", plan.history_r11g11b10),
         format!("r.TSR.History.ScreenPercentage={}", plan.history_screen_pct),
         format!("r.TSR.AsyncCompute={}", plan.async_compute),
@@ -251,6 +261,12 @@ pub fn apply_tsr_to_project(project_dir: &Path, plan: &UeTsrPlan) -> Result<Stri
     if allow_resurrection {
         kvs.push("r.TSR.Resurrection=1".to_string());
     }
+    if allow_update_q {
+        kvs.push(format!("r.TSR.History.UpdateQuality={update_q}"));
+    }
+    if allow_quantized_mip {
+        kvs.push("r.ViewTextureMipBias.Quantization=1024".to_string());
+    }
     let m1 = merge_ini_section_managed(&existing, "[/Script/Engine.RendererSettings]", "tsr", &kvs);
     let out = merge_ini_section_managed(
         &m1,
@@ -259,7 +275,7 @@ pub fn apply_tsr_to_project(project_dir: &Path, plan: &UeTsrPlan) -> Result<Stri
         &[format!("NumUnusedShaderCompilingThreads={}", plan.shader_unused_threads)],
     );
 
-    fs::write(&ini_path, out).map_err(|e| format!("write DefaultEngine.ini: {e}"))?;
+    write_text_checked(&ini_path, &out)?;
     Ok(ini_path.to_string_lossy().to_string())
 }
 
@@ -279,17 +295,18 @@ pub fn restore_project_configs(project_dir: &Path) -> Result<String, String> {
             let s2 = strip_managed_ini_block(&s1b, "pkg");
             let s3 = strip_managed_ini_block(&s2, "pso");
             let s4 = strip_managed_ini_block(&s3, "ddc");
-            let only_empty_headers = s4
+            let s5 = strip_managed_ini_block(&s4, "zen");
+            let only_empty_headers = s5
                 .lines()
                 .all(|l| {
                     let t = l.trim();
                     t.is_empty() || (t.starts_with('[') && t.ends_with(']'))
                 });
-            if s4.trim().is_empty() || only_empty_headers {
+            if s5.trim().is_empty() || only_empty_headers {
                 let _ = fs::remove_file(&p);
                 msgs.push(format!("removed managed-only {name}"));
             } else {
-                fs::write(&p, s4).map_err(|e| format!("write {}: {e}", p.display()))?;
+                write_text_checked(&p, &s5)?;
                 msgs.push(format!("stripped managed blocks from {name}"));
             }
         }
@@ -547,10 +564,10 @@ pub fn format_hlsl_opt_report(r: &HlslOptReport) -> String {
 
 const UPLUGIN_JSON: &str = r#"{
   "FileVersion": 3,
-  "Version": 4,
-  "VersionName": "3.1.0",
-  "FriendlyName": "HyperUnreal Boost v3.1",
-  "Description": "Compile-ready cross-vendor AMD/NVIDIA UE5 plugin (MSVC cl.exe + clang-cl) with virtual shader directory mapping, Blueprint library, SM6 TSR/SDF HLSL, and zero-dep C++20 SIMD/SWAR/PGA3D/EFT/XPBD/AudioDSP/IT-Sec headers.",
+  "Version": 5,
+  "VersionName": "3.2.0",
+  "FriendlyName": "HyperUnreal Boost v3.2",
+  "Description": "Compile-ready cross-vendor AMD/NVIDIA UE5 plugin (MSVC cl.exe + clang-cl, UE 5.0–5.7+) with virtual shader directory mapping, Blueprint library, SM6 TSR/SDF HLSL, and zero-dep C++17/20 SIMD/SWAR/PGA3D/EFT/XPBD/AudioDSP/IT-Sec headers.",
   "Category": "Rendering",
   "CanContainContent": false,
   "Installed": false,
@@ -571,7 +588,6 @@ public class HyperUnrealBoost : ModuleRules
     public HyperUnrealBoost(ReadOnlyTargetRules Target) : base(Target)
     {
         PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
-        CppStandard = CppStandardVersion.Cpp20;
         PublicDependencyModuleNames.AddRange(new string[] { "Core", "CoreUObject", "Engine", "RenderCore" });
         PrivateDependencyModuleNames.AddRange(new string[] { "Projects" });
     }
@@ -663,12 +679,13 @@ struct alignas(64) AlignedCounter {
 #pragma warning(pop)
 #endif
 
-// Lemire/Barrett division-free 32-bit modulo (`divisor >= 2`). MSVC _umul128 + Clang/GCC __uint128 safe.
+// Lemire/Barrett division-free 32-bit modulo (`divisor >= 2`; safe for d <= 1). MSVC _umul128 + Clang/GCC __uint128 safe.
 struct FastModU32 {
     uint32_t Divisor;
     uint64_t InvM;
-    constexpr explicit FastModU32(uint32_t d) : Divisor(d == 0 ? 1u : d), InvM((UINT64_MAX / (d == 0 ? 1u : d)) + 1ull) {}
+    constexpr explicit FastModU32(uint32_t d) : Divisor(d == 0 ? 1u : d), InvM(d <= 1 ? 0ull : (UINT64_MAX / d) + 1ull) {}
     inline uint32_t Rem(uint32_t n) const noexcept {
+        if (Divisor <= 1u) return 0u;
         uint64_t lowbits = InvM * static_cast<uint64_t>(n);
 #if defined(_MSC_VER) && !defined(__clang__)
         unsigned __int64 hi = 0;
@@ -748,7 +765,7 @@ inline uint64_t MortonEncode64(uint32_t x, uint32_t y) noexcept {
 // 8-wide AVX2+FMA fast rsqrt (1 Newton-Raphson step) with <=0/NaN mask matching scalar.
 inline void FastRsqrt8x(const float* src, float* dst, size_t n) noexcept {
     size_t i = 0;
-#if defined(__AVX2__) && defined(__FMA__)
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
     const __m256 half = _mm256_set1_ps(0.5f);
     const __m256 oneFive = _mm256_set1_ps(1.5f);
     const __m256 zero = _mm256_setzero_ps();
@@ -768,14 +785,15 @@ inline void FastRsqrt8x(const float* src, float* dst, size_t n) noexcept {
 } // namespace HyperUnreal
 "#;
 
-const SHIPPING_TARGET_SNIPPET: &str = r#"// HyperUnrealBoost — Optimal Shipping *.Target.cs Compiler/Linker Flags
+const SHIPPING_TARGET_SNIPPET: &str = r#"// HyperUnrealBoost v3.2 — Optimal UE 5.4-5.7+ Shipping *.Target.cs Flags
 // Paste inside your GameTarget(TargetInfo Target) constructor:
+DefaultBuildSettings = BuildSettingsVersion.V5;
 if (Configuration == UnrealTargetConfiguration.Shipping)
 {
     bUseUnityBuild = true;
     bUsePCHFiles = true;
-    AdditionalCompilerArguments += " /Gw /Gy /Oi";
-    AdditionalLinkerArguments += " /OPT:REF /OPT:ICF";
+    AdditionalCompilerArguments += " /GL /Gw /Gy /Oi";
+    AdditionalLinkerArguments += " /LTCG /OPT:REF /OPT:ICF";
     // Optional for modern AMD/Intel x86-64 PCs (2015+):
     // AdditionalCompilerArguments += " /arch:AVX2";
 }
@@ -1119,7 +1137,7 @@ pub fn install_plugin_to_project(project_dir: &Path) -> Result<String, String> {
             } else {
                 txt
             };
-            fs::write(&up.path, updated).map_err(|e| format!("write uproject: {e}"))?;
+            write_text_checked(&up.path, &updated)?;
             return Ok(format!("{plugin_path} (registered in {})", up.path.display()));
         }
     }
@@ -1135,7 +1153,7 @@ mod tests {
         let amd = solve_ue_tsr_plan_for(TsrPreset::Balanced, GpuVendor::Amd, 8192, 3840, 2160, 120.0, 16);
         assert_eq!(amd.async_compute, 3);
         assert_eq!(amd.history_r11g11b10, 1);
-        assert!(amd.mip_lod_bias < -0.5);
+        assert!(amd.mip_lod_bias < 0.0 && amd.mip_lod_bias >= -0.25);
 
         let nv = solve_ue_tsr_plan_for(TsrPreset::Quality, GpuVendor::Nvidia, 24_576, 3840, 2160, 144.0, 24);
         assert_eq!(nv.async_compute, 3);
@@ -1144,9 +1162,15 @@ mod tests {
 
         let dir = std::env::temp_dir().join(format!("hu_tsr_ut_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        fs::write(dir.join("Demo.uproject"), r#"{"EngineAssociation":"5.6","Plugins":[]}"#).expect("uproj");
         let p = apply_tsr_to_project(&dir, &amd).expect("apply tsr");
         let txt = fs::read_to_string(&p).expect("read ini");
         assert!(txt.contains("r.TSR.History.R11G11B10=1"));
+        assert!(txt.contains("r.ViewTextureMipBias.Offset="));
+        assert!(txt.contains("r.ViewTextureMipBias.Quantization=1024"));
+        assert!(txt.contains("r.TSR.History.UpdateQuality=3"));
+        assert!(!txt.contains("r.MipMapLODBias="));
         let _ = restore_project_configs(&dir).expect("restore");
         assert!(!Path::new(&p).exists());
         let _ = fs::remove_dir_all(&dir);
@@ -1212,5 +1236,71 @@ mod tests {
         let rep = opt_hlsl_or_cpp_file(&usf, "fma").expect("opt-hlsl clean");
         let _ = fs::remove_dir_all(&d);
         assert!(rep.hits.is_empty(), "expected zero false hits, got {:?}", rep.hits);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn exported_ush_shaders_compile_cleanly_hlsl() {
+        use std::ffi::c_void;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn LoadLibraryA(name: *const u8) -> isize;
+            fn GetProcAddress(hmod: isize, sym: *const u8) -> *const c_void;
+        }
+        type FnD3dCompile = unsafe extern "system" fn(
+            *const u8, usize, *const u8, *const c_void, *const c_void,
+            *const u8, *const u8, u32, u32, *mut *mut c_void, *mut *mut c_void,
+        ) -> i32;
+        let combined = format!(
+            "{}\n{}\nTexture2D gTex : register(t0);\nSamplerState gSamp : register(s0);\n\
+             float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {{\n\
+                 float3 c = HyperTsrCatmullRom5Tap(gTex, gSamp, uv, float2(1.0/1280.0, 1.0/720.0));\n\
+                 float3 h = HyperTsrS3FireflySuppress(c, c, c * 0.8, c * 1.2);\n\
+                 float3 o = HyperTsrZeroHaloClarity(h, c, c * 0.8, c * 1.2, 0.4);\n\
+                 float d = HuSdfSmoothMin(HuSdfSphere(o, 1.0), HuSdfBox(o, float3(1,1,1)), 0.2);\n\
+                 float k = HuSdfSmoothMax(d, HuSdfCapsule(o, float3(0,0,0), float3(1,1,1), 0.1), 0.1);\n\
+                 return float4(o, saturate(k));\n\
+             }}\n",
+            HYPER_UNREAL_TSR_USH.replace("#pragma once", ""),
+            HYPER_UNREAL_SDF_USH.replace("#pragma once", ""),
+        );
+        unsafe {
+            let h = LoadLibraryA(b"d3dcompiler_47.dll\0".as_ptr());
+            assert!(h != 0, "d3dcompiler_47.dll missing");
+            let p = GetProcAddress(h, b"D3DCompile\0".as_ptr());
+            assert!(!p.is_null(), "D3DCompile missing");
+            // SAFETY: `p` is non-null `D3DCompile` from `d3dcompiler_47.dll`.
+            let compile: FnD3dCompile = std::mem::transmute_copy(&p);
+            let mut blob: *mut c_void = std::ptr::null_mut();
+            let mut errs: *mut c_void = std::ptr::null_mut();
+            let hr = compile(
+                combined.as_ptr(),
+                combined.len(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                b"main\0".as_ptr(),
+                b"ps_5_0\0".as_ptr(),
+                1 << 15,
+                0,
+                &mut blob,
+                &mut errs,
+            );
+            let err_msg = if !errs.is_null() {
+                type FnPtr = unsafe extern "system" fn(*mut c_void) -> *const u8;
+                type FnSz = unsafe extern "system" fn(*mut c_void) -> usize;
+                let fp: FnPtr = crate::bmp_shaders::com_vfn(errs, 3);
+                let fs: FnSz = crate::bmp_shaders::com_vfn(errs, 4);
+                let s = String::from_utf8_lossy(std::slice::from_raw_parts(fp(errs), fs(errs))).to_string();
+                crate::bmp_shaders::release_com(errs);
+                s
+            } else {
+                String::new()
+            };
+            if !blob.is_null() {
+                crate::bmp_shaders::release_com(blob);
+            }
+            assert!(hr >= 0, "HLSL shader compile failed hr=0x{:08X}: {err_msg}", hr as u32);
+        }
     }
 }

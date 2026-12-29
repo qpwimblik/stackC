@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::ecstatica_core::ParallelPool;
-use crate::hyper_unreal_compat::merge_ini_section_managed;
+use crate::hyper_unreal_compat::{merge_ini_section_managed, write_text_checked};
 use crate::ptz_archive::{ptz_compress_inputs, ptz_verify_archive, PtzLevel};
 use crate::ptz_parallel_rans::{scan_file_entropy_class, EntropyClass};
 
@@ -201,13 +201,14 @@ pub fn apply_pkg_size_config(project_dir: &Path, gold_shipping: bool) -> Result<
     } else {
         String::new()
     };
-    let oodle_lvl = if gold_shipping { "Optimal4" } else { "Optimal2" };
+    let dist_lvl = if gold_shipping { 8 } else { 6 }; // 6=Optimal2, 8=Optimal4
     let kvs = vec![
         "bUseIoStore=True".to_string(),
         "bCompressed=True".to_string(),
         "PakFileCompressionFormats=Oodle".to_string(),
-        "OodleCompressor=Kraken".to_string(),
-        format!("OodleCompressionLevel={oodle_lvl}"),
+        "PackageCompressionFormat=Oodle".to_string(),
+        "PackageAdditionalCompressionOptions=-compressionblocksize=256KB".to_string(),
+        format!("PackageCompressionLevel_Distribution={dist_lvl}"),
         "bShareMaterialShaderCode=True".to_string(),
         "bSharedMaterialNativeLibraries=True".to_string(),
         "bDeterministicShaderCodeOrder=True".to_string(),
@@ -221,7 +222,7 @@ pub fn apply_pkg_size_config(project_dir: &Path, gold_shipping: bool) -> Result<
         &kvs,
     );
 
-    fs::write(&game_ini, out).map_err(|e| format!("write DefaultGame.ini: {e}"))?;
+    write_text_checked(&game_ini, &out)?;
     Ok(game_ini.to_string_lossy().to_string())
 }
 
@@ -359,7 +360,9 @@ mod tests {
 
         let ini = apply_pkg_size_config(&base, true).expect("opt pkg");
         let ini_txt = fs::read_to_string(&ini).expect("read ini");
-        assert!(ini_txt.contains("OodleCompressionLevel=Optimal4"));
+        assert!(ini_txt.contains("PackageAdditionalCompressionOptions=-compressionblocksize=256KB"));
+        assert!(ini_txt.contains("PackageCompressionLevel_Distribution=8"));
+        assert!(ini_txt.contains("PackageCompressionFormat=Oodle"));
         assert!(ini_txt.contains("bUseIoStore=True"));
 
         let cmp = compact_dev_workspace(&base, false).expect("dry-run compact");

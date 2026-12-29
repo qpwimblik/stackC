@@ -217,8 +217,8 @@ mod win_gui {
                     }
                     ID_AUDIT => set_log(&format_hu_audit(&probe_hyper_unreal_host(None))),
                     ID_DOCTOR => set_log(&run_hyper_unreal_doctor(&dir, None)),
-                    ID_UBT => match apply_ubt_boost(&default_ubt_config_path(), None) {
-                        Ok(r) => set_log(&format!("UBT Boost Applied:\nConfig: {}\nJobs: {}\nMemory/Action: {} MiB\nLLD: {}", r.config_path, r.jobs, r.memory_per_action_mb, r.use_lld)),
+                    ID_UBT => match apply_ubt_boost(&default_ubt_config_path(), None, false) {
+                        Ok(r) => set_log(&format!("UBT Boost Applied:\nConfig: {}\nJobs: {}\nMemory/Action: {} MiB\nUBA: {}", r.config_path, r.jobs, r.memory_per_action_mb, r.enable_uba)),
                         Err(e) => set_log(&format!("UBT Boost Error: {e}")),
                     },
                     ID_TSR => {
@@ -233,7 +233,7 @@ mod win_gui {
                         Err(e) => set_log(&format!("PSO Kit Error: {e}")),
                     },
                     ID_PLUGIN => match install_plugin_to_project(&dir) {
-                        Ok(p) => set_log(&format!("Installed HyperUnrealBoost v3.1 (13 files):\n{p}")),
+                        Ok(p) => set_log(&format!("Installed HyperUnrealBoost v3.2 (13 files):\n{p}")),
                         Err(e) => set_log(&format!("Install Plugin Error: {e}")),
                     },
                     ID_VCS => match audit_vcs_and_precook(&dir, false) {
@@ -280,6 +280,7 @@ mod win_gui {
 
     pub fn launch_hyper_unreal_gui() -> i32 {
         unsafe {
+            crate::deep_hw::enable_per_monitor_dpi_v2();
             let _ = CoInitializeEx(null_mut(), 2); // COINIT_APARTMENTTHREADED for SHBrowseForFolderW
             let inst = GetModuleHandleW(null());
             let cls = to_wide("HyperUnrealDashWnd");
@@ -344,7 +345,7 @@ mod win_gui {
                 (ID_UBT,     "Boost UBT",       310, 50),
                 (ID_TSR,     "Apply TSR-Ultra", 458, 50),
                 (ID_PSO,     "Apply PSO Kit",   606, 50),
-                (ID_PLUGIN,  "Install Plug v3", 754, 50),
+                (ID_PLUGIN,  "Install Plug v3.2", 754, 50),
                 (ID_CPP,     "Audit C++",       14,  84),
                 (ID_OPTTREE, "Opt HLSL/C++",    162, 84),
                 (ID_PKG,     "Audit Package",   310, 84),

@@ -528,8 +528,6 @@ mod gui {
     #[link(name = "kernel32")]
     extern "system" {
         fn GetModuleHandleW(name: *const u16) -> *mut c_void;
-        fn LoadLibraryA(name: *const u8) -> isize;
-        fn GetProcAddress(hmod: isize, sym: *const u8) -> *const c_void;
     }
 
     #[link(name = "user32")]
@@ -569,20 +567,6 @@ mod gui {
         fn MonitorFromWindow(hwnd: HWND, flags: u32) -> *mut c_void;
         fn GetMonitorInfoW(hmon: *mut c_void, info: *mut MonitorInfo) -> i32;
         fn MessageBoxW(hwnd: HWND, text: *const u16, caption: *const u16, utype: u32) -> i32;
-    }
-
-    unsafe fn enable_per_monitor_dpi_v2() {
-        let h_u32 = LoadLibraryA(b"user32.dll\0".as_ptr());
-        if h_u32 == 0 {
-            return;
-        }
-        let p = GetProcAddress(h_u32, b"SetProcessDpiAwarenessContext\0".as_ptr());
-        if !p.is_null() {
-            type FnDpi = unsafe extern "system" fn(*mut c_void) -> i32;
-            // SAFETY: `p` is non-null `SetProcessDpiAwarenessContext` from `user32.dll`.
-            let f: FnDpi = std::mem::transmute_copy(&p);
-            let _ = f((-4isize) as *mut c_void); // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
-        }
     }
 
     #[link(name = "shell32")]
@@ -731,7 +715,7 @@ mod gui {
     }
 
     pub fn run_bmp_gui(initial_file: Option<PathBuf>, start_demo: bool) -> ExitCode {
-        unsafe { enable_per_monitor_dpi_v2() };
+        stackc::deep_hw::enable_per_monitor_dpi_v2();
         let _ = CMD_Q.set(Mutex::new(VecDeque::new()));
         let _ = PENDING_SIZE.set(Mutex::new(None));
 

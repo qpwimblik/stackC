@@ -94,7 +94,7 @@ foreach ($stmt in $ddl) { Exec-Sql $db $stmt }
 $si = $db.SummaryInformation(20)
 $si.Property(1)  = 1252
 $si.Property(2)  = 'HyperUnreal Installation Database'
-$si.Property(3)  = 'HyperUnreal v3.1.0 — UE5 Compatibility Edition (AMD & NVIDIA, x64)'
+$si.Property(3)  = 'HyperUnreal v3.2.0 — UE 5.0-5.7+ Compatibility Edition (AMD & NVIDIA, x64)'
 $si.Property(4)  = 'stackC / HyperUnreal Project'
 $si.Property(5)  = 'Unreal Engine 5;UE5;TSR;UBT;AMD;NVIDIA;HLSL;E-Graph;Oodle;IoStore;PTZ2;x64'
 $si.Property(6)  = 'Cross-vendor AMD & NVIDIA UE5 TSR-Ultra, UBT BuildConfiguration tuner, PrefetchVirtualMemory pre-warmer, drop-in HLSL/C++20 plugin, E-Graph opt-hlsl, and package size suite.'
@@ -110,7 +110,7 @@ $props = [ordered]@{
     'ProductCode'            = ('{' + [guid]::NewGuid().ToString().ToUpper() + '}')
     'UpgradeCode'            = '{D95B34A1-8E21-4F77-B3C2-941E72A6D805}'
     'ProductName'            = 'HyperUnreal'
-    'ProductVersion'         = '3.1.0'
+    'ProductVersion'         = '3.2.0'
     'Manufacturer'           = 'stackC / HyperUnreal Project'
     'ProductLanguage'        = '1033'
     'REINSTALLMODE'          = 'amus'
@@ -139,7 +139,7 @@ foreach ($d in $dirs) {
     Exec-Sql $db ('INSERT INTO `Directory` (`Directory`, `Directory_Parent`, `DefaultDir`) VALUES ({0}, {1}, {2})' -f (SqlStr $d[0]), (SqlStr $d[1]), (SqlStr $d[2]))
 }
 
-Exec-Sql $db 'INSERT INTO `Feature` (`Feature`, `Feature_Parent`, `Title`, `Description`, `Display`, `Level`, `Directory_`, `Attributes`) VALUES (''HuMain'', NULL, ''HyperUnreal v3.1.0 (64-bit)'', ''Installs hyper_unreal.exe (GUI + CLI), adds it to PATH, and safely tunes UE5 UBT BuildConfiguration.xml.'', 1, 1, ''INSTALLFOLDER'', 16)'
+Exec-Sql $db 'INSERT INTO `Feature` (`Feature`, `Feature_Parent`, `Title`, `Description`, `Display`, `Level`, `Directory_`, `Attributes`) VALUES (''HuMain'', NULL, ''HyperUnreal v3.2.0 (64-bit)'', ''Installs hyper_unreal.exe (GUI + CLI), adds it to PATH, and safely tunes UE5 UBT BuildConfiguration.xml.'', 1, 1, ''INSTALLFOLDER'', 16)'
 
 $comps = @(
     @('CompHuExe',         '{D95B0001-8E21-4F77-B3C2-941E72A60001}', 'INSTALLFOLDER',      256, $null,                           'FileHuExe'),
@@ -187,7 +187,7 @@ Exec-Sql $db 'INSERT INTO `CreateFolder` (`Directory_`, `Component_`) VALUES (''
 Exec-Sql $db 'INSERT INTO `RemoveFile` (`FileKey`, `Component_`, `FileName`, `DirProperty`, `InstallMode`) VALUES (''RemHuStart'', ''CompHuStart'', ''*'', ''StartMenuSubFolder'', 2)'
 
 $shortcuts = @(
-    @('ScHuGui',     'StartMenuSubFolder', 'DASH|HyperUnreal Dashboard',   'CompHuStart', '[#FileHuExe]', '--gui',               'Open HyperUnreal v3.1.0 native Win32 dashboard',       'HyperUnreal.ico', 0, 'INSTALLFOLDER'),
+    @('ScHuGui',     'StartMenuSubFolder', 'DASH|HyperUnreal Dashboard',   'CompHuStart', '[#FileHuExe]', '--gui',               'Open HyperUnreal v3.2.0 native Win32 dashboard',       'HyperUnreal.ico', 0, 'INSTALLFOLDER'),
     @('ScHuAudit',   'StartMenuSubFolder', 'AUDIT|HyperUnreal Audit',      'CompHuStart', '[#FileHuExe]', 'audit --pause',       'Probe GPU vendor, CPU topology, RAM & UE5 installs',   'HyperUnreal.ico', 0, 'INSTALLFOLDER'),
     @('ScHuDoctor',  'StartMenuSubFolder', 'DOCTOR|HyperUnreal Doctor',    'CompHuStart', '[#FileHuExe]', 'doctor --pause',      'Check UBT, LLD, TSR, IoStore & Defender status',     'HyperUnreal.ico', 0, 'INSTALLFOLDER'),
     @('ScHuBoost',   'StartMenuSubFolder', 'BOOST|Boost UE5 UBT Builds',   'CompHuStart', '[#FileHuExe]', 'boost-ubt --pause',   'Apply RAM-guarded BuildConfiguration.xml',           'HyperUnreal.ico', 0, 'INSTALLFOLDER'),
@@ -198,7 +198,7 @@ foreach ($s in $shortcuts) {
     Exec-Sql $db ('INSERT INTO `Shortcut` (`Shortcut`, `Directory_`, `Name`, `Component_`, `Target`, `Arguments`, `Description`, `Hotkey`, `Icon_`, `IconIndex`, `ShowCmd`, `WkDir`) VALUES ({0}, {1}, {2}, {3}, {4}, {5}, {6}, NULL, {7}, {8}, 1, {9})' -f (SqlStr $s[0]), (SqlStr $s[1]), (SqlStr $s[2]), (SqlStr $s[3]), (SqlStr $s[4]), (SqlStr $s[5]), (SqlStr $s[6]), (SqlStr $s[7]), $s[8], (SqlStr $s[9]))
 }
 
-Exec-Sql $db 'INSERT INTO `Upgrade` (`UpgradeCode`, `VersionMin`, `VersionMax`, `Language`, `Attributes`, `Remove`, `ActionProperty`) VALUES (''{D95B34A1-8E21-4F77-B3C2-941E72A6D805}'', ''0.0.0'', ''3.1.0'', NULL, 768, NULL, ''OLD_VERSION_FOUND'')'
+Exec-Sql $db 'INSERT INTO `Upgrade` (`UpgradeCode`, `VersionMin`, `VersionMax`, `Language`, `Attributes`, `Remove`, `ActionProperty`) VALUES (''{D95B34A1-8E21-4F77-B3C2-941E72A6D805}'', ''0.0.0'', ''3.2.0'', NULL, 768, NULL, ''OLD_VERSION_FOUND'')'
 Exec-Sql $db 'INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES (''ApplyHyperUnrealOnInstall'', 82, ''FileHuExe'', ''--from-installer'')'
 Exec-Sql $db 'INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES (''RestoreHyperUnrealOnRemove'', 82, ''FileHuExe'', ''restore-ubt --quiet'')'
 
@@ -217,7 +217,7 @@ foreach ($a in @(@('CostFinalize','Computing disk space...',$null),@('InstallVal
 Exec-Sql $db 'INSERT INTO `Error` (`Error`, `Message`) VALUES (1707, ''Installation completed successfully.'')'
 
 $dialogs = @(
-    @('SetupDlg',       50, 50, 384, 280, 3, 'HyperUnreal v3.1.0 Setup (x64)', 'InstallFolderEdit', 'InstallBtn', 'CancelBtn'),
+    @('SetupDlg',       50, 50, 384, 280, 3, 'HyperUnreal v3.2.0 Setup (x64)', 'InstallFolderEdit', 'InstallBtn', 'CancelBtn'),
     @('BrowseDlg',      50, 50, 370, 250, 3, 'Change Installation Folder',     'PathEdit',          'OKBtn',      'CancelBtn'),
     @('MaintenanceDlg', 50, 50, 360, 180, 3, 'HyperUnreal Maintenance',        'RepairBtn',         'RepairBtn',  'CancelBtn'),
     @('ProgressDlg',    50, 50, 360, 150, 1, 'Installing HyperUnreal...',      'CancelBtn',         'CancelBtn',  'CancelBtn'),
@@ -231,7 +231,7 @@ foreach ($dlg in $dialogs) {
 }
 
 $controls = @(
-    @('SetupDlg', 'TitleBanner',       'Text',       18,  14, 348, 22, 65539, $null,             '{\DlgTitle}HyperUnreal v3.1.0 Setup (x64)', $null, $null),
+    @('SetupDlg', 'TitleBanner',       'Text',       18,  14, 348, 22, 65539, $null,             '{\DlgTitle}HyperUnreal v3.2.0 Setup (x64)', $null, $null),
     @('SetupDlg', 'SubText',           'Text',       18,  38, 348, 30, 65539, $null,             'AMD && NVIDIA UE5 TSR-Ultra, UBT build booster, PrefetchVM pre-warmer, drop-in plugin, E-Graph opt-hlsl && package size suite.', $null, $null),
     @('SetupDlg', 'FolderLbl',         'Text',       18,  76, 300, 14, 65539, $null,             '&Install Location:', $null, $null),
     @('SetupDlg', 'InstallFolderEdit', 'PathEdit',   18,  92, 278, 18, 7,     'INSTALLFOLDER',   $null, 'BrowseBtn', $null),

@@ -1365,6 +1365,24 @@ pub fn terminate_hung_exe_instances(_target_exe: &Path) -> usize {
     0
 }
 
+/// Enables Per-Monitor DPI Awareness v2 on Windows 10 1703+ (safe no-op on older Windows/non-Windows).
+pub fn enable_per_monitor_dpi_v2() {
+    #[cfg(windows)]
+    unsafe {
+        let h_u32 = win32_hw::LoadLibraryA(b"user32.dll\0".as_ptr());
+        if h_u32 == 0 {
+            return;
+        }
+        let p = win32_hw::GetProcAddress(h_u32, b"SetProcessDpiAwarenessContext\0".as_ptr());
+        if !p.is_null() {
+            type FnDpi = unsafe extern "system" fn(*mut std::ffi::c_void) -> i32;
+            // SAFETY: `p` is non-null `SetProcessDpiAwarenessContext` from `user32.dll`.
+            let f: FnDpi = std::mem::transmute_copy(&p);
+            let _ = f((-4isize) as *mut std::ffi::c_void); // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

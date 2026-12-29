@@ -16,7 +16,23 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+pub const HYPER_UNREAL_VERSION: &str = "3.2.0";
 pub const UBT_MARKER: &str = "<!-- hyper_unreal managed -->";
+
+/// Writes text to `path`, emitting a clear Perforce/VCS-friendly error if the file is read-only.
+pub fn write_text_checked(path: &Path, content: &str) -> Result<(), String> {
+    if path.is_file() {
+        if let Ok(meta) = fs::metadata(path) {
+            if meta.permissions().readonly() {
+                return Err(format!(
+                    "File is read-only (check out in Perforce/VCS or clear read-only attribute): {}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    fs::write(path, content).map_err(|e| format!("write {}: {e}", path.display()))
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct UeEngineEntry {
@@ -31,7 +47,12 @@ pub struct UeVersionCaps {
     pub minor: u32,
     pub supports_tsr_resurrection: bool,
     pub supports_pso_precaching: bool,
+    pub supports_pso_proxy_delay: bool,
     pub supports_cpp20_default: bool,
+    pub supports_zen_local: bool,
+    pub supports_tsr_update_quality: bool,
+    pub supports_uba: bool,
+    pub supports_quantized_mip_bias: bool,
 }
 
 impl UeVersionCaps {
@@ -41,7 +62,12 @@ impl UeVersionCaps {
             minor,
             supports_tsr_resurrection: major > 5 || (major == 5 && minor >= 3),
             supports_pso_precaching: major > 5 || (major == 5 && minor >= 2),
+            supports_pso_proxy_delay: major > 5 || (major == 5 && minor >= 3),
             supports_cpp20_default: major > 5 || (major == 5 && minor >= 3),
+            supports_zen_local: major > 5 || (major == 5 && minor >= 4),
+            supports_tsr_update_quality: major > 5 || (major == 5 && minor >= 4),
+            supports_uba: major > 5 || (major == 5 && minor >= 5),
+            supports_quantized_mip_bias: major > 5 || (major == 5 && minor >= 6),
         }
     }
 }
@@ -61,6 +87,7 @@ pub struct VsToolchainInfo {
     pub vs_found: bool,
     pub vs_version: String,
     pub vs_path: String,
+    pub msvc_toolset_version: String,
     pub win_sdk_version: String,
 }
 
@@ -133,7 +160,12 @@ pub fn parse_launcher_installed_dat(json: &str) -> Vec<UeEngineEntry> {
             }
             if let Some(loc) = extract_json_str_after(obj, "\"InstallLocation\"") {
                 let app = extract_json_str_after(obj, "\"AppName\"").unwrap_or_default();
-                if app.starts_with("UE_5.") || app.starts_with("UE_4.27") || loc.contains("UE_5.") {
+                if app.starts_with("UE_5.")
+                    || app.starts_with("UE_6.")
+                    || app.starts_with("UE_4.27")
+                    || loc.contains("UE_5.")
+                    || loc.contains("UE_6.")
+                {
                     let id = app.strip_prefix("UE_").unwrap_or(&app).to_string();
                     out.push(UeEngineEntry {
                         id: if id.is_empty() { "UE5".to_string() } else { id },
@@ -217,11 +249,31 @@ pub fn discover_all_ue_engines() -> Vec<UeEngineEntry> {
             scan_roots.push(root);
         }
     }
+    for env_key in ["UE_ROOT", "UNREAL_ENGINE_ROOT"] {
+        if let Ok(val) = std::env::var(env_key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                let p = PathBuf::from(trimmed);
+                if p.join("Engine").is_dir() {
+                    let id = p
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| env_key.to_string());
+                    push_unique(UeEngineEntry {
+                        id,
+                        source: format!("Env({env_key})"),
+                        path: p,
+                    });
+                }
+            }
+        }
+    }
+
     for root in scan_roots {
         if let Ok(rd) = fs::read_dir(&root) {
             for ent in rd.flatten() {
                 let nm = ent.file_name().to_string_lossy().to_string();
-                if nm.starts_with("UE_5.") || nm.starts_with("UE_4.27") {
+                if nm.starts_with("UE_5.") || nm.starts_with("UE_6.") || nm.starts_with("UE_4.27") {
                     let p = ent.path();
                     if p.join("Engine").is_dir() {
                         push_unique(UeEngineEntry {
@@ -313,44 +365,85 @@ pub fn parse_uproject_in_dir(project_dir: &Path) -> Option<UProjectInfo> {
     })
 }
 
-/// Probes Visual Studio 2022 / MSVC toolset via `vswhere.exe` and highest Windows 10/11 SDK.
+fn parse_dotted_version_tuple(s: &str) -> (u32, u32, u32, u32) {
+    let mut parts = s.split('.').map(|p| p.parse::<u32>().unwrap_or(0));
+    (
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+    )
+}
+
+/// Probes Visual Studio 2022/Preview MSVC toolset via `vswhere.exe` and highest Windows 10/11 SDK.
 pub fn probe_vs_and_sdk() -> VsToolchainInfo {
     let mut info = VsToolchainInfo::default();
     #[cfg(windows)]
     {
-        let vswhere = Path::new(r"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe");
-        if vswhere.is_file() {
+        let vswhere_cands = [
+            r"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe",
+            r"C:\Program Files\Microsoft Visual Studio\Installer\vswhere.exe",
+        ];
+        if let Some(vswhere) = vswhere_cands.iter().map(Path::new).find(|p| p.is_file()) {
             let vs_s = vswhere.to_string_lossy();
-            if let Some(p) = run_quiet(
+            let base_args = [
+                "-latest",
+                "-products",
+                "*",
+                "-requires",
+                "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+            ];
+            let pre_args = [
+                "-latest",
+                "-prerelease",
+                "-products",
+                "*",
+                "-requires",
+                "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+            ];
+            let mut query_set = base_args.as_slice();
+            let mut found_path = run_quiet(
                 &vs_s,
-                &[
-                    "-latest",
-                    "-products",
-                    "*",
-                    "-requires",
-                    "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
-                    "-property",
-                    "installationPath",
-                ],
-            ) {
-                if !p.is_empty() {
-                    info.vs_found = true;
-                    info.vs_path = p;
+                &[query_set[0], query_set[1], query_set[2], query_set[3], query_set[4], "-property", "installationPath"],
+            )
+            .filter(|s| !s.is_empty());
+            if found_path.is_none() {
+                query_set = pre_args.as_slice();
+                found_path = run_quiet(
+                    &vs_s,
+                    &[query_set[0], query_set[1], query_set[2], query_set[3], query_set[4], query_set[5], "-property", "installationPath"],
+                )
+                .filter(|s| !s.is_empty());
+            }
+            if let Some(p) = found_path {
+                info.vs_found = true;
+                info.vs_path = p;
+                let mut v_args = query_set.to_vec();
+                v_args.push("-property");
+                v_args.push("catalog_productDisplayVersion");
+                if let Some(v) = run_quiet(&vs_s, &v_args) {
+                    info.vs_version = v;
                 }
             }
-            if let Some(v) = run_quiet(
-                &vs_s,
-                &[
-                    "-latest",
-                    "-products",
-                    "*",
-                    "-requires",
-                    "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
-                    "-property",
-                    "catalog_productDisplayVersion",
-                ],
-            ) {
-                info.vs_version = v;
+        }
+        if !info.vs_path.is_empty() {
+            let msvc_root = Path::new(&info.vs_path).join("VC").join("Tools").join("MSVC");
+            if let Ok(rd) = fs::read_dir(&msvc_root) {
+                let mut toolsets: Vec<String> = rd
+                    .flatten()
+                    .filter_map(|e| {
+                        let p = e.path();
+                        if p.join("bin").join("Hostx64").join("x64").join("cl.exe").is_file() {
+                            Some(e.file_name().to_string_lossy().to_string())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                toolsets.sort_by_key(|v| parse_dotted_version_tuple(v));
+                if let Some(best) = toolsets.pop() {
+                    info.msvc_toolset_version = best;
+                }
             }
         }
         let kits_inc = Path::new(r"C:\Program Files (x86)\Windows Kits\10\Include");
@@ -366,7 +459,7 @@ pub fn probe_vs_and_sdk() -> VsToolchainInfo {
                     }
                 })
                 .collect();
-            vers.sort();
+            vers.sort_by_key(|v| parse_dotted_version_tuple(v));
             if let Some(best) = vers.pop() {
                 info.win_sdk_version = best;
             }
@@ -375,21 +468,22 @@ pub fn probe_vs_and_sdk() -> VsToolchainInfo {
     info
 }
 
-fn extract_unmanaged_xml_siblings(existing: &str) -> String {
-    let clean = existing.strip_prefix('\u{feff}').unwrap_or(existing);
-    let Some(cfg_start) = clean.find("<Configuration") else {
+fn extract_xml_children_excluding(xml: &str, outer_tag: &str, exclude: &[&str]) -> String {
+    let clean = xml.strip_prefix('\u{feff}').unwrap_or(xml);
+    let open_pat = format!("<{outer_tag}");
+    let Some(cfg_start) = clean.find(&open_pat) else {
         return String::new();
     };
     let Some(open_end) = clean[cfg_start..].find('>') else {
         return String::new();
     };
     let inner_start = cfg_start + open_end + 1;
-    let Some(cfg_end_rel) = clean[inner_start..].rfind("</Configuration>") else {
+    let close_outer = format!("</{outer_tag}>");
+    let Some(cfg_end_rel) = clean[inner_start..].rfind(&close_outer) else {
         return String::new();
     };
     let inner = &clean[inner_start..inner_start + cfg_end_rel];
     let bytes = inner.as_bytes();
-    let managed = ["ParallelExecutor", "BuildConfiguration", "WindowsPlatform"];
     let mut preserved = String::new();
     let mut i = 0usize;
     while i < bytes.len() {
@@ -442,26 +536,69 @@ fn extract_unmanaged_xml_siblings(existing: &str) -> String {
                 gt + 1
             }
         };
-        if !managed.iter().any(|m| m.eq_ignore_ascii_case(tag)) {
-            let _ = writeln!(preserved, "  {}", inner[lt..block_end].trim());
+        if !exclude.iter().any(|m| m.eq_ignore_ascii_case(tag)) {
+            let indent = if outer_tag == "Configuration" { "  " } else { "    " };
+            let _ = writeln!(preserved, "{indent}{}", inner[lt..block_end].trim());
         }
         i = block_end;
     }
     preserved
 }
 
-/// Non-destructively merges HyperUnreal UBT XML while preserving ALL unknown top-level
-/// sibling blocks inside `<Configuration>` (e.g. `<Horde>`, `<XGE>`, `<FASTBuild>`,
-/// `<RemoteToolChain>`, `<AndroidPlatform>`, `<SourceFileWorkingSet>`, `<SNDBS>`).
+/// Non-destructively merges HyperUnreal UBT XML while preserving ALL user `<WindowsPlatform>`,
+/// `<Horde>`, `<XGE>`, `<FASTBuild>`, `<RemoteToolChain>`, `<AndroidPlatform>`, and unmanaged
+/// `<BuildConfiguration>` children.
+///
+/// Only emits schema-valid UE 5.0–5.7+ UBT tags:
+/// - `<ParallelExecutor>` (`MaxProcessorCount`, `MemoryPerActionBytes`)
+/// - `<BuildConfiguration>` (`MaxParallelActions`, `bUseUnityBuild`, `bUseAdaptiveUnityBuild`,
+///   `bUsePCHFiles`, `bUseSharedPCHs`, optional `bAllowUBAExecutor`/`bAllowUBALocalExecutor`)
+/// - Optional `<UnrealBuildAccelerator>` (`bStoreObjFilesCompressed`) when `enable_uba` is true.
 pub fn merge_ubt_xml_preserving_siblings(
     existing: &str,
     jobs: usize,
     mem_per_action_bytes: u64,
-    use_lld: bool,
+    enable_uba: bool,
 ) -> String {
-    let preserved = extract_unmanaged_xml_siblings(existing);
-    let lld_tag = if use_lld {
-        "    <bUseLLD>true</bUseLLD>\n"
+    let top_exclude: Vec<&str> = if enable_uba {
+        vec!["ParallelExecutor", "BuildConfiguration", "UnrealBuildAccelerator"]
+    } else {
+        vec!["ParallelExecutor", "BuildConfiguration"]
+    };
+    let preserved_top = extract_xml_children_excluding(existing, "Configuration", &top_exclude);
+
+    let bc_exclude: Vec<&str> = if enable_uba {
+        vec![
+            "MaxParallelActions",
+            "bUseUnityBuild",
+            "bUseAdaptiveUnityBuild",
+            "bAdaptiveUnityBuild",
+            "bUsePCHFiles",
+            "bUseSharedPCHs",
+            "bAllowLTCG",
+            "bAllowUBAExecutor",
+            "bAllowUBALocalExecutor",
+        ]
+    } else {
+        vec![
+            "MaxParallelActions",
+            "bUseUnityBuild",
+            "bUseAdaptiveUnityBuild",
+            "bAdaptiveUnityBuild",
+            "bUsePCHFiles",
+            "bUseSharedPCHs",
+            "bAllowLTCG",
+        ]
+    };
+    let preserved_bc = extract_xml_children_excluding(existing, "BuildConfiguration", &bc_exclude);
+
+    let uba_bc = if enable_uba {
+        "    <bAllowUBAExecutor>true</bAllowUBAExecutor>\n    <bAllowUBALocalExecutor>true</bAllowUBALocalExecutor>\n"
+    } else {
+        ""
+    };
+    let uba_block = if enable_uba {
+        "  <UnrealBuildAccelerator>\n    <bStoreObjFilesCompressed>true</bStoreObjFilesCompressed>\n  </UnrealBuildAccelerator>\n"
     } else {
         ""
     };
@@ -476,15 +613,14 @@ pub fn merge_ubt_xml_preserving_siblings(
            <BuildConfiguration>\n\
              <MaxParallelActions>{jobs}</MaxParallelActions>\n\
              <bUseUnityBuild>true</bUseUnityBuild>\n\
-             <bAdaptiveUnityBuild>true</bAdaptiveUnityBuild>\n\
+             <bUseAdaptiveUnityBuild>true</bUseAdaptiveUnityBuild>\n\
              <bUsePCHFiles>true</bUsePCHFiles>\n\
              <bUseSharedPCHs>true</bUseSharedPCHs>\n\
-             <bAllowLTCG>true</bAllowLTCG>\n\
+         {uba_bc}\
+         {preserved_bc}\
            </BuildConfiguration>\n\
-           <WindowsPlatform>\n\
-         {lld_tag}\
-           </WindowsPlatform>\n\
-         {preserved}\
+         {uba_block}\
+         {preserved_top}\
          </Configuration>\n"
     )
 }
@@ -565,7 +701,7 @@ pub fn export_uat_shipping_script(project_dir: &Path, gold: bool) -> Result<Stri
     let pack_flag = if gold { "--max" } else { "" };
     let out_path = project_dir.join("package_ue5_shipping.ps1");
     let script = format!(
-        "# HyperUnreal v3.1.0 — Turnkey UE5 RunUAT.bat Shipping Packager\n\
+        "# HyperUnreal v{HYPER_UNREAL_VERSION} — Turnkey UE5 RunUAT.bat Shipping Packager\n\
          param(\n\
              [string]$EngineDir = '{default_eng}',\n\
              [string]$UProjectPath = '{default_proj}',\n\
@@ -590,11 +726,12 @@ pub fn export_uat_shipping_script(project_dir: &Path, gold: bool) -> Result<Stri
              Write-Host \"  hyper_unreal pack-ptz `\"$ArchiveDir`\" release.ptz {pack_flag}\"\n\
          }}\n"
     );
-    fs::write(&out_path, script).map_err(|e| format!("write uat script: {e}"))?;
+    write_text_checked(&out_path, &script)?;
     Ok(out_path.to_string_lossy().to_string())
 }
 
 /// Configures Local DDC / Zen Storage Server path relocation cleanly in `Config/DefaultEngine.ini`.
+/// Writes `[Zen.AutoLaunch]` (UE 5.4–5.7+ `ZenLocal`) AND `[DerivedDataBackendGraph]` (UE 5.0–5.3).
 pub fn apply_zen_ddc_config(project_dir: &Path, ddc_dir: &Path) -> Result<String, String> {
     let cfg_dir = project_dir.join("Config");
     fs::create_dir_all(&cfg_dir).map_err(|e| format!("create Config: {e}"))?;
@@ -609,11 +746,13 @@ pub fn apply_zen_ddc_config(project_dir: &Path, ddc_dir: &Path) -> Result<String
         String::new()
     };
     let clean_path = ddc_dir.to_string_lossy().replace('\\', "/");
+    let zen_kvs = vec![format!("DataPath={clean_path}/Zen")];
+    let m1 = merge_ini_section_managed(&existing, "[Zen.AutoLaunch]", "zen", &zen_kvs);
     let kvs = vec![
         format!("Local=(Type=FileSystem, ReadOnly=false, Clean=false, Flush=false, PurgeTransient=true, DeleteUnused=true, UnusedFileAge=34, FoldersToClean=-1, Path={clean_path})"),
     ];
-    let out = merge_ini_section_managed(&existing, "[DerivedDataBackendGraph]", "ddc", &kvs);
-    fs::write(&ini_path, out).map_err(|e| format!("write DefaultEngine.ini: {e}"))?;
+    let out = merge_ini_section_managed(&m1, "[DerivedDataBackendGraph]", "ddc", &kvs);
+    write_text_checked(&ini_path, &out)?;
     Ok(ini_path.to_string_lossy().to_string())
 }
 
@@ -652,6 +791,7 @@ const UE_GITATTRIBUTES_TEMPLATE: &str = "\
 *.tga filter=lfs diff=lfs merge=lfs -text
 *.exr filter=lfs diff=lfs merge=lfs -text
 *.ucas filter=lfs diff=lfs merge=lfs -text
+*.utoc filter=lfs diff=lfs merge=lfs -text
 ";
 
 pub fn audit_vcs_and_precook(project_dir: &Path, init_templates: bool) -> Result<VcsPrecookAudit, String> {
@@ -693,14 +833,14 @@ pub fn audit_vcs_and_precook(project_dir: &Path, init_templates: bool) -> Result
 
     let game_ini = project_dir.join("Config").join("DefaultGame.ini");
     if game_ini.is_file() {
-        let txt = fs::read_to_string(&game_ini).unwrap_or_default();
-        if txt.contains("bCookAll=True") {
+        let low = fs::read_to_string(&game_ini).unwrap_or_default().to_ascii_lowercase();
+        if low.contains("bcookall=true") {
             rep.findings.push("[PRECOOK] bCookAll=True wastes cook time & shipping size — switch to False".to_string());
         }
-        if txt.contains("bUseIoStore=False") {
+        if low.contains("buseiostore=false") {
             rep.findings.push("[PRECOOK] bUseIoStore=False disables compact UE5 IoStore (.ucas/.utoc)".to_string());
         }
-        if txt.contains("bIncludeDebugFiles=True") {
+        if low.contains("bincludedebugfiles=true") {
             rep.findings.push("[PRECOOK] bIncludeDebugFiles=True ships .pdb files inside your game!".to_string());
         }
     }
@@ -709,7 +849,7 @@ pub fn audit_vcs_and_precook(project_dir: &Path, init_templates: bool) -> Result
 
 pub fn format_vcs_precook(r: &VcsPrecookAudit) -> String {
     let mut s = String::with_capacity(512);
-    let _ = writeln!(s, "=== HyperUnreal v3.1.0 VCS & Pre-Cook Hygiene Audit ===");
+    let _ = writeln!(s, "=== HyperUnreal v{HYPER_UNREAL_VERSION} VCS & Pre-Cook Hygiene Audit ===");
     let _ = writeln!(s, "Root: {} | findings={} | templates_written={}", r.root, r.findings.len(), r.templates_written.len());
     for t in &r.templates_written {
         let _ = writeln!(s, "  [CREATED] {t}");
@@ -734,11 +874,17 @@ mod tests {
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].id, "5.4");
 
-        let existing = "<Configuration><Horde><Server>https://horde.local</Server></Horde><ParallelExecutor><MaxProcessorCount>2</MaxProcessorCount></ParallelExecutor></Configuration>";
+        let existing = "<Configuration><Horde><Server>https://horde.local</Server></Horde><WindowsPlatform><CompilerVersion>14.38.33130</CompilerVersion></WindowsPlatform><ParallelExecutor><MaxProcessorCount>2</MaxProcessorCount></ParallelExecutor><BuildConfiguration><bAllowXGE>false</bAllowXGE></BuildConfiguration></Configuration>";
         let merged = merge_ubt_xml_preserving_siblings(existing, 12, 1_610_612_736, true);
         assert!(merged.contains("<Horde><Server>https://horde.local</Server></Horde>"));
+        assert!(merged.contains("<WindowsPlatform><CompilerVersion>14.38.33130</CompilerVersion></WindowsPlatform>"));
+        assert!(merged.contains("<bAllowXGE>false</bAllowXGE>"));
         assert!(merged.contains("<MaxProcessorCount>12</MaxProcessorCount>"));
-        assert!(merged.contains("<bUseLLD>true</bUseLLD>"));
+        assert!(merged.contains("<bUseAdaptiveUnityBuild>true</bUseAdaptiveUnityBuild>"));
+        assert!(merged.contains("<bAllowUBAExecutor>true</bAllowUBAExecutor>"));
+        assert!(merged.contains("<UnrealBuildAccelerator>"));
+        assert!(!merged.contains("<bUseLLD>"));
+        assert!(!merged.contains("<bAllowLTCG>"));
     }
 
     #[test]
@@ -765,9 +911,13 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("Config")).expect("mkdir");
         fs::write(dir.join("Demo.uproject"), r#"{"EngineAssociation":"5.4","Plugins":[]}"#).expect("uproj");
-        fs::write(dir.join("Config/DefaultGame.ini"), "bCookAll=True\nbIncludeDebugFiles=True\n").expect("gi");
+        fs::write(dir.join("Config/DefaultGame.ini"), "bcookall=true\nbIncludeDebugFiles=True\n").expect("gi");
 
-        let _ = apply_zen_ddc_config(&dir, Path::new(r"D:\UE_DDC")).expect("zen");
+        let zen_ini = apply_zen_ddc_config(&dir, Path::new(r"D:\UE_DDC")).expect("zen");
+        let zen_txt = fs::read_to_string(&zen_ini).expect("read zen ini");
+        assert!(zen_txt.contains("[Zen.AutoLaunch]"));
+        assert!(zen_txt.contains("DataPath=D:/UE_DDC/Zen"));
+        assert!(zen_txt.contains("[DerivedDataBackendGraph]"));
         let uat = export_uat_shipping_script(&dir, true).expect("uat");
         assert!(Path::new(&uat).is_file());
         let vcs = audit_vcs_and_precook(&dir, true).expect("vcs");
