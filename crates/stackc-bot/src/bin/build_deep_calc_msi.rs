@@ -231,7 +231,7 @@ fn msi_populate_sequences(db: msi_ffi::MsiHandle, upgrade_code: &str) -> Result<
     msi_exec_sql(
         db,
         &format!(
-            "INSERT INTO `Upgrade` (`UpgradeCode`, `VersionMin`, `VersionMax`, `Language`, `Attributes`, `Remove`, `ActionProperty`) VALUES ('{}', '0.0.0', '1.4.0', NULL, 256, NULL, 'OLD_VERSION_FOUND')",
+            "INSERT INTO `Upgrade` (`UpgradeCode`, `VersionMin`, `VersionMax`, `Language`, `Attributes`, `Remove`, `ActionProperty`) VALUES ('{}', '0.0.0', '1.5.0', NULL, 768, NULL, 'OLD_VERSION_FOUND')",
             upgrade_code
         ),
     )?;
