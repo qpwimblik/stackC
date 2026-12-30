@@ -72,6 +72,10 @@ path = "src/bin/budget_media_player.rs"
 name = "hyper_unreal"
 path = "src/bin/hyper_unreal.rs"
 
+[[bin]]
+name = "wukong_boost"
+path = "src/bin/wukong_boost.rs"
+
 [dependencies]
 
 [profile.dev]

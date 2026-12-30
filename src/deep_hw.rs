@@ -1127,7 +1127,8 @@ pub fn prefetch_file_standby_win32(path: &Path, max_bytes: u64) -> Option<(u64, 
             let _ = win32_hw::CloseHandle(hf);
             return None;
         }
-        let hk32 = win32_hw::LoadLibraryA(b"kernel32.dll\0".as_ptr());
+        static K32_MOD: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
+        let hk32 = *K32_MOD.get_or_init(|| win32_hw::LoadLibraryA(b"kernel32.dll\0".as_ptr()));
         let pf_fn: Option<win32_hw::FnPrefetchVm> = if hk32 != 0
             && std::mem::size_of::<win32_hw::FnPrefetchVm>()
                 == std::mem::size_of::<*const std::ffi::c_void>()
@@ -1369,7 +1370,8 @@ pub fn terminate_hung_exe_instances(_target_exe: &Path) -> usize {
 pub fn enable_per_monitor_dpi_v2() {
     #[cfg(windows)]
     unsafe {
-        let h_u32 = win32_hw::LoadLibraryA(b"user32.dll\0".as_ptr());
+        static U32_MOD: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
+        let h_u32 = *U32_MOD.get_or_init(|| win32_hw::LoadLibraryA(b"user32.dll\0".as_ptr()));
         if h_u32 == 0 {
             return;
         }
