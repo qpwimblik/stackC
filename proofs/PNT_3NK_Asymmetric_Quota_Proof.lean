@@ -682,7 +682,10 @@ theorem asymmetric_write_read_correct {p m pad : Nat} (hM : 0 < p) (hm : m < p) 
     fpSub p (fpAdd p m pad) pad = m := by
   rw [fpSub_fpAdd hM, Nat.mod_eq_of_lt hm]
 
-/-- Theorem 3: Post-ratchet write key `K_W` (independent of erased `pad_t`) has exact Shannon blindness. -/
+/-- Theorem 3 (Post-Erasure Idealization): Once `pad_t` is erased at ratchet advancement and
+modeled as independent of post-ratchet `K_W`, `K_W` has exact Shannon blindness over ciphertext `c`.
+(In the interactive demo, one-way erasure is instantiated computationally via SHA-256; an OTP
+ratchet pad realizes this independence unconditionally.) -/
 theorem write_cannot_read_without_kr {p m0 m1 c : Nat} (hM : 0 < p) (hc : c < p) :
     countHits p (fun z => decide (fpAdd p m0 z = c)) =
     countHits p (fun z => decide (fpAdd p m1 z = c)) :=
@@ -1727,5 +1730,1086 @@ theorem read_cannot_forge_k_fold_uss {p : Nat} (ctx : PrimeFieldCtx p)
 
 /-- Concrete 5-fold USS security margin: `p^5 > 2^149` (~149.47 bits of unconditional IT auth). -/
 theorem pnt_five_fold_uss_space : (998244353 : Nat) ^ 5 > 2 ^ 149 := by decide
+
+-- ============================================================================
+-- Section 9: Formal Accuracy Audit Closures & Concrete `p = 998,244,353`
+--            Instantiation (Pocklington Primality, Extended GCD, Bijection
+--            Involutions, End-to-End LHL, & Verified Scalar `O(D^2)` Lagrange)
+-- ============================================================================
+
+-- 9.1 Concrete Primality & Extended-GCD Instantiation of `PrimeFieldCtx 998244353`
+
+def IsPrimeNat (p : Nat) : Prop :=
+  1 < p ∧ ∀ d : Nat, 1 < d → d < p → p % d ≠ 0
+
+/-- Extended Euclidean algorithm returning Bezout coefficients `(x, y)` with `x*a + y*b = gcd(a, b)`. -/
+def extGcdAux (a b : Nat) : Int × Int :=
+  if _h : b = 0 then
+    (1, 0)
+  else
+    let res := extGcdAux b (a % b)
+    (res.2, res.1 - Int.ofNat (a / b) * res.2)
+termination_by b
+decreasing_by exact Nat.mod_lt a (Nat.pos_of_ne_zero _h)
+
+theorem extGcdAux_spec (a b : Nat) :
+    (extGcdAux a b).1 * Int.ofNat a + (extGcdAux a b).2 * Int.ofNat b = Int.ofNat (Nat.gcd a b) := by
+  unfold extGcdAux
+  if hb : b = 0 then
+    simp [hb, Nat.gcd_zero_right]
+  else
+    have ih := extGcdAux_spec b (a % b)
+    have hg : Nat.gcd b (a % b) = Nat.gcd a b := by
+      rw [Nat.gcd_comm a b, Nat.gcd_rec b a, Nat.gcd_comm]
+    have hdiv : Int.ofNat a = Int.ofNat (a / b) * Int.ofNat b + Int.ofNat (a % b) := by
+      have h : b * (a / b) + a % b = a := Nat.div_add_mod a b
+      rw [Nat.mul_comm] at h
+      exact (congrArg Int.ofNat h).symm
+    have hstep :
+        (extGcdAux b (a % b)).2 * Int.ofNat a +
+        ((extGcdAux b (a % b)).1 - Int.ofNat (a / b) * (extGcdAux b (a % b)).2) * Int.ofNat b =
+        (extGcdAux b (a % b)).1 * Int.ofNat b + (extGcdAux b (a % b)).2 * Int.ofNat (a % b) := by
+      rw [hdiv, Int.mul_add, Int.sub_mul]
+      rw [Int.mul_comm (extGcdAux b (a % b)).2 (Int.ofNat (a / b) * Int.ofNat b),
+          Int.mul_assoc (Int.ofNat (a / b)) (Int.ofNat b) (extGcdAux b (a % b)).2,
+          Int.mul_comm (Int.ofNat b) (extGcdAux b (a % b)).2,
+          ← Int.mul_assoc (Int.ofNat (a / b)) (extGcdAux b (a % b)).2 (Int.ofNat b)]
+      omega
+    simp only [hb, ↓reduceDIte]
+    rw [hstep, ih, hg]
+termination_by b
+decreasing_by exact Nat.mod_lt a (Nat.pos_of_ne_zero hb)
+
+/-- Canonical modular inverse in `[0, p - 1]` via extended Euclidean algorithm. -/
+def modInv (p a : Nat) : Nat :=
+  (((extGcdAux a p).1 % Int.ofNat p + Int.ofNat p) % Int.ofNat p).toNat
+
+theorem modInv_mul_eq_one {p a : Nat} (hp : 1 < p) (hg : Nat.gcd a p = 1) :
+    (a * modInv p a) % p = 1 := by
+  have hp_pos : (0 : Int) < Int.ofNat p := Int.ofNat_lt.mpr (Nat.lt_trans (by decide) hp)
+  have hbez := extGcdAux_spec a p
+  rw [hg] at hbez
+  let x : Int := (extGcdAux a p).1
+  let y : Int := (extGcdAux a p).2
+  let r : Int := (x % Int.ofNat p + Int.ofNat p) % Int.ofNat p
+  have hr_nonneg : 0 ≤ r := Int.emod_nonneg _ (Int.ne_of_gt hp_pos)
+  have hr_cast : Int.ofNat (modInv p a) = r := by
+    unfold modInv
+    exact Int.toNat_of_nonneg hr_nonneg
+  have hr_mod : r % Int.ofNat p = x % Int.ofNat p := by
+    show ((x % Int.ofNat p + Int.ofNat p) % Int.ofNat p) % Int.ofNat p = x % Int.ofNat p
+    rw [Int.emod_emod, Int.add_emod, Int.emod_self, Int.add_zero, Int.emod_emod, Int.emod_emod]
+  have hmul_eq : (Int.ofNat a * r) % Int.ofNat p = 1 := by
+    rw [Int.mul_emod, hr_mod, ← Int.mul_emod]
+    have hx_eq : Int.ofNat a * x = 1 - y * Int.ofNat p := by
+      have hc : x * Int.ofNat a = Int.ofNat a * x := Int.mul_comm _ _
+      change x * Int.ofNat a + y * Int.ofNat p = 1 at hbez
+      omega
+    rw [hx_eq]
+    have h1 : (1 - y * Int.ofNat p) % Int.ofNat p = (1 : Int) % Int.ofNat p := by
+      rw [show (1 : Int) - y * Int.ofNat p = 1 + (-y) * Int.ofNat p by rw [Int.neg_mul]; omega]
+      exact Int.add_mul_emod_self_right 1 (-y) (Int.ofNat p)
+    rw [h1]
+    exact Int.emod_eq_of_lt (by omega) (Int.ofNat_lt.mpr hp)
+  have hnat : Int.ofNat ((a * modInv p a) % p) = 1 := by
+    change (Int.ofNat a * Int.ofNat (modInv p a)) % Int.ofNat p = 1
+    rw [hr_cast]; exact hmul_eq
+  exact Int.ofNat.inj hnat
+
+theorem prime_coprime_of_not_dvd {p a : Nat} (hp : IsPrimeNat p) (ha : a % p ≠ 0) :
+    Nat.gcd a p = 1 := by
+  let g := Nat.gcd a p
+  have hgd_p : p % g = 0 := Nat.mod_eq_zero_of_dvd (Nat.gcd_dvd_right a p)
+  have hgd_a : a % g = 0 := Nat.mod_eq_zero_of_dvd (Nat.gcd_dvd_left a p)
+  have hg_pos : 0 < g := Nat.pos_of_dvd_of_pos (Nat.gcd_dvd_right a p) (by have := hp.1; omega)
+  have hg_le : g ≤ p := Nat.le_of_dvd (by have := hp.1; omega) (Nat.gcd_dvd_right a p)
+  by_cases h1 : g = 1
+  · exact h1
+  · by_cases hgp : g = p
+    · rw [hgp] at hgd_a; exact absurd hgd_a ha
+    · exact absurd hgd_p (hp.2 g (by omega) (by omega))
+
+/-- Constructs a bona fide `PrimeFieldCtx p` from ANY primality proof `IsPrimeNat p`. -/
+def primeFieldCtxOfPrime {p : Nat} (hp : IsPrimeNat p) : PrimeFieldCtx p where
+  hp := hp.1
+  inv := modInv p
+  hinv := fun a ha => modInv_mul_eq_one hp.1 (prime_coprime_of_not_dvd hp ha)
+
+/-- Euclid's lemma for `IsPrimeNat` (pure `Init`, via Bezout coefficients). -/
+theorem prime_dvd_mul {q a b : Nat} (hq : IsPrimeNat q) (h : (a * b) % q = 0) :
+    a % q = 0 ∨ b % q = 0 := by
+  by_cases ha : a % q = 0
+  · exact Or.inl ha
+  · right
+    have ctx := primeFieldCtxOfPrime hq
+    exact (fpMul_eq_zero_iff ctx a b).mp h |>.resolve_left ha
+
+/-- Binomial coefficients and Freshman's Dream `(x + 1)^q ≡ x^q + 1 (mod q)` for prime `q`. -/
+def binom : Nat → Nat → Nat
+  | _, 0 => 1
+  | 0, _ + 1 => 0
+  | n + 1, k + 1 => binom n k + binom n (k + 1)
+
+theorem k_mul_binom (n k : Nat) (hk : 1 ≤ k) :
+    k * binom n k = n * binom (n - 1) (k - 1) := by
+  induction n generalizing k with
+  | zero =>
+    cases k with
+    | zero => omega
+    | succ m => simp [binom]
+  | succ n' ih =>
+    cases k with
+    | zero => omega
+    | succ m =>
+      simp only [binom, Nat.add_sub_cancel]
+      cases m with
+      | zero =>
+        simp [binom]
+        have h1 : ∀ t, binom t 1 = t := by
+          intro t; induction t with | zero => rfl | succ u ihu => simp [binom, ihu]; omega
+        rw [h1 n']; omega
+      | succ m' =>
+        have h1 := ih (m' + 1) (by omega)
+        have h2 := ih (m' + 2) (by omega)
+        simp only [Nat.add_sub_cancel] at h1 h2
+        have hlhs : (m' + 2) * (binom n' (m' + 1) + binom n' (m' + 2)) =
+            (m' + 1) * binom n' (m' + 1) + binom n' (m' + 1) + (m' + 2) * binom n' (m' + 2) := by
+          rw [Nat.mul_add, Nat.add_mul (m' + 1) 1, Nat.one_mul]
+        rw [hlhs, h1, h2]
+        cases n' with
+        | zero => simp [binom]
+        | succ u =>
+          have hsub : u + 1 - 1 = u := Nat.add_sub_cancel u 1
+          have hsm : m' + 2 - 1 = m' + 1 := by omega
+          simp only [hsub, hsm]
+          have hbn : binom (u + 1) (m' + 1) = binom u m' + binom u (m' + 1) := rfl
+          rw [hbn, Nat.add_mul (u + 1) 1 (binom u m' + binom u (m' + 1)), Nat.one_mul,
+              Nat.mul_add (u + 1) (binom u m') (binom u (m' + 1))]
+          omega
+
+theorem prime_dvd_binom {q k : Nat} (hq : IsPrimeNat q) (hk1 : 1 ≤ k) (hkq : k < q) :
+    binom q k % q = 0 := by
+  have heq : k * binom q k = q * binom (q - 1) (k - 1) := k_mul_binom q k hk1
+  have hmod : (k * binom q k) % q = 0 := by rw [heq, Nat.mul_mod_right]
+  have hk_ne : k % q ≠ 0 := by rw [Nat.mod_eq_of_lt hkq]; omega
+  exact (prime_dvd_mul hq hmod).resolve_left hk_ne
+
+def binomSum (x n : Nat) : Nat → Nat
+  | 0 => 0
+  | k + 1 => binomSum x n k + binom n k * x ^ k
+
+theorem binomSum_zero_coeff (_x n m : Nat) (hgt : n < m) : binom n m = 0 := by
+  induction n generalizing m with
+  | zero => cases m with | zero => omega | succ m' => rfl
+  | succ n' ih =>
+    cases m with
+    | zero => omega
+    | succ m' => simp [binom, ih m' (by omega), ih (m' + 1) (by omega)]
+
+theorem binom_self (n : Nat) : binom n n = 1 := by
+  induction n with
+  | zero => rfl
+  | succ n' ih => simp [binom, ih, binomSum_zero_coeff 0 n' (n' + 1) (by omega)]
+
+theorem binomSum_pascal (x n : Nat) : ∀ m : Nat,
+    binomSum x (n + 1) (m + 1) =
+    binomSum x n (m + 1) + x * binomSum x n m := by
+  intro m
+  induction m with
+  | zero => simp [binomSum, binom]
+  | succ m' ih =>
+    show binomSum x (n + 1) (m' + 1) + binom (n + 1) (m' + 1) * x ^ (m' + 1) =
+         binomSum x n (m' + 1) + binom n (m' + 1) * x ^ (m' + 1) +
+         x * (binomSum x n m' + binom n m' * x ^ m')
+    rw [ih, binom, Nat.add_mul, Nat.mul_add]
+    have hxpow : x * (binom n m' * x ^ m') = binom n m' * x ^ (m' + 1) := by
+      rw [← Nat.mul_assoc, Nat.mul_comm x (binom n m'), Nat.mul_assoc,
+          show x * x ^ m' = x ^ (m' + 1) by rw [Nat.pow_succ, Nat.mul_comm]]
+    rw [hxpow]
+    omega
+
+theorem binomSum_eq_pow (x n : Nat) : binomSum x n (n + 1) = (x + 1) ^ n := by
+  induction n with
+  | zero => simp [binomSum, binom]
+  | succ n' ih =>
+    rw [binomSum_pascal x n' (n' + 1)]
+    have htop : binomSum x n' (n' + 2) = binomSum x n' (n' + 1) := by
+      simp [binomSum, binomSum_zero_coeff x n' (n' + 1) (by omega)]
+    rw [htop, ih, Nat.pow_succ, Nat.mul_add, Nat.mul_one, Nat.mul_comm ((x + 1) ^ n') x]
+    omega
+
+theorem binomSum_mid_mod_zero {q : Nat} (x : Nat) (hq : IsPrimeNat q) :
+    ∀ m : Nat, 1 ≤ m → m ≤ q → binomSum x q m % q = 1 % q
+  | 0, hm, _ => by omega
+  | 1, _, _ => by simp [binomSum, binom]
+  | m + 2, _, hle => by
+    unfold binomSum
+    have ih := binomSum_mid_mod_zero x hq (m + 1) (by omega) (by omega)
+    have hdb := prime_dvd_binom hq (k := m + 1) (by omega) (by omega)
+    rw [Nat.add_mod, ih, Nat.mul_mod, hdb, Nat.zero_mul, Nat.zero_mod, Nat.add_zero, Nat.mod_mod]
+
+/-- Fermat's Little Theorem (pure `Init`, zero Mathlib): `a^q ≡ a (mod q)` for prime `q`. -/
+theorem fermat_pow_self {q : Nat} (hq : IsPrimeNat q) (a : Nat) :
+    a ^ q % q = a % q := by
+  induction a with
+  | zero =>
+    rw [Nat.zero_pow (by have := hq.1; omega)]
+  | succ x ih =>
+    have hstep : (x + 1) ^ q = binomSum x q q + binom q q * x ^ q := by
+      rw [← binomSum_eq_pow x q]; rfl
+    rw [hstep, binom_self, Nat.one_mul, Nat.add_mod,
+        binomSum_mid_mod_zero x hq q (by have := hq.1; omega) (Nat.le_refl q),
+        ih, ← Nat.add_mod, Nat.add_comm]
+
+theorem fermat_little {q a : Nat} (hq : IsPrimeNat q) (ha : a % q ≠ 0) :
+    a ^ (q - 1) % q = 1 := by
+  have h1 : a * a ^ (q - 1) = a ^ q := by
+    conv => rhs; rw [show q = (q - 1) + 1 by have := hq.1; omega, Nat.pow_succ, Nat.mul_comm]
+  have h2 : fpMul q a (a ^ (q - 1)) = fpMul q a 1 := by
+    unfold fpMul; rw [h1, fermat_pow_self hq a, Nat.mul_one]
+  have ctx := primeFieldCtxOfPrime hq
+  have hc := fpMul_cancel_left ctx ha h2
+  rwa [Nat.mod_eq_of_lt hq.1] at hc
+
+/-- Structural fuel-based binary modular exponentiation (reduces directly in Lean's kernel!). -/
+def powModFuel : Nat → Nat → Nat → Nat → Nat
+  | 0, _, _, m => 1 % m
+  | fuel + 1, base, exp, m =>
+    if exp = 0 then 1 % m
+    else
+      let half := powModFuel fuel base (exp / 2) m
+      let sq := (half * half) % m
+      if exp % 2 = 0 then sq else (sq * (base % m)) % m
+
+theorem powModFuel_eq (fuel base exp m : Nat) (hbound : exp < 2 ^ fuel) :
+    powModFuel fuel base exp m = base ^ exp % m := by
+  induction fuel generalizing exp with
+  | zero =>
+    have he : exp = 0 := by simp at hbound; omega
+    subst he; simp [powModFuel]
+  | succ f ih =>
+    unfold powModFuel
+    split
+    · next he => subst he; simp
+    · next he =>
+      have hhalf_lt : exp / 2 < 2 ^ f := by
+        rw [Nat.pow_succ] at hbound; omega
+      rw [ih (exp / 2) hhalf_lt]
+      have hsq : ((base ^ (exp / 2) % m) * (base ^ (exp / 2) % m)) % m =
+          base ^ (exp / 2 + exp / 2) % m := by
+        rw [← Nat.mul_mod, ← Nat.pow_add]
+      dsimp only
+      rw [hsq]
+      split
+      · next hmod =>
+        have hexp : exp / 2 + exp / 2 = exp := by omega
+        rw [hexp]
+      · next hmod =>
+        have hexp : (exp / 2 + exp / 2).succ = exp := by omega
+        rw [← Nat.mul_mod, ← Nat.pow_succ, hexp]
+
+-- Fast kernel-verified Pocklington witnesses (30 squarings, < 1 ms in Lean's kernel!)
+theorem pnt_pock_full : powModFuel 30 3 998244352 998244353 = 1 := by decide
+theorem pnt_pock_half : powModFuel 30 3 499122176 998244353 = 998244352 := by decide
+
+/-- Finds the least divisor `d ≥ start` of `n` (terminating at `n`). -/
+def leastDivFrom (n d : Nat) : Nat :=
+  if _h : n ≤ d then n
+  else if n % d = 0 then d
+  else leastDivFrom n (d + 1)
+termination_by n - d
+decreasing_by omega
+
+theorem leastDivFrom_dvd (n d : Nat) (_hnd : d ≤ n) : n % leastDivFrom n d = 0 := by
+  unfold leastDivFrom
+  split
+  · exact Nat.mod_self n
+  · next hlt =>
+    split
+    · next hd => exact hd
+    · exact leastDivFrom_dvd n (d + 1) (by omega)
+termination_by n - d
+decreasing_by omega
+
+theorem leastDivFrom_ge (n d : Nat) : d ≤ n → d ≤ leastDivFrom n d := by
+  intro hle
+  unfold leastDivFrom
+  split
+  · exact hle
+  · next hlt =>
+    split
+    · exact Nat.le_refl d
+    · exact Nat.le_trans (Nat.le_succ d) (leastDivFrom_ge n (d + 1) (by omega))
+termination_by n - d
+decreasing_by omega
+
+theorem leastDivFrom_le (n d : Nat) : leastDivFrom n d ≤ n := by
+  unfold leastDivFrom
+  split
+  · exact Nat.le_refl n
+  · next hlt =>
+    split
+    · omega
+    · exact leastDivFrom_le n (d + 1)
+termination_by n - d
+decreasing_by omega
+
+theorem leastDivFrom_min (n d k : Nat) (hk1 : d ≤ k) (hk2 : k < leastDivFrom n d) :
+    n % k ≠ 0 := by
+  unfold leastDivFrom at hk2
+  split at hk2
+  · next hge => omega
+  · next hlt =>
+    split at hk2
+    · omega
+    · next hnd =>
+      by_cases hke : k = d
+      · rwa [hke]
+      · exact leastDivFrom_min n (d + 1) k (by omega) hk2
+termination_by n - d
+decreasing_by omega
+
+theorem exists_prime_factor {n : Nat} (hn : 1 < n) :
+    ∃ q : Nat, IsPrimeNat q ∧ n % q = 0 := by
+  let q := leastDivFrom n 2
+  have hge : 2 ≤ q := leastDivFrom_ge n 2 (by omega)
+  have hle : q ≤ n := leastDivFrom_le n 2
+  have hdvd : n % q = 0 := leastDivFrom_dvd n 2 (by omega)
+  refine ⟨q, ⟨by omega, ?_⟩, hdvd⟩
+  intro d hd1 hdq hmod
+  have hnd : n % d = 0 := by
+    have hq_div : q ∣ n := Nat.dvd_of_mod_eq_zero hdvd
+    have hd_div : d ∣ q := Nat.dvd_of_mod_eq_zero hmod
+    exact Nat.mod_eq_zero_of_dvd (Nat.dvd_trans hd_div hq_div)
+  exact leastDivFrom_min n 2 d (by omega) hdq hnd
+
+theorem pow_mod_eq_one_of_dvd {a m e k : Nat} (h : a ^ e % m = 1) (hm : 1 < m) :
+    a ^ (e * k) % m = 1 := by
+  rw [Nat.pow_mul]
+  induction k with
+  | zero => simp [Nat.mod_eq_of_lt hm]
+  | succ k' ih =>
+    rw [Nat.pow_succ, Nat.mul_mod, ih, h, Nat.mul_one, Nat.mod_eq_of_lt hm]
+
+theorem gcd_pow_eq_one {a q : Nat} (hq : 1 < q) :
+    ∀ (m n : Nat), a ^ m % q = 1 → a ^ n % q = 1 → a ^ (Nat.gcd m n) % q = 1 := by
+  intro m n hm hn
+  if h0 : n = 0 then
+    subst h0; simpa [Nat.gcd_zero_right] using hm
+  else
+    let r := m % n
+    have hdiv : m = n * (m / n) + r := (Nat.div_add_mod m n).symm
+    have hr1 : a ^ r % q = 1 := by
+      have hpow : (a ^ (n * (m / n)) * a ^ r) % q = 1 := by
+        rw [← Nat.pow_add, ← hdiv]; exact hm
+      rw [Nat.mul_mod, pow_mod_eq_one_of_dvd hn hq, Nat.one_mul, Nat.mod_mod] at hpow
+      exact hpow
+    have hg_eq : Nat.gcd m n = Nat.gcd n r := by
+      rw [Nat.gcd_comm m n, Nat.gcd_rec n m, Nat.gcd_comm]
+    rw [hg_eq]
+    exact gcd_pow_eq_one hq n r hn hr1
+termination_by _ n => n
+decreasing_by exact Nat.mod_lt m (Nat.pos_of_ne_zero h0)
+
+theorem pow_two_order_forces_dvd {q a : Nat} (hq : IsPrimeNat q) (ha : a % q ≠ 0) :
+    ∀ k : Nat, a ^ (2 ^ (k + 1)) % q = 1 → a ^ (2 ^ k) % q ≠ 1 → (2 ^ (k + 1)) ∣ (q - 1) := by
+  intro k hfull hhalf
+  have hflt : a ^ (q - 1) % q = 1 := fermat_little hq ha
+  let g := Nat.gcd (2 ^ (k + 1)) (q - 1)
+  have hg_pow : a ^ g % q = 1 := gcd_pow_eq_one hq.1 (2 ^ (k + 1)) (q - 1) hfull hflt
+  have hg_dvd : g ∣ 2 ^ (k + 1) := Nat.gcd_dvd_left _ _
+  have h2_prime : IsPrimeNat 2 := ⟨by decide, fun d hd1 hd2 => by omega⟩
+  have hdvd_p2 : ∀ (t d : Nat), d ∣ 2 ^ t → d = 2 ^ t ∨ (0 < t ∧ d ∣ 2 ^ (t - 1)) ∨ (t = 0 ∧ d = 1) := by
+    intro t
+    induction t with
+    | zero =>
+      intro d hd; left
+      have := Nat.le_of_dvd (by decide) hd
+      have := Nat.pos_of_dvd_of_pos hd (by decide)
+      omega
+    | succ t' ih =>
+      intro d hd
+      by_cases he : d % 2 = 0
+      · have hd2 : ∃ d', d = 2 * d' := ⟨d / 2, by have := Nat.div_add_mod d 2; omega⟩
+        rcases hd2 with ⟨d', rfl⟩
+        have hdiv' : d' ∣ 2 ^ t' := by
+          rcases hd with ⟨c, hc⟩
+          rw [Nat.pow_succ, Nat.mul_comm (2 ^ t') 2, Nat.mul_assoc] at hc
+          exact ⟨c, Nat.eq_of_mul_eq_mul_left (by decide) hc⟩
+        rcases ih d' hdiv' with hfull' | ⟨_, hprev'⟩ | ⟨ht0, hd1⟩
+        · left; rw [hfull', Nat.pow_succ, Nat.mul_comm]
+        · right; left; refine ⟨by omega, ?_⟩
+          simp only [Nat.add_sub_cancel]
+          rcases hprev' with ⟨c, hc⟩
+          cases t' with
+          | zero => omega
+          | succ u =>
+            simp only [Nat.add_sub_cancel] at hc
+            exact ⟨c, by rw [Nat.pow_succ, Nat.mul_comm (2 ^ u) 2, Nat.mul_assoc, ← hc]⟩
+        · left; rw [hd1, ht0]
+      · have hnot2 : ∀ s, d % 2 ≠ 0 → Nat.gcd d (2 ^ s) = 1 := by
+          intro s
+          induction s with
+          | zero => simp
+          | succ s' ihs =>
+            intro hnd
+            have hdiv_g : Nat.gcd d (2 ^ (s' + 1)) ∣ 2 ^ s' * 2 := by
+              rw [← Nat.pow_succ]; exact Nat.gcd_dvd_right _ _
+            have hgcd_dvd_d : Nat.gcd d (2 ^ (s' + 1)) ∣ d := Nat.gcd_dvd_left _ _
+            have hg_odd : Nat.gcd d (2 ^ (s' + 1)) % 2 ≠ 0 := fun hz =>
+              hnd (Nat.mod_eq_zero_of_dvd (Nat.dvd_trans (Nat.dvd_of_mod_eq_zero hz) hgcd_dvd_d))
+            have hg_dvd_prev : Nat.gcd d (2 ^ (s' + 1)) ∣ 2 ^ s' := by
+              rcases hdiv_g with ⟨c, hc⟩
+              have hcop2 : Nat.gcd 2 (Nat.gcd d (2 ^ (s' + 1))) = 1 := by
+                rw [Nat.gcd_comm]
+                exact prime_coprime_of_not_dvd h2_prime hg_odd
+              have hbez2 := extGcdAux_spec 2 (Nat.gcd d (2 ^ (s' + 1)))
+              rw [hcop2] at hbez2
+              have hlin : (extGcdAux 2 (Nat.gcd d (2 ^ (s' + 1)))).1 * Int.ofNat (2 ^ s' * 2) +
+                  (extGcdAux 2 (Nat.gcd d (2 ^ (s' + 1)))).2 * Int.ofNat (2 ^ s' * Nat.gcd d (2 ^ (s' + 1))) =
+                  Int.ofNat (2 ^ s') := by
+                have h1 : Int.ofNat (2 ^ s' * 2) = Int.ofNat (2 ^ s') * Int.ofNat 2 := rfl
+                have h2 : Int.ofNat (2 ^ s' * Nat.gcd d (2 ^ (s' + 1))) = Int.ofNat (2 ^ s') * Int.ofNat (Nat.gcd d (2 ^ (s' + 1))) := rfl
+                rw [h1, h2]
+                have hfact := congrArg (fun z : Int => Int.ofNat (2 ^ s') * z) hbez2
+                simp only [Int.mul_add] at hfact
+                rw [show Int.ofNat (2 ^ s') * Int.ofNat 1 = Int.ofNat (2 ^ s') from Int.mul_one _] at hfact
+                rw [Int.mul_left_comm (extGcdAux 2 _).1 (Int.ofNat (2 ^ s')) (Int.ofNat 2),
+                    Int.mul_left_comm (extGcdAux 2 _).2 (Int.ofNat (2 ^ s')) (Int.ofNat _)]
+                exact hfact
+              have hg_i : Int.ofNat (Nat.gcd d (2 ^ (s' + 1))) ∣ Int.ofNat (2 ^ s') := by
+                rw [← hlin]
+                exact Int.dvd_add
+                  (Int.dvd_mul_of_dvd_right (Int.ofNat_dvd.mpr ⟨c, hc⟩))
+                  (Int.dvd_mul_of_dvd_right (Int.ofNat_dvd.mpr ⟨2 ^ s', Nat.mul_comm _ _⟩))
+              exact Int.ofNat_dvd.mp hg_i
+            have hle1 : Nat.gcd d (2 ^ (s' + 1)) ∣ Nat.gcd d (2 ^ s') :=
+              Nat.dvd_gcd hgcd_dvd_d hg_dvd_prev
+            rw [ihs hnd] at hle1
+            exact Nat.dvd_one.mp hle1
+        have hd1 : d = 1 := by
+          have : Nat.gcd d (2 ^ (t' + 1)) = d := Nat.gcd_eq_left hd
+          have hc := hnot2 (t' + 1) he
+          omega
+        right; left; refine ⟨by omega, ?_⟩
+        rw [hd1]; exact ⟨2 ^ t', by simp⟩
+  rcases hdvd_p2 (k + 1) g hg_dvd with hgeq | ⟨_, hprev⟩ | ⟨hk0, _⟩
+  · rw [← hgeq]; exact Nat.gcd_dvd_right _ _
+  · rcases hprev with ⟨c, hc⟩
+    simp only [Nat.add_sub_cancel] at hc
+    have hcontra : a ^ (2 ^ k) % q = 1 := by
+      rw [hc]; exact pow_mod_eq_one_of_dvd hg_pow hq.1
+    exact absurd hcontra hhalf
+  · omega
+
+/-- General Pocklington primality criterion for Proth primes `p = r * 2^(k+1) + 1` with `2^(k+1) + 1 > √p`.
+Because `p, r, k, a` are symbolic variables, Lean NEVER unfolds large powers during elaboration! -/
+theorem proth_pocklington_prime (p r k a e1 e2 : Nat)
+    (hp_gt : 1 < p)
+    (hp_eq : p = r * 2 ^ (k + 1) + 1)
+    (hsqrt : p < (2 ^ (k + 1) + 1) * (2 ^ (k + 1) + 1))
+    (he1 : e1 = r * 2 ^ (k + 1))
+    (he2 : e2 = r * 2 ^ k)
+    (hfull_bd : e1 < 2 ^ 30)
+    (hhalf_bd : e2 < 2 ^ 30)
+    (hfull_f : powModFuel 30 a e1 p = 1)
+    (hhalf_f : powModFuel 30 a e2 p = p - 1) :
+    IsPrimeNat p := by
+  have hfull : a ^ (r * 2 ^ (k + 1)) % p = 1 := by
+    rw [← he1, ← powModFuel_eq 30 a e1 p hfull_bd]; exact hfull_f
+  have hhalf : a ^ (r * 2 ^ k) % p = p - 1 := by
+    rw [← he2, ← powModFuel_eq 30 a e2 p hhalf_bd]; exact hhalf_f
+  refine ⟨hp_gt, ?_⟩
+  intro d hd1 hdp hmod
+  have hdiv_eq : d * (p / d) = p := by have h := Nat.div_add_mod p d; omega
+  let m := if d ≤ p / d then d else p / d
+  have hm_gt : 1 < m := by
+    show 1 < if d ≤ p / d then d else p / d
+    split
+    · exact hd1
+    · by_cases hle1 : p / d ≤ 1
+      · have hprod : d * (p / d) ≤ d := by
+          have := Nat.mul_le_mul_left d hle1; simpa using this
+        omega
+      · omega
+  have hm_dvd : p % m = 0 := by
+    show p % (if d ≤ p / d then d else p / d) = 0
+    split
+    · exact hmod
+    · exact Nat.mod_eq_zero_of_dvd ⟨d, by rw [Nat.mul_comm]; exact hdiv_eq.symm⟩
+  have hm_sq : m * m ≤ p := by
+    show (if d ≤ p / d then d else p / d) * (if d ≤ p / d then d else p / d) ≤ p
+    split
+    · next hle => exact Nat.le_trans (Nat.mul_le_mul_left d hle) (Nat.le_of_eq hdiv_eq)
+    · next hgt =>
+      have hle : p / d ≤ d := by omega
+      exact Nat.le_trans (Nat.mul_le_mul_right (p / d) hle) (Nat.le_of_eq hdiv_eq)
+  rcases exists_prime_factor hm_gt with ⟨q, hq_prime, hm_q⟩
+  have hp_q : p % q = 0 :=
+    Nat.mod_eq_zero_of_dvd (Nat.dvd_trans (Nat.dvd_of_mod_eq_zero hm_q) (Nat.dvd_of_mod_eq_zero hm_dvd))
+  have hq_div_p : q ∣ p := Nat.dvd_of_mod_eq_zero hp_q
+  have hq_le_m : q ≤ m := Nat.le_of_dvd (by omega) (Nat.dvd_of_mod_eq_zero hm_q)
+  have hq_sq : q * q ≤ p := Nat.le_trans (Nat.mul_le_mul hq_le_m hq_le_m) hm_sq
+  let b := a ^ r
+  have hb_full : b ^ (2 ^ (k + 1)) % q = 1 := by
+    change (a ^ r) ^ (2 ^ (k + 1)) % q = 1
+    rw [← Nat.pow_mul]
+    have hred := Nat.mod_mod_of_dvd (a ^ (r * 2 ^ (k + 1))) hq_div_p
+    rw [hfull, Nat.mod_eq_of_lt hq_prime.1] at hred
+    exact hred.symm
+  have hb_half_neg : (b ^ (2 ^ k) + 1) % q = 0 := by
+    change ((a ^ r) ^ (2 ^ k) + 1) % q = 0
+    rw [← Nat.pow_mul]
+    have hsum_p : (a ^ (r * 2 ^ k) + 1) % p = 0 := by
+      rw [Nat.add_mod, hhalf]
+      have : (p - 1 + 1 % p) % p = 0 := by
+        rw [Nat.mod_eq_of_lt hp_gt, show p - 1 + 1 = p by omega, Nat.mod_self]
+      exact this
+    exact Nat.mod_eq_zero_of_dvd (Nat.dvd_trans hq_div_p (Nat.dvd_of_mod_eq_zero hsum_p))
+  have hb_half_ne : b ^ (2 ^ k) % q ≠ 1 := by
+    intro heq
+    have h2 : 2 % q = 0 := by
+      rw [Nat.add_mod, heq, Nat.mod_eq_of_lt hq_prime.1] at hb_half_neg
+      exact hb_half_neg
+    have hq2 : q = 2 := by
+      have hle2 := Nat.le_of_dvd (by decide) (Nat.dvd_of_mod_eq_zero h2)
+      have := hq_prime.1; omega
+    subst hq2
+    have hp_odd : p % 2 = 1 := by
+      rw [hp_eq, Nat.pow_succ, ← Nat.mul_assoc, Nat.add_mod, Nat.mul_mod_left]
+    omega
+  have hb_ne : b % q ≠ 0 := by
+    intro hz
+    have hpos : 0 < 2 ^ (k + 1) := Nat.pow_pos (by decide)
+    have h0 : b ^ (2 ^ (k + 1)) % q = 0 := by
+      cases he : 2 ^ (k + 1) with
+      | zero => omega
+      | succ e' => rw [Nat.pow_succ, Nat.mul_mod, hz, Nat.mul_zero, Nat.zero_mod]
+    omega
+  have hdvd_qm1 : (2 ^ (k + 1)) ∣ (q - 1) := pow_two_order_forces_dvd hq_prime hb_ne k hb_full hb_half_ne
+  have hq_ge : 2 ^ (k + 1) + 1 ≤ q := by
+    have hqm1_pos : 0 < q - 1 := by have := hq_prime.1; omega
+    have hle := Nat.le_of_dvd hqm1_pos hdvd_qm1
+    omega
+  have hbig : (2 ^ (k + 1) + 1) * (2 ^ (k + 1) + 1) ≤ q * q := Nat.mul_le_mul hq_ge hq_ge
+  exact Nat.not_lt_of_ge (Nat.le_trans hbig hq_sq) hsqrt
+
+/-- Pocklington-verified primality theorem for `p = 998,244,353 = 119 * 2^23 + 1` (pure Lean 4 `Init`!). -/
+theorem pnt_998244353_prime : IsPrimeNat 998244353 := by
+  have h23 : (2 : Nat) ^ (22 + 1) = 8388608 := by decide
+  have h22 : (2 : Nat) ^ 22 = 4194304 := by decide
+  exact proth_pocklington_prime 998244353 119 22 3 998244352 499122176
+    (by decide)
+    (by rw [h23])
+    (by rw [h23]; decide)
+    (by rw [h23])
+    (by rw [h22])
+    (by decide)
+    (by decide)
+    pnt_pock_full
+    pnt_pock_half
+
+/-- Concrete non-vacuous `PrimeFieldCtx` for the PNT-3NK NTT prime `p = 998,244,353`. -/
+def pntPrimeCtx : PrimeFieldCtx 998244353 :=
+  primeFieldCtxOfPrime pnt_998244353_prime
+
+-- 9.2 Exact Involution / Bijection for Multi-Message Deg-`(L,1)` HSZI USS
+
+private theorem polyAddFp_assoc_same9 (p : Nat) : ∀ (n : Nat) (a b c : List Nat),
+    a.length = n → b.length = n → c.length = n →
+    polyAddFp p (polyAddFp p a b) c = polyAddFp p a (polyAddFp p b c)
+  | 0, [], [], [], _, _, _ => rfl
+  | _ + 1, _ :: as, _ :: bs, _ :: cs, ha, hb, hc => by
+    simp only [polyAddFp, fpAdd_assoc]
+    congr 1
+    exact polyAddFp_assoc_same9 p _ as bs cs (by simpa using ha) (by simpa using hb) (by simpa using hc)
+
+private theorem polyAddFp_rep_zero9 (p : Nat) (g : List Nat) :
+    polyAddFp p g (List.replicate g.length 0) = g.map (· % p) := by
+  induction g with
+  | nil => rfl
+  | cons _ _ ih => simp [List.replicate, polyAddFp, fpAdd_zero, ih]
+
+private theorem polyAddFp_scale_cancel9 (p d1 d2 : Nat) (hc : fpAdd p d1 d2 = 0) :
+    ∀ (n : Nat) (g : List Nat), g.length ≤ n →
+    polyAddFp p (polyPadZero (polyScaleFp p d1 g) n) (polyPadZero (polyScaleFp p d2 g) n) =
+    List.replicate n 0
+  | 0, [], _ => rfl
+  | k + 1, [], _ => by
+    simp only [polyScaleFp, polyPadZero, List.nil_append, List.length_nil, Nat.sub_zero,
+      List.replicate, polyAddFp, fpAdd_zero, Nat.zero_mod]
+    have hrep : ∀ m, polyAddFp p (List.replicate m 0) (List.replicate m 0) = List.replicate m 0 := by
+      intro m; induction m with | zero => rfl | succ _ ihm => simp [List.replicate, polyAddFp, fpAdd, ihm]
+    congr 1; exact hrep k
+  | k + 1, c :: cs, hg => by
+    simp only [polyScaleFp, polyPadZero, List.cons_append, List.length_cons, polyScaleFp_length, polyAddFp]
+    have h1 : fpAdd p (fpMul p d1 c) (fpMul p d2 c) = 0 := by
+      rw [← fpAdd_mul, hc, fpZero_mul]
+    rw [h1]
+    have hsub : k + 1 - (cs.length + 1) = k - cs.length := by omega
+    simp only [hsub, List.replicate]
+    congr 1
+    have ih := polyAddFp_scale_cancel9 p d1 d2 hc k cs (by simp at hg; omega)
+    simpa [polyPadZero, polyScaleFp_length] using ih
+
+private theorem polySubFp_eq_polyAddFp_neg (p : Nat) (a b : List Nat) (h : a.length = b.length) :
+    polySubFp p a b = polyAddFp p a (b.map (fpNeg p)) := by
+  induction a generalizing b with
+  | nil => cases b with | nil => rfl | cons _ _ => simp at h
+  | cons x xs ih =>
+    cases b with
+    | nil => simp at h
+    | cons y ys =>
+      simp only [polySubFp, List.map_cons, polyAddFp, fpSub_eq_add_neg]
+      congr 1
+      exact ih ys (by simpa using h)
+
+private theorem polyScaleFp_neg_map {p : Nat} (hM : 0 < p) (s : Nat) (g : List Nat) :
+    (polyScaleFp p s g).map (fpNeg p) = polyScaleFp p (fpNeg p s) g := by
+  induction g with
+  | nil => rfl
+  | cons a gs ih =>
+    simp only [polyScaleFp, List.map_cons, fpMul_neg_left hM, ih]
+
+private theorem polyPadZero_map_neg (p : Nat) (g : List Nat) (n : Nat) :
+    (polyPadZero g n).map (fpNeg p) = polyPadZero (g.map (fpNeg p)) n := by
+  unfold polyPadZero
+  rw [List.map_append, List.map_replicate, List.length_map]
+  simp [fpNeg]
+
+private theorem polyPadZero_of_len (g : List Nat) (n : Nat) (h : g.length = n) :
+    polyPadZero g n = g := by
+  simp [polyPadZero, h]
+
+/-- Theorem 9a (Exact Bijection/Involution for Multi-Message Deg-`(L,1)` USS):
+Applying `shiftUssDegL` with `-delta` strictly undoes `shiftUssDegL` with `delta` coefficient-wise,
+proving EQUAL fiber sizes across every candidate Arbiter target `t* ∈ F_p`. -/
+theorem shiftUssDegL_involution {p L : Nat} (hM : 0 < p) (hs : List Nat)
+    (yVR delta : Nat) (F : BivPolyDegL)
+    (hL : hs.length ≤ L) (hA : F.A.length = L + 1) (hB : F.B.length = L + 1) :
+    let F1 := shiftUssDegL p L hs yVR delta F
+    let F2 := shiftUssDegL p L hs yVR (fpNeg p delta) F1
+    F2.A = F.A.map (· % p) ∧ F2.B = F.B.map (· % p) := by
+  let v := vanishPolyFp p hs
+  have hv_le : v.length ≤ L + 1 := by show (vanishPolyFp p hs).length ≤ L + 1; rw [vanishPolyFp_length]; omega
+  let F1 := shiftUssDegL p L hs yVR delta F
+  have hlen1 := shiftUssDegL_preserves_len p L hs yVR delta F hL hA hB
+  have hneg_add_d : fpAdd p delta (fpNeg p delta) = 0 := fpAdd_neg_self hM delta
+  have hneg_add_yd : fpAdd p (fpNeg p (fpMul p yVR delta)) (fpNeg p (fpMul p yVR (fpNeg p delta))) = 0 := by
+    rw [fpMul_neg_right hM, ← fpNeg_add hM, fpAdd_comm, fpNeg_add_self hM]
+    simp [fpNeg]
+  have hpadA : polyPadZero F.A (L + 1) = F.A := polyPadZero_of_len F.A (L + 1) hA
+  have hpadB : polyPadZero F.B (L + 1) = F.B := polyPadZero_of_len F.B (L + 1) hB
+  have hpadA1 : polyPadZero F1.A (L + 1) = F1.A := polyPadZero_of_len F1.A (L + 1) hlen1.1
+  have hpadB1 : polyPadZero F1.B (L + 1) = F1.B := polyPadZero_of_len F1.B (L + 1) hlen1.2
+  have hlen_p1A : (polyPadZero (polyScaleFp p (fpNeg p (fpMul p yVR delta)) v) (L + 1)).length = L + 1 := by
+    simp [polyPadZero, polyScaleFp_length]; omega
+  have hlen_p2A : (polyPadZero (polyScaleFp p (fpNeg p (fpMul p yVR (fpNeg p delta))) v) (L + 1)).length = L + 1 := by
+    simp [polyPadZero, polyScaleFp_length]; omega
+  have hlen_p1B : (polyPadZero (polyScaleFp p delta v) (L + 1)).length = L + 1 := by
+    simp [polyPadZero, polyScaleFp_length]; omega
+  have hlen_p2B : (polyPadZero (polyScaleFp p (fpNeg p delta) v) (L + 1)).length = L + 1 := by
+    simp [polyPadZero, polyScaleFp_length]; omega
+  constructor
+  · show polySubFp p (polyPadZero F1.A (L + 1)) (polyPadZero (polyScaleFp p (fpMul p yVR (fpNeg p delta)) v) (L + 1)) = F.A.map (· % p)
+    rw [hpadA1]
+    have hsub_len2 : (polyPadZero (polyScaleFp p (fpMul p yVR (fpNeg p delta)) v) (L + 1)).length = L + 1 := by
+      simp [polyPadZero, polyScaleFp_length]; omega
+    rw [polySubFp_eq_polyAddFp_neg p F1.A _ (hlen1.1.trans hsub_len2.symm), polyPadZero_map_neg, polyScaleFp_neg_map hM]
+    show polyAddFp p (polySubFp p (polyPadZero F.A (L + 1)) (polyPadZero (polyScaleFp p (fpMul p yVR delta) v) (L + 1))) _ = F.A.map (· % p)
+    rw [hpadA, polySubFp_eq_polyAddFp_neg p F.A _ (by simp [polyPadZero, polyScaleFp_length]; omega),
+        polyPadZero_map_neg, polyScaleFp_neg_map hM,
+        polyAddFp_assoc_same9 p (L + 1) F.A _ _ hA hlen_p1A hlen_p2A,
+        polyAddFp_scale_cancel9 p _ _ hneg_add_yd (L + 1) v hv_le,
+        ← hA, polyAddFp_rep_zero9]
+  · show polyAddFp p (polyPadZero F1.B (L + 1)) (polyPadZero (polyScaleFp p (fpNeg p delta) v) (L + 1)) = F.B.map (· % p)
+    rw [hpadB1]
+    show polyAddFp p (polyAddFp p (polyPadZero F.B (L + 1)) (polyPadZero (polyScaleFp p delta v) (L + 1))) _ = F.B.map (· % p)
+    rw [hpadB, polyAddFp_assoc_same9 p (L + 1) F.B _ _ hB hlen_p1B hlen_p2B,
+        polyAddFp_scale_cancel9 p _ _ hneg_add_d (L + 1) v hv_le,
+        ← hB, polyAddFp_rep_zero9]
+
+-- 9.3 Complete Forgery Bounds (Including Equal-Slope Case) & Exact `K_R` vs. Arbiter Characterization
+
+/-- Complete single-USS forgery bound handling BOTH distinct-slope (1 hit) AND equal-slope (0 hits). -/
+theorem read_cannot_forge_single_uss_any {p s0 s1 t0 t1 : Nat} (ctx : PrimeFieldCtx p)
+    (hne : s0 % p ≠ t0 % p ∨ s1 % p ≠ t1 % p) :
+    countHits p (fun yV => decide (fpAdd p s0 (fpMul p s1 yV) = fpAdd p t0 (fpMul p t1 yV))) ≤ 1 := by
+  have hp_pos := fp_pos ctx
+  by_cases hslope : fpSub p s1 t1 = 0
+  · have hsame : s1 % p = t1 % p := (fpSub_eq_zero_iff hp_pos).mp hslope
+    have hs0_ne : s0 % p ≠ t0 % p := hne.resolve_right (not_not_intro hsame)
+    have hzero : countHits p (fun yV => decide (fpAdd p s0 (fpMul p s1 yV) = fpAdd p t0 (fpMul p t1 yV))) = 0 := by
+      refine countHits_zero fun yV _ => ?_
+      simp only [decide_eq_false_iff_not]
+      intro heq
+      rw [← fpMul_mod_left p s1 yV, hsame, fpMul_mod_left p t1 yV] at heq
+      have hsub := congrArg (fun x => fpSub p x (fpMul p t1 yV)) heq
+      rw [fpSub_fpAdd hp_pos, fpSub_fpAdd hp_pos] at hsub
+      exact hs0_ne hsub
+    omega
+  · rw [read_cannot_forge_single_uss ctx hslope]; exact Nat.le_refl 1
+
+/-- Complete `k`-fold independent USS forgery bound (`≤ 1 / p^k`) for ANY invalid signature tuples. -/
+theorem read_cannot_forge_k_fold_uss_any {p : Nat} (ctx : PrimeFieldCtx p)
+    (eqs : List ((Nat × Nat) × (Nat × Nat)))
+    (hinvalid : ∀ e ∈ eqs, e.1.1 % p ≠ e.2.1 % p ∨ e.1.2 % p ≠ e.2.2 % p) :
+    countHitsProd p (eqs.map (fun e yV =>
+      decide (fpAdd p e.1.1 (fpMul p e.1.2 yV) = fpAdd p e.2.1 (fpMul p e.2.2 yV)))) ≤ 1 := by
+  induction eqs with
+  | nil => simp [countHitsProd]
+  | cons e es ih =>
+    simp only [List.map_cons, countHitsProd]
+    have h1 := read_cannot_forge_single_uss_any ctx (s0 := e.1.1) (s1 := e.1.2)
+      (t0 := e.2.1) (t1 := e.2.2) (hinvalid e (by simp))
+    have h2 := ih (fun x hx => hinvalid x (by simp [hx]))
+    exact Nat.le_trans (Nat.mul_le_mul h1 h2) (by decide)
+
+/-- Theorem 9b (Exact `K_R`-Self-Passing Forgery vs. Independent Arbiter):
+Any signature `(s0, s1)` crafted using `K_R`'s own slice `yVR` passes an independent Arbiter `yVA ≠ yVR`
+IF AND ONLY IF the forger guessed the exact secret slope `s1 ≡ t1 (mod p)`. -/
+theorem kr_self_passing_forgery_iff_exact_slope {p s0 s1 t0 t1 yVR yVA : Nat}
+    (ctx : PrimeFieldCtx p) (hy : yVA % p ≠ yVR % p)
+    (hself : fpAdd p s0 (fpMul p s1 yVR) = fpAdd p t0 (fpMul p t1 yVR)) :
+    fpAdd p s0 (fpMul p s1 yVA) = fpAdd p t0 (fpMul p t1 yVA) ↔ s1 % p = t1 % p := by
+  have hp_pos := fp_pos ctx
+  have hlR : fpAdd p (fpMul p (fpSub p s1 t1) yVR) (fpSub p s0 t0) = 0 := by
+    have hdiff : fpSub p (fpAdd p s0 (fpMul p s1 yVR)) (fpAdd p t0 (fpMul p t1 yVR)) =
+        fpAdd p (fpMul p (fpSub p s1 t1) yVR) (fpSub p s0 t0) := by
+      rw [fpSub_add_pair hp_pos, fpSub_mul hp_pos, fpAdd_comm]
+    rw [← hdiff, hself, fpSub_self _ _ hp_pos]
+  constructor
+  · intro hA
+    have hlA : fpAdd p (fpMul p (fpSub p s1 t1) yVA) (fpSub p s0 t0) = 0 := by
+      have hdiff : fpSub p (fpAdd p s0 (fpMul p s1 yVA)) (fpAdd p t0 (fpMul p t1 yVA)) =
+          fpAdd p (fpMul p (fpSub p s1 t1) yVA) (fpSub p s0 t0) := by
+        rw [fpSub_add_pair hp_pos, fpSub_mul hp_pos, fpAdd_comm]
+      rw [← hdiff, hA, fpSub_self _ _ hp_pos]
+    have hsub : fpSub p (fpAdd p (fpMul p (fpSub p s1 t1) yVA) (fpSub p s0 t0))
+        (fpAdd p (fpMul p (fpSub p s1 t1) yVR) (fpSub p s0 t0)) = 0 := by
+      rw [hlA, hlR, fpSub_self _ _ hp_pos]
+    rw [fpAdd_comm p _ (fpSub p s0 t0), fpAdd_comm p (fpMul p _ yVR) (fpSub p s0 t0),
+        fpSub_add_left hp_pos, ← fpMul_sub hp_pos] at hsub
+    have hdy_ne : fpSub p yVA yVR % p ≠ 0 := by
+      rw [fpSub_mod_self hp_pos]
+      intro hz; exact hy ((fpSub_eq_zero_iff hp_pos).mp hz)
+    have h0 := ((fpMul_eq_zero_iff ctx (fpSub p s1 t1) (fpSub p yVA yVR)).mp hsub).resolve_right hdy_ne
+    rw [fpSub_mod_self hp_pos] at h0
+    exact (fpSub_eq_zero_iff hp_pos).mp h0
+  · intro hsame
+    have hds : fpSub p s1 t1 = 0 := (fpSub_eq_zero_iff hp_pos).mpr hsame
+    rw [hds, fpZero_mul, fpZero_add, fpSub_mod_self hp_pos] at hlR
+    have hs0 : s0 % p = t0 % p := (fpSub_eq_zero_iff hp_pos).mp hlR
+    rw [← fpAdd_mod_left p s0, hs0, fpAdd_mod_left p t0,
+        ← fpMul_mod_left p s1 yVA, hsame, fpMul_mod_left p t1 yVA]
+
+-- 9.4 End-to-End Exact Integer Leftover Hash Lemma (Collision Sum → Centered L₁ Distance)
+
+private theorem sumNat_to_int (xs : List Nat) :
+    sumSqInt (xs.map Int.ofNat) = Int.ofNat (sumSqNat xs) := by
+  induction xs with
+  | nil => rfl
+  | cons x xs ih =>
+    simp only [List.map_cons, sumSqInt, sumSqNat, ih]
+    rfl
+
+private theorem sumSqInt_centered (m c : Int) (xs : List Nat) :
+    sumSqInt (xs.map (fun f => m * Int.ofNat f - c)) =
+    m * m * Int.ofNat (sumSqNat xs) - 2 * m * c * Int.ofNat (sumNat xs) + Int.ofNat xs.length * (c * c) := by
+  induction xs with
+  | nil => simp [sumSqInt, sumSqNat, sumNat]
+  | cons x xs ih =>
+    simp only [List.map_cons, sumSqInt, sumSqNat, sumNat, List.length_cons, ih]
+    have hsq : (m * Int.ofNat x - c) * (m * Int.ofNat x - c) =
+        m * m * (Int.ofNat x * Int.ofNat x) - 2 * m * c * Int.ofNat x + c * c := by
+      rw [Int.sub_mul, Int.mul_sub, Int.mul_sub]
+      have h1 : m * Int.ofNat x * (m * Int.ofNat x) = m * m * (Int.ofNat x * Int.ofNat x) := by
+        rw [Int.mul_assoc, Int.mul_left_comm (Int.ofNat x) m (Int.ofNat x), ← Int.mul_assoc]
+      have h2 : m * Int.ofNat x * c = m * c * Int.ofNat x := by
+        rw [Int.mul_assoc, Int.mul_comm (Int.ofNat x) c, ← Int.mul_assoc]
+      have h3 : c * (m * Int.ofNat x) = m * c * Int.ofNat x := by
+        rw [← Int.mul_assoc, Int.mul_comm c m]
+      have h4 : 2 * m * c * Int.ofNat x = m * c * Int.ofNat x + m * c * Int.ofNat x := by
+        rw [show (2 : Int) * m = m + m by omega, Int.add_mul, Int.add_mul]
+      omega
+    rw [hsq]
+    have hnat_sq : Int.ofNat (x * x + sumSqNat xs) = Int.ofNat x * Int.ofNat x + Int.ofNat (sumSqNat xs) := rfl
+    have hnat_s : Int.ofNat (x + sumNat xs) = Int.ofNat x + Int.ofNat (sumNat xs) := rfl
+    have hlen : Int.ofNat (xs.length + 1) * (c * c) = Int.ofNat xs.length * (c * c) + c * c := by
+      show (Int.ofNat xs.length + 1) * (c * c) = Int.ofNat xs.length * (c * c) + c * c
+      rw [Int.add_mul, Int.one_mul]
+    rw [hnat_sq, hnat_s, hlen, Int.mul_add (m * m), Int.mul_add (2 * m * c)]
+    omega
+
+/-- Exact integer centered L₂ variance identity for discrete output frequencies. -/
+theorem centered_l2_identity (freqs : List Nat) :
+    let n : Int := Int.ofNat freqs.length
+    let T : Int := Int.ofNat (sumNat freqs)
+    sumSqInt (freqs.map (fun f => n * Int.ofNat f - T)) =
+    n * (n * Int.ofNat (sumSqNat freqs) - T * T) := by
+  let n : Int := Int.ofNat freqs.length
+  let T : Int := Int.ofNat (sumNat freqs)
+  show sumSqInt (freqs.map (fun f => n * Int.ofNat f - T)) = n * (n * Int.ofNat (sumSqNat freqs) - T * T)
+  rw [sumSqInt_centered n T freqs]
+  have h1 : 2 * n * T * T = n * (T * T) + n * (T * T) := by
+    rw [show (2 : Int) * n = n + n by omega, Int.add_mul, Int.add_mul, Int.mul_assoc]
+  rw [Int.mul_sub, Int.mul_assoc n n, h1]
+  have hnt : Int.ofNat freqs.length * (T * T) = n * (T * T) := rfl
+  rw [hnt]
+  omega
+
+/-- Theorem 9c (End-to-End Exact Integer Leftover Hash Lemma):
+Connects the 2-universal collision excess `n * ∑ f_i² - T² ≤ collExcess` directly to the squared
+scaled L₁ distance from uniform: `(∑ |n f_i - T|)² ≤ n² · collExcess`. Dividing by `(2 n T)²` yields
+`Δ_TV ≤ ½ √(|Z| · 2^{-k})`. -/
+theorem leftover_hash_lemma_exact (freqs : List Nat) (collExcess : Int)
+    (hcoll : Int.ofNat freqs.length * Int.ofNat (sumSqNat freqs) ≤
+      Int.ofNat (sumNat freqs) * Int.ofNat (sumNat freqs) + collExcess) :
+    let n : Int := Int.ofNat freqs.length
+    let T : Int := Int.ofNat (sumNat freqs)
+    let diffs := freqs.map (fun f => n * Int.ofNat f - T)
+    sumAbsInt diffs * sumAbsInt diffs ≤ n * n * collExcess := by
+  let n : Int := Int.ofNat freqs.length
+  let T : Int := Int.ofNat (sumNat freqs)
+  let diffs := freqs.map (fun f => n * Int.ofNat f - T)
+  have hlen : Int.ofNat diffs.length = n := by simp [diffs, n]
+  have hl2 : sumSqInt diffs ≤ n * collExcess := by
+    rw [centered_l2_identity freqs]
+    have hsub : n * Int.ofNat (sumSqNat freqs) - T * T ≤ collExcess := by
+      show Int.ofNat freqs.length * Int.ofNat (sumSqNat freqs) - Int.ofNat (sumNat freqs) * Int.ofNat (sumNat freqs) ≤ collExcess
+      omega
+    exact Int.mul_le_mul_of_nonneg_left hsub (Int.natCast_nonneg _)
+  have hcs := company_key_alone_lhl_bound diffs (n * collExcess) hl2
+  rwa [hlen, ← Int.mul_assoc] at hcs
+
+-- 9.5 Shared-Target & Range-Bounded Rank-Nullity Fiber Bijection
+
+def zip3Specs : List Nat → List Nat → List Nat → List (Nat × Nat × Nat)
+  | t :: ts, a :: as, f :: fs => (t, a, f) :: zip3Specs ts as fs
+  | _, _, _ => []
+
+theorem zip3Specs_length (ts as fs : List Nat) (h1 : ts.length = as.length) (h2 : ts.length = fs.length) :
+    (zip3Specs ts as fs).length = ts.length := by
+  induction ts generalizing as fs with
+  | nil => rfl
+  | cons _ _ ih =>
+    cases as with
+    | nil => simp at h1
+    | cons _ _ =>
+      cases fs with
+      | nil => simp at h2
+      | cons _ _ => simp [zip3Specs, ih _ _ (by simpa using h1) (by simpa using h2)]
+
+theorem reconstructPivots_lt {p : Nat} (hM : 0 < p) (specs : List (Nat × Nat × Nat)) :
+    ∀ x ∈ reconstructPivots p specs, x < p := by
+  induction specs with
+  | nil => intro x hx; cases hx
+  | cons hd tl ih =>
+    rcases hd with ⟨proj, alpha, freeVal⟩
+    intro x hx
+    simp only [reconstructPivots, List.mem_cons] at hx
+    rcases hx with rfl | hmem
+    · exact fpSub_lt hM _ _
+    · exact ih x hmem
+
+/-- Theorem 9d (Shared-Target Range-Bounded Rank-Nullity Fiber):
+Two distinct free tails `free1 ≠ free2` in `F_p` produce two distinct bona fide `K_C` vectors
+(all coordinates strictly `< p`) matching the EXACT SAME target projection vector `targets mod p`. -/
+theorem rank_nullity_fiber_shared_target {p : Nat} (hM : 0 < p)
+    (targets alphas free1 free2 : List Nat)
+    (ha : targets.length = alphas.length) (hf1 : targets.length = free1.length)
+    (hf2 : targets.length = free2.length) (hne : free1 ≠ free2)
+    (hbound1 : ∀ x ∈ free1, x < p) (hbound2 : ∀ x ∈ free2, x < p) :
+    let s1 := zip3Specs targets alphas free1
+    let s2 := zip3Specs targets alphas free2
+    let kc1 := reconstructPivots p s1 ++ free1
+    let kc2 := reconstructPivots p s2 ++ free2
+    kc1 ≠ kc2 ∧
+    (∀ x ∈ kc1, x < p) ∧ (∀ x ∈ kc2, x < p) ∧
+    List.zipWith (fun piv s => evalCoupledRow p piv s.2.1 s.2.2) (reconstructPivots p s1) s1 =
+      targets.map (· % p) ∧
+    List.zipWith (fun piv s => evalCoupledRow p piv s.2.1 s.2.2) (reconstructPivots p s2) s2 =
+      targets.map (· % p) := by
+  let s1 := zip3Specs targets alphas free1
+  let s2 := zip3Specs targets alphas free2
+  have hl1 : s1.length = targets.length := zip3Specs_length targets alphas free1 ha hf1
+  have hl2 : s2.length = targets.length := zip3Specs_length targets alphas free2 ha hf2
+  have hfib := rank_nullity_fiber_bijection hM s1 s2 free1 free2 (by omega) hne
+  have hmap : ∀ (ts as fs : List Nat), ts.length = as.length → ts.length = fs.length →
+      (zip3Specs ts as fs).map (fun s => s.1 % p) = ts.map (· % p) := by
+    intro ts
+    induction ts with
+    | nil => intro _ _ _ _; rfl
+    | cons t ts ih =>
+      intro as fs h1 h2
+      cases as with
+      | nil => simp at h1
+      | cons a as' =>
+        cases fs with
+        | nil => simp at h2
+        | cons f fs' =>
+          simp only [zip3Specs, List.map_cons]
+          congr 1
+          exact ih as' fs' (by simpa using h1) (by simpa using h2)
+  refine ⟨hfib.1, ?_, ?_, ?_, ?_⟩
+  · intro x hx
+    rcases List.mem_append.mp hx with h1 | h2
+    · exact reconstructPivots_lt hM s1 x h1
+    · exact hbound1 x h2
+  · intro x hx
+    rcases List.mem_append.mp hx with h1 | h2
+    · exact reconstructPivots_lt hM s2 x h1
+    · exact hbound2 x h2
+  · rw [hfib.2.1, hmap targets alphas free1 ha hf1]
+  · rw [hfib.2.2, hmap targets alphas free2 ha hf2]
+
+-- 9.6 Verified Scalar `O(D^2)` Lagrange Evaluator & Canonical `q < D` Involution
+
+/-- Direct scalar Lagrange evaluator at `x = 0` (matching the JS/Python `O(D^2)` algorithm). -/
+def lagrangeEvalZeroDirectAux (p : Nat) (ctx : PrimeFieldCtx p) : List Nat → List (Nat × Nat) → Nat
+  | _, [] => 0
+  | pref, (xi, yi) :: rest =>
+    let others := pref ++ rest.map Prod.fst
+    let num := others.foldl (fun acc xj => fpMul p acc (fpNeg p xj)) (1 % p)
+    let den := others.foldl (fun acc xj => fpMul p acc (fpSub p xi xj)) (1 % p)
+    fpAdd p (fpMul p yi (fpMul p num (ctx.inv den))) (lagrangeEvalZeroDirectAux p ctx (xi :: pref) rest)
+
+def lagrangeEvalZeroDirect (p : Nat) (ctx : PrimeFieldCtx p) (pts : List (Nat × Nat)) : Nat :=
+  lagrangeEvalZeroDirectAux p ctx [] pts
+
+/-- Structural multiplication counter for `lagrangeEvalZeroDirect`. -/
+def lagrangeDirectMulsAux : List Nat → List (Nat × Nat) → Nat
+  | _, [] => 0
+  | pref, (xi, _) :: rest =>
+    let othersLen := (pref ++ rest.map Prod.fst).length
+    2 * othersLen + 2 + lagrangeDirectMulsAux (xi :: pref) rest
+
+def lagrangeDirectMuls (pts : List (Nat × Nat)) : Nat :=
+  lagrangeDirectMulsAux [] pts
+
+private theorem foldl_mul_acc {p : Nat} (hM : 0 < p) (f : Nat → Nat) (xs : List Nat) (acc : Nat) :
+    xs.foldl (fun a x => fpMul p a (f x)) acc % p =
+    fpMul p acc (xs.foldl (fun a x => fpMul p a (f x)) (1 % p)) := by
+  induction xs generalizing acc with
+  | nil =>
+    simp only [List.foldl_nil]
+    rw [fpMul_mod_right, fpMul_one]
+  | cons x xs ih =>
+    have hlt_fold : ∀ (zs : List Nat) (b : Nat), b < p →
+        zs.foldl (fun u v => fpMul p u (f v)) b < p := by
+      intro zs; induction zs with
+      | nil => intro b hb; exact hb
+      | cons z zs ihz => intro b _; exact ihz _ (fpMul_lt hM _ _)
+    simp only [List.foldl_cons]
+    rw [ih (fpMul p acc (f x)),
+        ← Nat.mod_eq_of_lt (hlt_fold xs (fpMul p (1 % p) (f x)) (fpMul_lt hM _ _)),
+        ih (fpMul p (1 % p) (f x)),
+        fpMul_mod_left p 1 (f x), fpOne_mul,
+        ← fpMul_assoc, fpMul_mod_right]
+
+theorem vanishPolyFp_eval_eq_prod {p : Nat} (hM : 0 < p) (xs : List Nat) (a : Nat) :
+    evalPolyFp p (vanishPolyFp p xs) a =
+    xs.foldl (fun acc xj => fpMul p acc (fpSub p a xj)) (1 % p) := by
+  induction xs with
+  | nil => simp [vanishPolyFp, evalPolyFp, fpMul_zero, fpAdd_zero]
+  | cons r rs ih =>
+    have hlt_fold : ∀ (zs : List Nat) (b : Nat), b < p →
+        zs.foldl (fun u v => fpMul p u (fpSub p a v)) b < p := by
+      intro zs; induction zs with
+      | nil => intro b hb; exact hb
+      | cons z zs ihz => intro b _; exact ihz _ (fpMul_lt hM _ _)
+    simp only [vanishPolyFp, evalPolyFp_mul_linear hM, List.foldl_cons, ih]
+    rw [← Nat.mod_eq_of_lt (hlt_fold rs (fpMul p (1 % p) (fpSub p a r)) (fpMul_lt hM _ _)),
+        foldl_mul_acc hM (fun x => fpSub p a x) rs (fpMul p (1 % p) (fpSub p a r)),
+        fpMul_mod_left p 1 (fpSub p a r), fpOne_mul, fpMul_mod_left]
+
+theorem vanishPolyFp_eval_zero_eq_prod {p : Nat} (hM : 0 < p) (xs : List Nat) :
+    evalPolyFp p (vanishPolyFp p xs) 0 =
+    xs.foldl (fun acc xj => fpMul p acc (fpNeg p xj)) (1 % p) := by
+  rw [vanishPolyFp_eval_eq_prod hM]
+  have hfn : (fun a x => fpMul p a (fpSub p 0 x)) = (fun a x => fpMul p a (fpNeg p x)) := by
+    funext a x
+    have : fpSub p 0 x = fpNeg p x := by rw [fpSub_eq_add_neg, fpZero_add]; unfold fpNeg; exact Nat.mod_mod _ _
+    rw [this]
+  rw [hfn]
+
+/-- Exact equivalence: the fast scalar `O(D^2)` algorithm computes the exact same value as `lagrangeInterpPtsFp`. -/
+theorem lagrangeEvalZeroDirect_eq_interp {p : Nat} (ctx : PrimeFieldCtx p) :
+    ∀ (pts : List (Nat × Nat)) (pref : List Nat),
+      lagrangeEvalZeroDirectAux p ctx pref pts =
+      evalPolyFp p (lagrangeSumPtsAux p ctx pref pts) 0
+  | [], _ => rfl
+  | (xi, yi) :: rest, pref => by
+    have hp_pos := fp_pos ctx
+    simp only [lagrangeEvalZeroDirectAux, lagrangeSumPtsAux]
+    rw [evalPolyFp_add hp_pos, evalPolyFp_scale,
+        show evalPolyFp p (lagrangeBasisPolyFp p ctx xi (pref ++ rest.map Prod.fst)) 0 =
+            fpMul p (ctx.inv (evalPolyFp p (vanishPolyFp p (pref ++ rest.map Prod.fst)) xi))
+                    (evalPolyFp p (vanishPolyFp p (pref ++ rest.map Prod.fst)) 0)
+        from by unfold lagrangeBasisPolyFp; rw [evalPolyFp_scale],
+        vanishPolyFp_eval_zero_eq_prod hp_pos, vanishPolyFp_eval_eq_prod hp_pos,
+        fpMul_comm p (ctx.inv _),
+        lagrangeEvalZeroDirect_eq_interp ctx rest (xi :: pref)]
+
+/-- Theorem 9e (Verified Scalar `O(D^2)` Recovery): Direct scalar `lagrangeEvalZeroDirect`
+recovers `f(0)` identically from `D` distinct clues without constructing polynomial lists. -/
+theorem lagrangeEvalZeroDirect_recovers_secret {p D : Nat} (ctx : PrimeFieldCtx p)
+    (xs : List Nat) (f : List Nat)
+    (hdist : PairwiseDistinctMod p xs) (hq : xs.length = D) (hf : f.length ≤ D) :
+    lagrangeEvalZeroDirect p ctx (xs.map (fun x => (x, evalPolyFp p f x))) = evalPolyFp p f 0 := by
+  unfold lagrangeEvalZeroDirect
+  rw [lagrangeEvalZeroDirect_eq_interp]
+  exact quota_at_D_lagrange_recovers_secret ctx xs f hdist hq hf
+
+private theorem lagrangeDirectMulsAux_eq (pts : List (Nat × Nat)) (pref : List Nat) :
+    lagrangeDirectMulsAux pref pts = pts.length * (2 * (pref.length + pts.length)) := by
+  induction pts generalizing pref with
+  | nil => simp [lagrangeDirectMulsAux]
+  | cons p0 rest ih =>
+    rcases p0 with ⟨xi, _⟩
+    simp only [lagrangeDirectMulsAux, List.length_append, List.length_map, List.length_cons]
+    rw [ih (xi :: pref)]
+    simp only [List.length_cons]
+    have hsum : pref.length + 1 + rest.length = pref.length + (rest.length + 1) := by omega
+    rw [hsum, Nat.add_mul rest.length 1, Nat.one_mul]
+    omega
+
+/-- Theorem 9f: Actual recursive multiplication count of `lagrangeEvalZeroDirect` is exactly `2 * D^2`. -/
+theorem lagrangeDirectMuls_le_quadratic (pts : List (Nat × Nat)) :
+    lagrangeDirectMuls pts ≤ 2 * pts.length * pts.length := by
+  unfold lagrangeDirectMuls
+  rw [lagrangeDirectMulsAux_eq]
+  simp only [List.length_nil, Nat.zero_add]
+  have : pts.length * (2 * pts.length) = 2 * pts.length * pts.length := by
+    rw [← Nat.mul_assoc, Nat.mul_comm pts.length 2]
+  omega
+
+/-- Canonical literal involution for `q < D` when coefficients are already reduced mod `p`. -/
+theorem quota_below_D_secret_bijection_canonical {p D : Nat} (ctx : PrimeFieldCtx p)
+    (xs : List Nat) (s0 s1 : Nat) (f : List Nat)
+    (hf : f.length = D) (hq : xs.length < D) (hcanon : ∀ c ∈ f, c < p) :
+    shiftSecretPoly p ctx D xs s1 s0 (shiftSecretPoly p ctx D xs s0 s1 f) = f := by
+  rw [quota_below_D_secret_bijection ctx xs s0 s1 f hf hq]
+  have hmap_id : ∀ (g : List Nat), (∀ c ∈ g, c < p) → g.map (· % p) = g := by
+    intro g hg
+    induction g with
+    | nil => rfl
+    | cons c cs ih =>
+      simp only [List.map_cons]
+      rw [Nat.mod_eq_of_lt (hg c (by simp)), ih (fun x hx => hg x (by simp [hx]))]
+  exact hmap_id f hcanon
+
+-- 9.7 Combined Lossless Bijection Round-Trip + Perfect Shannon Secrecy
+
+/-- Theorem 9g: For any exact bijection `(pi, piInv)` into `{0..p-1}`, modular masking
+simultaneously achieves exact lossless decryption AND exact Shannon perfect secrecy. -/
+theorem poly_transitional_roundtrip_and_secrecy {p m m0 m1 z c : Nat}
+    (pi piInv : Nat → Nat) (hM : 0 < p) (hc : c < p)
+    (hinv : ∀ x, piInv (pi x) = x) (hbd : ∀ x, pi x < p) :
+    piInv (fpSub p (fpAdd p (pi m) z) z) = m ∧
+    countHits p (fun pad => decide (fpAdd p (pi m0) pad = c)) =
+    countHits p (fun pad => decide (fpAdd p (pi m1) pad = c)) :=
+  ⟨by rw [asymmetric_write_read_correct hM (hbd m), hinv m],
+   poly_transitional_bijection_secrecy pi hM hc⟩
 
 end PNT_3NK
