@@ -9,6 +9,8 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-2dd4bf?style=flat-square" alt="MIT License" /></a>
   <a href="Cargo.toml"><img src="https://img.shields.io/badge/External_Crates-0-6f42c1?style=flat-square" alt="Zero External Crates" /></a>
   <a href="https://qpwimblik.github.io/stackC/"><img src="https://img.shields.io/badge/Showcase-GitHub_Pages-0d6efd?style=flat-square" alt="Live Showcase Site" /></a>
+  <a href="https://qpwimblik.github.io/stackC/PNT_3NK_Asymmetric_Quota_Demo.html"><img src="https://img.shields.io/badge/PNT--3NK-Live_Demo-059669?style=flat-square" alt="PNT-3NK Live Demo" /></a>
+  <a href="proofs/PNT_3NK_Asymmetric_Quota_Proof.lean"><img src="https://img.shields.io/badge/Lean_4.37.1-184_Theorems_%C2%B7_0_sorry-0ea5e9?style=flat-square" alt="Lean 4.37.1 184 Theorems 0 sorry" /></a>
   <a href="https://github.com/qpwimblik/stackC/releases/latest"><img src="https://img.shields.io/github/v/release/qpwimblik/stackC?style=flat-square" alt="Latest Release" /></a>
   <a href="https://github.com/qpwimblik/stackC/discussions"><img src="https://img.shields.io/badge/Community-Discussions-238636?style=flat-square" alt="GitHub Discussions" /></a>
   <a href="https://doi.org/10.5281/zenodo.25775806"><img src="https://zenodo.org/badge/DOI/10.5281/zenodo.25775806.svg" alt="HyperUnreal v4.0.1 Zenodo DOI" /></a>
@@ -18,6 +20,39 @@
 **stackC** is a zero-external-dependency Rust workspace (`edition = "2021"`) by `qpwimblik` uniting the **stackC** compiler and IDE, real-time Windows and Android system governors (**HyperWin Governor** & **HyperDroid Governor**), a GPU-accelerated 4K 60 Hz HDR10 / Dolby Vision / AV1 upscaler (**HyperConverter**), **HyperDOS 4+**, the **PTZ** archiver, **HyperSing** / **HyperMIDI** audio synthesis, deep-research engines (**sc_top_runs**), interactive 3D ray-tracing demos, and formal Lean 4 mathematical proofs.
 
 > Zero third-party Rust crate dependencies are used across the workspace — the root `Cargo.toml` leaves `[dependencies]` empty and every crate links strictly to internal path crates. Browse the live **[stackC Showcase Site](https://qpwimblik.github.io/stackC/)**.
+
+---
+
+## Featured Spotlight: PNT-3NK v2.0 — Information-Theoretic 3-Noisy-Key Cryptography & Lean 4.37.1 Proof
+
+<p align="center">
+  <a href="https://qpwimblik.github.io/stackC/PNT_3NK_Asymmetric_Quota_Demo.html">
+    <img src="docs/assets/pnt_3nk_demo.png" alt="PNT-3NK v2.0 interactive 5-tab HTML5 cryptography workbench" width="100%" />
+  </a>
+</p>
+
+**PNT-3NK v2.0** is a hardened three-noisy-key asymmetric encryption and lawful quota-escrow construction (`K_C`, `K_W`, `K_R`) over **`F_p`** (`p = 998,244,353`, `g = 3`) with a zero-dependency interactive HTML5 workbench and a **pure Lean 4.37.1 `Init` proof** (**3,104 lines, 184 public theorems, 185/185 `#print axioms` clean, 0 errors, 0 warnings, 0 `sorry`, 0 custom axioms**):
+
+- **Live 5-Tab HTML5 Workbench:** [Open on GitHub Pages](https://qpwimblik.github.io/stackC/PNT_3NK_Asymmetric_Quota_Demo.html) · [Local file (`PNT_3NK_Asymmetric_Quota_Demo.html`)](PNT_3NK_Asymmetric_Quota_Demo.html)
+- **Machine-Verified Lean 4.37.1 Proof:** [`proofs/PNT_3NK_Asymmetric_Quota_Proof.lean`](proofs/PNT_3NK_Asymmetric_Quota_Proof.lean) (184 public theorems + `pntPrimeCtx` = 185/185 audited: 17 zero-axiom, 45 `propext`-only, 123 standard 3)
+- **5-Page Formal Proof Paper:** [Read HTML on GitHub Pages](https://qpwimblik.github.io/stackC/PNT_3NK_Asymmetric_Quota_Proof.html) · [Download PDF (`PNT_3NK_Asymmetric_Quota_Proof.pdf`)](PNT_3NK_Asymmetric_Quota_Proof.pdf)
+- **Exact-Arithmetic Python Verifier:** [`verify_pnt_3nk_proof.py`](verify_pnt_3nk_proof.py) (**10/10 PASS**)
+
+| Core Security Claim | Verified Lean 4.37.1 Witness (`PNT_3NK.*`) |
+| --- | --- |
+| Prime field & NTT root inverse (`3⁻¹ = 332,748,118`) | `pnt_998244353_prime`, `pntPrimeCtx`, `pntPrimeCtx_inv_three` |
+| Arbitrary-`freeDim` fiber & `P_W ⊥ P_R` independence | `rank_nullity_fiber_arbitrary_dim`, `projW_projR_independent` |
+| 5-fold deg-`(32,1)` HSZI USS vs. Arbiter (`1/p⁵ < 2⁻¹⁴⁹`) | `ussDegL_fiber_bijection_canonical`, `read_cannot_forge_k_fold_uss_any`, `kr_self_passing_forgery_iff_exact_slope` |
+| Public-seed Toeplitz 2-universality & exact LHL | `toeplitz_row_2_universal`, `lhl_from_min_entropy_and_2univ` |
+| Pre-quota immunity (`q < D ⇒ I = 0 bits`) & isolation | `quota_below_D_secret_bijection_canonical`, `target_clues_independent_of_innocent` |
+| Exact `O(D²)` Lagrange unlock at `q = D` | `lagrangeEvalZeroDirect_recovers_secret`, `lagrangeWeightAtZero_eq_basis_zero` |
+
+```powershell
+# Machine-check Lean 4.37.1 proof (0 errors, 0 warnings, ~5s)
+lean.exe proofs\PNT_3NK_Asymmetric_Quota_Proof.lean
+# Run exact-arithmetic Python stdlib verifier (10/10 PASS)
+python verify_pnt_3nk_proof.py
+```
 
 ---
 
@@ -139,10 +174,10 @@ Interactive 3D ray-tracing, hyper-focal rendering, and game demos:
 - **HyperDroid Governor** Android application combining Java UI/VPN/radio telemetry services with a compiled Rust `aarch64-linux-android` native core (`hyperdroid_app/rust_core/`).
 
 ### Formal Proofs & Documentation
-- `PNT_3NK_Asymmetric_Quota_Proof.pdf` / `PNT_3NK_Asymmetric_Quota_Proof.html` — PNT-3NK v2.0 (Hardened & 2-Pass Proof-Audited) 3-noisy-key asymmetric encryption & lawful quota-escrow formal proof paper (5-page A4, audit matrix, 3 vector diagrams, 185/185 Lean 4.37.1 axiom audit)
-- `proofs/PNT_3NK_Asymmetric_Quota_Proof.lean` — Machine-verified Lean 4.37.1 proof (pure `Init`, zero Mathlib, 3,104 lines, 184 public theorems / 185/185 audited, 0 errors, 0 warnings, 0 `sorry`, 0 custom axioms; includes Fermat's Little Theorem + Proth–Pocklington primality & non-vacuous `pntPrimeCtx : PrimeFieldCtx 998244353`, `pntPrimeCtx_inv_three`, `ussDegL_fiber_bijection_canonical`, `kr_self_passing_forgery_iff_exact_slope`, `lhl_from_min_entropy_and_2univ`, `rank_nullity_fiber_arbitrary_dim`, `lagrangeEvalZeroDirect_recovers_secret`, & `lagrangeWeightAtZero_eq_basis_zero`)
-- `PNT_3NK_Asymmetric_Quota_Demo.html` — Zero-dependency offline 5-tab interactive HTML5 workbench (v2.0 hardened: zero raw `K_C` on writer, 256-bit CSPRNG nonces, public-seed dual-mode LHL `IT-CERTIFIED`/`HYBRID-256`, 5-fold deg-32 USS `1/p⁵ < 2⁻¹⁴⁹`, full-transcript 256-bit `KEYMAC`, 12/12 audit)
-- `verify_pnt_3nk_proof.py` — Exact-arithmetic Python stdlib verifier for PNT-3NK v2.0 (10/10 PASS)
+- [`PNT_3NK_Asymmetric_Quota_Proof.pdf`](PNT_3NK_Asymmetric_Quota_Proof.pdf) / [`PNT_3NK_Asymmetric_Quota_Proof.html`](https://qpwimblik.github.io/stackC/PNT_3NK_Asymmetric_Quota_Proof.html) — PNT-3NK v2.0 (Hardened & 2-Pass Proof-Audited) 3-noisy-key asymmetric encryption & lawful quota-escrow formal proof paper (5-page A4, audit matrix, 3 vector diagrams, 185/185 Lean 4.37.1 axiom audit; [PDF on Pages](https://qpwimblik.github.io/stackC/papers/PNT_3NK_Asymmetric_Quota_Proof.pdf))
+- [`proofs/PNT_3NK_Asymmetric_Quota_Proof.lean`](proofs/PNT_3NK_Asymmetric_Quota_Proof.lean) — Machine-verified Lean 4.37.1 proof (pure `Init`, zero Mathlib, 3,104 lines, 184 public theorems / 185/185 audited, 0 errors, 0 warnings, 0 `sorry`, 0 custom axioms; includes Fermat's Little Theorem + Proth–Pocklington primality & non-vacuous `pntPrimeCtx : PrimeFieldCtx 998244353`, `pntPrimeCtx_inv_three`, `ussDegL_fiber_bijection_canonical`, `kr_self_passing_forgery_iff_exact_slope`, `lhl_from_min_entropy_and_2univ`, `rank_nullity_fiber_arbitrary_dim`, `lagrangeEvalZeroDirect_recovers_secret`, & `lagrangeWeightAtZero_eq_basis_zero`)
+- [`PNT_3NK_Asymmetric_Quota_Demo.html`](https://qpwimblik.github.io/stackC/PNT_3NK_Asymmetric_Quota_Demo.html) ([repo copy](PNT_3NK_Asymmetric_Quota_Demo.html)) — Zero-dependency offline 5-tab interactive HTML5 workbench (v2.0 hardened: zero raw `K_C` on writer, 256-bit CSPRNG nonces, public-seed dual-mode LHL `IT-CERTIFIED`/`HYBRID-256`, 5-fold deg-32 USS `1/p⁵ < 2⁻¹⁴⁹`, full-transcript 256-bit `KEYMAC`, 12/12 audit)
+- [`verify_pnt_3nk_proof.py`](verify_pnt_3nk_proof.py) — Exact-arithmetic Python stdlib verifier for PNT-3NK v2.0 (10/10 PASS)
 - `docs/papers/HyperUnreal_v4_Research_Paper.pdf` — HyperUnreal v4.0.1 (`HyperPath`) technical note (Zenodo: [`10.5281/zenodo.25775806`](https://zenodo.org/records/25775806))
 - `docs/papers/RustBoost_v2_Technical_Paper.pdf` — RustBoost v2.0 technical note (Zenodo: [`10.5281/zenodo.25766101`](https://zenodo.org/records/25766101))
 - `proofs/PNT_BNK_Proof.lean` — Lean 4 proof

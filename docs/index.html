@@ -4,9 +4,9 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>stackC — Zero-Dependency Rust, CUDA PTX, NVENC &amp; HyperWin Governor</title>
-  <meta name="description" content="Zero-dependency Rust workspace uniting the stackC compiler, HyperWin Governor, HyperConverter 4K60 HDR10/Dolby Vision/AV1 upscaler, HyperRWKV, HyperDOS 4+, PTZ archiver, HyperSing, and Lean 4 proofs." />
-  <meta property="og:title" content="stackC — Zero-Dependency Rust Workspace" />
-  <meta property="og:description" content="Compiler, Windows GPU governor, 4K60 HDR10/AV1 NVENC upscaler, HyperRWKV, HyperDOS 4+, and Lean 4 proofs — zero external Rust crates." />
+  <meta name="description" content="Zero-dependency Rust workspace featuring PNT-3NK v2.0 information-theoretic 3-noisy-key cryptography (live HTML5 workbench & 184-theorem Lean 4.37.1 proof), stackC compiler, HyperWin Governor, HyperConverter 4K60 HDR10/AV1 upscaler, HyperRWKV, HyperDOS 4+, PTZ archiver, and HyperSing." />
+  <meta property="og:title" content="stackC — Zero-Dependency Rust Workspace & PNT-3NK v2.0 Lean 4.37.1 Proof" />
+  <meta property="og:description" content="Featured: PNT-3NK v2.0 live HTML5 crypto demo & 184-theorem Lean 4.37.1 proof (0 errors, 0 warnings, 0 sorry). Plus stackC compiler, GPU governor, 4K60 HDR10/AV1 NVENC upscaler, HyperRWKV, and HyperDOS 4+." />
   <meta property="og:image" content="https://qpwimblik.github.io/stackC/assets/social_preview.png" />
   <style>
     :root {
@@ -49,7 +49,56 @@
     }
     .btn.primary { background: linear-gradient(90deg, var(--accent), #5b7cff); border-color: transparent; color: #fff; }
     .btn.teal { background: rgba(45,212,191,0.14); border-color: rgba(45,212,191,0.45); color: #b6fff2; }
+    .btn.emerald { background: linear-gradient(90deg, #059669, #0d9488); border-color: transparent; color: #ecfdf5; }
     .btn:hover { filter: brightness(1.1); }
+    .spotlight {
+      background: linear-gradient(145deg, rgba(6,95,70,0.22), rgba(23,37,84,0.28) 55%, rgba(18,23,34,0.95));
+      border: 1px solid rgba(45,212,191,0.42);
+      border-radius: 16px;
+      padding: 28px 26px;
+      margin: 28px 0 34px;
+      box-shadow: 0 18px 42px rgba(0,0,0,0.34);
+    }
+    .spotlight-badge {
+      display: inline-block;
+      font-size: 0.78rem;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: #6ee7b7;
+      background: rgba(5,150,105,0.22);
+      border: 1px solid rgba(110,231,183,0.45);
+      border-radius: 999px;
+      padding: 4px 12px;
+      margin-bottom: 12px;
+    }
+    .spotlight h2 { margin: 0 0 10px; font-size: clamp(1.45rem, 2.8vw, 2rem); line-height: 1.2; }
+    .spotlight-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 12px;
+      margin-top: 18px;
+    }
+    .spotlight-shot {
+      margin-top: 20px;
+      background: var(--surface);
+      border: 1px solid rgba(45,212,191,0.32);
+      border-radius: 12px;
+      overflow: hidden;
+    }
+    .spotlight-shot a { display: block; text-decoration: none; }
+    .spotlight-shot img { width: 100%; height: auto; display: block; }
+    .spotlight-shot figcaption {
+      padding: 10px 14px;
+      font-size: 0.88rem;
+      color: var(--muted);
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 8px;
+      border-top: 1px solid var(--border);
+    }
+    .spotlight-shot figcaption strong { color: #6ee7b7; }
     h2 { font-size: 1.45rem; margin: 36px 0 14px; }
     .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 14px; }
     .card {
@@ -76,6 +125,8 @@
     <header>
       <div class="brand">stack<span>C</span></div>
       <nav>
+        <a href="#pnt-3nk">PNT-3NK Proof</a>
+        <a href="PNT_3NK_Asymmetric_Quota_Demo.html">Live Crypto Demo</a>
         <a href="#downloads">Downloads</a>
         <a href="#benchmarks">Benchmarks</a>
         <a href="#gallery">Gallery</a>
@@ -97,11 +148,46 @@
         <strong>HyperSing</strong> synthesis, and formal Lean 4 proofs — with <strong>zero third-party Rust crates</strong>.
       </p>
       <div class="cta">
+        <a class="btn emerald" href="PNT_3NK_Asymmetric_Quota_Demo.html">Launch Live PNT-3NK Crypto Demo</a>
         <a class="btn primary" href="https://github.com/qpwimblik/stackC/releases/latest/download/HyperWin_Governor_Setup_x64.msi">Download HyperWin Governor v4.8.8 (.msi)</a>
         <a class="btn teal" href="https://github.com/qpwimblik/stackC/releases/latest/download/HyperDOS4_Setup_x64.msi">Download HyperDOS 4+ v4.23.0 (.msi)</a>
         <a class="btn" href="https://github.com/qpwimblik/stackC">View Source on GitHub</a>
       </div>
       <img class="banner" src="assets/social_preview.png" alt="stackC zero-dependency Rust showcase banner" />
+    </section>
+
+    <section id="pnt-3nk" class="spotlight">
+      <div class="spotlight-badge">Featured Spotlight · Information-Theoretic Cryptography &amp; Lean 4.37.1 Proof</div>
+      <h2>PNT-3NK v2.0: 3-Noisy-Key Asymmetric Encryption &amp; Lawful Quota-Escrow</h2>
+      <p class="lead">
+        A three-key asymmetric scheme (<strong>K<sub>C</sub></strong>, <strong>K<sub>W</sub></strong>, <strong>K<sub>R</sub></strong>) over
+        <strong>F<sub>p</sub></strong> (<code>p = 998,244,353</code>, <code>g = 3</code>) featuring a <strong>Zero-K<sub>C</sub> writer</strong>,
+        <strong>5-fold degree-(32,1) HSZI USS</strong> verified against an independent Arbiter (<strong>1/p<sup>5</sup> &lt; 2<sup>&minus;149</sup></strong>),
+        public-seed dual-mode LHL (<code>IT-CERTIFIED</code> / <code>HYBRID-256</code>), exact <strong>q &lt; D &rArr; I = 0 bits</strong>
+        pre-quota immunity (ASIC &amp; quantum Grover futile), cross-user isolation, and unique <strong>O(D<sup>2</sup>)</strong> Lagrange unlock at <strong>q = D</strong>.
+      </p>
+      <div class="spotlight-grid">
+        <div class="card"><div class="metric">184 Theorems</div><div class="label">185/185 <code>#print axioms</code> clean · pure Lean 4.37.1 <code>Init</code> · 0 errors, 0 warnings, 0 <code>sorry</code>, 0 custom axioms</div></div>
+        <div class="card"><div class="metric">p = 998,244,353</div><div class="label">Pure-<code>Init</code> Fermat + Proth&ndash;Pocklington primality &amp; non-vacuous <code>pntPrimeCtx</code> (<code>3<sup>&minus;1</sup> = 332,748,118</code>)</div></div>
+        <div class="card"><div class="metric">1/p<sup>5</sup> &lt; 2<sup>&minus;149</sup></div><div class="label">5-fold deg-(32,1) HSZI USS vs. Arbiter · 10/10 Python verifier · 12/12 Browser audit</div></div>
+        <div class="card"><div class="metric">0 Bits (q &lt; D)</div><div class="label">Exact pre-quota secret-shift bijection · unique O(D<sup>2</sup>) Lagrange recovery at q = D</div></div>
+      </div>
+      <div class="cta">
+        <a class="btn emerald" href="PNT_3NK_Asymmetric_Quota_Demo.html">Launch Live HTML5 Workbench</a>
+        <a class="btn primary" href="https://github.com/qpwimblik/stackC/blob/main/proofs/PNT_3NK_Asymmetric_Quota_Proof.lean">Read Lean 4.37.1 Proof (3,104 lines)</a>
+        <a class="btn teal" href="PNT_3NK_Asymmetric_Quota_Proof.html">Read Proof Paper (HTML)</a>
+        <a class="btn" href="papers/PNT_3NK_Asymmetric_Quota_Proof.pdf">Download 5-Page Proof PDF</a>
+        <a class="btn" href="https://github.com/qpwimblik/stackC/blob/main/verify_pnt_3nk_proof.py">Python Verifier (10/10)</a>
+      </div>
+      <figure class="spotlight-shot">
+        <a href="PNT_3NK_Asymmetric_Quota_Demo.html">
+          <img src="assets/pnt_3nk_demo.png" alt="PNT-3NK v2.0 interactive 5-tab HTML5 cryptography workbench running live F_p arithmetic with 12/12 passing audit badges" />
+        </a>
+        <figcaption>
+          <span>Interactive 5-tab offline workbench: 3-Key Factory, Write/Read Vault, Lawful Quota Lab, Transitional Density Canvases &amp; Lean 4 Map</span>
+          <strong>Click to open live demo &rarr;</strong>
+        </figcaption>
+      </figure>
     </section>
 
     <h2 id="benchmarks">Measured Benchmarks (RTX 4050 6 GB · i5-12450H · Windows 11)</h2>
