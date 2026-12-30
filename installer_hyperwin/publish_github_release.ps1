@@ -24,7 +24,9 @@ $assets = @(
     (Join-Path $root 'installer\sae_sai_installer.msi'),
     (Join-Path $root 'installer\sc_top_runs_deep_calc.msi'),
     (Join-Path $root 'PTZ_Archiver_Setup_x64.msi'),
-    (Join-Path $root 'HyperSing_Studio_Setup_x64.msi')
+    (Join-Path $root 'HyperSing_Studio_Setup_x64.msi'),
+    (Join-Path $root 'PNT_3NK_Asymmetric_Quota_Demo.html'),
+    (Join-Path $root 'proofs\PNT_3NK_Asymmetric_Quota_Proof.lean')
 )
 foreach ($a in $assets) {
     if (-not (Test-Path $a)) { throw "Missing release asset: $a" }
