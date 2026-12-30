@@ -15,9 +15,14 @@ if (-not $Tag) {
 
 $assets = @(
     (Join-Path $root 'HyperWin_Governor_Setup_x64.msi'),
+    (Join-Path $root 'hyper_unreal.msi'),
+    (Join-Path $root 'wukong_boost.msi'),
+    (Join-Path $root 'rust_boost.msi'),
+    (Join-Path $root 'blood_booster.msi'),
+    (Join-Path $root 'budget_media_player.msi'),
+    (Join-Path $root 'HyperDOS4_Setup_x64.msi'),
     (Join-Path $root 'installer\sae_sai_installer.msi'),
     (Join-Path $root 'installer\sc_top_runs_deep_calc.msi'),
-    (Join-Path $root 'HyperDOS4_Setup_x64.msi'),
     (Join-Path $root 'PTZ_Archiver_Setup_x64.msi'),
     (Join-Path $root 'HyperSing_Studio_Setup_x64.msi')
 )
