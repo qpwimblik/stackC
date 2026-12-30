@@ -91,6 +91,8 @@ Measured on **NVIDIA RTX 4050 Laptop (6 GB VRAM) · Intel Core i5-12450H (4P+4E)
 
 ## Downloads (Windows 10/11 x64)
 
+> **How to Explore & Repurpose with an AI:** Start with the zero-install [PNT-3NK HTML5 demo](https://qpwimblik.github.io/stackC/PNT_3NK_Asymmetric_Quota_Demo.html), the [Lean 4.37.1 proof](proofs/PNT_3NK_Asymmetric_Quota_Proof.lean), or the standalone booster MSIs. For **HyperWin Governor** and **`sc_top_runs` / `deep_calc`**, cloning this zero-dependency Rust workspace (`0` external crates) lets you and an AI adapt the modules directly to your own GPU, hardware, or codebase.
+
 [![Download HyperWin Governor v4.8.9 (MSI)](https://img.shields.io/badge/Download-HyperWin_Governor_v4.8.9_(x64_.msi)-6f42c1?style=for-the-badge&logo=windows)](https://github.com/qpwimblik/stackC/releases/latest/download/HyperWin_Governor_Setup_x64.msi)
 [![Download HyperDOS 4+ v4.23.0 (MSI)](https://img.shields.io/badge/Download-HyperDOS_4%2B_v4.23.0_(x64_.msi)-0d6efd?style=for-the-badge&logo=windows)](https://github.com/qpwimblik/stackC/releases/latest/download/HyperDOS4_Setup_x64.msi)
 
