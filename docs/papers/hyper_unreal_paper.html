@@ -1,0 +1,543 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>HyperUnreal v4.0.1 (HyperPath) — Technical Research Paper</title>
+<style>
+  @page {
+    size: A4;
+    margin: 14mm 14mm 14mm 14mm;
+  }
+  * { box-sizing: border-box; }
+  body {
+    font-family: Georgia, "Times New Roman", Times, serif;
+    font-size: 9.0pt;
+    line-height: 1.38;
+    color: #16181d;
+    margin: 0;
+    padding: 0;
+    background: #fff;
+  }
+  header.title-block {
+    text-align: center;
+    border-bottom: 1.5px solid #1e293b;
+    padding-bottom: 11px;
+    margin-bottom: 13px;
+  }
+  .doc-tag {
+    font-family: "Segoe UI", Arial, sans-serif;
+    font-size: 7.4pt;
+    font-weight: 700;
+    letter-spacing: 1.2px;
+    text-transform: uppercase;
+    color: #0f4c81;
+    margin-bottom: 6px;
+  }
+  h1.title {
+    font-size: 15.8pt;
+    line-height: 1.22;
+    margin: 0 0 8px 0;
+    color: #0f172a;
+    font-weight: 700;
+  }
+  .authors {
+    font-size: 10.2pt;
+    font-weight: 600;
+    color: #1e293b;
+    margin: 2px 0;
+  }
+  .meta {
+    font-family: "Segoe UI", Arial, sans-serif;
+    font-size: 8.0pt;
+    color: #475569;
+    margin: 3px 0 0 0;
+  }
+  .abstract-box {
+    background: #f8fafc;
+    border: 0.8px solid #cbd5e1;
+    border-left: 3.2px solid #0f4c81;
+    padding: 9px 13px;
+    margin: 11px 0 13px 0;
+    font-size: 8.8pt;
+    line-height: 1.4;
+    break-inside: avoid;
+  }
+  .abstract-box strong.abs-label {
+    font-family: "Segoe UI", Arial, sans-serif;
+    text-transform: uppercase;
+    letter-spacing: 0.8px;
+    font-size: 7.7pt;
+    color: #0f4c81;
+  }
+  .keywords {
+    margin-top: 6px;
+    font-size: 8.15pt;
+    color: #334155;
+  }
+  h2 {
+    font-family: "Segoe UI", Arial, sans-serif;
+    font-size: 11.2pt;
+    font-weight: 700;
+    color: #0f172a;
+    border-bottom: 0.8px solid #cbd5e1;
+    padding-bottom: 2px;
+    margin: 14px 0 6px 0;
+    break-after: avoid;
+  }
+  h3 {
+    font-family: "Segoe UI", Arial, sans-serif;
+    font-size: 9.4pt;
+    font-weight: 700;
+    color: #1e3a5f;
+    margin: 9px 0 3.5px 0;
+    break-after: avoid;
+  }
+  p {
+    margin: 0 0 6px 0;
+    text-align: justify;
+    hyphens: auto;
+  }
+  ul, ol {
+    margin: 3.5px 0 6.5px 0;
+    padding-left: 19px;
+  }
+  li { margin-bottom: 2.5px; }
+  code {
+    font-family: Consolas, "Courier New", monospace;
+    font-size: 8.05pt;
+    background: #f1f5f9;
+    padding: 0.5px 2.8px;
+    border-radius: 2px;
+    color: #0f172a;
+  }
+  pre {
+    font-family: Consolas, "Courier New", monospace;
+    font-size: 7.6pt;
+    line-height: 1.34;
+    background: #f8fafc;
+    border: 0.8px solid #cbd5e1;
+    border-radius: 3px;
+    padding: 7px 9px;
+    overflow-x: auto;
+    margin: 6px 0 8px 0;
+    break-inside: avoid;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 6px 0 8px 0;
+    font-family: "Segoe UI", Arial, sans-serif;
+    font-size: 7.75pt;
+    break-inside: avoid;
+  }
+  table th {
+    background: #0f172a;
+    color: #f8fafc;
+    font-weight: 600;
+    text-align: left;
+    padding: 4px 5.5px;
+    border: 0.5px solid #0f172a;
+  }
+  table th code {
+    background: rgba(255, 255, 255, 0.16);
+    color: #f8fafc;
+    padding: 0 2.5px;
+  }
+  table td {
+    padding: 3.6px 5.5px;
+    border-bottom: 0.5px solid #cbd5e1;
+    vertical-align: top;
+  }
+  table tr:nth-child(even) td { background: #f8fafc; }
+  table tr.summary-row td {
+    background: #e2e8f0;
+    font-weight: 700;
+    border-top: 1px solid #475569;
+    border-bottom: 1px solid #0f172a;
+  }
+  .num { text-align: right; font-variant-numeric: tabular-nums; }
+  .caption {
+    font-family: "Segoe UI", Arial, sans-serif;
+    font-size: 7.65pt;
+    color: #334155;
+    margin: 2px 0 7px 0;
+    font-style: italic;
+  }
+  .figure {
+    border: 0.7px solid #cbd5e1;
+    background: #fcfdff;
+    padding: 8px 8px 5px 8px;
+    margin: 7px 0 9px 0;
+    break-inside: avoid;
+    text-align: center;
+  }
+  .formula {
+    text-align: center;
+    font-family: "Cambria Math", Georgia, serif;
+    font-size: 9.4pt;
+    background: #f8fafc;
+    border: 0.6px dashed #94a3b8;
+    padding: 5.5px 9px;
+    margin: 5.5px 0 7.5px 0;
+    break-inside: avoid;
+  }
+  .callout {
+    background: #f0f9ff;
+    border: 0.7px solid #7dd3fc;
+    border-left: 3px solid #0f4c81;
+    padding: 6.5px 10px;
+    font-size: 8.4pt;
+    margin: 7px 0;
+    break-inside: avoid;
+  }
+  .callout.note {
+    background: #fefce8;
+    border-color: #eab308;
+    border-left-color: #ca8a04;
+  }
+  .two-col {
+    display: flex;
+    gap: 10px;
+    margin: 5px 0 7px 0;
+    break-inside: avoid;
+  }
+  .two-col > div {
+    flex: 1;
+    border: 0.6px solid #cbd5e1;
+    background: #f8fafc;
+    padding: 6px 8px;
+    border-radius: 2px;
+    font-size: 8.2pt;
+  }
+  .two-col h4 {
+    font-family: "Segoe UI", Arial, sans-serif;
+    font-size: 8.2pt;
+    margin: 0 0 3px 0;
+    color: #0f4c81;
+  }
+  ol.refs {
+    font-size: 8.05pt;
+    line-height: 1.36;
+    padding-left: 18px;
+    margin: 4px 0 6px 0;
+  }
+  ol.refs li { margin-bottom: 3px; }
+  footer.paper-foot {
+    margin-top: 12px;
+    border-top: 0.8px solid #cbd5e1;
+    padding-top: 4px;
+    font-family: "Segoe UI", Arial, sans-serif;
+    font-size: 7.3pt;
+    color: #64748b;
+    display: flex;
+    justify-content: space-between;
+  }
+</style>
+</head>
+<body>
+
+<header class="title-block">
+  <div class="doc-tag">Technical Note &bull; Real-Time Rendering &amp; Unreal Engine 5 Systems</div>
+  <h1 class="title">HyperUnreal v4.0.1 (HyperPath): Analytic-First Global Illumination, Disentangled Pyramidal Optical Flow, Demodulated Temporal Super Resolution, and Toolchain Acceleration for Unreal Engine 5</h1>
+  <div class="authors">Quoss Pliagiaous Wimblik</div>
+  <div class="meta">GitHub: https://github.com/qpwimblik/stackC (commit <code>439369b</code>, MIT License) &bull; Companion DOI: <code>10.5281/zenodo.25766101</code> &bull; December 30, 2026</div>
+</header>
+
+<section class="abstract-box">
+  <strong class="abs-label">Abstract.</strong>
+  We present <strong>HyperUnreal v4.0.1 (HyperPath)</strong>, an open-source, zero-external-crate Unreal Engine 5.0&ndash;5.7+ research prototype and developer toolchain comprising an 8,814-line Rust host utility (<code>hyper_unreal.exe</code>, CLI + Per-Monitor DPI v2 Win32 GUI) and a 22-file compile-ready UE5 C++/RDG/SM6 HLSL plugin (<code>HyperUnrealBoost</code>). HyperUnreal targets three coupled bottlenecks encountered on consumer and workstation AMD/NVIDIA GPUs: (1) <em>Software Lumen ray-marching cost and secondary-ray divergence</em>, addressed via closed-form projective quadric and tapered swept-tube capsule intersection, sound 2-symbol affine-arithmetic tile culling, conservative ray bounding-cone rejection, direction-first 6D Pl&uuml;cker&ndash;Morton-23 ray sorting, and 1-SPP analytic light transport (Kulla&ndash;Conty multi-scatter GGX, 4D Zonal-Harmonic + Glome <em>S</em><sup>3</sup> bounce probes, curvature-driven SSS, Beer&ndash;Lambert confocal caustics, <em>S</em><sup>3</sup> Hopf thin-film iridescence, and Marschner fiber sheen); (2) <em>temporal upscaling ghosting and specular shimmer</em>, addressed via <strong>HyperOptiFlow 2.0</strong> (a 3-level cross-vendor SM6 LDS Census+SAD pyramid with &plusmn;28 px/frame search and disentangled virtual-image reflection flow), <strong>HuReservoirGI</strong> (Jacobian-clamped RIS/MIS spatiotemporal reuse with 5-tier adaptive VRRT up to 2&times; supersampling), and demodulated <strong>HyperTSR 6.0</strong> (unit 4D <em>S</em><sup>3</sup> stereographic lift, ZCBF firefly/dark-hole barriers, 2&times;2 structure-tensor anisotropic EWA, zero-multiply steerable ternary micro-SR, 1-step iterative back-projection, and full-res albedo re-multiplication); and (3) <em>UE5 build, DDC, and packaging friction</em>, addressed via schema-valid UBT/UBA XML merging, Zen/Local DDC relocation, last-key-wins reversible INI tuning, a 2-phase Compile-vs-PIE governor, a certified E-Graph HLSL/C++ superoptimizer, a <code>CsvProfiler</code> stutter classifier, a PSO kit, and IoStore/Oodle packaging hygiene. All five HyperPath SM6 compute shaders pass live <code>dxc.exe -WX -O3</code> compilation in both standalone register and UE5 RDG <code>HU_UE_SHADER_PARAMS</code> modes, all six plugin headers pass live MSVC <code>cl.exe /W4 /WX</code> builds across C++20/AVX2, C++17, and <code>PLATFORM_WINDOWS=0</code> (exact swept-capsule HLSL/C++ parity residual <strong>0.00&times;10<sup>0</sup></strong>), and <strong>20/20</strong> unit tests pass with zero warnings.
+  <div class="keywords"><strong>Keywords:</strong> Unreal Engine 5, Lumen, Temporal Super Resolution, Optical Flow, Real-Time Ray Tracing, HLSL SM6, Reservoir GI, Render Dependency Graph, UBT, Zen DDC</div>
+</section>
+
+<h2>1. Introduction &amp; Research Scope</h2>
+<p>Modern Unreal Engine 5 (UE5) production stacks combine high-frequency geometry, dynamic global illumination (Lumen), and temporal reconstruction (TSR). On mid-range AMD RDNA and NVIDIA RTX PCs—especially at 1440p and 4K targets—three interacting bottlenecks dominate frame time and developer iteration speed:</p>
+<ol>
+  <li><strong>Ray-marching overhead and incoherent secondary rays.</strong> Software Lumen executes iterative signed-distance-field (SDF) sphere tracing, while secondary bounce and glossy reflection rays diverge across thread lanes and cache lines, reducing L2 / Infinity Cache locality.</li>
+  <li><strong>Coupled motion and shading artifacts in temporal upscalers.</strong> Geometry motion vectors describe surface displacement, not virtual-image reflection motion, moving caustics, or world-position-offset (WPO) parallax. Naive radiance accumulation mixes high-frequency albedo with noisy lighting, amplifying ghosting, bright fireflies, and dark-hole shimmer.</li>
+  <li><strong>Toolchain and content-pipeline overhead.</strong> Unbounded Unreal Build Tool (UBT) parallelism thrashes RAM on hybrid P/E-core CPUs, default Derived Data Cache (DDC) placement saturates system drives, naive INI overrides collide with UE5&rsquo;s last-key-wins precedence, and unconfigured packaging bloats cooked output.</li>
+</ol>
+
+<div class="callout note">
+  <strong>Scope &amp; Verification Statement.</strong> This technical note deliberately separates <em>mathematically and compiler-verified artifacts</em> from <em>full-scene runtime profiling</em>. Every shader, header, algebraic identity, and host-side config merger described here is implemented in the public repository, compiled warning-free with live <code>dxc.exe</code> (SM6) and MSVC <code>cl.exe</code> (C++17/20), and covered by automated unit and invariant tests. We do <strong>not</strong> claim synthetic in-game FPS gains here; full-scene UE5 GPU profiler (<code>stat gpu</code> / Unreal Insights) captures on standard reference projects (e.g., <em>City Sample</em>, <em>Lyra</em>) are explicitly left as an open community benchmark step.
+</div>
+
+<h2>2. System Architecture &amp; Pareto Operating-Point Solver</h2>
+<p>HyperUnreal v4.0.1 is organized as a zero-dependency, cycle-free Rust module graph (<code>src/hyper_unreal_{core,compat,tsr,lumen,path,dev,pkg,gui}.rs</code> plus <code>src/bin/hyper_unreal.rs</code>, totaling 8,814 lines) paired with a self-contained exporter that writes 22 compile-ready files under <code>Plugins/HyperUnrealBoost/</code>. Figure 1 illustrates the end-to-end rendering and host-toolchain pipeline.</p>
+
+<div class="figure">
+  <svg viewBox="0 0 740 162" width="100%" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="HyperPath v4.0.1 Rendering and Toolchain Pipeline">
+    <defs>
+      <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="#0f4c81"/>
+      </marker>
+    </defs>
+    <!-- Top row: GPU Rendering Pipeline -->
+    <text x="12" y="15" font-family="Segoe UI, Arial, sans-serif" font-size="8.5" font-weight="700" fill="#0f4c81">GPU RENDERING PIPELINE (UE5 RDG / SM6 HLSL — HyperUnrealBoost Plugin)</text>
+    <rect x="10" y="23" width="128" height="58" rx="4" fill="#eef6fc" stroke="#0f4c81" stroke-width="1.2"/>
+    <text x="74" y="39" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="8.4" font-weight="700" fill="#0f172a">Analytic Pre-Pass</text>
+    <text x="74" y="52" text-anchor="middle" font-family="Consolas, monospace" font-size="6.8" fill="#334155">Quadric / Swept Capsule</text>
+    <text x="74" y="63" text-anchor="middle" font-family="Consolas, monospace" font-size="6.8" fill="#334155">Affine Cull + Cone Reject</text>
+    <text x="74" y="74" text-anchor="middle" font-family="Consolas, monospace" font-size="6.8" fill="#0f4c81">Plücker-Morton-23 Sort</text>
+
+    <line x1="138" y1="52" x2="155" y2="52" stroke="#0f4c81" stroke-width="1.3" marker-end="url(#arr)"/>
+
+    <rect x="157" y="23" width="134" height="58" rx="4" fill="#eef6fc" stroke="#0f4c81" stroke-width="1.2"/>
+    <text x="224" y="39" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="8.4" font-weight="700" fill="#0f172a">HyperOptiFlow 2.0</text>
+    <text x="224" y="52" text-anchor="middle" font-family="Consolas, monospace" font-size="6.8" fill="#334155">3-Level LDS Pyramid</text>
+    <text x="224" y="63" text-anchor="middle" font-family="Consolas, monospace" font-size="6.8" fill="#334155">Census24 + SAD (±28 px)</text>
+    <text x="224" y="74" text-anchor="middle" font-family="Consolas, monospace" font-size="6.8" fill="#0f4c81">Disentangled Refl Flow</text>
+
+    <line x1="291" y1="52" x2="308" y2="52" stroke="#0f4c81" stroke-width="1.3" marker-end="url(#arr)"/>
+
+    <rect x="310" y="23" width="134" height="58" rx="4" fill="#eef6fc" stroke="#0f4c81" stroke-width="1.2"/>
+    <text x="377" y="39" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="8.4" font-weight="700" fill="#0f172a">1-SPP Transport + GI</text>
+    <text x="377" y="52" text-anchor="middle" font-family="Consolas, monospace" font-size="6.8" fill="#334155">Kulla-Conty + 4D Probes</text>
+    <text x="377" y="63" text-anchor="middle" font-family="Consolas, monospace" font-size="6.8" fill="#334155">SSS / Caustic / Hopf / Hair</text>
+    <text x="377" y="74" text-anchor="middle" font-family="Consolas, monospace" font-size="6.8" fill="#0f4c81">HuReservoirGI (RIS/MIS)</text>
+
+    <line x1="444" y1="52" x2="461" y2="52" stroke="#0f4c81" stroke-width="1.3" marker-end="url(#arr)"/>
+
+    <rect x="463" y="23" width="134" height="58" rx="4" fill="#eef6fc" stroke="#0f4c81" stroke-width="1.2"/>
+    <text x="530" y="39" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="8.4" font-weight="700" fill="#0f172a">HyperTSR 6.0 Resolve</text>
+    <text x="530" y="52" text-anchor="middle" font-family="Consolas, monospace" font-size="6.8" fill="#334155">4-Tap Bilinear + S³ ZCBF</text>
+    <text x="530" y="63" text-anchor="middle" font-family="Consolas, monospace" font-size="6.8" fill="#334155">Aniso EWA + W1.58A8 SR</text>
+    <text x="530" y="74" text-anchor="middle" font-family="Consolas, monospace" font-size="6.8" fill="#0f4c81">1-Step IBP × Albedo</text>
+
+    <line x1="597" y1="52" x2="614" y2="52" stroke="#0f4c81" stroke-width="1.3" marker-end="url(#arr)"/>
+
+    <rect x="616" y="23" width="114" height="58" rx="4" fill="#0f172a" stroke="#0f172a" stroke-width="1.2"/>
+    <text x="673" y="42" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="8.4" font-weight="700" fill="#f8fafc">HDR Output</text>
+    <text x="673" y="56" text-anchor="middle" font-family="Consolas, monospace" font-size="6.9" fill="#cbd5e1">5-Tier VRRT (0..4)</text>
+    <text x="673" y="69" text-anchor="middle" font-family="Consolas, monospace" font-size="6.9" fill="#7dd3fc">Tier 4 = 2× Adaptive SS</text>
+
+    <!-- Bottom row: Host Toolchain -->
+    <text x="12" y="101" font-family="Segoe UI, Arial, sans-serif" font-size="8.5" font-weight="700" fill="#334155">HOST TOOLCHAIN &amp; BUILD LAYER (hyper_unreal.exe — Zero-Dep Rust CLI + Win32 GUI)</text>
+    <rect x="10" y="108" width="136" height="44" rx="3" fill="#f8fafc" stroke="#64748b" stroke-width="1"/>
+    <text x="78" y="125" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="7.9" font-weight="700" fill="#0f172a">Pareto CVar Solver</text>
+    <text x="78" y="139" text-anchor="middle" font-family="Consolas, monospace" font-size="6.7" fill="#475569">Last-Key-Wins INI + .bak</text>
+
+    <rect x="156" y="108" width="136" height="44" rx="3" fill="#f8fafc" stroke="#64748b" stroke-width="1"/>
+    <text x="224" y="125" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="7.9" font-weight="700" fill="#0f172a">UBT / UBA &amp; Zen DDC</text>
+    <text x="224" y="139" text-anchor="middle" font-family="Consolas, monospace" font-size="6.7" fill="#475569">BuildConfig.xml + ZenLocal</text>
+
+    <rect x="302" y="108" width="136" height="44" rx="3" fill="#f8fafc" stroke="#64748b" stroke-width="1"/>
+    <text x="370" y="125" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="7.9" font-weight="700" fill="#0f172a">Hybrid Governor</text>
+    <text x="370" y="139" text-anchor="middle" font-family="Consolas, monospace" font-size="6.7" fill="#475569">2-Phase Compile vs PIE</text>
+
+    <rect x="448" y="108" width="136" height="44" rx="3" fill="#f8fafc" stroke="#64748b" stroke-width="1"/>
+    <text x="516" y="125" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="7.9" font-weight="700" fill="#0f172a">E-Graph HLSL/C++ Opt</text>
+    <text x="516" y="139" text-anchor="middle" font-family="Consolas, monospace" font-size="6.7" fill="#475569">opt-hlsl / opt-tree + CSV</text>
+
+    <rect x="594" y="108" width="136" height="44" rx="3" fill="#f8fafc" stroke="#64748b" stroke-width="1"/>
+    <text x="662" y="125" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="7.9" font-weight="700" fill="#0f172a">PSO &amp; Packaging</text>
+    <text x="662" y="139" text-anchor="middle" font-family="Consolas, monospace" font-size="6.7" fill="#475569">IoStore + Oodle Kraken</text>
+
+    <!-- Connector dashed arrows from Pareto to GPU row -->
+    <line x1="78" y1="108" x2="78" y2="83" stroke="#64748b" stroke-width="0.9" stroke-dasharray="3,2" marker-end="url(#arr)"/>
+    <line x1="224" y1="108" x2="224" y2="83" stroke="#64748b" stroke-width="0.9" stroke-dasharray="3,2" marker-end="url(#arr)"/>
+    <line x1="516" y1="108" x2="516" y2="83" stroke="#64748b" stroke-width="0.9" stroke-dasharray="3,2" marker-end="url(#arr)"/>
+  </svg>
+  <div class="caption">Figure 1. Two-layer HyperUnreal v4.0.1 architecture coupling the UE5 RDG / SM6 shader pipeline (top) with the zero-dependency Rust host toolchain and reversible project configurator (bottom).</div>
+</div>
+
+<h3>2.1 Discrete Pareto Operating-Point Solver</h3>
+<p>Rather than shipping hard-coded INI presets that ignore VRAM limits or display refresh rate, <code>solve_hyperpath_plan_for</code> searches a discrete candidate grid across internal resolution scale <code>s &isin; {50, 58, 67, 75}%</code>, Lumen probe downsample <code>p<sub>ds</sub> &isin; {16, 32}</code>, lighting mode <code>l<sub>m</sub> &isin; {0, 1, 2}</code> (when hardware RT is enabled), optical-flow pyramid depth <code>P &isin; {2, 3}</code>, and temporal reservoir cap <code>M &isin; {8, 12, 16}</code>. Candidates exceeding <code>vram_ratio &gt; 0.94</code> (except the minimum fallback tier) are pruned. Each feasible candidate is scored against preset-specific weights <code>(w<sub>vis</sub>, w<sub>fps</sub>, w<sub>vram</sub>)</code>:</p>
+<div class="formula">S = w<sub>vis</sub> &middot; V(s, p<sub>ds</sub>, l<sub>m</sub>, M, P) + w<sub>fps</sub> &middot; min(1.25, T<sub>budget</sub> / T<sub>est</sub>) / 1.25 + w<sub>vram</sub> &middot; clamp(1 &minus; R<sub>vram</sub>, 0, 1)</div>
+<p>Weights shift smoothly from <code>quality (0.62, 0.22, 0.16)</code> to <code>balanced (0.46, 0.34, 0.20)</code>, <code>perf (0.30, 0.50, 0.20)</code>, and <code>ultra (0.20, 0.60, 0.20)</code>, automatically selecting hardware RT on NVIDIA (&ge;8 GiB VRAM) and AMD (&ge;10 GiB VRAM) for <code>quality</code>/<code>balanced</code> presets unless overridden via <code>--hw-rt</code> or <code>--sw-lumen</code>.</p>
+
+<h2>3. Analytic-First Geometry, Conservative Culling &amp; Ray Coherence</h2>
+<h3>3.1 Closed-Form Projective Quadrics &amp; Tapered Swept-Tube Capsules</h3>
+<p>In <code>HyperUnrealLumen.ush</code>, proxy geometry described by symmetric implicit projective quadrics <code>p<sup>T</sup>Ap + 2B<sup>T</sup>p + C = 0</code> is intersected analytically in a single quadratic solve (<code>HuIntersectProjQuadric</code>), replacing 32&ndash;64 iterative SDF sphere-tracing steps, with closed-form unit normals <code>HuQuadricNormal(q, p) = normalize(Ap + B)</code>.</p>
+<p>In <code>HyperUnrealPath.ush</code>, <code>HuIntersectSweptTubeCapsule</code> extends this to tapered swept-tube/capsule primitives (foliage stems, cables, limbs, stylized silhouettes) joining spheres <code>(a, r<sub>a</sub>)</code> and <code>(b, r<sub>b</sub>)</code>. Letting <code>v = b &minus; a</code>, <code>r<sub>r</sub> = r<sub>a</sub> &minus; r<sub>b</sub></code>, <code>m<sub>0</sub> = &Vert;v&Vert;<sup>2</sup></code>, <code>d<sub>2</sub> = m<sub>0</sub> &minus; r<sub>r</sub><sup>2</sup></code>, and <code>p(t) = (r<sub>o</sub> &minus; a) + td</code> with unit direction <code>d</code>, the exact tangent-cone surface satisfies:</p>
+<div class="formula">d<sub>2</sub>&Vert;p(t)&Vert;<sup>2</sup> &minus; (p(t) &middot; v)<sup>2</sup> + 2 r<sub>a</sub> r<sub>r</sub> (p(t) &middot; v) &minus; r<sub>a</sub><sup>2</sup> m<sub>0</sub> = 0</div>
+<p>Its quadratic coefficients <code>k<sub>2</sub> = d<sub>2</sub> &minus; m<sub>2</sub><sup>2</sup></code>, <code>k<sub>1</sub> = d<sub>2</sub>m<sub>3</sub> &minus; m<sub>1</sub>m<sub>2</sub> + r<sub>a</sub>r<sub>r</sub>m<sub>2</sub></code>, and <code>k<sub>0</sub> = d<sub>2</sub>m<sub>5</sub> &minus; m<sub>1</sub><sup>2</sup> + 2r<sub>a</sub>r<sub>r</sub>m<sub>1</sub> &minus; r<sub>a</sub><sup>2</sup>m<sub>0</sub></code> yield both exact frustum hits (for <code>0 &lt; y &lt; d<sub>2</sub></code>, where <code>y = m<sub>1</sub> &minus; r<sub>a</sub>r<sub>r</sub> + tm<sub>2</sub></code>) and the exact outward normal <code>n = normalize(d<sub>2</sub>p(t) &minus; yv)</code>. Rounded spherical endcaps at <code>a</code> and <code>b</code> ensure airtight <em>C</em><sup>1</sup> closure, including degenerate nested-sphere cases. The v4.0.1 audit fixed a subtle tangent-cone coefficient mismatch and verified HLSL/C++ parity to <strong>0.00&times;10<sup>0</sup></strong> residual.</p>
+
+<h3>3.2 Sound Affine Arithmetic Tile Culling &amp; Bounding-Cone Rejection</h3>
+<p>Two zero-false-reject pre-cullers prune empty space prior to intersection or tracing:</p>
+<ul>
+  <li><strong>2-symbol Affine Arithmetic (<code>HuAffineF32</code>):</strong> Represents tile coordinates as <code>x&#770; = c<sub>0</sub> + c<sub>1</sub>&epsilon;<sub>1</sub> + c<sub>2</sub>&epsilon;<sub>2</sub> + [&minus;e, +e]</code> with conservative multiplication error propagation <code>e<sub>ab</sub> = |c<sub>0a</sub>|e<sub>b</sub> + |c<sub>0b</sub>|e<sub>a</sub> + r<sub>a</sub>r<sub>b</sub></code>. <code>HuAffineQuadricTileCull</code> rejects a tile only when the guaranteed lower bound of <code>x&#770;<sup>2</sup> + y&#770;<sup>2</sup> + z&#770;<sup>2</sup></code> strictly exceeds <code>r<sup>2</sup></code>.</li>
+  <li><strong>Ray Bounding-Cone Rejection (<code>HuRayBoundingConeReject</code>):</strong> Given sphere <code>(c, r)</code> at distance <code>d = &Vert;c &minus; r<sub>o</sub>&Vert;</code> and ray cone cosine <code>cos(&theta;<sub>c</sub>)</code>, computes exact angular sphere radius <code>sin(&theta;<sub>s</sub>) = saturate(r/d)</code> and rejects only when <code>cos(&angle;) &lt; cos(&theta;<sub>c</sub> + &theta;<sub>s</sub>)</code>, guaranteeing zero false rejects even when the ray origin lies inside the sphere.</li>
+</ul>
+
+<h3>3.3 6D Pl&uuml;cker&ndash;Morton-23 Ray Sorting &amp; O(1) Radiance Probe Hash</h3>
+<p>To improve GPU wavefront coherence on secondary rays, <code>HuPluckerMorton23Key(ro, rd, roughness)</code> maps each ray to a 26-bit integer: a 3-bit roughness tier in bits 23&ndash;25 packed above a 23-bit interleaved Morton code formed from <em>non-truncating 7-bit direction-first coordinates</em> <code>q<sub>i</sub> = ((d<sub>i</sub> &amp; 0xF) &lt;&lt; 3) | (m<sub>i</sub> &amp; 0x7)</code>, where <code>m = r<sub>o</sub> &times; d&#770;</code> is the Pl&uuml;cker moment vector. World-space radiance caching (<code>HuMorton23RadianceHash</code>) uses full 30-bit Morton dilation (<code>HuMorton30Encode</code>) mixed with Knuth&rsquo;s golden-ratio multiplier <code>0x9E3779B1</code> to avoid even-cell collisions and wrapping artifacts.</p>
+
+<h2>4. Zero-Variance 1-SPP Light Transport &amp; Reservoir GI</h2>
+<p>HyperPath complements path-traced / Lumen indirect lighting with closed-form 1-sample-per-pixel (1-SPP) analytic shading primitives designed to eliminate Monte Carlo fireflies before temporal accumulation (Table 1).</p>
+
+<table>
+  <thead>
+    <tr>
+      <th>Primitive (<code>HyperUnrealPath.ush</code> / <code>Lumen.ush</code>)</th>
+      <th>Physical / Mathematical Model</th>
+      <th>Key Property</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code>HuKullaContyGgxMultiScatter</code></td>
+      <td>GGX microfacet + Kulla&ndash;Conty energy scale clamped to <code>[1.0, 1.48]</code></td>
+      <td>Restores rough-metal energy loss</td>
+    </tr>
+    <tr>
+      <td><code>Hu4dZonalBounceProbe</code></td>
+      <td>Weighted <code>L0</code> + hemisphere <code>Up/Dn</code> + dominant <code>GlomeDir</code> (zero <code>+Y</code> bias)</td>
+      <td>Compact directional multi-bounce</td>
+    </tr>
+    <tr>
+      <td><code>HuCurvatureToksvigRoughness</code></td>
+      <td><code>clamp(&radic;(r<sup>2</sup> + 0.55 &middot; min(|&kappa;|d&Delta;&theta;, 0.85)<sup>2</sup>), 0.04, 1.0)</code></td>
+      <td>Suppresses micro-specular sparkle</td>
+    </tr>
+    <tr>
+      <td><code>HuCurvatureSssPreint</code></td>
+      <td>Wrapped diffuse + curvature-modulated soft terminator band</td>
+      <td>1-SPP skin / foliage / porcelain SSS</td>
+    </tr>
+    <tr>
+      <td><code>HuBeerLambertCaustic</code></td>
+      <td><code>exp(&minus;&sigma;L)</code> transmission + bounded fold-pair ridge <code>&le; 0.90</code></td>
+      <td>Noise-free glass / water caustics</td>
+    </tr>
+    <tr>
+      <td><code>HuHopfS3Iridescence</code></td>
+      <td>OPD <code>2nd cos(&theta;<sub>t</sub>)</code> mapped across RGB <code>(650, 532, 460) nm</code></td>
+      <td>Thin-film oil / silk / carapace</td>
+    </tr>
+    <tr>
+      <td><code>HuMarschnerFiberLobe</code></td>
+      <td>Shifted tangent half-vector <code>sin(&theta;<sub>h</sub>)<sup>p</sup></code>, <code>p &isin; [2, 96]</code></td>
+      <td>Anisotropic hair / fiber sheen</td>
+    </tr>
+  </tbody>
+</table>
+<div class="caption">Table 1. Closed-form 1-SPP analytic shading and light-transport primitives exported in the HyperUnrealBoost plugin.</div>
+
+<h3>4.1 OptiFlow-Guided Spatiotemporal Reservoir Reuse (<code>HuReservoirGI</code>)</h3>
+<p>To amortize indirect diffuse tracing across frames and neighbors without ReSTIR boiling, <code>HuReservoirGI</code> stores <code>(HitPos, TargetPdf, HitNormal, WeightSum, Radiance, SampleCount)</code>. Candidate updates use PCG-style hash sampling (<code>HuPathRand01</code>). Spatiotemporal merging (<code>HuReservoirMerge</code>) gates reuse on optical-flow confidence (<code>flowConf &gt; 0.15</code>), caps effective history length <code>M<sub>max</sub></code>, and scales weights by the clamped solid-angle Jacobian:</p>
+<div class="formula">J(x<sub>s</sub> &rarr; x<sub>d</sub>, h, n<sub>h</sub>) = clamp( (|n<sub>h</sub> &middot; &omega;&#770;<sub>d</sub>| &middot; &Vert;h &minus; x<sub>s</sub>&Vert;<sup>2</sup>) / max(|n<sub>h</sub> &middot; &omega;&#770;<sub>s</sub>| &middot; &Vert;h &minus; x<sub>d</sub>&Vert;<sup>2</sup>, 10<sup>&minus;4</sup>) , 0 , 8 )</div>
+<p>A companion C++ <code>HyperPathBudgetGovernor</code> with <code>std::isfinite</code> guards dynamically tracks frame budget headroom on CPU/RDG dispatch paths.</p>
+
+<h2>5. Cross-Vendor HyperOptiFlow 2.0 &amp; Demodulated HyperTSR 6.0</h2>
+<h3>5.1 3-Level Pyramidal LDS Optical Flow &amp; Disentangled Reflection Flow</h3>
+<p>Unlike vendor-locked hardware optical-flow SDKs, HyperOptiFlow 2.0 runs entirely in cross-vendor SM6 compute shaders (optional RTX NVOF 4&times;4 seeding is also supported in v3.3&rsquo;s single-level kernel <code>HuOptiFlowBidirectionalCS</code>). Three compute entries form the pyramid:</p>
+<ul>
+  <li><strong><code>HuOptiFlowDownsample2xCS</code>:</strong> Builds 2&times; luma pyramid levels using Rec.709 weights <code>(0.2126, 0.7152, 0.0722)</code>.</li>
+  <li><strong><code>HuOptiFlowPyramidLevelCS</code>:</strong> Loads cooperative groupshared tiles <code>gsPyrPrev[24][24]</code> and <code>gsPyrCurr[18][18]</code> per 16&times;16 threadgroup, propagating coarse flow estimates (<code>&plusmn;28 px/frame</code> effective range) and scoring candidates via an illumination-invariant 8-neighbor/24-tap <em>balanced-ternary Census</em> descriptor paired with SAD cost and Gaussian forward-backward consistency confidence <code>c = exp(&minus;&Vert;v<sub>fwd</sub> + v<sub>bwd</sub>&Vert;<sup>2</sup> / (2&sigma;<sup>2</sup>))</code>.</li>
+  <li><strong><code>HuDisentangledReflFlowCS</code>:</strong> Compares optical flow against surface geometry motion <code>&Delta;v = &Vert;v<sub>flow</sub> &minus; v<sub>geom</sub>&Vert;</code>. On smooth surfaces (<code>roughness &lt; 0.55</code>) with confident divergence (<code>c &gt; 0.45</code>, <code>&Delta;v &gt; 0.35 px</code>), the kernel outputs a separate virtual-image reflection vector <code>reflMv</code> and confidence <code>reflConf</code> alongside a <strong>5-tier adaptive VRRT rate</strong>: <code>0</code> (reuse), <code>1</code> (quarter-rate), <code>2</code> (half-rate), <code>3</code> (full 1&times;1), and <code>4</code> (<strong>2&times; adaptive supersampling</strong> when <code>disocc &gt; 0.55 &amp;&amp; edgeGrad &gt; 0.25</code>).</li>
+</ul>
+
+<h3>5.2 Demodulated HyperTSR 6.0 Resolve</h3>
+<p><code>HuHyperTsr6ResolveCS</code> decouples diffuse irradiance from specular radiance and full-resolution albedo so high-frequency textures are never blurred during temporal accumulation:</p>
+<ol>
+  <li><strong>Structure-Tensor Anisotropic EWA (<code>HuStructureTensorEwa3x3</code>):</strong> Computes Sobel gradients and eigenvalues <code>&lambda;<sub>1</sub>, &lambda;<sub>2</sub></code> of the 2&times;2 structure tensor over the 3&times;3 LDS irradiance tile (<code>gsTsrIrr[18][18]</code>), deriving edge coherence <code>(&lambda;<sub>1</sub> &minus; &lambda;<sub>2</sub>)/(&lambda;<sub>1</sub> + &lambda;<sub>2</sub> + &epsilon;)</code> and tangent direction to stretch the Gaussian kernel along edges (<code>&sigma;<sub>&parallel;</sub> &isin; [1.0, 2.2]</code>) and tighten it across edges (<code>&sigma;<sub>&perp;</sub> &isin; [1.0, 0.52]</code>).</li>
+  <li><strong>Zero-Multiply Steerable Ternary Micro-SR (<code>HuSteerableW158A8MicroSr</code>):</strong> Selects among four directional balanced-ternary Laplacians (horizontal, vertical, and two diagonals) aligned with the edge normal, applying a rational anti-ringing limiter <code>b / (1 + 1.8|b|)</code> clamped to the 3&times;3 neighborhood box.</li>
+  <li><strong>Unit 4D <em>S</em><sup>3</sup> Lift &amp; ZCBF Barrier:</strong> Motion-compensated history is sampled via a 4-tap clamped bilinear fetch (<code>HuLoadBilinearClamped</code>). Both current and history irradiance are mapped onto the unit 3-sphere via inverse stereographic projection:
+    <div class="formula">&phi;(c) = ( 2c / (&Vert;c&Vert;<sup>2</sup> + 1) , (&Vert;c&Vert;<sup>2</sup> &minus; 1) / (&Vert;c&Vert;<sup>2</sup> + 1) ) &isin; <em>S</em><sup>3</sup> &sub; &Ropf;<sup>4</sup></div>
+    so identical HDR colors satisfy <code>&phi;(c) &middot; &phi;(h) = 1.0</code> across luminance scales. A rational barrier <code>ZCBF = (1 + &gamma;(|Y<sub>c</sub> &minus; Y<sub>h</sub>|/span)<sup>2</sup>)<sup>&minus;1</sup></code> suppresses fireflies and dark-hole shimmer without hard clamping bright highlights.</li>
+  <li><strong>1-Step Iterative Back-Projection &amp; Albedo Re-Multiplication:</strong> Applies bounded residual correction <code>I<sub>IBP</sub> = clamp(I<sub>up</sub> + &alpha;(I<sub>curr</sub> &minus; I<sub>avg</sub>), minNb, maxNb)</code>, merges specular radiance using <code>w<sub>spec</sub> = 0.84 &middot; reflConf</code>, and outputs <code>I<sub>IBP</sub> &odot; albedo + spec<sub>merged</sub></code>.</li>
+</ol>
+
+<h2>6. UE 5.0&ndash;5.7+ RDG Plugin &amp; Host Toolchain</h2>
+<div class="two-col">
+  <div>
+    <h4>Exported UE5 Plugin (<code>HyperUnrealBoost</code>, 22 Files)</h4>
+    <p>Registered cleanly inside the <code>Plugins</code> array of <code>*.uproject</code> with Perforce-safe <code>write_text_checked</code> and backup generation:</p>
+    <ul>
+      <li><strong>Module &amp; RDG:</strong> <code>.uplugin</code>, <code>Build.cs</code> (includes <code>"Renderer"</code>), <code>BoostModule</code> (<code>AddShaderSourceDirectoryMapping</code>), <code>BPLibrary</code>, <code>ViewExtension</code> (<code>FSceneViewExtensionBase</code> with <code>Version.h</code>, UE 5.1+ <code>DataDrivenShaderPlatformInfo.h</code>, <code>IsValid()</code> &amp; <code>IsRunningCommandlet()</code> guards).</li>
+      <li><strong>C++17/20 Headers:</strong> <code>Math.h</code> (<code>_umul128</code>), <code>XPBD.h</code> (bounds-guarded), <code>AudioDSP.h</code>, <code>ItSec.h</code> (<code>PLATFORM_WINDOWS=0</code> clean), <code>RayOpt.h</code>, <code>Path.h</code>, <code>ShippingTarget.cs.txt</code>.</li>
+      <li><strong>HLSL SM6 Shaders:</strong> <code>TSR.ush</code>, <code>SDF.ush</code>, <code>Lumen.ush</code>, <code>OptiFlow.ush</code>, <code>Path.ush</code>, <code>OptiFlowPyramid.usf</code>, <code>TSR6.usf</code> — dual-mode <code>#ifdef HU_UE_SHADER_PARAMS</code> supporting both standalone DXC register validation and UE5 <code>FParameters</code> (<code>int2</code> / <code>FIntPoint</code>).</li>
+    </ul>
+  </div>
+  <div>
+    <h4>Host Toolchain (<code>hyper_unreal.exe</code> v4.0.1)</h4>
+    <p>Designed for reversible, scriptable operation across multi-drive Windows setups (<code>vswhere -prerelease</code>, <code>%ProgramFiles%</code>, <code>DRIVE_FIXED</code> scan):</p>
+    <ul>
+      <li><strong>UBT / UBA &amp; Zen DDC:</strong> Schema-valid <code>BuildConfiguration.xml</code> merger preserving sibling tags (cleanly strips UBA when re-run without <code>--uba</code>); <code>[Zen.AutoLaunch]</code> &amp; <code>[DerivedDataBackendGraph]</code> relocation with spaced-path quoting.</li>
+      <li><strong>Reversible INI Merging:</strong> End-of-section insertion respects UE5 last-key-wins precedence; <code>restore-project</code> strips managed blocks cleanly.</li>
+      <li><strong>Runtime &amp; Build Audit:</strong> 2-phase Compile-vs-PIE hybrid governor (keeps <code>zenserver.exe</code> responsive), certified E-Graph HLSL/C++ scanner (<code>opt-hlsl</code>/<code>opt-tree</code>, skipping float modulo &amp; comments), <code>CsvProfiler</code> stutter classifier, PSO kit, WOF compactor, and IoStore/Oodle Kraken packager.</li>
+    </ul>
+  </div>
+</div>
+
+<h2>7. Verification, Compatibility Audit &amp; Open Benchmarks</h2>
+<p>Prior to v4.0.1 publication, the complete plugin, shader suite, and Rust host tooling underwent automated static, compiler, mathematical-parity, and workspace hygiene verification (Table 2). Key defects caught and fixed during the v4.0.1 audit include UE5 INI last-key-wins ordering, a <code>restore_project_configs</code> marker typo (<code>&amp;s6 &rarr; &amp;s7</code>), sticky UBA XML tags, the exact tapered-capsule tangent-cone quadratic, missing motion-compensated bilinear history fetch and <code>reflConf</code> wiring in <code>HuHyperTsr6ResolveCS</code>, shadowed HLSL identifiers, missing <code>"Renderer"</code> module dependency, UE 5.1+ header guards, and <code>std::isfinite</code> / bounds checks in C++ helpers.</p>
+
+<table>
+  <thead>
+    <tr>
+      <th>Verification Target</th>
+      <th>Tool / Configuration</th>
+      <th>Result</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>Rust host &amp; solver unit suite</td>
+      <td><code>cargo test</code> (<code>hyper_unreal_*</code> modules)</td>
+      <td><strong>20 / 20 passed</strong> (0 warnings)</td>
+    </tr>
+    <tr>
+      <td>SM6 Compute Shaders (standalone)</td>
+      <td><code>dxc.exe -T cs_6_0 -WX -O3</code> (all 5 HyperPath entries)</td>
+      <td><strong>5 / 5 passed</strong> (0 errors, 0 warnings)</td>
+    </tr>
+    <tr>
+      <td>SM6 Compute Shaders (UE5 RDG mode)</td>
+      <td><code>dxc.exe -T cs_6_0 -WX -O3 -DHU_UE_SHADER_PARAMS=1</code></td>
+      <td><strong>5 / 5 passed</strong> (0 errors, 0 warnings)</td>
+    </tr>
+    <tr>
+      <td>C++ plugin headers &amp; math parity</td>
+      <td>MSVC <code>cl.exe /W4 /WX /std:c++20 /arch:AVX2</code> (6 headers)</td>
+      <td><strong>Passed</strong> (swept-capsule residual <code>0.00e+00</code>)</td>
+    </tr>
+    <tr>
+      <td>C++17 &amp; non-Windows portability</td>
+      <td>MSVC <code>cl.exe /W4 /WX</code> (<code>/std:c++17</code> &amp; <code>/DPLATFORM_WINDOWS=0</code>)</td>
+      <td><strong>Passed</strong> (0 warnings)</td>
+    </tr>
+    <tr>
+      <td>Workspace static &amp; perf audit</td>
+      <td><code>clippy::perf / correctness / suspicious</code> + <code>sc_top_runs</code></td>
+      <td><strong>0 warnings</strong>; <code>ARCH 100/100</code>; <code>DEEP_BUG_HUNT open=0</code></td>
+    </tr>
+    <tr class="summary-row">
+      <td>MSI Packaging &amp; Upgrade Table</td>
+      <td><code>hyper_unreal.msi</code> (v4.0.1, x64, <code>Upgrade.Attributes=768</code>)</td>
+      <td><strong>655,360 B</strong>, clean upgrade verified</td>
+    </tr>
+  </tbody>
+</table>
+<div class="caption">Table 2. Summary of automated verification performed on commit <code>439369b</code> (Windows x64). All checks are reproducible from source.</div>
+
+<h3>7.1 Limitations &amp; Call for Community Benchmarks</h3>
+<p>Three limitations are highlighted transparently to guide future work and community evaluation:</p>
+<ul>
+  <li><strong>No fabricated in-engine FPS numbers.</strong> While every shader compiles cleanly under DXC SM6 and every algebraic identity matches across HLSL and C++, full-frame GPU timings depend heavily on scene complexity, Lumen card coverage, Nanite overdraw, and GPU architecture. We invite UE5 engineers to capture <code>stat gpu</code> and Unreal Insights traces comparing baseline UE5 Lumen/TSR against <code>HyperUnrealBoost</code> in standard scenes (e.g., <em>City Sample</em>, <em>Lyra</em>, and foliage-heavy open worlds).</li>
+  <li><strong>Single-frame analytic caustics &amp; probes.</strong> <code>HuBeerLambertCaustic</code> and <code>Hu4dZonalBounceProbe</code> trade full multi-bounce path-traced accuracy for deterministic 1-SPP stability and bounded cost; artistic calibration is recommended for hero glass/mirror cinematics.</li>
+  <li><strong>Windows-focused host CLI.</strong> The exported C++ headers guard non-Windows targets via <code>PLATFORM_WINDOWS=0</code>, while the host tuner binary targets Windows x64 (UBT/Zen DDC/Win32 GUI/MSI).</li>
+</ul>
+
+<h2>8. Availability &amp; References</h2>
+<p><strong>Artifact Availability.</strong> Full source code, installer scripts, shader files, and Markdown/HTML copies of this paper are released under the <strong>MIT License</strong> at <code>https://github.com/qpwimblik/stackC</code> (commit <code>439369b</code>). Companion Rust compiler/SIMD tooling is documented in RustBoost v2.0 (<code>https://doi.org/10.5281/zenodo.25766101</code>).</p>
+
+<ol class="refs">
+  <li>Wimblik, Q. P. (2026). <em>RustBoost v2.0: A Zero-Dependency Toolchain Accelerator, Certified E-Graph Superoptimizer, and Runtime-Dispatched SIMD/IT-Security Library for 64-Bit Rust.</em> Zenodo. DOI: <code>10.5281/zenodo.25766101</code>.</li>
+  <li>Wright, D., Narkowicz, K., &amp; Patrick, K. (2022). <em>Lumen: Real-Time Global Illumination in Unreal Engine 5.</em> Advances in Real-Time Rendering in Games, SIGGRAPH 2022.</li>
+  <li>Karis, B., Stubbe, R., &amp; Wihlidal, G. (2021). <em>A Deep Dive into Nanite Virtualized Geometry.</em> Advances in Real-Time Rendering in Games, SIGGRAPH 2021.</li>
+  <li>Kulla, C., &amp; Conty, A. (2017). <em>Revisiting Physically Based Shading at Imageworks.</em> PBS Course, SIGGRAPH 2017.</li>
+  <li>Bitterli, B., Wyman, C., Pharr, M., Shirley, P., Lefohn, A., &amp; Jarosz, W. (2020). <em>Spatiotemporal Reservoir Resampling for Real-Time Ray Tracing with Dynamic Direct Lighting (ReSTIR).</em> ACM Trans. Graph. 39(4).</li>
+  <li>Ouyang, Y., Liu, S., Kettunen, M., Pharr, M., &amp; Pantaleoni, J. (2021). <em>ReSTIR GI: Path Resampling for Real-Time Path Tracing.</em> Computer Graphics Forum 40(8).</li>
+  <li>Marschner, S. R., Jensen, H. W., Cammarano, M., Worley, S., &amp; Hanrahan, P. (2003). <em>Light Scattering from Human Hair Fibers.</em> ACM Trans. Graph. 22(3).</li>
+  <li>Toksvig, M. (2005). <em>Mipmapping Normal Maps.</em> Journal of Graphics Tools 10(3).</li>
+  <li>Willsey, M., Nandi, C., Wang, Y. R., Flatt, O., Tatlock, Z., &amp; Panchekha, P. (2021). <em>egg: Fast and Extensible Equality Saturation.</em> Proc. ACM Program. Lang. 5(POPL).</li>
+</ol>
+
+<footer class="paper-foot">
+  <span>HyperUnreal v4.0.1 (HyperPath) &bull; MIT License</span>
+  <span>stackC Project &bull; Commit <code>439369b</code> &bull; December 30, 2026</span>
+</footer>
+
+</body>
+</html>

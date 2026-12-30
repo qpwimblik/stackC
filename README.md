@@ -11,6 +11,8 @@
   <a href="https://qpwimblik.github.io/stackC/"><img src="https://img.shields.io/badge/Showcase-GitHub_Pages-0d6efd?style=flat-square" alt="Live Showcase Site" /></a>
   <a href="https://github.com/qpwimblik/stackC/releases/latest"><img src="https://img.shields.io/github/v/release/qpwimblik/stackC?style=flat-square" alt="Latest Release" /></a>
   <a href="https://github.com/qpwimblik/stackC/discussions"><img src="https://img.shields.io/badge/Community-Discussions-238636?style=flat-square" alt="GitHub Discussions" /></a>
+  <a href="https://doi.org/10.5281/zenodo.25775806"><img src="https://zenodo.org/badge/DOI/10.5281/zenodo.25775806.svg" alt="HyperUnreal v4.0.1 Zenodo DOI" /></a>
+  <a href="https://doi.org/10.5281/zenodo.25766101"><img src="https://zenodo.org/badge/DOI/10.5281/zenodo.25766101.svg" alt="RustBoost v2.0 Zenodo DOI" /></a>
 </p>
 
 **stackC** is a zero-external-dependency Rust workspace (`edition = "2021"`) by `qpwimblik` uniting the **stackC** compiler and IDE, real-time Windows and Android system governors (**HyperWin Governor** & **HyperDroid Governor**), a GPU-accelerated 4K 60 Hz HDR10 / Dolby Vision / AV1 upscaler (**HyperConverter**), **HyperDOS 4+**, the **PTZ** archiver, **HyperSing** / **HyperMIDI** audio synthesis, deep-research engines (**sc_top_runs**), interactive 3D ray-tracing demos, and formal Lean 4 mathematical proofs.
@@ -40,6 +42,15 @@ Measured on **NVIDIA RTX 4050 Laptop (6 GB VRAM) · Intel Core i5-12450H (4P+4E)
 | **CUDA Module Startup** | Native Ada `sm_89` `.cubin` disk cache | **`49.44 ms` cold → `5.50 ms` warm (`9.0×` faster)** |
 | **60 Hz 10-bit AV1/HEVC Recorder** | Total VRAM & per-frame pipeline time | **`31.65 MB` VRAM · `4.02 ms/frame`** (zero game hitch) |
 | **Architecture & Bug Audit** | `sc_top_runs` (`U:arch(scan)` / `U:deep(bug_hunt)`) | **`100/100` (`monoliths=0, dups=0, cycles=0`) · `open=0`** |
+
+---
+
+## Published Research Papers (Zenodo)
+
+| Paper | Scope | Zenodo DOI | Repository Files |
+| --- | --- | --- | --- |
+| **HyperUnreal v4.0.1 (`HyperPath`)** | Analytic-first Software Lumen (`HyperLumen 2.0`), 3-level cross-vendor `HyperOptiFlow 2.0` + disentangled reflection flow, `HuReservoirGI`, demodulated `HyperTSR 6.0`, 22-file UE 5.0–5.7+ RDG/SM6 plugin, and UBT/Zen DDC/IoStore toolchain | [10.5281/zenodo.25775806](https://zenodo.org/records/25775806) | [PDF](docs/papers/HyperUnreal_v4_Research_Paper.pdf) · [MD](docs/papers/hyper_unreal_paper.md) · [HTML](docs/papers/hyper_unreal_paper.html) |
+| **RustBoost v2.0** | Zero-dependency Rust toolchain accelerator, certified E-Graph superoptimizer (`opt-rs`), `FastModU32`, and runtime-dispatched AVX2+FMA / IT-security library (`rust_boost_rt`) | [10.5281/zenodo.25766101](https://zenodo.org/records/25766101) | [PDF](docs/papers/RustBoost_v2_Technical_Paper.pdf) · [MD](docs/papers/rust_boost_paper.md) · [HTML](docs/papers/rust_boost_paper.html) |
 
 ---
 
@@ -128,6 +139,8 @@ Interactive 3D ray-tracing, hyper-focal rendering, and game demos:
 - **HyperDroid Governor** Android application combining Java UI/VPN/radio telemetry services with a compiled Rust `aarch64-linux-android` native core (`hyperdroid_app/rust_core/`).
 
 ### Formal Proofs & Documentation
+- `docs/papers/HyperUnreal_v4_Research_Paper.pdf` — HyperUnreal v4.0.1 (`HyperPath`) technical note (Zenodo: [`10.5281/zenodo.25775806`](https://zenodo.org/records/25775806))
+- `docs/papers/RustBoost_v2_Technical_Paper.pdf` — RustBoost v2.0 technical note (Zenodo: [`10.5281/zenodo.25766101`](https://zenodo.org/records/25766101))
 - `proofs/PNT_BNK_Proof.lean` — Lean 4 proof
 - `proofs/Lattice_Weakness_Proof.lean` — Lean 4 proof
 - `docs/hyper_focal_neural_optimization_paper.html` — Research paper on hyper-focal neural optimization
