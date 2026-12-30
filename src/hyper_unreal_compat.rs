@@ -16,7 +16,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const HYPER_UNREAL_VERSION: &str = "3.2.0";
+pub const HYPER_UNREAL_VERSION: &str = "3.3.2";
 pub const UBT_MARKER: &str = "<!-- hyper_unreal managed -->";
 
 /// Writes text to `path`, emitting a clear Perforce/VCS-friendly error if the file is read-only.
@@ -53,6 +53,7 @@ pub struct UeVersionCaps {
     pub supports_tsr_update_quality: bool,
     pub supports_uba: bool,
     pub supports_quantized_mip_bias: bool,
+    pub supports_view_mip_bias: bool,
 }
 
 impl UeVersionCaps {
@@ -68,6 +69,7 @@ impl UeVersionCaps {
             supports_tsr_update_quality: major > 5 || (major == 5 && minor >= 4),
             supports_uba: major > 5 || (major == 5 && minor >= 5),
             supports_quantized_mip_bias: major > 5 || (major == 5 && minor >= 6),
+            supports_view_mip_bias: major > 5 || (major == 5 && minor >= 1),
         }
     }
 }
@@ -190,8 +192,15 @@ pub fn discover_all_ue_engines() -> Vec<UeEngineEntry> {
         }
     };
 
-    let manifest = Path::new(r"C:\ProgramData\Epic\UnrealEngineLauncher\LauncherInstalled.dat");
-    if let Ok(txt) = fs::read_to_string(manifest) {
+    let prog_data = std::env::var("ProgramData")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| r"C:\ProgramData".to_string());
+    let manifest = Path::new(&prog_data)
+        .join("Epic")
+        .join("UnrealEngineLauncher")
+        .join("LauncherInstalled.dat");
+    if let Ok(txt) = fs::read_to_string(&manifest) {
         for e in parse_launcher_installed_dat(&txt) {
             if e.path.join("Engine").is_dir() {
                 push_unique(e);
@@ -243,10 +252,14 @@ pub fn discover_all_ue_engines() -> Vec<UeEngineEntry> {
             scan_roots.push(PathBuf::from(local).join("Programs").join("Epic Games"));
         }
     }
-    for drv in b'C'..=b'Z' {
-        let root = PathBuf::from(format!("{}:\\Epic Games", drv as char));
-        if root.is_dir() {
-            scan_roots.push(root);
+    for drv in fixed_drive_letters() {
+        let root_a = PathBuf::from(format!("{drv}:\\Epic Games"));
+        if root_a.is_dir() {
+            scan_roots.push(root_a);
+        }
+        let root_b = PathBuf::from(format!("{drv}:\\Program Files\\Epic Games"));
+        if root_b.is_dir() {
+            scan_roots.push(root_b);
         }
     }
     for env_key in ["UE_ROOT", "UNREAL_ENGINE_ROOT"] {
@@ -289,6 +302,93 @@ pub fn discover_all_ue_engines() -> Vec<UeEngineEntry> {
     out
 }
 
+fn fixed_drive_letters() -> Vec<char> {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetLogicalDrives() -> u32;
+            fn GetDriveTypeW(root: *const u16) -> u32;
+        }
+        const DRIVE_FIXED: u32 = 3;
+        let mut out = Vec::new();
+        // SAFETY: Win32 GetLogicalDrives & GetDriveTypeW take null-terminated UTF-16 drive roots.
+        let mask = unsafe { GetLogicalDrives() };
+        for i in 0..26u32 {
+            if (mask & (1u32 << i)) != 0 {
+                let letter = (b'A' + i as u8) as char;
+                if letter < 'C' {
+                    continue;
+                }
+                let root: [u16; 4] = [letter as u16, b':' as u16, b'\\' as u16, 0];
+                let kind = unsafe { GetDriveTypeW(root.as_ptr()) };
+                if kind == DRIVE_FIXED {
+                    out.push(letter);
+                }
+            }
+        }
+        out
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+fn extract_json_u32_after(s: &str, key: &str) -> Option<u32> {
+    let pos = s.find(key)?;
+    let after = &s[pos + key.len()..];
+    let colon = after.find(':')?;
+    let val = after[colon + 1..].trim_start();
+    let end = val.find(|c: char| !c.is_ascii_digit()).unwrap_or(val.len());
+    if end == 0 {
+        return None;
+    }
+    val[..end].parse::<u32>().ok()
+}
+
+fn extract_json_array_slice<'a>(txt: &'a str, key: &str) -> Option<&'a str> {
+    let pos = txt.find(key)?;
+    let after = &txt[pos + key.len()..];
+    let br_rel = after.find('[')?;
+    let arr = &after[br_rel..];
+    let bytes = arr.as_bytes();
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if in_str {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                in_str = false;
+            }
+        } else if bytes[i] == b'"' {
+            in_str = true;
+        } else if bytes[i] == b'[' {
+            depth += 1;
+        } else if bytes[i] == b']' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(&arr[..=i]);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn read_engine_build_version_caps(engine_dir: &Path) -> Option<UeVersionCaps> {
+    let bv = engine_dir.join("Engine").join("Build").join("Build.version");
+    let raw = fs::read_to_string(bv).ok()?;
+    let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    let maj = extract_json_u32_after(clean, "\"MajorVersion\"")?;
+    let min = extract_json_u32_after(clean, "\"MinorVersion\"")?;
+    Some(UeVersionCaps::from_version(maj, min))
+}
+
 pub fn parse_engine_version(assoc: &str) -> Option<(u32, u32)> {
     let trimmed = assoc.trim().strip_prefix("UE_").unwrap_or(assoc.trim());
     let mut parts = trimmed.split('.');
@@ -319,7 +419,7 @@ pub fn parse_uproject_in_dir(project_dir: &Path) -> Option<UProjectInfo> {
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "Project".to_string());
     let engine_association = extract_json_str_after(txt, "\"EngineAssociation\"").unwrap_or_default();
-    let version_caps = parse_engine_version(&engine_association)
+    let mut version_caps = parse_engine_version(&engine_association)
         .map(|(mj, mn)| UeVersionCaps::from_version(mj, mn));
 
     let engines = discover_all_ue_engines();
@@ -343,10 +443,15 @@ pub fn parse_uproject_in_dir(project_dir: &Path) -> Option<UProjectInfo> {
                 || eid_no_prefix.eq_ignore_ascii_case(assoc_no_prefix)
         })
         .map(|e| e.path.clone());
+    if version_caps.is_none() {
+        if let Some(ref eng_path) = matched_engine {
+            version_caps = read_engine_build_version_caps(eng_path);
+        }
+    }
 
     let mut plugins = Vec::new();
-    if let Some(ppos) = txt.find("\"Plugins\"") {
-        let mut rest = &txt[ppos..];
+    if let Some(arr) = extract_json_array_slice(txt, "\"Plugins\"") {
+        let mut rest = arr;
         while let Some(np) = rest.find("\"Name\"") {
             let chunk = &rest[np..];
             if let Some(nm) = extract_json_str_after(chunk, "\"Name\"") {
@@ -380,11 +485,15 @@ pub fn probe_vs_and_sdk() -> VsToolchainInfo {
     let mut info = VsToolchainInfo::default();
     #[cfg(windows)]
     {
+        let pf_x86 = std::env::var("ProgramFiles(x86)")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| r"C:\Program Files (x86)".to_string());
         let vswhere_cands = [
-            r"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe",
-            r"C:\Program Files\Microsoft Visual Studio\Installer\vswhere.exe",
+            PathBuf::from(&pf_x86).join(r"Microsoft Visual Studio\Installer\vswhere.exe"),
+            PathBuf::from(r"C:\Program Files\Microsoft Visual Studio\Installer\vswhere.exe"),
         ];
-        if let Some(vswhere) = vswhere_cands.iter().map(Path::new).find(|p| p.is_file()) {
+        if let Some(vswhere) = vswhere_cands.iter().find(|p| p.is_file()) {
             let vs_s = vswhere.to_string_lossy();
             let base_args = [
                 "-latest",
@@ -446,22 +555,42 @@ pub fn probe_vs_and_sdk() -> VsToolchainInfo {
                 }
             }
         }
-        let kits_inc = Path::new(r"C:\Program Files (x86)\Windows Kits\10\Include");
-        if let Ok(rd) = fs::read_dir(kits_inc) {
-            let mut vers: Vec<String> = rd
-                .flatten()
-                .filter_map(|e| {
-                    let s = e.file_name().to_string_lossy().to_string();
-                    if s.starts_with("10.0.") && e.path().is_dir() {
-                        Some(s)
-                    } else {
-                        None
+        let mut kits_roots: Vec<PathBuf> = vec![PathBuf::from(&pf_x86).join(r"Windows Kits\10")];
+        if !kits_roots[0].join("Include").is_dir() {
+            if let Some(reg_out) = run_quiet(
+                "reg",
+                &["query", r"HKLM\SOFTWARE\Microsoft\Windows Kits\Installed Roots", "/v", "KitsRoot10"],
+            ) {
+                for line in reg_out.lines() {
+                    if let Some((_, val)) = line.split_once("REG_SZ") {
+                        let kr = PathBuf::from(val.trim());
+                        if kr.join("Include").is_dir() {
+                            kits_roots.insert(0, kr);
+                            break;
+                        }
                     }
-                })
-                .collect();
-            vers.sort_by_key(|v| parse_dotted_version_tuple(v));
-            if let Some(best) = vers.pop() {
-                info.win_sdk_version = best;
+                }
+            }
+        }
+        for kr in kits_roots {
+            let kits_inc = kr.join("Include");
+            if let Ok(rd) = fs::read_dir(&kits_inc) {
+                let mut vers: Vec<String> = rd
+                    .flatten()
+                    .filter_map(|e| {
+                        let s = e.file_name().to_string_lossy().to_string();
+                        if s.starts_with("10.0.") && e.path().is_dir() {
+                            Some(s)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                vers.sort_by_key(|v| parse_dotted_version_tuple(v));
+                if let Some(best) = vers.pop() {
+                    info.win_sdk_version = best;
+                    break;
+                }
             }
         }
     }
@@ -625,6 +754,47 @@ pub fn merge_ubt_xml_preserving_siblings(
     )
 }
 
+/// Strips a managed INI block delimited by `; >>> hyper_unreal {tag} >>>` / `; <<< hyper_unreal {tag} <<<`
+/// (and legacy `; >>> hyper_unreal managed >>>` / `; <<< hyper_unreal managed <<<`).
+pub fn strip_managed_ini_block(src: &str, tag: &str) -> String {
+    let begin = format!("; >>> hyper_unreal {tag} >>>");
+    let end = format!("; <<< hyper_unreal {tag} <<<");
+    let mut out = Vec::new();
+    let mut in_blk = false;
+    let norm = src.replace("\r\n", "\n");
+    for raw in norm.lines() {
+        let t = raw.trim();
+        if t == begin || t == "; >>> hyper_unreal managed >>>" {
+            in_blk = true;
+            continue;
+        }
+        if t == end || t == "; <<< hyper_unreal managed <<<" {
+            in_blk = false;
+            continue;
+        }
+        if !in_blk {
+            out.push(raw);
+        }
+    }
+    while out.last().map(|l| l.trim().is_empty()).unwrap_or(false) {
+        out.pop();
+    }
+    if out.is_empty() {
+        String::new()
+    } else {
+        let mut s = out.join("\n");
+        s.push('\n');
+        s
+    }
+}
+
+/// Returns `true` if `txt` contains a non-commented INI line starting with `key=` (case-insensitive).
+pub fn ini_has_key(txt: &str, key: &str) -> bool {
+    let prefix = format!("{}=", key.to_ascii_lowercase());
+    txt.lines()
+        .any(|l| l.trim().to_ascii_lowercase().starts_with(&prefix))
+}
+
 /// Section-aware INI merger: inserts managed block under an existing `[Section]` header
 /// (zero duplicate section headers), or appends a new `[Section]` cleanly.
 pub fn merge_ini_section_managed(
@@ -636,23 +806,8 @@ pub fn merge_ini_section_managed(
     let begin = format!("; >>> hyper_unreal {tag} >>>");
     let end = format!("; <<< hyper_unreal {tag} <<<");
     let clean = existing.strip_prefix('\u{feff}').unwrap_or(existing);
-    let norm = clean.replace("\r\n", "\n");
-    let mut lines: Vec<String> = Vec::new();
-    let mut in_blk = false;
-    for raw in norm.lines() {
-        let t = raw.trim();
-        if t == begin {
-            in_blk = true;
-            continue;
-        }
-        if t == end {
-            in_blk = false;
-            continue;
-        }
-        if !in_blk {
-            lines.push(raw.to_string());
-        }
-    }
+    let stripped = strip_managed_ini_block(clean, tag);
+    let mut lines: Vec<String> = stripped.lines().map(|s| s.to_string()).collect();
     while lines.last().map(|l| l.trim().is_empty()).unwrap_or(false) {
         lines.pop();
     }
@@ -666,10 +821,8 @@ pub fn merge_ini_section_managed(
         .iter()
         .position(|l| l.trim().eq_ignore_ascii_case(section_header))
     {
-        let mut ins = pos + 1;
-        for b in block {
+        for (ins, b) in (pos + 1..).zip(block) {
             lines.insert(ins, b);
-            ins += 1;
         }
         let mut out = lines.join("\n");
         out.push('\n');
@@ -731,7 +884,8 @@ pub fn export_uat_shipping_script(project_dir: &Path, gold: bool) -> Result<Stri
 }
 
 /// Configures Local DDC / Zen Storage Server path relocation cleanly in `Config/DefaultEngine.ini`.
-/// Writes `[Zen.AutoLaunch]` (UE 5.4–5.7+ `ZenLocal`) AND `[DerivedDataBackendGraph]` (UE 5.0–5.3).
+/// Writes `[Zen.AutoLaunch]` (UE 5.4–5.7+ `ZenLocal`), `[DerivedDataBackendGraph]` (source builds),
+/// AND `[InstalledDerivedDataBackendGraph]` (Epic Launcher installed builds).
 pub fn apply_zen_ddc_config(project_dir: &Path, ddc_dir: &Path) -> Result<String, String> {
     let cfg_dir = project_dir.join("Config");
     fs::create_dir_all(&cfg_dir).map_err(|e| format!("create Config: {e}"))?;
@@ -749,9 +903,10 @@ pub fn apply_zen_ddc_config(project_dir: &Path, ddc_dir: &Path) -> Result<String
     let zen_kvs = vec![format!("DataPath={clean_path}/Zen")];
     let m1 = merge_ini_section_managed(&existing, "[Zen.AutoLaunch]", "zen", &zen_kvs);
     let kvs = vec![
-        format!("Local=(Type=FileSystem, ReadOnly=false, Clean=false, Flush=false, PurgeTransient=true, DeleteUnused=true, UnusedFileAge=34, FoldersToClean=-1, Path={clean_path})"),
+        format!("Local=(Type=FileSystem, ReadOnly=false, Clean=false, Flush=false, PurgeTransient=true, DeleteUnused=true, UnusedFileAge=34, FoldersToClean=-1, Path=\"{clean_path}\")"),
     ];
-    let out = merge_ini_section_managed(&m1, "[DerivedDataBackendGraph]", "ddc", &kvs);
+    let m2 = merge_ini_section_managed(&m1, "[DerivedDataBackendGraph]", "ddc", &kvs);
+    let out = merge_ini_section_managed(&m2, "[InstalledDerivedDataBackendGraph]", "ddc_inst", &kvs);
     write_text_checked(&ini_path, &out)?;
     Ok(ini_path.to_string_lossy().to_string())
 }
@@ -918,6 +1073,8 @@ mod tests {
         assert!(zen_txt.contains("[Zen.AutoLaunch]"));
         assert!(zen_txt.contains("DataPath=D:/UE_DDC/Zen"));
         assert!(zen_txt.contains("[DerivedDataBackendGraph]"));
+        assert!(zen_txt.contains("[InstalledDerivedDataBackendGraph]"));
+        assert!(zen_txt.contains("Path=\"D:/UE_DDC\""));
         let uat = export_uat_shipping_script(&dir, true).expect("uat");
         assert!(Path::new(&uat).is_file());
         let vcs = audit_vcs_and_precook(&dir, true).expect("vcs");
@@ -959,5 +1116,40 @@ mod tests {
         );
         assert!(out.contains("r.Lumen=1"));
         assert!(out.contains("r.AntiAliasingMethod=4"));
+    }
+
+    #[test]
+    fn uproject_plugins_scope_and_build_version_caps_and_spaced_ddc_work() {
+        let dir = std::env::temp_dir().join(format!("hu_compat_edge_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("FakeEngine/Engine/Build")).expect("mkdir eng");
+        fs::write(
+            dir.join("FakeEngine/Engine/Build/Build.version"),
+            "{\"MajorVersion\": 5, \"MinorVersion\": 5, \"PatchVersion\": 2}\n",
+        )
+        .expect("bv");
+        let caps = read_engine_build_version_caps(&dir.join("FakeEngine")).expect("caps");
+        assert_eq!((caps.major, caps.minor), (5, 5));
+        assert!(caps.supports_uba);
+        assert!(caps.supports_view_mip_bias);
+        assert!(!caps.supports_quantized_mip_bias);
+
+        // Modules appearing AFTER Plugins must NOT be parsed as plugins.
+        fs::write(
+            dir.join("Edge.uproject"),
+            "{\n  \"EngineAssociation\": \"5.5\",\n  \"Plugins\": [{\"Name\": \"Niagara\", \"Enabled\": true}],\n  \"Modules\": [{\"Name\": \"MyGameModule\", \"Type\": \"Runtime\"}]\n}\n",
+        )
+        .expect("uproj");
+        let up = parse_uproject_in_dir(&dir).expect("parse uproj");
+        assert_eq!(up.plugins, vec!["Niagara".to_string()]);
+
+        // Spaced DDC path must be quoted and written for both source and installed graphs.
+        let ini = apply_zen_ddc_config(&dir, Path::new(r"D:\My Games\UE DDC")).expect("zen spaced");
+        let txt = fs::read_to_string(&ini).expect("read ini");
+        assert!(txt.contains("Path=\"D:/My Games/UE DDC\""));
+        assert!(txt.contains("[InstalledDerivedDataBackendGraph]"));
+        assert!(txt.contains("[DerivedDataBackendGraph]"));
+        assert!(txt.contains("[Zen.AutoLaunch]"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

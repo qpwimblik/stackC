@@ -15,14 +15,18 @@ mod win_gui {
         format_vcs_precook,
     };
     use crate::hyper_unreal_core::{
-        apply_ubt_boost, default_ubt_config_path, format_hu_audit, prewarm_unreal_workspace,
-        probe_hyper_unreal_host, restore_ubt_config, run_hyper_unreal_doctor, HYPER_UNREAL_VERSION,
+        apply_ubt_boost, default_ubt_config_path, export_ue_defender_script, format_hu_audit,
+        prewarm_unreal_workspace, probe_hyper_unreal_host, restore_ubt_config,
+        run_hyper_unreal_doctor, HYPER_UNREAL_VERSION,
     };
     use crate::hyper_unreal_dev::{
         apply_pso_kit, audit_cpp_project, format_cpp_audit, format_tree_opt,
         govern_ue_processes_once, opt_project_tree,
     };
-    use crate::hyper_unreal_pkg::{audit_ue_package_dir, format_pkg_audit};
+    use crate::hyper_unreal_lumen::{apply_lumen_to_project, solve_ue_lumen_plan};
+    use crate::hyper_unreal_pkg::{
+        apply_pkg_size_config, audit_ue_package_dir, format_pkg_audit,
+    };
     use crate::hyper_unreal_tsr::{
         apply_tsr_to_project, install_plugin_to_project, restore_project_configs,
         solve_ue_tsr_plan, TsrPreset,
@@ -42,6 +46,7 @@ mod win_gui {
     const WM_SIZE: u32 = 0x0005;
     const WM_COMMAND: u32 = 0x0111;
     const WM_SETFONT: u32 = 0x0030;
+    const EM_SETLIMITTEXT: u32 = 0x00C5;
     const CW_USEDEFAULT: i32 = 0x8000_0000u32 as i32;
 
     const ID_PATH: usize = 100;
@@ -61,6 +66,9 @@ mod win_gui {
     const ID_VCS: usize = 213;
     const ID_UAT: usize = 214;
     const ID_ZEN: usize = 215;
+    const ID_LUMEN: usize = 216;
+    const ID_OPTPKG: usize = 217;
+    const ID_DEFENDER: usize = 218;
     const ID_LOG: usize = 300;
 
     #[repr(C)]
@@ -78,6 +86,7 @@ mod win_gui {
     #[link(name = "kernel32")]
     extern "system" {
         fn GetModuleHandleW(name: *const u16) -> *mut c_void;
+        fn GetProcAddress(hmod: isize, sym: *const u8) -> *const c_void;
     }
 
     #[link(name = "user32")]
@@ -112,7 +121,23 @@ mod win_gui {
 
     #[link(name = "gdi32")]
     extern "system" {
-        fn GetStockObject(i: i32) -> *mut c_void;
+        fn CreateFontW(
+            height: i32,
+            width: i32,
+            escapement: i32,
+            orientation: i32,
+            weight: i32,
+            italic: u32,
+            underline: u32,
+            strikeout: u32,
+            charset: u32,
+            out_prec: u32,
+            clip_prec: u32,
+            quality: u32,
+            pitch_family: u32,
+            face: *const u16,
+        ) -> *mut c_void;
+        fn DeleteObject(obj: *mut c_void) -> i32;
     }
 
     #[link(name = "shell32")]
@@ -124,12 +149,38 @@ mod win_gui {
     #[link(name = "ole32")]
     extern "system" {
         fn CoInitializeEx(reserved: *mut c_void, coinit: u32) -> i32;
+        fn CoUninitialize();
         fn CoTaskMemFree(p: *mut c_void);
     }
 
     static H_PATH: AtomicUsize = AtomicUsize::new(0);
     static H_BROWSE: AtomicUsize = AtomicUsize::new(0);
     static H_LOG: AtomicUsize = AtomicUsize::new(0);
+    static H_FONT_UI: AtomicUsize = AtomicUsize::new(0);
+    static H_FONT_MONO: AtomicUsize = AtomicUsize::new(0);
+    static CUR_DPI: AtomicUsize = AtomicUsize::new(96);
+
+    #[inline]
+    fn sc(px: i32, dpi: i32) -> i32 {
+        (px * dpi + 48) / 96
+    }
+
+    unsafe fn query_hwnd_dpi(hwnd: HWND) -> i32 {
+        type FnGetDpi = unsafe extern "system" fn(HWND) -> u32;
+        let u32_mod = GetModuleHandleW(to_wide("user32.dll").as_ptr());
+        if !u32_mod.is_null() {
+            let p = GetProcAddress(u32_mod as isize, c"GetDpiForWindow".as_ptr().cast());
+            if !p.is_null() {
+                // SAFETY: `p` is non-null `GetDpiForWindow` from `user32.dll`.
+                let f: FnGetDpi = std::mem::transmute_copy(&p);
+                let d = f(hwnd) as i32;
+                if (72..=384).contains(&d) {
+                    return d;
+                }
+            }
+        }
+        96
+    }
 
     unsafe fn get_project_dir() -> PathBuf {
         let hp = H_PATH.load(Ordering::Relaxed) as HWND;
@@ -139,7 +190,11 @@ mod win_gui {
         let mut buf = [0u16; 1024];
         let n = GetWindowTextW(hp, buf.as_mut_ptr(), 1024);
         if n > 0 {
-            let s = String::from_utf16_lossy(&buf[..n as usize]).trim().to_string();
+            let s = String::from_utf16_lossy(&buf[..n as usize])
+                .trim()
+                .trim_matches('"')
+                .trim()
+                .to_string();
             if !s.is_empty() {
                 return PathBuf::from(s);
             }
@@ -160,25 +215,37 @@ mod win_gui {
     unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         match msg {
             WM_DESTROY => {
+                let fu = H_FONT_UI.swap(0, Ordering::Relaxed) as *mut c_void;
+                let fm = H_FONT_MONO.swap(0, Ordering::Relaxed) as *mut c_void;
+                if !fu.is_null() {
+                    DeleteObject(fu);
+                }
+                if !fm.is_null() {
+                    DeleteObject(fm);
+                }
+                H_PATH.store(0, Ordering::Relaxed);
+                H_BROWSE.store(0, Ordering::Relaxed);
+                H_LOG.store(0, Ordering::Relaxed);
                 PostQuitMessage(0);
                 0
             }
             WM_SIZE => {
                 let cw = (lp as usize & 0xFFFF) as i32;
                 let ch = ((lp as usize >> 16) & 0xFFFF) as i32;
-                if cw >= 320 && ch >= 260 {
+                let dpi = CUR_DPI.load(Ordering::Relaxed) as i32;
+                if cw >= sc(320, dpi) && ch >= sc(260, dpi) {
                     let hp = H_PATH.load(Ordering::Relaxed) as HWND;
                     let hb = H_BROWSE.load(Ordering::Relaxed) as HWND;
                     let hl = H_LOG.load(Ordering::Relaxed) as HWND;
-                    let edit_w = (cw - 200 - 110).max(100);
+                    let edit_w = (cw - sc(200, dpi) - sc(110, dpi)).max(sc(100, dpi));
                     if !hp.is_null() {
-                        MoveWindow(hp, 200, 12, edit_w, 26, 1);
+                        MoveWindow(hp, sc(200, dpi), sc(12, dpi), edit_w, sc(26, dpi), 1);
                     }
                     if !hb.is_null() {
-                        MoveWindow(hb, 208 + edit_w, 12, 86, 26, 1);
+                        MoveWindow(hb, sc(208, dpi) + edit_w, sc(12, dpi), sc(86, dpi), sc(26, dpi), 1);
                     }
                     if !hl.is_null() {
-                        MoveWindow(hl, 14, 156, (cw - 28).max(200), (ch - 170).max(80), 1);
+                        MoveWindow(hl, sc(14, dpi), sc(156, dpi), (cw - sc(28, dpi)).max(sc(200, dpi)), (ch - sc(170, dpi)).max(sc(80, dpi)), 1);
                     }
                 }
                 0
@@ -233,8 +300,23 @@ mod win_gui {
                         Err(e) => set_log(&format!("PSO Kit Error: {e}")),
                     },
                     ID_PLUGIN => match install_plugin_to_project(&dir) {
-                        Ok(p) => set_log(&format!("Installed HyperUnrealBoost v3.2 (13 files):\n{p}")),
+                        Ok(p) => set_log(&format!("Installed HyperUnrealBoost v{HYPER_UNREAL_VERSION} (16 files):\n{p}")),
                         Err(e) => set_log(&format!("Install Plugin Error: {e}")),
+                    },
+                    ID_LUMEN => {
+                        let plan = solve_ue_lumen_plan("balanced", None);
+                        match apply_lumen_to_project(&dir, &plan) {
+                            Ok(ini) => set_log(&format!("HyperLumen + OptiFlow Applied ({}, hw_rt={}, atlas={}, async={}):\n{ini}", plan.preset, plan.hw_ray_tracing, plan.surface_cache_atlas, plan.async_compute)),
+                            Err(e) => set_log(&format!("HyperLumen Error: {e}")),
+                        }
+                    },
+                    ID_OPTPKG => match apply_pkg_size_config(&dir, false) {
+                        Ok(ini) => set_log(&format!("Package Size Tuning Applied (IoStore + Oodle + Shared Shaders):\n{ini}")),
+                        Err(e) => set_log(&format!("Optimize Pkg Error: {e}")),
+                    },
+                    ID_DEFENDER => match export_ue_defender_script(&dir) {
+                        Ok(p) => set_log(&format!("Exported UE5 Defender Exclusion Script:\n{p}\nRun elevated PowerShell to review & apply.")),
+                        Err(e) => set_log(&format!("Defender Script Error: {e}")),
                     },
                     ID_VCS => match audit_vcs_and_precook(&dir, false) {
                         Ok(r) => set_log(&format_vcs_precook(&r)),
@@ -317,47 +399,56 @@ mod win_gui {
                 null_mut(),
             );
             if hwnd.is_null() {
+                CoUninitialize();
                 return 1;
             }
-            let ui_font = GetStockObject(17); // DEFAULT_GUI_FONT
-            let mono_font = GetStockObject(13); // SYSTEM_FIXED_FONT
+            let dpi = query_hwnd_dpi(hwnd);
+            CUR_DPI.store(dpi as usize, Ordering::Relaxed);
+            MoveWindow(hwnd, sc(120, dpi), sc(80, dpi), sc(920, dpi), sc(600, dpi), 0);
+            let ui_font = CreateFontW(-sc(13, dpi), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, to_wide("Segoe UI").as_ptr());
+            let mono_font = CreateFontW(-sc(13, dpi), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, to_wide("Consolas").as_ptr());
+            H_FONT_UI.store(ui_font as usize, Ordering::Relaxed);
+            H_FONT_MONO.store(mono_font as usize, Ordering::Relaxed);
             let lbl_cls = to_wide("STATIC");
             let edit_cls = to_wide("EDIT");
             let btn_cls = to_wide("BUTTON");
 
-            let lbl = CreateWindowExW(0, lbl_cls.as_ptr(), to_wide("UE5 Project / Package Folder:").as_ptr(), WS_CHILD | WS_VISIBLE, 14, 16, 185, 22, hwnd, null_mut(), inst, null_mut());
+            let lbl = CreateWindowExW(0, lbl_cls.as_ptr(), to_wide("UE5 Project / Package Folder:").as_ptr(), WS_CHILD | WS_VISIBLE, sc(14, dpi), sc(16, dpi), sc(185, dpi), sc(22, dpi), hwnd, null_mut(), inst, null_mut());
             SendMessageW(lbl, WM_SETFONT, ui_font as usize, 1);
 
             let cur_dir = std::env::current_dir()
                 .map(|p| p.to_string_lossy().to_string())
                 .unwrap_or_else(|_| ".".to_string());
-            let hp = CreateWindowExW(0, edit_cls.as_ptr(), to_wide(&cur_dir).as_ptr(), WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL, 200, 12, 600, 26, hwnd, ID_PATH as *mut c_void, inst, null_mut());
+            let hp = CreateWindowExW(0, edit_cls.as_ptr(), to_wide(&cur_dir).as_ptr(), WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL, sc(200, dpi), sc(12, dpi), sc(600, dpi), sc(26, dpi), hwnd, ID_PATH as *mut c_void, inst, null_mut());
             SendMessageW(hp, WM_SETFONT, ui_font as usize, 1);
             H_PATH.store(hp as usize, Ordering::Relaxed);
 
-            let browse = CreateWindowExW(0, btn_cls.as_ptr(), to_wide("Browse...").as_ptr(), WS_CHILD | WS_VISIBLE, 808, 12, 86, 26, hwnd, ID_BROWSE as *mut c_void, inst, null_mut());
+            let browse = CreateWindowExW(0, btn_cls.as_ptr(), to_wide("Browse...").as_ptr(), WS_CHILD | WS_VISIBLE, sc(808, dpi), sc(12, dpi), sc(86, dpi), sc(26, dpi), hwnd, ID_BROWSE as *mut c_void, inst, null_mut());
             SendMessageW(browse, WM_SETFONT, ui_font as usize, 1);
             H_BROWSE.store(browse as usize, Ordering::Relaxed);
 
-            let buttons: [(usize, &str, i32, i32); 15] = [
-                (ID_AUDIT,   "Audit Host",      14,  50),
-                (ID_DOCTOR,  "Doctor",          162, 50),
-                (ID_UBT,     "Boost UBT",       310, 50),
-                (ID_TSR,     "Apply TSR-Ultra", 458, 50),
-                (ID_PSO,     "Apply PSO Kit",   606, 50),
-                (ID_PLUGIN,  "Install Plug v3.2", 754, 50),
-                (ID_CPP,     "Audit C++",       14,  84),
-                (ID_OPTTREE, "Opt HLSL/C++",    162, 84),
-                (ID_PKG,     "Audit Package",   310, 84),
-                (ID_PREWARM, "Prewarm Standby", 458, 84),
-                (ID_GOVERN,  "Govern Once",     606, 84),
-                (ID_RESTORE, "Restore Backups", 754, 84),
-                (ID_VCS,     "Audit VCS",       14,  118),
-                (ID_UAT,     "Export RunUAT",   162, 118),
-                (ID_ZEN,     "Zen DDC Tune",    310, 118),
+            let buttons: [(usize, &str, i32, i32); 18] = [
+                (ID_AUDIT,    "Audit Host",      14,  50),
+                (ID_DOCTOR,   "Doctor",          162, 50),
+                (ID_UBT,      "Boost UBT",       310, 50),
+                (ID_TSR,      "Apply TSR-Ultra", 458, 50),
+                (ID_PSO,      "Apply PSO Kit",   606, 50),
+                (ID_PLUGIN,   "Install Plugin",  754, 50),
+                (ID_CPP,      "Audit C++",       14,  84),
+                (ID_OPTTREE,  "Opt HLSL/C++",    162, 84),
+                (ID_PKG,      "Audit Package",   310, 84),
+                (ID_PREWARM,  "Prewarm Standby", 458, 84),
+                (ID_GOVERN,   "Govern Once",     606, 84),
+                (ID_RESTORE,  "Restore Backups", 754, 84),
+                (ID_VCS,      "Audit VCS",       14,  118),
+                (ID_UAT,      "Export RunUAT",   162, 118),
+                (ID_ZEN,      "Zen DDC Tune",    310, 118),
+                (ID_LUMEN,    "Apply HyperLumen", 458, 118),
+                (ID_OPTPKG,   "Optimize Pkg",    606, 118),
+                (ID_DEFENDER, "Defender Script", 754, 118),
             ];
             for (id, text, x, y) in buttons {
-                let b = CreateWindowExW(0, btn_cls.as_ptr(), to_wide(text).as_ptr(), WS_CHILD | WS_VISIBLE, x, y, 140, 28, hwnd, id as *mut c_void, inst, null_mut());
+                let b = CreateWindowExW(0, btn_cls.as_ptr(), to_wide(text).as_ptr(), WS_CHILD | WS_VISIBLE, sc(x, dpi), sc(y, dpi), sc(140, dpi), sc(28, dpi), hwnd, id as *mut c_void, inst, null_mut());
                 SendMessageW(b, WM_SETFONT, ui_font as usize, 1);
             }
 
@@ -369,16 +460,17 @@ mod win_gui {
                 ))
                 .as_ptr(),
                 WS_CHILD | WS_VISIBLE | WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY,
-                14,
-                156,
-                880,
-                386,
+                sc(14, dpi),
+                sc(156, dpi),
+                sc(880, dpi),
+                sc(386, dpi),
                 hwnd,
                 ID_LOG as *mut c_void,
                 inst,
                 null_mut(),
             );
             SendMessageW(hl, WM_SETFONT, mono_font as usize, 1);
+            SendMessageW(hl, EM_SETLIMITTEXT, 512 * 1024, 0);
             H_LOG.store(hl as usize, Ordering::Relaxed);
 
             let mut msg = MSG::default();
@@ -386,6 +478,7 @@ mod win_gui {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
+            CoUninitialize();
             0
         }
     }

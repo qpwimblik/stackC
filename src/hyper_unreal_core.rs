@@ -123,7 +123,7 @@ pub fn default_hyper_unreal_data_dir() -> PathBuf {
 pub fn recommended_ubt_jobs(logical_cpus: usize, ram_gb: usize) -> usize {
     let cpus = logical_cpus.max(1);
     let ram_cap = if ram_gb > 0 { (ram_gb / 2).max(2) } else { cpus };
-    ram_cap.min(cpus).clamp(2, 24)
+    ram_cap.min(cpus).clamp(2, 64)
 }
 
 pub fn recommended_ubt_mem_per_action_bytes(ram_gb: usize) -> u64 {
@@ -170,19 +170,25 @@ fn probe_best_ue_gpu() -> Option<(u32, String, u64)> {
         fn LoadLibraryA(name: *const u8) -> isize;
         fn GetProcAddress(hmod: isize, sym: *const u8) -> *const c_void;
     }
+    type FnCreateDxgi = unsafe extern "system" fn(*const [u8; 16], *mut *mut c_void) -> i32;
+    fn cached_create_dxgi_factory1() -> Option<FnCreateDxgi> {
+        static FN: std::sync::OnceLock<Option<FnCreateDxgi>> = std::sync::OnceLock::new();
+        *FN.get_or_init(|| unsafe {
+            let h_dxgi = LoadLibraryA(c"dxgi.dll".as_ptr().cast());
+            if h_dxgi == 0 {
+                return None;
+            }
+            let p_create = GetProcAddress(h_dxgi, c"CreateDXGIFactory1".as_ptr().cast());
+            if p_create.is_null() {
+                return None;
+            }
+            // SAFETY: `p_create` is non-null `CreateDXGIFactory1` from `dxgi.dll` matching `FnCreateDxgi`.
+            Some(std::mem::transmute_copy(&p_create))
+        })
+    }
     // SAFETY: Valid dynamic DXGI factory & adapter enumeration with guaranteed Release calls.
     unsafe {
-        let h_dxgi = LoadLibraryA(b"dxgi.dll\0".as_ptr());
-        if h_dxgi == 0 {
-            return None;
-        }
-        let p_create = GetProcAddress(h_dxgi, b"CreateDXGIFactory1\0".as_ptr());
-        if p_create.is_null() {
-            return None;
-        }
-        type FnCreateDxgi = unsafe extern "system" fn(*const [u8; 16], *mut *mut c_void) -> i32;
-        // SAFETY: `p_create` is non-null `CreateDXGIFactory1` from `dxgi.dll` matching `FnCreateDxgi`.
-        let create_fn: FnCreateDxgi = std::mem::transmute_copy(&p_create);
+        let create_fn = cached_create_dxgi_factory1()?;
         let mut fac: *mut c_void = std::ptr::null_mut();
         if create_fn(&IID_IDXGIFACTORY1, &mut fac) < 0 || fac.is_null() {
             return None;
@@ -517,8 +523,22 @@ pub fn run_hyper_unreal_doctor(project_dir: &Path, ubt_cfg: Option<&Path>) -> St
         } else {
             let _ = writeln!(s, "[TIP]  Run: hyper_unreal apply-tsr <project_dir> --preset=balanced");
         }
+        if txt.contains("; >>> hyper_unreal lumen >>>") || txt.contains("r.Lumen.HardwareRayTracing=") {
+            let _ = writeln!(s, "[OK]   Project DefaultEngine.ini contains HyperLumen tuning");
+        } else {
+            let _ = writeln!(s, "[TIP]  Run: hyper_unreal apply-lumen <project_dir> --preset=balanced");
+        }
     } else {
         let _ = writeln!(s, "[TIP]  Point to a UE5 project folder to inspect DefaultEngine.ini / DefaultGame.ini");
+    }
+    let uplugin_path = project_dir
+        .join("Plugins")
+        .join("HyperUnrealBoost")
+        .join("HyperUnrealBoost.uplugin");
+    if uplugin_path.is_file() {
+        let _ = writeln!(s, "[OK]   HyperUnrealBoost plugin installed in project");
+    } else if project_dir.is_dir() {
+        let _ = writeln!(s, "[TIP]  Run: hyper_unreal install-plugin <project_dir> (adds HyperLumen/OptiFlow/TSR/Math plugin)");
     }
     if a.vs_info.vs_found {
         let _ = writeln!(
@@ -537,6 +557,22 @@ pub fn run_hyper_unreal_doctor(project_dir: &Path, ubt_cfg: Option<&Path>) -> St
             "[OK]   Project {}.uproject | EngineAssociation={} | Plugins={}",
             up.name, up.engine_association, up.plugins.len()
         );
+        if let Some(caps) = up.version_caps {
+            if (caps.major > 5 || (caps.major == 5 && caps.minor >= 4))
+                && !a.vs_info.msvc_toolset_version.is_empty()
+            {
+                let mut mp = a.vs_info.msvc_toolset_version.split('.');
+                let maj = mp.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+                let min = mp.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+                if maj < 14 || (maj == 14 && min < 38) {
+                    let _ = writeln!(
+                        s,
+                        "[WARN] UE {}.{} requires MSVC toolset >= 14.38 (found {}) — update VS2022 C++ Build Tools",
+                        caps.major, caps.minor, a.vs_info.msvc_toolset_version
+                    );
+                }
+            }
+        }
     }
     if a.defender_excluded_ue {
         let _ = writeln!(s, "[OK]   Windows Defender appears to exclude Unreal/DDC directories");
@@ -559,13 +595,19 @@ fn collect_hot_ue_files(dir: &Path, budget_bytes: u64) -> Vec<(PathBuf, u64)> {
             continue;
         };
         for ent in rd.flatten() {
+            let Ok(ft) = ent.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
             let p = ent.path();
-            if p.is_dir() {
+            if ft.is_dir() {
                 let name = ent.file_name().to_string_lossy().to_ascii_lowercase();
                 if name != ".git" && name != "node_modules" {
                     stack.push(p);
                 }
-            } else if p.is_file() {
+            } else if ft.is_file() {
                 let ext = p
                     .extension()
                     .map(|e| e.to_string_lossy().to_ascii_lowercase())
@@ -583,7 +625,7 @@ fn collect_hot_ue_files(dir: &Path, budget_bytes: u64) -> Vec<(PathBuf, u64)> {
             break;
         }
     }
-    found.sort_by(|a, b| b.2.cmp(&a.2));
+    found.sort_by_key(|x| std::cmp::Reverse(x.2));
     let mut out = Vec::new();
     let mut total = 0u64;
     for (p, sz, _) in found {
@@ -690,7 +732,7 @@ pub fn export_ue_defender_script(out_dir: &Path) -> Result<String, String> {
          }}\n\
          Write-Host 'Done. Verify with: (Get-MpPreference).ExclusionPath' -ForegroundColor Green\n"
     );
-    fs::write(&p, script).map_err(|e| format!("write script: {e}"))?;
+    write_text_checked(&p, &script)?;
     Ok(p.to_string_lossy().to_string())
 }
 
@@ -722,15 +764,17 @@ pub fn export_ue_pgo_script(out_dir: &Path) -> Result<String, String> {
          if (-not $UProjectPath -or -not (Test-Path $UProjectPath)) {{ throw 'Pass -UProjectPath pointing to your .uproject file.' }}\n\
          $ubt = Join-Path $EngineDir 'Engine\\Build\\BatchFiles\\Build.bat'\n\
          if (-not (Test-Path $ubt)) {{ throw \"Build.bat not found at $ubt\" }}\n\
-         Write-Host '[1/3] Building Shipping binary with PGO Instrumentation (/GENPROFILE)...' -ForegroundColor Cyan\n\
-         & $ubt \"$TargetName\" Win64 Shipping \"-Project=$UProjectPath\" -WaitMutex -FromMsBuild -AdditionalCompilerArguments=\"/GL /Gw /Gy\" -AdditionalLinkerArguments=\"/GENPROFILE /OPT:REF /OPT:ICF\"\n\
+         Write-Host '[1/3] Building Shipping binary with PGO Instrumentation (-PGOProfile)...' -ForegroundColor Cyan\n\
+         & $ubt \"$TargetName\" Win64 Shipping \"-Project=$UProjectPath\" -WaitMutex -FromMsBuild -PGOProfile\n\
+         if ($LASTEXITCODE -ne 0) {{ throw \"PGO profile build failed ($LASTEXITCODE)\" }}\n\
          Write-Host '[2/3] Run your packaged Shipping exe through representative gameplay scenes to generate .pgc files.' -ForegroundColor Yellow\n\
          Read-Host 'Press Enter once .pgc profile runs are finished'\n\
-         Write-Host '[3/3] Rebuilding Shipping binary with PGO Optimization (/USEPROFILE)...' -ForegroundColor Green\n\
-         & $ubt \"$TargetName\" Win64 Shipping \"-Project=$UProjectPath\" -WaitMutex -FromMsBuild -AdditionalCompilerArguments=\"/GL /Gw /Gy\" -AdditionalLinkerArguments=\"/USEPROFILE /OPT:REF /OPT:ICF /LTCG\"\n\
+         Write-Host '[3/3] Rebuilding Shipping binary with PGO Optimization (-PGOOptimize)...' -ForegroundColor Green\n\
+         & $ubt \"$TargetName\" Win64 Shipping \"-Project=$UProjectPath\" -WaitMutex -FromMsBuild -PGOOptimize\n\
+         if ($LASTEXITCODE -ne 0) {{ throw \"PGO optimize build failed ($LASTEXITCODE)\" }}\n\
          Write-Host 'UE5 Shipping PGO build complete.' -ForegroundColor Green\n"
     );
-    fs::write(&p, script).map_err(|e| format!("write pgo script: {e}"))?;
+    write_text_checked(&p, &script)?;
     Ok(p.to_string_lossy().to_string())
 }
 
@@ -763,5 +807,6 @@ mod tests {
         assert_eq!(GpuVendor::from_vendor_id(0x8086), GpuVendor::Intel);
         assert_eq!(recommended_ubt_jobs(16, 16), 8);
         assert_eq!(recommended_ubt_jobs(16, 64), 16);
+        assert_eq!(recommended_ubt_jobs(32, 128), 32);
     }
 }

@@ -63,9 +63,22 @@ pub fn audit_ue_package_dir(root: &Path) -> Result<UePackageAuditReport, String>
             continue;
         };
         for ent in rd.flatten() {
+            let Ok(ft) = ent.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
             let p = ent.path();
-            if p.is_dir() {
+            if ft.is_dir() {
+                let nm = ent.file_name().to_string_lossy().to_ascii_lowercase();
+                if nm == ".git" || nm == "node_modules" {
+                    continue;
+                }
                 stack.push(p);
+                continue;
+            }
+            if !ft.is_file() {
                 continue;
             }
             let Ok(meta) = ent.metadata() else {
@@ -137,7 +150,7 @@ pub fn audit_ue_package_dir(root: &Path) -> Result<UePackageAuditReport, String>
             }
         }
     }
-    rep.top_items.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+    rep.top_items.sort_by_key(|t| std::cmp::Reverse(t.bytes));
     rep.top_items.truncate(12);
     Ok(rep)
 }
@@ -252,9 +265,22 @@ pub fn compact_dev_workspace(root: &Path, apply: bool) -> Result<CompactDevRepor
             continue;
         };
         for ent in rd.flatten() {
+            let Ok(ft) = ent.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
             let p = ent.path();
-            if p.is_dir() {
+            if ft.is_dir() {
+                let nm = ent.file_name().to_string_lossy().to_ascii_lowercase();
+                if nm == ".git" || nm == "node_modules" {
+                    continue;
+                }
                 stack.push(p);
+                continue;
+            }
+            if !ft.is_file() {
                 continue;
             }
             let Ok(meta) = ent.metadata() else {

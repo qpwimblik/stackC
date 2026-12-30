@@ -80,8 +80,26 @@ mod gov_win32 {
         fn CloseHandle(h: *mut c_void) -> i32;
         fn SetProcessAffinityMask(h: *mut c_void, mask: usize) -> i32;
         fn SetPriorityClass(h: *mut c_void, pri: u32) -> i32;
-        fn LoadLibraryA(name: *const u8) -> isize;
+        fn GetModuleHandleA(name: *const u8) -> isize;
         fn GetProcAddress(hmod: isize, sym: *const u8) -> *const c_void;
+    }
+
+    type FnSpi = unsafe extern "system" fn(*mut c_void, u32, *const c_void, u32) -> i32;
+
+    fn cached_set_process_information() -> Option<FnSpi> {
+        static FN_SPI: std::sync::OnceLock<Option<FnSpi>> = std::sync::OnceLock::new();
+        *FN_SPI.get_or_init(|| unsafe {
+            let h_k32 = GetModuleHandleA(c"kernel32.dll".as_ptr().cast());
+            if h_k32 == 0 {
+                return None;
+            }
+            let p = GetProcAddress(h_k32, c"SetProcessInformation".as_ptr().cast());
+            if p.is_null() {
+                return None;
+            }
+            // SAFETY: `p` is non-null `SetProcessInformation` from `kernel32.dll` matching `FnSpi`.
+            Some(std::mem::transmute_copy(&p))
+        })
     }
 
     pub fn list_processes_lower() -> Vec<(u32, String)> {
@@ -124,21 +142,14 @@ mod gov_win32 {
             if SetPriorityClass(h, priority_class) != 0 {
                 ok = true;
             }
-            let h_k32 = LoadLibraryA(b"kernel32.dll\0".as_ptr());
-            if h_k32 != 0 {
-                let p = GetProcAddress(h_k32, b"SetProcessInformation\0".as_ptr());
-                if !p.is_null() {
-                    type FnSpi = unsafe extern "system" fn(*mut c_void, u32, *const c_void, u32) -> i32;
-                    // SAFETY: `p` is non-null `SetProcessInformation` from `kernel32.dll` matching `FnSpi`.
-                    let f: FnSpi = std::mem::transmute_copy(&p);
-                    let st = PowerThrottlingState {
-                        version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-                        control_mask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
-                        state_mask: if disable_eco_qos { 0 } else { PROCESS_POWER_THROTTLING_EXECUTION_SPEED },
-                    };
-                    if f(h, PROCESS_INFO_POWER_THROTTLING, (&st as *const PowerThrottlingState).cast(), std::mem::size_of::<PowerThrottlingState>() as u32) != 0 {
-                        ok = true;
-                    }
+            if let Some(f) = cached_set_process_information() {
+                let st = PowerThrottlingState {
+                    version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                    control_mask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+                    state_mask: if disable_eco_qos { 0 } else { PROCESS_POWER_THROTTLING_EXECUTION_SPEED },
+                };
+                if f(h, PROCESS_INFO_POWER_THROTTLING, (&st as *const PowerThrottlingState).cast(), std::mem::size_of::<PowerThrottlingState>() as u32) != 0 {
+                    ok = true;
                 }
             }
             let _ = CloseHandle(h);
@@ -161,7 +172,9 @@ pub fn govern_ue_processes_once() -> UeGovernorTickReport {
             match name.as_str() {
                 "unrealeditor.exe" | "unrealeditor-cmd.exe" | "ue4editor.exe" => editor_pids.push(pid),
                 "zenserver.exe" => zen_pids.push(pid),
-                "shadercompileworker.exe" | "unreallightmass.exe" => shader_worker_pids.push(pid),
+                "shadercompileworker.exe" | "unreallightmass.exe" | "dxc.exe" | "swarmagent.exe" => {
+                    shader_worker_pids.push(pid)
+                }
                 "unrealbuildtool.exe"
                 | "unrealheadertool.exe"
                 | "ubaagent.exe"
@@ -213,6 +226,17 @@ pub fn govern_ue_processes_once() -> UeGovernorTickReport {
             }
         }
         "CompileBurst".to_string()
+    } else if !editor_pids.is_empty() {
+        // Restore Editor & ZenServer to full CPU mask once background compilation completes.
+        #[cfg(windows)]
+        {
+            for &pid in editor_pids.iter().chain(zen_pids.iter()) {
+                if gov_win32::tune_process(pid, full_mask, gov_win32::NORMAL_PRIORITY_CLASS, true) {
+                    tuned_count += 1;
+                }
+            }
+        }
+        "EditorActive".to_string()
     } else {
         "Idle".to_string()
     };
@@ -280,6 +304,7 @@ pub fn apply_pso_kit(project_dir: &Path) -> Result<(String, String), String> {
     if allow_proxy_delay {
         kvs.push("r.PSOPrecache.Components=1".to_string());
         kvs.push("r.PSOPrecache.ProxyCreationWhenPSOReady=1".to_string());
+        kvs.push("r.PSOPrecache.ProxyCreationDelayStrategy=1".to_string());
         kvs.push("r.PSOPrecache.GlobalShaders=1".to_string());
         kvs.push("r.SkipDrawOnPSOPrecaching=0".to_string());
     }
@@ -331,7 +356,8 @@ pub fn apply_pso_kit(project_dir: &Path) -> Result<(String, String), String> {
          $shk = Get-ChildItem -Path (Join-Path $projDir 'Saved\\Cooked') -Filter '*.shk' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1\n\
          if (-not $shk) {{ throw 'No .shk shader hash key file found in Saved\\Cooked.' }}\n\
          $recArgs = @($recFiles | ForEach-Object {{ $_.FullName }})\n\
-         & $cmd $UProjectPath -run=ShaderPipelineCacheTools expand @recArgs $shk.FullName (Join-Path $outDir \"$ProjectName`_PCD3D_SM6.spc\")\n\
+         & $cmd $UProjectPath -run=ShaderPipelineCacheTools expand @recArgs $shk.FullName (Join-Path $outDir \"${{ProjectName}}_PCD3D_SM6.spc\")\n\
+         if ($LASTEXITCODE -ne 0) {{ throw \"ShaderPipelineCacheTools failed ($LASTEXITCODE)\" }}\n\
          Write-Host \"PSO cache bundle written to $outDir\" -ForegroundColor Green\n"
     );
     write_text_checked(&ps1_path, &ps1)?;
@@ -356,6 +382,7 @@ pub struct CppAuditReport {
 }
 
 fn strip_c_comments_lines(src: &str) -> Vec<(usize, String)> {
+    let src = src.strip_prefix('\u{feff}').unwrap_or(src);
     let mut out = Vec::new();
     let mut in_block = false;
     for (idx, line) in src.lines().enumerate() {
@@ -484,13 +511,22 @@ pub fn audit_cpp_project(project_dir: &Path) -> Result<CppAuditReport, String> {
             continue;
         };
         for ent in rd.flatten() {
+            let Ok(ft) = ent.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
             let p = ent.path();
-            if p.is_dir() {
+            if ft.is_dir() {
                 let nm = ent.file_name().to_string_lossy().to_ascii_lowercase();
-                if matches!(nm.as_str(), ".git" | "intermediate" | "saved" | "binaries" | "deriveddatacache" | "target") {
+                if matches!(nm.as_str(), ".git" | "node_modules" | "intermediate" | "saved" | "binaries" | "deriveddatacache" | "target") {
                     continue;
                 }
                 stack.push(p);
+                continue;
+            }
+            if !ft.is_file() {
                 continue;
             }
             let fname = p
@@ -634,12 +670,21 @@ pub fn opt_project_tree(root: &Path, cost_mode: &str) -> Result<TreeOptReport, S
             continue;
         };
         for ent in rd.flatten() {
+            let Ok(ft) = ent.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
             let p = ent.path();
-            if p.is_dir() {
+            if ft.is_dir() {
                 let nm = ent.file_name().to_string_lossy().to_ascii_lowercase();
-                if !matches!(nm.as_str(), ".git" | "intermediate" | "saved" | "binaries" | "deriveddatacache" | "target") {
+                if !matches!(nm.as_str(), ".git" | "node_modules" | "intermediate" | "saved" | "binaries" | "deriveddatacache" | "target") {
                     stack.push(p);
                 }
+                continue;
+            }
+            if !ft.is_file() {
                 continue;
             }
             let ext = p
@@ -681,7 +726,7 @@ pub fn opt_project_tree(root: &Path, cost_mode: &str) -> Result<TreeOptReport, S
             reports.push(r);
         }
     }
-    reports.sort_by(|a, b| b.hits.len().cmp(&a.hits.len()));
+    reports.sort_by(|a, b| b.hits.len().cmp(&a.hits.len()).then_with(|| a.path.cmp(&b.path)));
 
     Ok(TreeOptReport {
         root: root.to_string_lossy().to_string(),
@@ -737,6 +782,36 @@ fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
     sorted[idx.min(sorted.len() - 1)]
 }
 
+fn split_csv_row(line: &str) -> Vec<String> {
+    let mut fields = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if in_quotes {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    cur.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                cur.push(ch);
+            }
+        } else if ch == '"' {
+            in_quotes = true;
+        } else if ch == ',' {
+            fields.push(cur.trim().to_string());
+            cur.clear();
+        } else {
+            cur.push(ch);
+        }
+    }
+    fields.push(cur.trim().to_string());
+    fields
+}
+
 pub fn analyze_ue_perf_csv(csv_path: &Path) -> Result<UePerfCsvReport, String> {
     let raw_txt = fs::read_to_string(csv_path)
         .map_err(|e| format!("read csv {}: {e}", csv_path.display()))?;
@@ -745,9 +820,9 @@ pub fn analyze_ue_perf_csv(csv_path: &Path) -> Result<UePerfCsvReport, String> {
     let Some(header_line) = lines.next() else {
         return Err("Empty CSV file".to_string());
     };
-    let headers: Vec<String> = header_line
-        .split(',')
-        .map(|h| h.trim().trim_matches('"').to_ascii_lowercase())
+    let headers: Vec<String> = split_csv_row(header_line)
+        .into_iter()
+        .map(|h| h.to_ascii_lowercase())
         .collect();
     // Priority-ordered search: earlier keys always win over broader fallbacks (e.g. "frametime" before "total").
     let find_col = |keys: &[&str]| -> Option<usize> {
@@ -764,8 +839,8 @@ pub fn analyze_ue_perf_csv(csv_path: &Path) -> Result<UePerfCsvReport, String> {
     let c_gt = find_col(&["gamethread", "game thread"]);
     let c_rt = find_col(&["renderthread", "render thread"]);
     let c_rhi = find_col(&["rhithread", "rhi thread", "rhit"]);
-    let c_gpu = find_col(&["gpuframetime", "gputime", "gpu time"]);
-    let c_gc = find_col(&["gctime", "gc time", "garbage"]);
+    let c_gpu = find_col(&["gpuframetime", "gputime", "gpu time", "gpu/total"]);
+    let c_gc = find_col(&["gctime", "gc time", "gc/mark", "gc/sweep", "garbage"]);
     let c_pso = find_col(&["shadercompile", "pso", "pipeline"]);
 
     let mut frames = Vec::new();
@@ -775,8 +850,8 @@ pub fn analyze_ue_perf_csv(csv_path: &Path) -> Result<UePerfCsvReport, String> {
     let (mut h25, mut h50) = (0usize, 0usize);
 
     for line in lines {
-        let cols: Vec<&str> = line.split(',').collect();
-        let Some(ft) = cols.get(c_frame).and_then(|v| v.trim().parse::<f64>().ok()) else {
+        let cols = split_csv_row(line);
+        let Some(ft) = cols.get(c_frame).and_then(|v| v.parse::<f64>().ok()) else {
             continue;
         };
         if !ft.is_finite() || ft <= 0.0 {
@@ -953,6 +1028,19 @@ mod tests {
 
         let g = govern_ue_processes_once();
         assert!(!g.phase.is_empty());
+
+        // Quote-aware CSV rows with commas inside "events" + GPU/Total header.
+        let csv_q = base.join("perf_quoted.csv");
+        fs::write(
+            &csv_q,
+            "\"events\",\"FrameTime\",\"GameThreadTime\",\"RenderThreadTime\",\"GPU/Total\"\n\
+             \"Spawn,Boss\",16.0,5.0,6.0,15.0\n\
+             \"Cutscene,End\",20.0,6.0,7.0,19.0\n",
+        )
+        .expect("csv_q");
+        let pq = analyze_ue_perf_csv(&csv_q).expect("analyze csv_q");
+        assert_eq!(pq.samples, 2);
+        assert_eq!(pq.primary_bottleneck, "GPU Bound");
         let _ = fs::remove_dir_all(&base);
     }
 }

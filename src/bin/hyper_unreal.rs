@@ -1,9 +1,9 @@
-//! `hyper_unreal.exe` v3.2.0 — Cross-Vendor AMD & NVIDIA Unreal Engine 5.0–5.7+ TSR, UBT Compiler,
-//! Live Hybrid Governor, PSO Kit, C++ Auditor, E-Graph Superoptimizer, UE5 Plugin v3.2 Exporter,
-//! CsvProfiler Classifier, Output Size Suite & Native Win32 GUI Dashboard.
+//! `hyper_unreal.exe` — Cross-Vendor AMD & NVIDIA Unreal Engine 5.0–5.7+ TSR, HyperLumen,
+//! HyperOptiFlow, UBT Compiler, Live Hybrid Governor, PSO Kit, C++ Auditor, E-Graph Superoptimizer,
+//! UE5 Plugin Exporter, CsvProfiler Classifier, Output Size Suite & Native Win32 GUI Dashboard.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use stackc::deep_hw::cli_opt_value;
@@ -20,6 +20,9 @@ use stackc::hyper_unreal_dev::{
     format_tree_opt, opt_project_tree, watch_ue_processes,
 };
 use stackc::hyper_unreal_gui::run_hyper_unreal_gui;
+use stackc::hyper_unreal_lumen::{
+    apply_lumen_to_project, format_lumen_plan, solve_ue_lumen_plan,
+};
 use stackc::hyper_unreal_pkg::{
     apply_pkg_size_config, audit_ue_package_dir, compact_dev_workspace, format_pkg_audit,
     pack_release_ptz,
@@ -42,9 +45,11 @@ fn print_hu_help() {
            hyper_unreal restore-ubt [--ubt-config=<p>]           Restore backup or remove managed XML\n\
            hyper_unreal tsr-solve [--preset=quality|balanced|perf|ultra]\n\
            hyper_unreal apply-tsr <project_dir> [--preset=...]   Apply reversible UE5 TSR tuning to DefaultEngine.ini\n\
+           hyper_unreal lumen-solve [--preset=...] [--hw-rt|--sw-lumen]\n\
+           hyper_unreal apply-lumen <project_dir> [--preset=...] [--hw-rt|--sw-lumen]  Apply HyperLumen + OptiFlow CVars\n\
            hyper_unreal pso-kit <project_dir>                    Apply PSO precaching CVars + bundler script\n\
            hyper_unreal restore-project <project_dir>            Restore project DefaultEngine/DefaultGame.ini\n\
-           hyper_unreal export-plugin <out_dir>                  Export HyperUnrealBoost v3.2 plugin (13 files)\n\
+           hyper_unreal export-plugin <out_dir>                  Export HyperUnrealBoost v{HYPER_UNREAL_VERSION} plugin (16 files)\n\
            hyper_unreal install-plugin <project_dir>             Install plugin & register in *.uproject\n\
            hyper_unreal export-uat <project_dir> [--gold]        Write turnkey RunUAT.bat Shipping script\n\
            hyper_unreal zen-tune <project_dir> [--ddc-dir=<p>]   Configure Local/Zen DDC relocation\n\
@@ -103,7 +108,7 @@ fn maybe_hu_pause(should_pause: bool) {
     }
 }
 
-fn handle_hu_installer_mode(ubt_cfg: &PathBuf) {
+fn handle_hu_installer_mode(ubt_cfg: &Path) {
     let audit = probe_hyper_unreal_host(Some(ubt_cfg));
     let mut summary = format_hu_audit(&audit);
     match apply_ubt_boost(ubt_cfg, None, false) {
@@ -127,7 +132,7 @@ fn dispatch_hu_core_and_tsr_cmd(
     pos: &[&str],
     args: &[String],
     ubt_override: Option<&PathBuf>,
-    ubt_cfg: &PathBuf,
+    ubt_cfg: &Path,
 ) -> Option<ExitCode> {
     let arg1 = pos.get(1).copied();
     let code = match cmd {
@@ -209,6 +214,50 @@ fn dispatch_hu_core_and_tsr_cmd(
                         plan.vendor.label(),
                         plan.screen_pct,
                         plan.mip_lod_bias
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("HU_ERR|{e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        "lumen-solve" => {
+            let p = cli_opt_value(args, "--preset").unwrap_or_else(|| "balanced".to_string());
+            let hw_ovr = if args.iter().any(|a| a == "--hw-rt") {
+                Some(true)
+            } else if args.iter().any(|a| a == "--sw-lumen") {
+                Some(false)
+            } else {
+                None
+            };
+            print!("{}", format_lumen_plan(&solve_ue_lumen_plan(&p, hw_ovr)));
+            ExitCode::SUCCESS
+        }
+        "apply-lumen" => {
+            let Some(dir) = arg1 else {
+                eprintln!("Usage: hyper_unreal apply-lumen <project_dir> [--preset=quality|balanced|perf|ultra] [--hw-rt|--sw-lumen]");
+                return Some(ExitCode::FAILURE);
+            };
+            let p = cli_opt_value(args, "--preset").unwrap_or_else(|| "balanced".to_string());
+            let hw_ovr = if args.iter().any(|a| a == "--hw-rt") {
+                Some(true)
+            } else if args.iter().any(|a| a == "--sw-lumen") {
+                Some(false)
+            } else {
+                None
+            };
+            let plan = solve_ue_lumen_plan(&p, hw_ovr);
+            match apply_lumen_to_project(&PathBuf::from(dir), &plan) {
+                Ok(ini) => {
+                    println!(
+                        "HU_LUMEN_APPLIED|ini={ini}|preset={}|vendor={}|hw_rt={}|atlas={}|async={}",
+                        plan.preset,
+                        plan.vendor.label(),
+                        plan.hw_ray_tracing,
+                        plan.surface_cache_atlas,
+                        plan.async_compute
                     );
                     ExitCode::SUCCESS
                 }

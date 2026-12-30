@@ -76,6 +76,7 @@ pub mod hyper_unreal_compat;
 pub mod hyper_unreal_core;
 pub mod hyper_unreal_dev;
 pub mod hyper_unreal_gui;
+pub mod hyper_unreal_lumen;
 pub mod hyper_unreal_pkg;
 pub mod hyper_unreal_tsr;
 pub mod hypermidi_engine;

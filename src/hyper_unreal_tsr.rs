@@ -13,7 +13,7 @@ use crate::deep_egraph::{eg_parse_expr, egraph_saturate_and_extract, EgCostModel
 use crate::deep_egraph_opt::eg_verify_certified;
 use crate::deep_hw::detect_cpu_topology;
 use crate::hyper_unreal_compat::{
-    merge_ini_section_managed, parse_uproject_in_dir, write_text_checked,
+    ini_has_key, merge_ini_section_managed, parse_uproject_in_dir, write_text_checked,
 };
 use crate::hyper_unreal_core::{
     probe_ue_display_and_best_gpu, recommended_shader_unused_threads, GpuVendor,
@@ -32,6 +32,7 @@ pub enum TsrPreset {
 }
 
 impl TsrPreset {
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Self {
         match s.to_ascii_lowercase().as_str() {
             "quality" | "q" => TsrPreset::Quality,
@@ -187,37 +188,7 @@ pub fn format_tsr_plan(p: &UeTsrPlan) -> String {
     )
 }
 
-pub fn strip_managed_ini_block(src: &str, tag: &str) -> String {
-    let begin = format!("; >>> hyper_unreal {tag} >>>");
-    let end = format!("; <<< hyper_unreal {tag} <<<");
-    let mut out = Vec::new();
-    let mut in_blk = false;
-    let norm = src.replace("\r\n", "\n");
-    for raw in norm.lines() {
-        let t = raw.trim();
-        if t == begin || t == HU_INI_BEGIN {
-            in_blk = true;
-            continue;
-        }
-        if t == end || t == HU_INI_END {
-            in_blk = false;
-            continue;
-        }
-        if !in_blk {
-            out.push(raw);
-        }
-    }
-    while out.last().map(|l| l.trim().is_empty()).unwrap_or(false) {
-        out.pop();
-    }
-    if out.is_empty() {
-        String::new()
-    } else {
-        let mut s = out.join("\n");
-        s.push('\n');
-        s
-    }
-}
+pub use crate::hyper_unreal_compat::strip_managed_ini_block;
 
 pub fn backup_ini_once(path: &Path) -> Result<bool, String> {
     let bak = PathBuf::from(format!("{}.pre_hyper_unreal.bak", path.display()));
@@ -238,10 +209,12 @@ pub fn apply_tsr_to_project(project_dir: &Path, plan: &UeTsrPlan) -> Result<Stri
     } else {
         String::new()
     };
+    let base = strip_managed_ini_block(&existing, "tsr");
     let caps = parse_uproject_in_dir(project_dir).and_then(|u| u.version_caps);
     let allow_resurrection = caps.map(|c| c.supports_tsr_resurrection).unwrap_or(true);
     let allow_update_q = caps.map(|c| c.supports_tsr_update_quality).unwrap_or(true);
     let allow_quantized_mip = caps.map(|c| c.supports_quantized_mip_bias).unwrap_or(false);
+    let allow_view_mip_bias = caps.map(|c| c.supports_view_mip_bias).unwrap_or(true);
     let update_q = match plan.preset {
         TsrPreset::Quality | TsrPreset::Balanced => 3,
         TsrPreset::Performance | TsrPreset::UltraPerf => 2,
@@ -249,16 +222,26 @@ pub fn apply_tsr_to_project(project_dir: &Path, plan: &UeTsrPlan) -> Result<Stri
     let mut kvs = vec![
         "r.AntiAliasingMethod=4".to_string(),
         format!("r.ScreenPercentage={}", plan.screen_pct),
-        format!("r.ViewTextureMipBias.Offset={:.3}", plan.mip_lod_bias),
+    ];
+    if allow_view_mip_bias {
+        kvs.push(format!("r.ViewTextureMipBias.Offset={:.3}", plan.mip_lod_bias));
+    }
+    kvs.extend([
         format!("r.TSR.History.R11G11B10={}", plan.history_r11g11b10),
         format!("r.TSR.History.ScreenPercentage={}", plan.history_screen_pct),
         format!("r.TSR.AsyncCompute={}", plan.async_compute),
-        "r.TSR.ShadingRejection.Flickering=1".to_string(),
-        "r.TSR.Velocity.Extrapolation=1".to_string(),
         format!("r.DynamicRes.FrameTimeBudget={:.2}", plan.frame_time_budget_ms),
-        "r.D3D12.AllowAsyncCompute=1".to_string(),
-    ];
-    if allow_resurrection {
+    ]);
+    for (k, v) in [
+        ("r.TSR.ShadingRejection.Flickering", "1"),
+        ("r.TSR.Velocity.Extrapolation", "1"),
+        ("r.D3D12.AllowAsyncCompute", "1"),
+    ] {
+        if !ini_has_key(&base, k) {
+            kvs.push(format!("{k}={v}"));
+        }
+    }
+    if allow_resurrection && !ini_has_key(&base, "r.TSR.Resurrection") {
         kvs.push("r.TSR.Resurrection=1".to_string());
     }
     if allow_update_q {
@@ -295,18 +278,20 @@ pub fn restore_project_configs(project_dir: &Path) -> Result<String, String> {
             let s2 = strip_managed_ini_block(&s1b, "pkg");
             let s3 = strip_managed_ini_block(&s2, "pso");
             let s4 = strip_managed_ini_block(&s3, "ddc");
-            let s5 = strip_managed_ini_block(&s4, "zen");
-            let only_empty_headers = s5
+            let s4b = strip_managed_ini_block(&s4, "ddc_inst");
+            let s5 = strip_managed_ini_block(&s4b, "zen");
+            let s6 = strip_managed_ini_block(&s5, "lumen");
+            let only_empty_headers = s6
                 .lines()
                 .all(|l| {
                     let t = l.trim();
                     t.is_empty() || (t.starts_with('[') && t.ends_with(']'))
                 });
-            if s5.trim().is_empty() || only_empty_headers {
+            if s6.trim().is_empty() || only_empty_headers {
                 let _ = fs::remove_file(&p);
                 msgs.push(format!("removed managed-only {name}"));
             } else {
-                write_text_checked(&p, &s5)?;
+                write_text_checked(&p, &s6)?;
                 msgs.push(format!("stripped managed blocks from {name}"));
             }
         }
@@ -377,6 +362,7 @@ fn normalize_hlsl_expr(raw: &str) -> String {
 }
 
 fn strip_hlsl_comments_and_strings(src: &str) -> Vec<(usize, String)> {
+    let src = src.strip_prefix('\u{feff}').unwrap_or(src);
     let mut out = Vec::new();
     let mut in_block = false;
     for (idx, line) in src.lines().enumerate() {
@@ -429,6 +415,8 @@ fn strip_hlsl_comments_and_strings(src: &str) -> Vec<(usize, String)> {
     out
 }
 
+type HlslEgMemo = std::collections::HashMap<String, Option<(String, u32, u32, f32, String)>>;
+
 pub fn opt_hlsl_or_cpp_file(path: &Path, cost_mode: &str) -> Result<HlslOptReport, String> {
     let src = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
     let model = match cost_mode.to_ascii_lowercase().as_str() {
@@ -442,6 +430,7 @@ pub fn opt_hlsl_or_cpp_file(path: &Path, cost_mode: &str) -> Result<HlslOptRepor
         lines_scanned: src.lines().count(),
         hits: Vec::new(),
     };
+    let mut memo: HlslEgMemo = std::collections::HashMap::new();
     for (line_no, line) in strip_hlsl_comments_and_strings(&src) {
         let line = line.as_str();
 
@@ -520,24 +509,39 @@ pub fn opt_hlsl_or_cpp_file(path: &Path, cost_mode: &str) -> Result<HlslOptRepor
             {
                 let rhs = line[eq + 1..].trim().trim_end_matches(';').trim();
                 let norm = normalize_hlsl_expr(rhs);
-                if let Ok(orig_ast) = eg_parse_expr(&norm) {
-                    if let Ok(eg) = egraph_saturate_and_extract(&norm, model, 8) {
-                        if eg.cost_after < eg.cost_before && eg.opt_expr != eg.orig_expr {
-                            if let Ok(opt_ast) = eg_parse_expr(&eg.opt_expr) {
-                                let (method, ok) = eg_verify_certified(&orig_ast, &opt_ast);
-                                if ok {
-                                    rep.hits.push(HlslOptHit {
-                                        line: line_no,
-                                        kind: "EGRAPH".to_string(),
-                                        detail: format!(
-                                            "{} ==> {} (cost {}->{}, -{:.1}%, cert={})",
-                                            eg.orig_expr, eg.opt_expr, eg.cost_before, eg.cost_after, eg.saved_pct, method
-                                        ),
-                                    });
+                let cached = if let Some(entry) = memo.get(&norm) {
+                    entry.clone()
+                } else {
+                    let mut computed = None;
+                    if let Ok(orig_ast) = eg_parse_expr(&norm) {
+                        if let Ok(eg) = egraph_saturate_and_extract(&norm, model, 8) {
+                            if eg.cost_after < eg.cost_before && eg.opt_expr != eg.orig_expr {
+                                if let Ok(opt_ast) = eg_parse_expr(&eg.opt_expr) {
+                                    let (method, ok) = eg_verify_certified(&orig_ast, &opt_ast);
+                                    if ok {
+                                        computed = Some((
+                                            format!("{} ==> {}", eg.orig_expr, eg.opt_expr),
+                                            eg.cost_before,
+                                            eg.cost_after,
+                                            eg.saved_pct,
+                                            method.to_string(),
+                                        ));
+                                    }
                                 }
                             }
                         }
                     }
+                    memo.insert(norm, computed.clone());
+                    computed
+                };
+                if let Some((rewrite, c_before, c_after, saved_pct, method)) = cached {
+                    rep.hits.push(HlslOptHit {
+                        line: line_no,
+                        kind: "EGRAPH".to_string(),
+                        detail: format!(
+                            "{rewrite} (cost {c_before}->{c_after}, -{saved_pct:.1}%, cert={method})"
+                        ),
+                    });
                 }
             }
         }
@@ -564,10 +568,10 @@ pub fn format_hlsl_opt_report(r: &HlslOptReport) -> String {
 
 const UPLUGIN_JSON: &str = r#"{
   "FileVersion": 3,
-  "Version": 5,
-  "VersionName": "3.2.0",
-  "FriendlyName": "HyperUnreal Boost v3.2",
-  "Description": "Compile-ready cross-vendor AMD/NVIDIA UE5 plugin (MSVC cl.exe + clang-cl, UE 5.0–5.7+) with virtual shader directory mapping, Blueprint library, SM6 TSR/SDF HLSL, and zero-dep C++17/20 SIMD/SWAR/PGA3D/EFT/XPBD/AudioDSP/IT-Sec headers.",
+  "Version": 8,
+  "VersionName": "3.3.2",
+  "FriendlyName": "HyperUnreal Boost v3.3.2",
+  "Description": "Compile-ready cross-vendor AMD/NVIDIA UE5 plugin (MSVC cl.exe + clang-cl, UE 5.0–5.7+) with HyperLumen analytic-first RT/GI, HyperOptiFlow async-compute optical flow, HyperTSR 5.0 dual-motion fusion, virtual shader mapping, Blueprint library, SM6 HLSL, and zero-dep C++17/20 math/ray-opt headers.",
   "Category": "Rendering",
   "CanContainContent": false,
   "Installed": false,
@@ -647,7 +651,25 @@ float3 HyperTsrCatmullRom5Tap(Texture2D tex, SamplerState linS, float2 uv, float
         tex.SampleLevel(linS, float2(tc3.x,  tc12.y), 0).rgb * (w3.x  * w12.y) +
         tex.SampleLevel(linS, float2(tc12.x, tc3.y),  0).rgb * (w12.x * w3.y);
     float norm = (w12.x * w0.y) + (w0.x * w12.y) + (w12.x * w12.y) + (w3.x * w12.y) + (w12.x * w3.y);
-    return saturate(s / max(norm, 1e-5));
+    return max(s / max(norm, 1e-5), 0.0);
+}
+
+// SFB-J ZCBF barrier weight coupling optical-flow confidence into TSR history retention.
+float HyperTsrZcbfBarrierWeight(float currLuma, float histLuma, float nbSpan, float gamma, float flowConf) {
+    float safeSpan = max(nbSpan, 0.015);
+    float d = abs(currLuma - histLuma) / safeSpan;
+    float bar = rcp(1.0 + max(gamma, 0.25) * d * d);
+    return saturate(bar * lerp(0.20, 1.0, saturate(flowConf)));
+}
+
+// Perceptual linear-light (y^2 -> modulate -> sqrt) chroma-invariant micro-clarity.
+float3 HyperTsrLinearClarity(float3 merged, float3 avgNb, float3 minNb, float3 maxNb, float clarity) {
+    const float3 lumaW = float3(0.2126, 0.7152, 0.0722);
+    float yM = max(dot(merged, lumaW), 1e-4);
+    float yA = max(dot(avgNb, lumaW), 1e-4);
+    float y2Out = max(yM * yM + (yM * yM - yA * yA) * clarity, 0.0);
+    float gain = clamp(sqrt(y2Out) / yM, 0.72, 1.38);
+    return clamp(merged * gain, minNb, maxNb);
 }
 "#;
 
@@ -717,9 +739,12 @@ struct BalTrit64 {
 };
 
 // 32-byte PGA3D Motor (half the size of FTransform, fits in 1 AVX2 __m256 register).
+#ifndef HYPER_UNREAL_PGA_MOTOR_DEFINED
+#define HYPER_UNREAL_PGA_MOTOR_DEFINED
 struct alignas(32) PgaMotor3D {
     float M[8]{1.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 };
+#endif
 
 // 106-bit Error-Free Transformations (eliminates precision drift in UE5 Large World Coordinates).
 inline void TwoSumF64(double a, double b, double& s, double& e) noexcept {
@@ -785,17 +810,21 @@ inline void FastRsqrt8x(const float* src, float* dst, size_t n) noexcept {
 } // namespace HyperUnreal
 "#;
 
-const SHIPPING_TARGET_SNIPPET: &str = r#"// HyperUnrealBoost v3.2 — Optimal UE 5.4-5.7+ Shipping *.Target.cs Flags
+const SHIPPING_TARGET_SNIPPET: &str = r#"// HyperUnrealBoost v3.3.2 — Optimal UE 5.4-5.7+ Shipping *.Target.cs Flags
 // Paste inside your GameTarget(TargetInfo Target) constructor:
 DefaultBuildSettings = BuildSettingsVersion.V5;
 if (Configuration == UnrealTargetConfiguration.Shipping)
 {
     bUseUnityBuild = true;
     bUsePCHFiles = true;
-    AdditionalCompilerArguments += " /GL /Gw /Gy /Oi";
-    AdditionalLinkerArguments += " /LTCG /OPT:REF /OPT:ICF";
-    // Optional for modern AMD/Intel x86-64 PCs (2015+):
-    // AdditionalCompilerArguments += " /arch:AVX2";
+    bAllowLTCG = true;
+    if (Target.Platform == UnrealTargetPlatform.Win64 && WindowsPlatform.Compiler.IsMSVC())
+    {
+        AdditionalCompilerArguments = (AdditionalCompilerArguments ?? "") + " /Gw /Gy /Oi";
+        AdditionalLinkerArguments = (AdditionalLinkerArguments ?? "") + " /OPT:REF /OPT:ICF";
+        // Optional for modern AMD/Intel x86-64 PCs (2015+):
+        // AdditionalCompilerArguments = (AdditionalCompilerArguments ?? "") + " /arch:AVX2";
+    }
 }
 "#;
 
@@ -814,6 +843,7 @@ struct XpbdParticleSoa {
 };
 
 inline void XpbdIntegrate(XpbdParticleSoa& p, float gx, float gy, float gz, float dt, float damp = 0.995f) noexcept {
+    if (dt <= 0.f) return;
     const float dt2 = dt * dt;
     for (uint32_t i = 0; i < p.Count; ++i) {
         if (p.InvMass[i] <= 0.f) continue;
@@ -831,7 +861,7 @@ inline void XpbdSolveDistance(
     XpbdParticleSoa& p, uint32_t a, uint32_t b, float restLen, float compliance, float dt, float& lambdaIO
 ) noexcept {
     const float wSum = p.InvMass[a] + p.InvMass[b];
-    if (wSum <= 1e-12f) return;
+    if (dt <= 1e-7f || wSum <= 1e-12f) return;
     float dx = p.PosX[a] - p.PosX[b];
     float dy = p.PosY[a] - p.PosY[b];
     float dz = p.PosZ[a] - p.PosZ[b];
@@ -889,6 +919,7 @@ namespace HyperUnreal {
 
 // Smooth asinh true-peak limiter holding ceiling at -0.50 dBFS (prevents harsh clipping).
 inline float AsinhTruePeakLimit(float x) noexcept {
+    if (!std::isfinite(x)) return 0.0f;
     constexpr float KNEE = 0.70710677f; // -3.01 dBFS
     constexpr float CEIL = 0.94406090f; // -0.50 dBFS
     float ax = std::fabs(x);
@@ -900,6 +931,7 @@ inline float AsinhTruePeakLimit(float x) noexcept {
 
 // Bounded S^3 Glome upper-air harmonic fill for compressed sound assets.
 inline float S3HarmonicAir(float xHp, float env) noexcept {
+    if (!std::isfinite(xHp) || !std::isfinite(env)) return 0.0f;
     float e2 = (xHp * xHp) * 0.14f;
     float e3 = (xHp * xHp * xHp) * 0.08f;
     float norm = 1.0f / (1.0f + env * env * 2.5f);
@@ -925,11 +957,11 @@ const HYPER_UNREAL_ITSEC_H: &str = r#"// HyperUnrealBoost v2.0 — Information-T
 #include <cstddef>
 #include <cstdint>
 #include <vector>
-#if defined(PLATFORM_WINDOWS)
+#if defined(PLATFORM_WINDOWS) && PLATFORM_WINDOWS
 #include "Windows/AllowWindowsPlatformTypes.h"
 #include "Windows/WindowsHWrapper.h"
 #include "Windows/HideWindowsPlatformTypes.h"
-#elif defined(_WIN32)
+#elif defined(_WIN32) && !defined(PLATFORM_WINDOWS)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -959,15 +991,15 @@ struct LockedSecretBuf {
     std::vector<uint8_t> Data;
     bool Locked = false;
     explicit LockedSecretBuf(size_t n) : Data(n, 0) {
-#if defined(_WIN32)
-        if (!Data.empty()) Locked = VirtualLock(Data.data(), Data.size()) != 0;
+#if (defined(PLATFORM_WINDOWS) && PLATFORM_WINDOWS) || (defined(_WIN32) && !defined(PLATFORM_WINDOWS))
+        if (!Data.empty()) Locked = ::VirtualLock(Data.data(), Data.size()) != 0;
 #endif
     }
     ~LockedSecretBuf() {
         if (!Data.empty()) {
             SecureZeroize(Data.data(), Data.size());
-#if defined(_WIN32)
-            if (Locked) VirtualUnlock(Data.data(), Data.size());
+#if (defined(PLATFORM_WINDOWS) && PLATFORM_WINDOWS) || (defined(_WIN32) && !defined(PLATFORM_WINDOWS))
+            if (Locked) ::VirtualUnlock(Data.data(), Data.size());
 #endif
         }
     }
@@ -1034,12 +1066,19 @@ public:
 
     UFUNCTION(BlueprintPure, Category = "HyperUnreal|Math")
     static double CompensatedDot2(const TArray<double>& A, const TArray<double>& B);
+
+    UFUNCTION(BlueprintPure, Category = "HyperUnreal|Lumen")
+    static int64 PluckerMorton23Key(FVector Origin, FVector Dir, float Roughness);
+
+    UFUNCTION(BlueprintPure, Category = "HyperUnreal|Lumen")
+    static int32 ComputeVrrtRate(float Roughness, float FlowDisocc, float EdgeGrad, float LumaVar);
 };
 "#;
 
 const HYPER_UNREAL_BP_CPP: &str = r#"#include "HyperUnrealBPLibrary.h"
 #include "HyperUnrealMath.h"
 #include "HyperUnrealAudioDSP.h"
+#include "HyperUnrealRayOpt.h"
 
 int32 UHyperUnrealBPLibrary::FastModU32(int32 Value, int32 Divisor)
 {
@@ -1061,6 +1100,18 @@ double UHyperUnrealBPLibrary::CompensatedDot2(const TArray<double>& A, const TAr
 {
     const size_t N = static_cast<size_t>(FMath::Min(A.Num(), B.Num()));
     return N == 0 ? 0.0 : HyperUnreal::CompensatedDot2F64(A.GetData(), B.GetData(), N);
+}
+
+int64 UHyperUnrealBPLibrary::PluckerMorton23Key(FVector Origin, FVector Dir, float Roughness)
+{
+    const HyperUnreal::HuVec3 O{static_cast<float>(Origin.X), static_cast<float>(Origin.Y), static_cast<float>(Origin.Z)};
+    const HyperUnreal::HuVec3 D{static_cast<float>(Dir.X), static_cast<float>(Dir.Y), static_cast<float>(Dir.Z)};
+    return static_cast<int64>(HyperUnreal::PluckerMorton23Key(O, D, Roughness));
+}
+
+int32 UHyperUnrealBPLibrary::ComputeVrrtRate(float Roughness, float FlowDisocc, float EdgeGrad, float LumaVar)
+{
+    return static_cast<int32>(HyperUnreal::ComputeVrrtRate(Roughness, FlowDisocc, EdgeGrad, LumaVar));
 }
 "#;
 
@@ -1097,6 +1148,11 @@ pub fn export_ue5_plugin(out_dir: &Path) -> Result<String, String> {
     fs::write(src_pub.join("HyperUnrealItSec.h"), HYPER_UNREAL_ITSEC_H)
         .map_err(|e| format!("write HyperUnrealItSec.h: {e}"))?;
     fs::write(
+        src_pub.join("HyperUnrealRayOpt.h"),
+        crate::hyper_unreal_lumen::HYPER_UNREAL_RAY_OPT_H,
+    )
+    .map_err(|e| format!("write HyperUnrealRayOpt.h: {e}"))?;
+    fs::write(
         src_pub.join("HyperUnrealShippingTarget.cs.txt"),
         SHIPPING_TARGET_SNIPPET,
     )
@@ -1105,6 +1161,16 @@ pub fn export_ue5_plugin(out_dir: &Path) -> Result<String, String> {
         .map_err(|e| format!("write HyperUnrealTSR.ush: {e}"))?;
     fs::write(shaders.join("HyperUnrealSDF.ush"), HYPER_UNREAL_SDF_USH)
         .map_err(|e| format!("write HyperUnrealSDF.ush: {e}"))?;
+    fs::write(
+        shaders.join("HyperUnrealLumen.ush"),
+        crate::hyper_unreal_lumen::HYPER_UNREAL_LUMEN_USH,
+    )
+    .map_err(|e| format!("write HyperUnrealLumen.ush: {e}"))?;
+    fs::write(
+        shaders.join("HyperUnrealOptiFlow.ush"),
+        crate::hyper_unreal_lumen::HYPER_UNREAL_OPTIFLOW_USH,
+    )
+    .map_err(|e| format!("write HyperUnrealOptiFlow.ush: {e}"))?;
     Ok(plugin_root.to_string_lossy().to_string())
 }
 
@@ -1130,15 +1196,31 @@ pub fn install_plugin_to_project(project_dir: &Path) -> Result<String, String> {
                     txt
                 }
             } else if let Some(last_brace) = txt.rfind('}') {
-                format!(
-                    "{},\n\t\"Plugins\": [\n\t\t{entry}\n\t]\n}}",
-                    txt[..last_brace].trim_end()
-                )
+                let prefix = txt[..last_brace].trim_end();
+                let comma = if prefix.ends_with('{') || prefix.ends_with(',') { "" } else { "," };
+                format!("{prefix}{comma}\n\t\"Plugins\": [\n\t\t{entry}\n\t]\n}}")
             } else {
                 txt
             };
             write_text_checked(&up.path, &updated)?;
             return Ok(format!("{plugin_path} (registered in {})", up.path.display()));
+        } else if let Some(pos) = txt.find("\"HyperUnrealBoost\"") {
+            // If already registered with `"Enabled": false`, re-enable it cleanly.
+            let win_end = txt[pos..].find('}').map(|o| pos + o).unwrap_or(txt.len());
+            let obj = &txt[pos..win_end];
+            if let Some(ep) = obj.find("\"Enabled\"") {
+                let after_e = &obj[ep + "\"Enabled\"".len()..];
+                if let Some(col) = after_e.find(':') {
+                    let val_part = &after_e[col + 1..];
+                    let ws_len = val_part.len() - val_part.trim_start().len();
+                    if val_part[ws_len..].starts_with("false") {
+                        let abs_f = pos + ep + "\"Enabled\"".len() + col + 1 + ws_len;
+                        let updated = format!("{}true{}", &txt[..abs_f], &txt[abs_f + 5..]);
+                        write_text_checked(&up.path, &updated)?;
+                        return Ok(format!("{plugin_path} (re-enabled in {})", up.path.display()));
+                    }
+                }
+            }
         }
     }
     Ok(plugin_path)
@@ -1204,9 +1286,12 @@ mod tests {
             "Source/HyperUnrealBoost/Public/HyperUnrealXPBD.h",
             "Source/HyperUnrealBoost/Public/HyperUnrealAudioDSP.h",
             "Source/HyperUnrealBoost/Public/HyperUnrealItSec.h",
+            "Source/HyperUnrealBoost/Public/HyperUnrealRayOpt.h",
             "Source/HyperUnrealBoost/Public/HyperUnrealShippingTarget.cs.txt",
             "Shaders/Private/HyperUnrealTSR.ush",
             "Shaders/Private/HyperUnrealSDF.ush",
+            "Shaders/Private/HyperUnrealLumen.ush",
+            "Shaders/Private/HyperUnrealOptiFlow.ush",
         ] {
             assert!(pr.join(rel).is_file(), "missing plugin file {rel}");
         }
@@ -1236,6 +1321,78 @@ mod tests {
         let rep = opt_hlsl_or_cpp_file(&usf, "fma").expect("opt-hlsl clean");
         let _ = fs::remove_dir_all(&d);
         assert!(rep.hits.is_empty(), "expected zero false hits, got {:?}", rep.hits);
+    }
+
+    #[test]
+    fn opt_hlsl_strips_utf8_bom_and_memoizes_repeated_rhs() {
+        let d = std::env::temp_dir().join(format!("hu_hlsl_bom_{}", std::process::id()));
+        let _ = fs::create_dir_all(&d);
+        let usf = d.join("bom.usf");
+        fs::write(
+            &usf,
+            "\u{feff}#include \"Common.ush\"\n\
+             float a = (x * 1) + 0;\n\
+             float b = (x * 1) + 0;\n",
+        )
+        .expect("write bom usf");
+        let rep = opt_hlsl_or_cpp_file(&usf, "fma").expect("opt-hlsl bom");
+        let _ = fs::remove_dir_all(&d);
+        let eg_hits: Vec<_> = rep.hits.iter().filter(|h| h.kind == "EGRAPH").collect();
+        assert_eq!(eg_hits.len(), 2, "expected both repeated RHS hits via memo, got {:?}", rep.hits);
+        assert_eq!(eg_hits[0].detail, eg_hits[1].detail);
+        assert!(eg_hits.iter().all(|h| h.line != 1), "BOM line-1 #include must be skipped");
+    }
+
+    #[test]
+    fn apply_lumen_then_tsr_has_zero_duplicates_and_plugin_edge_cases() {
+        let dir = std::env::temp_dir().join(format!("hu_tsr_edge_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        fs::write(dir.join("Demo.uproject"), r#"{"EngineAssociation":"5.6","Plugins":[]}"#).expect("uproj");
+        let lumen_plan = crate::hyper_unreal_lumen::solve_ue_lumen_plan_for("quality", GpuVendor::Nvidia, 16_384, None);
+        assert_eq!(lumen_plan.hw_lighting_mode, 2);
+        let lumen_12 = crate::hyper_unreal_lumen::solve_ue_lumen_plan_for("quality", GpuVendor::Nvidia, 12_288, None);
+        assert_eq!(lumen_12.hw_lighting_mode, 1);
+        let _ = crate::hyper_unreal_lumen::apply_lumen_to_project(&dir, &lumen_plan).expect("apply lumen");
+        let tsr_plan = solve_ue_tsr_plan_for(TsrPreset::Balanced, GpuVendor::Nvidia, 16_384, 2560, 1440, 120.0, 16);
+        let ini = apply_tsr_to_project(&dir, &tsr_plan).expect("apply tsr");
+        let _ = apply_tsr_to_project(&dir, &tsr_plan).expect("apply tsr 2");
+        let txt = fs::read_to_string(&ini).expect("read ini");
+        for key in [
+            "r.D3D12.AllowAsyncCompute=",
+            "r.TSR.ShadingRejection.Flickering=",
+            "r.TSR.Velocity.Extrapolation=",
+            "r.TSR.Resurrection=",
+        ] {
+            let cnt = txt
+                .lines()
+                .filter(|l| l.trim().to_ascii_lowercase().starts_with(&key.to_ascii_lowercase()))
+                .count();
+            assert_eq!(cnt, 1, "expected exactly 1 occurrence of {key}, got {cnt}\n{txt}");
+        }
+
+        // Minimal empty `{}` .uproject must NOT emit invalid `{,`.
+        let p_min = dir.join("min_proj");
+        fs::create_dir_all(&p_min).expect("mkdir min");
+        fs::write(p_min.join("Min.uproject"), "{}").expect("write min");
+        let _ = install_plugin_to_project(&p_min).expect("install min");
+        let min_txt = fs::read_to_string(p_min.join("Min.uproject")).expect("read min");
+        assert!(!min_txt.contains("{,"), "invalid JSON generated: {min_txt}");
+        assert!(min_txt.contains("\"HyperUnrealBoost\""));
+
+        // Disabled entry must be re-enabled cleanly and remain idempotent.
+        let p_dis = dir.join("dis_proj");
+        fs::create_dir_all(&p_dis).expect("mkdir dis");
+        fs::write(
+            p_dis.join("Dis.uproject"),
+            "{\"EngineAssociation\":\"5.6\",\"Plugins\":[{\"Name\":\"HyperUnrealBoost\",\"Enabled\": false}]}",
+        )
+        .expect("write dis");
+        let _ = install_plugin_to_project(&p_dis).expect("reenable");
+        let dis_txt = fs::read_to_string(p_dis.join("Dis.uproject")).expect("read dis");
+        assert!(dis_txt.contains("\"Enabled\": true"), "expected re-enabled: {dis_txt}");
+        assert!(!dis_txt.contains("false"));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(windows)]

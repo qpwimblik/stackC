@@ -1,5 +1,5 @@
 # sc_top_runs_deep_calc automated codebase architectural optimization & upgrade ledger
-DCAU1|ver=1|updated=1798580698|ws_fp=files=474_bytes=30539023_mt=1798580690|scans=23924|files=368|health=100|p0=0|p1=0|p2=0|upgraded=16|cycles=0|dups=0|monoliths=0
+DCAU1|ver=1|updated=1798590623|ws_fp=files=475_bytes=30619639_mt=1798590443|scans=23928|files=369|health=100|p0=0|p1=0|p2=0|upgraded=17|cycles=0|dups=0|monoliths=0
 HUB|src/altbt_swar.rs:loc=1266,in=97,out=1,I=0.01
 HUB|src/hyperfocal.rs:loc=1630,in=70,out=1,I=0.01
 HUB|src/deep_io.rs:loc=879,in=70,out=1,I=0.01
@@ -8,6 +8,7 @@ HUB|src/deep_neuro_math.rs:loc=1509,in=40,out=7,I=0.15
 HUB|src/sae.rs:loc=4,in=43,out=0,I=0.00
 HUB|src/ecstatica_engine.rs:loc=1653,in=27,out=9,I=0.25
 HUB|src/hf_tspline_cuda.rs:loc=1732,in=29,out=6,I=0.17
+ARCH|arch_dup_boilerpl_1a7dd1da|UPGRADED|P2|arch_dup_boilerplate|src/hyper_unreal_lumen.rs|copies=2 tot_loc=53 files=[src/hyper_unreal_lumen.rs,src/hyper_unreal_tsr.rs]|3.53|1798589972|1798590056|1|Consolidate `strip_managed_ini_block` (2 copies, ~53 LOC) across [src/hyper_unreal_lumen.rs, src/hyper_unreal_tsr.rs] into a shared helper module|U:arch(dups);; cargo test --release
 ARCH|arch_monolith_spl_6863b0a8|UPGRADED|P2|arch_monolith_split|src/ecstatica_mesh_pass.rs|max_fn=eval_mesh_material_scene(353) file_loc=1457|2.20|1796566518|1796567109|27|Decompose 353 LOC function `eval_mesh_material_scene` in src/ecstatica_mesh_pass.rs into cohesive stage helpers|U:arch(monoliths);; cargo test --release
 ARCH|arch_monolith_spl_e22bb9f7|UPGRADED|P2|arch_monolith_split|src/ecstatica_mesh_pass.rs|max_fn=shade_hyperfocal_mesh_pixel(665) file_loc=1359|2.20|1796566154|1796566518|8|Decompose 665 LOC function `shade_hyperfocal_mesh_pixel` in src/ecstatica_mesh_pass.rs into cohesive stage helpers|U:arch(monoliths);; cargo test --release
 ARCH|arch_monolith_spl_9cf21ba0|UPGRADED|P2|arch_monolith_split|src/ecstatica_model_human.rs|max_fn=build_male_upper_body_tsplines(923) file_loc=992|2.20|1796573772|1796573821|1|Decompose 923 LOC function `build_male_upper_body_tsplines` in src/ecstatica_model_human.rs into cohesive stage helpers|U:arch(monoliths);; cargo test --release
