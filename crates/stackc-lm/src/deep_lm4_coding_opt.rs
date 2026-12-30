@@ -1137,10 +1137,10 @@ pub fn slerp_4d_glome_block(a: &[f32], b: &[f32], t: f32, conic_w: f32, out: &mu
                 ua[3] + (ub[3] - ua[3]) * s,
             ];
             let inv_l = target_r / (l[0] * l[0] + l[1] * l[1] + l[2] * l[2] + l[3] * l[3]).sqrt().max(1e-6);
-            for j in 0..4 {
-                l[j] *= inv_l;
-                out[o + j] = l[j];
+            for v in &mut l {
+                *v *= inv_l;
             }
+            out[o..(o + 4)].copy_from_slice(&l);
         }
     }
     for j in (n_chunks * 4)..a.len().min(b.len()).min(out.len()) {

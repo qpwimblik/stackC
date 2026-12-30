@@ -1,8 +1,56 @@
-HyperUnreal v3.3.2 — UE 5.0-5.7+ Compatibility Edition (AMD & NVIDIA, x64)
-===========================================================================
+HyperUnreal v4.0.1 (HyperPath) — UE 5.0-5.7+ Compatibility Edition (AMD & NVIDIA, x64)
+======================================================================================
 
-New in v3.3.2 (Comprehensive Compatibility, Multi-Platform & Bug-Fix Audit)
----------------------------------------------------------------------------
+New in v4.0.1 (Deep Compatibility & Bug-Fix Audit)
+--------------------------------------------------
+- INI/XML/Backup correctness:
+  * End-of-section INI insertion so HyperUnreal CVars win UE5 last-key-wins precedence (zero duplicate headers)
+  * Section-scoped `ini_has_key_in_section` ignoring comments & spaces around `=`
+  * Fixed `restore_project_configs` typo (`&s6` -> `&s7`) that previously left `hyperpath` block in place
+  * `apply-hyperpath` cleanly replaces any superseded `lumen` managed block
+  * `merge_ubt_xml_preserving_siblings` cleanly strips UBA tags when re-run without `--uba`
+  * `apply_ubt_boost` skips `.bak` creation on already-managed XML; `apply_zen_ddc_config` trims trailing `/` & quotes spaced `DataPath`
+  * Deterministic symlink-safe `.uproject` discovery & `%ProgramFiles%` LLVM/Epic Games detection
+- HLSL / Geometry / Motion compensation fixes:
+  * Fixed exact tangent-cone quadratic & outward normal in `HuIntersectSweptTubeCapsule` (HLSL & C++ parity)
+  * Added 4-tap clamped bilinear motion-compensated history fetch + `reflConf` wiring in `HuHyperTsr6ResolveCS`
+  * Dual-mode UE5 RDG shader params (`HU_UE_SHADER_PARAMS=1`) + standalone DXC SM6 registers, `int2` dims, and safe clamp max bounds
+- UE 5.0-5.7+ C++ plugin compatibility:
+  * Added `"Renderer"` dep to `Build.cs`, `Version.h` / `DataDrivenShaderPlatformInfo.h` (UE 5.1+), `PostProcessInputs.h`, `Engine/Engine.h`, `IsValid()` shader guards, `IsRunningCommandlet()` guard, and missing `CVarHuReservoirCap`
+  * Exposed `FHuOptiFlowDownsample2xCS` & `FHuDisentangledReflFlowCS` with minimal per-shader `FParameters`
+  * Zero `+Y` bias in `ZonalBounceProbe4D::DomDir`, `std::isfinite` guards in `HyperPathBudgetGovernor`/`ReservoirGI`, and bounds guards in `XpbdSolveDistance`
+  * `install_plugin_to_project` checks `Plugins` array scope only; `export_ue5_plugin` uses Perforce-safe `write_text_checked`
+- Auditor & GUI fixes:
+  * Path-boundary heavy header matching (`MyEngine.h` no longer false-positives), float `% 3.5` skipped in `opt-hlsl`, `WM_COMMAND` notification filtering, CRLF normalization, and surfaced restore errors
+
+Previous v4.0.0 Highlights (HyperPath: HyperLumen 2.0 + HyperOptiFlow 2.0 + HyperTSR 6.0 + RDG)
+----------------------------------------------------------------------------------
+- Analytic C^2 geometry & pre-culling (Shaders/Private/HyperUnrealPath.ush):
+  * HuRayBoundingConeReject (conservative O(1) zero-false-reject cone culling)
+  * HuIntersectSweptTubeCapsule (closed-form tapered swept-tube/capsule hits, zero marching)
+- Zero-variance 1-SPP analytic light transport:
+  * Kulla-Conty multi-scatter GGX energy compensation
+  * 4D Zonal-Harmonic + Glome S^3 multi-bounce irradiance probes (Hu4dZonalBounceProbe)
+  * Curvature-driven pre-integrated Skin/Foliage/Porcelain SSS
+  * Beer-Lambert absorption + bounded 1-SPP confocal caustics
+  * S^3 Hopf thin-film iridescence & Marschner anisotropic hair/fiber sheen
+- OptiFlow-guided spatiotemporal reservoir path reuse (HuReservoirGI):
+  * Unbiased RIS/MIS merge with Jacobian validation, disocclusion gating & 5-tier adaptive VRRT (0..4, 4=2x SS)
+- HyperOptiFlow 2.0 (3-level coarse-to-fine SM6 LDS pyramid, +-28 px/frame cross-vendor) +
+  disentangled specular/reflection virtual-image flow (HuOptiFlowDownsample2xCS, HuOptiFlowPyramidLevelCS, HuDisentangledReflFlowCS)
+- Demodulated HyperTSR 6.0 (HuHyperTsr6ResolveCS):
+  * Separate diffuse irradiance + specular radiance accumulation, 2x2 Structure-Tensor Anisotropic EWA,
+    0-mul steerable W1.58A8 micro-SR, 1-step Iterative Back-Projection (IBP), full-res albedo re-multiplication
+- Real UE5 RDG & FSceneViewExtensionBase plugin wiring (22 compile-ready files exported):
+  * HyperUnrealViewExtension.h/.cpp, HyperUnrealOptiFlowPyramid.usf, HyperUnrealTSR6.usf, HyperUnrealPath.h
+  * New BlueprintPure nodes: ComputeAdaptiveVrrtTier, RayBoundingConeReject
+- New Pareto operating-point solver, CLI commands & GUI button:
+  * `hyperpath-solve [--preset=...] [--hw-rt|--sw-lumen]`
+  * `apply-hyperpath <project_dir> [--preset=...] [--hw-rt|--sw-lumen]`
+  * Dashboard `Apply HyperPath` button (with zero-duplicate INI merge & clean restore)
+
+Previous v3.3.2 Highlights (Comprehensive Compatibility, Multi-Platform & Bug-Fix Audit)
+----------------------------------------------------------------------------------------
 - Multi-drive/non-C: discovery: ProgramData/ProgramFiles(x86) env vars, KitsRoot10 registry fallback,
   and GetLogicalDrives+DRIVE_FIXED filtering (no network/SMB drive stalls)
 - Accurate .uproject parsing: bounded Plugins array slice (no Modules leak), Engine/Build/Build.version

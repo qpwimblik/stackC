@@ -23,7 +23,7 @@ mod win_gui {
         apply_pso_kit, audit_cpp_project, format_cpp_audit, format_tree_opt,
         govern_ue_processes_once, opt_project_tree,
     };
-    use crate::hyper_unreal_lumen::{apply_lumen_to_project, solve_ue_lumen_plan};
+    use crate::hyper_unreal_path::{apply_hyperpath_to_project, solve_hyperpath_plan};
     use crate::hyper_unreal_pkg::{
         apply_pkg_size_config, audit_ue_package_dir, format_pkg_audit,
     };
@@ -207,7 +207,7 @@ mod win_gui {
         if hl.is_null() {
             return;
         }
-        let norm = text.replace('\n', "\r\n");
+        let norm = text.replace("\r\n", "\n").replace('\n', "\r\n");
         let w = to_wide(&norm);
         SetWindowTextW(hl, w.as_ptr());
     }
@@ -251,6 +251,10 @@ mod win_gui {
                 0
             }
             WM_COMMAND => {
+                let notif = (wp >> 16) & 0xFFFF;
+                if notif != 0 {
+                    return 0;
+                }
                 let id = wp & 0xFFFF;
                 let dir = get_project_dir();
                 match id {
@@ -300,14 +304,18 @@ mod win_gui {
                         Err(e) => set_log(&format!("PSO Kit Error: {e}")),
                     },
                     ID_PLUGIN => match install_plugin_to_project(&dir) {
-                        Ok(p) => set_log(&format!("Installed HyperUnrealBoost v{HYPER_UNREAL_VERSION} (16 files):\n{p}")),
+                        Ok(p) => set_log(&format!("Installed HyperUnrealBoost v{HYPER_UNREAL_VERSION} (22 files):\n{p}")),
                         Err(e) => set_log(&format!("Install Plugin Error: {e}")),
                     },
                     ID_LUMEN => {
-                        let plan = solve_ue_lumen_plan("balanced", None);
-                        match apply_lumen_to_project(&dir, &plan) {
-                            Ok(ini) => set_log(&format!("HyperLumen + OptiFlow Applied ({}, hw_rt={}, atlas={}, async={}):\n{ini}", plan.preset, plan.hw_ray_tracing, plan.surface_cache_atlas, plan.async_compute)),
-                            Err(e) => set_log(&format!("HyperLumen Error: {e}")),
+                        let plan = solve_hyperpath_plan("balanced", None);
+                        match apply_hyperpath_to_project(&dir, &plan) {
+                            Ok(ini) => set_log(&format!(
+                                "HyperPath v{HYPER_UNREAL_VERSION} Applied ({}, scale={}%, hw_rt={}, lm={}, pyr={}, resv={}, ibp={:.2}, vrrt2x={}):\n{ini}",
+                                plan.preset, plan.internal_scale_pct, plan.hw_ray_tracing, plan.hw_lighting_mode,
+                                plan.pyramid_levels, plan.reservoir_temporal_cap, plan.ibp_strength, plan.vrrt_adaptive_2x
+                            )),
+                            Err(e) => set_log(&format!("HyperPath Error: {e}")),
                         }
                     },
                     ID_OPTPKG => match apply_pkg_size_config(&dir, false) {
@@ -348,8 +356,10 @@ mod win_gui {
                     }
                     ID_GOVERN => set_log(&format!("Hybrid Governor Tick:\n{}", govern_ue_processes_once().summary)),
                     ID_RESTORE => {
-                        let u = restore_ubt_config(&default_ubt_config_path()).unwrap_or_default();
-                        let p = restore_project_configs(&dir).unwrap_or_default();
+                        let u = restore_ubt_config(&default_ubt_config_path())
+                            .unwrap_or_else(|e| format!("Error: {e}"));
+                        let p = restore_project_configs(&dir)
+                            .unwrap_or_else(|e| format!("Error: {e}"));
                         set_log(&format!("Restore Complete:\nUBT: {u}\nProject: {p}"));
                     }
                     _ => {}
@@ -443,7 +453,7 @@ mod win_gui {
                 (ID_VCS,      "Audit VCS",       14,  118),
                 (ID_UAT,      "Export RunUAT",   162, 118),
                 (ID_ZEN,      "Zen DDC Tune",    310, 118),
-                (ID_LUMEN,    "Apply HyperLumen", 458, 118),
+                (ID_LUMEN,    "Apply HyperPath", 458, 118),
                 (ID_OPTPKG,   "Optimize Pkg",    606, 118),
                 (ID_DEFENDER, "Defender Script", 754, 118),
             ];

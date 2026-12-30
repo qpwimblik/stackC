@@ -598,7 +598,7 @@ mod tests {
             hdr_mode: VideoHdrMode::StandardSdr8Bit,
             ..Default::default()
         };
-        let rep = convert_videos_to_4k60_mp4(&[clip.clone()], Some(&sp.master_flac_2496), &out_mp4, &vcfg, &mut |_, _| {})
+        let rep = convert_videos_to_4k60_mp4(std::slice::from_ref(&clip), Some(&sp.master_flac_2496), &out_mp4, &vcfg, &mut |_, _| {})
             .expect("1080p60 mux");
         assert_eq!((rep.out_w, rep.out_h), (1920, 1080));
         assert!(rep.verify.all_passed, "Stage 5 1080p60 verify failed: {}", rep.verify.summary);

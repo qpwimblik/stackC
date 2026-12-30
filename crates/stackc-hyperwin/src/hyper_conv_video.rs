@@ -421,7 +421,7 @@ fn hc_e4_probe_clip_aq(
 
 enum VideoFrameSink {
     DirectNvenc {
-        enc: NvEncDirectSession,
+        enc: Box<NvEncDirectSession>,
         bs: u32,
         out_w: u32,
         out_h: u32,
@@ -1577,7 +1577,7 @@ fn hc_vid_open_sink(
         if let Ok(enc) = NvEncDirectSession::open(raw_hevc, nv_cfg) {
             return Ok(VideoSinkHandles {
                 sink: VideoFrameSink::DirectNvenc {
-                    enc,
+                    enc: Box::new(enc),
                     bs: codec.block_size(),
                     out_w: dw as u32,
                     out_h: dh as u32,

@@ -832,8 +832,11 @@ mod nv12_cuda_ffi {
 
     impl Nv12CudaEngine {
         pub fn new_persistent(max_w: usize, max_h: usize) -> Option<Self> {
-            // SAFETY: Constant NUL-terminated DLL name.
-            let dll = unsafe { LoadLibraryA(b"nvcuda.dll\0".as_ptr()) };
+            static NVCUDA_DLL: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
+            let dll = *NVCUDA_DLL.get_or_init(|| {
+                // SAFETY: Constant NUL-terminated CUDA driver DLL name loaded once per process.
+                unsafe { LoadLibraryA(b"nvcuda.dll\0".as_ptr()) }
+            });
             if dll == 0 {
                 return None;
             }

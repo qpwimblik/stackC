@@ -385,9 +385,7 @@ pub struct DosVideoState {
 impl Default for DosVideoState {
     fn default() -> Self {
         let mut pal = [[0u8; 3]; 256];
-        for i in 0..16 {
-            pal[i] = VGA_TEXT_PALETTE[i];
-        }
+        pal[..16].copy_from_slice(&VGA_TEXT_PALETTE);
         for i in 16..256 {
             let t = ((i - 16) as f32) / 239.0;
             pal[i] = [

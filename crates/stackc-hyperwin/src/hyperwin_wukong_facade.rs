@@ -20,8 +20,9 @@ use crate::hyperwin_tsr_session::{
     prepare_wukong_tsr_session,
 };
 use crate::hyperwin_tsr_ultra::{
-    apply_wukong_tsr_optimal_profile_for_mode, format_tsr_ultra_cli_report,
-    guard_wukong_tsr_config_if_drifted, run_tsr_ultra_4stage_audit_and_bench,
+    apply_wukong_cinematic_lumen_profile, apply_wukong_tsr_optimal_profile_for_mode,
+    format_tsr_ultra_cli_report, guard_wukong_tsr_config_if_drifted,
+    run_tsr_ultra_4stage_audit_and_bench,
 };
 use stackc_lm::deep_sfb_jspace::{format_sfb_jspace_cli_report, run_sfb_jspace_audit_and_bench};
 
@@ -119,6 +120,23 @@ pub fn handle_wukong_and_av_cli_flags(args: &[String]) -> Option<ExitCode> {
             repaired,
             if audit.reasons.is_empty() { "none".to_string() } else { audit.reasons.join(",") }
         );
+        return Some(ExitCode::SUCCESS);
+    }
+    if args.iter().any(|a| a == "--apply-wukong-cinematic-lumen") {
+        let force_4k30 = args.iter().any(|a| a == "--4k30-hdr");
+        let default_scale = 65;
+        let default_cap = if force_4k30 { 30 } else { 60 };
+        let scale = args.iter().find_map(|a| a.strip_prefix("--tsr-scale=")).and_then(|s| s.parse::<u32>().ok()).unwrap_or(default_scale);
+        let cap = args.iter().find_map(|a| a.strip_prefix("--base-cap=")).and_then(|s| s.parse::<u32>().ok()).unwrap_or(default_cap);
+        let yld = yield_background_ai_vram();
+        let sum = apply_wukong_cinematic_lumen_profile(scale, cap, force_4k30);
+        println!(
+            "WUKONG_CINE_LUMEN_APPLY|mode={}|yield={}|ini_ok={}|eng_bak={}|gus_bak={}|ini_note={}|drs_ok={}/{}|saved={}|kit={}",
+            if sum.report.plan.hdr_4k30_mode { "4K30_HDR10_CINE_LUMEN" } else { "CINE_AALOW_SW_LUMEN" },
+            yld, sum.ini_updated, sum.engine_backup_created, sum.gus_backup_created, sum.ini_note,
+            sum.nv.settings_ok, sum.nv.settings_attempted, sum.nv.saved, sum.kit_note
+        );
+        println!("{}", format_tsr_ultra_cli_report(&sum.report));
         return Some(ExitCode::SUCCESS);
     }
     if args.iter().any(|a| a == "--apply-wukong-tsr-optimal" || a == "--apply-wukong-tsr-4k30-hdr") {

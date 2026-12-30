@@ -1657,9 +1657,9 @@ mod tests {
         append_record_at_token_pos(&dir, cid, Mem16mKind::UserFact, "fact", "Skylark orbital transfer complete.", 1_100_000, 12).expect("d");
 
         let idx = load_idx(&dir, cid);
-        assert!(idx.kinds.iter().any(|&k| k == Mem16mKind::SectionSummary as u8), "missing SectionSummary");
-        assert!(idx.kinds.iter().any(|&k| k == Mem16mKind::ChapterSummary as u8), "missing ChapterSummary");
-        assert!(idx.kinds.iter().any(|&k| k == Mem16mKind::EpochSummary as u8), "missing EpochSummary");
+        assert!(idx.kinds.contains(&(Mem16mKind::SectionSummary as u8)), "missing SectionSummary");
+        assert!(idx.kinds.contains(&(Mem16mKind::ChapterSummary as u8)), "missing ChapterSummary");
+        assert!(idx.kinds.contains(&(Mem16mKind::EpochSummary as u8)), "missing EpochSummary");
         let r = recall_16m_coherent(&dir, cid, "What is the Skylark mission target?", 4, 512);
         assert!(!r.macro_summary.is_empty(), "expected macro summary");
         assert!(r.prompt_block.contains("Europa"));

@@ -1255,7 +1255,7 @@ mod win32_live_fg {
     }
 
     pub(super) enum CaptureBackend {
-        Dxgi(DxgiDupSession),
+        Dxgi(Box<DxgiDupSession>),
         Gdi(GdiRoiCapturer),
     }
 
@@ -1877,7 +1877,7 @@ mod win32_live_fg {
         // SAFETY: Allocates thread-owned DXGI/GDI session, overlay HWND with `WDA_EXCLUDEFROMCAPTURE`, and pumps messages.
         unsafe {
             let backend = match open_dxgi_dup_session_for(target_display) {
-                Ok(s) => CaptureBackend::Dxgi(s),
+                Ok(s) => CaptureBackend::Dxgi(Box::new(s)),
                 Err(_) => match GdiRoiCapturer::open() {
                     Ok(g) => CaptureBackend::Gdi(g),
                     Err(_) => {
@@ -2215,7 +2215,7 @@ impl LiveDesktopCapture {
             // SAFETY: Initializes DXGI Desktop Duplication (or GDI fallback) cleanly on the calling thread.
             let inner = unsafe {
                 match win32_live_fg::open_dxgi_dup_session() {
-                    Ok(s) => win32_live_fg::CaptureBackend::Dxgi(s),
+                    Ok(s) => win32_live_fg::CaptureBackend::Dxgi(Box::new(s)),
                     Err(_) => win32_live_fg::CaptureBackend::Gdi(win32_live_fg::GdiRoiCapturer::open()?),
                 }
             };

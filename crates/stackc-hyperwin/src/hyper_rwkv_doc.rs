@@ -1001,7 +1001,7 @@ fn parse_tounicode_cmap(data: &[u8], cmap: &mut HashMap<Vec<u8>, String>) {
         while let Some(lt) = t[cur..].find('<') {
             let s = cur + lt + 1;
             let Some(gt_rel) = t[s..].find('>') else { break; };
-            hexes.push(parse_pdf_hex_bytes(t[s..s + gt_rel].as_bytes()));
+            hexes.push(parse_pdf_hex_bytes(&t.as_bytes()[s..s + gt_rel]));
             cur = s + gt_rel + 1;
         }
         if in_char && hexes.len() >= 2 {

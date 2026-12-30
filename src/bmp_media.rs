@@ -582,18 +582,42 @@ mod mf_win32 {
         fn GetProcAddress(hmod: isize, sym: *const u8) -> *const c_void;
     }
 
+    fn mf_dll_plat() -> isize {
+        static H: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
+        *H.get_or_init(|| {
+            // SAFETY: Constant NUL-terminated system DLL name loaded once per process.
+            unsafe { LoadLibraryA(b"mfplat.dll\0".as_ptr()) }
+        })
+    }
+
+    fn mf_dll_rw() -> isize {
+        static H: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
+        *H.get_or_init(|| {
+            // SAFETY: Constant NUL-terminated system DLL name loaded once per process.
+            unsafe { LoadLibraryA(b"mfreadwrite.dll\0".as_ptr()) }
+        })
+    }
+
+    fn mf_dll_ole32() -> isize {
+        static H: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
+        *H.get_or_init(|| {
+            // SAFETY: Constant NUL-terminated system DLL name loaded once per process.
+            unsafe { LoadLibraryA(b"ole32.dll\0".as_ptr()) }
+        })
+    }
+
     pub fn probe_mf() -> (bool, bool) {
         unsafe {
-            let hp = LoadLibraryA(b"mfplat.dll\0".as_ptr());
+            let hp = mf_dll_plat();
             let plat = hp != 0 && !GetProcAddress(hp, b"MFStartup\0".as_ptr()).is_null();
-            let hr = LoadLibraryA(b"mfreadwrite.dll\0".as_ptr());
+            let hr = mf_dll_rw();
             let rw = hr != 0 && !GetProcAddress(hr, b"MFCreateSourceReaderFromURL\0".as_ptr()).is_null();
             (plat, rw)
         }
     }
 
     unsafe fn mf_ensure_com_mta() {
-        let h_ole = LoadLibraryA(b"ole32.dll\0".as_ptr());
+        let h_ole = mf_dll_ole32();
         if h_ole == 0 {
             return;
         }
@@ -801,8 +825,8 @@ mod mf_win32 {
         pub fn open(path: &Path) -> Result<Self, String> {
             unsafe {
                 mf_ensure_com_mta();
-                let hp = LoadLibraryA(b"mfplat.dll\0".as_ptr());
-                let hrw = LoadLibraryA(b"mfreadwrite.dll\0".as_ptr());
+                let hp = mf_dll_plat();
+                let hrw = mf_dll_rw();
                 if hp == 0 || hrw == 0 {
                     return Err("Media Foundation DLLs unavailable".to_string());
                 }

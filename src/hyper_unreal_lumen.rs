@@ -6,11 +6,11 @@
 //! Module `fan_out = 2`: `crate::hyper_unreal_compat`, `crate::hyper_unreal_core`.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::hyper_unreal_compat::{
-    ini_has_key, merge_ini_section_managed, parse_uproject_in_dir, strip_managed_ini_block,
-    write_text_checked,
+    backup_ini_once, ini_has_key_in_section, merge_ini_section_managed, parse_uproject_in_dir,
+    strip_managed_ini_block, write_text_checked,
 };
 use crate::hyper_unreal_core::{
     probe_ue_display_and_best_gpu, GpuVendor, HYPER_UNREAL_VERSION,
@@ -149,10 +149,7 @@ pub fn apply_lumen_to_project(project_dir: &Path, plan: &HyperLumenPlan) -> Resu
     let cfg_dir = project_dir.join("Config");
     fs::create_dir_all(&cfg_dir).map_err(|e| format!("create Config dir: {e}"))?;
     let ini_path = cfg_dir.join("DefaultEngine.ini");
-    let bak = PathBuf::from(format!("{}.pre_hyper_unreal.bak", ini_path.display()));
-    if ini_path.is_file() && !bak.exists() {
-        fs::copy(&ini_path, &bak).map_err(|e| format!("backup {}: {e}", bak.display()))?;
-    }
+    let _ = backup_ini_once(&ini_path)?;
     let existing = if ini_path.is_file() {
         fs::read_to_string(&ini_path).unwrap_or_default()
     } else {
@@ -186,11 +183,13 @@ pub fn apply_lumen_to_project(project_dir: &Path, plan: &HyperLumenPlan) -> Resu
         ("r.TSR.ShadingRejection.Flickering", "1"),
         ("r.TSR.Velocity.Extrapolation", "1"),
     ] {
-        if !ini_has_key(&base, k) {
+        if !ini_has_key_in_section(&base, "[/Script/Engine.RendererSettings]", k) {
             kvs.push(format!("{k}={v}"));
         }
     }
-    if allow_resurrection && !ini_has_key(&base, "r.TSR.Resurrection") {
+    if allow_resurrection
+        && !ini_has_key_in_section(&base, "[/Script/Engine.RendererSettings]", "r.TSR.Resurrection")
+    {
         kvs.push("r.TSR.Resurrection=1".to_string());
     }
     let out = merge_ini_section_managed(&existing, "[/Script/Engine.RendererSettings]", "lumen", &kvs);
@@ -199,7 +198,7 @@ pub fn apply_lumen_to_project(project_dir: &Path, plan: &HyperLumenPlan) -> Resu
 }
 
 /// Pure SM6 HLSL: Analytic-first `HyperLumen` ray-tracing & GI library (AMD RDNA + NVIDIA RTX).
-pub const HYPER_UNREAL_LUMEN_USH: &str = r#"// HyperUnrealBoost v3.3.2 — HyperLumen Analytic-First RT, Coherence, Glome Bounce & VRRT (SM6 HLSL)
+pub const HYPER_UNREAL_LUMEN_USH: &str = r#"// HyperUnrealBoost v4.0.0 — HyperLumen Analytic-First RT, Coherence, Glome Bounce & VRRT (SM6 HLSL)
 #pragma once
 
 // Symmetric 3x3 matrix rows (A0, A1, A2), linear term B, constant C:
@@ -416,7 +415,7 @@ uint HuBalTritVrrtRate(float roughness, float flowDisocc, float edgeGrad, float 
 
 /// Cross-vendor SM6 HLSL: `HyperOptiFlow` async-compute optical flow + `HyperTSR 5.0` fusion.
 /// Guard `HU_OPTIFLOW_DEFINE_CS_ENTRY` exposes standalone compute entry `HuOptiFlowBidirectionalCS`.
-pub const HYPER_UNREAL_OPTIFLOW_USH: &str = r#"// HyperUnrealBoost v3.3.2 — Cross-Vendor HyperOptiFlow + HyperTSR 5.0 Fusion (SM6 HLSL)
+pub const HYPER_UNREAL_OPTIFLOW_USH: &str = r#"// HyperUnrealBoost v4.0.0 — Cross-Vendor HyperOptiFlow + HyperTSR 5.0 Fusion (SM6 HLSL)
 #pragma once
 
 float HuLumaRec709(float3 rgb) {
@@ -573,7 +572,7 @@ groupshared float gsPrevLuma[24][24];
 groupshared float gsCurrLuma[18][18];
 
 float HuLoadClampedLuma(Texture2D<float4> tex, int2 coord) {
-    int2 c = clamp(coord, int2(0, 0), int2((int)gDims.x - 1, (int)gDims.y - 1));
+    int2 c = clamp(coord, int2(0, 0), max(int2((int)gDims.x - 1, (int)gDims.y - 1), int2(0, 0)));
     return HuLumaRec709(tex.Load(int3(c, 0)).rgb);
 }
 
@@ -773,7 +772,7 @@ void HuOptiFlowBidirectionalCS(
 "#;
 
 /// Zero-dependency C++17/20 `HyperLumen` ray-tracing & coherence header (MSVC / Clang / GCC).
-pub const HYPER_UNREAL_RAY_OPT_H: &str = r#"// HyperUnrealBoost v3.3.2 — Zero-Dependency C++17/20 HyperLumen Ray-Opt, PGA3D, Affine & VRRT
+pub const HYPER_UNREAL_RAY_OPT_H: &str = r#"// HyperUnrealBoost v4.0.0 — Zero-Dependency C++17/20 HyperLumen Ray-Opt, PGA3D, Affine & VRRT
 #pragma once
 
 #include <cmath>
@@ -788,11 +787,14 @@ struct alignas(32) PgaMotor3D {
 };
 #endif
 
+#ifndef HYPER_UNREAL_HUVEC3_DEFINED
+#define HYPER_UNREAL_HUVEC3_DEFINED
 struct HuVec3 {
     float X = 0.f;
     float Y = 0.f;
     float Z = 0.f;
 };
+#endif
 
 inline float HuDot3(HuVec3 a, HuVec3 b) noexcept { return a.X * b.X + a.Y * b.Y + a.Z * b.Z; }
 inline HuVec3 HuCross3(HuVec3 a, HuVec3 b) noexcept {
@@ -1157,19 +1159,6 @@ mod tests {
     }
 
     #[cfg(windows)]
-    fn find_sdk_dxc_exe() -> Option<PathBuf> {
-        let root = Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
-        let rd = fs::read_dir(root).ok()?;
-        let mut cands: Vec<PathBuf> = rd
-            .flatten()
-            .map(|e| e.path().join("x64").join("dxc.exe"))
-            .filter(|p| p.is_file())
-            .collect();
-        cands.sort();
-        cands.pop()
-    }
-
-    #[cfg(windows)]
     #[test]
     fn exported_lumen_and_optiflow_ush_compile_cleanly_dxc_sm6() {
         let dir = std::env::temp_dir().join(format!("hu_dxc_ut_{}", std::process::id()));
@@ -1218,7 +1207,7 @@ float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
         fs::write(&lumen_ps, ps_src).expect("write ps");
         fs::write(&flow_cs, cs_src).expect("write cs");
 
-        if let Some(dxc) = find_sdk_dxc_exe() {
+        if let Some(dxc) = crate::hyper_unreal_compat::find_sdk_dxc_exe() {
             let o1 = std::process::Command::new(&dxc)
                 .args(["-T", "ps_6_0", "-E", "main", "-WX", "-O3", "-I"])
                 .arg(&dir)

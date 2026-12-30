@@ -1208,7 +1208,7 @@ pub(crate) mod cuda_rt {
             let ly = V3Layout::build(self.d_scratch, d, self.glob.ffn, nl, self.glob.vocab, self.max_chunk);
             let mut toks = [0u32; MAX_SPEC_B];
             toks[0] = cur_tok;
-            for i in 1..b { toks[i] = drafts[i - 1]; }
+            toks[1..b].copy_from_slice(&drafts[..(b - 1)]);
             let mut preds = [0u32; MAX_SPEC_B];
 
             let spec_exec = self.ensure_spec_graph(b);

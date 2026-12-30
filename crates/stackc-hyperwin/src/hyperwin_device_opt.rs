@@ -217,7 +217,7 @@ mod dev_reg_ffi {
         for s in &scsi_subs {
             let up = s.to_ascii_uppercase();
             if up.contains("NVME") || up.contains("PHISON") || up.contains("SSD") {
-                nvme_model = s.trim_start_matches("Disk&Ven_").replace('&', " ").replace('_', " ");
+                nvme_model = s.trim_start_matches("Disk&Ven_").replace(['&', '_'], " ");
                 let insts = dev_enum_subkeys(&format!("SYSTEM\\CurrentControlSet\\Enum\\SCSI\\{}", s), 4);
                 if let Some(inst) = insts.first() {
                     if let Some(hk) = dev_open_hklm(&format!("SYSTEM\\CurrentControlSet\\Enum\\SCSI\\{}\\{}", s, inst)) {

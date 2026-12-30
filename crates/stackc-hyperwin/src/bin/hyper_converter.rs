@@ -345,7 +345,7 @@ fn run_self_test(on_log: &mut dyn FnMut(&str)) -> Result<ConversionVerifyReport,
         hdr_mode: VideoHdrMode::StandardSdr8Bit,
         ..Default::default()
     };
-    let sdr_rep = convert_videos_to_4k60_mp4(&[clip1.clone()], None, &sdr_out, &sdr_cfg, &mut |_, _| {})?;
+    let sdr_rep = convert_videos_to_4k60_mp4(std::slice::from_ref(&clip1), None, &sdr_out, &sdr_cfg, &mut |_, _| {})?;
     on_log(&format!(
         "[self-test] Video 1080p SDR: {} | cuda={} | rpus={} | maxCLL={} | avg={:.1}fps | size={} KB",
         sdr_rep.verify.summary,
@@ -371,7 +371,7 @@ fn run_self_test(on_log: &mut dyn FnMut(&str)) -> Result<ConversionVerifyReport,
     let yt_out = dir.join("clip1_4k60_yt_hdr10.mp4");
     on_log("[self-test] Converting clip1 -> YouTube 4K60 HDR10 (GPU NVENC + MDCV/CLLI + AAC-LC 48k)...");
     let yt_cfg = VideoConvertConfig::youtube_4k60_hdr10_preset();
-    let yt_rep = convert_videos_to_4k60_mp4(&[clip1.clone()], None, &yt_out, &yt_cfg, &mut |_, _| {})?;
+    let yt_rep = convert_videos_to_4k60_mp4(std::slice::from_ref(&clip1), None, &yt_out, &yt_cfg, &mut |_, _| {})?;
     let yt_probe = stackc_hyperwin::hyper_conv_media::probe_media(&yt_out)?;
     let yt_v = yt_probe.video.as_ref().ok_or_else(|| "missing video in YouTube HDR10 self-test".to_string())?;
     on_log(&format!(
@@ -549,7 +549,7 @@ fn run_self_test_sr_and_lowres(
     let mut ofa_stress_cfg = VideoConvertConfig::youtube_4k60_hdr10_preset();
     ofa_stress_cfg.force_ada_ofa = true;
     ofa_stress_cfg.sr_mode = VideoSrMode::AnalyticCuda;
-    let ofa_rep = convert_videos_to_4k60_mp4(&[clip360.clone()], None, &ofa_stress_out, &ofa_stress_cfg, &mut |_, _| {})?;
+    let ofa_rep = convert_videos_to_4k60_mp4(std::slice::from_ref(&clip360), None, &ofa_stress_out, &ofa_stress_cfg, &mut |_, _| {})?;
     let ga = hc_audit_video_file_gpu(&ofa_stress_out, 6)?;
     on_log(&format!(
         "[self-test] 360p Forced-OFA GPU Audit: {} | {}",
@@ -566,7 +566,7 @@ fn run_self_test_sr_and_lowres(
         let mut vsr_cfg = VideoConvertConfig::youtube_4k60_hdr10_preset();
         vsr_cfg.sr_mode = VideoSrMode::RtxVsrGpu;
         vsr_cfg.fps_mode = VideoFpsMode::PuristNativeFps;
-        let vsr_rep = convert_videos_to_4k60_mp4(&[clip360.clone()], None, &vsr_out, &vsr_cfg, &mut |_, _| {})?;
+        let vsr_rep = convert_videos_to_4k60_mp4(std::slice::from_ref(&clip360), None, &vsr_out, &vsr_cfg, &mut |_, _| {})?;
         let vga = hc_audit_video_file_gpu(&vsr_out, 6)?;
         on_log(&format!(
             "[self-test] Hardware RTX VSR HDR10: {} | vsr={} active={} cuda={} | {:.1}fps | {}",
@@ -1233,7 +1233,7 @@ mod win32_gui {
                 let mut last_ver = None;
                 for (i, inp) in queue.iter().enumerate() {
                     let dst = default_mp4_out_for_cfg(inp, Some(&out_dir), false, &cfg);
-                    match convert_videos_to_4k60_mp4(&[inp.clone()], ext.as_deref(), &dst, &cfg, &mut |p, msg| {
+                    match convert_videos_to_4k60_mp4(std::slice::from_ref(inp), ext.as_deref(), &dst, &cfg, &mut |p, msg| {
                         let frac = (i as f32 + p) / queue.len() as f32;
                         let _ = tx.send(WorkerMsg::Progress(frac, msg.to_string()));
                     }) {

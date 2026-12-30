@@ -7,11 +7,11 @@
 
 use std::fmt::Write as _;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 use crate::ecstatica_core::ParallelPool;
-use crate::hyper_unreal_compat::{merge_ini_section_managed, write_text_checked};
+use crate::hyper_unreal_compat::{backup_ini_once, merge_ini_section_managed, write_text_checked};
 use crate::ptz_archive::{ptz_compress_inputs, ptz_verify_archive, PtzLevel};
 use crate::ptz_parallel_rans::{scan_file_entropy_class, EntropyClass};
 
@@ -205,10 +205,7 @@ pub fn apply_pkg_size_config(project_dir: &Path, gold_shipping: bool) -> Result<
     let cfg_dir = project_dir.join("Config");
     fs::create_dir_all(&cfg_dir).map_err(|e| format!("create Config: {e}"))?;
     let game_ini = cfg_dir.join("DefaultGame.ini");
-    let bak = PathBuf::from(format!("{}.pre_hyper_unreal.bak", game_ini.display()));
-    if game_ini.is_file() && !bak.exists() {
-        let _ = fs::copy(&game_ini, &bak);
-    }
+    let _ = backup_ini_once(&game_ini)?;
     let existing = if game_ini.is_file() {
         fs::read_to_string(&game_ini).unwrap_or_default()
     } else {

@@ -1103,8 +1103,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
 unsafe fn create_ide(initial_file: Option<&Path>, smoke_test: bool) -> Result<Box<IdeState>, String> {
     SetProcessDPIAware();
     let hinst = GetModuleHandleW(null());
-    let rich_dll = LoadLibraryW(to_wide("msftedit.dll").as_ptr());
-    let is_richedit = !rich_dll.is_null();
+    static RICHEDIT_DLL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let rich_dll = *RICHEDIT_DLL.get_or_init(|| {
+        // SAFETY: Loads system RichEdit DLL once for the process lifetime.
+        LoadLibraryW(to_wide("msftedit.dll").as_ptr()) as usize
+    });
+    let is_richedit = rich_dll != 0;
     let edit_cls = to_wide(if is_richedit { "RICHEDIT50W" } else { "EDIT" });
     let combo_cls = to_wide("COMBOBOX");
     let cls_name = to_wide("StackCNativeIDEWindow");

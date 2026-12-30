@@ -176,12 +176,15 @@ pub fn collect_sorted_ext_files(dir: &Path, ext: &str) -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Ok(rd) = fs::read_dir(dir) {
         for ent in rd.flatten() {
+            let Ok(ft) = ent.file_type() else { continue };
+            if ft.is_symlink() || !ft.is_file() {
+                continue;
+            }
             let p = ent.path();
-            if p.is_file()
-                && p.extension()
-                    .and_then(|s| s.to_str())
-                    .map(|e| e.eq_ignore_ascii_case(ext))
-                    .unwrap_or(false)
+            if p.extension()
+                .and_then(|s| s.to_str())
+                .map(|e| e.eq_ignore_ascii_case(ext))
+                .unwrap_or(false)
             {
                 out.push(p);
             }
@@ -630,11 +633,13 @@ pub fn collect_rust_files(root: &std::path::Path) -> Vec<std::path::PathBuf> {
     let crates_dir = root.join("crates");
     if let Ok(rd) = std::fs::read_dir(&crates_dir) {
         for ent in rd.flatten() {
-            let p = ent.path();
-            if p.is_dir() {
-                out.extend(collect_sorted_ext_files(&p.join("src"), "rs"));
-                out.extend(collect_sorted_ext_files(&p.join("src/bin"), "rs"));
+            let Ok(ft) = ent.file_type() else { continue };
+            if ft.is_symlink() || !ft.is_dir() {
+                continue;
             }
+            let p = ent.path();
+            out.extend(collect_sorted_ext_files(&p.join("src"), "rs"));
+            out.extend(collect_sorted_ext_files(&p.join("src/bin"), "rs"));
         }
     }
     out.sort();

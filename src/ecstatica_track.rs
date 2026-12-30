@@ -1886,9 +1886,7 @@ impl TileGrid {
         while ei < empty.len() {
             let rem = (empty.len() - ei).min(4);
             let mut ids = [0u16; 4];
-            for k in 0..rem {
-                ids[k] = empty[ei + k];
-            }
+            ids[..rem].copy_from_slice(&empty[ei..(rem + ei)]);
             self.tile_jobs.push(TileJob { ids, len: rem as u8, sub_quad: 0 });
             ei += rem;
         }

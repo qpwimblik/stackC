@@ -515,8 +515,17 @@ fn ptz_collect_folder(
     out: &mut BTreeMap<String, StagedSourceItem>,
 ) -> Result<(), String> {
     let rd = fs::read_dir(cur_dir).map_err(|e| format!("read_dir {}: {}", cur_dir.display(), e))?;
-    let mut children: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-    children.sort();
+    let mut children: Vec<(PathBuf, bool)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let ft = e.file_type().ok()?;
+            if ft.is_symlink() {
+                return None;
+            }
+            Some((e.path(), ft.is_dir()))
+        })
+        .collect();
+    children.sort_by(|a, b| a.0.cmp(&b.0));
     if children.is_empty() {
         if let Ok(clean) = ptz_validate_rel_path(rel_prefix) {
             out.entry(clean.clone()).or_insert(StagedSourceItem {
@@ -528,13 +537,13 @@ fn ptz_collect_folder(
         }
         return Ok(());
     }
-    for ch in children {
+    for (ch, is_dir) in children {
         let name = ch.file_name().and_then(|s| s.to_str()).unwrap_or("");
         if name.is_empty() {
             continue;
         }
         let child_rel = format!("{}/{}", rel_prefix, name);
-        if ch.is_dir() {
+        if is_dir {
             ptz_collect_folder(&ch, &child_rel, out)?;
         } else if ch.is_file() {
             let clean = ptz_validate_rel_path(&child_rel)?;

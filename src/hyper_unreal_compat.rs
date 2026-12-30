@@ -16,7 +16,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const HYPER_UNREAL_VERSION: &str = "3.3.2";
+pub const HYPER_UNREAL_VERSION: &str = "4.0.1";
 pub const UBT_MARKER: &str = "<!-- hyper_unreal managed -->";
 
 /// Writes text to `path`, emitting a clear Perforce/VCS-friendly error if the file is read-only.
@@ -347,7 +347,7 @@ fn extract_json_u32_after(s: &str, key: &str) -> Option<u32> {
     val[..end].parse::<u32>().ok()
 }
 
-fn extract_json_array_slice<'a>(txt: &'a str, key: &str) -> Option<&'a str> {
+pub fn extract_json_array_slice<'a>(txt: &'a str, key: &str) -> Option<&'a str> {
     let pos = txt.find(key)?;
     let after = &txt[pos + key.len()..];
     let br_rel = after.find('[')?;
@@ -397,21 +397,29 @@ pub fn parse_engine_version(assoc: &str) -> Option<(u32, u32)> {
     Some((maj, min))
 }
 
-/// Finds and parses the first `*.uproject` in `project_dir`.
+/// Finds and parses the first `*.uproject` in `project_dir` (deterministic, symlink-safe).
 pub fn parse_uproject_in_dir(project_dir: &Path) -> Option<UProjectInfo> {
     let rd = fs::read_dir(project_dir).ok()?;
-    let mut uproj: Option<PathBuf> = None;
-    for ent in rd.flatten() {
-        let p = ent.path();
-        if p.extension()
-            .map(|e| e.to_string_lossy().eq_ignore_ascii_case("uproject"))
-            .unwrap_or(false)
-        {
-            uproj = Some(p);
-            break;
-        }
-    }
-    let path = uproj?;
+    let mut uproj_list: Vec<PathBuf> = rd
+        .flatten()
+        .filter_map(|ent| {
+            let ft = ent.file_type().ok()?;
+            if ft.is_symlink() || !ft.is_file() {
+                return None;
+            }
+            let p = ent.path();
+            if p.extension()
+                .map(|e| e.to_string_lossy().eq_ignore_ascii_case("uproject"))
+                .unwrap_or(false)
+            {
+                Some(p)
+            } else {
+                None
+            }
+        })
+        .collect();
+    uproj_list.sort();
+    let path = uproj_list.into_iter().next()?;
     let raw_txt = fs::read_to_string(&path).ok()?;
     let txt = raw_txt.strip_prefix('\u{feff}').unwrap_or(&raw_txt);
     let name = path
@@ -689,36 +697,21 @@ pub fn merge_ubt_xml_preserving_siblings(
     mem_per_action_bytes: u64,
     enable_uba: bool,
 ) -> String {
-    let top_exclude: Vec<&str> = if enable_uba {
-        vec!["ParallelExecutor", "BuildConfiguration", "UnrealBuildAccelerator"]
-    } else {
-        vec!["ParallelExecutor", "BuildConfiguration"]
-    };
+    let top_exclude: Vec<&str> =
+        vec!["ParallelExecutor", "BuildConfiguration", "UnrealBuildAccelerator"];
     let preserved_top = extract_xml_children_excluding(existing, "Configuration", &top_exclude);
 
-    let bc_exclude: Vec<&str> = if enable_uba {
-        vec![
-            "MaxParallelActions",
-            "bUseUnityBuild",
-            "bUseAdaptiveUnityBuild",
-            "bAdaptiveUnityBuild",
-            "bUsePCHFiles",
-            "bUseSharedPCHs",
-            "bAllowLTCG",
-            "bAllowUBAExecutor",
-            "bAllowUBALocalExecutor",
-        ]
-    } else {
-        vec![
-            "MaxParallelActions",
-            "bUseUnityBuild",
-            "bUseAdaptiveUnityBuild",
-            "bAdaptiveUnityBuild",
-            "bUsePCHFiles",
-            "bUseSharedPCHs",
-            "bAllowLTCG",
-        ]
-    };
+    let bc_exclude: Vec<&str> = vec![
+        "MaxParallelActions",
+        "bUseUnityBuild",
+        "bUseAdaptiveUnityBuild",
+        "bAdaptiveUnityBuild",
+        "bUsePCHFiles",
+        "bUseSharedPCHs",
+        "bAllowLTCG",
+        "bAllowUBAExecutor",
+        "bAllowUBALocalExecutor",
+    ];
     let preserved_bc = extract_xml_children_excluding(existing, "BuildConfiguration", &bc_exclude);
 
     let uba_bc = if enable_uba {
@@ -788,15 +781,57 @@ pub fn strip_managed_ini_block(src: &str, tag: &str) -> String {
     }
 }
 
-/// Returns `true` if `txt` contains a non-commented INI line starting with `key=` (case-insensitive).
-pub fn ini_has_key(txt: &str, key: &str) -> bool {
-    let prefix = format!("{}=", key.to_ascii_lowercase());
-    txt.lines()
-        .any(|l| l.trim().to_ascii_lowercase().starts_with(&prefix))
+/// Copies `path` to `<path>.pre_hyper_unreal.bak` once, skipping files already created/managed by HyperUnreal.
+pub fn backup_ini_once(path: &Path) -> Result<bool, String> {
+    let bak = PathBuf::from(format!("{}.pre_hyper_unreal.bak", path.display()));
+    if !path.is_file() || bak.exists() {
+        return Ok(false);
+    }
+    if let Ok(txt) = fs::read_to_string(path) {
+        if txt.contains("; >>> hyper_unreal ") {
+            return Ok(false);
+        }
+    }
+    fs::copy(path, &bak).map_err(|e| format!("backup {}: {e}", bak.display()))?;
+    Ok(true)
 }
 
-/// Section-aware INI merger: inserts managed block under an existing `[Section]` header
-/// (zero duplicate section headers), or appends a new `[Section]` cleanly.
+/// Returns `true` if `txt` contains a non-commented INI line matching `key = ...` (case-insensitive).
+pub fn ini_has_key(txt: &str, key: &str) -> bool {
+    txt.lines().any(|raw| {
+        let t = raw.trim();
+        if t.is_empty() || t.starts_with(';') || t.starts_with('#') {
+            return false;
+        }
+        t.split_once('=')
+            .map(|(lhs, _)| lhs.trim().eq_ignore_ascii_case(key))
+            .unwrap_or(false)
+    })
+}
+
+/// Returns `true` if `section_header` contains a non-commented INI line matching `key = ...` (case-insensitive).
+pub fn ini_has_key_in_section(txt: &str, section_header: &str, key: &str) -> bool {
+    let mut in_sec = false;
+    for raw in txt.strip_prefix('\u{feff}').unwrap_or(txt).lines() {
+        let t = raw.trim();
+        if t.starts_with('[') && t.ends_with(']') {
+            in_sec = t.eq_ignore_ascii_case(section_header);
+            continue;
+        }
+        if !in_sec || t.is_empty() || t.starts_with(';') || t.starts_with('#') {
+            continue;
+        }
+        if let Some((lhs, _)) = t.split_once('=') {
+            if lhs.trim().eq_ignore_ascii_case(key) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Section-aware INI merger: inserts managed block at the END of an existing `[Section]` header
+/// so HyperUnreal settings win UE5's last-key-wins precedence with zero duplicate `[Section]` headers.
 pub fn merge_ini_section_managed(
     existing: &str,
     section_header: &str,
@@ -821,7 +856,22 @@ pub fn merge_ini_section_managed(
         .iter()
         .position(|l| l.trim().eq_ignore_ascii_case(section_header))
     {
-        for (ins, b) in (pos + 1..).zip(block) {
+        let next_sec = lines[pos + 1..]
+            .iter()
+            .position(|l| {
+                let t = l.trim();
+                t.starts_with('[') && t.ends_with(']')
+            })
+            .map(|rel| pos + 1 + rel)
+            .unwrap_or(lines.len());
+        let mut ins_pos = next_sec;
+        while ins_pos > pos + 1 && lines[ins_pos - 1].trim().is_empty() {
+            ins_pos -= 1;
+        }
+        if next_sec < lines.len() && ins_pos == next_sec {
+            block.push(String::new());
+        }
+        for (ins, b) in (ins_pos..).zip(block) {
             lines.insert(ins, b);
         }
         let mut out = lines.join("\n");
@@ -890,17 +940,23 @@ pub fn apply_zen_ddc_config(project_dir: &Path, ddc_dir: &Path) -> Result<String
     let cfg_dir = project_dir.join("Config");
     fs::create_dir_all(&cfg_dir).map_err(|e| format!("create Config: {e}"))?;
     let ini_path = cfg_dir.join("DefaultEngine.ini");
-    let bak = PathBuf::from(format!("{}.pre_hyper_unreal.bak", ini_path.display()));
-    if ini_path.is_file() && !bak.exists() {
-        let _ = fs::copy(&ini_path, &bak);
-    }
+    let _ = backup_ini_once(&ini_path)?;
     let existing = if ini_path.is_file() {
         fs::read_to_string(&ini_path).unwrap_or_default()
     } else {
         String::new()
     };
-    let clean_path = ddc_dir.to_string_lossy().replace('\\', "/");
-    let zen_kvs = vec![format!("DataPath={clean_path}/Zen")];
+    let clean_path = ddc_dir
+        .to_string_lossy()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_string();
+    let zen_data = if clean_path.contains(' ') {
+        format!("DataPath=\"{clean_path}/Zen\"")
+    } else {
+        format!("DataPath={clean_path}/Zen")
+    };
+    let zen_kvs = vec![zen_data];
     let m1 = merge_ini_section_managed(&existing, "[Zen.AutoLaunch]", "zen", &zen_kvs);
     let kvs = vec![
         format!("Local=(Type=FileSystem, ReadOnly=false, Clean=false, Flush=false, PurgeTransient=true, DeleteUnused=true, UnusedFileAge=34, FoldersToClean=-1, Path=\"{clean_path}\")"),
@@ -1016,6 +1072,45 @@ pub fn format_vcs_precook(r: &VcsPrecookAudit) -> String {
         let _ = writeln!(s, "  [OK] VCS & Pre-Cook hygiene looks clean.");
     }
     s
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn find_sdk_dxc_exe() -> Option<PathBuf> {
+    let pf_x86 = std::env::var("ProgramFiles(x86)")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| r"C:\Program Files (x86)".to_string());
+    let mut roots = vec![PathBuf::from(&pf_x86).join(r"Windows Kits\10\bin")];
+    if !roots[0].is_dir() {
+        if let Some(reg_out) = run_quiet(
+            "reg",
+            &["query", r"HKLM\SOFTWARE\Microsoft\Windows Kits\Installed Roots", "/v", "KitsRoot10"],
+        ) {
+            for line in reg_out.lines() {
+                if let Some((_, val)) = line.split_once("REG_SZ") {
+                    let kr = PathBuf::from(val.trim()).join("bin");
+                    if kr.is_dir() {
+                        roots.insert(0, kr);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    for root in roots {
+        if let Ok(rd) = fs::read_dir(&root) {
+            let mut cands: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path().join("x64").join("dxc.exe"))
+                .filter(|p| p.is_file())
+                .collect();
+            cands.sort();
+            if let Some(best) = cands.pop() {
+                return Some(best);
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -1144,12 +1239,55 @@ mod tests {
         assert_eq!(up.plugins, vec!["Niagara".to_string()]);
 
         // Spaced DDC path must be quoted and written for both source and installed graphs.
-        let ini = apply_zen_ddc_config(&dir, Path::new(r"D:\My Games\UE DDC")).expect("zen spaced");
+        let ini = apply_zen_ddc_config(&dir, Path::new(r"D:\My Games\UE DDC\")).expect("zen spaced");
         let txt = fs::read_to_string(&ini).expect("read ini");
         assert!(txt.contains("Path=\"D:/My Games/UE DDC\""));
+        assert!(txt.contains("DataPath=\"D:/My Games/UE DDC/Zen\""));
         assert!(txt.contains("[InstalledDerivedDataBackendGraph]"));
         assert!(txt.contains("[DerivedDataBackendGraph]"));
         assert!(txt.contains("[Zen.AutoLaunch]"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ini_end_of_section_precedence_section_scoped_keys_and_uba_toggle_off() {
+        let existing = "[/Script/Engine.RendererSettings]\nr.ScreenPercentage = 100\n\n[OtherSection]\nr.TSR.Resurrection=0\n";
+        assert!(ini_has_key_in_section(
+            existing,
+            "[/Script/Engine.RendererSettings]",
+            "r.ScreenPercentage"
+        ));
+        assert!(!ini_has_key_in_section(
+            existing,
+            "[/Script/Engine.RendererSettings]",
+            "r.TSR.Resurrection"
+        ));
+        assert!(ini_has_key_in_section(
+            existing,
+            "[OtherSection]",
+            "r.TSR.Resurrection"
+        ));
+        let merged = merge_ini_section_managed(
+            existing,
+            "[/Script/Engine.RendererSettings]",
+            "tsr",
+            &["r.ScreenPercentage=67".to_string()],
+        );
+        let p_user = merged.find("r.ScreenPercentage = 100").expect("user key");
+        let p_hu = merged.find("r.ScreenPercentage=67").expect("hu key");
+        let p_other = merged.find("[OtherSection]").expect("other sec");
+        assert!(p_user < p_hu && p_hu < p_other, "HU must win last-key-wins inside section:\n{merged}");
+        assert_eq!(
+            merged.matches("[/Script/Engine.RendererSettings]").count(),
+            1
+        );
+
+        let xml_on = merge_ubt_xml_preserving_siblings("<Configuration/>", 8, 1_073_741_824, true);
+        assert!(xml_on.contains("<bAllowUBAExecutor>true</bAllowUBAExecutor>"));
+        assert!(xml_on.contains("<UnrealBuildAccelerator>"));
+        let xml_off = merge_ubt_xml_preserving_siblings(&xml_on, 8, 1_073_741_824, false);
+        assert!(!xml_off.contains("<bAllowUBAExecutor>"));
+        assert!(!xml_off.contains("<bAllowUBALocalExecutor>"));
+        assert!(!xml_off.contains("<UnrealBuildAccelerator>"));
     }
 }

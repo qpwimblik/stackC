@@ -207,16 +207,19 @@ mod win32_vsync {
     #[link(name = "kernel32")]
     extern "system" {
         fn LoadLibraryA(lpLibFileName: *const u8) -> isize;
+        fn FreeLibrary(hLibModule: isize) -> i32;
         fn GetProcAddress(hModule: isize, lpProcName: *const u8) -> *const c_void;
     }
 
     type CuInitFn = unsafe extern "system" fn(u32) -> i32;
     type CuDeviceGetFn = unsafe extern "system" fn(*mut i32, i32) -> i32;
     type CuDevicePrimaryCtxRetainFn = unsafe extern "system" fn(*mut usize, i32) -> i32;
+    type CuDevicePrimaryCtxReleaseFn = unsafe extern "system" fn(i32) -> i32;
     type CuCtxSetCurrentFn = unsafe extern "system" fn(usize) -> i32;
     type CuCtxSynchronizeFn = unsafe extern "system" fn() -> i32;
     type CuModuleLoadDataExFn =
         unsafe extern "system" fn(*mut usize, *const u8, u32, *mut u32, *mut *mut c_void) -> i32;
+    type CuModuleUnloadFn = unsafe extern "system" fn(usize) -> i32;
     type CuModuleGetFunctionFn = unsafe extern "system" fn(*mut usize, usize, *const u8) -> i32;
     type CuMemAllocFn = unsafe extern "system" fn(*mut u64, usize) -> i32;
     type CuMemFreeFn = unsafe extern "system" fn(u64) -> i32;
@@ -340,6 +343,100 @@ mod win32_vsync {
         build_dwm_timing_from_rates(num, den, late, drop_c, miss_c, out_c, qpc_vb, qpc_per)
     }
 
+    #[derive(Clone, Copy)]
+    struct CudaVsr1080pCtx {
+        ctx: usize,
+        kfn: usize,
+        cu_ctx_set: CuCtxSetCurrentFn,
+        cu_sync: CuCtxSynchronizeFn,
+        cu_alloc: CuMemAllocFn,
+        cu_free: CuMemFreeFn,
+        cu_h2d: CuMemcpyHtoDFn,
+        cu_d2h: CuMemcpyDtoHFn,
+        cu_launch: CuLaunchKernelFn,
+    }
+
+    fn init_cuda_vsr_1080p_ctx() -> Option<CudaVsr1080pCtx> {
+        // SAFETY: Loads standard CUDA Driver DLL (`nvcuda.dll`) once for the process lifetime.
+        let hmod = unsafe { LoadLibraryA(b"nvcuda.dll\0".as_ptr()) };
+        if hmod == 0 {
+            return None;
+        }
+        macro_rules! resolve_cu {
+            ($sym:expr, $ty:ty) => {{
+                // SAFETY: Null-terminated ASCII CUDA driver symbol lookup.
+                let p = unsafe { GetProcAddress(hmod, $sym.as_ptr()) };
+                if p.is_null() {
+                    // SAFETY: Releases `hmod` obtained from `LoadLibraryA` above on init failure.
+                    unsafe { let _ = FreeLibrary(hmod); }
+                    return None;
+                }
+                // SAFETY: Signature matches documented NVIDIA Driver API ABI.
+                unsafe { std::mem::transmute::<*const c_void, $ty>(p) }
+            }};
+        }
+        let cu_init = resolve_cu!(b"cuInit\0", CuInitFn);
+        let cu_dev_get = resolve_cu!(b"cuDeviceGet\0", CuDeviceGetFn);
+        let cu_ctx_retain = resolve_cu!(b"cuDevicePrimaryCtxRetain\0", CuDevicePrimaryCtxRetainFn);
+        let cu_ctx_release = resolve_cu!(b"cuDevicePrimaryCtxRelease\0", CuDevicePrimaryCtxReleaseFn);
+        let cu_ctx_set = resolve_cu!(b"cuCtxSetCurrent\0", CuCtxSetCurrentFn);
+        let cu_sync = resolve_cu!(b"cuCtxSynchronize\0", CuCtxSynchronizeFn);
+        let cu_mod_load = resolve_cu!(b"cuModuleLoadDataEx\0", CuModuleLoadDataExFn);
+        let cu_mod_unload = resolve_cu!(b"cuModuleUnload\0", CuModuleUnloadFn);
+        let cu_mod_fn = resolve_cu!(b"cuModuleGetFunction\0", CuModuleGetFunctionFn);
+        let cu_alloc = resolve_cu!(b"cuMemAlloc_v2\0", CuMemAllocFn);
+        let cu_free = resolve_cu!(b"cuMemFree_v2\0", CuMemFreeFn);
+        let cu_h2d = resolve_cu!(b"cuMemcpyHtoD_v2\0", CuMemcpyHtoDFn);
+        let cu_d2h = resolve_cu!(b"cuMemcpyDtoH_v2\0", CuMemcpyDtoHFn);
+        let cu_launch = resolve_cu!(b"cuLaunchKernel\0", CuLaunchKernelFn);
+
+        let mut dev = 0i32;
+        let mut ctx = 0usize;
+        // SAFETY: Standard CUDA context acquisition on GPU device 0; cleaned up on any failure.
+        unsafe {
+            if cu_init(0) != 0 || cu_dev_get(&mut dev, 0) != 0 {
+                let _ = FreeLibrary(hmod);
+                return None;
+            }
+            if cu_ctx_retain(&mut ctx, dev) != 0 {
+                let _ = FreeLibrary(hmod);
+                return None;
+            }
+            if cu_ctx_set(ctx) != 0 {
+                let _ = cu_ctx_release(dev);
+                let _ = FreeLibrary(hmod);
+                return None;
+            }
+        }
+        let mut hmod_cu = 0usize;
+        let mut kfn = 0usize;
+        // SAFETY: Valid null-terminated PTX buffer and kernel symbol name; cleaned up on failure.
+        unsafe {
+            if cu_mod_load(&mut hmod_cu, CUDA_VSR_1080P_PTX.as_ptr(), 0, std::ptr::null_mut(), std::ptr::null_mut()) != 0 {
+                let _ = cu_ctx_release(dev);
+                let _ = FreeLibrary(hmod);
+                return None;
+            }
+            if cu_mod_fn(&mut kfn, hmod_cu, b"hf_vsr_fused_skip_1080p\0".as_ptr()) != 0 {
+                let _ = cu_mod_unload(hmod_cu);
+                let _ = cu_ctx_release(dev);
+                let _ = FreeLibrary(hmod);
+                return None;
+            }
+        }
+        Some(CudaVsr1080pCtx {
+            ctx,
+            kfn,
+            cu_ctx_set,
+            cu_sync,
+            cu_alloc,
+            cu_free,
+            cu_h2d,
+            cu_d2h,
+            cu_launch,
+        })
+    }
+
     pub fn run_cuda_ptx_1080p_kernel(
         prev: &[f32],
         curr: &[f32],
@@ -353,54 +450,16 @@ mod win32_vsync {
         if prev.len() < total || curr.len() < total || out.len() < total {
             return None;
         }
-        // SAFETY: Loads standard CUDA Driver DLL (`nvcuda.dll`).
-        let hmod = unsafe { LoadLibraryA(b"nvcuda.dll\0".as_ptr()) };
-        if hmod == 0 {
-            return None;
-        }
-        macro_rules! resolve_cu {
-            ($sym:expr, $ty:ty) => {{
-                // SAFETY: Null-terminated ASCII CUDA driver symbol lookup.
-                let p = unsafe { GetProcAddress(hmod, $sym.as_ptr()) };
-                if p.is_null() {
-                    return None;
-                }
-                // SAFETY: Signature matches documented NVIDIA Driver API ABI.
-                unsafe { std::mem::transmute::<*const c_void, $ty>(p) }
-            }};
-        }
-        let cu_init = resolve_cu!(b"cuInit\0", CuInitFn);
-        let cu_dev_get = resolve_cu!(b"cuDeviceGet\0", CuDeviceGetFn);
-        let cu_ctx_retain = resolve_cu!(b"cuDevicePrimaryCtxRetain\0", CuDevicePrimaryCtxRetainFn);
-        let cu_ctx_set = resolve_cu!(b"cuCtxSetCurrent\0", CuCtxSetCurrentFn);
-        let cu_sync = resolve_cu!(b"cuCtxSynchronize\0", CuCtxSynchronizeFn);
-        let cu_mod_load = resolve_cu!(b"cuModuleLoadDataEx\0", CuModuleLoadDataExFn);
-        let cu_mod_fn = resolve_cu!(b"cuModuleGetFunction\0", CuModuleGetFunctionFn);
-        let cu_alloc = resolve_cu!(b"cuMemAlloc_v2\0", CuMemAllocFn);
-        let cu_free = resolve_cu!(b"cuMemFree_v2\0", CuMemFreeFn);
-        let cu_h2d = resolve_cu!(b"cuMemcpyHtoD_v2\0", CuMemcpyHtoDFn);
-        let cu_d2h = resolve_cu!(b"cuMemcpyDtoH_v2\0", CuMemcpyDtoHFn);
-        let cu_launch = resolve_cu!(b"cuLaunchKernel\0", CuLaunchKernelFn);
-
-        let mut dev = 0i32;
-        let mut ctx = 0usize;
-        // SAFETY: Standard CUDA context acquisition on GPU device 0.
+        static CUDA_VSR_1080P: std::sync::OnceLock<Option<CudaVsr1080pCtx>> =
+            std::sync::OnceLock::new();
+        let st = CUDA_VSR_1080P.get_or_init(init_cuda_vsr_1080p_ctx).as_ref()?;
+        let (cu_ctx_set, cu_sync, cu_alloc, cu_free, cu_h2d, cu_d2h, cu_launch) = (
+            st.cu_ctx_set, st.cu_sync, st.cu_alloc, st.cu_free, st.cu_h2d, st.cu_d2h, st.cu_launch,
+        );
+        let kfn = st.kfn;
+        // SAFETY: Binds the cached primary CUDA context on the calling thread.
         unsafe {
-            if cu_init(0) != 0 || cu_dev_get(&mut dev, 0) != 0 {
-                return None;
-            }
-            if cu_ctx_retain(&mut ctx, dev) != 0 || cu_ctx_set(ctx) != 0 {
-                return None;
-            }
-        }
-        let mut hmod_cu = 0usize;
-        let mut kfn = 0usize;
-        // SAFETY: Valid null-terminated PTX buffer and kernel symbol name.
-        unsafe {
-            if cu_mod_load(&mut hmod_cu, CUDA_VSR_1080P_PTX.as_ptr(), 0, std::ptr::null_mut(), std::ptr::null_mut()) != 0 {
-                return None;
-            }
-            if cu_mod_fn(&mut kfn, hmod_cu, b"hf_vsr_fused_skip_1080p\0".as_ptr()) != 0 {
+            if cu_ctx_set(st.ctx) != 0 {
                 return None;
             }
         }

@@ -591,8 +591,13 @@ pub fn audit_cpp_project(project_dir: &Path) -> Result<CppAuditReport, String> {
             let mut prev_line = "";
             for (ln, t) in &clean_lines {
                 if is_header && t.starts_with("#include") {
-                    let is_heavy = heavy_names.iter().any(|h| t.contains(h))
-                        || (t.contains("Components/") && t.ends_with(".h\""));
+                    let is_heavy = heavy_names.iter().any(|h| {
+                        let q = format!("\"{h}\"");
+                        let s = format!("/{h}\"");
+                        let a = format!("<{h}>");
+                        let as_ = format!("/{h}>");
+                        t.contains(&q) || t.contains(&s) || t.contains(&a) || t.contains(&as_)
+                    }) || (t.contains("Components/") && t.ends_with(".h\""));
                     if is_heavy {
                         rep.heavy_header_includes.push(format!("{rel}:{ln}: {t}"));
                     }
@@ -992,7 +997,7 @@ mod tests {
         fs::write(mod_b.join("ModB.Build.cs"), "PublicDependencyModuleNames.AddRange(new string[] { \"ModA\" });\n").expect("b");
         fs::write(
             mod_a.join("Foo.h"),
-            "/* #include \"Engine.h\"\nstd::atomic<int> CommentedOut; */\n#include \"Engine.h\"\nstd::atomic<int> Counter;\n",
+            "/* #include \"Engine.h\"\nstd::atomic<int> CommentedOut; */\n#include \"MyEngine.h\"\n#include \"Engine.h\"\nstd::atomic<int> Counter;\n",
         )
         .expect("h");
         fs::write(

@@ -50,6 +50,8 @@ pub struct WukongTsrTargetSpec {
     pub base_fps_cap: u32,
     pub rt_enabled: bool,
     pub ofa_fg_mult: u32,
+    pub aa_low_boost_tsr: bool,
+    pub cinematic_lumen: bool,
 }
 
 impl Default for WukongTsrTargetSpec {
@@ -63,6 +65,8 @@ impl Default for WukongTsrTargetSpec {
             base_fps_cap: 60,
             rt_enabled: true,
             ofa_fg_mult: 2,
+            aa_low_boost_tsr: false,
+            cinematic_lumen: false,
         }
     }
 }
@@ -121,6 +125,8 @@ pub struct WukongTsrOperatingPlan {
     pub hv_adaptive: f64,
     pub hv_stock: f64,
     pub hv_gain_pct: f64,
+    pub rt_enabled: bool,
+    pub cinematic_lumen: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -201,6 +207,9 @@ pub fn solve_wukong_tsr_optimal_point(spec: &WukongTsrTargetSpec) -> WukongTsrOp
     hard.push(vec![-7, -8]);
     hard.push(vec![9, 10]);
     hard.push(vec![-9, -10]);
+    if spec.aa_low_boost_tsr {
+        hard.push(vec![-8]); // Force sg.AntiAliasingQuality=0 (UI Low) while Scalability.ini keeps Boosted TSR
+    }
     if fixed_30hz || spec.ofa_fg_mult < 2 {
         hard.push(vec![-10]);
     }
@@ -217,7 +226,7 @@ pub fn solve_wukong_tsr_optimal_point(spec: &WukongTsrTargetSpec) -> WukongTsrOp
         soft.push((36, vec![-9])); // Strongly prefer Ada OFA v5 FG restoration on >=60Hz displays.
     }
 
-    let mut chosen = (2usize, true, !fixed_30hz && spec.ofa_fg_mult >= 2);
+    let mut chosen = (2usize, !spec.aa_low_boost_tsr, !fixed_30hz && spec.ofa_fg_mult >= 2);
     let mut solved = false;
     for _iter in 0..48 {
         let out = hsat_mx_solve_maxsat_hybrid(10, &hard, &soft, 4000);
@@ -280,7 +289,27 @@ pub fn solve_wukong_tsr_optimal_point(spec: &WukongTsrTargetSpec) -> WukongTsrOp
         est_vram_saved_mb,
         scalability,
         est_scalability_fps_gain_pct,
-    ) = if spec.total_vram_mb <= 6500 {
+    ) = if spec.cinematic_lumen && !spec.rt_enabled {
+        let cine_sc = WukongScalabilityTier {
+            view_distance: 4,
+            shadow: 4,
+            global_illumination: 4,
+            reflection: 4,
+            effects: 4,
+            foliage: 4,
+            post_process: 4,
+            texture: 4,
+            shading: 4,
+            ray_tracing: 0,
+        };
+        if spec.total_vram_mb <= 6500 {
+            (2400u32, 2200u32, 1536u32, 0u32, 384u32, 2048u32, 0.85_f32, 1180u64, cine_sc, 52.0_f32)
+        } else if spec.total_vram_mb <= 9000 {
+            (3400u32, 3000u32, 2048u32, 0u32, 512u32, 4096u32, 1.0_f32, 980u64, cine_sc, 44.0_f32)
+        } else {
+            (4096u32, 3800u32, 4096u32, 0u32, 1024u32, 4096u32, 1.0_f32, 820u64, cine_sc, 36.0_f32)
+        }
+    } else if spec.total_vram_mb <= 6500 {
         (
             2048u32,
             1800u32,
@@ -378,8 +407,8 @@ pub fn solve_wukong_tsr_optimal_point(spec: &WukongTsrTargetSpec) -> WukongTsrOp
         est_vram_mb: vram_mb,
         usable_vram_mb: usable_mb,
         tsr_async_compute: true,
-        nrd_firefly_ok: true,
-        s3_post_clarity: 0.20,
+        nrd_firefly_ok: spec.rt_enabled,
+        s3_post_clarity: if spec.cinematic_lumen { 0.24 } else { 0.20 },
         ofa_tier: if base_fps >= 58.0 {
             "SlowQuality".to_string()
         } else if base_fps >= 48.0 {
@@ -399,7 +428,7 @@ pub fn solve_wukong_tsr_optimal_point(spec: &WukongTsrTargetSpec) -> WukongTsrOp
         nanite_pool_mb,
         lumen_atlas_px,
         vt_pool_scale,
-        rt_refl_screen_pct: if spec.total_vram_mb <= 9000 { 75 } else { 100 },
+        rt_refl_screen_pct: if !spec.rt_enabled { 0 } else if spec.total_vram_mb <= 9000 { 75 } else { 100 },
         est_vram_saved_mb,
         scalability,
         est_scalability_fps_gain_pct,
@@ -407,6 +436,8 @@ pub fn solve_wukong_tsr_optimal_point(spec: &WukongTsrTargetSpec) -> WukongTsrOp
         hv_adaptive,
         hv_stock,
         hv_gain_pct,
+        rt_enabled: spec.rt_enabled,
+        cinematic_lumen: spec.cinematic_lumen,
     }
 }
 
@@ -417,8 +448,12 @@ pub fn solve_wukong_tsr_optimal_point(spec: &WukongTsrTargetSpec) -> WukongTsrOp
 /// Generates Stage 1 UE5 TSR + Stage 2 NRD / RT-Coherence `[SystemSettings]` CVars.
 /// Intentionally never emits `r.Lumen.HardwareRayTracing=1` (Wukong controls RT via `Rtx=1`).
 pub fn build_wukong_tsr_engine_ini_settings(plan: &WukongTsrOperatingPlan) -> Vec<(&'static str, String)> {
-    let lod_eff = (plan.lod_bias_f32 - 0.15).clamp(-1.5, 0.0);
-    vec![
+    let lod_eff = if plan.cinematic_lumen {
+        (plan.lod_bias_f32 * 0.70).clamp(-0.55, 0.0)
+    } else {
+        (plan.lod_bias_f32 - 0.15).clamp(-1.5, 0.0)
+    };
+    let mut kvs = vec![
         // Core frame / async / streaming / latency
         ("r.OneFrameThreadLag", "0".to_string()),
         ("r.D3D12.AllowAsyncCompute", "1".to_string()),
@@ -462,31 +497,18 @@ pub fn build_wukong_tsr_engine_ini_settings(plan: &WukongTsrOperatingPlan) -> Ve
         ("r.Shadow.Virtual.MaxPhysicalPages", plan.vsm_physical_pages.to_string()),
         ("r.Shadow.Virtual.ResolutionLodBiasLocal", "0.5".to_string()),
         ("r.Shadow.Virtual.SMRT.RayCountDirectional", "4".to_string()),
-        // Stage 2: Native NVIDIA NRD + RT ray-coherence replacement for missing DLSS RR
-        ("r.NRD.Enable", "1".to_string()),
-        ("r.NRD.FireflySuppression", "1".to_string()),
-        ("r.NRD.Specular.AntiFirefly", "1".to_string()),
-        ("r.NRD.SpatialFilter", "1".to_string()),
-        ("r.NRD.HitDistanceReconstructionMode", "1".to_string()),
-        ("r.NRD.Diffuse.MaxAccumulatedFrameNum", "30".to_string()),
-        ("r.NRD.Specular.MaxAccumulatedFrameNum", "24".to_string()),
-        ("r.RayTracing.Reflections.SortMaterials", "1".to_string()),
-        ("r.RayTracing.Reflections.MaxRoughness", "0.40".to_string()),
-        ("r.RayTracing.Reflections.MaxBounces", "1".to_string()),
-        ("r.RayTracing.GlobalIllumination.FireflySuppression", "1".to_string()),
-        ("r.RayTracing.Shadows.EnableTwoSidedGeometry", "0".to_string()),
-        ("r.RayTracing.Shadows.MaxDenoisedLights", "2".to_string()),
-        ("r.RayTracing.Geometry.InstancedStaticMeshes.Culling", "1".to_string()),
-        ("r.RayTracing.Culling", "3".to_string()),
-        ("r.RayTracing.Culling.Radius", "6000".to_string()),
-        ("r.RayTracing.Culling.Angle", "2.5".to_string()),
-        ("r.Lumen.Reflections.MaxRoughnessToTrace", "0.40".to_string()),
+        // HyperLumen 2.0 Software Lumen (zero HW-RT CVars)
+        ("r.Lumen.Reflections.MaxRoughnessToTrace", if plan.cinematic_lumen { "0.48" } else { "0.40" }.to_string()),
         ("r.Lumen.Reflections.DownsampleFactor", "2".to_string()),
+        ("r.Lumen.Reflections.ScreenTraces", "1".to_string()),
         ("r.Lumen.Reflections.RadianceCache", "1".to_string()),
         ("r.Lumen.Reflections.Temporal", "1".to_string()),
         ("r.Lumen.Reflections.Temporal.MaxFramesAccumulated", "16".to_string()),
+        ("r.Lumen.ScreenProbeGather.ScreenTraces", "1".to_string()),
         ("r.Lumen.ScreenProbeGather.DownsampleFactor", "16".to_string()),
-        ("r.Lumen.ScreenProbeGather.Temporal.MaxFramesAccumulated", "10".to_string()),
+        ("r.Lumen.ScreenProbeGather.RadianceCache.NumProbesToTraceBudget", if plan.cinematic_lumen { "220" } else { "180" }.to_string()),
+        ("r.Lumen.ScreenProbeGather.Temporal.MaxFramesAccumulated", if plan.cinematic_lumen { "12" } else { "10" }.to_string()),
+        ("r.Lumen.ScreenProbeGather.AsyncCompute", "1".to_string()),
         // TSR-Ultra 3.0 deep UE5 memory compression, RDG heap aliasing & zero-hitch async GC
         // Note: cook-time shader-permutation CVars (r.SceneColorFormat, r.GBufferFormat,
         // r.AnisotropicMaterials, r.EarlyZPass*, r.VelocityOutputPass, r.BasePassForceOutputsVelocity,
@@ -505,8 +527,6 @@ pub fn build_wukong_tsr_engine_ini_settings(plan: &WukongTsrOperatingPlan) -> Ve
         ("r.Streaming.DefragDynamicBounds", "1".to_string()),
         ("r.Streaming.HLODStrategy", "2".to_string()),
         ("r.Streaming.FramesForFullUpdate", "5".to_string()),
-        ("r.RayTracing.PSOCacheSize", "2048".to_string()),
-        ("r.RayTracing.Geometry.InstancedStaticMeshes.CullClusterRadius", "4000".to_string()),
         ("s.AsyncLoadingThreadEnabled", "1".to_string()),
         ("s.EventDrivenLoaderEnabled", "1".to_string()),
         ("gc.TimeBetweenPurgingPendingKillObjects", "30".to_string()),
@@ -567,10 +587,7 @@ pub fn build_wukong_tsr_engine_ini_settings(plan: &WukongTsrOperatingPlan) -> Ve
         ("r.TranslucencyLightingVolumeDim", "48".to_string()),
         ("r.LightFunctionQuality", "1".to_string()),
         ("r.RefractionQuality", "1".to_string()),
-        // TSR-Ultra 6.0 RT reflection scaling, VSM wind fix, GPU skin cache, URO & D3D12 sync
-        ("r.RayTracing.Reflections.ScreenPercentage", plan.rt_refl_screen_pct.to_string()),
-        ("r.RayTracing.GlobalIllumination.SamplesPerPixel", "1".to_string()),
-        ("r.RayTracing.GlobalIllumination.MaxBounces", "1".to_string()),
+        // TSR-Ultra 6.0 VSM wind fix, GPU skin cache, URO & D3D12 sync
         ("r.Shadow.Virtual.NonNanite.IncludeInCoarsePages", "0".to_string()),
         ("r.Shadow.Virtual.SMRT.SamplesPerRayLocal", "2".to_string()),
         ("r.SkinCache.SceneMemoryLimitInMB", "128".to_string()),
@@ -585,7 +602,119 @@ pub fn build_wukong_tsr_engine_ini_settings(plan: &WukongTsrOperatingPlan) -> Ve
         ("r.TSR.History.RejectionBias", "0.0".to_string()),
         ("r.Nanite.MaxPixelsPerEdge", "1.5".to_string()),
         ("r.Streamline.Reflex.Mode", "2".to_string()),
-    ]
+    ];
+    if plan.rt_enabled {
+        kvs.extend([
+            ("r.NRD.Enable", "1".to_string()),
+            ("r.NRD.FireflySuppression", "1".to_string()),
+            ("r.NRD.Specular.AntiFirefly", "1".to_string()),
+            ("r.NRD.SpatialFilter", "1".to_string()),
+            ("r.NRD.HitDistanceReconstructionMode", "1".to_string()),
+            ("r.NRD.Diffuse.MaxAccumulatedFrameNum", "30".to_string()),
+            ("r.NRD.Specular.MaxAccumulatedFrameNum", "24".to_string()),
+            ("r.RayTracing.Reflections.SortMaterials", "1".to_string()),
+            ("r.RayTracing.Reflections.MaxRoughness", "0.40".to_string()),
+            ("r.RayTracing.Reflections.MaxBounces", "1".to_string()),
+            ("r.RayTracing.Reflections.ScreenPercentage", plan.rt_refl_screen_pct.to_string()),
+            ("r.RayTracing.GlobalIllumination.FireflySuppression", "1".to_string()),
+            ("r.RayTracing.GlobalIllumination.SamplesPerPixel", "1".to_string()),
+            ("r.RayTracing.GlobalIllumination.MaxBounces", "1".to_string()),
+            ("r.RayTracing.Shadows.EnableTwoSidedGeometry", "0".to_string()),
+            ("r.RayTracing.Shadows.MaxDenoisedLights", "2".to_string()),
+            ("r.RayTracing.Geometry.InstancedStaticMeshes.Culling", "1".to_string()),
+            ("r.RayTracing.Geometry.InstancedStaticMeshes.CullClusterRadius", "4000".to_string()),
+            ("r.RayTracing.Culling", "3".to_string()),
+            ("r.RayTracing.Culling.Radius", "6000".to_string()),
+            ("r.RayTracing.Culling.Angle", "2.5".to_string()),
+            ("r.RayTracing.PSOCacheSize", "2048".to_string()),
+        ]);
+    }
+    kvs
+}
+
+/// Builds UE5.0-crash-safe `Scalability.ini` so `AA Low` (`@0`) runs full Boosted TSR
+/// and `@Cine` groups run VRAM-safe HyperLumen 2.0 Software Lumen.
+pub fn build_wukong_scalability_ini(plan: &WukongTsrOperatingPlan) -> String {
+    let lines = [
+        "[AntiAliasingQuality@0]",
+        "r.AntiAliasingMethod=4",
+        "r.TemporalAA.Upsampling=1",
+        "r.TSR.History.ScreenPercentage=100",
+        "r.TSR.History.R11G11B10=1",
+        "r.TSR.History.UpdateQuality=3",
+        "r.TSR.History.SampleCount=16",
+        "r.TSR.History.GrandReprojection=1",
+        "r.TSR.ShadingRejection.Flickering=1",
+        "r.TSR.ShadingRejection.Flickering.Period=3",
+        "r.TSR.ShadingRejection.Flickering.MaxLuminance=4.0",
+        "r.TSR.ShadingRejection.Flickering.AdjustToFrameRate=1",
+        "r.TSR.ShadingRejection.TileOverscan=3",
+        "r.TSR.ShadingRejection.SampleCount=2",
+        "r.TSR.RejectionAntiAliasingQuality=2",
+        "r.TSR.Velocity.WeightClampingSampleCount=4",
+        "r.TSR.Velocity.Extrapolation=1",
+        "r.TSR.ThinGeometryDetection.ShadingRate=1",
+        "r.TSR.Resurrection=1",
+        "r.TSR.Translucency.EnableResurrection=1",
+        "r.TSR.AsyncCompute=3",
+        "",
+        "[GlobalIlluminationQuality@Cine]",
+        "r.Lumen.ScreenProbeGather.ScreenTraces=1",
+        "r.Lumen.ScreenProbeGather.DownsampleFactor=16",
+        "r.Lumen.ScreenProbeGather.RadianceCache.ProbeResolution=16",
+        "r.Lumen.ScreenProbeGather.RadianceCache.NumProbesToTraceBudget=220",
+        "r.Lumen.ScreenProbeGather.Temporal.MaxFramesAccumulated=12",
+        "r.Lumen.DiffuseIndirect.AsyncCompute=1",
+        "r.Lumen.ScreenProbeGather.AsyncCompute=1",
+        &format!("r.LumenScene.SurfaceCache.AtlasSize={}", plan.lumen_atlas_px),
+        "r.LumenScene.SurfaceCache.CardCaptureRefreshFraction=0.125",
+        "",
+        "[ReflectionQuality@Cine]",
+        "r.Lumen.Reflections.ScreenTraces=1",
+        "r.Lumen.Reflections.DownsampleFactor=2",
+        "r.Lumen.Reflections.MaxRoughnessToTrace=0.48",
+        "r.Lumen.Reflections.RadianceCache=1",
+        "r.Lumen.Reflections.Temporal=1",
+        "r.Lumen.Reflections.Temporal.MaxFramesAccumulated=16",
+        "r.Lumen.Reflections.AsyncCompute=1",
+        "r.Lumen.Reflections.SmoothBias=0.25",
+        "r.SSR.Quality=0",
+        "",
+        "[ShadowQuality@Cine]",
+        &format!("r.Shadow.Virtual.MaxPhysicalPages={}", plan.vsm_physical_pages),
+        "r.Shadow.Virtual.Cache.StaticSeparate=1",
+        "r.Shadow.Virtual.NonNanite.IncludeInCoarsePages=0",
+        "r.Shadow.Virtual.ResolutionLodBiasLocal=0.5",
+        "r.Shadow.Virtual.SMRT.RayCountDirectional=4",
+        "r.Shadow.Virtual.SMRT.SamplesPerRayLocal=2",
+        "r.ContactShadows=1",
+        "",
+        "[EffectsQuality@Cine]",
+        "r.VolumetricFog.GridPixelSize=16",
+        "r.VolumetricFog.GridSizeZ=64",
+        "r.VolumetricFog.TemporalReprojection=1",
+        "r.VolumetricFog.HistoryWeight=0.9",
+        "r.SSS.HalfRes=1",
+        "r.SSS.Checkerboard=2",
+        "r.TranslucencyLightingVolumeDim=48",
+        "fx.Niagara.AllowComputeShaders=1",
+        "",
+        "[FoliageQuality@Cine]",
+        "r.Foliage.LODDistanceScale=1.15",
+        "r.HairStrands.LODMode=1",
+        "r.HairStrands.DeepShadow.SuperSampling=0",
+        "",
+        "[TextureQuality@Cine]",
+        "r.Streaming.LimitPoolSizeToVRAM=1",
+        "r.Streaming.UseFixedPoolSize=1",
+        &format!("r.Streaming.PoolSize={}", plan.streaming_pool_mb),
+        &format!("r.VT.PoolSizeScale={:.2}", plan.vt_pool_scale),
+        "r.MaxAnisotropy=16",
+        "",
+    ];
+    let mut s = lines.join("\r\n");
+    s.push_str("\r\n");
+    s
 }
 
 /// Resolution-independent global entry point for TSR-Ultra 3.0 CUDA PTX post-processing.
@@ -848,6 +977,7 @@ pub fn run_tsr_ultra_4stage_audit_and_bench() -> TsrUltra4StageReport {
         base_fps_cap: 60,
         rt_enabled: true,
         ofa_fg_mult: 2,
+        ..Default::default()
     };
     let plan = solve_wukong_tsr_optimal_point(&spec);
     let udut = compute_tsr_udut_live_tuning(
@@ -1092,9 +1222,10 @@ pub fn patch_wukong_engine_ini_tsr(src: &str, plan: &WukongTsrOperatingPlan) -> 
         if in_sys {
             if let Some((k, _)) = trimmed.split_once('=') {
                 let key = k.trim();
-                // Drop conflicting DLSS-only overrides and forbidden UE5.0 console commands when in TSR-Ultra mode.
+                // Drop conflicting DLSS-only overrides, forbidden UE5.0 commands, and stale HW-RT/NRD keys in Software Lumen mode.
                 if key.starts_with("r.NGX.DLSS.")
                     || key == "r.Streamline.DLSSG.Enable"
+                    || (!plan.rt_enabled && (key.starts_with("r.NRD.") || key.starts_with("r.RayTracing.")))
                     || FORBIDDEN_UE5_SYSTEM_SETTINGS_KEYS
                         .iter()
                         .any(|bad| bad.eq_ignore_ascii_case(key))
@@ -1145,10 +1276,24 @@ fn upsert_ui_setting_tuple(line: &str, key: &str, val: &str) -> String {
 pub fn patch_wukong_game_user_settings_tsr(src: &str, plan: &WukongTsrOperatingPlan) -> String {
     let scale_s = plan.scale_pct.to_string();
     let img_q_s = (plan.scale_pct * 10).to_string();
-    let iw_s = plan.internal_w.to_string();
-    let ih_s = plan.internal_h.to_string();
+    // Keep DesiredScreenWidth/Height synced to output display resolution (NOT internal TSR resolution).
+    let mut disp_w_s = String::new();
+    let mut disp_h_s = String::new();
+    for line in src.replace("\r\n", "\n").lines() {
+        if let Some((k, v)) = line.trim().split_once('=') {
+            match k.trim() {
+                "ResolutionSizeX" => disp_w_s = v.trim().to_string(),
+                "ResolutionSizeY" => disp_h_s = v.trim().to_string(),
+                _ => {}
+            }
+        }
+    }
     let sc = plan.scalability;
-    let rtx_s = sc.ray_tracing.clamp(1, 3).to_string();
+    let rtx_enabled_s = if plan.rt_enabled { "1" } else { "0" };
+    let rtx_bool_s = if plan.rt_enabled { "True" } else { "False" };
+    let rtx_s = if plan.rt_enabled { sc.ray_tracing.clamp(1, 3) } else { 0 }.to_string();
+    let sg_aa_s = plan.aa_quality.to_string();
+    let ui_aa_s = (plan.aa_quality + 1).to_string();
     let sg_vd_s = sc.view_distance.to_string();
     let sg_sh_s = sc.shadow.to_string();
     let sg_gi_s = sc.global_illumination.to_string();
@@ -1172,9 +1317,9 @@ pub fn patch_wukong_game_user_settings_tsr(src: &str, plan: &WukongTsrOperatingP
     let ui_updates = [
         ("SuperResolutionSampling", "3"),
         ("ImageQuality", img_q_s.as_str()),
-        ("AntiAliasing", "4"),
+        ("AntiAliasing", ui_aa_s.as_str()),
         ("InsertFrame", "0"),
-        ("Rtx", "1"),
+        ("Rtx", rtx_enabled_s),
         ("RtxLevel", rtx_s.as_str()),
         ("ViewDistance", ui_vd_s.as_str()),
         ("ShadowQuality", ui_sh_s.as_str()),
@@ -1228,10 +1373,10 @@ pub fn patch_wukong_game_user_settings_tsr(src: &str, plan: &WukongTsrOperatingP
                 "bUseVSync" => Some("False"),
                 "FullscreenMode" | "LastConfirmedFullscreenMode" | "PreferredFullscreenMode" => Some("1"),
                 "FrameRateLimit" => Some(cap_s.as_str()),
-                "DesiredScreenWidth" | "LastUserConfirmedDesiredScreenWidth" => Some(iw_s.as_str()),
-                "DesiredScreenHeight" | "LastUserConfirmedDesiredScreenHeight" => Some(ih_s.as_str()),
+                "DesiredScreenWidth" | "LastUserConfirmedDesiredScreenWidth" if !disp_w_s.is_empty() => Some(disp_w_s.as_str()),
+                "DesiredScreenHeight" | "LastUserConfirmedDesiredScreenHeight" if !disp_h_s.is_empty() => Some(disp_h_s.as_str()),
                 "sg.ResolutionQuality" => Some(scale_s.as_str()),
-                "sg.AntiAliasingQuality" => Some("3"),
+                "sg.AntiAliasingQuality" => Some(sg_aa_s.as_str()),
                 "sg.ViewDistanceQuality" => Some(sg_vd_s.as_str()),
                 "sg.ShadowQuality" => Some(sg_sh_s.as_str()),
                 "sg.GlobalIlluminationQuality" => Some(sg_gi_s.as_str()),
@@ -1242,7 +1387,7 @@ pub fn patch_wukong_game_user_settings_tsr(src: &str, plan: &WukongTsrOperatingP
                 "sg.EffectsQuality" => Some(sg_ef_s.as_str()),
                 "sg.FoliageQuality" => Some(sg_fo_s.as_str()),
                 "sg.ShadingQuality" => Some(sg_sd_s.as_str()),
-                "r.RayTracing.EnableInGame" => Some("True"),
+                "r.RayTracing.EnableInGame" => Some(rtx_bool_s),
                 _ => None,
             };
             if let Some(v) = repl {
@@ -1295,9 +1440,9 @@ pub fn audit_wukong_tsr_config_drift() -> WukongTsrDriftAudit {
 
 pub fn audit_wukong_tsr_config_drift_str(eng: &str, gus: &str) -> WukongTsrDriftAudit {
     let mut reasons = Vec::new();
-    for needle in [
+    let sw_lumen_mode = gus.contains("r.RayTracing.EnableInGame=False");
+    let mut required = vec![
         "r.TSR.AsyncCompute=3",
-        "r.NRD.FireflySuppression=1",
         "r.DynamicRes.OperationMode=2",
         "r.RDG.TransientAllocator=1",
         "gc.MultithreadedDestructionEnabled=1",
@@ -1312,7 +1457,11 @@ pub fn audit_wukong_tsr_config_drift_str(eng: &str, gus: &str) -> WukongTsrDrift
         "r.TSR.ShadingRejection.Flickering.AdjustToFrameRate=1",
         "r.ShaderPipelineCache.PrecompileBatchTime=5.0",
         "s.AsyncLoadingTimeLimit=10.0",
-    ] {
+    ];
+    if !sw_lumen_mode {
+        required.push("r.NRD.FireflySuppression=1");
+    }
+    for needle in required {
         if !eng.contains(needle) {
             reasons.push(format!("eng_missing:{needle}"));
         }
@@ -1327,7 +1476,14 @@ pub fn audit_wukong_tsr_config_drift_str(eng: &str, gus: &str) -> WukongTsrDrift
             reasons.push(format!("eng_forbidden:{bad}"));
         }
     }
-    if gus.contains("sg.AntiAliasingQuality=0") || !gus.contains("sg.AntiAliasingQuality=3") {
+    if sw_lumen_mode {
+        if eng.lines().any(|l| {
+            let t = l.trim();
+            t.starts_with("r.RayTracing.") || t.starts_with("r.NRD.")
+        }) {
+            reasons.push("eng_stale_rt_in_sw_lumen".to_string());
+        }
+    } else if gus.contains("sg.AntiAliasingQuality=0") || !gus.contains("sg.AntiAliasingQuality=3") {
         reasons.push("gus_bad:sg.AntiAliasingQuality".to_string());
     }
     if gus.contains("GSStreamingPoolSize=640") || !gus.contains("GSStreamingPoolSize=") {
@@ -1339,7 +1495,8 @@ pub fn audit_wukong_tsr_config_drift_str(eng: &str, gus: &str) -> WukongTsrDrift
     if gus.contains("bUseVSync=True") {
         reasons.push("gus_bad:bUseVSync=True".to_string());
     }
-    if gus.contains("(\"RtxLevel\", \"1\")")
+    if !sw_lumen_mode
+        && gus.contains("(\"RtxLevel\", \"1\")")
         && (gus.contains("sg.RayTracingQuality=3") || gus.contains("sg.ShadowQuality=4"))
     {
         reasons.push("gus_mismatch:RtxLevel1_vs_Cinematic_sg".to_string());
@@ -1351,14 +1508,25 @@ pub fn audit_wukong_tsr_config_drift_str(eng: &str, gus: &str) -> WukongTsrDrift
     }
 }
 
-/// Repairs Wukong TSR-Ultra 2.0 configs automatically if any drift is detected.
+/// Repairs Wukong TSR-Ultra configs automatically if any drift is detected (preserves Cinematic Software Lumen mode).
 pub fn guard_wukong_tsr_config_if_drifted(
     scale_pct: u32,
     base_fps_cap: u32,
 ) -> (WukongTsrDriftAudit, bool) {
     let audit = audit_wukong_tsr_config_drift();
     if audit.files_present && audit.drifted {
-        let sum = apply_wukong_tsr_optimal_profile(scale_pct, base_fps_cap);
+        let local_app = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let gus_txt = fs::read_to_string(
+            local_app.join("b1").join("Saved").join("Config").join("Windows").join("GameUserSettings.ini"),
+        )
+        .unwrap_or_default();
+        let sum = if gus_txt.contains("r.RayTracing.EnableInGame=False") {
+            apply_wukong_cinematic_lumen_profile(scale_pct, base_fps_cap, false)
+        } else {
+            apply_wukong_tsr_optimal_profile(scale_pct, base_fps_cap)
+        };
         (audit, sum.ini_updated)
     } else {
         (audit, false)
@@ -1400,6 +1568,27 @@ pub fn apply_wukong_tsr_optimal_profile_for_mode(
     base_fps_cap: u32,
     force_4k30_hdr: bool,
 ) -> WukongTsrApplySummary {
+    apply_wukong_profile_internal(scale_pct, base_fps_cap, force_4k30_hdr, true, false, false)
+}
+
+/// Applies **Cinematic + Anti-Aliasing Low + Software Lumen (NO Hardware Ray Tracing) + Boosted TSR**
+/// with `Scalability.ini` `@0` TSR boost & `@Cine` VRAM-safe HyperLumen 2.0 guardrails.
+pub fn apply_wukong_cinematic_lumen_profile(
+    scale_pct: u32,
+    base_fps_cap: u32,
+    force_4k30_hdr: bool,
+) -> WukongTsrApplySummary {
+    apply_wukong_profile_internal(scale_pct, base_fps_cap, force_4k30_hdr, false, true, true)
+}
+
+fn apply_wukong_profile_internal(
+    scale_pct: u32,
+    base_fps_cap: u32,
+    force_4k30_hdr: bool,
+    rt_enabled: bool,
+    aa_low_boost_tsr: bool,
+    cinematic_lumen: bool,
+) -> WukongTsrApplySummary {
     let eff_scale = scale_pct.clamp(50, 75);
     let gpu = probe_deep_gpu_telemetry();
     let vram_pct = if gpu.vram_total_mb > 0 {
@@ -1412,39 +1601,33 @@ pub fn apply_wukong_tsr_optimal_profile_for_mode(
         if gpu.temp_c > 10.0 { gpu.temp_c } else { 58.0 },
         vram_pct,
     );
+    let local_app = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let cfg_dir = local_app.join("b1").join("Saved").join("Config").join("Windows");
+    let gus_pre = fs::read_to_string(cfg_dir.join("GameUserSettings.ini")).unwrap_or_default();
+    let gus_is_1080p = gus_pre.contains("ResolutionSizeX=1920");
     let use_4k30_hdr = force_4k30_hdr
-        || (disp.width >= 3840 && disp.current_hz > 0 && disp.current_hz <= 35);
+        || (disp.width >= 3840 && disp.current_hz > 0 && disp.current_hz <= 35 && !gus_is_1080p);
     let eff_cap = if use_4k30_hdr {
         base_fps_cap.clamp(24, 30)
     } else {
         base_fps_cap.clamp(30, 144)
     };
     let mut report = run_tsr_ultra_4stage_audit_and_bench();
-    let spec = if use_4k30_hdr {
-        WukongTsrTargetSpec {
-            display_w: 3840,
-            display_h: 2160,
-            target_hz: 30,
-            total_vram_mb: if gpu.vram_total_mb >= 2048 { gpu.vram_total_mb } else { 6141 },
-            scale_pct: eff_scale,
-            base_fps_cap: eff_cap,
-            rt_enabled: true,
-            ofa_fg_mult: 1,
-        }
-    } else {
-        WukongTsrTargetSpec {
-            display_w: disp.width.max(1920),
-            display_h: disp.height.max(1080),
-            target_hz: disp.max_hz.max(60),
-            total_vram_mb: if gpu.vram_total_mb >= 2048 { gpu.vram_total_mb } else { 6141 },
-            scale_pct: eff_scale,
-            base_fps_cap: eff_cap,
-            rt_enabled: true,
-            ofa_fg_mult: 2,
-        }
+    let spec = WukongTsrTargetSpec {
+        display_w: if use_4k30_hdr { 3840 } else { disp.width.max(1920) },
+        display_h: if use_4k30_hdr { 2160 } else { disp.height.max(1080) },
+        target_hz: if use_4k30_hdr { 30 } else { disp.max_hz.max(60) },
+        total_vram_mb: if gpu.vram_total_mb >= 2048 { gpu.vram_total_mb } else { 6141 },
+        scale_pct: eff_scale,
+        base_fps_cap: eff_cap,
+        rt_enabled,
+        ofa_fg_mult: if use_4k30_hdr { 1 } else { 2 },
+        aa_low_boost_tsr,
+        cinematic_lumen,
     };
     let mut plan = solve_wukong_tsr_optimal_point(&spec);
-    // Honor explicit user CLI scale/cap overrides cleanly and recompute DynamicRes envelope.
     plan.scale_pct = eff_scale;
     plan.internal_w = (spec.display_w * eff_scale) / 100;
     plan.internal_h = (spec.display_h * eff_scale) / 100;
@@ -1466,23 +1649,27 @@ pub fn apply_wukong_tsr_optimal_profile_for_mode(
     let mut ini_updated = false;
     let mut eng_bak = false;
     let mut gus_bak = false;
-    let local_app = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    let cfg_dir = local_app.join("b1").join("Saved").join("Config").join("Windows");
     let eng_path = cfg_dir.join("Engine.ini");
     let gus_path = cfg_dir.join("GameUserSettings.ini");
+    let scal_path = cfg_dir.join("Scalability.ini");
     let ini_note = if eng_path.exists() && gus_path.exists() {
         let res = (|| -> Result<String, String> {
             eng_bak = backup_once(&eng_path, ".pre_tsr_opt.bak")?;
             gus_bak = backup_once(&gus_path, ".pre_tsr_opt.bak")?;
+            if scal_path.exists() {
+                let _ = backup_once(&scal_path, ".pre_tsr_opt.bak")?;
+            }
             let eng_src = fs::read_to_string(&eng_path).map_err(|e| format!("read Engine.ini: {e}"))?;
             let gus_src = fs::read_to_string(&gus_path).map_err(|e| format!("read GameUserSettings.ini: {e}"))?;
             let eng_new = patch_wukong_engine_ini_tsr(&eng_src, &plan);
             let gus_new = patch_wukong_game_user_settings_tsr(&gus_src, &plan);
             fs::write(&eng_path, eng_new).map_err(|e| format!("write Engine.ini: {e}"))?;
             fs::write(&gus_path, gus_new).map_err(|e| format!("write GameUserSettings.ini: {e}"))?;
-            Ok(format!("dir={}", cfg_dir.display()))
+            if cinematic_lumen {
+                fs::write(&scal_path, build_wukong_scalability_ini(&plan))
+                    .map_err(|e| format!("write Scalability.ini: {e}"))?;
+            }
+            Ok(format!("dir={}|scal={}", cfg_dir.display(), cinematic_lumen))
         })();
         match res {
             Ok(m) => {
@@ -1539,6 +1726,13 @@ pub fn apply_wukong_tsr_optimal_profile_for_mode(
         );
         fs::write(kit_dir.join("launch_wukong_tsr_4k30_hdr.ps1"), launch_4k30_ps1)
             .map_err(|e| format!("write launch 4k30 ps1: {e}"))?;
+        let launch_lumen_ps1 = format!(
+            "# Prepares Wukong Cinematic + AA Low + Software Lumen + Boosted TSR session\r\n\
+             & '{exe_path}' --prepare-wukong-tsr-session --tsr-scale={eff_scale} --base-cap={eff_cap}\r\n\
+             & '{exe_path}' --start-wukong-tsr-fg --mult=2\r\n"
+        );
+        fs::write(kit_dir.join("launch_wukong_cinematic_lumen_ofa_fg.ps1"), launch_lumen_ps1)
+            .map_err(|e| format!("write launch lumen ps1: {e}"))?;
         let restore_ps1 = format!(
             "# Switches Black Myth: Wukong back to DLSS 4.5 Preset M + Ray Reconstruction Preset K\r\n\
              Write-Host 'Restoring Wukong DLSS 4.5 + Ray Reconstruction profile...' -ForegroundColor Yellow\r\n\
@@ -1626,6 +1820,7 @@ mod tests {
             scale_pct: 65,
             rt_enabled: true,
             ofa_fg_mult: 2,
+            ..Default::default()
         });
         assert!(p_4k30.maxsat_ok);
         assert_eq!(p_4k30.ofa_mult, 1);
@@ -1764,5 +1959,50 @@ mod tests {
             "expected forbidden r.GBufferFormat drift, got {:?}",
             gb_bad.reasons
         );
+
+        // Cinematic + AA Low + Software Lumen (NO HW-RT) + Boosted TSR profile checks
+        let p_cine = solve_wukong_tsr_optimal_point(&WukongTsrTargetSpec {
+            display_w: 1920,
+            display_h: 1080,
+            target_hz: 144,
+            total_vram_mb: 6141,
+            scale_pct: 65,
+            base_fps_cap: 60,
+            rt_enabled: false,
+            ofa_fg_mult: 2,
+            aa_low_boost_tsr: true,
+            cinematic_lumen: true,
+        });
+        assert!(!p_cine.rt_enabled && p_cine.cinematic_lumen);
+        assert_eq!(p_cine.aa_quality, 0);
+        assert_eq!(p_cine.rtx_level, 0);
+        assert_eq!(p_cine.gs_streaming_pool_mb, 2200);
+        assert_eq!(p_cine.scalability.shadow, 4);
+        assert_eq!(p_cine.scalability.global_illumination, 4);
+        assert_eq!(p_cine.scalability.ray_tracing, 0);
+
+        let eng_cine = patch_wukong_engine_ini_tsr(eng_sample, &p_cine);
+        assert!(!eng_cine.contains("r.RayTracing."));
+        assert!(!eng_cine.contains("r.NRD."));
+        assert!(!eng_cine.contains("r.Lumen.HardwareRayTracing"));
+        assert!(eng_cine.contains("r.Lumen.ScreenProbeGather.RadianceCache.NumProbesToTraceBudget=220"));
+        assert!(eng_cine.contains("r.Lumen.Reflections.MaxRoughnessToTrace=0.48"));
+
+        let gus_1080 = format!("ResolutionSizeX=1920\r\nResolutionSizeY=1080\r\nDesiredScreenWidth=2496\r\nDesiredScreenHeight=1404\r\n{gus_sample}");
+        let gus_cine = patch_wukong_game_user_settings_tsr(&gus_1080, &p_cine);
+        assert!(gus_cine.contains("(\"AntiAliasing\", \"1\")"));
+        assert!(gus_cine.contains("sg.AntiAliasingQuality=0"));
+        assert!(gus_cine.contains("(\"Rtx\", \"0\")") && gus_cine.contains("(\"RtxLevel\", \"0\")"));
+        assert!(gus_cine.contains("sg.RayTracingQuality=0") && gus_cine.contains("r.RayTracing.EnableInGame=False"));
+        assert!(gus_cine.contains("sg.ShadowQuality=4") && gus_cine.contains("(\"ShadowQuality\", \"5\")"));
+        assert!(gus_cine.contains("GSStreamingPoolSize=2200"));
+        assert!(gus_cine.contains("DesiredScreenWidth=1920") && gus_cine.contains("DesiredScreenHeight=1080"));
+        let cine_audit = audit_wukong_tsr_config_drift_str(&eng_cine, &gus_cine);
+        assert!(!cine_audit.drifted, "expected clean cinematic lumen audit, got {:?}", cine_audit.reasons);
+
+        let scal = build_wukong_scalability_ini(&p_cine);
+        assert!(scal.contains("[AntiAliasingQuality@0]") && scal.contains("r.TSR.AsyncCompute=3"));
+        assert!(scal.contains("[GlobalIlluminationQuality@Cine]") && scal.contains("[ReflectionQuality@Cine]"));
+        assert!(!scal.contains("r.Lumen.HardwareRayTracing"));
     }
 }

@@ -554,9 +554,7 @@ pub fn hv_dir_normalize_speech_text(raw: &str) -> String {
         .replace("60 fps", "sixty frames per second")
         .replace('*', "")
         .replace('_', " ")
-        .replace('"', "")
-        .replace('[', "")
-        .replace(']', "");
+        .replace(['"', '[', ']'], "");
     if s.contains("  ") {
         s = s.split_whitespace().collect::<Vec<_>>().join(" ");
     }

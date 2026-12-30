@@ -1242,7 +1242,7 @@ mod tests {
             let (_s2, hist, luma) = gpu.upload_first_host_r10_v2(&r10).expect("upload r10 v2");
             let h_sum: u32 = hist.iter().sum();
             assert_eq!(h_sum, 768, "hist64 total must equal 32x24=768");
-            assert!(luma.iter().any(|&v| v == 0) && luma.iter().any(|&v| v == 255));
+            assert!(luma.contains(&0) && luma.contains(&255));
             let vp = VsrV2RenderParams {
                 d_flow_fwd: 0, d_cost_fwd: 0, d_flow_bwd: 0, d_cost_bwd: 0, d_flow_prev: 0,
                 grid_w: 0, grid_h: 0, flow_stride: 0, cost_stride: 0,

@@ -5,9 +5,9 @@
 //! Module `fan_out = 6` (`hyperwin_aaa_opt`, `hyperwin_aaa_render`, `hyperwin_core`,
 //! `hyperwin_fs_mem_opt`, `hyperwin_tsr_ultra`, `hyperwin_universal_opt`).
 
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::time::Instant;
 
 use crate::hyperwin_aaa_opt::{audit_and_pin_aaa_game_threads, audit_and_prewarm_pso_caches};
@@ -71,16 +71,25 @@ pub fn find_wukong_pid() -> Option<u32> {
         type FnSnap = unsafe extern "system" fn(u32, u32) -> *mut c_void;
         type FnWalk = unsafe extern "system" fn(*mut c_void, *mut ProcEntryW) -> i32;
         type FnClose = unsafe extern "system" fn(*mut c_void) -> i32;
-        // SAFETY: Resolves standard documented `kernel32.dll` exports via `GetProcAddress` with zero clashing externs.
+        static SYMS: OnceLock<Option<(FnSnap, FnWalk, FnWalk, FnClose)>> = OnceLock::new();
+        // SAFETY: Resolves and caches documented `kernel32.dll` Toolhelp exports once.
         unsafe {
-            let h_k32 = stackc::ide_win32::GetModuleHandleW(stackc::ide_win32::to_wide("kernel32.dll").as_ptr());
-            if h_k32.is_null() {
-                return None;
-            }
-            let p_snap = win32_sym::<FnSnap>(h_k32, b"CreateToolhelp32Snapshot\0")?;
-            let p_first = win32_sym::<FnWalk>(h_k32, b"Process32FirstW\0")?;
-            let p_next = win32_sym::<FnWalk>(h_k32, b"Process32NextW\0")?;
-            let p_close = win32_sym::<FnClose>(h_k32, b"CloseHandle\0")?;
+            let &(p_snap, p_first, p_next, p_close) = SYMS
+                .get_or_init(|| {
+                    let h_k32 = stackc::ide_win32::GetModuleHandleW(
+                        stackc::ide_win32::to_wide("kernel32.dll").as_ptr(),
+                    );
+                    if h_k32.is_null() {
+                        return None;
+                    }
+                    Some((
+                        win32_sym::<FnSnap>(h_k32, c"CreateToolhelp32Snapshot".to_bytes_with_nul())?,
+                        win32_sym::<FnWalk>(h_k32, c"Process32FirstW".to_bytes_with_nul())?,
+                        win32_sym::<FnWalk>(h_k32, c"Process32NextW".to_bytes_with_nul())?,
+                        win32_sym::<FnClose>(h_k32, c"CloseHandle".to_bytes_with_nul())?,
+                    ))
+                })
+                .as_ref()?;
             let snap = p_snap(0x0000_0002, 0);
             if snap.is_null() || (snap as isize) == -1 {
                 return None;
@@ -199,8 +208,8 @@ pub fn boost_and_pin_wukong_phase_aware(
     (Some(pid), decision.phase, pinned, aff_ok)
 }
 
-/// Sequentially reads `%LOCALAPPDATA%\b1\Saved\*.ushaderprecache` (up to 768 MB) in 4 MB chunks
-/// so Windows loads Wukong's driver bytecode cache into Standby Page Cache without evicting RAM.
+/// Parallel `QD=6` Win32 `PrefetchVirtualMemory` pre-warmer for `%LOCALAPPDATA%\b1\Saved\*.ushaderprecache`
+/// and `*.upipelinecache` (up to 768 MB) with symlink safety.
 pub fn prewarm_wukong_shader_precache_standby() -> (f32, f64) {
     let local_app = match std::env::var_os("LOCALAPPDATA") {
         Some(v) => PathBuf::from(v),
@@ -211,34 +220,63 @@ pub fn prewarm_wukong_shader_precache_standby() -> (f32, f64) {
         Ok(e) => e,
         Err(_) => return (0.0, 0.0),
     };
-    let t0 = Instant::now();
     let max_bytes: u64 = 768 * 1024 * 1024;
-    let mut total_read: u64 = 0;
-    let mut buf = vec![0u8; 4 * 1024 * 1024];
+    let mut files: Vec<(PathBuf, u64)> = Vec::new();
+    let mut planned = 0u64;
     for entry in entries.flatten() {
-        if total_read >= max_bytes {
+        if planned >= max_bytes {
             break;
         }
-        let path = entry.path();
-        let is_precache = path
-            .extension()
-            .and_then(|s| s.to_str())
-            .map(|ext| ext.eq_ignore_ascii_case("ushaderprecache"))
-            .unwrap_or(false);
-        if !is_precache {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() || !ft.is_file() {
             continue;
         }
-        if let Ok(mut f) = File::open(&path) {
-            while total_read < max_bytes {
-                match f.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => total_read = total_read.saturating_add(n as u64),
-                    Err(_) => break,
-                }
+        let path = entry.path();
+        let is_cache = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|ext| {
+                ext.eq_ignore_ascii_case("ushaderprecache")
+                    || ext.eq_ignore_ascii_case("upipelinecache")
+            })
+            .unwrap_or(false);
+        if !is_cache {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata() {
+            let take = meta.len().min(max_bytes - planned);
+            if take > 0 {
+                planned = planned.saturating_add(take);
+                files.push((path, take));
             }
         }
     }
-    let mb = total_read as f32 / (1024.0 * 1024.0);
+    let t0 = Instant::now();
+    let total_read = std::sync::atomic::AtomicU64::new(0);
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let workers = 6usize.min(files.len().max(1));
+    std::thread::scope(|sc| {
+        for _ in 0..workers {
+            sc.spawn(|| loop {
+                let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if i >= files.len() {
+                    break;
+                }
+                let (ref path, cap) = files[i];
+                #[cfg(windows)]
+                if let Some((b, _hit)) = stackc::deep_hw::prefetch_file_standby_win32(path, cap) {
+                    total_read.fetch_add(b, std::sync::atomic::Ordering::Relaxed);
+                }
+                #[cfg(not(windows))]
+                if let Ok(buf) = fs::read(path) {
+                    total_read.fetch_add((buf.len() as u64).min(cap), std::sync::atomic::Ordering::Relaxed);
+                }
+            });
+        }
+    });
+    let mb = total_read.load(std::sync::atomic::Ordering::Relaxed) as f32 / (1024.0 * 1024.0);
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
     (mb, ms)
 }

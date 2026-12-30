@@ -1144,7 +1144,7 @@ fn is_valid_y_subop(canon_rhs: &str) -> bool {
         "align",
         "file",
     ];
-    VALID_Y_HEADS.iter().any(|h| *h == head) || sp.contains('=')
+    VALID_Y_HEADS.contains(&head) || sp.contains('=')
 }
 
 fn has_non_sc_file_ext(canon_rhs: &str) -> bool {

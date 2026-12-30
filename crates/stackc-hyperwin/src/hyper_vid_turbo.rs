@@ -180,7 +180,7 @@ pub fn hv_trb_adaptive_beat_fps_and_frames(duration_s: f32, has_speech: bool, pr
 }
 
 fn hv_trb_dgl_str(s: &str) -> String {
-    s.replace('\\', "/").replace('"', "\\\"").replace('\n', " ").replace('\r', " ")
+    s.replace('\\', "/").replace('"', "\\\"").replace(['\n', '\r'], " ")
 }
 
 /// Emits one `stable-diffusion.cpp` DGL batch script supporting VRAM-resident `cuda0` + INT8 DiT,

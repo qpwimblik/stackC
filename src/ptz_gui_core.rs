@@ -988,7 +988,7 @@ mod tests {
         assert_eq!(rep.format_ver, 2);
         assert_eq!(gui.render_ptz_gui().len(), PTZ_W * PTZ_H * 4);
 
-        gui.ptz_handle_dropped_paths(&[arch.clone()]);
+        gui.ptz_handle_dropped_paths(std::slice::from_ref(&arch));
         assert_eq!(gui.tab, PtzTab::Extract);
         assert!(gui.ptz_do_verify(&pool).is_ok());
 

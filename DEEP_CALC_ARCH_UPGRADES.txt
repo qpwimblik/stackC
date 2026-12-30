@@ -1,8 +1,8 @@
 # sc_top_runs_deep_calc automated codebase architectural optimization & upgrade ledger
-DCAU1|ver=1|updated=1798590623|ws_fp=files=475_bytes=30619639_mt=1798590443|scans=23928|files=369|health=100|p0=0|p1=0|p2=0|upgraded=17|cycles=0|dups=0|monoliths=0
+DCAU1|ver=1|updated=1798593427|ws_fp=files=477_bytes=30742756_mt=1798593270|scans=23935|files=371|health=100|p0=0|p1=0|p2=0|upgraded=17|cycles=0|dups=0|monoliths=0
 HUB|src/altbt_swar.rs:loc=1266,in=97,out=1,I=0.01
 HUB|src/hyperfocal.rs:loc=1630,in=70,out=1,I=0.01
-HUB|src/deep_io.rs:loc=879,in=70,out=1,I=0.01
+HUB|src/deep_io.rs:loc=884,in=70,out=1,I=0.01
 HUB|src/ecstatica_core.rs:loc=814,in=66,out=0,I=0.00
 HUB|src/deep_neuro_math.rs:loc=1509,in=40,out=7,I=0.15
 HUB|src/sae.rs:loc=4,in=43,out=0,I=0.00

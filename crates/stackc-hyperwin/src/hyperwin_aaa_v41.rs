@@ -219,8 +219,14 @@ pub fn audit_installed_games_wof_entropy(
                 if files_sampled >= 24 {
                     break;
                 }
+                let Ok(ft) = ent.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() {
+                    continue;
+                }
                 let p = ent.path();
-                if p.is_dir() {
+                if ft.is_dir() {
                     if stack.len() < 8 {
                         stack.push(p);
                     }

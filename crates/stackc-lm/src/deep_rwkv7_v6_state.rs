@@ -1060,8 +1060,8 @@ mod tests {
         assert_eq!(tbl2.draft_tokens(&[1, 2, 3, 4], 4), vec![5, 6, 7, 8]);
 
         let st = vec![42u8; 64];
-        assert!(PersistentPrefixDiskCache::save_prefix_snapshot(&tmp, 99, &vec![7u32; 20], &st).is_ok());
-        let hit = PersistentPrefixDiskCache::load_longest_matching(&tmp, 99, &vec![7u32; 30], 64);
+        assert!(PersistentPrefixDiskCache::save_prefix_snapshot(&tmp, 99, &[7u32; 20], &st).is_ok());
+        let hit = PersistentPrefixDiskCache::load_longest_matching(&tmp, 99, &[7u32; 30], 64);
         assert_eq!(hit, Some((20, st)));
         let _ = fs::remove_dir_all(&tmp);
     }

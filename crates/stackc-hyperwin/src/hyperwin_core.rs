@@ -1381,14 +1381,20 @@ fn walk_index_dir(dir: &Path, depth: usize, cap: usize, out: &mut Vec<LocalSearc
         if out.len() >= cap {
             break;
         }
+        let Ok(ft) = ent.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
         let p = ent.path();
         let name = ent.file_name().to_string_lossy().into_owned();
-        if p.is_dir() {
+        if ft.is_dir() {
             if matches!(name.as_str(), "target" | ".git" | "node_modules" | ".vs" | "__pycache__") {
                 continue;
             }
             walk_index_dir(&p, depth + 1, cap, out);
-        } else if p.is_file() && is_indexable_ext(&p) {
+        } else if ft.is_file() && is_indexable_ext(&p) {
             let mut buf = [0u8; 1536];
             if let Ok(mut f) = fs::File::open(&p) {
                 if let Ok(n) = f.read(&mut buf) {

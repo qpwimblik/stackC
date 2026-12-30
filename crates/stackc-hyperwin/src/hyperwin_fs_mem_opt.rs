@@ -457,6 +457,10 @@ pub fn scan_safe_user_duplicates(root: &Path, max_files: usize) -> DuplicateScan
             if name.starts_with('.') || matches!(name.as_str(), "target" | "node_modules" | ".git") {
                 continue;
             }
+            let Ok(ft) = ent.file_type() else { continue };
+            if ft.is_symlink() {
+                continue;
+            }
             let Ok(meta) = ent.metadata() else { continue };
             if meta.is_dir() {
                 if stack.len() < 256 {

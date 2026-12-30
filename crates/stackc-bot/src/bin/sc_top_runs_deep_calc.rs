@@ -956,14 +956,14 @@ fn run_ai_router_cli_cmd(cli: &DeepCalcCliArgs, cfg: &DeepCalcConfig) -> Option<
             });
             let all_ms = t1.elapsed().as_secs_f64() * 1000.0;
             println!(
-                "DEEP_CALC_HW_BENCH_OK|simd_gf={:.2}|scalar_gf={:.2}|speedup={:.2}x|diff={:.2e}|pcore_pool={}ms({}T)|full_pool={}ms({}T)|gpu={}",
+                "DEEP_CALC_HW_BENCH_OK|simd_gf={:.2}|scalar_gf={:.2}|speedup={:.2}x|diff={:.2e}|pcore_pool={:.2}ms({}T)|full_pool={:.2}ms({}T)|gpu={}",
                 simd_gf,
                 scalar_gf,
                 speedup,
                 diff,
-                format!("{:.2}", p_ms),
+                p_ms,
                 p_thr,
-                format!("{:.2}", all_ms),
+                all_ms,
                 hw.logical_cpus,
                 hw.gpu.nvidia_state
             );

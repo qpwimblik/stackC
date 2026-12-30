@@ -276,13 +276,20 @@ fn rd_u8(buf: &[u8], off: &mut usize) -> Result<u8, String> {
 }
 
 fn collect_files_recursive(base: &Path, cur: &Path, out: &mut Vec<(String, PathBuf)>) -> Result<(), String> {
-    let mut rd: Vec<PathBuf> = fs::read_dir(cur)
+    let mut rd: Vec<(PathBuf, bool)> = fs::read_dir(cur)
         .map_err(|e| format!("read_dir {}: {}", cur.display(), e))?
-        .filter_map(|e| e.ok().map(|x| x.path()))
+        .filter_map(|e| {
+            let ent = e.ok()?;
+            let ft = ent.file_type().ok()?;
+            if ft.is_symlink() {
+                return None;
+            }
+            Some((ent.path(), ft.is_dir()))
+        })
         .collect();
-    rd.sort();
-    for p in rd {
-        if p.is_dir() {
+    rd.sort_by(|a, b| a.0.cmp(&b.0));
+    for (p, is_dir) in rd {
+        if is_dir {
             collect_files_recursive(base, &p, out)?;
         } else if p.is_file() {
             let rel = p
@@ -682,8 +689,8 @@ impl ZptVirtualDrive {
             let rest = &e.rel_path[prefix.len()..];
             if let Some((dir_name, _)) = rest.split_once('/') {
                 let dk = dir_name.to_ascii_uppercase();
-                if !seen_dirs.contains_key(&dk) {
-                    seen_dirs.insert(dk, true);
+                if let std::collections::btree_map::Entry::Vacant(ve) = seen_dirs.entry(dk) {
+                    ve.insert(true);
                     out.push((dir_name.to_string(), 0, true));
                 }
             } else {

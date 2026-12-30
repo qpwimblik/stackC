@@ -8344,9 +8344,8 @@ pub mod hyp_focal_rt {
         let d = dim.clamp(1, 16);
         let f = focus.abs().max(1e-6);
         let mut x = [0.0f64; 16];
-        for i in 0..d.min(raw_x.len()) {
-            x[i] = raw_x[i];
-        }
+        let copy_n = d.min(raw_x.len());
+        x[..copy_n].copy_from_slice(&raw_x[..copy_n]);
         let r_euclid = norm_sq(&x[..d]).sqrt();
         let (regime, ball_r, lorentz_t, lorentz_y0, lorentz_err, roundtrip_err, cap_gain) = if kappa < -1e-12 {
             let alpha = (-kappa).sqrt();

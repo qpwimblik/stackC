@@ -328,6 +328,10 @@ fn collect_store_entries(
             if st.files >= max_files {
                 break;
             }
+            let Ok(ft) = ent.file_type() else { continue };
+            if ft.is_symlink() {
+                continue;
+            }
             let p = ent.path();
             let Ok(md) = ent.metadata() else { continue };
             if md.is_dir() {

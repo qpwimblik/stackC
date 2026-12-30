@@ -13,7 +13,8 @@ use crate::deep_egraph::{eg_parse_expr, egraph_saturate_and_extract, EgCostModel
 use crate::deep_egraph_opt::eg_verify_certified;
 use crate::deep_hw::detect_cpu_topology;
 use crate::hyper_unreal_compat::{
-    ini_has_key, merge_ini_section_managed, parse_uproject_in_dir, write_text_checked,
+    extract_json_array_slice, ini_has_key_in_section, merge_ini_section_managed,
+    parse_uproject_in_dir, write_text_checked,
 };
 use crate::hyper_unreal_core::{
     probe_ue_display_and_best_gpu, recommended_shader_unused_threads, GpuVendor,
@@ -188,16 +189,7 @@ pub fn format_tsr_plan(p: &UeTsrPlan) -> String {
     )
 }
 
-pub use crate::hyper_unreal_compat::strip_managed_ini_block;
-
-pub fn backup_ini_once(path: &Path) -> Result<bool, String> {
-    let bak = PathBuf::from(format!("{}.pre_hyper_unreal.bak", path.display()));
-    if !path.is_file() || bak.exists() {
-        return Ok(false);
-    }
-    fs::copy(path, &bak).map_err(|e| format!("backup {}: {e}", bak.display()))?;
-    Ok(true)
-}
+pub use crate::hyper_unreal_compat::{backup_ini_once, strip_managed_ini_block};
 
 pub fn apply_tsr_to_project(project_dir: &Path, plan: &UeTsrPlan) -> Result<String, String> {
     let cfg_dir = project_dir.join("Config");
@@ -237,11 +229,13 @@ pub fn apply_tsr_to_project(project_dir: &Path, plan: &UeTsrPlan) -> Result<Stri
         ("r.TSR.Velocity.Extrapolation", "1"),
         ("r.D3D12.AllowAsyncCompute", "1"),
     ] {
-        if !ini_has_key(&base, k) {
+        if !ini_has_key_in_section(&base, "[/Script/Engine.RendererSettings]", k) {
             kvs.push(format!("{k}={v}"));
         }
     }
-    if allow_resurrection && !ini_has_key(&base, "r.TSR.Resurrection") {
+    if allow_resurrection
+        && !ini_has_key_in_section(&base, "[/Script/Engine.RendererSettings]", "r.TSR.Resurrection")
+    {
         kvs.push("r.TSR.Resurrection=1".to_string());
     }
     if allow_update_q {
@@ -281,17 +275,18 @@ pub fn restore_project_configs(project_dir: &Path) -> Result<String, String> {
             let s4b = strip_managed_ini_block(&s4, "ddc_inst");
             let s5 = strip_managed_ini_block(&s4b, "zen");
             let s6 = strip_managed_ini_block(&s5, "lumen");
-            let only_empty_headers = s6
+            let s7 = strip_managed_ini_block(&s6, "hyperpath");
+            let only_empty_headers = s7
                 .lines()
                 .all(|l| {
                     let t = l.trim();
                     t.is_empty() || (t.starts_with('[') && t.ends_with(']'))
                 });
-            if s6.trim().is_empty() || only_empty_headers {
+            if s7.trim().is_empty() || only_empty_headers {
                 let _ = fs::remove_file(&p);
                 msgs.push(format!("removed managed-only {name}"));
             } else {
-                write_text_checked(&p, &s6)?;
+                write_text_checked(&p, &s7)?;
                 msgs.push(format!("stripped managed blocks from {name}"));
             }
         }
@@ -457,13 +452,17 @@ pub fn opt_hlsl_or_cpp_file(path: &Path, cost_mode: &str) -> Result<HlslOptRepor
                     j += 1;
                 }
                 if j > st {
-                    if let Ok(d) = line[st..j].parse::<u32>() {
-                        if d >= 3 && !d.is_power_of_two() {
-                            rep.hits.push(HlslOptHit {
-                                line: line_no,
-                                kind: "FASTMOD".to_string(),
-                                detail: format!("`% {d}` -> HyperUnreal::FastModU32({d}) (3.5x faster, div-free)"),
-                            });
+                    let next_b = bytes.get(j).copied();
+                    let is_float = matches!(next_b, Some(b'.') | Some(b'f') | Some(b'F'));
+                    if !is_float {
+                        if let Ok(d) = line[st..j].parse::<u32>() {
+                            if d >= 3 && !d.is_power_of_two() {
+                                rep.hits.push(HlslOptHit {
+                                    line: line_no,
+                                    kind: "FASTMOD".to_string(),
+                                    detail: format!("`% {d}` -> HyperUnreal::FastModU32({d}) (3.5x faster, div-free)"),
+                                });
+                            }
                         }
                     }
                 }
@@ -568,10 +567,10 @@ pub fn format_hlsl_opt_report(r: &HlslOptReport) -> String {
 
 const UPLUGIN_JSON: &str = r#"{
   "FileVersion": 3,
-  "Version": 8,
-  "VersionName": "3.3.2",
-  "FriendlyName": "HyperUnreal Boost v3.3.2",
-  "Description": "Compile-ready cross-vendor AMD/NVIDIA UE5 plugin (MSVC cl.exe + clang-cl, UE 5.0–5.7+) with HyperLumen analytic-first RT/GI, HyperOptiFlow async-compute optical flow, HyperTSR 5.0 dual-motion fusion, virtual shader mapping, Blueprint library, SM6 HLSL, and zero-dep C++17/20 math/ray-opt headers.",
+  "Version": 10,
+  "VersionName": "4.0.1",
+  "FriendlyName": "HyperUnreal Boost v4.0.1 (HyperPath)",
+  "Description": "Compile-ready cross-vendor AMD/NVIDIA UE5 plugin (MSVC cl.exe + clang-cl, UE 5.0–5.7+) with HyperPath (HyperLumen 2.0 analytic C2/ReservoirGI/4D Zonal Bounce, HyperOptiFlow 2.0 3-level pyramid + disentangled reflection flow, demodulated HyperTSR 6.0 Structure-Tensor EWA + W1.58A8 + IBP), RDG FSceneViewExtensionBase, Blueprint library, SM6 HLSL, and zero-dep C++17/20 headers.",
   "Category": "Rendering",
   "CanContainContent": false,
   "Installed": false,
@@ -592,8 +591,8 @@ public class HyperUnrealBoost : ModuleRules
     public HyperUnrealBoost(ReadOnlyTargetRules Target) : base(Target)
     {
         PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
-        PublicDependencyModuleNames.AddRange(new string[] { "Core", "CoreUObject", "Engine", "RenderCore" });
-        PrivateDependencyModuleNames.AddRange(new string[] { "Projects" });
+        PublicDependencyModuleNames.AddRange(new string[] { "Core", "CoreUObject", "Engine", "RenderCore", "RHI" });
+        PrivateDependencyModuleNames.AddRange(new string[] { "Projects", "Renderer" });
     }
 }
 "#;
@@ -810,7 +809,7 @@ inline void FastRsqrt8x(const float* src, float* dst, size_t n) noexcept {
 } // namespace HyperUnreal
 "#;
 
-const SHIPPING_TARGET_SNIPPET: &str = r#"// HyperUnrealBoost v3.3.2 — Optimal UE 5.4-5.7+ Shipping *.Target.cs Flags
+const SHIPPING_TARGET_SNIPPET: &str = r#"// HyperUnrealBoost v4.0.1 — Optimal UE 5.4-5.7+ Shipping *.Target.cs Flags
 // Paste inside your GameTarget(TargetInfo Target) constructor:
 DefaultBuildSettings = BuildSettingsVersion.V5;
 if (Configuration == UnrealTargetConfiguration.Shipping)
@@ -860,8 +859,9 @@ inline void XpbdIntegrate(XpbdParticleSoa& p, float gx, float gy, float gz, floa
 inline void XpbdSolveDistance(
     XpbdParticleSoa& p, uint32_t a, uint32_t b, float restLen, float compliance, float dt, float& lambdaIO
 ) noexcept {
+    if (a >= p.Count || b >= p.Count || dt <= 1e-7f) return;
     const float wSum = p.InvMass[a] + p.InvMass[b];
-    if (dt <= 1e-7f || wSum <= 1e-12f) return;
+    if (wSum <= 1e-12f) return;
     float dx = p.PosX[a] - p.PosX[b];
     float dy = p.PosY[a] - p.PosY[b];
     float dz = p.PosZ[a] - p.PosZ[b];
@@ -1072,6 +1072,12 @@ public:
 
     UFUNCTION(BlueprintPure, Category = "HyperUnreal|Lumen")
     static int32 ComputeVrrtRate(float Roughness, float FlowDisocc, float EdgeGrad, float LumaVar);
+
+    UFUNCTION(BlueprintPure, Category = "HyperUnreal|HyperPath")
+    static int32 ComputeAdaptiveVrrtTier(float Roughness, float FlowDisocc, float SpecMotionErr, float EdgeGrad, float LumaVar);
+
+    UFUNCTION(BlueprintPure, Category = "HyperUnreal|HyperPath")
+    static bool RayBoundingConeReject(FVector Origin, FVector Dir, FVector Center, float Radius, float ConeCosMin);
 };
 "#;
 
@@ -1079,6 +1085,7 @@ const HYPER_UNREAL_BP_CPP: &str = r#"#include "HyperUnrealBPLibrary.h"
 #include "HyperUnrealMath.h"
 #include "HyperUnrealAudioDSP.h"
 #include "HyperUnrealRayOpt.h"
+#include "HyperUnrealPath.h"
 
 int32 UHyperUnrealBPLibrary::FastModU32(int32 Value, int32 Divisor)
 {
@@ -1113,6 +1120,19 @@ int32 UHyperUnrealBPLibrary::ComputeVrrtRate(float Roughness, float FlowDisocc, 
 {
     return static_cast<int32>(HyperUnreal::ComputeVrrtRate(Roughness, FlowDisocc, EdgeGrad, LumaVar));
 }
+
+int32 UHyperUnrealBPLibrary::ComputeAdaptiveVrrtTier(float Roughness, float FlowDisocc, float SpecMotionErr, float EdgeGrad, float LumaVar)
+{
+    return static_cast<int32>(HyperUnreal::ComputeAdaptiveVrrtTier(Roughness, FlowDisocc, SpecMotionErr, EdgeGrad, LumaVar));
+}
+
+bool UHyperUnrealBPLibrary::RayBoundingConeReject(FVector Origin, FVector Dir, FVector Center, float Radius, float ConeCosMin)
+{
+    const HyperUnreal::HuVec3 O{static_cast<float>(Origin.X), static_cast<float>(Origin.Y), static_cast<float>(Origin.Z)};
+    const HyperUnreal::HuVec3 D{static_cast<float>(Dir.X), static_cast<float>(Dir.Y), static_cast<float>(Dir.Z)};
+    const HyperUnreal::HuVec3 C{static_cast<float>(Center.X), static_cast<float>(Center.Y), static_cast<float>(Center.Z)};
+    return HyperUnreal::RayBoundingConeReject(O, D, C, Radius, ConeCosMin);
+}
 "#;
 
 pub fn export_ue5_plugin(out_dir: &Path) -> Result<String, String> {
@@ -1124,53 +1144,28 @@ pub fn export_ue5_plugin(out_dir: &Path) -> Result<String, String> {
     fs::create_dir_all(&src_priv).map_err(|e| format!("create plugin src priv: {e}"))?;
     fs::create_dir_all(&shaders).map_err(|e| format!("create plugin shaders: {e}"))?;
 
-    fs::write(plugin_root.join("HyperUnrealBoost.uplugin"), UPLUGIN_JSON)
-        .map_err(|e| format!("write .uplugin: {e}"))?;
-    fs::write(
-        plugin_root.join("Source/HyperUnrealBoost/HyperUnrealBoost.Build.cs"),
-        BUILD_CS,
-    )
-    .map_err(|e| format!("write Build.cs: {e}"))?;
-    fs::write(src_pub.join("HyperUnrealBoostModule.h"), HYPER_UNREAL_MODULE_H)
-        .map_err(|e| format!("write module.h: {e}"))?;
-    fs::write(src_priv.join("HyperUnrealBoostModule.cpp"), HYPER_UNREAL_MODULE_CPP)
-        .map_err(|e| format!("write module.cpp: {e}"))?;
-    fs::write(src_pub.join("HyperUnrealBPLibrary.h"), HYPER_UNREAL_BP_H)
-        .map_err(|e| format!("write bplib.h: {e}"))?;
-    fs::write(src_priv.join("HyperUnrealBPLibrary.cpp"), HYPER_UNREAL_BP_CPP)
-        .map_err(|e| format!("write bplib.cpp: {e}"))?;
-    fs::write(src_pub.join("HyperUnrealMath.h"), HYPER_UNREAL_MATH_H)
-        .map_err(|e| format!("write HyperUnrealMath.h: {e}"))?;
-    fs::write(src_pub.join("HyperUnrealXPBD.h"), HYPER_UNREAL_XPBD_H)
-        .map_err(|e| format!("write HyperUnrealXPBD.h: {e}"))?;
-    fs::write(src_pub.join("HyperUnrealAudioDSP.h"), HYPER_UNREAL_AUDIO_DSP_H)
-        .map_err(|e| format!("write HyperUnrealAudioDSP.h: {e}"))?;
-    fs::write(src_pub.join("HyperUnrealItSec.h"), HYPER_UNREAL_ITSEC_H)
-        .map_err(|e| format!("write HyperUnrealItSec.h: {e}"))?;
-    fs::write(
-        src_pub.join("HyperUnrealRayOpt.h"),
-        crate::hyper_unreal_lumen::HYPER_UNREAL_RAY_OPT_H,
-    )
-    .map_err(|e| format!("write HyperUnrealRayOpt.h: {e}"))?;
-    fs::write(
-        src_pub.join("HyperUnrealShippingTarget.cs.txt"),
-        SHIPPING_TARGET_SNIPPET,
-    )
-    .map_err(|e| format!("write shipping snippet: {e}"))?;
-    fs::write(shaders.join("HyperUnrealTSR.ush"), HYPER_UNREAL_TSR_USH)
-        .map_err(|e| format!("write HyperUnrealTSR.ush: {e}"))?;
-    fs::write(shaders.join("HyperUnrealSDF.ush"), HYPER_UNREAL_SDF_USH)
-        .map_err(|e| format!("write HyperUnrealSDF.ush: {e}"))?;
-    fs::write(
-        shaders.join("HyperUnrealLumen.ush"),
-        crate::hyper_unreal_lumen::HYPER_UNREAL_LUMEN_USH,
-    )
-    .map_err(|e| format!("write HyperUnrealLumen.ush: {e}"))?;
-    fs::write(
-        shaders.join("HyperUnrealOptiFlow.ush"),
-        crate::hyper_unreal_lumen::HYPER_UNREAL_OPTIFLOW_USH,
-    )
-    .map_err(|e| format!("write HyperUnrealOptiFlow.ush: {e}"))?;
+    write_text_checked(&plugin_root.join("HyperUnrealBoost.uplugin"), UPLUGIN_JSON)?;
+    write_text_checked(&plugin_root.join("Source/HyperUnrealBoost/HyperUnrealBoost.Build.cs"), BUILD_CS)?;
+    write_text_checked(&src_pub.join("HyperUnrealBoostModule.h"), HYPER_UNREAL_MODULE_H)?;
+    write_text_checked(&src_priv.join("HyperUnrealBoostModule.cpp"), HYPER_UNREAL_MODULE_CPP)?;
+    write_text_checked(&src_pub.join("HyperUnrealBPLibrary.h"), HYPER_UNREAL_BP_H)?;
+    write_text_checked(&src_priv.join("HyperUnrealBPLibrary.cpp"), HYPER_UNREAL_BP_CPP)?;
+    write_text_checked(&src_pub.join("HyperUnrealMath.h"), HYPER_UNREAL_MATH_H)?;
+    write_text_checked(&src_pub.join("HyperUnrealXPBD.h"), HYPER_UNREAL_XPBD_H)?;
+    write_text_checked(&src_pub.join("HyperUnrealAudioDSP.h"), HYPER_UNREAL_AUDIO_DSP_H)?;
+    write_text_checked(&src_pub.join("HyperUnrealItSec.h"), HYPER_UNREAL_ITSEC_H)?;
+    write_text_checked(&src_pub.join("HyperUnrealRayOpt.h"), crate::hyper_unreal_lumen::HYPER_UNREAL_RAY_OPT_H)?;
+    write_text_checked(&src_pub.join("HyperUnrealShippingTarget.cs.txt"), SHIPPING_TARGET_SNIPPET)?;
+    write_text_checked(&shaders.join("HyperUnrealTSR.ush"), HYPER_UNREAL_TSR_USH)?;
+    write_text_checked(&shaders.join("HyperUnrealSDF.ush"), HYPER_UNREAL_SDF_USH)?;
+    write_text_checked(&shaders.join("HyperUnrealLumen.ush"), crate::hyper_unreal_lumen::HYPER_UNREAL_LUMEN_USH)?;
+    write_text_checked(&shaders.join("HyperUnrealOptiFlow.ush"), crate::hyper_unreal_lumen::HYPER_UNREAL_OPTIFLOW_USH)?;
+    write_text_checked(&src_pub.join("HyperUnrealPath.h"), crate::hyper_unreal_path::HYPER_UNREAL_PATH_H)?;
+    write_text_checked(&src_pub.join("HyperUnrealViewExtension.h"), crate::hyper_unreal_path::HYPER_UNREAL_VIEW_EXT_H)?;
+    write_text_checked(&src_priv.join("HyperUnrealViewExtension.cpp"), crate::hyper_unreal_path::HYPER_UNREAL_VIEW_EXT_CPP)?;
+    write_text_checked(&shaders.join("HyperUnrealPath.ush"), crate::hyper_unreal_path::HYPER_UNREAL_PATH_USH)?;
+    write_text_checked(&shaders.join("HyperUnrealOptiFlowPyramid.usf"), crate::hyper_unreal_path::HYPER_UNREAL_OPTIFLOW_PYRAMID_USF)?;
+    write_text_checked(&shaders.join("HyperUnrealTSR6.usf"), crate::hyper_unreal_path::HYPER_UNREAL_TSR6_USF)?;
     Ok(plugin_root.to_string_lossy().to_string())
 }
 
@@ -1184,7 +1179,11 @@ pub fn install_plugin_to_project(project_dir: &Path) -> Result<String, String> {
         }
         let raw_txt = fs::read_to_string(&up.path).map_err(|e| format!("read uproject: {e}"))?;
         let txt = raw_txt.strip_prefix('\u{feff}').unwrap_or(&raw_txt).to_string();
-        if !txt.contains("\"HyperUnrealBoost\"") {
+        let plugins_slice = extract_json_array_slice(&txt, "\"Plugins\"");
+        let already_in_plugins = plugins_slice
+            .map(|arr| arr.contains("\"HyperUnrealBoost\""))
+            .unwrap_or(false);
+        if !already_in_plugins {
             let entry = "{\"Name\": \"HyperUnrealBoost\", \"Enabled\": true}";
             let updated = if let Some(ppos) = txt.find("\"Plugins\"") {
                 if let Some(br) = txt[ppos..].find('[') {
@@ -1204,7 +1203,9 @@ pub fn install_plugin_to_project(project_dir: &Path) -> Result<String, String> {
             };
             write_text_checked(&up.path, &updated)?;
             return Ok(format!("{plugin_path} (registered in {})", up.path.display()));
-        } else if let Some(pos) = txt.find("\"HyperUnrealBoost\"") {
+        } else if let Some(arr_start) = txt.find("\"Plugins\"").and_then(|p| txt[p..].find('[').map(|o| p + o)) {
+            let abs_pos = txt[arr_start..].find("\"HyperUnrealBoost\"").map(|o| arr_start + o);
+            if let Some(pos) = abs_pos {
             // If already registered with `"Enabled": false`, re-enable it cleanly.
             let win_end = txt[pos..].find('}').map(|o| pos + o).unwrap_or(txt.len());
             let obj = &txt[pos..win_end];
@@ -1220,6 +1221,7 @@ pub fn install_plugin_to_project(project_dir: &Path) -> Result<String, String> {
                         return Ok(format!("{plugin_path} (re-enabled in {})", up.path.display()));
                     }
                 }
+            }
             }
         }
     }
@@ -1292,6 +1294,12 @@ mod tests {
             "Shaders/Private/HyperUnrealSDF.ush",
             "Shaders/Private/HyperUnrealLumen.ush",
             "Shaders/Private/HyperUnrealOptiFlow.ush",
+            "Source/HyperUnrealBoost/Public/HyperUnrealPath.h",
+            "Source/HyperUnrealBoost/Public/HyperUnrealViewExtension.h",
+            "Source/HyperUnrealBoost/Private/HyperUnrealViewExtension.cpp",
+            "Shaders/Private/HyperUnrealPath.ush",
+            "Shaders/Private/HyperUnrealOptiFlowPyramid.usf",
+            "Shaders/Private/HyperUnrealTSR6.usf",
         ] {
             assert!(pr.join(rel).is_file(), "missing plugin file {rel}");
         }
@@ -1392,6 +1400,38 @@ mod tests {
         let dis_txt = fs::read_to_string(p_dis.join("Dis.uproject")).expect("read dis");
         assert!(dis_txt.contains("\"Enabled\": true"), "expected re-enabled: {dis_txt}");
         assert!(!dis_txt.contains("false"));
+
+        // Description mentioning HyperUnrealBoost must NOT block registration inside Plugins.
+        let p_desc = dir.join("desc_proj");
+        fs::create_dir_all(&p_desc).expect("mkdir desc");
+        fs::write(
+            p_desc.join("Desc.uproject"),
+            "{\"Description\":\"Uses HyperUnrealBoost notes\",\"Plugins\":[]}",
+        )
+        .expect("write desc");
+        let _ = install_plugin_to_project(&p_desc).expect("install desc");
+        let desc_txt = fs::read_to_string(p_desc.join("Desc.uproject")).expect("read desc");
+        assert!(desc_txt.contains("\"Name\": \"HyperUnrealBoost\""), "desc blocked registration:\n{desc_txt}");
+
+        // restore_project_configs must strip hyperpath block even when user content remains.
+        let p_hp = dir.join("hp_strip");
+        fs::create_dir_all(p_hp.join("Config")).expect("mkdir hp");
+        let hp_ini = p_hp.join("Config/DefaultEngine.ini");
+        fs::write(
+            &hp_ini,
+            "[/Script/Engine.RendererSettings]\nr.CustomUser=1\n; >>> hyper_unreal hyperpath >>>\nr.HyperUnreal.Path.Enable=1\n; <<< hyper_unreal hyperpath <<<\n",
+        )
+        .expect("write hp ini");
+        let _ = restore_project_configs(&p_hp).expect("restore hp");
+        let hp_after = fs::read_to_string(&hp_ini).expect("read hp after");
+        assert!(hp_after.contains("r.CustomUser=1"));
+        assert!(!hp_after.contains("r.HyperUnreal.Path.Enable=1"), "hyperpath block leaked:\n{hp_after}");
+
+        // Float modulo (% 3.5) must NOT trigger integer FastModU32 finding.
+        let fmod = dir.join("fmod.usf");
+        fs::write(&fmod, "float r = x % 3.5;\n").expect("write fmod");
+        let fmod_rep = opt_hlsl_or_cpp_file(&fmod, "fma").expect("opt fmod");
+        assert!(fmod_rep.hits.iter().all(|h| h.kind != "FASTMOD"), "false FASTMOD on float: {:?}", fmod_rep.hits);
         let _ = fs::remove_dir_all(&dir);
     }
 

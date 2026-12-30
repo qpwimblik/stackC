@@ -278,12 +278,25 @@ pub const HF_TSR_ULTRA5_OFAFUSED_LINEAR_ZCBF_PTX: &str = concat!(
     "    fma.rn.f32 %f100, %f99, 0f3F0CCCCD, 0f3EE66666; mul.f32 %f100, %f100, %f0;\n",
     // OFA motion-magnitude adaptive clarity attenuation: eff_cl /= (1.0 + 0.04 * (|dx| + |dy|))
     "    fma.rn.f32 %f117, %f116, 0f3D23D70A, 0f3F800000; div.rn.f32 %f100, %f100, %f117;\n",
-    // Perceptual linear-light (y^2 -> modulate -> sqrt) chroma-invariant clarity
+    // Perceptual linear-light (y^2 -> modulate -> sqrt) structure-tensor directional clarity + 1-step IBP
     "    mul.f32 %f107, %f2, 0f3DE978D5; fma.rn.f32 %f107, %f3, 0f3F1645A2, %f107; fma.rn.f32 %f107, %f4, 0f3E991687, %f107;\n",
     "    mul.f32 %f108, %f26, 0f3DE978D5; fma.rn.f32 %f108, %f27, 0f3F1645A2, %f108; fma.rn.f32 %f108, %f28, 0f3E991687, %f108;\n",
+    "    mul.f32 %f103, %f8, 0f3DE978D5; fma.rn.f32 %f103, %f9, 0f3F1645A2, %f103; fma.rn.f32 %f103, %f10, 0f3E991687, %f103;\n",
+    "    mul.f32 %f104, %f11, 0f3DE978D5; fma.rn.f32 %f104, %f12, 0f3F1645A2, %f104; fma.rn.f32 %f104, %f13, 0f3E991687, %f104;\n",
+    "    add.f32 %f103, %f103, %f104; mul.f32 %f103, %f103, 0f3F000000;\n",
+    "    mul.f32 %f105, %f14, 0f3DE978D5; fma.rn.f32 %f105, %f15, 0f3F1645A2, %f105; fma.rn.f32 %f105, %f16, 0f3E991687, %f105;\n",
+    "    mul.f32 %f106, %f17, 0f3DE978D5; fma.rn.f32 %f106, %f18, 0f3F1645A2, %f106; fma.rn.f32 %f106, %f19, 0f3E991687, %f106;\n",
+    "    add.f32 %f105, %f105, %f106; mul.f32 %f105, %f105, 0f3F000000;\n",
+    "    setp.ge.f32 %p12, %f94, %f95; selp.f32 %f103, %f103, %f105, %p12;\n",
+    "    mul.f32 %f104, %f99, 0f3F266666;\n",
+    "    sub.f32 %f105, %f103, %f108; fma.rn.f32 %f106, %f105, %f104, %f108;\n",
+    "    add.f32 %f112, %f80, %f81; add.f32 %f112, %f112, %f82; add.f32 %f112, %f112, %f83;\n",
+    "    add.f32 %f112, %f112, %f107; fma.rn.f32 %f112, %f108, 0f40800000, %f112; mul.f32 %f112, %f112, 0f3DE38E39;\n",
     "    mul.f32 %f109, %f107, 0f3B808081; max.f32 %f109, %f109, 0f00000000; min.f32 %f109, %f109, 0f3F800000; mul.f32 %f109, %f109, %f109;\n",
-    "    mul.f32 %f110, %f108, 0f3B808081; max.f32 %f110, %f110, 0f00000000; min.f32 %f110, %f110, 0f3F800000; mul.f32 %f110, %f110, %f110;\n",
+    "    mul.f32 %f110, %f106, 0f3B808081; max.f32 %f110, %f110, 0f00000000; min.f32 %f110, %f110, 0f3F800000; mul.f32 %f110, %f110, %f110;\n",
+    "    mul.f32 %f113, %f112, 0f3B808081; max.f32 %f113, %f113, 0f00000000; min.f32 %f113, %f113, 0f3F800000; mul.f32 %f113, %f113, %f113;\n",
     "    sub.f32 %f101, %f109, %f110; mul.f32 %f101, %f101, %f100;\n",
+    "    sub.f32 %f114, %f109, %f113; fma.rn.f32 %f101, %f114, 0f3DF5C28F, %f101;\n",
     "    abs.f32 %f102, %f101; fma.rn.f32 %f102, %f102, 0f40200000, 0f3F800000; div.rn.f32 %f101, %f101, %f102;\n",
     "    add.f32 %f111, %f109, %f101; max.f32 %f111, %f111, 0f00000000; sqrt.rn.f32 %f111, %f111;\n",
     "    fma.rn.f32 %f101, %f111, 0f437F0000, 0f00000000; sub.f32 %f101, %f101, %f107;\n",
@@ -478,11 +491,18 @@ pub fn cpu_tsr_ultra5_ofafused_pixel_ref(
     let inv255 = 1.0_f32 / 255.0_f32;
     let y_c = luma_bgra(c);
     let y_a = luma_bgra(nb_avg4);
+    let y_h = 0.5_f32 * (luma_bgra(ml) + luma_bgra(mr));
+    let y_v = 0.5_f32 * (luma_bgra(tc) + luma_bgra(bc));
+    let y_dir = if jxx >= jyy { y_h } else { y_v };
+    let y_ref = y_a + (y_dir - y_a) * (0.65_f32 * coh);
+    let y_avg9 = (4.0_f32 * y_a + y_tl + y_tr + y_bl + y_br + y_c) * (1.0_f32 / 9.0_f32);
     let yn_c = (y_c * inv255).clamp(0.0, 1.0);
     let yl_c = yn_c * yn_c;
-    let yn_a = (y_a * inv255).clamp(0.0, 1.0);
-    let yl_a = yn_a * yn_a;
-    let d_lin = (yl_c - yl_a) * eff_cl;
+    let yn_ref = (y_ref * inv255).clamp(0.0, 1.0);
+    let yl_ref = yn_ref * yn_ref;
+    let yn_a9 = (y_avg9 * inv255).clamp(0.0, 1.0);
+    let yl_a9 = yn_a9 * yn_a9;
+    let d_lin = (yl_c - yl_ref) * eff_cl + (yl_c - yl_a9) * 0.12_f32;
     let d_soft = d_lin / (1.0 + d_lin.abs() * 2.5);
     let y_new = (yl_c + d_soft).max(0.0).sqrt() * 255.0;
     let h_d = (x.wrapping_mul(73).wrapping_add(y.wrapping_mul(151))

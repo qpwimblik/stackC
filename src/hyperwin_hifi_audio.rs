@@ -374,8 +374,24 @@ mod win32_hifi_audio {
     }
 
     unsafe fn hfa_sym<T>(dll: &[u8], sym: &[u8]) -> Option<T> {
-        // SAFETY: Caller provides NUL-terminated ASCII DLL and function symbol names.
-        let h = unsafe { LoadLibraryA(dll.as_ptr()) };
+        static HFA_DLLS: std::sync::OnceLock<
+            std::sync::Mutex<std::collections::BTreeMap<Vec<u8>, isize>>,
+        > = std::sync::OnceLock::new();
+        let cache =
+            HFA_DLLS.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()));
+        let h = {
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(&cached) = guard.get(dll) {
+                cached
+            } else {
+                // SAFETY: Caller provides NUL-terminated ASCII DLL name loaded once per process.
+                let loaded = unsafe { LoadLibraryA(dll.as_ptr()) };
+                if loaded != 0 {
+                    guard.insert(dll.to_vec(), loaded);
+                }
+                loaded
+            }
+        };
         if h == 0 {
             return None;
         }

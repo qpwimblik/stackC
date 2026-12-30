@@ -258,8 +258,12 @@ fn scan_directory_hints(exe_path: &Path, fp: &mut DosBinaryFingerprint) {
     if let Ok(entries) = fs::read_dir(dir) {
         let mut dir_names: Vec<(String, PathBuf, bool)> = Vec::new();
         for e in entries.flatten() {
+            let Ok(ft) = e.file_type() else { continue };
+            if ft.is_symlink() {
+                continue;
+            }
             let p = e.path();
-            let is_dir = p.is_dir();
+            let is_dir = ft.is_dir();
             if is_dir {
                 subdir_count += 1;
             }
@@ -324,6 +328,10 @@ fn scan_directory_hints(exe_path: &Path, fp: &mut DosBinaryFingerprint) {
     for d in check_dirs.iter().skip(1) {
         if let Ok(entries) = fs::read_dir(d) {
             for e in entries.flatten() {
+                let Ok(ft) = e.file_type() else { continue };
+                if ft.is_symlink() {
+                    continue;
+                }
                 let ep = e.path();
                 let low = e.file_name().to_string_lossy().to_ascii_lowercase();
                 let estem = ep
@@ -343,7 +351,7 @@ fn scan_directory_hints(exe_path: &Path, fp: &mut DosBinaryFingerprint) {
                 if fp.exec_kind == CompatExecKind::Protected32
                     && !has_local_extender
                     && fp.sibling_extenders.is_empty()
-                    && ep.is_dir()
+                    && ft.is_dir()
                 {
                     let want_ext = if trit_has(&fp.trits, TRIT_CWSDPMI) {
                         Some("cwsdpmi.exe")
@@ -959,17 +967,18 @@ pub fn solve_game_compat_sat(
     era_override: Option<CpuEra>,
     machine_override: Option<&str>,
 ) -> SolvedCompatProfile {
-    let mut clauses: Vec<Vec<i32>> = Vec::new();
     // Mutual exclusions enforced by CDCL solver:
-    // throttle (1) and high_cycles (2) cannot both hold
-    clauses.push(vec![-1, -2]);
-    // cga_or_tandy (10) and svga_or_vbe (9) cannot both hold
-    clauses.push(vec![-10, -9]);
-    // 3dfx voodoo (8) implies svga_or_vbe (9) and high_cycles (2)
-    clauses.push(vec![-8, 9]);
-    clauses.push(vec![-8, 2]);
-    // loadfix (5) only pairs with non-high_cycles
-    clauses.push(vec![-5, -2]);
+    // throttle (1) and high_cycles (2) cannot both hold;
+    // cga_or_tandy (10) and svga_or_vbe (9) cannot both hold;
+    // 3dfx voodoo (8) implies svga_or_vbe (9) and high_cycles (2);
+    // loadfix (5) only pairs with non-high_cycles.
+    let mut clauses: Vec<Vec<i32>> = vec![
+        vec![-1, -2],
+        vec![-10, -9],
+        vec![-8, 9],
+        vec![-8, 2],
+        vec![-5, -2],
+    ];
 
     let t = &fp.trits;
     let force_throttle = trit_has(t, TRIT_CYCLE_THROTTLE)

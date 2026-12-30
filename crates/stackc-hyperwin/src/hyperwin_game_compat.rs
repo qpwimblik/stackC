@@ -380,13 +380,17 @@ fn collect_game_exes_recursive(dir: &Path, depth: usize, out: &mut Vec<PathBuf>)
         if out.len() >= 120 {
             break;
         }
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_symlink() {
+            continue;
+        }
         let path = entry.path();
-        if path.is_dir() {
+        if ft.is_dir() {
             let dname = entry.file_name().to_string_lossy().to_ascii_lowercase();
             if dname != "_commonredist" && dname != "directx" && dname != "redist" {
                 collect_game_exes_recursive(&path, depth - 1, out);
             }
-        } else if path
+        } else if ft.is_file() && path
             .extension()
             .and_then(|s| s.to_str())
             .map(|e| e.eq_ignore_ascii_case("exe"))

@@ -301,6 +301,13 @@ fn detect_llvm_tool(vs_path: &str, exe: &str) -> bool {
             return true;
         }
     }
+    if let Ok(pf) = std::env::var("ProgramFiles") {
+        if !pf.trim().is_empty() {
+            if Path::new(&pf).join("LLVM").join("bin").join(exe).is_file() {
+                return true;
+            }
+        }
+    }
     Path::new(r"C:\Program Files\LLVM\bin").join(exe).is_file()
 }
 
@@ -426,17 +433,17 @@ pub fn apply_ubt_boost(
                 .map_err(|e| format!("create dir {}: {e}", parent.display()))?;
         }
     }
-    let bak = PathBuf::from(format!("{}.pre_hyper_unreal.bak", cfg_path.display()));
-    let mut backup_created = false;
-    if cfg_path.is_file() && !bak.exists() {
-        fs::copy(cfg_path, &bak).map_err(|e| format!("backup {}: {e}", bak.display()))?;
-        backup_created = true;
-    }
     let existing = if cfg_path.is_file() {
         fs::read_to_string(cfg_path).unwrap_or_default()
     } else {
         String::new()
     };
+    let bak = PathBuf::from(format!("{}.pre_hyper_unreal.bak", cfg_path.display()));
+    let mut backup_created = false;
+    if cfg_path.is_file() && !bak.exists() && !existing.contains(UBT_MANAGED_MARKER) {
+        fs::copy(cfg_path, &bak).map_err(|e| format!("backup {}: {e}", bak.display()))?;
+        backup_created = true;
+    }
     let xml = merge_ubt_xml_preserving_siblings(&existing, jobs, mem_bytes, enable_uba);
     write_text_checked(cfg_path, &xml)?;
     Ok(UbtApplyReport {
@@ -523,10 +530,12 @@ pub fn run_hyper_unreal_doctor(project_dir: &Path, ubt_cfg: Option<&Path>) -> St
         } else {
             let _ = writeln!(s, "[TIP]  Run: hyper_unreal apply-tsr <project_dir> --preset=balanced");
         }
-        if txt.contains("; >>> hyper_unreal lumen >>>") || txt.contains("r.Lumen.HardwareRayTracing=") {
+        if txt.contains("; >>> hyper_unreal hyperpath >>>") {
+            let _ = writeln!(s, "[OK]   Project DefaultEngine.ini contains HyperPath v4.0 tuning");
+        } else if txt.contains("; >>> hyper_unreal lumen >>>") || txt.contains("r.Lumen.HardwareRayTracing=") {
             let _ = writeln!(s, "[OK]   Project DefaultEngine.ini contains HyperLumen tuning");
         } else {
-            let _ = writeln!(s, "[TIP]  Run: hyper_unreal apply-lumen <project_dir> --preset=balanced");
+            let _ = writeln!(s, "[TIP]  Run: hyper_unreal apply-hyperpath <project_dir> --preset=balanced");
         }
     } else {
         let _ = writeln!(s, "[TIP]  Point to a UE5 project folder to inspect DefaultEngine.ini / DefaultGame.ini");
@@ -711,6 +720,7 @@ pub fn export_ue_defender_script(out_dir: &Path) -> Result<String, String> {
              (Join-Path $env:LOCALAPPDATA 'UnrealEngine\\Common\\Zen'),\n\
              (Join-Path $env:LOCALAPPDATA 'UnrealBuildAccelerator'),\n\
          {extra_engines}\
+             (Join-Path $env:ProgramFiles 'Epic Games'),\n\
              'C:\\Program Files\\Epic Games'\n\
          )\n\
          foreach ($drv in [char[]](67..90)) {{\n\
@@ -796,6 +806,15 @@ mod tests {
         assert!(xml.contains("<bUseAdaptiveUnityBuild>true</bUseAdaptiveUnityBuild>"));
         assert!(xml.contains("<bAllowUBAExecutor>true</bAllowUBAExecutor>"));
         assert!(!xml.contains("<bUseLLD>"));
+        // Re-running on a managed-only XML must NOT create a bogus .bak file.
+        let rep2 = apply_ubt_boost(&p, Some(6), false).expect("reapply ubt");
+        assert!(!rep2.backup_created);
+        assert!(!rep2.enable_uba);
+        let xml2 = fs::read_to_string(&p).expect("read xml2");
+        assert!(!xml2.contains("<bAllowUBAExecutor>"));
+        assert!(!xml2.contains("<UnrealBuildAccelerator>"));
+        let _ = restore_ubt_config(&p).expect("restore");
+        assert!(!p.exists(), "managed-only XML should be removed on restore");
         let _ = restore_ubt_config(&p).expect("restore ubt");
         assert!(!p.exists());
     }

@@ -975,13 +975,13 @@ pub fn append_journal_entry(
     blk.push_str("Top Eccentric Creations:\n");
     for c in rep.top_creations.iter().take(8) {
         blk.push_str(&format!(
-            "  * {} [{}] ecc={:.2} struct={:.2} tension={:.1} ({}) domains=[{}] note={}\n",
+            "  * {} [{}] ecc={:.2} struct={:.2} tension={:.1} ({} LOC) domains=[{}] note={}\n",
             c.rel_path,
             c.archetype,
             c.eccentricity_score,
             c.structural_ecc,
             c.philosophy_tension,
-            format!("{} LOC", c.loc),
+            c.loc,
             c.domains.join(","),
             c.tension_note
         ));

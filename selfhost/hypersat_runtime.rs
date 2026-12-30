@@ -193,8 +193,7 @@ pub mod hypersat_rt {
                 .replace("/\\", "&")
                 .replace("||", "|")
                 .replace("\\/", "|")
-                .replace('!', "~")
-                .replace('\u{00AC}', "~");
+                .replace(['!', '\u{00AC}'], "~");
             // Handle word operators cleanly
             for kw in [" AND ", " and ", " & "] {
                 normalized = normalized.replace(kw, "&");

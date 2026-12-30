@@ -363,7 +363,7 @@ struct CoreSweepsOut {
     engine_summary: String,
 }
 
-fn run_stage_core_sweeps(ctx: &mut CycleCtx<'_>) -> Result<CoreSweepsOut, DeepCalcReport> {
+fn run_stage_core_sweeps(ctx: &mut CycleCtx<'_>) -> Result<CoreSweepsOut, Box<DeepCalcReport>> {
     // Task 1: Fiber anisotropy sweep
     let fiber_summary = if let Some(cached) = ctx.can_skip(1, "fiber") {
         cached
@@ -414,7 +414,7 @@ fn run_stage_core_sweeps(ctx: &mut CycleCtx<'_>) -> Result<CoreSweepsOut, DeepCa
     };
 
     if ctx.should_yield() {
-        return Err(ctx.aborted_yield());
+        return Err(Box::new(ctx.aborted_yield()));
     }
 
     // Task 2: Hyperfocal Pareto + multi-dim bridge audit (dim=2..=8)
@@ -518,7 +518,7 @@ fn run_stage_core_sweeps(ctx: &mut CycleCtx<'_>) -> Result<CoreSweepsOut, DeepCa
     };
 
     if ctx.should_yield() {
-        return Err(ctx.aborted_yield());
+        return Err(Box::new(ctx.aborted_yield()));
     }
 
     // Task 3: Full MSOP scan + ROI optimization plan
@@ -547,7 +547,7 @@ fn run_stage_core_sweeps(ctx: &mut CycleCtx<'_>) -> Result<CoreSweepsOut, DeepCa
     };
 
     if ctx.should_yield() {
-        return Err(ctx.aborted_yield());
+        return Err(Box::new(ctx.aborted_yield()));
     }
 
     // Task 4: Engine tile Amdahl scaling
@@ -596,7 +596,7 @@ fn run_stage_core_sweeps(ctx: &mut CycleCtx<'_>) -> Result<CoreSweepsOut, DeepCa
     };
 
     if ctx.should_yield() {
-        return Err(ctx.aborted_yield());
+        return Err(Box::new(ctx.aborted_yield()));
     }
 
     Ok(CoreSweepsOut {
@@ -619,7 +619,7 @@ struct MidStageOut {
     new_good_result: Option<String>,
 }
 
-fn run_stage_sae_solver_campaign(ctx: &mut CycleCtx<'_>) -> Result<MidStageOut, DeepCalcReport> {
+fn run_stage_sae_solver_campaign(ctx: &mut CycleCtx<'_>) -> Result<MidStageOut, Box<DeepCalcReport>> {
     // Task 5: SAE bundle entropy & duplicate audit
     let sae_summary = if let Some(cached) = ctx.can_skip(5, "sae") {
         cached
@@ -682,7 +682,7 @@ fn run_stage_sae_solver_campaign(ctx: &mut CycleCtx<'_>) -> Result<MidStageOut, 
     };
 
     if ctx.should_yield() {
-        return Err(ctx.aborted_yield());
+        return Err(Box::new(ctx.aborted_yield()));
     }
 
     // Task 7: Design Philosophy optimization campaign
@@ -710,7 +710,7 @@ fn run_stage_sae_solver_campaign(ctx: &mut CycleCtx<'_>) -> Result<MidStageOut, 
     ctx.mark_phase(7, "campaign", "campaign", &campaign_summary);
 
     if ctx.should_yield() {
-        return Err(ctx.aborted_yield());
+        return Err(Box::new(ctx.aborted_yield()));
     }
 
     // Task 8: Creation & Thread Eccentricity Explorer
@@ -747,7 +747,7 @@ fn run_stage_sae_solver_campaign(ctx: &mut CycleCtx<'_>) -> Result<MidStageOut, 
     ctx.mark_phase(8, "eccentricity", "eccentricity", &eccentricity_summary);
 
     if ctx.should_yield() {
-        return Err(ctx.aborted_yield());
+        return Err(Box::new(ctx.aborted_yield()));
     }
 
     // Task 9: Multi-Week Parallel Optimization Missions + Good Results Feed
@@ -782,7 +782,7 @@ fn run_stage_sae_solver_campaign(ctx: &mut CycleCtx<'_>) -> Result<MidStageOut, 
     ctx.mark_phase(9, "opt_missions", "opt_missions", &opt_missions_summary);
 
     if ctx.should_yield() {
-        return Err(ctx.aborted_yield());
+        return Err(Box::new(ctx.aborted_yield()));
     }
 
     Ok(MidStageOut {
@@ -807,7 +807,7 @@ struct AuditStageOut {
 fn run_stage_audits_brains_logs(
     ctx: &mut CycleCtx<'_>,
     new_good_result: &mut Option<String>,
-) -> Result<AuditStageOut, DeepCalcReport> {
+) -> Result<AuditStageOut, Box<DeepCalcReport>> {
     // Task 10: Bug Hunt
     let force_full_bh = ctx.cycle_id % 6 == 1 || !ctx.cfg.workspace.join(crate::deep_facade::deep_bug_hunt::BUG_FIXES_FILE).is_file();
     let bug_hunt_summary = if let Some(cached) = ctx.can_skip(10, "bug_hunt") {
@@ -836,7 +836,7 @@ fn run_stage_audits_brains_logs(
     ctx.mark_phase(10, "bug_hunt", "bug_hunt", &bug_hunt_summary);
 
     if ctx.should_yield() {
-        return Err(ctx.aborted_yield());
+        return Err(Box::new(ctx.aborted_yield()));
     }
 
     // Task 11: Arch Audit
@@ -862,7 +862,7 @@ fn run_stage_audits_brains_logs(
     ctx.mark_phase(11, "arch", "arch", &arch_summary);
 
     if ctx.should_yield() {
-        return Err(ctx.aborted_yield());
+        return Err(Box::new(ctx.aborted_yield()));
     }
 
     // Task 12: 8-Brain AlphaZero Co-Evolution
@@ -1210,15 +1210,15 @@ fn run_deep_cycle_inner(
 
     let core = match run_stage_core_sweeps(&mut ctx) {
         Ok(v) => v,
-        Err(abort) => return Ok(abort),
+        Err(abort) => return Ok(*abort),
     };
     let mut mid = match run_stage_sae_solver_campaign(&mut ctx) {
         Ok(v) => v,
-        Err(abort) => return Ok(abort),
+        Err(abort) => return Ok(*abort),
     };
     let audits = match run_stage_audits_brains_logs(&mut ctx, &mut mid.new_good_result) {
         Ok(v) => v,
-        Err(abort) => return Ok(abort),
+        Err(abort) => return Ok(*abort),
     };
     let (
         rolling_work_summary,

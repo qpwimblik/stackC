@@ -23,6 +23,9 @@ use stackc::hyper_unreal_gui::run_hyper_unreal_gui;
 use stackc::hyper_unreal_lumen::{
     apply_lumen_to_project, format_lumen_plan, solve_ue_lumen_plan,
 };
+use stackc::hyper_unreal_path::{
+    apply_hyperpath_to_project, format_hyperpath_plan, solve_hyperpath_plan,
+};
 use stackc::hyper_unreal_pkg::{
     apply_pkg_size_config, audit_ue_package_dir, compact_dev_workspace, format_pkg_audit,
     pack_release_ptz,
@@ -47,9 +50,11 @@ fn print_hu_help() {
            hyper_unreal apply-tsr <project_dir> [--preset=...]   Apply reversible UE5 TSR tuning to DefaultEngine.ini\n\
            hyper_unreal lumen-solve [--preset=...] [--hw-rt|--sw-lumen]\n\
            hyper_unreal apply-lumen <project_dir> [--preset=...] [--hw-rt|--sw-lumen]  Apply HyperLumen + OptiFlow CVars\n\
+           hyper_unreal hyperpath-solve [--preset=...] [--hw-rt|--sw-lumen]\n\
+           hyper_unreal apply-hyperpath <project_dir> [--preset=...] [--hw-rt|--sw-lumen]  Apply HyperPath Pareto CVars\n\
            hyper_unreal pso-kit <project_dir>                    Apply PSO precaching CVars + bundler script\n\
            hyper_unreal restore-project <project_dir>            Restore project DefaultEngine/DefaultGame.ini\n\
-           hyper_unreal export-plugin <out_dir>                  Export HyperUnrealBoost v{HYPER_UNREAL_VERSION} plugin (16 files)\n\
+           hyper_unreal export-plugin <out_dir>                  Export HyperUnrealBoost v{HYPER_UNREAL_VERSION} plugin (22 files)\n\
            hyper_unreal install-plugin <project_dir>             Install plugin & register in *.uproject\n\
            hyper_unreal export-uat <project_dir> [--gold]        Write turnkey RunUAT.bat Shipping script\n\
            hyper_unreal zen-tune <project_dir> [--ddc-dir=<p>]   Configure Local/Zen DDC relocation\n\
@@ -258,6 +263,54 @@ fn dispatch_hu_core_and_tsr_cmd(
                         plan.hw_ray_tracing,
                         plan.surface_cache_atlas,
                         plan.async_compute
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("HU_ERR|{e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        "hyperpath-solve" => {
+            let p = cli_opt_value(args, "--preset").unwrap_or_else(|| "balanced".to_string());
+            let hw_ovr = if args.iter().any(|a| a == "--hw-rt") {
+                Some(true)
+            } else if args.iter().any(|a| a == "--sw-lumen") {
+                Some(false)
+            } else {
+                None
+            };
+            print!("{}", format_hyperpath_plan(&solve_hyperpath_plan(&p, hw_ovr)));
+            ExitCode::SUCCESS
+        }
+        "apply-hyperpath" => {
+            let Some(dir) = arg1 else {
+                eprintln!("Usage: hyper_unreal apply-hyperpath <project_dir> [--preset=quality|balanced|perf|ultra] [--hw-rt|--sw-lumen]");
+                return Some(ExitCode::FAILURE);
+            };
+            let p = cli_opt_value(args, "--preset").unwrap_or_else(|| "balanced".to_string());
+            let hw_ovr = if args.iter().any(|a| a == "--hw-rt") {
+                Some(true)
+            } else if args.iter().any(|a| a == "--sw-lumen") {
+                Some(false)
+            } else {
+                None
+            };
+            let plan = solve_hyperpath_plan(&p, hw_ovr);
+            match apply_hyperpath_to_project(&PathBuf::from(dir), &plan) {
+                Ok(ini) => {
+                    println!(
+                        "HU_HYPERPATH_APPLIED|ini={ini}|preset={}|vendor={}|scale={}%|hw_rt={}|lm={}|pyr={}|resv={}|ibp={:.2}|vrrt2x={}",
+                        plan.preset,
+                        plan.vendor.label(),
+                        plan.internal_scale_pct,
+                        plan.hw_ray_tracing,
+                        plan.hw_lighting_mode,
+                        plan.pyramid_levels,
+                        plan.reservoir_temporal_cap,
+                        plan.ibp_strength,
+                        plan.vrrt_adaptive_2x
                     );
                     ExitCode::SUCCESS
                 }

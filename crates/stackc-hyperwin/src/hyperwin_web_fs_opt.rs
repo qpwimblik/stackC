@@ -77,6 +77,10 @@ fn dir_size_mb_bounded(root: &Path, max_entries: usize) -> f32 {
             if seen > max_entries {
                 break;
             }
+            let Ok(ft) = ent.file_type() else { continue };
+            if ft.is_symlink() {
+                continue;
+            }
             let Ok(md) = ent.metadata() else { continue };
             if md.is_dir() {
                 if stack.len() < 256 {
@@ -151,6 +155,10 @@ fn stale_bytes_in_dir(root: &Path, max_age_secs: u64, delete_stale: bool, max_fi
             scanned += 1;
             if scanned > max_files {
                 return (bytes, count);
+            }
+            let Ok(ft) = ent.file_type() else { continue };
+            if ft.is_symlink() {
+                continue;
             }
             let p = ent.path();
             let Ok(md) = ent.metadata() else { continue };

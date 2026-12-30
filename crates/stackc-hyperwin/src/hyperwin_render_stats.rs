@@ -964,8 +964,12 @@ pub fn scan_installed_dlss_summary() -> (usize, String) {
                 break;
             }
             *budget -= 1;
+            let Ok(ft) = ent.file_type() else { continue };
+            if ft.is_symlink() {
+                continue;
+            }
             let p = ent.path();
-            if p.is_dir() {
+            if ft.is_dir() {
                 walk_dlss(&p, depth + 1, budget, found, sample);
             } else if p
                 .file_name()

@@ -170,7 +170,14 @@ pub mod gl_studio {
 
     impl GlFns {
         unsafe fn load() -> Result<Self, String> {
-            let m = LoadLibraryA(b"opengl32.dll\0".as_ptr());
+            static OPENGL32_MOD: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
+            let m = *OPENGL32_MOD.get_or_init(|| {
+                // SAFETY: Loads system OpenGL ICD loader once for the process lifetime.
+                LoadLibraryA(b"opengl32.dll\0".as_ptr())
+            });
+            if m == 0 {
+                return Err("opengl32_load_failed".into());
+            }
             Ok(Self {
                 create_shader: load_fn!(m, FnCreateShader, "glCreateShader"),
                 shader_source: load_fn!(m, FnShaderSource, "glShaderSource"),

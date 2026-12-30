@@ -15,7 +15,7 @@ use stackc::ecstatica_core::ParallelPool;
 #[derive(Clone, Debug)]
 pub enum DosMount {
     HostDir(PathBuf),
-    ZptArchive(ZptVirtualDrive),
+    ZptArchive(Box<ZptVirtualDrive>),
     InternalRom(BTreeMap<String, Vec<u8>>),
     DiskImage { path: PathBuf, drive_type: String },
 }
@@ -175,7 +175,7 @@ impl DosVfs {
     pub fn mount_zpt(&mut self, letter: char, archive: &Path, cow_dir: Option<PathBuf>, verify_sha: bool) -> Result<(), String> {
         let ch = letter.to_ascii_uppercase();
         let zpt = ZptVirtualDrive::open(archive, cow_dir, verify_sha)?;
-        self.mounts.insert(ch, DosMount::ZptArchive(zpt));
+        self.mounts.insert(ch, DosMount::ZptArchive(Box::new(zpt)));
         self.cur_dirs.entry(ch).or_default();
         Ok(())
     }

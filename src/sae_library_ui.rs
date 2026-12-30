@@ -1493,7 +1493,7 @@ mod win_ui {
         if !verify_library_ui_assets() {
             return Err("verify_library_ui_assets failed".into());
         }
-        let mut cfg = crate::sae_updater::default_config_for_dir(&lib_dir.to_path_buf(), workspace);
+        let mut cfg = crate::sae_updater::default_config_for_dir(lib_dir, workspace);
         cfg.sae_lib_dir = lib_dir.to_path_buf();
         let hwnd = create_library_window(cfg, UpdaterUiBridge::standalone(), "balanced", false, true)
             .ok_or_else(|| "create_library_window returned null".to_string())?;

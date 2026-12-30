@@ -303,9 +303,7 @@ fn solve_lu_and_verify(
     orig_b: &[f64],
 ) -> (Vec<f64>, f64, f64) {
     let mut x = vec![0.0_f64; n];
-    for i in 0..n {
-        x[i] = orig_b[i];
-    }
+    x[..n].copy_from_slice(&orig_b[..n]);
     for (k, &p) in piv.iter().enumerate() {
         if p != k {
             x.swap(k, p);

@@ -34,7 +34,9 @@ use stackc::engine_facade::ecstatica_models::{ModelKind, ModelSceneState};
 use stackc::engine_facade::hf_tspline_analytic::TSplineTileGrid;
 use stackc::engine_facade::hf_tspline_gpu::{audit_tspline_gpu_shaders, TSplineGpuPackedTextures};
 use stackc::engine_facade::hyperfocal::{hf_4d_glome_lift_f32, pn_pack_2to1, pn_unpack_2to1};
+use stackc::hyper_unreal_path::{solve_hyperpath_plan, HYPER_UNREAL_PATH_H, HYPER_UNREAL_PATH_USH};
 use stackc::hyperwin_math_compiler_opt::HostCpuIsaCaps;
+use stackc::rust_boost_core::{base_gc_flags_for_host, lld_flavor_for_host};
 use crate::msop_planner::{audit_html_file, extract_json_val_field};
 use stackc::sae;
 
@@ -508,6 +510,8 @@ fn scan_rust_file(workspace: &Path, abs_path: &Path) -> Vec<RawFinding> {
     let mut panic_hits_in_file = 0usize;
     let mut nan_hits_in_file = 0usize;
     let mut domain_hits_in_file = 0usize;
+    let mut first_loadlib_line: Option<(usize, String)> = None;
+    let mut has_dll_lifecycle = false;
 
     for (idx, raw_line) in lines.iter().enumerate() {
         let lineno = idx + 1;
@@ -564,6 +568,23 @@ fn scan_rust_file(workspace: &Path, abs_path: &Path) -> Vec<RawFinding> {
 
         if code.is_empty() {
             continue;
+        }
+
+        if first_loadlib_line.is_none()
+            && (code.contains("LoadLibraryA(") || code.contains("LoadLibraryW("))
+            && !code.contains("fn LoadLibrary")
+        {
+            first_loadlib_line = Some((lineno, trimmed.chars().take(64).collect()));
+        }
+        if !has_dll_lifecycle
+            && (code.contains("FreeLibrary")
+                || code.contains("OnceLock")
+                || code.contains("Once::")
+                || code.contains("AtomicUsize")
+                || code.contains("AtomicPtr")
+                || code.contains("static "))
+        {
+            has_dll_lifecycle = true;
         }
 
         if code.contains("partial_cmp(") && (code.contains(".unwrap()") || code.contains(".expect(")) {
@@ -729,6 +750,21 @@ fn scan_rust_file(workspace: &Path, abs_path: &Path) -> Vec<RawFinding> {
                 sig: trimmed.chars().take(64).collect(),
                 symptom: format!("Silent persistence error discarded: `{}`", trimmed),
                 fix_proposal: "Return Result or log persistence failure instead of `let _ = fs::write/rename(...)`".into(),
+                verify_oracle: "cargo test --release".into(),
+            });
+        }
+    }
+
+    if let Some((ll_line, ll_snip)) = first_loadlib_line {
+        if !has_dll_lifecycle {
+            out.push(RawFinding {
+                category: "win32_dll_leak".into(),
+                severity: "HIGH".into(),
+                file: rel.clone(),
+                line: ll_line,
+                sig: ll_snip.clone(),
+                symptom: format!("LoadLibrary call without FreeLibrary or OnceLock/static caching: `{}`", ll_snip),
+                fix_proposal: "Cache the HMODULE in a `OnceLock` or pair with `FreeLibrary` on all return paths".into(),
                 verify_oracle: "cargo test --release".into(),
             });
         }
@@ -1069,6 +1105,60 @@ fn run_runtime_invariant_probes(pool: &ParallelPool) -> Vec<RawFinding> {
             symptom: "is_blood_cpu_compatible misclassified x86-64-v3/v4 host safety".into(),
             fix_proposal: "Check AVX-512/AVX2 feature gating in is_blood_cpu_compatible".into(),
             verify_oracle: "cargo test -p stackc --lib blood_boost".into(),
+        });
+    }
+
+    // 8. HyperUnreal v4.0.0 HyperPath Pareto solver & SM6 shader/header invariants
+    let hp = solve_hyperpath_plan("balanced", Some(false));
+    let hp_ok = hp.pareto_score.is_finite()
+        && hp.pareto_score > 0.0
+        && (25..=100).contains(&hp.internal_scale_pct)
+        && hp.pyramid_levels >= 3
+        && HYPER_UNREAL_PATH_USH.contains("HuRayBoundingConeReject")
+        && HYPER_UNREAL_PATH_USH.contains("HuDisentangledReflFlowCS")
+        && HYPER_UNREAL_PATH_USH.contains("HuHyperTsr6ResolveCS")
+        && HYPER_UNREAL_PATH_USH.contains("HuReservoirGI")
+        && HYPER_UNREAL_PATH_USH.contains("HuKullaContyGgxMultiScatter")
+        && HYPER_UNREAL_PATH_H.contains("HyperPathBudgetGovernor");
+    if !hp_ok {
+        out.push(RawFinding {
+            category: "runtime_invariant".into(),
+            severity: "HIGH".into(),
+            file: "src/hyper_unreal_path.rs".into(),
+            line: 45,
+            sig: "hyper_path_invariants".into(),
+            symptom: format!(
+                "HyperPath invariant failure: pareto={:.3} scale={} pyramid={}",
+                hp.pareto_score, hp.internal_scale_pct, hp.pyramid_levels
+            ),
+            fix_proposal: "Verify solve_hyperpath_plan and HYPER_UNREAL_PATH_USH/_H required symbols".into(),
+            verify_oracle: "cargo test -p stackc --lib hyper_unreal_path".into(),
+        });
+    }
+
+    // 9. RustBoost cross-platform LLD flavor & linker GC flag invariants
+    let rb_ok = lld_flavor_for_host("x86_64-pc-windows-msvc") == "linker-flavor=lld-link"
+        && lld_flavor_for_host("aarch64-apple-darwin") == "linker-flavor=ld64.lld"
+        && lld_flavor_for_host("x86_64-unknown-linux-gnu") == "linker-flavor=gnu-lld"
+        && base_gc_flags_for_host("x86_64-pc-windows-msvc")
+            .iter()
+            .any(|f| f.contains("/OPT:REF"))
+        && base_gc_flags_for_host("x86_64-unknown-linux-gnu")
+            .iter()
+            .any(|f| f.contains("--gc-sections"))
+        && base_gc_flags_for_host("aarch64-apple-darwin")
+            .iter()
+            .any(|f| f.contains("-dead_strip"));
+    if !rb_ok {
+        out.push(RawFinding {
+            category: "runtime_invariant".into(),
+            severity: "HIGH".into(),
+            file: "src/rust_boost_core.rs".into(),
+            line: 1159,
+            sig: "rust_boost_host_invariants".into(),
+            symptom: "RustBoost LLD flavor or dead-code GC linker flags mismatched host triple".into(),
+            fix_proposal: "Check lld_flavor_for_host and base_gc_flags_for_host triple matching".into(),
+            verify_oracle: "cargo test -p stackc --lib rust_boost".into(),
         });
     }
 
@@ -1418,5 +1508,55 @@ pub fn bad_rename(a: &std::path::Path, b: &std::path::Path) {\n\
             .map(|f| f.line)
             .collect();
         assert_eq!(rename_lines, vec![17], "findings={:?}", findings);
+    }
+
+    #[test]
+    fn test_scan_rust_file_catches_uncached_loadlibrary_leak() {
+        let dir = std::env::temp_dir();
+        let bad = dir.join(format!("stackc_bug_hunt_dll_bad_{}.rs", std::process::id()));
+        let good_once = dir.join(format!("stackc_bug_hunt_dll_once_{}.rs", std::process::id()));
+        let good_free = dir.join(format!("stackc_bug_hunt_dll_free_{}.rs", std::process::id()));
+
+        let _ = fs::write(
+            &bad,
+            "extern \"system\" { fn LoadLibraryA(n: *const u8) -> isize; }\n\
+             pub unsafe fn leak() -> isize { LoadLibraryA(b\"foo.dll\\0\".as_ptr()) }\n",
+        );
+        let _ = fs::write(
+            &good_once,
+            "extern \"system\" { fn LoadLibraryA(n: *const u8) -> isize; }\n\
+             pub unsafe fn cached() -> isize {\n\
+                 static M: std::sync::OnceLock<isize> = std::sync::OnceLock::new();\n\
+                 *M.get_or_init(|| LoadLibraryA(b\"foo.dll\\0\".as_ptr()))\n\
+             }\n",
+        );
+        let _ = fs::write(
+            &good_free,
+            "extern \"system\" { fn LoadLibraryA(n: *const u8) -> isize; fn FreeLibrary(h: isize) -> i32; }\n\
+             pub unsafe fn paired() { let h = LoadLibraryA(b\"foo.dll\\0\".as_ptr()); let _ = FreeLibrary(h); }\n",
+        );
+
+        let f_bad = scan_rust_file(&dir, &bad);
+        let f_once = scan_rust_file(&dir, &good_once);
+        let f_free = scan_rust_file(&dir, &good_free);
+        let _ = fs::remove_file(&bad);
+        let _ = fs::remove_file(&good_once);
+        let _ = fs::remove_file(&good_free);
+
+        assert!(
+            f_bad.iter().any(|f| f.category == "win32_dll_leak" && f.line == 2),
+            "expected win32_dll_leak at line 2: {:?}",
+            f_bad
+        );
+        assert!(
+            !f_once.iter().any(|f| f.category == "win32_dll_leak"),
+            "OnceLock-cached LoadLibraryA should be clean: {:?}",
+            f_once
+        );
+        assert!(
+            !f_free.iter().any(|f| f.category == "win32_dll_leak"),
+            "FreeLibrary-paired LoadLibraryA should be clean: {:?}",
+            f_free
+        );
     }
 }

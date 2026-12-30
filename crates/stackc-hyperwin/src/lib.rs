@@ -64,6 +64,7 @@ pub mod hyperwin_nvapi_rt;
 pub mod hyperwin_nvenc_master;
 pub mod hyperwin_nvof_fg;
 pub mod hyperwin_nvof_fg_ptx;
+pub mod hyperwin_nvof_ref;
 pub mod hyperwin_portrait_fast;
 pub mod hyperwin_rec_60hz;
 pub mod hyperwin_rec_ptx;
