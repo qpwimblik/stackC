@@ -1833,7 +1833,7 @@ theorem prime_coprime_of_not_dvd {p a : Nat} (hp : IsPrimeNat p) (ha : a % p ≠
 def primeFieldCtxOfPrime {p : Nat} (hp : IsPrimeNat p) : PrimeFieldCtx p where
   hp := hp.1
   inv := modInv p
-  hinv := fun a ha => modInv_mul_eq_one hp.1 (prime_coprime_of_not_dvd hp ha)
+  hinv := fun _ ha => modInv_mul_eq_one hp.1 (prime_coprime_of_not_dvd hp ha)
 
 /-- Euclid's lemma for `IsPrimeNat` (pure `Init`, via Bezout coefficients). -/
 theorem prime_dvd_mul {q a b : Nat} (hq : IsPrimeNat q) (h : (a * b) % q = 0) :
@@ -2313,6 +2313,28 @@ theorem pnt_998244353_prime : IsPrimeNat 998244353 := by
 def pntPrimeCtx : PrimeFieldCtx 998244353 :=
   primeFieldCtxOfPrime pnt_998244353_prime
 
+/-- Extended-GCD modular inverse always returns a canonical representative strictly below `p`. -/
+theorem modInv_lt {p : Nat} (hp : 0 < p) (a : Nat) : modInv p a < p := by
+  have hp_pos : (0 : Int) < Int.ofNat p := Int.ofNat_lt.mpr hp
+  let r : Int := ((extGcdAux a p).1 % Int.ofNat p + Int.ofNat p) % Int.ofNat p
+  have hr_nonneg : 0 ≤ r := Int.emod_nonneg _ (Int.ne_of_gt hp_pos)
+  have hr_lt : r < Int.ofNat p := Int.emod_lt_of_pos _ hp_pos
+  have hcast : Int.ofNat (modInv p a) = r := by
+    unfold modInv
+    exact Int.toNat_of_nonneg hr_nonneg
+  exact Int.ofNat_lt.mp (show Int.ofNat (modInv p a) < Int.ofNat p by rw [hcast]; exact hr_lt)
+
+/-- Links `pntPrimeCtx` directly to the NTT primitive-root inverse `3⁻¹ ≡ 332,748,118 (mod 998,244,353)`. -/
+theorem pntPrimeCtx_inv_three : pntPrimeCtx.inv 3 = 332748118 := by
+  have h1 : fpMul 998244353 3 (pntPrimeCtx.inv 3) = 1 :=
+    pntPrimeCtx.hinv 3 (by decide)
+  have h3 : fpMul 998244353 3 (pntPrimeCtx.inv 3) = fpMul 998244353 3 332748118 := by
+    rw [h1]; decide
+  have hmod := fpMul_cancel_left pntPrimeCtx (by decide : 3 % 998244353 ≠ 0) h3
+  have hlt1 : pntPrimeCtx.inv 3 < 998244353 := modInv_lt (by decide) 3
+  have hlt2 : 332748118 < 998244353 := by decide
+  rwa [Nat.mod_eq_of_lt hlt1, Nat.mod_eq_of_lt hlt2] at hmod
+
 -- 9.2 Exact Involution / Bijection for Multi-Message Deg-`(L,1)` HSZI USS
 
 private theorem polyAddFp_assoc_same9 (p : Nat) : ∀ (n : Nat) (a b c : List Nat),
@@ -2428,6 +2450,77 @@ theorem shiftUssDegL_involution {p L : Nat} (hM : 0 < p) (hs : List Nat)
     rw [hpadB, polyAddFp_assoc_same9 p (L + 1) F.B _ _ hB hlen_p1B hlen_p2B,
         polyAddFp_scale_cancel9 p _ _ hneg_add_d (L + 1) v hv_le,
         ← hB, polyAddFp_rep_zero9]
+
+/-- Target-parameterized deg-`(L,1)` USS shift mapping any `F` so its Arbiter slice at `hStar`
+evaluates to `target mod p` while preserving all `t ≤ L` past signatures and `K_R`'s slice `v_R(x)`. -/
+def shiftUssTarget (p L : Nat) (ctx : PrimeFieldCtx p) (hs : List Nat)
+    (hStar yVR yVA target : Nat) (F : BivPolyDegL) : BivPolyDegL :=
+  let v0 := evalPolyFp p (vanishPolyFp p hs) hStar
+  let denom := fpMul p (fpSub p yVA yVR) v0
+  let delta := fpMul p (fpSub p target (evalPolyFp p (ussDegLVerifierPoly p F yVA) hStar)) (ctx.inv denom)
+  shiftUssDegL p L hs yVR delta F
+
+private theorem fpSub_eq_neg_fpSub_swap {p : Nat} (hM : 0 < p) (a b : Nat) :
+    fpSub p a b = fpNeg p (fpSub p b a) := by
+  have h1 : fpAdd p (fpSub p a b) (fpSub p b a) = 0 := by
+    rw [fpSub_eq_add_neg, fpSub_eq_add_neg, fpAdd_four_mid_swap,
+        fpAdd_assoc p a b, ← fpAdd_assoc p b (fpNeg p b),
+        fpAdd_neg_self hM, fpZero_add, fpAdd_mod_right, fpAdd_neg_self hM]
+  have h2 := congrArg (fun z => fpAdd p z (fpNeg p (fpSub p b a))) h1
+  rw [fpAdd_assoc, fpAdd_neg_self hM, fpAdd_zero, fpZero_add] at h2
+  have hlt1 : fpSub p a b < p := fpSub_lt hM a b
+  have hlt2 : fpNeg p (fpSub p b a) < p := by unfold fpNeg; exact Nat.mod_lt _ hM
+  rwa [Nat.mod_eq_of_lt hlt1, Nat.mod_eq_of_lt hlt2] at h2
+
+/-- Canonical target-to-target bijection for multi-message deg-`(L,1)` HSZI USS:
+`shiftUssTarget` preserves polynomial degree `L + 1`, preserves all `t ≤ L` past signatures and
+`K_R`'s entire slice `v_R(x)`, hits `t1 mod p` at the Arbiter point `hStar`, and shifting back to
+the original target `t0` recovers `(F.A, F.B)` literally when coefficients are canonical (`< p`). -/
+theorem ussDegL_fiber_bijection_canonical {p L : Nat} (ctx : PrimeFieldCtx p)
+    (hs : List Nat) (hStar yVR yVA t1 : Nat) (F : BivPolyDegL)
+    (hL : hs.length ≤ L) (hA : F.A.length = L + 1) (hB : F.B.length = L + 1)
+    (hfresh : ∀ h ∈ hs, h % p ≠ hStar % p) (hy : yVA % p ≠ yVR % p)
+    (hcanonA : ∀ c ∈ F.A, c < p) (hcanonB : ∀ c ∈ F.B, c < p) :
+    let t0 := evalPolyFp p (ussDegLVerifierPoly p F yVA) hStar
+    let F1 := shiftUssTarget p L ctx hs hStar yVR yVA t1 F
+    let F2 := shiftUssTarget p L ctx hs hStar yVR yVA t0 F1
+    F1.A.length = L + 1 ∧ F1.B.length = L + 1 ∧
+    (∀ h ∈ hs, ussDegLSign p F1 h = ((ussDegLSign p F h).1 % p, (ussDegLSign p F h).2 % p)) ∧
+    (∀ x : Nat, evalPolyFp p (ussDegLVerifierPoly p F1 yVR) x =
+                evalPolyFp p (ussDegLVerifierPoly p F yVR) x % p) ∧
+    evalPolyFp p (ussDegLVerifierPoly p F1 yVA) hStar = t1 % p ∧
+    F2.A = F.A ∧ F2.B = F.B := by
+  have hp_pos := fp_pos ctx
+  let t0 := evalPolyFp p (ussDegLVerifierPoly p F yVA) hStar
+  let v0 := evalPolyFp p (vanishPolyFp p hs) hStar
+  let denom := fpMul p (fpSub p yVA yVR) v0
+  let delta := fpMul p (fpSub p t1 t0) (ctx.inv denom)
+  let F1 := shiftUssTarget p L ctx hs hStar yVR yVA t1 F
+  have hbij := ussDegL_multi_msg_arbiter_bijection ctx hs hStar yVR yVA t1 F hL hA hB hfresh hy
+  have ht1_eq : evalPolyFp p (ussDegLVerifierPoly p F1 yVA) hStar = t1 % p := hbij.2.2.2.2
+  have hdelta2 :
+      fpMul p (fpSub p t0 (evalPolyFp p (ussDegLVerifierPoly p F1 yVA) hStar)) (ctx.inv denom) =
+      fpNeg p delta := by
+    rw [ht1_eq, fpSub_mod_right, fpSub_eq_neg_fpSub_swap hp_pos t0 t1, fpMul_neg_left hp_pos]
+  have hF2_eq :
+      shiftUssTarget p L ctx hs hStar yVR yVA t0 F1 =
+      shiftUssDegL p L hs yVR (fpNeg p delta) F1 := by
+    unfold shiftUssTarget
+    dsimp only
+    rw [hdelta2]
+  have hinv := shiftUssDegL_involution hp_pos hs yVR delta F hL hA hB
+  have hmap_id : ∀ (g : List Nat), (∀ c ∈ g, c < p) → g.map (· % p) = g := by
+    intro g hg
+    induction g with
+    | nil => rfl
+    | cons c cs ih =>
+      simp only [List.map_cons]
+      rw [Nat.mod_eq_of_lt (hg c (by simp)), ih (fun x hx => hg x (by simp [hx]))]
+  refine ⟨hbij.1, hbij.2.1, hbij.2.2.1, hbij.2.2.2.1, hbij.2.2.2.2, ?_, ?_⟩
+  · rw [hF2_eq]
+    simpa [F1, shiftUssTarget, hmap_id F.A hcanonA] using hinv.1
+  · rw [hF2_eq]
+    simpa [F1, shiftUssTarget, hmap_id F.B hcanonB] using hinv.2
 
 -- 9.3 Complete Forgery Bounds (Including Equal-Slope Case) & Exact `K_R` vs. Arbiter Characterization
 
@@ -2582,6 +2675,31 @@ theorem leftover_hash_lemma_exact (freqs : List Nat) (collExcess : Int)
   have hcs := company_key_alone_lhl_bound diffs (n * collExcess) hl2
   rwa [hlen, ← Int.mul_assoc] at hcs
 
+/-- End-to-End Leftover Hash Lemma from Min-Entropy + 2-Universality:
+Chains `collision_le_min_entropy` (`∑ w_x² ≤ w_max · ∑ w_x`) into `leftover_hash_lemma_exact`,
+turning the 2-universal collision inequality `n · ∑ f_i² ≤ T² + n · ∑ w_x²` directly into
+`(∑ |n f_i - T|)² ≤ n³ · w_max · ∑ w_x` (i.e., `Δ_TV ≤ ½ √(|Z| · 2^{-H_∞(X)})` when `T = ∑ w_x`). -/
+theorem lhl_from_min_entropy_and_2univ (wmax : Nat) (ws freqs : List Nat)
+    (hb : ∀ w ∈ ws, w ≤ wmax)
+    (h2univ : Int.ofNat freqs.length * Int.ofNat (sumSqNat freqs) ≤
+      Int.ofNat (sumNat freqs) * Int.ofNat (sumNat freqs) +
+      Int.ofNat freqs.length * Int.ofNat (sumSqNat ws)) :
+    let n : Int := Int.ofNat freqs.length
+    let T : Int := Int.ofNat (sumNat freqs)
+    let diffs := freqs.map (fun f => n * Int.ofNat f - T)
+    sumAbsInt diffs * sumAbsInt diffs ≤
+      n * n * (n * Int.ofNat (wmax * sumNat ws)) := by
+  have hme : Int.ofNat (sumSqNat ws) ≤ Int.ofNat (wmax * sumNat ws) :=
+    Int.ofNat_le.mpr (collision_le_min_entropy wmax ws hb)
+  have hmul : Int.ofNat freqs.length * Int.ofNat (sumSqNat ws) ≤
+      Int.ofNat freqs.length * Int.ofNat (wmax * sumNat ws) :=
+    Int.mul_le_mul_of_nonneg_left hme (Int.natCast_nonneg _)
+  have hcoll : Int.ofNat freqs.length * Int.ofNat (sumSqNat freqs) ≤
+      Int.ofNat (sumNat freqs) * Int.ofNat (sumNat freqs) +
+      Int.ofNat freqs.length * Int.ofNat (wmax * sumNat ws) :=
+    Int.le_trans h2univ (Int.add_le_add_left hmul _)
+  exact leftover_hash_lemma_exact freqs (Int.ofNat freqs.length * Int.ofNat (wmax * sumNat ws)) hcoll
+
 -- 9.5 Shared-Target & Range-Bounded Rank-Nullity Fiber Bijection
 
 def zip3Specs : List Nat → List Nat → List Nat → List (Nat × Nat × Nat)
@@ -2662,6 +2780,85 @@ theorem rank_nullity_fiber_shared_target {p : Nat} (hM : 0 < p)
     · exact hbound2 x h2
   · rw [hfib.2.1, hmap targets alphas free1 ha hf1]
   · rw [hfib.2.2, hmap targets alphas free2 ha hf2]
+
+/-- Extracts the coupled free-column value for each pivot row from an arbitrary-length free tail. -/
+def extractFreeVals (freeIdx freeTail : List Nat) : List Nat :=
+  freeIdx.map (fun i => freeTail.getD i 0)
+
+theorem extractFreeVals_length (freeIdx freeTail : List Nat) :
+    (extractFreeVals freeIdx freeTail).length = freeIdx.length := by
+  simp [extractFreeVals]
+
+/-- Arbitrary-Dimension Shared-Target Rank-Nullity Fiber:
+Works for ANY `freeDim` independent of `targets.length` (e.g., `M = 256, m_U = 32, freeDim = 192`).
+Every pair of distinct free tails `free1 ≠ free2` in `F_p^{freeDim}` yields two distinct canonical
+`K_C` vectors (every coordinate `< p`) matching the EXACT same projection vector `targets mod p`. -/
+theorem rank_nullity_fiber_arbitrary_dim {p freeDim : Nat} (hM : 0 < p)
+    (targets alphas freeIdx free1 free2 : List Nat)
+    (ha : targets.length = alphas.length) (hi : targets.length = freeIdx.length)
+    (hf1 : free1.length = freeDim) (hf2 : free2.length = freeDim)
+    (hne : free1 ≠ free2)
+    (hbound1 : ∀ x ∈ free1, x < p) (hbound2 : ∀ x ∈ free2, x < p) :
+    let fv1 := extractFreeVals freeIdx free1
+    let fv2 := extractFreeVals freeIdx free2
+    let s1 := zip3Specs targets alphas fv1
+    let s2 := zip3Specs targets alphas fv2
+    let kc1 := reconstructPivots p s1 ++ free1
+    let kc2 := reconstructPivots p s2 ++ free2
+    kc1.length = targets.length + freeDim ∧ kc2.length = targets.length + freeDim ∧
+    kc1 ≠ kc2 ∧
+    (∀ x ∈ kc1, x < p) ∧ (∀ x ∈ kc2, x < p) ∧
+    List.zipWith (fun piv s => evalCoupledRow p piv s.2.1 s.2.2) (reconstructPivots p s1) s1 =
+      targets.map (· % p) ∧
+    List.zipWith (fun piv s => evalCoupledRow p piv s.2.1 s.2.2) (reconstructPivots p s2) s2 =
+      targets.map (· % p) := by
+  let fv1 := extractFreeVals freeIdx free1
+  let fv2 := extractFreeVals freeIdx free2
+  let s1 := zip3Specs targets alphas fv1
+  let s2 := zip3Specs targets alphas fv2
+  have hfv1_len : targets.length = fv1.length := by rw [extractFreeVals_length]; exact hi
+  have hfv2_len : targets.length = fv2.length := by rw [extractFreeVals_length]; exact hi
+  have hs1_len : s1.length = targets.length := zip3Specs_length targets alphas fv1 ha hfv1_len
+  have hs2_len : s2.length = targets.length := zip3Specs_length targets alphas fv2 ha hfv2_len
+  have hp1_len : (reconstructPivots p s1).length = targets.length := by
+    rw [reconstructPivots_length, hs1_len]
+  have hp2_len : (reconstructPivots p s2).length = targets.length := by
+    rw [reconstructPivots_length, hs2_len]
+  have hmap : ∀ (ts as fs : List Nat), ts.length = as.length → ts.length = fs.length →
+      (zip3Specs ts as fs).map (fun s => s.1 % p) = ts.map (· % p) := by
+    intro ts
+    induction ts with
+    | nil => intro _ _ _ _; rfl
+    | cons t ts ih =>
+      intro as fs h1 h2
+      cases as with
+      | nil => simp at h1
+      | cons a as' =>
+        cases fs with
+        | nil => simp at h2
+        | cons f fs' =>
+          simp only [zip3Specs, List.map_cons]
+          congr 1
+          exact ih as' fs' (by simpa using h1) (by simpa using h2)
+  refine ⟨by rw [List.length_append, hp1_len, hf1],
+          by rw [List.length_append, hp2_len, hf2],
+          ?_, ?_, ?_, ?_, ?_⟩
+  · intro heq
+    have htail : free1 = free2 := by
+      have hdrop := congrArg (List.drop targets.length) heq
+      rw [← hp1_len, List.drop_left, hp1_len, ← hp2_len, List.drop_left] at hdrop
+      exact hdrop
+    exact hne htail
+  · intro x hx
+    rcases List.mem_append.mp hx with h1 | h2
+    · exact reconstructPivots_lt hM s1 x h1
+    · exact hbound1 x h2
+  · intro x hx
+    rcases List.mem_append.mp hx with h1 | h2
+    · exact reconstructPivots_lt hM s2 x h1
+    · exact hbound2 x h2
+  · rw [reconstructPivots_matches_projections hM s1, hmap targets alphas fv1 ha hfv1_len]
+  · rw [reconstructPivots_matches_projections hM s2, hmap targets alphas fv2 ha hfv2_len]
 
 -- 9.6 Verified Scalar `O(D^2)` Lagrange Evaluator & Canonical `q < D` Involution
 
@@ -2783,6 +2980,97 @@ theorem lagrangeDirectMuls_le_quadratic (pts : List (Nat × Nat)) :
   have : pts.length * (2 * pts.length) = 2 * pts.length * pts.length := by
     rw [← Nat.mul_assoc, Nat.mul_comm pts.length 2]
   omega
+
+/-- Multiplicativity of modular inverse in any `PrimeFieldCtx p`. -/
+theorem fpInv_mul {p : Nat} (ctx : PrimeFieldCtx p) {a b : Nat}
+    (ha : a % p ≠ 0) (hb : b % p ≠ 0) :
+    ctx.inv (fpMul p a b) % p = fpMul p (ctx.inv a) (ctx.inv b) := by
+  have hp_pos := fp_pos ctx
+  have hab_ne : fpMul p a b % p ≠ 0 := by
+    rw [fpMul_mod_self hp_pos]
+    intro hz
+    rcases (fpMul_eq_zero_iff ctx a b).mp hz with h1 | h2
+    · exact ha h1
+    · exact hb h2
+  have h1 : fpMul p (fpMul p a b) (ctx.inv (fpMul p a b)) = 1 := ctx.hinv _ hab_ne
+  have hb_inv : fpMul p b (ctx.inv b) = 1 := ctx.hinv b hb
+  have ha_inv : fpMul p a (ctx.inv a) = 1 := ctx.hinv a ha
+  have h2 : fpMul p (fpMul p a b) (fpMul p (ctx.inv a) (ctx.inv b)) = 1 := by
+    rw [fpMul_assoc, ← fpMul_assoc p b (ctx.inv a) (ctx.inv b),
+        fpMul_comm p b (ctx.inv a), fpMul_assoc p (ctx.inv a) b (ctx.inv b),
+        hb_inv, fpMul_one, fpMul_mod_right, ha_inv]
+  have hmod := fpMul_cancel_left ctx hab_ne (h1.trans h2.symm)
+  rwa [fpMul_mod_self hp_pos] at hmod
+
+/-- Verifies Section 7's `lagrangeWeightAtZero` helper identically against `lagrangeBasisPolyFp` at `x = 0`. -/
+theorem lagrangeWeightAtZero_eq_basis_zero {p : Nat} (ctx : PrimeFieldCtx p)
+    (xi : Nat) (others : List Nat) (hdist : ∀ x ∈ others, x % p ≠ xi % p) :
+    lagrangeWeightAtZero p ctx xi others =
+    evalPolyFp p (lagrangeBasisPolyFp p ctx xi others) 0 := by
+  have hp_pos := fp_pos ctx
+  have hp_gt : 1 < p := ctx.hp
+  induction others with
+  | nil =>
+    simp only [lagrangeWeightAtZero, List.foldl_nil, lagrangeBasisPolyFp, vanishPolyFp,
+      evalPolyFp_scale, evalPolyFp, fpMul_zero, fpAdd_zero]
+    have h1_inv : fpMul p (1 % p) (ctx.inv (1 % p)) = 1 :=
+      ctx.hinv (1 % p) (by rw [Nat.mod_mod, Nat.mod_eq_of_lt hp_gt]; decide)
+    rw [Nat.mod_mod, fpMul_comm, h1_inv]
+    exact Nat.mod_eq_of_lt hp_gt
+  | cons xj rs ih =>
+    have hxj_ne : xj % p ≠ xi % p := hdist xj (by simp)
+    have hrs_ne : ∀ x ∈ rs, x % p ≠ xi % p := fun x hx => hdist x (by simp [hx])
+    have hsub_ne : fpSub p xi xj % p ≠ 0 := by
+      rw [fpSub_mod_self hp_pos]
+      intro hz
+      exact hxj_ne ((fpSub_eq_zero_iff hp_pos).mp hz).symm
+    have hvan_ne : evalPolyFp p (vanishPolyFp p rs) xi % p ≠ 0 :=
+      vanishPolyFp_eval_ne ctx rs xi hrs_ne
+    have hlt_fold : ∀ (zs : List Nat) (b : Nat), b < p →
+        zs.foldl (fun acc x => fpMul p acc (fpMul p (fpNeg p x) (ctx.inv (fpSub p xi x)))) b < p := by
+      intro zs; induction zs with
+      | nil => intro b hb; exact hb
+      | cons z zs ihz => intro b _; exact ihz _ (fpMul_lt hp_pos _ _)
+    have hlhs : lagrangeWeightAtZero p ctx xi (xj :: rs) =
+        fpMul p (fpMul p (fpNeg p xj) (ctx.inv (fpSub p xi xj)))
+                (lagrangeWeightAtZero p ctx xi rs) := by
+      unfold lagrangeWeightAtZero
+      simp only [List.foldl_cons]
+      have hf := foldl_mul_acc hp_pos (fun x => fpMul p (fpNeg p x) (ctx.inv (fpSub p xi x))) rs
+        (fpMul p (1 % p) (fpMul p (fpNeg p xj) (ctx.inv (fpSub p xi xj))))
+      rw [Nat.mod_eq_of_lt (hlt_fold rs _ (fpMul_lt hp_pos _ _))] at hf
+      rw [hf, fpMul_mod_left p 1, fpOne_mul, fpMul_mod_left]
+    rw [hlhs, ih hrs_ne]
+    simp only [lagrangeBasisPolyFp, evalPolyFp_scale, vanishPolyFp_eval_zero_eq_prod hp_pos,
+      vanishPolyFp_eval_eq_prod hp_pos]
+    let numRs := rs.foldl (fun acc x => fpMul p acc (fpNeg p x)) (1 % p)
+    let denRs := rs.foldl (fun acc x => fpMul p acc (fpSub p xi x)) (1 % p)
+    have hnum : (xj :: rs).foldl (fun acc x => fpMul p acc (fpNeg p x)) (1 % p) =
+        fpMul p (fpNeg p xj) numRs := by
+      show (xj :: rs).foldl _ _ = fpMul p (fpNeg p xj) (rs.foldl _ _)
+      rw [← vanishPolyFp_eval_zero_eq_prod hp_pos, ← vanishPolyFp_eval_zero_eq_prod hp_pos]
+      change evalPolyFp p (polyMulLinearFp p xj (vanishPolyFp p rs)) 0 = _
+      rw [evalPolyFp_mul_linear hp_pos,
+          show fpSub p 0 xj = fpNeg p xj from by
+            rw [fpSub_eq_add_neg, fpZero_add]; unfold fpNeg; exact Nat.mod_mod _ _,
+          fpMul_comm]
+    have hden : (xj :: rs).foldl (fun acc x => fpMul p acc (fpSub p xi x)) (1 % p) =
+        fpMul p (fpSub p xi xj) denRs := by
+      show (xj :: rs).foldl _ _ = fpMul p (fpSub p xi xj) (rs.foldl _ _)
+      rw [← vanishPolyFp_eval_eq_prod hp_pos, ← vanishPolyFp_eval_eq_prod hp_pos]
+      change evalPolyFp p (polyMulLinearFp p xj (vanishPolyFp p rs)) xi = _
+      rw [evalPolyFp_mul_linear hp_pos, fpMul_comm]
+    have hdenRs_ne : denRs % p ≠ 0 := by
+      rwa [show denRs = evalPolyFp p (vanishPolyFp p rs) xi from
+        (vanishPolyFp_eval_eq_prod hp_pos rs xi).symm]
+    change fpMul p (fpMul p (fpNeg p xj) (ctx.inv (fpSub p xi xj)))
+             (fpMul p (ctx.inv denRs) numRs) =
+           fpMul p (ctx.inv ((xj :: rs).foldl (fun acc x => fpMul p acc (fpSub p xi x)) (1 % p)))
+                   ((xj :: rs).foldl (fun acc x => fpMul p acc (fpNeg p x)) (1 % p))
+    rw [hnum, hden, ← fpMul_mod_left p (ctx.inv (fpMul p (fpSub p xi xj) denRs)),
+        fpInv_mul ctx hsub_ne hdenRs_ne]
+    rw [fpMul_assoc, ← fpMul_assoc p (ctx.inv (fpSub p xi xj)) (ctx.inv denRs) numRs,
+        fpMul_comm p (fpNeg p xj), fpMul_assoc, fpMul_comm p numRs (fpNeg p xj)]
 
 /-- Canonical literal involution for `q < D` when coefficients are already reduced mod `p`. -/
 theorem quota_below_D_secret_bijection_canonical {p D : Nat} (ctx : PrimeFieldCtx p)

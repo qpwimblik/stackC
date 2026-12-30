@@ -5,7 +5,7 @@ Publication-grade A4 formal proof paper for PNT-3NK v2.0 (HARDENED):
   - Security Audit & v2.0 Hardening Matrix (all critical/high findings resolved)
   - 3 inline vector SVGs (XML-validated)
   - Theorems 1-8 mapped 1-to-1 to proofs/PNT_3NK_Asymmetric_Quota_Proof.lean
-  - Lean 4.37.1 #print axioms audit table (45 audited key theorems / 134 total, 0 sorry)
+  - Lean 4.37.1 #print axioms audit table (all 184 public theorems + pntPrimeCtx = 185/185 clean, 0 errors, 0 warnings, 0 sorry)
   - Empirical verification tables (10/10 Python exact verifier + 12/12 HTML5 browser audit)
 """
 
@@ -490,7 +490,7 @@ SVG_QUOTA_CURVE = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 21
   <text x="120" y="153" font-size="7.8" fill="#1e293b">Innocent User (disjoint P_inn &amp; P_W,inn: 0 bits)</text>
 </svg>"""
 
-# Exact #print axioms output verified against Lean 4.37.1 (45 audited key theorems / 134 total)
+# Exact #print axioms output verified against Lean 4.37.1 (185/185 audited: 184 public theorems + pntPrimeCtx; 70 key rows shown)
 AXIOM_ROWS = [
     ("1", "pnt_prime_root_inv", "Prime F_p", "none", "3 · 332,748,118 ≡ 1 (mod 998,244,353)"),
     ("1", "fpMul_eq_zero_iff", "Prime F_p", "propext", "Zero-divisor-free integral domain"),
@@ -555,6 +555,13 @@ AXIOM_ROWS = [
     ("9", "lagrangeDirectMuls_le_quadratic", "Sec 9 Aud", "std", "Actual recursive muls ≤ 2·D²"),
     ("9", "quota_below_D_secret_bijection_canonical", "Sec 9 Aud", "std", "Literal involution for reduced polys"),
     ("9", "poly_transitional_roundtrip_and_secrecy", "Sec 9 Aud", "std", "Combined lossless invert + secrecy"),
+    ("9", "modInv_lt", "Sec 9 P2", "propext", "Extended-GCD modInv strictly &lt; p"),
+    ("9", "pntPrimeCtx_inv_three", "Sec 9 P2", "std", "Links pntPrimeCtx.inv 3 = 332,748,118"),
+    ("9", "ussDegL_fiber_bijection_canonical", "Sec 9 P2", "std", "Target-to-target deg-(L,1) USS bijection"),
+    ("9", "lhl_from_min_entropy_and_2univ", "Sec 9 P2", "std", "Min-entropy + 2-univ → exact LHL bound"),
+    ("9", "rank_nullity_fiber_arbitrary_dim", "Sec 9 P2", "std", "Arbitrary freeDim shared-target K_C fiber"),
+    ("9", "fpInv_mul", "Sec 9 P2", "propext", "Multiplicativity of ctx.inv over F_p"),
+    ("9", "lagrangeWeightAtZero_eq_basis_zero", "Sec 9 P2", "std", "Verifies lagrangeWeightAtZero helper"),
 ]
 
 
@@ -615,14 +622,14 @@ def build_html() -> str:
   <p class="subtitle">Security Audit Remediation, Multi-Message 5-Fold Deg-(32,1) USS, Public-Seed Dual-Mode LHL, Zero-K<sub>C</sub> Writer &amp; Lean 4.37.1 Formalization</p>
   <p class="meta"><b>Author:</b> Quoss Pliagiaous Wimblik (<code>qpwimblik</code>) &nbsp;|&nbsp; <b>Field:</b> F<sub>p</sub>, p = 998,244,353 = 119 &middot; 2<sup>23</sup> + 1 (g = 3) &nbsp;|&nbsp; <b>Repository:</b> <code>stackC</code></p>
   <div class="badges">
-    <span class="pill em">Lean 4.37.1 &middot; 176 Total / 63 Audited Theorems &middot; 0 sorry &middot; 0 custom axioms</span>
+    <span class="pill em">Lean 4.37.1 &middot; 184 Theorems &middot; 185/185 Axiom-Audited &middot; 0 errors, 0 warnings, 0 sorry</span>
     <span class="pill cy">Python Exact Verifier: 10/10 PASS</span>
     <span class="pill in">HTML5 Browser Audit: 12/12 PASS</span>
   </div>
 </div>
 
 <div class="callout">
-  <b>Abstract (v2.0 Hardened &amp; Proof-Audited):</b> Following deep adversarial security and line-by-line formal-proof audits of PNT-3NK, this document specifies the hardened <b>PNT-3NK v2.0</b> construction and machine-verified Lean 4.37.1 proof over F<sub>p</sub> (p = 998,244,353, g = 3). Key upgrades: (1) <b>5-fold degree-(32,1) Hanaoka&ndash;Shikata&ndash;Zheng&ndash;Imai (HSZI) USS</b> evaluated against an independent Arbiter (<b>1/p<sup>5</sup> &lt; 2<sup>&minus;149</sup></b> unconditional IT auth, up to 32 msgs); (2) <b>Zero raw K<sub>C</sub> on Writer K<sub>W</sub></b> (escrow clues masked via P<sub>W</sub>K<sub>C</sub> only); (3) <b>256-bit CSPRNG nonces</b> and <b>public-seed dual-mode LHL</b> (<code>IT-CERTIFIED</code> / <code>HYBRID-256</code>) over a 128-limb noisy user pad source; (4) <b>full-transcript</b> 64-bit challenges and <b>256-bit KEYMAC</b>; and (5) <b>Section 9 Formal Accuracy Closures</b> instantiating <b><code>pntPrimeCtx : PrimeFieldCtx 998244353</code></b> via Fermat&rsquo;s Little Theorem + symbolic Proth&ndash;Pocklington primality + Extended GCD, exact involutions, end-to-end integer LHL, and verified scalar O(D<sup>2</sup>) Lagrange recovery across <b>176 public theorems (63 audited, 0 <code>sorry</code>, 0 custom axioms)</b>.
+  <b>Abstract (v2.0 Hardened &amp; 2-Pass Proof-Audited):</b> Following deep adversarial security and two-pass line-by-line formal-proof audits of PNT-3NK, this document specifies the hardened <b>PNT-3NK v2.0</b> construction and machine-verified Lean 4.37.1 proof over F<sub>p</sub> (p = 998,244,353, g = 3). Key upgrades: (1) <b>5-fold degree-(32,1) Hanaoka&ndash;Shikata&ndash;Zheng&ndash;Imai (HSZI) USS</b> evaluated against an independent Arbiter (<b>1/p<sup>5</sup> &lt; 2<sup>&minus;149</sup></b> unconditional IT auth, up to 32 msgs); (2) <b>Zero raw K<sub>C</sub> on Writer K<sub>W</sub></b> (escrow clues masked via P<sub>W</sub>K<sub>C</sub> only); (3) <b>256-bit CSPRNG nonces</b> and <b>public-seed dual-mode LHL</b> (<code>IT-CERTIFIED</code> / <code>HYBRID-256</code>) over a 128-limb noisy user pad source; (4) <b>full-transcript</b> 64-bit challenges and <b>256-bit KEYMAC</b>; and (5) <b>Section 9 Two-Pass Formal Accuracy Closures</b> instantiating <b><code>pntPrimeCtx : PrimeFieldCtx 998244353</code></b> via Fermat&rsquo;s Little Theorem + symbolic Proth&ndash;Pocklington primality + Extended GCD (linked to <code>3<sup>&minus;1</sup> = 332,748,118</code>), arbitrary-dimension shared-target fibers, target-to-target USS bijection, end-to-end min-entropy+2-univ LHL, and verified scalar O(D<sup>2</sup>) Lagrange helpers across <b>184 public theorems (185/185 axiom-audited, 0 errors, 0 warnings, 0 <code>sorry</code>, 0 custom axioms)</b>.
 </div>
 
 <h2>Security Audit &amp; v2.0 Hardening Matrix</h2>
@@ -669,8 +676,8 @@ def build_html() -> str:
       <td><b>Lean Proof Gaps (6 + 7)</b></td>
       <td><span class="tag-high">HIGH</span></td>
       <td>Missing non-vacuity ctx, primality, global <code>polyEnc</code> injectivity, USS involution, all-slope bound, end-to-end LHL, &amp; direct scalar O(D<sup>2</sup>).</td>
-      <td>All closed constructively in pure Lean 4.37.1 <code>Init</code> (<b>176 total, 63 audited</b>, 0 <code>sorry</code>, <code>pntPrimeCtx</code> via Pocklington).</td>
-      <td><code>lean.exe</code> exit 0 (5.05 s), 63/63 axioms clean</td>
+      <td>All closed constructively in pure Lean 4.37.1 <code>Init</code> (<b>184 public theorems, 185/185 audited</b>, 0 warnings, 0 <code>sorry</code>, <code>pntPrimeCtx</code> via Pocklington).</td>
+      <td><code>lean.exe</code> exit 0 (4.87 s), 0 warnings, 185/185 axioms clean</td>
     </tr>
   </tbody>
 </table>
@@ -869,15 +876,15 @@ def build_html() -> str:
 
 <div class="page5-compact">
 <h2>5. Machine-Verified Lean 4.37.1 Axiom Audit (<code>proofs/PNT_3NK_Asymmetric_Quota_Proof.lean</code>)</h2>
-<p>Compiled under <b>Lean 4.37.1</b> (<code>x86_64-w64-windows-gnu</code>), <b>pure <code>Init</code></b> (zero Mathlib, exit <code>0</code> in 5.05 s, 0 errors, 0 <code>sorry</code>, 0 custom axioms). Total: <b>176 public theorems</b>; exact <code>#print axioms</code> output for all <b>63 audited key theorems/defs</b> below (<code>std</code> = <code>[propext, Classical.choice, Quot.sound]</code>).</p>
+<p>Compiled under <b>Lean 4.37.1</b> (<code>x86_64-w64-windows-gnu</code>), <b>pure <code>Init</code></b> (zero Mathlib, exit <code>0</code> in 4.87 s, <b>0 errors, 0 warnings</b>, 0 <code>sorry</code>, 0 custom axioms). Total: <b>184 public theorems</b> (+ <code>pntPrimeCtx</code> = <b>185/185 axiom-audited</b>: 17 zero-axiom, 45 <code>propext</code>-only, 123 standard 3). Below are the 70 key headline theorems/defs (<code>std</code> = <code>[propext, Classical.choice, Quot.sound]</code>).</p>
 
-<table class="compact" style="font-size:6.55px">
+<table class="compact" style="font-size:6.15px">
   <thead>
     <tr>
-      <th style="width:18px">Sec</th>
+      <th style="width:16px">Sec</th>
       <th style="width:206px">Verified Theorem / Def (<code>PNT_3NK.*</code>)</th>
-      <th style="width:58px">Group</th>
-      <th style="width:162px"><code>#print axioms</code> Output</th>
+      <th style="width:52px">Group</th>
+      <th style="width:160px"><code>#print axioms</code> Output</th>
       <th>Formal Claim</th>
     </tr>
   </thead>
@@ -888,11 +895,11 @@ def build_html() -> str:
 
 <div class="page-break"></div>
 
-<h2>6. Section 9 Formal Accuracy Closures &amp; Empirical Verification Summary</h2>
-<p>Line-by-line formal-verification audit of the Lean proof identified and closed <b>7 precision gaps</b> inside <b>Section 9</b> without altering any prior theorem signature:</p>
-<table class="compact" style="font-size:7.6px;margin-bottom:6px">
+<h2>6. Section 9 Two-Pass Formal Accuracy Closures &amp; Empirical Verification Summary</h2>
+<p>Two-pass line-by-line formal-verification audit of the Lean proof closed <b>7 first-pass</b> + <b>5 second-pass</b> precision gaps inside <b>Section 9</b> (plus the single unused-variable warning on line 1836) without altering any prior theorem signature:</p>
+<table class="compact" style="font-size:7.2px;margin-bottom:5px">
   <thead>
-    <tr><th style="width:20%">Audit Closure</th><th style="width:32%">Lean 4.37.1 Constructive Witness</th><th>Accuracy Upgrade</th></tr>
+    <tr><th style="width:20%">Audit Closure</th><th style="width:33%">Lean 4.37.1 Constructive Witness</th><th>Accuracy Upgrade</th></tr>
   </thead>
   <tbody>
     <tr><td><b>1. Non-Vacuity</b></td><td><code>pnt_998244353_prime</code>, <code>pntPrimeCtx</code></td><td>Proves <code>998,244,353</code> prime via pure-<code>Init</code> Fermat&rsquo;s Little Theorem + symbolic Proth&ndash;Pocklington + Extended-GCD inverse (no <code>sorry</code>, no axiom).</td></tr>
@@ -902,6 +909,11 @@ def build_html() -> str:
     <tr><td><b>5. Shared-Target Fiber</b></td><td><code>rank_nullity_fiber_shared_target</code></td><td>Constructs two distinct bona fide F<sub>p</sub> vectors (all coords &lt; p) mapping to the exact same target projection vector.</td></tr>
     <tr><td><b>6. Scalar O(D<sup>2</sup>) Alg</b></td><td><code>lagrangeEvalZeroDirect_recovers_secret</code>, <code>lagrangeDirectMuls_le_quadratic</code></td><td>Verifies the exact fast scalar Lagrange evaluator against polynomial interpolation and proves its recursive mult count &le; 2D<sup>2</sup>.</td></tr>
     <tr><td><b>7. Round-Trip + Secrecy</b></td><td><code>poly_transitional_roundtrip_and_secrecy</code></td><td>Bundles exact lossless invertibility + Shannon secrecy; tightens <code>write_cannot_read_without_kr</code> docstring to state post-erasure idealization.</td></tr>
+    <tr><td><b>8. Pass-2 NTT Link</b></td><td><code>modInv_lt</code>, <code>pntPrimeCtx_inv_three</code></td><td>Proves canonical <code>modInv p a &lt; p</code> and links <code>pntPrimeCtx.inv 3 = 332,748,118</code> directly to the NTT root inverse.</td></tr>
+    <tr><td><b>9. Pass-2 Arbiter Bij.</b></td><td><code>ussDegL_fiber_bijection_canonical</code></td><td>Target-to-target deg-(L,1) USS bijection preserving past sigs &amp; v<sub>R</sub>(x), hitting t<sub>1</sub> mod p, and reverting literally to (F.A, F.B).</td></tr>
+    <tr><td><b>10. Pass-2 LHL Bridge</b></td><td><code>lhl_from_min_entropy_and_2univ</code></td><td>Chains <code>collision_le_min_entropy</code> directly into <code>leftover_hash_lemma_exact</code> from 2-universality.</td></tr>
+    <tr><td><b>11. Pass-2 Any freeDim</b></td><td><code>rank_nullity_fiber_arbitrary_dim</code></td><td>Generalizes shared-target canonical K<sub>C</sub> fiber to ANY <code>freeDim</code> independent of <code>targets.length</code> (e.g., M=256, freeDim=192).</td></tr>
+    <tr><td><b>12. Pass-2 Helper Ver.</b></td><td><code>fpInv_mul</code>, <code>lagrangeWeightAtZero_eq_basis_zero</code></td><td>Verifies Section 7&rsquo;s <code>lagrangeWeightAtZero</code> helper identically against <code>lagrangeBasisPolyFp</code> at x = 0 (0 unverified helpers).</td></tr>
   </tbody>
 </table>
 
@@ -919,14 +931,14 @@ def build_html() -> str:
     <tr>
       <td><b>Lean 4.37.1 Typechecker</b></td>
       <td><code>lean.exe proofs\\PNT_3NK_Asymmetric_Quota_Proof.lean</code></td>
-      <td><span class="tag-pass">EXIT 0 (5.05s)</span></td>
-      <td>0 errors, <b>176 public theorems</b>, pure <code>Init</code> (0 Mathlib), incl. Pocklington primality of <code>998,244,353</code></td>
+      <td><span class="tag-pass">EXIT 0 (4.87s)</span></td>
+      <td><b>0 errors, 0 warnings</b>, <b>184 public theorems</b> (3,104 lines), pure <code>Init</code> (0 Mathlib), incl. Pocklington primality of <code>998,244,353</code></td>
     </tr>
     <tr>
       <td><b>Lean 4.37.1 Axiom Audit</b></td>
-      <td><code>#print axioms</code> over 63 key theorems/defs</td>
-      <td><span class="tag-pass">63/63 CLEAN</span></td>
-      <td>0 <code>sorryAx</code>, 0 custom axioms (4 zero-axiom, 5 <code>propext</code>, 54 standard)</td>
+      <td><code>#print axioms</code> over all 184 public thms + <code>pntPrimeCtx</code></td>
+      <td><span class="tag-pass">185/185 CLEAN</span></td>
+      <td>0 <code>sorryAx</code>, 0 custom axioms (17 zero-axiom, 45 <code>propext</code>-only, 123 standard 3)</td>
     </tr>
     <tr>
       <td><b>Python Exact F<sub>p</sub> Verifier</b></td>
@@ -947,7 +959,7 @@ def build_html() -> str:
 <div class="two-col" style="margin:3px 0">
   <div>
     <div class="formula" style="font-size:8px;padding:5px 8px;margin:0">
-      # 1. Machine-check Lean 4.37.1 proof (176 thms, ~5s)<br/>
+      # 1. Machine-check Lean 4.37.1 proof (184 thms, 0 warn, ~5s)<br/>
       lean.exe proofs\\PNT_3NK_Asymmetric_Quota_Proof.lean<br/>
       # 2. Exact Python stdlib verifier (10/10 PASS)<br/>
       python verify_pnt_3nk_proof.py<br/>
@@ -958,7 +970,7 @@ def build_html() -> str:
   <div>
     <ul style="font-size:8px;margin:0 0 0 14px;line-height:1.38">
       <li><code>PNT_3NK_Asymmetric_Quota_Demo.html</code> &mdash; Offline 5-tab v2.0 workbench (12/12 audit)</li>
-      <li><code>proofs/PNT_3NK_Asymmetric_Quota_Proof.lean</code> &mdash; Pure Lean 4.37.1 (176 thms, 63 audited, 0 <code>sorry</code>)</li>
+      <li><code>proofs/PNT_3NK_Asymmetric_Quota_Proof.lean</code> &mdash; Pure Lean 4.37.1 (184 thms, 185/185 audited, 0 warn, 0 <code>sorry</code>)</li>
       <li><code>verify_pnt_3nk_proof.py</code> &mdash; Exact-integer Python verifier (10/10 PASS)</li>
       <li><code>build_pnt_3nk_proof.py</code> &mdash; Self-contained HTML/SVG/PDF paper builder</li>
       <li><code>PNT_3NK_Asymmetric_Quota_Proof.pdf</code> &mdash; This 5-page A4 proof paper</li>
