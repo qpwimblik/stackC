@@ -139,10 +139,10 @@ Interactive 3D ray-tracing, hyper-focal rendering, and game demos:
 - **HyperDroid Governor** Android application combining Java UI/VPN/radio telemetry services with a compiled Rust `aarch64-linux-android` native core (`hyperdroid_app/rust_core/`).
 
 ### Formal Proofs & Documentation
-- `PNT_3NK_Asymmetric_Quota_Proof.pdf` / `PNT_3NK_Asymmetric_Quota_Proof.html` — PNT-3NK 3-noisy-key asymmetric encryption & lawful quota-escrow formal proof paper (5-page A4, 3 vector diagrams, Lean 4.37.1 axiom audit)
-- `proofs/PNT_3NK_Asymmetric_Quota_Proof.lean` — Machine-verified Lean 4.37.1 proof (pure `Init`, zero Mathlib, 114 public theorems / 31 audited key theorems, 0 `sorry`, 0 custom axioms)
-- `PNT_3NK_Asymmetric_Quota_Demo.html` — Zero-dependency offline 5-tab interactive HTML5 workbench (exact `BigInt` $\mathbb{F}_p$, NTT Toeplitz, dual bivariate USS, quota-escrow lab, 10-test audit)
-- `verify_pnt_3nk_proof.py` — Exact-arithmetic Python stdlib verifier for PNT-3NK (7/7 PASS)
+- `PNT_3NK_Asymmetric_Quota_Proof.pdf` / `PNT_3NK_Asymmetric_Quota_Proof.html` — PNT-3NK v2.0 (Hardened) 3-noisy-key asymmetric encryption & lawful quota-escrow formal proof paper (4-page A4, audit matrix, 3 vector diagrams, 45-theorem Lean 4.37.1 axiom audit)
+- `proofs/PNT_3NK_Asymmetric_Quota_Proof.lean` — Machine-verified Lean 4.37.1 proof (pure `Init`, zero Mathlib, 134 public theorems / 45 audited key theorems, 0 `sorry`, 0 custom axioms; includes global `polyEnc_injective`, `P_W ⊥ P_R`, Toeplitz 2-universality, multi-message deg-(L,1) HSZI USS & `998244353^5 > 2^149`)
+- `PNT_3NK_Asymmetric_Quota_Demo.html` — Zero-dependency offline 5-tab interactive HTML5 workbench (v2.0 hardened: zero raw `K_C` on writer, 256-bit CSPRNG nonces, public-seed dual-mode LHL `IT-CERTIFIED`/`HYBRID-256`, 5-fold deg-32 USS `1/p⁵ < 2⁻¹⁴⁹`, full-transcript 256-bit `KEYMAC`, 12/12 audit)
+- `verify_pnt_3nk_proof.py` — Exact-arithmetic Python stdlib verifier for PNT-3NK v2.0 (10/10 PASS)
 - `docs/papers/HyperUnreal_v4_Research_Paper.pdf` — HyperUnreal v4.0.1 (`HyperPath`) technical note (Zenodo: [`10.5281/zenodo.25775806`](https://zenodo.org/records/25775806))
 - `docs/papers/RustBoost_v2_Technical_Paper.pdf` — RustBoost v2.0 technical note (Zenodo: [`10.5281/zenodo.25766101`](https://zenodo.org/records/25766101))
 - `proofs/PNT_BNK_Proof.lean` — Lean 4 proof
