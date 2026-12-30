@@ -139,6 +139,10 @@ Interactive 3D ray-tracing, hyper-focal rendering, and game demos:
 - **HyperDroid Governor** Android application combining Java UI/VPN/radio telemetry services with a compiled Rust `aarch64-linux-android` native core (`hyperdroid_app/rust_core/`).
 
 ### Formal Proofs & Documentation
+- `PNT_3NK_Asymmetric_Quota_Proof.pdf` / `PNT_3NK_Asymmetric_Quota_Proof.html` — PNT-3NK 3-noisy-key asymmetric encryption & lawful quota-escrow formal proof paper (5-page A4, 3 vector diagrams, Lean 4.37.1 axiom audit)
+- `proofs/PNT_3NK_Asymmetric_Quota_Proof.lean` — Machine-verified Lean 4.37.1 proof (pure `Init`, zero Mathlib, 114 public theorems / 31 audited key theorems, 0 `sorry`, 0 custom axioms)
+- `PNT_3NK_Asymmetric_Quota_Demo.html` — Zero-dependency offline 5-tab interactive HTML5 workbench (exact `BigInt` $\mathbb{F}_p$, NTT Toeplitz, dual bivariate USS, quota-escrow lab, 10-test audit)
+- `verify_pnt_3nk_proof.py` — Exact-arithmetic Python stdlib verifier for PNT-3NK (7/7 PASS)
 - `docs/papers/HyperUnreal_v4_Research_Paper.pdf` — HyperUnreal v4.0.1 (`HyperPath`) technical note (Zenodo: [`10.5281/zenodo.25775806`](https://zenodo.org/records/25775806))
 - `docs/papers/RustBoost_v2_Technical_Paper.pdf` — RustBoost v2.0 technical note (Zenodo: [`10.5281/zenodo.25766101`](https://zenodo.org/records/25766101))
 - `proofs/PNT_BNK_Proof.lean` — Lean 4 proof
