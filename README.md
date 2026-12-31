@@ -13,6 +13,7 @@
   <a href="proofs/PNT_3NK_Asymmetric_Quota_Proof.lean"><img src="https://img.shields.io/badge/Lean_4.37.1-184_Theorems_%C2%B7_0_sorry-0ea5e9?style=flat-square" alt="Lean 4.37.1 184 Theorems 0 sorry" /></a>
   <a href="https://github.com/qpwimblik/stackC/releases/latest"><img src="https://img.shields.io/github/v/release/qpwimblik/stackC?style=flat-square" alt="Latest Release" /></a>
   <a href="https://github.com/qpwimblik/stackC/discussions"><img src="https://img.shields.io/badge/Community-Discussions-238636?style=flat-square" alt="GitHub Discussions" /></a>
+  <a href="https://doi.org/10.5281/zenodo.25817050"><img src="https://zenodo.org/badge/DOI/10.5281/zenodo.25817050.svg" alt="PNT-3NK v2.0 Zenodo DOI" /></a>
   <a href="https://doi.org/10.5281/zenodo.25775806"><img src="https://zenodo.org/badge/DOI/10.5281/zenodo.25775806.svg" alt="HyperUnreal v4.0.1 Zenodo DOI" /></a>
   <a href="https://doi.org/10.5281/zenodo.25766101"><img src="https://zenodo.org/badge/DOI/10.5281/zenodo.25766101.svg" alt="RustBoost v2.0 Zenodo DOI" /></a>
 </p>
@@ -35,7 +36,8 @@
 
 - **Live 5-Tab HTML5 Workbench:** [Open on GitHub Pages](https://qpwimblik.github.io/stackC/PNT_3NK_Asymmetric_Quota_Demo.html) · [Local file (`PNT_3NK_Asymmetric_Quota_Demo.html`)](PNT_3NK_Asymmetric_Quota_Demo.html)
 - **Machine-Verified Lean 4.37.1 Proof:** [`proofs/PNT_3NK_Asymmetric_Quota_Proof.lean`](proofs/PNT_3NK_Asymmetric_Quota_Proof.lean) (184 public theorems + `pntPrimeCtx` = 185/185 audited: 17 zero-axiom, 45 `propext`-only, 123 standard 3)
-- **5-Page Formal Proof Paper:** [Read HTML on GitHub Pages](https://qpwimblik.github.io/stackC/PNT_3NK_Asymmetric_Quota_Proof.html) · [Download PDF (`PNT_3NK_Asymmetric_Quota_Proof.pdf`)](PNT_3NK_Asymmetric_Quota_Proof.pdf)
+- **5-Page Formal Proof Paper:** [Read HTML on GitHub Pages](https://qpwimblik.github.io/stackC/PNT_3NK_Asymmetric_Quota_Proof.html) · [Download PDF (`PNT_3NK_Asymmetric_Quota_Proof.pdf`)](PNT_3NK_Asymmetric_Quota_Proof.pdf) · [IACR Preprint PDF (`PNT_3NK_IACR_ePrint.pdf`)](PNT_3NK_IACR_ePrint.pdf)
+- **Zenodo Preprint / DOI:** [`10.5281/zenodo.25817050`](https://doi.org/10.5281/zenodo.25817050) ([Zenodo record](https://zenodo.org/records/25817050))
 - **Exact-Arithmetic Python Verifier:** [`verify_pnt_3nk_proof.py`](verify_pnt_3nk_proof.py) (**10/10 PASS**)
 
 | Core Security Claim | Verified Lean 4.37.1 Witness (`PNT_3NK.*`) |
@@ -84,6 +86,7 @@ Measured on **NVIDIA RTX 4050 Laptop (6 GB VRAM) · Intel Core i5-12450H (4P+4E)
 
 | Paper | Scope | Zenodo DOI | Repository Files |
 | --- | --- | --- | --- |
+| **PNT-3NK v2.0** | Three-noisy-key asymmetric encryption & lawful quota-escrow over `F_p` (`p = 998,244,353`), 5-fold deg-`(32,1)` HSZI USS (`1/p⁵ < 2⁻¹⁴⁹`), Toeplitz LHL, `q < D` zero-leak bijection, and pure-`Init` Lean 4.37.1 proof (184 public theorems, 0 errors, 0 warnings, 0 `sorry`) | [10.5281/zenodo.25817050](https://zenodo.org/records/25817050) | [Proof PDF](PNT_3NK_Asymmetric_Quota_Proof.pdf) · [IACR PDF](PNT_3NK_IACR_ePrint.pdf) · [Lean 4](proofs/PNT_3NK_Asymmetric_Quota_Proof.lean) · [HTML5 Demo](https://qpwimblik.github.io/stackC/PNT_3NK_Asymmetric_Quota_Demo.html) |
 | **HyperUnreal v4.0.1 (`HyperPath`)** | Analytic-first Software Lumen (`HyperLumen 2.0`), 3-level cross-vendor `HyperOptiFlow 2.0` + disentangled reflection flow, `HuReservoirGI`, demodulated `HyperTSR 6.0`, 22-file UE 5.0–5.7+ RDG/SM6 plugin, and UBT/Zen DDC/IoStore toolchain | [10.5281/zenodo.25775806](https://zenodo.org/records/25775806) | [PDF](docs/papers/HyperUnreal_v4_Research_Paper.pdf) · [MD](docs/papers/hyper_unreal_paper.md) · [HTML](docs/papers/hyper_unreal_paper.html) |
 | **RustBoost v2.0** | Zero-dependency Rust toolchain accelerator, certified E-Graph superoptimizer (`opt-rs`), `FastModU32`, and runtime-dispatched AVX2+FMA / IT-security library (`rust_boost_rt`) | [10.5281/zenodo.25766101](https://zenodo.org/records/25766101) | [PDF](docs/papers/RustBoost_v2_Technical_Paper.pdf) · [MD](docs/papers/rust_boost_paper.md) · [HTML](docs/papers/rust_boost_paper.html) |
 
