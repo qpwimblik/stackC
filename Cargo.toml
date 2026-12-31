@@ -76,6 +76,18 @@ path = "src/bin/hyper_unreal.rs"
 name = "wukong_boost"
 path = "src/bin/wukong_boost.rs"
 
+[[bin]]
+name = "stock_boost"
+path = "src/bin/stock_boost.rs"
+
+[[bin]]
+name = "market_boost"
+path = "src/bin/market_boost.rs"
+
+[[bin]]
+name = "fraud_boost"
+path = "src/bin/fraud_boost.rs"
+
 [dependencies]
 
 [profile.dev]

@@ -1,0 +1,37 @@
+txn_id,timestamp_min,account_id,customer_name,merchant_or_payee,channel,amount_usd,customer_avg_usd,customer_std_usd,device_id,ip_subnet,payout_dest,geo_x,geo_y,prev_geo_x,prev_geo_y,minutes_since_prev,txn_count_1h,new_device,vip_customer,card_present_chip,sanctioned_corridor,description,label
+TXN-1001,10,ACCT-T1,Elena Rostova,Luxury Electronics Direct,CNP_CARD,3480.00,210.00,95.00,DEV-X99,185.220.101,DEST-LUX1,82,44,12,18,18.0,6,true,false,false,false,Online high value laptop order overnight,FRAUD
+TXN-1002,14,ACCT-T2,Marcus Vance,Global Crypto ATM Exchange,WIRE,6200.00,480.00,180.00,DEV-X88,194.165.16,DEST-CRY1,95,70,15,16,22.0,5,true,false,false,true,Cross-border instant crypto wire transfer,FRAUD
+TXN-1003,19,ACCT-T3,Priya Nair,EuroDuty Free Jewelry,CNP_CARD,2890.00,175.00,60.00,DEV-X77,91.214.124,DEST-JEW1,75,22,18,25,16.0,4,true,false,false,false,Foreign jewelry express pickup checkout,FRAUD
+TXN-2001,31,ACCT-M1,Shell Holder One,FastCash Remit,P2P,4150.00,260.00,80.00,DEV-MULE-A,10.99.4,IBAN-RING-99,40,40,40,40,12.0,7,true,false,false,false,Mule payout burst hub transfer,FRAUD
+TXN-2002,33,ACCT-M2,Shell Holder Two,FastCash Remit,P2P,3980.00,240.00,75.00,DEV-MULE-A,10.99.8,IBAN-RING-99,40,40,40,40,9.0,8,true,false,false,false,Mule payout burst hub transfer,FRAUD
+TXN-2003,35,ACCT-M3,Shell Holder Three,QuickWire Hub,P2P,4420.00,220.00,70.00,DEV-MULE-B,10.99.4,IBAN-RING-99,40,40,40,40,8.0,9,true,false,false,false,Layered mule consolidation transfer,FRAUD
+TXN-2004,37,ACCT-M4,Shell Holder Four,QuickWire Hub,P2P,4610.00,250.00,85.00,DEV-MULE-B,10.99.8,IBAN-RING-99,40,40,40,40,7.0,10,true,false,false,false,Layered mule consolidation transfer,FRAUD
+TXN-3001,42,ACCT-P1,Devon Brooks,StreamTrial Verify,CNP_CARD,1.00,95.00,40.00,DEV-BOT1,45.142.212,DEST-STR1,28,30,28,30,2.0,14,true,false,false,false,Card test micro auth verification,FRAUD
+TXN-3002,43,ACCT-P1,Devon Brooks,CharityPing One,CNP_CARD,1.50,95.00,40.00,DEV-BOT1,45.142.212,DEST-CHR1,28,30,28,30,1.0,15,true,false,false,false,Rapid card test micro donation,FRAUD
+TXN-3003,44,ACCT-P2,Hannah Kim,CloudTrial Ping,CNP_CARD,2.00,140.00,55.00,DEV-BOT2,45.142.213,DEST-CLD1,30,32,30,32,1.5,13,true,false,false,false,Automated BIN probe auth check,FRAUD
+TXN-3004,46,ACCT-P2,Hannah Kim,Prepaid Gift Vault,CNP_CARD,4950.00,140.00,55.00,DEV-BOT2,45.142.213,DEST-GFT1,30,32,30,32,2.0,16,true,false,false,false,Bulk digital gift card liquidation,FRAUD
+TXN-4001,55,ACCT-V1,AP Clearing Desk,Apex Global Supply,INVOICE,12800.00,4200.00,1500.00,DEV-AP1,172.16.10,IBAN-APX1,20,20,20,20,480.0,1,false,false,false,false,Industrial Parts Machinery Invoice Maintenance,FRAUD
+TXN-4002,59,ACCT-V2,AP Clearing Desk,Global Apex Supply,INVOICE,12800.00,4200.00,1500.00,DEV-AP2,172.16.11,IBAN-APX2,20,20,20,20,240.0,2,true,false,false,false,Maintenance Invoice Machinery Industrial Parts,UNKNOWN
+TXN-4003,64,ACCT-V3,Vendor Ops Team,Northstar Cloud Logistics,INVOICE,9400.00,3100.00,900.00,DEV-AP3,172.16.12,IBAN-NST1,22,18,22,18,360.0,1,false,false,false,false,Quarterly Consulting Retainer Freight Optimization,FRAUD
+TXN-4004,68,ACCT-V4,Vendor Ops Team,Cloud Northstar Logistics,INVOICE,9400.00,3100.00,900.00,DEV-AP4,172.16.13,IBAN-NST2,22,18,22,18,180.0,2,true,false,false,false,Optimization Freight Retainer Consulting Quarterly,UNKNOWN
+TXN-5001,80,ACCT-Z1,Sterling Holdings,Offshore Bridge Capital,WIRE,48500.00,6200.00,2100.00,DEV-UNK1,193.32.126,DEST-OFF1,88,65,14,22,35.0,3,true,true,false,true,Emergency offshore bridge settlement,UNKNOWN
+TXN-5002,85,ACCT-Z2,Liam O'Connor,Bespoke Watch Escrow,WIRE,18400.00,1900.00,750.00,DEV-UNK2,82.118.21,DEST-WTC1,64,58,19,15,28.0,4,true,false,false,false,Urgent private escrow timepiece wire,UNKNOWN
+TXN-5003,89,ACCT-Z3,Clara Bennett,Apex Digital Asset OTC,WIRE,14200.00,1250.00,420.00,DEV-UNK3,185.125.190,DEST-OTC1,70,42,11,14,30.0,5,true,false,false,false,First time OTC digital settlement,UNKNOWN
+TXN-6001,101,ACCT-L01,Alice Chen,Whole Foods Market,POS_CHIP,142.50,130.00,45.00,DEV-L01,192.168.1,DEST-WFM,10,12,10,12,1440.0,1,false,false,true,false,Weekly family grocery checkout,LEGIT
+TXN-6002,105,ACCT-L02,Robert Grant,Delta Air Lines,CNP_CARD,640.00,520.00,220.00,DEV-L02,192.168.2,DEST-DAL,14,15,14,15,2880.0,1,false,true,false,false,Domestic business roundtrip flight,LEGIT
+TXN-6003,109,ACCT-L03,Sophia Patel,Target Retail Store,POS_CHIP,88.20,92.00,38.00,DEV-L03,192.168.3,DEST-TGT,12,11,12,11,960.0,1,false,false,true,false,Household essentials chip purchase,LEGIT
+TXN-6004,112,ACCT-L04,David Miller,Home Depot Supplies,POS_CHIP,315.00,280.00,110.00,DEV-L04,192.168.4,DEST-HD,15,10,15,10,1800.0,1,false,false,true,false,Weekend lumber and hardware purchase,LEGIT
+TXN-6005,115,ACCT-L05,Maya Lin,Starbucks Coffee,POS_CHIP,14.75,16.00,6.00,DEV-L05,192.168.5,DEST-SBUX,11,13,11,13,720.0,1,false,false,true,false,Morning espresso and pastry,LEGIT
+TXN-6006,118,ACCT-L06,Noah Williams,ConEdison Utilities,ACH,192.40,185.00,32.00,DEV-L06,192.168.6,DEST-CONED,10,10,10,10,43200.0,1,false,false,false,false,Monthly residential electric autopay,LEGIT
+TXN-6007,121,ACCT-L07,Olivia Davis,Costco Wholesale,POS_CHIP,268.90,250.00,75.00,DEV-L07,192.168.7,DEST-COST,13,14,13,14,10080.0,1,false,false,true,false,Monthly bulk pantry restock,LEGIT
+TXN-6008,125,ACCT-L08,James Wilson,Shell Fuel Station,POS_CHIP,62.10,58.00,18.00,DEV-L08,192.168.8,DEST-SHL,16,12,16,12,2400.0,1,false,false,true,false,Unleaded commute fuel refill,LEGIT
+TXN-6009,129,ACCT-L09,Isabella Moore,Four Seasons VIP,POS_CHIP,8500.00,6800.00,2400.00,DEV-L09,192.168.9,DEST-FS,14,16,14,16,1440.0,1,false,true,true,false,VIP corporate retreat hotel deposit,LEGIT
+TXN-6010,133,ACCT-L10,Ethan Taylor,AWS Cloud Billing,ACH,1240.00,1180.00,210.00,DEV-L10,192.168.10,DEST-AWS,18,14,18,14,43200.0,1,false,false,false,false,Recurring monthly cloud hosting bill,LEGIT
+TXN-6011,137,ACCT-L11,Ava Anderson,Apple Store Fifth,POS_CHIP,1499.00,980.00,420.00,DEV-L11,192.168.11,DEST-APL,12,15,12,15,5400.0,1,false,true,true,false,In-person chip workstation upgrade,LEGIT
+TXN-6012,141,ACCT-L12,Lucas Thomas,CVS Pharmacy,POS_CHIP,44.60,48.00,22.00,DEV-L12,192.168.12,DEST-CVS,11,12,11,12,3600.0,1,false,false,true,false,Prescription refill and vitamins,LEGIT
+TXN-6013,145,ACCT-L13,Mia Jackson,Trader Joes Market,POS_CHIP,112.80,108.00,34.00,DEV-L13,192.168.13,DEST-TJ,13,11,13,11,4320.0,1,false,false,true,false,Fresh produce grocery basket,LEGIT
+TXN-6014,149,ACCT-L14,Benjamin White,Marriott Marquis,POS_CHIP,780.00,690.00,210.00,DEV-L14,192.168.14,DEST-MAR,15,15,15,15,7200.0,1,false,true,true,false,Conference lodging checkout chip,LEGIT
+TXN-6015,153,ACCT-L15,Charlotte Harris,Barnes & Noble,POS_CHIP,54.90,49.00,20.00,DEV-L15,192.168.15,DEST-BN,14,13,14,13,8640.0,1,false,false,true,false,Technical engineering books purchase,LEGIT
+TXN-6016,157,ACCT-L16,Henry Martin,Stripe Payroll SaaS,ACH,3850.00,3720.00,350.00,DEV-L16,192.168.16,DEST-STP,17,13,17,13,43200.0,1,false,false,false,false,Scheduled biweekly software payroll,LEGIT
+TXN-6017,161,ACCT-L17,Amelia Thompson,Patek Authorized VIP,POS_CHIP,14200.00,11500.00,3800.00,DEV-L17,192.168.17,DEST-PAT,16,16,16,16,10080.0,1,false,true,true,false,VIP client authorized boutique chip,LEGIT
+TXN-6018,165,ACCT-L18,Daniel Garcia,AT&T Wireless Bill,ACH,128.00,128.00,12.00,DEV-L18,192.168.18,DEST-ATT,11,14,11,14,43200.0,1,false,false,false,false,Recurring mobile phone service autopay,LEGIT

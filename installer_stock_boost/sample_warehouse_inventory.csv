@@ -1,0 +1,25 @@
+sku_id,name,category,supplier,unit_cost,unit_price,on_hand,on_order,daily_demand,demand_std,lead_time_days,moq,pack_size,holding_rate,pallet_units,shelf_life_days,zone_tag,aisle,bay,tier,recent_sales
+SKU-1001,USB-C PD 100W GaN Charger Bulk,Electronics,VoltLine,18.50,39.00,95.0,0.0,28.00,5.20,9.0,100,20,0.240,400.0,1800,AMBIENT,11,14,2,24.0;26.0;29.0;31.0;35.0;38.0;42.0
+SKU-1002,24V 10Ah Li-Ion Battery Pack Industrial,Power,CellCore,64.00,118.00,48.0,20.0,14.00,3.10,12.0,40,10,0.280,60.0,900,HAZMAT_FLAM,12,13,2,12.0;13.0;14.0;15.0;14.0;16.0;17.0
+SKU-1003,Thermal Shipping Labels 4x6 Roll 1000,Packaging,PackFlow,6.20,14.50,210.0,0.0,55.00,7.50,6.0,120,24,0.200,320.0,1460,AMBIENT,10,15,2,51.0;54.0;56.0;53.0;59.0;61.0;62.0
+SKU-1004,Heavy Duty Corrugated Carton 18x14x12,Packaging,PackFlow,1.85,3.90,420.0,100.0,92.00,12.00,5.0,250,50,0.220,200.0,1800,AMBIENT,9,12,1,85.0;88.0;94.0;91.0;96.0;98.0;101.0
+SKU-1005,Barcode Scanner Handheld Wireless 2D,Electronics,ScanTech,42.00,89.00,30.0,0.0,8.50,2.20,14.0,20,5,0.250,120.0,1800,AMBIENT,10,10,2,7.0;8.0;8.0;9.0;11.0;13.0;15.0
+SKU-1006,Nitrile Gloves Powder-Free Large Box 100,Safety,MedShield,7.40,16.00,160.0,0.0,44.00,6.80,7.0,100,20,0.210,500.0,1095,AMBIENT,12,11,2,40.0;42.0;44.0;47.0;46.0;49.0;50.0
+SKU-2001,Organic Cold-Brew Coffee Keg 5L,Beverage,RoastLab,16.00,34.00,52.0,0.0,12.00,3.40,4.0,24,6,0.340,48.0,35,COLD,8,9,1,10.0;11.0;12.0;13.0;14.0;15.0;16.0
+SKU-2002,Probiotic Yogurt Case 24ct Chilled,Dairy,FreshGrid,11.50,24.00,80.0,0.0,19.00,4.50,3.0,30,10,0.360,72.0,21,COLD,9,8,2,17.0;18.0;19.0;21.0;20.0;22.0;24.0
+SKU-2003,Vaccine-Grade Gel Coolant Pack 500g,ColdChain,CryoBox,1.90,4.80,140.0,0.0,26.00,5.00,6.0,100,25,0.260,400.0,365,COLD,7,12,1,24.0;25.0;27.0;26.0;28.0;29.0;30.0
+SKU-2004,Fresh Almond Milk Barista Pack 12L,Beverage,RoastLab,14.20,29.50,65.0,0.0,11.00,2.70,5.0,20,4,0.330,60.0,45,COLD,8,11,2,10.0;11.0;11.0;12.0;11.0;12.0;13.0
+SKU-3001,Isopropyl Alcohol 99% Industrial 5L,Chemical,ChemCore,15.00,31.00,45.0,0.0,9.00,2.10,8.0,20,4,0.290,80.0,730,HAZMAT_FLAM,6,13,1,8.0;9.0;9.0;10.0;9.0;10.0;11.0
+SKU-3002,Acetone Degreaser Drum 20L Flammable,Chemical,ChemCore,38.00,76.00,18.0,0.0,3.20,0.90,11.0,8,2,0.310,24.0,730,HAZMAT_FLAM,7,14,0,3.0;3.0;4.0;3.0;3.0;4.0;4.0
+SKU-3003,Hydrogen Peroxide 35% Oxidizer Carboy,Chemical,OxidePro,27.00,56.00,22.0,0.0,4.10,1.10,10.0,10,2,0.320,30.0,365,HAZMAT_OXID,5,11,1,4.0;4.0;4.0;5.0;4.0;4.0;5.0
+SKU-3004,Sodium Chlorite Bleach Reagent 10L,Chemical,OxidePro,21.00,44.00,35.0,0.0,5.50,1.30,9.0,12,4,0.300,40.0,540,HAZMAT_OXID,6,9,2,5.0;5.0;6.0;5.0;6.0;6.0;6.0
+SKU-4001,Artisan Granola Protein Box 24ct,Food,PurePantry,19.00,38.00,90.0,0.0,16.00,3.80,6.0,36,12,0.250,120.0,150,FOOD,4,10,1,15.0;16.0;17.0;16.0;17.0;18.0;19.0
+SKU-4002,Organic Rolled Oats Bulk Sack 15kg,Food,PurePantry,22.50,45.00,42.0,0.0,6.50,1.20,8.0,16,4,0.230,40.0,180,FOOD,5,12,2,6.0;6.0;7.0;7.0;6.0;7.0;7.0
+SKU-4003,Electrolyte Hydration Packet Box 50,Food,PurePantry,13.00,29.00,110.0,0.0,22.00,5.50,7.0,40,10,0.240,240.0,365,FOOD,6,14,1,19.0;20.0;22.0;24.0;26.0;29.0;32.0
+SKU-5001,Stretch Pallet Wrap Film 18in Roll,Packaging,PackFlow,11.20,22.00,130.0,0.0,15.00,2.00,7.0,40,8,0.200,96.0,1800,AMBIENT,1,2,0,14.0;15.0;15.0;16.0;15.0;15.0;16.0
+SKU-5002,LED High-Bay Warehouse Lamp 150W,MRO,BrightOps,58.00,115.00,28.0,0.0,1.80,0.60,15.0,6,2,0.220,32.0,3650,AMBIENT,2,3,0,2.0;1.0;2.0;2.0;2.0;2.0;1.0
+SKU-6001,Legacy Micro-USB Braided Cable 2m,Electronics,VoltLine,4.10,9.50,980.0,0.0,1.40,0.90,10.0,100,50,0.260,600.0,1800,AMBIENT,1,1,0,2.0;1.0;1.0;2.0;1.0;1.0;1.0
+SKU-6002,Discontinued Promo Tote Bag XL Blue,Merch,BrandCo,6.50,12.00,640.0,0.0,0.60,0.50,14.0,100,25,0.240,250.0,1800,AMBIENT,2,1,0,1.0;0.0;1.0;0.0;1.0;0.0;1.0
+SKU-6003,Vintage Brass Valve Coupling 3/4in,MRO,PipeWorks,29.00,52.00,195.0,0.0,0.40,0.30,18.0,20,5,0.250,150.0,3650,AMBIENT,1,3,0,0.0;1.0;0.0;0.0;1.0;0.0;0.0
+SKU-9001,Industrial 24V 10Ah Li-Ion Battery Pack,Power,AltPower,68.00,119.00,26.0,0.0,2.50,0.90,14.0,16,4,0.280,60.0,900,HAZMAT_FLAM,11,12,1,2.0;2.0;3.0;2.0;3.0;3.0;2.0
+SKU-9002,Powder-Free Nitrile Gloves Large 100 Box,Safety,SafeGrip,7.90,16.50,115.0,0.0,5.00,1.50,9.0,40,20,0.210,500.0,1095,AMBIENT,9,14,1,4.0;5.0;5.0;6.0;5.0;5.0;5.0

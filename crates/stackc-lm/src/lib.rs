@@ -43,3 +43,4 @@ pub mod deep_rwkv7_v6_state;
 pub mod deep_rwkv7_v9_opt;
 pub mod deep_sfb_jspace;
 pub mod deep_work_brew;
+pub mod neural_xray_core;

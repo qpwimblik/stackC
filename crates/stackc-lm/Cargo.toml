@@ -9,3 +9,7 @@ path = "src/lib.rs"
 
 [dependencies]
 stackc = { path = "../.." }
+
+[[bin]]
+name = "neural_xray"
+path = "src/bin/neural_xray.rs"
