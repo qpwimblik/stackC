@@ -2,14 +2,60 @@
 
 use std::env;
 use std::fs;
+use std::io::{self, Read};
 use std::path::Path;
-use std::process;
+use std::process::{self, Command};
 
 use stackc_lm::neural_xray_core::{
     audit_belief_consistency, audit_gguf_file, audit_synthetic_model, diff_gguf_files,
     format_activation_trace_text, format_consistency_text, format_model_audit_text,
     report_to_json, run_activation_xray_trace, sample_belief_clauses, self_test,
 };
+
+const NEURAL_XRAY_VERSION: &str = "1.0.0";
+
+fn maybe_pause(pause: bool) {
+    if pause {
+        println!("\nPress Enter to exit...");
+        let mut buf = [0u8; 1];
+        let _ = io::stdin().read(&mut buf);
+    }
+}
+
+fn find_workshop_html() -> Option<std::path::PathBuf> {
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let beside = dir.join("Neural_XRay_Model_Auditor.html");
+            if beside.is_file() {
+                return Some(beside);
+            }
+        }
+    }
+    let cwd_file = Path::new("Neural_XRay_Model_Auditor.html");
+    if cwd_file.is_file() {
+        return Some(cwd_file.to_path_buf());
+    }
+    None
+}
+
+fn launch_workshop() -> Result<String, String> {
+    let Some(html) = find_workshop_html() else {
+        return Err("Could not locate Neural_XRay_Model_Auditor.html beside neural_xray.exe".to_string());
+    };
+    let path_str = html.display().to_string();
+    #[cfg(windows)]
+    {
+        Command::new("cmd")
+            .args(["/C", "start", "", &path_str])
+            .spawn()
+            .map_err(|e| format!("Failed to open browser: {e}"))?;
+        Ok(format!("Launched Neural X-Ray Workshop: {path_str}"))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(format!("Open in your browser: {path_str}"))
+    }
+}
 
 fn parse_usize_flag(args: &[String], prefix: &str, default: usize) -> usize {
     for a in args {
@@ -33,22 +79,49 @@ fn parse_opt_str_flag<'a>(args: &'a [String], prefix: &str) -> Option<&'a str> {
 
 fn print_usage() {
     println!(
-        "neural_xray — Zero-Dependency Neural X-Ray / Model Auditor\n\
+        "neural_xray v{NEURAL_XRAY_VERSION} — Zero-Dependency Neural X-Ray / Model Auditor\n\
          Usage:\n\
+           neural_xray launch-workshop\n\
            neural_xray self-test\n\
            neural_xray demo-audit [--json-out=PATH]\n\
            neural_xray audit-gguf <file.gguf> [--max-tensors=16] [--max-rows=128] [--json-out=PATH]\n\
            neural_xray diff-gguf <base.gguf> <mod.gguf> [--max-tensors=16] [--max-rows=128]\n\
            neural_xray trace-activations [--steps=16] [--inject-anomaly=9]\n\
-           neural_xray check-consistency [--contradiction]"
+           neural_xray check-consistency [--contradiction]\n\
+           neural_xray --version | --help   (add --pause to hold console open)"
     );
 }
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
-    let cmd = args.first().map(String::as_str).unwrap_or("help");
+    let pause = args.iter().any(|a| a == "--pause");
+    if args.iter().any(|a| matches!(a.as_str(), "--version" | "-V")) {
+        println!("Neural X-Ray {NEURAL_XRAY_VERSION}");
+        return;
+    }
+    if args.iter().any(|a| matches!(a.as_str(), "--help" | "-h")) {
+        print_usage();
+        return;
+    }
+    let pos: Vec<&str> = args
+        .iter()
+        .map(String::as_str)
+        .filter(|a| !a.starts_with('-'))
+        .collect();
+    let cmd = match pos.first().copied() {
+        Some(c) => c,
+        None if find_workshop_html().is_some() => "launch-workshop",
+        None => "help",
+    };
 
     match cmd {
+        "launch-workshop" => match launch_workshop() {
+            Ok(msg) => println!("{msg}"),
+            Err(e) => {
+                eprintln!("ERROR: {e}");
+                process::exit(1);
+            }
+        },
         "self-test" => match self_test() {
             Ok(msg) => println!("{}", msg),
             Err(e) => {
@@ -145,4 +218,5 @@ fn main() {
         }
         _ => print_usage(),
     }
+    maybe_pause(pause);
 }
