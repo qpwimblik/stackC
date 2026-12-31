@@ -101,6 +101,7 @@ mod win32_hyperwin {
     const CMD_OPEN_HYPER_CONVERTER: usize = 3017;
     const CMD_OPEN_RWKV_CHAT: usize = 3019;
     const CMD_TOGGLE_RWKV_LEARN: usize = 3020;
+    const CMD_OPEN_NETSHIELD: usize = 3021;
     const CMD_OPTIMIZE_VLC: usize = 3018;
     const CMD_OPEN_STREAM4K60: usize = 3015;
     const CMD_TOGGLE_STREAM4K60: usize = 3016;
@@ -177,6 +178,7 @@ mod win32_hyperwin {
         PickColdFolder,
         ShellPath(String, bool),
         LaunchSniffnet,
+        LaunchNetShield,
         LaunchHyperConverter,
         LaunchRwkvChat,
         ToggleRwkvLearn,
@@ -227,6 +229,9 @@ mod win32_hyperwin {
             }
             PostWin32Op::LaunchSniffnet => {
                 status_update = Some((None, launch_or_focus_sniffnet(hwnd)));
+            }
+            PostWin32Op::LaunchNetShield => {
+                status_update = Some((None, launch_or_focus_netshield(hwnd)));
             }
             PostWin32Op::LaunchHyperConverter => {
                 status_update = Some((None, launch_or_focus_hyper_converter(hwnd)));
@@ -1160,6 +1165,7 @@ mod win32_hyperwin {
                 sh.gui.refresh_live_tick_opt(false);
             }
             HyperWinAction::OpenSniffnet => post = PostWin32Op::LaunchSniffnet,
+            HyperWinAction::OpenNetShield => post = PostWin32Op::LaunchNetShield,
             HyperWinAction::OpenHyperConverter => post = PostWin32Op::LaunchHyperConverter,
             HyperWinAction::OpenRwkvChat => post = PostWin32Op::LaunchRwkvChat,
             HyperWinAction::SaveConfig => match save_hyperwin_config(&sh.gui.cfg) {
@@ -1322,6 +1328,56 @@ mod win32_hyperwin {
         "hyperwin_sniffnet.exe not found (run MSI sync or build)".to_string()
     }
 
+    fn launch_or_focus_netshield(hwnd: HWND) -> String {
+        let cls = to_wide("NetShieldBoostDashboard");
+        let prev = unsafe { FindWindowW(cls.as_ptr(), std::ptr::null()) };
+        if !prev.is_null() {
+            unsafe {
+                ShowWindow(prev, SW_RESTORE);
+                SetForegroundWindow(prev as stackc::win_tray_common::ffi::HWND);
+            }
+            return "Focused NetShieldBoost Defender".to_string();
+        }
+        let mut cands = Vec::new();
+        if let Ok(cur) = std::env::current_exe() {
+            if let Some(dir) = cur.parent() {
+                cands.push(dir.join("netshield_boost.exe"));
+            }
+        }
+        cands.push(std::path::PathBuf::from(
+            r"C:\Program Files\NetShieldBoost\netshield_boost.exe",
+        ));
+        cands.push(std::path::PathBuf::from(
+            r"C:\Program Files\HyperWin Governor\netshield_boost.exe",
+        ));
+        cands.push(std::path::PathBuf::from(
+            r"C:\Users\qpwim\.gemini\antigravity\scratch\stackC\target\release\netshield_boost.exe",
+        ));
+        for exe in cands {
+            if exe.is_file() {
+                let op = to_wide("open");
+                let f = to_wide(&exe.to_string_lossy());
+                let arg = to_wide("--gui");
+                let dir = exe
+                    .parent()
+                    .map(|p| to_wide(&p.to_string_lossy()))
+                    .unwrap_or_else(|| vec![0]);
+                unsafe {
+                    ShellExecuteW(
+                        hwnd as stackc::win_tray_common::ffi::HWND,
+                        op.as_ptr(),
+                        f.as_ptr(),
+                        arg.as_ptr(),
+                        dir.as_ptr(),
+                        SW_SHOWNORMAL,
+                    );
+                }
+                return format!("Launched {}", exe.display());
+            }
+        }
+        "netshield_boost.exe not found (run MSI sync or build)".to_string()
+    }
+
     fn launch_or_focus_hyper_converter(hwnd: HWND) -> String {
         let mut cands = Vec::new();
         if let Ok(cur) = std::env::current_exe() {
@@ -1393,6 +1449,7 @@ mod win32_hyperwin {
             (0, "-"),
             (CMD_OPEN, "Open HyperWin Dashboard"),
             (CMD_OPEN_SNIFFNET, "Open Sniffnet Network Monitor"),
+            (CMD_OPEN_NETSHIELD, "Open NetShieldBoost (DDoS + Timing Shield)"),
             (CMD_OPEN_HYPER_CONVERTER, "Open Hyper Converter (4K60 DoVi + 24/96 FLAC)"),
             (CMD_OPEN_RWKV_CHAT, "Open HyperRWKV Chat (Latent RWKV-7 3B)"),
             (CMD_TOGGLE_RWKV_LEARN, "Toggle HyperRWKV Continuous Learning (<=1 MB/s)"),
@@ -1423,6 +1480,7 @@ mod win32_hyperwin {
             (0, "-"),
             (CMD_OPEN, "Open HyperWin Dashboard"),
             (CMD_OPEN_SNIFFNET, "Open Sniffnet Network Monitor"),
+            (CMD_OPEN_NETSHIELD, "Open NetShieldBoost (DDoS + Timing Shield)"),
             (CMD_OPEN_HYPER_CONVERTER, "Open Hyper Converter (4K60 DoVi + 24/96 FLAC)"),
             (CMD_OPEN_RWKV_CHAT, "Open HyperRWKV Chat (Latent RWKV-7 3B)"),
             (CMD_TOGGLE_RWKV_LEARN, "Toggle HyperRWKV Continuous Learning (<=1 MB/s)"),
@@ -1648,6 +1706,7 @@ mod win32_hyperwin {
                     }
                     match cmd {
                         CMD_OPEN_SNIFFNET => PostWin32Op::LaunchSniffnet,
+                        CMD_OPEN_NETSHIELD => PostWin32Op::LaunchNetShield,
                         CMD_OPEN_HYPER_CONVERTER => PostWin32Op::LaunchHyperConverter,
                         CMD_OPEN_RWKV_CHAT => PostWin32Op::LaunchRwkvChat,
                         CMD_TOGGLE_RWKV_LEARN => PostWin32Op::ToggleRwkvLearn,
@@ -2062,6 +2121,7 @@ if args.iter().any(|a| {
             | "--audit-speech"
             | "--audit-midi"
             | "--export-midi-bridge"
+            | "--netshield-audit"
     )
 }) {
     attach_parent_console_if_needed();
@@ -2100,6 +2160,7 @@ if args.iter().any(|a| a == "--help" || a == "-h") {
            hyperwin_governor.exe --universal-opt-bench Print Universal P010 HDR, Zero-Copy D3D11-CUDA, FPS PLL & System Opt report\n\
            hyperwin_governor.exe --creator-web-bench  Print Data/DB SoA, Browser/Web Turbo, Pagefile & Blender/UE5 report\n\
            hyperwin_governor.exe --math-compiler-bench Print SIMD AVX2+FMA/BMI2/Barrett Math & Rust/LLVM Compiler report\n\
+           hyperwin_governor.exe --netshield-audit    Print integrated NetShieldBoost posture, DDoS, timing & MUS report\n\
            hyperwin_governor.exe --apply-once [--dry-run]\n\
            hyperwin_governor.exe --render-preview <out.bmp>\n\
            hyperwin_governor.exe --render-preview-stats <out.bmp>\n\

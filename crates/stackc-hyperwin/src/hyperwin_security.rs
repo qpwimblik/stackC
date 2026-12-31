@@ -21,6 +21,10 @@ use std::sync::{Mutex, OnceLock};
 
 use stackc::altbt_swar::baltrit64_text_signature;
 use stackc::hypersat::solve_text;
+use stackc::netshield_boost_core::{
+    audit_windows_net_posture, check_network_policies, format_ddos_report, format_policy_report,
+    format_posture_report, format_timing_report, simulate_ddos_defense, simulate_timing_defense,
+};
 use crate::hyperwin_core::{is_protected_os_process, ProcessClass, ProcessSnapshot};
 use crate::hyperwin_net_gpu::WifiNetTelemetry;
 pub use crate::hyperdroid_bridge::*;
@@ -119,6 +123,17 @@ pub struct CanaryWatchReport {
 }
 
 #[derive(Clone, Debug, Default)]
+pub struct NetShieldPostureSummary {
+    pub score: u32,
+    pub max_score: u32,
+    pub rng_passed: usize,
+    pub rng_total: usize,
+    pub auto_doh_ok: bool,
+    pub syn_protect_ok: bool,
+    pub tcp_ts_privacy_ok: bool,
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct SecurityShieldSnapshot {
     pub posture: SecurityPostureReport,
     pub process_alerts: Vec<ProcessSecurityAlert>,
@@ -126,6 +141,7 @@ pub struct SecurityShieldSnapshot {
     pub outbound_tcp: Vec<OutboundTcpConn>,
     pub wifi_trust: WifiTrustReport,
     pub canary: CanaryWatchReport,
+    pub netshield: NetShieldPostureSummary,
     pub masquerade_count: usize,
     pub suspect_tcp_count: usize,
 }
@@ -1648,7 +1664,55 @@ pub fn format_security_shield_cli_report(snap: &SecurityShieldSnapshot) -> Strin
     }
     let _ = writeln!(s, "Wi-Fi Trust      : {}", snap.wifi_trust.detail);
     let _ = writeln!(s, "Canary Watch     : {}", snap.canary.detail);
+    let ns = &snap.netshield;
+    let _ = writeln!(
+        s,
+        "NetShieldBoost   : {}/{} | HW LHL RNG {}/{} | Auto-DoH={} | SYN={} | TS-Priv={}",
+        ns.score,
+        ns.max_score,
+        ns.rng_passed,
+        ns.rng_total,
+        if ns.auto_doh_ok { "ON" } else { "WARN" },
+        if ns.syn_protect_ok { "OK" } else { "WARN" },
+        if ns.tcp_ts_privacy_ok { "OK" } else { "WARN" }
+    );
     s
+}
+
+pub fn probe_netshield_summary() -> NetShieldPostureSummary {
+    let rep = audit_windows_net_posture();
+    let mut auto_doh_ok = false;
+    let mut syn_protect_ok = false;
+    let mut tcp_ts_privacy_ok = false;
+    for c in &rep.checks {
+        match c.name.as_str() {
+            "Encrypted DNS (Auto-DoH)" => auto_doh_ok = c.passed,
+            "TCP SYN-Attack Protect" => syn_protect_ok = c.passed,
+            "TCP Timestamp Clock-Skew Privacy" => tcp_ts_privacy_ok = c.passed,
+            _ => {}
+        }
+    }
+    NetShieldPostureSummary {
+        score: rep.score,
+        max_score: rep.max_score,
+        rng_passed: rep.rng_suite_passed,
+        rng_total: rep.rng_suite_total,
+        auto_doh_ok,
+        syn_protect_ok,
+        tcp_ts_privacy_ok,
+    }
+}
+
+pub fn run_netshield_full_cli_report() -> String {
+    let mut out = String::with_capacity(2048);
+    out.push_str(&format_posture_report(&audit_windows_net_posture()));
+    out.push('\n');
+    out.push_str(&format_ddos_report(&simulate_ddos_defense()));
+    out.push('\n');
+    out.push_str(&format_timing_report(&simulate_timing_defense()));
+    out.push('\n');
+    out.push_str(&format_policy_report(&check_network_policies(true)));
+    out
 }
 
 pub fn clear_windows_clipboard_now() -> Result<String, String> {
@@ -1677,6 +1741,7 @@ pub fn run_full_security_shield_scan(
     let outbound_tcp = Vec::new();
     let wifi_trust = evaluate_wifi_trust(wifi);
     let canary = arm_or_check_canary_watch(false);
+    let netshield = probe_netshield_summary();
     let masquerade_count = process_alerts.iter().filter(|a| a.severity == "HIGH").count();
     let suspect_tcp_count = outbound_tcp.iter().filter(|c| c.suspicious).count();
 
@@ -1687,6 +1752,7 @@ pub fn run_full_security_shield_scan(
         outbound_tcp,
         wifi_trust,
         canary,
+        netshield,
         masquerade_count,
         suspect_tcp_count,
     }
@@ -1819,5 +1885,13 @@ mod tests {
         assert!(!is_public_unicast_v4([192, 168, 4, 21]));
         assert!(!is_public_unicast_v4([224, 0, 0, 251]));
         assert!(!is_public_unicast_v4([255, 255, 255, 255]));
+    }
+
+    #[test]
+    fn netshield_summary_populates_score_and_rng_total() {
+        let s = probe_netshield_summary();
+        assert_eq!(s.max_score, 100);
+        assert_eq!(s.rng_total, 20);
+        assert!(s.score <= s.max_score);
     }
 }

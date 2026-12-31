@@ -22,6 +22,7 @@ $payloadDefs = @(
     @{ Id = 'FileHwExe';       Name = 'HYPRWIN.EXE|hyperwin_governor.exe';  Src = (Resolve-PayloadExe 'hyperwin_governor.exe'); Comp = 'CompHwExe';       Attr = 512 },
     @{ Id = 'FileHwConverter'; Name = 'HCONV.EXE|hyper_converter.exe';      Src = (Resolve-PayloadExe 'hyper_converter.exe');   Comp = 'CompHwConverter'; Attr = 512 },
     @{ Id = 'FileHwRwkvChat';  Name = 'HCHAT.EXE|hyper_rwkv_chat.exe';      Src = (Resolve-PayloadExe 'hyper_rwkv_chat.exe');   Comp = 'CompHwRwkvChat';  Attr = 512 },
+    @{ Id = 'FileHwNetShield'; Name = 'NSHIELD.EXE|netshield_boost.exe';    Src = (Resolve-PayloadExe 'netshield_boost.exe');   Comp = 'CompHwNetShield'; Attr = 512 },
     @{ Id = 'FileHwSniffnet';  Name = 'SNIFFNT.EXE|hyperwin_sniffnet.exe';  Src = (Resolve-PayloadExe 'hyperwin_sniffnet.exe'); Comp = 'CompHwSniffnet';  Attr = 512 },
     @{ Id = 'FileHwIco';       Name = 'HYPRWIN.ICO|HyperWin_Governor.ico';  Src = $icoPath;                                       Comp = 'CompHwIco';       Attr = 512 },
     @{ Id = 'FileHwReadme';    Name = 'README.TXT|README_HYPERWIN.txt';     Src = (Join-Path $PSScriptRoot 'README_HYPERWIN.txt'); Comp = 'CompHwReadme';   Attr = 512 }
@@ -123,7 +124,7 @@ $props = [ordered]@{
     'ProductCode'            = ('{' + [guid]::NewGuid().ToString().ToUpper() + '}')
     'UpgradeCode'            = '{9C42E801-7D3A-4B18-9F11-8811223344FF}'
     'ProductName'            = 'HyperWin Governor'
-    'ProductVersion'         = '4.8.9'
+    'ProductVersion'         = '4.9.0'
     'Manufacturer'           = 'HyperWin Governor / stackC Project'
     'ProductLanguage'        = '1033'
     'REINSTALLMODE'          = 'amus'
@@ -136,7 +137,7 @@ $props = [ordered]@{
     'LAUNCH_AFTER_INSTALL'   = '1'
     'DOWNLOAD_RWKV'          = '1'
     'ARPPRODUCTICON'         = 'HyperWin_Governor.ico'
-    'ARPCOMMENTS'            = '64-bit Windows 10/11 HyperWin Governor, HyperConverter 4K/1080p HDR10/DoVi/AV1/HEVC, HyperRWKV 3B 16M-Token Coherent Memory + 4x256M Bot & Sniffnet'
+    'ARPCOMMENTS'            = '64-bit Windows 10/11 HyperWin Governor, NetShieldBoost DDoS/Timing Shield, HyperConverter 4K/1080p HDR, HyperRWKV 3B & Sniffnet'
     'DefaultUIFont'          = 'DlgFont8'
     'ErrorDialog'            = 'ErrorDlg'
     'SecureCustomProperties' = 'ADD_STARTMENU;ADD_DESKTOP;ADD_AUTOSTART;ADD_PATH;LAUNCH_AFTER_INSTALL;DOWNLOAD_RWKV;INSTALLFOLDER;OLD_VERSION_FOUND'
@@ -163,6 +164,7 @@ $comps = @(
     @('CompHwExe',       '{8D110001-7D3A-4B18-9F11-300000000001}', 'INSTALLFOLDER',      256, $null,             'FileHwExe'),
     @('CompHwConverter', '{8D110010-7D3A-4B18-9F11-300000000010}', 'INSTALLFOLDER',      256, $null,             'FileHwConverter'),
     @('CompHwRwkvChat',  '{8D110011-7D3A-4B18-9F11-300000000011}', 'INSTALLFOLDER',      256, $null,             'FileHwRwkvChat'),
+    @('CompHwNetShield', '{8D110012-7D3A-4B18-9F11-300000000012}', 'INSTALLFOLDER',      256, $null,             'FileHwNetShield'),
     @('CompHwSniffnet',  '{8D110009-7D3A-4B18-9F11-300000000009}', 'INSTALLFOLDER',      256, $null,             'FileHwSniffnet'),
     @('CompHwIco',       '{8D110002-7D3A-4B18-9F11-300000000002}', 'INSTALLFOLDER',      256, $null,             'FileHwIco'),
     @('CompHwReadme',    '{8D110003-7D3A-4B18-9F11-300000000003}', 'INSTALLFOLDER',      256, $null,             'FileHwReadme'),
@@ -198,6 +200,7 @@ $regs = @(
     @('RegHwAppPath',       2, 'SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\hyperwin_governor.exe', $null, '[INSTALLFOLDER]hyperwin_governor.exe', 'CompHwAppPaths'),
     @('RegHcAppPath',       2, 'SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\hyper_converter.exe',   $null, '[INSTALLFOLDER]hyper_converter.exe',   'CompHwAppPaths'),
     @('RegRwkvChatAppPath', 2, 'SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\hyper_rwkv_chat.exe',   $null, '[INSTALLFOLDER]hyper_rwkv_chat.exe',   'CompHwAppPaths'),
+    @('RegNsHwAppPath',     2, 'SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\hyperwin_netshield.exe', $null, '[INSTALLFOLDER]netshield_boost.exe',  'CompHwAppPaths'),
     @('RegHwAutostart', 1, 'Software\Microsoft\Windows\CurrentVersion\Run', 'HyperWinGovernor', '"[INSTALLFOLDER]hyperwin_governor.exe" --tray', 'CompHwAutostart'),
     @('RegHwStartFlag', 1, 'Software\HyperWinGovernor\Install', 'StartMenuShortcut', '#1', 'CompHwStart'),
     @('RegHwDeskFlag',  1, 'Software\HyperWinGovernor\Install', 'DesktopShortcut',   '#1', 'CompHwDesktop'),
@@ -214,6 +217,7 @@ $shortcuts = @(
     @('ScHwStartApp',        'StartMenuSubFolder', 'HYPRWIN|HyperWin Governor',        'CompHwStart',     '[#FileHwExe]',       $null, 'Windows 10/11 Hybrid P/E-Core & NVIDIA RTX Tray Governor',                                    'HyperWin_Governor.ico', 0, 'INSTALLFOLDER'),
     @('ScHwStartConverter',  'StartMenuSubFolder', 'HCONV|HyperConverter 4K HDR',      'CompHwStart',     '[#FileHwConverter]', $null, 'HyperConverter 4K/1080p HDR10/DoVi/AV1/HEVC (60Hz & Native FPS) + 24/96 FLAC',                'HyperWin_Governor.ico', 0, 'INSTALLFOLDER'),
     @('ScHwStartRwkvChat',   'StartMenuSubFolder', 'HRWKV|HyperRWKV Latent Chat',      'CompHwStart',     '[#FileHwRwkvChat]',  $null, 'Isolated Second RWKV-7 3B Latent-Space Chat (2 GiB Extended Memory + Fixed RAG)',             'HyperWin_Governor.ico', 0, 'INSTALLFOLDER'),
+    @('ScHwStartNetShield',  'StartMenuSubFolder', 'NSHIELD|NetShieldBoost Defender',  'CompHwStart',     '[#FileHwNetShield]', '--gui', 'NetShieldBoost Timing Privacy & Stateless LHL DDoS Defender',                                'HyperWin_Governor.ico', 0, 'INSTALLFOLDER'),
     @('ScHwStartSniffnet',   'StartMenuSubFolder', 'SNIFFNT|Sniffnet Network Monitor', 'CompHwSniffnet',  '[#FileHwSniffnet]',  $null, 'HyperWin Sniffnet Network Monitor (rANS32 + RLS-LinUCB + ITSec)',                             'HyperWin_Governor.ico', 0, 'INSTALLFOLDER'),
     @('ScHwStartReadme',     'StartMenuSubFolder', 'README|Quick Start Guide',         'CompHwStart',     '[#FileHwReadme]',    $null, 'Open HyperWin Governor 4.5 Quick Start Guide',                                                $null,                   0, 'INSTALLFOLDER'),
     @('ScHwDesktopApp',      'DesktopFolder',      'HYPRWIN|HyperWin Governor',        'CompHwDesktop',   '[#FileHwExe]',       $null, 'Windows 10/11 Hybrid P/E-Core & NVIDIA RTX Tray Governor',                                    'HyperWin_Governor.ico', 0, 'INSTALLFOLDER'),
@@ -224,7 +228,7 @@ foreach ($s in $shortcuts) {
     Exec-Sql $db ('INSERT INTO `Shortcut` (`Shortcut`, `Directory_`, `Name`, `Component_`, `Target`, `Arguments`, `Description`, `Hotkey`, `Icon_`, `IconIndex`, `ShowCmd`, `WkDir`) VALUES ({0}, {1}, {2}, {3}, {4}, {5}, {6}, NULL, {7}, {8}, 1, {9})' -f (SqlStr $s[0]), (SqlStr $s[1]), (SqlStr $s[2]), (SqlStr $s[3]), (SqlStr $s[4]), (SqlStr $s[5]), (SqlStr $s[6]), (SqlStr $s[7]), $s[8], (SqlStr $s[9]))
 }
 
-Exec-Sql $db 'INSERT INTO `Upgrade` (`UpgradeCode`, `VersionMin`, `VersionMax`, `Language`, `Attributes`, `Remove`, `ActionProperty`) VALUES (''{9C42E801-7D3A-4B18-9F11-8811223344FF}'', ''0.0.0'', ''4.8.9'', NULL, 768, NULL, ''OLD_VERSION_FOUND'')'
+Exec-Sql $db 'INSERT INTO `Upgrade` (`UpgradeCode`, `VersionMin`, `VersionMax`, `Language`, `Attributes`, `Remove`, `ActionProperty`) VALUES (''{9C42E801-7D3A-4B18-9F11-8811223344FF}'', ''0.0.0'', ''4.9.0'', NULL, 768, NULL, ''OLD_VERSION_FOUND'')'
 Exec-Sql $db 'INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES (''StopHyperWinDaemon'', 82, ''FileHwExe'', ''--stop-daemon'')'
 Exec-Sql $db 'INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES (''LaunchHyperWinNow'', 210, ''FileHwExe'', ''--from-installer'')'
 Exec-Sql $db 'INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES (''LaunchRwkvSetupNow'', 210, ''FileHwRwkvChat'', ''--from-installer'')'
@@ -262,7 +266,7 @@ foreach ($dlg in $dialogs) {
 
 $controls = @(
     @('SetupDlg', 'TitleBanner',       'Text',       18,  14, 348, 22, 65539, $null,           '{\DlgTitle}HyperWin Governor 4.5 Suite Setup (x64)', $null, $null),
-    @('SetupDlg', 'SubText',           'Text',       18,  38, 348, 32, 65539, $null,           'Installs HyperWin Governor, HyperConverter (4K/1080p HDR/DoVi/AV1/HEVC), HyperRWKV Latent Chat (2 GiB memory) && Sniffnet Monitor.', $null, $null),
+    @('SetupDlg', 'SubText',           'Text',       18,  38, 348, 32, 65539, $null,           'Installs HyperWin Governor 4.9, NetShieldBoost DDoS/Timing Shield, HyperConverter, HyperRWKV Chat && Sniffnet Monitor.', $null, $null),
     @('SetupDlg', 'FolderLbl',         'Text',       18,  78, 300, 14, 65539, $null,           '&Install Location (64-bit Program Files by default):', $null, $null),
     @('SetupDlg', 'InstallFolderEdit', 'PathEdit',   18,  94, 278, 18, 7,     'INSTALLFOLDER', $null, 'BrowseBtn', $null),
     @('SetupDlg', 'BrowseBtn',         'PushButton', 302, 93,  64, 19, 3,     $null,           '&Browse...', 'StartMenuChk', $null),

@@ -118,6 +118,7 @@ pub enum HyperWinAction {
     ApplyOnceNow,
     YieldAiVram,
     OpenSniffnet,
+    OpenNetShield,
     OpenHyperConverter,
     OpenRwkvChat,
     PinProcessPCore(String),
@@ -1243,6 +1244,25 @@ impl HyperWinGuiState {
             .first()
             .map(|a| format!("{} [{}] {}", a.name, a.trust.trust_label(), a.reason))
             .unwrap_or_else(|| "Zero masquerade or unsigned Temp/Download threats".to_string());
+        let ns = &self.security.netshield;
+        let ns_line = if ns.max_score > 0 {
+            format!(
+                "NETSHIELD: {}/{} | LHL RNG {}/{} | DOH {} | TS {}",
+                ns.score,
+                ns.max_score,
+                ns.rng_passed,
+                ns.rng_total,
+                if ns.auto_doh_ok { "ON" } else { "WARN" },
+                if ns.tcp_ts_privacy_ok { "PRIV" } else { "LEAK" }
+            )
+        } else {
+            "NETSHIELD: CLICK RUN SECURITY SCAN FOR LIVE AUDIT".to_string()
+        };
+        let ns_col = if ns.max_score > 0 && ns.score == ns.max_score {
+            [125, 240, 180, 255]
+        } else {
+            [245, 185, 95, 255]
+        };
         let sec_lines = [
             (
                 format!("PROCESS RADAR: {} ALERTS ({} HIGH)", self.security.process_alerts.len(), self.security.masquerade_count),
@@ -1260,10 +1280,7 @@ impl HyperWinGuiState {
                 format!("CANARY SENTINEL: {}", trim_str(&self.security.canary.detail, 42)),
                 if self.security.canary.intact { [220, 235, 245, 255] } else { [245, 110, 110, 255] },
             ),
-            (
-                "ZERO KERNEL DRIVERS - COMPLEMENTARY TO WINDOWS DEFENDER".to_string(),
-                [150, 185, 215, 255],
-            ),
+            (ns_line, ns_col),
         ];
         for (i, (ln, col)) in sec_lines.iter().enumerate() {
             draw_text_rgba(&mut self.rgba, HW_W, HW_H, 578, 178 + (i as i32) * 32, 1, ln, *col, true, true, false);
@@ -1301,6 +1318,7 @@ impl HyperWinGuiState {
             draw_text_rgba(&mut self.rgba, HW_W, HW_H, 28, 484 + (i as i32) * 23, 1, &trim_str(ln, 58), *col, true, true, false);
         }
         self.push_button(28, 616, 300, 656, "ACCEPT STARTUP BASELINE", false, [95, 220, 185, 255], HyperWinAction::AcceptPersistenceBaseline);
+        self.push_button(312, 616, 536, 656, "NETSHIELD BOOST", false, [105, 230, 210, 255], HyperWinAction::OpenNetShield);
 
         self.draw_card(566, 424, 1104, 674, "OUTBOUND TCP RADAR & FIREWALL GUARD", [75, 115, 170, 255]);
         let (sn_hdr, sn_rows) = format_sniffnet_watch_summary_rows(&self.sniffnet_watch, 3);
@@ -1473,9 +1491,11 @@ impl HyperWinGuiState {
                 gw_min, gw_p95, self.wifi.gateway_jitter_ms, self.stats_history.bufferbloat_events
             ),
             format!(
-                "SECURITY & DNS: HYPERSAT {}/{} | MASQ={} | TCP={} | DNS {}",
+                "SEC: SAT {}/{} | NS {}/{} | MASQ={} | TCP={} | DNS {}",
                 self.security.posture.passed_count,
                 self.security.posture.total_count,
+                self.security.netshield.score,
+                self.security.netshield.max_score,
                 self.security.masquerade_count,
                 self.security.outbound_tcp.len(),
                 best_dns
@@ -2288,5 +2308,8 @@ mod tests {
         assert_eq!(gui.hit_test_governor(1054, 116), HyperWinAction::SetNetTabAaaView(true));
         assert_eq!(gui.hit_test_governor(700, 560), HyperWinAction::AuditAaaGaming);
         assert_eq!(gui.hit_test_governor(960, 560), HyperWinAction::PrewarmPsoCaches);
+        gui.tab = HyperWinTab::SecurityShield;
+        gui.render();
+        assert_eq!(gui.hit_test_governor(420, 636), HyperWinAction::OpenNetShield);
     }
 }

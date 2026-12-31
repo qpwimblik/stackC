@@ -34,8 +34,8 @@ pub use crate::hyperwin_security::{
     arm_or_check_canary_watch, block_exe_outbound_firewall, clear_windows_clipboard_now,
     format_hyperdroid_cli_report, format_itsec_cli_report, format_security_shield_cli_report,
     run_full_security_shield_scan, run_hyperdroid_audit_and_optimize,
-    run_itsec_demo_vault_verification, run_itsec_suite_audit_and_bench, save_persistence_baseline,
-    trust_current_wifi_network,
+    run_itsec_demo_vault_verification, run_itsec_suite_audit_and_bench,
+    run_netshield_full_cli_report, save_persistence_baseline, trust_current_wifi_network,
 };
 
 fn emit_kit_result(ok_tag: &str, err_tag: &str, res: Result<String, String>) -> ExitCode {
@@ -126,6 +126,10 @@ pub fn dispatch_governor_cli_subcommands(args: &[String]) -> Option<ExitCode> {
     if args.iter().any(|a| a == "--security-audit") {
         let gui = HyperWinGuiState::new(true);
         println!("{}", format_security_shield_cli_report(&gui.security));
+        return Some(ExitCode::SUCCESS);
+    }
+    if args.iter().any(|a| a == "--netshield-audit") {
+        println!("{}", run_netshield_full_cli_report());
         return Some(ExitCode::SUCCESS);
     }
     if args.iter().any(|a| a == "--itsec-audit") {

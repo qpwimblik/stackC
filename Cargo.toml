@@ -88,6 +88,14 @@ path = "src/bin/market_boost.rs"
 name = "fraud_boost"
 path = "src/bin/fraud_boost.rs"
 
+[[bin]]
+name = "entropy_boost"
+path = "src/bin/entropy_boost.rs"
+
+[[bin]]
+name = "netshield_boost"
+path = "src/bin/netshield_boost.rs"
+
 [dependencies]
 
 [profile.dev]
