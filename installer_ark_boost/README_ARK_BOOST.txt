@@ -1,10 +1,29 @@
-ArkBoost v2.8.2 — Universal ARK: Survival Ascended (UE 5.5) Optimizer
+ArkBoost v2.8.3 — Universal ARK: Survival Ascended (UE 5.5) Optimizer
 ====================================================================
 
 Designed to deliver "Perceived-Epic" visuals and crash-free stability on
 1-2 TFLOP no-dGPU / iGPU systems (Intel UHD / Iris Xe, AMD Vega / 660M / 680M)
 while scaling seamlessly to strong APUs, handhelds, and 35+ TFLOP flagship
 RTX 4070S+/4080/4090/5080/5090 & RX 7800 XT/7900 XTX/9070 XT systems.
+
+New in v2.8.3 (Round-3 Deep Cross-64-Bit Audit, Hardening & Optimizations)
+- Mounted NTFS volume GUID storage detection (`GetVolumePathNameW` + `GetVolumeNameForVolumeMountPointW`
+  opening `\\?\Volume{GUID}` with drive-letter fallback) so junction-mounted NVMe libraries detect NVMe accurately.
+- Expanded UMA/GPU/VRS tables (`Intel(R) Graphics`, `Radeon(TM) Vega`, `RTX 2060/2070/2080 Max-Q`,
+  `Radeon PRO W6600/W6800/W7500-W7900`, `610M`/`820M`/`6550`/`6850` VRS Tier 2), plus fractional
+  refresh-rate detection for 143.98 / 239.96 / 359.94 / 479.96 / 539.96 Hz displays.
+- Unlocked full 360/480/540 Hz VRR pacing (`fps_cap <= 537`, OptiFlow 2x `<= 268`, `budget_ms >= 1.85`),
+  enabled HDR10 FP16 history on >=4.5 GB discrete GPUs, added battery-aware Reflex (`Mode=1` on battery vs
+  `Mode=2` Boost on AC), and made Tier 5 solver notes reflect actual VRAM-scaled TSR/atlas values.
+- Yielding `wait_query_u64` + `OnceLock`-cached DXBC Roofline shaders (`wukong_boost_hw.rs`, fixing
+  its pre-existing clippy `type_complexity` lint); BattlEye read-only `PROCESS_QUERY_LIMITED_INFORMATION`
+  I/O fallback; hybrid U-series/Lunar Lake starvation guard (`p_core >= 8`, `vcache >= 6`); malformed
+  `ARK_PHYS_BEGIN` marker recovery; `Scalability.ini` `IrradianceFormat`/`ShortRangeAO`/`SSAO` parity
+  & drift checks; greedy byte-balanced NVMe pre-warm workers; RAM-capped Stage-2 pre-warm.
+- Unwrapped Xbox `Content\` roots and `gamelaunchhelper.exe`, cleared stale `--game-dir` fields,
+  forwarded `--fast-load` into the GUI, re-queried monitor work area on multi-monitor DPI startup,
+  repainted before initial audit, used `resolve_ark_saved_dir` for `backup-saves`, returned proper
+  `ExitCode::FAILURE` on `NV_DRS_ERR|`, and guarded `-Revert` `powercfg /setactive` in hygiene scripts.
 
 New in v2.8.2 (Round-2 Deep Cross-64-Bit Audit, Hardening & Optimizations)
 - Guarded CPUID leaf 7 subleaf 1 (`AVX-VNNI`) behind `cpuid(0).eax >= 7 && cpuid(7,0).eax >= 1`

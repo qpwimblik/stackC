@@ -1,4 +1,4 @@
-//! `ark_boost.exe` v2.8.2 — BattlEye-Safe Universal ARK: Survival Ascended (UE 5.5) Optimizer.
+//! `ark_boost.exe` v2.8.3 — BattlEye-Safe Universal ARK: Survival Ascended (UE 5.5) Optimizer.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -7,7 +7,7 @@ use stackc::ark_boost_core::{
     apply_ark_fast_load_override, apply_ark_host_overrides, clear_windows_high_perf_gpu_pref,
     default_ark_boost_data_dir, format_ark_audit, format_ark_diagnostic_report,
     format_ark_load_profile, format_ark_plan, format_ark_profile_diff, probe_ark_host_with_options,
-    run_ark_doctor, run_ark_roofline_bench, set_windows_high_perf_gpu_pref,
+    resolve_ark_saved_dir, run_ark_doctor, run_ark_roofline_bench, set_windows_high_perf_gpu_pref,
     solve_ark_boost_plan_with_lumen, ArkBoostMode, ArkFrameGenMode, ArkLumenQuality,
     ArkPolicyMode, ArkUpscaler, ARK_BOOST_VERSION,
 };
@@ -295,6 +295,7 @@ fn main() -> ExitCode {
             disp_idx,
             game_dir,
             config_dir: cfg_dir,
+            fast_load,
         }) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => { eprintln!("ARK_BOOST_GUI_ERR|{e}"); ExitCode::FAILURE }
@@ -370,9 +371,7 @@ fn main() -> ExitCode {
                         .get(1)
                         .map(PathBuf::from)
                         .unwrap_or_else(|| {
-                            a.config_dir
-                                .parent()
-                                .and_then(|p| p.parent())
+                            resolve_ark_saved_dir(&a.config_dir, a.game_root.as_deref())
                                 .map(|s| s.join("SavedArksLocal"))
                                 .unwrap_or_else(|| a.config_dir.clone())
                         });
@@ -539,8 +538,13 @@ fn main() -> ExitCode {
                     }
                 }
                 "nv-drs" => {
-                    println!("{}", apply_ark_nvapi_drs_isolated(&a, &plan));
-                    ExitCode::SUCCESS
+                    let out = apply_ark_nvapi_drs_isolated(&a, &plan);
+                    println!("{out}");
+                    if out.starts_with("NV_DRS_ERR|") {
+                        ExitCode::FAILURE
+                    } else {
+                        ExitCode::SUCCESS
+                    }
                 }
                 "defender-script" => {
                     match export_ark_defender_script(&default_ark_boost_data_dir(), &a) {

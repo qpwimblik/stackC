@@ -1,4 +1,4 @@
-//! ArkBoost v2.8.2 — Cross-Vendor 64-Bit Physics Suite:
+//! ArkBoost v2.8.3 — Cross-Vendor 64-Bit Physics Suite:
 //! 1. Live D3D11 SM5.0 Graph-Colored Conflict-Free XPBD + ZCBF Barrier Verifier
 //!    (runs on Intel UHD/Iris/Arc, AMD Vega/RDNA, NVIDIA RTX, and secondary iGPU offload)
 //! 2. `O(N)` Morton-23 Spatial-Hash Broadphase & Exact Recall Verifier
@@ -776,7 +776,7 @@ pub fn run_ark_physics_preflight(audit: &ArkHostAudit) -> ArkPhysicsPreflightRep
 // 4. ARK DevKit / UE 5.5 `HyperPhysics` Plugin Headers & Compute Shader
 // ============================================================================
 
-pub const HYPER_ARK_XPBD_PHYSICS_H: &str = r#"// ArkHyperPathMod v2.8.2 — Graph-Colored Conflict-Free SoA XPBD + ZCBF Energy Barrier
+pub const HYPER_ARK_XPBD_PHYSICS_H: &str = r#"// ArkHyperPathMod v2.8.3 — Graph-Colored Conflict-Free SoA XPBD + ZCBF Energy Barrier
 // Single-Player / Unofficial ARK DevKit (UE 5.5) only — zero external dependencies.
 #pragma once
 #include <cmath>
@@ -852,7 +852,7 @@ inline void SolveEdgeZcbf(FXpbdSoa& S, const FXpbdEdge& E, float InvH2, float Zc
 } // namespace HyperPhysics
 "#;
 
-pub const HYPER_ARK_PGA3D_MOTOR_H: &str = r#"// ArkHyperPathMod v2.8.2 — 32-Byte Aligned PGA3D (Cl+(3,0,1)) Rigid-Body / Bone Motor
+pub const HYPER_ARK_PGA3D_MOTOR_H: &str = r#"// ArkHyperPathMod v2.8.3 — 32-Byte Aligned PGA3D (Cl+(3,0,1)) Rigid-Body / Bone Motor
 // Exactly 1 AVX2 __m256 register: halves transform bandwidth vs 4x4 matrices, zero gimbal lock.
 #pragma once
 #include <cmath>
@@ -915,7 +915,7 @@ struct alignas(32) FPgaMotor3D {
 } // namespace HyperPhysics
 "#;
 
-pub const HYPER_ARK_MORTON23_BROADPHASE_H: &str = r#"// ArkHyperPathMod v2.8.2 — O(N) Morton-23 Spatial-Hash Broadphase + BalTrit64 Island Sleeping
+pub const HYPER_ARK_MORTON23_BROADPHASE_H: &str = r#"// ArkHyperPathMod v2.8.3 — O(N) Morton-23 Spatial-Hash Broadphase + BalTrit64 Island Sleeping
 #pragma once
 #include <algorithm>
 #include <cstdint>
@@ -954,7 +954,7 @@ inline uint64_t MortonCellKey(int32_t Ix, int32_t Iy, int32_t Iz) noexcept {
 } // namespace HyperPhysics
 "#;
 
-pub const HYPER_ARK_XPBD_COLOR_CS_USF: &str = r#"// ArkHyperPathMod v2.8.2 — Cross-Vendor UE 5.5 RDG / SM5.0+ Graph-Colored XPBD + ZCBF CS
+pub const HYPER_ARK_XPBD_COLOR_CS_USF: &str = r#"// ArkHyperPathMod v2.8.3 — Cross-Vendor UE 5.5 RDG / SM5.0+ Graph-Colored XPBD + ZCBF CS
 #include "/Engine/Public/Platform.ush"
 
 struct FXpbdEdge {

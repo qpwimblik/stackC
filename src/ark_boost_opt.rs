@@ -1,4 +1,4 @@
-//! ArkBoost v2.8.2 — Cross-Vendor SM5.0 Pyramidal Optical Flow + `S^3` ZCBF Verifier,
+//! ArkBoost v2.8.3 — Cross-Vendor SM5.0 Pyramidal Optical Flow + `S^3` ZCBF Verifier,
 //! Multi-GPU Dual-Adapter Pre-Flight Bench, Reversible PSO/Shader Cache Repair &
 //! 1-Click ARK DevKit / UE 5.5 `HyperPath + HyperPhysics + HyperData` Mod Plugin Exporter.
 //!
@@ -888,7 +888,7 @@ fn verify_lumen_denoiser_sm5_on_device(
 }
 
 /// Pure SM6 HLSL: `HyperLumen 2.1` Zonal-Harmonic + Bent-Normal + `S^3` ZCBF Temporal Denoiser CS.
-pub const HYPER_LUMEN_ZONAL_DENOISER_USF: &str = r#"// ArkHyperPathMod v2.8.2 — HyperLumen 2.1 Zonal-Harmonic + S^3 ZCBF Temporal Denoiser (SM6)
+pub const HYPER_LUMEN_ZONAL_DENOISER_USF: &str = r#"// ArkHyperPathMod v2.8.3 — HyperLumen 2.1 Zonal-Harmonic + S^3 ZCBF Temporal Denoiser (SM6)
 // Combines bent-normal multi-bounce cavity boosting, 3x3 moment variance clamping,
 // S^3 normal-divergence disocclusion barrier, and Hu4dZonalBounceProbe directional reuse.
 #include "/Plugin/ArkHyperPathMod/Private/HyperUnrealPath.ush"

@@ -1,4 +1,4 @@
-//! ArkBoost v2.8.2 — BattlEye-Safe Universal ARK: Survival Ascended (UE 5.5) Optimizer Core.
+//! ArkBoost v2.8.3 — BattlEye-Safe Universal ARK: Survival Ascended (UE 5.5) Optimizer Core.
 //!
 //! Designed for 1–2 TFLOP no-dGPU / iGPU systems ("Perceived-Epic" visuals & stable frame pacing)
 //! while scaling across all modern 64-bit Intel, AMD, NVIDIA, handheld, and ARM64 Windows PCs
@@ -25,7 +25,7 @@ pub use crate::wukong_boost_hw::{
     WbStorefrontInstall, WbSystemEnvInfo,
 };
 
-pub const ARK_BOOST_VERSION: &str = "2.8.2";
+pub const ARK_BOOST_VERSION: &str = "2.8.3";
 
 /// Optional user override for UE 5.5 Lumen quality/performance tradeoff.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -679,6 +679,16 @@ pub fn probe_ark_storage_info(target_path: &Path) -> (ArkStorageKind, f64) {
                 total_bytes: *mut u64,
                 total_free: *mut u64,
             ) -> i32;
+            fn GetVolumePathNameW(
+                file_name: *const u16,
+                vol_path: *mut u16,
+                buf_len: u32,
+            ) -> i32;
+            fn GetVolumeNameForVolumeMountPointW(
+                mount_point: *const u16,
+                vol_name: *mut u16,
+                buf_len: u32,
+            ) -> i32;
             fn CreateFileW(
                 name: *const u16,
                 access: u32,
@@ -768,7 +778,32 @@ pub fn probe_ark_storage_info(target_path: &Path) -> (ArkStorageKind, f64) {
             }
         };
 
-        let vol_str = format!("\\\\.\\{drive_letter}:");
+        let vol_str = {
+            let mut mp_buf = [0u16; 260];
+            let mut vn_buf = [0u16; 64];
+            // SAFETY: null-terminated UTF-16 directory path and fixed stack output buffers.
+            let resolved = unsafe {
+                if GetVolumePathNameW(query_w.as_ptr(), mp_buf.as_mut_ptr(), mp_buf.len() as u32) != 0
+                    && GetVolumeNameForVolumeMountPointW(
+                        mp_buf.as_ptr(),
+                        vn_buf.as_mut_ptr(),
+                        vn_buf.len() as u32,
+                    ) != 0
+                {
+                    let len = vn_buf.iter().position(|&c| c == 0).unwrap_or(vn_buf.len());
+                    let s = String::from_utf16_lossy(&vn_buf[..len]);
+                    let trimmed = s.trim_end_matches('\\');
+                    if trimmed.starts_with("\\\\?\\Volume{") {
+                        Some(trimmed.to_string())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            resolved.unwrap_or_else(|| format!("\\\\.\\{drive_letter}:"))
+        };
         let vol_w = to_w(&vol_str);
         let mut kind = ArkStorageKind::Unknown;
         // SAFETY: zero desired access works unprivileged on volume device handles; always closed.
@@ -1014,6 +1049,7 @@ pub struct ArkBoostPlan {
     pub is_uma: bool,
     pub async_compute: bool,
     pub use_reflex: bool,
+    pub reflex_boost: bool,
     pub one_frame_thread_lag: bool,
     pub use_vsync: bool,
     pub tonemap_sharpen: f32,
@@ -1359,6 +1395,7 @@ pub fn estimate_ark_gpu_tflops(
         ("3070 ti", 21.7), ("3070", 20.3), ("3060 ti", 16.2), ("3060", 12.7),
         ("3050 ti", 5.3), ("3050", 9.1),
         ("2050 laptop", 5.5), ("rtx 2050", 5.5),
+        ("2080 max-q", 7.5), ("2070 max-q", 5.8), ("2060 max-q", 5.2),
         ("2080 super", 11.2), ("2080 ti", 13.4), ("2080", 10.1),
         ("2070 super", 9.1), ("2070", 7.5),
         ("2060 super", 7.2), ("2060", 6.5),
@@ -1369,6 +1406,8 @@ pub fn estimate_ark_gpu_tflops(
         ("mx250", 1.2), ("mx150", 1.1), ("940mx", 0.9),
         // AMD RDNA 1-4 / Discrete Vega / Mobile / Strix Halo / Handheld / APU
         ("rx vega 64", 12.7), ("vega 64", 12.7), ("rx vega 56", 10.5), ("vega 56", 10.5),
+        ("w7900", 61.0), ("w7800", 45.0), ("w7700", 28.0), ("w7600", 20.0), ("w7500", 12.0),
+        ("w6800", 17.8), ("w6600", 10.4),
         ("radeon vii", 13.8), ("7900m", 32.0), ("7700s", 22.0), ("7600m", 16.0), ("7600s", 16.0),
         ("6800m", 13.5), ("rx 6850m", 14.4), ("6700m", 10.6), ("6600m", 8.5), ("rx 6550m", 5.8), ("5700m", 7.9), ("5600m", 6.4), ("5500m", 4.6),
         ("9070 xt", 48.0), ("9070 gre", 34.0), ("9070", 36.0), ("9060 xt", 25.6), ("9060", 20.0),
@@ -1392,6 +1431,7 @@ pub fn estimate_ark_gpu_tflops(
         ("iris(r) xe", 1.9), ("iris xe", 1.9), ("iris plus", 1.1),
         ("uhd 770", 0.8), ("uhd 750", 0.8), ("uhd 730", 0.6), ("uhd 630", 0.45), ("uhd", 0.55),
         ("hd graphics", 0.45),
+        ("intel(r) graphics", 1.2), ("intel graphics", 1.2),
         ("adreno x2", 5.5), ("adreno x1-85", 3.8), ("adreno x1-45", 1.7), ("adreno", 2.2),
         ("warp", 0.4), ("basic render", 0.4),
     ];
@@ -1512,15 +1552,26 @@ pub fn supports_vrs_tier2(name: &str, vendor: GpuVendor) -> bool {
                 || n.contains("7900")
                 || n.contains("9060")
                 || n.contains("9070")
+                || n.contains("610m")
                 || n.contains("660m")
                 || n.contains("680m")
                 || n.contains("740m")
                 || n.contains("760m")
                 || n.contains("780m")
+                || n.contains("820m")
                 || n.contains("840m")
                 || n.contains("860m")
                 || n.contains("880m")
                 || n.contains("890m")
+                || n.contains("6550")
+                || n.contains("6850")
+                || n.contains("w6600")
+                || n.contains("w6800")
+                || n.contains("w7500")
+                || n.contains("w7600")
+                || n.contains("w7700")
+                || n.contains("w7800")
+                || n.contains("w7900")
                 || n.contains("8040s")
                 || n.contains("8050s")
                 || n.contains("8060s")
@@ -1846,6 +1897,10 @@ fn normalize_ark_game_root(raw: &Path) -> PathBuf {
         {
             return root.to_path_buf();
         }
+    } else if lc == "gamelaunchhelper.exe" {
+        if let Some(par) = raw.parent() {
+            return par.to_path_buf();
+        }
     } else if (lc == "win64" || lc == "wingdk") && par_lc == "binaries" {
         if let Some(root) = raw.parent().and_then(|p| p.parent()).and_then(|p| p.parent()) {
             return root.to_path_buf();
@@ -1867,6 +1922,8 @@ fn normalize_ark_game_root(raw: &Path) -> PathBuf {
         if let Some(root) = raw.parent() {
             return root.to_path_buf();
         }
+    } else if raw.join("Content\\ShooterGame").is_dir() && !raw.join("ShooterGame").is_dir() {
+        return raw.join("Content");
     }
     raw.to_path_buf()
 }
@@ -1879,6 +1936,9 @@ pub fn apply_ark_host_overrides(
     if let Some(gd_raw) = game_dir {
         let gd = normalize_ark_game_root(gd_raw);
         audit.game_root = Some(gd.clone());
+        audit.game_exe = None;
+        audit.paks_dir = None;
+        audit.launch_uri.clear();
         let win64 = gd.join("ShooterGame\\Binaries\\Win64\\ArkAscended.exe");
         let wingdk = gd.join("ShooterGame\\Binaries\\WinGDK\\ArkAscended.exe");
         if win64.is_file() {
@@ -1886,8 +1946,6 @@ pub fn apply_ark_host_overrides(
             audit.storefront = "Custom (Steam/Win64)";
             if gd.to_string_lossy().to_ascii_lowercase().contains("steamapps\\common") {
                 audit.launch_uri = format!("steam://rungameid/{ASA_STEAM_APP_ID}");
-            } else {
-                audit.launch_uri.clear();
             }
             if config_dir.is_none() {
                 let c = gd.join("ShooterGame\\Saved\\Config\\Windows");
@@ -1897,10 +1955,16 @@ pub fn apply_ark_host_overrides(
         } else if wingdk.is_file() {
             audit.game_exe = Some(wingdk);
             audit.storefront = "Custom (WinGDK)";
-            audit.launch_uri.clear();
             if config_dir.is_none() {
                 let c = discover_wingdk_config_dir(true)
                     .unwrap_or_else(|| gd.join("ShooterGame\\Saved\\Config\\WinGDK"));
+                audit.config_dir_exists = c.is_dir();
+                audit.config_dir = c;
+            }
+        } else {
+            audit.storefront = "Custom";
+            if config_dir.is_none() {
+                let c = gd.join("ShooterGame\\Saved\\Config\\Windows");
                 audit.config_dir_exists = c.is_dir();
                 audit.config_dir = c;
             }
@@ -2368,7 +2432,7 @@ pub fn solve_ark_boost_plan_with_lumen(
             true, true,
         ),
         ArkGpuTier::Tier4Enthusiast16Gb => (
-            62, 75, (clean_hz.round() as u32).clamp(60, 240), 16, 320, 4096, 1, 0.60,
+            62, 75, (clean_hz.round() as u32).clamp(60, 540), 16, 320, 4096, 1, 0.60,
             14, 18, 4096, 4, true, 64, true,
             true, 8, 128, 1.00, 768, 128,
             1.25, 8, 16, false, true, 8500, 1.00,
@@ -2388,7 +2452,7 @@ pub fn solve_ark_boost_plan_with_lumen(
             let f_fog_px = if eff_tf >= 50.0 { 4u32 } else { 8u32 };
             let f_fog_z = if eff_tf >= 50.0 { 192u32 } else { 128u32 };
             (
-                75u32, 100u32, (clean_hz.round() as u32).clamp(60, 240), f_probe, f_trace, f_atlas, 1u32, 0.75f32,
+                75u32, 100u32, (clean_hz.round() as u32).clamp(60, 540), f_probe, f_trace, f_atlas, 1u32, 0.75f32,
                 16u32, 18u32, f_vsm, 8u32, true, f_clouds, true,
                 true, f_fog_px, f_fog_z, f_nanite_edge, f_nanite_pool, f_temp,
                 f_vt, 16u32, 16u32, false, true, 16000u32, 1.35f32,
@@ -2497,7 +2561,7 @@ pub fn solve_ark_boost_plan_with_lumen(
     } else if matches!(tier, ArkGpuTier::Tier3UpperMid10Gb | ArkGpuTier::Tier4Enthusiast16Gb | ArkGpuTier::Tier5Flagship35Tf)
         && clean_hz >= 100.0
     {
-        fps_cap = ((clean_hz.round() as u32).saturating_sub(3)).clamp(60, 237);
+        fps_cap = ((clean_hz.round() as u32).saturating_sub(3)).clamp(60, 537);
     }
     if mode == ArkBoostMode::Auto {
         if audit.sys_env.on_battery {
@@ -2505,7 +2569,7 @@ pub fn solve_ark_boost_plan_with_lumen(
         }
         fps_cap = fps_cap.min((clean_hz.round() as u32).max(30));
     }
-    if audit.hdr10_active && matches!(tier, ArkGpuTier::Tier3UpperMid10Gb | ArkGpuTier::Tier4Enthusiast16Gb | ArkGpuTier::Tier5Flagship35Tf) {
+    if (audit.hdr10_active || hdr4k30) && !is_uma && usable_vram_mb >= 4_500 {
         allow_fp16 = true;
     }
 
@@ -2557,7 +2621,7 @@ pub fn solve_ark_boost_plan_with_lumen(
             if disp_hz >= 115.0 { 40 } else { 30 }
         } else if disp_hz >= 100.0 {
             let vrr_ceil = (disp_hz.round() as u32).saturating_sub(3);
-            (vrr_ceil / 2).clamp(30, 118)
+            (vrr_ceil / 2).clamp(30, 268)
         } else {
             30
         };
@@ -2973,7 +3037,7 @@ pub fn solve_ark_boost_plan_with_lumen(
         })
         + if !lumen_trans_front_layer { 0.02 } else { 0.0 };
     let _ = tf_norm;
-    let budget_ms = (1000.0 / final_cap.max(24) as f32).clamp(4.0, 41.67);
+    let budget_ms = (1000.0 / final_cap.max(24) as f32).clamp(1.85, 41.67);
 
     // 12-variable HyperSAT MaxSAT operating-point solve:
     // Vars 1..=10: internal scale [35, 40, 45, 50, 56, 62, 68, 75, 85, 100]
@@ -3003,7 +3067,7 @@ pub fn solve_ark_boost_plan_with_lumen(
     for (idx, &sc) in scales.iter().enumerate() {
         let v = (idx + 1) as i32;
         let est_fps = (eff_tf * 8.2 * opt_relief / ((sc as f32 / 56.0).powf(1.85) * px_ratio))
-            .clamp(10.0, 240.0);
+            .clamp(10.0, 540.0);
         let est_vram = ark_estimate_vram_mb(
             tier, disp_w, disp_h, sc, stream_pool, nanite_pool, vsm_pages, atlas_px,
             allow_fp16, vol_clouds, vol_fog, lumen_global_sdf_res, lumen_card_max_res, lumen_gi_method,
@@ -3041,7 +3105,7 @@ pub fn solve_ark_boost_plan_with_lumen(
 
     let scale_pct = scales[scale_idx].clamp(min_s, max_s);
     let est_base_fps = (eff_tf * 8.2 * opt_relief / ((scale_pct as f32 / 56.0).powf(1.85) * px_ratio))
-        .clamp(10.0, 240.0);
+        .clamp(10.0, 540.0);
     let est_vram_mb = ark_estimate_vram_mb(
         tier, disp_w, disp_h, scale_pct, stream_pool, nanite_pool, vsm_pages, atlas_px,
         use_fp16, vol_clouds, vol_fog, lumen_global_sdf_res, lumen_card_max_res, lumen_gi_method,
@@ -3062,7 +3126,7 @@ pub fn solve_ark_boost_plan_with_lumen(
         + if nanite_edge >= 2.0 { 0.12 } else { 0.0 }
         + lumen_opt_delta.max(0.0))
         .max(1.0);
-    let est_stock_fps = (est_base_fps / stock_load_mul).clamp(4.0, 240.0);
+    let est_stock_fps = (est_base_fps / stock_load_mul).clamp(4.0, 540.0);
     let est_stock_vram_mb = ark_estimate_vram_mb(
         ArkGpuTier::Tier4Enthusiast16Gb, disp_w, disp_h, scale_pct,
         stream_pool.max(2_048) + 768, 768, 4096, 4096, true, true, true, 252, 256, 1,
@@ -3145,12 +3209,18 @@ pub fn solve_ark_boost_plan_with_lumen(
         && (tier <= ArkGpuTier::Tier3UpperMid10Gb || flagship_vram_clamped);
 
     let use_reflex = audit.gpu_vendor == GpuVendor::Nvidia && !zero_gpu;
+    let reflex_boost = use_reflex && !audit.sys_env.on_battery;
     let mut note = if audit.rebar_warning {
         "WARNING: Intel Arc Resizable BAR looks disabled — enable ReBAR in BIOS for major UE 5.5 gains".to_string()
     } else if flagship_vram_clamped {
         "WARNING: Beyond-Epic forced on <8GB/UMA host — pools clamped to prevent OOM crash".to_string()
     } else if is_flagship_35tf {
-        "35+TF Beyond-Epic: 200% FP16 TSR + full-res GTAO/SSS + 8K Lumen/VSM (VRAM-scaled) + VRR Reflex".to_string()
+        format!(
+            "35+TF Beyond-Epic: {}% {} TSR + full-res GTAO/SSS + {}K Lumen/VSM + VRR Reflex",
+            tsr_history_pct,
+            if use_fp16 { "FP16" } else { "R11G11B10" },
+            atlas_px / 1024
+        )
     } else if is_max_fps_1tf && policy == ArkPolicyMode::SinglePlayerMax {
         "1–2TF Max-FPS (Single-Player): clouds/fog/Lumen stripped + thinned grass for peak FPS".to_string()
     } else if is_max_fps_1tf {
@@ -3304,6 +3374,7 @@ pub fn solve_ark_boost_plan_with_lumen(
         is_uma,
         async_compute,
         use_reflex,
+        reflex_boost,
         one_frame_thread_lag,
         use_vsync,
         tonemap_sharpen,
@@ -5034,5 +5105,55 @@ mod tests {
             scrub_windows_username_ci("path=\"C:\\Users\\Bob\"", "bob"),
             "path=\"C:\\Users\\<USER>\""
         );
+    }
+
+    #[test]
+    fn v283_540hz_vrr_reflex_battery_xbox_root_and_stale_override_clear() {
+        // 360 Hz & 540 Hz RTX 5090 VRR cap (native and OptiFlow 2x).
+        let r5090_360 = synthetic_audit("NVIDIA GeForce RTX 5090", GpuVendor::Nvidia, 32_768, 32_768, 65_536, false, 1920, 1080, 360.0);
+        let p360_off = solve_ark_boost_plan_full(&r5090_360, ArkBoostMode::Auto, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Dlss, ArkFrameGenMode::Off);
+        assert_eq!(p360_off.fps_cap, 357);
+        let p360_2x = solve_ark_boost_plan_full(&r5090_360, ArkBoostMode::Auto, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Dlss, ArkFrameGenMode::External2x);
+        assert_eq!(p360_2x.fps_cap, 178);
+
+        let r5090_540 = synthetic_audit("NVIDIA GeForce RTX 5090", GpuVendor::Nvidia, 32_768, 32_768, 65_536, false, 1920, 1080, 540.0);
+        let p540_off = solve_ark_boost_plan_full(&r5090_540, ArkBoostMode::Auto, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Dlss, ArkFrameGenMode::Off);
+        assert_eq!(p540_off.fps_cap, 537);
+        let p540_2x = solve_ark_boost_plan_full(&r5090_540, ArkBoostMode::Auto, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Dlss, ArkFrameGenMode::External2x);
+        assert_eq!(p540_2x.fps_cap, 268);
+
+        // RTX laptop on battery keeps Reflex enabled but disables Boost (Mode=1 vs Mode=2 on AC).
+        let mut lap = synthetic_audit("NVIDIA GeForce RTX 4060 Laptop GPU", GpuVendor::Nvidia, 8_192, 16_384, 16_384, false, 1920, 1080, 144.0);
+        lap.sys_env.on_battery = true;
+        let p_batt = solve_ark_boost_plan_for(&lap, ArkBoostMode::Auto, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Dlss);
+        assert!(p_batt.use_reflex && !p_batt.reflex_boost);
+        lap.sys_env.on_battery = false;
+        let p_ac = solve_ark_boost_plan_for(&lap, ArkBoostMode::Auto, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Dlss);
+        assert!(p_ac.use_reflex && p_ac.reflex_boost);
+
+        // 12 GB RTX 4070 SUPER Tier 5 note must reflect actual 100% TSR & 4K atlas (not 200%/8K).
+        let r4070s = synthetic_audit("NVIDIA GeForce RTX 4070 SUPER", GpuVendor::Nvidia, 12_288, 16_384, 32_768, false, 2560, 1440, 165.0);
+        let p4070s = solve_ark_boost_plan_for(&r4070s, ArkBoostMode::BeyondEpic35Tf, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Dlss);
+        assert!(p4070s.note.contains("100%") && p4070s.note.contains("4K"), "unexpected note: {}", p4070s.note);
+        assert!(!p4070s.note.contains("200%") && !p4070s.note.contains("8K"), "stale note: {}", p4070s.note);
+
+        // Xbox Content wrapper unwrapping & stale field clearing on --game-dir override.
+        let dir = std::env::temp_dir().join(format!("ark_v283_override_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("Content\\ShooterGame")).expect("mkdir content");
+        assert_eq!(normalize_ark_game_root(&dir), dir.join("Content"));
+
+        let empty_dir = dir.join("fresh_empty");
+        fs::create_dir_all(&empty_dir).expect("mkdir fresh");
+        let mut a = synthetic_audit("NVIDIA GeForce RTX 4060", GpuVendor::Nvidia, 8_192, 8_192, 16_384, false, 1920, 1080, 144.0);
+        a.game_exe = Some(PathBuf::from("C:\\old\\ArkAscended.exe"));
+        a.paks_dir = Some(PathBuf::from("C:\\old\\Paks"));
+        a.launch_uri = format!("steam://rungameid/{ASA_STEAM_APP_ID}");
+        apply_ark_host_overrides(&mut a, Some(&empty_dir), None);
+        assert!(a.game_exe.is_none(), "stale game_exe must be cleared");
+        assert!(a.paks_dir.is_none(), "stale paks_dir must be cleared");
+        assert!(a.launch_uri.is_empty(), "stale launch_uri must be cleared");
+        assert_eq!(a.storefront, "Custom");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

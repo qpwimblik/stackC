@@ -1,4 +1,4 @@
-//! ArkBoost v2.8.2 — Crash-Safe UE 5.5 INI Patcher, BattlEye-Safe Policy Isolation,
+//! ArkBoost v2.8.3 — Crash-Safe UE 5.5 INI Patcher, BattlEye-Safe Policy Isolation,
 //! Chaos Physics & Harmonic Substeps, Data-Efficiency Streaming + Net/Audio/GC Hygiene,
 //! Fast-Loading IoDispatcher + Async PSO Precaching + Level-Unload GC, Batched + LCN
 //! Active-Map/CurseForge Pre-Warmer, Two-Stage Overlapped Launch & Load-Burst Profiler.
@@ -410,7 +410,7 @@ pub fn build_ark_engine_cvars(p: &ArkBoostPlan) -> Vec<(&'static str, String)> {
 
     if p.use_reflex && p.vendor == GpuVendor::Nvidia {
         kvs.push(("t.Streamline.Reflex.Enable", "1".to_string()));
-        kvs.push(("t.Streamline.Reflex.Mode", "2".to_string()));
+        kvs.push(("t.Streamline.Reflex.Mode", if p.reflex_boost { "2" } else { "1" }.to_string()));
     }
 
     // Strict policy boundary: ONLY SinglePlayerMax emits aggressive visibility/GI culling & async physics CVars!
@@ -526,10 +526,8 @@ pub fn patch_ark_engine_ini(src: &str, plan: &ArkBoostPlan) -> String {
             if tr.starts_with('[') && tr.ends_with(']') {
                 // Guard against user-deleted end markers so subsequent sections are never swallowed.
                 in_managed = false;
+                in_phys_managed = false;
                 in_net_managed = false;
-                if in_phys_managed && !tr.eq_ignore_ascii_case("[/Script/Engine.PhysicsSettings]") {
-                    in_phys_managed = false;
-                }
             } else {
                 continue;
             }
@@ -804,6 +802,9 @@ pub fn build_ark_scalability_ini(p: &ArkBoostPlan) -> String {
         add(&format!("r.LumenScene.Radiosity.ProbeSpacing={}", p.lumen_radiosity_probe_spacing));
         add(&format!("r.LumenScene.GlobalSDF.Resolution={}", p.lumen_global_sdf_res));
         add(&format!("r.Lumen.ScreenProbeGather.StochasticInterpolation={}", u8::from(p.lumen_stochastic_interp)));
+        add(&format!("r.Lumen.ScreenProbeGather.IrradianceFormat={}", p.lumen_irradiance_format));
+        add(&format!("r.Lumen.ScreenProbeGather.ShortRangeAO={}", if p.lumen_diffuse_ssao { 0 } else { 1 }));
+        add(&format!("r.Lumen.DiffuseIndirect.SSAO={}", if p.lumen_diffuse_ssao { 1 } else { 0 }));
         add(&format!("r.Lumen.ScreenProbeGather.ShortRangeAO.BentNormal={}", u8::from(p.lumen_srao_bent_normal)));
         add(&format!("r.Lumen.ScreenProbeGather.ShortRangeAO.DownsampleFactor={}", p.lumen_srao_downsample));
         add(&format!("r.Lumen.ScreenProbeGather.ShortRangeAO.FoliageOcclusionStrength={:.2}", p.lumen_srao_foliage_strength));
@@ -1005,6 +1006,34 @@ mod win_rt {
             let h = OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
             if h.is_null() {
                 let access_denied = GetLastError() == 5;
+                if access_denied {
+                    let hq = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+                    if !hq.is_null() {
+                        let mut c_ft = FileTime { dw_low: 0, dw_high: 0 };
+                        let mut e_ft = FileTime { dw_low: 0, dw_high: 0 };
+                        let mut k_ft = FileTime { dw_low: 0, dw_high: 0 };
+                        let mut u_ft = FileTime { dw_low: 0, dw_high: 0 };
+                        let mut now_ft = FileTime { dw_low: 0, dw_high: 0 };
+                        let mut uptime_secs = 999u64;
+                        if GetProcessTimes(hq, &mut c_ft, &mut e_ft, &mut k_ft, &mut u_ft) != 0 {
+                            GetSystemTimeAsFileTime(&mut now_ft);
+                            let created = ((c_ft.dw_high as u64) << 32) | (c_ft.dw_low as u64);
+                            let now = ((now_ft.dw_high as u64) << 32) | (now_ft.dw_low as u64);
+                            uptime_secs = now.saturating_sub(created) / 10_000_000;
+                        }
+                        let mut io = IoCounters {
+                            read_ops: 0, write_ops: 0, other_ops: 0,
+                            read_bytes: 0, write_bytes: 0, other_bytes: 0,
+                        };
+                        let mut io_mb_s = 0.0f64;
+                        if GetProcessIoCounters(hq, &mut io) != 0 {
+                            io_mb_s = record_and_compute_io_mb_s(pid, io.read_bytes);
+                        }
+                        let loading_burst = uptime_secs < 45 || io_mb_s >= 20.0;
+                        let _ = CloseHandle(hq);
+                        return (false, loading_burst, true, io_mb_s);
+                    }
+                }
                 return (false, false, access_denied, 0.0);
             }
             let mut c_ft = FileTime { dw_low: 0, dw_high: 0 };
@@ -1335,6 +1364,7 @@ pub fn audit_ark_boost_drift(cfg_dir: &Path, plan: &ArkBoostPlan) -> ArkDriftRep
                 for expect in [
                     format!("r.LumenScene.DirectLighting.UpdateFactor={}", plan.lumen_direct_lighting_update),
                     format!("r.Lumen.ScreenProbeGather.TracingOctahedronResolution={}", plan.lumen_trace_oct_res),
+                    format!("r.Lumen.ScreenProbeGather.ShortRangeAO={}", if plan.lumen_diffuse_ssao { 0 } else { 1 }),
                     format!("r.Shadow.Virtual.MaxPhysicalPages={}", plan.vsm_physical_pages),
                 ] {
                     if !has_exact_ini_line(&txt, &expect) {
@@ -1415,10 +1445,8 @@ pub fn restore_ark_configs(cfg_dir: &Path, force: bool) -> Result<String, String
                         if tr == ARK_NET_END { in_net_managed = false; continue; }
                         if tr.starts_with('[') && tr.ends_with(']') {
                             in_managed = false;
+                            in_phys_managed = false;
                             in_net_managed = false;
-                            if in_phys_managed && !tr.eq_ignore_ascii_case("[/Script/Engine.PhysicsSettings]") {
-                                in_phys_managed = false;
-                            }
                         }
                         if !in_managed && !in_phys_managed && !in_net_managed { kept.push(raw); }
                     }
@@ -1678,10 +1706,10 @@ pub fn select_ark_gameplay_affinity(
     if processor_groups > 1 || logical_cpus == 0 {
         return None;
     }
-    if has_asym_l3 && vcache_mask != 0 {
+    if has_asym_l3 && vcache_mask.count_ones() >= 6 {
         return Some(vcache_mask as usize);
     }
-    if is_hybrid && p_core_mask != 0 {
+    if is_hybrid && p_core_mask.count_ones() >= 8 {
         return Some(p_core_mask as usize);
     }
     None
@@ -1988,10 +2016,23 @@ pub fn prewarm_ark_caches_for_map(
         run_slice(&queued);
     } else {
         let workers = qd.clamp(2, 8).min(queued.len());
-        let chunk_sz = queued.len().div_ceil(workers);
+        let mut buckets: Vec<Vec<(PathBuf, u64)>> = vec![Vec::new(); workers];
+        let mut loads = vec![0u64; workers];
+        for item in queued {
+            let best = loads
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, &l)| l)
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            loads[best] = loads[best].saturating_add(item.1);
+            buckets[best].push(item);
+        }
         std::thread::scope(|sc| {
-            for slice in queued.chunks(chunk_sz) {
-                sc.spawn(move || run_slice(slice));
+            for bucket in &buckets {
+                if !bucket.is_empty() {
+                    sc.spawn(move || run_slice(bucket));
+                }
             }
         });
     }
@@ -2455,14 +2496,25 @@ pub fn launch_ark_boosted_parallel(
     let map_owned = map_hint.map(str::to_string);
     let jh = std::thread::spawn(move || {
         let t_s2 = Instant::now();
+        let (_, avail_ram_mb, _) = sample_memory_stats();
+        let s2_budget_bytes = recommended_ark_prewarm_budget_mb_live(a_bg.ram_mb, avail_ram_mb, None)
+            .saturating_sub(128)
+            .max(64)
+            * 1024
+            * 1024;
+        let mut s2_planned = 0u64;
         let mut stage2_items: Vec<(PathBuf, u64)> = Vec::new();
         let mut seen_s2: HashSet<String> = HashSet::new();
         let mut add_s2 = |p: PathBuf, sz: u64, cap: u64| {
+            if s2_planned >= s2_budget_bytes {
+                return;
+            }
             let k = p.to_string_lossy().to_ascii_lowercase();
             if seen_s2.insert(k) {
-                let take = sz.min(cap);
+                let take = sz.min(cap).min(s2_budget_bytes - s2_planned);
                 if take > 0 {
                     stage2_items.push((p, take));
+                    s2_planned += take;
                 }
             }
         };
@@ -3326,7 +3378,8 @@ mod tests {
     #[test]
     fn v281_multi_group_affinity_and_load_bench_target_drive_work() {
         assert_eq!(select_ark_gameplay_affinity(true, 0x0F, false, 0, 2, 128), None);
-        assert_eq!(select_ark_gameplay_affinity(true, 0x0F, false, 0, 1, 16), Some(0x0F));
+        assert_eq!(select_ark_gameplay_affinity(true, 0x0F, false, 0, 1, 16), None);
+        assert_eq!(select_ark_gameplay_affinity(true, 0xFF, false, 0, 1, 16), Some(0xFF));
 
         let dir = std::env::temp_dir().join(format!("ark_v281_lbench_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -3384,5 +3437,42 @@ mod tests {
         assert!(dr_sca.drifted);
         assert!(dr_sca.reasons.iter().any(|r| r.contains("Scalability.ini drift")));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn v283_scalability_srao_reflex_battery_and_hybrid_starvation_guard() {
+        let mut a = probe_ark_host_with_options(None, None, false);
+        a.gpu_vendor = GpuVendor::Nvidia;
+        a.gpu_name = "NVIDIA GeForce RTX 4060 Laptop GPU".to_string();
+        a.is_integrated = false;
+        a.vram_mb = 8_192;
+        a.sys_env.on_battery = true;
+        let p_batt = solve_ark_boost_plan_for(&a, ArkBoostMode::Auto, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Dlss);
+        let eng_batt = patch_ark_engine_ini("", &p_batt);
+        assert!(eng_batt.contains("t.Streamline.Reflex.Mode=1"));
+        a.sys_env.on_battery = false;
+        let p_ac = solve_ark_boost_plan_for(&a, ArkBoostMode::Auto, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Dlss);
+        let eng_ac = patch_ark_engine_ini("", &p_ac);
+        assert!(eng_ac.contains("t.Streamline.Reflex.Mode=2"));
+
+        let sca = build_ark_scalability_ini(&p_ac);
+        let expect_srao = format!("r.Lumen.ScreenProbeGather.ShortRangeAO={}", if p_ac.lumen_diffuse_ssao { 0 } else { 1 });
+        let expect_ssao = format!("r.Lumen.DiffuseIndirect.SSAO={}", if p_ac.lumen_diffuse_ssao { 1 } else { 0 });
+        assert!(sca.contains(&expect_srao));
+        assert!(sca.contains(&expect_ssao));
+        assert!(sca.contains(&format!("r.Lumen.ScreenProbeGather.IrradianceFormat={}", p_ac.lumen_irradiance_format)));
+
+        // Malformed ARK_PHYS_BEGIN without end marker must recover on next [/Script/Engine.PhysicsSettings].
+        let broken = format!(
+            "[SystemSettings]\r\n\r\n[/Script/Engine.PhysicsSettings]\r\n{ARK_PHYS_BEGIN}\r\nstale=1\r\n[/Script/Engine.PhysicsSettings]\r\nCustomKeep=42\r\n"
+        );
+        let repaired = patch_ark_engine_ini(&broken, &p_ac);
+        assert!(repaired.contains("CustomKeep=42"), "section after malformed phys marker must not be swallowed");
+
+        // Hybrid 4-thread P-core mask stays unpinned; >=8-thread P-core mask pins cleanly.
+        assert_eq!(select_ark_gameplay_affinity(true, 0x0F, false, 0, 1, 12), None);
+        assert_eq!(select_ark_gameplay_affinity(true, 0xFF, false, 0, 1, 16), Some(0xFF));
+        assert_eq!(select_ark_gameplay_affinity(false, 0, true, 0x0F, 1, 16), None);
+        assert_eq!(select_ark_gameplay_affinity(false, 0, true, 0x3F, 1, 16), Some(0x3F));
     }
 }

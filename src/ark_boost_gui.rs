@@ -1,4 +1,4 @@
-//! ArkBoost v2.8.2 — Console-Free Per-Monitor DPI v2 Win32 Dashboard.
+//! ArkBoost v2.8.3 — Console-Free Per-Monitor DPI v2 Win32 Dashboard.
 //!
 //! Zero external crates, `WM_COMMAND` `BN_CLICKED` filtered, full `WM_DPICHANGED` child re-layout,
 //! CRLF-normalized 512 KiB Consolas log, clean `CoUninitialize`, `--stop-gui` support.
@@ -21,6 +21,7 @@ pub struct ArkGuiInitOpts {
     pub disp_idx: Option<u32>,
     pub game_dir: Option<PathBuf>,
     pub config_dir: Option<PathBuf>,
+    pub fast_load: bool,
 }
 
 pub(crate) fn compute_eff_dpi_x(cw: i32, dpi: i32) -> i32 {
@@ -48,8 +49,8 @@ mod win_gui {
     use std::sync::Mutex;
 
     use crate::ark_boost_core::{
-        apply_ark_host_overrides, default_ark_boost_data_dir, format_ark_audit,
-        format_ark_diagnostic_report, format_ark_plan, format_ark_profile_diff,
+        apply_ark_fast_load_override, apply_ark_host_overrides, default_ark_boost_data_dir,
+        format_ark_audit, format_ark_diagnostic_report, format_ark_plan, format_ark_profile_diff,
         probe_ark_host_with_options, run_ark_roofline_bench, set_windows_high_perf_gpu_pref,
         solve_ark_boost_plan_with_lumen, ArkBoostMode, ArkFrameGenMode, ArkHostAudit,
         ArkLumenQuality, ArkPolicyMode, ArkUpscaler, ARK_BOOST_VERSION,
@@ -263,6 +264,7 @@ mod win_gui {
     static SEL_FG: Mutex<ArkFrameGenMode> = Mutex::new(ArkFrameGenMode::Auto);
     static SEL_GPU: AtomicUsize = AtomicUsize::new(usize::MAX);
     static SEL_DISP: AtomicUsize = AtomicUsize::new(usize::MAX);
+    static SEL_FAST_LOAD: AtomicBool = AtomicBool::new(false);
     static GAME_DIR_OV: Mutex<Option<PathBuf>> = Mutex::new(None);
     static CFG_DIR_OV: Mutex<Option<PathBuf>> = Mutex::new(None);
     static CACHED_AUDIT: Mutex<Option<ArkHostAudit>> = Mutex::new(None);
@@ -587,7 +589,8 @@ mod win_gui {
         let force_refresh = matches!(id, ID_AUDIT | ID_GPU_CYC | ID_DISP_CYC);
         let a = current_audit(force_refresh, false);
         let (mode, policy, up, fg, lum) = cur_selection();
-        let plan = solve_ark_boost_plan_with_lumen(&a, mode, policy, up, fg, lum);
+        let mut plan = solve_ark_boost_plan_with_lumen(&a, mode, policy, up, fg, lum);
+        apply_ark_fast_load_override(&mut plan, SEL_FAST_LOAD.load(Ordering::Relaxed));
         refresh_status(hwnd, &a);
 
         match id {
@@ -603,7 +606,8 @@ mod win_gui {
                 spawn_bg_task(hwnd, "Running live D3D11 Roofline benchmark (background)...", move || {
                     let br = run_ark_roofline_bench(g_idx);
                     let a2 = current_audit(true, false);
-                    let p2 = solve_ark_boost_plan_with_lumen(&a2, mode, policy, up, fg, lum);
+                    let mut p2 = solve_ark_boost_plan_with_lumen(&a2, mode, policy, up, fg, lum);
+                    apply_ark_fast_load_override(&mut p2, SEL_FAST_LOAD.load(Ordering::Relaxed));
                     let text = format!(
                         "=== Live D3D11 Roofline Benchmark ===\nOK={} | Adapter={} | {:.2} TF | {:.1} GB/s | {} ({:.0} ms)\nCache: {}\nNote : {}\n\n{}",
                         br.ok, br.adapter_name, br.tflops_median, br.bw_gbs_median,
@@ -960,6 +964,7 @@ mod win_gui {
         if let Ok(mut lm) = SEL_LUMEN.lock() { *lm = opts.lumen_q; }
         SEL_GPU.store(opts.gpu_idx.map(|v| v as usize).unwrap_or(usize::MAX), Ordering::Relaxed);
         SEL_DISP.store(opts.disp_idx.map(|v| v as usize).unwrap_or(usize::MAX), Ordering::Relaxed);
+        SEL_FAST_LOAD.store(opts.fast_load, Ordering::Relaxed);
         if let Ok(mut g) = GAME_DIR_OV.lock() { *g = opts.game_dir; }
         if let Ok(mut c) = CFG_DIR_OV.lock() { *c = opts.config_dir; }
         enable_dpi_v2();
@@ -1042,10 +1047,14 @@ mod win_gui {
             let dpi = get_window_dpi(hwnd);
             CUR_DPI.store(dpi as usize, Ordering::Relaxed);
             if dpi != 96 {
-                let s_ww = scaled(BASE_W, dpi).min((sw - 20).max(400));
-                let s_wh = scaled(BASE_H, dpi).min((sh - 20).max(320));
-                let s_wx = wa.left + ((sw - s_ww) / 2).max(0);
-                let s_wy = wa.top + ((sh - s_wh) / 2).max(0);
+                let wa2 = active_monitor_work_area(hwnd);
+                let wa2_w = wa2.right - wa2.left;
+                let wa2_h = wa2.bottom - wa2.top;
+                let (sw2, sh2) = if wa2_w > 0 && wa2_h > 0 { (wa2_w, wa2_h) } else { (sw, sh) };
+                let s_ww = scaled(BASE_W, dpi).min((sw2 - 20).max(400));
+                let s_wh = scaled(BASE_H, dpi).min((sh2 - 20).max(320));
+                let s_wx = wa2.left + ((sw2 - s_ww) / 2).max(0);
+                let s_wy = wa2.top + ((sh2 - s_wh) / 2).max(0);
                 let _ = MoveWindow(hwnd, s_wx, s_wy, s_ww, s_wh, 1);
             }
 
@@ -1108,9 +1117,11 @@ mod win_gui {
             let mut cr = ArkRect::default();
             let _ = GetClientRect(hwnd, &mut cr);
             apply_layout(hwnd, (cr.right - cr.left).max(400), (cr.bottom - cr.top).max(300), dpi);
+            let _ = UpdateWindow(hwnd);
             let a = current_audit(true, false);
             let (m0, pol0, up0, fg0, lum0) = cur_selection();
-            let p = solve_ark_boost_plan_with_lumen(&a, m0, pol0, up0, fg0, lum0);
+            let mut p = solve_ark_boost_plan_with_lumen(&a, m0, pol0, up0, fg0, lum0);
+            apply_ark_fast_load_override(&mut p, SEL_FAST_LOAD.load(Ordering::Relaxed));
             refresh_status(hwnd, &a);
             set_log(hwnd, &format!("{}\n{}", format_ark_audit(&a), format_ark_plan(&p)));
             let _ = UpdateWindow(hwnd);

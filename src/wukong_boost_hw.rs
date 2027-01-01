@@ -115,7 +115,8 @@ pub fn is_known_uma_adapter_name(name: &str) -> bool {
         "610m", "660m", "680m", "740m", "760m", "780m", "820m", "840m", "860m", "880m", "890m",
         "8040s", "8050s", "8060s", "ryzen z1", "z1 extreme", "z2 extreme", "z2 go",
         "van gogh", "custom gpu 0405",
-        "radeon(tm) graphics", "amd radeon graphics", "iris", "uhd", "hd graphics",
+        "radeon(tm) graphics", "amd radeon graphics", "radeon(tm) vega", "iris", "uhd", "hd graphics",
+        "intel(r) graphics", "intel graphics",
         "arc graphics", "arc(tm) graphics",
         "140v", "130v", "140t", "130t", "adreno x2", "adreno", "snapdragon",
     ];
@@ -454,12 +455,17 @@ mod win_hw {
         }
     }
 
-    fn d3d11_create_device_fn() -> Option<
-        unsafe extern "system" fn(
-            *mut c_void, u32, isize, u32, *const u32, u32, u32,
-            *mut *mut c_void, *mut u32, *mut *mut c_void,
-        ) -> i32,
-    > {
+    type FnD3d11CreateDevice = unsafe extern "system" fn(
+        *mut c_void, u32, isize, u32, *const u32, u32, u32,
+        *mut *mut c_void, *mut u32, *mut *mut c_void,
+    ) -> i32;
+
+    type FnD3dCompile = unsafe extern "system" fn(
+        *const u8, usize, *const u8, *const c_void, *mut c_void,
+        *const u8, *const u8, u32, u32, *mut *mut c_void, *mut *mut c_void,
+    ) -> i32;
+
+    fn d3d11_create_device_fn() -> Option<FnD3d11CreateDevice> {
         static MOD: OnceLock<isize> = OnceLock::new();
         let h = *MOD.get_or_init(|| unsafe { LoadLibraryA(c"d3d11.dll".as_ptr().cast()) });
         if h == 0 {
@@ -472,12 +478,7 @@ mod win_hw {
         }
     }
 
-    fn d3d_compile_fn() -> Option<
-        unsafe extern "system" fn(
-            *const u8, usize, *const u8, *const c_void, *mut c_void,
-            *const u8, *const u8, u32, u32, *mut *mut c_void, *mut *mut c_void,
-        ) -> i32,
-    > {
+    fn d3d_compile_fn() -> Option<FnD3dCompile> {
         static MOD: OnceLock<isize> = OnceLock::new();
         let h = *MOD.get_or_init(|| unsafe {
             for dll in [c"d3dcompiler_47.dll", c"d3dcompiler_46.dll", c"d3dcompiler_43.dll"] {
@@ -679,6 +680,8 @@ mod win_hw {
                             if dm.dm_display_frequency >= 23 {
                                 hz = match dm.dm_display_frequency {
                                     23 => 23.976, 29 => 29.97, 59 => 59.94, 119 => 119.88,
+                                    143 => 143.98, 239 => 239.96, 359 => 359.94,
+                                    479 => 479.96, 539 => 539.96,
                                     v => v as f64,
                                 };
                             }
@@ -738,9 +741,17 @@ mod win_hw {
         type GetData = unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void, u32, u32) -> i32;
         let gd: GetData = com_vfn(ctx, 29);
         let t0 = Instant::now();
+        let mut spins = 0u32;
         let mut hr = gd(ctx, qry, out, sz, 0);
         while hr == 1 && t0.elapsed().as_secs() < max_s {
-            std::hint::spin_loop();
+            if spins < 200 {
+                std::hint::spin_loop();
+            } else if spins < 400 {
+                std::thread::yield_now();
+            } else {
+                std::thread::sleep(std::time::Duration::from_micros(250));
+            }
+            spins = spins.saturating_add(1);
             hr = gd(ctx, qry, out, sz, 0);
         }
         hr == 0
@@ -821,17 +832,43 @@ void main(uint3 dtid : SV_DispatchThreadID) {
                 release_com(dev); release_com(ctx);
                 return WbGpuBenchResult { adapter_index: adapter_idx, adapter_name: name, ok: false, note: format!("D3D11CreateDevice failed (0x{hr_d:08x})"), ..Default::default() };
             }
-            let b_fma = compile_cs_hw(compile, FMA_CS);
-            let b_init = compile_cs_hw(compile, INIT_CS);
-            let b_bw = compile_cs_hw(compile, BW_CS);
-            if b_fma.is_null() || b_init.is_null() || b_bw.is_null() {
-                release_com(b_fma); release_com(b_init); release_com(b_bw); release_com(ctx); release_com(dev);
-                return WbGpuBenchResult { adapter_index: adapter_idx, adapter_name: name, ok: false, note: "cs_5_0 compile failed".to_string(), ..Default::default() };
-            }
-
             type BlobPtr = unsafe extern "system" fn(*mut c_void) -> *const c_void;
             type BlobSz = unsafe extern "system" fn(*mut c_void) -> usize;
             type CrCs = unsafe extern "system" fn(*mut c_void, *const c_void, usize, *mut c_void, *mut *mut c_void) -> i32;
+
+            type DxbcTriple = (Vec<u8>, Vec<u8>, Vec<u8>);
+            static ROOFLINE_DXBC: OnceLock<Option<DxbcTriple>> = OnceLock::new();
+            let cached = ROOFLINE_DXBC.get_or_init(|| {
+                let b_fma = compile_cs_hw(compile, FMA_CS);
+                let b_init = compile_cs_hw(compile, INIT_CS);
+                let b_bw = compile_cs_hw(compile, BW_CS);
+                let read_blob = |b: *mut c_void| -> Option<Vec<u8>> {
+                    if b.is_null() {
+                        return None;
+                    }
+                    let ptr = (com_vfn::<BlobPtr>(b, 3))(b) as *const u8;
+                    let sz = (com_vfn::<BlobSz>(b, 4))(b);
+                    if !ptr.is_null() && sz > 0 {
+                        Some(std::slice::from_raw_parts(ptr, sz).to_vec())
+                    } else {
+                        None
+                    }
+                };
+                let out = match (read_blob(b_fma), read_blob(b_init), read_blob(b_bw)) {
+                    (Some(v1), Some(v2), Some(v3)) => Some((v1, v2, v3)),
+                    _ => None,
+                };
+                release_com(b_fma);
+                release_com(b_init);
+                release_com(b_bw);
+                out
+            });
+            let Some((dx_fma, dx_init, dx_bw)) = cached.as_ref() else {
+                release_com(ctx);
+                release_com(dev);
+                return WbGpuBenchResult { adapter_index: adapter_idx, adapter_name: name, ok: false, note: "cs_5_0 compile failed".to_string(), ..Default::default() };
+            };
+
             type CrBuf = unsafe extern "system" fn(*mut c_void, *const D3d11BufferDesc, *const c_void, *mut *mut c_void) -> i32;
             type CrSrv = unsafe extern "system" fn(*mut c_void, *mut c_void, *const D3d11SrvDesc, *mut *mut c_void) -> i32;
             type CrUav = unsafe extern "system" fn(*mut c_void, *mut c_void, *const D3d11UavDesc, *mut *mut c_void) -> i32;
@@ -844,10 +881,9 @@ void main(uint3 dtid : SV_DispatchThreadID) {
             type Dispatch = unsafe extern "system" fn(*mut c_void, u32, u32, u32);
 
             let (mut cs_fma, mut cs_init, mut cs_bw) = (null_mut(), null_mut(), null_mut());
-            let _ = (com_vfn::<CrCs>(dev, 18))(dev, (com_vfn::<BlobPtr>(b_fma, 3))(b_fma), (com_vfn::<BlobSz>(b_fma, 4))(b_fma), null_mut(), &mut cs_fma);
-            let _ = (com_vfn::<CrCs>(dev, 18))(dev, (com_vfn::<BlobPtr>(b_init, 3))(b_init), (com_vfn::<BlobSz>(b_init, 4))(b_init), null_mut(), &mut cs_init);
-            let _ = (com_vfn::<CrCs>(dev, 18))(dev, (com_vfn::<BlobPtr>(b_bw, 3))(b_bw), (com_vfn::<BlobSz>(b_bw, 4))(b_bw), null_mut(), &mut cs_bw);
-            release_com(b_fma); release_com(b_init); release_com(b_bw);
+            let _ = (com_vfn::<CrCs>(dev, 18))(dev, dx_fma.as_ptr().cast(), dx_fma.len(), null_mut(), &mut cs_fma);
+            let _ = (com_vfn::<CrCs>(dev, 18))(dev, dx_init.as_ptr().cast(), dx_init.len(), null_mut(), &mut cs_init);
+            let _ = (com_vfn::<CrCs>(dev, 18))(dev, dx_bw.as_ptr().cast(), dx_bw.len(), null_mut(), &mut cs_bw);
 
             // Adaptive working set: 128 MiB (64+64) on >=4 GB GPUs to defeat L2/L3 caches, 32 MiB on low-VRAM/UMA.
             let n_elem: u32 = if vram_mb >= 4096 { 4_194_304 } else { 1_048_576 };
@@ -1257,6 +1293,9 @@ mod tests {
         assert!(is_virtual_display_adapter("Microsoft Hyper-V Video", 0x1414, 0));
         assert!(is_known_uma_adapter_name("AMD Radeon 820M"));
         assert!(is_known_uma_adapter_name("Qualcomm Adreno X2"));
+        assert!(is_known_uma_adapter_name("Intel(R) Graphics"));
+        assert!(is_known_uma_adapter_name("AMD Radeon(TM) Vega Graphics"));
+        assert!(!is_known_uma_adapter_name("AMD Radeon RX Vega 64"));
         assert!(is_virtual_display_adapter("Microsoft Basic Render Driver", 0x1414, 0));
         assert!(is_virtual_display_adapter("DisplayLink USB Device", 0x17E9, 0));
         assert!(!is_virtual_display_adapter("NVIDIA GeForce RTX 4050 Laptop GPU", 0x10DE, 0));
