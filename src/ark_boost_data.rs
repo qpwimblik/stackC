@@ -1,4 +1,4 @@
-//! ArkBoost v2.4.2 — FastCDC Parallel `PTZ-LZ2` Dedup Save Archiver, Zero-Alloc SHA-256,
+//! ArkBoost v2.4.3 — FastCDC Parallel `PTZ-LZ2` Dedup Save Archiver, Zero-Alloc SHA-256,
 //! Entropy-Guided Storage Scanner (Parallel WOF), LRU Restore Cache & BC7/BC6H Suite.
 //!
 //! Zero external crates, zero `.unwrap()`/`.expect()` outside `#[cfg(test)]`, zero DLL injection.
@@ -572,6 +572,14 @@ pub fn backup_ark_saves_pzr1(src_dir: &Path, out_archive: &Path) -> Result<ArkSa
     if !src_dir.is_dir() {
         return Err(format!("Save source directory not found: {}", src_dir.display()));
     }
+    if let Ok(meta) = fs::symlink_metadata(out_archive) {
+        if meta.file_type().is_symlink() || meta.is_dir() {
+            return Err(format!(
+                "Archive output path cannot be a symlink or directory: {}",
+                out_archive.display()
+            ));
+        }
+    }
     if let Some(par) = out_archive.parent() {
         fs::create_dir_all(par).map_err(|e| format!("mkdir {}: {e}", par.display()))?;
     }
@@ -914,6 +922,17 @@ fn restore_arkz_v2(archive_path: &Path, dest_dir: &Path) -> Result<(usize, u64, 
 /// Verifies `ARKZ` header & SHA-256 BEFORE extracting any files, with strict path-traversal protection.
 /// Supports both `ARKZ v2` (streaming `PTZ-LZ2` + dedup) and legacy `ARKZ v1` (`PZR1`).
 pub fn restore_ark_saves_pzr1(archive_path: &Path, dest_dir: &Path) -> Result<(usize, u64, String), String> {
+    if archive_path.is_dir() {
+        return Err(format!("Archive path is a directory: {}", archive_path.display()));
+    }
+    if let Ok(meta) = fs::symlink_metadata(dest_dir) {
+        if meta.file_type().is_symlink() || meta.is_file() {
+            return Err(format!(
+                "Restore destination cannot be a symlink or regular file: {}",
+                dest_dir.display()
+            ));
+        }
+    }
     let mut head = [0u8; 8];
     {
         let mut f = fs::File::open(archive_path).map_err(|e| format!("read {}: {e}", archive_path.display()))?;
@@ -1188,7 +1207,7 @@ pub fn export_ark_sys_hygiene_script(
 // 5. DevKit / UE 5.5 Data Efficiency Header (`HyperDataPzr1.h`)
 // ============================================================================
 
-pub const HYPER_ARK_DATA_PZR1_H: &str = r#"// ArkHyperPathMod v2.4.2 — BC7/BC6H Plane De-Interleaver, 3-Probe Entropy Gate & Zen DDC Guide
+pub const HYPER_ARK_DATA_PZR1_H: &str = r#"// ArkHyperPathMod v2.4.3 — BC7/BC6H Plane De-Interleaver, 3-Probe Entropy Gate & Zen DDC Guide
 // Single-Player / Unofficial ARK DevKit (UE 5.5) only — zero external dependencies.
 #pragma once
 #include <cmath>
@@ -1470,6 +1489,31 @@ mod tests {
         assert_eq!(bytes, payload.len() as u64);
         assert_eq!(sha_r, rep.sha256_hex);
         assert_eq!(fs::read(dst.join("Cluster").join(fname)).expect("read uni"), payload);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn arkz_v2_rejects_dir_archive_and_file_dest_upfront() {
+        let dir = std::env::temp_dir().join(format!("ark_guard_v2_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let src = dir.join("src");
+        let existing_dir = dir.join("already_dir");
+        fs::create_dir_all(&src).expect("mkdir src");
+        fs::create_dir_all(&existing_dir).expect("mkdir existing");
+        fs::write(src.join("save.ini"), b"A=1\r\n").expect("write save");
+
+        assert!(backup_ark_saves_pzr1(&src, &existing_dir).is_err());
+
+        let arc = dir.join("ok.arkz");
+        backup_ark_saves_pzr1(&src, &arc).expect("backup ok");
+        let regular_file = dir.join("not_a_dir.txt");
+        fs::write(&regular_file, b"hello").expect("write file");
+        assert!(restore_ark_saves_pzr1(&existing_dir, &dir.join("out")).is_err());
+        assert!(restore_ark_saves_pzr1(&arc, &regular_file).is_err());
+
+        for ent in fs::read_dir(&dir).expect("rd").flatten() {
+            assert!(!ent.file_name().to_string_lossy().contains(".tmp."));
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

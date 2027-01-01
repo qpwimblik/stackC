@@ -1,4 +1,4 @@
-//! ArkBoost v2.4.2 — Cross-Vendor SM5.0 Pyramidal Optical Flow + `S^3` ZCBF Verifier,
+//! ArkBoost v2.4.3 — Cross-Vendor SM5.0 Pyramidal Optical Flow + `S^3` ZCBF Verifier,
 //! Multi-GPU Dual-Adapter Pre-Flight Bench, Reversible PSO/Shader Cache Repair &
 //! 1-Click ARK DevKit / UE 5.5 `HyperPath + HyperPhysics + HyperData` Mod Plugin Exporter.
 //!
@@ -651,32 +651,97 @@ pub fn export_ark_devkit_hyperpath_plugin(out_dir: &Path) -> Result<(PathBuf, us
 }}
 "#
     );
+    let pyr_usf = HYPER_UNREAL_OPTIFLOW_PYRAMID_USF
+        .replace("/Plugin/HyperUnrealBoost/", "/Plugin/ArkHyperPathMod/")
+        .replace("HyperUnrealBoost", "ArkHyperPathMod");
+    let tsr6_usf = HYPER_UNREAL_TSR6_USF
+        .replace("/Plugin/HyperUnrealBoost/", "/Plugin/ArkHyperPathMod/")
+        .replace("HyperUnrealBoost", "ArkHyperPathMod");
+    let view_ext_h = HYPER_UNREAL_VIEW_EXT_H
+        .replace("HYPERUNREALBOOST_API", "ARKHYPERPATHMOD_API")
+        .replace("HyperUnrealBoost", "ArkHyperPathMod");
+    let view_ext_cpp = HYPER_UNREAL_VIEW_EXT_CPP
+        .replace("/Plugin/HyperUnrealBoost/", "/Plugin/ArkHyperPathMod/")
+        .replace("HyperUnrealBoost", "ArkHyperPathMod");
+    let build_cs = r#"// ArkHyperPathMod — UE 5.5 / ARK DevKit ModuleRules
+using UnrealBuildTool;
+
+public class ArkHyperPathMod : ModuleRules
+{
+    public ArkHyperPathMod(ReadOnlyTargetRules Target) : base(Target)
+    {
+        PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
+
+        PublicDependencyModuleNames.AddRange(new string[]
+        {
+            "Core",
+            "CoreUObject",
+            "Engine",
+            "RenderCore",
+            "Renderer",
+            "RHI",
+            "Projects"
+        });
+    }
+}
+"#;
+    let module_cpp = r#"// ArkHyperPathMod — Module Entry & Virtual Shader Directory Registration
+#include "CoreMinimal.h"
+#include "Interfaces/IPluginManager.h"
+#include "Misc/Paths.h"
+#include "Modules/ModuleManager.h"
+#include "ShaderCore.h"
+
+class FArkHyperPathModModule : public IModuleInterface
+{
+public:
+    virtual void StartupModule() override
+    {
+        if (const TSharedPtr<IPlugin> Plugin = IPluginManager::Get().FindPlugin(TEXT("ArkHyperPathMod")))
+        {
+            const FString ShaderDir = FPaths::Combine(Plugin->GetBaseDir(), TEXT("Shaders"));
+            AddShaderSourceDirectoryMapping(TEXT("/Plugin/ArkHyperPathMod"), ShaderDir);
+        }
+    }
+
+    virtual void ShutdownModule() override {}
+};
+
+IMPLEMENT_MODULE(FArkHyperPathModModule, ArkHyperPathMod)
+"#;
+
     let readme = format!(
         "ArkHyperPathMod v{ARK_BOOST_VERSION} — ARK DevKit / UE 5.5 HyperPath + HyperPhysics + HyperData Plugin\r\n\
          ======================================================================================\r\n\
          STRICTLY for Single-Player / Unofficial ARK DevKit modding.\r\n\
          Do NOT copy into retail BattlEye-protected Official multiplayer installs.\r\n\r\n\
-         Contents (12 files):\r\n\
+         Contents (14 files):\r\n\
+           - ArkHyperPathMod.uplugin\r\n\
            - Shaders/Private/HyperUnrealPath.ush            (Analytic quadrics, Kulla-Conty, Glome GI, EWA + W1.58A8 SR)\r\n\
-           - Shaders/Private/HyperOptiFlowPyramid.usf       (3-level pyramidal + disentangled reflection flow CS)\r\n\
-           - Shaders/Private/HyperTsr6Resolve.usf           (Demodulated HyperTSR 6.0 + 1-step IBP resolve CS)\r\n\
+           - Shaders/Private/HyperUnrealOptiFlowPyramid.usf (3-level pyramidal + disentangled reflection flow CS)\r\n\
+           - Shaders/Private/HyperUnrealTSR6.usf            (Demodulated HyperTSR 6.0 + 1-step IBP resolve CS)\r\n\
            - Shaders/Private/HyperXpbdColorCS.usf           (Cross-vendor SM5.0+ Graph-Colored XPBD + ZCBF CS)\r\n\
-           - Source/ArkHyperPathMod/Public/HyperUnrealViewExt.h\r\n\
-           - Source/ArkHyperPathMod/Private/HyperUnrealViewExt.cpp\r\n\
+           - Source/ArkHyperPathMod/ArkHyperPathMod.Build.cs\r\n\
+           - Source/ArkHyperPathMod/Private/ArkHyperPathModModule.cpp\r\n\
+           - Source/ArkHyperPathMod/Public/HyperUnrealViewExtension.h\r\n\
+           - Source/ArkHyperPathMod/Private/HyperUnrealViewExtension.cpp\r\n\
            - Source/ArkHyperPathMod/Public/HyperXpbdPhysics.h\r\n\
            - Source/ArkHyperPathMod/Public/HyperPga3DMotor.h\r\n\
            - Source/ArkHyperPathMod/Public/HyperMorton23Broadphase.h\r\n\
-           - Source/ArkHyperPathMod/Public/HyperDataPzr1.h  (BC7/BC6H de-interleaver, entropy gate & Zen DDC)\r\n"
+           - Source/ArkHyperPathMod/Public/HyperDataPzr1.h  (BC7/BC6H de-interleaver, entropy gate & Zen DDC)\r\n\
+           - README_DEVKIT_MOD.txt\r\n"
     );
 
     let files: &[(PathBuf, &str)] = &[
         (mod_root.join("ArkHyperPathMod.uplugin"), uplugin.as_str()),
         (shaders_priv.join("HyperUnrealPath.ush"), HYPER_UNREAL_PATH_USH),
-        (shaders_priv.join("HyperOptiFlowPyramid.usf"), HYPER_UNREAL_OPTIFLOW_PYRAMID_USF),
-        (shaders_priv.join("HyperTsr6Resolve.usf"), HYPER_UNREAL_TSR6_USF),
+        (shaders_priv.join("HyperUnrealOptiFlowPyramid.usf"), pyr_usf.as_str()),
+        (shaders_priv.join("HyperUnrealTSR6.usf"), tsr6_usf.as_str()),
         (shaders_priv.join("HyperXpbdColorCS.usf"), HYPER_ARK_XPBD_COLOR_CS_USF),
-        (src_pub.join("HyperUnrealViewExt.h"), HYPER_UNREAL_VIEW_EXT_H),
-        (src_priv.join("HyperUnrealViewExt.cpp"), HYPER_UNREAL_VIEW_EXT_CPP),
+        (mod_root.join("Source").join("ArkHyperPathMod").join("ArkHyperPathMod.Build.cs"), build_cs),
+        (src_priv.join("ArkHyperPathModModule.cpp"), module_cpp),
+        (src_pub.join("HyperUnrealViewExtension.h"), view_ext_h.as_str()),
+        (src_priv.join("HyperUnrealViewExtension.cpp"), view_ext_cpp.as_str()),
         (src_pub.join("HyperXpbdPhysics.h"), HYPER_ARK_XPBD_PHYSICS_H),
         (src_pub.join("HyperPga3DMotor.h"), HYPER_ARK_PGA3D_MOTOR_H),
         (src_pub.join("HyperMorton23Broadphase.h"), HYPER_ARK_MORTON23_BROADPHASE_H),
@@ -734,23 +799,45 @@ mod tests {
     }
 
     #[test]
-    fn export_ark_devkit_hyperpath_plugin_writes_all_12_files() {
+    fn export_ark_devkit_hyperpath_plugin_writes_all_14_compile_ready_files() {
         let dir = std::env::temp_dir().join(format!("ark_devkit_exp_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let (root, count) = export_ark_devkit_hyperpath_plugin(&dir).expect("export");
-        assert_eq!(count, 12);
+        assert_eq!(count, 14);
         assert!(root.join("ArkHyperPathMod.uplugin").is_file());
         assert!(root.join("Shaders/Private/HyperUnrealPath.ush").is_file());
-        assert!(root.join("Shaders/Private/HyperOptiFlowPyramid.usf").is_file());
-        assert!(root.join("Shaders/Private/HyperTsr6Resolve.usf").is_file());
+        let pyr_p = root.join("Shaders/Private/HyperUnrealOptiFlowPyramid.usf");
+        let tsr_p = root.join("Shaders/Private/HyperUnrealTSR6.usf");
+        assert!(pyr_p.is_file());
+        assert!(tsr_p.is_file());
         assert!(root.join("Shaders/Private/HyperXpbdColorCS.usf").is_file());
-        assert!(root.join("Source/ArkHyperPathMod/Public/HyperUnrealViewExt.h").is_file());
-        assert!(root.join("Source/ArkHyperPathMod/Private/HyperUnrealViewExt.cpp").is_file());
+        assert!(root.join("Source/ArkHyperPathMod/ArkHyperPathMod.Build.cs").is_file());
+        let mod_p = root.join("Source/ArkHyperPathMod/Private/ArkHyperPathModModule.cpp");
+        assert!(mod_p.is_file());
+        let ve_h_p = root.join("Source/ArkHyperPathMod/Public/HyperUnrealViewExtension.h");
+        let ve_c_p = root.join("Source/ArkHyperPathMod/Private/HyperUnrealViewExtension.cpp");
+        assert!(ve_h_p.is_file());
+        assert!(ve_c_p.is_file());
         assert!(root.join("Source/ArkHyperPathMod/Public/HyperXpbdPhysics.h").is_file());
         assert!(root.join("Source/ArkHyperPathMod/Public/HyperPga3DMotor.h").is_file());
         assert!(root.join("Source/ArkHyperPathMod/Public/HyperMorton23Broadphase.h").is_file());
         assert!(root.join("Source/ArkHyperPathMod/Public/HyperDataPzr1.h").is_file());
         assert!(root.join("README_DEVKIT_MOD.txt").is_file());
+
+        for p in [&pyr_p, &tsr_p, &ve_h_p, &ve_c_p] {
+            let txt = fs::read_to_string(p).expect("read exported file");
+            assert!(!txt.contains("HyperUnrealBoost"), "remnant in {}", p.display());
+            assert!(!txt.contains("HYPERUNREALBOOST_API"), "API remnant in {}", p.display());
+        }
+        let ve_h = fs::read_to_string(&ve_h_p).expect("read ve_h");
+        assert!(ve_h.contains("#include \"HyperUnrealViewExtension.generated.h\""));
+        assert!(ve_h.contains("ARKHYPERPATHMOD_API"));
+        let ve_c = fs::read_to_string(&ve_c_p).expect("read ve_c");
+        assert!(ve_c.contains("#include \"HyperUnrealViewExtension.h\""));
+        assert!(ve_c.contains("/Plugin/ArkHyperPathMod/Private/HyperUnrealOptiFlowPyramid.usf"));
+        assert!(ve_c.contains("/Plugin/ArkHyperPathMod/Private/HyperUnrealTSR6.usf"));
+        let mod_cpp = fs::read_to_string(&mod_p).expect("read mod_cpp");
+        assert!(mod_cpp.contains("AddShaderSourceDirectoryMapping(TEXT(\"/Plugin/ArkHyperPathMod\")"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

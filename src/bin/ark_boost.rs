@@ -1,4 +1,4 @@
-//! `ark_boost.exe` v2.4.2 — BattlEye-Safe Universal ARK: Survival Ascended (UE 5.5) Optimizer.
+//! `ark_boost.exe` v2.4.3 — BattlEye-Safe Universal ARK: Survival Ascended (UE 5.5) Optimizer.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -54,6 +54,44 @@ fn parse_u32_opt(args: &[String], flag: &str) -> Result<Option<u32>, String> {
         .map_err(|_| format!("Value out of u32 range for {flag}: {n}"))
 }
 
+fn validate_enum_flag(flag: &str, raw: &str) -> Result<(), String> {
+    let val = raw.trim().to_ascii_lowercase();
+    let ok = match flag {
+        "--mode" => matches!(
+            val.as_str(),
+            "auto" | "1tf-epic" | "1tf_epic" | "perceived-epic" | "perceived_epic" | "1tflop"
+                | "tier0" | "igpu-epic" | "1tf-fps" | "1tf_fps" | "max-fps" | "max_fps"
+                | "survival" | "2tflop" | "tier1" | "low" | "eco" | "balanced" | "bal" | "mid"
+                | "apu" | "tier2" | "epic" | "high" | "quality" | "ultra" | "enthusiast"
+                | "tier4" | "beyond-epic" | "beyond_epic" | "beyond" | "35tf" | "flagship"
+                | "tier5" | "4k30" | "4k30hdr" | "hdr4k30" | "tv"
+        ),
+        "--policy" => matches!(
+            val.as_str(),
+            "mp" | "multi" | "multiplayer" | "official" | "safe" | "battleye"
+                | "sp" | "single" | "singleplayer" | "single-player" | "max" | "offline"
+        ),
+        "--upscaler" => matches!(val.as_str(), "tsr" | "fsr" | "fsr3" | "xess" | "dlss"),
+        "--fg" => matches!(
+            val.as_str(),
+            "auto" | "off" | "none" | "0" | "1x" | "2x" | "ext" | "external" | "optiflow"
+                | "sm5" | "engine" | "fsr3" | "dlssg" | "in-engine" | "inengine"
+        ),
+        _ => true,
+    };
+    if ok {
+        Ok(())
+    } else {
+        let hint = match flag {
+            "--policy" => " (expected mp|sp)",
+            "--upscaler" => " (expected tsr|fsr|xess|dlss)",
+            "--fg" => " (expected auto|off|2x|engine)",
+            _ => "",
+        };
+        Err(format!("Invalid {flag} value: '{raw}'{hint}"))
+    }
+}
+
 fn validate_cli_args(args: &[String]) -> Result<(), String> {
     const BOOL_FLAGS: &[&str] = &[
         "--force", "--apply", "--export-wof", "--bench", "--set", "--clear",
@@ -73,6 +111,7 @@ fn validate_cli_args(args: &[String]) -> Result<(), String> {
                 if val.is_empty() {
                     return Err(format!("Missing value for {flag}"));
                 }
+                validate_enum_flag(flag, val)?;
                 i += 1;
                 continue;
             }
@@ -89,6 +128,7 @@ fn validate_cli_args(args: &[String]) -> Result<(), String> {
             if !PATH_FLAGS.contains(&a) && next.starts_with("--") {
                 return Err(format!("Missing value for {a}"));
             }
+            validate_enum_flag(a, next)?;
             i += 2;
             continue;
         }
@@ -101,49 +141,8 @@ fn validate_cli_args(args: &[String]) -> Result<(), String> {
         }
         i += 1;
     }
-
-    if let Some(raw) = parse_opt(args, "--mode") {
-        let ok = matches!(
-            raw.trim().to_ascii_lowercase().as_str(),
-            "auto" | "1tf-epic" | "1tf_epic" | "perceived-epic" | "perceived_epic" | "1tflop"
-                | "tier0" | "igpu-epic" | "1tf-fps" | "1tf_fps" | "max-fps" | "max_fps"
-                | "survival" | "2tflop" | "tier1" | "low" | "eco" | "balanced" | "bal" | "mid"
-                | "apu" | "tier2" | "epic" | "high" | "quality" | "ultra" | "enthusiast"
-                | "tier4" | "beyond-epic" | "beyond_epic" | "beyond" | "35tf" | "flagship"
-                | "tier5" | "4k30" | "4k30hdr" | "hdr4k30" | "tv"
-        );
-        if !ok {
-            return Err(format!("Invalid --mode value: '{raw}'"));
-        }
-    }
-    if let Some(raw) = parse_opt(args, "--policy") {
-        let ok = matches!(
-            raw.trim().to_ascii_lowercase().as_str(),
-            "mp" | "multi" | "multiplayer" | "official" | "safe" | "battleye"
-                | "sp" | "single" | "singleplayer" | "single-player" | "max" | "offline"
-        );
-        if !ok {
-            return Err(format!("Invalid --policy value: '{raw}' (expected mp|sp)"));
-        }
-    }
-    if let Some(raw) = parse_opt(args, "--upscaler") {
-        let ok = matches!(
-            raw.trim().to_ascii_lowercase().as_str(),
-            "tsr" | "fsr" | "fsr3" | "xess" | "dlss"
-        );
-        if !ok {
-            return Err(format!("Invalid --upscaler value: '{raw}' (expected tsr|fsr|xess|dlss)"));
-        }
-    }
-    if let Some(raw) = parse_opt(args, "--fg") {
-        let ok = matches!(
-            raw.trim().to_ascii_lowercase().as_str(),
-            "auto" | "off" | "none" | "0" | "1x" | "2x" | "ext" | "external" | "optiflow"
-                | "sm5" | "engine" | "fsr3" | "dlssg" | "in-engine" | "inengine"
-        );
-        if !ok {
-            return Err(format!("Invalid --fg value: '{raw}' (expected auto|off|2x|engine)"));
-        }
+    if args.iter().any(|x| x == "--set") && args.iter().any(|x| x == "--clear") {
+        return Err("Cannot combine --set and --clear".to_string());
     }
     Ok(())
 }
@@ -190,7 +189,7 @@ fn print_help() {
            ark_boost restore-saves <in.arkz> <dest_dir>         SHA-256 verified restore (v1/v2)\n\
            ark_boost sys-hygiene-script                         Export reversible MM/ASPM script\n\
            ark_boost repair-cache [--apply]                     Dry-run/reversible PSO cache reset\n\
-           ark_boost export-devkit [out_dir]                    Export 12-file HyperPath+Phys+Data mod\n\
+           ark_boost export-devkit [out_dir]                    Export 14-file HyperPath+Phys+Data mod\n\
            ark_boost apply [--mode=...] [--policy=mp|sp] [--force]\n\
            ark_boost guard [--mode=...] [--force]               Check & repair config drift\n\
            ark_boost restore [--force]                          Restore .pre_ark_boost.bak originals\n\
@@ -415,10 +414,16 @@ fn main() -> ExitCode {
                     let out = pos.get(1).map(PathBuf::from).unwrap_or_else(|| {
                         default_ark_boost_data_dir().join("ark_boost_report.txt")
                     });
+                    if let Ok(meta) = std::fs::symlink_metadata(&out) {
+                        if meta.file_type().is_symlink() || meta.is_dir() {
+                            eprintln!("REPORT_ERR|Output path cannot be a symlink or directory: {}", out.display());
+                            return ExitCode::FAILURE;
+                        }
+                    }
                     if let Some(par) = out.parent() {
                         let _ = std::fs::create_dir_all(par);
                     }
-                    match std::fs::write(&out, &report) {
+                    match stackc::deep_io::write_atomic_str(&out, &report) {
                         Ok(()) => { println!("REPORT_OK|path={}", out.display()); ExitCode::SUCCESS }
                         Err(e) => { eprintln!("REPORT_ERR|{e}"); ExitCode::FAILURE }
                     }

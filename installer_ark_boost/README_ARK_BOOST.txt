@@ -1,10 +1,32 @@
-ArkBoost v2.4.2 — Universal ARK: Survival Ascended (UE 5.5) Optimizer
+ArkBoost v2.4.3 — Universal ARK: Survival Ascended (UE 5.5) Optimizer
 ====================================================================
 
 Designed to deliver "Perceived-Epic" visuals and crash-free stability on
 1-2 TFLOP no-dGPU / iGPU systems (Intel UHD / Iris Xe, AMD Vega / 660M / 680M)
 while scaling seamlessly to strong APUs, handhelds, and 35+ TFLOP flagship
 RTX 4070S+/4080/4090/5080/5090 & RX 7800 XT/7900 XTX/9070 XT systems.
+
+New in v2.4.3 (Third-Pass Forensic Audit & UE 5.5 Alignment)
+- Fixed UE 5.5 CVars: switched Reflex to `t.Streamline.Reflex.Enable/Mode`,
+  emitted `r.Lumen.ScreenProbeGather.ShortRangeAO` before `DiffuseIndirect.SSAO`,
+  replaced `r.TSR.ThinGeometryDetection.ShadingRate` with `r.TSR.ThinGeometryDetection`,
+  removed deprecated `r.TSR.History.GrandReprojection`, kept 8-bit anti-banding
+  dithering (`r.Tonemapper.GrainQuantization=1`), and fixed inverted
+  `r.Shadow.Virtual.Clipmap.WPODisableDistance.LodBias` (0 on Tier 0-1 -> 3 on Tier 5).
+- Fixed pre-first-launch Xbox/Game Pass (`WinGDK`) config discovery and
+  parent-aware `normalize_ark_game_root` handling for `Config\Windows`, `Config\WinGDK`,
+  `Binaries\Win64/WinGDK`, `Saved`, and `ArkAscended.exe`.
+- Upgraded DevKit export (`ArkHyperPathMod`) to 14 compile-ready UE 5.5 files:
+  added `ArkHyperPathMod.Build.cs` & `ArkHyperPathModModule.cpp` (virtual shader
+  directory mapping), aligned `HyperUnrealViewExtension.h/.cpp` & `.usf` filenames,
+  and replaced `HYPERUNREALBOOST_API` / `/Plugin/HyperUnrealBoost/`.
+- Hardened save archiver (`backup-saves`/`restore-saves`) against directory/symlink
+  archive or file destination paths; hardened CLI multi-occurrence enum validation,
+  `--set` / `--clear` mutual exclusion, and atomic `export-report`.
+- Guarded GUI DPI font replacement against null GDI handles, added immediate
+  repaint feedback on Apply/Self-Test, fixed MSI `SetupDlg` tab ring, and added
+  complete `ErrorDlg` buttons (`O,Y,N,C,R,I,A`).
+- Eliminated the sole `cargo clippy --tests` warning across all `ark_boost*` files.
 
 New in v2.4.2 (Second-Pass Forensic Audit & Hardening)
 - Fixed >64-core multi-group CPU affinity masking (`group == 0` filter) and

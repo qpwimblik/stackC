@@ -1,4 +1,4 @@
-//! ArkBoost v2.4.2 — BattlEye-Safe Universal ARK: Survival Ascended (UE 5.5) Optimizer Core.
+//! ArkBoost v2.4.3 — BattlEye-Safe Universal ARK: Survival Ascended (UE 5.5) Optimizer Core.
 //!
 //! Designed for 1–2 TFLOP no-dGPU / iGPU systems ("Perceived-Epic" visuals & stable frame pacing)
 //! while scaling across all modern 64-bit Intel, AMD, NVIDIA, handheld, and ARM64 Windows PCs
@@ -25,7 +25,7 @@ pub use crate::wukong_boost_hw::{
     WbStorefrontInstall, WbSystemEnvInfo,
 };
 
-pub const ARK_BOOST_VERSION: &str = "2.4.2";
+pub const ARK_BOOST_VERSION: &str = "2.4.3";
 pub const ASA_STEAM_APP_ID: &str = "2399830";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -1116,10 +1116,11 @@ fn check_steam_lib_ark(lib_root: &Path) -> Option<WbStorefrontInstall> {
     )
 }
 
-fn discover_wingdk_config_dir() -> Option<PathBuf> {
+fn discover_wingdk_config_dir(allow_uninitialized_pkg: bool) -> Option<PathBuf> {
     let local = known_local_app_data_dir()?;
     let pkgs = local.join("Packages");
     let rd = fs::read_dir(pkgs).ok()?;
+    let mut first_pkg_cfg: Option<PathBuf> = None;
     for entry in rd.flatten() {
         let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
         if name.contains("studiowildcard") {
@@ -1129,9 +1130,16 @@ fn discover_wingdk_config_dir() -> Option<PathBuf> {
             if cfg.is_dir() {
                 return Some(cfg);
             }
+            if first_pkg_cfg.is_none() {
+                first_pkg_cfg = Some(cfg);
+            }
         }
     }
-    None
+    if allow_uninitialized_pkg {
+        first_pkg_cfg
+    } else {
+        None
+    }
 }
 
 pub fn discover_ark_storefront() -> Option<(WbStorefrontInstall, PathBuf)> {
@@ -1172,7 +1180,7 @@ pub fn discover_ark_storefront() -> Option<(WbStorefrontInstall, PathBuf)> {
             "XboxGames\\ARK Survival Ascended\\Content",
         ] {
             if let Some(f) = check_ark_install(&drv.join(xrel), "Xbox/Game Pass (WinGDK)", "", true) {
-                let cfg = discover_wingdk_config_dir()
+                let cfg = discover_wingdk_config_dir(true)
                     .unwrap_or_else(|| f.root.join("ShooterGame\\Saved\\Config\\WinGDK"));
                 return Some((f, cfg));
             }
@@ -1186,14 +1194,14 @@ pub fn discover_ark_storefront() -> Option<(WbStorefrontInstall, PathBuf)> {
             "XboxGames\\ARK Survival Ascended\\Content",
         ] {
             if let Some(f) = check_ark_install(&hp.join(xrel), "Xbox/Game Pass (WinGDK)", "", true) {
-                let cfg = discover_wingdk_config_dir()
+                let cfg = discover_wingdk_config_dir(true)
                     .unwrap_or_else(|| f.root.join("ShooterGame\\Saved\\Config\\WinGDK"));
                 return Some((f, cfg));
             }
         }
     }
     // 3. Fallback: WinGDK config dir present without readable XboxGames binary folder
-    if let Some(cfg) = discover_wingdk_config_dir() {
+    if let Some(cfg) = discover_wingdk_config_dir(false) {
         let dummy = WbStorefrontInstall {
             storefront: "Xbox/Game Pass (WinGDK)",
             root: cfg.clone(),
@@ -1238,17 +1246,42 @@ pub fn discover_ark_shader_cache_dirs(vendor: GpuVendor, game_root: Option<&Path
 }
 
 fn normalize_ark_game_root(raw: &Path) -> PathBuf {
-    let lc = raw.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
-    if lc == "win64" || lc == "wingdk" {
+    let name_lc = |p: &Path| {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase()
+    };
+    let lc = name_lc(raw);
+    let par_lc = raw.parent().map(name_lc).unwrap_or_default();
+    if lc == "arkascended.exe" {
+        if let Some(root) = raw
+            .parent()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+        {
+            return root.to_path_buf();
+        }
+    } else if (lc == "win64" || lc == "wingdk") && par_lc == "binaries" {
         if let Some(root) = raw.parent().and_then(|p| p.parent()).and_then(|p| p.parent()) {
+            return root.to_path_buf();
+        }
+    } else if (lc == "windows" || lc == "wingdk") && par_lc == "config" {
+        if let Some(root) = raw
+            .parent()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+        {
+            return root.to_path_buf();
+        }
+    } else if lc == "saved" && par_lc == "shootergame" {
+        if let Some(root) = raw.parent().and_then(|p| p.parent()) {
             return root.to_path_buf();
         }
     } else if lc == "shootergame" {
         if let Some(root) = raw.parent() {
-            return root.to_path_buf();
-        }
-    } else if lc == "arkascended.exe" {
-        if let Some(root) = raw.parent().and_then(|p| p.parent()).and_then(|p| p.parent()).and_then(|p| p.parent()) {
             return root.to_path_buf();
         }
     }
@@ -1277,7 +1310,8 @@ pub fn apply_ark_host_overrides(
             audit.game_exe = Some(wingdk);
             audit.storefront = "Custom (WinGDK)";
             if config_dir.is_none() {
-                let c = gd.join("ShooterGame\\Saved\\Config\\WinGDK");
+                let c = discover_wingdk_config_dir(true)
+                    .unwrap_or_else(|| gd.join("ShooterGame\\Saved\\Config\\WinGDK"));
                 audit.config_dir_exists = c.is_dir();
                 audit.config_dir = c;
             }
@@ -2081,12 +2115,11 @@ pub fn solve_ark_boost_plan_full(
     let lumen_card_refresh = if flagship_full { 0.25 } else { 0.125 };
     let vsm_lod_bias_local = if flagship_full { -0.50 } else if tier == ArkGpuTier::Tier4Enthusiast16Gb { 0.0 } else { 0.50 };
     let vsm_samples_local = if flagship_full { 4 } else { 2 };
-    let vsm_wpo_disable_lod_bias = if tier <= ArkGpuTier::Tier1Budget2Tflop {
-        3
-    } else if tier <= ArkGpuTier::Tier3UpperMid10Gb {
-        1
-    } else {
-        0
+    let vsm_wpo_disable_lod_bias = match tier {
+        ArkGpuTier::Tier0Ultra1Tflop | ArkGpuTier::Tier1Budget2Tflop => 0,
+        ArkGpuTier::Tier2ApuMid6Gb | ArkGpuTier::Tier3UpperMid10Gb => 1,
+        ArkGpuTier::Tier4Enthusiast16Gb => 2,
+        ArkGpuTier::Tier5Flagship35Tf => if flagship_full { 3 } else { 0 },
     };
     let one_frame_thread_lag = tier <= ArkGpuTier::Tier1Budget2Tflop;
     let use_vsync = hdr4k30;
@@ -2793,6 +2826,7 @@ pub fn format_ark_diagnostic_report(audit: &ArkHostAudit, plan: &ArkBoostPlan) -
 mod tests {
     use super::*;
 
+    #[allow(clippy::too_many_arguments)]
     fn synthetic_audit(
         name: &str,
         vendor: GpuVendor,
@@ -2951,7 +2985,38 @@ mod tests {
 
         let p_low = solve_ark_boost_plan_for(&uma, ArkBoostMode::PerceivedEpic1Tflop, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Tsr);
         assert!(p_low.one_frame_thread_lag);
-        assert_eq!(p_low.vsm_wpo_disable_lod_bias, 3);
+        assert_eq!(p_low.vsm_wpo_disable_lod_bias, 0);
+        assert_eq!(p_amd.vsm_wpo_disable_lod_bias, 3);
+        assert_eq!(p_uma.vsm_wpo_disable_lod_bias, 0);
+    }
+
+    #[test]
+    fn normalize_ark_game_root_unwraps_binaries_config_saved_and_exe_paths() {
+        let root = PathBuf::from("D:\\Games\\ARK Survival Ascended");
+        assert_eq!(
+            normalize_ark_game_root(&root.join("ShooterGame\\Binaries\\Win64")),
+            root
+        );
+        assert_eq!(
+            normalize_ark_game_root(&root.join("ShooterGame\\Binaries\\WinGDK")),
+            root
+        );
+        assert_eq!(
+            normalize_ark_game_root(&root.join("ShooterGame\\Saved\\Config\\Windows")),
+            root
+        );
+        assert_eq!(
+            normalize_ark_game_root(&root.join("ShooterGame\\Saved\\Config\\WinGDK")),
+            root
+        );
+        assert_eq!(
+            normalize_ark_game_root(&root.join("ShooterGame\\Saved")),
+            root
+        );
+        assert_eq!(
+            normalize_ark_game_root(&root.join("ShooterGame\\Binaries\\Win64\\ArkAscended.exe")),
+            root
+        );
     }
 
     #[test]

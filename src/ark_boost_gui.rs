@@ -1,4 +1,4 @@
-//! ArkBoost v2.4.2 — Console-Free Per-Monitor DPI v2 Win32 Dashboard.
+//! ArkBoost v2.4.3 — Console-Free Per-Monitor DPI v2 Win32 Dashboard.
 //!
 //! Zero external crates, `WM_COMMAND` `BN_CLICKED` filtered, full `WM_DPICHANGED` child re-layout,
 //! CRLF-normalized 512 KiB Consolas log, clean `CoUninitialize`, `--stop-gui` support.
@@ -332,20 +332,24 @@ mod win_gui {
         unsafe {
             let ui_font = CreateFontW(-scaled(12, dpi), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, to_wide("Segoe UI").as_ptr());
             let mono_font = CreateFontW(-scaled(13, dpi), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, to_wide("Consolas").as_ptr());
-            let old_ui = H_FONT_UI.swap(ui_font as usize, Ordering::Relaxed) as *mut c_void;
-            let old_mono = H_FONT_MONO.swap(mono_font as usize, Ordering::Relaxed) as *mut c_void;
-            for &(id, _, _, _, _) in LAYOUT {
-                let c = GetDlgItem(hwnd, id as i32);
-                if !c.is_null() {
-                    let _ = SendMessageW(c, WM_SETFONT, ui_font as usize, 1);
+            if !ui_font.is_null() {
+                let old_ui = H_FONT_UI.swap(ui_font as usize, Ordering::Relaxed) as *mut c_void;
+                for &(id, _, _, _, _) in LAYOUT {
+                    let c = GetDlgItem(hwnd, id as i32);
+                    if !c.is_null() {
+                        let _ = SendMessageW(c, WM_SETFONT, ui_font as usize, 1);
+                    }
                 }
+                if !old_ui.is_null() { let _ = DeleteObject(old_ui); }
             }
-            let log = GetDlgItem(hwnd, ID_LOG as i32);
-            if !log.is_null() {
-                let _ = SendMessageW(log, WM_SETFONT, mono_font as usize, 1);
+            if !mono_font.is_null() {
+                let old_mono = H_FONT_MONO.swap(mono_font as usize, Ordering::Relaxed) as *mut c_void;
+                let log = GetDlgItem(hwnd, ID_LOG as i32);
+                if !log.is_null() {
+                    let _ = SendMessageW(log, WM_SETFONT, mono_font as usize, 1);
+                }
+                if !old_mono.is_null() { let _ = DeleteObject(old_mono); }
             }
-            if !old_ui.is_null() { let _ = DeleteObject(old_ui); }
-            if !old_mono.is_null() { let _ = DeleteObject(old_mono); }
         }
     }
 
@@ -474,6 +478,9 @@ mod win_gui {
                 set_log(hwnd, &format_ark_profile_diff(&plan));
             }
             ID_APPLY => {
+                set_log(hwnd, "Applying ArkBoost & pre-warming caches...");
+                // SAFETY: forces immediate repaint before synchronous apply + cache pre-warm.
+                unsafe { let _ = UpdateWindow(hwnd); }
                 match apply_ark_boost_to_dir(&a.config_dir, &plan, false) {
                     Ok(rep) => {
                         let a2 = current_audit(true, false);
@@ -591,6 +598,9 @@ mod win_gui {
                 }
             }
             ID_SELFTEST => {
+                set_log(hwnd, "Running 14/14 self-test...");
+                // SAFETY: forces immediate repaint before synchronous self-test.
+                unsafe { let _ = UpdateWindow(hwnd); }
                 match run_ark_self_test() {
                     Ok(msg) => set_log(hwnd, &msg),
                     Err(e) => set_log(hwnd, &format!("SELF_TEST_FAIL: {e}")),

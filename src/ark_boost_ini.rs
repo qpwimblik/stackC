@@ -1,4 +1,4 @@
-//! ArkBoost v2.4.2 — Crash-Safe UE 5.5 INI Patcher, BattlEye-Safe Policy Isolation,
+//! ArkBoost v2.4.3 — Crash-Safe UE 5.5 INI Patcher, BattlEye-Safe Policy Isolation,
 //! Chaos Physics & Harmonic Substeps, Data-Efficiency Streaming + Net/Audio/GC Hygiene,
 //! Drift Guard, Byte-Exact Restore, Storage-QD Priority Pre-Warmer & 2-Phase Runtime Governor.
 //!
@@ -227,7 +227,6 @@ pub fn build_ark_engine_cvars(p: &ArkBoostPlan) -> Vec<(&'static str, String)> {
         ("r.TSR.History.R11G11B10", r11.to_string()),
         ("r.TSR.History.UpdateQuality", "3".to_string()),
         ("r.TSR.History.SampleCount", p.tsr_sample_count.to_string()),
-        ("r.TSR.History.GrandReprojection", "1".to_string()),
         ("r.TSR.History.RejectionBias", "0.0".to_string()),
         ("r.TSR.ShadingRejection.Flickering", "1".to_string()),
         ("r.TSR.ShadingRejection.Flickering.Period", p.tsr_flicker_period.to_string()),
@@ -238,7 +237,7 @@ pub fn build_ark_engine_cvars(p: &ArkBoostPlan) -> Vec<(&'static str, String)> {
         ("r.TSR.RejectionAntiAliasingQuality", "2".to_string()),
         ("r.TSR.Velocity.WeightClampingSampleCount", "4".to_string()),
         ("r.TSR.Velocity.Extrapolation", "1".to_string()),
-        ("r.TSR.ThinGeometryDetection.ShadingRate", "1".to_string()),
+        ("r.TSR.ThinGeometryDetection", "1".to_string()),
         ("r.TSR.Resurrection", "1".to_string()),
         ("r.TSR.Translucency.EnableResurrection", "1".to_string()),
         ("r.TSR.AsyncCompute", tsr_async.to_string()),
@@ -280,6 +279,7 @@ pub fn build_ark_engine_cvars(p: &ArkBoostPlan) -> Vec<(&'static str, String)> {
         ("r.Lumen.ScreenProbeGather.Temporal.DistanceThreshold", format!("{:.3}", p.lumen_temporal_dist_thresh)),
         ("r.Lumen.ScreenProbeGather.TwoSidedFoliageBackfaceDiffuse", if p.lumen_foliage_backface { "1" } else { "0" }.to_string()),
         ("r.Lumen.Reflections.ScreenTraces.MaxSteps", p.lumen_refl_screen_steps.to_string()),
+        ("r.Lumen.ScreenProbeGather.ShortRangeAO", if p.lumen_diffuse_ssao { "0" } else { "1" }.to_string()),
         ("r.Lumen.DiffuseIndirect.SSAO", if p.lumen_diffuse_ssao { "1" } else { "0" }.to_string()),
         ("r.SSR.Quality", "0".to_string()),
         // Virtual Shadow Maps (page-pool guard)
@@ -306,7 +306,7 @@ pub fn build_ark_engine_cvars(p: &ArkBoostPlan) -> Vec<(&'static str, String)> {
         ("r.MotionBlurQuality", "0".to_string()),
         ("r.SceneColorFringeQuality", "0".to_string()),
         ("r.LensFlareQuality", "0".to_string()),
-        ("r.Tonemapper.GrainQuantization", "0".to_string()),
+        ("r.Tonemapper.GrainQuantization", "1".to_string()),
         ("r.Tonemapper.Sharpen", format!("{:.2}", p.tonemap_sharpen)),
         ("fx.Niagara.AllowComputeShaders", "1".to_string()),
         ("a.URO.Enable", "1".to_string()),
@@ -325,7 +325,8 @@ pub fn build_ark_engine_cvars(p: &ArkBoostPlan) -> Vec<(&'static str, String)> {
     ];
 
     if p.use_reflex && p.vendor == GpuVendor::Nvidia {
-        kvs.push(("r.Streamline.Reflex.Mode", "2".to_string()));
+        kvs.push(("t.Streamline.Reflex.Enable", "1".to_string()));
+        kvs.push(("t.Streamline.Reflex.Mode", "2".to_string()));
     }
 
     // Strict policy boundary: ONLY SinglePlayerMax emits aggressive visibility/GI culling & async physics CVars!
@@ -349,9 +350,13 @@ fn is_forbidden_or_conflicting_key(key: &str, plan: &ArkBoostPlan) -> bool {
     FORBIDDEN_ASA_UE55_KEYS.iter().any(|f| f.eq_ignore_ascii_case(key))
         || kl.starts_with("r.ngx.dlss.")
         || kl == "r.streamline.dlssg.enable"
+        || kl == "r.streamline.reflex.mode"
+        || kl == "r.tsr.history.grandreprojection"
+        || kl == "r.tsr.thingeometrydetection.shadingrate"
         || kl.starts_with("r.nrd.")
         || kl.starts_with("r.raytracing.")
-        || (!plan.use_reflex && kl == "r.streamline.reflex.mode")
+        || (!plan.use_reflex
+            && matches!(kl.as_str(), "t.streamline.reflex.enable" | "t.streamline.reflex.mode"))
         || (plan.policy == ArkPolicyMode::MultiplayerSafe
             && matches!(
                 kl.as_str(),
@@ -691,7 +696,7 @@ pub fn build_ark_scalability_ini(p: &ArkBoostPlan) -> String {
         add(&format!("r.TSR.History.SampleCount={}", p.tsr_sample_count));
         add("r.TSR.ShadingRejection.Flickering=1");
         add(&format!("r.TSR.ShadingRejection.Flickering.Period={}", p.tsr_flicker_period));
-        add("r.TSR.ThinGeometryDetection.ShadingRate=1");
+        add("r.TSR.ThinGeometryDetection=1");
         add("r.TSR.Resurrection=1");
         add(&format!("r.TSR.AsyncCompute={tsr_async}"));
         add("");
@@ -2034,5 +2039,49 @@ mod tests {
         let after = ark_read_ini_lossy(&dir.join("Engine.ini")).expect("read after");
         assert!(after.contains("[CustomSection]") && after.contains("KeepMe=99"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ue55_reflex_shortrange_ao_tsr_and_dither_cvars_are_exact() {
+        let mut nv = probe_ark_host_with_options(None, None, false);
+        nv.gpu_vendor = GpuVendor::Nvidia;
+        nv.gpu_name = "NVIDIA GeForce RTX 4090".to_string();
+        nv.vram_mb = 24_576;
+        nv.live_vram_budget_mb = 24_000;
+        nv.est_tflops = 82.6;
+        nv.is_integrated = false;
+        nv.tier = crate::ark_boost_core::ArkGpuTier::Tier5Flagship35Tf;
+        let p_nv = solve_ark_boost_plan_for(&nv, ArkBoostMode::BeyondEpic35Tf, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Dlss);
+        let stale = "[SystemSettings]\r\nr.Streamline.Reflex.Mode=2\r\nr.TSR.History.GrandReprojection=1\r\nr.TSR.ThinGeometryDetection.ShadingRate=1\r\n";
+        let eng_nv = patch_ark_engine_ini(stale, &p_nv);
+        assert!(eng_nv.contains("t.Streamline.Reflex.Enable=1"));
+        assert!(eng_nv.contains("t.Streamline.Reflex.Mode=2"));
+        assert!(!eng_nv.contains("r.Streamline.Reflex.Mode="));
+        assert!(!eng_nv.contains("r.TSR.History.GrandReprojection="));
+        assert!(!eng_nv.contains("r.TSR.ThinGeometryDetection.ShadingRate="));
+        assert!(eng_nv.contains("r.TSR.ThinGeometryDetection=1"));
+        assert!(eng_nv.contains("r.Tonemapper.GrainQuantization=1"));
+        let pos_sr_nv = eng_nv.find("r.Lumen.ScreenProbeGather.ShortRangeAO=1").expect("ShortRangeAO=1");
+        let pos_ssao_nv = eng_nv.find("r.Lumen.DiffuseIndirect.SSAO=0").expect("SSAO=0");
+        assert!(pos_sr_nv < pos_ssao_nv);
+
+        let mut amd = nv;
+        amd.gpu_vendor = GpuVendor::Amd;
+        amd.gpu_name = "AMD Radeon 680M".to_string();
+        amd.vram_mb = 4_096;
+        amd.is_integrated = true;
+        amd.est_tflops = 3.4;
+        amd.tier = crate::ark_boost_core::ArkGpuTier::Tier1Budget2Tflop;
+        let p_amd = solve_ark_boost_plan_for(&amd, ArkBoostMode::PerceivedEpic1Tflop, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Tsr);
+        let stale_t = "[SystemSettings]\r\nt.Streamline.Reflex.Enable=1\r\nt.Streamline.Reflex.Mode=2\r\n";
+        let eng_amd = patch_ark_engine_ini(stale_t, &p_amd);
+        assert!(!eng_amd.contains("t.Streamline.Reflex."));
+        let pos_sr_amd = eng_amd.find("r.Lumen.ScreenProbeGather.ShortRangeAO=0").expect("ShortRangeAO=0");
+        let pos_ssao_amd = eng_amd.find("r.Lumen.DiffuseIndirect.SSAO=1").expect("SSAO=1");
+        assert!(pos_sr_amd < pos_ssao_amd);
+
+        let sca = build_ark_scalability_ini(&p_amd);
+        assert!(sca.contains("r.TSR.ThinGeometryDetection=1"));
+        assert!(!sca.contains("ShadingRate"));
     }
 }
