@@ -134,6 +134,7 @@ pub mod stock_boost_gui;
 pub mod ark_boost_core;
 pub mod ark_boost_gui;
 pub mod ark_boost_ini;
+pub mod ark_boost_opt;
 pub mod telemetry;
 pub mod tokens;
 pub mod tuxkart_pi4_core;

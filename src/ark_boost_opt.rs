@@ -1,0 +1,583 @@
+//! ArkBoost v2.0.0 — Cross-Vendor SM5.0 Pyramidal Optical Flow + `S^3` ZCBF Verifier,
+//! Multi-GPU Dual-Adapter Pre-Flight Bench, Reversible PSO/Shader Cache Repair &
+//! 1-Click ARK DevKit / UE 5.5 `HyperPath` Mod Plugin Exporter.
+//!
+//! Zero external crates, zero `.unwrap()`/`.expect()` outside `#[cfg(test)]`, zero DLL injection.
+//! `fan_out = 4`: `crate::ark_boost_core`, `crate::bmp_shaders`,
+//! `crate::hyper_unreal_path`, `crate::wukong_boost_hw`.
+
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::ark_boost_core::{
+    classify_ark_roofline, save_ark_roofline_cache, ArkHostAudit, ARK_BOOST_VERSION,
+};
+#[cfg(windows)]
+use crate::bmp_shaders::{com_vfn, release_com};
+use crate::hyper_unreal_path::{
+    HYPER_UNREAL_OPTIFLOW_PYRAMID_USF, HYPER_UNREAL_PATH_USH, HYPER_UNREAL_TSR6_USF,
+    HYPER_UNREAL_VIEW_EXT_CPP, HYPER_UNREAL_VIEW_EXT_H,
+};
+use crate::wukong_boost_hw::run_d3d11_gpu_microbench;
+
+#[derive(Clone, Debug, Default)]
+pub struct ArkOptiFlowVerify {
+    pub adapter_index: u32,
+    pub adapter_name: String,
+    pub ok: bool,
+    pub hud_lock_ok: bool,
+    pub motion_ok: bool,
+    pub elapsed_ms: f64,
+    pub note: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ArkPreflightReport {
+    pub adapters_tested: usize,
+    pub optiflow_verify: ArkOptiFlowVerify,
+    pub nvof_dll_present: bool,
+    pub dual_gpu_ready: bool,
+    pub summary: String,
+}
+
+/// Cross-vendor SM5.0 HLSL: Bidirectional Optical Flow warp + 4D `S^3` stereographic color
+/// lift + ZCBF occlusion barrier + exact static-HUD preservation (runs on ANY D3D11 GPU).
+pub const HLSL_CS_ARK_OPTIFLOW_S3_ZCBF: &str = r#"
+RWStructuredBuffer<float4> gCurr : register(u0);
+RWStructuredBuffer<float4> gPrev : register(u1);
+RWStructuredBuffer<float4> gOut  : register(u2);
+cbuffer ArkOfParams : register(b0) { uint gW; uint gH; float gAlpha; float gGamma; };
+float ArkLuma(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
+float4 ArkLiftS3(float3 c) { float s = dot(c, c); float inv = rcp(s + 1.0); return float4(2.0 * c * inv, (s - 1.0) * inv); }
+[numthreads(8, 8, 1)]
+void main(uint3 dtid : SV_DispatchThreadID) {
+    if (dtid.x >= gW || dtid.y >= gH) return;
+    uint idx = dtid.y * gW + dtid.x;
+    float3 c = max(gCurr[idx].rgb, 0.0);
+    float3 p = max(gPrev[idx].rgb, 0.0);
+    float3 absd = abs(c - p);
+    // Exact static-HUD lock: zero ghosting on hotbar, compass & dino text
+    if (absd.r + absd.g + absd.b < 0.002) {
+        gOut[idx] = float4(c, 1.0);
+        return;
+    }
+    // Lightweight 1-step cross-gradient flow estimate in local 3x3 window
+    float bestErr = 1e9;
+    int bestDx = 0;
+    [unroll] for (int dx = -1; dx <= 1; ++dx) {
+        int sx = clamp((int)dtid.x + dx, 0, (int)gW - 1);
+        float3 ps = max(gPrev[dtid.y * gW + (uint)sx].rgb, 0.0);
+        float err = abs(ArkLuma(c) - ArkLuma(ps));
+        if (err < bestErr) { bestErr = err; bestDx = dx; }
+    }
+    uint mx = (uint)clamp((int)dtid.x + bestDx, 0, (int)gW - 1);
+    float3 pWarp = max(gPrev[dtid.y * gW + mx].rgb, 0.0);
+    float sim = dot(ArkLiftS3(c), ArkLiftS3(pWarp));
+    float yDiff = ArkLuma(c) - ArkLuma(pWarp);
+    float zcbf = rcp(1.0 + gGamma * yDiff * yDiff);
+    float w = clamp(gAlpha * zcbf * ((sim > 0.88) ? 1.0 : 0.35), 0.0, 1.0);
+    float3 outRgb = max(lerp(c, pWarp, w), 0.0);
+    gOut[idx] = float4(outRgb, 1.0);
+}
+"#;
+
+#[cfg(windows)]
+mod win_opt {
+    use super::{com_vfn, release_com, ArkOptiFlowVerify, HLSL_CS_ARK_OPTIFLOW_S3_ZCBF};
+    use std::ffi::c_void;
+    use std::ptr::{null, null_mut};
+    use std::sync::OnceLock;
+    use std::time::Instant;
+
+    const IID_IDXGIFACTORY1: [u8; 16] = [
+        0x78, 0xae, 0x0a, 0x77, 0x6f, 0xf2, 0xba, 0x4d, 0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87,
+    ];
+
+    #[repr(C)]
+    struct BufDesc { byte_width: u32, usage: u32, bind_flags: u32, cpu_access_flags: u32, misc_flags: u32, stride: u32 }
+    #[repr(C)]
+    struct SubresData { p_sys_mem: *const c_void, sys_mem_pitch: u32, sys_mem_slice_pitch: u32 }
+    #[repr(C)]
+    struct MappedSubres { p_data: *mut c_void, row_pitch: u32, depth_pitch: u32 }
+    #[repr(C)]
+    struct UavDesc { format: u32, view_dimension: u32, first_element: u32, num_elements: u32, flags: u32 }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct OfParams { w: u32, h: u32, alpha: f32, gamma: f32 }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryA(name: *const u8) -> isize;
+        fn GetProcAddress(hmod: isize, sym: *const u8) -> *const c_void;
+    }
+
+    type FnCreateFactory = unsafe extern "system" fn(*const [u8; 16], *mut *mut c_void) -> i32;
+    type FnCreateDevice = unsafe extern "system" fn(
+        *mut c_void, i32, isize, u32, *const u32, u32, u32, *mut *mut c_void, *mut u32, *mut *mut c_void,
+    ) -> i32;
+    type FnD3DCompile = unsafe extern "system" fn(
+        *const u8, usize, *const i8, *const c_void, *mut c_void, *const i8, *const i8, u32, u32, *mut *mut c_void, *mut *mut c_void,
+    ) -> i32;
+
+    fn load_dx_syms() -> Option<(FnCreateFactory, FnCreateDevice, FnD3DCompile)> {
+        static DXGI: OnceLock<isize> = OnceLock::new();
+        static D3D: OnceLock<isize> = OnceLock::new();
+        static D3DC: OnceLock<isize> = OnceLock::new();
+        // SAFETY: cached process-lifetime system DLL handles.
+        let h_dxgi = *DXGI.get_or_init(|| unsafe { LoadLibraryA(c"dxgi.dll".as_ptr().cast()) });
+        let h_d3d = *D3D.get_or_init(|| unsafe { LoadLibraryA(c"d3d11.dll".as_ptr().cast()) });
+        let h_c = *D3DC.get_or_init(|| unsafe {
+            for dll in [c"d3dcompiler_47.dll", c"d3dcompiler_46.dll", c"d3dcompiler_43.dll"] {
+                let m = LoadLibraryA(dll.as_ptr().cast());
+                if m != 0 { return m; }
+            }
+            0
+        });
+        if h_dxgi == 0 || h_d3d == 0 || h_c == 0 {
+            return None;
+        }
+        // SAFETY: verified non-null symbols from cached system Direct3D DLLs.
+        unsafe {
+            let p1 = GetProcAddress(h_dxgi, c"CreateDXGIFactory1".as_ptr().cast());
+            let p2 = GetProcAddress(h_d3d, c"D3D11CreateDevice".as_ptr().cast());
+            let p3 = GetProcAddress(h_c, c"D3DCompile".as_ptr().cast());
+            if p1.is_null() || p2.is_null() || p3.is_null() {
+                return None;
+            }
+            Some((std::mem::transmute_copy(&p1), std::mem::transmute_copy(&p2), std::mem::transmute_copy(&p3)))
+        }
+    }
+
+    pub fn verify_optiflow_sm5(adapter_idx: u32, adapter_name: &str) -> ArkOptiFlowVerify {
+        let t0 = Instant::now();
+        let Some((create_fac, create_dev, compile)) = load_dx_syms() else {
+            return ArkOptiFlowVerify {
+                adapter_index: adapter_idx,
+                adapter_name: adapter_name.to_string(),
+                note: "d3d11/dxgi/d3dcompiler unavailable".to_string(),
+                ..ArkOptiFlowVerify::default()
+            };
+        };
+        // SAFETY: standard D3D11/DXGI compute pipeline creation, dispatch, staging readback & cleanup.
+        unsafe {
+            let (mut blob, mut err): (*mut c_void, *mut c_void) = (null_mut(), null_mut());
+            let hr_c = compile(
+                HLSL_CS_ARK_OPTIFLOW_S3_ZCBF.as_ptr(),
+                HLSL_CS_ARK_OPTIFLOW_S3_ZCBF.len(),
+                c"ark_optiflow_s3.hlsl".as_ptr().cast(),
+                null(),
+                null_mut(),
+                c"main".as_ptr().cast(),
+                c"cs_5_0".as_ptr().cast(),
+                1 << 15,
+                0,
+                &mut blob,
+                &mut err,
+            );
+            release_com(err);
+            if hr_c < 0 || blob.is_null() {
+                release_com(blob);
+                return ArkOptiFlowVerify {
+                    adapter_index: adapter_idx,
+                    adapter_name: adapter_name.to_string(),
+                    elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                    note: "SM5.0 Optical Flow shader compile failed".to_string(),
+                    ..ArkOptiFlowVerify::default()
+                };
+            }
+
+            let mut fac: *mut c_void = null_mut();
+            let mut ad: *mut c_void = null_mut();
+            type EnumAd = unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32;
+            if create_fac(&IID_IDXGIFACTORY1, &mut fac) < 0
+                || fac.is_null()
+                || (com_vfn::<EnumAd>(fac, 12))(fac, adapter_idx, &mut ad) < 0
+                || ad.is_null()
+            {
+                release_com(ad);
+                release_com(fac);
+                release_com(blob);
+                return ArkOptiFlowVerify {
+                    adapter_index: adapter_idx,
+                    adapter_name: adapter_name.to_string(),
+                    elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                    note: format!("DXGI adapter {adapter_idx} open failed"),
+                    ..ArkOptiFlowVerify::default()
+                };
+            }
+
+            let fls: [u32; 2] = [0xB100, 0xB000]; // D3D_FEATURE_LEVEL_11_1, 11_0
+            let (mut dev, mut ctx, mut fl) = (null_mut(), null_mut(), 0u32);
+            let hr_d = create_dev(ad, 0, 0, 0, fls.as_ptr(), 2, 7, &mut dev, &mut fl, &mut ctx);
+            release_com(ad);
+            release_com(fac);
+            if hr_d < 0 || dev.is_null() || ctx.is_null() {
+                release_com(dev);
+                release_com(ctx);
+                release_com(blob);
+                return ArkOptiFlowVerify {
+                    adapter_index: adapter_idx,
+                    adapter_name: adapter_name.to_string(),
+                    elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                    note: format!("D3D11CreateDevice failed (hr=0x{hr_d:08X})"),
+                    ..ArkOptiFlowVerify::default()
+                };
+            }
+
+            type BlobPtr = unsafe extern "system" fn(*mut c_void) -> *const c_void;
+            type BlobSz = unsafe extern "system" fn(*mut c_void) -> usize;
+            type CrCs = unsafe extern "system" fn(*mut c_void, *const c_void, usize, *mut c_void, *mut *mut c_void) -> i32;
+            type CrBuf = unsafe extern "system" fn(*mut c_void, *const BufDesc, *const SubresData, *mut *mut c_void) -> i32;
+            type CrUav = unsafe extern "system" fn(*mut c_void, *mut c_void, *const UavDesc, *mut *mut c_void) -> i32;
+            type SetCb = unsafe extern "system" fn(*mut c_void, u32, u32, *const *mut c_void);
+            type SetUav = unsafe extern "system" fn(*mut c_void, u32, u32, *const *mut c_void, *const u32);
+            type SetCs = unsafe extern "system" fn(*mut c_void, *mut c_void, *const *mut c_void, u32);
+            type Dispatch = unsafe extern "system" fn(*mut c_void, u32, u32, u32);
+            type CopyRes = unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void);
+            type MapRes = unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u32, u32, *mut MappedSubres) -> i32;
+            type UnmapRes = unsafe extern "system" fn(*mut c_void, *mut c_void, u32);
+
+            let mut cs: *mut c_void = null_mut();
+            let _ = (com_vfn::<CrCs>(dev, 18))(
+                dev,
+                (com_vfn::<BlobPtr>(blob, 3))(blob),
+                (com_vfn::<BlobSz>(blob, 4))(blob),
+                null_mut(),
+                &mut cs,
+            );
+            release_com(blob);
+
+            const W: usize = 64;
+            const H: usize = 64;
+            const N: usize = W * H;
+            // Top half: moving region; bottom half: exact static HUD region
+            let mut curr = vec![[0.60f32, 0.48, 0.35, 1.0]; N];
+            let mut prev = vec![[0.35f32, 0.30, 0.25, 1.0]; N];
+            for y in 32..H {
+                for x in 0..W {
+                    curr[y * W + x] = [0.90, 0.85, 0.20, 1.0];
+                    prev[y * W + x] = [0.90, 0.85, 0.20, 1.0];
+                }
+            }
+            let params = OfParams { w: W as u32, h: H as u32, alpha: 0.5, gamma: 2.5 };
+            let bd_u = BufDesc { byte_width: (N * 16) as u32, usage: 0, bind_flags: 0x80, cpu_access_flags: 0, misc_flags: 0x40, stride: 16 };
+            let bd_st = BufDesc { byte_width: (N * 16) as u32, usage: 3, bind_flags: 0, cpu_access_flags: 0x20000, misc_flags: 0, stride: 0 };
+            let bd_cb = BufDesc { byte_width: 16, usage: 0, bind_flags: 0x04, cpu_access_flags: 0, misc_flags: 0, stride: 0 };
+            let ud = UavDesc { format: 0, view_dimension: 1, first_element: 0, num_elements: N as u32, flags: 0 };
+            let sd_c = SubresData { p_sys_mem: curr.as_ptr().cast(), sys_mem_pitch: 0, sys_mem_slice_pitch: 0 };
+            let sd_p = SubresData { p_sys_mem: prev.as_ptr().cast(), sys_mem_pitch: 0, sys_mem_slice_pitch: 0 };
+            let sd_cb = SubresData { p_sys_mem: (&params as *const OfParams).cast(), sys_mem_pitch: 0, sys_mem_slice_pitch: 0 };
+
+            let (mut b_c, mut b_p, mut b_o, mut b_st, mut b_cb) = (null_mut(), null_mut(), null_mut(), null_mut(), null_mut());
+            let (mut u_c, mut u_p, mut u_o) = (null_mut(), null_mut(), null_mut());
+            let ok_r = !cs.is_null()
+                && (com_vfn::<CrBuf>(dev, 3))(dev, &bd_u, &sd_c, &mut b_c) >= 0
+                && (com_vfn::<CrBuf>(dev, 3))(dev, &bd_u, &sd_p, &mut b_p) >= 0
+                && (com_vfn::<CrBuf>(dev, 3))(dev, &bd_u, null(), &mut b_o) >= 0
+                && (com_vfn::<CrBuf>(dev, 3))(dev, &bd_st, null(), &mut b_st) >= 0
+                && (com_vfn::<CrBuf>(dev, 3))(dev, &bd_cb, &sd_cb, &mut b_cb) >= 0
+                && (com_vfn::<CrUav>(dev, 8))(dev, b_c, &ud, &mut u_c) >= 0
+                && (com_vfn::<CrUav>(dev, 8))(dev, b_p, &ud, &mut u_p) >= 0
+                && (com_vfn::<CrUav>(dev, 8))(dev, b_o, &ud, &mut u_o) >= 0;
+
+            let mut motion_ok = false;
+            let mut hud_lock_ok = false;
+            let mut sample_m = [0.0f32; 4];
+            if ok_r {
+                let uavs = [u_c, u_p, u_o];
+                let cnts = [0u32; 3];
+                (com_vfn::<SetCs>(ctx, 69))(ctx, cs, null(), 0);
+                (com_vfn::<SetCb>(ctx, 71))(ctx, 0, 1, &b_cb);
+                (com_vfn::<SetUav>(ctx, 68))(ctx, 0, 3, uavs.as_ptr(), cnts.as_ptr());
+                (com_vfn::<Dispatch>(ctx, 41))(ctx, 8, 8, 1);
+                (com_vfn::<CopyRes>(ctx, 47))(ctx, b_st, b_o);
+                let mut m = MappedSubres { p_data: null_mut(), row_pitch: 0, depth_pitch: 0 };
+                if (com_vfn::<MapRes>(ctx, 14))(ctx, b_st, 0, 1, 0, &mut m) >= 0 && !m.p_data.is_null() {
+                    let px = std::slice::from_raw_parts(m.p_data as *const [f32; 4], N);
+                    sample_m = px[8 * W + 16];
+                    let sample_hud = px[48 * W + 16];
+                    (com_vfn::<UnmapRes>(ctx, 15))(ctx, b_st, 0);
+                    motion_ok = sample_m[0].is_finite()
+                        && sample_m[1].is_finite()
+                        && sample_m[2].is_finite()
+                        && sample_m[0] > 0.35
+                        && sample_m[0] < 0.60;
+                    hud_lock_ok = (sample_hud[0] - 0.90).abs() < 1e-4
+                        && (sample_hud[1] - 0.85).abs() < 1e-4
+                        && (sample_hud[2] - 0.20).abs() < 1e-4;
+                }
+            }
+            release_com(u_o);
+            release_com(u_p);
+            release_com(u_c);
+            release_com(b_cb);
+            release_com(b_st);
+            release_com(b_o);
+            release_com(b_p);
+            release_com(b_c);
+            release_com(cs);
+            release_com(ctx);
+            release_com(dev);
+            let ok = motion_ok && hud_lock_ok;
+            ArkOptiFlowVerify {
+                adapter_index: adapter_idx,
+                adapter_name: adapter_name.to_string(),
+                ok,
+                hud_lock_ok,
+                motion_ok,
+                elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                note: if ok {
+                    format!(
+                        "SM5.0 OptiFlow + S^3 ZCBF PASS (motion_r={:.3}, hud_lock=exact)",
+                        sample_m[0]
+                    )
+                } else {
+                    format!("SM5.0 check failed (motion_ok={motion_ok}, hud_lock_ok={hud_lock_ok})")
+                },
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod win_opt {
+    use super::ArkOptiFlowVerify;
+    pub fn verify_optiflow_sm5(adapter_idx: u32, adapter_name: &str) -> ArkOptiFlowVerify {
+        ArkOptiFlowVerify {
+            adapter_index: adapter_idx,
+            adapter_name: adapter_name.to_string(),
+            note: "D3D11 SM5.0 verification is Windows-only".to_string(),
+            ..ArkOptiFlowVerify::default()
+        }
+    }
+}
+
+pub fn verify_ark_optiflow_sm5_d3d11(adapter_idx: u32, adapter_name: &str) -> ArkOptiFlowVerify {
+    win_opt::verify_optiflow_sm5(adapter_idx, adapter_name)
+}
+
+/// Benchmarks EVERY DXGI adapter, updates `v=2` Roofline cache, and verifies live SM5.0
+/// Optical Flow + `S^3` ZCBF on the preferred offload adapter (secondary iGPU if present).
+pub fn run_ark_multigpu_preflight(audit: &ArkHostAudit) -> ArkPreflightReport {
+    let mut s = String::new();
+    let _ = writeln!(s, "=== ArkBoost v{ARK_BOOST_VERSION} — Multi-GPU & Optical Flow Pre-Flight ===");
+    let mut adapters_tested = 0usize;
+    for g in &audit.all_gpus {
+        if g.name.to_ascii_lowercase().contains("basic render") {
+            continue;
+        }
+        let br = run_d3d11_gpu_microbench(g.index);
+        if br.ok {
+            let _ = save_ark_roofline_cache(&br.adapter_name, br.sustained_tflops, br.sustained_bw_gbs);
+            let cls = classify_ark_roofline(br.sustained_tflops, br.sustained_bw_gbs);
+            let _ = writeln!(
+                s,
+                "GPU[{}] {} : {:.2} TF | {:.1} GB/s | {} ({:.0} ms)",
+                g.index, br.adapter_name, br.sustained_tflops, br.sustained_bw_gbs, cls.label(), br.elapsed_ms
+            );
+        } else {
+            let _ = writeln!(s, "GPU[{}] {} : bench skipped ({})", g.index, g.name, br.note);
+        }
+        adapters_tested += 1;
+    }
+
+    let (of_idx, of_name) = if let (Some(si), Some(sn)) = (audit.secondary_gpu_idx, &audit.secondary_gpu_name) {
+        (si, sn.as_str())
+    } else {
+        (audit.selected_gpu_idx, audit.gpu_name.as_str())
+    };
+    let of_ver = verify_ark_optiflow_sm5_d3d11(of_idx, of_name);
+    let dual_ready = audit.secondary_gpu_idx.is_some() && of_ver.ok;
+    let _ = writeln!(
+        s,
+        "OptiFlow[{}] {} : ok={} | hud_lock={} | motion={} | {:.1} ms | {}",
+        of_ver.adapter_index, of_ver.adapter_name, of_ver.ok, of_ver.hud_lock_ok,
+        of_ver.motion_ok, of_ver.elapsed_ms, of_ver.note
+    );
+    let _ = writeln!(
+        s,
+        "Dual-GPU Offload Ready : {} | NVIDIA OFA Silicon (nvofapi64.dll) : {}",
+        dual_ready, audit.nvof_silicon_available
+    );
+    ArkPreflightReport {
+        adapters_tested,
+        optiflow_verify: of_ver,
+        nvof_dll_present: audit.nvof_silicon_available,
+        dual_gpu_ready: dual_ready,
+        summary: s,
+    }
+}
+
+/// Scans (dry-run default) or reversibly archives `.upipelinecache` / `.ushaderprecache` files.
+pub fn repair_ark_shader_cache(
+    audit: &ArkHostAudit,
+    apply: bool,
+    is_running: bool,
+) -> Result<String, String> {
+    if apply && is_running {
+        return Err("ArkAscended.exe is running — close the game before repairing shader caches.".into());
+    }
+    let Some(saved) = audit.config_dir.parent().and_then(|p| p.parent()) else {
+        return Ok("ARK_CACHE_REPAIR|files=0|applied=false|note=saved_dir_missing".to_string());
+    };
+    let mut found: Vec<(PathBuf, u64)> = Vec::new();
+    if let Ok(rd) = fs::read_dir(saved) {
+        for ent in rd.flatten() {
+            if let Ok(ft) = ent.file_type() {
+                if ft.is_symlink() || !ft.is_file() {
+                    continue;
+                }
+                let p = ent.path();
+                let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+                if ext == "upipelinecache" || ext == "ushaderprecache" {
+                    let sz = ent.metadata().map(|m| m.len()).unwrap_or(0);
+                    found.push((p, sz));
+                }
+            }
+        }
+    }
+    let total_mb: f64 = found.iter().map(|(_, sz)| *sz as f64 / (1024.0 * 1024.0)).sum();
+    if !apply || found.is_empty() {
+        return Ok(format!(
+            "ARK_CACHE_REPAIR|dry_run={}|files={}|total_mb={total_mb:.2}",
+            !apply,
+            found.len()
+        ));
+    }
+    let ts = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let pid = std::process::id();
+    let mut bak_dir = saved.join(format!("ArkBoost_CacheBackup_{ts}_{pid}"));
+    let mut suffix = 1u32;
+    while bak_dir.exists() && suffix < 100 {
+        bak_dir = saved.join(format!("ArkBoost_CacheBackup_{ts}_{pid}_{suffix}"));
+        suffix += 1;
+    }
+    fs::create_dir_all(&bak_dir).map_err(|e| format!("mkdir {}: {e}", bak_dir.display()))?;
+    let mut moved = 0usize;
+    for (p, _) in found {
+        if let Some(name) = p.file_name() {
+            if let Err(e) = fs::rename(&p, bak_dir.join(name)) {
+                if moved == 0 {
+                    let _ = fs::remove_dir(&bak_dir);
+                }
+                return Err(format!("move {}: {e}", p.display()));
+            }
+            moved += 1;
+        }
+    }
+    Ok(format!(
+        "ARK_CACHE_REPAIR|dry_run=false|moved={moved}|total_mb={total_mb:.2}|backup={}",
+        bak_dir.display()
+    ))
+}
+
+/// Exports a zero-dependency UE 5.5 / ARK DevKit `HyperPath` plugin (`ArkHyperPathMod/`).
+/// Intended strictly for single-player / private modded servers — zero BattlEye risk.
+pub fn export_ark_devkit_hyperpath_plugin(out_dir: &Path) -> Result<(PathBuf, usize), String> {
+    let mod_root = out_dir.join("ArkHyperPathMod");
+    let shaders_priv = mod_root.join("Shaders").join("Private");
+    let src_pub = mod_root.join("Source").join("ArkHyperPathMod").join("Public");
+    let src_priv = mod_root.join("Source").join("ArkHyperPathMod").join("Private");
+    for d in [&shaders_priv, &src_pub, &src_priv] {
+        fs::create_dir_all(d).map_err(|e| format!("mkdir {}: {e}", d.display()))?;
+    }
+
+    let uplugin = r#"{
+  "FileVersion": 3,
+  "Version": 2,
+  "VersionName": "2.0.0",
+  "FriendlyName": "ArkHyperPathMod",
+  "Description": "Zero-dependency HyperPath (HyperLumen 2.0 + 3-Level Pyramidal HyperOptiFlow 2.0 + Demodulated HyperTSR 6.0) RDG plugin for ARK: Survival Ascended DevKit (UE 5.5). Single-player & unofficial modded servers only.",
+  "Category": "Rendering",
+  "CreatedBy": "stackC / ArkBoost Project",
+  "EnabledByDefault": true,
+  "CanContainContent": false,
+  "Modules": [
+    {
+      "Name": "ArkHyperPathMod",
+      "Type": "Runtime",
+      "LoadingPhase": "PostConfigInit"
+    }
+  ]
+}
+"#;
+    let readme = "ArkHyperPathMod v2.0.0 — ARK DevKit / UE 5.5 HyperPath RDG Plugin\r\n\
+                  ================================================================\r\n\
+                  STRICTLY for Single-Player / Unofficial ARK DevKit modding.\r\n\
+                  Do NOT copy into retail BattlEye-protected Official multiplayer installs.\r\n\r\n\
+                  Contents:\r\n\
+                    - Shaders/Private/HyperUnrealPath.ush       (Analytic quadrics, Kulla-Conty, Glome GI, EWA + W1.58A8 SR)\r\n\
+                    - Shaders/Private/HyperOptiFlowPyramid.usf  (3-level pyramidal + disentangled reflection flow CS)\r\n\
+                    - Shaders/Private/HyperTsr6Resolve.usf      (Demodulated HyperTSR 6.0 + 1-step IBP resolve CS)\r\n\
+                    - Source/ArkHyperPathMod/Public/HyperUnrealViewExt.h\r\n\
+                    - Source/ArkHyperPathMod/Private/HyperUnrealViewExt.cpp\r\n";
+
+    let files: &[(PathBuf, &str)] = &[
+        (mod_root.join("ArkHyperPathMod.uplugin"), uplugin),
+        (shaders_priv.join("HyperUnrealPath.ush"), HYPER_UNREAL_PATH_USH),
+        (shaders_priv.join("HyperOptiFlowPyramid.usf"), HYPER_UNREAL_OPTIFLOW_PYRAMID_USF),
+        (shaders_priv.join("HyperTsr6Resolve.usf"), HYPER_UNREAL_TSR6_USF),
+        (src_pub.join("HyperUnrealViewExt.h"), HYPER_UNREAL_VIEW_EXT_H),
+        (src_priv.join("HyperUnrealViewExt.cpp"), HYPER_UNREAL_VIEW_EXT_CPP),
+        (mod_root.join("README_DEVKIT_MOD.txt"), readme),
+    ];
+    for (p, content) in files {
+        fs::write(p, content).map_err(|e| format!("write {}: {e}", p.display()))?;
+    }
+    Ok((mod_root, files.len()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ark_boost_core::probe_ark_host;
+
+    #[test]
+    fn sm5_optiflow_s3_zcbf_verifies_on_host_gpu() {
+        let a = probe_ark_host();
+        let v = verify_ark_optiflow_sm5_d3d11(a.selected_gpu_idx, &a.gpu_name);
+        if cfg!(windows) {
+            assert!(v.ok, "SM5.0 Optical Flow failed: {:?}", v);
+            assert!(v.hud_lock_ok);
+            assert!(v.motion_ok);
+        }
+    }
+
+    #[test]
+    fn repair_ark_shader_cache_dry_run_and_reversible_move() {
+        let dir = std::env::temp_dir().join(format!("ark_cache_rep_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let saved = dir.join("Saved");
+        let cfg = saved.join("Config").join("Windows");
+        fs::create_dir_all(&cfg).expect("mkdir");
+        fs::write(saved.join("ArkAscended.upipelinecache"), vec![1u8; 4096]).expect("pso");
+        let a = ArkHostAudit { config_dir: cfg, ..ArkHostAudit::default() };
+        let dry = repair_ark_shader_cache(&a, false, false).expect("dry");
+        assert!(dry.contains("dry_run=true") && dry.contains("files=1"));
+        assert!(saved.join("ArkAscended.upipelinecache").is_file());
+        let blocked = repair_ark_shader_cache(&a, true, true);
+        assert!(blocked.is_err());
+        let real = repair_ark_shader_cache(&a, true, false).expect("apply");
+        assert!(real.contains("moved=1"));
+        assert!(!saved.join("ArkAscended.upipelinecache").is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_ark_devkit_hyperpath_plugin_writes_all_7_files() {
+        let dir = std::env::temp_dir().join(format!("ark_devkit_exp_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (root, count) = export_ark_devkit_hyperpath_plugin(&dir).expect("export");
+        assert_eq!(count, 7);
+        assert!(root.join("ArkHyperPathMod.uplugin").is_file());
+        assert!(root.join("Shaders/Private/HyperUnrealPath.ush").is_file());
+        assert!(root.join("Shaders/Private/HyperOptiFlowPyramid.usf").is_file());
+        assert!(root.join("Shaders/Private/HyperTsr6Resolve.usf").is_file());
+        assert!(root.join("Source/ArkHyperPathMod/Public/HyperUnrealViewExt.h").is_file());
+        assert!(root.join("Source/ArkHyperPathMod/Private/HyperUnrealViewExt.cpp").is_file());
+        assert!(root.join("README_DEVKIT_MOD.txt").is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

@@ -1,4 +1,4 @@
-//! ArkBoost v1.1.0 — Crash-Safe UE 5.5 INI Patcher, BattlEye-Safe Policy Isolation,
+//! ArkBoost v2.0.0 — Crash-Safe UE 5.5 INI Patcher, BattlEye-Safe Policy Isolation,
 //! Drift Guard, Byte-Exact Restore, Parallel `QD=6` Pre-Warmer & 2-Phase Runtime Governor.
 //!
 //! Zero external crates, zero `.unwrap()`/`.expect()` outside `#[cfg(test)]`, zero DLL injection.
@@ -14,8 +14,9 @@ use std::time::{Duration, Instant};
 
 use crate::ark_boost_core::{
     classify_ark_gpu_tier, classify_ark_roofline, estimate_ark_gpu_tflops, probe_ark_host,
-    solve_ark_boost_plan_for, supports_safe_async_compute, ArkBoostMode, ArkBoostPlan,
-    ArkHostAudit, ArkPolicyMode, ArkUpscaler, GpuVendor, ARK_BOOST_VERSION,
+    solve_ark_boost_plan_for, solve_ark_boost_plan_full, supports_safe_async_compute,
+    ArkBoostMode, ArkBoostPlan, ArkFrameGenMode, ArkHostAudit, ArkOptiFlowBackend, ArkPolicyMode,
+    ArkUpscaler, GpuVendor, ARK_BOOST_VERSION,
 };
 use crate::deep_hw::prefetch_file_standby_win32;
 use crate::deep_io::write_atomic_str;
@@ -230,6 +231,12 @@ pub fn build_ark_engine_cvars(p: &ArkBoostPlan) -> Vec<(&'static str, String)> {
         ("r.Lumen.Reflections.AsyncCompute", async_val.to_string()),
         ("r.LumenScene.SurfaceCache.AtlasSize", p.lumen_atlas_px.to_string()),
         ("r.LumenScene.SurfaceCache.CardCaptureRefreshFraction", format!("{:.3}", p.lumen_card_refresh)),
+        ("r.LumenScene.SurfaceCache.Feedback.MinPageHits", p.lumen_surface_min_hits.to_string()),
+        ("r.Lumen.ScreenProbeGather.FullResolutionJitterWidth", format!("{:.2}", p.lumen_jitter_width)),
+        ("r.Lumen.ScreenProbeGather.Temporal.DistanceThreshold", format!("{:.3}", p.lumen_temporal_dist_thresh)),
+        ("r.Lumen.ScreenProbeGather.TwoSidedFoliageBackfaceDiffuse", if p.lumen_foliage_backface { "1" } else { "0" }.to_string()),
+        ("r.Lumen.Reflections.ScreenTraces.MaxSteps", p.lumen_refl_screen_steps.to_string()),
+        ("r.Lumen.DiffuseIndirect.SSAO", if p.lumen_diffuse_ssao { "1" } else { "0" }.to_string()),
         ("r.SSR.Quality", "0".to_string()),
         // Virtual Shadow Maps (page-pool guard)
         ("r.Shadow.Virtual.MaxPhysicalPages", p.vsm_physical_pages.to_string()),
@@ -1218,6 +1225,9 @@ pub fn govern_ark_once(audit: &ArkHostAudit) -> String {
         logical,
     );
     let (budget_mb, usage_mb) = query_live_vram_pressure(audit.selected_gpu_idx);
+    let vram_pct = if budget_mb > 0 { (usage_mb as f64 * 100.0) / budget_mb as f64 } else { 0.0 };
+    let vram_warn = budget_mb > 0 && vram_pct >= 90.0;
+    let power_state = if audit.sys_env.on_battery { "battery" } else { "ac" };
     let mut applied = 0usize;
     let mut phase = "gameplay";
     for pid in &pids {
@@ -1230,7 +1240,7 @@ pub fn govern_ark_once(audit: &ArkHostAudit) -> String {
         }
     }
     format!(
-        "GOVERN|state={phase}|pids={}|applied={applied}|affinity={:?}|vram={usage_mb}/{budget_mb}MB",
+        "GOVERN|state={phase}|pids={}|applied={applied}|affinity={:?}|vram={usage_mb}/{budget_mb}MB|vram_pct={vram_pct:.1}%|vram_warn={vram_warn}|power={power_state}",
         pids.len(),
         if phase == "loading_burst" { None } else { aff }
     )
@@ -1445,8 +1455,30 @@ pub fn run_ark_self_test() -> Result<String, String> {
         return Err("Fresh-dir restore left managed INI behind".into());
     }
 
+    // Verify HyperPath Lumen CVars + Dual-GPU Optical Flow 144Hz -> 70x2=140Hz VRR cadence
+    let mut dual_a = profiles[2].0.clone();
+    dual_a.display_hz = 144.0;
+    dual_a.secondary_gpu_idx = Some(1);
+    dual_a.secondary_gpu_name = Some("Intel(R) UHD Graphics".to_string());
+    let dual_p = solve_ark_boost_plan_full(&dual_a, ArkBoostMode::Auto, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Tsr, ArkFrameGenMode::Auto);
+    if dual_p.optiflow_backend != ArkOptiFlowBackend::DualGpuOffloadSm5 || dual_p.fps_cap != 70 || dual_p.presented_fps_target != 140 {
+        return Err("Dual-GPU Optical Flow VRR cadence check failed".into());
+    }
+    let dual_eng = patch_ark_engine_ini("", &dual_p);
+    for req in [
+        "r.Lumen.ScreenProbeGather.FullResolutionJitterWidth=",
+        "r.Lumen.ScreenProbeGather.Temporal.DistanceThreshold=",
+        "r.Lumen.Reflections.ScreenTraces.MaxSteps=",
+        "r.LumenScene.SurfaceCache.Feedback.MinPageHits=",
+        "r.Lumen.DiffuseIndirect.SSAO=",
+    ] {
+        if !dual_eng.contains(req) {
+            return Err(format!("Missing HyperPath Lumen CVar: {req}"));
+        }
+    }
+
     Ok(format!(
-        "ARK_BOOST_SELF_TEST|version={ARK_BOOST_VERSION}|status=PASS|sat={sat_ok}/{total}|profiles=4/4|utf16=ok|policy_iso=true|forbidden_strip=true|roundtrip=exact"
+        "ARK_BOOST_SELF_TEST|version={ARK_BOOST_VERSION}|status=PASS|sat={sat_ok}/{total}|profiles=4/4|hyperpath=ok|optiflow_vrr=ok|utf16=ok|policy_iso=true|forbidden_strip=true|roundtrip=exact"
     ))
 }
 

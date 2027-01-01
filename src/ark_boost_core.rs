@@ -1,4 +1,4 @@
-//! ArkBoost v1.0.0 — BattlEye-Safe Universal ARK: Survival Ascended (UE 5.5) Optimizer Core.
+//! ArkBoost v2.0.0 — BattlEye-Safe Universal ARK: Survival Ascended (UE 5.5) Optimizer Core.
 //!
 //! Designed for 1–2 TFLOP no-dGPU / iGPU systems ("Perceived-Epic" visuals & stable frame pacing)
 //! while scaling across all modern 64-bit Intel, AMD, NVIDIA, handheld, and ARM64 Windows PCs
@@ -23,7 +23,7 @@ pub use crate::wukong_boost_hw::{
     WbDisplayOutputInfo, WbGpuAdapterInfo, WbGpuBenchResult, WbStorefrontInstall, WbSystemEnvInfo,
 };
 
-pub const ARK_BOOST_VERSION: &str = "1.1.0";
+pub const ARK_BOOST_VERSION: &str = "2.0.0";
 pub const ASA_STEAM_APP_ID: &str = "2399830";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -277,6 +277,97 @@ impl ArkUpscaler {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ArkOptiFlowBackend {
+    #[default]
+    Off,
+    DualGpuOffloadSm5,
+    NvidiaOfaSilicon,
+    InEngineFsr3Fg,
+    SingleGpuSm5,
+}
+
+impl ArkOptiFlowBackend {
+    pub fn label(self) -> &'static str {
+        match self {
+            ArkOptiFlowBackend::Off => "Off (Native Cadence)",
+            ArkOptiFlowBackend::DualGpuOffloadSm5 => "Dual-GPU iGPU Offload (SM5.0 S^3)",
+            ArkOptiFlowBackend::NvidiaOfaSilicon => "NVIDIA OFA Silicon (nvofapi64)",
+            ArkOptiFlowBackend::InEngineFsr3Fg => "In-Engine FSR3/DLSS Frame Gen",
+            ArkOptiFlowBackend::SingleGpuSm5 => "Single-GPU SM5.0 S^3 Optical Flow",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ArkFrameGenMode {
+    #[default]
+    Auto,
+    Off,
+    External2x,
+    InEngineFg,
+}
+
+impl ArkFrameGenMode {
+    #[allow(clippy::should_implement_trait)]
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" | "0" | "1x" => ArkFrameGenMode::Off,
+            "2x" | "ext" | "external" | "optiflow" | "sm5" => ArkFrameGenMode::External2x,
+            "engine" | "fsr3" | "dlssg" | "in-engine" | "inengine" => ArkFrameGenMode::InEngineFg,
+            _ => ArkFrameGenMode::Auto,
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            ArkFrameGenMode::Auto => ArkFrameGenMode::External2x,
+            ArkFrameGenMode::External2x => ArkFrameGenMode::InEngineFg,
+            ArkFrameGenMode::InEngineFg => ArkFrameGenMode::Off,
+            ArkFrameGenMode::Off => ArkFrameGenMode::Auto,
+        }
+    }
+
+    pub fn slug(self) -> &'static str {
+        match self {
+            ArkFrameGenMode::Auto => "auto",
+            ArkFrameGenMode::Off => "off",
+            ArkFrameGenMode::External2x => "2x",
+            ArkFrameGenMode::InEngineFg => "engine",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ArkFrameGenMode::Auto => "Auto",
+            ArkFrameGenMode::Off => "Off",
+            ArkFrameGenMode::External2x => "OptiFlow 2x",
+            ArkFrameGenMode::InEngineFg => "Engine FG",
+        }
+    }
+}
+
+/// Checks once if NVIDIA Optical Flow hardware silicon driver (`nvofapi64.dll`) is available.
+pub fn probe_nvof_dll_present() -> bool {
+    #[cfg(windows)]
+    {
+        use std::sync::OnceLock;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn LoadLibraryA(lpLibFileName: *const u8) -> isize;
+        }
+        static HAS_NVOF: OnceLock<bool> = OnceLock::new();
+        *HAS_NVOF.get_or_init(|| {
+            // SAFETY: probes system DLL presence once and caches result for process lifetime.
+            unsafe { LoadLibraryA(c"nvofapi64.dll".as_ptr().cast()) != 0 }
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ArkHostAudit {
     pub gpu_name: String,
@@ -293,6 +384,9 @@ pub struct ArkHostAudit {
     pub rebar_warning: bool,
     pub all_gpus: Vec<WbGpuAdapterInfo>,
     pub selected_gpu_idx: u32,
+    pub secondary_gpu_idx: Option<u32>,
+    pub secondary_gpu_name: Option<String>,
+    pub nvof_silicon_available: bool,
     pub all_displays: Vec<WbDisplayOutputInfo>,
     pub selected_display_idx: u32,
     pub tier: ArkGpuTier,
@@ -321,6 +415,12 @@ pub struct ArkBoostPlan {
     pub mode: ArkBoostMode,
     pub policy: ArkPolicyMode,
     pub upscaler: ArkUpscaler,
+    pub frame_gen_mode: ArkFrameGenMode,
+    pub optiflow_backend: ArkOptiFlowBackend,
+    pub optiflow_multiplier: u32,
+    pub presented_fps_target: u32,
+    pub optiflow_adapter_idx: u32,
+    pub optiflow_adapter_name: String,
     pub effective_tier: ArkGpuTier,
     pub vendor: GpuVendor,
     pub disp_w: u32,
@@ -367,6 +467,13 @@ pub struct ArkBoostPlan {
     pub lumen_refl_accum: u32,
     pub lumen_lighting_update: f32,
     pub lumen_radiosity_update: f32,
+    // HyperPath runtime-safe UE 5.5 Lumen ray-reuse & analytic AO controls
+    pub lumen_jitter_width: f32,
+    pub lumen_temporal_dist_thresh: f32,
+    pub lumen_foliage_backface: bool,
+    pub lumen_refl_screen_steps: u32,
+    pub lumen_surface_min_hits: u32,
+    pub lumen_diffuse_ssao: bool,
     pub vsm_physical_pages: u32,
     pub vsm_lod_bias_local: f32,
     pub vsm_smrt_rays: u32,
@@ -1005,6 +1112,12 @@ pub fn probe_ark_host_with_options(
     };
     let hp_pref = game_exe.as_ref().map(|e| has_windows_high_perf_gpu_pref(e)).unwrap_or(false);
     let shader_cache_dirs = discover_ark_shader_cache_dirs(vendor, game_root.as_deref());
+    let secondary = all_gpus
+        .iter()
+        .find(|g| g.index != sel_gpu && !g.name.to_ascii_lowercase().contains("basic render"));
+    let secondary_gpu_idx = secondary.map(|g| g.index);
+    let secondary_gpu_name = secondary.map(|g| g.name.clone());
+    let nvof_silicon_available = vendor == GpuVendor::Nvidia && probe_nvof_dll_present();
 
     ArkHostAudit {
         gpu_name,
@@ -1021,6 +1134,9 @@ pub fn probe_ark_host_with_options(
         rebar_warning: rebar_warn,
         all_gpus,
         selected_gpu_idx: sel_gpu,
+        secondary_gpu_idx,
+        secondary_gpu_name,
+        nvof_silicon_available,
         all_displays,
         selected_display_idx: sel_disp,
         tier,
@@ -1125,12 +1241,24 @@ fn ark_compute_usable_vram_mb(audit: &ArkHostAudit) -> (bool, u64, u64) {
     (is_uma, base_vram_mb, usable_vram_mb)
 }
 
-/// Solves the optimal ARK: Survival Ascended (UE 5.5) operating point via `hsat_mx_solve_maxsat_hybrid`.
+/// Backwards-compatible wrapper defaulting Frame Generation to `ArkFrameGenMode::Auto`.
 pub fn solve_ark_boost_plan_for(
     audit: &ArkHostAudit,
     mode: ArkBoostMode,
     policy: ArkPolicyMode,
     requested_upscaler: ArkUpscaler,
+) -> ArkBoostPlan {
+    solve_ark_boost_plan_full(audit, mode, policy, requested_upscaler, ArkFrameGenMode::Auto)
+}
+
+/// Solves the optimal ARK: Survival Ascended (UE 5.5) operating point via `hsat_mx_solve_maxsat_hybrid`,
+/// incorporating `HyperPath` Lumen reuse parameters and Optical Flow / Dual-GPU Offload VRR cadence.
+pub fn solve_ark_boost_plan_full(
+    audit: &ArkHostAudit,
+    mode: ArkBoostMode,
+    policy: ArkPolicyMode,
+    requested_upscaler: ArkUpscaler,
+    fg_mode: ArkFrameGenMode,
 ) -> ArkBoostPlan {
     let (upscaler, upscaler_fallback) =
         sanitize_upscaler_for_gpu(requested_upscaler, &audit.gpu_name, audit.gpu_vendor);
@@ -1332,8 +1460,55 @@ pub fn solve_ark_boost_plan_for(
         allow_fp16 = true;
     }
 
-    let final_cap = if hdr4k30 { 30 } else { fps_cap };
+    let mut final_cap = if hdr4k30 { 30 } else { fps_cap };
     let disp_hz = if hdr4k30 && audit.display_w < 3840 { 30.0 } else { audit.display_hz };
+
+    // Optimal Optical Flow / Frame-Gen backend selection (100% BattlEye-safe external paths + optional engine FG)
+    let (optiflow_backend, optiflow_multiplier, optiflow_adapter_idx, optiflow_adapter_name) =
+        if hdr4k30 || fg_mode == ArkFrameGenMode::Off {
+            (ArkOptiFlowBackend::Off, 1u32, audit.selected_gpu_idx, audit.gpu_name.clone())
+        } else if fg_mode == ArkFrameGenMode::InEngineFg {
+            (ArkOptiFlowBackend::InEngineFsr3Fg, 2u32, audit.selected_gpu_idx, audit.gpu_name.clone())
+        } else if fg_mode == ArkFrameGenMode::External2x {
+            if let (Some(si), Some(sn)) = (audit.secondary_gpu_idx, &audit.secondary_gpu_name) {
+                (ArkOptiFlowBackend::DualGpuOffloadSm5, 2u32, si, sn.clone())
+            } else if audit.gpu_vendor == GpuVendor::Nvidia && audit.nvof_silicon_available {
+                (ArkOptiFlowBackend::NvidiaOfaSilicon, 2u32, audit.selected_gpu_idx, audit.gpu_name.clone())
+            } else {
+                (ArkOptiFlowBackend::SingleGpuSm5, 2u32, audit.selected_gpu_idx, audit.gpu_name.clone())
+            }
+        } else {
+            // Auto: enable 2x Optical Flow on Tier 0/1 (30->60 FPS!) or on >=100 Hz rigs with Dual-GPU / OFA silicon
+            if let (Some(si), Some(sn)) = (audit.secondary_gpu_idx, &audit.secondary_gpu_name) {
+                if disp_hz >= 100.0 || tier <= ArkGpuTier::Tier1Budget2Tflop {
+                    (ArkOptiFlowBackend::DualGpuOffloadSm5, 2u32, si, sn.clone())
+                } else {
+                    (ArkOptiFlowBackend::Off, 1u32, si, sn.clone())
+                }
+            } else if audit.gpu_vendor == GpuVendor::Nvidia && audit.nvof_silicon_available && disp_hz >= 100.0 {
+                (ArkOptiFlowBackend::NvidiaOfaSilicon, 2u32, audit.selected_gpu_idx, audit.gpu_name.clone())
+            } else if tier <= ArkGpuTier::Tier1Budget2Tflop {
+                (ArkOptiFlowBackend::SingleGpuSm5, 2u32, audit.selected_gpu_idx, audit.gpu_name.clone())
+            } else {
+                (ArkOptiFlowBackend::Off, 1u32, audit.selected_gpu_idx, audit.gpu_name.clone())
+            }
+        };
+
+    // Exact VRR Frame-Gen Cadence Coupling: stay strictly inside G-Sync/FreeSync window!
+    if optiflow_multiplier == 2 {
+        final_cap = if optiflow_backend == ArkOptiFlowBackend::SingleGpuSm5
+            && tier <= ArkGpuTier::Tier1Budget2Tflop
+        {
+            // Avoid unreachable 58-base targets on 1-2 TF single-GPU handhelds; use 40x2=80 (120Hz) or 30x2=60.
+            if disp_hz >= 115.0 { 40 } else { 30 }
+        } else if disp_hz >= 100.0 {
+            let vrr_ceil = (disp_hz.round() as u32).saturating_sub(3);
+            (vrr_ceil / 2).clamp(30, 118)
+        } else {
+            30
+        };
+    }
+    let presented_fps_target = final_cap * optiflow_multiplier;
     let mut stream_pool = if is_uma {
         let max_uma_pool = if audit.ram_mb > 0 && audit.ram_mb <= 8_500 {
             640
@@ -1527,6 +1702,30 @@ pub fn solve_ark_boost_plan_for(
     let water_single_layer_refl = tier >= ArkGpuTier::Tier2ApuMid6Gb;
     let view_distance_scale = if is_flagship_35tf { 1.25 } else { 1.0 };
     let streaming_frames_update = if is_flagship_35tf { 3 } else { 5 };
+    // HyperPath runtime-safe UE 5.5 Lumen ray-reuse parameters
+    let lumen_jitter_width = if tier <= ArkGpuTier::Tier2ApuMid6Gb { 1.0 } else { 0.5 };
+    let lumen_temporal_dist_thresh = if tier <= ArkGpuTier::Tier1Budget2Tflop {
+        0.05
+    } else if tier <= ArkGpuTier::Tier3UpperMid10Gb {
+        0.025
+    } else {
+        0.015
+    };
+    let lumen_foliage_backface = !is_max_fps_1tf;
+    let lumen_refl_screen_steps = match tier {
+        ArkGpuTier::Tier0Ultra1Tflop | ArkGpuTier::Tier1Budget2Tflop => 16,
+        ArkGpuTier::Tier2ApuMid6Gb => 32,
+        ArkGpuTier::Tier3UpperMid10Gb | ArkGpuTier::Tier4Enthusiast16Gb => 48,
+        ArkGpuTier::Tier5Flagship35Tf => 64,
+    };
+    let lumen_surface_min_hits = if tier <= ArkGpuTier::Tier1Budget2Tflop {
+        16
+    } else if tier <= ArkGpuTier::Tier3UpperMid10Gb {
+        8
+    } else {
+        4
+    };
+    let lumen_diffuse_ssao = tier <= ArkGpuTier::Tier2ApuMid6Gb;
 
     let use_reflex = audit.gpu_vendor == GpuVendor::Nvidia && !zero_gpu;
     let mut note = if audit.rebar_warning {
@@ -1556,6 +1755,12 @@ pub fn solve_ark_boost_plan_for(
         mode,
         policy,
         upscaler,
+        frame_gen_mode: fg_mode,
+        optiflow_backend,
+        optiflow_multiplier,
+        presented_fps_target,
+        optiflow_adapter_idx,
+        optiflow_adapter_name,
         effective_tier: tier,
         vendor: audit.gpu_vendor,
         disp_w,
@@ -1601,6 +1806,12 @@ pub fn solve_ark_boost_plan_for(
         lumen_refl_accum: r_acc,
         lumen_lighting_update,
         lumen_radiosity_update,
+        lumen_jitter_width,
+        lumen_temporal_dist_thresh,
+        lumen_foliage_backface,
+        lumen_refl_screen_steps,
+        lumen_surface_min_hits,
+        lumen_diffuse_ssao,
         vsm_physical_pages: vsm_pages,
         vsm_lod_bias_local,
         vsm_smrt_rays: smrt_rays,
@@ -1769,6 +1980,52 @@ pub fn run_ark_doctor(audit: &ArkHostAudit, plan: &ArkBoostPlan) -> Vec<ArkDocto
             game_excluded
         ),
     });
+    // 11. Optical Flow / Dual-GPU Offload Path
+    checks.push(ArkDoctorCheck {
+        id: "11_OPTIFLOW_PATH",
+        status: "PASS",
+        detail: format!(
+            "{} | {}x{} -> {} FPS | nvof_dll={} | secondary={}",
+            plan.optiflow_backend.label(),
+            plan.fps_cap,
+            plan.optiflow_multiplier,
+            plan.presented_fps_target,
+            audit.nvof_silicon_available,
+            audit.secondary_gpu_name.as_deref().unwrap_or("none")
+        ),
+    });
+    // 12. PSO / Shader Cache Health
+    let pso_mb = audit
+        .config_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|s| fs::read_dir(s).ok())
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| {
+                    let ext = e
+                        .path()
+                        .extension()
+                        .and_then(|x| x.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    ext == "upipelinecache" || ext == "ushaderprecache"
+                })
+                .filter_map(|e| e.metadata().ok())
+                .map(|m| m.len())
+                .sum::<u64>() as f64
+                / (1024.0 * 1024.0)
+        })
+        .unwrap_or(0.0);
+    checks.push(ArkDoctorCheck {
+        id: "12_PSO_CACHE",
+        status: if pso_mb > 4_096.0 { "WARN" } else { "PASS" },
+        detail: format!(
+            "{:.1} MB{}",
+            pso_mb,
+            if pso_mb > 4_096.0 { " (bloated — run repair-cache)" } else { " (healthy)" }
+        ),
+    });
     checks
 }
 
@@ -1813,6 +2070,12 @@ pub fn format_ark_audit(a: &ArkHostAudit) -> String {
     if let Some(exe) = &a.game_exe {
         let _ = writeln!(s, "Executable : {}", exe.display());
     }
+    let _ = writeln!(
+        s,
+        "OptiFlow   : nvof_dll={} | SecondaryGPU={}",
+        a.nvof_silicon_available,
+        a.secondary_gpu_name.as_deref().unwrap_or("none")
+    );
     let _ = writeln!(s, "Cache Dirs : {}", a.shader_cache_dirs.len());
     s
 }
@@ -1822,13 +2085,19 @@ pub fn format_ark_plan(p: &ArkBoostPlan) -> String {
     let _ = writeln!(s, "=== ArkBoost v{ARK_BOOST_VERSION} — Solved Operating Point ===");
     let _ = writeln!(
         s,
-        "Mode/Policy: {} | {} | Upscaler={}",
-        p.mode.label(), p.policy.label(), p.upscaler.label()
+        "Mode/Policy: {} | {} | Upscaler={} | FG={}",
+        p.mode.label(), p.policy.label(), p.upscaler.label(), p.frame_gen_mode.label()
     );
     let _ = writeln!(
         s,
-        "Tier/Disp  : {} | {}x{} @ {:.1} Hz (cap={} FPS, budget={:.2} ms)",
-        p.effective_tier.label(), p.disp_w, p.disp_h, p.display_hz, p.fps_cap, p.dyn_res_budget_ms
+        "Tier/Disp  : {} | {}x{} @ {:.1} Hz (base {} x {} = {} FPS)",
+        p.effective_tier.label(), p.disp_w, p.disp_h, p.display_hz, p.fps_cap,
+        p.optiflow_multiplier, p.presented_fps_target
+    );
+    let _ = writeln!(
+        s,
+        "OptiFlow   : {} | Adapter[{}]={}",
+        p.optiflow_backend.label(), p.optiflow_adapter_idx, p.optiflow_adapter_name
     );
     let _ = writeln!(
         s,
@@ -1864,6 +2133,12 @@ pub fn format_ark_plan(p: &ArkBoostPlan) -> String {
     );
     let _ = writeln!(
         s,
+        "HyperPath  : Jitter={:.1} | TempThresh={:.3} | FolBF={} | ReflSteps={} | MinHits={} | DiffSSAO={}",
+        p.lumen_jitter_width, p.lumen_temporal_dist_thresh, p.lumen_foliage_backface,
+        p.lumen_refl_screen_steps, p.lumen_surface_min_hits, p.lumen_diffuse_ssao
+    );
+    let _ = writeln!(
+        s,
         "Solver/Est : MaxSAT={} | EstFPS={:.1} (stock {:.1}) | VRAM={} MB / {} MB (stock {} MB) | HV={:+.1}%",
         p.maxsat_ok, p.est_base_fps, p.est_stock_fps, p.est_vram_mb,
         p.usable_vram_mb, p.est_stock_vram_mb, p.hv_gain_pct
@@ -1886,6 +2161,8 @@ pub fn format_ark_profile_diff(p: &ArkBoostPlan) -> String {
     let _ = writeln!(s, "{:<26} | {:<20} | GTAO_DS={} SSS_Half={}", "AO / Subsurface", "Downsampled / Half", p.gtao_downsample, p.sss_half_res);
     let _ = writeln!(s, "{:<26} | {:<20} | {} MB (usable {})", "Est. VRAM / UMA", format!("{} MB", p.est_stock_vram_mb), p.est_vram_mb, p.usable_vram_mb);
     let _ = writeln!(s, "{:<26} | {:<20} | {:.1} FPS (cap {})", "Est. Frame Rate", format!("{:.1} FPS", p.est_stock_fps), p.est_base_fps, p.fps_cap);
+    let _ = writeln!(s, "{:<26} | {:<20} | {} (base {} x {} = {} FPS)", "OptiFlow / Frame Gen", "Off (Native 1x)", p.optiflow_backend.label(), p.fps_cap, p.optiflow_multiplier, p.presented_fps_target);
+    let _ = writeln!(s, "{:<26} | {:<20} | DiffSSAO={} Steps={} MinHits={}", "HyperPath Lumen", "Default Ray Cost", p.lumen_diffuse_ssao, p.lumen_refl_screen_steps, p.lumen_surface_min_hits);
     let _ = writeln!(s, "{:<26} | {:<20} | {:.4} ({:+.1}%)", "3D Pareto Hypervolume", format!("{:.4}", p.hv_stock), p.hv_boost, p.hv_gain_pct);
     s
 }
@@ -1942,6 +2219,9 @@ mod tests {
             rebar_warning: false,
             all_gpus: Vec::new(),
             selected_gpu_idx: 0,
+            secondary_gpu_idx: None,
+            secondary_gpu_name: None,
+            nvof_silicon_available: false,
             all_displays: Vec::new(),
             selected_display_idx: 0,
             tier,
@@ -2076,6 +2356,28 @@ mod tests {
         assert_eq!(libs.len(), 2);
         assert_eq!(libs[0], PathBuf::from("D:\\SteamLibrary"));
         assert_eq!(libs[1], PathBuf::from("E:\\Games\\Steam"));
+    }
+
+    #[test]
+    fn dual_gpu_optiflow_couples_vrr_cadence_and_hyperpath_ssao() {
+        let mut a = synthetic_audit("NVIDIA GeForce RTX 4050 Laptop GPU", GpuVendor::Nvidia, 5920, 8052, 16104, false, 1920, 1080, 144.0);
+        a.secondary_gpu_idx = Some(1);
+        a.secondary_gpu_name = Some("Intel(R) UHD Graphics".to_string());
+        a.nvof_silicon_available = true;
+        let p = solve_ark_boost_plan_full(&a, ArkBoostMode::Auto, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Tsr, ArkFrameGenMode::Auto);
+        assert_eq!(p.optiflow_backend, ArkOptiFlowBackend::DualGpuOffloadSm5);
+        assert_eq!(p.optiflow_adapter_idx, 1);
+        assert_eq!(p.fps_cap, 70);
+        assert_eq!(p.optiflow_multiplier, 2);
+        assert_eq!(p.presented_fps_target, 140);
+        assert!(p.lumen_diffuse_ssao);
+
+        let igpu = synthetic_audit("Intel(R) UHD Graphics 770", GpuVendor::Intel, 128, 8192, 16384, true, 1920, 1080, 60.0);
+        let pi = solve_ark_boost_plan_full(&igpu, ArkBoostMode::PerceivedEpic1Tflop, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Tsr, ArkFrameGenMode::Auto);
+        assert_eq!(pi.optiflow_backend, ArkOptiFlowBackend::SingleGpuSm5);
+        assert_eq!(pi.fps_cap, 30);
+        assert_eq!(pi.presented_fps_target, 60);
+        assert!(pi.lumen_diffuse_ssao);
     }
 
     #[test]

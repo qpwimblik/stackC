@@ -1,4 +1,4 @@
-//! `ark_boost.exe` v1.1.0 — BattlEye-Safe Universal ARK: Survival Ascended (UE 5.5) Optimizer.
+//! `ark_boost.exe` v2.0.0 — BattlEye-Safe Universal ARK: Survival Ascended (UE 5.5) Optimizer.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -7,14 +7,17 @@ use stackc::ark_boost_core::{
     apply_ark_host_overrides, clear_windows_high_perf_gpu_pref, default_ark_boost_data_dir,
     format_ark_audit, format_ark_diagnostic_report, format_ark_plan, format_ark_profile_diff,
     probe_ark_host_with_options, run_ark_doctor, run_ark_roofline_bench,
-    set_windows_high_perf_gpu_pref, solve_ark_boost_plan_for, ArkBoostMode, ArkPolicyMode,
-    ArkUpscaler, ARK_BOOST_VERSION,
+    set_windows_high_perf_gpu_pref, solve_ark_boost_plan_full, ArkBoostMode, ArkFrameGenMode,
+    ArkPolicyMode, ArkUpscaler, ARK_BOOST_VERSION,
 };
 use stackc::ark_boost_gui::{run_ark_boost_gui, stop_other_ark_boost_instances};
 use stackc::ark_boost_ini::{
     apply_ark_boost_to_dir, apply_ark_nvapi_drs_isolated, export_ark_defender_script,
-    guard_ark_boost_config, launch_ark_boosted, prewarm_ark_caches, restore_ark_configs,
-    run_ark_self_test, watch_ark_session,
+    guard_ark_boost_config, is_ark_running, launch_ark_boosted, prewarm_ark_caches,
+    restore_ark_configs, run_ark_self_test, watch_ark_session,
+};
+use stackc::ark_boost_opt::{
+    export_ark_devkit_hyperpath_plugin, repair_ark_shader_cache, run_ark_multigpu_preflight,
 };
 
 fn parse_opt<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
@@ -42,7 +45,7 @@ fn parse_u64_opt(args: &[String], flag: &str) -> Result<Option<u64>, String> {
 fn collect_positional<'a>(args: &'a [String]) -> Vec<&'a str> {
     const VALUE_FLAGS: &[&str] = &[
         "--gpu", "--display", "--config-dir", "--game-dir", "--mode",
-        "--policy", "--upscaler", "--budget-mb", "--ticks", "--interval-ms",
+        "--policy", "--upscaler", "--fg", "--budget-mb", "--ticks", "--interval-ms",
     ];
     let mut out = Vec::new();
     let mut i = 0usize;
@@ -70,8 +73,11 @@ fn print_help() {
            ark_boost audit [--gpu=N] [--display=N] [--bench]    Probe GPU, displays, UMA, RAM & ASA\n\
            ark_boost solve [--mode=...] [--policy=mp|sp]        Solve MaxSAT operating point\n\
            ark_boost roofline | bench-gpu [--gpu=N]             Live D3D11 compute+BW Roofline bench\n\
-           ark_boost doctor [--mode=...] [--policy=mp|sp]       10-signal health & safety check\n\
-           ark_boost profile-diff [--mode=...]                  Stock ASA Epic vs Boosted + 3D HV\n\
+           ark_boost doctor [--mode=...] [--policy=mp|sp]       12-signal health & safety check\n\
+           ark_boost profile-diff [--mode=...] [--fg=...]       Stock ASA Epic vs Boosted + 3D HV\n\
+           ark_boost optiflow | preflight                       Multi-GPU + SM5.0 S^3 ZCBF bench\n\
+           ark_boost repair-cache [--apply]                     Dry-run/reversible PSO cache reset\n\
+           ark_boost export-devkit [out_dir]                    Export UE 5.5 HyperPath mod plugin\n\
            ark_boost apply [--mode=...] [--policy=mp|sp] [--force]\n\
            ark_boost guard [--mode=...] [--force]               Check & repair config drift\n\
            ark_boost restore [--force]                          Restore .pre_ark_boost.bak originals\n\
@@ -81,16 +87,17 @@ fn print_help() {
            ark_boost gpu-pref [--set|--clear]                   Pin/clear Windows High-Perf dGPU\n\
            ark_boost nv-drs [--mode=...]                        Isolated app-only NVIDIA DRS profile\n\
            ark_boost defender-script                            Export Defender exclusion script\n\
-           ark_boost self-test                                  Verify 14/14 SAT + round-trip restore\n\
+           ark_boost self-test                                  Verify 14/14 SAT + HyperPath + VRR\n\
            ark_boost --stop-gui | --version | --help\n\
          Modes: auto | 1tf-epic | 1tf-fps | balanced | epic | beyond-epic | 4k30\n\
-         Flags: --policy=mp|sp  --upscaler=tsr|fsr|xess|dlss  --game-dir=<p>  --config-dir=<p>"
+         Flags: --policy=mp|sp  --upscaler=tsr|fsr|xess|dlss  --fg=auto|off|2x|engine  --game-dir=<p>"
     );
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let force = args.iter().any(|a| a == "--force");
+    let do_apply = args.iter().any(|a| a == "--apply");
     let run_bench = args.iter().any(|a| a == "--bench");
     let gpu_idx = match parse_u64_opt(&args, "--gpu") {
         Ok(v) => v.map(|n| n as u32),
@@ -115,6 +122,7 @@ fn main() -> ExitCode {
     let mode = parse_opt(&args, "--mode").map(ArkBoostMode::from_str).unwrap_or(ArkBoostMode::Auto);
     let policy = parse_opt(&args, "--policy").map(ArkPolicyMode::from_str).unwrap_or(ArkPolicyMode::MultiplayerSafe);
     let upscaler = parse_opt(&args, "--upscaler").map(ArkUpscaler::from_str).unwrap_or(ArkUpscaler::Tsr);
+    let fg_mode = parse_opt(&args, "--fg").map(ArkFrameGenMode::from_str).unwrap_or(ArkFrameGenMode::Auto);
     let game_dir = parse_opt(&args, "--game-dir").map(PathBuf::from);
     let cfg_dir = parse_opt(&args, "--config-dir").map(PathBuf::from);
 
@@ -155,8 +163,27 @@ fn main() -> ExitCode {
         other => {
             let mut a = probe_ark_host_with_options(gpu_idx, disp_idx, run_bench);
             apply_ark_host_overrides(&mut a, game_dir.as_deref(), cfg_dir.as_deref());
-            let plan = solve_ark_boost_plan_for(&a, mode, policy, upscaler);
+            let plan = solve_ark_boost_plan_full(&a, mode, policy, upscaler, fg_mode);
             match other {
+                "optiflow" | "preflight" => {
+                    let pf = run_ark_multigpu_preflight(&a);
+                    print!("{}", pf.summary);
+                    if pf.optiflow_verify.ok { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+                }
+                "repair-cache" => match repair_ark_shader_cache(&a, do_apply, is_ark_running()) {
+                    Ok(msg) => { println!("{msg}"); ExitCode::SUCCESS }
+                    Err(e) => { eprintln!("CACHE_REPAIR_ERR|{e}"); ExitCode::FAILURE }
+                },
+                "export-devkit" => {
+                    let out_dir = pos.get(1).map(PathBuf::from).unwrap_or_else(default_ark_boost_data_dir);
+                    match export_ark_devkit_hyperpath_plugin(&out_dir) {
+                        Ok((root, n)) => {
+                            println!("DEVKIT_EXPORT_OK|files={n}|path={}", root.display());
+                            ExitCode::SUCCESS
+                        }
+                        Err(e) => { eprintln!("DEVKIT_EXPORT_ERR|{e}"); ExitCode::FAILURE }
+                    }
+                }
                 "audit" => {
                     print!("{}", format_ark_audit(&a));
                     ExitCode::SUCCESS
