@@ -1,4 +1,4 @@
-//! `ark_boost.exe` v2.4.5 — BattlEye-Safe Universal ARK: Survival Ascended (UE 5.5) Optimizer.
+//! `ark_boost.exe` v2.4.6 — BattlEye-Safe Universal ARK: Survival Ascended (UE 5.5) Optimizer.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -420,7 +420,7 @@ fn main() -> ExitCode {
                             return ExitCode::FAILURE;
                         }
                     }
-                    if let Some(par) = out.parent() {
+                    if let Some(par) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
                         let _ = std::fs::create_dir_all(par);
                     }
                     match stackc::deep_io::write_atomic_str(&out, &report) {

@@ -1,4 +1,4 @@
-//! ArkBoost v2.4.5 — BattlEye-Safe Universal ARK: Survival Ascended (UE 5.5) Optimizer Core.
+//! ArkBoost v2.4.6 — BattlEye-Safe Universal ARK: Survival Ascended (UE 5.5) Optimizer Core.
 //!
 //! Designed for 1–2 TFLOP no-dGPU / iGPU systems ("Perceived-Epic" visuals & stable frame pacing)
 //! while scaling across all modern 64-bit Intel, AMD, NVIDIA, handheld, and ARM64 Windows PCs
@@ -25,7 +25,7 @@ pub use crate::wukong_boost_hw::{
     WbStorefrontInstall, WbSystemEnvInfo,
 };
 
-pub const ARK_BOOST_VERSION: &str = "2.4.5";
+pub const ARK_BOOST_VERSION: &str = "2.4.6";
 pub const ASA_STEAM_APP_ID: &str = "2399830";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -927,7 +927,7 @@ pub fn estimate_ark_gpu_tflops(
         ("rtx 6000 ada", 91.1), ("rtx 5000 ada", 65.3), ("rtx 4500 ada", 39.6), ("rtx 4000 ada", 26.7),
         ("rtx a6000", 38.7), ("rtx a5000", 27.8), ("rtx a4500", 23.7), ("rtx a4000", 19.2), ("rtx a2000", 8.0),
         ("5090", 104.0), ("5080", 56.0), ("5070 ti", 44.0), ("5070", 31.0),
-        ("5060 ti", 23.7), ("5060", 19.2), ("5050", 13.0),
+        ("5060 ti", 23.7), ("5060", 19.2), ("5050 laptop", 12.0), ("5050", 13.0),
         ("4090", 82.6), ("4080 super", 52.2), ("4080", 48.7), ("4070 ti super", 44.1),
         ("4070 ti", 40.1), ("4070 super", 35.5), ("4070", 29.1),
         ("4060 ti", 22.1), ("4060", 15.1), ("4050", 9.0),
@@ -954,8 +954,8 @@ pub fn estimate_ark_gpu_tflops(
         ("6600", 8.9), ("6500 xt", 5.8), ("6400", 3.6),
         ("5700 xt", 9.8), ("5700", 8.0), ("5600 xt", 7.2), ("5500 xt", 5.2),
         ("rx 590", 7.1), ("rx 580", 6.2), ("rx 570", 5.1), ("rx 560", 2.6), ("rx 550", 1.2),
-        ("8060s", 14.0), ("8050s", 10.8), ("z1 extreme", 4.3), ("z2", 4.8), ("z1", 1.4),
-        ("890m", 5.2), ("880m", 4.1), ("780m", 4.1), ("760m", 2.8), ("740m", 1.4),
+        ("8060s", 14.0), ("8050s", 10.8), ("8040s", 6.5), ("z1 extreme", 4.3), ("z2 extreme", 4.8), ("z2 go", 3.6), ("ryzen z1", 1.4),
+        ("890m", 5.2), ("880m", 4.1), ("860m", 2.9), ("840m", 1.5), ("780m", 4.1), ("760m", 2.8), ("740m", 1.4),
         ("680m", 3.4), ("660m", 1.5), ("610m", 0.6), ("van gogh", 1.6), ("custom gpu 0405", 1.6),
         ("vega 11", 1.8), ("vega 10", 1.6), ("vega 8", 1.4), ("vega 7", 1.5), ("vega 6", 1.2),
         ("vega 3", 0.5), ("radeon(tm) graphics", 1.3), ("amd radeon graphics", 1.3),
@@ -990,13 +990,18 @@ pub fn classify_ark_gpu_tier(
     shared_ram_mb: u64,
     is_integrated: bool,
 ) -> ArkGpuTier {
+    let eff_mem_mb = if is_integrated {
+        vram_mb.max(shared_ram_mb / 2)
+    } else {
+        vram_mb
+    };
     if tflops < 1.35 || (is_integrated && tflops < 1.6 && shared_ram_mb < 8_192) {
         ArkGpuTier::Tier0Ultra1Tflop
     } else if tflops < 3.6 || (is_integrated && vram_mb < 4_096 && tflops < 3.8) {
         ArkGpuTier::Tier1Budget2Tflop
-    } else if tflops < 10.5 || vram_mb < 7_000 {
+    } else if tflops < 10.5 || eff_mem_mb < 7_000 {
         ArkGpuTier::Tier2ApuMid6Gb
-    } else if tflops < 24.0 || vram_mb < 14_000 {
+    } else if tflops < 24.0 || eff_mem_mb < 14_000 {
         if tflops >= 35.0 && vram_mb >= 11_500 && !is_integrated {
             ArkGpuTier::Tier5Flagship35Tf
         } else {
@@ -1009,6 +1014,14 @@ pub fn classify_ark_gpu_tier(
     }
 }
 
+fn is_legacy_geforce_mx(n: &str) -> bool {
+    const MX_PATS: &[&str] = &[
+        "geforce mx", "mx150", "mx230", "mx250", "mx330", "mx350",
+        "mx450", "mx550", "mx570", "940mx", "930mx", "920mx",
+    ];
+    MX_PATS.iter().any(|p| n.contains(p))
+}
+
 pub fn supports_safe_async_compute(name: &str, vendor: GpuVendor, tier: ArkGpuTier) -> bool {
     let n = name.to_ascii_lowercase();
     if tier <= ArkGpuTier::Tier1Budget2Tflop {
@@ -1017,7 +1030,7 @@ pub fn supports_safe_async_compute(name: &str, vendor: GpuVendor, tier: ArkGpuTi
     if n.contains("uhd") || n.contains("hd graphics") || n.contains("iris") {
         return false;
     }
-    if n.contains("gtx 10") || n.contains("gtx 9") || n.contains("mx") || n.contains("warp") {
+    if n.contains("gtx 10") || n.contains("gtx 9") || is_legacy_geforce_mx(&n) || n.contains("warp") {
         return false;
     }
     matches!(vendor, GpuVendor::Nvidia | GpuVendor::Amd | GpuVendor::Intel)
@@ -1025,7 +1038,7 @@ pub fn supports_safe_async_compute(name: &str, vendor: GpuVendor, tier: ArkGpuTi
 
 /// Returns `true` for GPUs with hardware DirectX 12 Variable Rate Shading Tier 2 support:
 /// NVIDIA RTX / GTX 16, AMD RDNA2–4 discrete & APU, and Intel Iris Xe / Arc / Lunar Lake.
-/// Rejects Intel UHD / HD / Iris Plus, GTX 9/10 / MX, AMD Vega / RX 500–5700, and WARP.
+/// Rejects Intel UHD / HD / Iris Plus, GTX 9/10 / legacy GeForce MX, AMD Vega / RX 500–5700, and WARP.
 pub fn supports_vrs_tier2(name: &str, vendor: GpuVendor) -> bool {
     let n = name.to_ascii_lowercase();
     if n.contains("warp")
@@ -1035,7 +1048,7 @@ pub fn supports_vrs_tier2(name: &str, vendor: GpuVendor) -> bool {
         || n.contains("iris plus")
         || n.contains("gtx 9")
         || n.contains("gtx 10")
-        || n.contains("mx")
+        || is_legacy_geforce_mx(&n)
         || n.contains("vega")
         || n.contains("rx 550")
         || n.contains("rx 560")
@@ -1078,14 +1091,19 @@ pub fn supports_vrs_tier2(name: &str, vendor: GpuVendor) -> bool {
                 || n.contains("740m")
                 || n.contains("760m")
                 || n.contains("780m")
+                || n.contains("840m")
+                || n.contains("860m")
                 || n.contains("880m")
                 || n.contains("890m")
+                || n.contains("8040s")
                 || n.contains("8050s")
                 || n.contains("8060s")
                 || n.contains("van gogh")
                 || n.contains("custom gpu 0405")
-                || n.contains("z1")
-                || n.contains("z2")
+                || n.contains("ryzen z1")
+                || n.contains("z1 extreme")
+                || n.contains("z2 extreme")
+                || n.contains("z2 go")
         }
         GpuVendor::Intel => {
             n.contains("iris xe")
@@ -1205,30 +1223,68 @@ fn check_steam_lib_ark(lib_root: &Path) -> Option<WbStorefrontInstall> {
     )
 }
 
+/// Resolves the UE 5.5 `ShooterGame\Saved` directory safely from `config_dir` or `game_root`.
+/// Never walks above an unrelated flat `--config-dir` (e.g., `C:\MyCfg` will NOT return `C:\`).
+pub fn resolve_ark_saved_dir(config_dir: &Path, game_root: Option<&Path>) -> Option<PathBuf> {
+    if let (Some(cfg_par), Some(saved_par)) = (config_dir.parent(), config_dir.parent().and_then(|p| p.parent())) {
+        let cfg_name = cfg_par.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let saved_name = saved_par.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if cfg_name.eq_ignore_ascii_case("Config") && saved_name.eq_ignore_ascii_case("Saved") {
+            return Some(saved_par.to_path_buf());
+        }
+    }
+    if let Some(gr) = game_root {
+        let saved = gr.join("ShooterGame\\Saved");
+        if saved.is_dir() {
+            return Some(saved);
+        }
+    }
+    None
+}
+
+fn select_wingdk_config_dir_from_entries(
+    pkg_dirs: &[PathBuf],
+    allow_uninitialized_pkg: bool,
+) -> Option<PathBuf> {
+    let mut existing_asa: Option<PathBuf> = None;
+    let mut existing_other: Option<PathBuf> = None;
+    let mut uninit_asa: Option<PathBuf> = None;
+    let mut uninit_other: Option<PathBuf> = None;
+    for pkg in pkg_dirs {
+        let name = pkg
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        // Exclude ARK: Survival Evolved (UWP/UE4) package family.
+        if !name.contains("studiowildcard") || name.contains("4558480580bb9") {
+            continue;
+        }
+        let cfg = pkg.join("LocalCache\\Local\\ShooterGame\\Saved\\Config\\WinGDK");
+        let is_asa = name.contains("ascended");
+        if cfg.is_dir() {
+            if is_asa && existing_asa.is_none() {
+                existing_asa = Some(cfg);
+            } else if !is_asa && existing_other.is_none() {
+                existing_other = Some(cfg);
+            }
+        } else if is_asa && uninit_asa.is_none() {
+            uninit_asa = Some(cfg);
+        } else if !is_asa && uninit_other.is_none() {
+            uninit_other = Some(cfg);
+        }
+    }
+    existing_asa
+        .or(existing_other)
+        .or_else(|| if allow_uninitialized_pkg { uninit_asa.or(uninit_other) } else { None })
+}
+
 fn discover_wingdk_config_dir(allow_uninitialized_pkg: bool) -> Option<PathBuf> {
     let local = known_local_app_data_dir()?;
     let pkgs = local.join("Packages");
     let rd = fs::read_dir(pkgs).ok()?;
-    let mut first_pkg_cfg: Option<PathBuf> = None;
-    for entry in rd.flatten() {
-        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-        if name.contains("studiowildcard") {
-            let cfg = entry
-                .path()
-                .join("LocalCache\\Local\\ShooterGame\\Saved\\Config\\WinGDK");
-            if cfg.is_dir() {
-                return Some(cfg);
-            }
-            if first_pkg_cfg.is_none() {
-                first_pkg_cfg = Some(cfg);
-            }
-        }
-    }
-    if allow_uninitialized_pkg {
-        first_pkg_cfg
-    } else {
-        None
-    }
+    let pkg_dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+    select_wingdk_config_dir_from_entries(&pkg_dirs, allow_uninitialized_pkg)
 }
 
 pub fn discover_ark_storefront() -> Option<(WbStorefrontInstall, PathBuf)> {
@@ -1549,7 +1605,8 @@ pub fn probe_ark_host_with_options(
     let shader_cache_dirs = discover_ark_shader_cache_dirs(vendor, game_root.as_deref());
     let secondary = all_gpus
         .iter()
-        .find(|g| g.index != sel_gpu && !is_virtual_display_adapter(&g.name, g.vendor_id, 0));
+        .filter(|g| g.index != sel_gpu && !is_virtual_display_adapter(&g.name, g.vendor_id, 0))
+        .max_by_key(|g| (g.dedicated_vram_mb, g.live_budget_mb));
     let secondary_gpu_idx = secondary.map(|g| g.index);
     let secondary_gpu_name = secondary.map(|g| g.name.clone());
     let nvof_silicon_available = vendor == GpuVendor::Nvidia && probe_nvof_dll_present();
@@ -1975,8 +2032,9 @@ pub fn solve_ark_boost_plan_full(
     let presented_fps_target = final_cap * optiflow_multiplier;
 
     // Hardware-adaptive UE 5.5 Chaos Physics & exact integer-harmonic Frame-Gen cadence
+    let is_constrained_uma = is_uma && (tier <= ArkGpuTier::Tier1Budget2Tflop || audit.ram_mb <= 17_000);
     let logical_cores = std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(4);
-    let physics_tier = if is_uma
+    let physics_tier = if is_constrained_uma
         || tier <= ArkGpuTier::Tier1Budget2Tflop
         || is_max_fps_1tf
         || audit.sys_env.on_battery
@@ -2029,8 +2087,12 @@ pub fn solve_ark_boost_plan_full(
             640
         } else if audit.ram_mb > 0 && audit.ram_mb <= 12_500 {
             1_024
-        } else {
+        } else if audit.ram_mb <= 17_000 || tier <= ArkGpuTier::Tier1Budget2Tflop {
             1_536
+        } else if audit.ram_mb >= 48_000 && tier >= ArkGpuTier::Tier3UpperMid10Gb {
+            4_096
+        } else {
+            3_072
         };
         (usable_vram_mb / 3).clamp(512, max_uma_pool) as u32
     } else if is_flagship_35tf {
@@ -2277,14 +2339,14 @@ pub fn solve_ark_boost_plan_full(
     let mesh_draw_dynamic_instancing = true;
     let is_slow_disk = audit.storage_kind == ArkStorageKind::Hdd;
     let (stream_max_tex_per_frame, stream_static_comp_per_frame) =
-        if is_uma || tier <= ArkGpuTier::Tier1Budget2Tflop || is_slow_disk {
+        if is_constrained_uma || tier <= ArkGpuTier::Tier1Budget2Tflop || is_slow_disk {
             (2u32, 25u32)
         } else if is_flagship_35tf && !flagship_vram_clamped {
             (8u32, 100u32)
         } else {
             (4u32, 50u32)
         };
-    let nanite_bw_limit_mb_s = if is_uma || tier <= ArkGpuTier::Tier1Budget2Tflop || is_slow_disk {
+    let nanite_bw_limit_mb_s = if is_constrained_uma || tier <= ArkGpuTier::Tier1Budget2Tflop || is_slow_disk {
         1.5f32
     } else if is_flagship_35tf && !flagship_vram_clamped {
         12.0f32
@@ -2294,7 +2356,7 @@ pub fn solve_ark_boost_plan_full(
         3.0f32
     };
     let (vt_max_tiles_per_frame, vt_feedback_factor, lumen_mesh_cards_min_size) =
-        if is_uma || tier <= ArkGpuTier::Tier1Budget2Tflop || usable_vram_mb < 6_500 {
+        if is_constrained_uma || tier <= ArkGpuTier::Tier1Budget2Tflop || usable_vram_mb < 6_500 {
             (4u32, 16u32, 40u32)
         } else if is_flagship_35tf && !flagship_vram_clamped {
             (16u32, 4u32, 10u32)
@@ -2310,21 +2372,21 @@ pub fn solve_ark_boost_plan_full(
     } else {
         0.50f32
     };
-    let rt_pool_min_mb = if is_uma || tier <= ArkGpuTier::Tier1Budget2Tflop {
+    let rt_pool_min_mb = if is_constrained_uma || tier <= ArkGpuTier::Tier1Budget2Tflop {
         128u32
     } else if is_flagship_35tf && !flagship_vram_clamped {
         1_000u32
     } else {
         400u32
     };
-    let audio_max_channels = if is_uma || tier <= ArkGpuTier::Tier1Budget2Tflop {
+    let audio_max_channels = if is_constrained_uma || tier <= ArkGpuTier::Tier1Budget2Tflop {
         32u32
     } else if is_flagship_35tf && !flagship_vram_clamped {
         128u32
     } else {
         64u32
     };
-    let net_max_client_rate = if is_uma || tier <= ArkGpuTier::Tier1Budget2Tflop {
+    let net_max_client_rate = if is_constrained_uma || tier <= ArkGpuTier::Tier1Budget2Tflop {
         100_000u32
     } else if is_flagship_35tf && !flagship_vram_clamped {
         150_000u32
@@ -2629,10 +2691,7 @@ pub fn run_ark_doctor(audit: &ArkHostAudit, plan: &ArkBoostPlan) -> Vec<ArkDocto
         ),
     });
     // 12. PSO / Shader Cache Health
-    let pso_mb = audit
-        .config_dir
-        .parent()
-        .and_then(|p| p.parent())
+    let pso_mb = resolve_ark_saved_dir(&audit.config_dir, audit.game_root.as_deref())
         .and_then(|s| fs::read_dir(s).ok())
         .map(|rd| {
             rd.flatten()
@@ -2818,7 +2877,7 @@ pub fn format_ark_plan(p: &ArkBoostPlan) -> String {
     );
     let _ = writeln!(
         s,
-        "Pools/VSM  : Stream={} MB | Nanite={} MB (edge={:.2}, tess={}) | VSM={} (bias={:.2}, SMRT={}) | GTAO_DS={} SSS_Half={} VRS_CAS={}",
+        "Pools/VSM  : Stream={} MB | Nanite={} MB ({:.2}px, tess={}) | VSM={} ({:.2}, SMRT={}) | GTAO={} SSS_H={} VRS={}",
         p.streaming_pool_mb, p.nanite_pool_mb, p.nanite_max_px_per_edge, p.nanite_tessellation,
         p.vsm_physical_pages, p.vsm_lod_bias_local, p.vsm_smrt_rays,
         p.gtao_downsample, p.sss_half_res, p.vrs_contrast_adaptive
@@ -3428,5 +3487,62 @@ mod tests {
         let p_r5090 = solve_ark_boost_plan_full(&r5090, ArkBoostMode::BeyondEpic35Tf, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Dlss, ArkFrameGenMode::Auto);
         assert!(p_r5090.nanite_tessellation);
         assert!(!p_r5090.vrs_contrast_adaptive);
+    }
+
+    #[test]
+    fn wingdk_discovery_skips_ase_and_prefers_ascended_package() {
+        let dir = std::env::temp_dir().join(format!("ark_wingdk_sel_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let ase_pkg = dir.join("StudioWildcard.4558480580BB9_1w2mm55455e38");
+        let asa_pkg = dir.join("StudioWildcard.ARKSurvivalAscended_xyz");
+        let ase_cfg = ase_pkg.join("LocalCache\\Local\\ShooterGame\\Saved\\Config\\WinGDK");
+        let asa_cfg = asa_pkg.join("LocalCache\\Local\\ShooterGame\\Saved\\Config\\WinGDK");
+        fs::create_dir_all(&ase_cfg).expect("mkdir ase");
+        fs::create_dir_all(&asa_cfg).expect("mkdir asa");
+
+        let got = select_wingdk_config_dir_from_entries(&[ase_pkg.clone(), asa_pkg.clone()], true);
+        assert_eq!(got, Some(asa_cfg.clone()));
+
+        let only_ase = select_wingdk_config_dir_from_entries(&[ase_pkg], true);
+        assert!(only_ase.is_none(), "ASE package 4558480580BB9 must never be selected");
+
+        fs::remove_dir_all(&asa_cfg).expect("rm asa cfg");
+        assert!(select_wingdk_config_dir_from_entries(std::slice::from_ref(&asa_pkg), false).is_none());
+        assert_eq!(
+            select_wingdk_config_dir_from_entries(&[asa_pkg], true),
+            Some(asa_cfg)
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn high_ram_strix_halo_apu_unlocks_tier3_pools_and_rtx_mxm_keeps_vrs() {
+        let strix = synthetic_audit("AMD Radeon 8060S Graphics", GpuVendor::Amd, 4096, 48000, 65536, true, 2560, 1600, 120.0);
+        let p_strix = solve_ark_boost_plan_full(&strix, ArkBoostMode::Auto, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Fsr, ArkFrameGenMode::Auto);
+        assert!(p_strix.effective_tier >= ArkGpuTier::Tier3UpperMid10Gb);
+        assert!(p_strix.streaming_pool_mb >= 3072, "got {}", p_strix.streaming_pool_mb);
+        assert_eq!(p_strix.physics_tier, ArkPhysicsTier::BalancedParallel);
+        assert!(p_strix.nanite_bw_limit_mb_s >= 6.0);
+        assert_eq!(p_strix.rt_pool_min_mb, 400);
+
+        let uhd = synthetic_audit("Intel(R) UHD Graphics 770", GpuVendor::Intel, 128, 8192, 16384, true, 1920, 1080, 60.0);
+        let p_uhd = solve_ark_boost_plan_full(&uhd, ArkBoostMode::PerceivedEpic1Tflop, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Tsr, ArkFrameGenMode::Auto);
+        assert_eq!(p_uhd.physics_tier, ArkPhysicsTier::CompactUma);
+        assert_eq!(p_uhd.rt_pool_min_mb, 128);
+        assert!((p_uhd.nanite_bw_limit_mb_s - 1.5).abs() < 1e-4);
+
+        assert!(supports_vrs_tier2("NVIDIA RTX 4000 Ada MXM", GpuVendor::Nvidia));
+        assert!(supports_safe_async_compute("NVIDIA RTX 4000 Ada MXM", GpuVendor::Nvidia, ArkGpuTier::Tier4Enthusiast16Gb));
+        assert!(!supports_vrs_tier2("NVIDIA GeForce MX570", GpuVendor::Nvidia));
+    }
+
+    #[test]
+    fn resolve_ark_saved_dir_rejects_flat_custom_config_root() {
+        assert_eq!(resolve_ark_saved_dir(Path::new("C:\\FlatCfg"), None), None);
+        let ok = resolve_ark_saved_dir(
+            Path::new("D:\\Games\\ARK\\ShooterGame\\Saved\\Config\\Windows"),
+            None,
+        );
+        assert_eq!(ok, Some(PathBuf::from("D:\\Games\\ARK\\ShooterGame\\Saved")));
     }
 }

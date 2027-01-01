@@ -1,10 +1,36 @@
-ArkBoost v2.4.5 — Universal ARK: Survival Ascended (UE 5.5) Optimizer
+ArkBoost v2.4.6 — Universal ARK: Survival Ascended (UE 5.5) Optimizer
 ====================================================================
 
 Designed to deliver "Perceived-Epic" visuals and crash-free stability on
 1-2 TFLOP no-dGPU / iGPU systems (Intel UHD / Iris Xe, AMD Vega / 660M / 680M)
 while scaling seamlessly to strong APUs, handhelds, and 35+ TFLOP flagship
 RTX 4070S+/4080/4090/5080/5090 & RX 7800 XT/7900 XTX/9070 XT systems.
+
+New in v2.4.6 (Sixth-Pass Forensic Audit, UE 5.5 CVar Verification & Parallel Restore)
+- Replaced invalid UE 5.5 CVar `r.Lumen.Reflections.ScreenTraces.MaxSteps` with the
+  real engine CVar `r.Lumen.Reflections.HierarchicalScreenTraces.MaxIterations` (and
+  strips legacy `ScreenTraces.MaxSteps` on re-patch).
+- Fixed Xbox/Game Pass (`WinGDK`) package collision: explicitly excludes
+  ARK: Survival Evolved UWP (`4558480580BB9`) and prefers `Ascended` packages.
+- Added shared `resolve_ark_saved_dir` validator (prevents flat `--config-dir` overrides
+  like `C:\MyCfg` from walking up into `C:\`) across Doctor check `12_PSO_CACHE`,
+  `prewarm_ark_caches` Tier 0c, and `repair_ark_shader_cache`.
+- Fixed 2025-2026 GPU detection: tightened `"ryzen z1"/"z1 extreme"/"z2 extreme"/"z2 go"`
+  (no discrete `"Z1"` false-match), replaced bare `"mx"` with `is_legacy_geforce_mx`
+  (fixes RTX Ada/A-series MXM modules), added `5050 laptop`, `840M`, `860M`, `8040S`,
+  picked strongest secondary GPU on 3-GPU rigs, and unlocked higher pools/physics tiers
+  for high-RAM unified-memory APUs (`>= 24-48 GB`, Tier 2-3 like 890M/140V/8050S/8060S).
+- Upgraded `ARKZ v2` restore with 256 KiB buffered sequential reads + multi-core parallel
+  `PTZ-LZ2` decode & SHA-NI verification, intermediate symlink-component traversal guard
+  (`ensure_no_symlink_components`), and bare-relative `parent()` guards in `deep_io.rs`,
+  `ark_boost_data.rs`, and `ark_boost.rs`.
+- Reused the single D3D11 constant buffer across BOTH XPBD and ZCBF dispatches, added
+  `<intrin.h>` to `HyperXpbdPhysics.h` for MSVC standalone builds, simplified redundant
+  entropy guard in `HyperDataPzr1.h`, added panic/post-failure-safe `BusyResetGuard`
+  and async `Pre-Warm + Launch` in the GUI, expanded `audit_ark_boost_drift` to cover
+  `Nanite.Tessellation`, `VRS.ContrastAdaptiveShading`, `HierarchicalScreenTraces`,
+  `sg.ResolutionQuality`, `FrameRateLimit`, and `bDisableVolumetricClouds`, and shortened
+  `Pools/VSM` log output so `VRS=true` fits unclipped at 960px.
 
 New in v2.4.5 (Fifth-Pass Forensic Audit & Deep Performance Optimization)
 - Replaced PowerShell `Get-MpPreference` (~545 ms) in `read_defender_exclusions_lower`

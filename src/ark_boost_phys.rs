@@ -1,4 +1,4 @@
-//! ArkBoost v2.4.5 — Cross-Vendor 64-Bit Physics Suite:
+//! ArkBoost v2.4.6 — Cross-Vendor 64-Bit Physics Suite:
 //! 1. Live D3D11 SM5.0 Graph-Colored Conflict-Free XPBD + ZCBF Barrier Verifier
 //!    (runs on Intel UHD/Iris/Arc, AMD Vega/RDNA, NVIDIA RTX, and secondary iGPU offload)
 //! 2. `O(N)` Morton-23 Spatial-Hash Broadphase & Exact Recall Verifier
@@ -459,11 +459,11 @@ mod win_phys {
             } else {
                 dispatch_ok = false;
             }
-            release_com(b_cb);
 
             // Second live dispatch: 50x extreme stretch verifying ZCBF bounds displacement strictly.
+            // Reuses the single `b_cb` constant buffer via UpdateSubresource (slot 48).
             let mut zcbf_bounded = false;
-            if ok_res && all_finite {
+            if ok_res && ok_cb && all_finite {
                 let extreme_pos: [[f32; 4]; 2] = [[0.0, 0.0, 0.0, 0.0], [5.0, 0.0, 0.0, 1.0]];
                 let extreme_edge: [XpbdEdgeGpu; 1] = [XpbdEdgeGpu { i: 0, j: 1, rest: 0.10, compliance: 0.0 }];
                 let bd_ep = BufDesc { byte_width: 32, usage: 0, bind_flags: 0x80, cpu_access_flags: 0, misc_flags: 0x40, stride: 16 };
@@ -474,20 +474,27 @@ mod win_phys {
                 let sd_ep = SubresData { p_sys_mem: extreme_pos.as_ptr().cast(), sys_mem_pitch: 0, sys_mem_slice_pitch: 0 };
                 let sd_ee = SubresData { p_sys_mem: extreme_edge.as_ptr().cast(), sys_mem_pitch: 0, sys_mem_slice_pitch: 0 };
                 let params_z = XpbdParams { edge_off: 0, edge_count: 1, inv_h2, zcbf_gamma: 0.25 };
-                let sd_cbz = SubresData { p_sys_mem: (&params_z as *const XpbdParams).cast(), sys_mem_pitch: 0, sys_mem_slice_pitch: 0 };
-                let (mut b_ep, mut b_ee, mut b_es, mut b_cbz) = (null_mut(), null_mut(), null_mut(), null_mut());
+                let (mut b_ep, mut b_ee, mut b_es) = (null_mut(), null_mut(), null_mut());
                 let (mut u_ep, mut u_ee) = (null_mut(), null_mut());
                 if (com_vfn::<CrBuf>(dev, 3))(dev, &bd_ep, &sd_ep, &mut b_ep) >= 0
                     && (com_vfn::<CrBuf>(dev, 3))(dev, &bd_ee, &sd_ee, &mut b_ee) >= 0
                     && (com_vfn::<CrBuf>(dev, 3))(dev, &bd_es, null(), &mut b_es) >= 0
-                    && (com_vfn::<CrBuf>(dev, 3))(dev, &bd_cb, &sd_cbz, &mut b_cbz) >= 0
                     && (com_vfn::<CrUav>(dev, 8))(dev, b_ep, &ud_ep, &mut u_ep) >= 0
                     && (com_vfn::<CrUav>(dev, 8))(dev, b_ee, &ud_ee, &mut u_ee) >= 0
                 {
                     let uavs = [u_ep, u_ee];
                     let cnts = [0u32; 2];
+                    (com_vfn::<UpdateSubres>(ctx, 48))(
+                        ctx,
+                        b_cb,
+                        0,
+                        null(),
+                        (&params_z as *const XpbdParams).cast(),
+                        0,
+                        0,
+                    );
                     (com_vfn::<SetCs>(ctx, 69))(ctx, cs, null(), 0);
-                    (com_vfn::<SetCb>(ctx, 71))(ctx, 0, 1, &b_cbz);
+                    (com_vfn::<SetCb>(ctx, 71))(ctx, 0, 1, &b_cb);
                     (com_vfn::<SetUav>(ctx, 68))(ctx, 0, 2, uavs.as_ptr(), cnts.as_ptr());
                     (com_vfn::<Dispatch>(ctx, 41))(ctx, 1, 1, 1);
                     (com_vfn::<CopyRes>(ctx, 47))(ctx, b_es, b_ep);
@@ -503,7 +510,6 @@ mod win_phys {
                 }
                 release_com(u_ee);
                 release_com(u_ep);
-                release_com(b_cbz);
                 release_com(b_es);
                 release_com(b_ee);
                 release_com(b_ep);
@@ -516,6 +522,7 @@ mod win_phys {
             (com_vfn::<SetUav>(ctx, 68))(ctx, 0, 2, null_uavs.as_ptr(), zero_cnts.as_ptr());
             (com_vfn::<SetCb>(ctx, 71))(ctx, 0, 1, null_cb.as_ptr());
             (com_vfn::<SetCs>(ctx, 69))(ctx, null_mut(), null(), 0);
+            release_com(b_cb);
             release_com(u_edges);
             release_com(u_pos);
             release_com(b_st);
@@ -755,12 +762,15 @@ pub fn run_ark_physics_preflight(audit: &ArkHostAudit) -> ArkPhysicsPreflightRep
 // 4. ARK DevKit / UE 5.5 `HyperPhysics` Plugin Headers & Compute Shader
 // ============================================================================
 
-pub const HYPER_ARK_XPBD_PHYSICS_H: &str = r#"// ArkHyperPathMod v2.4.5 — Graph-Colored Conflict-Free SoA XPBD + ZCBF Energy Barrier
+pub const HYPER_ARK_XPBD_PHYSICS_H: &str = r#"// ArkHyperPathMod v2.4.6 — Graph-Colored Conflict-Free SoA XPBD + ZCBF Energy Barrier
 // Single-Player / Unofficial ARK DevKit (UE 5.5) only — zero external dependencies.
 #pragma once
 #include <cmath>
 #include <cstdint>
 #include <vector>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
 
 namespace HyperPhysics {
 
@@ -828,7 +838,7 @@ inline void SolveEdgeZcbf(FXpbdSoa& S, const FXpbdEdge& E, float InvH2, float Zc
 } // namespace HyperPhysics
 "#;
 
-pub const HYPER_ARK_PGA3D_MOTOR_H: &str = r#"// ArkHyperPathMod v2.4.5 — 32-Byte Aligned PGA3D (Cl+(3,0,1)) Rigid-Body / Bone Motor
+pub const HYPER_ARK_PGA3D_MOTOR_H: &str = r#"// ArkHyperPathMod v2.4.6 — 32-Byte Aligned PGA3D (Cl+(3,0,1)) Rigid-Body / Bone Motor
 // Exactly 1 AVX2 __m256 register: halves transform bandwidth vs 4x4 matrices, zero gimbal lock.
 #pragma once
 #include <cmath>
@@ -891,7 +901,7 @@ struct alignas(32) FPgaMotor3D {
 } // namespace HyperPhysics
 "#;
 
-pub const HYPER_ARK_MORTON23_BROADPHASE_H: &str = r#"// ArkHyperPathMod v2.4.5 — O(N) Morton-23 Spatial-Hash Broadphase + BalTrit64 Island Sleeping
+pub const HYPER_ARK_MORTON23_BROADPHASE_H: &str = r#"// ArkHyperPathMod v2.4.6 — O(N) Morton-23 Spatial-Hash Broadphase + BalTrit64 Island Sleeping
 #pragma once
 #include <algorithm>
 #include <cstdint>
@@ -930,7 +940,7 @@ inline uint64_t MortonCellKey(int32_t Ix, int32_t Iy, int32_t Iz) noexcept {
 } // namespace HyperPhysics
 "#;
 
-pub const HYPER_ARK_XPBD_COLOR_CS_USF: &str = r#"// ArkHyperPathMod v2.4.5 — Cross-Vendor UE 5.5 RDG / SM5.0+ Graph-Colored XPBD + ZCBF CS
+pub const HYPER_ARK_XPBD_COLOR_CS_USF: &str = r#"// ArkHyperPathMod v2.4.6 — Cross-Vendor UE 5.5 RDG / SM5.0+ Graph-Colored XPBD + ZCBF CS
 #include "/Engine/Public/Platform.ush"
 
 struct FXpbdEdge {

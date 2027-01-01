@@ -1,4 +1,4 @@
-//! ArkBoost v2.4.5 — Crash-Safe UE 5.5 INI Patcher, BattlEye-Safe Policy Isolation,
+//! ArkBoost v2.4.6 — Crash-Safe UE 5.5 INI Patcher, BattlEye-Safe Policy Isolation,
 //! Chaos Physics & Harmonic Substeps, Data-Efficiency Streaming + Net/Audio/GC Hygiene,
 //! Drift Guard, Byte-Exact Restore, Storage-QD Priority Pre-Warmer & 2-Phase Runtime Governor.
 //!
@@ -15,9 +15,9 @@ use std::time::{Duration, Instant};
 
 use crate::ark_boost_core::{
     classify_ark_gpu_tier, classify_ark_roofline, estimate_ark_gpu_tflops, probe_ark_host,
-    solve_ark_boost_plan_for, solve_ark_boost_plan_full, supports_safe_async_compute,
-    ArkBoostMode, ArkBoostPlan, ArkFrameGenMode, ArkHostAudit, ArkOptiFlowBackend, ArkPolicyMode,
-    ArkUpscaler, GpuVendor, ARK_BOOST_VERSION,
+    resolve_ark_saved_dir, solve_ark_boost_plan_for, solve_ark_boost_plan_full,
+    supports_safe_async_compute, ArkBoostMode, ArkBoostPlan, ArkFrameGenMode, ArkHostAudit,
+    ArkOptiFlowBackend, ArkPolicyMode, ArkUpscaler, GpuVendor, ARK_BOOST_VERSION,
 };
 use crate::deep_hw::prefetch_file_standby_win32;
 use crate::deep_io::{write_atomic_bytes, write_atomic_str};
@@ -283,7 +283,7 @@ pub fn build_ark_engine_cvars(p: &ArkBoostPlan) -> Vec<(&'static str, String)> {
         ("r.Lumen.ScreenProbeGather.FullResolutionJitterWidth", format!("{:.2}", p.lumen_jitter_width)),
         ("r.Lumen.ScreenProbeGather.Temporal.DistanceThreshold", format!("{:.3}", p.lumen_temporal_dist_thresh)),
         ("r.Lumen.ScreenProbeGather.TwoSidedFoliageBackfaceDiffuse", if p.lumen_foliage_backface { "1" } else { "0" }.to_string()),
-        ("r.Lumen.Reflections.ScreenTraces.MaxSteps", p.lumen_refl_screen_steps.to_string()),
+        ("r.Lumen.Reflections.HierarchicalScreenTraces.MaxIterations", p.lumen_refl_screen_steps.to_string()),
         ("r.Lumen.ScreenProbeGather.ShortRangeAO", if p.lumen_diffuse_ssao { "0" } else { "1" }.to_string()),
         ("r.Lumen.DiffuseIndirect.SSAO", if p.lumen_diffuse_ssao { "1" } else { "0" }.to_string()),
         ("r.SSR.Quality", "0".to_string()),
@@ -358,6 +358,7 @@ fn is_forbidden_or_conflicting_key(key: &str, plan: &ArkBoostPlan) -> bool {
         || kl == "r.streamline.reflex.mode"
         || kl == "r.tsr.history.grandreprojection"
         || kl == "r.tsr.thingeometrydetection.shadingrate"
+        || kl == "r.lumen.reflections.screentraces.maxsteps"
         || kl.starts_with("r.nrd.")
         || kl.starts_with("r.raytracing.")
         || (!plan.use_reflex
@@ -1032,6 +1033,9 @@ pub fn audit_ark_boost_drift(cfg_dir: &Path, plan: &ArkBoostPlan) -> ArkDriftRep
                     format!("r.TSR.History.ScreenPercentage={}", plan.tsr_history_pct),
                     format!("r.Shadow.Virtual.MaxPhysicalPages={}", plan.vsm_physical_pages),
                     format!("r.LumenScene.SurfaceCache.AtlasSize={}", plan.lumen_atlas_px),
+                    format!("r.Lumen.Reflections.HierarchicalScreenTraces.MaxIterations={}", plan.lumen_refl_screen_steps),
+                    format!("r.Nanite.Tessellation={}", if plan.nanite_tessellation { 1 } else { 0 }),
+                    format!("r.VRS.ContrastAdaptiveShading={}", if plan.vrs_contrast_adaptive { 1 } else { 0 }),
                     format!("r.GTAO.Downsample={}", plan.gtao_downsample),
                     format!("p.Chaos.Solver.Iterations={}", plan.chaos_solver_iterations),
                     format!("gc.CreateGCClusters={}", if plan.gc_clustering { 1 } else { 0 }),
@@ -1067,10 +1071,16 @@ pub fn audit_ark_boost_drift(cfg_dir: &Path, plan: &ArkBoostPlan) -> ArkDriftRep
     if gus_path.is_file() {
         rep.files_present += 1;
         if let Ok(txt) = ark_read_ini_lossy(&gus_path) {
-            let expect_tex = format!("sg.TextureQuality={}", plan.sg_texture);
-            if !has_exact_ini_line(&txt, &expect_tex) {
-                rep.drifted = true;
-                rep.reasons.push(format!("GameUserSettings.ini drift: expected {expect_tex}"));
+            for expect in [
+                format!("sg.TextureQuality={}", plan.sg_texture),
+                format!("sg.ResolutionQuality={:.6}", plan.scale_pct as f64),
+                format!("FrameRateLimit={:.6}", plan.fps_cap as f64),
+                format!("bDisableVolumetricClouds={}", if plan.volumetric_clouds { "False" } else { "True" }),
+            ] {
+                if !has_exact_ini_line(&txt, &expect) {
+                    rep.drifted = true;
+                    rep.reasons.push(format!("GameUserSettings.ini drift: expected {expect}"));
+                }
             }
         }
     } else {
@@ -1475,7 +1485,7 @@ pub fn prewarm_ark_caches(audit: &ArkHostAudit, budget_mb_opt: Option<u64>) -> A
         }
     }
     // Tier 0c: UE PSO caches in Saved/
-    if let Some(saved) = audit.config_dir.parent().and_then(|p| p.parent()) {
+    if let Some(saved) = resolve_ark_saved_dir(&audit.config_dir, audit.game_root.as_deref()) {
         if let Ok(rd) = fs::read_dir(saved) {
             for ent in rd.flatten() {
                 let p = ent.path();
@@ -1838,7 +1848,9 @@ pub fn run_ark_self_test() -> Result<String, String> {
     for req in [
         "r.Lumen.ScreenProbeGather.FullResolutionJitterWidth=",
         "r.Lumen.ScreenProbeGather.Temporal.DistanceThreshold=",
-        "r.Lumen.Reflections.ScreenTraces.MaxSteps=",
+        "r.Lumen.Reflections.HierarchicalScreenTraces.MaxIterations=",
+        "r.Nanite.Tessellation=",
+        "r.VRS.ContrastAdaptiveShading=",
         "r.LumenScene.SurfaceCache.Feedback.MinPageHits=",
         "r.Lumen.DiffuseIndirect.SSAO=",
     ] {
@@ -2119,6 +2131,48 @@ mod tests {
         assert!(r1.settings_written > 0);
         let r2 = apply_ark_boost_to_dir(&dir, &p, true).expect("second apply");
         assert_eq!(r2.settings_written, 0, "expected zero rewrites on byte-identical re-apply");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lumen_max_iterations_replaces_screen_steps_and_drift_checks_vrs_nanite_and_gus() {
+        let a = probe_ark_host_with_options(None, None, false);
+        let p = solve_ark_boost_plan_for(&a, ArkBoostMode::BalancedApuMid, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Tsr);
+        let eng = patch_ark_engine_ini("[SystemSettings]\r\nr.Lumen.Reflections.ScreenTraces.MaxSteps=32\r\n", &p);
+        assert!(!eng.contains("r.Lumen.Reflections.ScreenTraces.MaxSteps="));
+        assert!(eng.contains(&format!(
+            "r.Lumen.Reflections.HierarchicalScreenTraces.MaxIterations={}",
+            p.lumen_refl_screen_steps
+        )));
+
+        let dir = std::env::temp_dir().join(format!("ark_drift_v246_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        apply_ark_boost_to_dir(&dir, &p, true).expect("apply");
+        assert!(!audit_ark_boost_drift(&dir, &p).drifted);
+
+        let eng_p = dir.join("Engine.ini");
+        let eng_orig = ark_read_ini_lossy(&eng_p).expect("read eng");
+        let nt_cur = format!("r.Nanite.Tessellation={}", if p.nanite_tessellation { 1 } else { 0 });
+        let nt_flip = format!("r.Nanite.Tessellation={}", if p.nanite_tessellation { 0 } else { 1 });
+        fs::write(&eng_p, eng_orig.replace(&nt_cur, &nt_flip)).expect("write eng nt");
+        assert!(audit_ark_boost_drift(&dir, &p).drifted);
+
+        let vc_cur = format!("r.VRS.ContrastAdaptiveShading={}", if p.vrs_contrast_adaptive { 1 } else { 0 });
+        let vc_flip = format!("r.VRS.ContrastAdaptiveShading={}", if p.vrs_contrast_adaptive { 0 } else { 1 });
+        fs::write(&eng_p, eng_orig.replace(&vc_cur, &vc_flip)).expect("write eng vc");
+        assert!(audit_ark_boost_drift(&dir, &p).drifted);
+        fs::write(&eng_p, &eng_orig).expect("restore eng");
+
+        let gus_p = dir.join("GameUserSettings.ini");
+        let gus_orig = ark_read_ini_lossy(&gus_p).expect("read gus");
+        let fps_cur = format!("FrameRateLimit={:.6}", p.fps_cap as f64);
+        fs::write(&gus_p, gus_orig.replace(&fps_cur, "FrameRateLimit=10.000000")).expect("write gus fps");
+        assert!(audit_ark_boost_drift(&dir, &p).drifted);
+
+        let sq_cur = format!("sg.ResolutionQuality={:.6}", p.scale_pct as f64);
+        fs::write(&gus_p, gus_orig.replace(&sq_cur, "sg.ResolutionQuality=100.000000")).expect("write gus sq");
+        assert!(audit_ark_boost_drift(&dir, &p).drifted);
         let _ = fs::remove_dir_all(&dir);
     }
 }

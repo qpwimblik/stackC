@@ -112,8 +112,9 @@ pub fn is_known_uma_adapter_name(name: &str) -> bool {
     }
     const PATS: &[&str] = &[
         "vega 3", "vega 6", "vega 7", "vega 8", "vega 10", "vega 11",
-        "610m", "660m", "680m", "740m", "760m", "780m", "880m", "890m",
-        "8050s", "8060s", "z1 extreme", "z1", "z2", "van gogh", "custom gpu 0405",
+        "610m", "660m", "680m", "740m", "760m", "780m", "840m", "860m", "880m", "890m",
+        "8040s", "8050s", "8060s", "ryzen z1", "z1 extreme", "z2 extreme", "z2 go",
+        "van gogh", "custom gpu 0405",
         "radeon(tm) graphics", "amd radeon graphics", "iris", "uhd", "hd graphics",
         "arc graphics", "arc(tm) graphics",
         "140v", "130v", "140t", "130t", "adreno", "snapdragon",
@@ -1236,10 +1237,14 @@ mod tests {
         assert!(is_known_uma_adapter_name("AMD Radeon 780M Graphics"));
         assert!(is_known_uma_adapter_name("AMD Radeon Graphics"));
         assert!(is_known_uma_adapter_name("AMD Radeon 890M"));
+        assert!(is_known_uma_adapter_name("AMD Radeon 860M"));
+        assert!(is_known_uma_adapter_name("AMD Radeon 8040S Graphics"));
         assert!(is_known_uma_adapter_name("AMD Radeon 8060S Graphics"));
+        assert!(is_known_uma_adapter_name("AMD Ryzen Z1 Extreme"));
         assert!(is_known_uma_adapter_name("Intel(R) Arc(TM) Graphics"));
         assert!(is_known_uma_adapter_name("Intel(R) Arc(TM) 140T GPU"));
         assert!(is_known_uma_adapter_name("Qualcomm(R) Adreno(TM) X1-85 GPU"));
+        assert!(!is_known_uma_adapter_name("NVIDIA RTX 4080 Z1 Edition"));
         assert!(!is_known_uma_adapter_name("Intel(R) Arc(TM) B580 Graphics"));
         assert!(!is_known_uma_adapter_name("AMD Radeon RX 7900 XTX"));
         assert!(!is_known_uma_adapter_name("NVIDIA GeForce RTX 4050 Laptop GPU"));

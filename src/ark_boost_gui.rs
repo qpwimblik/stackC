@@ -1,4 +1,4 @@
-//! ArkBoost v2.4.5 — Console-Free Per-Monitor DPI v2 Win32 Dashboard.
+//! ArkBoost v2.4.6 — Console-Free Per-Monitor DPI v2 Win32 Dashboard.
 //!
 //! Zero external crates, `WM_COMMAND` `BN_CLICKED` filtered, full `WM_DPICHANGED` child re-layout,
 //! CRLF-normalized 512 KiB Consolas log, clean `CoUninitialize`, `--stop-gui` support.
@@ -390,6 +390,15 @@ mod win_gui {
         }
     }
 
+    struct BusyResetGuard(bool);
+    impl Drop for BusyResetGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                TASK_BUSY.store(false, Ordering::Release);
+            }
+        }
+    }
+
     fn spawn_bg_task(
         hwnd: HWND,
         label: &str,
@@ -406,6 +415,7 @@ mod win_gui {
         // SAFETY: ensures the running indicator paints immediately before returning to the message loop.
         unsafe { let _ = UpdateWindow(hwnd); }
         std::thread::spawn(move || {
+            let mut guard = BusyResetGuard(true);
             let result = work();
             if let Ok(mut g) = TASK_RESULT.lock() {
                 *g = Some(result);
@@ -413,11 +423,10 @@ mod win_gui {
             let target = H_MAIN.load(Ordering::Relaxed) as HWND;
             if !target.is_null() {
                 // SAFETY: `target` is our live main window handle (cleared on WM_DESTROY).
-                unsafe {
-                    let _ = PostMessageW(target, WM_ARK_TASK_DONE, 0, 0);
+                let posted = unsafe { PostMessageW(target, WM_ARK_TASK_DONE, 0, 0) != 0 };
+                if posted {
+                    guard.0 = false;
                 }
-            } else {
-                TASK_BUSY.store(false, Ordering::Release);
             }
         });
     }
@@ -537,10 +546,19 @@ mod win_gui {
                 if is_ark_running() {
                     set_log(hwnd, "LAUNCH_SKIP: ArkAscended.exe is already running.");
                 } else {
-                    match launch_ark_boosted(&a, &plan) {
-                        Ok(msg) => set_log(hwnd, &msg),
-                        Err(e) => set_log(hwnd, &format!("LAUNCH_ERROR: {e}")),
-                    }
+                    let a_bg = a.clone();
+                    let p_bg = plan.clone();
+                    spawn_bg_task(
+                        hwnd,
+                        "Pre-warming caches & launching ARK: Survival Ascended (background)...",
+                        move || {
+                            let msg = match launch_ark_boosted(&a_bg, &p_bg) {
+                                Ok(m) => m,
+                                Err(e) => format!("LAUNCH_ERROR: {e}"),
+                            };
+                            (None, msg)
+                        },
+                    );
                 }
             }
             ID_RESTORE => {

@@ -1,5 +1,5 @@
-//! ArkBoost v2.4.5 — FastCDC Parallel `PTZ-LZ2` Dedup Save Archiver, Hardware SHA-NI SHA-256,
-//! Entropy-Guided Storage Scanner (Parallel WOF), 64-Slot LRU Restore Cache & BC7/BC6H Suite.
+//! ArkBoost v2.4.6 — FastCDC Parallel `PTZ-LZ2` Dedup Save Archiver, Hardware SHA-NI SHA-256,
+//! Entropy-Guided Storage Scanner (Parallel WOF), Parallel 64-Slot LRU Restore & BC7/BC6H Suite.
 //!
 //! Zero external crates, zero `.unwrap()`/`.expect()` outside `#[cfg(test)]`, zero DLL injection.
 //! `fan_out = 4`: `crate::ark_boost_core`, `crate::deep_io`,
@@ -621,10 +621,26 @@ fn is_safe_archive_rel_path(rel: &str) -> bool {
     })
 }
 
+fn ensure_no_symlink_components(base: &Path, rel: &str) -> Result<PathBuf, String> {
+    let mut target = base.to_path_buf();
+    for seg in rel.split('/') {
+        target.push(seg);
+        if let Ok(meta) = fs::symlink_metadata(&target) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "Refusing to traverse or overwrite symlink: {}",
+                    target.display()
+                ));
+            }
+        }
+    }
+    Ok(target)
+}
+
 /// Power-loss-atomic file replace via Win32 `MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)`.
 /// Clears read-only attributes on `dst_path` first so restores over protected files succeed.
 fn atomic_commit_file(tmp_path: &Path, dst_path: &Path) -> Result<(), String> {
-    if let Some(par) = dst_path.parent() {
+    if let Some(par) = dst_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(par).map_err(|e| format!("mkdir {}: {e}", par.display()))?;
     }
     if let Ok(meta) = fs::symlink_metadata(dst_path) {
@@ -890,9 +906,35 @@ pub fn backup_ark_saves_pzr1(src_dir: &Path, out_archive: &Path) -> Result<ArkSa
     })
 }
 
+fn decode_and_verify_arkz2_chunk(
+    codec: u8,
+    raw_len: usize,
+    c_sha_exp: &[u8; 32],
+    payload: Vec<u8>,
+) -> Result<Vec<u8>, String> {
+    let decoded = match codec {
+        0 => payload,
+        1 => ptz_lz2_decode(&payload, raw_len)
+            .map_err(|e| format!("ARKZ v2 PTZ-LZ2 decode error: {e}"))?,
+        _ => {
+            return Err(format!("ARKZ v2 unknown chunk codec: {codec}"));
+        }
+    };
+    if decoded.len() != raw_len || ark_sha256(&decoded) != *c_sha_exp {
+        return Err(
+            "ARKZ v2 chunk SHA-256 integrity check FAILED — data corrupted or tampered".into(),
+        );
+    }
+    Ok(decoded)
+}
+
+type Arkz2Miss = (u32, u8, usize, [u8; 32], Vec<u8>);
+type Arkz2DecodeSlot = std::sync::Mutex<Option<Result<Vec<u8>, String>>>;
+
 fn restore_arkz_v2(archive_path: &Path, dest_dir: &Path) -> Result<(usize, u64, String), String> {
-    let mut fin = fs::File::open(archive_path).map_err(|e| format!("open {}: {e}", archive_path.display()))?;
-    let arc_len = fin.metadata().map_err(|e| e.to_string())?.len();
+    let raw_file = fs::File::open(archive_path).map_err(|e| format!("open {}: {e}", archive_path.display()))?;
+    let arc_len = raw_file.metadata().map_err(|e| e.to_string())?.len();
+    let mut fin = BufReader::with_capacity(256 * 1024, raw_file);
     let mut hdr = [0u8; 16];
     fin.read_exact(&mut hdr).map_err(|e| format!("read header: {e}"))?;
     let manifest_off = u64::from_le_bytes([
@@ -918,6 +960,7 @@ fn restore_arkz_v2(archive_path: &Path, dest_dir: &Path) -> Result<(usize, u64, 
     expected_sha.copy_from_slice(&m_hdr[4..36]);
     let mut manifest = vec![0u8; m_len];
     fin.read_exact(&mut manifest).map_err(|e| format!("read manifest: {e}"))?;
+    let mut fin_pos = m_end;
     let actual_sha = ark_sha256(&manifest);
     if actual_sha != expected_sha {
         return Err("ARKZ v2 manifest SHA-256 integrity check FAILED — archive corrupted or tampered".into());
@@ -1009,14 +1052,14 @@ fn restore_arkz_v2(archive_path: &Path, dest_dir: &Path) -> Result<(usize, u64, 
         files.push((rel, flen, cids));
     }
 
+    let pool = ParallelPool::new(None);
+    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    let batch_cap = (cores * 2).clamp(16, 64);
     let mut total_bytes = 0u64;
     let mut lru: Vec<(u32, Vec<u8>)> = Vec::with_capacity(ARKZ2_LRU_CAP);
     for (rel, expected_flen, cids) in files {
-        let mut target = dest_dir.to_path_buf();
-        for seg in rel.split('/') {
-            target.push(seg);
-        }
-        if let Some(par) = target.parent() {
+        let target = ensure_no_symlink_components(dest_dir, &rel)?;
+        if let Some(par) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(par).map_err(|e| format!("mkdir {}: {e}", par.display()))?;
         }
         let mut tmp_guard = TempFileGuard::new(unique_tmp_path(&target));
@@ -1024,52 +1067,93 @@ fn restore_arkz_v2(archive_path: &Path, dest_dir: &Path) -> Result<(usize, u64, 
             fs::File::create(tmp_guard.path()).map_err(|e| format!("create {}: {e}", tmp_guard.path().display()))?,
         );
         let mut wrote = 0u64;
-        for cid in cids {
-            if let Some(hit_pos) = lru.iter().position(|(id, _)| *id == cid) {
-                let entry = lru.remove(hit_pos);
-                fout.write_all(&entry.1).map_err(|e| e.to_string())?;
-                wrote += entry.1.len() as u64;
-                lru.push(entry);
-                continue;
-            }
-            let off = chunk_offsets[cid as usize];
-            fin.seek(SeekFrom::Start(off)).map_err(|e| e.to_string())?;
-            let mut ch = [0u8; 41];
-            fin.read_exact(&mut ch).map_err(|e| format!("read chunk hdr: {e}"))?;
-            let codec = ch[0];
-            let raw_len = u32::from_le_bytes([ch[1], ch[2], ch[3], ch[4]]) as usize;
-            let comp_len = u32::from_le_bytes([ch[5], ch[6], ch[7], ch[8]]) as usize;
-            let mut c_sha_exp = [0u8; 32];
-            c_sha_exp.copy_from_slice(&ch[9..41]);
-            let chunk_end = off
-                .checked_add(41)
-                .and_then(|v| v.checked_add(comp_len as u64))
-                .ok_or_else(|| "ARKZ v2 chunk bounds overflow".to_string())?;
-            if chunk_end > manifest_off
-                || raw_len > ARKZ2_CHUNK_BYTES * 2
-                || (codec == 0 && comp_len != raw_len)
-            {
-                return Err("ARKZ v2 chunk bounds corrupted".into());
-            }
-            let mut payload = vec![0u8; comp_len];
-            fin.read_exact(&mut payload).map_err(|e| format!("read chunk payload: {e}"))?;
-            let decoded = match codec {
-                0 => payload,
-                1 => ptz_lz2_decode(&payload, raw_len)
-                    .map_err(|e| format!("ARKZ v2 PTZ-LZ2 decode error: {e}"))?,
-                _ => {
-                    return Err(format!("ARKZ v2 unknown chunk codec: {codec}"));
+        for win in cids.chunks(batch_cap) {
+            let mut seen_miss: std::collections::HashSet<u32> = std::collections::HashSet::new();
+            let mut misses: Vec<Arkz2Miss> = Vec::new();
+            for &cid in win {
+                if lru.iter().any(|(id, _)| *id == cid) || !seen_miss.insert(cid) {
+                    continue;
                 }
-            };
-            if decoded.len() != raw_len || ark_sha256(&decoded) != c_sha_exp {
-                return Err("ARKZ v2 chunk SHA-256 integrity check FAILED — data corrupted or tampered".into());
+                let off = chunk_offsets[cid as usize];
+                if off != fin_pos {
+                    fin.seek(SeekFrom::Start(off)).map_err(|e| e.to_string())?;
+                }
+                let mut ch = [0u8; 41];
+                fin.read_exact(&mut ch).map_err(|e| format!("read chunk hdr: {e}"))?;
+                let codec = ch[0];
+                let raw_len = u32::from_le_bytes([ch[1], ch[2], ch[3], ch[4]]) as usize;
+                let comp_len = u32::from_le_bytes([ch[5], ch[6], ch[7], ch[8]]) as usize;
+                let mut c_sha_exp = [0u8; 32];
+                c_sha_exp.copy_from_slice(&ch[9..41]);
+                let chunk_end = off
+                    .checked_add(41)
+                    .and_then(|v| v.checked_add(comp_len as u64))
+                    .ok_or_else(|| "ARKZ v2 chunk bounds overflow".to_string())?;
+                if chunk_end > manifest_off
+                    || raw_len > ARKZ2_CHUNK_BYTES * 2
+                    || (codec == 0 && comp_len != raw_len)
+                {
+                    return Err("ARKZ v2 chunk bounds corrupted".into());
+                }
+                let mut payload = vec![0u8; comp_len];
+                fin.read_exact(&mut payload).map_err(|e| format!("read chunk payload: {e}"))?;
+                fin_pos = chunk_end;
+                misses.push((cid, codec, raw_len, c_sha_exp, payload));
             }
-            fout.write_all(&decoded).map_err(|e| e.to_string())?;
-            wrote += decoded.len() as u64;
-            if lru.len() >= ARKZ2_LRU_CAP {
-                lru.remove(0);
+
+            let mut win_decoded: HashMap<u32, Vec<u8>> = HashMap::with_capacity(misses.len());
+            if misses.len() == 1 {
+                if let Some((cid, codec, raw_len, c_sha_exp, payload)) = misses.pop() {
+                    let dec = decode_and_verify_arkz2_chunk(codec, raw_len, &c_sha_exp, payload)?;
+                    win_decoded.insert(cid, dec);
+                }
+            } else if misses.len() >= 2 {
+                let m = misses.len();
+                let slots: Vec<Arkz2DecodeSlot> =
+                    (0..m).map(|_| std::sync::Mutex::new(None)).collect();
+                let raw_items: Vec<Arkz2Miss> = misses;
+                pool.par_for(m, 1, |start, end| {
+                    for i in start..end {
+                        let (_, codec, raw_len, ref c_sha_exp, ref payload) = raw_items[i];
+                        let res = decode_and_verify_arkz2_chunk(
+                            codec,
+                            raw_len,
+                            c_sha_exp,
+                            payload.clone(),
+                        );
+                        if let Ok(mut g) = slots[i].lock() {
+                            *g = Some(res);
+                        }
+                    }
+                });
+                for (item, slot) in raw_items.into_iter().zip(slots) {
+                    let dec = slot
+                        .into_inner()
+                        .map_err(|_| "decoder lock poisoned".to_string())?
+                        .ok_or_else(|| "ARKZ v2 missing decoded chunk".to_string())??;
+                    win_decoded.insert(item.0, dec);
+                }
             }
-            lru.push((cid, decoded));
+
+            for &cid in win {
+                if let Some(hit_pos) = lru.iter().position(|(id, _)| *id == cid) {
+                    let entry = lru.remove(hit_pos);
+                    fout.write_all(&entry.1).map_err(|e| e.to_string())?;
+                    wrote += entry.1.len() as u64;
+                    lru.push(entry);
+                } else if let Some(buf) = win_decoded.get(&cid) {
+                    fout.write_all(buf).map_err(|e| e.to_string())?;
+                    wrote += buf.len() as u64;
+                } else {
+                    return Err("ARKZ v2 decoded chunk lookup missing".into());
+                }
+            }
+            for (cid, dec) in win_decoded {
+                if lru.len() >= ARKZ2_LRU_CAP {
+                    lru.remove(0);
+                }
+                lru.push((cid, dec));
+            }
         }
         if wrote != expected_flen {
             return Err("ARKZ v2 restored file length mismatch".into());
@@ -1190,15 +1274,7 @@ pub fn restore_ark_saves_pzr1(archive_path: &Path, dest_dir: &Path) -> Result<(u
     }
 
     for (rel, data) in entries {
-        let mut target = dest_dir.to_path_buf();
-        for seg in rel.split('/') {
-            target.push(seg);
-        }
-        if let Ok(meta) = fs::symlink_metadata(&target) {
-            if meta.file_type().is_symlink() {
-                return Err(format!("Refusing to overwrite symlink: {}", target.display()));
-            }
-        }
+        let target = ensure_no_symlink_components(dest_dir, &rel)?;
         write_atomic_bytes(&target, data)?;
     }
 
@@ -1377,7 +1453,7 @@ pub fn export_ark_sys_hygiene_script(
 // 5. DevKit / UE 5.5 Data Efficiency Header (`HyperDataPzr1.h`)
 // ============================================================================
 
-pub const HYPER_ARK_DATA_PZR1_H: &str = r#"// ArkHyperPathMod v2.4.5 — BC7/BC6H Plane De-Interleaver, 3-Probe Entropy Gate & Zen DDC Guide
+pub const HYPER_ARK_DATA_PZR1_H: &str = r#"// ArkHyperPathMod v2.4.6 — BC7/BC6H Plane De-Interleaver, 3-Probe Entropy Gate & Zen DDC Guide
 // Single-Player / Unofficial ARK DevKit (UE 5.5) only — zero external dependencies.
 #pragma once
 #include <cmath>
@@ -1424,7 +1500,7 @@ inline EEntropyClass ClassifyEntropy(const uint8_t* Sample, size_t Len) noexcept
             H -= P * std::log2(P);
         }
     }
-    if (H >= 7.55 || H > 6.85) return EEntropyClass::SkipAlreadyCompressed;
+    if (H > 6.85) return EEntropyClass::SkipAlreadyCompressed;
     if (H <= 5.45) return EEntropyClass::CompressibleLzx;
     return EEntropyClass::HotAssetXpress8k;
 }
@@ -1720,5 +1796,49 @@ mod tests {
 
         assert_eq!(r1.expect("first backup").files_packed, 1);
         assert_eq!(r2.expect("second backup").files_packed, 1);
+    }
+
+    #[test]
+    fn arkz_v2_parallel_restore_multi_chunk_unique_world_and_corrupt_mid_batch() {
+        let dir = std::env::temp_dir().join(format!("ark_par_restore_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let src = dir.join("src");
+        let dst = dir.join("dst");
+        fs::create_dir_all(&src).expect("mkdir src");
+        // Build a 4.5 MiB pseudo-random unique world (>20 unique FastCDC chunks, no dedup).
+        let mut seed: u64 = 0x1357_9BDF_2468_ACE1;
+        let mut world = vec![0u8; 4_718_592];
+        for b in &mut world {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            *b = (seed & 0xFF) as u8;
+        }
+        fs::write(src.join("UniqueWorld.ark"), &world).expect("write world");
+
+        let arc = dir.join("unique.arkz");
+        let rep = backup_ark_saves_pzr1(&src, &arc).expect("backup");
+        assert!(rep.unique_chunks >= 18, "expected >= 18 unique chunks, got {}", rep.unique_chunks);
+        assert_eq!(rep.dedup_chunks, 0);
+
+        let (cnt, bytes, sha_r) = restore_ark_saves_pzr1(&arc, &dst).expect("parallel restore");
+        assert_eq!(cnt, 1);
+        assert_eq!(bytes, world.len() as u64);
+        assert_eq!(sha_r, rep.sha256_hex);
+        assert_eq!(fs::read(dst.join("UniqueWorld.ark")).expect("read restored"), world);
+
+        // Corrupt a byte deep inside a middle chunk and ensure restore aborts cleanly with zero .tmp files.
+        let mut bad = fs::read(&arc).expect("read arc");
+        let mid = bad.len() / 2;
+        bad[mid] ^= 0x5A;
+        fs::write(&arc, &bad).expect("write bad");
+        let bad_dst = dir.join("bad_dst");
+        assert!(restore_ark_saves_pzr1(&arc, &bad_dst).is_err());
+        if bad_dst.is_dir() {
+            for ent in fs::read_dir(&bad_dst).expect("rd").flatten() {
+                assert!(!ent.file_name().to_string_lossy().contains(".tmp."));
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

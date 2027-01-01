@@ -1,4 +1,4 @@
-//! ArkBoost v2.4.5 — Cross-Vendor SM5.0 Pyramidal Optical Flow + `S^3` ZCBF Verifier,
+//! ArkBoost v2.4.6 — Cross-Vendor SM5.0 Pyramidal Optical Flow + `S^3` ZCBF Verifier,
 //! Multi-GPU Dual-Adapter Pre-Flight Bench, Reversible PSO/Shader Cache Repair &
 //! 1-Click ARK DevKit / UE 5.5 `HyperPath + HyperPhysics + HyperData` Mod Plugin Exporter.
 //!
@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::ark_boost_core::{
-    classify_ark_roofline, run_d3d11_gpu_microbench, save_ark_roofline_cache, ArkHostAudit,
-    ARK_BOOST_VERSION,
+    classify_ark_roofline, resolve_ark_saved_dir, run_d3d11_gpu_microbench,
+    save_ark_roofline_cache, ArkHostAudit, ARK_BOOST_VERSION,
 };
 use crate::ark_boost_data::HYPER_ARK_DATA_PZR1_H;
 pub use crate::ark_boost_data::{
@@ -556,16 +556,16 @@ pub fn repair_ark_shader_cache(
     if apply && is_running {
         return Err("ArkAscended.exe is running — close the game before repairing shader caches.".into());
     }
-    let Some(saved) = audit.config_dir.parent().and_then(|p| p.parent()) else {
+    let Some(saved) = resolve_ark_saved_dir(&audit.config_dir, audit.game_root.as_deref()) else {
         return Ok("ARK_CACHE_REPAIR|files=0|applied=false|note=saved_dir_missing".to_string());
     };
-    if let Ok(meta) = fs::symlink_metadata(saved) {
+    if let Ok(meta) = fs::symlink_metadata(&saved) {
         if meta.file_type().is_symlink() {
             return Err("Refusing to traverse symlinked Saved directory.".into());
         }
     }
     let mut found: Vec<(PathBuf, u64)> = Vec::new();
-    if let Ok(rd) = fs::read_dir(saved) {
+    if let Ok(rd) = fs::read_dir(&saved) {
         for ent in rd.flatten() {
             if let Ok(ft) = ent.file_type() {
                 if ft.is_symlink() || !ft.is_file() {

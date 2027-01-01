@@ -70,7 +70,7 @@ fn move_file_replace_writethrough(src: &Path, dst: &Path) -> Result<(), String> 
 /// Windows-safe, power-loss-durable atomic byte write using `.tmp.<pid>` staging,
 /// `sync_all()` flush, and `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)`.
 pub fn write_atomic_bytes(path: &Path, data: &[u8]) -> Result<(), String> {
-    if let Some(par) = path.parent() {
+    if let Some(par) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(par).map_err(|e| format!("mkdir_err:{}", e))?;
     }
     static IO_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
