@@ -96,6 +96,10 @@ path = "src/bin/entropy_boost.rs"
 name = "netshield_boost"
 path = "src/bin/netshield_boost.rs"
 
+[[bin]]
+name = "tuxkart_boost_rtx"
+path = "src/bin/tuxkart_boost_rtx.rs"
+
 [dependencies]
 
 [profile.dev]
