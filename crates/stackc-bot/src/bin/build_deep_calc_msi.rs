@@ -447,7 +447,7 @@ Commands:\r\n\
 .Set MaxDiskSize=0\r\n\
 \"sc_top_runs_deep_calc.exe\" File_Exe\r\n\
 \"deep_calc_config.txt\" File_Cfg\r\n\
-\"README_DEEP_CALC_INSTALLER.txt\" File_Readme\r\n\
+\"README_DEEP_CALC.txt\" File_Readme\r\n\
 \"deep_calc_status.cmd\" File_StatusCmd\r\n"
     );
     fs::write(&ddf_path, ddf_content).map_err(|e| format!("write_ddf_err:{}", e))?;
