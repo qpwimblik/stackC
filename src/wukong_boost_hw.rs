@@ -107,6 +107,9 @@ pub struct WbStorefrontInstall {
 /// Detects integrated/APU/handheld GPUs even when BIOS carves out 2–8 GB dedicated UMA memory.
 pub fn is_known_uma_adapter_name(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
+    if n.contains("vega 64") || n.contains("vega 56") || n.contains("vega frontier") {
+        return false;
+    }
     const PATS: &[&str] = &[
         "vega 3", "vega 6", "vega 7", "vega 8", "vega 10", "vega 11",
         "610m", "660m", "680m", "740m", "760m", "780m", "880m", "890m",

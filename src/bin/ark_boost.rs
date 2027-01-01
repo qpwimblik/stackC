@@ -1,4 +1,4 @@
-//! `ark_boost.exe` v2.4.0 — BattlEye-Safe Universal ARK: Survival Ascended (UE 5.5) Optimizer.
+//! `ark_boost.exe` v2.4.1 — BattlEye-Safe Universal ARK: Survival Ascended (UE 5.5) Optimizer.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -45,7 +45,110 @@ fn parse_u64_opt(args: &[String], flag: &str) -> Result<Option<u64>, String> {
         .map_err(|_| format!("Invalid numeric value for {flag}: '{raw}'"))
 }
 
-fn collect_positional<'a>(args: &'a [String]) -> Vec<&'a str> {
+fn parse_u32_opt(args: &[String], flag: &str) -> Result<Option<u32>, String> {
+    let Some(n) = parse_u64_opt(args, flag)? else {
+        return Ok(None);
+    };
+    u32::try_from(n)
+        .map(Some)
+        .map_err(|_| format!("Value out of u32 range for {flag}: {n}"))
+}
+
+fn validate_cli_args(args: &[String]) -> Result<(), String> {
+    const BOOL_FLAGS: &[&str] = &[
+        "--force", "--apply", "--export-wof", "--bench", "--set", "--clear",
+        "--gui", "--stop-gui", "--version", "-V", "--help", "-h",
+    ];
+    const VALUE_FLAGS: &[&str] = &[
+        "--gpu", "--display", "--config-dir", "--game-dir", "--mode",
+        "--policy", "--upscaler", "--fg", "--budget-mb", "--ticks", "--interval-ms",
+    ];
+    const PATH_FLAGS: &[&str] = &["--config-dir", "--game-dir"];
+
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if let Some((flag, val)) = a.split_once('=') {
+            if VALUE_FLAGS.contains(&flag) {
+                if val.is_empty() {
+                    return Err(format!("Missing value for {flag}"));
+                }
+                i += 1;
+                continue;
+            }
+            if flag.starts_with('-') {
+                return Err(format!("Unknown flag: '{flag}'"));
+            }
+            i += 1;
+            continue;
+        }
+        if VALUE_FLAGS.contains(&a) {
+            let Some(next) = args.get(i + 1) else {
+                return Err(format!("Missing value for {a}"));
+            };
+            if !PATH_FLAGS.contains(&a) && next.starts_with("--") {
+                return Err(format!("Missing value for {a}"));
+            }
+            i += 2;
+            continue;
+        }
+        if BOOL_FLAGS.contains(&a) {
+            i += 1;
+            continue;
+        }
+        if a.starts_with('-') {
+            return Err(format!("Unknown flag: '{a}'"));
+        }
+        i += 1;
+    }
+
+    if let Some(raw) = parse_opt(args, "--mode") {
+        let ok = matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "auto" | "1tf-epic" | "1tf_epic" | "perceived-epic" | "perceived_epic" | "1tflop"
+                | "tier0" | "igpu-epic" | "1tf-fps" | "1tf_fps" | "max-fps" | "max_fps"
+                | "survival" | "2tflop" | "tier1" | "low" | "eco" | "balanced" | "bal" | "mid"
+                | "apu" | "tier2" | "epic" | "high" | "quality" | "ultra" | "enthusiast"
+                | "tier4" | "beyond-epic" | "beyond_epic" | "beyond" | "35tf" | "flagship"
+                | "tier5" | "4k30" | "4k30hdr" | "hdr4k30" | "tv"
+        );
+        if !ok {
+            return Err(format!("Invalid --mode value: '{raw}'"));
+        }
+    }
+    if let Some(raw) = parse_opt(args, "--policy") {
+        let ok = matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "mp" | "multi" | "multiplayer" | "official" | "safe" | "battleye"
+                | "sp" | "single" | "singleplayer" | "single-player" | "max" | "offline"
+        );
+        if !ok {
+            return Err(format!("Invalid --policy value: '{raw}' (expected mp|sp)"));
+        }
+    }
+    if let Some(raw) = parse_opt(args, "--upscaler") {
+        let ok = matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "tsr" | "fsr" | "fsr3" | "xess" | "dlss"
+        );
+        if !ok {
+            return Err(format!("Invalid --upscaler value: '{raw}' (expected tsr|fsr|xess|dlss)"));
+        }
+    }
+    if let Some(raw) = parse_opt(args, "--fg") {
+        let ok = matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "auto" | "off" | "none" | "0" | "1x" | "2x" | "ext" | "external" | "optiflow"
+                | "sm5" | "engine" | "fsr3" | "dlssg" | "in-engine" | "inengine"
+        );
+        if !ok {
+            return Err(format!("Invalid --fg value: '{raw}' (expected auto|off|2x|engine)"));
+        }
+    }
+    Ok(())
+}
+
+fn collect_positional(args: &[String]) -> Vec<&str> {
     const VALUE_FLAGS: &[&str] = &[
         "--gpu", "--display", "--config-dir", "--game-dir", "--mode",
         "--policy", "--upscaler", "--fg", "--budget-mb", "--ticks", "--interval-ms",
@@ -91,9 +194,10 @@ fn print_help() {
            ark_boost apply [--mode=...] [--policy=mp|sp] [--force]\n\
            ark_boost guard [--mode=...] [--force]               Check & repair config drift\n\
            ark_boost restore [--force]                          Restore .pre_ark_boost.bak originals\n\
-           ark_boost prewarm [--budget-mb=N]                    QD=6 PrefetchVirtualMemory pre-warm\n\
+           ark_boost prewarm [--budget-mb=N]                    Storage-QD adaptive PrefetchVirtualMemory pre-warm\n\
            ark_boost watch [--ticks=N] [--interval-ms=M]        2-phase governor + VRAM watchdog\n\
            ark_boost launch [--mode=...]                        Pre-warm caches & launch ASA\n\
+           ark_boost export-report [out.txt]                    Save scrubbed diagnostic report\n\
            ark_boost gpu-pref [--set|--clear]                   Pin/clear Windows High-Perf dGPU\n\
            ark_boost nv-drs [--mode=...]                        Isolated app-only NVIDIA DRS profile\n\
            ark_boost defender-script                            Export Defender exclusion script\n\
@@ -106,16 +210,20 @@ fn print_help() {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Err(e) = validate_cli_args(&args) {
+        eprintln!("ARK_BOOST_ARG_ERR|{e}");
+        return ExitCode::FAILURE;
+    }
     let force = args.iter().any(|a| a == "--force");
     let do_apply = args.iter().any(|a| a == "--apply");
     let export_wof = args.iter().any(|a| a == "--export-wof");
     let run_bench = args.iter().any(|a| a == "--bench");
-    let gpu_idx = match parse_u64_opt(&args, "--gpu") {
-        Ok(v) => v.map(|n| n as u32),
+    let gpu_idx = match parse_u32_opt(&args, "--gpu") {
+        Ok(v) => v,
         Err(e) => { eprintln!("ARK_BOOST_ARG_ERR|{e}"); return ExitCode::FAILURE; }
     };
-    let disp_idx = match parse_u64_opt(&args, "--display") {
-        Ok(v) => v.map(|n| n as u32),
+    let disp_idx = match parse_u32_opt(&args, "--display") {
+        Ok(v) => v,
         Err(e) => { eprintln!("ARK_BOOST_ARG_ERR|{e}"); return ExitCode::FAILURE; }
     };
     let budget_mb = match parse_u64_opt(&args, "--budget-mb") {
@@ -208,6 +316,10 @@ fn main() -> ExitCode {
                         .map(PathBuf::from)
                         .or_else(|| a.game_root.clone())
                         .unwrap_or_else(|| a.config_dir.clone());
+                    if !target.is_dir() {
+                        eprintln!("SCAN_STORAGE_ERR|Directory not found: {}", target.display());
+                        return ExitCode::FAILURE;
+                    }
                     let rep = scan_ark_storage_entropy(&target, 2_000);
                     print!("{}", rep.summary);
                     if export_wof {

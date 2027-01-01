@@ -1,4 +1,4 @@
-//! ArkBoost v2.4.0 — Crash-Safe UE 5.5 INI Patcher, BattlEye-Safe Policy Isolation,
+//! ArkBoost v2.4.1 — Crash-Safe UE 5.5 INI Patcher, BattlEye-Safe Policy Isolation,
 //! Chaos Physics & Harmonic Substeps, Data-Efficiency Streaming + Net/Audio/GC Hygiene,
 //! Drift Guard, Byte-Exact Restore, Storage-QD Priority Pre-Warmer & 2-Phase Runtime Governor.
 //!
@@ -20,7 +20,7 @@ use crate::ark_boost_core::{
     ArkUpscaler, GpuVendor, ARK_BOOST_VERSION,
 };
 use crate::deep_hw::prefetch_file_standby_win32;
-use crate::deep_io::write_atomic_str;
+use crate::deep_io::{write_atomic_bytes, write_atomic_str};
 use crate::wukong_boost_hw::query_live_vram_pressure;
 
 pub const ARK_MANAGED_BEGIN: &str = "; >>> ark_boost managed >>>";
@@ -89,14 +89,18 @@ pub fn ark_read_ini_lossy(path: &Path) -> Result<String, String> {
     };
     if bytes.starts_with(&[0xFF, 0xFE]) {
         let u16s: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
         return Ok(String::from_utf16_lossy(&u16s));
     }
     if bytes.starts_with(&[0xFE, 0xFF]) {
         let u16s: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| u16::from_be_bytes([c[0], c[1]]))
             .collect();
         return Ok(String::from_utf16_lossy(&u16s));
@@ -108,7 +112,9 @@ pub fn ark_read_ini_lossy(path: &Path) -> Result<String, String> {
         let zero_odd = bytes.iter().skip(1).step_by(2).filter(|&&b| b == 0).count();
         if zero_odd * 100 > (bytes.len() / 2) * 35 {
             let u16s: Vec<u16> = bytes
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|c| u16::from_le_bytes([c[0], c[1]]))
                 .collect();
             return Ok(String::from_utf16_lossy(&u16s));
@@ -121,6 +127,7 @@ fn clear_readonly_if_needed(path: &Path) -> bool {
     if let Ok(meta) = fs::metadata(path) {
         let mut perms = meta.permissions();
         if perms.readonly() {
+            #[allow(clippy::permissions_set_readonly_false)]
             perms.set_readonly(false);
             return fs::set_permissions(path, perms).is_ok();
         }
@@ -420,15 +427,27 @@ pub fn patch_ark_engine_ini(src: &str, plan: &ArkBoostPlan) -> String {
         }
         if tr.starts_with('[') && tr.ends_with(']') {
             if in_sys && !written {
+                while out.last().map(|l| l.is_empty()).unwrap_or(false) {
+                    out.pop();
+                }
                 push_managed(&mut out);
+                out.push(String::new());
                 written = true;
             }
             if in_phys && sp_substep && !written_phys {
+                while out.last().map(|l| l.is_empty()).unwrap_or(false) {
+                    out.pop();
+                }
                 push_phys_managed(&mut out);
+                out.push(String::new());
                 written_phys = true;
             }
             if in_net && !written_net {
+                while out.last().map(|l| l.is_empty()).unwrap_or(false) {
+                    out.pop();
+                }
                 push_net_managed(&mut out);
+                out.push(String::new());
                 written_net = true;
             }
             in_sys = tr.eq_ignore_ascii_case("[SystemSettings]");
@@ -475,6 +494,9 @@ pub fn patch_ark_engine_ini(src: &str, plan: &ArkBoostPlan) -> String {
         out.push(raw.to_string());
     }
     if in_sys && !written {
+        while out.last().map(|l| l.is_empty()).unwrap_or(false) {
+            out.pop();
+        }
         push_managed(&mut out);
     } else if !saw_sys {
         if !out.is_empty() && !out.last().map(|l| l.is_empty()).unwrap_or(true) {
@@ -484,6 +506,9 @@ pub fn patch_ark_engine_ini(src: &str, plan: &ArkBoostPlan) -> String {
         push_managed(&mut out);
     }
     if in_net && !written_net {
+        while out.last().map(|l| l.is_empty()).unwrap_or(false) {
+            out.pop();
+        }
         push_net_managed(&mut out);
     } else if !saw_net {
         if !out.is_empty() && !out.last().map(|l| l.is_empty()).unwrap_or(true) {
@@ -494,6 +519,9 @@ pub fn patch_ark_engine_ini(src: &str, plan: &ArkBoostPlan) -> String {
     }
     if sp_substep {
         if in_phys && !written_phys {
+            while out.last().map(|l| l.is_empty()).unwrap_or(false) {
+                out.pop();
+            }
             push_phys_managed(&mut out);
         } else if !saw_phys {
             if !out.is_empty() && !out.last().map(|l| l.is_empty()).unwrap_or(true) {
@@ -684,7 +712,6 @@ pub fn build_ark_scalability_ini(p: &ArkBoostPlan) -> String {
 #[cfg(windows)]
 mod win_rt {
     use std::ffi::c_void;
-    use std::ptr::null_mut;
 
     const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
     const INVALID_HANDLE: isize = -1;
@@ -805,7 +832,7 @@ mod win_rt {
         // SAFETY: opens target process with limited query + set-info only; closes handle cleanly.
         unsafe {
             let h = OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-            if h.is_null() || h == null_mut() {
+            if h.is_null() {
                 return (false, false);
             }
             let mut c_ft = FileTime { dw_low: 0, dw_high: 0 };
@@ -899,7 +926,7 @@ pub fn apply_ark_boost_to_dir(
         if target.is_file() && !bak.is_file() {
             let bytes = fs::read(&target)
                 .map_err(|e| format!("backup read {}: {e}", target.display()))?;
-            fs::write(&bak, &bytes)
+            write_atomic_bytes(&bak, &bytes)
                 .map_err(|e| format!("backup write {}: {e}", bak.display()))?;
             match name {
                 "Engine.ini" => rep.engine_backup = true,
@@ -927,13 +954,26 @@ pub fn apply_ark_boost_to_dir(
     Ok(rep)
 }
 
+fn has_exact_ini_line(txt: &str, expect: &str) -> bool {
+    txt.lines().any(|l| l.trim().eq_ignore_ascii_case(expect))
+}
+
+fn has_active_ini_prefix(txt: &str, prefix_lc: &str) -> bool {
+    txt.lines().any(|l| {
+        let t = l.trim();
+        !t.starts_with(';') && t.to_ascii_lowercase().starts_with(prefix_lc)
+    })
+}
+
 pub fn audit_ark_boost_drift(cfg_dir: &Path, plan: &ArkBoostPlan) -> ArkDriftReport {
     let mut rep = ArkDriftReport::default();
     let eng_path = cfg_dir.join("Engine.ini");
     if eng_path.is_file() {
         rep.files_present += 1;
         if let Ok(txt) = ark_read_ini_lossy(&eng_path) {
-            if !txt.contains(ARK_MANAGED_BEGIN) || !txt.contains(ARK_MANAGED_END) {
+            if !has_exact_ini_line(&txt, ARK_MANAGED_BEGIN)
+                || !has_exact_ini_line(&txt, ARK_MANAGED_END)
+            {
                 rep.drifted = true;
                 rep.reasons.push("Engine.ini missing ark_boost managed block".into());
             } else {
@@ -945,20 +985,25 @@ pub fn audit_ark_boost_drift(cfg_dir: &Path, plan: &ArkBoostPlan) -> ArkDriftRep
                     format!("r.LumenScene.SurfaceCache.AtlasSize={}", plan.lumen_atlas_px),
                     format!("r.GTAO.Downsample={}", plan.gtao_downsample),
                     format!("p.Chaos.Solver.Iterations={}", plan.chaos_solver_iterations),
+                    format!("gc.CreateGCClusters={}", if plan.gc_clustering { 1 } else { 0 }),
+                    format!("MaxClientRate={}", plan.net_max_client_rate),
                 ] {
-                    if !txt.contains(&expect) {
+                    if !has_exact_ini_line(&txt, &expect) {
                         rep.drifted = true;
                         rep.reasons.push(format!("Engine.ini drift: expected {expect}"));
                     }
                 }
                 if plan.policy == ArkPolicyMode::MultiplayerSafe
-                    && (txt.contains("r.fog=0")
-                        || txt.contains("grass.densityScale=")
-                        || (txt.contains(ARK_PHYS_BEGIN) && txt.contains("bSubstepping=True")))
+                    && (has_exact_ini_line(&txt, "r.fog=0")
+                        || has_active_ini_prefix(&txt, "grass.densityscale=")
+                        || (has_exact_ini_line(&txt, ARK_PHYS_BEGIN)
+                            && has_exact_ini_line(&txt, "bSubstepping=True")))
                 {
                     rep.drifted = true;
                     rep.reasons.push("Engine.ini contains SP-only CVars under MultiplayerSafe policy".into());
-                } else if plan.policy == ArkPolicyMode::SinglePlayerMax && !txt.contains("bSubstepping=True") {
+                } else if plan.policy == ArkPolicyMode::SinglePlayerMax
+                    && !has_exact_ini_line(&txt, "bSubstepping=True")
+                {
                     rep.drifted = true;
                     rep.reasons.push("Engine.ini missing SP bSubstepping=True".into());
                 }
@@ -974,22 +1019,28 @@ pub fn audit_ark_boost_drift(cfg_dir: &Path, plan: &ArkBoostPlan) -> ArkDriftRep
         rep.files_present += 1;
         if let Ok(txt) = ark_read_ini_lossy(&gus_path) {
             let expect_tex = format!("sg.TextureQuality={}", plan.sg_texture);
-            if !txt.contains(&expect_tex) {
+            if !has_exact_ini_line(&txt, &expect_tex) {
                 rep.drifted = true;
                 rep.reasons.push(format!("GameUserSettings.ini drift: expected {expect_tex}"));
             }
         }
+    } else {
+        rep.drifted = true;
+        rep.reasons.push("GameUserSettings.ini not found".into());
     }
 
     let sca_path = cfg_dir.join("Scalability.ini");
     if sca_path.is_file() {
         rep.files_present += 1;
         if let Ok(txt) = ark_read_ini_lossy(&sca_path) {
-            if !txt.contains(ARK_MANAGED_BEGIN) {
+            if !has_exact_ini_line(&txt, ARK_MANAGED_BEGIN) {
                 rep.drifted = true;
                 rep.reasons.push("Scalability.ini missing ark_boost managed block".into());
             }
         }
+    } else {
+        rep.drifted = true;
+        rep.reasons.push("Scalability.ini not found".into());
     }
     rep
 }
@@ -1024,7 +1075,7 @@ pub fn restore_ark_configs(cfg_dir: &Path, force: bool) -> Result<String, String
         clear_readonly_if_needed(&target);
         if bak.is_file() {
             let bytes = fs::read(&bak).map_err(|e| format!("read {}: {e}", bak.display()))?;
-            fs::write(&target, &bytes).map_err(|e| format!("restore {}: {e}", target.display()))?;
+            write_atomic_bytes(&target, &bytes).map_err(|e| format!("restore {}: {e}", target.display()))?;
             let _ = fs::remove_file(&bak);
             restored += 1;
         } else if name == "Scalability.ini" && target.is_file() {
@@ -1280,19 +1331,25 @@ fn collect_cache_files(dir: &Path, out: &mut Vec<(PathBuf, u64)>, depth: usize) 
     }
     let Ok(rd) = fs::read_dir(dir) else { return };
     for entry in rd.flatten() {
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_symlink() {
+            continue;
+        }
         let p = entry.path();
-        if p.is_dir() {
+        if ft.is_dir() {
             collect_cache_files(&p, out, depth + 1);
-        } else if let Ok(meta) = entry.metadata() {
-            let ext = p
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            if matches!(ext.as_str(), "upipelinecache" | "ushaderbytecode" | "bin" | "toc" | "nvph" | "nv_cache" | "dx12" | "cache")
-                || meta.len() >= 1_048_576
-            {
-                out.push((p, meta.len()));
+        } else if ft.is_file() {
+            if let Ok(meta) = entry.metadata() {
+                let ext = p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if matches!(ext.as_str(), "upipelinecache" | "ushaderbytecode" | "bin" | "toc" | "nvph" | "nv_cache" | "dx12" | "cache")
+                    || meta.len() >= 1_048_576
+                {
+                    out.push((p, meta.len()));
+                }
             }
         }
     }
@@ -1308,10 +1365,15 @@ pub fn prewarm_ark_caches(audit: &ArkHostAudit, budget_mb_opt: Option<u64>) -> A
     let qd = audit.storage_qd.clamp(2, 8);
 
     let mut queued: Vec<(PathBuf, u64)> = Vec::new();
+    let mut seen_paths: HashSet<String> = HashSet::new();
     let mut planned = 0u64;
     let mut files_found = 0usize;
     let mut push_file = |p: PathBuf, sz: u64, cap: u64| {
         if planned >= budget_bytes {
+            return;
+        }
+        let key = p.to_string_lossy().to_ascii_lowercase();
+        if !seen_paths.insert(key) {
             return;
         }
         let take = sz.min(cap).min(budget_bytes - planned);
@@ -1378,7 +1440,7 @@ pub fn prewarm_ark_caches(audit: &ArkHostAudit, budget_mb_opt: Option<u64>) -> A
     for dir in &audit.shader_cache_dirs {
         collect_cache_files(dir, &mut files, 0);
     }
-    files.sort_by(|a, b| b.1.cmp(&a.1));
+    files.sort_by_key(|f| std::cmp::Reverse(f.1));
     files_found += files.len();
     for (p, sz) in files {
         push_file(p, sz, 64 * 1024 * 1024);
@@ -1455,8 +1517,14 @@ pub fn govern_ark_once(audit: &ArkHostAudit) -> String {
     );
     let (budget_mb, usage_mb) = query_live_vram_pressure(audit.selected_gpu_idx);
     static PREV_VRAM_MB: AtomicU64 = AtomicU64::new(0);
+    static PREV_VRAM_GPU: AtomicU64 = AtomicU64::new(u64::MAX);
+    let prev_gpu = PREV_VRAM_GPU.swap(audit.selected_gpu_idx as u64, Ordering::Relaxed);
     let prev_mb = PREV_VRAM_MB.swap(usage_mb, Ordering::Relaxed);
-    let vram_delta_mb: i64 = if prev_mb == 0 { 0 } else { usage_mb as i64 - prev_mb as i64 };
+    let vram_delta_mb: i64 = if prev_gpu != audit.selected_gpu_idx as u64 || prev_mb == 0 {
+        0
+    } else {
+        usage_mb as i64 - prev_mb as i64
+    };
     let vram_pct = if budget_mb > 0 { (usage_mb as f64 * 100.0) / budget_mb as f64 } else { 0.0 };
     let vram_warn = budget_mb > 0 && vram_pct >= 90.0;
     let vram_spill_risk = budget_mb > 0 && (vram_pct >= 92.0 || (vram_pct >= 88.0 && vram_delta_mb > 64));
@@ -1616,7 +1684,7 @@ pub fn run_ark_self_test() -> Result<String, String> {
         if !sp.maxsat_ok {
             return Err(format!("Canonical profile #{idx} ({}) failed MaxSAT", sa.gpu_name));
         }
-        if sp.phys_harmonic_hz % sp.fps_cap != 0 {
+        if !sp.phys_harmonic_hz.is_multiple_of(sp.fps_cap) {
             return Err(format!("Canonical profile #{idx} physics cadence not harmonic"));
         }
         if !eng.contains("p.Chaos.Collision.UseManifolds=1") || eng.contains("bSubstepping=True") {
@@ -1863,5 +1931,48 @@ mod tests {
         assert!(res.is_ok(), "self-test failed: {:?}", res);
         let line = res.unwrap();
         assert!(line.contains("status=PASS"));
+    }
+
+    #[test]
+    fn drift_audit_catches_prefix_collision_commented_keys_and_missing_files() {
+        let a = probe_ark_host_with_options(None, None, false);
+        let p = solve_ark_boost_plan_for(&a, ArkBoostMode::PerceivedEpic1Tflop, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Tsr);
+        let dir = std::env::temp_dir().join(format!("ark_drift_exact_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        apply_ark_boost_to_dir(&dir, &p, true).expect("apply");
+        assert!(!audit_ark_boost_drift(&dir, &p).drifted);
+
+        // Comment out r.VolumetricCloud=0 -> must detect drift even though substring exists
+        let eng_p = dir.join("Engine.ini");
+        let eng = ark_read_ini_lossy(&eng_p).expect("read");
+        let commented = eng.replace("r.VolumetricCloud=0", ";r.VolumetricCloud=0");
+        fs::write(&eng_p, &commented).expect("write");
+        assert!(audit_ark_boost_drift(&dir, &p).drifted);
+
+        // Restore Engine.ini, append '0' to MaxPhysicalPages -> prefix collision must detect drift
+        let pages_key = format!("r.Shadow.Virtual.MaxPhysicalPages={}", p.vsm_physical_pages);
+        let collided = eng.replace(&pages_key, &format!("{pages_key}0"));
+        fs::write(&eng_p, &collided).expect("write");
+        assert!(audit_ark_boost_drift(&dir, &p).drifted);
+
+        // Restore Engine.ini, delete Scalability.ini -> missing file must detect drift
+        fs::write(&eng_p, &eng).expect("write");
+        fs::remove_file(dir.join("Scalability.ini")).expect("rm sca");
+        assert!(audit_ark_boost_drift(&dir, &p).drifted);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn patch_engine_and_gus_are_byte_idempotent() {
+        let a = probe_ark_host_with_options(None, None, false);
+        let p = solve_ark_boost_plan_for(&a, ArkBoostMode::BalancedApuMid, ArkPolicyMode::SinglePlayerMax, ArkUpscaler::Tsr);
+        let e1 = patch_ark_engine_ini("[/Script/Engine.Engine]\r\nKeep=1\r\n", &p);
+        let e2 = patch_ark_engine_ini(&e1, &p);
+        assert_eq!(e1, e2, "Engine.ini patch must be byte-idempotent");
+
+        let g1 = patch_ark_game_user_settings("[ServerSettings]\r\nFoo=Bar\r\n", &p);
+        let g2 = patch_ark_game_user_settings(&g1, &p);
+        assert_eq!(g1, g2, "GameUserSettings.ini patch must be byte-idempotent");
     }
 }

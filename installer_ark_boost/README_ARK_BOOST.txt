@@ -1,4 +1,4 @@
-ArkBoost v2.4.0 — Universal ARK: Survival Ascended (UE 5.5) Optimizer
+ArkBoost v2.4.1 — Universal ARK: Survival Ascended (UE 5.5) Optimizer
 ====================================================================
 
 Designed to deliver "Perceived-Epic" visuals and crash-free stability on
@@ -6,15 +6,21 @@ Designed to deliver "Perceived-Epic" visuals and crash-free stability on
 while scaling seamlessly to strong APUs, handhelds, and 35+ TFLOP flagship
 RTX 4070S+/4080/4090/5080/5090 & RX 7800 XT/7900 XTX/9070 XT systems.
 
-New in v2.4.0
-- FastCDC Gear rolling-hash chunking (32-256 KiB) inside ARKZ v2 saves:
-  preserves 60-92% dedup even after insertions/deletions at byte 0.
-- Multi-core batched PTZ-LZ2 (16-chunk window, <=4 MiB RAM), entropy skip
-  gate (H >= 7.55 stored raw), parallel scan-storage & 16-slot LRU restore cache.
-- Zero-allocation streaming SHA-256 (0 heap allocs/copies) & true power-loss-
-  atomic MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH) commits.
-- 1-click GUI "Pre-Flight All" running OptiFlow + XPBD + Morton-23 + PGA3D +
-  BC7/PZR1/PTZ-LZ2 + SHA-256 on one shared D3D11 device.
+New in v2.4.1 (Forensic Audit & Cross-PC Hardening)
+- Fixed discrete AMD Radeon RX Vega 56/64/Frontier UMA misclassification and
+  added workstation RTX Ada / A-series, RX 5600M-7900M & RTX 20x0 SUPER specs.
+- Hardened ARKZ v1/v2 save archiver: checked arithmetic & pre-allocation caps
+  (OOM/overflow proof), Windows reserved-name/illegal-char rejection, RAII temp
+  cleanup, self-inclusion exclusion, and read-only target atomic overwrite.
+- Fixed UTF-8 multi-byte boundary panic in GUI log clipping, refreshed status
+  bar after Apply/Restore/Guard, guarded work-area sizing & icon cleanup.
+- Hardened UE 5.5 INI drift audit (exact line matching, GC/Net checks, missing
+  file checks), atomic .bak backup/restore, cache pre-warm deduplication &
+  symlink guards, battery/30Hz Optical Flow caps, and complete Beyond-Epic clamping.
+- Hardened D3D11 SM5.0 shared-device verification (secondary->primary fallback,
+  full CB/CS/UAV unbind, failed batch detection), UNC/extended-length storage
+  probing, strict CLI flag validation, and MSI uninstall PATH cleanup (`=-*PATH`).
+- Unified all module/DevKit/script version tags to v2.4.1 with zero Clippy warnings.
 
 Key Guarantees
 - 100% BattlEye-Safe (Zero DLL injection, zero API hooks, zero .exe/.pak edits).

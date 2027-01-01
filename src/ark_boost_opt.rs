@@ -1,4 +1,4 @@
-//! ArkBoost v2.4.0 — Cross-Vendor SM5.0 Pyramidal Optical Flow + `S^3` ZCBF Verifier,
+//! ArkBoost v2.4.1 — Cross-Vendor SM5.0 Pyramidal Optical Flow + `S^3` ZCBF Verifier,
 //! Multi-GPU Dual-Adapter Pre-Flight Bench, Reversible PSO/Shader Cache Repair &
 //! 1-Click ARK DevKit / UE 5.5 `HyperPath + HyperPhysics + HyperData` Mod Plugin Exporter.
 //!
@@ -289,10 +289,13 @@ mod win_opt {
                         && (sample_hud[2] - 0.20).abs() < 1e-4;
                 }
             }
-            // Unbind UAV slots before returning borrowed device/context.
+            // Unbind UAV, constant buffer, and compute shader slots before returning borrowed device/context.
             let null_uavs: [*mut c_void; 3] = [null_mut(), null_mut(), null_mut()];
             let zero_cnts = [0u32; 3];
+            let null_cb: [*mut c_void; 1] = [null_mut()];
             (com_vfn::<SetUav>(ctx, 68))(ctx, 0, 3, null_uavs.as_ptr(), zero_cnts.as_ptr());
+            (com_vfn::<SetCb>(ctx, 71))(ctx, 0, 1, null_cb.as_ptr());
+            (com_vfn::<SetCs>(ctx, 69))(ctx, null_mut(), null(), 0);
             release_com(u_o);
             release_com(u_p);
             release_com(u_c);
@@ -430,12 +433,25 @@ pub struct ArkCombinedPreflightReport {
 /// PGA3D, BC7, PZR1, PTZ-LZ2, entropy gate, and SHA-256 verification.
 pub fn run_ark_preflight_all(audit: &ArkHostAudit) -> ArkCombinedPreflightReport {
     let t0 = std::time::Instant::now();
-    let (idx, name) = if let (Some(si), Some(sn)) = (audit.secondary_gpu_idx, &audit.secondary_gpu_name) {
+    let (mut idx, mut name) = if let (Some(si), Some(sn)) = (audit.secondary_gpu_idx, &audit.secondary_gpu_name) {
         (si, sn.as_str())
     } else {
         (audit.selected_gpu_idx, audit.gpu_name.as_str())
     };
-    let (of_v, xp_opt) = win_opt::verify_optiflow_and_xpbd_shared(idx, name, true);
+    let (mut of_v, mut xp_opt) = win_opt::verify_optiflow_and_xpbd_shared(idx, name, true);
+    let mut fallback_note = String::new();
+    let sec_xp_ok = xp_opt.as_ref().map(|x| x.ok).unwrap_or(!cfg!(windows));
+    if cfg!(windows) && (!of_v.ok || !sec_xp_ok) && idx != audit.selected_gpu_idx {
+        fallback_note = format!(
+            "Fallback : secondary GPU[{idx}] ({name}) failed -> retried primary GPU[{}] ({})\n",
+            audit.selected_gpu_idx, audit.gpu_name
+        );
+        idx = audit.selected_gpu_idx;
+        name = audit.gpu_name.as_str();
+        let retried = win_opt::verify_optiflow_and_xpbd_shared(idx, name, true);
+        of_v = retried.0;
+        xp_opt = retried.1;
+    }
     let xp_ok = xp_opt.as_ref().map(|x| x.ok).unwrap_or(!cfg!(windows));
     let (contacts, recall_exact, morton_ms) = verify_morton23_broadphase_recall();
     let (study_err, norm_err) = verify_pga3d_motor_chain();
@@ -447,6 +463,9 @@ pub fn run_ark_preflight_all(audit: &ArkHostAudit) -> ArkCombinedPreflightReport
 
     let mut s = String::new();
     let _ = writeln!(s, "=== ArkBoost v{ARK_BOOST_VERSION} — Shared-Device Pre-Flight All ===");
+    if !fallback_note.is_empty() {
+        s.push_str(&fallback_note);
+    }
     let _ = writeln!(s, "Adapter[{}] {} (1 shared ID3D11Device)", idx, name);
     let _ = writeln!(s, "OptiFlow : ok={} | hud_lock={} | {:.1} ms", of_v.ok, of_v.hud_lock_ok, of_v.elapsed_ms);
     if let Some(xv) = &xp_opt {
@@ -498,8 +517,16 @@ pub fn run_ark_multigpu_preflight(audit: &ArkHostAudit) -> ArkPreflightReport {
     } else {
         (audit.selected_gpu_idx, audit.gpu_name.as_str())
     };
-    let of_ver = verify_ark_optiflow_sm5_d3d11(of_idx, of_name);
+    let mut of_ver = verify_ark_optiflow_sm5_d3d11(of_idx, of_name);
     let dual_ready = audit.secondary_gpu_idx.is_some() && of_ver.ok;
+    if cfg!(windows) && !of_ver.ok && of_idx != audit.selected_gpu_idx {
+        let _ = writeln!(
+            s,
+            "Fallback : secondary GPU[{of_idx}] unavailable -> retried primary GPU[{}]",
+            audit.selected_gpu_idx
+        );
+        of_ver = verify_ark_optiflow_sm5_d3d11(audit.selected_gpu_idx, &audit.gpu_name);
+    }
     let _ = writeln!(
         s,
         "OptiFlow[{}] {} : ok={} | hud_lock={} | motion={} | {:.1} ms | {}",
@@ -532,6 +559,11 @@ pub fn repair_ark_shader_cache(
     let Some(saved) = audit.config_dir.parent().and_then(|p| p.parent()) else {
         return Ok("ARK_CACHE_REPAIR|files=0|applied=false|note=saved_dir_missing".to_string());
     };
+    if let Ok(meta) = fs::symlink_metadata(saved) {
+        if meta.file_type().is_symlink() {
+            return Err("Refusing to traverse symlinked Saved directory.".into());
+        }
+    }
     let mut found: Vec<(PathBuf, u64)> = Vec::new();
     if let Ok(rd) = fs::read_dir(saved) {
         for ent in rd.flatten() {
@@ -598,10 +630,11 @@ pub fn export_ark_devkit_hyperpath_plugin(out_dir: &Path) -> Result<(PathBuf, us
         fs::create_dir_all(d).map_err(|e| format!("mkdir {}: {e}", d.display()))?;
     }
 
-    let uplugin = r#"{
+    let uplugin = format!(
+        r#"{{
   "FileVersion": 3,
-  "Version": 4,
-  "VersionName": "2.2.0",
+  "Version": 5,
+  "VersionName": "{ARK_BOOST_VERSION}",
   "FriendlyName": "ArkHyperPathMod",
   "Description": "Zero-dependency HyperPath (HyperLumen 2.0 + HyperOptiFlow 2.0 + HyperTSR 6.0) + HyperPhysics (Graph-Colored XPBD, PGA3D Motors, Morton-23 + BalTrit64) + HyperData (BC7/BC6H de-interleaver, entropy gate & Zen DDC) plugin for ARK: Survival Ascended DevKit (UE 5.5). Single-player & unofficial modded servers only.",
   "Category": "Rendering",
@@ -609,32 +642,35 @@ pub fn export_ark_devkit_hyperpath_plugin(out_dir: &Path) -> Result<(PathBuf, us
   "EnabledByDefault": true,
   "CanContainContent": false,
   "Modules": [
-    {
+    {{
       "Name": "ArkHyperPathMod",
       "Type": "Runtime",
       "LoadingPhase": "PostConfigInit"
-    }
+    }}
   ]
-}
-"#;
-    let readme = "ArkHyperPathMod v2.2.0 — ARK DevKit / UE 5.5 HyperPath + HyperPhysics + HyperData Plugin\r\n\
-                  ======================================================================================\r\n\
-                  STRICTLY for Single-Player / Unofficial ARK DevKit modding.\r\n\
-                  Do NOT copy into retail BattlEye-protected Official multiplayer installs.\r\n\r\n\
-                  Contents (12 files):\r\n\
-                    - Shaders/Private/HyperUnrealPath.ush            (Analytic quadrics, Kulla-Conty, Glome GI, EWA + W1.58A8 SR)\r\n\
-                    - Shaders/Private/HyperOptiFlowPyramid.usf       (3-level pyramidal + disentangled reflection flow CS)\r\n\
-                    - Shaders/Private/HyperTsr6Resolve.usf           (Demodulated HyperTSR 6.0 + 1-step IBP resolve CS)\r\n\
-                    - Shaders/Private/HyperXpbdColorCS.usf           (Cross-vendor SM5.0+ Graph-Colored XPBD + ZCBF CS)\r\n\
-                    - Source/ArkHyperPathMod/Public/HyperUnrealViewExt.h\r\n\
-                    - Source/ArkHyperPathMod/Private/HyperUnrealViewExt.cpp\r\n\
-                    - Source/ArkHyperPathMod/Public/HyperXpbdPhysics.h\r\n\
-                    - Source/ArkHyperPathMod/Public/HyperPga3DMotor.h\r\n\
-                    - Source/ArkHyperPathMod/Public/HyperMorton23Broadphase.h\r\n\
-                    - Source/ArkHyperPathMod/Public/HyperDataPzr1.h  (BC7/BC6H de-interleaver, entropy gate & Zen DDC)\r\n";
+}}
+"#
+    );
+    let readme = format!(
+        "ArkHyperPathMod v{ARK_BOOST_VERSION} — ARK DevKit / UE 5.5 HyperPath + HyperPhysics + HyperData Plugin\r\n\
+         ======================================================================================\r\n\
+         STRICTLY for Single-Player / Unofficial ARK DevKit modding.\r\n\
+         Do NOT copy into retail BattlEye-protected Official multiplayer installs.\r\n\r\n\
+         Contents (12 files):\r\n\
+           - Shaders/Private/HyperUnrealPath.ush            (Analytic quadrics, Kulla-Conty, Glome GI, EWA + W1.58A8 SR)\r\n\
+           - Shaders/Private/HyperOptiFlowPyramid.usf       (3-level pyramidal + disentangled reflection flow CS)\r\n\
+           - Shaders/Private/HyperTsr6Resolve.usf           (Demodulated HyperTSR 6.0 + 1-step IBP resolve CS)\r\n\
+           - Shaders/Private/HyperXpbdColorCS.usf           (Cross-vendor SM5.0+ Graph-Colored XPBD + ZCBF CS)\r\n\
+           - Source/ArkHyperPathMod/Public/HyperUnrealViewExt.h\r\n\
+           - Source/ArkHyperPathMod/Private/HyperUnrealViewExt.cpp\r\n\
+           - Source/ArkHyperPathMod/Public/HyperXpbdPhysics.h\r\n\
+           - Source/ArkHyperPathMod/Public/HyperPga3DMotor.h\r\n\
+           - Source/ArkHyperPathMod/Public/HyperMorton23Broadphase.h\r\n\
+           - Source/ArkHyperPathMod/Public/HyperDataPzr1.h  (BC7/BC6H de-interleaver, entropy gate & Zen DDC)\r\n"
+    );
 
     let files: &[(PathBuf, &str)] = &[
-        (mod_root.join("ArkHyperPathMod.uplugin"), uplugin),
+        (mod_root.join("ArkHyperPathMod.uplugin"), uplugin.as_str()),
         (shaders_priv.join("HyperUnrealPath.ush"), HYPER_UNREAL_PATH_USH),
         (shaders_priv.join("HyperOptiFlowPyramid.usf"), HYPER_UNREAL_OPTIFLOW_PYRAMID_USF),
         (shaders_priv.join("HyperTsr6Resolve.usf"), HYPER_UNREAL_TSR6_USF),
@@ -645,7 +681,7 @@ pub fn export_ark_devkit_hyperpath_plugin(out_dir: &Path) -> Result<(PathBuf, us
         (src_pub.join("HyperPga3DMotor.h"), HYPER_ARK_PGA3D_MOTOR_H),
         (src_pub.join("HyperMorton23Broadphase.h"), HYPER_ARK_MORTON23_BROADPHASE_H),
         (src_pub.join("HyperDataPzr1.h"), HYPER_ARK_DATA_PZR1_H),
-        (mod_root.join("README_DEVKIT_MOD.txt"), readme),
+        (mod_root.join("README_DEVKIT_MOD.txt"), readme.as_str()),
     ];
     for (p, content) in files {
         fs::write(p, content).map_err(|e| format!("write {}: {e}", p.display()))?;

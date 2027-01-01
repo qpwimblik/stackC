@@ -1,4 +1,4 @@
-//! ArkBoost v2.1.0 — Cross-Vendor 64-Bit Physics Suite:
+//! ArkBoost v2.4.1 — Cross-Vendor 64-Bit Physics Suite:
 //! 1. Live D3D11 SM5.0 Graph-Colored Conflict-Free XPBD + ZCBF Barrier Verifier
 //!    (runs on Intel UHD/Iris/Arc, AMD Vega/RDNA, NVIDIA RTX, and secondary iGPU offload)
 //! 2. `O(N)` Morton-23 Spatial-Hash Broadphase & Exact Recall Verifier
@@ -409,6 +409,7 @@ mod win_phys {
             let mut max_abs_diff = f32::INFINITY;
             let mut gpu_ms = 0.0f64;
             let mut all_finite = false;
+            let mut dispatch_ok = true;
 
             if ok_res {
                 let uavs = [u_pos, u_edges];
@@ -429,11 +430,14 @@ mod win_phys {
                         (com_vfn::<SetCb>(ctx, 71))(ctx, 0, 1, &b_cb);
                         (com_vfn::<Dispatch>(ctx, 41))(ctx, cnt.div_ceil(64).max(1), 1, 1);
                         release_com(b_cb);
+                    } else {
+                        dispatch_ok = false;
+                        break;
                     }
                 }
                 (com_vfn::<CopyRes>(ctx, 47))(ctx, b_st, b_pos);
                 let mut m = MappedSubres { p_data: null_mut(), row_pitch: 0, depth_pitch: 0 };
-                if (com_vfn::<MapRes>(ctx, 14))(ctx, b_st, 0, 1, 0, &mut m) >= 0 && !m.p_data.is_null() {
+                if dispatch_ok && (com_vfn::<MapRes>(ctx, 14))(ctx, b_st, 0, 1, 0, &mut m) >= 0 && !m.p_data.is_null() {
                     gpu_ms = tg0.elapsed().as_secs_f64() * 1000.0;
                     let out = std::slice::from_raw_parts(m.p_data as *const [f32; 4], n_verts);
                     max_abs_diff = 0.0;
@@ -500,10 +504,13 @@ mod win_phys {
                 release_com(b_ep);
             }
 
-            // Unbind UAV slots before returning borrowed device/context.
+            // Unbind UAV, constant buffer, and compute shader slots before returning borrowed device/context.
             let null_uavs: [*mut c_void; 2] = [null_mut(), null_mut()];
             let zero_cnts = [0u32; 2];
+            let null_cb: [*mut c_void; 1] = [null_mut()];
             (com_vfn::<SetUav>(ctx, 68))(ctx, 0, 2, null_uavs.as_ptr(), zero_cnts.as_ptr());
+            (com_vfn::<SetCb>(ctx, 71))(ctx, 0, 1, null_cb.as_ptr());
+            (com_vfn::<SetCs>(ctx, 69))(ctx, null_mut(), null(), 0);
             release_com(u_edges);
             release_com(u_pos);
             release_com(b_st);
@@ -511,7 +518,7 @@ mod win_phys {
             release_com(b_pos);
             release_com(cs);
 
-            let ok = all_finite && max_abs_diff < 1e-4 && zcbf_bounded;
+            let ok = dispatch_ok && all_finite && max_abs_diff < 1e-4 && zcbf_bounded;
             ArkXpbdVerify {
                 adapter_index: adapter_idx,
                 adapter_name: adapter_name.to_string(),
@@ -682,7 +689,15 @@ pub fn run_ark_physics_preflight(audit: &ArkHostAudit) -> ArkPhysicsPreflightRep
     } else {
         (audit.selected_gpu_idx, audit.gpu_name.as_str())
     };
-    let xpbd = verify_ark_xpbd_sm5_d3d11(idx, name);
+    let mut xpbd = verify_ark_xpbd_sm5_d3d11(idx, name);
+    let mut fallback_note = String::new();
+    if cfg!(windows) && !xpbd.ok && idx != audit.selected_gpu_idx {
+        fallback_note = format!(
+            "  (secondary GPU[{idx}] unavailable -> retried primary GPU[{}])\n",
+            audit.selected_gpu_idx
+        );
+        xpbd = verify_ark_xpbd_sm5_d3d11(audit.selected_gpu_idx, &audit.gpu_name);
+    }
     let (morton_contacts, morton_recall_exact, morton_ms) = verify_morton23_broadphase_recall();
     let (pga_study_err, pga_norm_err) = verify_pga3d_motor_chain();
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -695,6 +710,9 @@ pub fn run_ark_physics_preflight(audit: &ArkHostAudit) -> ArkPhysicsPreflightRep
 
     let mut s = String::new();
     let _ = writeln!(s, "=== ArkBoost v{ARK_BOOST_VERSION} — Cross-Vendor 64-Bit Physics Pre-Flight ===");
+    if !fallback_note.is_empty() {
+        s.push_str(&fallback_note);
+    }
     let _ = writeln!(
         s,
         "XPBD[{}] {} : ok={} | verts={} edges={} colors={} spillover={} | max_diff={:.2e} | zcbf_bounded={} | cpu={:.2}ms gpu={:.2}ms",
@@ -732,7 +750,7 @@ pub fn run_ark_physics_preflight(audit: &ArkHostAudit) -> ArkPhysicsPreflightRep
 // 4. ARK DevKit / UE 5.5 `HyperPhysics` Plugin Headers & Compute Shader
 // ============================================================================
 
-pub const HYPER_ARK_XPBD_PHYSICS_H: &str = r#"// ArkHyperPathMod v2.1.0 — Graph-Colored Conflict-Free SoA XPBD + ZCBF Energy Barrier
+pub const HYPER_ARK_XPBD_PHYSICS_H: &str = r#"// ArkHyperPathMod v2.4.1 — Graph-Colored Conflict-Free SoA XPBD + ZCBF Energy Barrier
 // Single-Player / Unofficial ARK DevKit (UE 5.5) only — zero external dependencies.
 #pragma once
 #include <cmath>
@@ -805,7 +823,7 @@ inline void SolveEdgeZcbf(FXpbdSoa& S, const FXpbdEdge& E, float InvH2, float Zc
 } // namespace HyperPhysics
 "#;
 
-pub const HYPER_ARK_PGA3D_MOTOR_H: &str = r#"// ArkHyperPathMod v2.1.0 — 32-Byte Aligned PGA3D (Cl+(3,0,1)) Rigid-Body / Bone Motor
+pub const HYPER_ARK_PGA3D_MOTOR_H: &str = r#"// ArkHyperPathMod v2.4.1 — 32-Byte Aligned PGA3D (Cl+(3,0,1)) Rigid-Body / Bone Motor
 // Exactly 1 AVX2 __m256 register: halves transform bandwidth vs 4x4 matrices, zero gimbal lock.
 #pragma once
 #include <cmath>
@@ -868,7 +886,7 @@ struct alignas(32) FPgaMotor3D {
 } // namespace HyperPhysics
 "#;
 
-pub const HYPER_ARK_MORTON23_BROADPHASE_H: &str = r#"// ArkHyperPathMod v2.1.0 — O(N) Morton-23 Spatial-Hash Broadphase + BalTrit64 Island Sleeping
+pub const HYPER_ARK_MORTON23_BROADPHASE_H: &str = r#"// ArkHyperPathMod v2.4.1 — O(N) Morton-23 Spatial-Hash Broadphase + BalTrit64 Island Sleeping
 #pragma once
 #include <algorithm>
 #include <cstdint>
@@ -907,7 +925,7 @@ inline uint64_t MortonCellKey(int32_t Ix, int32_t Iy, int32_t Iz) noexcept {
 } // namespace HyperPhysics
 "#;
 
-pub const HYPER_ARK_XPBD_COLOR_CS_USF: &str = r#"// ArkHyperPathMod v2.1.0 — Cross-Vendor UE 5.5 RDG / SM5.0+ Graph-Colored XPBD + ZCBF CS
+pub const HYPER_ARK_XPBD_COLOR_CS_USF: &str = r#"// ArkHyperPathMod v2.4.1 — Cross-Vendor UE 5.5 RDG / SM5.0+ Graph-Colored XPBD + ZCBF CS
 #include "/Engine/Public/Platform.ush"
 
 struct FXpbdEdge {

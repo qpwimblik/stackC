@@ -1,4 +1,4 @@
-//! ArkBoost v2.4.0 — FastCDC Parallel `PTZ-LZ2` Dedup Save Archiver, Zero-Alloc SHA-256,
+//! ArkBoost v2.4.1 — FastCDC Parallel `PTZ-LZ2` Dedup Save Archiver, Zero-Alloc SHA-256,
 //! Entropy-Guided Storage Scanner (Parallel WOF), LRU Restore Cache & BC7/BC6H Suite.
 //!
 //! Zero external crates, zero `.unwrap()`/`.expect()` outside `#[cfg(test)]`, zero DLL injection.
@@ -32,6 +32,37 @@ const CDC_MASK_S: u64 = 0xFFFF_C000_0000_0000;
 const CDC_MASK_L: u64 = 0xFFFF_0000_0000_0000;
 const ARKZ2_BATCH_CAP: usize = 16;
 const ARKZ2_LRU_CAP: usize = 16;
+const MAX_ARKZ_FILES: usize = 65_536;
+const MAX_ARKZ_UNIQUE_CHUNKS: usize = 4_194_304;
+
+type EntropyScanItem = (usize, Option<(EntropyClass, f32)>);
+
+static DATA_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn unique_tmp_path(base: &Path) -> PathBuf {
+    let seq = DATA_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    PathBuf::from(format!("{}.tmp.{}.{}", base.display(), std::process::id(), seq))
+}
+
+struct TempFileGuard(Option<PathBuf>);
+impl TempFileGuard {
+    fn new(p: PathBuf) -> Self {
+        Self(Some(p))
+    }
+    fn path(&self) -> &Path {
+        self.0.as_deref().unwrap_or_else(|| Path::new(""))
+    }
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
 
 const fn make_gear_table() -> [u64; 256] {
     let mut t = [0u64; 256];
@@ -92,7 +123,7 @@ const SHA256_K: [u32; 64] = [
 ];
 
 #[inline]
-fn sha256_compress(h: &mut [u32; 8], chunk: &[u8]) {
+fn sha256_compress(h: &mut [u32; 8], chunk: &[u8; 64]) {
     let mut w = [0u32; 64];
     for i in 0..16 {
         w[i] = u32::from_be_bytes([
@@ -135,26 +166,25 @@ fn sha256_compress(h: &mut [u32; 8], chunk: &[u8]) {
     h[7] = h[7].wrapping_add(hh);
 }
 
-/// Zero-allocation FIPS 180-4 SHA-256 (hashes `chunks_exact(64)` in place + stack tail buffer).
+/// Zero-allocation FIPS 180-4 SHA-256 (hashes `as_chunks::<64>()` in place + stack tail buffer).
 pub fn ark_sha256(data: &[u8]) -> [u8; 32] {
     let mut h: [u32; 8] = [
         0x6a09_e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a,
         0x510e_527f, 0x9b05_688c, 0x1f83_d9ab, 0x5be0_cd19,
     ];
-    let mut chunks = data.chunks_exact(64);
-    for blk in &mut chunks {
+    let (blocks, rem) = data.as_chunks::<64>();
+    for blk in blocks {
         sha256_compress(&mut h, blk);
     }
-    let rem = chunks.remainder();
     let mut tail = [0u8; 128];
     tail[..rem.len()].copy_from_slice(rem);
     tail[rem.len()] = 0x80;
     let tail_len = if rem.len() + 9 <= 64 { 64 } else { 128 };
     let bit_len = (data.len() as u64).wrapping_mul(8);
     tail[tail_len - 8..tail_len].copy_from_slice(&bit_len.to_be_bytes());
-    sha256_compress(&mut h, &tail[..64]);
-    if tail_len == 128 {
-        sha256_compress(&mut h, &tail[64..128]);
+    let (tail_blocks, _) = tail[..tail_len].as_chunks::<64>();
+    for blk in tail_blocks {
+        sha256_compress(&mut h, blk);
     }
     let mut out = [0u8; 32];
     for (i, word) in h.iter().enumerate() {
@@ -229,7 +259,7 @@ pub fn scan_ark_storage_entropy(root: &Path, max_files: usize) -> ArkStorageEntr
         ..ArkStorageEntropyReport::default()
     };
     let n = files.len();
-    let results: std::sync::Mutex<Vec<(usize, Option<(EntropyClass, f32)>)>> =
+    let results: std::sync::Mutex<Vec<EntropyScanItem>> =
         std::sync::Mutex::new(Vec::with_capacity(n));
     if n > 0 {
         let pool = ParallelPool::new(None);
@@ -252,7 +282,7 @@ pub fn scan_ark_storage_entropy(root: &Path, max_files: usize) -> ArkStorageEntr
             }
         }
     }
-    for ((p, sz), scan) in files.into_iter().zip(ordered.into_iter()) {
+    for ((p, sz), scan) in files.into_iter().zip(ordered) {
         let mb = sz as f64 / (1024.0 * 1024.0);
         rep.files_scanned += 1;
         rep.total_mb += mb;
@@ -300,7 +330,7 @@ pub fn export_ark_wof_compression_script(
     let script_path = out_dir.join("apply_ark_wof_compression.ps1");
     let mut lines: Vec<String> = vec![
         "param([switch]$Revert)".to_string(),
-        "# ArkBoost v2.2.0 — Entropy-Guided Reversible NTFS WOF Compression Script".to_string(),
+        format!("# ArkBoost v{ARK_BOOST_VERSION} — Entropy-Guided Reversible NTFS WOF Compression Script"),
         "# 100% BattlEye-safe: never edits .pak/.ucas/.exe; skips already-compressed files.".to_string(),
         "$ErrorActionPreference = 'Continue'".to_string(),
     ];
@@ -353,7 +383,13 @@ pub struct ArkSaveBackupReport {
     pub elapsed_ms: f64,
 }
 
-fn collect_save_files(base: &Path, cur: &Path, depth: usize, out: &mut Vec<(String, PathBuf, u64)>) {
+fn collect_save_files(
+    base: &Path,
+    cur: &Path,
+    depth: usize,
+    exclude_archive: Option<&Path>,
+    out: &mut Vec<(String, PathBuf, u64)>,
+) {
     if depth > 4 || out.len() >= 1_024 {
         return;
     }
@@ -365,8 +401,20 @@ fn collect_save_files(base: &Path, cur: &Path, depth: usize, out: &mut Vec<(Stri
         }
         let p = entry.path();
         if ft.is_dir() {
-            collect_save_files(base, &p, depth + 1, out);
+            collect_save_files(base, &p, depth + 1, exclude_archive, out);
         } else if ft.is_file() {
+            let fname_lc = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if fname_lc.contains(".tmp.") {
+                continue;
+            }
+            if let Some(ex) = exclude_archive {
+                let p_canon = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+                if p_canon == ex
+                    || p_canon.to_string_lossy().eq_ignore_ascii_case(&ex.to_string_lossy())
+                {
+                    continue;
+                }
+            }
             let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
             if matches!(ext.as_str(), "ark" | "arkprofile" | "arktribe" | "ini" | "bak") {
                 if let Ok(rel) = p.strip_prefix(base) {
@@ -379,18 +427,48 @@ fn collect_save_files(base: &Path, cur: &Path, depth: usize, out: &mut Vec<(Stri
     }
 }
 
+fn is_windows_reserved_name(seg: &str) -> bool {
+    let stem = seg.split('.').next().unwrap_or(seg).to_ascii_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL"
+            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+    )
+}
+
 fn is_safe_archive_rel_path(rel: &str) -> bool {
-    if rel.is_empty() || rel.starts_with('/') || rel.contains('\\') || rel.contains(':') || rel.contains('\0') {
+    if rel.is_empty() || rel.starts_with('/') || rel.contains('\\') || rel.contains(':') {
         return false;
     }
-    !rel.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    if rel.chars().any(|c| {
+        (c as u32) < 0x20 || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*')
+    }) {
+        return false;
+    }
+    !rel.split('/').any(|seg| {
+        seg.is_empty()
+            || seg == "."
+            || seg == ".."
+            || seg.ends_with('.')
+            || seg.ends_with(' ')
+            || is_windows_reserved_name(seg)
+    })
 }
 
 /// Power-loss-atomic file replace via Win32 `MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)`.
-/// Eliminates the `remove_file + rename` crash window completely.
+/// Clears read-only attributes on `dst_path` first so restores over protected files succeed.
 fn atomic_commit_file(tmp_path: &Path, dst_path: &Path) -> Result<(), String> {
     if let Some(par) = dst_path.parent() {
         fs::create_dir_all(par).map_err(|e| format!("mkdir {}: {e}", par.display()))?;
+    }
+    if let Ok(meta) = fs::metadata(dst_path) {
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            let _ = fs::set_permissions(dst_path, perms);
+        }
     }
     #[cfg(windows)]
     {
@@ -421,7 +499,7 @@ fn atomic_commit_file(tmp_path: &Path, dst_path: &Path) -> Result<(), String> {
         }
         let err = std::io::Error::last_os_error();
         let _ = fs::remove_file(tmp_path);
-        return Err(format!("MoveFileExW {}: {err}", dst_path.display()));
+        Err(format!("MoveFileExW {}: {err}", dst_path.display()))
     }
     #[cfg(not(windows))]
     {
@@ -492,16 +570,21 @@ pub fn backup_ark_saves_pzr1(src_dir: &Path, out_archive: &Path) -> Result<ArkSa
         fs::create_dir_all(par).map_err(|e| format!("mkdir {}: {e}", par.display()))?;
     }
     let t0 = Instant::now();
+    let exclude_canon = out_archive.parent().and_then(|par| {
+        let pc = fs::canonicalize(par).ok()?;
+        let fname = out_archive.file_name()?;
+        Some(pc.join(fname))
+    });
     let mut files: Vec<(String, PathBuf, u64)> = Vec::new();
-    collect_save_files(src_dir, src_dir, 0, &mut files);
+    collect_save_files(src_dir, src_dir, 0, exclude_canon.as_deref(), &mut files);
     if files.is_empty() {
         return Err(format!("No .ark/.arkprofile/.arktribe/.ini/.bak files found in {}", src_dir.display()));
     }
     files.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let tmp_path = PathBuf::from(format!("{}.tmp.{}", out_archive.display(), std::process::id()));
+    let mut tmp_guard = TempFileGuard::new(unique_tmp_path(out_archive));
     let mut f_out = BufWriter::new(
-        fs::File::create(&tmp_path).map_err(|e| format!("create {}: {e}", tmp_path.display()))?,
+        fs::File::create(tmp_guard.path()).map_err(|e| format!("create {}: {e}", tmp_guard.path().display()))?,
     );
     let mut header = [0u8; 16];
     header[..4].copy_from_slice(&ARKZ_MAGIC);
@@ -532,7 +615,6 @@ pub fn backup_ark_saves_pzr1(src_dir: &Path, out_archive: &Path) -> Result<ArkSa
                     Ok(0) => eof = true,
                     Ok(n) => win_len += n,
                     Err(e) => {
-                        let _ = fs::remove_file(&tmp_path);
                         return Err(format!("read {}: {e}", path.display()));
                     }
                 }
@@ -556,10 +638,7 @@ pub fn backup_ark_saves_pzr1(src_dir: &Path, out_archive: &Path) -> Result<ArkSa
                 pending.push((cid, c_sha, slice.to_vec()));
                 chunk_ids.push(cid);
                 if pending.len() >= ARKZ2_BATCH_CAP {
-                    if let Err(e) = flush_cdc_batch(&pool, &mut pending, &mut f_out, &mut cur_off, &mut chunk_offsets) {
-                        let _ = fs::remove_file(&tmp_path);
-                        return Err(e);
-                    }
+                    flush_cdc_batch(&pool, &mut pending, &mut f_out, &mut cur_off, &mut chunk_offsets)?;
                 }
             }
             win.copy_within(cut..win_len, 0);
@@ -568,10 +647,7 @@ pub fn backup_ark_saves_pzr1(src_dir: &Path, out_archive: &Path) -> Result<ArkSa
         file_entries.push((rel.clone(), file_len, chunk_ids));
     }
 
-    if let Err(e) = flush_cdc_batch(&pool, &mut pending, &mut f_out, &mut cur_off, &mut chunk_offsets) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e);
-    }
+    flush_cdc_batch(&pool, &mut pending, &mut f_out, &mut cur_off, &mut chunk_offsets)?;
 
     // Build & seal manifest
     let mut manifest: Vec<u8> = Vec::with_capacity(8 + chunk_offsets.len() * 8 + file_entries.len() * 64);
@@ -596,20 +672,25 @@ pub fn backup_ark_saves_pzr1(src_dir: &Path, out_archive: &Path) -> Result<ArkSa
     f_out.write_all(&manifest).map_err(|e| e.to_string())?;
     let archive_bytes = cur_off + 36 + manifest.len() as u64;
 
-    let mut inner = f_out.into_inner().map_err(|e| format!("flush {}: {e}", tmp_path.display()))?;
+    let mut inner = f_out.into_inner().map_err(|e| format!("flush {}: {e}", tmp_guard.path().display()))?;
     inner.seek(SeekFrom::Start(8)).map_err(|e| e.to_string())?;
     inner.write_all(&manifest_offset.to_le_bytes()).map_err(|e| e.to_string())?;
-    inner.sync_all().map_err(|e| format!("sync {}: {e}", tmp_path.display()))?;
+    inner.sync_all().map_err(|e| format!("sync {}: {e}", tmp_guard.path().display()))?;
     drop(inner);
 
-    atomic_commit_file(&tmp_path, out_archive)?;
+    atomic_commit_file(tmp_guard.path(), out_archive)?;
+    tmp_guard.disarm();
 
     let mut sha_hex = String::with_capacity(64);
     for b in manifest_sha {
         let _ = write!(sha_hex, "{b:02x}");
     }
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let ratio = if archive_bytes == 0 { 1.0 } else { total_raw as f64 / archive_bytes as f64 };
+    let ratio = if archive_bytes == 0 || total_raw == 0 {
+        1.0
+    } else {
+        total_raw as f64 / archive_bytes as f64
+    };
     Ok(ArkSaveBackupReport {
         archive_path: out_archive.display().to_string(),
         codec: "ARKZ2-FASTCDC-LZ2+DEDUP",
@@ -633,14 +714,20 @@ fn restore_arkz_v2(archive_path: &Path, dest_dir: &Path) -> Result<(usize, u64, 
     let manifest_off = u64::from_le_bytes([
         hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15],
     ]);
-    if manifest_off < 16 || manifest_off + 36 > arc_len {
+    let m_hdr_end = manifest_off
+        .checked_add(36)
+        .ok_or_else(|| "ARKZ v2 manifest offset overflow".to_string())?;
+    if manifest_off < 16 || m_hdr_end > arc_len {
         return Err("ARKZ v2 invalid manifest offset".into());
     }
     fin.seek(SeekFrom::Start(manifest_off)).map_err(|e| e.to_string())?;
     let mut m_hdr = [0u8; 36];
     fin.read_exact(&mut m_hdr).map_err(|e| format!("read manifest header: {e}"))?;
     let m_len = u32::from_le_bytes([m_hdr[0], m_hdr[1], m_hdr[2], m_hdr[3]]) as usize;
-    if manifest_off + 36 + m_len as u64 > arc_len || m_len > 64 * 1024 * 1024 {
+    let m_end = m_hdr_end
+        .checked_add(m_len as u64)
+        .ok_or_else(|| "ARKZ v2 manifest length overflow".to_string())?;
+    if m_end > arc_len || m_len > 64 * 1024 * 1024 {
         return Err("ARKZ v2 manifest truncated or oversized".into());
     }
     let mut expected_sha = [0u8; 32];
@@ -658,8 +745,12 @@ fn restore_arkz_v2(archive_path: &Path, dest_dir: &Path) -> Result<(usize, u64, 
     let file_count = u32::from_le_bytes([manifest[0], manifest[1], manifest[2], manifest[3]]) as usize;
     let unique_count = u32::from_le_bytes([manifest[4], manifest[5], manifest[6], manifest[7]]) as usize;
     let mut pos = 8usize;
-    if pos + unique_count.saturating_mul(8) > manifest.len() {
-        return Err("ARKZ v2 truncated chunk offset table".into());
+    let rem_chunks = manifest.len().saturating_sub(pos);
+    let chunk_tbl_bytes = unique_count
+        .checked_mul(8)
+        .ok_or_else(|| "ARKZ v2 chunk offset table overflow".to_string())?;
+    if unique_count > MAX_ARKZ_UNIQUE_CHUNKS || chunk_tbl_bytes > rem_chunks {
+        return Err("ARKZ v2 truncated or oversized chunk offset table".into());
     }
     let mut chunk_offsets = Vec::with_capacity(unique_count);
     for _ in 0..unique_count {
@@ -667,7 +758,10 @@ fn restore_arkz_v2(archive_path: &Path, dest_dir: &Path) -> Result<(usize, u64, 
             manifest[pos], manifest[pos + 1], manifest[pos + 2], manifest[pos + 3],
             manifest[pos + 4], manifest[pos + 5], manifest[pos + 6], manifest[pos + 7],
         ]);
-        if off < 16 || off + 41 > manifest_off {
+        let off_min_end = off
+            .checked_add(41)
+            .ok_or_else(|| "ARKZ v2 chunk offset overflow".to_string())?;
+        if off < 16 || off_min_end > manifest_off {
             return Err("ARKZ v2 invalid chunk offset".into());
         }
         chunk_offsets.push(off);
@@ -675,14 +769,28 @@ fn restore_arkz_v2(archive_path: &Path, dest_dir: &Path) -> Result<(usize, u64, 
     }
 
     // Parse & validate ALL paths & chunk indices before writing anything to disk.
+    let rem_files = manifest.len().saturating_sub(pos);
+    let min_files_bytes = file_count
+        .checked_mul(16)
+        .ok_or_else(|| "ARKZ v2 file count overflow".to_string())?;
+    if file_count > MAX_ARKZ_FILES || min_files_bytes > rem_files {
+        return Err("ARKZ v2 truncated or oversized file table".into());
+    }
     let mut files: Vec<(String, u64, Vec<u32>)> = Vec::with_capacity(file_count);
     for _ in 0..file_count {
-        if pos + 4 > manifest.len() {
+        let rlen_end = pos
+            .checked_add(4)
+            .ok_or_else(|| "ARKZ v2 rel_len overflow".to_string())?;
+        if rlen_end > manifest.len() {
             return Err("ARKZ v2 truncated rel_len".into());
         }
         let rlen = u32::from_le_bytes([manifest[pos], manifest[pos + 1], manifest[pos + 2], manifest[pos + 3]]) as usize;
-        pos += 4;
-        if pos + rlen + 12 > manifest.len() {
+        pos = rlen_end;
+        let entry_meta_end = pos
+            .checked_add(rlen)
+            .and_then(|v| v.checked_add(12))
+            .ok_or_else(|| "ARKZ v2 file entry overflow".to_string())?;
+        if entry_meta_end > manifest.len() {
             return Err("ARKZ v2 truncated file entry".into());
         }
         let rel = std::str::from_utf8(&manifest[pos..pos + rlen])
@@ -699,7 +807,10 @@ fn restore_arkz_v2(archive_path: &Path, dest_dir: &Path) -> Result<(usize, u64, 
         pos += 8;
         let n_chunks = u32::from_le_bytes([manifest[pos], manifest[pos + 1], manifest[pos + 2], manifest[pos + 3]]) as usize;
         pos += 4;
-        if pos + n_chunks.saturating_mul(4) > manifest.len() {
+        let cid_bytes = n_chunks
+            .checked_mul(4)
+            .ok_or_else(|| "ARKZ v2 chunk list overflow".to_string())?;
+        if cid_bytes > manifest.len().saturating_sub(pos) {
             return Err("ARKZ v2 truncated chunk id list".into());
         }
         let mut cids = Vec::with_capacity(n_chunks);
@@ -724,8 +835,10 @@ fn restore_arkz_v2(archive_path: &Path, dest_dir: &Path) -> Result<(usize, u64, 
         if let Some(par) = target.parent() {
             fs::create_dir_all(par).map_err(|e| format!("mkdir {}: {e}", par.display()))?;
         }
-        let tmp_f = PathBuf::from(format!("{}.tmp.{}", target.display(), std::process::id()));
-        let mut fout = BufWriter::new(fs::File::create(&tmp_f).map_err(|e| format!("create {}: {e}", tmp_f.display()))?);
+        let mut tmp_guard = TempFileGuard::new(unique_tmp_path(&target));
+        let mut fout = BufWriter::new(
+            fs::File::create(tmp_guard.path()).map_err(|e| format!("create {}: {e}", tmp_guard.path().display()))?,
+        );
         let mut wrote = 0u64;
         for cid in cids {
             if let Some(hit_pos) = lru.iter().position(|(id, _)| *id == cid) {
@@ -744,25 +857,27 @@ fn restore_arkz_v2(archive_path: &Path, dest_dir: &Path) -> Result<(usize, u64, 
             let comp_len = u32::from_le_bytes([ch[5], ch[6], ch[7], ch[8]]) as usize;
             let mut c_sha_exp = [0u8; 32];
             c_sha_exp.copy_from_slice(&ch[9..41]);
-            if off + 41 + comp_len as u64 > manifest_off || raw_len > ARKZ2_CHUNK_BYTES * 2 {
-                let _ = fs::remove_file(&tmp_f);
+            let chunk_end = off
+                .checked_add(41)
+                .and_then(|v| v.checked_add(comp_len as u64))
+                .ok_or_else(|| "ARKZ v2 chunk bounds overflow".to_string())?;
+            if chunk_end > manifest_off
+                || raw_len > ARKZ2_CHUNK_BYTES * 2
+                || (codec == 0 && comp_len != raw_len)
+            {
                 return Err("ARKZ v2 chunk bounds corrupted".into());
             }
             let mut payload = vec![0u8; comp_len];
             fin.read_exact(&mut payload).map_err(|e| format!("read chunk payload: {e}"))?;
             let decoded = match codec {
                 0 => payload,
-                1 => ptz_lz2_decode(&payload, raw_len).map_err(|e| {
-                    let _ = fs::remove_file(&tmp_f);
-                    format!("ARKZ v2 PTZ-LZ2 decode error: {e}")
-                })?,
+                1 => ptz_lz2_decode(&payload, raw_len)
+                    .map_err(|e| format!("ARKZ v2 PTZ-LZ2 decode error: {e}"))?,
                 _ => {
-                    let _ = fs::remove_file(&tmp_f);
                     return Err(format!("ARKZ v2 unknown chunk codec: {codec}"));
                 }
             };
             if decoded.len() != raw_len || ark_sha256(&decoded) != c_sha_exp {
-                let _ = fs::remove_file(&tmp_f);
                 return Err("ARKZ v2 chunk SHA-256 integrity check FAILED — data corrupted or tampered".into());
             }
             fout.write_all(&decoded).map_err(|e| e.to_string())?;
@@ -773,13 +888,13 @@ fn restore_arkz_v2(archive_path: &Path, dest_dir: &Path) -> Result<(usize, u64, 
             lru.push((cid, decoded));
         }
         if wrote != expected_flen {
-            let _ = fs::remove_file(&tmp_f);
             return Err("ARKZ v2 restored file length mismatch".into());
         }
         let inner = fout.into_inner().map_err(|e| e.to_string())?;
         inner.sync_all().map_err(|e| e.to_string())?;
         drop(inner);
-        atomic_commit_file(&tmp_f, &target)?;
+        atomic_commit_file(tmp_guard.path(), &target)?;
+        tmp_guard.disarm();
         total_bytes += wrote;
     }
 
@@ -832,15 +947,28 @@ pub fn restore_ark_saves_pzr1(archive_path: &Path, dest_dir: &Path) -> Result<(u
         return Err("ARKZ file count mismatch".into());
     }
     let mut pos = 4usize;
+    let min_entries = count
+        .checked_mul(12)
+        .ok_or_else(|| "ARKZ file count overflow".to_string())?;
+    if count > MAX_ARKZ_FILES || min_entries > raw_blob.len().saturating_sub(pos) {
+        return Err("ARKZ truncated or oversized file table".into());
+    }
     let mut entries: Vec<(String, &[u8])> = Vec::with_capacity(count);
     let mut total_bytes = 0u64;
     for _ in 0..count {
-        if pos + 4 > raw_blob.len() {
+        let rlen_end = pos
+            .checked_add(4)
+            .ok_or_else(|| "ARKZ rel_len overflow".to_string())?;
+        if rlen_end > raw_blob.len() {
             return Err("ARKZ truncated rel_len".into());
         }
         let rlen = u32::from_le_bytes([raw_blob[pos], raw_blob[pos + 1], raw_blob[pos + 2], raw_blob[pos + 3]]) as usize;
-        pos += 4;
-        if pos + rlen + 8 > raw_blob.len() {
+        pos = rlen_end;
+        let meta_end = pos
+            .checked_add(rlen)
+            .and_then(|v| v.checked_add(8))
+            .ok_or_else(|| "ARKZ entry metadata overflow".to_string())?;
+        if meta_end > raw_blob.len() {
             return Err("ARKZ truncated entry metadata".into());
         }
         let rel = std::str::from_utf8(&raw_blob[pos..pos + rlen])
@@ -855,12 +983,15 @@ pub fn restore_ark_saves_pzr1(archive_path: &Path, dest_dir: &Path) -> Result<(u
             raw_blob[pos + 4], raw_blob[pos + 5], raw_blob[pos + 6], raw_blob[pos + 7],
         ]) as usize;
         pos += 8;
-        if pos + flen > raw_blob.len() {
+        let data_end = pos
+            .checked_add(flen)
+            .ok_or_else(|| "ARKZ file data overflow".to_string())?;
+        if data_end > raw_blob.len() {
             return Err("ARKZ truncated file data".into());
         }
-        entries.push((rel, &raw_blob[pos..pos + flen]));
+        entries.push((rel, &raw_blob[pos..data_end]));
         total_bytes += flen as u64;
-        pos += flen;
+        pos = data_end;
     }
 
     for (rel, data) in entries {
@@ -1029,7 +1160,7 @@ pub fn export_ark_sys_hygiene_script(
            powercfg /setactive SCHEME_CURRENT | Out-Null\r\n\
            Write-Output 'SYS_HYGIENE_REVERT_DONE'\r\n\
          }} else {{\r\n\
-           Enable-MMAgent -MemoryCompression | Out-Null\r\n\
+           try {{ Enable-MMAgent -MemoryCompression -ErrorAction Stop | Out-Null }} catch {{}}\r\n\
            powercfg /setacvalueindex SCHEME_CURRENT SUB_PCIEXPRESS ASPM 0 | Out-Null\r\n\
            powercfg /setactive SCHEME_CURRENT | Out-Null\r\n\
            Write-Output 'Recommended fixed pagefile size: {rec_pf_gb} GB (host RAM={} MB, current pagefile={} MB)'\r\n\
@@ -1046,7 +1177,7 @@ pub fn export_ark_sys_hygiene_script(
 // 5. DevKit / UE 5.5 Data Efficiency Header (`HyperDataPzr1.h`)
 // ============================================================================
 
-pub const HYPER_ARK_DATA_PZR1_H: &str = r#"// ArkHyperPathMod v2.2.0 — BC7/BC6H Plane De-Interleaver, 3-Probe Entropy Gate & Zen DDC Guide
+pub const HYPER_ARK_DATA_PZR1_H: &str = r#"// ArkHyperPathMod v2.4.1 — BC7/BC6H Plane De-Interleaver, 3-Probe Entropy Gate & Zen DDC Guide
 // Single-Player / Unofficial ARK DevKit (UE 5.5) only — zero external dependencies.
 #pragma once
 #include <cmath>
@@ -1231,6 +1362,82 @@ mod tests {
         let hy = export_ark_sys_hygiene_script(&dir, &a, &plan).expect("hygiene script");
         let hy_txt = fs::read_to_string(&hy).expect("read hygiene");
         assert!(hy_txt.contains("MemoryCompression") && hy_txt.contains("SYS_HYGIENE_REVERT_DONE"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn arkz_v2_handles_zero_byte_files_self_exclusion_and_readonly_restore() {
+        let dir = std::env::temp_dir().join(format!("ark_edge_v2_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let src = dir.join("src");
+        let dst = dir.join("dst");
+        fs::create_dir_all(&src).expect("mkdir src");
+        fs::write(src.join("empty.ini"), b"").expect("write empty");
+        fs::write(src.join("real.ini"), b"[SystemSettings]\r\nKey=1\r\n").expect("write real");
+
+        // Place archive inside src_dir with a .bak extension to verify self-exclusion.
+        let arc_in_src = src.join("self_backup.bak");
+        let rep = backup_ark_saves_pzr1(&src, &arc_in_src).expect("backup");
+        assert_eq!(rep.files_packed, 2);
+
+        // Pre-create read-only destination file and verify atomic restore overwrites cleanly.
+        fs::create_dir_all(&dst).expect("mkdir dst");
+        let ro_target = dst.join("real.ini");
+        fs::write(&ro_target, b"OLD").expect("write old");
+        let mut perms = fs::metadata(&ro_target).expect("meta").permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&ro_target, perms).expect("set ro");
+
+        let (cnt, bytes, _) = restore_ark_saves_pzr1(&arc_in_src, &dst).expect("restore");
+        assert_eq!(cnt, 2);
+        assert_eq!(bytes, rep.raw_bytes);
+        assert_eq!(fs::read(dst.join("empty.ini")).expect("read empty"), b"");
+        assert_eq!(
+            fs::read_to_string(&ro_target).expect("read real"),
+            "[SystemSettings]\r\nKey=1\r\n"
+        );
+        // Zero leaked .tmp.* files anywhere in dst or src
+        for ent in fs::read_dir(&dst).expect("rd").flatten() {
+            assert!(!ent.file_name().to_string_lossy().contains(".tmp."));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn arkz_v2_rejects_oom_overflow_and_windows_reserved_paths() {
+        assert!(!is_safe_archive_rel_path("CON"));
+        assert!(!is_safe_archive_rel_path("dir/nul.ini"));
+        assert!(!is_safe_archive_rel_path("COM1.ark"));
+        assert!(!is_safe_archive_rel_path("LPT9"));
+        assert!(!is_safe_archive_rel_path("bad<name>.ini"));
+        assert!(!is_safe_archive_rel_path("trailingdot./a.ini"));
+        assert!(!is_safe_archive_rel_path("trailingspace /a.ini"));
+        assert!(is_safe_archive_rel_path("Cluster/TheIsland.ark"));
+
+        // Craft valid SHA-256 manifest claiming huge unique_count=0xFFFFFFFF -> must reject without OOM.
+        let dir = std::env::temp_dir().join(format!("ark_oom_v2_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let arc = dir.join("evil.arkz");
+        let mut manifest = Vec::new();
+        manifest.extend_from_slice(&0u32.to_le_bytes());
+        manifest.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        let sha = ark_sha256(&manifest);
+        let mut blob = Vec::new();
+        blob.extend_from_slice(&ARKZ_MAGIC);
+        blob.extend_from_slice(&ARKZ_VERSION_V2.to_le_bytes());
+        blob.extend_from_slice(&16u64.to_le_bytes());
+        blob.extend_from_slice(&(manifest.len() as u32).to_le_bytes());
+        blob.extend_from_slice(&sha);
+        blob.extend_from_slice(&manifest);
+        fs::write(&arc, &blob).expect("write evil");
+        assert!(restore_ark_saves_pzr1(&arc, &dir.join("out")).is_err());
+
+        // Overflow manifest offset must also reject cleanly.
+        let mut ov = blob;
+        ov[8..16].copy_from_slice(&(u64::MAX - 4).to_le_bytes());
+        fs::write(&arc, &ov).expect("write ov");
+        assert!(restore_ark_saves_pzr1(&arc, &dir.join("out2")).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 }

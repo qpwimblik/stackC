@@ -1,8 +1,20 @@
-//! ArkBoost v2.4.0 — Console-Free Per-Monitor DPI v2 Win32 Dashboard.
+//! ArkBoost v2.4.1 — Console-Free Per-Monitor DPI v2 Win32 Dashboard.
 //!
 //! Zero external crates, `WM_COMMAND` `BN_CLICKED` filtered, full `WM_DPICHANGED` child re-layout,
 //! CRLF-normalized 512 KiB Consolas log, clean `CoUninitialize`, `--stop-gui` support.
 //! `fan_out = 4`: `crate::ark_boost_core`, `crate::ark_boost_ini`, `crate::ark_boost_opt`, `crate::ide_win32`.
+
+pub(crate) fn clip_log_utf8_crlf(text: &str, max_bytes: usize) -> String {
+    let crlf = text.replace("\r\n", "\n").replace('\n', "\r\n");
+    if crlf.len() <= max_bytes {
+        return crlf;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !crlf.is_char_boundary(end) {
+        end -= 1;
+    }
+    crlf[..end].to_string()
+}
 
 #[cfg(windows)]
 mod win_gui {
@@ -236,9 +248,8 @@ mod win_gui {
     }
 
     fn set_log(hwnd: HWND, text: &str) {
-        let crlf = text.replace("\r\n", "\n").replace('\n', "\r\n");
-        let clipped = if crlf.len() > 500_000 { &crlf[..500_000] } else { &crlf };
-        set_ctrl_text(hwnd, ID_LOG, clipped);
+        let clipped = super::clip_log_utf8_crlf(text, 500_000);
+        set_ctrl_text(hwnd, ID_LOG, &clipped);
     }
 
     fn current_audit(force_refresh: bool, run_bench: bool) -> ArkHostAudit {
@@ -303,7 +314,7 @@ mod win_gui {
         unsafe {
             let u32_mod = GetModuleHandleW(to_wide("user32.dll").as_ptr()) as isize;
             if u32_mod != 0 && !hwnd.is_null() {
-                let p = GetProcAddress(u32_mod, b"GetDpiForWindow\0".as_ptr());
+                let p = GetProcAddress(u32_mod, c"GetDpiForWindow".as_ptr().cast());
                 if !p.is_null() {
                     let f: extern "system" fn(HWND) -> u32 = std::mem::transmute(p);
                     let d = f(hwnd) as i32;
@@ -343,7 +354,7 @@ mod win_gui {
         unsafe {
             let k32 = GetModuleHandleW(to_wide("user32.dll").as_ptr()) as isize;
             if k32 != 0 {
-                let p = GetProcAddress(k32, b"SetProcessDpiAwarenessContext\0".as_ptr());
+                let p = GetProcAddress(k32, c"SetProcessDpiAwarenessContext".as_ptr().cast());
                 if !p.is_null() {
                     let f: extern "system" fn(isize) -> i32 = std::mem::transmute(p);
                     let _ = f(-4isize); // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
@@ -462,7 +473,9 @@ mod win_gui {
             ID_APPLY => {
                 match apply_ark_boost_to_dir(&a.config_dir, &plan, false) {
                     Ok(rep) => {
-                        let pw = prewarm_ark_caches(&a, None);
+                        let a2 = current_audit(true, false);
+                        refresh_status(hwnd, &a2);
+                        let pw = prewarm_ark_caches(&a2, None);
                         set_log(
                             hwnd,
                             &format!(
@@ -488,16 +501,26 @@ mod win_gui {
             }
             ID_RESTORE => {
                 match restore_ark_configs(&a.config_dir, false) {
-                    Ok(msg) => set_log(hwnd, &msg),
+                    Ok(msg) => {
+                        let a2 = current_audit(true, false);
+                        refresh_status(hwnd, &a2);
+                        set_log(hwnd, &msg);
+                    }
                     Err(e) => set_log(hwnd, &format!("RESTORE_ERROR: {e}")),
                 }
             }
             ID_GUARD => {
                 match guard_ark_boost_config(&a.config_dir, &plan, false) {
-                    Ok((dr, repaired)) => set_log(
-                        hwnd,
-                        &format!("DRIFT_GUARD | files={} | drifted={} | repaired={repaired}\nReasons: {:?}", dr.files_present, dr.drifted, dr.reasons),
-                    ),
+                    Ok((dr, repaired)) => {
+                        if repaired {
+                            let a2 = current_audit(true, false);
+                            refresh_status(hwnd, &a2);
+                        }
+                        set_log(
+                            hwnd,
+                            &format!("DRIFT_GUARD | files={} | drifted={} | repaired={repaired}\nReasons: {:?}", dr.files_present, dr.drifted, dr.reasons),
+                        );
+                    }
                     Err(e) => set_log(hwnd, &format!("DRIFT_GUARD_ERROR: {e}")),
                 }
             }
@@ -532,7 +555,7 @@ mod win_gui {
             ID_DATA_BENCH => {
                 let pf = run_ark_data_preflight(&a);
                 let mut msg = pf.summary;
-                if let Some(root) = a.game_root.as_deref().or_else(|| if a.config_dir_exists { Some(a.config_dir.as_path()) } else { None }) {
+                if let Some(root) = a.game_root.as_deref().or(a.config_dir_exists.then_some(a.config_dir.as_path())) {
                     let scan = scan_ark_storage_entropy(root, 512);
                     msg.push('\n');
                     msg.push_str(&scan.summary);
@@ -622,6 +645,7 @@ mod win_gui {
                     if !f2.is_null() { let _ = DeleteObject(f2); }
                     let ic = H_ICON.swap(0, Ordering::Relaxed) as *mut c_void;
                     if !ic.is_null() { let _ = DestroyIcon(ic); }
+                    H_MAIN.store(0, Ordering::Relaxed);
                     PostQuitMessage(0);
                 }
                 return 0;
@@ -725,10 +749,15 @@ mod win_gui {
 
             let mut wa = ArkRect::default();
             let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut wa as *mut ArkRect).cast(), 0);
-            let sw = (wa.right - wa.left).max(GetSystemMetrics(0));
-            let sh = (wa.bottom - wa.top).max(GetSystemMetrics(1));
-            let ww = BASE_W.min(sw - 20);
-            let wh = BASE_H.min(sh - 20);
+            let wa_w = wa.right - wa.left;
+            let wa_h = wa.bottom - wa.top;
+            let (sw, sh) = if wa_w > 0 && wa_h > 0 {
+                (wa_w, wa_h)
+            } else {
+                (GetSystemMetrics(0).max(800), GetSystemMetrics(1).max(600))
+            };
+            let ww = BASE_W.min((sw - 20).max(400));
+            let wh = BASE_H.min((sh - 20).max(320));
             let wx = wa.left + ((sw - ww) / 2).max(0);
             let wy = wa.top + ((sh - wh) / 2).max(0);
 
@@ -741,6 +770,8 @@ mod win_gui {
                 ww, wh, null_mut(), null_mut(), inst, null_mut(),
             );
             if hwnd.is_null() {
+                let ic = H_ICON.swap(0, Ordering::Relaxed) as *mut c_void;
+                if !ic.is_null() { let _ = DestroyIcon(ic); }
                 CoUninitialize();
                 return Err("Failed to create ArkBoost Win32 window".into());
             }
@@ -749,8 +780,8 @@ mod win_gui {
             let dpi = get_window_dpi(hwnd);
             CUR_DPI.store(dpi as usize, Ordering::Relaxed);
             if dpi != 96 {
-                let s_ww = scaled(BASE_W, dpi).min(sw - 20);
-                let s_wh = scaled(BASE_H, dpi).min(sh - 20);
+                let s_ww = scaled(BASE_W, dpi).min((sw - 20).max(400));
+                let s_wh = scaled(BASE_H, dpi).min((sh - 20).max(320));
                 let s_wx = wa.left + ((sw - s_ww) / 2).max(0);
                 let s_wy = wa.top + ((sh - s_wh) / 2).max(0);
                 let _ = MoveWindow(hwnd, s_wx, s_wy, s_ww, s_wh, 1);
@@ -853,4 +884,21 @@ pub fn run_ark_boost_gui(
 #[cfg(not(windows))]
 pub fn stop_other_ark_boost_instances() -> usize {
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clip_log_utf8_crlf;
+
+    #[test]
+    fn clip_log_utf8_crlf_never_panics_on_multibyte_boundary() {
+        let s = "ab—cd×ef\ngh";
+        for lim in 0..=s.len() + 4 {
+            let out = clip_log_utf8_crlf(s, lim);
+            assert!(out.len() <= lim);
+            assert!(std::str::from_utf8(out.as_bytes()).is_ok());
+        }
+        let exact = clip_log_utf8_crlf("ab—cd", 4);
+        assert_eq!(exact, "ab");
+    }
 }
