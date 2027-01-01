@@ -1,10 +1,32 @@
-ArkBoost v2.4.6 — Universal ARK: Survival Ascended (UE 5.5) Optimizer
+ArkBoost v2.5.0 — Universal ARK: Survival Ascended (UE 5.5) Optimizer
 ====================================================================
 
 Designed to deliver "Perceived-Epic" visuals and crash-free stability on
 1-2 TFLOP no-dGPU / iGPU systems (Intel UHD / Iris Xe, AMD Vega / 660M / 680M)
 while scaling seamlessly to strong APUs, handhelds, and 35+ TFLOP flagship
 RTX 4070S+/4080/4090/5080/5090 & RX 7800 XT/7900 XTX/9070 XT systems.
+
+New in v2.5.0 (Fast-Loading Suite: IoDispatcher, Async PSO Precaching & Active-Map Pre-Warmer)
+- Tuned UE 5.5 IoDispatcher (`s.IoDispatcherBufferMemoryMB`, `s.IoDispatcherBufferSizeKB`,
+  `s.IoDispatcherCacheSizeMB`, `s.IoDispatcherDecompressionWorkerCount`, `s.IoDispatcherSortRequestsByOffset`)
+  and level-streaming granularity (`s.AsyncLoadingUseFullTimeLimit=1`,
+  `s.UnregisterComponentsTimeLimit=5.0`, registration/unregistration batching).
+- Enabled full UE 5.5 automated async PSO precaching (`r.PSOPrecaching=1`,
+  `r.PSOPrecache.Components=1`, `r.PSOPrecache.GlobalShaders=1`,
+  `r.PSOPrecache.ProxyCreationWhenPSOReady=1`, `r.PSOPrecache.ProxyCreationDelayStrategy`,
+  `r.pso.EnableAsyncCacheConsolidation=1`) and replaced raw `D3D12.PSO.DriverOptimizedDiskCache`
+  with the INI-mapped `r.D3D12.PSO.DriverOptimizedDiskCache=1`.
+- Upgraded `PrefetchVirtualMemory` chunk size from 4 MiB to 16 MiB and tuned storage queue
+  depth (`NVMe=12`, `SATA=4`, `HDD=1`) with live available-RAM budget capping.
+- Upgraded `prewarm` to discover the active `.ark` save map, warm matching `.ucas` lead blocks
+  (up to 8x 128 MiB) plus `Paks/Mods` & `ShooterGame/Mods` `.utoc`/`.pak` headers, and added
+  `--map=NAME` and `--no-splash` flags.
+- Replaced the hardcoded 35s startup burst timer in the runtime governor with live
+  `GetProcessIoCounters` read-bytes/s detection (`uptime < 45s || io_mb_s >= 20.0`), unpinning
+  all cores at `HIGH_PRIORITY_CLASS` during map loads and server transitions.
+- Added auxiliary NVIDIA DRS `PS_SHADERDISKCACHE` (`0x00198FFF`) check, extended
+  `defender-script` with `SavedArksLocal`/`Mods`, added NVIDIA shader cache (>=10 GB) & NTFS
+  `DisableLastAccess` guidance in `sys-hygiene-script`, and added `load-bench` CLI + GUI button.
 
 New in v2.4.6 (Sixth-Pass Forensic Audit, UE 5.5 CVar Verification & Parallel Restore)
 - Replaced invalid UE 5.5 CVar `r.Lumen.Reflections.ScreenTraces.MaxSteps` with the

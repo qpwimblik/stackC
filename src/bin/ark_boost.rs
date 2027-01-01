@@ -1,4 +1,4 @@
-//! `ark_boost.exe` v2.4.6 — BattlEye-Safe Universal ARK: Survival Ascended (UE 5.5) Optimizer.
+//! `ark_boost.exe` v2.5.0 — BattlEye-Safe Universal ARK: Survival Ascended (UE 5.5) Optimizer.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -13,8 +13,8 @@ use stackc::ark_boost_core::{
 use stackc::ark_boost_gui::{run_ark_boost_gui, stop_other_ark_boost_instances};
 use stackc::ark_boost_ini::{
     apply_ark_boost_to_dir, apply_ark_nvapi_drs_isolated, export_ark_defender_script,
-    guard_ark_boost_config, is_ark_running, launch_ark_boosted, prewarm_ark_caches,
-    restore_ark_configs, run_ark_self_test, watch_ark_session,
+    guard_ark_boost_config, is_ark_running, launch_ark_boosted_opts, prewarm_ark_caches_for_map,
+    restore_ark_configs, run_ark_load_bench, run_ark_self_test, watch_ark_session,
 };
 use stackc::ark_boost_opt::{
     backup_ark_saves_pzr1, export_ark_devkit_hyperpath_plugin, export_ark_sys_hygiene_script,
@@ -94,12 +94,12 @@ fn validate_enum_flag(flag: &str, raw: &str) -> Result<(), String> {
 
 fn validate_cli_args(args: &[String]) -> Result<(), String> {
     const BOOL_FLAGS: &[&str] = &[
-        "--force", "--apply", "--export-wof", "--bench", "--set", "--clear",
+        "--force", "--apply", "--export-wof", "--bench", "--no-splash", "--set", "--clear",
         "--gui", "--stop-gui", "--version", "-V", "--help", "-h",
     ];
     const VALUE_FLAGS: &[&str] = &[
         "--gpu", "--display", "--config-dir", "--game-dir", "--mode",
-        "--policy", "--upscaler", "--fg", "--budget-mb", "--ticks", "--interval-ms",
+        "--policy", "--upscaler", "--fg", "--budget-mb", "--ticks", "--interval-ms", "--map",
     ];
     const PATH_FLAGS: &[&str] = &["--config-dir", "--game-dir"];
 
@@ -150,7 +150,7 @@ fn validate_cli_args(args: &[String]) -> Result<(), String> {
 fn collect_positional(args: &[String]) -> Vec<&str> {
     const VALUE_FLAGS: &[&str] = &[
         "--gpu", "--display", "--config-dir", "--game-dir", "--mode",
-        "--policy", "--upscaler", "--fg", "--budget-mb", "--ticks", "--interval-ms",
+        "--policy", "--upscaler", "--fg", "--budget-mb", "--ticks", "--interval-ms", "--map",
     ];
     let mut out = Vec::new();
     let mut i = 0usize;
@@ -193,9 +193,10 @@ fn print_help() {
            ark_boost apply [--mode=...] [--policy=mp|sp] [--force]\n\
            ark_boost guard [--mode=...] [--force]               Check & repair config drift\n\
            ark_boost restore [--force]                          Restore .pre_ark_boost.bak originals\n\
-           ark_boost prewarm [--budget-mb=N]                    Storage-QD adaptive PrefetchVirtualMemory pre-warm\n\
-           ark_boost watch [--ticks=N] [--interval-ms=M]        2-phase governor + VRAM watchdog\n\
-           ark_boost launch [--mode=...]                        Pre-warm caches & launch ASA\n\
+           ark_boost prewarm [--budget-mb=N] [--map=NAME]       QD + active-map PrefetchVirtualMemory pre-warm\n\
+           ark_boost load-bench                                 16 MiB prefetch + seq/rand read bench\n\
+           ark_boost watch [--ticks=N] [--interval-ms=M]        I/O-aware loading-burst + VRAM governor\n\
+           ark_boost launch [--mode=...] [--map=NAME] [--no-splash]\n\
            ark_boost export-report [out.txt]                    Save scrubbed diagnostic report\n\
            ark_boost gpu-pref [--set|--clear]                   Pin/clear Windows High-Perf dGPU\n\
            ark_boost nv-drs [--mode=...]                        Isolated app-only NVIDIA DRS profile\n\
@@ -225,6 +226,8 @@ fn main() -> ExitCode {
     let do_apply = args.iter().any(|a| a == "--apply");
     let export_wof = args.iter().any(|a| a == "--export-wof");
     let run_bench = args.iter().any(|a| a == "--bench");
+    let no_splash = args.iter().any(|a| a == "--no-splash");
+    let map_hint = parse_opt(&args, "--map");
     let gpu_idx = match parse_u32_opt(&args, "--gpu") {
         Ok(v) => v,
         Err(e) => { eprintln!("ARK_BOOST_ARG_ERR|{e}"); return ExitCode::FAILURE; }
@@ -451,11 +454,21 @@ fn main() -> ExitCode {
                     Err(e) => { eprintln!("RESTORE_ERR|{e}"); ExitCode::FAILURE }
                 },
                 "prewarm" => {
-                    let pw = prewarm_ark_caches(&a, budget_mb);
+                    let pw = prewarm_ark_caches_for_map(&a, budget_mb, map_hint);
                     println!(
-                        "PREWARM_OK|found={}|warmed={}|mb={:.1}|budget_mb={}|qd={}|api_hits={}|ms={:.1}|mb_s={:.1}",
+                        "PREWARM_OK|found={}|warmed={}|mb={:.1}|budget_mb={}|qd={}|map={}|api_hits={}|ms={:.1}|mb_s={:.1}",
                         pw.files_found, pw.files_warmed, pw.warmed_mb, pw.budget_mb,
-                        pw.storage_qd, pw.prefetch_api_hits, pw.elapsed_ms, pw.throughput_mb_s
+                        pw.storage_qd, pw.active_map, pw.prefetch_api_hits, pw.elapsed_ms, pw.throughput_mb_s
+                    );
+                    ExitCode::SUCCESS
+                }
+                "load-bench" => {
+                    let lb = run_ark_load_bench(&a);
+                    println!(
+                        "LOAD_BENCH_OK|storage={}|qd={}|fixture_mb={}|prefetch_mb_s={:.1}|api_hit={}|seq_mb_s={:.1}|seq_us={:.1}|rand_mb_s={:.1}|rand_us={:.1}|ms={:.1}",
+                        lb.storage_kind, lb.storage_qd, lb.fixture_mb, lb.prefetch_mb_s,
+                        lb.prefetch_api_hit, lb.seq_read_mb_s, lb.seq_us_per_chunk,
+                        lb.rand_read_mb_s, lb.rand_us_per_chunk, lb.elapsed_ms
                     );
                     ExitCode::SUCCESS
                 }
@@ -463,7 +476,7 @@ fn main() -> ExitCode {
                     print!("{}", watch_ark_session(&a, ticks, interval_ms));
                     ExitCode::SUCCESS
                 }
-                "launch" => match launch_ark_boosted(&a, &plan) {
+                "launch" => match launch_ark_boosted_opts(&a, &plan, no_splash, map_hint) {
                     Ok(msg) => { println!("{msg}"); ExitCode::SUCCESS }
                     Err(e) => { eprintln!("LAUNCH_ERR|{e}"); ExitCode::FAILURE }
                 },

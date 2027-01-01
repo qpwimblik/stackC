@@ -1,4 +1,4 @@
-//! ArkBoost v2.4.6 — FastCDC Parallel `PTZ-LZ2` Dedup Save Archiver, Hardware SHA-NI SHA-256,
+//! ArkBoost v2.5.0 — FastCDC Parallel `PTZ-LZ2` Dedup Save Archiver, Hardware SHA-NI SHA-256,
 //! Entropy-Guided Storage Scanner (Parallel WOF), Parallel 64-Slot LRU Restore & BC7/BC6H Suite.
 //!
 //! Zero external crates, zero `.unwrap()`/`.expect()` outside `#[cfg(test)]`, zero DLL injection.
@@ -1441,6 +1441,8 @@ pub fn export_ark_sys_hygiene_script(
            powercfg /setactive SCHEME_CURRENT | Out-Null\r\n\
            Write-Output 'Recommended fixed pagefile size: {rec_pf_gb} GB (host RAM={} MB, current pagefile={} MB)'\r\n\
            Write-Output 'Recommended IpNetDriver MaxClientRate: {} B/s'\r\n\
+           Write-Output 'Recommended NVIDIA Shader Cache Size: >=10 GB when >=30 GB free (NVIDIA App/Control Panel -> Manage 3D Settings)'\r\n\
+           Write-Output 'Optional NTFS fast-metadata tip (elevated): fsutil behavior set disablelastaccess 1'\r\n\
            Write-Output 'SYS_HYGIENE_APPLY_DONE'\r\n\
          }}\r\n",
         audit.ram_mb, audit.sys_env.pagefile_mb, plan.net_max_client_rate
@@ -1453,7 +1455,7 @@ pub fn export_ark_sys_hygiene_script(
 // 5. DevKit / UE 5.5 Data Efficiency Header (`HyperDataPzr1.h`)
 // ============================================================================
 
-pub const HYPER_ARK_DATA_PZR1_H: &str = r#"// ArkHyperPathMod v2.4.6 — BC7/BC6H Plane De-Interleaver, 3-Probe Entropy Gate & Zen DDC Guide
+pub const HYPER_ARK_DATA_PZR1_H: &str = r#"// ArkHyperPathMod v2.5.0 — BC7/BC6H Plane De-Interleaver, 3-Probe Entropy Gate & Zen DDC Guide
 // Single-Player / Unofficial ARK DevKit (UE 5.5) only — zero external dependencies.
 #pragma once
 #include <cmath>

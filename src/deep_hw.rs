@@ -1102,7 +1102,7 @@ pub fn prefetch_file_standby_win32(path: &Path, max_bytes: u64) -> Option<(u64, 
     const PAGE_READONLY: u32 = 0x02;
     const FILE_MAP_READ: u32 = 0x0004;
     const VIEW_BYTES: u64 = 64 * 1024 * 1024;
-    const CHUNK_BYTES: usize = 4 * 1024 * 1024;
+    const CHUNK_BYTES: usize = 16 * 1024 * 1024;
 
     let wp = win32_hw::to_wide(&path.to_string_lossy());
     // SAFETY: Valid UTF-16 path, shared read access, handles closed on every return path.

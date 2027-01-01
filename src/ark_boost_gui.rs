@@ -1,4 +1,4 @@
-//! ArkBoost v2.4.6 — Console-Free Per-Monitor DPI v2 Win32 Dashboard.
+//! ArkBoost v2.5.0 — Console-Free Per-Monitor DPI v2 Win32 Dashboard.
 //!
 //! Zero external crates, `WM_COMMAND` `BN_CLICKED` filtered, full `WM_DPICHANGED` child re-layout,
 //! CRLF-normalized 512 KiB Consolas log, clean `CoUninitialize`, `--stop-gui` support.
@@ -34,7 +34,7 @@ mod win_gui {
     use crate::ark_boost_ini::{
         apply_ark_boost_to_dir, apply_ark_nvapi_drs_isolated, export_ark_defender_script,
         guard_ark_boost_config, is_ark_running, launch_ark_boosted, prewarm_ark_caches,
-        restore_ark_configs, run_ark_self_test,
+        restore_ark_configs, run_ark_load_bench, run_ark_self_test,
     };
     use crate::ark_boost_opt::{
         export_ark_devkit_hyperpath_plugin, repair_ark_shader_cache, run_ark_data_preflight,
@@ -97,6 +97,7 @@ mod win_gui {
     const ID_PREFLIGHT: usize = 411;
     const ID_CACHE_REP: usize = 412;
     const ID_DEVKIT: usize = 413;
+    const ID_LOAD_BENCH: usize = 414;
     const ID_DATA_BENCH: usize = 415;
     const ID_PREFLIGHT_ALL: usize = 416;
 
@@ -136,12 +137,13 @@ mod win_gui {
         (ID_NV_DRS, 450, 146, 140, 28),
         (ID_DEFENDER, 598, 146, 160, 28),
         (ID_SELFTEST, 766, 146, 168, 28),
-        // Row 5: Shared 1-Device Pre-Flight All, Multi-GPU, Data/WOF, PSO Repair & DevKit (x=14..934)
-        (ID_PREFLIGHT_ALL, 14, 182, 178, 28),
-        (ID_PREFLIGHT, 200, 182, 178, 28),
-        (ID_DATA_BENCH, 386, 182, 178, 28),
-        (ID_CACHE_REP, 572, 182, 178, 28),
-        (ID_DEVKIT, 758, 182, 176, 28),
+        // Row 5: Shared 1-Device Pre-Flight All, Multi-GPU, Data/WOF, Load Bench, PSO Repair & DevKit (x=14..934)
+        (ID_PREFLIGHT_ALL, 14, 182, 140, 28),
+        (ID_PREFLIGHT, 162, 182, 132, 28),
+        (ID_DATA_BENCH, 302, 182, 140, 28),
+        (ID_LOAD_BENCH, 450, 182, 140, 28),
+        (ID_CACHE_REP, 598, 182, 160, 28),
+        (ID_DEVKIT, 766, 182, 168, 28),
     ];
 
     #[repr(C)]
@@ -643,6 +645,31 @@ mod win_gui {
                     },
                 );
             }
+            ID_LOAD_BENCH => {
+                let a_bg = a.clone();
+                spawn_bg_task(
+                    hwnd,
+                    "Running 16 MiB storage & standby prefetch benchmark (background)...",
+                    move || {
+                        let lb = run_ark_load_bench(&a_bg);
+                        let text = format!(
+                            "=== ArkBoost Load & Prefetch Benchmark ===\n\
+                             Storage   : {} | QD={} | Fixture={} MiB\n\
+                             Prefetch  : {:.1} MB/s (Win32 API hit={})\n\
+                             Seq 256K  : {:.1} MB/s ({:.1} us/chunk)\n\
+                             Rand 256K : {:.1} MB/s ({:.1} us/chunk)\n\
+                             Elapsed   : {:.1} ms\n\
+                             Note      : {}",
+                            lb.storage_kind, lb.storage_qd, lb.fixture_mb,
+                            lb.prefetch_mb_s, lb.prefetch_api_hit,
+                            lb.seq_read_mb_s, lb.seq_us_per_chunk,
+                            lb.rand_read_mb_s, lb.rand_us_per_chunk,
+                            lb.elapsed_ms, lb.note
+                        );
+                        (None, text)
+                    },
+                );
+            }
             ID_CACHE_REP => {
                 match repair_ark_shader_cache(&a, false, is_ark_running()) {
                     Ok(msg) => set_log(hwnd, &format!("{msg}\n\nTo archive & reset safely, run:\n  ark_boost repair-cache --apply")),
@@ -918,6 +945,7 @@ mod win_gui {
                 (ID_PREFLIGHT_ALL, "Pre-Flight All"),
                 (ID_PREFLIGHT, "Multi-GPU Bench"),
                 (ID_DATA_BENCH, "Data / WOF Scan"),
+                (ID_LOAD_BENCH, "Load Bench"),
                 (ID_CACHE_REP, "Repair PSO Cache"),
                 (ID_DEVKIT, "Export DevKit Mod"),
             ];

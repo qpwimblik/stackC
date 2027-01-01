@@ -1,4 +1,4 @@
-//! ArkBoost v2.4.6 — BattlEye-Safe Universal ARK: Survival Ascended (UE 5.5) Optimizer Core.
+//! ArkBoost v2.5.0 — BattlEye-Safe Universal ARK: Survival Ascended (UE 5.5) Optimizer Core.
 //!
 //! Designed for 1–2 TFLOP no-dGPU / iGPU systems ("Perceived-Epic" visuals & stable frame pacing)
 //! while scaling across all modern 64-bit Intel, AMD, NVIDIA, handheld, and ARM64 Windows PCs
@@ -25,7 +25,7 @@ pub use crate::wukong_boost_hw::{
     WbStorefrontInstall, WbSystemEnvInfo,
 };
 
-pub const ARK_BOOST_VERSION: &str = "2.4.6";
+pub const ARK_BOOST_VERSION: &str = "2.5.0";
 pub const ASA_STEAM_APP_ID: &str = "2399830";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -300,9 +300,9 @@ impl ArkStorageKind {
 
     pub fn recommended_qd(self) -> usize {
         match self {
-            ArkStorageKind::NvmeSsd => 8,
+            ArkStorageKind::NvmeSsd => 12,
             ArkStorageKind::SataSsd => 4,
-            ArkStorageKind::Hdd => 2,
+            ArkStorageKind::Hdd => 1,
             ArkStorageKind::Unknown => 4,
         }
     }
@@ -750,6 +750,15 @@ pub struct ArkBoostPlan {
     pub rt_pool_min_mb: u32,
     pub audio_max_channels: u32,
     pub net_max_client_rate: u32,
+    // UE 5.5 Fast-Loading IoDispatcher, Level Streaming & PSO Precaching
+    pub io_disp_buffer_mb: u32,
+    pub io_disp_cache_mb: u32,
+    pub io_disp_buffer_kb: u32,
+    pub io_disp_decomp_workers: u32,
+    pub io_disp_sort_by_offset: bool,
+    pub level_stream_reg_granularity: u32,
+    pub level_stream_unreg_granularity: u32,
+    pub pso_precache_proxy_delay: u32,
     // Solver metrics
     pub maxsat_ok: bool,
     pub hv_boost: f64,
@@ -2334,7 +2343,7 @@ pub fn solve_ark_boost_plan_full(
     }
 
     let storage_kind = audit.storage_kind;
-    let storage_qd = audit.storage_qd.max(2);
+    let storage_qd = audit.storage_qd.clamp(1, 12);
     let stream_amortize_copy = true;
     let mesh_draw_dynamic_instancing = true;
     let is_slow_disk = audit.storage_kind == ArkStorageKind::Hdd;
@@ -2392,6 +2401,42 @@ pub fn solve_ark_boost_plan_full(
         150_000u32
     } else {
         120_000u32
+    };
+
+    // UE 5.5 Fast-Loading IoDispatcher, Level Streaming & Async PSO Precaching
+    let io_disp_buffer_mb = if audit.ram_mb >= 48_000 {
+        128u32
+    } else if audit.ram_mb >= 28_000 {
+        64u32
+    } else {
+        32u32
+    };
+    let io_disp_cache_mb = if audit.ram_mb >= 48_000 {
+        512u32
+    } else if audit.ram_mb >= 28_000 {
+        256u32
+    } else if audit.ram_mb >= 14_000 {
+        128u32
+    } else {
+        64u32
+    };
+    let io_disp_buffer_kb = match storage_kind {
+        ArkStorageKind::NvmeSsd => 512u32,
+        ArkStorageKind::SataSsd | ArkStorageKind::Unknown => 256u32,
+        ArkStorageKind::Hdd => 128u32,
+    };
+    let io_disp_decomp_workers = logical_cores.saturating_sub(2).clamp(4, 12);
+    let io_disp_sort_by_offset = storage_kind == ArkStorageKind::Hdd;
+    let (level_stream_reg_granularity, level_stream_unreg_granularity) =
+        if audit.ram_mb >= 28_000 && !is_slow_disk {
+            (25u32, 15u32)
+        } else {
+            (15u32, 10u32)
+        };
+    let pso_precache_proxy_delay = if tier <= ArkGpuTier::Tier1Budget2Tflop || is_constrained_uma {
+        1u32
+    } else {
+        0u32
     };
 
     ArkBoostPlan {
@@ -2520,6 +2565,14 @@ pub fn solve_ark_boost_plan_full(
         rt_pool_min_mb,
         audio_max_channels,
         net_max_client_rate,
+        io_disp_buffer_mb,
+        io_disp_cache_mb,
+        io_disp_buffer_kb,
+        io_disp_decomp_workers,
+        io_disp_sort_by_offset,
+        level_stream_reg_granularity,
+        level_stream_unreg_granularity,
+        pso_precache_proxy_delay,
         maxsat_ok: sat.sat,
         hv_boost,
         hv_stock,
@@ -2669,11 +2722,22 @@ pub fn run_ark_doctor(audit: &ArkHostAudit, plan: &ArkBoostPlan) -> Vec<ArkDocto
         .unwrap_or(false);
     checks.push(ArkDoctorCheck {
         id: "10_CACHE_DEFENDER",
-        status: if !audit.shader_cache_dirs.is_empty() { "PASS" } else { "INFO" },
+        status: if audit.game_root.is_some() && !game_excluded {
+            "WARN"
+        } else if !audit.shader_cache_dirs.is_empty() {
+            "PASS"
+        } else {
+            "INFO"
+        },
         detail: format!(
-            "shader_cache_dirs={} | defender_excluded={}",
+            "shader_cache_dirs={} | defender_excluded={}{}",
             audit.shader_cache_dirs.len(),
-            game_excluded
+            game_excluded,
+            if audit.game_root.is_some() && !game_excluded {
+                " (exclude ASA/.ucas/Mods/SavedArksLocal)"
+            } else {
+                ""
+            }
         ),
     });
     // 11. Optical Flow / Dual-GPU Offload Path
@@ -2754,13 +2818,16 @@ pub fn run_ark_doctor(audit: &ArkHostAudit, plan: &ArkBoostPlan) -> Vec<ArkDocto
         id: "15_DATA_STREAMING",
         status: if audit.storage_free_gb > 0.0 && audit.storage_free_gb < 15.0 { "WARN" } else { "PASS" },
         detail: format!(
-            "{} | QD={} | free={:.1} GB | nanite_bw={:.1} | vt_fb={} | cards_min={}",
+            "{} | QD={} | free={:.1} GB | nanite_bw={:.1} | vt_fb={} | cards_min={} | io_buf={}MB | io_cache={}MB | decomp={}",
             audit.storage_kind.label(),
             plan.storage_qd,
             audit.storage_free_gb,
             plan.nanite_bw_limit_mb_s,
             plan.vt_feedback_factor,
-            plan.lumen_mesh_cards_min_size
+            plan.lumen_mesh_cards_min_size,
+            plan.io_disp_buffer_mb,
+            plan.io_disp_cache_mb,
+            plan.io_disp_decomp_workers
         ),
     });
     // 16. GC Clustering, Occluded-Mip VRAM, Audio, Network & Pagefile Hygiene
@@ -2916,6 +2983,13 @@ pub fn format_ark_plan(p: &ArkBoostPlan) -> String {
     );
     let _ = writeln!(
         s,
+        "FastLoad   : IoBuf={}MB IoCache={}MB {}KB Decomp={} Sort={} | Reg={} Unreg={} | PsoDelay={}",
+        p.io_disp_buffer_mb, p.io_disp_cache_mb, p.io_disp_buffer_kb, p.io_disp_decomp_workers,
+        u8::from(p.io_disp_sort_by_offset), p.level_stream_reg_granularity,
+        p.level_stream_unreg_granularity, p.pso_precache_proxy_delay
+    );
+    let _ = writeln!(
+        s,
         "Solver/Est : MaxSAT={} | EstFPS={:.1} (stock {:.1}) | VRAM={} MB / {} MB (stock {} MB) | HV={:+.1}%",
         p.maxsat_ok, p.est_base_fps, p.est_stock_fps, p.est_vram_mb,
         p.usable_vram_mb, p.est_stock_vram_mb, p.hv_gain_pct
@@ -2943,6 +3017,7 @@ pub fn format_ark_profile_diff(p: &ArkBoostPlan) -> String {
     let _ = writeln!(s, "{:<26} | {:<20} | {} {}Hz ({}x{}) iter={}/{} debris={}", "Chaos Physics", "Untuned (no sleep)", p.physics_tier.label(), p.phys_harmonic_hz, p.fps_cap, p.phys_substeps, p.chaos_solver_iterations, p.chaos_pushout_iterations, p.chaos_debris_budget);
     let _ = writeln!(s, "{:<26} | {:<20} | {} QD={} NaniteBW={:.1} CardsMin={}", "Data / Streaming", "Unpaced spikes", p.storage_kind.label(), p.storage_qd, p.nanite_bw_limit_mb_s, p.lumen_mesh_cards_min_size);
     let _ = writeln!(s, "{:<26} | {:<20} | GC={} HidMip={:.2} Audio={} Net={}B/s", "Net / Audio / GC", "Defaults (high churn)", p.gc_clustering, p.stream_hidden_prim_scale, p.audio_max_channels, p.net_max_client_rate);
+    let _ = writeln!(s, "{:<26} | {:<20} | IoBuf={}MB Cache={}MB {}KB Decomp={} Sort={}", "FastLoad / IoDispatcher", "8MB buf / 0MB cache", p.io_disp_buffer_mb, p.io_disp_cache_mb, p.io_disp_buffer_kb, p.io_disp_decomp_workers, u8::from(p.io_disp_sort_by_offset));
     let _ = writeln!(s, "{:<26} | {:<20} | {:.4} ({:+.1}%)", "3D Pareto Hypervolume", format!("{:.4}", p.hv_stock), p.hv_boost, p.hv_gain_pct);
     s
 }
@@ -3290,10 +3365,10 @@ mod tests {
     fn data_streaming_adapts_to_uma_hdd_and_flagship_nvme() {
         let mut hdd = synthetic_audit("NVIDIA GeForce RTX 4060", GpuVendor::Nvidia, 8192, 8192, 16384, false, 1920, 1080, 144.0);
         hdd.storage_kind = ArkStorageKind::Hdd;
-        hdd.storage_qd = 2;
+        hdd.storage_qd = ArkStorageKind::Hdd.recommended_qd();
         hdd.storage_free_gb = 10.0;
         let ph = solve_ark_boost_plan_full(&hdd, ArkBoostMode::Auto, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Tsr, ArkFrameGenMode::Auto);
-        assert_eq!(ph.storage_qd, 2);
+        assert_eq!(ph.storage_qd, 1);
         assert_eq!(ph.stream_max_tex_per_frame, 2);
         assert!((ph.nanite_bw_limit_mb_s - 1.5).abs() < 1e-4);
         assert!(ph.stream_amortize_copy);
@@ -3307,6 +3382,46 @@ mod tests {
         assert_eq!(pf.vt_feedback_factor, 4);
         assert_eq!(pf.lumen_mesh_cards_min_size, 10);
         assert!(!pf.sky_aerial_fast_opaque);
+    }
+
+    #[test]
+    fn fast_loading_iodispatcher_scales_across_ram_cores_and_storage() {
+        let expected_decomp = std::thread::available_parallelism()
+            .map(|n| n.get() as u32)
+            .unwrap_or(4)
+            .saturating_sub(2)
+            .clamp(4, 12);
+        let mut hdd_low = synthetic_audit("Intel UHD Graphics 630", GpuVendor::Intel, 128, 4096, 8192, true, 1920, 1080, 60.0);
+        hdd_low.storage_kind = ArkStorageKind::Hdd;
+        hdd_low.storage_qd = ArkStorageKind::Hdd.recommended_qd();
+        let pl = solve_ark_boost_plan_full(&hdd_low, ArkBoostMode::Auto, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Tsr, ArkFrameGenMode::Auto);
+        assert_eq!(pl.storage_qd, 1);
+        assert_eq!(pl.io_disp_buffer_mb, 32);
+        assert_eq!(pl.io_disp_cache_mb, 64);
+        assert_eq!(pl.io_disp_buffer_kb, 128);
+        assert_eq!(pl.io_disp_decomp_workers, expected_decomp);
+        assert!(pl.io_disp_sort_by_offset);
+        assert_eq!(pl.level_stream_reg_granularity, 15);
+        assert_eq!(pl.level_stream_unreg_granularity, 10);
+        assert_eq!(pl.pso_precache_proxy_delay, 1);
+
+        let mut nvme_hi = synthetic_audit("NVIDIA GeForce RTX 5090", GpuVendor::Nvidia, 32768, 32768, 65536, false, 3840, 2160, 144.0);
+        nvme_hi.storage_kind = ArkStorageKind::NvmeSsd;
+        nvme_hi.storage_qd = ArkStorageKind::NvmeSsd.recommended_qd();
+        let ph = solve_ark_boost_plan_full(&nvme_hi, ArkBoostMode::BeyondEpic35Tf, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Dlss, ArkFrameGenMode::Auto);
+        assert_eq!(ph.storage_qd, 12);
+        assert_eq!(ph.io_disp_buffer_mb, 128);
+        assert_eq!(ph.io_disp_cache_mb, 512);
+        assert_eq!(ph.io_disp_buffer_kb, 512);
+        assert_eq!(ph.io_disp_decomp_workers, expected_decomp);
+        assert!(!ph.io_disp_sort_by_offset);
+        assert_eq!(ph.level_stream_reg_granularity, 25);
+        assert_eq!(ph.level_stream_unreg_granularity, 15);
+        assert_eq!(ph.pso_precache_proxy_delay, 0);
+
+        let txt = format_ark_plan(&ph);
+        let fl = txt.lines().find(|l| l.starts_with("FastLoad")).expect("FastLoad line");
+        assert!(fl.len() <= 104, "FastLoad line too wide ({}): {fl}", fl.len());
     }
 
     #[test]

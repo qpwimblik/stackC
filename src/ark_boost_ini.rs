@@ -1,6 +1,7 @@
-//! ArkBoost v2.4.6 — Crash-Safe UE 5.5 INI Patcher, BattlEye-Safe Policy Isolation,
+//! ArkBoost v2.5.0 — Crash-Safe UE 5.5 INI Patcher, BattlEye-Safe Policy Isolation,
 //! Chaos Physics & Harmonic Substeps, Data-Efficiency Streaming + Net/Audio/GC Hygiene,
-//! Drift Guard, Byte-Exact Restore, Storage-QD Priority Pre-Warmer & 2-Phase Runtime Governor.
+//! Fast-Loading IoDispatcher + Async PSO Precaching, Drift Guard, Byte-Exact Restore,
+//! Storage-QD Active-Map Pre-Warmer & Dynamic I/O-Aware Loading-Burst Governor.
 //!
 //! Zero external crates, zero `.unwrap()`/`.expect()` outside `#[cfg(test)]`, zero DLL injection.
 //! `fan_out = 4`: `crate::ark_boost_core`, `crate::deep_hw`, `crate::deep_io`, `crate::wukong_boost_hw`.
@@ -19,7 +20,7 @@ use crate::ark_boost_core::{
     supports_safe_async_compute, ArkBoostMode, ArkBoostPlan, ArkFrameGenMode, ArkHostAudit,
     ArkOptiFlowBackend, ArkPolicyMode, ArkUpscaler, GpuVendor, ARK_BOOST_VERSION,
 };
-use crate::deep_hw::prefetch_file_standby_win32;
+use crate::deep_hw::{prefetch_file_standby_win32, sample_memory_stats};
 use crate::deep_io::{write_atomic_bytes, write_atomic_str};
 use crate::wukong_boost_hw::query_live_vram_pressure;
 
@@ -50,6 +51,7 @@ pub const FORBIDDEN_ASA_UE55_KEYS: &[&str] = &[
     "r.ShaderPipelineCache.AutoSaveTime",
     "r.Nanite.AllowTessellation",
     "D3D12.PSO.DiskCache",
+    "D3D12.PSO.DriverOptimizedDiskCache",
 ];
 
 #[derive(Clone, Debug, Default)]
@@ -79,6 +81,22 @@ pub struct ArkPrewarmReport {
     pub prefetch_api_hits: usize,
     pub elapsed_ms: f64,
     pub throughput_mb_s: f64,
+    pub active_map: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ArkLoadBenchReport {
+    pub fixture_mb: u64,
+    pub storage_kind: String,
+    pub storage_qd: usize,
+    pub prefetch_mb_s: f64,
+    pub prefetch_api_hit: bool,
+    pub seq_read_mb_s: f64,
+    pub seq_us_per_chunk: f64,
+    pub rand_read_mb_s: f64,
+    pub rand_us_per_chunk: f64,
+    pub elapsed_ms: f64,
+    pub note: String,
 }
 
 /// Reads an INI file handling UTF-16 LE/BE BOM, BOM-less UTF-16 LE, UTF-8 BOM, and lossy UTF-8.
@@ -157,9 +175,15 @@ pub fn build_ark_engine_cvars(p: &ArkBoostPlan) -> Vec<(&'static str, String)> {
         ("r.D3D12.AllowAsyncCompute", async_val.to_string()),
         ("r.D3D12.UseAllowTearing", "1".to_string()),
         ("r.D3D12.EnablePSOCache", "1".to_string()),
-        ("D3D12.PSO.DriverOptimizedDiskCache", "1".to_string()),
+        ("r.D3D12.PSO.DriverOptimizedDiskCache", "1".to_string()),
         ("D3D12.ZeroBufferSizeInMB", "4".to_string()),
         ("r.PSO.Precompile", "1".to_string()),
+        ("r.PSOPrecaching", "1".to_string()),
+        ("r.PSOPrecache.Components", "1".to_string()),
+        ("r.PSOPrecache.GlobalShaders", "1".to_string()),
+        ("r.PSOPrecache.ProxyCreationWhenPSOReady", "1".to_string()),
+        ("r.PSOPrecache.ProxyCreationDelayStrategy", p.pso_precache_proxy_delay.to_string()),
+        ("r.pso.EnableAsyncCacheConsolidation", "1".to_string()),
         ("r.CreateShadersOnLoad", "1".to_string()),
         ("r.ShaderPipelineCache.Enabled", "1".to_string()),
         ("r.ShaderPipelineCache.BatchTime", "3.0".to_string()),
@@ -198,12 +222,21 @@ pub fn build_ark_engine_cvars(p: &ArkBoostPlan) -> Vec<(&'static str, String)> {
         ("r.ViewTextureMipBias.Offset", format!("{:.3}", p.view_mip_bias_offset)),
         ("r.ViewTextureMipBias.Quantization", "1024".to_string()),
         ("r.MaxAnisotropy", p.max_anisotropy.to_string()),
-        // Zero-stutter async loading & incremental GC
+        // Zero-stutter async loading, UE 5.5 IoDispatcher & incremental GC
         ("s.AsyncLoadingThreadEnabled", "1".to_string()),
         ("s.EventDrivenLoaderEnabled", "1".to_string()),
+        ("s.AsyncLoadingUseFullTimeLimit", "1".to_string()),
         ("s.AsyncLoadingTimeLimit", "10.0".to_string()),
         ("s.PriorityAsyncLoadingExtraTime", "20.0".to_string()),
         ("s.LevelStreamingActorsUpdateTimeLimit", "10.0".to_string()),
+        ("s.UnregisterComponentsTimeLimit", "5.0".to_string()),
+        ("s.LevelStreamingComponentsRegistrationGranularity", p.level_stream_reg_granularity.to_string()),
+        ("s.LevelStreamingComponentsUnregistrationGranularity", p.level_stream_unreg_granularity.to_string()),
+        ("s.IoDispatcherBufferMemoryMB", p.io_disp_buffer_mb.to_string()),
+        ("s.IoDispatcherBufferSizeKB", p.io_disp_buffer_kb.to_string()),
+        ("s.IoDispatcherCacheSizeMB", p.io_disp_cache_mb.to_string()),
+        ("s.IoDispatcherDecompressionWorkerCount", p.io_disp_decomp_workers.to_string()),
+        ("s.IoDispatcherSortRequestsByOffset", if p.io_disp_sort_by_offset { "1" } else { "0" }.to_string()),
         ("gc.TimeBetweenPurgingPendingKillObjects", "30".to_string()),
         ("gc.MultithreadedDestructionEnabled", "1".to_string()),
         ("gc.IncrementalBeginDestroyEnabled", "1".to_string()),
@@ -776,6 +809,19 @@ mod win_rt {
         dw_high: u32,
     }
 
+    #[repr(C)]
+    struct IoCounters {
+        read_ops: u64,
+        write_ops: u64,
+        other_ops: u64,
+        read_bytes: u64,
+        write_bytes: u64,
+        other_bytes: u64,
+    }
+
+    static LAST_IO_SAMPLE: std::sync::Mutex<Option<(u32, u64, std::time::Instant)>> =
+        std::sync::Mutex::new(None);
+
     #[link(name = "kernel32")]
     extern "system" {
         fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> *mut c_void;
@@ -785,6 +831,7 @@ mod win_rt {
         fn Process32NextW(snap: *mut c_void, pe: *mut ProcessEntry32W) -> i32;
         fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
         fn SetPriorityClass(proc_h: *mut c_void, cls: u32) -> i32;
+        fn GetProcessAffinityMask(proc_h: *mut c_void, proc_mask: *mut usize, sys_mask: *mut usize) -> i32;
         fn SetProcessAffinityMask(proc_h: *mut c_void, mask: usize) -> i32;
         fn SetProcessInformation(proc_h: *mut c_void, cls: u32, info: *const c_void, sz: u32) -> i32;
         #[allow(clashing_extern_declarations)]
@@ -795,6 +842,7 @@ mod win_rt {
             kernel: *mut FileTime,
             user: *mut FileTime,
         ) -> i32;
+        fn GetProcessIoCounters(proc_h: *mut c_void, io: *mut IoCounters) -> i32;
         fn GetSystemTimeAsFileTime(ft: *mut FileTime);
         fn GetLastError() -> u32;
         fn CloseHandle(h: *mut c_void) -> i32;
@@ -852,33 +900,59 @@ mod win_rt {
         pids
     }
 
-    /// Returns `(applied_ok, is_loading_burst, access_denied)`. Processes younger than 35s stay
-    /// on all cores for parallel shader/PSO compilation (`loading_burst`); older processes pin gameplay affinity.
-    pub fn apply_ark_process_policy(pid: u32, boost_mode: u8, gameplay_affinity: Option<usize>) -> (bool, bool, bool) {
+    /// Returns `(applied_ok, is_loading_burst, access_denied, io_mb_s)`.
+    /// Processes younger than 45s OR reading >= 20 MB/s (map/server transition) run unpinned on all
+    /// cores at `HIGH_PRIORITY_CLASS`; steady-state gameplay restores `gameplay_affinity` & `ABOVE_NORMAL`.
+    pub fn apply_ark_process_policy(
+        pid: u32,
+        boost_mode: u8,
+        gameplay_affinity: Option<usize>,
+    ) -> (bool, bool, bool, f64) {
         // SAFETY: opens target process with limited query + set-info only; closes handle cleanly.
         unsafe {
             let h = OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
             if h.is_null() {
                 let access_denied = GetLastError() == 5;
-                return (false, false, access_denied);
+                return (false, false, access_denied, 0.0);
             }
             let mut c_ft = FileTime { dw_low: 0, dw_high: 0 };
             let mut e_ft = FileTime { dw_low: 0, dw_high: 0 };
             let mut k_ft = FileTime { dw_low: 0, dw_high: 0 };
             let mut u_ft = FileTime { dw_low: 0, dw_high: 0 };
             let mut now_ft = FileTime { dw_low: 0, dw_high: 0 };
-            let mut loading_burst = false;
+            let mut uptime_secs = 999u64;
             if GetProcessTimes(h, &mut c_ft, &mut e_ft, &mut k_ft, &mut u_ft) != 0 {
                 GetSystemTimeAsFileTime(&mut now_ft);
                 let created = ((c_ft.dw_high as u64) << 32) | (c_ft.dw_low as u64);
                 let now = ((now_ft.dw_high as u64) << 32) | (now_ft.dw_low as u64);
-                let uptime_secs = now.saturating_sub(created) / 10_000_000;
-                loading_burst = uptime_secs < 35;
+                uptime_secs = now.saturating_sub(created) / 10_000_000;
             }
-            let prio = match boost_mode {
-                2 => HIGH_PRIORITY_CLASS,
-                1 => ABOVE_NORMAL_PRIORITY_CLASS,
-                _ => NORMAL_PRIORITY_CLASS,
+            let mut io = IoCounters {
+                read_ops: 0, write_ops: 0, other_ops: 0,
+                read_bytes: 0, write_bytes: 0, other_bytes: 0,
+            };
+            let mut io_mb_s = 0.0f64;
+            if GetProcessIoCounters(h, &mut io) != 0 {
+                let now_i = std::time::Instant::now();
+                if let Ok(mut g) = LAST_IO_SAMPLE.lock() {
+                    if let Some((prev_pid, prev_read, prev_t)) = *g {
+                        let dt = now_i.duration_since(prev_t).as_secs_f64();
+                        if prev_pid == pid && dt >= 0.05 && io.read_bytes >= prev_read {
+                            io_mb_s = ((io.read_bytes - prev_read) as f64 / (1024.0 * 1024.0)) / dt;
+                        }
+                    }
+                    *g = Some((pid, io.read_bytes, now_i));
+                }
+            }
+            let loading_burst = uptime_secs < 45 || io_mb_s >= 20.0;
+            let prio = if loading_burst {
+                HIGH_PRIORITY_CLASS
+            } else {
+                match boost_mode {
+                    2 => HIGH_PRIORITY_CLASS,
+                    1 => ABOVE_NORMAL_PRIORITY_CLASS,
+                    _ => NORMAL_PRIORITY_CLASS,
+                }
             };
             let ok_prio = SetPriorityClass(h, prio) != 0;
             let pts = ProcessPowerThrottlingState {
@@ -892,15 +966,19 @@ mod win_rt {
                 (&pts as *const ProcessPowerThrottlingState).cast(),
                 std::mem::size_of::<ProcessPowerThrottlingState>() as u32,
             );
-            if !loading_burst {
-                if let Some(mask) = gameplay_affinity {
-                    if mask != 0 {
-                        let _ = SetProcessAffinityMask(h, mask);
-                    }
+            if loading_burst {
+                let mut pm = 0usize;
+                let mut sm = 0usize;
+                if GetProcessAffinityMask(h, &mut pm, &mut sm) != 0 && sm != 0 && pm != sm {
+                    let _ = SetProcessAffinityMask(h, sm);
+                }
+            } else if let Some(mask) = gameplay_affinity {
+                if mask != 0 {
+                    let _ = SetProcessAffinityMask(h, mask);
                 }
             }
             let _ = CloseHandle(h);
-            (ok_prio, loading_burst, false)
+            (ok_prio, loading_burst, false, io_mb_s)
         }
     }
 }
@@ -916,8 +994,8 @@ mod win_rt {
     pub fn find_ark_pids() -> Vec<u32> {
         Vec::new()
     }
-    pub fn apply_ark_process_policy(_pid: u32, _boost_mode: u8, _affinity: Option<usize>) -> (bool, bool, bool) {
-        (false, false, false)
+    pub fn apply_ark_process_policy(_pid: u32, _boost_mode: u8, _affinity: Option<usize>) -> (bool, bool, bool, f64) {
+        (false, false, false, 0.0)
     }
 }
 
@@ -1040,6 +1118,9 @@ pub fn audit_ark_boost_drift(cfg_dir: &Path, plan: &ArkBoostPlan) -> ArkDriftRep
                     format!("p.Chaos.Solver.Iterations={}", plan.chaos_solver_iterations),
                     format!("gc.CreateGCClusters={}", if plan.gc_clustering { 1 } else { 0 }),
                     format!("MaxClientRate={}", plan.net_max_client_rate),
+                    "r.PSOPrecaching=1".to_string(),
+                    format!("s.IoDispatcherBufferMemoryMB={}", plan.io_disp_buffer_mb),
+                    format!("s.IoDispatcherCacheSizeMB={}", plan.io_disp_cache_mb),
                 ] {
                     if !has_exact_ini_line(&txt, &expect) {
                         rep.drifted = true;
@@ -1196,11 +1277,15 @@ pub fn restore_ark_configs(cfg_dir: &Path, force: bool) -> Result<String, String
     Ok(format!("RESTORE_OK|restored={restored}|removed_managed={removed}|dir={}", cfg_dir.display()))
 }
 
-pub fn recommended_ark_prewarm_budget_mb(ram_mb: u64, override_mb: Option<u64>) -> u64 {
+pub fn recommended_ark_prewarm_budget_mb_live(
+    ram_mb: u64,
+    avail_ram_mb: u64,
+    override_mb: Option<u64>,
+) -> u64 {
     if let Some(m) = override_mb {
         return m.clamp(64, 4_096);
     }
-    if ram_mb <= 8_500 {
+    let base = if ram_mb <= 8_500 {
         384
     } else if ram_mb <= 16_500 {
         1_024
@@ -1208,7 +1293,43 @@ pub fn recommended_ark_prewarm_budget_mb(ram_mb: u64, override_mb: Option<u64>) 
         (ram_mb / 8).clamp(2_048, 4_096)
     } else {
         (ram_mb / 6).clamp(1_024, 2_048)
+    };
+    if avail_ram_mb > 0 {
+        // Reserve ~2 GiB headroom so pre-warming never pushes Windows into paging.
+        let safe_cap = avail_ram_mb.saturating_sub(2_048).clamp(256, 4_096);
+        base.min(safe_cap)
+    } else {
+        base
     }
+}
+
+pub fn recommended_ark_prewarm_budget_mb(ram_mb: u64, override_mb: Option<u64>) -> u64 {
+    recommended_ark_prewarm_budget_mb_live(ram_mb, 0, override_mb)
+}
+
+/// Discovers the most recently modified `.ark` save stem inside `Saved/SavedArksLocal` or `Saved/SavedArks`.
+pub fn discover_ark_active_map_hint(saved_dir: &Path) -> Option<String> {
+    let mut best: Option<(std::time::SystemTime, String)> = None;
+    for sub in ["SavedArksLocal", "SavedArks"] {
+        let dir = saved_dir.join(sub);
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        for ent in rd.flatten().take(256) {
+            let p = ent.path();
+            if p.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("ark")) != Some(true) {
+                continue;
+            }
+            let Some(stem) = p.file_stem().and_then(|s| s.to_str()).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let Ok(meta) = ent.metadata() else { continue };
+            let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+            let norm = stem.strip_suffix("_WP").unwrap_or(stem).to_string();
+            if best.as_ref().map(|(bt, _)| mtime > *bt).unwrap_or(true) {
+                best = Some((mtime, norm));
+            }
+        }
+    }
+    best.map(|(_, s)| s)
 }
 
 /// Isolated per-app NVIDIA DRS tuning (`ArkAscended.exe` only — NEVER Base/Global profile).
@@ -1352,11 +1473,17 @@ pub fn apply_ark_nvapi_drs_isolated(audit: &ArkHostAudit, plan: &ArkBoostPlan) -
                         ok_n += 1;
                     }
                 }
+                let mut sc_st = mk(0x0019_8FFF, 1); // PS_SHADERDISKCACHE = 1 (On)
+                let sc_tag = if f_ss(sess, prof, sc_st.as_mut()) == 0 {
+                    "ok"
+                } else {
+                    "global"
+                };
                 let sv = f_sv(sess);
                 if sv == 0 {
-                    format!("NV_DRS_OK|profile={matched}|applied={ok_n}/{total}|saved=true|rc=0")
+                    format!("NV_DRS_OK|profile={matched}|applied={ok_n}/{total}|saved=true|rc=0|shader_cache={sc_tag}")
                 } else {
-                    format!("NV_DRS_WARN|profile={matched}|applied={ok_n}/{total}|saved=false|rc={sv}")
+                    format!("NV_DRS_WARN|profile={matched}|applied={ok_n}/{total}|saved=false|rc={sv}|shader_cache={sc_tag}")
                 }
             } else {
                 "NV_DRS_SKIPPED|ark_profile_not_found".to_string()
@@ -1425,13 +1552,27 @@ fn collect_cache_files(dir: &Path, out: &mut Vec<(PathBuf, u64)>, depth: usize) 
 }
 
 /// Storage-QD-aware priority-tiered Win32 `PrefetchVirtualMemory` pre-warmer:
-/// Tier 0 warms `ArkAscended.exe`, `.utoc`/`.pak` index headers & PSO caches first;
-/// Tier 1 warms driver shader caches up to the RAM-safe budget.
-pub fn prewarm_ark_caches(audit: &ArkHostAudit, budget_mb_opt: Option<u64>) -> ArkPrewarmReport {
+/// Tier 0a warms `ArkAscended.exe`, Tier 0b warms `.utoc`/`.pak` headers (incl. Mods/),
+/// Tier 0c warms the active `.ark` map save + matching `.ucas` lead blocks,
+/// Tier 0d warms UE PSO caches, and Tier 1 warms driver shader caches up to the live RAM-safe budget.
+pub fn prewarm_ark_caches_for_map(
+    audit: &ArkHostAudit,
+    budget_mb_opt: Option<u64>,
+    map_hint_opt: Option<&str>,
+) -> ArkPrewarmReport {
     let t0 = Instant::now();
-    let budget_mb = recommended_ark_prewarm_budget_mb(audit.ram_mb, budget_mb_opt);
+    let (_, avail_ram_mb, _) = sample_memory_stats();
+    let budget_mb = recommended_ark_prewarm_budget_mb_live(audit.ram_mb, avail_ram_mb, budget_mb_opt);
     let budget_bytes = budget_mb * 1024 * 1024;
-    let qd = audit.storage_qd.clamp(2, 8);
+    let qd = audit.storage_qd.clamp(1, 12);
+    let saved_opt = resolve_ark_saved_dir(&audit.config_dir, audit.game_root.as_deref());
+    let active_map = map_hint_opt
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.strip_suffix("_WP").unwrap_or(s).to_string())
+        .or_else(|| saved_opt.as_deref().and_then(discover_ark_active_map_hint))
+        .unwrap_or_default();
+    let map_needle = active_map.to_ascii_lowercase();
 
     let mut queued: Vec<(PathBuf, u64)> = Vec::new();
     let mut seen_paths: HashSet<String> = HashSet::new();
@@ -1456,36 +1597,100 @@ pub fn prewarm_ark_caches(audit: &ArkHostAudit, budget_mb_opt: Option<u64>) -> A
     if let Some(exe) = &audit.game_exe {
         if let Ok(m) = exe.metadata() {
             files_found += 1;
-            push_file(exe.clone(), m.len(), 32 * 1024 * 1024);
+            push_file(exe.clone(), m.len(), 48 * 1024 * 1024);
         }
     }
-    // Tier 0b: .utoc / .pak IoStore index headers (scan up to 512, prioritize .utoc & largest, take 48)
+    // Tier 0b: .utoc / .pak IoStore index headers (incl. Paks/Mods and ShooterGame/Mods)
+    let mut pak_dirs: Vec<PathBuf> = Vec::new();
     if let Some(paks) = &audit.paks_dir {
-        let mut idx_files: Vec<(PathBuf, u64)> = Vec::new();
-        if let Ok(rd) = fs::read_dir(paks) {
-            for ent in rd.flatten().take(512) {
+        pak_dirs.push(paks.clone());
+        let p_mods = paks.join("Mods");
+        if p_mods.is_dir() {
+            pak_dirs.push(p_mods);
+        }
+        if let Some(sg) = paks.parent().and_then(|c| c.parent()) {
+            let sg_mods = sg.join("Mods");
+            if sg_mods.is_dir() {
+                pak_dirs.push(sg_mods);
+            }
+        }
+    }
+    let mut idx_files: Vec<(PathBuf, u64)> = Vec::new();
+    let mut ucas_files: Vec<(PathBuf, u64)> = Vec::new();
+    for dir in &pak_dirs {
+        let Ok(rd) = fs::read_dir(dir) else { continue };
+        for ent in rd.flatten().take(512) {
+            let p = ent.path();
+            let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+            if ext == "utoc" || ext == "pak" {
+                if let Ok(m) = ent.metadata() {
+                    if m.is_file() {
+                        idx_files.push((p, m.len()));
+                    }
+                }
+            } else if ext == "ucas" {
+                if let Ok(m) = ent.metadata() {
+                    if m.is_file() {
+                        ucas_files.push((p, m.len()));
+                    }
+                }
+            }
+        }
+    }
+    idx_files.sort_by_key(|(p, sz)| {
+        let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        (ext != "utoc", std::cmp::Reverse(*sz), p.clone())
+    });
+    for (p, sz) in idx_files.into_iter().take(64) {
+        files_found += 1;
+        push_file(p, sz, 8 * 1024 * 1024);
+    }
+    // Tier 0c: active .ark save + up to 8 matching .ucas lead blocks (128 MiB each)
+    if let Some(saved) = &saved_opt {
+        for sub in ["SavedArksLocal", "SavedArks"] {
+            let d = saved.join(sub);
+            let Ok(rd) = fs::read_dir(&d) else { continue };
+            for ent in rd.flatten().take(128) {
                 let p = ent.path();
-                let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-                if ext == "utoc" || ext == "pak" {
-                    if let Ok(m) = ent.metadata() {
-                        if m.is_file() {
-                            idx_files.push((p, m.len()));
+                if p.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("ark")) == Some(true) {
+                    let name_lo = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
+                    if map_needle.is_empty() || name_lo.contains(&map_needle) {
+                        if let Ok(m) = ent.metadata() {
+                            if m.is_file() {
+                                files_found += 1;
+                                push_file(p, m.len(), 128 * 1024 * 1024);
+                            }
                         }
                     }
                 }
             }
         }
-        idx_files.sort_by_key(|(p, sz)| {
-            let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-            (ext != "utoc", std::cmp::Reverse(*sz), p.clone())
-        });
-        for (p, sz) in idx_files.into_iter().take(48) {
-            files_found += 1;
-            push_file(p, sz, 8 * 1024 * 1024);
-        }
     }
-    // Tier 0c: UE PSO caches in Saved/
-    if let Some(saved) = resolve_ark_saved_dir(&audit.config_dir, audit.game_root.as_deref()) {
+    ucas_files.sort_by_key(|(p, sz)| {
+        let name_lo = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
+        let is_match = !map_needle.is_empty() && name_lo.contains(&map_needle);
+        (!is_match, std::cmp::Reverse(*sz), p.clone())
+    });
+    let ucas_take: Vec<(PathBuf, u64)> = ucas_files
+        .into_iter()
+        .filter(|(p, _)| {
+            if map_needle.is_empty() {
+                true
+            } else {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.to_ascii_lowercase().contains(&map_needle))
+                    .unwrap_or(false)
+            }
+        })
+        .take(8)
+        .collect();
+    for (p, sz) in ucas_take {
+        files_found += 1;
+        push_file(p, sz, 128 * 1024 * 1024);
+    }
+    // Tier 0d: UE PSO caches in Saved/
+    if let Some(saved) = &saved_opt {
         if let Ok(rd) = fs::read_dir(saved) {
             for ent in rd.flatten() {
                 let p = ent.path();
@@ -1494,7 +1699,7 @@ pub fn prewarm_ark_caches(audit: &ArkHostAudit, budget_mb_opt: Option<u64>) -> A
                     if let Ok(m) = ent.metadata() {
                         if m.is_file() {
                             files_found += 1;
-                            push_file(p, m.len(), 64 * 1024 * 1024);
+                            push_file(p, m.len(), 128 * 1024 * 1024);
                         }
                     }
                 }
@@ -1564,6 +1769,115 @@ pub fn prewarm_ark_caches(audit: &ArkHostAudit, budget_mb_opt: Option<u64>) -> A
         prefetch_api_hits: api_hits.load(Ordering::Relaxed),
         elapsed_ms,
         throughput_mb_s: tp,
+        active_map,
+    }
+}
+
+pub fn prewarm_ark_caches(audit: &ArkHostAudit, budget_mb_opt: Option<u64>) -> ArkPrewarmReport {
+    prewarm_ark_caches_for_map(audit, budget_mb_opt, None)
+}
+
+/// Measures prefetch, sequential 256 KiB, and random 256 KiB read bandwidth on a 16 MiB temp fixture.
+pub fn run_ark_load_bench(audit: &ArkHostAudit) -> ArkLoadBenchReport {
+    use std::io::{Seek as _, SeekFrom, Write as _};
+
+    const FIXTURE_BYTES: usize = 16 * 1024 * 1024;
+    const CHUNK: usize = 256 * 1024;
+    const CHUNKS: usize = FIXTURE_BYTES / CHUNK;
+
+    let t_all = Instant::now();
+    let base_dir = std::env::temp_dir();
+    let fixture_path = base_dir.join(format!("ark_load_bench_{}.bin", std::process::id()));
+    struct RemoveOnDrop(PathBuf);
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+    let _cleanup = RemoveOnDrop(fixture_path.clone());
+
+    let mut row = vec![0u8; CHUNK];
+    let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+    for chunk in row.as_chunks_mut::<8>().0 {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        chunk.copy_from_slice(&rng.to_le_bytes());
+    }
+    let write_res = fs::File::create(&fixture_path).and_then(|mut f| {
+        for i in 0..CHUNKS {
+            row[0] = i as u8;
+            f.write_all(&row)?;
+        }
+        f.flush()
+    });
+    if let Err(e) = write_res {
+        return ArkLoadBenchReport {
+            fixture_mb: (FIXTURE_BYTES / (1024 * 1024)) as u64,
+            storage_kind: audit.storage_kind.label().to_string(),
+            storage_qd: audit.storage_qd.clamp(1, 12),
+            note: format!("fixture write failed: {e}"),
+            ..ArkLoadBenchReport::default()
+        };
+    }
+
+    let t_pf = Instant::now();
+    let (pf_bytes, pf_hit) = prefetch_file_standby_win32(&fixture_path, FIXTURE_BYTES as u64)
+        .unwrap_or((0, false));
+    let pf_s = t_pf.elapsed().as_secs_f64().max(1e-6);
+    let prefetch_mb_s = (pf_bytes as f64 / (1024.0 * 1024.0)) / pf_s;
+
+    let mut buf = vec![0u8; CHUNK];
+    let t_seq = Instant::now();
+    let mut seq_bytes = 0u64;
+    let mut seq_ops = 0usize;
+    if let Ok(mut f) = fs::File::open(&fixture_path) {
+        while let Ok(n) = f.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            seq_bytes += n as u64;
+            seq_ops += 1;
+        }
+    }
+    let seq_s = t_seq.elapsed().as_secs_f64().max(1e-6);
+    let seq_read_mb_s = (seq_bytes as f64 / (1024.0 * 1024.0)) / seq_s;
+    let seq_us_per_chunk = if seq_ops > 0 { (seq_s * 1_000_000.0) / seq_ops as f64 } else { 0.0 };
+
+    let t_rnd = Instant::now();
+    let mut rnd_bytes = 0u64;
+    let mut rnd_ops = 0usize;
+    if let Ok(mut f) = fs::File::open(&fixture_path) {
+        let mut s = 0xD1B5_4A32_D192_ED03u64;
+        for _ in 0..CHUNKS {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            let idx = (s as usize) % CHUNKS;
+            if f.seek(SeekFrom::Start((idx * CHUNK) as u64)).is_ok() {
+                if let Ok(n) = f.read(&mut buf) {
+                    rnd_bytes += n as u64;
+                    rnd_ops += 1;
+                }
+            }
+        }
+    }
+    let rnd_s = t_rnd.elapsed().as_secs_f64().max(1e-6);
+    let rand_read_mb_s = (rnd_bytes as f64 / (1024.0 * 1024.0)) / rnd_s;
+    let rand_us_per_chunk = if rnd_ops > 0 { (rnd_s * 1_000_000.0) / rnd_ops as f64 } else { 0.0 };
+
+    ArkLoadBenchReport {
+        fixture_mb: (FIXTURE_BYTES / (1024 * 1024)) as u64,
+        storage_kind: audit.storage_kind.label().to_string(),
+        storage_qd: audit.storage_qd.clamp(1, 12),
+        prefetch_mb_s,
+        prefetch_api_hit: pf_hit,
+        seq_read_mb_s,
+        seq_us_per_chunk,
+        rand_read_mb_s,
+        rand_us_per_chunk,
+        elapsed_ms: t_all.elapsed().as_secs_f64() * 1000.0,
+        note: "16 MiB temp fixture (warm OS cache upper bound + standby API check)".to_string(),
     }
 }
 
@@ -1598,8 +1912,9 @@ pub fn govern_ark_once(audit: &ArkHostAudit) -> String {
     let mut applied = 0usize;
     let mut denied = 0usize;
     let mut phase = "gameplay";
+    let mut max_io_mb_s = 0.0f64;
     for pid in &pids {
-        let (ok, is_burst, is_denied) = win_rt::apply_ark_process_policy(*pid, 1, aff);
+        let (ok, is_burst, is_denied, io_mb_s) = win_rt::apply_ark_process_policy(*pid, 1, aff);
         if ok {
             applied += 1;
         }
@@ -1609,12 +1924,15 @@ pub fn govern_ark_once(audit: &ArkHostAudit) -> String {
         if is_burst {
             phase = "loading_burst";
         }
+        if io_mb_s > max_io_mb_s {
+            max_io_mb_s = io_mb_s;
+        }
     }
     if applied == 0 && denied > 0 {
         phase = "battleye_protected";
     }
     format!(
-        "GOVERN|state={phase}|pids={}|applied={applied}|access_denied={denied}|affinity={:?}|vram={usage_mb}/{budget_mb}MB|vram_pct={vram_pct:.1}%|vram_warn={vram_warn}|vram_delta={vram_delta_mb:+}MB|spill_risk={vram_spill_risk}|power={power_state}",
+        "GOVERN|state={phase}|pids={}|applied={applied}|access_denied={denied}|io_mb_s={max_io_mb_s:.1}|affinity={:?}|vram={usage_mb}/{budget_mb}MB|vram_pct={vram_pct:.1}%|vram_warn={vram_warn}|vram_delta={vram_delta_mb:+}MB|spill_risk={vram_spill_risk}|power={power_state}",
         pids.len(),
         if phase == "loading_burst" || phase == "battleye_protected" { None } else { aff }
     )
@@ -1642,11 +1960,16 @@ fn is_safe_steam_launch_uri(uri: &str) -> bool {
     !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
 }
 
-pub fn launch_ark_boosted(audit: &ArkHostAudit, plan: &ArkBoostPlan) -> Result<String, String> {
+pub fn launch_ark_boosted_opts(
+    audit: &ArkHostAudit,
+    plan: &ArkBoostPlan,
+    no_splash: bool,
+    map_hint: Option<&str>,
+) -> Result<String, String> {
     if is_ark_running() {
         return Err("ArkAscended.exe is already running.".into());
     }
-    let pw = prewarm_ark_caches(audit, None);
+    let pw = prewarm_ark_caches_for_map(audit, None, map_hint);
     if !audit.launch_uri.is_empty() {
         if !is_safe_steam_launch_uri(&audit.launch_uri) {
             return Err(format!("Refusing unsafe launch URI: {}", audit.launch_uri));
@@ -1658,21 +1981,28 @@ pub fn launch_ark_boosted(audit: &ArkHostAudit, plan: &ArkBoostPlan) -> Result<S
                 .spawn()
                 .map_err(|e| format!("launch {}: {e}", audit.launch_uri))?;
             return Ok(format!(
-                "LAUNCH_OK|uri={}|mode={}|prewarm={:.1}MB/{:.0}ms",
-                audit.launch_uri, plan.mode.slug(), pw.warmed_mb, pw.elapsed_ms
+                "LAUNCH_OK|uri={}|mode={}|map={}|no_splash={}|prewarm={:.1}MB/{:.0}ms",
+                audit.launch_uri, plan.mode.slug(), pw.active_map, false, pw.warmed_mb, pw.elapsed_ms
             ));
         }
     }
     if let Some(exe) = &audit.game_exe {
-        std::process::Command::new(exe)
-            .spawn()
+        let mut cmd = std::process::Command::new(exe);
+        if no_splash {
+            cmd.arg("-NoSplash");
+        }
+        cmd.spawn()
             .map_err(|e| format!("spawn {}: {e}", exe.display()))?;
         return Ok(format!(
-            "LAUNCH_OK|exe={}|mode={}|prewarm={:.1}MB/{:.0}ms",
-            exe.display(), plan.mode.slug(), pw.warmed_mb, pw.elapsed_ms
+            "LAUNCH_OK|exe={}|mode={}|map={}|no_splash={no_splash}|prewarm={:.1}MB/{:.0}ms",
+            exe.display(), plan.mode.slug(), pw.active_map, pw.warmed_mb, pw.elapsed_ms
         ));
     }
     Err("ARK: Survival Ascended install not found — pass --game-dir=<path>.".into())
+}
+
+pub fn launch_ark_boosted(audit: &ArkHostAudit, plan: &ArkBoostPlan) -> Result<String, String> {
+    launch_ark_boosted_opts(audit, plan, false, None)
 }
 
 pub fn export_ark_defender_script(out_dir: &Path, audit: &ArkHostAudit) -> Result<String, String> {
@@ -1684,6 +2014,21 @@ pub fn export_ark_defender_script(out_dir: &Path, audit: &ArkHostAudit) -> Resul
     ];
     if let Some(gr) = &audit.game_root {
         lines.push(format!("Add-MpPreference -ExclusionPath '{}'", gr.display().to_string().replace('\'', "''")));
+    }
+    if let Some(saved) = resolve_ark_saved_dir(&audit.config_dir, audit.game_root.as_deref()) {
+        for sub in ["SavedArksLocal", "Mods"] {
+            let sub_dir = saved.join(sub);
+            if sub_dir.is_dir() {
+                lines.push(format!("Add-MpPreference -ExclusionPath '{}'", sub_dir.display().to_string().replace('\'', "''")));
+            }
+        }
+    }
+    if let Some(paks) = &audit.paks_dir {
+        if let Some(sg_mods) = paks.parent().and_then(|c| c.parent()).map(|sg| sg.join("Mods")) {
+            if sg_mods.is_dir() {
+                lines.push(format!("Add-MpPreference -ExclusionPath '{}'", sg_mods.display().to_string().replace('\'', "''")));
+            }
+        }
     }
     for cd in &audit.shader_cache_dirs {
         lines.push(format!("Add-MpPreference -ExclusionPath '{}'", cd.display().to_string().replace('\'', "''")));
@@ -2174,5 +2519,55 @@ mod tests {
         fs::write(&gus_p, gus_orig.replace(&sq_cur, "sg.ResolutionQuality=100.000000")).expect("write gus sq");
         assert!(audit_ark_boost_drift(&dir, &p).drifted);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fast_load_iodispatcher_pso_and_active_map_prewarm_work() {
+        let mut a = probe_ark_host_with_options(None, None, false);
+        let p = solve_ark_boost_plan_for(&a, ArkBoostMode::BalancedApuMid, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Tsr);
+        let eng = patch_ark_engine_ini("[SystemSettings]\r\nD3D12.PSO.DriverOptimizedDiskCache=1\r\n", &p);
+        assert!(eng.contains("r.D3D12.PSO.DriverOptimizedDiskCache=1"));
+        assert!(!eng.contains("\r\nD3D12.PSO.DriverOptimizedDiskCache="));
+        assert!(eng.contains("r.PSOPrecaching=1"));
+        assert!(eng.contains("r.PSOPrecache.Components=1"));
+        assert!(eng.contains("r.PSOPrecache.GlobalShaders=1"));
+        assert!(eng.contains("r.PSOPrecache.ProxyCreationWhenPSOReady=1"));
+        assert!(eng.contains("r.pso.EnableAsyncCacheConsolidation=1"));
+        assert!(eng.contains(&format!("s.IoDispatcherBufferMemoryMB={}", p.io_disp_buffer_mb)));
+        assert!(eng.contains(&format!("s.IoDispatcherCacheSizeMB={}", p.io_disp_cache_mb)));
+        assert!(eng.contains("s.AsyncLoadingUseFullTimeLimit=1"));
+
+        // Live available-RAM budget capping
+        assert_eq!(recommended_ark_prewarm_budget_mb_live(65_536, 3_072, None), 1_024);
+        assert_eq!(recommended_ark_prewarm_budget_mb_live(65_536, 32_768, None), 4_096);
+
+        // Synthetic ASA Saved/ + Paks/ active-map pre-warm
+        let root = std::env::temp_dir().join(format!("ark_fastload_prewarm_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let cfg = root.join("ShooterGame/Saved/Config/Windows");
+        let saves = root.join("ShooterGame/Saved/SavedArksLocal");
+        let paks = root.join("ShooterGame/Content/Paks");
+        let paks_mods = paks.join("Mods");
+        fs::create_dir_all(&cfg).expect("cfg");
+        fs::create_dir_all(&saves).expect("saves");
+        fs::create_dir_all(&paks_mods).expect("paks_mods");
+        fs::write(saves.join("ScorchedEarth_WP.ark"), vec![1u8; 64 * 1024]).expect("ark");
+        fs::write(paks.join("ScorchedEarth_WP.ucas"), vec![2u8; 128 * 1024]).expect("ucas_hit");
+        fs::write(paks.join("OtherMap_WP.ucas"), vec![3u8; 128 * 1024]).expect("ucas_miss");
+        fs::write(paks_mods.join("MyMod.utoc"), vec![4u8; 16 * 1024]).expect("mod_utoc");
+
+        a.game_root = Some(root.clone());
+        a.config_dir = cfg;
+        a.paks_dir = Some(paks);
+        a.game_exe = None;
+        a.shader_cache_dirs.clear();
+        a.storage_qd = 4;
+
+        let map = discover_ark_active_map_hint(&root.join("ShooterGame/Saved"));
+        assert_eq!(map.as_deref(), Some("ScorchedEarth"));
+        let pw = prewarm_ark_caches_for_map(&a, Some(64), None);
+        assert_eq!(pw.active_map, "ScorchedEarth");
+        assert!(pw.files_warmed >= 3, "expected save + ucas + mod utoc warmed, got {}", pw.files_warmed);
+        let _ = fs::remove_dir_all(&root);
     }
 }
