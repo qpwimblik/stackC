@@ -1,10 +1,33 @@
-ArkBoost v2.5.0 — Universal ARK: Survival Ascended (UE 5.5) Optimizer
+ArkBoost v2.6.0 — Universal ARK: Survival Ascended (UE 5.5) Optimizer
 ====================================================================
 
 Designed to deliver "Perceived-Epic" visuals and crash-free stability on
 1-2 TFLOP no-dGPU / iGPU systems (Intel UHD / Iris Xe, AMD Vega / 660M / 680M)
 while scaling seamlessly to strong APUs, handhelds, and 35+ TFLOP flagship
 RTX 4070S+/4080/4090/5080/5090 & RX 7800 XT/7900 XTX/9070 XT systems.
+
+New in v2.6.0 (Next-Gen Fast-Loading Suite: Batched Prefetch, CurseForge Mods, .utoc & Physical Disk Bench)
+- Added multi-file batched `PrefetchVirtualMemory` (`prefetch_files_standby_batched_win32`,
+  waves up to 32 views / 256 MiB with 1 contiguous entry per view) plus physical NTFS LCN
+  sorting (`FSCTL_GET_RETRIEVAL_POINTERS`) for HDD seek minimization.
+- Added zero-crate UE 5.5 `.utoc` (`FIoStoreTocHeader`) binary inspector to align
+  `s.IoDispatcherBufferSizeKB` to container block size, rank `global.ucas` and highest-entry
+  containers first during pre-warm, and auto-skip Oodle-compressed `.ucas` files in WOF scans.
+- Added ASA CurseForge mod tree discovery (`Mods\83374` + `ModsUserData\83374\library.json`),
+  warming active mod `.utoc`/`.ucas` lead blocks, reporting `cf_mods` & `saved_cache` in
+  `doctor`/`audit`/`load-profile`, excluding `Mods\83374` + `ModsUserData\83374` + `Saved\Cache`
+  in `defender-script`, and reversibly archiving `Saved\Cache` in `repair-cache`.
+- Added two-stage overlapped "Warm-While-Booting" launch (`prewarm_ark_stage1_critical` <=128 MiB
+  blocking, then background Stage-2 streaming that yields if ASA crosses >=20 MB/s read I/O),
+  available via GUI `Pre-Warm + Launch` and CLI `launch --parallel-prewarm`.
+- Added verified UE 5.5 CVars: `s.IoDispatcherCanDecompressOnStarvation=1`,
+  `r.PSOPrecache.Resources=0`, `r.PSOPrecaching.WaitForHighPriorityRequestsOnly` (with `--fast-load`),
+  NVIDIA `r.PSOPrecache.KeepInMemoryUntilUsed=1` (+ RAM-scaled Graphics/Compute caps), and
+  RAM-gated `s.ForceGCAfterLevelStreamedOut` / `s.ContinuouslyIncrementalGCWhileLevelsPendingPurge`.
+- Upgraded `load-bench` with a 4 KiB-aligned `FILE_FLAG_NO_BUFFERING` physical disk read pass
+  (calibrating recommended QD & `IoDispatcherBufferSizeKB`), added `watch` load-burst duration
+  profiling (`LOAD_PROFILE|burst_secs=...`), and added read-only `load-profile` CLI scanning
+  `Saved/Logs/ShooterGame.log` for slow mods / shader stalls plus Steam `-NoSplash` tip.
 
 New in v2.5.0 (Fast-Loading Suite: IoDispatcher, Async PSO Precaching & Active-Map Pre-Warmer)
 - Tuned UE 5.5 IoDispatcher (`s.IoDispatcherBufferMemoryMB`, `s.IoDispatcherBufferSizeKB`,

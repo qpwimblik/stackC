@@ -1,4 +1,4 @@
-//! ArkBoost v2.5.0 — Console-Free Per-Monitor DPI v2 Win32 Dashboard.
+//! ArkBoost v2.6.0 — Console-Free Per-Monitor DPI v2 Win32 Dashboard.
 //!
 //! Zero external crates, `WM_COMMAND` `BN_CLICKED` filtered, full `WM_DPICHANGED` child re-layout,
 //! CRLF-normalized 512 KiB Consolas log, clean `CoUninitialize`, `--stop-gui` support.
@@ -33,7 +33,7 @@ mod win_gui {
     };
     use crate::ark_boost_ini::{
         apply_ark_boost_to_dir, apply_ark_nvapi_drs_isolated, export_ark_defender_script,
-        guard_ark_boost_config, is_ark_running, launch_ark_boosted, prewarm_ark_caches,
+        guard_ark_boost_config, is_ark_running, launch_ark_boosted_parallel, prewarm_ark_caches,
         restore_ark_configs, run_ark_load_bench, run_ark_self_test,
     };
     use crate::ark_boost_opt::{
@@ -552,9 +552,9 @@ mod win_gui {
                     let p_bg = plan.clone();
                     spawn_bg_task(
                         hwnd,
-                        "Pre-warming caches & launching ARK: Survival Ascended (background)...",
+                        "Stage-1 critical warm & launching ASA (Stage-2 overlapped)...",
                         move || {
-                            let msg = match launch_ark_boosted(&a_bg, &p_bg) {
+                            let msg = match launch_ark_boosted_parallel(&a_bg, &p_bg, false, None, false) {
                                 Ok(m) => m,
                                 Err(e) => format!("LAUNCH_ERROR: {e}"),
                             };
@@ -653,14 +653,18 @@ mod win_gui {
                     move || {
                         let lb = run_ark_load_bench(&a_bg);
                         let text = format!(
-                            "=== ArkBoost Load & Prefetch Benchmark ===\n\
-                             Storage   : {} | QD={} | Fixture={} MiB\n\
-                             Prefetch  : {:.1} MB/s (Win32 API hit={})\n\
-                             Seq 256K  : {:.1} MB/s ({:.1} us/chunk)\n\
-                             Rand 256K : {:.1} MB/s ({:.1} us/chunk)\n\
-                             Elapsed   : {:.1} ms\n\
-                             Note      : {}",
+                            "=== ArkBoost Load & Physical Disk Benchmark ===\n\
+                             Storage    : {} | QD={} | Fixture={} MiB\n\
+                             Phys Disk  : ok={} | Seq={:.1} MB/s ({:.1} us) | Rand={:.1} MB/s ({:.1} us)\n\
+                             Calibrated : Recommended QD={} | IoDispatcherBufferSizeKB={}\n\
+                             Prefetch   : {:.1} MB/s (Win32 API hit={})\n\
+                             Cached 256K: Seq={:.1} MB/s ({:.1} us) | Rand={:.1} MB/s ({:.1} us)\n\
+                             Elapsed    : {:.1} ms\n\
+                             Note       : {}",
                             lb.storage_kind, lb.storage_qd, lb.fixture_mb,
+                            lb.phys_unbuffered_ok, lb.phys_seq_mb_s, lb.phys_seq_us_per_chunk,
+                            lb.phys_rand_mb_s, lb.phys_rand_us_per_chunk,
+                            lb.recommended_qd, lb.recommended_io_buf_kb,
                             lb.prefetch_mb_s, lb.prefetch_api_hit,
                             lb.seq_read_mb_s, lb.seq_us_per_chunk,
                             lb.rand_read_mb_s, lb.rand_us_per_chunk,

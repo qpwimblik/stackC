@@ -1,4 +1,4 @@
-//! ArkBoost v2.5.0 — BattlEye-Safe Universal ARK: Survival Ascended (UE 5.5) Optimizer Core.
+//! ArkBoost v2.6.0 — BattlEye-Safe Universal ARK: Survival Ascended (UE 5.5) Optimizer Core.
 //!
 //! Designed for 1–2 TFLOP no-dGPU / iGPU systems ("Perceived-Epic" visuals & stable frame pacing)
 //! while scaling across all modern 64-bit Intel, AMD, NVIDIA, handheld, and ARM64 Windows PCs
@@ -25,7 +25,307 @@ pub use crate::wukong_boost_hw::{
     WbStorefrontInstall, WbSystemEnvInfo,
 };
 
-pub const ARK_BOOST_VERSION: &str = "2.5.0";
+pub const ARK_BOOST_VERSION: &str = "2.6.0";
+
+/// Parsed UE 5.5 IoStore `.utoc` (`FIoStoreTocHeader`) metadata.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ArkUtocHeaderInfo {
+    pub version: u8,
+    pub entry_count: u32,
+    pub compressed_block_count: u32,
+    pub compression_block_size: u32,
+    pub partition_count: u32,
+    pub container_flags: u8,
+    pub is_compressed: bool,
+    pub is_encrypted: bool,
+    pub is_indexed: bool,
+}
+
+/// Parses the first 84+ bytes of a UE 5.5 IoStore `.utoc` header without external crates.
+pub fn parse_ue5_utoc_header(bytes: &[u8]) -> Option<ArkUtocHeaderInfo> {
+    if bytes.len() < 84 || &bytes[0..16] != b"-==--==--==--==-" {
+        return None;
+    }
+    let u32_le = |off: usize| -> u32 {
+        u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+    };
+    let version = bytes[16];
+    let entry_count = u32_le(24);
+    let compressed_block_count = u32_le(28);
+    let compression_method_count = u32_le(36);
+    let compression_block_size = u32_le(44);
+    let partition_count = u32_le(52);
+    let container_flags = bytes[80];
+    Some(ArkUtocHeaderInfo {
+        version,
+        entry_count,
+        compressed_block_count,
+        compression_block_size,
+        partition_count,
+        container_flags,
+        is_compressed: (container_flags & 1) != 0 || compression_method_count > 0,
+        is_encrypted: (container_flags & 2) != 0,
+        is_indexed: (container_flags & 8) != 0,
+    })
+}
+
+/// Reads only the leading 144 bytes of a `.utoc` file (symlink-safe) and parses its header.
+pub fn inspect_ue5_utoc_file(path: &Path) -> Option<ArkUtocHeaderInfo> {
+    use std::io::Read as _;
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    let mut f = fs::File::open(path).ok()?;
+    let mut buf = [0u8; 144];
+    let mut filled = 0usize;
+    while filled < 84 {
+        match f.read(&mut buf[filled..]) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => filled += n,
+        }
+    }
+    parse_ue5_utoc_header(&buf[..filled])
+}
+
+fn dir_size_bytes_bounded(dir: &Path, depth: usize, files_seen: &mut usize, cap: usize) -> u64 {
+    if depth > 3 || *files_seen >= cap {
+        return 0;
+    }
+    let Ok(rd) = fs::read_dir(dir) else { return 0 };
+    let mut sum = 0u64;
+    for ent in rd.flatten() {
+        if *files_seen >= cap {
+            break;
+        }
+        let Ok(ft) = ent.file_type() else { continue };
+        if ft.is_symlink() {
+            continue;
+        }
+        let p = ent.path();
+        if ft.is_dir() {
+            sum = sum.saturating_add(dir_size_bytes_bounded(&p, depth + 1, files_seen, cap));
+        } else if ft.is_file() {
+            *files_seen += 1;
+            if let Ok(m) = ent.metadata() {
+                sum = sum.saturating_add(m.len());
+            }
+        }
+    }
+    sum
+}
+
+fn parse_curseforge_library_active_ids(text: &str) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    let bytes = text.as_bytes();
+    let mut pos = 0usize;
+    while let Some(rel) = text[pos..].find('{') {
+        let start = pos + rel;
+        let mut depth = 0i32;
+        let mut end = start;
+        for (off, &b) in bytes[start..].iter().enumerate() {
+            if b == b'{' {
+                depth += 1;
+            } else if b == b'}' {
+                depth -= 1;
+                if depth == 0 {
+                    end = start + off + 1;
+                    break;
+                }
+            }
+        }
+        if end <= start {
+            break;
+        }
+        let obj = &text[start..end];
+        let obj_lo = obj.to_ascii_lowercase();
+        let inactive = obj_lo.contains("\"isactive\":false")
+            || obj_lo.contains("\"isactive\": false")
+            || obj_lo.contains("\"enabled\":false")
+            || obj_lo.contains("\"enabled\": false");
+        if !inactive {
+            for key in ["\"modid\"", "\"id\""] {
+                if let Some(kpos) = obj_lo.find(key) {
+                    let after_k = &obj[kpos + key.len()..];
+                    if let Some(cpos) = after_k.find(':') {
+                        let val = after_k[cpos + 1..].trim_start();
+                        let val = val.strip_prefix('"').unwrap_or(val);
+                        let digits: String = val.chars().take_while(|c| c.is_ascii_digit()).collect();
+                        if !digits.is_empty() && digits.len() <= 16 && !ids.contains(&digits) {
+                            ids.push(digits);
+                        }
+                    }
+                }
+            }
+        }
+        // Advance past '{' so nested objects are inspected cleanly too.
+        pos = start + 1;
+        if ids.len() >= 256 {
+            break;
+        }
+    }
+    ids
+}
+
+/// Discovers ASA CurseForge mod directories under `Mods/83374`, prioritizing active IDs from `library.json`.
+/// Returns `(ordered_mod_dirs, active_mod_ids, total_bytes)`.
+pub fn discover_ark_curseforge_mod_dirs(game_root: &Path) -> (Vec<PathBuf>, Vec<String>, u64) {
+    let cf_root = game_root.join("ShooterGame\\Binaries\\Win64\\ShooterGame\\Mods\\83374");
+    let fallback_root = game_root.join("ShooterGame\\Mods\\83374");
+    let mods_root = if cf_root.is_dir() {
+        cf_root
+    } else if fallback_root.is_dir() {
+        fallback_root
+    } else {
+        return (Vec::new(), Vec::new(), 0);
+    };
+    let lib_json = game_root.join("ShooterGame\\Binaries\\Win64\\ShooterGame\\ModsUserData\\83374\\library.json");
+    let active_ids = fs::symlink_metadata(&lib_json)
+        .ok()
+        .filter(|m| !m.file_type().is_symlink() && m.is_file() && m.len() <= 4 * 1024 * 1024)
+        .and_then(|_| fs::read_to_string(&lib_json).ok())
+        .map(|s| parse_curseforge_library_active_ids(&s))
+        .unwrap_or_default();
+
+    let mut dirs: Vec<(bool, PathBuf)> = Vec::new();
+    let mut files_seen = 0usize;
+    let mut total_bytes = 0u64;
+    if let Ok(rd) = fs::read_dir(&mods_root) {
+        for ent in rd.flatten().take(256) {
+            let Ok(ft) = ent.file_type() else { continue };
+            if ft.is_symlink() || !ft.is_dir() {
+                continue;
+            }
+            let p = ent.path();
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let is_active = active_ids.is_empty()
+                || active_ids.iter().any(|id| name == id || name.starts_with(&format!("{id}_")));
+            total_bytes = total_bytes.saturating_add(dir_size_bytes_bounded(&p, 0, &mut files_seen, 4_096));
+            dirs.push((is_active, p));
+        }
+    }
+    dirs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let ordered = dirs.into_iter().map(|(_, p)| p).collect();
+    (ordered, active_ids, total_bytes)
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ArkLogLoadDiagnostic {
+    pub log_found: bool,
+    pub mod_load_warnings: Vec<String>,
+    pub shader_compile_lines: usize,
+    pub slowest_hint: String,
+}
+
+/// Read-only tail scan (up to 512 KiB) of `Saved/Logs/ShooterGame.log` for mod-load / shader stalls.
+pub fn inspect_ark_shooter_log(saved_dir: &Path) -> ArkLogLoadDiagnostic {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let log_path = saved_dir.join("Logs").join("ShooterGame.log");
+    let Ok(meta) = fs::symlink_metadata(&log_path) else {
+        return ArkLogLoadDiagnostic::default();
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return ArkLogLoadDiagnostic::default();
+    }
+    let Ok(mut f) = fs::File::open(&log_path) else {
+        return ArkLogLoadDiagnostic::default();
+    };
+    let cap = 512 * 1024u64;
+    let start = meta.len().saturating_sub(cap);
+    if start > 0 && f.seek(SeekFrom::Start(start)).is_err() {
+        return ArkLogLoadDiagnostic::default();
+    }
+    let mut buf = Vec::new();
+    let _ = f.take(cap).read_to_end(&mut buf);
+    let txt = String::from_utf8_lossy(&buf);
+
+    let mut shader_lines = 0usize;
+    let mut warnings: Vec<String> = Vec::new();
+    for line in txt.lines() {
+        let lo = line.to_ascii_lowercase();
+        if lo.contains("pso") || lo.contains("shader") || lo.contains("compiling") {
+            shader_lines += 1;
+        }
+        let is_mod_warn = (lo.contains("curseforge") || lo.contains("mod ") || lo.contains("modid"))
+            && (lo.contains("timeout") || lo.contains("failed") || lo.contains("hang")
+                || lo.contains("error") || lo.contains("warning") || lo.contains("slow"));
+        if is_mod_warn && warnings.len() < 6 {
+            let trimmed = line.trim();
+            let snippet = if trimmed.len() > 140 {
+                let mut e = 140;
+                while e > 0 && !trimmed.is_char_boundary(e) {
+                    e -= 1;
+                }
+                format!("{}...", &trimmed[..e])
+            } else {
+                trimmed.to_string()
+            };
+            if !warnings.contains(&snippet) {
+                warnings.push(snippet);
+            }
+        }
+    }
+    let slowest_hint = if let Some(first) = warnings.first() {
+        first.clone()
+    } else if shader_lines > 50 {
+        format!("{shader_lines} shader/PSO lines in log tail — warm caches before launch")
+    } else {
+        "No mod-load stalls detected in log tail".to_string()
+    };
+    ArkLogLoadDiagnostic {
+        log_found: true,
+        mod_load_warnings: warnings,
+        shader_compile_lines: shader_lines,
+        slowest_hint,
+    }
+}
+
+fn probe_utoc_metadata(paks_dir: Option<&Path>) -> (u32, usize) {
+    let Some(paks) = paks_dir else { return (0, 0) };
+    let mut paths: Vec<PathBuf> = Vec::new();
+    if let Ok(rd) = fs::read_dir(paks) {
+        for ent in rd.flatten().take(256) {
+            let p = ent.path();
+            if p.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("utoc")) == Some(true) {
+                paths.push(p);
+            }
+        }
+    }
+    paths.sort_by_key(|p| {
+        let is_global = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.eq_ignore_ascii_case("global.utoc"))
+            .unwrap_or(false);
+        (!is_global, p.clone())
+    });
+    let mut block_kb = 0u32;
+    let mut comp_count = 0usize;
+    for p in paths.into_iter().take(32) {
+        if let Some(info) = inspect_ue5_utoc_file(&p) {
+            if block_kb == 0 && info.compression_block_size >= 4096 {
+                block_kb = info.compression_block_size / 1024;
+            }
+            if info.is_compressed {
+                comp_count += 1;
+            }
+        }
+    }
+    (block_kb, comp_count)
+}
+
+fn probe_saved_cache_mb(config_dir: &Path, game_root: Option<&Path>) -> f64 {
+    let Some(saved) = resolve_ark_saved_dir(config_dir, game_root) else {
+        return 0.0;
+    };
+    let cache_dir = saved.join("Cache");
+    if !cache_dir.is_dir() {
+        return 0.0;
+    }
+    let mut seen = 0usize;
+    let bytes = dir_size_bytes_bounded(&cache_dir, 0, &mut seen, 2_048);
+    bytes as f64 / (1024.0 * 1024.0)
+}
 pub const ASA_STEAM_APP_ID: &str = "2399830";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -613,6 +913,11 @@ pub struct ArkHostAudit {
     pub storage_kind: ArkStorageKind,
     pub storage_free_gb: f64,
     pub storage_qd: usize,
+    pub utoc_block_kb: u32,
+    pub utoc_compressed_count: usize,
+    pub curseforge_mod_count: usize,
+    pub curseforge_mods_gb: f64,
+    pub saved_cache_mb: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -759,6 +1064,13 @@ pub struct ArkBoostPlan {
     pub level_stream_reg_granularity: u32,
     pub level_stream_unreg_granularity: u32,
     pub pso_precache_proxy_delay: u32,
+    pub io_disp_decomp_on_starvation: bool,
+    pub fast_load_priority_only: bool,
+    pub pso_keep_in_memory: bool,
+    pub pso_keep_graphics_max: u32,
+    pub pso_keep_compute_max: u32,
+    pub force_gc_after_stream_out: bool,
+    pub cont_inc_gc_pending_purge: bool,
     // Solver metrics
     pub maxsat_ok: bool,
     pub hv_boost: f64,
@@ -1495,6 +1807,20 @@ pub fn apply_ark_host_overrides(
         audit.shader_cache_dirs =
             discover_ark_shader_cache_dirs(audit.gpu_vendor, audit.game_root.as_deref());
     }
+    if game_dir.is_some() || config_dir.is_some() {
+        let (utoc_blk, utoc_comp) = probe_utoc_metadata(audit.paks_dir.as_deref());
+        audit.utoc_block_kb = utoc_blk;
+        audit.utoc_compressed_count = utoc_comp;
+        if let Some(gr) = audit.game_root.as_deref() {
+            let (cf_dirs, _, cf_bytes) = discover_ark_curseforge_mod_dirs(gr);
+            audit.curseforge_mod_count = cf_dirs.len();
+            audit.curseforge_mods_gb = cf_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+        } else {
+            audit.curseforge_mod_count = 0;
+            audit.curseforge_mods_gb = 0.0;
+        }
+        audit.saved_cache_mb = probe_saved_cache_mb(&audit.config_dir, audit.game_root.as_deref());
+    }
 }
 
 pub fn probe_ark_host() -> ArkHostAudit {
@@ -1623,6 +1949,15 @@ pub fn probe_ark_host_with_options(
     let (storage_kind, storage_free_gb) =
         probe_ark_storage_info(game_root.as_deref().unwrap_or(&cfg_dir));
     let storage_qd = storage_kind.recommended_qd();
+    let (utoc_block_kb, utoc_compressed_count) = probe_utoc_metadata(paks_dir.as_deref());
+    let (curseforge_mod_count, curseforge_mods_gb) = match game_root.as_deref() {
+        Some(gr) => {
+            let (dirs, _, bytes) = discover_ark_curseforge_mod_dirs(gr);
+            (dirs.len(), bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+        }
+        None => (0, 0.0),
+    };
+    let saved_cache_mb = probe_saved_cache_mb(&cfg_dir, game_root.as_deref());
     ArkHostAudit {
         gpu_name,
         gpu_vendor: vendor,
@@ -1665,6 +2000,11 @@ pub fn probe_ark_host_with_options(
         storage_kind,
         storage_free_gb,
         storage_qd,
+        utoc_block_kb,
+        utoc_compressed_count,
+        curseforge_mod_count,
+        curseforge_mods_gb,
+        saved_cache_mb,
     }
 }
 
@@ -2420,11 +2760,16 @@ pub fn solve_ark_boost_plan_full(
     } else {
         64u32
     };
-    let io_disp_buffer_kb = match storage_kind {
+    let mut io_disp_buffer_kb = match storage_kind {
         ArkStorageKind::NvmeSsd => 512u32,
         ArkStorageKind::SataSsd | ArkStorageKind::Unknown => 256u32,
         ArkStorageKind::Hdd => 128u32,
     };
+    if (64..=512).contains(&audit.utoc_block_kb) {
+        let blk = audit.utoc_block_kb;
+        let aligned = (io_disp_buffer_kb / blk).max(1) * blk;
+        io_disp_buffer_kb = aligned.clamp(128, 512);
+    }
     let io_disp_decomp_workers = logical_cores.saturating_sub(2).clamp(4, 12);
     let io_disp_sort_by_offset = storage_kind == ArkStorageKind::Hdd;
     let (level_stream_reg_granularity, level_stream_unreg_granularity) =
@@ -2438,6 +2783,19 @@ pub fn solve_ark_boost_plan_full(
     } else {
         0u32
     };
+    let io_disp_decomp_on_starvation = true;
+    let fast_load_priority_only =
+        storage_kind == ArkStorageKind::Hdd || is_constrained_uma || audit.ram_mb <= 16_500;
+    let pso_keep_in_memory = audit.gpu_vendor == GpuVendor::Nvidia;
+    let (pso_keep_graphics_max, pso_keep_compute_max) = if audit.ram_mb >= 48_000 {
+        (4_000u32, 1_024u32)
+    } else if audit.ram_mb >= 28_000 {
+        (2_000u32, 512u32)
+    } else {
+        (1_000u32, 256u32)
+    };
+    let force_gc_after_stream_out = audit.ram_mb == 0 || audit.ram_mb <= 20_000;
+    let cont_inc_gc_pending_purge = audit.ram_mb == 0 || audit.ram_mb < 28_000;
 
     ArkBoostPlan {
         mode,
@@ -2573,6 +2931,13 @@ pub fn solve_ark_boost_plan_full(
         level_stream_reg_granularity,
         level_stream_unreg_granularity,
         pso_precache_proxy_delay,
+        io_disp_decomp_on_starvation,
+        fast_load_priority_only,
+        pso_keep_in_memory,
+        pso_keep_graphics_max,
+        pso_keep_compute_max,
+        force_gc_after_stream_out,
+        cont_inc_gc_pending_purge,
         maxsat_ok: sat.sat,
         hv_boost,
         hv_stock,
@@ -2776,11 +3141,18 @@ pub fn run_ark_doctor(audit: &ArkHostAudit, plan: &ArkBoostPlan) -> Vec<ArkDocto
         .unwrap_or(0.0);
     checks.push(ArkDoctorCheck {
         id: "12_PSO_CACHE",
-        status: if pso_mb > 4_096.0 { "WARN" } else { "PASS" },
+        status: if pso_mb > 4_096.0 || audit.saved_cache_mb > 2_048.0 { "WARN" } else { "PASS" },
         detail: format!(
-            "{:.1} MB{}",
+            "{:.1} MB | saved_cache={:.1} MB | cf_mods={} ({:.1} GB){}",
             pso_mb,
-            if pso_mb > 4_096.0 { " (bloated — run repair-cache)" } else { " (healthy)" }
+            audit.saved_cache_mb,
+            audit.curseforge_mod_count,
+            audit.curseforge_mods_gb,
+            if pso_mb > 4_096.0 || audit.saved_cache_mb > 2_048.0 {
+                " (bloated — run repair-cache)"
+            } else {
+                " (healthy)"
+            }
         ),
     });
     // 13. UE 5.5 Chaos Physics & Harmonic Cadence
@@ -2818,16 +3190,20 @@ pub fn run_ark_doctor(audit: &ArkHostAudit, plan: &ArkBoostPlan) -> Vec<ArkDocto
         id: "15_DATA_STREAMING",
         status: if audit.storage_free_gb > 0.0 && audit.storage_free_gb < 15.0 { "WARN" } else { "PASS" },
         detail: format!(
-            "{} | QD={} | free={:.1} GB | nanite_bw={:.1} | vt_fb={} | cards_min={} | io_buf={}MB | io_cache={}MB | decomp={}",
+            "{} | QD={} | free={:.1} GB | nanite_bw={:.1} | io_buf={}MB | io_cache={}MB | decomp={}{} | strm_gc={}",
             audit.storage_kind.label(),
             plan.storage_qd,
             audit.storage_free_gb,
             plan.nanite_bw_limit_mb_s,
-            plan.vt_feedback_factor,
-            plan.lumen_mesh_cards_min_size,
             plan.io_disp_buffer_mb,
             plan.io_disp_cache_mb,
-            plan.io_disp_decomp_workers
+            plan.io_disp_decomp_workers,
+            if audit.utoc_block_kb > 0 {
+                format!(" | utoc_blk={}KB", audit.utoc_block_kb)
+            } else {
+                String::new()
+            },
+            u8::from(plan.force_gc_after_stream_out)
         ),
     });
     // 16. GC Clustering, Occluded-Mip VRAM, Audio, Network & Pagefile Hygiene
@@ -2900,6 +3276,63 @@ pub fn format_ark_audit(a: &ArkHostAudit) -> String {
         s,
         "Storage    : {} | QD={} | Free={:.1} GB",
         a.storage_kind.label(), a.storage_qd, a.storage_free_gb
+    );
+    let _ = writeln!(
+        s,
+        "Mods/Cache : cf_mods={} ({:.2} GB) | saved_cache={:.1} MB | utoc_blk={}KB (comp={})",
+        a.curseforge_mod_count, a.curseforge_mods_gb, a.saved_cache_mb,
+        a.utoc_block_kb, a.utoc_compressed_count
+    );
+    s
+}
+
+/// Applies optional `--fast-load` override to shorten blocking PSO waits on loading screens.
+pub fn apply_ark_fast_load_override(plan: &mut ArkBoostPlan, fast_load: bool) {
+    if fast_load {
+        plan.fast_load_priority_only = true;
+    }
+}
+
+/// Formats read-only ASA loading diagnostics (`.utoc`, CurseForge mods, `Saved/Cache`, `ShooterGame.log`).
+pub fn format_ark_load_profile(a: &ArkHostAudit, p: &ArkBoostPlan) -> String {
+    let mut s = String::new();
+    let _ = writeln!(s, "=== ArkBoost v{ARK_BOOST_VERSION} — ASA Loading Profile ===");
+    let _ = writeln!(
+        s,
+        "Storage    : {} | QD={} | Free={:.1} GB | IoBuf={}MB Cache={}MB {}KB Dec={}",
+        a.storage_kind.label(), p.storage_qd, a.storage_free_gb,
+        p.io_disp_buffer_mb, p.io_disp_cache_mb, p.io_disp_buffer_kb, p.io_disp_decomp_workers
+    );
+    let _ = writeln!(
+        s,
+        "IoStore    : utoc_blk={}KB | compressed_containers={} | DecompOnStarve={}",
+        a.utoc_block_kb, a.utoc_compressed_count, p.io_disp_decomp_on_starvation
+    );
+    let _ = writeln!(
+        s,
+        "Mods/Cache : cf_mods={} ({:.2} GB) | saved_cache={:.1} MB",
+        a.curseforge_mod_count, a.curseforge_mods_gb, a.saved_cache_mb
+    );
+    let _ = writeln!(
+        s,
+        "PSO/GC     : FastPSO={} | KeepPSO={} (gfx={}, cmp={}) | StrmGC={} IncGC={}",
+        p.fast_load_priority_only, p.pso_keep_in_memory, p.pso_keep_graphics_max,
+        p.pso_keep_compute_max, p.force_gc_after_stream_out, p.cont_inc_gc_pending_purge
+    );
+    let diag = resolve_ark_saved_dir(&a.config_dir, a.game_root.as_deref())
+        .map(|sd| inspect_ark_shooter_log(&sd))
+        .unwrap_or_default();
+    let _ = writeln!(
+        s,
+        "Log Diag   : found={} | shader_lines={} | hint={}",
+        diag.log_found, diag.shader_compile_lines, diag.slowest_hint
+    );
+    for w in &diag.mod_load_warnings {
+        let _ = writeln!(s, "  warn     : {w}");
+    }
+    let _ = writeln!(
+        s,
+        "Steam Tip  : Launch Options -> -NoSplash  (add -log temporarily to trace slow mods)"
     );
     s
 }
@@ -2983,10 +3416,11 @@ pub fn format_ark_plan(p: &ArkBoostPlan) -> String {
     );
     let _ = writeln!(
         s,
-        "FastLoad   : IoBuf={}MB IoCache={}MB {}KB Decomp={} Sort={} | Reg={} Unreg={} | PsoDelay={}",
+        "FastLoad   : IoBuf={}MB Cache={}MB {}KB Dec={} Sort={} | Reg={}/{} | FastPSO={} KeepPSO={} StrmGC={}",
         p.io_disp_buffer_mb, p.io_disp_cache_mb, p.io_disp_buffer_kb, p.io_disp_decomp_workers,
         u8::from(p.io_disp_sort_by_offset), p.level_stream_reg_granularity,
-        p.level_stream_unreg_granularity, p.pso_precache_proxy_delay
+        p.level_stream_unreg_granularity, u8::from(p.fast_load_priority_only),
+        u8::from(p.pso_keep_in_memory), u8::from(p.force_gc_after_stream_out)
     );
     let _ = writeln!(
         s,
@@ -3017,7 +3451,7 @@ pub fn format_ark_profile_diff(p: &ArkBoostPlan) -> String {
     let _ = writeln!(s, "{:<26} | {:<20} | {} {}Hz ({}x{}) iter={}/{} debris={}", "Chaos Physics", "Untuned (no sleep)", p.physics_tier.label(), p.phys_harmonic_hz, p.fps_cap, p.phys_substeps, p.chaos_solver_iterations, p.chaos_pushout_iterations, p.chaos_debris_budget);
     let _ = writeln!(s, "{:<26} | {:<20} | {} QD={} NaniteBW={:.1} CardsMin={}", "Data / Streaming", "Unpaced spikes", p.storage_kind.label(), p.storage_qd, p.nanite_bw_limit_mb_s, p.lumen_mesh_cards_min_size);
     let _ = writeln!(s, "{:<26} | {:<20} | GC={} HidMip={:.2} Audio={} Net={}B/s", "Net / Audio / GC", "Defaults (high churn)", p.gc_clustering, p.stream_hidden_prim_scale, p.audio_max_channels, p.net_max_client_rate);
-    let _ = writeln!(s, "{:<26} | {:<20} | IoBuf={}MB Cache={}MB {}KB Decomp={} Sort={}", "FastLoad / IoDispatcher", "8MB buf / 0MB cache", p.io_disp_buffer_mb, p.io_disp_cache_mb, p.io_disp_buffer_kb, p.io_disp_decomp_workers, u8::from(p.io_disp_sort_by_offset));
+    let _ = writeln!(s, "{:<26} | {:<20} | IoBuf={}MB Cache={}MB {}KB Dec={} FastPSO={} StrmGC={}", "FastLoad / IoDispatcher", "8MB buf / 0MB cache", p.io_disp_buffer_mb, p.io_disp_cache_mb, p.io_disp_buffer_kb, p.io_disp_decomp_workers, u8::from(p.fast_load_priority_only), u8::from(p.force_gc_after_stream_out));
     let _ = writeln!(s, "{:<26} | {:<20} | {:.4} ({:+.1}%)", "3D Pareto Hypervolume", format!("{:.4}", p.hv_stock), p.hv_boost, p.hv_gain_pct);
     s
 }
@@ -3126,7 +3560,12 @@ mod tests {
             shader_cache_dirs: Vec::new(),
             storage_kind: ArkStorageKind::NvmeSsd,
             storage_free_gb: 250.0,
-            storage_qd: 8,
+            storage_qd: 12,
+            utoc_block_kb: 0,
+            utoc_compressed_count: 0,
+            curseforge_mod_count: 0,
+            curseforge_mods_gb: 0.0,
+            saved_cache_mb: 0.0,
         }
     }
 
@@ -3422,6 +3861,76 @@ mod tests {
         let txt = format_ark_plan(&ph);
         let fl = txt.lines().find(|l| l.starts_with("FastLoad")).expect("FastLoad line");
         assert!(fl.len() <= 104, "FastLoad line too wide ({}): {fl}", fl.len());
+    }
+
+    #[test]
+    fn utoc_header_parser_and_curseforge_mod_discovery_and_pso_gc_work() {
+        let mut hdr = vec![0u8; 96];
+        hdr[0..16].copy_from_slice(b"-==--==--==--==-");
+        hdr[16] = 6;
+        hdr[24..28].copy_from_slice(&420u32.to_le_bytes());
+        hdr[28..32].copy_from_slice(&1024u32.to_le_bytes());
+        hdr[36..40].copy_from_slice(&1u32.to_le_bytes());
+        hdr[44..48].copy_from_slice(&65_536u32.to_le_bytes());
+        hdr[52..56].copy_from_slice(&2u32.to_le_bytes());
+        hdr[80] = 0x09; // Compressed | Indexed
+        let parsed = parse_ue5_utoc_header(&hdr).expect("valid utoc");
+        assert_eq!(parsed.version, 6);
+        assert_eq!(parsed.entry_count, 420);
+        assert_eq!(parsed.compression_block_size, 65_536);
+        assert_eq!(parsed.partition_count, 2);
+        assert!(parsed.is_compressed && parsed.is_indexed && !parsed.is_encrypted);
+        assert!(parse_ue5_utoc_header(&hdr[..40]).is_none());
+
+        let root = std::env::temp_dir().join(format!("ark_cf_v260_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let m1 = root.join("ShooterGame\\Binaries\\Win64\\ShooterGame\\Mods\\83374\\929110");
+        let m2 = root.join("ShooterGame\\Binaries\\Win64\\ShooterGame\\Mods\\83374\\999999");
+        let ud = root.join("ShooterGame\\Binaries\\Win64\\ShooterGame\\ModsUserData\\83374");
+        let logs = root.join("ShooterGame\\Saved\\Logs");
+        let cache = root.join("ShooterGame\\Saved\\Cache");
+        fs::create_dir_all(&m1).expect("m1");
+        fs::create_dir_all(&m2).expect("m2");
+        fs::create_dir_all(&ud).expect("ud");
+        fs::create_dir_all(&logs).expect("logs");
+        fs::create_dir_all(&cache).expect("cache");
+        fs::write(m1.join("mod.utoc"), &hdr).expect("utoc");
+        fs::write(m2.join("old.bin"), vec![1u8; 4096]).expect("old");
+        fs::write(
+            ud.join("library.json"),
+            r#"[{"modId":929110,"isActive":true},{"modId":999999,"isActive":false}]"#,
+        ).expect("lib");
+        fs::write(
+            logs.join("ShooterGame.log"),
+            "Compiling shader PSO batch\nCurseForge modId 929110 load warning slow\n",
+        ).expect("log");
+        fs::write(cache.join("stale.bin"), vec![2u8; 8192]).expect("cache");
+
+        let (dirs, active, bytes) = discover_ark_curseforge_mod_dirs(&root);
+        assert_eq!(active, vec!["929110".to_string()]);
+        assert_eq!(dirs.len(), 2);
+        assert!(dirs[0].ends_with("929110"));
+        assert!(bytes >= 4096 + hdr.len() as u64);
+
+        let diag = inspect_ark_shooter_log(&root.join("ShooterGame\\Saved"));
+        assert!(diag.log_found);
+        assert_eq!(diag.shader_compile_lines, 1);
+        assert!(!diag.mod_load_warnings.is_empty());
+
+        let mut nv = synthetic_audit("NVIDIA GeForce RTX 4080", GpuVendor::Nvidia, 16384, 16384, 65536, false, 3840, 2160, 144.0);
+        nv.utoc_block_kb = 64;
+        let mut p = solve_ark_boost_plan_full(&nv, ArkBoostMode::EpicHighEnd, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Dlss, ArkFrameGenMode::Auto);
+        assert!(p.pso_keep_in_memory);
+        assert_eq!(p.pso_keep_graphics_max, 4_000);
+        assert!(!p.force_gc_after_stream_out);
+        assert!(!p.cont_inc_gc_pending_purge);
+        assert!(!p.fast_load_priority_only);
+        apply_ark_fast_load_override(&mut p, true);
+        assert!(p.fast_load_priority_only);
+        let prof = format_ark_load_profile(&nv, &p);
+        assert!(prof.contains("-NoSplash"));
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

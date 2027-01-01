@@ -1,4 +1,4 @@
-//! ArkBoost v2.5.0 — Cross-Vendor SM5.0 Pyramidal Optical Flow + `S^3` ZCBF Verifier,
+//! ArkBoost v2.6.0 — Cross-Vendor SM5.0 Pyramidal Optical Flow + `S^3` ZCBF Verifier,
 //! Multi-GPU Dual-Adapter Pre-Flight Bench, Reversible PSO/Shader Cache Repair &
 //! 1-Click ARK DevKit / UE 5.5 `HyperPath + HyperPhysics + HyperData` Mod Plugin Exporter.
 //!
@@ -564,7 +564,8 @@ pub fn repair_ark_shader_cache(
             return Err("Refusing to traverse symlinked Saved directory.".into());
         }
     }
-    let mut found: Vec<(PathBuf, u64)> = Vec::new();
+    let mut found: Vec<(PathBuf, u64, bool)> = Vec::new();
+    let mut saved_cache_files = 0usize;
     if let Ok(rd) = fs::read_dir(&saved) {
         for ent in rd.flatten() {
             if let Ok(ft) = ent.file_type() {
@@ -575,7 +576,25 @@ pub fn repair_ark_shader_cache(
                 let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
                 if ext == "upipelinecache" || ext == "ushaderprecache" {
                     let sz = ent.metadata().map(|m| m.len()).unwrap_or(0);
-                    found.push((p, sz));
+                    found.push((p, sz, false));
+                }
+            }
+        }
+    }
+    let cache_dir = saved.join("Cache");
+    if let Ok(meta) = fs::symlink_metadata(&cache_dir) {
+        if !meta.file_type().is_symlink() && meta.is_dir() {
+            if let Ok(rd) = fs::read_dir(&cache_dir) {
+                for ent in rd.flatten().take(512) {
+                    if let Ok(ft) = ent.file_type() {
+                        if ft.is_symlink() || !ft.is_file() {
+                            continue;
+                        }
+                        let p = ent.path();
+                        let sz = ent.metadata().map(|m| m.len()).unwrap_or(0);
+                        found.push((p, sz, true));
+                        saved_cache_files += 1;
+                    }
                 }
             }
         }
@@ -583,11 +602,11 @@ pub fn repair_ark_shader_cache(
     let total_mb: f64 = if found.is_empty() {
         0.0
     } else {
-        found.iter().map(|(_, sz)| *sz as f64 / (1024.0 * 1024.0)).sum()
+        found.iter().map(|(_, sz, _)| *sz as f64 / (1024.0 * 1024.0)).sum()
     };
     if !apply || found.is_empty() {
         return Ok(format!(
-            "ARK_CACHE_REPAIR|dry_run={}|files={}|total_mb={total_mb:.2}",
+            "ARK_CACHE_REPAIR|dry_run={}|files={}|saved_cache_files={saved_cache_files}|total_mb={total_mb:.2}",
             !apply,
             found.len()
         ));
@@ -601,12 +620,19 @@ pub fn repair_ark_shader_cache(
         suffix += 1;
     }
     fs::create_dir_all(&bak_dir).map_err(|e| format!("mkdir {}: {e}", bak_dir.display()))?;
+    let sc_bak = bak_dir.join("SavedCache");
     let mut moved = 0usize;
-    for (p, _) in found {
+    for (p, _, in_saved_cache) in found {
         if let Some(name) = p.file_name() {
-            if let Err(e) = fs::rename(&p, bak_dir.join(name)) {
+            let dst = if in_saved_cache {
+                fs::create_dir_all(&sc_bak).map_err(|e| format!("mkdir {}: {e}", sc_bak.display()))?;
+                sc_bak.join(name)
+            } else {
+                bak_dir.join(name)
+            };
+            if let Err(e) = fs::rename(&p, &dst) {
                 if moved == 0 {
-                    let _ = fs::remove_dir(&bak_dir);
+                    let _ = fs::remove_dir_all(&bak_dir);
                 }
                 return Err(format!("move {}: {e}", p.display()));
             }
@@ -614,7 +640,7 @@ pub fn repair_ark_shader_cache(
         }
     }
     Ok(format!(
-        "ARK_CACHE_REPAIR|dry_run=false|moved={moved}|total_mb={total_mb:.2}|backup={}",
+        "ARK_CACHE_REPAIR|dry_run=false|moved={moved}|saved_cache_files={saved_cache_files}|total_mb={total_mb:.2}|backup={}",
         bak_dir.display()
     ))
 }
@@ -777,16 +803,20 @@ mod tests {
         let saved = dir.join("Saved");
         let cfg = saved.join("Config").join("Windows");
         fs::create_dir_all(&cfg).expect("mkdir");
+        fs::create_dir_all(saved.join("Cache")).expect("mkdir cache");
         fs::write(saved.join("ArkAscended.upipelinecache"), vec![1u8; 4096]).expect("pso");
+        fs::write(saved.join("Cache").join("stale.bin"), vec![2u8; 4096]).expect("stale");
         let a = ArkHostAudit { config_dir: cfg, ..ArkHostAudit::default() };
         let dry = repair_ark_shader_cache(&a, false, false).expect("dry");
-        assert!(dry.contains("dry_run=true") && dry.contains("files=1"));
+        assert!(dry.contains("dry_run=true") && dry.contains("files=2") && dry.contains("saved_cache_files=1"));
         assert!(saved.join("ArkAscended.upipelinecache").is_file());
+        assert!(saved.join("Cache").join("stale.bin").is_file());
         let blocked = repair_ark_shader_cache(&a, true, true);
         assert!(blocked.is_err());
         let real = repair_ark_shader_cache(&a, true, false).expect("apply");
-        assert!(real.contains("moved=1"));
+        assert!(real.contains("moved=2") && real.contains("saved_cache_files=1"));
         assert!(!saved.join("ArkAscended.upipelinecache").is_file());
+        assert!(!saved.join("Cache").join("stale.bin").is_file());
         let _ = fs::remove_dir_all(&dir);
     }
 

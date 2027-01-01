@@ -1,20 +1,22 @@
-//! `ark_boost.exe` v2.5.0 — BattlEye-Safe Universal ARK: Survival Ascended (UE 5.5) Optimizer.
+//! `ark_boost.exe` v2.6.0 — BattlEye-Safe Universal ARK: Survival Ascended (UE 5.5) Optimizer.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use stackc::ark_boost_core::{
-    apply_ark_host_overrides, clear_windows_high_perf_gpu_pref, default_ark_boost_data_dir,
-    format_ark_audit, format_ark_diagnostic_report, format_ark_plan, format_ark_profile_diff,
-    probe_ark_host_with_options, run_ark_doctor, run_ark_roofline_bench,
-    set_windows_high_perf_gpu_pref, solve_ark_boost_plan_full, ArkBoostMode, ArkFrameGenMode,
-    ArkPolicyMode, ArkUpscaler, ARK_BOOST_VERSION,
+    apply_ark_fast_load_override, apply_ark_host_overrides, clear_windows_high_perf_gpu_pref,
+    default_ark_boost_data_dir, format_ark_audit, format_ark_diagnostic_report,
+    format_ark_load_profile, format_ark_plan, format_ark_profile_diff, probe_ark_host_with_options,
+    run_ark_doctor, run_ark_roofline_bench, set_windows_high_perf_gpu_pref,
+    solve_ark_boost_plan_full, ArkBoostMode, ArkFrameGenMode, ArkPolicyMode, ArkUpscaler,
+    ARK_BOOST_VERSION,
 };
 use stackc::ark_boost_gui::{run_ark_boost_gui, stop_other_ark_boost_instances};
 use stackc::ark_boost_ini::{
     apply_ark_boost_to_dir, apply_ark_nvapi_drs_isolated, export_ark_defender_script,
-    guard_ark_boost_config, is_ark_running, launch_ark_boosted_opts, prewarm_ark_caches_for_map,
-    restore_ark_configs, run_ark_load_bench, run_ark_self_test, watch_ark_session,
+    guard_ark_boost_config, is_ark_running, launch_ark_boosted_opts, launch_ark_boosted_parallel,
+    prewarm_ark_caches_for_map, restore_ark_configs, run_ark_load_bench, run_ark_self_test,
+    watch_ark_session,
 };
 use stackc::ark_boost_opt::{
     backup_ark_saves_pzr1, export_ark_devkit_hyperpath_plugin, export_ark_sys_hygiene_script,
@@ -94,7 +96,7 @@ fn validate_enum_flag(flag: &str, raw: &str) -> Result<(), String> {
 
 fn validate_cli_args(args: &[String]) -> Result<(), String> {
     const BOOL_FLAGS: &[&str] = &[
-        "--force", "--apply", "--export-wof", "--bench", "--no-splash", "--set", "--clear",
+        "--force", "--apply", "--export-wof", "--bench", "--no-splash", "--fast-load", "--parallel-prewarm", "--set", "--clear",
         "--gui", "--stop-gui", "--version", "-V", "--help", "-h",
     ];
     const VALUE_FLAGS: &[&str] = &[
@@ -193,10 +195,11 @@ fn print_help() {
            ark_boost apply [--mode=...] [--policy=mp|sp] [--force]\n\
            ark_boost guard [--mode=...] [--force]               Check & repair config drift\n\
            ark_boost restore [--force]                          Restore .pre_ark_boost.bak originals\n\
-           ark_boost prewarm [--budget-mb=N] [--map=NAME]       QD + active-map PrefetchVirtualMemory pre-warm\n\
-           ark_boost load-bench                                 16 MiB prefetch + seq/rand read bench\n\
-           ark_boost watch [--ticks=N] [--interval-ms=M]        I/O-aware loading-burst + VRAM governor\n\
-           ark_boost launch [--mode=...] [--map=NAME] [--no-splash]\n\
+           ark_boost prewarm [--budget-mb=N] [--map=NAME]       Batched QD/LCN + CurseForge pre-warm\n\
+           ark_boost load-bench                                 Physical unbuffered + prefetch + cache bench\n\
+           ark_boost load-profile                               .utoc/CurseForge/Cache/log load diagnostics\n\
+           ark_boost watch [--ticks=N] [--interval-ms=M]        I/O-aware governor + load-burst profiler\n\
+           ark_boost launch [--mode=...] [--map=NAME] [--no-splash] [--parallel-prewarm]\n\
            ark_boost export-report [out.txt]                    Save scrubbed diagnostic report\n\
            ark_boost gpu-pref [--set|--clear]                   Pin/clear Windows High-Perf dGPU\n\
            ark_boost nv-drs [--mode=...]                        Isolated app-only NVIDIA DRS profile\n\
@@ -227,6 +230,8 @@ fn main() -> ExitCode {
     let export_wof = args.iter().any(|a| a == "--export-wof");
     let run_bench = args.iter().any(|a| a == "--bench");
     let no_splash = args.iter().any(|a| a == "--no-splash");
+    let fast_load = args.iter().any(|a| a == "--fast-load");
+    let parallel_prewarm = args.iter().any(|a| a == "--parallel-prewarm");
     let map_hint = parse_opt(&args, "--map");
     let gpu_idx = match parse_u32_opt(&args, "--gpu") {
         Ok(v) => v,
@@ -292,7 +297,8 @@ fn main() -> ExitCode {
         other => {
             let mut a = probe_ark_host_with_options(gpu_idx, disp_idx, run_bench);
             apply_ark_host_overrides(&mut a, game_dir.as_deref(), cfg_dir.as_deref());
-            let plan = solve_ark_boost_plan_full(&a, mode, policy, upscaler, fg_mode);
+            let mut plan = solve_ark_boost_plan_full(&a, mode, policy, upscaler, fg_mode);
+            apply_ark_fast_load_override(&mut plan, fast_load);
             match other {
                 "preflight-all" => {
                     let pf = run_ark_preflight_all(&a);
@@ -465,20 +471,33 @@ fn main() -> ExitCode {
                 "load-bench" => {
                     let lb = run_ark_load_bench(&a);
                     println!(
-                        "LOAD_BENCH_OK|storage={}|qd={}|fixture_mb={}|prefetch_mb_s={:.1}|api_hit={}|seq_mb_s={:.1}|seq_us={:.1}|rand_mb_s={:.1}|rand_us={:.1}|ms={:.1}",
-                        lb.storage_kind, lb.storage_qd, lb.fixture_mb, lb.prefetch_mb_s,
-                        lb.prefetch_api_hit, lb.seq_read_mb_s, lb.seq_us_per_chunk,
-                        lb.rand_read_mb_s, lb.rand_us_per_chunk, lb.elapsed_ms
+                        "LOAD_BENCH_OK|storage={}|qd={}|fixture_mb={}|phys_ok={}|phys_seq_mb_s={:.1}|phys_rand_mb_s={:.1}|rec_qd={}|rec_io_kb={}|prefetch_mb_s={:.1}|api_hit={}|seq_mb_s={:.1}|rand_mb_s={:.1}|ms={:.1}",
+                        lb.storage_kind, lb.storage_qd, lb.fixture_mb,
+                        lb.phys_unbuffered_ok, lb.phys_seq_mb_s, lb.phys_rand_mb_s,
+                        lb.recommended_qd, lb.recommended_io_buf_kb,
+                        lb.prefetch_mb_s, lb.prefetch_api_hit,
+                        lb.seq_read_mb_s, lb.rand_read_mb_s, lb.elapsed_ms
                     );
+                    ExitCode::SUCCESS
+                }
+                "load-profile" => {
+                    print!("{}", format_ark_load_profile(&a, &plan));
                     ExitCode::SUCCESS
                 }
                 "watch" => {
                     print!("{}", watch_ark_session(&a, ticks, interval_ms));
                     ExitCode::SUCCESS
                 }
-                "launch" => match launch_ark_boosted_opts(&a, &plan, no_splash, map_hint) {
-                    Ok(msg) => { println!("{msg}"); ExitCode::SUCCESS }
-                    Err(e) => { eprintln!("LAUNCH_ERR|{e}"); ExitCode::FAILURE }
+                "launch" => {
+                    let res = if parallel_prewarm {
+                        launch_ark_boosted_parallel(&a, &plan, no_splash, map_hint, true)
+                    } else {
+                        launch_ark_boosted_opts(&a, &plan, no_splash, map_hint)
+                    };
+                    match res {
+                        Ok(msg) => { println!("{msg}"); ExitCode::SUCCESS }
+                        Err(e) => { eprintln!("LAUNCH_ERR|{e}"); ExitCode::FAILURE }
+                    }
                 },
                 "gpu-pref" => {
                     let Some(exe) = &a.game_exe else {

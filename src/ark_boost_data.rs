@@ -1,4 +1,4 @@
-//! ArkBoost v2.5.0 — FastCDC Parallel `PTZ-LZ2` Dedup Save Archiver, Hardware SHA-NI SHA-256,
+//! ArkBoost v2.6.0 — FastCDC Parallel `PTZ-LZ2` Dedup Save Archiver, Hardware SHA-NI SHA-256,
 //! Entropy-Guided Storage Scanner (Parallel WOF), Parallel 64-Slot LRU Restore & BC7/BC6H Suite.
 //!
 //! Zero external crates, zero `.unwrap()`/`.expect()` outside `#[cfg(test)]`, zero DLL injection.
@@ -12,7 +12,7 @@ use std::io::{BufReader, BufWriter, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use crate::ark_boost_core::{ArkBoostPlan, ArkHostAudit, ARK_BOOST_VERSION};
+use crate::ark_boost_core::{inspect_ue5_utoc_file, ArkBoostPlan, ArkHostAudit, ARK_BOOST_VERSION};
 use crate::deep_io::write_atomic_bytes;
 use crate::ecstatica_core::ParallelPool;
 use crate::ptz_parallel_rans::{
@@ -431,7 +431,19 @@ pub fn scan_ark_storage_entropy(root: &Path, max_files: usize) -> ArkStorageEntr
         pool.par_for(n, 4, |start, end| {
             let mut local = Vec::with_capacity(end - start);
             for (idx, (p, _)) in files[start..end].iter().enumerate() {
-                let s = scan_file_entropy_class(p).map(|x| (x.class, x.est_savings_pct));
+                let is_oodle_ucas = p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("ucas"))
+                    == Some(true)
+                    && inspect_ue5_utoc_file(&p.with_extension("utoc"))
+                        .map(|h| h.is_compressed)
+                        .unwrap_or(false);
+                let s = if is_oodle_ucas {
+                    None
+                } else {
+                    scan_file_entropy_class(p).map(|x| (x.class, x.est_savings_pct))
+                };
                 local.push((start + idx, s));
             }
             if let Ok(mut g) = results.lock() {
@@ -1455,7 +1467,7 @@ pub fn export_ark_sys_hygiene_script(
 // 5. DevKit / UE 5.5 Data Efficiency Header (`HyperDataPzr1.h`)
 // ============================================================================
 
-pub const HYPER_ARK_DATA_PZR1_H: &str = r#"// ArkHyperPathMod v2.5.0 — BC7/BC6H Plane De-Interleaver, 3-Probe Entropy Gate & Zen DDC Guide
+pub const HYPER_ARK_DATA_PZR1_H: &str = r#"// ArkHyperPathMod v2.6.0 — BC7/BC6H Plane De-Interleaver, 3-Probe Entropy Gate & Zen DDC Guide
 // Single-Player / Unofficial ARK DevKit (UE 5.5) only — zero external dependencies.
 #pragma once
 #include <cmath>
@@ -1624,8 +1636,17 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("mkdir");
         fs::write(dir.join("notes.log"), "ARK log line repeated ok\n".repeat(400)).expect("write log");
+        let mut hdr = vec![0u8; 96];
+        hdr[0..16].copy_from_slice(b"-==--==--==--==-");
+        hdr[16] = 6;
+        hdr[36..40].copy_from_slice(&1u32.to_le_bytes()); // Oodle compressed
+        hdr[44..48].copy_from_slice(&65_536u32.to_le_bytes());
+        hdr[80] = 0x01;
+        fs::write(dir.join("pack.utoc"), &hdr).expect("write utoc");
+        fs::write(dir.join("pack.ucas"), "compressible placeholder\n".repeat(200)).expect("write ucas");
         let rep = scan_ark_storage_entropy(&dir, 64);
         assert_eq!(rep.lzx_files, 1);
+        assert!(rep.skipped_files >= 1, "expected Oodle-compressed .ucas to be skipped");
         let script = export_ark_wof_compression_script(&dir, &rep).expect("script");
         let script_txt = fs::read_to_string(&script).expect("read script");
         assert!(script_txt.contains("/exe:lzx") && script_txt.contains("WOF_REVERT_DONE"));

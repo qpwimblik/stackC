@@ -1,7 +1,7 @@
-//! ArkBoost v2.5.0 — Crash-Safe UE 5.5 INI Patcher, BattlEye-Safe Policy Isolation,
+//! ArkBoost v2.6.0 — Crash-Safe UE 5.5 INI Patcher, BattlEye-Safe Policy Isolation,
 //! Chaos Physics & Harmonic Substeps, Data-Efficiency Streaming + Net/Audio/GC Hygiene,
-//! Fast-Loading IoDispatcher + Async PSO Precaching, Drift Guard, Byte-Exact Restore,
-//! Storage-QD Active-Map Pre-Warmer & Dynamic I/O-Aware Loading-Burst Governor.
+//! Fast-Loading IoDispatcher + Async PSO Precaching + Level-Unload GC, Batched + LCN
+//! Active-Map/CurseForge Pre-Warmer, Two-Stage Overlapped Launch & Load-Burst Profiler.
 //!
 //! Zero external crates, zero `.unwrap()`/`.expect()` outside `#[cfg(test)]`, zero DLL injection.
 //! `fan_out = 4`: `crate::ark_boost_core`, `crate::deep_hw`, `crate::deep_io`, `crate::wukong_boost_hw`.
@@ -15,12 +15,16 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::ark_boost_core::{
-    classify_ark_gpu_tier, classify_ark_roofline, estimate_ark_gpu_tflops, probe_ark_host,
-    resolve_ark_saved_dir, solve_ark_boost_plan_for, solve_ark_boost_plan_full,
-    supports_safe_async_compute, ArkBoostMode, ArkBoostPlan, ArkFrameGenMode, ArkHostAudit,
-    ArkOptiFlowBackend, ArkPolicyMode, ArkUpscaler, GpuVendor, ARK_BOOST_VERSION,
+    classify_ark_gpu_tier, classify_ark_roofline, discover_ark_curseforge_mod_dirs,
+    estimate_ark_gpu_tflops, inspect_ue5_utoc_file, probe_ark_host, resolve_ark_saved_dir,
+    solve_ark_boost_plan_for, solve_ark_boost_plan_full, supports_safe_async_compute,
+    ArkBoostMode, ArkBoostPlan, ArkFrameGenMode, ArkHostAudit, ArkOptiFlowBackend, ArkPolicyMode,
+    ArkStorageKind, ArkUpscaler, GpuVendor, ARK_BOOST_VERSION,
 };
-use crate::deep_hw::{prefetch_file_standby_win32, sample_memory_stats};
+use crate::deep_hw::{
+    bench_unbuffered_file_win32, prefetch_file_standby_win32,
+    prefetch_files_standby_batched_win32, query_file_first_lcn_win32, sample_memory_stats,
+};
 use crate::deep_io::{write_atomic_bytes, write_atomic_str};
 use crate::wukong_boost_hw::query_live_vram_pressure;
 
@@ -89,6 +93,13 @@ pub struct ArkLoadBenchReport {
     pub fixture_mb: u64,
     pub storage_kind: String,
     pub storage_qd: usize,
+    pub phys_unbuffered_ok: bool,
+    pub phys_seq_mb_s: f64,
+    pub phys_seq_us_per_chunk: f64,
+    pub phys_rand_mb_s: f64,
+    pub phys_rand_us_per_chunk: f64,
+    pub recommended_qd: usize,
+    pub recommended_io_buf_kb: u32,
     pub prefetch_mb_s: f64,
     pub prefetch_api_hit: bool,
     pub seq_read_mb_s: f64,
@@ -181,8 +192,13 @@ pub fn build_ark_engine_cvars(p: &ArkBoostPlan) -> Vec<(&'static str, String)> {
         ("r.PSOPrecaching", "1".to_string()),
         ("r.PSOPrecache.Components", "1".to_string()),
         ("r.PSOPrecache.GlobalShaders", "1".to_string()),
+        ("r.PSOPrecache.Resources", "0".to_string()),
         ("r.PSOPrecache.ProxyCreationWhenPSOReady", "1".to_string()),
         ("r.PSOPrecache.ProxyCreationDelayStrategy", p.pso_precache_proxy_delay.to_string()),
+        ("r.PSOPrecaching.WaitForHighPriorityRequestsOnly", if p.fast_load_priority_only { "1" } else { "0" }.to_string()),
+        ("r.PSOPrecache.KeepInMemoryUntilUsed", if p.pso_keep_in_memory { "1" } else { "0" }.to_string()),
+        ("r.PSOPrecache.KeepInMemoryGraphicsMaxNum", p.pso_keep_graphics_max.to_string()),
+        ("r.PSOPrecache.KeepInMemoryComputeMaxNum", p.pso_keep_compute_max.to_string()),
         ("r.pso.EnableAsyncCacheConsolidation", "1".to_string()),
         ("r.CreateShadersOnLoad", "1".to_string()),
         ("r.ShaderPipelineCache.Enabled", "1".to_string()),
@@ -236,7 +252,10 @@ pub fn build_ark_engine_cvars(p: &ArkBoostPlan) -> Vec<(&'static str, String)> {
         ("s.IoDispatcherBufferSizeKB", p.io_disp_buffer_kb.to_string()),
         ("s.IoDispatcherCacheSizeMB", p.io_disp_cache_mb.to_string()),
         ("s.IoDispatcherDecompressionWorkerCount", p.io_disp_decomp_workers.to_string()),
+        ("s.IoDispatcherCanDecompressOnStarvation", if p.io_disp_decomp_on_starvation { "1" } else { "0" }.to_string()),
         ("s.IoDispatcherSortRequestsByOffset", if p.io_disp_sort_by_offset { "1" } else { "0" }.to_string()),
+        ("s.ForceGCAfterLevelStreamedOut", if p.force_gc_after_stream_out { "1" } else { "0" }.to_string()),
+        ("s.ContinuouslyIncrementalGCWhileLevelsPendingPurge", if p.cont_inc_gc_pending_purge { "1" } else { "0" }.to_string()),
         ("gc.TimeBetweenPurgingPendingKillObjects", "30".to_string()),
         ("gc.MultithreadedDestructionEnabled", "1".to_string()),
         ("gc.IncrementalBeginDestroyEnabled", "1".to_string()),
@@ -981,6 +1000,35 @@ mod win_rt {
             (ok_prio, loading_burst, false, io_mb_s)
         }
     }
+
+    pub fn sample_ark_io_mb_s(pid: u32) -> f64 {
+        // SAFETY: limited-info query only; closes handle before return.
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() {
+                return 0.0;
+            }
+            let mut io = IoCounters {
+                read_ops: 0, write_ops: 0, other_ops: 0,
+                read_bytes: 0, write_bytes: 0, other_bytes: 0,
+            };
+            let mut io_mb_s = 0.0f64;
+            if GetProcessIoCounters(h, &mut io) != 0 {
+                let now_i = std::time::Instant::now();
+                if let Ok(mut g) = LAST_IO_SAMPLE.lock() {
+                    if let Some((prev_pid, prev_read, prev_t)) = *g {
+                        let dt = now_i.duration_since(prev_t).as_secs_f64();
+                        if prev_pid == pid && dt >= 0.05 && io.read_bytes >= prev_read {
+                            io_mb_s = ((io.read_bytes - prev_read) as f64 / (1024.0 * 1024.0)) / dt;
+                        }
+                    }
+                    *g = Some((pid, io.read_bytes, now_i));
+                }
+            }
+            let _ = CloseHandle(h);
+            io_mb_s
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -996,6 +1044,9 @@ mod win_rt {
     }
     pub fn apply_ark_process_policy(_pid: u32, _boost_mode: u8, _affinity: Option<usize>) -> (bool, bool, bool, f64) {
         (false, false, false, 0.0)
+    }
+    pub fn sample_ark_io_mb_s(_pid: u32) -> f64 {
+        0.0
     }
 }
 
@@ -1121,6 +1172,8 @@ pub fn audit_ark_boost_drift(cfg_dir: &Path, plan: &ArkBoostPlan) -> ArkDriftRep
                     "r.PSOPrecaching=1".to_string(),
                     format!("s.IoDispatcherBufferMemoryMB={}", plan.io_disp_buffer_mb),
                     format!("s.IoDispatcherCacheSizeMB={}", plan.io_disp_cache_mb),
+                    "s.IoDispatcherCanDecompressOnStarvation=1".to_string(),
+                    format!("s.ForceGCAfterLevelStreamedOut={}", if plan.force_gc_after_stream_out { 1 } else { 0 }),
                 ] {
                     if !has_exact_ini_line(&txt, &expect) {
                         rep.drifted = true;
@@ -1616,7 +1669,8 @@ pub fn prewarm_ark_caches_for_map(
         }
     }
     let mut idx_files: Vec<(PathBuf, u64)> = Vec::new();
-    let mut ucas_files: Vec<(PathBuf, u64)> = Vec::new();
+    let mut ucas_files: Vec<(PathBuf, u64, u32)> = Vec::new();
+    let mut mod_ucas_files: Vec<(PathBuf, u64)> = Vec::new();
     for dir in &pak_dirs {
         let Ok(rd) = fs::read_dir(dir) else { continue };
         for ent in rd.flatten().take(512) {
@@ -1631,21 +1685,67 @@ pub fn prewarm_ark_caches_for_map(
             } else if ext == "ucas" {
                 if let Ok(m) = ent.metadata() {
                     if m.is_file() {
-                        ucas_files.push((p, m.len()));
+                        let entries = inspect_ue5_utoc_file(&p.with_extension("utoc"))
+                            .map(|h| h.entry_count)
+                            .unwrap_or(0);
+                        ucas_files.push((p, m.len(), entries));
                     }
                 }
             }
         }
     }
+    // CurseForge ASA Mods/83374 (active library.json IDs prioritized first)
+    if let Some(gr) = &audit.game_root {
+        let (cf_dirs, _, _) = discover_ark_curseforge_mod_dirs(gr);
+        fn walk_mod_iocontainer(
+            dir: &Path,
+            depth: usize,
+            utocs: &mut Vec<(PathBuf, u64)>,
+            ucas: &mut Vec<(PathBuf, u64)>,
+        ) {
+            if depth > 2 || (utocs.len() >= 128 && ucas.len() >= 64) {
+                return;
+            }
+            let Ok(rd) = fs::read_dir(dir) else { return };
+            for ent in rd.flatten().take(256) {
+                let Ok(ft) = ent.file_type() else { continue };
+                if ft.is_symlink() {
+                    continue;
+                }
+                let p = ent.path();
+                if ft.is_dir() {
+                    walk_mod_iocontainer(&p, depth + 1, utocs, ucas);
+                } else if ft.is_file() {
+                    let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+                    if ext == "utoc" && utocs.len() < 128 {
+                        if let Ok(m) = ent.metadata() {
+                            utocs.push((p, m.len()));
+                        }
+                    } else if ext == "ucas" && ucas.len() < 64 {
+                        if let Ok(m) = ent.metadata() {
+                            ucas.push((p, m.len()));
+                        }
+                    }
+                }
+            }
+        }
+        let mut cf_utocs: Vec<(PathBuf, u64)> = Vec::new();
+        for md in cf_dirs.into_iter().take(64) {
+            walk_mod_iocontainer(&md, 0, &mut cf_utocs, &mut mod_ucas_files);
+        }
+        idx_files.extend(cf_utocs.into_iter().take(64));
+    }
     idx_files.sort_by_key(|(p, sz)| {
+        let name_lo = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
+        let is_global = name_lo == "global.utoc";
         let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-        (ext != "utoc", std::cmp::Reverse(*sz), p.clone())
+        (!is_global, ext != "utoc", std::cmp::Reverse(*sz), p.clone())
     });
-    for (p, sz) in idx_files.into_iter().take(64) {
+    for (p, sz) in idx_files.into_iter().take(96) {
         files_found += 1;
         push_file(p, sz, 8 * 1024 * 1024);
     }
-    // Tier 0c: active .ark save + up to 8 matching .ucas lead blocks (128 MiB each)
+    // Tier 0c: active .ark save + global.ucas + up to 8 matching .ucas lead blocks (128 MiB each) + 16 active mod .ucas (32 MiB)
     if let Some(saved) = &saved_opt {
         for sub in ["SavedArksLocal", "SavedArks"] {
             let d = saved.join(sub);
@@ -1666,28 +1766,28 @@ pub fn prewarm_ark_caches_for_map(
             }
         }
     }
-    ucas_files.sort_by_key(|(p, sz)| {
+    ucas_files.sort_by_key(|(p, sz, entries)| {
         let name_lo = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
+        let is_global = name_lo == "global.ucas";
         let is_match = !map_needle.is_empty() && name_lo.contains(&map_needle);
-        (!is_match, std::cmp::Reverse(*sz), p.clone())
+        (!is_global, !is_match, std::cmp::Reverse(*entries), std::cmp::Reverse(*sz), p.clone())
     });
     let ucas_take: Vec<(PathBuf, u64)> = ucas_files
         .into_iter()
-        .filter(|(p, _)| {
-            if map_needle.is_empty() {
-                true
-            } else {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .map(|n| n.to_ascii_lowercase().contains(&map_needle))
-                    .unwrap_or(false)
-            }
+        .filter(|(p, _, _)| {
+            let name_lo = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
+            name_lo == "global.ucas" || map_needle.is_empty() || name_lo.contains(&map_needle)
         })
         .take(8)
+        .map(|(p, sz, _)| (p, sz))
         .collect();
     for (p, sz) in ucas_take {
         files_found += 1;
         push_file(p, sz, 128 * 1024 * 1024);
+    }
+    for (p, sz) in mod_ucas_files.into_iter().take(16) {
+        files_found += 1;
+        push_file(p, sz, 32 * 1024 * 1024);
     }
     // Tier 0d: UE PSO caches in Saved/
     if let Some(saved) = &saved_opt {
@@ -1717,45 +1817,61 @@ pub fn prewarm_ark_caches_for_map(
         push_file(p, sz, 64 * 1024 * 1024);
     }
 
-    let next_idx = AtomicUsize::new(0);
+    if audit.storage_kind == ArkStorageKind::Hdd && queued.len() > 1 {
+        let mut keyed: Vec<(u64, PathBuf, u64)> = queued
+            .into_iter()
+            .map(|(p, cap)| (query_file_first_lcn_win32(&p).unwrap_or(u64::MAX), p, cap))
+            .collect();
+        keyed.sort_by_key(|(lcn, p, _)| (*lcn, p.clone()));
+        queued = keyed.into_iter().map(|(_, p, cap)| (p, cap)).collect();
+    }
+
     let warmed_bytes = AtomicU64::new(0);
     let api_hits = AtomicUsize::new(0);
     let files_warmed = AtomicUsize::new(0);
-    let workers = qd.min(queued.len().max(1));
-
-    std::thread::scope(|sc| {
-        for _ in 0..workers {
-            sc.spawn(|| {
-                let mut buf = vec![0u8; 256 * 1024];
-                loop {
-                    let i = next_idx.fetch_add(1, Ordering::Relaxed);
-                    let Some((path, cap)) = queued.get(i) else { break };
-                    if let Some((b, hit)) = prefetch_file_standby_win32(path, *cap) {
-                        warmed_bytes.fetch_add(b, Ordering::Relaxed);
-                        if hit {
-                            api_hits.fetch_add(1, Ordering::Relaxed);
+    let run_slice = |slice: &[(PathBuf, u64)]| {
+        if slice.is_empty() {
+            return;
+        }
+        let (wb, fw, ah) = prefetch_files_standby_batched_win32(slice);
+        if fw > 0 || wb > 0 {
+            warmed_bytes.fetch_add(wb, Ordering::Relaxed);
+            files_warmed.fetch_add(fw, Ordering::Relaxed);
+            api_hits.fetch_add(ah, Ordering::Relaxed);
+            return;
+        }
+        let mut buf = vec![0u8; 256 * 1024];
+        for (path, cap) in slice {
+            if let Ok(mut f) = fs::File::open(path) {
+                let mut left = *cap;
+                let mut total = 0u64;
+                while left > 0 {
+                    let want = (buf.len() as u64).min(left) as usize;
+                    match f.read(&mut buf[..want]) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            total += n as u64;
+                            left -= n as u64;
                         }
-                        files_warmed.fetch_add(1, Ordering::Relaxed);
-                    } else if let Ok(mut f) = fs::File::open(path) {
-                        let mut left = *cap;
-                        let mut total = 0u64;
-                        while left > 0 {
-                            let want = (buf.len() as u64).min(left) as usize;
-                            match f.read(&mut buf[..want]) {
-                                Ok(0) | Err(_) => break,
-                                Ok(n) => {
-                                    total += n as u64;
-                                    left -= n as u64;
-                                }
-                            }
-                        }
-                        warmed_bytes.fetch_add(total, Ordering::Relaxed);
-                        files_warmed.fetch_add(1, Ordering::Relaxed);
                     }
                 }
-            });
+                warmed_bytes.fetch_add(total, Ordering::Relaxed);
+                files_warmed.fetch_add(1, Ordering::Relaxed);
+            }
         }
-    });
+    };
+
+    if qd <= 1 || queued.len() <= 2 {
+        run_slice(&queued);
+    } else {
+        let workers = qd.clamp(2, 8).min(queued.len());
+        let chunk_sz = queued.len().div_ceil(workers);
+        std::thread::scope(|sc| {
+            for slice in queued.chunks(chunk_sz) {
+                sc.spawn(move || run_slice(slice));
+            }
+        });
+    }
 
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let mb = warmed_bytes.load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0);
@@ -1771,6 +1887,92 @@ pub fn prewarm_ark_caches_for_map(
         throughput_mb_s: tp,
         active_map,
     }
+}
+
+/// Fast Stage-1 blocking critical-path pre-warm (`<= 128 MiB`: `ArkAscended.exe`, `global.utoc`,
+/// top 16 `.utoc` headers, UE `.upipelinecache`) completed before spawning the game.
+pub fn prewarm_ark_stage1_critical(audit: &ArkHostAudit) -> ArkPrewarmReport {
+    let t0 = Instant::now();
+    const STAGE1_CAP: u64 = 128 * 1024 * 1024;
+    let mut queued: Vec<(PathBuf, u64)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut planned = 0u64;
+    let mut push = |p: PathBuf, sz: u64, cap: u64| {
+        if planned >= STAGE1_CAP {
+            return;
+        }
+        let k = p.to_string_lossy().to_ascii_lowercase();
+        if !seen.insert(k) {
+            return;
+        }
+        let take = sz.min(cap).min(STAGE1_CAP - planned);
+        if take > 0 {
+            queued.push((p, take));
+            planned += take;
+        }
+    };
+    if let Some(exe) = &audit.game_exe {
+        if let Ok(m) = exe.metadata() {
+            push(exe.clone(), m.len(), 48 * 1024 * 1024);
+        }
+    }
+    if let Some(paks) = &audit.paks_dir {
+        let mut utocs: Vec<(PathBuf, u64)> = Vec::new();
+        if let Ok(rd) = fs::read_dir(paks) {
+            for ent in rd.flatten().take(256) {
+                let p = ent.path();
+                if p.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("utoc")) == Some(true) {
+                    if let Ok(m) = ent.metadata() {
+                        if m.is_file() {
+                            utocs.push((p, m.len()));
+                        }
+                    }
+                }
+            }
+        }
+        utocs.sort_by_key(|(p, sz)| {
+            let is_g = p.file_name().and_then(|n| n.to_str()).map(|n| n.eq_ignore_ascii_case("global.utoc")).unwrap_or(false);
+            (!is_g, std::cmp::Reverse(*sz), p.clone())
+        });
+        for (p, sz) in utocs.into_iter().take(16) {
+            push(p, sz, 4 * 1024 * 1024);
+        }
+    }
+    if let Some(saved) = resolve_ark_saved_dir(&audit.config_dir, audit.game_root.as_deref()) {
+        if let Ok(rd) = fs::read_dir(saved) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("upipelinecache")) == Some(true) {
+                    if let Ok(m) = ent.metadata() {
+                        if m.is_file() {
+                            push(p, m.len(), 32 * 1024 * 1024);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let files_found = queued.len();
+    let (wb, fw, ah) = prefetch_files_standby_batched_win32(&queued);
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let mb = wb as f64 / (1024.0 * 1024.0);
+    ArkPrewarmReport {
+        files_found,
+        files_warmed: fw,
+        budget_mb: 128,
+        storage_qd: audit.storage_qd.clamp(1, 12),
+        warmed_mb: mb,
+        prefetch_api_hits: ah,
+        elapsed_ms,
+        throughput_mb_s: if elapsed_ms > 0.1 { mb / (elapsed_ms / 1000.0) } else { 0.0 },
+        active_map: String::new(),
+    }
+}
+
+fn is_ark_io_bursting() -> bool {
+    win_rt::find_ark_pids()
+        .into_iter()
+        .any(|pid| win_rt::sample_ark_io_mb_s(pid) >= 20.0)
 }
 
 pub fn prewarm_ark_caches(audit: &ArkHostAudit, budget_mb_opt: Option<u64>) -> ArkPrewarmReport {
@@ -1821,6 +2023,27 @@ pub fn run_ark_load_bench(audit: &ArkHostAudit) -> ArkLoadBenchReport {
         };
     }
 
+    let (phys_unbuffered_ok, phys_seq_mb_s, phys_seq_us_per_chunk, phys_rand_mb_s, phys_rand_us_per_chunk) =
+        match bench_unbuffered_file_win32(&fixture_path, CHUNK) {
+            Some((ps, psu, pr, pru)) => (true, ps, psu, pr, pru),
+            None => (false, 0.0, 0.0, 0.0, 0.0),
+        };
+    let (recommended_qd, recommended_io_buf_kb) = if phys_unbuffered_ok {
+        if phys_seq_mb_s >= 1_500.0 {
+            (12usize, 512u32)
+        } else if phys_seq_mb_s >= 350.0 {
+            (4usize, 256u32)
+        } else {
+            (1usize, 128u32)
+        }
+    } else {
+        (audit.storage_kind.recommended_qd(), match audit.storage_kind {
+            ArkStorageKind::NvmeSsd => 512,
+            ArkStorageKind::SataSsd | ArkStorageKind::Unknown => 256,
+            ArkStorageKind::Hdd => 128,
+        })
+    };
+
     let t_pf = Instant::now();
     let (pf_bytes, pf_hit) = prefetch_file_standby_win32(&fixture_path, FIXTURE_BYTES as u64)
         .unwrap_or((0, false));
@@ -1870,6 +2093,13 @@ pub fn run_ark_load_bench(audit: &ArkHostAudit) -> ArkLoadBenchReport {
         fixture_mb: (FIXTURE_BYTES / (1024 * 1024)) as u64,
         storage_kind: audit.storage_kind.label().to_string(),
         storage_qd: audit.storage_qd.clamp(1, 12),
+        phys_unbuffered_ok,
+        phys_seq_mb_s,
+        phys_seq_us_per_chunk,
+        phys_rand_mb_s,
+        phys_rand_us_per_chunk,
+        recommended_qd,
+        recommended_io_buf_kb,
         prefetch_mb_s,
         prefetch_api_hit: pf_hit,
         seq_read_mb_s,
@@ -1877,7 +2107,7 @@ pub fn run_ark_load_bench(audit: &ArkHostAudit) -> ArkLoadBenchReport {
         rand_read_mb_s,
         rand_us_per_chunk,
         elapsed_ms: t_all.elapsed().as_secs_f64() * 1000.0,
-        note: "16 MiB temp fixture (warm OS cache upper bound + standby API check)".to_string(),
+        note: "16 MiB temp fixture (unbuffered FILE_FLAG_NO_BUFFERING physical pass + standby API + warm cache)".to_string(),
     }
 }
 
@@ -1943,9 +2173,43 @@ pub fn watch_ark_session(audit: &ArkHostAudit, ticks: usize, interval_ms: u64) -
     let max_ticks = ticks.max(1);
     let iv = Duration::from_millis(interval_ms.clamp(250, 10_000));
     let mut log = String::new();
+    let mut in_burst = false;
+    let mut burst_start: Option<Instant> = None;
+    let mut peak_io = 0.0f64;
+    let mut calm_ticks = 0usize;
     for t in 1..=max_ticks {
         let line = govern_ark_once(audit);
         let _ = writeln!(log, "tick={t}/{max_ticks}|{line}");
+        let io_val = line
+            .split('|')
+            .find_map(|tok| tok.strip_prefix("io_mb_s="))
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(0.0);
+        let is_burst = line.contains("state=loading_burst") || io_val >= 20.0;
+        if is_burst {
+            if !in_burst {
+                in_burst = true;
+                burst_start = Some(Instant::now());
+                peak_io = io_val;
+            } else if io_val > peak_io {
+                peak_io = io_val;
+            }
+            calm_ticks = 0;
+        } else if in_burst {
+            if io_val < 5.0 {
+                calm_ticks += 1;
+                if calm_ticks >= 3 {
+                    let secs = burst_start.map(|s| s.elapsed().as_secs_f64()).unwrap_or(0.0);
+                    let _ = writeln!(log, "LOAD_PROFILE|burst_secs={secs:.1}|peak_io_mb_s={peak_io:.1}");
+                    in_burst = false;
+                    burst_start = None;
+                    peak_io = 0.0;
+                    calm_ticks = 0;
+                }
+            } else {
+                calm_ticks = 0;
+            }
+        }
         if t < max_ticks {
             std::thread::sleep(iv);
         }
@@ -1958,6 +2222,109 @@ fn is_safe_steam_launch_uri(uri: &str) -> bool {
         return false;
     };
     !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Two-stage overlapped "Warm-While-Booting" launcher:
+/// Stage 1 blocks briefly (`<= 128 MiB`) to warm critical boot files; Stage 2 streams
+/// remaining caches in small waves while ASA boots, pausing if ASA crosses `20 MB/s` read I/O.
+pub fn launch_ark_boosted_parallel(
+    audit: &ArkHostAudit,
+    plan: &ArkBoostPlan,
+    no_splash: bool,
+    map_hint: Option<&str>,
+    wait_stage2: bool,
+) -> Result<String, String> {
+    if is_ark_running() {
+        return Err("ArkAscended.exe is already running.".into());
+    }
+    let s1 = prewarm_ark_stage1_critical(audit);
+    let mut launch_msg = if !audit.launch_uri.is_empty() {
+        if !is_safe_steam_launch_uri(&audit.launch_uri) {
+            return Err(format!("Refusing unsafe launch URI: {}", audit.launch_uri));
+        }
+        #[cfg(windows)]
+        {
+            let _ = std::process::Command::new("cmd")
+                .args(["/C", "start", "", &audit.launch_uri])
+                .spawn()
+                .map_err(|e| format!("launch {}: {e}", audit.launch_uri))?;
+            format!(
+                "LAUNCH_OK|uri={}|mode={}|no_splash=false|steam_tip=-NoSplash|stage1={:.1}MB/{:.0}ms",
+                audit.launch_uri, plan.mode.slug(), s1.warmed_mb, s1.elapsed_ms
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            String::new()
+        }
+    } else if let Some(exe) = &audit.game_exe {
+        let mut cmd = std::process::Command::new(exe);
+        if no_splash {
+            cmd.arg("-NoSplash");
+        }
+        cmd.spawn()
+            .map_err(|e| format!("spawn {}: {e}", exe.display()))?;
+        format!(
+            "LAUNCH_OK|exe={}|mode={}|no_splash={no_splash}|stage1={:.1}MB/{:.0}ms",
+            exe.display(), plan.mode.slug(), s1.warmed_mb, s1.elapsed_ms
+        )
+    } else {
+        return Err("ARK: Survival Ascended install not found — pass --game-dir=<path>.".into());
+    };
+
+    let a_bg = audit.clone();
+    let map_owned = map_hint.map(str::to_string);
+    let jh = std::thread::spawn(move || {
+        let t_s2 = Instant::now();
+        let mut stage2_items: Vec<(PathBuf, u64)> = Vec::new();
+        if let Some(gr) = &a_bg.game_root {
+            let (cf_dirs, _, _) = discover_ark_curseforge_mod_dirs(gr);
+            for md in cf_dirs.into_iter().take(16) {
+                if let Ok(rd) = fs::read_dir(&md) {
+                    for ent in rd.flatten().take(16) {
+                        let p = ent.path();
+                        let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+                        if ext == "utoc" || ext == "ucas" {
+                            if let Ok(m) = ent.metadata() {
+                                if m.is_file() {
+                                    stage2_items.push((p, m.len().min(32 * 1024 * 1024)));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut drv_files: Vec<(PathBuf, u64)> = Vec::new();
+        for dir in &a_bg.shader_cache_dirs {
+            collect_cache_files(dir, &mut drv_files, 0);
+        }
+        drv_files.sort_by_key(|f| std::cmp::Reverse(f.1));
+        for (p, sz) in drv_files.into_iter().take(32) {
+            stage2_items.push((p, sz.min(32 * 1024 * 1024)));
+        }
+        let mut total_bytes = 0u64;
+        let mut paused = false;
+        for wave in stage2_items.chunks(4) {
+            if t_s2.elapsed() >= Duration::from_secs(15) || is_ark_io_bursting() {
+                paused = true;
+                break;
+            }
+            let (wb, _, _) = prefetch_files_standby_batched_win32(wave);
+            total_bytes = total_bytes.saturating_add(wb);
+        }
+        let _ = map_owned;
+        (total_bytes as f64 / (1024.0 * 1024.0), t_s2.elapsed().as_secs_f64() * 1000.0, paused)
+    });
+
+    if wait_stage2 {
+        if let Ok((s2_mb, s2_ms, paused)) = jh.join() {
+            let _ = write!(launch_msg, "|stage2={s2_mb:.1}MB/{s2_ms:.0}ms|stage2_yielded={paused}");
+        }
+    } else {
+        launch_msg.push_str("|stage2=background");
+    }
+    Ok(launch_msg)
 }
 
 pub fn launch_ark_boosted_opts(
@@ -2014,9 +2381,18 @@ pub fn export_ark_defender_script(out_dir: &Path, audit: &ArkHostAudit) -> Resul
     ];
     if let Some(gr) = &audit.game_root {
         lines.push(format!("Add-MpPreference -ExclusionPath '{}'", gr.display().to_string().replace('\'', "''")));
+        for rel in [
+            "ShooterGame\\Binaries\\Win64\\ShooterGame\\Mods\\83374",
+            "ShooterGame\\Binaries\\Win64\\ShooterGame\\ModsUserData\\83374",
+        ] {
+            let sub = gr.join(rel);
+            if sub.is_dir() {
+                lines.push(format!("Add-MpPreference -ExclusionPath '{}'", sub.display().to_string().replace('\'', "''")));
+            }
+        }
     }
     if let Some(saved) = resolve_ark_saved_dir(&audit.config_dir, audit.game_root.as_deref()) {
-        for sub in ["SavedArksLocal", "Mods"] {
+        for sub in ["SavedArksLocal", "Mods", "Cache"] {
             let sub_dir = saved.join(sub);
             if sub_dir.is_dir() {
                 lines.push(format!("Add-MpPreference -ExclusionPath '{}'", sub_dir.display().to_string().replace('\'', "''")));
@@ -2568,6 +2944,62 @@ mod tests {
         let pw = prewarm_ark_caches_for_map(&a, Some(64), None);
         assert_eq!(pw.active_map, "ScorchedEarth");
         assert!(pw.files_warmed >= 3, "expected save + ucas + mod utoc warmed, got {}", pw.files_warmed);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn v260_fast_load_cvars_lcn_batched_prewarm_and_physical_load_bench_work() {
+        let mut a = probe_ark_host_with_options(None, None, false);
+        let p = solve_ark_boost_plan_for(&a, ArkBoostMode::BalancedApuMid, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Tsr);
+        let eng = patch_ark_engine_ini("", &p);
+        assert!(eng.contains("r.PSOPrecache.Resources=0"));
+        assert!(eng.contains("r.PSOPrecaching.WaitForHighPriorityRequestsOnly="));
+        assert!(eng.contains("r.PSOPrecache.KeepInMemoryUntilUsed="));
+        assert!(eng.contains("r.PSOPrecache.KeepInMemoryGraphicsMaxNum="));
+        assert!(eng.contains("r.PSOPrecache.KeepInMemoryComputeMaxNum="));
+        assert!(eng.contains("s.IoDispatcherCanDecompressOnStarvation=1"));
+        assert!(eng.contains("s.ForceGCAfterLevelStreamedOut="));
+        assert!(eng.contains("s.ContinuouslyIncrementalGCWhileLevelsPendingPurge="));
+
+        // Synthetic CurseForge Mods/83374 + Saved/Cache defender export & batched pre-warm
+        let root = std::env::temp_dir().join(format!("ark_v260_ini_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let cf = root.join("ShooterGame\\Binaries\\Win64\\ShooterGame\\Mods\\83374\\929110");
+        let ud = root.join("ShooterGame\\Binaries\\Win64\\ShooterGame\\ModsUserData\\83374");
+        let cache = root.join("ShooterGame\\Saved\\Cache");
+        let cfg = root.join("ShooterGame\\Saved\\Config\\Windows");
+        let paks = root.join("ShooterGame\\Content\\Paks");
+        fs::create_dir_all(&cf).expect("cf");
+        fs::create_dir_all(&ud).expect("ud");
+        fs::create_dir_all(&cache).expect("cache");
+        fs::create_dir_all(&cfg).expect("cfg");
+        fs::create_dir_all(&paks).expect("paks");
+        fs::write(cf.join("mod.utoc"), vec![0xAAu8; 4096]).expect("mod utoc");
+        fs::write(cf.join("mod.ucas"), vec![0xBBu8; 64 * 1024]).expect("mod ucas");
+        fs::write(paks.join("global.utoc"), vec![0xCCu8; 4096]).expect("global utoc");
+        a.game_root = Some(root.clone());
+        a.config_dir = cfg;
+        a.paks_dir = Some(paks);
+        a.game_exe = None;
+        a.shader_cache_dirs.clear();
+        a.storage_kind = ArkStorageKind::NvmeSsd;
+        a.storage_qd = 4;
+
+        let s1 = prewarm_ark_stage1_critical(&a);
+        assert!(s1.files_warmed >= 1);
+        let pw = prewarm_ark_caches_for_map(&a, Some(64), None);
+        assert!(pw.files_warmed >= 3);
+        let def_p = export_ark_defender_script(&root, &a).expect("defender");
+        let def_txt = fs::read_to_string(&def_p).expect("read def");
+        assert!(def_txt.contains("83374") && def_txt.contains("ModsUserData") && def_txt.contains("Cache"));
+
+        let lb = run_ark_load_bench(&a);
+        #[cfg(windows)]
+        {
+            assert!(lb.phys_unbuffered_ok);
+            assert!(lb.phys_seq_mb_s > 0.0 && lb.phys_rand_mb_s > 0.0);
+        }
+        assert!(matches!(lb.recommended_qd, 1 | 4 | 12));
         let _ = fs::remove_dir_all(&root);
     }
 }

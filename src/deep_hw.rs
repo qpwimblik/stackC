@@ -132,6 +132,37 @@ mod win32_hw {
             dw_number_of_bytes_to_map: usize,
         ) -> *mut std::ffi::c_void;
         pub fn UnmapViewOfFile(lp_base_address: *const std::ffi::c_void) -> i32;
+        pub fn DeviceIoControl(
+            h_device: HANDLE,
+            io_ctrl_code: u32,
+            in_buf: *const std::ffi::c_void,
+            in_len: u32,
+            out_buf: *mut std::ffi::c_void,
+            out_len: u32,
+            bytes_ret: *mut u32,
+            overlapped: *mut std::ffi::c_void,
+        ) -> i32;
+        pub fn VirtualAlloc(
+            addr: *mut std::ffi::c_void,
+            size: usize,
+            alloc_type: u32,
+            protect: u32,
+        ) -> *mut std::ffi::c_void;
+        pub fn VirtualFree(addr: *mut std::ffi::c_void, size: usize, free_type: u32) -> i32;
+        pub fn ReadFile(
+            h_file: HANDLE,
+            buf: *mut std::ffi::c_void,
+            to_read: u32,
+            bytes_read: *mut u32,
+            overlapped: *mut std::ffi::c_void,
+        ) -> i32;
+        pub fn SetFilePointerEx(
+            h_file: HANDLE,
+            dist: i64,
+            new_ptr: *mut i64,
+            move_method: u32,
+        ) -> i32;
+        pub fn GetLastError() -> u32;
     }
 
     #[repr(C)]
@@ -1102,7 +1133,6 @@ pub fn prefetch_file_standby_win32(path: &Path, max_bytes: u64) -> Option<(u64, 
     const PAGE_READONLY: u32 = 0x02;
     const FILE_MAP_READ: u32 = 0x0004;
     const VIEW_BYTES: u64 = 64 * 1024 * 1024;
-    const CHUNK_BYTES: usize = 16 * 1024 * 1024;
 
     let wp = win32_hw::to_wide(&path.to_string_lossy());
     // SAFETY: Valid UTF-16 path, shared read access, handles closed on every return path.
@@ -1175,17 +1205,11 @@ pub fn prefetch_file_standby_win32(path: &Path, max_bytes: u64) -> Option<(u64, 
             }
             let mut used_api = false;
             if let Some(pf) = pf_fn {
-                let mut ranges = Vec::with_capacity(16);
-                let mut pos = 0usize;
-                while pos < view_len {
-                    let len = (view_len - pos).min(CHUNK_BYTES);
-                    ranges.push(win32_hw::Win32MemoryRangeEntry {
-                        virtual_address: (base as *mut u8).add(pos) as *mut std::ffi::c_void,
-                        number_of_bytes: len,
-                    });
-                    pos += len;
-                }
-                if pf(cur_proc, ranges.len(), ranges.as_mut_ptr(), 0) != 0 {
+                let mut entry = win32_hw::Win32MemoryRangeEntry {
+                    virtual_address: base,
+                    number_of_bytes: view_len,
+                };
+                if pf(cur_proc, 1, &mut entry, 0) != 0 {
                     used_api = true;
                     api_hit = true;
                 }
@@ -1212,6 +1236,419 @@ pub fn prefetch_file_standby_win32(path: &Path, max_bytes: u64) -> Option<(u64, 
 
 #[cfg(not(windows))]
 pub fn prefetch_file_standby_win32(_path: &Path, _max_bytes: u64) -> Option<(u64, bool)> {
+    None
+}
+
+/// Maps up to 32 file views / 256 MiB concurrently and submits a single batched
+/// `PrefetchVirtualMemory` call per wave to saturate NVMe PCIe command queues.
+/// Returns `(warmed_bytes, files_warmed, prefetch_api_hits)`.
+#[cfg(windows)]
+pub fn prefetch_files_standby_batched_win32(items: &[(std::path::PathBuf, u64)]) -> (u64, usize, usize) {
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
+    const PAGE_READONLY: u32 = 0x02;
+    const FILE_MAP_READ: u32 = 0x0004;
+    const VIEW_BYTES: u64 = 64 * 1024 * 1024;
+    const MAX_WAVE_VIEWS: usize = 32;
+    const MAX_WAVE_BYTES: u64 = 256 * 1024 * 1024;
+
+    if items.is_empty() {
+        return (0, 0, 0);
+    }
+
+    struct ViewSlice {
+        base: *mut std::ffi::c_void,
+        len: usize,
+        file_idx: usize,
+    }
+    struct MappedFile {
+        hf: win32_hw::HANDLE,
+        hmap: win32_hw::HANDLE,
+    }
+
+    static K32_MOD_BATCH: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
+    // SAFETY: cached process-lifetime handle to `kernel32.dll`.
+    let hk32 = *K32_MOD_BATCH.get_or_init(|| unsafe { win32_hw::LoadLibraryA(c"kernel32.dll".as_ptr().cast()) });
+    let pf_fn: Option<win32_hw::FnPrefetchVm> = if hk32 != 0
+        && std::mem::size_of::<win32_hw::FnPrefetchVm>()
+            == std::mem::size_of::<*const std::ffi::c_void>()
+    {
+        // SAFETY: queries documented `PrefetchVirtualMemory` entrypoint from `kernel32.dll`.
+        unsafe {
+            let p = win32_hw::GetProcAddress(hk32, c"PrefetchVirtualMemory".as_ptr().cast());
+            if p.is_null() { None } else { Some(std::mem::transmute_copy(&p)) }
+        }
+    } else {
+        None
+    };
+
+    let mut warmed_bytes = 0u64;
+    let mut files_warmed = 0usize;
+    let mut api_hits = 0usize;
+    let mut file_hit = vec![false; items.len()];
+    let mut file_ok = vec![false; items.len()];
+    let mut file_offset = vec![0u64; items.len()];
+    let mut file_target = vec![0u64; items.len()];
+    let mut open_handles: Vec<Option<MappedFile>> = (0..items.len()).map(|_| None).collect();
+
+    // SAFETY: opens valid UTF-16 paths with read sharing, maps views in bounded waves, and unmaps/closes all handles.
+    unsafe {
+        let cur_proc = win32_hw::GetCurrentProcess();
+        let mut cursor = 0usize;
+        while cursor < items.len() {
+            let mut wave_views: Vec<ViewSlice> = Vec::with_capacity(MAX_WAVE_VIEWS);
+            let mut wave_ranges: Vec<win32_hw::Win32MemoryRangeEntry> = Vec::with_capacity(MAX_WAVE_VIEWS);
+            let mut wave_bytes = 0u64;
+            let mut scan = cursor;
+
+            while scan < items.len() && wave_views.len() < MAX_WAVE_VIEWS && wave_bytes < MAX_WAVE_BYTES {
+                let (ref path, cap) = items[scan];
+                if cap == 0 {
+                    file_offset[scan] = file_target[scan];
+                    scan += 1;
+                    continue;
+                }
+                if open_handles[scan].is_none() {
+                    let wp = win32_hw::to_wide(&path.to_string_lossy());
+                    let hf = win32_hw::CreateFileW(
+                        wp.as_ptr(),
+                        GENERIC_READ,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                        std::ptr::null_mut(),
+                        OPEN_EXISTING,
+                        FILE_FLAG_SEQUENTIAL_SCAN,
+                        std::ptr::null_mut(),
+                    );
+                    if hf.is_null() || (hf as isize) == -1 {
+                        scan += 1;
+                        continue;
+                    }
+                    let mut fsize = 0i64;
+                    if win32_hw::GetFileSizeEx(hf, &mut fsize) == 0 || fsize <= 0 {
+                        let _ = win32_hw::CloseHandle(hf);
+                        scan += 1;
+                        continue;
+                    }
+                    let target = (fsize as u64).min(cap);
+                    if target == 0 {
+                        let _ = win32_hw::CloseHandle(hf);
+                        scan += 1;
+                        continue;
+                    }
+                    let hmap = win32_hw::CreateFileMappingW(
+                        hf,
+                        std::ptr::null_mut(),
+                        PAGE_READONLY,
+                        0,
+                        0,
+                        std::ptr::null(),
+                    );
+                    if hmap.is_null() {
+                        let _ = win32_hw::CloseHandle(hf);
+                        scan += 1;
+                        continue;
+                    }
+                    file_target[scan] = target;
+                    open_handles[scan] = Some(MappedFile { hf, hmap });
+                }
+
+                let target = file_target[scan];
+                let mut off = file_offset[scan];
+                let Some(ref mf) = open_handles[scan] else {
+                    scan += 1;
+                    continue;
+                };
+                while off < target && wave_views.len() < MAX_WAVE_VIEWS && wave_bytes < MAX_WAVE_BYTES {
+                    let rem_wave = MAX_WAVE_BYTES - wave_bytes;
+                    let view_len = (target - off).min(VIEW_BYTES).min(rem_wave) as usize;
+                    if view_len == 0 {
+                        break;
+                    }
+                    let base = win32_hw::MapViewOfFile(
+                        mf.hmap,
+                        FILE_MAP_READ,
+                        (off >> 32) as u32,
+                        (off & 0xFFFF_FFFF) as u32,
+                        view_len,
+                    );
+                    if base.is_null() {
+                        off = target;
+                        break;
+                    }
+                    wave_views.push(ViewSlice { base, len: view_len, file_idx: scan });
+                    wave_ranges.push(win32_hw::Win32MemoryRangeEntry {
+                        virtual_address: base,
+                        number_of_bytes: view_len,
+                    });
+                    wave_bytes = wave_bytes.saturating_add(view_len as u64);
+                    off = off.saturating_add(view_len as u64);
+                }
+                file_offset[scan] = off;
+                if off >= target {
+                    scan += 1;
+                } else {
+                    break;
+                }
+            }
+
+            if wave_views.is_empty() {
+                cursor = scan.max(cursor + 1);
+                continue;
+            }
+
+            let mut used_api = false;
+            if let Some(pf) = pf_fn {
+                if pf(cur_proc, wave_ranges.len(), wave_ranges.as_mut_ptr(), 0) != 0 {
+                    used_api = true;
+                }
+            }
+            for vs in &wave_views {
+                if !used_api {
+                    let bytes = vs.base as *const u8;
+                    let mut p = 0usize;
+                    let mut acc = 0u8;
+                    while p < vs.len {
+                        acc ^= std::ptr::read_volatile(bytes.add(p));
+                        p += 4096;
+                    }
+                    std::hint::black_box(acc);
+                } else {
+                    file_hit[vs.file_idx] = true;
+                }
+                file_ok[vs.file_idx] = true;
+                warmed_bytes = warmed_bytes.saturating_add(vs.len as u64);
+                let _ = win32_hw::UnmapViewOfFile(vs.base);
+            }
+
+            // Close completed file handles immediately to keep kernel handle count low.
+            for idx in cursor..items.len().min(scan + 1) {
+                if file_offset[idx] >= file_target[idx] {
+                    if let Some(mf) = open_handles[idx].take() {
+                        let _ = win32_hw::CloseHandle(mf.hmap);
+                        let _ = win32_hw::CloseHandle(mf.hf);
+                    }
+                }
+            }
+            while cursor < items.len() && open_handles[cursor].is_none() && cursor < scan {
+                cursor += 1;
+            }
+            if cursor < items.len() && open_handles[cursor].is_none() && file_offset[cursor] >= file_target[cursor] {
+                cursor += 1;
+            }
+        }
+        for slot in &mut open_handles {
+            if let Some(mf) = slot.take() {
+                let _ = win32_hw::CloseHandle(mf.hmap);
+                let _ = win32_hw::CloseHandle(mf.hf);
+            }
+        }
+    }
+    for i in 0..items.len() {
+        if file_ok[i] {
+            files_warmed += 1;
+            if file_hit[i] {
+                api_hits += 1;
+            }
+        }
+    }
+    (warmed_bytes, files_warmed, api_hits)
+}
+
+#[cfg(not(windows))]
+pub fn prefetch_files_standby_batched_win32(_items: &[(std::path::PathBuf, u64)]) -> (u64, usize, usize) {
+    (0, 0, 0)
+}
+
+/// Queries the first physical NTFS Logical Cluster Number (LCN) for HDD seek-ordered pre-warming.
+#[cfg(windows)]
+pub fn query_file_first_lcn_win32(path: &Path) -> Option<u64> {
+    const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+    const OPEN_EXISTING: u32 = 3;
+    const FSCTL_GET_RETRIEVAL_POINTERS: u32 = 0x0009_0073;
+    const ERROR_MORE_DATA: u32 = 234;
+
+    #[repr(C)]
+    struct RetrievalOut {
+        extent_count: u32,
+        _pad: u32,
+        starting_vcn: i64,
+        next_vcn: i64,
+        lcn: i64,
+    }
+
+    let wp = win32_hw::to_wide(&path.to_string_lossy());
+    // SAFETY: read-attributes handle only; fixed stack structs; handle closed on every return path.
+    unsafe {
+        let hf = win32_hw::CreateFileW(
+            wp.as_ptr(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null_mut(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        );
+        if hf.is_null() || (hf as isize) == -1 {
+            return None;
+        }
+        let start_vcn = 0i64;
+        let mut out = RetrievalOut {
+            extent_count: 0,
+            _pad: 0,
+            starting_vcn: 0,
+            next_vcn: 0,
+            lcn: -1,
+        };
+        let mut bytes_ret = 0u32;
+        let ok = win32_hw::DeviceIoControl(
+            hf,
+            FSCTL_GET_RETRIEVAL_POINTERS,
+            (&start_vcn as *const i64).cast(),
+            8,
+            (&mut out as *mut RetrievalOut).cast(),
+            std::mem::size_of::<RetrievalOut>() as u32,
+            &mut bytes_ret,
+            std::ptr::null_mut(),
+        );
+        let err = if ok == 0 { win32_hw::GetLastError() } else { 0 };
+        let _ = win32_hw::CloseHandle(hf);
+        if (ok != 0 || err == ERROR_MORE_DATA)
+            && bytes_ret >= std::mem::size_of::<RetrievalOut>() as u32
+            && out.extent_count >= 1
+            && out.lcn >= 0
+        {
+            Some(out.lcn as u64)
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn query_file_first_lcn_win32(_path: &Path) -> Option<u64> {
+    None
+}
+
+/// Benchmarks physical unbuffered disk throughput via `FILE_FLAG_NO_BUFFERING` + page-aligned `VirtualAlloc`.
+/// Returns `Some((seq_mb_s, seq_us_per_chunk, rand_mb_s, rand_us_per_chunk))`.
+#[cfg(windows)]
+pub fn bench_unbuffered_file_win32(path: &Path, chunk_bytes: usize) -> Option<(f64, f64, f64, f64)> {
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
+    const MEM_COMMIT_RESERVE: u32 = 0x3000;
+    const MEM_RELEASE: u32 = 0x8000;
+    const PAGE_READWRITE: u32 = 0x04;
+    const FILE_BEGIN: u32 = 0;
+
+    let chunk = chunk_bytes.max(4096) & !4095;
+    let wp = win32_hw::to_wide(&path.to_string_lossy());
+    struct Guard {
+        hf: win32_hw::HANDLE,
+        buf: *mut std::ffi::c_void,
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            // SAFETY: owns both handle and VirtualAlloc buffer exclusively until Drop.
+            unsafe {
+                if !self.buf.is_null() {
+                    let _ = win32_hw::VirtualFree(self.buf, 0, MEM_RELEASE);
+                }
+                if !self.hf.is_null() && (self.hf as isize) != -1 {
+                    let _ = win32_hw::CloseHandle(self.hf);
+                }
+            }
+        }
+    }
+
+    // SAFETY: sector/page-aligned VirtualAlloc buffer and exact multiple-of-4096 offsets and lengths.
+    unsafe {
+        let hf = win32_hw::CreateFileW(
+            wp.as_ptr(),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null_mut(),
+            OPEN_EXISTING,
+            FILE_FLAG_NO_BUFFERING,
+            std::ptr::null_mut(),
+        );
+        if hf.is_null() || (hf as isize) == -1 {
+            return None;
+        }
+        let mut g = Guard { hf, buf: std::ptr::null_mut() };
+        let mut fsize = 0i64;
+        if win32_hw::GetFileSizeEx(g.hf, &mut fsize) == 0 || fsize < chunk as i64 {
+            return None;
+        }
+        g.buf = win32_hw::VirtualAlloc(std::ptr::null_mut(), chunk, MEM_COMMIT_RESERVE, PAGE_READWRITE);
+        if g.buf.is_null() {
+            return None;
+        }
+        let total_chunks = ((fsize as usize) / chunk).min(64);
+        if total_chunks == 0 {
+            return None;
+        }
+
+        let t_seq = std::time::Instant::now();
+        let mut seq_bytes = 0u64;
+        let mut seq_ops = 0usize;
+        for _ in 0..total_chunks {
+            let mut got = 0u32;
+            if win32_hw::ReadFile(g.hf, g.buf, chunk as u32, &mut got, std::ptr::null_mut()) == 0 || got == 0 {
+                break;
+            }
+            seq_bytes += got as u64;
+            seq_ops += 1;
+        }
+        let seq_s = t_seq.elapsed().as_secs_f64().max(1e-6);
+
+        let t_rnd = std::time::Instant::now();
+        let mut rnd_bytes = 0u64;
+        let mut rnd_ops = 0usize;
+        let mut s = 0xD1B5_4A32_D192_ED03u64;
+        for _ in 0..total_chunks {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            let idx = (s as usize) % total_chunks;
+            let off = (idx * chunk) as i64;
+            let mut newp = 0i64;
+            if win32_hw::SetFilePointerEx(g.hf, off, &mut newp, FILE_BEGIN) == 0 {
+                break;
+            }
+            let mut got = 0u32;
+            if win32_hw::ReadFile(g.hf, g.buf, chunk as u32, &mut got, std::ptr::null_mut()) == 0 || got == 0 {
+                break;
+            }
+            rnd_bytes += got as u64;
+            rnd_ops += 1;
+        }
+        let rnd_s = t_rnd.elapsed().as_secs_f64().max(1e-6);
+
+        if seq_bytes == 0 || rnd_bytes == 0 || seq_ops == 0 || rnd_ops == 0 {
+            return None;
+        }
+        Some((
+            (seq_bytes as f64 / (1024.0 * 1024.0)) / seq_s,
+            (seq_s * 1_000_000.0) / seq_ops as f64,
+            (rnd_bytes as f64 / (1024.0 * 1024.0)) / rnd_s,
+            (rnd_s * 1_000_000.0) / rnd_ops as f64,
+        ))
+    }
+}
+
+#[cfg(not(windows))]
+pub fn bench_unbuffered_file_win32(_path: &Path, _chunk_bytes: usize) -> Option<(f64, f64, f64, f64)> {
     None
 }
 
@@ -1491,7 +1928,8 @@ pub fn dir_size_bytes_bounded(
 #[cfg(test)]
 mod tests {
     use super::{
-        detect_cpu_topology, prefetch_file_standby_win32, probe_gpu_hardware, probe_hardware,
+        bench_unbuffered_file_win32, detect_cpu_topology, prefetch_file_standby_win32,
+        prefetch_files_standby_batched_win32, probe_gpu_hardware, probe_hardware,
         query_total_ram_gb,
     };
 
@@ -1524,5 +1962,35 @@ mod tests {
         }
         #[cfg(not(windows))]
         assert!(res.is_none());
+    }
+
+    #[test]
+    fn prefetch_files_standby_batched_and_unbuffered_bench_work() {
+        let p1 = std::env::temp_dir().join(format!("deep_hw_bat1_{}.bin", std::process::id()));
+        let p2 = std::env::temp_dir().join(format!("deep_hw_bat2_{}.bin", std::process::id()));
+        let pb = std::env::temp_dir().join(format!("deep_hw_unbuf_{}.bin", std::process::id()));
+        std::fs::write(&p1, vec![0x11u8; 256 * 1024]).expect("write p1");
+        std::fs::write(&p2, vec![0x22u8; 512 * 1024]).expect("write p2");
+        std::fs::write(&pb, vec![0x33u8; 4 * 1024 * 1024]).expect("write pb");
+        let (bytes, files, _hits) = prefetch_files_standby_batched_win32(&[
+            (p1.clone(), 256 * 1024),
+            (p2.clone(), 512 * 1024),
+        ]);
+        let ub = bench_unbuffered_file_win32(&pb, 256 * 1024);
+        let _ = std::fs::remove_file(&p1);
+        let _ = std::fs::remove_file(&p2);
+        let _ = std::fs::remove_file(&pb);
+        #[cfg(windows)]
+        {
+            assert_eq!(bytes, 768 * 1024);
+            assert_eq!(files, 2);
+            let (seq_mbs, _su, rnd_mbs, _ru) = ub.expect("unbuffered bench should succeed on Windows");
+            assert!(seq_mbs > 0.0 && rnd_mbs > 0.0);
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!((bytes, files), (0, 0));
+            assert!(ub.is_none());
+        }
     }
 }
