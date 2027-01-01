@@ -1,5 +1,6 @@
-//! ArkBoost v2.0.0 — Crash-Safe UE 5.5 INI Patcher, BattlEye-Safe Policy Isolation,
-//! Drift Guard, Byte-Exact Restore, Parallel `QD=6` Pre-Warmer & 2-Phase Runtime Governor.
+//! ArkBoost v2.1.0 — Crash-Safe UE 5.5 INI Patcher, BattlEye-Safe Policy Isolation,
+//! Chaos Physics & Harmonic Substep Tuning, Drift Guard, Byte-Exact Restore,
+//! Parallel `QD=6` Pre-Warmer & 2-Phase Runtime Governor.
 //!
 //! Zero external crates, zero `.unwrap()`/`.expect()` outside `#[cfg(test)]`, zero DLL injection.
 //! `fan_out = 4`: `crate::ark_boost_core`, `crate::deep_hw`, `crate::deep_io`, `crate::wukong_boost_hw`.
@@ -24,6 +25,8 @@ use crate::wukong_boost_hw::query_live_vram_pressure;
 
 pub const ARK_MANAGED_BEGIN: &str = "; >>> ark_boost managed >>>";
 pub const ARK_MANAGED_END: &str = "; <<< ark_boost managed <<<";
+pub const ARK_PHYS_BEGIN: &str = "; >>> ark_boost physics managed >>>";
+pub const ARK_PHYS_END: &str = "; <<< ark_boost physics managed <<<";
 
 /// Cook-time / shader-permutation / crash-prone UE 5.5 keys stripped on patch.
 pub const FORBIDDEN_ASA_UE55_KEYS: &[&str] = &[
@@ -266,14 +269,28 @@ pub fn build_ark_engine_cvars(p: &ArkBoostPlan) -> Vec<(&'static str, String)> {
         ("r.Tonemapper.Sharpen", format!("{:.2}", p.tonemap_sharpen)),
         ("fx.Niagara.AllowComputeShaders", "1".to_string()),
         ("a.URO.Enable", "1".to_string()),
+        // BattlEye-safe client-side UE 5.5 Chaos Physics & parallel animation/blend hygiene
+        ("p.Chaos.Collision.UseManifolds", if p.chaos_use_manifolds { "1" } else { "0" }.to_string()),
+        ("p.Chaos.Collision.EnableReuse", "1".to_string()),
+        ("p.Chaos.EnableAsyncInitBody", "1".to_string()),
+        ("p.Chaos.Solver.SleepEnabled", if p.chaos_sleep_enabled { "1" } else { "0" }.to_string()),
+        ("p.Chaos.Solver.Iterations", p.chaos_solver_iterations.to_string()),
+        ("p.Chaos.Solver.PushOutIterations", p.chaos_pushout_iterations.to_string()),
+        ("p.ChaosCloth.ParallelSimulation", if p.chaos_cloth_parallel { "1" } else { "0" }.to_string()),
+        ("p.Chaos.GC.MaxActiveClusters", p.chaos_debris_budget.to_string()),
+        ("a.ParallelAnimEvaluation", if p.chaos_parallel_anim_blend { "1" } else { "0" }.to_string()),
+        ("a.ParallelAnimUpdate", if p.chaos_parallel_anim_blend { "1" } else { "0" }.to_string()),
+        ("a.ParallelBlendPhysics", if p.chaos_parallel_anim_blend { "1" } else { "0" }.to_string()),
     ];
 
     if p.use_reflex && p.vendor == GpuVendor::Nvidia {
         kvs.push(("r.Streamline.Reflex.Mode", "2".to_string()));
     }
 
-    // Strict policy boundary: ONLY SinglePlayerMax emits aggressive visibility/GI culling CVars!
+    // Strict policy boundary: ONLY SinglePlayerMax emits aggressive visibility/GI culling & async physics CVars!
     if p.policy == ArkPolicyMode::SinglePlayerMax {
+        kvs.push(("p.Chaos.Solver.AsyncInterpolationMultiplier", "1.0".to_string()));
+        kvs.push(("p.AsyncSceneEnabled", "1".to_string()));
         kvs.push(("r.DynamicGlobalIlluminationMethod", p.lumen_gi_method.to_string()));
         if p.sp_disable_base_fog {
             kvs.push(("r.fog", "0".to_string()));
@@ -295,18 +312,32 @@ fn is_forbidden_or_conflicting_key(key: &str, plan: &ArkBoostPlan) -> bool {
         || kl.starts_with("r.raytracing.")
         || (!plan.use_reflex && kl == "r.streamline.reflex.mode")
         || (plan.policy == ArkPolicyMode::MultiplayerSafe
-            && matches!(kl.as_str(), "r.fog" | "grass.densityscale" | "grass.sizescale" | "r.dynamicglobalilluminationmethod"))
+            && matches!(
+                kl.as_str(),
+                "r.fog"
+                    | "grass.densityscale"
+                    | "grass.sizescale"
+                    | "r.dynamicglobalilluminationmethod"
+                    | "p.asyncsceneenabled"
+                    | "p.chaos.solver.asyncinterpolationmultiplier"
+            ))
 }
 
-/// Patches ASA `Engine.ini` inside `[SystemSettings]`, stripping BOM, forbidden & conflicting keys.
+/// Patches ASA `Engine.ini` inside `[SystemSettings]` (plus isolated SP-only `[/Script/Engine.PhysicsSettings]`
+/// substepping block), stripping BOM, forbidden & conflicting keys.
 pub fn patch_ark_engine_ini(src: &str, plan: &ArkBoostPlan) -> String {
     let clean_src = src.strip_prefix('\u{feff}').unwrap_or(src);
     let settings = build_ark_engine_cvars(plan);
+    let sp_substep = plan.policy == ArkPolicyMode::SinglePlayerMax;
     let mut out: Vec<String> = Vec::new();
     let mut in_sys = false;
+    let mut in_phys = false;
     let mut saw_sys = false;
+    let mut saw_phys = false;
     let mut in_managed = false;
+    let mut in_phys_managed = false;
     let mut written = false;
+    let mut written_phys = false;
 
     let push_managed = |dst: &mut Vec<String>| {
         dst.push(ARK_MANAGED_BEGIN.to_string());
@@ -314,6 +345,13 @@ pub fn patch_ark_engine_ini(src: &str, plan: &ArkBoostPlan) -> String {
             dst.push(format!("{k}={v}"));
         }
         dst.push(ARK_MANAGED_END.to_string());
+    };
+    let push_phys_managed = |dst: &mut Vec<String>| {
+        dst.push(ARK_PHYS_BEGIN.to_string());
+        dst.push("bSubstepping=True".to_string());
+        dst.push(format!("MaxSubstepDeltaTime={:.6}", plan.phys_max_substep_dt));
+        dst.push(format!("MaxSubsteps={}", plan.phys_substeps));
+        dst.push(ARK_PHYS_END.to_string());
     };
 
     for raw in clean_src.replace("\r\n", "\n").lines() {
@@ -326,7 +364,15 @@ pub fn patch_ark_engine_ini(src: &str, plan: &ArkBoostPlan) -> String {
             in_managed = false;
             continue;
         }
-        if in_managed {
+        if tr == ARK_PHYS_BEGIN {
+            in_phys_managed = true;
+            continue;
+        }
+        if tr == ARK_PHYS_END {
+            in_phys_managed = false;
+            continue;
+        }
+        if in_managed || in_phys_managed {
             continue;
         }
         if tr.starts_with('[') && tr.ends_with(']') {
@@ -334,9 +380,17 @@ pub fn patch_ark_engine_ini(src: &str, plan: &ArkBoostPlan) -> String {
                 push_managed(&mut out);
                 written = true;
             }
+            if in_phys && sp_substep && !written_phys {
+                push_phys_managed(&mut out);
+                written_phys = true;
+            }
             in_sys = tr.eq_ignore_ascii_case("[SystemSettings]");
+            in_phys = tr.eq_ignore_ascii_case("[/Script/Engine.PhysicsSettings]");
             if in_sys {
                 saw_sys = true;
+            }
+            if in_phys {
+                saw_phys = true;
             }
             out.push(raw.to_string());
             continue;
@@ -351,6 +405,14 @@ pub fn patch_ark_engine_ini(src: &str, plan: &ArkBoostPlan) -> String {
                 }
             }
         }
+        if in_phys && sp_substep {
+            if let Some((k, _)) = tr.split_once('=') {
+                let kl = k.trim().to_ascii_lowercase();
+                if matches!(kl.as_str(), "bsubstepping" | "maxsubstepdeltatime" | "maxsubsteps") {
+                    continue;
+                }
+            }
+        }
         out.push(raw.to_string());
     }
     if in_sys && !written {
@@ -361,6 +423,21 @@ pub fn patch_ark_engine_ini(src: &str, plan: &ArkBoostPlan) -> String {
         }
         out.push("[SystemSettings]".to_string());
         push_managed(&mut out);
+    }
+    if sp_substep {
+        if in_phys && !written_phys {
+            push_phys_managed(&mut out);
+        } else if !saw_phys {
+            if !out.is_empty() && !out.last().map(|l| l.is_empty()).unwrap_or(true) {
+                out.push(String::new());
+            }
+            out.push(ARK_PHYS_BEGIN.to_string());
+            out.push("[/Script/Engine.PhysicsSettings]".to_string());
+            out.push("bSubstepping=True".to_string());
+            out.push(format!("MaxSubstepDeltaTime={:.6}", plan.phys_max_substep_dt));
+            out.push(format!("MaxSubsteps={}", plan.phys_substeps));
+            out.push(ARK_PHYS_END.to_string());
+        }
     }
     let mut s = out.join("\r\n");
     s.push_str("\r\n");
@@ -799,6 +876,7 @@ pub fn audit_ark_boost_drift(cfg_dir: &Path, plan: &ArkBoostPlan) -> ArkDriftRep
                     format!("r.Shadow.Virtual.MaxPhysicalPages={}", plan.vsm_physical_pages),
                     format!("r.LumenScene.SurfaceCache.AtlasSize={}", plan.lumen_atlas_px),
                     format!("r.GTAO.Downsample={}", plan.gtao_downsample),
+                    format!("p.Chaos.Solver.Iterations={}", plan.chaos_solver_iterations),
                 ] {
                     if !txt.contains(&expect) {
                         rep.drifted = true;
@@ -806,10 +884,15 @@ pub fn audit_ark_boost_drift(cfg_dir: &Path, plan: &ArkBoostPlan) -> ArkDriftRep
                     }
                 }
                 if plan.policy == ArkPolicyMode::MultiplayerSafe
-                    && (txt.contains("r.fog=0") || txt.contains("grass.densityScale="))
+                    && (txt.contains("r.fog=0")
+                        || txt.contains("grass.densityScale=")
+                        || (txt.contains(ARK_PHYS_BEGIN) && txt.contains("bSubstepping=True")))
                 {
                     rep.drifted = true;
                     rep.reasons.push("Engine.ini contains SP-only CVars under MultiplayerSafe policy".into());
+                } else if plan.policy == ArkPolicyMode::SinglePlayerMax && !txt.contains("bSubstepping=True") {
+                    rep.drifted = true;
+                    rep.reasons.push("Engine.ini missing SP bSubstepping=True".into());
                 }
             }
         }
@@ -885,18 +968,28 @@ pub fn restore_ark_configs(cfg_dir: &Path, force: bool) -> Result<String, String
             }
         } else if name == "Engine.ini" && target.is_file() {
             if let Ok(txt) = ark_read_ini_lossy(&target) {
-                if txt.contains(ARK_MANAGED_BEGIN) && txt.contains(ARK_MANAGED_END) {
+                if (txt.contains(ARK_MANAGED_BEGIN) && txt.contains(ARK_MANAGED_END))
+                    || (txt.contains(ARK_PHYS_BEGIN) && txt.contains(ARK_PHYS_END))
+                {
                     let norm = txt.replace("\r\n", "\n");
                     let mut kept = Vec::new();
                     let mut in_managed = false;
+                    let mut in_phys_managed = false;
                     for raw in norm.lines() {
                         let tr = raw.trim();
                         if tr == ARK_MANAGED_BEGIN { in_managed = true; continue; }
                         if tr == ARK_MANAGED_END { in_managed = false; continue; }
-                        if !in_managed { kept.push(raw); }
+                        if tr == ARK_PHYS_BEGIN { in_phys_managed = true; continue; }
+                        if tr == ARK_PHYS_END { in_phys_managed = false; continue; }
+                        if !in_managed && !in_phys_managed { kept.push(raw); }
                     }
-                    let remaining = kept.join("\r\n").trim().to_string();
-                    if remaining.is_empty() || remaining.eq_ignore_ascii_case("[SystemSettings]") {
+                    let only_headers = kept.iter().all(|l| {
+                        let t = l.trim();
+                        t.is_empty()
+                            || t.eq_ignore_ascii_case("[SystemSettings]")
+                            || t.eq_ignore_ascii_case("[/Script/Engine.PhysicsSettings]")
+                    });
+                    if only_headers {
                         let _ = fs::remove_file(&target);
                         removed += 1;
                     } else {
@@ -1383,6 +1476,12 @@ pub fn run_ark_self_test() -> Result<String, String> {
         if !sp.maxsat_ok {
             return Err(format!("Canonical profile #{idx} ({}) failed MaxSAT", sa.gpu_name));
         }
+        if sp.phys_harmonic_hz % sp.fps_cap != 0 {
+            return Err(format!("Canonical profile #{idx} physics cadence not harmonic"));
+        }
+        if !eng.contains("p.Chaos.Collision.UseManifolds=1") || eng.contains("bSubstepping=True") {
+            return Err(format!("Canonical profile #{idx} Chaos MP policy check failed"));
+        }
         if idx == 3 {
             for req in [
                 "r.TSR.History.ScreenPercentage=200",
@@ -1477,8 +1576,19 @@ pub fn run_ark_self_test() -> Result<String, String> {
         }
     }
 
+    // Verify SP substepping isolation (SP emits bSubstepping=True -> MP strips it cleanly)
+    let sp_plan = solve_ark_boost_plan_for(&profiles[2].0, ArkBoostMode::BalancedApuMid, ArkPolicyMode::SinglePlayerMax, ArkUpscaler::Tsr);
+    let sp_eng = patch_ark_engine_ini("", &sp_plan);
+    if !sp_eng.contains("bSubstepping=True") || !sp_eng.contains("MaxSubstepDeltaTime=") || !sp_eng.contains("MaxSubsteps=") {
+        return Err("SP physics substepping block missing".into());
+    }
+    let mp_back = patch_ark_engine_ini(&sp_eng, &dual_p);
+    if mp_back.contains("bSubstepping=True") || mp_back.contains("p.AsyncSceneEnabled=1") {
+        return Err("SP physics substepping leaked back into MP mode".into());
+    }
+
     Ok(format!(
-        "ARK_BOOST_SELF_TEST|version={ARK_BOOST_VERSION}|status=PASS|sat={sat_ok}/{total}|profiles=4/4|hyperpath=ok|optiflow_vrr=ok|utf16=ok|policy_iso=true|forbidden_strip=true|roundtrip=exact"
+        "ARK_BOOST_SELF_TEST|version={ARK_BOOST_VERSION}|status=PASS|sat={sat_ok}/{total}|profiles=4/4|hyperpath=ok|optiflow_vrr=ok|chaos_phys=ok|utf16=ok|policy_iso=true|forbidden_strip=true|roundtrip=exact"
     ))
 }
 
@@ -1554,6 +1664,31 @@ mod tests {
         assert!(eng.contains("r.ViewDistanceScale=1.25"));
         assert_eq!(recommended_ark_prewarm_budget_mb(65_536, None), 4_096);
         assert_eq!(apply_ark_nvapi_drs_isolated(&a, &p), "NV_DRS_SKIPPED|non_nvidia_gpu");
+    }
+
+    #[test]
+    fn sp_substepping_is_strictly_isolated_from_mp_and_restores_cleanly() {
+        let a = probe_ark_host_with_options(None, None, false);
+        let sp = solve_ark_boost_plan_for(&a, ArkBoostMode::BalancedApuMid, ArkPolicyMode::SinglePlayerMax, ArkUpscaler::Tsr);
+        let mp = solve_ark_boost_plan_for(&a, ArkBoostMode::BalancedApuMid, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Tsr);
+        let sp_ini = patch_ark_engine_ini("", &sp);
+        assert!(sp_ini.contains("p.Chaos.Collision.UseManifolds=1"));
+        assert!(sp_ini.contains("bSubstepping=True"));
+        assert!(sp_ini.contains("p.AsyncSceneEnabled=1"));
+        let mp_ini = patch_ark_engine_ini(&sp_ini, &mp);
+        assert!(mp_ini.contains("p.Chaos.Collision.UseManifolds=1"));
+        assert!(!mp_ini.contains("bSubstepping=True"));
+        assert!(!mp_ini.contains("p.AsyncSceneEnabled=1"));
+
+        let dir = std::env::temp_dir().join(format!("ark_phys_restore_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        apply_ark_boost_to_dir(&dir, &sp, true).expect("apply");
+        assert!(!audit_ark_boost_drift(&dir, &sp).drifted);
+        restore_ark_configs(&dir, true).expect("restore");
+        assert!(!dir.join("Engine.ini").is_file());
+        assert!(!dir.join("Scalability.ini").is_file());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

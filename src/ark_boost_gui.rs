@@ -1,4 +1,4 @@
-//! ArkBoost v2.0.0 — Console-Free Per-Monitor DPI v2 Win32 Dashboard.
+//! ArkBoost v2.1.0 — Console-Free Per-Monitor DPI v2 Win32 Dashboard.
 //!
 //! Zero external crates, `WM_COMMAND` `BN_CLICKED` filtered, full `WM_DPICHANGED` child re-layout,
 //! CRLF-normalized 512 KiB Consolas log, clean `CoUninitialize`, `--stop-gui` support.
@@ -26,6 +26,7 @@ mod win_gui {
     };
     use crate::ark_boost_opt::{
         export_ark_devkit_hyperpath_plugin, repair_ark_shader_cache, run_ark_multigpu_preflight,
+        run_ark_physics_preflight,
     };
     use crate::ide_win32::{to_wide, UpdateWindow, HWND, LPARAM, LRESULT, MSG, WNDCLASSEXW, WPARAM};
 
@@ -83,6 +84,7 @@ mod win_gui {
     const ID_PREFLIGHT: usize = 411;
     const ID_CACHE_REP: usize = 412;
     const ID_DEVKIT: usize = 413;
+    const ID_PHYS_PREFLIGHT: usize = 414;
 
     const ID_STATUS_LBL: usize = 501;
     const ID_LOG: usize = 502;
@@ -120,10 +122,11 @@ mod win_gui {
         (ID_NV_DRS, 450, 146, 140, 28),
         (ID_DEFENDER, 598, 146, 160, 28),
         (ID_SELFTEST, 766, 146, 168, 28),
-        // Row 5: HyperPath & Optical Flow Suite (x=14..934, 8px gaps)
-        (ID_PREFLIGHT, 14, 182, 300, 28),
-        (ID_CACHE_REP, 322, 182, 300, 28),
-        (ID_DEVKIT, 630, 182, 304, 28),
+        // Row 5: HyperPath, Optical Flow & Cross-Vendor Physics Suite (x=14..934, 8px gaps)
+        (ID_PREFLIGHT, 14, 182, 224, 28),
+        (ID_PHYS_PREFLIGHT, 246, 182, 224, 28),
+        (ID_CACHE_REP, 478, 182, 224, 28),
+        (ID_DEVKIT, 710, 182, 224, 28),
     ];
 
     #[repr(C)]
@@ -505,6 +508,10 @@ mod win_gui {
                 let pf = run_ark_multigpu_preflight(&a);
                 set_log(hwnd, &pf.summary);
             }
+            ID_PHYS_PREFLIGHT => {
+                let pf = run_ark_physics_preflight(&a);
+                set_log(hwnd, &pf.summary);
+            }
             ID_CACHE_REP => {
                 match repair_ark_shader_cache(&a, false, is_ark_running()) {
                     Ok(msg) => set_log(hwnd, &format!("{msg}\n\nTo archive & reset safely, run:\n  ark_boost repair-cache --apply")),
@@ -698,7 +705,7 @@ mod win_gui {
             let wx = wa.left + ((sw - ww) / 2).max(0);
             let wy = wa.top + ((sh - wh) / 2).max(0);
 
-            let title = format!("ArkBoost v{ARK_BOOST_VERSION} — ARK: Survival Ascended (OptiFlow + HyperPath, 1–2TF to 35+TF)");
+            let title = format!("ArkBoost v{ARK_BOOST_VERSION} — ARK: Survival Ascended (OptiFlow + HyperPath + Physics, 1–2TF to 35+TF)");
             let hwnd = CreateWindowExW(
                 0, cls_w.as_ptr(), to_wide(&title).as_ptr(),
                 WS_OVERLAPPEDWINDOW | WS_VISIBLE,
@@ -743,7 +750,7 @@ mod win_gui {
                 (ID_DISP_CYC, "Cycle Display"),
                 (ID_ROOFLINE, "Live Roofline"),
                 (ID_APPLY, "Apply Boost"),
-                (ID_DOCTOR, "Doctor (12-Check)"),
+                (ID_DOCTOR, "Doctor (14-Check)"),
                 (ID_DIFF, "Profile Diff"),
                 (ID_LAUNCH, "Pre-Warm + Launch"),
                 (ID_RESTORE, "Restore Original"),
@@ -753,9 +760,10 @@ mod win_gui {
                 (ID_NV_DRS, "NVIDIA DRS"),
                 (ID_DEFENDER, "Defender Script"),
                 (ID_SELFTEST, "Self-Test"),
-                (ID_PREFLIGHT, "Multi-GPU OptiFlow Pre-Flight"),
-                (ID_CACHE_REP, "Repair PSO Cache (Dry-Run)"),
-                (ID_DEVKIT, "Export DevKit HyperPath Mod"),
+                (ID_PREFLIGHT, "OptiFlow Pre-Flight"),
+                (ID_PHYS_PREFLIGHT, "Physics Pre-Flight"),
+                (ID_CACHE_REP, "Repair PSO Cache"),
+                (ID_DEVKIT, "Export DevKit Mod"),
             ];
             for &(id, lbl) in buttons {
                 let _ = create_child(hwnd, "BUTTON", lbl, 0, id, inst, ui_font);

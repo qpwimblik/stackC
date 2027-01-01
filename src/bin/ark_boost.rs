@@ -1,4 +1,4 @@
-//! `ark_boost.exe` v2.0.0 — BattlEye-Safe Universal ARK: Survival Ascended (UE 5.5) Optimizer.
+//! `ark_boost.exe` v2.1.0 — BattlEye-Safe Universal ARK: Survival Ascended (UE 5.5) Optimizer.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -18,6 +18,7 @@ use stackc::ark_boost_ini::{
 };
 use stackc::ark_boost_opt::{
     export_ark_devkit_hyperpath_plugin, repair_ark_shader_cache, run_ark_multigpu_preflight,
+    run_ark_physics_preflight,
 };
 
 fn parse_opt<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
@@ -73,11 +74,12 @@ fn print_help() {
            ark_boost audit [--gpu=N] [--display=N] [--bench]    Probe GPU, displays, UMA, RAM & ASA\n\
            ark_boost solve [--mode=...] [--policy=mp|sp]        Solve MaxSAT operating point\n\
            ark_boost roofline | bench-gpu [--gpu=N]             Live D3D11 compute+BW Roofline bench\n\
-           ark_boost doctor [--mode=...] [--policy=mp|sp]       12-signal health & safety check\n\
+           ark_boost doctor [--mode=...] [--policy=mp|sp]       14-signal health & safety check\n\
            ark_boost profile-diff [--mode=...] [--fg=...]       Stock ASA Epic vs Boosted + 3D HV\n\
            ark_boost optiflow | preflight                       Multi-GPU + SM5.0 S^3 ZCBF bench\n\
+           ark_boost physics | phys-preflight                   SM5.0 XPBD + Morton-23 + PGA3D check\n\
            ark_boost repair-cache [--apply]                     Dry-run/reversible PSO cache reset\n\
-           ark_boost export-devkit [out_dir]                    Export UE 5.5 HyperPath mod plugin\n\
+           ark_boost export-devkit [out_dir]                    Export 11-file HyperPath+Physics mod\n\
            ark_boost apply [--mode=...] [--policy=mp|sp] [--force]\n\
            ark_boost guard [--mode=...] [--force]               Check & repair config drift\n\
            ark_boost restore [--force]                          Restore .pre_ark_boost.bak originals\n\
@@ -87,7 +89,7 @@ fn print_help() {
            ark_boost gpu-pref [--set|--clear]                   Pin/clear Windows High-Perf dGPU\n\
            ark_boost nv-drs [--mode=...]                        Isolated app-only NVIDIA DRS profile\n\
            ark_boost defender-script                            Export Defender exclusion script\n\
-           ark_boost self-test                                  Verify 14/14 SAT + HyperPath + VRR\n\
+           ark_boost self-test                                  Verify 14/14 SAT + HyperPath + Physics\n\
            ark_boost --stop-gui | --version | --help\n\
          Modes: auto | 1tf-epic | 1tf-fps | balanced | epic | beyond-epic | 4k30\n\
          Flags: --policy=mp|sp  --upscaler=tsr|fsr|xess|dlss  --fg=auto|off|2x|engine  --game-dir=<p>"
@@ -169,6 +171,11 @@ fn main() -> ExitCode {
                     let pf = run_ark_multigpu_preflight(&a);
                     print!("{}", pf.summary);
                     if pf.optiflow_verify.ok { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+                }
+                "physics" | "phys-preflight" => {
+                    let pf = run_ark_physics_preflight(&a);
+                    print!("{}", pf.summary);
+                    if pf.all_ok { ExitCode::SUCCESS } else { ExitCode::FAILURE }
                 }
                 "repair-cache" => match repair_ark_shader_cache(&a, do_apply, is_ark_running()) {
                     Ok(msg) => { println!("{msg}"); ExitCode::SUCCESS }

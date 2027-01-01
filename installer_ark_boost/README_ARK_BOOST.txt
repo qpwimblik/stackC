@@ -1,4 +1,4 @@
-ArkBoost v2.0.0 — Universal ARK: Survival Ascended (UE 5.5) Optimizer
+ArkBoost v2.1.0 — Universal ARK: Survival Ascended (UE 5.5) Optimizer
 ====================================================================
 
 Designed to deliver "Perceived-Epic" visuals and crash-free stability on
@@ -6,12 +6,14 @@ Designed to deliver "Perceived-Epic" visuals and crash-free stability on
 while scaling seamlessly to strong APUs, handhelds, and 35+ TFLOP flagship
 RTX 4070S+/4080/4090/5080/5090 & RX 7800 XT/7900 XTX/9070 XT systems.
 
-New in v2.0.0
-- Cross-Vendor SM5.0 Optical Flow + S^3 ZCBF Verifier & Dual-GPU iGPU Offload
-  planner (plus NVIDIA OFA nvofapi64.dll detection & VRR 2x cadence coupling).
-- HyperPath runtime-safe UE 5.5 Lumen ray-budget & near-field SSAO tuning.
-- 12-signal System Doctor & reversible PSO/shader cache repair (repair-cache).
-- 1-click ARK DevKit / UE 5.5 HyperPath RDG plugin exporter (SP/Unofficial only).
+New in v2.1.0
+- Universal UE 5.5 Chaos Physics & integer-harmonic Frame-Gen substep syncing
+  (Compact UMA / Balanced Parallel / Flagship High-Rate; MP-safe vs SP-isolated).
+- Cross-Vendor SM5.0 Graph-Colored XPBD + ZCBF barrier pre-flight (Intel/AMD/
+  NVIDIA + secondary iGPU offload), O(N) Morton-23 broadphase recall check &
+  PGA3D single-register motor drift verification.
+- 14-signal System Doctor (adds 13_CHAOS_PHYSICS & 14_XPBD_OFFLOAD).
+- 11-file ARK DevKit / UE 5.5 HyperPath + HyperPhysics plugin exporter.
 
 Key Guarantees
 - 100% BattlEye-Safe (Zero DLL injection, zero API hooks, zero .exe/.pak edits).
@@ -49,6 +51,7 @@ CLI Quick Reference
   ark_boost watch --ticks=5 --interval-ms=2000
   ark_boost restore
   ark_boost optiflow
+  ark_boost physics
   ark_boost repair-cache [--apply]
   ark_boost export-devkit [out_dir]
   ark_boost self-test
