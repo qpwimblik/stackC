@@ -1,5 +1,5 @@
-//! ArkBoost v2.2.0 — Data Efficiency, Entropy-Guided Storage (WOF), 32-Way Parallel `PZR1`
-//! Crash-Proof Save Archiver & BC7/BC6H Texture Supercompression Suite.
+//! ArkBoost v2.4.0 — FastCDC Parallel `PTZ-LZ2` Dedup Save Archiver, Zero-Alloc SHA-256,
+//! Entropy-Guided Storage Scanner (Parallel WOF), LRU Restore Cache & BC7/BC6H Suite.
 //!
 //! Zero external crates, zero `.unwrap()`/`.expect()` outside `#[cfg(test)]`, zero DLL injection.
 //! `fan_out = 4`: `crate::ark_boost_core`, `crate::deep_io`,
@@ -25,6 +25,56 @@ pub const ARKZ_MAGIC: [u8; 4] = *b"ARKZ";
 pub const ARKZ_VERSION: u32 = 1;
 pub const ARKZ_VERSION_V2: u32 = 2;
 const ARKZ2_CHUNK_BYTES: usize = 256 * 1024;
+const CDC_MIN: usize = 32 * 1024;
+const CDC_NORMAL: usize = 128 * 1024;
+const CDC_MAX: usize = ARKZ2_CHUNK_BYTES;
+const CDC_MASK_S: u64 = 0xFFFF_C000_0000_0000;
+const CDC_MASK_L: u64 = 0xFFFF_0000_0000_0000;
+const ARKZ2_BATCH_CAP: usize = 16;
+const ARKZ2_LRU_CAP: usize = 16;
+
+const fn make_gear_table() -> [u64; 256] {
+    let mut t = [0u64; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut x = (i as u64).wrapping_add(0x9E37_79B9_7F4A_7C15);
+        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        t[i] = x ^ (x >> 31);
+        i += 1;
+    }
+    t
+}
+
+const GEAR_LUT: [u64; 256] = make_gear_table();
+
+/// FastCDC Gear rolling-hash boundary detector (`min=32 KiB`, `normal=128 KiB`, `max=256 KiB`).
+/// Automatically re-syncs chunk boundaries after insertions/deletions.
+#[inline]
+fn find_fastcdc_cut(data: &[u8]) -> usize {
+    let max_end = data.len().min(CDC_MAX);
+    if max_end <= CDC_MIN {
+        return max_end;
+    }
+    let normal_end = max_end.min(CDC_NORMAL);
+    let mut fp = 0u64;
+    let mut i = CDC_MIN;
+    while i < normal_end {
+        fp = (fp << 1).wrapping_add(GEAR_LUT[data[i] as usize]);
+        if (fp & CDC_MASK_S) == 0 {
+            return i + 1;
+        }
+        i += 1;
+    }
+    while i < max_end {
+        fp = (fp << 1).wrapping_add(GEAR_LUT[data[i] as usize]);
+        if (fp & CDC_MASK_L) == 0 {
+            return i + 1;
+        }
+        i += 1;
+    }
+    max_end
+}
 
 // ============================================================================
 // 1. Compact Pure-Rust FIPS 180-4 SHA-256 (Zero Extra Crate Imports)
@@ -41,61 +91,70 @@ const SHA256_K: [u32; 64] = [
     0x748f_82ee, 0x78a5_636f, 0x84c8_7814, 0x8cc7_0208, 0x90be_fffa, 0xa450_6ceb, 0xbef9_a3f7, 0xc671_78f2,
 ];
 
+#[inline]
+fn sha256_compress(h: &mut [u32; 8], chunk: &[u8]) {
+    let mut w = [0u32; 64];
+    for i in 0..16 {
+        w[i] = u32::from_be_bytes([
+            chunk[i * 4],
+            chunk[i * 4 + 1],
+            chunk[i * 4 + 2],
+            chunk[i * 4 + 3],
+        ]);
+    }
+    for i in 16..64 {
+        let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+        let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+    }
+    let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
+        (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+    for i in 0..64 {
+        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let ch = (e & f) ^ ((!e) & g);
+        let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(SHA256_K[i]).wrapping_add(w[i]);
+        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let t2 = s0.wrapping_add(maj);
+        hh = g;
+        g = f;
+        f = e;
+        e = d.wrapping_add(t1);
+        d = c;
+        c = b;
+        b = a;
+        a = t1.wrapping_add(t2);
+    }
+    h[0] = h[0].wrapping_add(a);
+    h[1] = h[1].wrapping_add(b);
+    h[2] = h[2].wrapping_add(c);
+    h[3] = h[3].wrapping_add(d);
+    h[4] = h[4].wrapping_add(e);
+    h[5] = h[5].wrapping_add(f);
+    h[6] = h[6].wrapping_add(g);
+    h[7] = h[7].wrapping_add(hh);
+}
+
+/// Zero-allocation FIPS 180-4 SHA-256 (hashes `chunks_exact(64)` in place + stack tail buffer).
 pub fn ark_sha256(data: &[u8]) -> [u8; 32] {
     let mut h: [u32; 8] = [
         0x6a09_e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a,
         0x510e_527f, 0x9b05_688c, 0x1f83_d9ab, 0x5be0_cd19,
     ];
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut msg = Vec::with_capacity(data.len() + 72);
-    msg.extend_from_slice(data);
-    msg.push(0x80);
-    while (msg.len() % 64) != 56 {
-        msg.push(0);
+    let mut chunks = data.chunks_exact(64);
+    for blk in &mut chunks {
+        sha256_compress(&mut h, blk);
     }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-
-    let mut w = [0u32; 64];
-    for chunk in msg.chunks_exact(64) {
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                chunk[i * 4],
-                chunk[i * 4 + 1],
-                chunk[i * 4 + 2],
-                chunk[i * 4 + 3],
-            ]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
-        }
-        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
-            (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(SHA256_K[i]).wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(maj);
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
-        }
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-        h[5] = h[5].wrapping_add(f);
-        h[6] = h[6].wrapping_add(g);
-        h[7] = h[7].wrapping_add(hh);
+    let rem = chunks.remainder();
+    let mut tail = [0u8; 128];
+    tail[..rem.len()].copy_from_slice(rem);
+    tail[rem.len()] = 0x80;
+    let tail_len = if rem.len() + 9 <= 64 { 64 } else { 128 };
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    tail[tail_len - 8..tail_len].copy_from_slice(&bit_len.to_be_bytes());
+    sha256_compress(&mut h, &tail[..64]);
+    if tail_len == 128 {
+        sha256_compress(&mut h, &tail[64..128]);
     }
     let mut out = [0u8; 32];
     for (i, word) in h.iter().enumerate() {
@@ -169,12 +228,35 @@ pub fn scan_ark_storage_entropy(root: &Path, max_files: usize) -> ArkStorageEntr
         root: root.to_path_buf(),
         ..ArkStorageEntropyReport::default()
     };
-    for (p, sz) in files {
+    let n = files.len();
+    let results: std::sync::Mutex<Vec<(usize, Option<(EntropyClass, f32)>)>> =
+        std::sync::Mutex::new(Vec::with_capacity(n));
+    if n > 0 {
+        let pool = ParallelPool::new(None);
+        pool.par_for(n, 4, |start, end| {
+            let mut local = Vec::with_capacity(end - start);
+            for (idx, (p, _)) in files[start..end].iter().enumerate() {
+                let s = scan_file_entropy_class(p).map(|x| (x.class, x.est_savings_pct));
+                local.push((start + idx, s));
+            }
+            if let Ok(mut g) = results.lock() {
+                g.extend(local);
+            }
+        });
+    }
+    let mut ordered: Vec<Option<(EntropyClass, f32)>> = vec![None; n];
+    if let Ok(items) = results.into_inner() {
+        for (idx, v) in items {
+            if idx < n {
+                ordered[idx] = v;
+            }
+        }
+    }
+    for ((p, sz), scan) in files.into_iter().zip(ordered.into_iter()) {
         let mb = sz as f64 / (1024.0 * 1024.0);
         rep.files_scanned += 1;
         rep.total_mb += mb;
-        let scan = scan_file_entropy_class(&p);
-        match scan.map(|s| (s.class, s.est_savings_pct)) {
+        match scan {
             Some((EntropyClass::CompressibleLzx, pct)) => {
                 rep.lzx_files += 1;
                 rep.lzx_mb += mb;
@@ -304,25 +386,104 @@ fn is_safe_archive_rel_path(rel: &str) -> bool {
     !rel.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..")
 }
 
+/// Power-loss-atomic file replace via Win32 `MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)`.
+/// Eliminates the `remove_file + rename` crash window completely.
 fn atomic_commit_file(tmp_path: &Path, dst_path: &Path) -> Result<(), String> {
     if let Some(par) = dst_path.parent() {
         fs::create_dir_all(par).map_err(|e| format!("mkdir {}: {e}", par.display()))?;
     }
     #[cfg(windows)]
     {
-        if dst_path.exists() {
-            let _ = fs::remove_file(dst_path);
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn MoveFileExW(src: *const u16, dst: *const u16, flags: u32) -> i32;
         }
-    }
-    fs::rename(tmp_path, dst_path).map_err(|e| {
+        const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+        const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+        let wsrc: Vec<u16> = tmp_path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let wdst: Vec<u16> = dst_path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        for attempt in 0..4 {
+            // SAFETY: null-terminated UTF-16 staging & destination paths; atomic replace.
+            let ok = unsafe {
+                MoveFileExW(
+                    wsrc.as_ptr(),
+                    wdst.as_ptr(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                )
+            };
+            if ok != 0 {
+                return Ok(());
+            }
+            if attempt < 3 {
+                std::thread::sleep(std::time::Duration::from_millis(16));
+            }
+        }
+        let err = std::io::Error::last_os_error();
         let _ = fs::remove_file(tmp_path);
-        format!("rename {}: {e}", dst_path.display())
-    })
+        return Err(format!("MoveFileExW {}: {err}", dst_path.display()));
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(tmp_path, dst_path).map_err(|e| {
+            let _ = fs::remove_file(tmp_path);
+            format!("rename {}: {e}", dst_path.display())
+        })
+    }
+}
+
+fn flush_cdc_batch(
+    pool: &ParallelPool,
+    pending: &mut Vec<(u32, [u8; 32], Vec<u8>)>,
+    f_out: &mut BufWriter<fs::File>,
+    cur_off: &mut u64,
+    chunk_offsets: &mut [u64],
+) -> Result<(), String> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let m = pending.len();
+    let encoded: Vec<std::sync::Mutex<(u8, Vec<u8>)>> =
+        (0..m).map(|_| std::sync::Mutex::new((0u8, Vec::new()))).collect();
+    pool.par_for(m, 1, |start, end| {
+        for i in start..end {
+            let raw = &pending[i].2;
+            let skip = scan_bytes_entropy_class(&raw[..raw.len().min(4_096)]).class
+                == EntropyClass::SkipAlreadyCompressed;
+            let pair = if skip {
+                (0u8, raw.clone())
+            } else {
+                let comp = ptz_lz2_encode(raw, 2);
+                if comp.len() < raw.len() {
+                    (1u8, comp)
+                } else {
+                    (0u8, raw.clone())
+                }
+            };
+            if let Ok(mut g) = encoded[i].lock() {
+                *g = pair;
+            }
+        }
+    });
+    for (i, (cid, c_sha, raw)) in pending.drain(..).enumerate() {
+        let (codec, payload) = encoded[i]
+            .lock()
+            .map(|g| (g.0, g.1.clone()))
+            .map_err(|_| "encoder lock poisoned".to_string())?;
+        chunk_offsets[cid as usize] = *cur_off;
+        f_out.write_all(&[codec]).map_err(|e| e.to_string())?;
+        f_out.write_all(&(raw.len() as u32).to_le_bytes()).map_err(|e| e.to_string())?;
+        f_out.write_all(&(payload.len() as u32).to_le_bytes()).map_err(|e| e.to_string())?;
+        f_out.write_all(&c_sha).map_err(|e| e.to_string())?;
+        f_out.write_all(&payload).map_err(|e| e.to_string())?;
+        *cur_off += 41 + payload.len() as u64;
+    }
+    Ok(())
 }
 
 /// Streams `.ark`/`.arkprofile`/`.arktribe`/`.ini`/`.bak` files under `src_dir` into a
-/// power-loss-atomic **`ARKZ v2`** archive using `256 KiB` SHA-256 deduplicated chunks
-/// compressed with `PTZ-LZ2` (no 128 MB in-memory cap; ~5x-25x+ ratio on saves).
+/// power-loss-atomic **`ARKZ v2`** archive using **FastCDC Gear chunking** (`32-256 KiB`),
+/// zero-alloc SHA-256 dedup, entropy skip gate, and multi-core batched `PTZ-LZ2`.
 pub fn backup_ark_saves_pzr1(src_dir: &Path, out_archive: &Path) -> Result<ArkSaveBackupReport, String> {
     if !src_dir.is_dir() {
         return Err(format!("Save source directory not found: {}", src_dir.display()));
@@ -342,69 +503,74 @@ pub fn backup_ark_saves_pzr1(src_dir: &Path, out_archive: &Path) -> Result<ArkSa
     let mut f_out = BufWriter::new(
         fs::File::create(&tmp_path).map_err(|e| format!("create {}: {e}", tmp_path.display()))?,
     );
-    // 16-byte header: magic[4] | version=2 (u32) | manifest_offset (u64, patched at end)
     let mut header = [0u8; 16];
     header[..4].copy_from_slice(&ARKZ_MAGIC);
     header[4..8].copy_from_slice(&ARKZ_VERSION_V2.to_le_bytes());
     f_out.write_all(&header).map_err(|e| format!("write header: {e}"))?;
 
+    let pool = ParallelPool::new(None);
     let mut cur_off = 16u64;
     let mut chunk_map: HashMap<[u8; 32], u32> = HashMap::new();
     let mut chunk_offsets: Vec<u64> = Vec::new();
+    let mut pending: Vec<(u32, [u8; 32], Vec<u8>)> = Vec::with_capacity(ARKZ2_BATCH_CAP);
     let mut dedup_chunks = 0usize;
     let mut dedup_saved_bytes = 0u64;
     let mut total_raw = 0u64;
     let mut file_entries: Vec<(String, u64, Vec<u32>)> = Vec::with_capacity(files.len());
-    let mut buf = vec![0u8; ARKZ2_CHUNK_BYTES];
+    let mut win = vec![0u8; CDC_MAX * 2];
 
     for (rel, path, _) in &files {
         let mut fin = BufReader::new(fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?);
         let mut file_len = 0u64;
         let mut chunk_ids: Vec<u32> = Vec::new();
+        let mut win_len = 0usize;
+        let mut eof = false;
+
         loop {
-            let mut filled = 0usize;
-            while filled < ARKZ2_CHUNK_BYTES {
-                match fin.read(&mut buf[filled..]) {
-                    Ok(0) => break,
-                    Ok(n) => filled += n,
+            while !eof && win_len < CDC_MAX {
+                match fin.read(&mut win[win_len..]) {
+                    Ok(0) => eof = true,
+                    Ok(n) => win_len += n,
                     Err(e) => {
                         let _ = fs::remove_file(&tmp_path);
                         return Err(format!("read {}: {e}", path.display()));
                     }
                 }
             }
-            if filled == 0 {
+            if win_len == 0 {
                 break;
             }
-            let slice = &buf[..filled];
-            file_len += filled as u64;
-            total_raw += filled as u64;
+            let cut = find_fastcdc_cut(&win[..win_len]);
+            let slice = &win[..cut];
+            file_len += cut as u64;
+            total_raw += cut as u64;
             let c_sha = ark_sha256(slice);
             if let Some(&cid) = chunk_map.get(&c_sha) {
                 chunk_ids.push(cid);
                 dedup_chunks += 1;
-                dedup_saved_bytes += filled as u64;
+                dedup_saved_bytes += cut as u64;
             } else {
-                let comp = ptz_lz2_encode(slice, 2);
-                let (codec, payload): (u8, &[u8]) = if comp.len() < slice.len() {
-                    (1u8, &comp)
-                } else {
-                    (0u8, slice)
-                };
                 let cid = chunk_offsets.len() as u32;
-                chunk_offsets.push(cur_off);
+                chunk_offsets.push(0);
                 chunk_map.insert(c_sha, cid);
-                // Chunk record: codec(1) | raw_len(4) | comp_len(4) | sha256(32) | payload
-                f_out.write_all(&[codec]).map_err(|e| e.to_string())?;
-                f_out.write_all(&(filled as u32).to_le_bytes()).map_err(|e| e.to_string())?;
-                f_out.write_all(&(payload.len() as u32).to_le_bytes()).map_err(|e| e.to_string())?;
-                f_out.write_all(&c_sha).map_err(|e| e.to_string())?;
-                f_out.write_all(payload).map_err(|e| e.to_string())?;
-                cur_off += 41 + payload.len() as u64;
+                pending.push((cid, c_sha, slice.to_vec()));
                 chunk_ids.push(cid);
+                if pending.len() >= ARKZ2_BATCH_CAP {
+                    if let Err(e) = flush_cdc_batch(&pool, &mut pending, &mut f_out, &mut cur_off, &mut chunk_offsets) {
+                        let _ = fs::remove_file(&tmp_path);
+                        return Err(e);
+                    }
+                }
             }
+            win.copy_within(cut..win_len, 0);
+            win_len -= cut;
         }
         file_entries.push((rel.clone(), file_len, chunk_ids));
+    }
+
+    if let Err(e) = flush_cdc_batch(&pool, &mut pending, &mut f_out, &mut cur_off, &mut chunk_offsets) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
     }
 
     // Build & seal manifest
@@ -446,7 +612,7 @@ pub fn backup_ark_saves_pzr1(src_dir: &Path, out_archive: &Path) -> Result<ArkSa
     let ratio = if archive_bytes == 0 { 1.0 } else { total_raw as f64 / archive_bytes as f64 };
     Ok(ArkSaveBackupReport {
         archive_path: out_archive.display().to_string(),
-        codec: "ARKZ2-PTZ-LZ2+DEDUP",
+        codec: "ARKZ2-FASTCDC-LZ2+DEDUP",
         files_packed: file_entries.len(),
         unique_chunks: chunk_offsets.len(),
         dedup_chunks,
@@ -549,6 +715,7 @@ fn restore_arkz_v2(archive_path: &Path, dest_dir: &Path) -> Result<(usize, u64, 
     }
 
     let mut total_bytes = 0u64;
+    let mut lru: Vec<(u32, Vec<u8>)> = Vec::with_capacity(ARKZ2_LRU_CAP);
     for (rel, expected_flen, cids) in files {
         let mut target = dest_dir.to_path_buf();
         for seg in rel.split('/') {
@@ -561,6 +728,13 @@ fn restore_arkz_v2(archive_path: &Path, dest_dir: &Path) -> Result<(usize, u64, 
         let mut fout = BufWriter::new(fs::File::create(&tmp_f).map_err(|e| format!("create {}: {e}", tmp_f.display()))?);
         let mut wrote = 0u64;
         for cid in cids {
+            if let Some(hit_pos) = lru.iter().position(|(id, _)| *id == cid) {
+                let entry = lru.remove(hit_pos);
+                fout.write_all(&entry.1).map_err(|e| e.to_string())?;
+                wrote += entry.1.len() as u64;
+                lru.push(entry);
+                continue;
+            }
             let off = chunk_offsets[cid as usize];
             fin.seek(SeekFrom::Start(off)).map_err(|e| e.to_string())?;
             let mut ch = [0u8; 41];
@@ -593,6 +767,10 @@ fn restore_arkz_v2(archive_path: &Path, dest_dir: &Path) -> Result<(usize, u64, 
             }
             fout.write_all(&decoded).map_err(|e| e.to_string())?;
             wrote += decoded.len() as u64;
+            if lru.len() >= ARKZ2_LRU_CAP {
+                lru.remove(0);
+            }
+            lru.push((cid, decoded));
         }
         if wrote != expected_flen {
             let _ = fs::remove_file(&tmp_f);
@@ -933,11 +1111,20 @@ mod tests {
     use crate::ark_boost_core::probe_ark_host;
 
     #[test]
-    fn sha256_matches_nist_abc_and_arkz_v2_dedup_roundtrip_is_exact() {
+    fn sha256_matches_nist_vectors_and_arkz_v2_dedup_roundtrip_is_exact() {
+        assert_eq!(
+            ark_sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
         assert_eq!(
             ark_sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+        assert_eq!(
+            ark_sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        assert_eq!(ark_sha256(&[0u8; 64]).len(), 32);
         let dir = std::env::temp_dir().join(format!("ark_save_v2_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let src = dir.join("src");
@@ -975,6 +1162,42 @@ mod tests {
         fs::write(&arc, &tampered_m).expect("write tampered manifest");
         assert!(restore_ark_saves_pzr1(&arc, &dir.join("bad_m")).is_err());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fastcdc_preserves_dedup_after_head_insertion() {
+        let mut seed: u64 = 0x5A17_2B3C_4D5E_6F71;
+        let mut base = vec![0u8; 700 * 1024];
+        for b in &mut base {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            *b = (seed & 0xFF) as u8;
+        }
+        let mut shifted = Vec::with_capacity(base.len() + 37);
+        shifted.extend_from_slice(b"ARK_SAVE_HEADER_SHIFT_37_BYTES_EXACT!");
+        shifted.extend_from_slice(&base);
+
+        let dir = std::env::temp_dir().join(format!("ark_fastcdc_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let src = dir.join("src");
+        let dst = dir.join("dst");
+        fs::create_dir_all(&src).expect("mkdir");
+        fs::write(src.join("IslandA.ark"), &base).expect("write A");
+        fs::write(src.join("IslandB.ark"), &shifted).expect("write B");
+
+        let arc = dir.join("cdc.arkz");
+        let rep = backup_ark_saves_pzr1(&src, &arc).expect("backup");
+        assert_eq!(rep.codec, "ARKZ2-FASTCDC-LZ2+DEDUP");
+        assert!(rep.dedup_chunks >= 2, "expected FastCDC re-sync dedup chunks >= 2, got {}", rep.dedup_chunks);
+        assert!(rep.dedup_saved_bytes > 350_000, "expected >350 KB saved despite 37-byte shift, got {}", rep.dedup_saved_bytes);
+
+        let (cnt, bytes, _) = restore_ark_saves_pzr1(&arc, &dst).expect("restore");
+        assert_eq!(cnt, 2);
+        assert_eq!(bytes, rep.raw_bytes);
+        assert_eq!(fs::read(dst.join("IslandA.ark")).expect("read A"), base);
+        assert_eq!(fs::read(dst.join("IslandB.ark")).expect("read B"), shifted);
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -1,4 +1,4 @@
-//! `ark_boost.exe` v2.3.0 — BattlEye-Safe Universal ARK: Survival Ascended (UE 5.5) Optimizer.
+//! `ark_boost.exe` v2.4.0 — BattlEye-Safe Universal ARK: Survival Ascended (UE 5.5) Optimizer.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -83,7 +83,7 @@ fn print_help() {
            ark_boost physics | phys-preflight                   SM5.0 XPBD + Morton-23 + PGA3D check\n\
            ark_boost data-bench | data-preflight                BC7 + PZR1 + PTZ-LZ2 + SHA-256 check\n\
            ark_boost scan-storage [dir] [--export-wof]          BalTrit64/Shannon WOF entropy scan\n\
-           ark_boost backup-saves [src_dir] [out.arkz]          ARKZ v2 PTZ-LZ2+Dedup save backup\n\
+           ark_boost backup-saves [src_dir] [out.arkz]          ARKZ v2 FastCDC+LZ2+Dedup backup\n\
            ark_boost restore-saves <in.arkz> <dest_dir>         SHA-256 verified restore (v1/v2)\n\
            ark_boost sys-hygiene-script                         Export reversible MM/ASPM script\n\
            ark_boost repair-cache [--apply]                     Dry-run/reversible PSO cache reset\n\

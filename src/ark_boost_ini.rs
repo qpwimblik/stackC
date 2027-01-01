@@ -1,4 +1,4 @@
-//! ArkBoost v2.3.0 — Crash-Safe UE 5.5 INI Patcher, BattlEye-Safe Policy Isolation,
+//! ArkBoost v2.4.0 — Crash-Safe UE 5.5 INI Patcher, BattlEye-Safe Policy Isolation,
 //! Chaos Physics & Harmonic Substeps, Data-Efficiency Streaming + Net/Audio/GC Hygiene,
 //! Drift Guard, Byte-Exact Restore, Storage-QD Priority Pre-Warmer & 2-Phase Runtime Governor.
 //!

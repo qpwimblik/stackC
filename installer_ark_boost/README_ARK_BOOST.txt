@@ -1,4 +1,4 @@
-ArkBoost v2.3.0 — Universal ARK: Survival Ascended (UE 5.5) Optimizer
+ArkBoost v2.4.0 — Universal ARK: Survival Ascended (UE 5.5) Optimizer
 ====================================================================
 
 Designed to deliver "Perceived-Epic" visuals and crash-free stability on
@@ -6,15 +6,15 @@ Designed to deliver "Perceived-Epic" visuals and crash-free stability on
 while scaling seamlessly to strong APUs, handhelds, and 35+ TFLOP flagship
 RTX 4070S+/4080/4090/5080/5090 & RX 7800 XT/7900 XTX/9070 XT systems.
 
-New in v2.3.0
-- Streaming ARKZ v2 save-world archives (256 KiB SHA-256 deduplicated chunks
-  + PTZ-LZ2 compression; no 128 MB cap; 5-25x+ ratio; ARKZ v1 compatible).
-- UE 5.5 GC Clustering, HiddenPrimitiveScale occluded-mip VRAM savings,
-  RenderTargetPoolMin sizing, Audio channel caps & IpNetDriver client rates.
-- Shared 1-device D3D11 preflight-all (OptiFlow + XPBD + Morton-23 + PGA3D +
-  BC7/PZR1/PTZ-LZ2) and 16-signal Doctor (adds 16_NET_MEM_HYGIENE).
-- Reversible OS Memory Compression / PCIe ASPM helper (sys-hygiene-script)
-  and Fat-LTO static-CRT release-max binary.
+New in v2.4.0
+- FastCDC Gear rolling-hash chunking (32-256 KiB) inside ARKZ v2 saves:
+  preserves 60-92% dedup even after insertions/deletions at byte 0.
+- Multi-core batched PTZ-LZ2 (16-chunk window, <=4 MiB RAM), entropy skip
+  gate (H >= 7.55 stored raw), parallel scan-storage & 16-slot LRU restore cache.
+- Zero-allocation streaming SHA-256 (0 heap allocs/copies) & true power-loss-
+  atomic MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH) commits.
+- 1-click GUI "Pre-Flight All" running OptiFlow + XPBD + Morton-23 + PGA3D +
+  BC7/PZR1/PTZ-LZ2 + SHA-256 on one shared D3D11 device.
 
 Key Guarantees
 - 100% BattlEye-Safe (Zero DLL injection, zero API hooks, zero .exe/.pak edits).

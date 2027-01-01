@@ -1,4 +1,4 @@
-//! ArkBoost v2.3.0 — Console-Free Per-Monitor DPI v2 Win32 Dashboard.
+//! ArkBoost v2.4.0 — Console-Free Per-Monitor DPI v2 Win32 Dashboard.
 //!
 //! Zero external crates, `WM_COMMAND` `BN_CLICKED` filtered, full `WM_DPICHANGED` child re-layout,
 //! CRLF-normalized 512 KiB Consolas log, clean `CoUninitialize`, `--stop-gui` support.
@@ -26,7 +26,7 @@ mod win_gui {
     };
     use crate::ark_boost_opt::{
         export_ark_devkit_hyperpath_plugin, repair_ark_shader_cache, run_ark_data_preflight,
-        run_ark_multigpu_preflight, run_ark_physics_preflight, scan_ark_storage_entropy,
+        run_ark_multigpu_preflight, run_ark_preflight_all, scan_ark_storage_entropy,
     };
     use crate::ide_win32::{to_wide, UpdateWindow, HWND, LPARAM, LRESULT, MSG, WNDCLASSEXW, WPARAM};
 
@@ -84,8 +84,8 @@ mod win_gui {
     const ID_PREFLIGHT: usize = 411;
     const ID_CACHE_REP: usize = 412;
     const ID_DEVKIT: usize = 413;
-    const ID_PHYS_PREFLIGHT: usize = 414;
     const ID_DATA_BENCH: usize = 415;
+    const ID_PREFLIGHT_ALL: usize = 416;
 
     const ID_STATUS_LBL: usize = 501;
     const ID_LOG: usize = 502;
@@ -123,9 +123,9 @@ mod win_gui {
         (ID_NV_DRS, 450, 146, 140, 28),
         (ID_DEFENDER, 598, 146, 160, 28),
         (ID_SELFTEST, 766, 146, 168, 28),
-        // Row 5: HyperPath, Optical Flow, Physics & Data Suite (pixel-aligned with Row 3, x=14..934)
-        (ID_PREFLIGHT, 14, 182, 178, 28),
-        (ID_PHYS_PREFLIGHT, 200, 182, 178, 28),
+        // Row 5: Shared 1-Device Pre-Flight All, Multi-GPU, Data/WOF, PSO Repair & DevKit (x=14..934)
+        (ID_PREFLIGHT_ALL, 14, 182, 178, 28),
+        (ID_PREFLIGHT, 200, 182, 178, 28),
         (ID_DATA_BENCH, 386, 182, 178, 28),
         (ID_CACHE_REP, 572, 182, 178, 28),
         (ID_DEVKIT, 758, 182, 176, 28),
@@ -521,12 +521,12 @@ mod win_gui {
                     Err(e) => set_log(hwnd, &format!("DEFENDER_SCRIPT_ERROR: {e}")),
                 }
             }
-            ID_PREFLIGHT => {
-                let pf = run_ark_multigpu_preflight(&a);
+            ID_PREFLIGHT_ALL => {
+                let pf = run_ark_preflight_all(&a);
                 set_log(hwnd, &pf.summary);
             }
-            ID_PHYS_PREFLIGHT => {
-                let pf = run_ark_physics_preflight(&a);
+            ID_PREFLIGHT => {
+                let pf = run_ark_multigpu_preflight(&a);
                 set_log(hwnd, &pf.summary);
             }
             ID_DATA_BENCH => {
@@ -787,9 +787,9 @@ mod win_gui {
                 (ID_NV_DRS, "NVIDIA DRS"),
                 (ID_DEFENDER, "Defender Script"),
                 (ID_SELFTEST, "Self-Test"),
-                (ID_PREFLIGHT, "OptiFlow Pre-Flight"),
-                (ID_PHYS_PREFLIGHT, "Physics Pre-Flight"),
-                (ID_DATA_BENCH, "Data / PZR1 Bench"),
+                (ID_PREFLIGHT_ALL, "Pre-Flight All"),
+                (ID_PREFLIGHT, "Multi-GPU Bench"),
+                (ID_DATA_BENCH, "Data / WOF Scan"),
                 (ID_CACHE_REP, "Repair PSO Cache"),
                 (ID_DEVKIT, "Export DevKit Mod"),
             ];

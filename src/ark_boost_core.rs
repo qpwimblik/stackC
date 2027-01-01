@@ -1,9 +1,9 @@
-//! ArkBoost v2.3.0 — BattlEye-Safe Universal ARK: Survival Ascended (UE 5.5) Optimizer Core.
+//! ArkBoost v2.4.0 — BattlEye-Safe Universal ARK: Survival Ascended (UE 5.5) Optimizer Core.
 //!
 //! Designed for 1–2 TFLOP no-dGPU / iGPU systems ("Perceived-Epic" visuals & stable frame pacing)
 //! while scaling across all modern 64-bit Intel, AMD, NVIDIA, handheld, and ARM64 Windows PCs
 //! (Steam AppID 2399830 + Xbox / Microsoft Store / Game Pass `WinGDK`), with UE 5.5 Chaos Physics,
-//! harmonic Frame-Gen substeps, storage-aware streaming, and GC/Net/Audio hygiene.
+//! harmonic Frame-Gen substeps, FastCDC parallel dedup saves, and GC/Net/Audio hygiene.
 //!
 //! Zero external crates, zero hardcoded user paths, zero `.unwrap()`/`.expect()` outside `#[cfg(test)]`.
 //! `fan_out = 4`: `crate::deep_hw`, `crate::hyper_unreal_core`, `crate::sat_maxsat_ext`, `crate::wukong_boost_hw`.
@@ -24,7 +24,7 @@ pub use crate::wukong_boost_hw::{
     WbDisplayOutputInfo, WbGpuAdapterInfo, WbGpuBenchResult, WbStorefrontInstall, WbSystemEnvInfo,
 };
 
-pub const ARK_BOOST_VERSION: &str = "2.3.0";
+pub const ARK_BOOST_VERSION: &str = "2.4.0";
 pub const ASA_STEAM_APP_ID: &str = "2399830";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
