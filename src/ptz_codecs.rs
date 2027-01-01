@@ -1207,6 +1207,13 @@ pub fn ptz_lz2_decode(data: &[u8], max_out: usize) -> Result<Vec<u8>, String> {
     if 56 + total_payload != data.len() || toks_raw != num_seqs || dsl_raw != num_seqs {
         return Err("PLZ2 stream length mismatch".into());
     }
+    if lits_raw > max_out
+        || toks_raw > max_out
+        || dsl_raw > max_out
+        || el_raw > max_out.saturating_mul(2).max(1024)
+    {
+        return Err("PLZ2 substream size exceeds safety cap".into());
+    }
     let mut off = 56usize;
     let lits = ptz_unpack_substream(ml, &data[off..off + lits_c], lits_raw)?;
     off += lits_c;
@@ -1216,6 +1223,13 @@ pub fn ptz_lz2_decode(data: &[u8], max_out: usize) -> Result<Vec<u8>, String> {
     off += dsl_c;
     let elens = ptz_unpack_substream(me, &data[off..off + el_c], el_raw)?;
     off += el_c;
+    if lits.len() != lits_raw
+        || toks.len() != num_seqs
+        || dslots.len() != num_seqs
+        || elens.len() != el_raw
+    {
+        return Err("PLZ2 unpacked substream length mismatch".into());
+    }
     let ebits = &data[off..off + eb_len];
 
     let mut out = Vec::with_capacity(raw_len);
@@ -1230,17 +1244,29 @@ pub fn ptz_lz2_decode(data: &[u8], max_out: usize) -> Result<Vec<u8>, String> {
         let tk = toks[seq];
         let mut ll = (tk >> 4) as usize;
         if ll == 15 {
-            ll += ptz_read_uleb(&elens, &mut el_pos)?;
+            ll = ll
+                .checked_add(ptz_read_uleb(&elens, &mut el_pos)?)
+                .ok_or_else(|| "PLZ2 literal length overflow".to_string())?;
         }
         let mut mlen = ((tk & 0x0F) as usize) + 3;
         if (tk & 0x0F) == 15 {
-            mlen += ptz_read_uleb(&elens, &mut el_pos)?;
+            mlen = mlen
+                .checked_add(ptz_read_uleb(&elens, &mut el_pos)?)
+                .ok_or_else(|| "PLZ2 match length overflow".to_string())?;
         }
-        if lit_pos + ll > lits.len() || out.len() + ll + mlen > raw_len {
+        let lit_end = lit_pos
+            .checked_add(ll)
+            .ok_or_else(|| "PLZ2 literal offset overflow".to_string())?;
+        let out_end = out
+            .len()
+            .checked_add(ll)
+            .and_then(|v| v.checked_add(mlen))
+            .ok_or_else(|| "PLZ2 output length overflow".to_string())?;
+        if lit_end > lits.len() || out_end > raw_len {
             return Err("PLZ2 literal/match overflow".into());
         }
-        out.extend_from_slice(&lits[lit_pos..lit_pos + ll]);
-        lit_pos += ll;
+        out.extend_from_slice(&lits[lit_pos..lit_end]);
+        lit_pos = lit_end;
 
         let slot = dslots[seq];
         let dist = if slot < 3 {
@@ -1255,6 +1281,9 @@ pub fn ptz_lz2_decode(data: &[u8], max_out: usize) -> Result<Vec<u8>, String> {
             }
             d
         } else {
+            if slot > 48 {
+                return Err(format!("PLZ2 invalid dslot {}", slot));
+            }
             let need = ptz_slot_ebits(slot);
             while bit_cnt < need as u32 {
                 let b = *ebits.get(eb_pos).ok_or_else(|| "PLZ2 truncated ebits".to_string())?;
@@ -1285,7 +1314,9 @@ pub fn ptz_lz2_decode(data: &[u8], max_out: usize) -> Result<Vec<u8>, String> {
             }
         }
     }
-    if lit_pos + tail_lits != lits.len() || out.len() + tail_lits != raw_len {
+    if lit_pos.checked_add(tail_lits) != Some(lits.len())
+        || out.len().checked_add(tail_lits) != Some(raw_len)
+    {
         return Err("PLZ2 trailing literal mismatch".into());
     }
     out.extend_from_slice(&lits[lit_pos..lit_pos + tail_lits]);
@@ -2035,5 +2066,41 @@ mod tests {
             let cm = ptz_cm_encode(sample);
             assert_eq!(ptz_cm_decode(&cm, sample.len()).unwrap(), sample);
         }
+    }
+
+    #[test]
+    fn ptz_lz2_decode_rejects_corrupt_slot_truncated_substream_and_oom_header() {
+        // 1. Corrupt dslot=255 must return Err cleanly (never shift overflow panic)
+        let mut bad_slot = Vec::new();
+        bad_slot.extend_from_slice(b"PLZ2");
+        bad_slot.extend_from_slice(&10u32.to_le_bytes()); // raw_len
+        bad_slot.extend_from_slice(&1u32.to_le_bytes());  // num_seqs
+        bad_slot.extend_from_slice(&0u32.to_le_bytes());  // tail_lits
+        bad_slot.extend_from_slice(&[0u8, 0, 0, 0]);      // raw modes
+        bad_slot.extend_from_slice(&7u32.to_le_bytes());  // lits_raw
+        bad_slot.extend_from_slice(&7u32.to_le_bytes());  // lits_c
+        bad_slot.extend_from_slice(&1u32.to_le_bytes());  // toks_raw
+        bad_slot.extend_from_slice(&1u32.to_le_bytes());  // toks_c
+        bad_slot.extend_from_slice(&1u32.to_le_bytes());  // dsl_raw
+        bad_slot.extend_from_slice(&1u32.to_le_bytes());  // dsl_c
+        bad_slot.extend_from_slice(&0u32.to_le_bytes());  // el_raw
+        bad_slot.extend_from_slice(&0u32.to_le_bytes());  // el_c
+        bad_slot.extend_from_slice(&0u32.to_le_bytes());  // eb_len
+        bad_slot.extend_from_slice(b"abcdefg");           // 7 lits
+        bad_slot.push(0x70);                              // ll=7, ml=3
+        bad_slot.push(255u8);                             // invalid slot
+        assert!(ptz_lz2_decode(&bad_slot, 64).is_err());
+
+        // 2. Declared lits_raw larger than actual raw substream -> length mismatch
+        let mut trunc = bad_slot.clone();
+        trunc[20..24].copy_from_slice(&8u32.to_le_bytes());
+        trunc[56 + 7 + 1] = 0; // valid rep slot
+        assert!(ptz_lz2_decode(&trunc, 64).is_err());
+
+        // 3. Declared substream size exceeding max_out cap
+        let mut oom = bad_slot;
+        oom[20..24].copy_from_slice(&(u32::MAX).to_le_bytes());
+        oom[56 + 7 + 1] = 0;
+        assert!(ptz_lz2_decode(&oom, 64).is_err());
     }
 }

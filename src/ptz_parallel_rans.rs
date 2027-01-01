@@ -238,11 +238,17 @@ pub fn decode_parallel_rans_32way(encoded: &[u8], pool: &ParallelPool) -> Result
     if total_raw > 256 * 1024 * 1024 {
         return Err("PZR1 raw size exceeds cap".into());
     }
+    if nblocks > encoded.len() / 9 {
+        return Err("PZR1 block count exceeds payload bounds".into());
+    }
     let mut pos = 12usize;
     let mut block_slices = Vec::with_capacity(nblocks);
     let mut raw_offset = 0usize;
     for _ in 0..nblocks {
-        if pos + 4 > encoded.len() {
+        let len_end = pos
+            .checked_add(4)
+            .ok_or_else(|| "PZR1 offset overflow".to_string())?;
+        if len_end > encoded.len() {
             return Err("PZR1 truncated block len".into());
         }
         let blen = u32::from_le_bytes([
@@ -251,15 +257,24 @@ pub fn decode_parallel_rans_32way(encoded: &[u8], pool: &ParallelPool) -> Result
             encoded[pos + 2],
             encoded[pos + 3],
         ]) as usize;
-        pos += 4;
-        if pos + blen > encoded.len() {
+        pos = len_end;
+        let payload_end = pos
+            .checked_add(blen)
+            .ok_or_else(|| "PZR1 block length overflow".to_string())?;
+        if payload_end > encoded.len() {
             return Err("PZR1 truncated block payload".into());
         }
-        let parsed = parse_pzr1_block(&encoded[pos..pos + blen])?;
+        let parsed = parse_pzr1_block(&encoded[pos..payload_end])?;
         let step_raw = parsed.raw_len as usize;
+        let next_raw = raw_offset
+            .checked_add(step_raw)
+            .ok_or_else(|| "PZR1 raw sum overflow".to_string())?;
+        if next_raw > total_raw {
+            return Err("PZR1 raw sum exceeds header".into());
+        }
         block_slices.push((raw_offset, step_raw, parsed));
-        raw_offset += step_raw;
-        pos += blen;
+        raw_offset = next_raw;
+        pos = payload_end;
     }
     if raw_offset != total_raw {
         return Err("PZR1 block raw sum mismatch".into());
@@ -337,7 +352,11 @@ pub fn decompress_bc7_blocks(encoded: &[u8], pool: &ParallelPool) -> Result<Vec<
     }
     let n_blocks = u32::from_le_bytes([planar[0], planar[1], planar[2], planar[3]]) as usize;
     let rem = u32::from_le_bytes([planar[4], planar[5], planar[6], planar[7]]) as usize;
-    let expected = 8 + n_blocks * 16 + rem;
+    let expected = n_blocks
+        .checked_mul(16)
+        .and_then(|v| v.checked_add(8))
+        .and_then(|v| v.checked_add(rem))
+        .ok_or_else(|| "bc7 planar size overflow".to_string())?;
     if planar.len() != expected || rem >= 16 {
         return Err("bc7 planar size mismatch".into());
     }
@@ -857,5 +876,15 @@ mod tests {
         let d2 = decode_pzr2_order1(&e2).expect("decode PZR2");
         assert_eq!(d2, src);
         assert!(e2.len() < e1.len() + 2048, "e2={} vs e1={}", e2.len(), e1.len());
+    }
+
+    #[test]
+    fn pzr1_decode_rejects_crafted_nblocks_oom_without_panic() {
+        let pool = ParallelPool::new(Some(2));
+        let mut crafted = Vec::new();
+        crafted.extend_from_slice(&PZR1_MAGIC);
+        crafted.extend_from_slice(&1024u32.to_le_bytes());
+        crafted.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        assert!(decode_parallel_rans_32way(&crafted, &pool).is_err());
     }
 }

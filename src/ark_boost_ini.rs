@@ -1,4 +1,4 @@
-//! ArkBoost v2.4.3 — Crash-Safe UE 5.5 INI Patcher, BattlEye-Safe Policy Isolation,
+//! ArkBoost v2.4.4 — Crash-Safe UE 5.5 INI Patcher, BattlEye-Safe Policy Isolation,
 //! Chaos Physics & Harmonic Substeps, Data-Efficiency Streaming + Net/Audio/GC Hygiene,
 //! Drift Guard, Byte-Exact Restore, Storage-QD Priority Pre-Warmer & 2-Phase Runtime Governor.
 //!
@@ -1302,17 +1302,13 @@ pub fn apply_ark_nvapi_drs_isolated(audit: &ArkHostAudit, plan: &ArkBoostPlan) -
                 }
             }
             if !prof.is_null() {
-                let mut pairs: Vec<(u32, u32)> = vec![
+                let pairs: Vec<(u32, u32)> = vec![
                     (0x0019_BB68u32, 0u32), // Negative LOD Bias = Allow (preserves TSR/DLSS sharpness)
                     (0x10D2_BB16u32, 1u32), // Aniso Selector = User
                     (0x101E_61A9u32, plan.max_anisotropy),
+                    (0x1057_EB71u32, if audit.sys_env.on_battery { 0u32 } else { 1u32 }), // Adaptive on battery / Max Perf on AC
+                    (0x007B_A09Eu32, if plan.use_reflex { 0u32 } else { 1u32 }), // PRERENDERLIMIT_ID: 0=App/Reflex, 1=Low Latency On
                 ];
-                if !audit.sys_env.on_battery {
-                    pairs.push((0x1057_EB71u32, 1u32)); // Prefer Max Performance (AC only)
-                }
-                if !plan.use_reflex {
-                    pairs.push((0x0005_F543u32, 1u32)); // Low Latency = On only if Reflex off
-                }
                 let total = pairs.len();
                 let mut ok_n = 0u32;
                 for (sid, val) in pairs {

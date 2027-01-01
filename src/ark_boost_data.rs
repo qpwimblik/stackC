@@ -1,4 +1,4 @@
-//! ArkBoost v2.4.3 — FastCDC Parallel `PTZ-LZ2` Dedup Save Archiver, Zero-Alloc SHA-256,
+//! ArkBoost v2.4.4 — FastCDC Parallel `PTZ-LZ2` Dedup Save Archiver, Zero-Alloc SHA-256,
 //! Entropy-Guided Storage Scanner (Parallel WOF), LRU Restore Cache & BC7/BC6H Suite.
 //!
 //! Zero external crates, zero `.unwrap()`/`.expect()` outside `#[cfg(test)]`, zero DLL injection.
@@ -1207,7 +1207,7 @@ pub fn export_ark_sys_hygiene_script(
 // 5. DevKit / UE 5.5 Data Efficiency Header (`HyperDataPzr1.h`)
 // ============================================================================
 
-pub const HYPER_ARK_DATA_PZR1_H: &str = r#"// ArkHyperPathMod v2.4.3 — BC7/BC6H Plane De-Interleaver, 3-Probe Entropy Gate & Zen DDC Guide
+pub const HYPER_ARK_DATA_PZR1_H: &str = r#"// ArkHyperPathMod v2.4.4 — BC7/BC6H Plane De-Interleaver, 3-Probe Entropy Gate & Zen DDC Guide
 // Single-Player / Unofficial ARK DevKit (UE 5.5) only — zero external dependencies.
 #pragma once
 #include <cmath>

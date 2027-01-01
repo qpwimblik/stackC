@@ -114,7 +114,8 @@ pub fn is_known_uma_adapter_name(name: &str) -> bool {
         "vega 3", "vega 6", "vega 7", "vega 8", "vega 10", "vega 11",
         "610m", "660m", "680m", "740m", "760m", "780m", "880m", "890m",
         "8050s", "8060s", "z1 extreme", "z1", "z2", "van gogh", "custom gpu 0405",
-        "radeon(tm) graphics", "iris", "uhd", "hd graphics", "arc graphics",
+        "radeon(tm) graphics", "amd radeon graphics", "iris", "uhd", "hd graphics",
+        "arc graphics", "arc(tm) graphics",
         "140v", "130v", "140t", "130t", "adreno", "snapdragon",
     ];
     PATS.iter().any(|p| n.contains(p))
@@ -206,12 +207,33 @@ pub fn parse_epic_item_manifest(json: &str) -> Option<(String, String)> {
     }
 }
 
+/// Non-destructively updates or clears `GpuPreference=` inside a Windows
+/// `UserGpuPreferences` semicolon-delimited string while preserving sibling keys
+/// (e.g., `AutoHDREnable`, `SwapEffectUpgradeEnable`, `VRROptimizeEnable`).
+pub fn merge_user_gpu_pref_value(existing: Option<&str>, set_high_perf: bool) -> Option<String> {
+    let mut tokens: Vec<String> = existing
+        .unwrap_or("")
+        .split(';')
+        .map(str::trim)
+        .filter(|t| !t.is_empty() && !t.to_ascii_lowercase().starts_with("gpupreference="))
+        .map(str::to_string)
+        .collect();
+    if set_high_perf {
+        tokens.push("GpuPreference=2".to_string());
+    }
+    if tokens.is_empty() {
+        None
+    } else {
+        Some(format!("{};", tokens.join(";")))
+    }
+}
+
 #[cfg(windows)]
 mod win_hw {
     use super::{
         is_intel_arc_rebar_warning, is_known_uma_adapter_name, is_virtual_display_adapter,
-        parse_cache_l3_slices_win32, pick_vcache_ccd_mask, wb_hw_median3, WbDisplayOutputInfo,
-        WbGpuAdapterInfo, WbGpuBenchResult, WbSystemEnvInfo,
+        merge_user_gpu_pref_value, parse_cache_l3_slices_win32, pick_vcache_ccd_mask,
+        wb_hw_median3, WbDisplayOutputInfo, WbGpuAdapterInfo, WbGpuBenchResult, WbSystemEnvInfo,
     };
     use crate::bmp_shaders::{com_vfn, release_com};
     use crate::hyper_unreal_core::GpuVendor;
@@ -1020,9 +1042,14 @@ void main(uint3 dtid : SV_DispatchThreadID) {
 
     pub fn set_windows_high_perf_gpu_pref(exe_path: &Path) -> Result<(), String> {
         let mut hkey: *mut c_void = null_mut();
-        let sub = wide_z("Software\\Microsoft\\DirectX\\UserGpuPreferences");
-        let name = wide_z(&exe_path.display().to_string());
-        let val = wide_z("GpuPreference=2;");
+        let sub_s = "Software\\Microsoft\\DirectX\\UserGpuPreferences";
+        let name_s = exe_path.display().to_string();
+        let existing = read_reg_string(true, sub_s, &name_s);
+        let merged = merge_user_gpu_pref_value(existing.as_deref(), true)
+            .unwrap_or_else(|| "GpuPreference=2;".to_string());
+        let sub = wide_z(sub_s);
+        let name = wide_z(&name_s);
+        let val = wide_z(&merged);
         unsafe {
             let rc = RegCreateKeyExW(HKEY_CURRENT_USER, sub.as_ptr(), 0, null(), 0, KEY_WRITE, null_mut(), &mut hkey, null_mut());
             if rc != 0 {
@@ -1036,21 +1063,31 @@ void main(uint3 dtid : SV_DispatchThreadID) {
 
     pub fn clear_windows_high_perf_gpu_pref(exe_path: &Path) -> Result<(), String> {
         let mut hkey: *mut c_void = null_mut();
-        let sub = wide_z("Software\\Microsoft\\DirectX\\UserGpuPreferences");
-        let name = wide_z(&exe_path.display().to_string());
+        let sub_s = "Software\\Microsoft\\DirectX\\UserGpuPreferences";
+        let name_s = exe_path.display().to_string();
+        let existing = read_reg_string(true, sub_s, &name_s);
+        let remaining = merge_user_gpu_pref_value(existing.as_deref(), false);
+        let sub = wide_z(sub_s);
+        let name = wide_z(&name_s);
         unsafe {
             if RegOpenKeyExW(HKEY_CURRENT_USER, sub.as_ptr(), 0, KEY_WRITE, &mut hkey) != 0 {
                 return Ok(());
             }
-            let _ = RegDeleteValueW(hkey, name.as_ptr());
+            let rc = if let Some(rem) = remaining {
+                let val = wide_z(&rem);
+                RegSetValueExW(hkey, name.as_ptr(), 0, REG_SZ, val.as_ptr().cast(), (val.len() * 2) as u32)
+            } else {
+                let _ = RegDeleteValueW(hkey, name.as_ptr());
+                0
+            };
             RegCloseKey(hkey);
-            Ok(())
+            if rc != 0 { Err(format!("RegSetValueExW failed ({rc})")) } else { Ok(()) }
         }
     }
 
     pub fn has_windows_high_perf_gpu_pref(exe_path: &Path) -> bool {
         read_reg_string(true, "Software\\Microsoft\\DirectX\\UserGpuPreferences", &exe_path.display().to_string())
-            .map(|v| v.contains("GpuPreference=2"))
+            .map(|v| v.split(';').any(|t| t.trim().eq_ignore_ascii_case("GpuPreference=2")))
             .unwrap_or(false)
     }
 }
@@ -1189,6 +1226,7 @@ mod tests {
         assert!(is_intel_arc_rebar_warning("Intel(R) Arc(TM) A750 Graphics", GpuVendor::Intel, 8192, 256));
         assert!(!is_intel_arc_rebar_warning("Intel(R) Arc(TM) A750 Graphics", GpuVendor::Intel, 8192, 7600));
         assert!(!is_intel_arc_rebar_warning("Intel(R) Arc(TM) Graphics", GpuVendor::Intel, 128, 256));
+        assert!(!is_intel_arc_rebar_warning("Intel(R) Arc(TM) Graphics", GpuVendor::Intel, 4096, 256));
         assert!(!is_intel_arc_rebar_warning("Intel(R) Arc(TM) 140T GPU", GpuVendor::Intel, 4096, 256));
         assert!(!is_intel_arc_rebar_warning("NVIDIA GeForce RTX 4050", GpuVendor::Nvidia, 6141, 256));
     }
@@ -1196,15 +1234,41 @@ mod tests {
     #[test]
     fn uma_and_virtual_adapter_detection_work() {
         assert!(is_known_uma_adapter_name("AMD Radeon 780M Graphics"));
+        assert!(is_known_uma_adapter_name("AMD Radeon Graphics"));
         assert!(is_known_uma_adapter_name("AMD Radeon 890M"));
         assert!(is_known_uma_adapter_name("AMD Radeon 8060S Graphics"));
+        assert!(is_known_uma_adapter_name("Intel(R) Arc(TM) Graphics"));
         assert!(is_known_uma_adapter_name("Intel(R) Arc(TM) 140T GPU"));
         assert!(is_known_uma_adapter_name("Qualcomm(R) Adreno(TM) X1-85 GPU"));
+        assert!(!is_known_uma_adapter_name("Intel(R) Arc(TM) B580 Graphics"));
+        assert!(!is_known_uma_adapter_name("AMD Radeon RX 7900 XTX"));
         assert!(!is_known_uma_adapter_name("NVIDIA GeForce RTX 4050 Laptop GPU"));
         assert!(is_virtual_display_adapter("Parsec Virtual Display Adapter", 0x1234, 0));
         assert!(is_virtual_display_adapter("Microsoft Basic Render Driver", 0x1414, 0));
         assert!(is_virtual_display_adapter("DisplayLink USB Device", 0x17E9, 0));
         assert!(!is_virtual_display_adapter("NVIDIA GeForce RTX 4050 Laptop GPU", 0x10DE, 0));
+    }
+
+    #[test]
+    fn user_gpu_pref_merge_preserves_autohdr_and_windowed_opts() {
+        assert_eq!(
+            merge_user_gpu_pref_value(None, true),
+            Some("GpuPreference=2;".to_string())
+        );
+        assert_eq!(
+            merge_user_gpu_pref_value(Some("AutoHDREnable=2097;SwapEffectUpgradeEnable=1;"), true),
+            Some("AutoHDREnable=2097;SwapEffectUpgradeEnable=1;GpuPreference=2;".to_string())
+        );
+        assert_eq!(
+            merge_user_gpu_pref_value(Some("AutoHDREnable=2097;GpuPreference=1;VRROptimizeEnable=1;"), true),
+            Some("AutoHDREnable=2097;VRROptimizeEnable=1;GpuPreference=2;".to_string())
+        );
+        assert_eq!(
+            merge_user_gpu_pref_value(Some("AutoHDREnable=2097;GpuPreference=2;"), false),
+            Some("AutoHDREnable=2097;".to_string())
+        );
+        assert_eq!(merge_user_gpu_pref_value(Some("GpuPreference=2;"), false), None);
+        assert_eq!(merge_user_gpu_pref_value(None, false), None);
     }
 
     #[test]

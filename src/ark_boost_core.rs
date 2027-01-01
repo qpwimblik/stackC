@@ -1,4 +1,4 @@
-//! ArkBoost v2.4.3 — BattlEye-Safe Universal ARK: Survival Ascended (UE 5.5) Optimizer Core.
+//! ArkBoost v2.4.4 — BattlEye-Safe Universal ARK: Survival Ascended (UE 5.5) Optimizer Core.
 //!
 //! Designed for 1–2 TFLOP no-dGPU / iGPU systems ("Perceived-Epic" visuals & stable frame pacing)
 //! while scaling across all modern 64-bit Intel, AMD, NVIDIA, handheld, and ARM64 Windows PCs
@@ -25,7 +25,7 @@ pub use crate::wukong_boost_hw::{
     WbStorefrontInstall, WbSystemEnvInfo,
 };
 
-pub const ARK_BOOST_VERSION: &str = "2.4.3";
+pub const ARK_BOOST_VERSION: &str = "2.4.4";
 pub const ASA_STEAM_APP_ID: &str = "2399830";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -956,12 +956,12 @@ pub fn estimate_ark_gpu_tflops(
         ("890m", 5.2), ("880m", 4.1), ("780m", 4.1), ("760m", 2.8), ("740m", 1.4),
         ("680m", 3.4), ("660m", 1.5), ("610m", 0.6), ("van gogh", 1.6), ("custom gpu 0405", 1.6),
         ("vega 11", 1.8), ("vega 10", 1.6), ("vega 8", 1.4), ("vega 7", 1.5), ("vega 6", 1.2),
-        ("vega 3", 0.5), ("radeon(tm) graphics", 1.3),
+        ("vega 3", 0.5), ("radeon(tm) graphics", 1.3), ("amd radeon graphics", 1.3),
         // Intel Arc / Battlemage / Lunar Lake / Iris Xe / UHD / Qualcomm Adreno
         ("b580", 13.5), ("b570", 10.8),
         ("a770m", 16.9), ("a770", 19.7), ("a750", 17.2), ("a730m", 12.6), ("a580", 12.2),
         ("a550m", 8.2), ("a380", 4.2), ("a370m", 4.2), ("a310", 3.1),
-        ("140v", 4.0), ("130v", 3.2), ("140t", 4.4), ("130t", 3.4), ("arc graphics", 4.3),
+        ("140v", 4.0), ("130v", 3.2), ("140t", 4.4), ("130t", 3.4), ("arc graphics", 4.3), ("arc(tm) graphics", 4.3),
         ("iris(r) xe", 1.9), ("iris xe", 1.9), ("iris plus", 1.1),
         ("uhd 770", 0.8), ("uhd 750", 0.8), ("uhd 730", 0.6), ("uhd 630", 0.45), ("uhd", 0.55),
         ("hd graphics", 0.45),
@@ -2376,6 +2376,28 @@ pub fn solve_ark_boost_plan_full(
     }
 }
 
+fn is_path_covered_by_defender_exclusions(path: &Path, def_lower: &str) -> bool {
+    let norm = |s: &str| {
+        s.trim()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase()
+    };
+    let target = norm(&path.to_string_lossy());
+    if target.is_empty() || def_lower.trim().is_empty() {
+        return false;
+    }
+    def_lower.split(';').map(norm).any(|ex| {
+        if ex.is_empty() {
+            return false;
+        }
+        if ex.len() == 2 && ex.as_bytes()[1] == b':' {
+            return target == ex || target.starts_with(&format!("{ex}\\"));
+        }
+        target == ex || target.starts_with(&format!("{ex}\\"))
+    })
+}
+
 /// 16-signal system health & safety doctor for ARK: Survival Ascended.
 pub fn run_ark_doctor(audit: &ArkHostAudit, plan: &ArkBoostPlan) -> Vec<ArkDoctorCheck> {
     let mut checks = Vec::with_capacity(16);
@@ -2486,13 +2508,7 @@ pub fn run_ark_doctor(audit: &ArkHostAudit, plan: &ArkBoostPlan) -> Vec<ArkDocto
     let game_excluded = audit
         .game_root
         .as_ref()
-        .map(|g| {
-            let trimmed = g
-                .to_string_lossy()
-                .trim_end_matches(['\\', '/'])
-                .to_ascii_lowercase();
-            !trimmed.is_empty() && def_lower.contains(&trimmed)
-        })
+        .map(|g| is_path_covered_by_defender_exclusions(g, &def_lower))
         .unwrap_or(false);
     checks.push(ArkDoctorCheck {
         id: "10_CACHE_DEFENDER",
@@ -3259,5 +3275,27 @@ mod tests {
             scrub_windows_username_ci("C:\\users\\AliceSmith\\x", "ALICESMITH"),
             "C:\\Users\\<USER>\\x"
         );
+    }
+
+    #[test]
+    fn intel_core_ultra_arc_tm_and_amd_radeon_igpu_classify_as_uma() {
+        let arc_tf = estimate_ark_gpu_tflops("Intel(R) Arc(TM) Graphics", GpuVendor::Intel, 4096, 8192, true);
+        assert!((arc_tf - 4.3).abs() < 1e-3, "expected 4.3 TF, got {arc_tf}");
+        assert!(is_known_uma_adapter_name("Intel(R) Arc(TM) Graphics"));
+
+        let amd_tf = estimate_ark_gpu_tflops("AMD Radeon Graphics", GpuVendor::Amd, 2048, 8192, true);
+        assert!((amd_tf - 1.3).abs() < 1e-3, "expected 1.3 TF, got {amd_tf}");
+        assert!(is_known_uma_adapter_name("AMD Radeon Graphics"));
+    }
+
+    #[test]
+    fn defender_exclusion_matching_handles_exact_parent_and_rejects_prefix_false_positive() {
+        let defs = "d:\\games\\ark;d:\\steamlibrary\\;c:\\";
+        assert!(is_path_covered_by_defender_exclusions(Path::new("D:\\Games\\ARK"), defs));
+        assert!(is_path_covered_by_defender_exclusions(Path::new("D:\\Games\\ARK\\ShooterGame"), defs));
+        assert!(is_path_covered_by_defender_exclusions(Path::new("D:\\SteamLibrary\\steamapps\\common\\ARK"), defs));
+        assert!(is_path_covered_by_defender_exclusions(Path::new("C:\\Games\\ARK"), defs));
+        assert!(!is_path_covered_by_defender_exclusions(Path::new("D:\\Games\\ARK2"), defs));
+        assert!(!is_path_covered_by_defender_exclusions(Path::new("E:\\Games\\ARK"), defs));
     }
 }

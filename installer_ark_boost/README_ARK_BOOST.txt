@@ -1,10 +1,27 @@
-ArkBoost v2.4.3 — Universal ARK: Survival Ascended (UE 5.5) Optimizer
+ArkBoost v2.4.4 — Universal ARK: Survival Ascended (UE 5.5) Optimizer
 ====================================================================
 
 Designed to deliver "Perceived-Epic" visuals and crash-free stability on
 1-2 TFLOP no-dGPU / iGPU systems (Intel UHD / Iris Xe, AMD Vega / 660M / 680M)
 while scaling seamlessly to strong APUs, handhelds, and 35+ TFLOP flagship
 RTX 4070S+/4080/4090/5080/5090 & RX 7800 XT/7900 XTX/9070 XT systems.
+
+New in v2.4.4 (Fourth-Pass Dependency, Codec & Hardware Audit)
+- Fixed Intel Core Ultra (`Intel(R) Arc(TM) Graphics`) and non-`(TM)` AMD Ryzen
+  (`AMD Radeon Graphics`) iGPU UMA classification and TFLOP estimation (prevents
+  false discrete-GPU tiering and false Intel Arc ReBAR warnings on laptops).
+- Made Windows `UserGpuPreferences` set/clear non-destructive: preserves sibling
+  Windows 11 flags (`AutoHDREnable`, `SwapEffectUpgradeEnable`, `VRROptimizeEnable`)
+  and matches exact semicolon-delimited `GpuPreference=2` tokens.
+- Hardened shared codecs (`ptz_lz2_decode`, `decode_parallel_rans_32way`,
+  `decompress_bc7_blocks`) with checked arithmetic, substream bounds validation,
+  pre-allocation caps, and early `dslot > 48` rejection against crafted inputs.
+- Fixed Defender exclusion detection (`10_CACHE_DEFENDER`) to match exact paths
+  or parent folders with backslash boundaries (no prefix false positives).
+- Updated `apply_ark_nvapi_drs_isolated` to use official `PRERENDERLIMIT_ID`
+  (`0x007BA09E`) and always write all 5 per-app settings explicitly (0/1 for
+  P-state & Low Latency) so toggling battery/Reflex never leaves stale driver
+  overrides behind.
 
 New in v2.4.3 (Third-Pass Forensic Audit & UE 5.5 Alignment)
 - Fixed UE 5.5 CVars: switched Reflex to `t.Streamline.Reflex.Enable/Mode`,
