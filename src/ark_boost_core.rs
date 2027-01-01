@@ -1,9 +1,9 @@
-//! ArkBoost v2.2.0 — BattlEye-Safe Universal ARK: Survival Ascended (UE 5.5) Optimizer Core.
+//! ArkBoost v2.3.0 — BattlEye-Safe Universal ARK: Survival Ascended (UE 5.5) Optimizer Core.
 //!
 //! Designed for 1–2 TFLOP no-dGPU / iGPU systems ("Perceived-Epic" visuals & stable frame pacing)
 //! while scaling across all modern 64-bit Intel, AMD, NVIDIA, handheld, and ARM64 Windows PCs
 //! (Steam AppID 2399830 + Xbox / Microsoft Store / Game Pass `WinGDK`), with UE 5.5 Chaos Physics,
-//! harmonic Frame-Gen substeps, and storage-aware amortized streaming / data-efficiency tuning.
+//! harmonic Frame-Gen substeps, storage-aware streaming, and GC/Net/Audio hygiene.
 //!
 //! Zero external crates, zero hardcoded user paths, zero `.unwrap()`/`.expect()` outside `#[cfg(test)]`.
 //! `fan_out = 4`: `crate::deep_hw`, `crate::hyper_unreal_core`, `crate::sat_maxsat_ext`, `crate::wukong_boost_hw`.
@@ -24,7 +24,7 @@ pub use crate::wukong_boost_hw::{
     WbDisplayOutputInfo, WbGpuAdapterInfo, WbGpuBenchResult, WbStorefrontInstall, WbSystemEnvInfo,
 };
 
-pub const ARK_BOOST_VERSION: &str = "2.2.0";
+pub const ARK_BOOST_VERSION: &str = "2.3.0";
 pub const ASA_STEAM_APP_ID: &str = "2399830";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -723,6 +723,12 @@ pub struct ArkBoostPlan {
     pub lumen_mesh_cards_min_size: u32,
     pub sky_aerial_fast_opaque: bool,
     pub mesh_draw_dynamic_instancing: bool,
+    // UE 5.5 GC Clustering, Occluded-Mip VRAM, RT Pool, Audio & Network Replication
+    pub gc_clustering: bool,
+    pub stream_hidden_prim_scale: f32,
+    pub rt_pool_min_mb: u32,
+    pub audio_max_channels: u32,
+    pub net_max_client_rate: u32,
     // Solver metrics
     pub maxsat_ok: bool,
     pub hv_boost: f64,
@@ -2058,6 +2064,35 @@ pub fn solve_ark_boost_plan_full(
             (8u32, 8u32, 20u32)
         };
     let sky_aerial_fast_opaque = !(is_flagship_35tf && !flagship_vram_clamped);
+    let gc_clustering = true;
+    let stream_hidden_prim_scale = if is_flagship_35tf && !flagship_vram_clamped {
+        1.00f32
+    } else if tier == ArkGpuTier::Tier4Enthusiast16Gb {
+        0.75f32
+    } else {
+        0.50f32
+    };
+    let rt_pool_min_mb = if is_uma || tier <= ArkGpuTier::Tier1Budget2Tflop {
+        128u32
+    } else if is_flagship_35tf && !flagship_vram_clamped {
+        1_000u32
+    } else {
+        400u32
+    };
+    let audio_max_channels = if is_uma || tier <= ArkGpuTier::Tier1Budget2Tflop {
+        32u32
+    } else if is_flagship_35tf && !flagship_vram_clamped {
+        128u32
+    } else {
+        64u32
+    };
+    let net_max_client_rate = if is_uma || tier <= ArkGpuTier::Tier1Budget2Tflop {
+        100_000u32
+    } else if is_flagship_35tf && !flagship_vram_clamped {
+        150_000u32
+    } else {
+        120_000u32
+    };
 
     ArkBoostPlan {
         mode,
@@ -2178,6 +2213,11 @@ pub fn solve_ark_boost_plan_full(
         lumen_mesh_cards_min_size,
         sky_aerial_fast_opaque,
         mesh_draw_dynamic_instancing,
+        gc_clustering,
+        stream_hidden_prim_scale,
+        rt_pool_min_mb,
+        audio_max_channels,
+        net_max_client_rate,
         maxsat_ok: sat.sat,
         hv_boost,
         hv_stock,
@@ -2191,9 +2231,9 @@ pub fn solve_ark_boost_plan_full(
     }
 }
 
-/// 15-signal system health & safety doctor for ARK: Survival Ascended.
+/// 16-signal system health & safety doctor for ARK: Survival Ascended.
 pub fn run_ark_doctor(audit: &ArkHostAudit, plan: &ArkBoostPlan) -> Vec<ArkDoctorCheck> {
-    let mut checks = Vec::with_capacity(15);
+    let mut checks = Vec::with_capacity(16);
     // 1. GPU & Roofline
     let eff_tf = audit.measured_tflops.unwrap_or(audit.est_tflops);
     checks.push(ArkDoctorCheck {
@@ -2402,6 +2442,21 @@ pub fn run_ark_doctor(audit: &ArkHostAudit, plan: &ArkBoostPlan) -> Vec<ArkDocto
             plan.lumen_mesh_cards_min_size
         ),
     });
+    // 16. GC Clustering, Occluded-Mip VRAM, Audio, Network & Pagefile Hygiene
+    let pf_warn = audit.ram_mb > 0 && audit.ram_mb <= 16_500 && audit.sys_env.pagefile_mb < 24_576;
+    checks.push(ArkDoctorCheck {
+        id: "16_NET_MEM_HYGIENE",
+        status: if pf_warn { "WARN" } else { "PASS" },
+        detail: format!(
+            "GC_Clusters={} | HiddenMip={:.2} | RTPoolMin={}MB | AudioCh={} | NetRate={}B/s | FixedPFRec={}",
+            plan.gc_clustering,
+            plan.stream_hidden_prim_scale,
+            plan.rt_pool_min_mb,
+            plan.audio_max_channels,
+            plan.net_max_client_rate,
+            if audit.ram_mb > 0 && audit.ram_mb <= 16_500 { ">=24GB" } else { "ok" }
+        ),
+    });
     checks
 }
 
@@ -2534,6 +2589,12 @@ pub fn format_ark_plan(p: &ArkBoostPlan) -> String {
     );
     let _ = writeln!(
         s,
+        "Net/Mem    : GC={} HidMip={:.2} RTPool={}MB Audio={} Net={}B/s",
+        p.gc_clustering, p.stream_hidden_prim_scale, p.rt_pool_min_mb,
+        p.audio_max_channels, p.net_max_client_rate
+    );
+    let _ = writeln!(
+        s,
         "Solver/Est : MaxSAT={} | EstFPS={:.1} (stock {:.1}) | VRAM={} MB / {} MB (stock {} MB) | HV={:+.1}%",
         p.maxsat_ok, p.est_base_fps, p.est_stock_fps, p.est_vram_mb,
         p.usable_vram_mb, p.est_stock_vram_mb, p.hv_gain_pct
@@ -2560,6 +2621,7 @@ pub fn format_ark_profile_diff(p: &ArkBoostPlan) -> String {
     let _ = writeln!(s, "{:<26} | {:<20} | DiffSSAO={} Steps={} MinHits={}", "HyperPath Lumen", "Default Ray Cost", p.lumen_diffuse_ssao, p.lumen_refl_screen_steps, p.lumen_surface_min_hits);
     let _ = writeln!(s, "{:<26} | {:<20} | {} {}Hz ({}x{}) iter={}/{} debris={}", "Chaos Physics", "Untuned (no sleep)", p.physics_tier.label(), p.phys_harmonic_hz, p.fps_cap, p.phys_substeps, p.chaos_solver_iterations, p.chaos_pushout_iterations, p.chaos_debris_budget);
     let _ = writeln!(s, "{:<26} | {:<20} | {} QD={} NaniteBW={:.1} CardsMin={}", "Data / Streaming", "Unpaced spikes", p.storage_kind.label(), p.storage_qd, p.nanite_bw_limit_mb_s, p.lumen_mesh_cards_min_size);
+    let _ = writeln!(s, "{:<26} | {:<20} | GC={} HidMip={:.2} Audio={} Net={}B/s", "Net / Audio / GC", "Defaults (high churn)", p.gc_clustering, p.stream_hidden_prim_scale, p.audio_max_channels, p.net_max_client_rate);
     let _ = writeln!(s, "{:<26} | {:<20} | {:.4} ({:+.1}%)", "3D Pareto Hypervolume", format!("{:.4}", p.hv_stock), p.hv_boost, p.hv_gain_pct);
     s
 }
@@ -2571,7 +2633,7 @@ pub fn format_ark_diagnostic_report(audit: &ArkHostAudit, plan: &ArkBoostPlan) -
     raw.push('\n');
     raw.push_str(&format_ark_plan(plan));
     raw.push('\n');
-    raw.push_str("=== 15-Signal Doctor ===\n");
+    raw.push_str("=== 16-Signal Doctor ===\n");
     for c in run_ark_doctor(audit, plan) {
         let _ = writeln!(raw, "[{}] {:<18} {}", c.status, c.id, c.detail);
     }
@@ -2815,10 +2877,35 @@ mod tests {
         assert_eq!(p_flag.phys_harmonic_hz % p_flag.fps_cap, 0);
 
         let checks = run_ark_doctor(&dual, &p_dual);
-        assert_eq!(checks.len(), 15);
+        assert_eq!(checks.len(), 16);
         assert_eq!(checks[12].id, "13_CHAOS_PHYSICS");
         assert_eq!(checks[13].id, "14_XPBD_OFFLOAD");
         assert_eq!(checks[14].id, "15_DATA_STREAMING");
+        assert_eq!(checks[15].id, "16_NET_MEM_HYGIENE");
+    }
+
+    #[test]
+    fn net_audio_gc_scales_across_uma_mid_and_flagship() {
+        let uma = synthetic_audit("Intel(R) UHD Graphics 770", GpuVendor::Intel, 128, 8192, 16384, true, 1920, 1080, 60.0);
+        let pu = solve_ark_boost_plan_full(&uma, ArkBoostMode::PerceivedEpic1Tflop, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Tsr, ArkFrameGenMode::Auto);
+        assert!(pu.gc_clustering);
+        assert!((pu.stream_hidden_prim_scale - 0.50).abs() < 1e-4);
+        assert_eq!(pu.rt_pool_min_mb, 128);
+        assert_eq!(pu.audio_max_channels, 32);
+        assert_eq!(pu.net_max_client_rate, 100_000);
+
+        let mid = synthetic_audit("NVIDIA GeForce RTX 4060", GpuVendor::Nvidia, 8192, 8192, 16384, false, 1920, 1080, 144.0);
+        let pm = solve_ark_boost_plan_full(&mid, ArkBoostMode::Auto, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Tsr, ArkFrameGenMode::Auto);
+        assert_eq!(pm.rt_pool_min_mb, 400);
+        assert_eq!(pm.audio_max_channels, 64);
+        assert_eq!(pm.net_max_client_rate, 120_000);
+
+        let flag = synthetic_audit("NVIDIA GeForce RTX 5090", GpuVendor::Nvidia, 32768, 32768, 65536, false, 3840, 2160, 144.0);
+        let pf = solve_ark_boost_plan_full(&flag, ArkBoostMode::BeyondEpic35Tf, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Dlss, ArkFrameGenMode::Auto);
+        assert!((pf.stream_hidden_prim_scale - 1.00).abs() < 1e-4);
+        assert_eq!(pf.rt_pool_min_mb, 1_000);
+        assert_eq!(pf.audio_max_channels, 128);
+        assert_eq!(pf.net_max_client_rate, 150_000);
     }
 
     #[test]

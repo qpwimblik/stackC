@@ -1,4 +1,4 @@
-//! `ark_boost.exe` v2.2.0 — BattlEye-Safe Universal ARK: Survival Ascended (UE 5.5) Optimizer.
+//! `ark_boost.exe` v2.3.0 — BattlEye-Safe Universal ARK: Survival Ascended (UE 5.5) Optimizer.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -17,9 +17,10 @@ use stackc::ark_boost_ini::{
     restore_ark_configs, run_ark_self_test, watch_ark_session,
 };
 use stackc::ark_boost_opt::{
-    backup_ark_saves_pzr1, export_ark_devkit_hyperpath_plugin, export_ark_wof_compression_script,
-    repair_ark_shader_cache, restore_ark_saves_pzr1, run_ark_data_preflight,
-    run_ark_multigpu_preflight, run_ark_physics_preflight, scan_ark_storage_entropy,
+    backup_ark_saves_pzr1, export_ark_devkit_hyperpath_plugin, export_ark_sys_hygiene_script,
+    export_ark_wof_compression_script, repair_ark_shader_cache, restore_ark_saves_pzr1,
+    run_ark_data_preflight, run_ark_multigpu_preflight, run_ark_physics_preflight,
+    run_ark_preflight_all, scan_ark_storage_entropy,
 };
 
 fn parse_opt<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
@@ -75,14 +76,16 @@ fn print_help() {
            ark_boost audit [--gpu=N] [--display=N] [--bench]    Probe GPU, displays, UMA, RAM & ASA\n\
            ark_boost solve [--mode=...] [--policy=mp|sp]        Solve MaxSAT operating point\n\
            ark_boost roofline | bench-gpu [--gpu=N]             Live D3D11 compute+BW Roofline bench\n\
-           ark_boost doctor [--mode=...] [--policy=mp|sp]       15-signal health & safety check\n\
+           ark_boost doctor [--mode=...] [--policy=mp|sp]       16-signal health & safety check\n\
            ark_boost profile-diff [--mode=...] [--fg=...]       Stock ASA Epic vs Boosted + 3D HV\n\
+           ark_boost preflight-all                              1-device OptiFlow+XPBD+Data check\n\
            ark_boost optiflow | preflight                       Multi-GPU + SM5.0 S^3 ZCBF bench\n\
            ark_boost physics | phys-preflight                   SM5.0 XPBD + Morton-23 + PGA3D check\n\
-           ark_boost data-bench | data-preflight                BC7/BC6H + PZR1 + Entropy + SHA-256\n\
+           ark_boost data-bench | data-preflight                BC7 + PZR1 + PTZ-LZ2 + SHA-256 check\n\
            ark_boost scan-storage [dir] [--export-wof]          BalTrit64/Shannon WOF entropy scan\n\
-           ark_boost backup-saves [src_dir] [out.arkz]          32-way PZR1 atomic save backup\n\
-           ark_boost restore-saves <in.arkz> <dest_dir>         SHA-256 verified save restore\n\
+           ark_boost backup-saves [src_dir] [out.arkz]          ARKZ v2 PTZ-LZ2+Dedup save backup\n\
+           ark_boost restore-saves <in.arkz> <dest_dir>         SHA-256 verified restore (v1/v2)\n\
+           ark_boost sys-hygiene-script                         Export reversible MM/ASPM script\n\
            ark_boost repair-cache [--apply]                     Dry-run/reversible PSO cache reset\n\
            ark_boost export-devkit [out_dir]                    Export 12-file HyperPath+Phys+Data mod\n\
            ark_boost apply [--mode=...] [--policy=mp|sp] [--force]\n\
@@ -173,6 +176,17 @@ fn main() -> ExitCode {
             apply_ark_host_overrides(&mut a, game_dir.as_deref(), cfg_dir.as_deref());
             let plan = solve_ark_boost_plan_full(&a, mode, policy, upscaler, fg_mode);
             match other {
+                "preflight-all" => {
+                    let pf = run_ark_preflight_all(&a);
+                    print!("{}", pf.summary);
+                    if pf.all_ok { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+                }
+                "sys-hygiene-script" => {
+                    match export_ark_sys_hygiene_script(&default_ark_boost_data_dir(), &a, &plan) {
+                        Ok(p) => { println!("SYS_HYGIENE_SCRIPT_OK|path={p}"); ExitCode::SUCCESS }
+                        Err(e) => { eprintln!("SYS_HYGIENE_SCRIPT_ERR|{e}"); ExitCode::FAILURE }
+                    }
+                }
                 "optiflow" | "preflight" => {
                     let pf = run_ark_multigpu_preflight(&a);
                     print!("{}", pf.summary);
@@ -222,8 +236,9 @@ fn main() -> ExitCode {
                     match backup_ark_saves_pzr1(&src, &out) {
                         Ok(r) => {
                             println!(
-                                "SAVE_BACKUP_OK|files={}|raw={}|packed={}|ratio={:.2}x|sha256={}|ms={:.1}|out={}",
-                                r.files_packed, r.raw_bytes, r.compressed_bytes, r.ratio, r.sha256_hex, r.elapsed_ms, r.archive_path
+                                "SAVE_BACKUP_OK|codec={}|files={}|unique={}|dedup={}|raw={}|packed={}|ratio={:.2}x|sha256={}|ms={:.1}|out={}",
+                                r.codec, r.files_packed, r.unique_chunks, r.dedup_chunks,
+                                r.raw_bytes, r.compressed_bytes, r.ratio, r.sha256_hex, r.elapsed_ms, r.archive_path
                             );
                             ExitCode::SUCCESS
                         }

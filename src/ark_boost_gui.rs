@@ -1,4 +1,4 @@
-//! ArkBoost v2.2.0 — Console-Free Per-Monitor DPI v2 Win32 Dashboard.
+//! ArkBoost v2.3.0 — Console-Free Per-Monitor DPI v2 Win32 Dashboard.
 //!
 //! Zero external crates, `WM_COMMAND` `BN_CLICKED` filtered, full `WM_DPICHANGED` child re-layout,
 //! CRLF-normalized 512 KiB Consolas log, clean `CoUninitialize`, `--stop-gui` support.
@@ -777,7 +777,7 @@ mod win_gui {
                 (ID_DISP_CYC, "Cycle Display"),
                 (ID_ROOFLINE, "Live Roofline"),
                 (ID_APPLY, "Apply Boost"),
-                (ID_DOCTOR, "Doctor (15-Check)"),
+                (ID_DOCTOR, "Doctor (16-Check)"),
                 (ID_DIFF, "Profile Diff"),
                 (ID_LAUNCH, "Pre-Warm + Launch"),
                 (ID_RESTORE, "Restore Original"),

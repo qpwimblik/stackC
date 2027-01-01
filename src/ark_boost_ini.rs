@@ -1,6 +1,6 @@
-//! ArkBoost v2.2.0 — Crash-Safe UE 5.5 INI Patcher, BattlEye-Safe Policy Isolation,
-//! Chaos Physics & Harmonic Substeps, Data-Efficiency Streaming CVars, Drift Guard,
-//! Byte-Exact Restore, Storage-QD Priority Pre-Warmer & 2-Phase Runtime Governor.
+//! ArkBoost v2.3.0 — Crash-Safe UE 5.5 INI Patcher, BattlEye-Safe Policy Isolation,
+//! Chaos Physics & Harmonic Substeps, Data-Efficiency Streaming + Net/Audio/GC Hygiene,
+//! Drift Guard, Byte-Exact Restore, Storage-QD Priority Pre-Warmer & 2-Phase Runtime Governor.
 //!
 //! Zero external crates, zero `.unwrap()`/`.expect()` outside `#[cfg(test)]`, zero DLL injection.
 //! `fan_out = 4`: `crate::ark_boost_core`, `crate::deep_hw`, `crate::deep_io`, `crate::wukong_boost_hw`.
@@ -27,6 +27,8 @@ pub const ARK_MANAGED_BEGIN: &str = "; >>> ark_boost managed >>>";
 pub const ARK_MANAGED_END: &str = "; <<< ark_boost managed <<<";
 pub const ARK_PHYS_BEGIN: &str = "; >>> ark_boost physics managed >>>";
 pub const ARK_PHYS_END: &str = "; <<< ark_boost physics managed <<<";
+pub const ARK_NET_BEGIN: &str = "; >>> ark_boost net managed >>>";
+pub const ARK_NET_END: &str = "; <<< ark_boost net managed <<<";
 
 /// Cook-time / shader-permutation / crash-prone UE 5.5 keys stripped on patch.
 pub const FORBIDDEN_ASA_UE55_KEYS: &[&str] = &[
@@ -184,6 +186,18 @@ pub fn build_ark_engine_cvars(p: &ArkBoostPlan) -> Vec<(&'static str, String)> {
         ("gc.TimeBetweenPurgingPendingKillObjects", "30".to_string()),
         ("gc.MultithreadedDestructionEnabled", "1".to_string()),
         ("gc.IncrementalBeginDestroyEnabled", "1".to_string()),
+        ("gc.CreateGCClusters", if p.gc_clustering { "1" } else { "0" }.to_string()),
+        ("gc.ActorClusteringEnabled", if p.gc_clustering { "1" } else { "0" }.to_string()),
+        ("gc.BlueprintClusteringEnabled", if p.gc_clustering { "1" } else { "0" }.to_string()),
+        // Occluded-mip VRAM savings, RT pool sizing, audio & network hygiene
+        ("r.Streaming.HiddenPrimitiveScale", format!("{:.2}", p.stream_hidden_prim_scale)),
+        ("r.RenderTargetPoolMin", p.rt_pool_min_mb.to_string()),
+        ("au.streamcache.ForceBlockForLoad", "0".to_string()),
+        ("au.DisableParallelSourceProcessing", "0".to_string()),
+        ("au.MaxChannels", p.audio_max_channels.to_string()),
+        ("net.AllowAsyncLoading", "1".to_string()),
+        ("net.UseAdaptiveNetUpdateFrequency", "1".to_string()),
+        ("net.DormancyEnable", "1".to_string()),
         ("r.RHICmdBypass", "0".to_string()),
         ("r.ParallelBasePass", "1".to_string()),
         ("r.ParallelShadows", "1".to_string()),
@@ -343,12 +357,16 @@ pub fn patch_ark_engine_ini(src: &str, plan: &ArkBoostPlan) -> String {
     let mut out: Vec<String> = Vec::new();
     let mut in_sys = false;
     let mut in_phys = false;
+    let mut in_net = false;
     let mut saw_sys = false;
     let mut saw_phys = false;
+    let mut saw_net = false;
     let mut in_managed = false;
     let mut in_phys_managed = false;
+    let mut in_net_managed = false;
     let mut written = false;
     let mut written_phys = false;
+    let mut written_net = false;
 
     let push_managed = |dst: &mut Vec<String>| {
         dst.push(ARK_MANAGED_BEGIN.to_string());
@@ -363,6 +381,12 @@ pub fn patch_ark_engine_ini(src: &str, plan: &ArkBoostPlan) -> String {
         dst.push(format!("MaxSubstepDeltaTime={:.6}", plan.phys_max_substep_dt));
         dst.push(format!("MaxSubsteps={}", plan.phys_substeps));
         dst.push(ARK_PHYS_END.to_string());
+    };
+    let push_net_managed = |dst: &mut Vec<String>| {
+        dst.push(ARK_NET_BEGIN.to_string());
+        dst.push(format!("MaxClientRate={}", plan.net_max_client_rate));
+        dst.push(format!("MaxInternetClientRate={}", plan.net_max_client_rate));
+        dst.push(ARK_NET_END.to_string());
     };
 
     for raw in clean_src.replace("\r\n", "\n").lines() {
@@ -383,7 +407,15 @@ pub fn patch_ark_engine_ini(src: &str, plan: &ArkBoostPlan) -> String {
             in_phys_managed = false;
             continue;
         }
-        if in_managed || in_phys_managed {
+        if tr == ARK_NET_BEGIN {
+            in_net_managed = true;
+            continue;
+        }
+        if tr == ARK_NET_END {
+            in_net_managed = false;
+            continue;
+        }
+        if in_managed || in_phys_managed || in_net_managed {
             continue;
         }
         if tr.starts_with('[') && tr.ends_with(']') {
@@ -395,13 +427,21 @@ pub fn patch_ark_engine_ini(src: &str, plan: &ArkBoostPlan) -> String {
                 push_phys_managed(&mut out);
                 written_phys = true;
             }
+            if in_net && !written_net {
+                push_net_managed(&mut out);
+                written_net = true;
+            }
             in_sys = tr.eq_ignore_ascii_case("[SystemSettings]");
             in_phys = tr.eq_ignore_ascii_case("[/Script/Engine.PhysicsSettings]");
+            in_net = tr.eq_ignore_ascii_case("[/Script/OnlineSubsystemUtils.IpNetDriver]");
             if in_sys {
                 saw_sys = true;
             }
             if in_phys {
                 saw_phys = true;
+            }
+            if in_net {
+                saw_net = true;
             }
             out.push(raw.to_string());
             continue;
@@ -424,6 +464,14 @@ pub fn patch_ark_engine_ini(src: &str, plan: &ArkBoostPlan) -> String {
                 }
             }
         }
+        if in_net {
+            if let Some((k, _)) = tr.split_once('=') {
+                let kl = k.trim().to_ascii_lowercase();
+                if matches!(kl.as_str(), "maxclientrate" | "maxinternetclientrate") {
+                    continue;
+                }
+            }
+        }
         out.push(raw.to_string());
     }
     if in_sys && !written {
@@ -434,6 +482,15 @@ pub fn patch_ark_engine_ini(src: &str, plan: &ArkBoostPlan) -> String {
         }
         out.push("[SystemSettings]".to_string());
         push_managed(&mut out);
+    }
+    if in_net && !written_net {
+        push_net_managed(&mut out);
+    } else if !saw_net {
+        if !out.is_empty() && !out.last().map(|l| l.is_empty()).unwrap_or(true) {
+            out.push(String::new());
+        }
+        out.push("[/Script/OnlineSubsystemUtils.IpNetDriver]".to_string());
+        push_net_managed(&mut out);
     }
     if sp_substep {
         if in_phys && !written_phys {
@@ -981,24 +1038,29 @@ pub fn restore_ark_configs(cfg_dir: &Path, force: bool) -> Result<String, String
             if let Ok(txt) = ark_read_ini_lossy(&target) {
                 if (txt.contains(ARK_MANAGED_BEGIN) && txt.contains(ARK_MANAGED_END))
                     || (txt.contains(ARK_PHYS_BEGIN) && txt.contains(ARK_PHYS_END))
+                    || (txt.contains(ARK_NET_BEGIN) && txt.contains(ARK_NET_END))
                 {
                     let norm = txt.replace("\r\n", "\n");
                     let mut kept = Vec::new();
                     let mut in_managed = false;
                     let mut in_phys_managed = false;
+                    let mut in_net_managed = false;
                     for raw in norm.lines() {
                         let tr = raw.trim();
                         if tr == ARK_MANAGED_BEGIN { in_managed = true; continue; }
                         if tr == ARK_MANAGED_END { in_managed = false; continue; }
                         if tr == ARK_PHYS_BEGIN { in_phys_managed = true; continue; }
                         if tr == ARK_PHYS_END { in_phys_managed = false; continue; }
-                        if !in_managed && !in_phys_managed { kept.push(raw); }
+                        if tr == ARK_NET_BEGIN { in_net_managed = true; continue; }
+                        if tr == ARK_NET_END { in_net_managed = false; continue; }
+                        if !in_managed && !in_phys_managed && !in_net_managed { kept.push(raw); }
                     }
                     let only_headers = kept.iter().all(|l| {
                         let t = l.trim();
                         t.is_empty()
                             || t.eq_ignore_ascii_case("[SystemSettings]")
                             || t.eq_ignore_ascii_case("[/Script/Engine.PhysicsSettings]")
+                            || t.eq_ignore_ascii_case("[/Script/OnlineSubsystemUtils.IpNetDriver]")
                     });
                     if only_headers {
                         let _ = fs::remove_file(&target);
@@ -1678,8 +1740,21 @@ pub fn run_ark_self_test() -> Result<String, String> {
         }
     }
 
+    // Verify GC clustering, occluded-mip VRAM, audio & network hygiene CVars
+    for req in [
+        "gc.CreateGCClusters=1",
+        "r.Streaming.HiddenPrimitiveScale=",
+        "au.MaxChannels=",
+        "net.AllowAsyncLoading=1",
+        "MaxClientRate=",
+    ] {
+        if !dual_eng.contains(req) {
+            return Err(format!("Missing net/audio/GC hygiene CVar: {req}"));
+        }
+    }
+
     Ok(format!(
-        "ARK_BOOST_SELF_TEST|version={ARK_BOOST_VERSION}|status=PASS|sat={sat_ok}/{total}|profiles=4/4|hyperpath=ok|optiflow_vrr=ok|chaos_phys=ok|data_io=ok|utf16=ok|policy_iso=true|forbidden_strip=true|roundtrip=exact"
+        "ARK_BOOST_SELF_TEST|version={ARK_BOOST_VERSION}|status=PASS|sat={sat_ok}/{total}|profiles=4/4|hyperpath=ok|optiflow_vrr=ok|chaos_phys=ok|data_io=ok|net_mem=ok|utf16=ok|policy_iso=true|forbidden_strip=true|roundtrip=exact"
     ))
 }
 

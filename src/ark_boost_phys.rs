@@ -241,7 +241,12 @@ mod win_phys {
         }
     }
 
-    pub fn verify_xpbd_sm5(adapter_idx: u32, adapter_name: &str) -> ArkXpbdVerify {
+    pub fn verify_xpbd_sm5_on_device(
+        dev: *mut c_void,
+        ctx: *mut c_void,
+        adapter_idx: u32,
+        adapter_name: &str,
+    ) -> ArkXpbdVerify {
         let (px0, py0, pz0, w0, colored) = build_cloth_fixture();
         let n_verts = px0.len();
         let n_batches = colored.batches.len();
@@ -256,7 +261,7 @@ mod win_phys {
         solve_colored_xpbd_cpu_ref(&mut cpu_px, &mut cpu_py, &mut cpu_pz, &w0, &colored, inv_h2);
         let cpu_ms = tc0.elapsed().as_secs_f64() * 1000.0;
 
-        let Some((create_fac, create_dev, compile)) = load_dx_syms() else {
+        let Some((_, _, compile)) = load_dx_syms() else {
             return ArkXpbdVerify {
                 adapter_index: adapter_idx,
                 adapter_name: adapter_name.to_string(),
@@ -265,7 +270,7 @@ mod win_phys {
                 color_batches: n_batches,
                 spillover,
                 cpu_ms,
-                note: "d3d11/dxgi/d3dcompiler unavailable".to_string(),
+                note: "d3dcompiler unavailable".to_string(),
                 ..ArkXpbdVerify::default()
             };
         };
@@ -288,7 +293,7 @@ mod win_phys {
 
         let pos_w_init: Vec<[f32; 4]> = (0..n_verts).map(|i| [px0[i], py0[i], pz0[i], w0[i]]).collect();
 
-        // SAFETY: standard D3D11/DXGI compute pipeline creation, immutable CB per slice, readback & cleanup.
+        // SAFETY: borrows caller-owned dev/ctx; creates & releases only its own compute resources.
         unsafe {
             let (mut blob, mut err): (*mut c_void, *mut c_void) = (null_mut(), null_mut());
             let hr_c = compile(
@@ -316,52 +321,6 @@ mod win_phys {
                     spillover,
                     cpu_ms,
                     note: "SM5.0 XPBD compute shader compile failed".to_string(),
-                    ..ArkXpbdVerify::default()
-                };
-            }
-
-            let mut fac: *mut c_void = null_mut();
-            let mut ad: *mut c_void = null_mut();
-            type EnumAd = unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32;
-            if create_fac(&IID_IDXGIFACTORY1, &mut fac) < 0
-                || fac.is_null()
-                || (com_vfn::<EnumAd>(fac, 12))(fac, adapter_idx, &mut ad) < 0
-                || ad.is_null()
-            {
-                release_com(ad);
-                release_com(fac);
-                release_com(blob);
-                return ArkXpbdVerify {
-                    adapter_index: adapter_idx,
-                    adapter_name: adapter_name.to_string(),
-                    vertices: n_verts,
-                    constraints: total_constraints,
-                    color_batches: n_batches,
-                    spillover,
-                    cpu_ms,
-                    note: format!("DXGI adapter {adapter_idx} open failed"),
-                    ..ArkXpbdVerify::default()
-                };
-            }
-
-            let fls: [u32; 2] = [0xB100, 0xB000];
-            let (mut dev, mut ctx, mut fl) = (null_mut(), null_mut(), 0u32);
-            let hr_d = create_dev(ad, 0, 0, 0, fls.as_ptr(), 2, 7, &mut dev, &mut fl, &mut ctx);
-            release_com(ad);
-            release_com(fac);
-            if hr_d < 0 || dev.is_null() || ctx.is_null() {
-                release_com(dev);
-                release_com(ctx);
-                release_com(blob);
-                return ArkXpbdVerify {
-                    adapter_index: adapter_idx,
-                    adapter_name: adapter_name.to_string(),
-                    vertices: n_verts,
-                    constraints: total_constraints,
-                    color_batches: n_batches,
-                    spillover,
-                    cpu_ms,
-                    note: format!("D3D11CreateDevice failed (hr=0x{hr_d:08X})"),
                     ..ArkXpbdVerify::default()
                 };
             }
@@ -541,14 +500,16 @@ mod win_phys {
                 release_com(b_ep);
             }
 
+            // Unbind UAV slots before returning borrowed device/context.
+            let null_uavs: [*mut c_void; 2] = [null_mut(), null_mut()];
+            let zero_cnts = [0u32; 2];
+            (com_vfn::<SetUav>(ctx, 68))(ctx, 0, 2, null_uavs.as_ptr(), zero_cnts.as_ptr());
             release_com(u_edges);
             release_com(u_pos);
             release_com(b_st);
             release_com(b_edges);
             release_com(b_pos);
             release_com(cs);
-            release_com(ctx);
-            release_com(dev);
 
             let ok = all_finite && max_abs_diff < 1e-4 && zcbf_bounded;
             ArkXpbdVerify {
@@ -575,6 +536,56 @@ mod win_phys {
             }
         }
     }
+
+    pub fn verify_xpbd_sm5(adapter_idx: u32, adapter_name: &str) -> ArkXpbdVerify {
+        let Some((create_fac, create_dev, _)) = load_dx_syms() else {
+            return ArkXpbdVerify {
+                adapter_index: adapter_idx,
+                adapter_name: adapter_name.to_string(),
+                note: "d3d11/dxgi/d3dcompiler unavailable".to_string(),
+                ..ArkXpbdVerify::default()
+            };
+        };
+        // SAFETY: creates temporary D3D11 device/context for standalone verification & releases cleanly.
+        unsafe {
+            let mut fac: *mut c_void = null_mut();
+            let mut ad: *mut c_void = null_mut();
+            type EnumAd = unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32;
+            if create_fac(&IID_IDXGIFACTORY1, &mut fac) < 0
+                || fac.is_null()
+                || (com_vfn::<EnumAd>(fac, 12))(fac, adapter_idx, &mut ad) < 0
+                || ad.is_null()
+            {
+                release_com(ad);
+                release_com(fac);
+                return ArkXpbdVerify {
+                    adapter_index: adapter_idx,
+                    adapter_name: adapter_name.to_string(),
+                    note: format!("DXGI adapter {adapter_idx} open failed"),
+                    ..ArkXpbdVerify::default()
+                };
+            }
+            let fls: [u32; 2] = [0xB100, 0xB000];
+            let (mut dev, mut ctx, mut fl) = (null_mut(), null_mut(), 0u32);
+            let hr_d = create_dev(ad, 0, 0, 0, fls.as_ptr(), 2, 7, &mut dev, &mut fl, &mut ctx);
+            release_com(ad);
+            release_com(fac);
+            if hr_d < 0 || dev.is_null() || ctx.is_null() {
+                release_com(dev);
+                release_com(ctx);
+                return ArkXpbdVerify {
+                    adapter_index: adapter_idx,
+                    adapter_name: adapter_name.to_string(),
+                    note: format!("D3D11CreateDevice failed (hr=0x{hr_d:08X})"),
+                    ..ArkXpbdVerify::default()
+                };
+            }
+            let res = verify_xpbd_sm5_on_device(dev, ctx, adapter_idx, adapter_name);
+            release_com(ctx);
+            release_com(dev);
+            res
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -592,6 +603,16 @@ mod win_phys {
 
 pub fn verify_ark_xpbd_sm5_d3d11(adapter_idx: u32, adapter_name: &str) -> ArkXpbdVerify {
     win_phys::verify_xpbd_sm5(adapter_idx, adapter_name)
+}
+
+#[cfg(windows)]
+pub(crate) fn verify_ark_xpbd_sm5_on_device(
+    dev: *mut std::ffi::c_void,
+    ctx: *mut std::ffi::c_void,
+    adapter_idx: u32,
+    adapter_name: &str,
+) -> ArkXpbdVerify {
+    win_phys::verify_xpbd_sm5_on_device(dev, ctx, adapter_idx, adapter_name)
 }
 
 /// Verifies `O(N)` Morton-23 broadphase contact recall against an exact `O(N^2)` reference.

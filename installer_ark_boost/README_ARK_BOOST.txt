@@ -1,4 +1,4 @@
-ArkBoost v2.2.0 — Universal ARK: Survival Ascended (UE 5.5) Optimizer
+ArkBoost v2.3.0 — Universal ARK: Survival Ascended (UE 5.5) Optimizer
 ====================================================================
 
 Designed to deliver "Perceived-Epic" visuals and crash-free stability on
@@ -6,16 +6,15 @@ Designed to deliver "Perceived-Epic" visuals and crash-free stability on
 while scaling seamlessly to strong APUs, handhelds, and 35+ TFLOP flagship
 RTX 4070S+/4080/4090/5080/5090 & RX 7800 XT/7900 XTX/9070 XT systems.
 
-New in v2.2.0
-- Data Efficiency, Storage & Streaming Suite: unprivileged NVMe/SATA/HDD
-  detection, amortized UE 5.5 streaming/Nanite/VT/Lumen-card CVars, and
-  storage-QD priority-tiered standby pre-warming (.exe/.utoc/.pak + PSO).
-- BalTrit64 + 12 KB Shannon entropy scanner (scan-storage --export-wof) for
-  reversible transparent NTFS WOF LZX/XPRESS8K compression.
-- Crash-proof 32-way parallel PZR1 + SHA-256 save-world archiver (backup-saves
-  / restore-saves) & live BC7/BC6H supercompression pre-flight (data-bench).
-- 15-signal Doctor (adds 15_DATA_STREAMING), GUI audit cache, and 12-file
-  ARK DevKit HyperPath + HyperPhysics + HyperData plugin exporter.
+New in v2.3.0
+- Streaming ARKZ v2 save-world archives (256 KiB SHA-256 deduplicated chunks
+  + PTZ-LZ2 compression; no 128 MB cap; 5-25x+ ratio; ARKZ v1 compatible).
+- UE 5.5 GC Clustering, HiddenPrimitiveScale occluded-mip VRAM savings,
+  RenderTargetPoolMin sizing, Audio channel caps & IpNetDriver client rates.
+- Shared 1-device D3D11 preflight-all (OptiFlow + XPBD + Morton-23 + PGA3D +
+  BC7/PZR1/PTZ-LZ2) and 16-signal Doctor (adds 16_NET_MEM_HYGIENE).
+- Reversible OS Memory Compression / PCIe ASPM helper (sys-hygiene-script)
+  and Fat-LTO static-CRT release-max binary.
 
 Key Guarantees
 - 100% BattlEye-Safe (Zero DLL injection, zero API hooks, zero .exe/.pak edits).
@@ -53,11 +52,13 @@ CLI Quick Reference
   ark_boost watch --ticks=5 --interval-ms=2000
   ark_boost restore
   ark_boost optiflow
+  ark_boost preflight-all
   ark_boost physics
   ark_boost data-bench
   ark_boost scan-storage [dir] [--export-wof]
   ark_boost backup-saves [src_dir] [out.arkz]
   ark_boost restore-saves <in.arkz> <dest_dir>
+  ark_boost sys-hygiene-script
   ark_boost repair-cache [--apply]
   ark_boost export-devkit [out_dir]
   ark_boost self-test

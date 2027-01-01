@@ -17,15 +17,15 @@ use crate::ark_boost_core::{
 };
 use crate::ark_boost_data::HYPER_ARK_DATA_PZR1_H;
 pub use crate::ark_boost_data::{
-    backup_ark_saves_pzr1, export_ark_wof_compression_script, restore_ark_saves_pzr1,
-    run_ark_data_preflight, scan_ark_storage_entropy, ArkDataPreflightReport, ArkSaveBackupReport,
-    ArkStorageEntropyReport,
+    backup_ark_saves_pzr1, export_ark_sys_hygiene_script, export_ark_wof_compression_script,
+    restore_ark_saves_pzr1, run_ark_data_preflight, scan_ark_storage_entropy,
+    ArkDataPreflightReport, ArkSaveBackupReport, ArkStorageEntropyReport,
 };
 #[cfg(windows)]
-use crate::ark_boost_phys::{com_vfn, release_com};
+use crate::ark_boost_phys::{com_vfn, release_com, verify_ark_xpbd_sm5_on_device};
 use crate::ark_boost_phys::{
-    HYPER_ARK_MORTON23_BROADPHASE_H, HYPER_ARK_PGA3D_MOTOR_H, HYPER_ARK_XPBD_COLOR_CS_USF,
-    HYPER_ARK_XPBD_PHYSICS_H,
+    verify_morton23_broadphase_recall, verify_pga3d_motor_chain, HYPER_ARK_MORTON23_BROADPHASE_H,
+    HYPER_ARK_PGA3D_MOTOR_H, HYPER_ARK_XPBD_COLOR_CS_USF, HYPER_ARK_XPBD_PHYSICS_H,
 };
 pub use crate::ark_boost_phys::{
     run_ark_physics_preflight, ArkPhysicsPreflightReport, ArkXpbdVerify,
@@ -163,17 +163,22 @@ mod win_opt {
         }
     }
 
-    pub fn verify_optiflow_sm5(adapter_idx: u32, adapter_name: &str) -> ArkOptiFlowVerify {
+    pub fn verify_optiflow_sm5_on_device(
+        dev: *mut c_void,
+        ctx: *mut c_void,
+        adapter_idx: u32,
+        adapter_name: &str,
+    ) -> ArkOptiFlowVerify {
         let t0 = Instant::now();
-        let Some((create_fac, create_dev, compile)) = load_dx_syms() else {
+        let Some((_, _, compile)) = load_dx_syms() else {
             return ArkOptiFlowVerify {
                 adapter_index: adapter_idx,
                 adapter_name: adapter_name.to_string(),
-                note: "d3d11/dxgi/d3dcompiler unavailable".to_string(),
+                note: "d3dcompiler unavailable".to_string(),
                 ..ArkOptiFlowVerify::default()
             };
         };
-        // SAFETY: standard D3D11/DXGI compute pipeline creation, dispatch, staging readback & cleanup.
+        // SAFETY: borrows caller-owned dev/ctx; creates & releases only its own compute resources.
         unsafe {
             let (mut blob, mut err): (*mut c_void, *mut c_void) = (null_mut(), null_mut());
             let hr_c = compile(
@@ -197,44 +202,6 @@ mod win_opt {
                     adapter_name: adapter_name.to_string(),
                     elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
                     note: "SM5.0 Optical Flow shader compile failed".to_string(),
-                    ..ArkOptiFlowVerify::default()
-                };
-            }
-
-            let mut fac: *mut c_void = null_mut();
-            let mut ad: *mut c_void = null_mut();
-            type EnumAd = unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32;
-            if create_fac(&IID_IDXGIFACTORY1, &mut fac) < 0
-                || fac.is_null()
-                || (com_vfn::<EnumAd>(fac, 12))(fac, adapter_idx, &mut ad) < 0
-                || ad.is_null()
-            {
-                release_com(ad);
-                release_com(fac);
-                release_com(blob);
-                return ArkOptiFlowVerify {
-                    adapter_index: adapter_idx,
-                    adapter_name: adapter_name.to_string(),
-                    elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-                    note: format!("DXGI adapter {adapter_idx} open failed"),
-                    ..ArkOptiFlowVerify::default()
-                };
-            }
-
-            let fls: [u32; 2] = [0xB100, 0xB000]; // D3D_FEATURE_LEVEL_11_1, 11_0
-            let (mut dev, mut ctx, mut fl) = (null_mut(), null_mut(), 0u32);
-            let hr_d = create_dev(ad, 0, 0, 0, fls.as_ptr(), 2, 7, &mut dev, &mut fl, &mut ctx);
-            release_com(ad);
-            release_com(fac);
-            if hr_d < 0 || dev.is_null() || ctx.is_null() {
-                release_com(dev);
-                release_com(ctx);
-                release_com(blob);
-                return ArkOptiFlowVerify {
-                    adapter_index: adapter_idx,
-                    adapter_name: adapter_name.to_string(),
-                    elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-                    note: format!("D3D11CreateDevice failed (hr=0x{hr_d:08X})"),
                     ..ArkOptiFlowVerify::default()
                 };
             }
@@ -322,6 +289,10 @@ mod win_opt {
                         && (sample_hud[2] - 0.20).abs() < 1e-4;
                 }
             }
+            // Unbind UAV slots before returning borrowed device/context.
+            let null_uavs: [*mut c_void; 3] = [null_mut(), null_mut(), null_mut()];
+            let zero_cnts = [0u32; 3];
+            (com_vfn::<SetUav>(ctx, 68))(ctx, 0, 3, null_uavs.as_ptr(), zero_cnts.as_ptr());
             release_com(u_o);
             release_com(u_p);
             release_com(u_c);
@@ -331,8 +302,6 @@ mod win_opt {
             release_com(b_p);
             release_com(b_c);
             release_com(cs);
-            release_com(ctx);
-            release_com(dev);
             let ok = motion_ok && hud_lock_ok;
             ArkOptiFlowVerify {
                 adapter_index: adapter_idx,
@@ -352,6 +321,78 @@ mod win_opt {
             }
         }
     }
+
+    pub fn verify_optiflow_and_xpbd_shared(
+        adapter_idx: u32,
+        adapter_name: &str,
+        run_xpbd: bool,
+    ) -> (ArkOptiFlowVerify, Option<super::ArkXpbdVerify>) {
+        let Some((create_fac, create_dev, _)) = load_dx_syms() else {
+            return (
+                ArkOptiFlowVerify {
+                    adapter_index: adapter_idx,
+                    adapter_name: adapter_name.to_string(),
+                    note: "d3d11/dxgi/d3dcompiler unavailable".to_string(),
+                    ..ArkOptiFlowVerify::default()
+                },
+                None,
+            );
+        };
+        // SAFETY: opens ONE shared D3D11 device/context for both SM5.0 checks and releases once.
+        unsafe {
+            let mut fac: *mut c_void = null_mut();
+            let mut ad: *mut c_void = null_mut();
+            type EnumAd = unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32;
+            if create_fac(&IID_IDXGIFACTORY1, &mut fac) < 0
+                || fac.is_null()
+                || (com_vfn::<EnumAd>(fac, 12))(fac, adapter_idx, &mut ad) < 0
+                || ad.is_null()
+            {
+                release_com(ad);
+                release_com(fac);
+                return (
+                    ArkOptiFlowVerify {
+                        adapter_index: adapter_idx,
+                        adapter_name: adapter_name.to_string(),
+                        note: format!("DXGI adapter {adapter_idx} open failed"),
+                        ..ArkOptiFlowVerify::default()
+                    },
+                    None,
+                );
+            }
+            let fls: [u32; 2] = [0xB100, 0xB000];
+            let (mut dev, mut ctx, mut fl) = (null_mut(), null_mut(), 0u32);
+            let hr_d = create_dev(ad, 0, 0, 0, fls.as_ptr(), 2, 7, &mut dev, &mut fl, &mut ctx);
+            release_com(ad);
+            release_com(fac);
+            if hr_d < 0 || dev.is_null() || ctx.is_null() {
+                release_com(dev);
+                release_com(ctx);
+                return (
+                    ArkOptiFlowVerify {
+                        adapter_index: adapter_idx,
+                        adapter_name: adapter_name.to_string(),
+                        note: format!("D3D11CreateDevice failed (hr=0x{hr_d:08X})"),
+                        ..ArkOptiFlowVerify::default()
+                    },
+                    None,
+                );
+            }
+            let of_v = verify_optiflow_sm5_on_device(dev, ctx, adapter_idx, adapter_name);
+            let xp_v = if run_xpbd {
+                Some(super::verify_ark_xpbd_sm5_on_device(dev, ctx, adapter_idx, adapter_name))
+            } else {
+                None
+            };
+            release_com(ctx);
+            release_com(dev);
+            (of_v, xp_v)
+        }
+    }
+
+    pub fn verify_optiflow_sm5(adapter_idx: u32, adapter_name: &str) -> ArkOptiFlowVerify {
+        verify_optiflow_and_xpbd_shared(adapter_idx, adapter_name, false).0
+    }
 }
 
 #[cfg(not(windows))]
@@ -365,10 +406,66 @@ mod win_opt {
             ..ArkOptiFlowVerify::default()
         }
     }
+    pub fn verify_optiflow_and_xpbd_shared(
+        adapter_idx: u32,
+        adapter_name: &str,
+        _run_xpbd: bool,
+    ) -> (ArkOptiFlowVerify, Option<super::ArkXpbdVerify>) {
+        (verify_optiflow_sm5(adapter_idx, adapter_name), None)
+    }
 }
 
 pub fn verify_ark_optiflow_sm5_d3d11(adapter_idx: u32, adapter_name: &str) -> ArkOptiFlowVerify {
     win_opt::verify_optiflow_sm5(adapter_idx, adapter_name)
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ArkCombinedPreflightReport {
+    pub all_ok: bool,
+    pub elapsed_ms: f64,
+    pub summary: String,
+}
+
+/// Runs Optical Flow + Graph-Colored XPBD on **ONE shared `ID3D11Device`**, plus Morton-23,
+/// PGA3D, BC7, PZR1, PTZ-LZ2, entropy gate, and SHA-256 verification.
+pub fn run_ark_preflight_all(audit: &ArkHostAudit) -> ArkCombinedPreflightReport {
+    let t0 = std::time::Instant::now();
+    let (idx, name) = if let (Some(si), Some(sn)) = (audit.secondary_gpu_idx, &audit.secondary_gpu_name) {
+        (si, sn.as_str())
+    } else {
+        (audit.selected_gpu_idx, audit.gpu_name.as_str())
+    };
+    let (of_v, xp_opt) = win_opt::verify_optiflow_and_xpbd_shared(idx, name, true);
+    let xp_ok = xp_opt.as_ref().map(|x| x.ok).unwrap_or(!cfg!(windows));
+    let (contacts, recall_exact, morton_ms) = verify_morton23_broadphase_recall();
+    let (study_err, norm_err) = verify_pga3d_motor_chain();
+    let pga_ok = study_err < 1e-5 && norm_err < 1e-5;
+    let data = run_ark_data_preflight(audit);
+    let of_ok = if cfg!(windows) { of_v.ok } else { true };
+    let all_ok = of_ok && xp_ok && recall_exact && pga_ok && data.all_ok;
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    let mut s = String::new();
+    let _ = writeln!(s, "=== ArkBoost v{ARK_BOOST_VERSION} — Shared-Device Pre-Flight All ===");
+    let _ = writeln!(s, "Adapter[{}] {} (1 shared ID3D11Device)", idx, name);
+    let _ = writeln!(s, "OptiFlow : ok={} | hud_lock={} | {:.1} ms", of_v.ok, of_v.hud_lock_ok, of_v.elapsed_ms);
+    if let Some(xv) = &xp_opt {
+        let _ = writeln!(
+            s,
+            "XPBD     : ok={} | colors={} | max_diff={:.2e} | zcbf_bounded={} | gpu={:.2} ms",
+            xv.ok, xv.color_batches, xv.max_abs_diff, xv.zcbf_bounded, xv.gpu_ms
+        );
+    }
+    let _ = writeln!(s, "Morton23 : contacts={contacts} | recall_exact={recall_exact} | {morton_ms:.2} ms");
+    let _ = writeln!(s, "PGA3D    : study_err={study_err:.2e} | norm_err={norm_err:.2e} | ok={pga_ok}");
+    let _ = writeln!(
+        s,
+        "Data/IO  : BC7={:.2}x (ok={}) | PZR1={:.2}x (ok={}) | PTZ-LZ2={:.2}x (ok={}) | SHA256={}",
+        data.bc7_ratio, data.bc7_exact, data.pzr1_ratio, data.pzr1_exact,
+        data.lz2_ratio, data.lz2_exact, data.sha256_ok
+    );
+    let _ = writeln!(s, "PREFLIGHT_ALL|all_ok={all_ok}|elapsed_ms={elapsed_ms:.1}");
+    ArkCombinedPreflightReport { all_ok, elapsed_ms, summary: s }
 }
 
 /// Benchmarks EVERY DXGI adapter, updates `v=2` Roofline cache, and verifies live SM5.0
@@ -590,6 +687,14 @@ mod tests {
         assert!(real.contains("moved=1"));
         assert!(!saved.join("ArkAscended.upipelinecache").is_file());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn combined_shared_device_preflight_all_passes() {
+        let a = probe_ark_host();
+        let rep = run_ark_preflight_all(&a);
+        assert!(rep.all_ok, "preflight-all failed:\n{}", rep.summary);
+        assert!(rep.summary.contains("PREFLIGHT_ALL|all_ok=true"));
     }
 
     #[test]

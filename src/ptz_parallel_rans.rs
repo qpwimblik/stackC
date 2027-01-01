@@ -14,6 +14,7 @@ use crate::altbt_swar::BalTrit64;
 use crate::ecstatica_core::ParallelPool;
 use crate::hf_algebra_core::rans_build_rcp_table;
 use crate::hf_tspline_cuda::CudaMiniRuntime;
+pub use crate::ptz_codecs::{ptz_lz2_decode, ptz_lz2_encode};
 use crate::ptz_codecs::{
     ptz_build_cum_lut, ptz_norm_probs, ptz_read_freq_table, ptz_write_freq_table,
 };
