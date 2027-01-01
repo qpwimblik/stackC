@@ -1,9 +1,9 @@
-//! ArkBoost v2.1.0 — BattlEye-Safe Universal ARK: Survival Ascended (UE 5.5) Optimizer Core.
+//! ArkBoost v2.2.0 — BattlEye-Safe Universal ARK: Survival Ascended (UE 5.5) Optimizer Core.
 //!
 //! Designed for 1–2 TFLOP no-dGPU / iGPU systems ("Perceived-Epic" visuals & stable frame pacing)
 //! while scaling across all modern 64-bit Intel, AMD, NVIDIA, handheld, and ARM64 Windows PCs
-//! (Steam AppID 2399830 + Xbox / Microsoft Store / Game Pass `WinGDK`), with UE 5.5 Chaos Physics
-//! and integer-harmonic Frame-Gen substep synchronization.
+//! (Steam AppID 2399830 + Xbox / Microsoft Store / Game Pass `WinGDK`), with UE 5.5 Chaos Physics,
+//! harmonic Frame-Gen substeps, and storage-aware amortized streaming / data-efficiency tuning.
 //!
 //! Zero external crates, zero hardcoded user paths, zero `.unwrap()`/`.expect()` outside `#[cfg(test)]`.
 //! `fan_out = 4`: `crate::deep_hw`, `crate::hyper_unreal_core`, `crate::sat_maxsat_ext`, `crate::wukong_boost_hw`.
@@ -24,7 +24,7 @@ pub use crate::wukong_boost_hw::{
     WbDisplayOutputInfo, WbGpuAdapterInfo, WbGpuBenchResult, WbStorefrontInstall, WbSystemEnvInfo,
 };
 
-pub const ARK_BOOST_VERSION: &str = "2.1.0";
+pub const ARK_BOOST_VERSION: &str = "2.2.0";
 pub const ASA_STEAM_APP_ID: &str = "2399830";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -279,6 +279,170 @@ impl ArkUpscaler {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ArkStorageKind {
+    NvmeSsd,
+    SataSsd,
+    Hdd,
+    #[default]
+    Unknown,
+}
+
+impl ArkStorageKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            ArkStorageKind::NvmeSsd => "NVMe SSD",
+            ArkStorageKind::SataSsd => "SATA/Flash SSD",
+            ArkStorageKind::Hdd => "HDD (Mechanical)",
+            ArkStorageKind::Unknown => "Unknown Storage",
+        }
+    }
+
+    pub fn recommended_qd(self) -> usize {
+        match self {
+            ArkStorageKind::NvmeSsd => 8,
+            ArkStorageKind::SataSsd => 4,
+            ArkStorageKind::Hdd => 2,
+            ArkStorageKind::Unknown => 4,
+        }
+    }
+}
+
+/// Probes drive storage class (NVMe / SATA SSD / HDD) and free GB without elevation.
+pub fn probe_ark_storage_info(target_path: &Path) -> (ArkStorageKind, f64) {
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        use std::ptr::null_mut;
+
+        #[repr(C)]
+        struct StoragePropertyQuery {
+            property_id: u32,
+            query_type: u32,
+            additional: [u8; 4],
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetDiskFreeSpaceExW(
+                dir: *const u16,
+                free_avail: *mut u64,
+                total_bytes: *mut u64,
+                total_free: *mut u64,
+            ) -> i32;
+            fn CreateFileW(
+                name: *const u16,
+                access: u32,
+                share: u32,
+                sec: *mut c_void,
+                disp: u32,
+                flags: u32,
+                tmpl: *mut c_void,
+            ) -> *mut c_void;
+            fn DeviceIoControl(
+                dev: *mut c_void,
+                code: u32,
+                in_buf: *const c_void,
+                in_sz: u32,
+                out_buf: *mut c_void,
+                out_sz: u32,
+                ret: *mut u32,
+                ovl: *mut c_void,
+            ) -> i32;
+            fn CloseHandle(h: *mut c_void) -> i32;
+        }
+        const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002D_1400;
+        const FILE_SHARE_READ: u32 = 1;
+        const FILE_SHARE_WRITE: u32 = 2;
+        const OPEN_EXISTING: u32 = 3;
+        const INVALID_HANDLE: isize = -1;
+
+        let to_w = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+        let path_s = target_path.to_string_lossy();
+        let bytes = path_s.as_bytes();
+        let drive_letter = if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+            (bytes[0] as char).to_ascii_uppercase()
+        } else {
+            'C'
+        };
+        let root_str = format!("{drive_letter}:\\");
+        let root_w = to_w(&root_str);
+        let (mut free_avail, mut total_b, mut total_free) = (0u64, 0u64, 0u64);
+        // SAFETY: valid null-terminated UTF-16 root path and output u64 pointers.
+        let free_gb = unsafe {
+            if GetDiskFreeSpaceExW(root_w.as_ptr(), &mut free_avail, &mut total_b, &mut total_free) != 0 {
+                free_avail as f64 / (1024.0 * 1024.0 * 1024.0)
+            } else {
+                0.0
+            }
+        };
+
+        let vol_str = format!("\\\\.\\{drive_letter}:");
+        let vol_w = to_w(&vol_str);
+        let mut kind = ArkStorageKind::Unknown;
+        // SAFETY: zero desired access works unprivileged on volume device handles; always closed.
+        unsafe {
+            let h = CreateFileW(
+                vol_w.as_ptr(),
+                0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                null_mut(),
+                OPEN_EXISTING,
+                0,
+                null_mut(),
+            );
+            if !h.is_null() && h as isize != INVALID_HANDLE {
+                let mut ret = 0u32;
+                let q_ad = StoragePropertyQuery { property_id: 1, query_type: 0, additional: [0; 4] };
+                let mut ad_buf = [0u8; 64];
+                if DeviceIoControl(
+                    h,
+                    IOCTL_STORAGE_QUERY_PROPERTY,
+                    (&q_ad as *const StoragePropertyQuery).cast(),
+                    std::mem::size_of::<StoragePropertyQuery>() as u32,
+                    ad_buf.as_mut_ptr().cast(),
+                    ad_buf.len() as u32,
+                    &mut ret,
+                    null_mut(),
+                ) != 0
+                    && ret >= 25
+                    && ad_buf[24] == 17
+                {
+                    kind = ArkStorageKind::NvmeSsd;
+                } else {
+                    let q_sp = StoragePropertyQuery { property_id: 7, query_type: 0, additional: [0; 4] };
+                    let mut sp_buf = [0u8; 16];
+                    ret = 0;
+                    if DeviceIoControl(
+                        h,
+                        IOCTL_STORAGE_QUERY_PROPERTY,
+                        (&q_sp as *const StoragePropertyQuery).cast(),
+                        std::mem::size_of::<StoragePropertyQuery>() as u32,
+                        sp_buf.as_mut_ptr().cast(),
+                        sp_buf.len() as u32,
+                        &mut ret,
+                        null_mut(),
+                    ) != 0
+                        && ret >= 9
+                    {
+                        kind = if sp_buf[8] != 0 {
+                            ArkStorageKind::Hdd
+                        } else {
+                            ArkStorageKind::SataSsd
+                        };
+                    }
+                }
+                let _ = CloseHandle(h);
+            }
+        }
+        (kind, free_gb)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = target_path;
+        (ArkStorageKind::Unknown, 0.0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum ArkPhysicsTier {
     CompactUma,
     #[default]
@@ -427,6 +591,9 @@ pub struct ArkHostAudit {
     pub paks_dir: Option<PathBuf>,
     pub high_perf_gpu_pref_set: bool,
     pub shader_cache_dirs: Vec<PathBuf>,
+    pub storage_kind: ArkStorageKind,
+    pub storage_free_gb: f64,
+    pub storage_qd: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -544,6 +711,18 @@ pub struct ArkBoostPlan {
     pub chaos_debris_budget: u32,
     pub chaos_worker_threads: u32,
     pub phys_offload_backend: &'static str,
+    // UE 5.5 Data-Efficiency, Amortized Streaming & Storage Pacing
+    pub storage_kind: ArkStorageKind,
+    pub storage_qd: usize,
+    pub stream_amortize_copy: bool,
+    pub stream_max_tex_per_frame: u32,
+    pub stream_static_comp_per_frame: u32,
+    pub nanite_bw_limit_mb_s: f32,
+    pub vt_max_tiles_per_frame: u32,
+    pub vt_feedback_factor: u32,
+    pub lumen_mesh_cards_min_size: u32,
+    pub sky_aerial_fast_opaque: bool,
+    pub mesh_draw_dynamic_instancing: bool,
     // Solver metrics
     pub maxsat_ok: bool,
     pub hv_boost: f64,
@@ -1029,6 +1208,13 @@ pub fn apply_ark_host_overrides(
         audit.config_dir = cd.to_path_buf();
         audit.config_dir_exists = cd.is_dir();
     }
+    if game_dir.is_some() || config_dir.is_some() {
+        let probe_p = audit.game_root.as_deref().unwrap_or(&audit.config_dir);
+        let (sk, free_gb) = probe_ark_storage_info(probe_p);
+        audit.storage_kind = sk;
+        audit.storage_free_gb = free_gb;
+        audit.storage_qd = sk.recommended_qd();
+    }
 }
 
 pub fn probe_ark_host() -> ArkHostAudit {
@@ -1152,6 +1338,9 @@ pub fn probe_ark_host_with_options(
     let secondary_gpu_name = secondary.map(|g| g.name.clone());
     let nvof_silicon_available = vendor == GpuVendor::Nvidia && probe_nvof_dll_present();
 
+    let (storage_kind, storage_free_gb) =
+        probe_ark_storage_info(game_root.as_deref().unwrap_or(&cfg_dir));
+    let storage_qd = storage_kind.recommended_qd();
     ArkHostAudit {
         gpu_name,
         gpu_vendor: vendor,
@@ -1191,6 +1380,9 @@ pub fn probe_ark_host_with_options(
         paks_dir,
         high_perf_gpu_pref_set: hp_pref,
         shader_cache_dirs,
+        storage_kind,
+        storage_free_gb,
+        storage_qd,
     }
 }
 
@@ -1835,6 +2027,38 @@ pub fn solve_ark_boost_plan_full(
         note.push_str(" | DLSS requires NVIDIA RTX — safely fell back to TSR");
     }
 
+    let storage_kind = audit.storage_kind;
+    let storage_qd = audit.storage_qd.max(2);
+    let stream_amortize_copy = true;
+    let mesh_draw_dynamic_instancing = true;
+    let is_slow_disk = audit.storage_kind == ArkStorageKind::Hdd;
+    let (stream_max_tex_per_frame, stream_static_comp_per_frame) =
+        if is_uma || tier <= ArkGpuTier::Tier1Budget2Tflop || is_slow_disk {
+            (2u32, 25u32)
+        } else if is_flagship_35tf && !flagship_vram_clamped {
+            (8u32, 100u32)
+        } else {
+            (4u32, 50u32)
+        };
+    let nanite_bw_limit_mb_s = if is_uma || tier <= ArkGpuTier::Tier1Budget2Tflop || is_slow_disk {
+        1.5f32
+    } else if is_flagship_35tf && !flagship_vram_clamped {
+        12.0f32
+    } else if tier >= ArkGpuTier::Tier3UpperMid10Gb {
+        6.0f32
+    } else {
+        3.0f32
+    };
+    let (vt_max_tiles_per_frame, vt_feedback_factor, lumen_mesh_cards_min_size) =
+        if is_uma || tier <= ArkGpuTier::Tier1Budget2Tflop || usable_vram_mb < 6_500 {
+            (4u32, 16u32, 40u32)
+        } else if is_flagship_35tf && !flagship_vram_clamped {
+            (16u32, 4u32, 10u32)
+        } else {
+            (8u32, 8u32, 20u32)
+        };
+    let sky_aerial_fast_opaque = !(is_flagship_35tf && !flagship_vram_clamped);
+
     ArkBoostPlan {
         mode,
         policy,
@@ -1943,6 +2167,17 @@ pub fn solve_ark_boost_plan_full(
         chaos_debris_budget,
         chaos_worker_threads,
         phys_offload_backend,
+        storage_kind,
+        storage_qd,
+        stream_amortize_copy,
+        stream_max_tex_per_frame,
+        stream_static_comp_per_frame,
+        nanite_bw_limit_mb_s,
+        vt_max_tiles_per_frame,
+        vt_feedback_factor,
+        lumen_mesh_cards_min_size,
+        sky_aerial_fast_opaque,
+        mesh_draw_dynamic_instancing,
         maxsat_ok: sat.sat,
         hv_boost,
         hv_stock,
@@ -1956,9 +2191,9 @@ pub fn solve_ark_boost_plan_full(
     }
 }
 
-/// 14-signal system health & safety doctor for ARK: Survival Ascended.
+/// 15-signal system health & safety doctor for ARK: Survival Ascended.
 pub fn run_ark_doctor(audit: &ArkHostAudit, plan: &ArkBoostPlan) -> Vec<ArkDoctorCheck> {
-    let mut checks = Vec::with_capacity(14);
+    let mut checks = Vec::with_capacity(15);
     // 1. GPU & Roofline
     let eff_tf = audit.measured_tflops.unwrap_or(audit.est_tflops);
     checks.push(ArkDoctorCheck {
@@ -2153,6 +2388,20 @@ pub fn run_ark_doctor(audit: &ArkHostAudit, plan: &ArkBoostPlan) -> Vec<ArkDocto
             plan.phys_offload_backend, has_avx2
         ),
     });
+    // 15. Storage Class, Free Space & UE 5.5 Streaming Bandwidth
+    checks.push(ArkDoctorCheck {
+        id: "15_DATA_STREAMING",
+        status: if audit.storage_free_gb > 0.0 && audit.storage_free_gb < 15.0 { "WARN" } else { "PASS" },
+        detail: format!(
+            "{} | QD={} | free={:.1} GB | nanite_bw={:.1} | vt_fb={} | cards_min={}",
+            audit.storage_kind.label(),
+            plan.storage_qd,
+            audit.storage_free_gb,
+            plan.nanite_bw_limit_mb_s,
+            plan.vt_feedback_factor,
+            plan.lumen_mesh_cards_min_size
+        ),
+    });
     checks
 }
 
@@ -2204,6 +2453,11 @@ pub fn format_ark_audit(a: &ArkHostAudit) -> String {
         a.secondary_gpu_name.as_deref().unwrap_or("none")
     );
     let _ = writeln!(s, "Cache Dirs : {}", a.shader_cache_dirs.len());
+    let _ = writeln!(
+        s,
+        "Storage    : {} | QD={} | Free={:.1} GB",
+        a.storage_kind.label(), a.storage_qd, a.storage_free_gb
+    );
     s
 }
 
@@ -2273,6 +2527,13 @@ pub fn format_ark_plan(p: &ArkBoostPlan) -> String {
     );
     let _ = writeln!(
         s,
+        "Data/IO    : {} QD={} | Tex/f={} Stat/f={} | NaniteBW={:.1} | VT_Tiles={} VT_FB={} | CardsMin={}",
+        p.storage_kind.label(), p.storage_qd, p.stream_max_tex_per_frame,
+        p.stream_static_comp_per_frame, p.nanite_bw_limit_mb_s,
+        p.vt_max_tiles_per_frame, p.vt_feedback_factor, p.lumen_mesh_cards_min_size
+    );
+    let _ = writeln!(
+        s,
         "Solver/Est : MaxSAT={} | EstFPS={:.1} (stock {:.1}) | VRAM={} MB / {} MB (stock {} MB) | HV={:+.1}%",
         p.maxsat_ok, p.est_base_fps, p.est_stock_fps, p.est_vram_mb,
         p.usable_vram_mb, p.est_stock_vram_mb, p.hv_gain_pct
@@ -2298,6 +2559,7 @@ pub fn format_ark_profile_diff(p: &ArkBoostPlan) -> String {
     let _ = writeln!(s, "{:<26} | {:<20} | {} (base {} x {} = {} FPS)", "OptiFlow / Frame Gen", "Off (Native 1x)", p.optiflow_backend.label(), p.fps_cap, p.optiflow_multiplier, p.presented_fps_target);
     let _ = writeln!(s, "{:<26} | {:<20} | DiffSSAO={} Steps={} MinHits={}", "HyperPath Lumen", "Default Ray Cost", p.lumen_diffuse_ssao, p.lumen_refl_screen_steps, p.lumen_surface_min_hits);
     let _ = writeln!(s, "{:<26} | {:<20} | {} {}Hz ({}x{}) iter={}/{} debris={}", "Chaos Physics", "Untuned (no sleep)", p.physics_tier.label(), p.phys_harmonic_hz, p.fps_cap, p.phys_substeps, p.chaos_solver_iterations, p.chaos_pushout_iterations, p.chaos_debris_budget);
+    let _ = writeln!(s, "{:<26} | {:<20} | {} QD={} NaniteBW={:.1} CardsMin={}", "Data / Streaming", "Unpaced spikes", p.storage_kind.label(), p.storage_qd, p.nanite_bw_limit_mb_s, p.lumen_mesh_cards_min_size);
     let _ = writeln!(s, "{:<26} | {:<20} | {:.4} ({:+.1}%)", "3D Pareto Hypervolume", format!("{:.4}", p.hv_stock), p.hv_boost, p.hv_gain_pct);
     s
 }
@@ -2309,7 +2571,7 @@ pub fn format_ark_diagnostic_report(audit: &ArkHostAudit, plan: &ArkBoostPlan) -
     raw.push('\n');
     raw.push_str(&format_ark_plan(plan));
     raw.push('\n');
-    raw.push_str("=== 14-Signal Doctor ===\n");
+    raw.push_str("=== 15-Signal Doctor ===\n");
     for c in run_ark_doctor(audit, plan) {
         let _ = writeln!(raw, "[{}] {:<18} {}", c.status, c.id, c.detail);
     }
@@ -2378,6 +2640,9 @@ mod tests {
             paks_dir: None,
             high_perf_gpu_pref_set: false,
             shader_cache_dirs: Vec::new(),
+            storage_kind: ArkStorageKind::NvmeSsd,
+            storage_free_gb: 250.0,
+            storage_qd: 8,
         }
     }
 
@@ -2550,9 +2815,33 @@ mod tests {
         assert_eq!(p_flag.phys_harmonic_hz % p_flag.fps_cap, 0);
 
         let checks = run_ark_doctor(&dual, &p_dual);
-        assert_eq!(checks.len(), 14);
+        assert_eq!(checks.len(), 15);
         assert_eq!(checks[12].id, "13_CHAOS_PHYSICS");
         assert_eq!(checks[13].id, "14_XPBD_OFFLOAD");
+        assert_eq!(checks[14].id, "15_DATA_STREAMING");
+    }
+
+    #[test]
+    fn data_streaming_adapts_to_uma_hdd_and_flagship_nvme() {
+        let mut hdd = synthetic_audit("NVIDIA GeForce RTX 4060", GpuVendor::Nvidia, 8192, 8192, 16384, false, 1920, 1080, 144.0);
+        hdd.storage_kind = ArkStorageKind::Hdd;
+        hdd.storage_qd = 2;
+        hdd.storage_free_gb = 10.0;
+        let ph = solve_ark_boost_plan_full(&hdd, ArkBoostMode::Auto, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Tsr, ArkFrameGenMode::Auto);
+        assert_eq!(ph.storage_qd, 2);
+        assert_eq!(ph.stream_max_tex_per_frame, 2);
+        assert!((ph.nanite_bw_limit_mb_s - 1.5).abs() < 1e-4);
+        assert!(ph.stream_amortize_copy);
+        let d_hdd = run_ark_doctor(&hdd, &ph);
+        assert_eq!(d_hdd[14].status, "WARN");
+
+        let flag = synthetic_audit("NVIDIA GeForce RTX 5090", GpuVendor::Nvidia, 32768, 32768, 65536, false, 3840, 2160, 144.0);
+        let pf = solve_ark_boost_plan_full(&flag, ArkBoostMode::BeyondEpic35Tf, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Dlss, ArkFrameGenMode::Auto);
+        assert_eq!(pf.stream_max_tex_per_frame, 8);
+        assert!((pf.nanite_bw_limit_mb_s - 12.0).abs() < 1e-4);
+        assert_eq!(pf.vt_feedback_factor, 4);
+        assert_eq!(pf.lumen_mesh_cards_min_size, 10);
+        assert!(!pf.sky_aerial_fast_opaque);
     }
 
     #[test]

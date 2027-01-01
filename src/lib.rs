@@ -132,6 +132,7 @@ pub mod solis_world_types;
 pub mod stock_boost_core;
 pub mod stock_boost_gui;
 pub mod ark_boost_core;
+pub mod ark_boost_data;
 pub mod ark_boost_gui;
 pub mod ark_boost_ini;
 pub mod ark_boost_opt;

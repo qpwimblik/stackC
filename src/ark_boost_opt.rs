@@ -1,10 +1,10 @@
-//! ArkBoost v2.1.0 — Cross-Vendor SM5.0 Pyramidal Optical Flow + `S^3` ZCBF Verifier,
+//! ArkBoost v2.2.0 — Cross-Vendor SM5.0 Pyramidal Optical Flow + `S^3` ZCBF Verifier,
 //! Multi-GPU Dual-Adapter Pre-Flight Bench, Reversible PSO/Shader Cache Repair &
-//! 1-Click ARK DevKit / UE 5.5 `HyperPath + HyperPhysics` Mod Plugin Exporter.
+//! 1-Click ARK DevKit / UE 5.5 `HyperPath + HyperPhysics + HyperData` Mod Plugin Exporter.
 //!
 //! Zero external crates, zero `.unwrap()`/`.expect()` outside `#[cfg(test)]`, zero DLL injection.
-//! `fan_out = 4`: `crate::ark_boost_core`, `crate::ark_boost_phys`,
-//! `crate::bmp_shaders`, `crate::hyper_unreal_path`.
+//! `fan_out = 4`: `crate::ark_boost_core`, `crate::ark_boost_data`,
+//! `crate::ark_boost_phys`, `crate::hyper_unreal_path`.
 
 use std::fmt::Write as _;
 use std::fs;
@@ -15,6 +15,14 @@ use crate::ark_boost_core::{
     classify_ark_roofline, run_d3d11_gpu_microbench, save_ark_roofline_cache, ArkHostAudit,
     ARK_BOOST_VERSION,
 };
+use crate::ark_boost_data::HYPER_ARK_DATA_PZR1_H;
+pub use crate::ark_boost_data::{
+    backup_ark_saves_pzr1, export_ark_wof_compression_script, restore_ark_saves_pzr1,
+    run_ark_data_preflight, scan_ark_storage_entropy, ArkDataPreflightReport, ArkSaveBackupReport,
+    ArkStorageEntropyReport,
+};
+#[cfg(windows)]
+use crate::ark_boost_phys::{com_vfn, release_com};
 use crate::ark_boost_phys::{
     HYPER_ARK_MORTON23_BROADPHASE_H, HYPER_ARK_PGA3D_MOTOR_H, HYPER_ARK_XPBD_COLOR_CS_USF,
     HYPER_ARK_XPBD_PHYSICS_H,
@@ -22,8 +30,6 @@ use crate::ark_boost_phys::{
 pub use crate::ark_boost_phys::{
     run_ark_physics_preflight, ArkPhysicsPreflightReport, ArkXpbdVerify,
 };
-#[cfg(windows)]
-use crate::bmp_shaders::{com_vfn, release_com};
 use crate::hyper_unreal_path::{
     HYPER_UNREAL_OPTIFLOW_PYRAMID_USF, HYPER_UNREAL_PATH_USH, HYPER_UNREAL_TSR6_USF,
     HYPER_UNREAL_VIEW_EXT_CPP, HYPER_UNREAL_VIEW_EXT_H,
@@ -497,10 +503,10 @@ pub fn export_ark_devkit_hyperpath_plugin(out_dir: &Path) -> Result<(PathBuf, us
 
     let uplugin = r#"{
   "FileVersion": 3,
-  "Version": 3,
-  "VersionName": "2.1.0",
+  "Version": 4,
+  "VersionName": "2.2.0",
   "FriendlyName": "ArkHyperPathMod",
-  "Description": "Zero-dependency HyperPath (HyperLumen 2.0 + 3-Level Pyramidal HyperOptiFlow 2.0 + Demodulated HyperTSR 6.0) + HyperPhysics (Graph-Colored XPBD, PGA3D Motors, Morton-23 + BalTrit64 Broadphase) plugin for ARK: Survival Ascended DevKit (UE 5.5). Single-player & unofficial modded servers only.",
+  "Description": "Zero-dependency HyperPath (HyperLumen 2.0 + HyperOptiFlow 2.0 + HyperTSR 6.0) + HyperPhysics (Graph-Colored XPBD, PGA3D Motors, Morton-23 + BalTrit64) + HyperData (BC7/BC6H de-interleaver, entropy gate & Zen DDC) plugin for ARK: Survival Ascended DevKit (UE 5.5). Single-player & unofficial modded servers only.",
   "Category": "Rendering",
   "CreatedBy": "stackC / ArkBoost Project",
   "EnabledByDefault": true,
@@ -514,11 +520,11 @@ pub fn export_ark_devkit_hyperpath_plugin(out_dir: &Path) -> Result<(PathBuf, us
   ]
 }
 "#;
-    let readme = "ArkHyperPathMod v2.1.0 — ARK DevKit / UE 5.5 HyperPath + HyperPhysics Plugin\r\n\
-                  ==========================================================================\r\n\
+    let readme = "ArkHyperPathMod v2.2.0 — ARK DevKit / UE 5.5 HyperPath + HyperPhysics + HyperData Plugin\r\n\
+                  ======================================================================================\r\n\
                   STRICTLY for Single-Player / Unofficial ARK DevKit modding.\r\n\
                   Do NOT copy into retail BattlEye-protected Official multiplayer installs.\r\n\r\n\
-                  Contents (11 files):\r\n\
+                  Contents (12 files):\r\n\
                     - Shaders/Private/HyperUnrealPath.ush            (Analytic quadrics, Kulla-Conty, Glome GI, EWA + W1.58A8 SR)\r\n\
                     - Shaders/Private/HyperOptiFlowPyramid.usf       (3-level pyramidal + disentangled reflection flow CS)\r\n\
                     - Shaders/Private/HyperTsr6Resolve.usf           (Demodulated HyperTSR 6.0 + 1-step IBP resolve CS)\r\n\
@@ -527,7 +533,8 @@ pub fn export_ark_devkit_hyperpath_plugin(out_dir: &Path) -> Result<(PathBuf, us
                     - Source/ArkHyperPathMod/Private/HyperUnrealViewExt.cpp\r\n\
                     - Source/ArkHyperPathMod/Public/HyperXpbdPhysics.h\r\n\
                     - Source/ArkHyperPathMod/Public/HyperPga3DMotor.h\r\n\
-                    - Source/ArkHyperPathMod/Public/HyperMorton23Broadphase.h\r\n";
+                    - Source/ArkHyperPathMod/Public/HyperMorton23Broadphase.h\r\n\
+                    - Source/ArkHyperPathMod/Public/HyperDataPzr1.h  (BC7/BC6H de-interleaver, entropy gate & Zen DDC)\r\n";
 
     let files: &[(PathBuf, &str)] = &[
         (mod_root.join("ArkHyperPathMod.uplugin"), uplugin),
@@ -540,6 +547,7 @@ pub fn export_ark_devkit_hyperpath_plugin(out_dir: &Path) -> Result<(PathBuf, us
         (src_pub.join("HyperXpbdPhysics.h"), HYPER_ARK_XPBD_PHYSICS_H),
         (src_pub.join("HyperPga3DMotor.h"), HYPER_ARK_PGA3D_MOTOR_H),
         (src_pub.join("HyperMorton23Broadphase.h"), HYPER_ARK_MORTON23_BROADPHASE_H),
+        (src_pub.join("HyperDataPzr1.h"), HYPER_ARK_DATA_PZR1_H),
         (mod_root.join("README_DEVKIT_MOD.txt"), readme),
     ];
     for (p, content) in files {
@@ -585,11 +593,11 @@ mod tests {
     }
 
     #[test]
-    fn export_ark_devkit_hyperpath_plugin_writes_all_11_files() {
+    fn export_ark_devkit_hyperpath_plugin_writes_all_12_files() {
         let dir = std::env::temp_dir().join(format!("ark_devkit_exp_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let (root, count) = export_ark_devkit_hyperpath_plugin(&dir).expect("export");
-        assert_eq!(count, 11);
+        assert_eq!(count, 12);
         assert!(root.join("ArkHyperPathMod.uplugin").is_file());
         assert!(root.join("Shaders/Private/HyperUnrealPath.ush").is_file());
         assert!(root.join("Shaders/Private/HyperOptiFlowPyramid.usf").is_file());
@@ -600,6 +608,7 @@ mod tests {
         assert!(root.join("Source/ArkHyperPathMod/Public/HyperXpbdPhysics.h").is_file());
         assert!(root.join("Source/ArkHyperPathMod/Public/HyperPga3DMotor.h").is_file());
         assert!(root.join("Source/ArkHyperPathMod/Public/HyperMorton23Broadphase.h").is_file());
+        assert!(root.join("Source/ArkHyperPathMod/Public/HyperDataPzr1.h").is_file());
         assert!(root.join("README_DEVKIT_MOD.txt").is_file());
         let _ = fs::remove_dir_all(&dir);
     }

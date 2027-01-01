@@ -1,4 +1,4 @@
-//! `ark_boost.exe` v2.1.0 — BattlEye-Safe Universal ARK: Survival Ascended (UE 5.5) Optimizer.
+//! `ark_boost.exe` v2.2.0 — BattlEye-Safe Universal ARK: Survival Ascended (UE 5.5) Optimizer.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -17,8 +17,9 @@ use stackc::ark_boost_ini::{
     restore_ark_configs, run_ark_self_test, watch_ark_session,
 };
 use stackc::ark_boost_opt::{
-    export_ark_devkit_hyperpath_plugin, repair_ark_shader_cache, run_ark_multigpu_preflight,
-    run_ark_physics_preflight,
+    backup_ark_saves_pzr1, export_ark_devkit_hyperpath_plugin, export_ark_wof_compression_script,
+    repair_ark_shader_cache, restore_ark_saves_pzr1, run_ark_data_preflight,
+    run_ark_multigpu_preflight, run_ark_physics_preflight, scan_ark_storage_entropy,
 };
 
 fn parse_opt<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
@@ -74,12 +75,16 @@ fn print_help() {
            ark_boost audit [--gpu=N] [--display=N] [--bench]    Probe GPU, displays, UMA, RAM & ASA\n\
            ark_boost solve [--mode=...] [--policy=mp|sp]        Solve MaxSAT operating point\n\
            ark_boost roofline | bench-gpu [--gpu=N]             Live D3D11 compute+BW Roofline bench\n\
-           ark_boost doctor [--mode=...] [--policy=mp|sp]       14-signal health & safety check\n\
+           ark_boost doctor [--mode=...] [--policy=mp|sp]       15-signal health & safety check\n\
            ark_boost profile-diff [--mode=...] [--fg=...]       Stock ASA Epic vs Boosted + 3D HV\n\
            ark_boost optiflow | preflight                       Multi-GPU + SM5.0 S^3 ZCBF bench\n\
            ark_boost physics | phys-preflight                   SM5.0 XPBD + Morton-23 + PGA3D check\n\
+           ark_boost data-bench | data-preflight                BC7/BC6H + PZR1 + Entropy + SHA-256\n\
+           ark_boost scan-storage [dir] [--export-wof]          BalTrit64/Shannon WOF entropy scan\n\
+           ark_boost backup-saves [src_dir] [out.arkz]          32-way PZR1 atomic save backup\n\
+           ark_boost restore-saves <in.arkz> <dest_dir>         SHA-256 verified save restore\n\
            ark_boost repair-cache [--apply]                     Dry-run/reversible PSO cache reset\n\
-           ark_boost export-devkit [out_dir]                    Export 11-file HyperPath+Physics mod\n\
+           ark_boost export-devkit [out_dir]                    Export 12-file HyperPath+Phys+Data mod\n\
            ark_boost apply [--mode=...] [--policy=mp|sp] [--force]\n\
            ark_boost guard [--mode=...] [--force]               Check & repair config drift\n\
            ark_boost restore [--force]                          Restore .pre_ark_boost.bak originals\n\
@@ -100,6 +105,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let force = args.iter().any(|a| a == "--force");
     let do_apply = args.iter().any(|a| a == "--apply");
+    let export_wof = args.iter().any(|a| a == "--export-wof");
     let run_bench = args.iter().any(|a| a == "--bench");
     let gpu_idx = match parse_u64_opt(&args, "--gpu") {
         Ok(v) => v.map(|n| n as u32),
@@ -177,6 +183,66 @@ fn main() -> ExitCode {
                     print!("{}", pf.summary);
                     if pf.all_ok { ExitCode::SUCCESS } else { ExitCode::FAILURE }
                 }
+                "data-bench" | "data-preflight" => {
+                    let pf = run_ark_data_preflight(&a);
+                    print!("{}", pf.summary);
+                    if pf.all_ok { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+                }
+                "scan-storage" => {
+                    let target = pos
+                        .get(1)
+                        .map(PathBuf::from)
+                        .or_else(|| a.game_root.clone())
+                        .unwrap_or_else(|| a.config_dir.clone());
+                    let rep = scan_ark_storage_entropy(&target, 2_000);
+                    print!("{}", rep.summary);
+                    if export_wof {
+                        match export_ark_wof_compression_script(&default_ark_boost_data_dir(), &rep) {
+                            Ok(p) => println!("WOF_SCRIPT_OK|path={p}"),
+                            Err(e) => { eprintln!("WOF_SCRIPT_ERR|{e}"); return ExitCode::FAILURE; }
+                        }
+                    }
+                    ExitCode::SUCCESS
+                }
+                "backup-saves" => {
+                    let src = pos
+                        .get(1)
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| {
+                            a.config_dir
+                                .parent()
+                                .and_then(|p| p.parent())
+                                .map(|s| s.join("SavedArksLocal"))
+                                .unwrap_or_else(|| a.config_dir.clone())
+                        });
+                    let out = pos
+                        .get(2)
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| default_ark_boost_data_dir().join("ark_saves_backup.arkz"));
+                    match backup_ark_saves_pzr1(&src, &out) {
+                        Ok(r) => {
+                            println!(
+                                "SAVE_BACKUP_OK|files={}|raw={}|packed={}|ratio={:.2}x|sha256={}|ms={:.1}|out={}",
+                                r.files_packed, r.raw_bytes, r.compressed_bytes, r.ratio, r.sha256_hex, r.elapsed_ms, r.archive_path
+                            );
+                            ExitCode::SUCCESS
+                        }
+                        Err(e) => { eprintln!("SAVE_BACKUP_ERR|{e}"); ExitCode::FAILURE }
+                    }
+                }
+                "restore-saves" => {
+                    let (Some(arc), Some(dst)) = (pos.get(1).map(PathBuf::from), pos.get(2).map(PathBuf::from)) else {
+                        eprintln!("SAVE_RESTORE_ERR|Usage: ark_boost restore-saves <in.arkz> <dest_dir>");
+                        return ExitCode::FAILURE;
+                    };
+                    match restore_ark_saves_pzr1(&arc, &dst) {
+                        Ok((cnt, bytes, sha)) => {
+                            println!("SAVE_RESTORE_OK|files={cnt}|bytes={bytes}|sha256={sha}|dir={}", dst.display());
+                            ExitCode::SUCCESS
+                        }
+                        Err(e) => { eprintln!("SAVE_RESTORE_ERR|{e}"); ExitCode::FAILURE }
+                    }
+                }
                 "repair-cache" => match repair_ark_shader_cache(&a, do_apply, is_ark_running()) {
                     Ok(msg) => { println!("{msg}"); ExitCode::SUCCESS }
                     Err(e) => { eprintln!("CACHE_REPAIR_ERR|{e}"); ExitCode::FAILURE }
@@ -247,9 +313,9 @@ fn main() -> ExitCode {
                 "prewarm" => {
                     let pw = prewarm_ark_caches(&a, budget_mb);
                     println!(
-                        "PREWARM_OK|found={}|warmed={}|mb={:.1}|budget_mb={}|api_hits={}|ms={:.1}|mb_s={:.1}",
+                        "PREWARM_OK|found={}|warmed={}|mb={:.1}|budget_mb={}|qd={}|api_hits={}|ms={:.1}|mb_s={:.1}",
                         pw.files_found, pw.files_warmed, pw.warmed_mb, pw.budget_mb,
-                        pw.prefetch_api_hits, pw.elapsed_ms, pw.throughput_mb_s
+                        pw.storage_qd, pw.prefetch_api_hits, pw.elapsed_ms, pw.throughput_mb_s
                     );
                     ExitCode::SUCCESS
                 }

@@ -1,6 +1,6 @@
-//! ArkBoost v2.1.0 — Crash-Safe UE 5.5 INI Patcher, BattlEye-Safe Policy Isolation,
-//! Chaos Physics & Harmonic Substep Tuning, Drift Guard, Byte-Exact Restore,
-//! Parallel `QD=6` Pre-Warmer & 2-Phase Runtime Governor.
+//! ArkBoost v2.2.0 — Crash-Safe UE 5.5 INI Patcher, BattlEye-Safe Policy Isolation,
+//! Chaos Physics & Harmonic Substeps, Data-Efficiency Streaming CVars, Drift Guard,
+//! Byte-Exact Restore, Storage-QD Priority Pre-Warmer & 2-Phase Runtime Governor.
 //!
 //! Zero external crates, zero `.unwrap()`/`.expect()` outside `#[cfg(test)]`, zero DLL injection.
 //! `fan_out = 4`: `crate::ark_boost_core`, `crate::deep_hw`, `crate::deep_io`, `crate::wukong_boost_hw`.
@@ -71,6 +71,7 @@ pub struct ArkPrewarmReport {
     pub files_found: usize,
     pub files_warmed: usize,
     pub budget_mb: u64,
+    pub storage_qd: usize,
     pub warmed_mb: f64,
     pub prefetch_api_hits: usize,
     pub elapsed_ms: f64,
@@ -154,12 +155,22 @@ pub fn build_ark_engine_cvars(p: &ArkBoostPlan) -> Vec<(&'static str, String)> {
         ("r.Streaming.DefragDynamicBounds", "1".to_string()),
         ("r.Streaming.HLODStrategy", "2".to_string()),
         ("r.Streaming.FramesForFullUpdate", p.streaming_frames_update.to_string()),
+        ("r.Streaming.AmortizeCPUToGPUCopy", if p.stream_amortize_copy { "1" } else { "0" }.to_string()),
+        ("r.Streaming.MaxNumTexturesToStreamPerFrame", p.stream_max_tex_per_frame.to_string()),
+        ("r.Streaming.NumStaticComponentsProcessedPerFrame", p.stream_static_comp_per_frame.to_string()),
+        ("r.Streaming.FullyLoadUsedTextures", "0".to_string()),
         ("r.Nanite.Streaming.StreamingPoolSize", p.nanite_pool_mb.to_string()),
+        ("r.Nanite.Streaming.BandwidthLimit", format!("{:.1}", p.nanite_bw_limit_mb_s)),
         ("r.Nanite.Streaming.NumInitialRootPages", "256".to_string()),
         ("r.Nanite.AllowAsyncCompute", async_val.to_string()),
         ("r.Nanite.MaxPixelsPerEdge", format!("{:.2}", p.nanite_max_px_per_edge)),
         ("r.VT.PoolSizeScale", format!("{:.2}", p.vt_pool_scale)),
         ("r.VT.MaxUploadsPerFrame", p.vt_max_uploads.to_string()),
+        ("r.VT.MaxTilesProducedPerFrame", p.vt_max_tiles_per_frame.to_string()),
+        ("r.VT.FeedbackFactor", p.vt_feedback_factor.to_string()),
+        ("r.LumenScene.SurfaceCache.MeshCardsMinSize", p.lumen_mesh_cards_min_size.to_string()),
+        ("r.SkyAtmosphere.AerialPerspectiveLUT.FastApplyOnOpaque", if p.sky_aerial_fast_opaque { "1" } else { "0" }.to_string()),
+        ("r.MeshDrawCommands.DynamicInstancing", if p.mesh_draw_dynamic_instancing { "1" } else { "0" }.to_string()),
         ("r.MipMapLODBias", format!("{:.3}", p.mip_lod_bias)),
         ("r.ViewTextureMipBias.Offset", format!("{:.3}", p.view_mip_bias_offset)),
         ("r.ViewTextureMipBias.Quantization", "1024".to_string()),
@@ -1225,35 +1236,97 @@ fn collect_cache_files(dir: &Path, out: &mut Vec<(PathBuf, u64)>, depth: usize) 
     }
 }
 
-/// Parallel `QD=6` Win32 `PrefetchVirtualMemory` pre-warmer capped to RAM-safe budget.
+/// Storage-QD-aware priority-tiered Win32 `PrefetchVirtualMemory` pre-warmer:
+/// Tier 0 warms `ArkAscended.exe`, `.utoc`/`.pak` index headers & PSO caches first;
+/// Tier 1 warms driver shader caches up to the RAM-safe budget.
 pub fn prewarm_ark_caches(audit: &ArkHostAudit, budget_mb_opt: Option<u64>) -> ArkPrewarmReport {
     let t0 = Instant::now();
     let budget_mb = recommended_ark_prewarm_budget_mb(audit.ram_mb, budget_mb_opt);
     let budget_bytes = budget_mb * 1024 * 1024;
+    let qd = audit.storage_qd.clamp(2, 8);
+
+    let mut queued: Vec<(PathBuf, u64)> = Vec::new();
+    let mut planned = 0u64;
+    let mut files_found = 0usize;
+    let mut push_file = |p: PathBuf, sz: u64, cap: u64| {
+        if planned >= budget_bytes {
+            return;
+        }
+        let take = sz.min(cap).min(budget_bytes - planned);
+        if take > 0 {
+            queued.push((p, take));
+            planned += take;
+        }
+    };
+
+    // Tier 0a: ArkAscended.exe header/code pages
+    if let Some(exe) = &audit.game_exe {
+        if let Ok(m) = exe.metadata() {
+            files_found += 1;
+            push_file(exe.clone(), m.len(), 32 * 1024 * 1024);
+        }
+    }
+    // Tier 0b: .utoc / .pak IoStore index headers (first 8 MB each, up to 32 files)
+    if let Some(paks) = &audit.paks_dir {
+        let mut idx_files: Vec<(PathBuf, u64)> = Vec::new();
+        if let Ok(rd) = fs::read_dir(paks) {
+            for ent in rd.flatten() {
+                if idx_files.len() >= 32 {
+                    break;
+                }
+                let p = ent.path();
+                let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+                if ext == "utoc" || ext == "pak" {
+                    if let Ok(m) = ent.metadata() {
+                        if m.is_file() {
+                            idx_files.push((p, m.len()));
+                        }
+                    }
+                }
+            }
+        }
+        idx_files.sort_by_key(|(p, _)| {
+            let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+            (ext != "utoc", p.clone())
+        });
+        for (p, sz) in idx_files {
+            files_found += 1;
+            push_file(p, sz, 8 * 1024 * 1024);
+        }
+    }
+    // Tier 0c: UE PSO caches in Saved/
+    if let Some(saved) = audit.config_dir.parent().and_then(|p| p.parent()) {
+        if let Ok(rd) = fs::read_dir(saved) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+                if ext == "upipelinecache" || ext == "ushaderprecache" {
+                    if let Ok(m) = ent.metadata() {
+                        if m.is_file() {
+                            files_found += 1;
+                            push_file(p, m.len(), 64 * 1024 * 1024);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Tier 1: GPU driver shader caches largest-first
     let mut files: Vec<(PathBuf, u64)> = Vec::new();
     for dir in &audit.shader_cache_dirs {
         collect_cache_files(dir, &mut files, 0);
     }
     files.sort_by(|a, b| b.1.cmp(&a.1));
-    let files_found = files.len();
-    let mut queued: Vec<(PathBuf, u64)> = Vec::new();
-    let mut planned = 0u64;
+    files_found += files.len();
     for (p, sz) in files {
-        if planned >= budget_bytes {
-            break;
-        }
-        let take = sz.min(64 * 1024 * 1024).min(budget_bytes - planned);
-        if take > 0 {
-            queued.push((p, take));
-            planned += take;
-        }
+        push_file(p, sz, 64 * 1024 * 1024);
     }
 
     let next_idx = AtomicUsize::new(0);
     let warmed_bytes = AtomicU64::new(0);
     let api_hits = AtomicUsize::new(0);
     let files_warmed = AtomicUsize::new(0);
-    let workers = 6usize.min(queued.len().max(1));
+    let workers = qd.min(queued.len().max(1));
 
     std::thread::scope(|sc| {
         for _ in 0..workers {
@@ -1296,6 +1369,7 @@ pub fn prewarm_ark_caches(audit: &ArkHostAudit, budget_mb_opt: Option<u64>) -> A
         files_found,
         files_warmed: files_warmed.load(Ordering::Relaxed),
         budget_mb,
+        storage_qd: qd,
         warmed_mb: mb,
         prefetch_api_hits: api_hits.load(Ordering::Relaxed),
         elapsed_ms,
@@ -1318,8 +1392,12 @@ pub fn govern_ark_once(audit: &ArkHostAudit) -> String {
         logical,
     );
     let (budget_mb, usage_mb) = query_live_vram_pressure(audit.selected_gpu_idx);
+    static PREV_VRAM_MB: AtomicU64 = AtomicU64::new(0);
+    let prev_mb = PREV_VRAM_MB.swap(usage_mb, Ordering::Relaxed);
+    let vram_delta_mb: i64 = if prev_mb == 0 { 0 } else { usage_mb as i64 - prev_mb as i64 };
     let vram_pct = if budget_mb > 0 { (usage_mb as f64 * 100.0) / budget_mb as f64 } else { 0.0 };
     let vram_warn = budget_mb > 0 && vram_pct >= 90.0;
+    let vram_spill_risk = budget_mb > 0 && (vram_pct >= 92.0 || (vram_pct >= 88.0 && vram_delta_mb > 64));
     let power_state = if audit.sys_env.on_battery { "battery" } else { "ac" };
     let mut applied = 0usize;
     let mut phase = "gameplay";
@@ -1333,7 +1411,7 @@ pub fn govern_ark_once(audit: &ArkHostAudit) -> String {
         }
     }
     format!(
-        "GOVERN|state={phase}|pids={}|applied={applied}|affinity={:?}|vram={usage_mb}/{budget_mb}MB|vram_pct={vram_pct:.1}%|vram_warn={vram_warn}|power={power_state}",
+        "GOVERN|state={phase}|pids={}|applied={applied}|affinity={:?}|vram={usage_mb}/{budget_mb}MB|vram_pct={vram_pct:.1}%|vram_warn={vram_warn}|vram_delta={vram_delta_mb:+}MB|spill_risk={vram_spill_risk}|power={power_state}",
         pids.len(),
         if phase == "loading_burst" { None } else { aff }
     )
@@ -1587,8 +1665,21 @@ pub fn run_ark_self_test() -> Result<String, String> {
         return Err("SP physics substepping leaked back into MP mode".into());
     }
 
+    // Verify UE 5.5 data-efficiency & amortized streaming CVars
+    for req in [
+        "r.Streaming.AmortizeCPUToGPUCopy=1",
+        "r.Nanite.Streaming.BandwidthLimit=",
+        "r.VT.FeedbackFactor=",
+        "r.LumenScene.SurfaceCache.MeshCardsMinSize=",
+        "r.MeshDrawCommands.DynamicInstancing=1",
+    ] {
+        if !dual_eng.contains(req) {
+            return Err(format!("Missing data-efficiency CVar: {req}"));
+        }
+    }
+
     Ok(format!(
-        "ARK_BOOST_SELF_TEST|version={ARK_BOOST_VERSION}|status=PASS|sat={sat_ok}/{total}|profiles=4/4|hyperpath=ok|optiflow_vrr=ok|chaos_phys=ok|utf16=ok|policy_iso=true|forbidden_strip=true|roundtrip=exact"
+        "ARK_BOOST_SELF_TEST|version={ARK_BOOST_VERSION}|status=PASS|sat={sat_ok}/{total}|profiles=4/4|hyperpath=ok|optiflow_vrr=ok|chaos_phys=ok|data_io=ok|utf16=ok|policy_iso=true|forbidden_strip=true|roundtrip=exact"
     ))
 }
 

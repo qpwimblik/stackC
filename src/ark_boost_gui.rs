@@ -1,4 +1,4 @@
-//! ArkBoost v2.1.0 — Console-Free Per-Monitor DPI v2 Win32 Dashboard.
+//! ArkBoost v2.2.0 — Console-Free Per-Monitor DPI v2 Win32 Dashboard.
 //!
 //! Zero external crates, `WM_COMMAND` `BN_CLICKED` filtered, full `WM_DPICHANGED` child re-layout,
 //! CRLF-normalized 512 KiB Consolas log, clean `CoUninitialize`, `--stop-gui` support.
@@ -25,8 +25,8 @@ mod win_gui {
         restore_ark_configs, run_ark_self_test,
     };
     use crate::ark_boost_opt::{
-        export_ark_devkit_hyperpath_plugin, repair_ark_shader_cache, run_ark_multigpu_preflight,
-        run_ark_physics_preflight,
+        export_ark_devkit_hyperpath_plugin, repair_ark_shader_cache, run_ark_data_preflight,
+        run_ark_multigpu_preflight, run_ark_physics_preflight, scan_ark_storage_entropy,
     };
     use crate::ide_win32::{to_wide, UpdateWindow, HWND, LPARAM, LRESULT, MSG, WNDCLASSEXW, WPARAM};
 
@@ -85,6 +85,7 @@ mod win_gui {
     const ID_CACHE_REP: usize = 412;
     const ID_DEVKIT: usize = 413;
     const ID_PHYS_PREFLIGHT: usize = 414;
+    const ID_DATA_BENCH: usize = 415;
 
     const ID_STATUS_LBL: usize = 501;
     const ID_LOG: usize = 502;
@@ -122,11 +123,12 @@ mod win_gui {
         (ID_NV_DRS, 450, 146, 140, 28),
         (ID_DEFENDER, 598, 146, 160, 28),
         (ID_SELFTEST, 766, 146, 168, 28),
-        // Row 5: HyperPath, Optical Flow & Cross-Vendor Physics Suite (x=14..934, 8px gaps)
-        (ID_PREFLIGHT, 14, 182, 224, 28),
-        (ID_PHYS_PREFLIGHT, 246, 182, 224, 28),
-        (ID_CACHE_REP, 478, 182, 224, 28),
-        (ID_DEVKIT, 710, 182, 224, 28),
+        // Row 5: HyperPath, Optical Flow, Physics & Data Suite (pixel-aligned with Row 3, x=14..934)
+        (ID_PREFLIGHT, 14, 182, 178, 28),
+        (ID_PHYS_PREFLIGHT, 200, 182, 178, 28),
+        (ID_DATA_BENCH, 386, 182, 178, 28),
+        (ID_CACHE_REP, 572, 182, 178, 28),
+        (ID_DEVKIT, 758, 182, 176, 28),
     ];
 
     #[repr(C)]
@@ -211,6 +213,7 @@ mod win_gui {
     static SEL_DISP: AtomicUsize = AtomicUsize::new(usize::MAX);
     static GAME_DIR_OV: Mutex<Option<PathBuf>> = Mutex::new(None);
     static CFG_DIR_OV: Mutex<Option<PathBuf>> = Mutex::new(None);
+    static CACHED_AUDIT: Mutex<Option<ArkHostAudit>> = Mutex::new(None);
     static H_ICON: AtomicUsize = AtomicUsize::new(0);
     static H_MAIN: AtomicUsize = AtomicUsize::new(0);
     static H_FONT_UI: AtomicUsize = AtomicUsize::new(0);
@@ -238,7 +241,14 @@ mod win_gui {
         set_ctrl_text(hwnd, ID_LOG, clipped);
     }
 
-    fn current_audit(run_bench: bool) -> ArkHostAudit {
+    fn current_audit(force_refresh: bool, run_bench: bool) -> ArkHostAudit {
+        if !force_refresh && !run_bench {
+            if let Ok(guard) = CACHED_AUDIT.lock() {
+                if let Some(cached) = guard.as_ref() {
+                    return cached.clone();
+                }
+            }
+        }
         let g = SEL_GPU.load(Ordering::Relaxed);
         let d = SEL_DISP.load(Ordering::Relaxed);
         let g_opt = if g == usize::MAX { None } else { Some(g as u32) };
@@ -247,6 +257,9 @@ mod win_gui {
         let gd = GAME_DIR_OV.lock().ok().and_then(|x| x.clone());
         let cd = CFG_DIR_OV.lock().ok().and_then(|x| x.clone());
         apply_ark_host_overrides(&mut a, gd.as_deref(), cd.as_deref());
+        if let Ok(mut guard) = CACHED_AUDIT.lock() {
+            *guard = Some(a.clone());
+        }
         a
     }
 
@@ -388,7 +401,7 @@ mod win_gui {
                 }
             }
             ID_GPU_CYC => {
-                let a = current_audit(false);
+                let a = current_audit(false, false);
                 if !a.all_gpus.is_empty() {
                     let cur = a.selected_gpu_idx as usize;
                     let pos = a.all_gpus.iter().position(|g| g.index as usize == cur).unwrap_or(0);
@@ -397,7 +410,7 @@ mod win_gui {
                 }
             }
             ID_DISP_CYC => {
-                let a = current_audit(false);
+                let a = current_audit(false, false);
                 if !a.all_displays.is_empty() {
                     let cur = a.selected_display_idx as usize;
                     let pos = a.all_displays.iter().position(|d| d.index as usize == cur).unwrap_or(0);
@@ -408,7 +421,11 @@ mod win_gui {
             _ => {}
         }
 
-        let a = current_audit(false);
+        let force_refresh = matches!(
+            id,
+            ID_AUDIT | ID_ROOFLINE | ID_GPU_CYC | ID_DISP_CYC | ID_DGPU | ID_PREFLIGHT | ID_CACHE_REP
+        );
+        let a = current_audit(force_refresh, false);
         let (mode, policy, up, fg) = cur_selection();
         let plan = solve_ark_boost_plan_full(&a, mode, policy, up, fg);
         refresh_status(hwnd, &a);
@@ -423,7 +440,7 @@ mod win_gui {
             }
             ID_ROOFLINE => {
                 let br = run_ark_roofline_bench(a.selected_gpu_idx);
-                let a2 = current_audit(false);
+                let a2 = current_audit(true, false);
                 let p2 = solve_ark_boost_plan_full(&a2, mode, policy, up, fg);
                 refresh_status(hwnd, &a2);
                 set_log(
@@ -511,6 +528,16 @@ mod win_gui {
             ID_PHYS_PREFLIGHT => {
                 let pf = run_ark_physics_preflight(&a);
                 set_log(hwnd, &pf.summary);
+            }
+            ID_DATA_BENCH => {
+                let pf = run_ark_data_preflight(&a);
+                let mut msg = pf.summary;
+                if let Some(root) = a.game_root.as_deref().or_else(|| if a.config_dir_exists { Some(a.config_dir.as_path()) } else { None }) {
+                    let scan = scan_ark_storage_entropy(root, 512);
+                    msg.push('\n');
+                    msg.push_str(&scan.summary);
+                }
+                set_log(hwnd, &msg);
             }
             ID_CACHE_REP => {
                 match repair_ark_shader_cache(&a, false, is_ark_running()) {
@@ -705,7 +732,7 @@ mod win_gui {
             let wx = wa.left + ((sw - ww) / 2).max(0);
             let wy = wa.top + ((sh - wh) / 2).max(0);
 
-            let title = format!("ArkBoost v{ARK_BOOST_VERSION} — ARK: Survival Ascended (OptiFlow + HyperPath + Physics, 1–2TF to 35+TF)");
+            let title = format!("ArkBoost v{ARK_BOOST_VERSION} — ARK: Survival Ascended (OptiFlow + HyperPath + Physics + Data)");
             let hwnd = CreateWindowExW(
                 0, cls_w.as_ptr(), to_wide(&title).as_ptr(),
                 WS_OVERLAPPEDWINDOW | WS_VISIBLE,
@@ -750,7 +777,7 @@ mod win_gui {
                 (ID_DISP_CYC, "Cycle Display"),
                 (ID_ROOFLINE, "Live Roofline"),
                 (ID_APPLY, "Apply Boost"),
-                (ID_DOCTOR, "Doctor (14-Check)"),
+                (ID_DOCTOR, "Doctor (15-Check)"),
                 (ID_DIFF, "Profile Diff"),
                 (ID_LAUNCH, "Pre-Warm + Launch"),
                 (ID_RESTORE, "Restore Original"),
@@ -762,6 +789,7 @@ mod win_gui {
                 (ID_SELFTEST, "Self-Test"),
                 (ID_PREFLIGHT, "OptiFlow Pre-Flight"),
                 (ID_PHYS_PREFLIGHT, "Physics Pre-Flight"),
+                (ID_DATA_BENCH, "Data / PZR1 Bench"),
                 (ID_CACHE_REP, "Repair PSO Cache"),
                 (ID_DEVKIT, "Export DevKit Mod"),
             ];
@@ -784,7 +812,7 @@ mod win_gui {
             let mut cr = ArkRect::default();
             let _ = GetClientRect(hwnd, &mut cr);
             apply_layout(hwnd, (cr.right - cr.left).max(400), (cr.bottom - cr.top).max(300), dpi);
-            let a = current_audit(false);
+            let a = current_audit(true, false);
             let p = solve_ark_boost_plan_full(&a, ArkBoostMode::Auto, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Tsr, ArkFrameGenMode::Auto);
             refresh_status(hwnd, &a);
             set_log(hwnd, &format!("{}\n{}", format_ark_audit(&a), format_ark_plan(&p)));

@@ -14,7 +14,7 @@ use std::time::Instant;
 
 use crate::ark_boost_core::{ArkHostAudit, ARK_BOOST_VERSION};
 #[cfg(windows)]
-use crate::bmp_shaders::{com_vfn, release_com};
+pub(crate) use crate::bmp_shaders::{com_vfn, release_com};
 use crate::hf_pga3d::PgaMotor3D;
 use crate::hf_physics_nextgen::{
     color_xpbd_constraints, morton23_broadphase_contacts, ColoredXpbdBatches,
