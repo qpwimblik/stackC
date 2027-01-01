@@ -1253,6 +1253,7 @@ pub fn prefetch_files_standby_batched_win32(items: &[(std::path::PathBuf, u64)])
     const PAGE_READONLY: u32 = 0x02;
     const FILE_MAP_READ: u32 = 0x0004;
     const VIEW_BYTES: u64 = 64 * 1024 * 1024;
+    const ALLOC_GRAN: u64 = 65_536;
     const MAX_WAVE_VIEWS: usize = 32;
     const MAX_WAVE_BYTES: u64 = 256 * 1024 * 1024;
 
@@ -1363,8 +1364,18 @@ pub fn prefetch_files_standby_batched_win32(items: &[(std::path::PathBuf, u64)])
                     continue;
                 };
                 while off < target && wave_views.len() < MAX_WAVE_VIEWS && wave_bytes < MAX_WAVE_BYTES {
+                    let rem_file = target - off;
                     let rem_wave = MAX_WAVE_BYTES - wave_bytes;
-                    let view_len = (target - off).min(VIEW_BYTES).min(rem_wave) as usize;
+                    let cap_this = if rem_file > rem_wave {
+                        let aligned = rem_wave & !(ALLOC_GRAN - 1);
+                        if aligned == 0 {
+                            break;
+                        }
+                        aligned
+                    } else {
+                        rem_file
+                    };
+                    let view_len = cap_this.min(VIEW_BYTES) as usize;
                     if view_len == 0 {
                         break;
                     }
@@ -1976,20 +1987,30 @@ mod tests {
             (p1.clone(), 256 * 1024),
             (p2.clone(), 512 * 1024),
         ]);
+        let pu = std::env::temp_dir().join(format!("deep_hw_unalign_{}.bin", std::process::id()));
+        std::fs::write(&pu, vec![0x44u8; 12_345]).expect("write pu");
+        let (ua_bytes, ua_files, _) = prefetch_files_standby_batched_win32(&[
+            (pu.clone(), 12_345),
+            (p1.clone(), 256 * 1024),
+        ]);
         let ub = bench_unbuffered_file_win32(&pb, 256 * 1024);
         let _ = std::fs::remove_file(&p1);
         let _ = std::fs::remove_file(&p2);
+        let _ = std::fs::remove_file(&pu);
         let _ = std::fs::remove_file(&pb);
         #[cfg(windows)]
         {
             assert_eq!(bytes, 768 * 1024);
             assert_eq!(files, 2);
+            assert_eq!(ua_bytes, 12_345 + 256 * 1024);
+            assert_eq!(ua_files, 2);
             let (seq_mbs, _su, rnd_mbs, _ru) = ub.expect("unbuffered bench should succeed on Windows");
             assert!(seq_mbs > 0.0 && rnd_mbs > 0.0);
         }
         #[cfg(not(windows))]
         {
             assert_eq!((bytes, files), (0, 0));
+            assert_eq!((ua_bytes, ua_files), (0, 0));
             assert!(ub.is_none());
         }
     }

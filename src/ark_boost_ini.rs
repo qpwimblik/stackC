@@ -1,4 +1,4 @@
-//! ArkBoost v2.8.0 — Crash-Safe UE 5.5 INI Patcher, BattlEye-Safe Policy Isolation,
+//! ArkBoost v2.8.1 — Crash-Safe UE 5.5 INI Patcher, BattlEye-Safe Policy Isolation,
 //! Chaos Physics & Harmonic Substeps, Data-Efficiency Streaming + Net/Audio/GC Hygiene,
 //! Fast-Loading IoDispatcher + Async PSO Precaching + Level-Unload GC, Batched + LCN
 //! Active-Map/CurseForge Pre-Warmer, Two-Stage Overlapped Launch & Load-Burst Profiler.
@@ -889,8 +889,29 @@ mod win_rt {
         other_bytes: u64,
     }
 
-    static LAST_IO_SAMPLE: std::sync::Mutex<Option<(u32, u64, std::time::Instant)>> =
-        std::sync::Mutex::new(None);
+    static LAST_IO_SAMPLES: std::sync::Mutex<Vec<(u32, u64, std::time::Instant)>> =
+        std::sync::Mutex::new(Vec::new());
+
+    fn record_and_compute_io_mb_s(pid: u32, read_bytes: u64) -> f64 {
+        let now_i = std::time::Instant::now();
+        let mut io_mb_s = 0.0f64;
+        if let Ok(mut g) = LAST_IO_SAMPLES.lock() {
+            if let Some(slot) = g.iter_mut().find(|(p, _, _)| *p == pid) {
+                let dt = now_i.duration_since(slot.2).as_secs_f64();
+                if dt >= 0.05 && read_bytes >= slot.1 {
+                    io_mb_s = ((read_bytes - slot.1) as f64 / (1024.0 * 1024.0)) / dt;
+                }
+                slot.1 = read_bytes;
+                slot.2 = now_i;
+            } else {
+                if g.len() >= 16 {
+                    g.remove(0);
+                }
+                g.push((pid, read_bytes, now_i));
+            }
+        }
+        io_mb_s
+    }
 
     #[link(name = "kernel32")]
     extern "system" {
@@ -977,6 +998,7 @@ mod win_rt {
         pid: u32,
         boost_mode: u8,
         gameplay_affinity: Option<usize>,
+        allow_affinity: bool,
     ) -> (bool, bool, bool, f64) {
         // SAFETY: opens target process with limited query + set-info only; closes handle cleanly.
         unsafe {
@@ -1003,16 +1025,7 @@ mod win_rt {
             };
             let mut io_mb_s = 0.0f64;
             if GetProcessIoCounters(h, &mut io) != 0 {
-                let now_i = std::time::Instant::now();
-                if let Ok(mut g) = LAST_IO_SAMPLE.lock() {
-                    if let Some((prev_pid, prev_read, prev_t)) = *g {
-                        let dt = now_i.duration_since(prev_t).as_secs_f64();
-                        if prev_pid == pid && dt >= 0.05 && io.read_bytes >= prev_read {
-                            io_mb_s = ((io.read_bytes - prev_read) as f64 / (1024.0 * 1024.0)) / dt;
-                        }
-                    }
-                    *g = Some((pid, io.read_bytes, now_i));
-                }
+                io_mb_s = record_and_compute_io_mb_s(pid, io.read_bytes);
             }
             let loading_burst = uptime_secs < 45 || io_mb_s >= 20.0;
             let prio = if loading_burst {
@@ -1036,15 +1049,17 @@ mod win_rt {
                 (&pts as *const ProcessPowerThrottlingState).cast(),
                 std::mem::size_of::<ProcessPowerThrottlingState>() as u32,
             );
-            if loading_burst {
-                let mut pm = 0usize;
-                let mut sm = 0usize;
-                if GetProcessAffinityMask(h, &mut pm, &mut sm) != 0 && sm != 0 && pm != sm {
-                    let _ = SetProcessAffinityMask(h, sm);
-                }
-            } else if let Some(mask) = gameplay_affinity {
-                if mask != 0 {
-                    let _ = SetProcessAffinityMask(h, mask);
+            if allow_affinity {
+                if loading_burst {
+                    let mut pm = 0usize;
+                    let mut sm = 0usize;
+                    if GetProcessAffinityMask(h, &mut pm, &mut sm) != 0 && pm != 0 && sm != 0 && pm != sm {
+                        let _ = SetProcessAffinityMask(h, sm);
+                    }
+                } else if let Some(mask) = gameplay_affinity {
+                    if mask != 0 {
+                        let _ = SetProcessAffinityMask(h, mask);
+                    }
                 }
             }
             let _ = CloseHandle(h);
@@ -1065,16 +1080,7 @@ mod win_rt {
             };
             let mut io_mb_s = 0.0f64;
             if GetProcessIoCounters(h, &mut io) != 0 {
-                let now_i = std::time::Instant::now();
-                if let Ok(mut g) = LAST_IO_SAMPLE.lock() {
-                    if let Some((prev_pid, prev_read, prev_t)) = *g {
-                        let dt = now_i.duration_since(prev_t).as_secs_f64();
-                        if prev_pid == pid && dt >= 0.05 && io.read_bytes >= prev_read {
-                            io_mb_s = ((io.read_bytes - prev_read) as f64 / (1024.0 * 1024.0)) / dt;
-                        }
-                    }
-                    *g = Some((pid, io.read_bytes, now_i));
-                }
+                io_mb_s = record_and_compute_io_mb_s(pid, io.read_bytes);
             }
             let _ = CloseHandle(h);
             io_mb_s
@@ -1093,7 +1099,12 @@ mod win_rt {
     pub fn find_ark_pids() -> Vec<u32> {
         Vec::new()
     }
-    pub fn apply_ark_process_policy(_pid: u32, _boost_mode: u8, _affinity: Option<usize>) -> (bool, bool, bool, f64) {
+    pub fn apply_ark_process_policy(
+        _pid: u32,
+        _boost_mode: u8,
+        _affinity: Option<usize>,
+        _allow_affinity: bool,
+    ) -> (bool, bool, bool, f64) {
         (false, false, false, 0.0)
     }
     pub fn sample_ark_io_mb_s(_pid: u32) -> f64 {
@@ -2050,16 +2061,6 @@ pub fn run_ark_load_bench(audit: &ArkHostAudit) -> ArkLoadBenchReport {
     const CHUNKS: usize = FIXTURE_BYTES / CHUNK;
 
     let t_all = Instant::now();
-    let base_dir = std::env::temp_dir();
-    let fixture_path = base_dir.join(format!("ark_load_bench_{}.bin", std::process::id()));
-    struct RemoveOnDrop(PathBuf);
-    impl Drop for RemoveOnDrop {
-        fn drop(&mut self) {
-            let _ = fs::remove_file(&self.0);
-        }
-    }
-    let _cleanup = RemoveOnDrop(fixture_path.clone());
-
     let mut row = vec![0u8; CHUNK];
     let mut rng = 0x9E37_79B9_7F4A_7C15u64;
     for chunk in row.as_chunks_mut::<8>().0 {
@@ -2068,22 +2069,61 @@ pub fn run_ark_load_bench(audit: &ArkHostAudit) -> ArkLoadBenchReport {
         rng ^= rng << 17;
         chunk.copy_from_slice(&rng.to_le_bytes());
     }
-    let write_res = fs::File::create(&fixture_path).and_then(|mut f| {
-        for i in 0..CHUNKS {
-            row[0] = i as u8;
-            f.write_all(&row)?;
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if audit.config_dir_exists && audit.config_dir.is_dir() {
+        candidates.push(audit.config_dir.clone());
+    }
+    if let Some(gr) = &audit.game_root {
+        if gr.is_dir() {
+            candidates.push(gr.clone());
         }
-        f.flush()
-    });
-    if let Err(e) = write_res {
+    }
+    candidates.push(std::env::temp_dir());
+
+    let mut chosen_path: Option<PathBuf> = None;
+    let mut last_err = String::new();
+    for dir in candidates {
+        let cand = dir.join(format!("ark_load_bench_{}.bin", std::process::id()));
+        let wres = fs::File::create(&cand).and_then(|mut f| {
+            for i in 0..CHUNKS {
+                row[0] = i as u8;
+                f.write_all(&row)?;
+            }
+            f.flush()?;
+            f.sync_all()
+        });
+        match wres {
+            Ok(()) => {
+                chosen_path = Some(cand);
+                break;
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&cand);
+                last_err = format!("{e}");
+            }
+        }
+    }
+    let Some(fixture_path) = chosen_path else {
         return ArkLoadBenchReport {
             fixture_mb: (FIXTURE_BYTES / (1024 * 1024)) as u64,
             storage_kind: audit.storage_kind.label().to_string(),
             storage_qd: audit.storage_qd.clamp(1, 12),
-            note: format!("fixture write failed: {e}"),
+            note: format!("fixture write failed: {last_err}"),
             ..ArkLoadBenchReport::default()
         };
+    };
+    struct RemoveOnDrop(PathBuf);
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
     }
+    let _cleanup = RemoveOnDrop(fixture_path.clone());
+    let bench_loc = fixture_path
+        .to_string_lossy()
+        .chars()
+        .take(2)
+        .collect::<String>();
 
     let (phys_unbuffered_ok, phys_seq_mb_s, phys_seq_us_per_chunk, phys_rand_mb_s, phys_rand_us_per_chunk) =
         match bench_unbuffered_file_win32(&fixture_path, CHUNK) {
@@ -2169,7 +2209,7 @@ pub fn run_ark_load_bench(audit: &ArkHostAudit) -> ArkLoadBenchReport {
         rand_read_mb_s,
         rand_us_per_chunk,
         elapsed_ms: t_all.elapsed().as_secs_f64() * 1000.0,
-        note: "16 MiB temp fixture (unbuffered FILE_FLAG_NO_BUFFERING physical pass + standby API + warm cache)".to_string(),
+        note: format!("16 MiB fixture on {bench_loc} (unbuffered FILE_FLAG_NO_BUFFERING physical pass + standby API + warm cache)"),
     }
 }
 
@@ -2205,8 +2245,10 @@ pub fn govern_ark_once(audit: &ArkHostAudit) -> String {
     let mut denied = 0usize;
     let mut phase = "gameplay";
     let mut max_io_mb_s = 0.0f64;
+    let allow_affinity = audit.sys_env.processor_groups <= 1;
     for pid in &pids {
-        let (ok, is_burst, is_denied, io_mb_s) = win_rt::apply_ark_process_policy(*pid, 1, aff);
+        let (ok, is_burst, is_denied, io_mb_s) =
+            win_rt::apply_ark_process_policy(*pid, 1, aff, allow_affinity);
         if ok {
             applied += 1;
         }
@@ -2339,22 +2381,96 @@ pub fn launch_ark_boosted_parallel(
     let jh = std::thread::spawn(move || {
         let t_s2 = Instant::now();
         let mut stage2_items: Vec<(PathBuf, u64)> = Vec::new();
-        if let Some(gr) = &a_bg.game_root {
-            let (cf_dirs, _, _) = discover_ark_curseforge_mod_dirs(gr);
-            for md in cf_dirs.into_iter().take(16) {
-                if let Ok(rd) = fs::read_dir(&md) {
-                    for ent in rd.flatten().take(16) {
+        let mut seen_s2: HashSet<String> = HashSet::new();
+        let mut add_s2 = |p: PathBuf, sz: u64, cap: u64| {
+            let k = p.to_string_lossy().to_ascii_lowercase();
+            if seen_s2.insert(k) {
+                let take = sz.min(cap);
+                if take > 0 {
+                    stage2_items.push((p, take));
+                }
+            }
+        };
+        let saved_opt = resolve_ark_saved_dir(&a_bg.config_dir, a_bg.game_root.as_deref());
+        let active_map = map_owned
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.strip_suffix("_WP").unwrap_or(s).to_string())
+            .or_else(|| saved_opt.as_deref().and_then(discover_ark_active_map_hint))
+            .unwrap_or_default();
+        let map_needle = active_map.to_ascii_lowercase();
+        if let Some(saved) = &saved_opt {
+            for sub in ["SavedArksLocal", "SavedArks"] {
+                if let Ok(rd) = fs::read_dir(saved.join(sub)) {
+                    for ent in rd.flatten().take(64) {
                         let p = ent.path();
-                        let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-                        if ext == "utoc" || ext == "ucas" {
-                            if let Ok(m) = ent.metadata() {
-                                if m.is_file() {
-                                    stage2_items.push((p, m.len().min(32 * 1024 * 1024)));
+                        if p.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("ark")) == Some(true) {
+                            let name_lo = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
+                            if map_needle.is_empty() || name_lo.contains(&map_needle) {
+                                if let Ok(m) = ent.metadata() {
+                                    if m.is_file() {
+                                        add_s2(p, m.len(), 64 * 1024 * 1024);
+                                    }
                                 }
                             }
                         }
                     }
                 }
+            }
+        }
+        if let Some(paks) = &a_bg.paks_dir {
+            let mut ucas_cand: Vec<(PathBuf, u64)> = Vec::new();
+            if let Ok(rd) = fs::read_dir(paks) {
+                for ent in rd.flatten().take(256) {
+                    let p = ent.path();
+                    if p.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("ucas")) == Some(true) {
+                        let name_lo = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
+                        if name_lo == "global.ucas" || (!map_needle.is_empty() && name_lo.contains(&map_needle)) {
+                            if let Ok(m) = ent.metadata() {
+                                if m.is_file() {
+                                    ucas_cand.push((p, m.len()));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for (p, sz) in ucas_cand.into_iter().take(4) {
+                add_s2(p, sz, 64 * 1024 * 1024);
+            }
+        }
+        if let Some(gr) = &a_bg.game_root {
+            let (cf_dirs, _, _) = discover_ark_curseforge_mod_dirs(gr);
+            fn walk_s2_mod(dir: &Path, depth: usize, out: &mut Vec<(PathBuf, u64)>) {
+                if depth > 2 || out.len() >= 32 {
+                    return;
+                }
+                let Ok(rd) = fs::read_dir(dir) else { return };
+                for ent in rd.flatten().take(64) {
+                    let Ok(ft) = ent.file_type() else { continue };
+                    if ft.is_symlink() {
+                        continue;
+                    }
+                    let p = ent.path();
+                    if ft.is_dir() {
+                        walk_s2_mod(&p, depth + 1, out);
+                    } else if ft.is_file() {
+                        let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+                        if (ext == "utoc" || ext == "ucas") && out.len() < 32 {
+                            if let Ok(m) = ent.metadata() {
+                                out.push((p, m.len()));
+                            }
+                        }
+                    }
+                }
+            }
+            let mut cf_items: Vec<(PathBuf, u64)> = Vec::new();
+            for md in cf_dirs.into_iter().take(16) {
+                walk_s2_mod(&md, 0, &mut cf_items);
+            }
+            for (p, sz) in cf_items {
+                add_s2(p, sz, 32 * 1024 * 1024);
             }
         }
         let mut drv_files: Vec<(PathBuf, u64)> = Vec::new();
@@ -2363,7 +2479,7 @@ pub fn launch_ark_boosted_parallel(
         }
         drv_files.sort_by_key(|f| std::cmp::Reverse(f.1));
         for (p, sz) in drv_files.into_iter().take(32) {
-            stage2_items.push((p, sz.min(32 * 1024 * 1024)));
+            add_s2(p, sz, 32 * 1024 * 1024);
         }
         let mut total_bytes = 0u64;
         let mut paused = false;
@@ -2375,7 +2491,6 @@ pub fn launch_ark_boosted_parallel(
             let (wb, _, _) = prefetch_files_standby_batched_win32(wave);
             total_bytes = total_bytes.saturating_add(wb);
         }
-        let _ = map_owned;
         (total_bytes as f64 / (1024.0 * 1024.0), t_s2.elapsed().as_secs_f64() * 1000.0, paused)
     });
 
@@ -2446,6 +2561,8 @@ pub fn export_ark_defender_script(out_dir: &Path, audit: &ArkHostAudit) -> Resul
         for rel in [
             "ShooterGame\\Binaries\\Win64\\ShooterGame\\Mods\\83374",
             "ShooterGame\\Binaries\\Win64\\ShooterGame\\ModsUserData\\83374",
+            "ShooterGame\\Binaries\\WinGDK\\ShooterGame\\Mods\\83374",
+            "ShooterGame\\Binaries\\WinGDK\\ShooterGame\\ModsUserData\\83374",
         ] {
             let sub = gr.join(rel);
             if sub.is_dir() {
@@ -3125,5 +3242,24 @@ mod tests {
         let sca = build_ark_scalability_ini(&p);
         assert!(sca.contains("r.Lumen.ScreenProbeGather.TracingOctahedronResolution="));
         assert!(sca.contains("r.Lumen.TranslucencyReflections.FrontLayer.Allow="));
+    }
+
+    #[test]
+    fn v281_multi_group_affinity_and_load_bench_target_drive_work() {
+        assert_eq!(select_ark_gameplay_affinity(true, 0x0F, false, 0, 2, 128), None);
+        assert_eq!(select_ark_gameplay_affinity(true, 0x0F, false, 0, 1, 16), Some(0x0F));
+
+        let dir = std::env::temp_dir().join(format!("ark_v281_lbench_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let mut a = probe_ark_host_with_options(None, None, false);
+        a.config_dir = dir.clone();
+        a.config_dir_exists = true;
+        a.game_root = Some(dir.clone());
+        let lb = run_ark_load_bench(&a);
+        assert!(lb.seq_read_mb_s > 0.0 && lb.rand_read_mb_s > 0.0);
+        let prefix: String = dir.to_string_lossy().chars().take(2).collect();
+        assert!(lb.note.contains(&prefix), "expected drive prefix {prefix} in {}", lb.note);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

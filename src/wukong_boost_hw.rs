@@ -112,12 +112,12 @@ pub fn is_known_uma_adapter_name(name: &str) -> bool {
     }
     const PATS: &[&str] = &[
         "vega 3", "vega 6", "vega 7", "vega 8", "vega 10", "vega 11",
-        "610m", "660m", "680m", "740m", "760m", "780m", "840m", "860m", "880m", "890m",
+        "610m", "660m", "680m", "740m", "760m", "780m", "820m", "840m", "860m", "880m", "890m",
         "8040s", "8050s", "8060s", "ryzen z1", "z1 extreme", "z2 extreme", "z2 go",
         "van gogh", "custom gpu 0405",
         "radeon(tm) graphics", "amd radeon graphics", "iris", "uhd", "hd graphics",
         "arc graphics", "arc(tm) graphics",
-        "140v", "130v", "140t", "130t", "adreno", "snapdragon",
+        "140v", "130v", "140t", "130t", "adreno x2", "adreno", "snapdragon",
     ];
     PATS.iter().any(|p| n.contains(p))
 }
@@ -129,7 +129,9 @@ pub fn is_virtual_display_adapter(name: &str, vendor_id: u32, flags: u32) -> boo
     }
     let n = name.to_ascii_lowercase();
     const VPATS: &[&str] = &[
-        "parsec", "virtual display", "indirect display", "iddsample",
+        "parsec", "virtual display", "virtual monitor", "indirect display", "iddsample",
+        "luminoncore", "meta virtual", "oculus", "sunshine", "apollo", "suda", "vdd by mtt",
+        "rdpdd", "remote display", "hyper-v", "qxl", "virtio", "splashtop", "duet", "anydesk",
         "citrix", "spacedesk", "displaylink", "basic render", "vmware", "virtualbox",
     ];
     VPATS.iter().any(|p| n.contains(p))
@@ -1249,6 +1251,12 @@ mod tests {
         assert!(!is_known_uma_adapter_name("AMD Radeon RX 7900 XTX"));
         assert!(!is_known_uma_adapter_name("NVIDIA GeForce RTX 4050 Laptop GPU"));
         assert!(is_virtual_display_adapter("Parsec Virtual Display Adapter", 0x1234, 0));
+        assert!(is_virtual_display_adapter("Meta Virtual Monitor", 0x1234, 0));
+        assert!(is_virtual_display_adapter("LuminonCore IDDCX Adapter", 0x1234, 0));
+        assert!(is_virtual_display_adapter("VDD by MTT", 0x1234, 0));
+        assert!(is_virtual_display_adapter("Microsoft Hyper-V Video", 0x1414, 0));
+        assert!(is_known_uma_adapter_name("AMD Radeon 820M"));
+        assert!(is_known_uma_adapter_name("Qualcomm Adreno X2"));
         assert!(is_virtual_display_adapter("Microsoft Basic Render Driver", 0x1414, 0));
         assert!(is_virtual_display_adapter("DisplayLink USB Device", 0x17E9, 0));
         assert!(!is_virtual_display_adapter("NVIDIA GeForce RTX 4050 Laptop GPU", 0x10DE, 0));

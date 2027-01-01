@@ -1,4 +1,4 @@
-//! ArkBoost v2.8.0 — Cross-Vendor SM5.0 Pyramidal Optical Flow + `S^3` ZCBF Verifier,
+//! ArkBoost v2.8.1 — Cross-Vendor SM5.0 Pyramidal Optical Flow + `S^3` ZCBF Verifier,
 //! Multi-GPU Dual-Adapter Pre-Flight Bench, Reversible PSO/Shader Cache Repair &
 //! 1-Click ARK DevKit / UE 5.5 `HyperPath + HyperPhysics + HyperData` Mod Plugin Exporter.
 //!
@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::ark_boost_core::{
-    classify_ark_roofline, resolve_ark_saved_dir, run_d3d11_gpu_microbench,
-    save_ark_roofline_cache, ArkHostAudit, ARK_BOOST_VERSION,
+    classify_ark_roofline, is_virtual_display_adapter, resolve_ark_saved_dir,
+    run_d3d11_gpu_microbench, save_ark_roofline_cache, ArkHostAudit, ARK_BOOST_VERSION,
 };
 use crate::ark_boost_data::HYPER_ARK_DATA_PZR1_H;
 pub use crate::ark_boost_data::{
@@ -184,32 +184,6 @@ mod win_opt {
         };
         // SAFETY: borrows caller-owned dev/ctx; creates & releases only its own compute resources.
         unsafe {
-            let (mut blob, mut err): (*mut c_void, *mut c_void) = (null_mut(), null_mut());
-            let hr_c = compile(
-                HLSL_CS_ARK_OPTIFLOW_S3_ZCBF.as_ptr(),
-                HLSL_CS_ARK_OPTIFLOW_S3_ZCBF.len(),
-                c"ark_optiflow_s3.hlsl".as_ptr().cast(),
-                null(),
-                null_mut(),
-                c"main".as_ptr().cast(),
-                c"cs_5_0".as_ptr().cast(),
-                1 << 15,
-                0,
-                &mut blob,
-                &mut err,
-            );
-            release_com(err);
-            if hr_c < 0 || blob.is_null() {
-                release_com(blob);
-                return ArkOptiFlowVerify {
-                    adapter_index: adapter_idx,
-                    adapter_name: adapter_name.to_string(),
-                    elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-                    note: "SM5.0 Optical Flow shader compile failed".to_string(),
-                    ..ArkOptiFlowVerify::default()
-                };
-            }
-
             type BlobPtr = unsafe extern "system" fn(*mut c_void) -> *const c_void;
             type BlobSz = unsafe extern "system" fn(*mut c_void) -> usize;
             type CrCs = unsafe extern "system" fn(*mut c_void, *const c_void, usize, *mut c_void, *mut *mut c_void) -> i32;
@@ -223,15 +197,55 @@ mod win_opt {
             type MapRes = unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u32, u32, *mut MappedSubres) -> i32;
             type UnmapRes = unsafe extern "system" fn(*mut c_void, *mut c_void, u32);
 
+            static OPTIFLOW_DXBC: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+            let cached_dxbc = OPTIFLOW_DXBC.get_or_init(|| {
+                let (mut blob, mut err): (*mut c_void, *mut c_void) = (null_mut(), null_mut());
+                let hr_c = compile(
+                    HLSL_CS_ARK_OPTIFLOW_S3_ZCBF.as_ptr(),
+                    HLSL_CS_ARK_OPTIFLOW_S3_ZCBF.len(),
+                    c"ark_optiflow_s3.hlsl".as_ptr().cast(),
+                    null(),
+                    null_mut(),
+                    c"main".as_ptr().cast(),
+                    c"cs_5_0".as_ptr().cast(),
+                    1 << 15,
+                    0,
+                    &mut blob,
+                    &mut err,
+                );
+                release_com(err);
+                if hr_c < 0 || blob.is_null() {
+                    release_com(blob);
+                    return None;
+                }
+                let ptr = (com_vfn::<BlobPtr>(blob, 3))(blob) as *const u8;
+                let sz = (com_vfn::<BlobSz>(blob, 4))(blob);
+                let out = if !ptr.is_null() && sz > 0 {
+                    Some(std::slice::from_raw_parts(ptr, sz).to_vec())
+                } else {
+                    None
+                };
+                release_com(blob);
+                out
+            });
+            let Some(dxbc) = cached_dxbc.as_deref() else {
+                return ArkOptiFlowVerify {
+                    adapter_index: adapter_idx,
+                    adapter_name: adapter_name.to_string(),
+                    elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                    note: "SM5.0 Optical Flow shader compile failed".to_string(),
+                    ..ArkOptiFlowVerify::default()
+                };
+            };
+
             let mut cs: *mut c_void = null_mut();
             let _ = (com_vfn::<CrCs>(dev, 18))(
                 dev,
-                (com_vfn::<BlobPtr>(blob, 3))(blob),
-                (com_vfn::<BlobSz>(blob, 4))(blob),
+                dxbc.as_ptr().cast(),
+                dxbc.len(),
                 null_mut(),
                 &mut cs,
             );
-            release_com(blob);
 
             const W: usize = 64;
             const H: usize = 64;
@@ -514,7 +528,7 @@ pub fn run_ark_multigpu_preflight(audit: &ArkHostAudit) -> ArkPreflightReport {
     let _ = writeln!(s, "=== ArkBoost v{ARK_BOOST_VERSION} — Multi-GPU & Optical Flow Pre-Flight ===");
     let mut adapters_tested = 0usize;
     for g in &audit.all_gpus {
-        if g.name.to_ascii_lowercase().contains("basic render") {
+        if is_virtual_display_adapter(&g.name, g.vendor_id, 0) {
             continue;
         }
         let br = run_d3d11_gpu_microbench(g.index);
@@ -716,8 +730,8 @@ fn verify_lumen_denoiser_sm5_on_device(
 ) -> ArkLumenDenoiserVerify {
     use std::ffi::c_void;
     use std::ptr::{null, null_mut};
+    use std::sync::OnceLock;
     use std::time::Instant;
-    let t0 = Instant::now();
     let Some((_, _, compile)) = win_opt::load_dx_syms_pub() else {
         return ArkLumenDenoiserVerify {
             note: "d3dcompiler unavailable".to_string(),
@@ -743,29 +757,6 @@ fn verify_lumen_denoiser_sm5_on_device(
 
     // SAFETY: borrows caller-owned dev/ctx; creates, dispatches, reads back, unbinds & releases all COM objects.
     unsafe {
-        let (mut blob, mut err): (*mut c_void, *mut c_void) = (null_mut(), null_mut());
-        let hr_c = compile(
-            HLSL_CS_ARK_LUMEN_DENOISER_VERIFY.as_ptr(),
-            HLSL_CS_ARK_LUMEN_DENOISER_VERIFY.len(),
-            c"ark_lumen_verify.hlsl".as_ptr().cast(),
-            null(),
-            null_mut(),
-            c"LumenVerifyCS".as_ptr().cast(),
-            c"cs_5_0".as_ptr().cast(),
-            1 << 15,
-            0,
-            &mut blob,
-            &mut err,
-        );
-        release_com(err);
-        if hr_c < 0 || blob.is_null() {
-            release_com(blob);
-            return ArkLumenDenoiserVerify {
-                gpu_ms: t0.elapsed().as_secs_f64() * 1000.0,
-                note: "SM5.0 Lumen denoiser shader compile failed".to_string(),
-                ..ArkLumenDenoiserVerify::default()
-            };
-        }
         type BlobPtr = unsafe extern "system" fn(*mut c_void) -> *const c_void;
         type BlobSz = unsafe extern "system" fn(*mut c_void) -> usize;
         type CrCs = unsafe extern "system" fn(*mut c_void, *const c_void, usize, *mut c_void, *mut *mut c_void) -> i32;
@@ -778,15 +769,53 @@ fn verify_lumen_denoiser_sm5_on_device(
         type MapRes = unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u32, u32, *mut MappedSubres) -> i32;
         type UnmapRes = unsafe extern "system" fn(*mut c_void, *mut c_void, u32);
 
+        static LUMEN_DXBC: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+        let cached_dxbc = LUMEN_DXBC.get_or_init(|| {
+            let (mut blob, mut err): (*mut c_void, *mut c_void) = (null_mut(), null_mut());
+            let hr_c = compile(
+                HLSL_CS_ARK_LUMEN_DENOISER_VERIFY.as_ptr(),
+                HLSL_CS_ARK_LUMEN_DENOISER_VERIFY.len(),
+                c"ark_lumen_verify.hlsl".as_ptr().cast(),
+                null(),
+                null_mut(),
+                c"LumenVerifyCS".as_ptr().cast(),
+                c"cs_5_0".as_ptr().cast(),
+                1 << 15,
+                0,
+                &mut blob,
+                &mut err,
+            );
+            release_com(err);
+            if hr_c < 0 || blob.is_null() {
+                release_com(blob);
+                return None;
+            }
+            let ptr = (com_vfn::<BlobPtr>(blob, 3))(blob) as *const u8;
+            let sz = (com_vfn::<BlobSz>(blob, 4))(blob);
+            let out = if !ptr.is_null() && sz > 0 {
+                Some(std::slice::from_raw_parts(ptr, sz).to_vec())
+            } else {
+                None
+            };
+            release_com(blob);
+            out
+        });
+        let Some(dxbc) = cached_dxbc.as_deref() else {
+            return ArkLumenDenoiserVerify {
+                gpu_ms: 0.0,
+                note: "SM5.0 Lumen denoiser shader compile failed".to_string(),
+                ..ArkLumenDenoiserVerify::default()
+            };
+        };
+
         let mut cs: *mut c_void = null_mut();
         let _ = (com_vfn::<CrCs>(dev, 18))(
             dev,
-            (com_vfn::<BlobPtr>(blob, 3))(blob),
-            (com_vfn::<BlobSz>(blob, 4))(blob),
+            dxbc.as_ptr().cast(),
+            dxbc.len(),
             null_mut(),
             &mut cs,
         );
-        release_com(blob);
 
         let mut input = [LumenIn {
             cur_hist_ao_alb: [0.50, 0.70, 0.80, 0.60],
@@ -815,7 +844,9 @@ fn verify_lumen_denoiser_sm5_on_device(
 
         let mut energy_bounded = false;
         let mut zcbf_disoccl_ok = false;
+        let mut gpu_ms = 0.0f64;
         if ok_r {
+            let tg0 = Instant::now();
             let uavs = [u_in, u_out];
             let cnts = [0u32; 2];
             (com_vfn::<SetCs>(ctx, 69))(ctx, cs, null(), 0);
@@ -824,6 +855,7 @@ fn verify_lumen_denoiser_sm5_on_device(
             (com_vfn::<CopyRes>(ctx, 47))(ctx, b_st, b_out);
             let mut m = MappedSubres { p_data: null_mut(), row_pitch: 0, depth_pitch: 0 };
             if (com_vfn::<MapRes>(ctx, 14))(ctx, b_st, 0, 1, 0, &mut m) >= 0 && !m.p_data.is_null() {
+                gpu_ms = tg0.elapsed().as_secs_f64() * 1000.0;
                 let res = std::slice::from_raw_parts(m.p_data as *const [f32; 4], 16);
                 let cont_ok = res[..8].iter().all(|v| v[0].is_finite() && v[0] > 0.45 && v[0] < 1.20 && v[2] > 0.50);
                 let disc_ok = res[8..].iter().all(|v| v[0].is_finite() && (v[0] - 0.20).abs() < 0.05 && v[2].abs() < 1e-4);
@@ -846,14 +878,14 @@ fn verify_lumen_denoiser_sm5_on_device(
             ok: energy_bounded && zcbf_disoccl_ok,
             energy_bounded,
             zcbf_disoccl_ok,
-            gpu_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            gpu_ms,
             note: "SM5.0 HyperLumen 2.1 ZCBF disocclusion + multi-bounce verified".to_string(),
         }
     }
 }
 
 /// Pure SM6 HLSL: `HyperLumen 2.1` Zonal-Harmonic + Bent-Normal + `S^3` ZCBF Temporal Denoiser CS.
-pub const HYPER_LUMEN_ZONAL_DENOISER_USF: &str = r#"// ArkHyperPathMod v2.8.0 — HyperLumen 2.1 Zonal-Harmonic + S^3 ZCBF Temporal Denoiser (SM6)
+pub const HYPER_LUMEN_ZONAL_DENOISER_USF: &str = r#"// ArkHyperPathMod v2.8.1 — HyperLumen 2.1 Zonal-Harmonic + S^3 ZCBF Temporal Denoiser (SM6)
 // Combines bent-normal multi-bounce cavity boosting, 3x3 moment variance clamping,
 // S^3 normal-divergence disocclusion barrier, and Hu4dZonalBounceProbe directional reuse.
 #include "/Plugin/ArkHyperPathMod/Private/HyperUnrealPath.ush"

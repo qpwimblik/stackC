@@ -1,4 +1,4 @@
-//! ArkBoost v2.8.0 — Cross-Vendor 64-Bit Physics Suite:
+//! ArkBoost v2.8.1 — Cross-Vendor 64-Bit Physics Suite:
 //! 1. Live D3D11 SM5.0 Graph-Colored Conflict-Free XPBD + ZCBF Barrier Verifier
 //!    (runs on Intel UHD/Iris/Arc, AMD Vega/RDNA, NVIDIA RTX, and secondary iGPU offload)
 //! 2. `O(N)` Morton-23 Spatial-Hash Broadphase & Exact Recall Verifier
@@ -295,36 +295,6 @@ mod win_phys {
 
         // SAFETY: borrows caller-owned dev/ctx; creates & releases only its own compute resources.
         unsafe {
-            let (mut blob, mut err): (*mut c_void, *mut c_void) = (null_mut(), null_mut());
-            let hr_c = compile(
-                HLSL_CS_ARK_XPBD_COLOR_SM5.as_ptr(),
-                HLSL_CS_ARK_XPBD_COLOR_SM5.len(),
-                c"ark_xpbd_color_sm5.hlsl".as_ptr().cast(),
-                null(),
-                null_mut(),
-                c"main".as_ptr().cast(),
-                c"cs_5_0".as_ptr().cast(),
-                1 << 15,
-                0,
-                &mut blob,
-                &mut err,
-            );
-            release_com(err);
-            if hr_c < 0 || blob.is_null() {
-                release_com(blob);
-                return ArkXpbdVerify {
-                    adapter_index: adapter_idx,
-                    adapter_name: adapter_name.to_string(),
-                    vertices: n_verts,
-                    constraints: total_constraints,
-                    color_batches: n_batches,
-                    spillover,
-                    cpu_ms,
-                    note: "SM5.0 XPBD compute shader compile failed".to_string(),
-                    ..ArkXpbdVerify::default()
-                };
-            }
-
             type BlobPtr = unsafe extern "system" fn(*mut c_void) -> *const c_void;
             type BlobSz = unsafe extern "system" fn(*mut c_void) -> usize;
             type CrCs = unsafe extern "system" fn(*mut c_void, *const c_void, usize, *mut c_void, *mut *mut c_void) -> i32;
@@ -339,15 +309,59 @@ mod win_phys {
             type MapRes = unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u32, u32, *mut MappedSubres) -> i32;
             type UnmapRes = unsafe extern "system" fn(*mut c_void, *mut c_void, u32);
 
+            static XPBD_DXBC: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+            let cached_dxbc = XPBD_DXBC.get_or_init(|| {
+                let (mut blob, mut err): (*mut c_void, *mut c_void) = (null_mut(), null_mut());
+                let hr_c = compile(
+                    HLSL_CS_ARK_XPBD_COLOR_SM5.as_ptr(),
+                    HLSL_CS_ARK_XPBD_COLOR_SM5.len(),
+                    c"ark_xpbd_color_sm5.hlsl".as_ptr().cast(),
+                    null(),
+                    null_mut(),
+                    c"main".as_ptr().cast(),
+                    c"cs_5_0".as_ptr().cast(),
+                    1 << 15,
+                    0,
+                    &mut blob,
+                    &mut err,
+                );
+                release_com(err);
+                if hr_c < 0 || blob.is_null() {
+                    release_com(blob);
+                    return None;
+                }
+                let ptr = (com_vfn::<BlobPtr>(blob, 3))(blob) as *const u8;
+                let sz = (com_vfn::<BlobSz>(blob, 4))(blob);
+                let out = if !ptr.is_null() && sz > 0 {
+                    Some(std::slice::from_raw_parts(ptr, sz).to_vec())
+                } else {
+                    None
+                };
+                release_com(blob);
+                out
+            });
+            let Some(dxbc) = cached_dxbc.as_deref() else {
+                return ArkXpbdVerify {
+                    adapter_index: adapter_idx,
+                    adapter_name: adapter_name.to_string(),
+                    vertices: n_verts,
+                    constraints: total_constraints,
+                    color_batches: n_batches,
+                    spillover,
+                    cpu_ms,
+                    note: "SM5.0 XPBD compute shader compile failed".to_string(),
+                    ..ArkXpbdVerify::default()
+                };
+            };
+
             let mut cs: *mut c_void = null_mut();
             let _ = (com_vfn::<CrCs>(dev, 18))(
                 dev,
-                (com_vfn::<BlobPtr>(blob, 3))(blob),
-                (com_vfn::<BlobSz>(blob, 4))(blob),
+                dxbc.as_ptr().cast(),
+                dxbc.len(),
                 null_mut(),
                 &mut cs,
             );
-            release_com(blob);
 
             let bd_pos = BufDesc {
                 byte_width: (n_verts * 16) as u32,
@@ -762,7 +776,7 @@ pub fn run_ark_physics_preflight(audit: &ArkHostAudit) -> ArkPhysicsPreflightRep
 // 4. ARK DevKit / UE 5.5 `HyperPhysics` Plugin Headers & Compute Shader
 // ============================================================================
 
-pub const HYPER_ARK_XPBD_PHYSICS_H: &str = r#"// ArkHyperPathMod v2.8.0 — Graph-Colored Conflict-Free SoA XPBD + ZCBF Energy Barrier
+pub const HYPER_ARK_XPBD_PHYSICS_H: &str = r#"// ArkHyperPathMod v2.8.1 — Graph-Colored Conflict-Free SoA XPBD + ZCBF Energy Barrier
 // Single-Player / Unofficial ARK DevKit (UE 5.5) only — zero external dependencies.
 #pragma once
 #include <cmath>
@@ -838,7 +852,7 @@ inline void SolveEdgeZcbf(FXpbdSoa& S, const FXpbdEdge& E, float InvH2, float Zc
 } // namespace HyperPhysics
 "#;
 
-pub const HYPER_ARK_PGA3D_MOTOR_H: &str = r#"// ArkHyperPathMod v2.8.0 — 32-Byte Aligned PGA3D (Cl+(3,0,1)) Rigid-Body / Bone Motor
+pub const HYPER_ARK_PGA3D_MOTOR_H: &str = r#"// ArkHyperPathMod v2.8.1 — 32-Byte Aligned PGA3D (Cl+(3,0,1)) Rigid-Body / Bone Motor
 // Exactly 1 AVX2 __m256 register: halves transform bandwidth vs 4x4 matrices, zero gimbal lock.
 #pragma once
 #include <cmath>
@@ -901,7 +915,7 @@ struct alignas(32) FPgaMotor3D {
 } // namespace HyperPhysics
 "#;
 
-pub const HYPER_ARK_MORTON23_BROADPHASE_H: &str = r#"// ArkHyperPathMod v2.8.0 — O(N) Morton-23 Spatial-Hash Broadphase + BalTrit64 Island Sleeping
+pub const HYPER_ARK_MORTON23_BROADPHASE_H: &str = r#"// ArkHyperPathMod v2.8.1 — O(N) Morton-23 Spatial-Hash Broadphase + BalTrit64 Island Sleeping
 #pragma once
 #include <algorithm>
 #include <cstdint>
@@ -940,7 +954,7 @@ inline uint64_t MortonCellKey(int32_t Ix, int32_t Iy, int32_t Iz) noexcept {
 } // namespace HyperPhysics
 "#;
 
-pub const HYPER_ARK_XPBD_COLOR_CS_USF: &str = r#"// ArkHyperPathMod v2.8.0 — Cross-Vendor UE 5.5 RDG / SM5.0+ Graph-Colored XPBD + ZCBF CS
+pub const HYPER_ARK_XPBD_COLOR_CS_USF: &str = r#"// ArkHyperPathMod v2.8.1 — Cross-Vendor UE 5.5 RDG / SM5.0+ Graph-Colored XPBD + ZCBF CS
 #include "/Engine/Public/Platform.ush"
 
 struct FXpbdEdge {

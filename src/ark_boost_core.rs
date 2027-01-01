@@ -1,4 +1,4 @@
-//! ArkBoost v2.8.0 — BattlEye-Safe Universal ARK: Survival Ascended (UE 5.5) Optimizer Core.
+//! ArkBoost v2.8.1 — BattlEye-Safe Universal ARK: Survival Ascended (UE 5.5) Optimizer Core.
 //!
 //! Designed for 1–2 TFLOP no-dGPU / iGPU systems ("Perceived-Epic" visuals & stable frame pacing)
 //! while scaling across all modern 64-bit Intel, AMD, NVIDIA, handheld, and ARM64 Windows PCs
@@ -25,11 +25,12 @@ pub use crate::wukong_boost_hw::{
     WbStorefrontInstall, WbSystemEnvInfo,
 };
 
-pub const ARK_BOOST_VERSION: &str = "2.8.0";
+pub const ARK_BOOST_VERSION: &str = "2.8.1";
 
 /// Optional user override for UE 5.5 Lumen quality/performance tradeoff.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum ArkLumenQuality {
+    #[default]
     Auto,
     Perf,
     Balanced,
@@ -206,18 +207,29 @@ fn parse_curseforge_library_active_ids(text: &str) -> Vec<String> {
 }
 
 /// Discovers ASA CurseForge mod directories under `Mods/83374`, prioritizing active IDs from `library.json`.
+/// Supports both Steam/Win64 and Xbox/Game Pass WinGDK layouts.
 /// Returns `(ordered_mod_dirs, active_mod_ids, total_bytes)`.
 pub fn discover_ark_curseforge_mod_dirs(game_root: &Path) -> (Vec<PathBuf>, Vec<String>, u64) {
-    let cf_root = game_root.join("ShooterGame\\Binaries\\Win64\\ShooterGame\\Mods\\83374");
+    let win64_mods = game_root.join("ShooterGame\\Binaries\\Win64\\ShooterGame\\Mods\\83374");
+    let wingdk_mods = game_root.join("ShooterGame\\Binaries\\WinGDK\\ShooterGame\\Mods\\83374");
     let fallback_root = game_root.join("ShooterGame\\Mods\\83374");
-    let mods_root = if cf_root.is_dir() {
-        cf_root
+    let (mods_root, lib_json) = if win64_mods.is_dir() {
+        (
+            win64_mods,
+            game_root.join("ShooterGame\\Binaries\\Win64\\ShooterGame\\ModsUserData\\83374\\library.json"),
+        )
+    } else if wingdk_mods.is_dir() {
+        (
+            wingdk_mods,
+            game_root.join("ShooterGame\\Binaries\\WinGDK\\ShooterGame\\ModsUserData\\83374\\library.json"),
+        )
     } else if fallback_root.is_dir() {
-        fallback_root
+        let j64 = game_root.join("ShooterGame\\Binaries\\Win64\\ShooterGame\\ModsUserData\\83374\\library.json");
+        let jgdk = game_root.join("ShooterGame\\Binaries\\WinGDK\\ShooterGame\\ModsUserData\\83374\\library.json");
+        (fallback_root, if jgdk.is_file() && !j64.is_file() { jgdk } else { j64 })
     } else {
         return (Vec::new(), Vec::new(), 0);
     };
-    let lib_json = game_root.join("ShooterGame\\Binaries\\Win64\\ShooterGame\\ModsUserData\\83374\\library.json");
     let active_ids = fs::symlink_metadata(&lib_json)
         .ok()
         .filter(|m| !m.file_type().is_symlink() && m.is_file() && m.len() <= 4 * 1024 * 1024)
@@ -1311,6 +1323,7 @@ pub fn estimate_ark_gpu_tflops(
         ("4060 laptop", 11.6), ("4050 laptop", 9.0), ("3080 ti laptop", 23.0), ("3080 laptop", 19.0),
         ("3070 ti laptop", 18.0), ("3070 laptop", 16.0), ("3060 laptop", 10.9), ("3050 laptop", 5.5),
         // NVIDIA Desktop / Workstation / MX
+        ("rtx pro 6000", 125.0), ("rtx pro 5000", 70.0), ("rtx pro 4500", 50.0), ("rtx pro 4000", 36.0),
         ("rtx 6000 ada", 91.1), ("rtx 5000 ada", 65.3), ("rtx 4500 ada", 39.6), ("rtx 4000 ada", 26.7),
         ("rtx a6000", 38.7), ("rtx a5000", 27.8), ("rtx a4500", 23.7), ("rtx a4000", 19.2), ("rtx a2000", 8.0),
         ("5090", 104.0), ("5080", 56.0), ("5070 ti", 44.0), ("5070", 31.0),
@@ -1321,6 +1334,7 @@ pub fn estimate_ark_gpu_tflops(
         ("3090 ti", 40.0), ("3090", 35.6), ("3080 ti", 34.1), ("3080", 29.8),
         ("3070 ti", 21.7), ("3070", 20.3), ("3060 ti", 16.2), ("3060", 12.7),
         ("3050 ti", 5.3), ("3050", 9.1),
+        ("2050 laptop", 5.5), ("rtx 2050", 5.5),
         ("2080 super", 11.2), ("2080 ti", 13.4), ("2080", 10.1),
         ("2070 super", 9.1), ("2070", 7.5),
         ("2060 super", 7.2), ("2060", 6.5),
@@ -1332,7 +1346,7 @@ pub fn estimate_ark_gpu_tflops(
         // AMD RDNA 1-4 / Discrete Vega / Mobile / Strix Halo / Handheld / APU
         ("rx vega 64", 12.7), ("vega 64", 12.7), ("rx vega 56", 10.5), ("vega 56", 10.5),
         ("radeon vii", 13.8), ("7900m", 32.0), ("7700s", 22.0), ("7600m", 16.0), ("7600s", 16.0),
-        ("6800m", 13.5), ("6700m", 10.6), ("6600m", 8.5), ("5700m", 7.9), ("5600m", 6.4), ("5500m", 4.6),
+        ("6800m", 13.5), ("rx 6850m", 14.4), ("6700m", 10.6), ("6600m", 8.5), ("rx 6550m", 5.8), ("5700m", 7.9), ("5600m", 6.4), ("5500m", 4.6),
         ("9070 xt", 48.0), ("9070 gre", 34.0), ("9070", 36.0), ("9060 xt", 25.6), ("9060", 20.0),
         ("7900 xtx", 61.4), ("7900 xt", 51.5), ("7900 gre", 46.0), ("7800 xt", 37.3),
         ("7700 xt", 35.2), ("7600 xt", 22.6), ("7600", 21.7),
@@ -1342,7 +1356,7 @@ pub fn estimate_ark_gpu_tflops(
         ("5700 xt", 9.8), ("5700", 8.0), ("5600 xt", 7.2), ("5500 xt", 5.2),
         ("rx 590", 7.1), ("rx 580", 6.2), ("rx 570", 5.1), ("rx 560", 2.6), ("rx 550", 1.2),
         ("8060s", 14.0), ("8050s", 10.8), ("8040s", 6.5), ("z1 extreme", 4.3), ("z2 extreme", 4.8), ("z2 go", 3.6), ("ryzen z1", 1.4),
-        ("890m", 5.2), ("880m", 4.1), ("860m", 2.9), ("840m", 1.5), ("780m", 4.1), ("760m", 2.8), ("740m", 1.4),
+        ("890m", 5.2), ("880m", 4.1), ("860m", 2.9), ("840m", 1.5), ("820m", 1.2), ("780m", 4.1), ("760m", 2.8), ("740m", 1.4),
         ("680m", 3.4), ("660m", 1.5), ("610m", 0.6), ("van gogh", 1.6), ("custom gpu 0405", 1.6),
         ("vega 11", 1.8), ("vega 10", 1.6), ("vega 8", 1.4), ("vega 7", 1.5), ("vega 6", 1.2),
         ("vega 3", 0.5), ("radeon(tm) graphics", 1.3), ("amd radeon graphics", 1.3),
@@ -1354,7 +1368,7 @@ pub fn estimate_ark_gpu_tflops(
         ("iris(r) xe", 1.9), ("iris xe", 1.9), ("iris plus", 1.1),
         ("uhd 770", 0.8), ("uhd 750", 0.8), ("uhd 730", 0.6), ("uhd 630", 0.45), ("uhd", 0.55),
         ("hd graphics", 0.45),
-        ("adreno x1-85", 3.8), ("adreno x1-45", 1.7), ("adreno", 2.2),
+        ("adreno x2", 5.5), ("adreno x1-85", 3.8), ("adreno x1-45", 1.7), ("adreno", 2.2),
         ("warp", 0.4), ("basic render", 0.4),
     ];
     for &(pat, tf) in table {
@@ -1424,8 +1438,9 @@ pub fn supports_safe_async_compute(name: &str, vendor: GpuVendor, tier: ArkGpuTi
 }
 
 /// Returns `true` for GPUs with hardware DirectX 12 Variable Rate Shading Tier 2 support:
-/// NVIDIA RTX / GTX 16, AMD RDNA2–4 discrete & APU, and Intel Iris Xe / Arc / Lunar Lake.
-/// Rejects Intel UHD / HD / Iris Plus, GTX 9/10 / legacy GeForce MX, AMD Vega / RX 500–5700, and WARP.
+/// NVIDIA RTX / GTX 16, AMD RDNA2–4 discrete & APU, and Intel Arc / Lunar Lake.
+/// Rejects Intel Iris Xe (VRS Tier 1 only) / UHD / HD / Iris Plus, GTX 9/10 / legacy GeForce MX,
+/// AMD Vega / RX 500–5700, and WARP.
 pub fn supports_vrs_tier2(name: &str, vendor: GpuVendor) -> bool {
     let n = name.to_ascii_lowercase();
     if n.contains("warp")
@@ -1493,9 +1508,7 @@ pub fn supports_vrs_tier2(name: &str, vendor: GpuVendor) -> bool {
                 || n.contains("z2 go")
         }
         GpuVendor::Intel => {
-            n.contains("iris xe")
-                || n.contains("iris(r) xe")
-                || n.contains("arc")
+            n.contains("arc")
                 || n.contains("b570")
                 || n.contains("b580")
                 || n.contains("a310")
@@ -1833,6 +1846,11 @@ pub fn apply_ark_host_overrides(
         if win64.is_file() {
             audit.game_exe = Some(win64);
             audit.storefront = "Custom (Steam/Win64)";
+            if gd.to_string_lossy().to_ascii_lowercase().contains("steamapps\\common") {
+                audit.launch_uri = format!("steam://rungameid/{ASA_STEAM_APP_ID}");
+            } else {
+                audit.launch_uri.clear();
+            }
             if config_dir.is_none() {
                 let c = gd.join("ShooterGame\\Saved\\Config\\Windows");
                 audit.config_dir_exists = c.is_dir();
@@ -1841,6 +1859,7 @@ pub fn apply_ark_host_overrides(
         } else if wingdk.is_file() {
             audit.game_exe = Some(wingdk);
             audit.storefront = "Custom (WinGDK)";
+            audit.launch_uri.clear();
             if config_dir.is_none() {
                 let c = discover_wingdk_config_dir(true)
                     .unwrap_or_else(|| gd.join("ShooterGame\\Saved\\Config\\WinGDK"));
@@ -2259,14 +2278,14 @@ pub fn solve_ark_boost_plan_with_lumen(
          mut vt_scale, vt_up, aniso, zero_gpu, mut allow_fp16, mut wpo_dist, mut fol_lod,
          mut fol_interact, mut fluid_interact) = match tier {
         ArkGpuTier::Tier0Ultra1Tflop => (
-            35u32, 52u32, 30u32, 32u32, 64u32, 1024u32, 4u32, 0.25f32,
+            35u32, 52u32, 30u32, 32u32, 64u32, 1024u32, 2u32, 0.25f32,
             16u32, 16u32, 512u32, 1u32, false, 16u32, false,
             false, 24u32, 32u32, 2.50f32, 192u32, 24u32,
             0.50f32, 2u32, 8u32, true, false, 1800u32, 0.70f32,
             false, false,
         ),
         ArkGpuTier::Tier1Budget2Tflop => (
-            40, 58, 36, 32, 96, 1024, 4, 0.30,
+            40, 58, 36, 32, 96, 1024, 2, 0.30,
             14, 14, 768, 2, false, 20, false,
             false, 20, 48, 2.25, 256, 32,
             0.65, 2, 8, true, false, 2200, 0.75,
@@ -2577,6 +2596,18 @@ pub fn solve_ark_boost_plan_with_lumen(
     } else if is_flagship_35tf && !is_uma && base_vram_mb >= 11_500 {
         allow_fp16 = true;
     }
+    let is_low_vram_dgpu = !is_uma && !flagship_vram_clamped && usable_vram_mb < 3_900;
+    if is_low_vram_dgpu {
+        allow_fp16 = false;
+        vol_clouds = false;
+        cloud_shadow = false;
+        atlas_px = atlas_px.min(1024);
+        vsm_pages = vsm_pages.min(1024);
+        smrt_rays = smrt_rays.min(2);
+        nanite_pool = nanite_pool.min(256);
+        stream_temp = stream_temp.min(32);
+        stream_pool = stream_pool.min((usable_vram_mb / 3).clamp(512, 1_024) as u32);
+    }
     let flagship_full = is_flagship_35tf && !flagship_vram_clamped;
     if is_uma && audit.ram_mb > 0 && audit.ram_mb <= 8_500 {
         nanite_pool = nanite_pool.min(192);
@@ -2732,7 +2763,8 @@ pub fn solve_ark_boost_plan_with_lumen(
         } else {
             0.025f32
         };
-    let mut lumen_diffuse_ssao_pre = tier <= ArkGpuTier::Tier2ApuMid6Gb;
+    let mut lumen_diffuse_ssao_pre =
+        tier <= ArkGpuTier::Tier1Budget2Tflop || is_constrained_uma || is_max_fps_1tf;
 
     // Apply --lumen / GUI preset BEFORE MaxSAT so GPU/VRAM changes re-solve scale_pct, FPS & HV.
     match lumen_quality {
@@ -2778,6 +2810,7 @@ pub fn solve_ark_boost_plan_with_lumen(
             lumen_srao_bent_normal = true;
             lumen_srao_downsample = 2;
             lumen_srao_foliage_strength = 0.55;
+            lumen_diffuse_ssao_pre = false;
             lumen_trace_oct_res = 8;
             lumen_adaptive_probe_frac = 0.50;
             lumen_irradiance_format = 0;
@@ -2832,6 +2865,9 @@ pub fn solve_ark_boost_plan_with_lumen(
             lumen_trans_trace_from_vol = true;
             lumen_refl_temporal_dist_thresh = 0.015;
         }
+    }
+    if lumen_diffuse_ssao_pre {
+        lumen_srao_bent_normal = false;
     }
 
     let lumen_opt_delta: f32 =
@@ -2997,7 +3033,7 @@ pub fn solve_ark_boost_plan_with_lumen(
             }
         };
 
-    let tsr_history_pct = if flagship_full && use_fp16 { 200 } else { 100 };
+    let tsr_history_pct = if flagship_full && use_fp16 && base_vram_mb >= 16_000 { 200 } else { 100 };
     let tsr_rejection_samples = if flagship_full { 3 } else { 2 };
     let lumen_radiance_probe_res = if flagship_full { 32 } else { 16 };
     let lumen_card_refresh = if flagship_full { 0.25 } else { 0.125 };
@@ -3111,6 +3147,8 @@ pub fn solve_ark_boost_plan_with_lumen(
     };
     let rt_pool_min_mb = if is_constrained_uma || tier <= ArkGpuTier::Tier1Budget2Tflop {
         128u32
+    } else if is_low_vram_dgpu {
+        256u32
     } else if is_flagship_35tf && !flagship_vram_clamped {
         1_000u32
     } else {
@@ -3158,7 +3196,7 @@ pub fn solve_ark_boost_plan_with_lumen(
         let aligned = (io_disp_buffer_kb / blk).max(1) * blk;
         io_disp_buffer_kb = aligned.clamp(128, 512);
     }
-    let io_disp_decomp_workers = logical_cores.saturating_sub(2).clamp(4, 12);
+    let io_disp_decomp_workers = logical_cores.saturating_sub(2).clamp(2, 12);
     let io_disp_sort_by_offset = storage_kind == ArkStorageKind::Hdd;
     let (level_stream_reg_granularity, level_stream_unreg_granularity) =
         if audit.ram_mb >= 28_000 && !is_slow_disk {
@@ -3757,6 +3795,7 @@ pub fn apply_ark_lumen_quality_override(
             plan.lumen_srao_bent_normal = true;
             plan.lumen_srao_downsample = 2;
             plan.lumen_srao_foliage_strength = 0.55;
+            plan.lumen_diffuse_ssao = false;
             plan.lumen_trace_oct_res = 8;
             plan.lumen_adaptive_probe_frac = 0.50;
             plan.lumen_irradiance_format = 0;
@@ -3811,6 +3850,9 @@ pub fn apply_ark_lumen_quality_override(
             plan.lumen_trans_trace_from_vol = true;
             plan.lumen_refl_temporal_dist_thresh = 0.015;
         }
+    }
+    if plan.lumen_diffuse_ssao {
+        plan.lumen_srao_bent_normal = false;
     }
     plan.lumen_quality = q;
 }
@@ -4263,7 +4305,8 @@ mod tests {
         assert_eq!(p.fps_cap, 70);
         assert_eq!(p.optiflow_multiplier, 2);
         assert_eq!(p.presented_fps_target, 140);
-        assert!(p.lumen_diffuse_ssao);
+        assert!(!p.lumen_diffuse_ssao);
+        assert!(p.lumen_srao_bent_normal);
 
         let igpu = synthetic_audit("Intel(R) UHD Graphics 770", GpuVendor::Intel, 128, 8192, 16384, true, 1920, 1080, 60.0);
         let pi = solve_ark_boost_plan_full(&igpu, ArkBoostMode::PerceivedEpic1Tflop, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Tsr, ArkFrameGenMode::Auto);
@@ -4271,6 +4314,7 @@ mod tests {
         assert_eq!(pi.fps_cap, 30);
         assert_eq!(pi.presented_fps_target, 60);
         assert!(pi.lumen_diffuse_ssao);
+        assert!(!pi.lumen_srao_bent_normal);
     }
 
     #[test]
@@ -4692,7 +4736,7 @@ mod tests {
         assert!(supports_vrs_tier2("NVIDIA GeForce GTX 1660 Ti", GpuVendor::Nvidia));
         assert!(supports_vrs_tier2("AMD Radeon RX 6700 XT", GpuVendor::Amd));
         assert!(supports_vrs_tier2("AMD Radeon 680M", GpuVendor::Amd));
-        assert!(supports_vrs_tier2("Intel(R) Iris(R) Xe Graphics", GpuVendor::Intel));
+        assert!(!supports_vrs_tier2("Intel(R) Iris(R) Xe Graphics", GpuVendor::Intel));
         assert!(supports_vrs_tier2("Intel(R) Arc(TM) Graphics", GpuVendor::Intel));
         assert!(!supports_vrs_tier2("Intel(R) UHD Graphics 770", GpuVendor::Intel));
         assert!(!supports_vrs_tier2("Intel(R) Iris(R) Plus Graphics", GpuVendor::Intel));
@@ -4777,5 +4821,65 @@ mod tests {
             None,
         );
         assert_eq!(ok, Some(PathBuf::from("D:\\Games\\ARK\\ShooterGame\\Saved")));
+    }
+
+    #[test]
+    fn v281_4gb_dgpu_clamp_iris_xe_vrs_and_srao_consistency() {
+        let r3050 = synthetic_audit("NVIDIA GeForce RTX 3050 Laptop GPU", GpuVendor::Nvidia, 4096, 8192, 16384, false, 1920, 1080, 144.0);
+        let p3050 = solve_ark_boost_plan_full(&r3050, ArkBoostMode::Auto, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Dlss, ArkFrameGenMode::Auto);
+        assert!(p3050.est_vram_mb <= p3050.usable_vram_mb, "4GB dGPU OOM: {} > {}", p3050.est_vram_mb, p3050.usable_vram_mb);
+        assert!(!p3050.volumetric_clouds);
+        assert!(p3050.lumen_atlas_px <= 1024);
+        assert!(p3050.vsm_physical_pages <= 1024);
+        assert_eq!(p3050.rt_pool_min_mb, 256);
+
+        assert!((estimate_ark_gpu_tflops("NVIDIA GeForce RTX 2050", GpuVendor::Nvidia, 4096, 8192, false) - 5.5).abs() < 1e-3);
+        assert!(!supports_vrs_tier2("Intel(R) Iris(R) Xe Graphics", GpuVendor::Intel));
+
+        let uhd = synthetic_audit("Intel(R) UHD Graphics 770", GpuVendor::Intel, 128, 8192, 16384, true, 1920, 1080, 60.0);
+        let p_uhd_auto = solve_ark_boost_plan_with_lumen(&uhd, ArkBoostMode::PerceivedEpic1Tflop, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Tsr, ArkFrameGenMode::Auto, ArkLumenQuality::Auto);
+        assert_eq!(p_uhd_auto.lumen_refl_ds, 2);
+        assert!(p_uhd_auto.lumen_diffuse_ssao && !p_uhd_auto.lumen_srao_bent_normal);
+
+        let p_uhd_bal = solve_ark_boost_plan_with_lumen(&uhd, ArkBoostMode::PerceivedEpic1Tflop, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Tsr, ArkFrameGenMode::Auto, ArkLumenQuality::Balanced);
+        assert!(!p_uhd_bal.lumen_diffuse_ssao && p_uhd_bal.lumen_srao_bent_normal);
+
+        let r4070s = synthetic_audit("NVIDIA GeForce RTX 4070 SUPER", GpuVendor::Nvidia, 12288, 16384, 32768, false, 2560, 1440, 165.0);
+        let p4070s = solve_ark_boost_plan_for(&r4070s, ArkBoostMode::Auto, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Dlss);
+        assert_eq!(p4070s.tsr_history_pct, 100);
+    }
+
+    #[test]
+    fn v281_wingdk_curseforge_mods_and_override_launch_uri() {
+        let dir = std::env::temp_dir().join(format!("ark_v281_wingdk_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let gdk_exe_dir = dir.join("ShooterGame\\Binaries\\WinGDK");
+        let gdk_mod = dir.join("ShooterGame\\Binaries\\WinGDK\\ShooterGame\\Mods\\83374\\929420_Spyglass");
+        let gdk_lib = dir.join("ShooterGame\\Binaries\\WinGDK\\ShooterGame\\ModsUserData\\83374");
+        fs::create_dir_all(&gdk_exe_dir).expect("mkdir exe");
+        fs::create_dir_all(&gdk_mod).expect("mkdir mod");
+        fs::create_dir_all(&gdk_lib).expect("mkdir lib");
+        fs::write(gdk_exe_dir.join("ArkAscended.exe"), b"MZ").expect("write exe");
+        fs::write(gdk_lib.join("library.json"), r#"[{"modId":929420,"isActive":true}]"#).expect("write json");
+
+        let (mods, ids, _) = discover_ark_curseforge_mod_dirs(&dir);
+        assert_eq!(mods.len(), 1);
+        assert_eq!(ids, vec!["929420".to_string()]);
+
+        let mut a = synthetic_audit("NVIDIA GeForce RTX 4060", GpuVendor::Nvidia, 8192, 8192, 16384, false, 1920, 1080, 144.0);
+        a.launch_uri = format!("steam://rungameid/{ASA_STEAM_APP_ID}");
+        apply_ark_host_overrides(&mut a, Some(&dir), None);
+        assert!(a.launch_uri.is_empty(), "WinGDK override must clear stale Steam launch_uri");
+
+        // Standalone Win64 path outside steamapps\common must also clear stale Steam launch_uri
+        let st_dir = dir.join("standalone");
+        let st_exe_dir = st_dir.join("ShooterGame\\Binaries\\Win64");
+        fs::create_dir_all(&st_exe_dir).expect("mkdir standalone");
+        fs::write(st_exe_dir.join("ArkAscended.exe"), b"MZ").expect("write standalone exe");
+        a.launch_uri = format!("steam://rungameid/{ASA_STEAM_APP_ID}");
+        apply_ark_host_overrides(&mut a, Some(&st_dir), None);
+        assert!(a.launch_uri.is_empty(), "Standalone Win64 must clear stale Steam launch_uri");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

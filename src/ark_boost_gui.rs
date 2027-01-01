@@ -1,8 +1,31 @@
-//! ArkBoost v2.8.0 — Console-Free Per-Monitor DPI v2 Win32 Dashboard.
+//! ArkBoost v2.8.1 — Console-Free Per-Monitor DPI v2 Win32 Dashboard.
 //!
 //! Zero external crates, `WM_COMMAND` `BN_CLICKED` filtered, full `WM_DPICHANGED` child re-layout,
 //! CRLF-normalized 512 KiB Consolas log, clean `CoUninitialize`, `--stop-gui` support.
 //! `fan_out = 4`: `crate::ark_boost_core`, `crate::ark_boost_ini`, `crate::ark_boost_opt`, `crate::ide_win32`.
+
+use std::path::PathBuf;
+
+use crate::ark_boost_core::{
+    ArkBoostMode, ArkFrameGenMode, ArkLumenQuality, ArkPolicyMode, ArkUpscaler,
+};
+
+#[derive(Clone, Debug, Default)]
+pub struct ArkGuiInitOpts {
+    pub mode: ArkBoostMode,
+    pub policy: ArkPolicyMode,
+    pub upscaler: ArkUpscaler,
+    pub fg_mode: ArkFrameGenMode,
+    pub lumen_q: ArkLumenQuality,
+    pub gpu_idx: Option<u32>,
+    pub disp_idx: Option<u32>,
+    pub game_dir: Option<PathBuf>,
+    pub config_dir: Option<PathBuf>,
+}
+
+pub(crate) fn compute_eff_dpi_x(cw: i32, dpi: i32) -> i32 {
+    ((cw as i64 * 96) / 948).min(dpi as i64).max(56) as i32
+}
 
 pub(crate) fn clip_log_utf8_crlf(text: &str, max_bytes: usize) -> String {
     let crlf = text.replace("\r\n", "\n").replace('\n', "\r\n");
@@ -379,19 +402,27 @@ mod win_gui {
     }
 
     fn apply_layout(hwnd: HWND, cw: i32, ch: i32, dpi: i32) {
+        let eff_dpi_x = super::compute_eff_dpi_x(cw, dpi);
         // SAFETY: valid child controls owned by hwnd.
         unsafe {
             for &(id, x, y, w, h) in LAYOUT {
                 let child = GetDlgItem(hwnd, id as i32);
                 if !child.is_null() {
-                    let _ = MoveWindow(child, scaled(x, dpi), scaled(y, dpi), scaled(w, dpi), scaled(h, dpi), 1);
+                    let _ = MoveWindow(
+                        child,
+                        scaled(x, eff_dpi_x),
+                        scaled(y, dpi),
+                        scaled(w, eff_dpi_x),
+                        scaled(h, dpi),
+                        1,
+                    );
                 }
             }
             let log = GetDlgItem(hwnd, ID_LOG as i32);
             if !log.is_null() {
-                let lx = scaled(14, dpi);
+                let lx = scaled(14, eff_dpi_x);
                 let ly = scaled(220, dpi);
-                let lw = (cw - scaled(28, dpi)).max(200);
+                let lw = (cw - scaled(28, eff_dpi_x)).max(200);
                 let lh = (ch - ly - scaled(14, dpi)).max(120);
                 let _ = MoveWindow(log, lx, ly, lw, lh, 1);
             }
@@ -493,10 +524,7 @@ mod win_gui {
             _ => {}
         }
 
-        let force_refresh = matches!(
-            id,
-            ID_AUDIT | ID_ROOFLINE | ID_GPU_CYC | ID_DISP_CYC | ID_DGPU | ID_PREFLIGHT | ID_CACHE_REP
-        );
+        let force_refresh = matches!(id, ID_AUDIT | ID_GPU_CYC | ID_DISP_CYC);
         let a = current_audit(force_refresh, false);
         let (mode, policy, up, fg, lum) = cur_selection();
         let plan = solve_ark_boost_plan_with_lumen(&a, mode, policy, up, fg, lum);
@@ -602,7 +630,11 @@ mod win_gui {
             ID_DGPU => {
                 if let Some(exe) = &a.game_exe {
                     match set_windows_high_perf_gpu_pref(exe) {
-                        Ok(()) => set_log(hwnd, &format!("Pinned High-Performance dGPU for {}", exe.display())),
+                        Ok(()) => {
+                            let a2 = current_audit(true, false);
+                            refresh_status(hwnd, &a2);
+                            set_log(hwnd, &format!("Pinned High-Performance dGPU for {}", exe.display()));
+                        }
                         Err(e) => set_log(hwnd, &format!("GPU_PREF_ERROR: {e}")),
                     }
                 } else {
@@ -610,7 +642,16 @@ mod win_gui {
                 }
             }
             ID_NV_DRS => {
-                set_log(hwnd, &format!("=== Isolated Per-App NVIDIA DRS (ArkAscended.exe) ===\n{}", apply_ark_nvapi_drs_isolated(&a, &plan)));
+                let a_bg = a.clone();
+                let p_bg = plan.clone();
+                spawn_bg_task(
+                    hwnd,
+                    "Applying isolated per-app NVIDIA DRS profile (background)...",
+                    move || {
+                        let out = apply_ark_nvapi_drs_isolated(&a_bg, &p_bg);
+                        (None, format!("=== Isolated Per-App NVIDIA DRS (ArkAscended.exe) ===\n{out}"))
+                    },
+                );
             }
             ID_DEFENDER => {
                 let out_dir = default_ark_boost_data_dir();
@@ -749,9 +790,15 @@ mod win_gui {
                 unsafe {
                     if lp != 0 {
                         let dpi = CUR_DPI.load(Ordering::Relaxed) as i32;
+                        let mut wa = ArkRect::default();
+                        let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut wa as *mut ArkRect).cast(), 0);
+                        let wa_w = (wa.right - wa.left).saturating_sub(20);
+                        let wa_h = (wa.bottom - wa.top).saturating_sub(20);
                         let mmi = &mut *(lp as *mut ArkMinMaxInfo);
-                        mmi.min_track_size.x = scaled(760, dpi);
-                        mmi.min_track_size.y = scaled(480, dpi);
+                        let min_x = scaled(760, dpi);
+                        let min_y = scaled(480, dpi);
+                        mmi.min_track_size.x = if wa_w > 0 { min_x.min(wa_w) } else { min_x };
+                        mmi.min_track_size.y = if wa_h > 0 { min_y.min(wa_h) } else { min_y };
                         return 0;
                     }
                 }
@@ -767,6 +814,12 @@ mod win_gui {
                     if lp != 0 {
                         let r = &*(lp as *const ArkRect);
                         let _ = MoveWindow(hwnd, r.left, r.top, r.right - r.left, r.bottom - r.top, 1);
+                    }
+                    let mut cr = ArkRect::default();
+                    let _ = GetClientRect(hwnd, &mut cr);
+                    let cur_dpi = CUR_DPI.load(Ordering::Relaxed) as i32;
+                    if cr.right > cr.left && cr.bottom > cr.top {
+                        apply_layout(hwnd, cr.right - cr.left, cr.bottom - cr.top, cur_dpi);
                     }
                 }
                 return 0;
@@ -837,9 +890,16 @@ mod win_gui {
         }
     }
 
-    pub fn run_gui(game_dir: Option<PathBuf>, config_dir: Option<PathBuf>) -> Result<(), String> {
-        if let Ok(mut g) = GAME_DIR_OV.lock() { *g = game_dir; }
-        if let Ok(mut c) = CFG_DIR_OV.lock() { *c = config_dir; }
+    pub fn run_gui(opts: super::ArkGuiInitOpts) -> Result<(), String> {
+        if let Ok(mut m) = SEL_MODE.lock() { *m = opts.mode; }
+        if let Ok(mut p) = SEL_POLICY.lock() { *p = opts.policy; }
+        if let Ok(mut u) = SEL_UPSCALER.lock() { *u = opts.upscaler; }
+        if let Ok(mut fg) = SEL_FG.lock() { *fg = opts.fg_mode; }
+        if let Ok(mut lm) = SEL_LUMEN.lock() { *lm = opts.lumen_q; }
+        SEL_GPU.store(opts.gpu_idx.map(|v| v as usize).unwrap_or(usize::MAX), Ordering::Relaxed);
+        SEL_DISP.store(opts.disp_idx.map(|v| v as usize).unwrap_or(usize::MAX), Ordering::Relaxed);
+        if let Ok(mut g) = GAME_DIR_OV.lock() { *g = opts.game_dir; }
+        if let Ok(mut c) = CFG_DIR_OV.lock() { *c = opts.config_dir; }
         enable_dpi_v2();
 
         // SAFETY: detach console only if this process is its sole owner.
@@ -848,7 +908,8 @@ mod win_gui {
             if GetConsoleProcessList(pids.as_mut_ptr(), 4) == 1 {
                 let _ = FreeConsole();
             }
-            let _ = CoInitializeEx(null_mut(), 0x2);
+            let hr_co = CoInitializeEx(null_mut(), 0x2);
+            let co_ok = hr_co == 0 || hr_co == 1;
             let inst = GetModuleHandleW(null());
 
             let cls_w = to_wide(WIN_CLS_NAME);
@@ -857,7 +918,7 @@ mod win_gui {
             if !existing.is_null() {
                 let _ = ShowWindow(existing, SW_RESTORE);
                 let _ = SetForegroundWindow(existing);
-                CoUninitialize();
+                if co_ok { CoUninitialize(); }
                 return Ok(());
             }
 
@@ -911,7 +972,7 @@ mod win_gui {
             if hwnd.is_null() {
                 let ic = H_ICON.swap(0, Ordering::Relaxed) as *mut c_void;
                 if !ic.is_null() { let _ = DestroyIcon(ic); }
-                CoUninitialize();
+                if co_ok { CoUninitialize(); }
                 return Err("Failed to create ArkBoost Win32 window".into());
             }
             H_MAIN.store(hwnd as usize, Ordering::Relaxed);
@@ -985,7 +1046,8 @@ mod win_gui {
             let _ = GetClientRect(hwnd, &mut cr);
             apply_layout(hwnd, (cr.right - cr.left).max(400), (cr.bottom - cr.top).max(300), dpi);
             let a = current_audit(true, false);
-            let p = solve_ark_boost_plan_with_lumen(&a, ArkBoostMode::Auto, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Tsr, ArkFrameGenMode::Auto, ArkLumenQuality::Auto);
+            let (m0, pol0, up0, fg0, lum0) = cur_selection();
+            let p = solve_ark_boost_plan_with_lumen(&a, m0, pol0, up0, fg0, lum0);
             refresh_status(hwnd, &a);
             set_log(hwnd, &format!("{}\n{}", format_ark_audit(&a), format_ark_plan(&p)));
             let _ = UpdateWindow(hwnd);
@@ -995,10 +1057,15 @@ mod win_gui {
                 let _ = TranslateMessage(&msg);
                 let _ = DispatchMessageW(&msg);
             }
-            CoUninitialize();
+            if co_ok { CoUninitialize(); }
         }
         Ok(())
     }
+}
+
+#[cfg(windows)]
+pub fn run_ark_boost_gui_with_opts(opts: ArkGuiInitOpts) -> Result<(), String> {
+    win_gui::run_gui(opts)
 }
 
 #[cfg(windows)]
@@ -1006,12 +1073,21 @@ pub fn run_ark_boost_gui(
     game_dir: Option<std::path::PathBuf>,
     config_dir: Option<std::path::PathBuf>,
 ) -> Result<(), String> {
-    win_gui::run_gui(game_dir, config_dir)
+    win_gui::run_gui(ArkGuiInitOpts {
+        game_dir,
+        config_dir,
+        ..ArkGuiInitOpts::default()
+    })
 }
 
 #[cfg(windows)]
 pub fn stop_other_ark_boost_instances() -> usize {
     win_gui::stop_other_ark_boost_instances()
+}
+
+#[cfg(not(windows))]
+pub fn run_ark_boost_gui_with_opts(_opts: ArkGuiInitOpts) -> Result<(), String> {
+    Err("ArkBoost Win32 GUI is only available on Windows.".into())
 }
 
 #[cfg(not(windows))]
@@ -1029,7 +1105,7 @@ pub fn stop_other_ark_boost_instances() -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::clip_log_utf8_crlf;
+    use super::{clip_log_utf8_crlf, compute_eff_dpi_x};
 
     #[test]
     fn clip_log_utf8_crlf_never_panics_on_multibyte_boundary() {
@@ -1041,5 +1117,17 @@ mod tests {
         }
         let exact = clip_log_utf8_crlf("ab—cd", 4);
         assert_eq!(exact, "ab");
+    }
+
+    #[test]
+    fn responsive_dpi_x_fits_rightmost_controls_across_64bit_displays() {
+        for (cw, dpi) in [(1260, 144), (1346, 120), (948, 96), (1900, 96), (3820, 192)] {
+            let ex = compute_eff_dpi_x(cw, dpi);
+            let right_edge = ((934i64 * ex as i64) / 96).max(1) as i32;
+            assert!(
+                right_edge <= cw,
+                "control clipped at cw={cw} dpi={dpi}: right={right_edge}"
+            );
+        }
     }
 }

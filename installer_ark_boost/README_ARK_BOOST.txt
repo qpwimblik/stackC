@@ -1,10 +1,33 @@
-ArkBoost v2.8.0 — Universal ARK: Survival Ascended (UE 5.5) Optimizer
+ArkBoost v2.8.1 — Universal ARK: Survival Ascended (UE 5.5) Optimizer
 ====================================================================
 
 Designed to deliver "Perceived-Epic" visuals and crash-free stability on
 1-2 TFLOP no-dGPU / iGPU systems (Intel UHD / Iris Xe, AMD Vega / 660M / 680M)
 while scaling seamlessly to strong APUs, handhelds, and 35+ TFLOP flagship
 RTX 4070S+/4080/4090/5080/5090 & RX 7800 XT/7900 XTX/9070 XT systems.
+
+New in v2.8.1 (Deep Cross-64-Bit PC Audit, Bug Fixes & Optimizations)
+- Fixed Win32 `prefetch_files_standby_batched_win32` 64 KiB `MapViewOfFile` wave-boundary alignment
+  to prevent `ERROR_MAPPED_ALIGNMENT=1132` on large `.ucas`/`.ark` files.
+- Expanded virtual/remote adapter filtering (`Meta Virtual Monitor`, `LuminonCore`, `VDD by MTT`,
+  `Hyper-V`, `Sunshine`/`Apollo`, `QXL`/`VirtIO`, `AnyDesk`, etc.) and UMA GPU detection
+  (`AMD Radeon 820M`, `Qualcomm Adreno X2`).
+- Fixed Intel Iris Xe DX12 VRS Tier 2 false positive (Gen12 LP is Tier 1 only), added 4 GB dGPU
+  OOM clamp (`rt_pool_min_mb=256`, clouds off, 1024 atlas/VSM), gated Tier 5 `tsr_history_pct=200`
+  on `>=16 GB` VRAM, and added RTX 2050 / RTX Pro 4000-6000 / RX 6850M / 6550M / 820M / Adreno X2.
+- Fixed UE 5.5 Lumen `Reflections.DownsampleFactor` (`4 -> 2`), eliminated `ShortRangeAO=0` vs
+  `BentNormal=1` contradiction across Auto/Balanced/Perf presets, and clamped `io_disp_decomp_workers`
+  to `2..12` on 4-thread CPUs.
+- Added WinGDK CurseForge `Mods\83374` discovery & Defender exclusions, cleared stale Steam
+  `launch_uri` on WinGDK/standalone overrides, and guarded >64-thread multi-group affinity +
+  multi-PID I/O sampling in the governor.
+- Fixed `load-bench` to target ASA's drive with `sync_all()` flush, enabled map-aware Stage-2
+  overlapped pre-warming, cached compiled SM5.0 DXBC bytecode (`OnceLock`) with GPU-only `LumenCS`
+  timing, expanded save extensions (`.profilebak`/`.tribebak`), and added battery/S0ix ASPM guards.
+- Made the Win32 GUI horizontally responsive across 1280x800@150% / 1366x768@125% / 4K@200%,
+  clamped `WM_GETMINMAXINFO` to work area, added explicit `WM_DPICHANGED` relayout, guarded
+  `CoUninitialize`, moved `ID_NV_DRS` off the UI thread, refreshed status after `ID_DGPU`, and
+  forwarded CLI startup flags (`--mode`/`--policy`/`--upscaler`/`--fg`/`--lumen`/`--gpu`/`--display`).
 
 New in v2.8.0 (Deep Lumen Ray/SDF/Radiance/Water Tuning, Solver-Integrated Preset & Live SM5.0 LumenCS Check)
 - Added 13 verified UE 5.5 deep Lumen controls:

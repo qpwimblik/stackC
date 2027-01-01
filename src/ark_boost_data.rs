@@ -1,4 +1,4 @@
-//! ArkBoost v2.8.0 — FastCDC Parallel `PTZ-LZ2` Dedup Save Archiver, Hardware SHA-NI SHA-256,
+//! ArkBoost v2.8.1 — FastCDC Parallel `PTZ-LZ2` Dedup Save Archiver, Hardware SHA-NI SHA-256,
 //! Entropy-Guided Storage Scanner (Parallel WOF), Parallel 64-Slot LRU Restore & BC7/BC6H Suite.
 //!
 //! Zero external crates, zero `.unwrap()`/`.expect()` outside `#[cfg(test)]`, zero DLL injection.
@@ -593,7 +593,7 @@ fn collect_save_files(
                 }
             }
             let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-            if matches!(ext.as_str(), "ark" | "arkprofile" | "arktribe" | "ini" | "bak") {
+            if matches!(ext.as_str(), "ark" | "arkprofile" | "arktribe" | "profilebak" | "tribebak" | "ini" | "bak") {
                 if let Ok(rel) = p.strip_prefix(base) {
                     let rel_norm = rel.to_string_lossy().replace('\\', "/");
                     let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
@@ -788,7 +788,7 @@ pub fn backup_ark_saves_pzr1(src_dir: &Path, out_archive: &Path) -> Result<ArkSa
     let mut files: Vec<(String, PathBuf, u64)> = Vec::new();
     collect_save_files(src_dir, src_dir, 0, exclude_canon.as_deref(), &mut files);
     if files.is_empty() {
-        return Err(format!("No .ark/.arkprofile/.arktribe/.ini/.bak files found in {}", src_dir.display()));
+        return Err(format!("No .ark/.arkprofile/.arktribe/.profilebak/.tribebak/.ini/.bak files found in {}", src_dir.display()));
     }
     files.sort_by(|a, b| a.0.cmp(&b.0));
 
@@ -1438,6 +1438,12 @@ pub fn export_ark_sys_hygiene_script(
 ) -> Result<String, String> {
     let script_path = out_dir.join("apply_ark_sys_hygiene.ps1");
     let rec_pf_gb = if audit.ram_mb > 0 && audit.ram_mb <= 16_500 { 24 } else { 16 };
+    let aspm_block = if audit.sys_env.on_battery {
+        "  Write-Output 'Host is on battery — skipping PCIe ASPM=0 to preserve battery life'\r\n"
+    } else {
+        "  powercfg /setacvalueindex SCHEME_CURRENT SUB_PCIEXPRESS ASPM 0 | Out-Null\r\n\
+           if ($LASTEXITCODE -ne 0) { Write-Output 'Note: PCIe ASPM setting unavailable (Modern Standby / S0ix system)' } else { powercfg /setactive SCHEME_CURRENT | Out-Null }\r\n"
+    };
     let body = format!(
         "param([switch]$Revert)\r\n\
          # ArkBoost v{ARK_BOOST_VERSION} — Reversible OS Memory/PCIe/Pagefile Hygiene Helper\r\n\
@@ -1449,8 +1455,7 @@ pub fn export_ark_sys_hygiene_script(
            Write-Output 'SYS_HYGIENE_REVERT_DONE'\r\n\
          }} else {{\r\n\
            try {{ Enable-MMAgent -MemoryCompression -ErrorAction Stop | Out-Null }} catch {{}}\r\n\
-           powercfg /setacvalueindex SCHEME_CURRENT SUB_PCIEXPRESS ASPM 0 | Out-Null\r\n\
-           powercfg /setactive SCHEME_CURRENT | Out-Null\r\n\
+{aspm_block}\
            Write-Output 'Recommended fixed pagefile size: {rec_pf_gb} GB (host RAM={} MB, current pagefile={} MB)'\r\n\
            Write-Output 'Recommended IpNetDriver MaxClientRate: {} B/s'\r\n\
            Write-Output 'Recommended NVIDIA Shader Cache Size: >=10 GB when >=30 GB free (NVIDIA App/Control Panel -> Manage 3D Settings)'\r\n\
@@ -1467,7 +1472,7 @@ pub fn export_ark_sys_hygiene_script(
 // 5. DevKit / UE 5.5 Data Efficiency Header (`HyperDataPzr1.h`)
 // ============================================================================
 
-pub const HYPER_ARK_DATA_PZR1_H: &str = r#"// ArkHyperPathMod v2.8.0 — BC7/BC6H Plane De-Interleaver, 3-Probe Entropy Gate & Zen DDC Guide
+pub const HYPER_ARK_DATA_PZR1_H: &str = r#"// ArkHyperPathMod v2.8.1 — BC7/BC6H Plane De-Interleaver, 3-Probe Entropy Gate & Zen DDC Guide
 // Single-Player / Unofficial ARK DevKit (UE 5.5) only — zero external dependencies.
 #pragma once
 #include <cmath>

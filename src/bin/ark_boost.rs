@@ -1,4 +1,4 @@
-//! `ark_boost.exe` v2.8.0 — BattlEye-Safe Universal ARK: Survival Ascended (UE 5.5) Optimizer.
+//! `ark_boost.exe` v2.8.1 — BattlEye-Safe Universal ARK: Survival Ascended (UE 5.5) Optimizer.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -11,7 +11,9 @@ use stackc::ark_boost_core::{
     solve_ark_boost_plan_with_lumen, ArkBoostMode, ArkFrameGenMode, ArkLumenQuality,
     ArkPolicyMode, ArkUpscaler, ARK_BOOST_VERSION,
 };
-use stackc::ark_boost_gui::{run_ark_boost_gui, stop_other_ark_boost_instances};
+use stackc::ark_boost_gui::{
+    run_ark_boost_gui_with_opts, stop_other_ark_boost_instances, ArkGuiInitOpts,
+};
 use stackc::ark_boost_ini::{
     apply_ark_boost_to_dir, apply_ark_nvapi_drs_isolated, export_ark_defender_script,
     guard_ark_boost_config, is_ark_running, launch_ark_boosted_opts, launch_ark_boosted_parallel,
@@ -283,7 +285,17 @@ fn main() -> ExitCode {
             println!("ARK_BOOST_STOP_GUI|closed={n}");
             ExitCode::SUCCESS
         }
-        "--gui" | "gui" => match run_ark_boost_gui(game_dir, cfg_dir) {
+        "--gui" | "gui" => match run_ark_boost_gui_with_opts(ArkGuiInitOpts {
+            mode,
+            policy,
+            upscaler,
+            fg_mode,
+            lumen_q,
+            gpu_idx,
+            disp_idx,
+            game_dir,
+            config_dir: cfg_dir,
+        }) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => { eprintln!("ARK_BOOST_GUI_ERR|{e}"); ExitCode::FAILURE }
         },
