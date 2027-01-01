@@ -104,6 +104,19 @@ pub struct WbStorefrontInstall {
     pub launch_uri: String,
 }
 
+/// Classifies Windows `SYSTEM_POWER_STATUS` into `(on_battery, battery_pct)`.
+/// Desktops/VMs with `BATTERY_FLAG_NO_BATTERY` (`0x80`) or unknown (`0xFF`) never report on-battery.
+pub fn classify_battery_power_state(
+    ac_line_status: u8,
+    battery_flag: u8,
+    battery_life_percent: u8,
+) -> (bool, u8) {
+    let has_battery = (battery_flag & 0x80) == 0 && battery_flag != 0xFF;
+    let on_batt = ac_line_status == 0 && has_battery;
+    let pct = if battery_life_percent <= 100 { battery_life_percent } else { 100 };
+    (on_batt, pct)
+}
+
 /// Detects integrated/APU/handheld GPUs even when BIOS carves out 2–8 GB dedicated UMA memory.
 pub fn is_known_uma_adapter_name(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
@@ -1057,7 +1070,11 @@ void main(uint3 dtid : SV_DispatchThreadID) {
         let mut sps = SystemPowerStatus::default();
         let (on_batt, batt_pct) = unsafe {
             if GetSystemPowerStatus(&mut sps) != 0 {
-                (sps.ac_line_status == 0, if sps.battery_life_percent <= 100 { sps.battery_life_percent } else { 100 })
+                super::classify_battery_power_state(
+                    sps.ac_line_status,
+                    sps.battery_flag,
+                    sps.battery_life_percent,
+                )
             } else {
                 (false, 100)
             }
@@ -1344,5 +1361,13 @@ mod tests {
         buf[68..72].copy_from_slice(&(96u32 * 1024 * 1024).to_ne_bytes());
         buf[96..104].copy_from_slice(&0x00FFu64.to_ne_bytes());
         assert_eq!(pick_vcache_ccd_mask(&parse_cache_l3_slices_win32(&buf)), (0x00FF, true));
+    }
+
+    #[test]
+    fn battery_power_state_ignores_desktop_no_battery_flag() {
+        assert_eq!(classify_battery_power_state(0, 0x80, 255), (false, 100));
+        assert_eq!(classify_battery_power_state(0, 0xFF, 255), (false, 100));
+        assert_eq!(classify_battery_power_state(0, 1, 65), (true, 65));
+        assert_eq!(classify_battery_power_state(1, 8, 82), (false, 82));
     }
 }

@@ -1,4 +1,4 @@
-//! ArkBoost v2.8.3 — Console-Free Per-Monitor DPI v2 Win32 Dashboard.
+//! ArkBoost v2.8.4 — Console-Free Per-Monitor DPI v2 Win32 Dashboard.
 //!
 //! Zero external crates, `WM_COMMAND` `BN_CLICKED` filtered, full `WM_DPICHANGED` child re-layout,
 //! CRLF-normalized 512 KiB Consolas log, clean `CoUninitialize`, `--stop-gui` support.
@@ -421,14 +421,14 @@ mod win_gui {
         }
     }
 
-    fn recreate_fonts_for_dpi(hwnd: HWND, dpi: i32) {
+    fn recreate_fonts_for_dpi(hwnd: HWND, ui_dpi: i32, mono_dpi: i32) {
         // SAFETY: replaces owned GDI fonts on DPI change and deletes old handles cleanly.
         unsafe {
-            let ui_font = CreateFontW(-scaled(12, dpi), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, to_wide("Segoe UI").as_ptr());
-            let mono_font = CreateFontW(-scaled(13, dpi), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, to_wide("Consolas").as_ptr());
+            let ui_font = CreateFontW(-scaled(12, ui_dpi), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, to_wide("Segoe UI").as_ptr());
+            let mono_font = CreateFontW(-scaled(13, mono_dpi), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, to_wide("Consolas").as_ptr());
             if !ui_font.is_null() {
                 let old_ui = H_FONT_UI.swap(ui_font as usize, Ordering::Relaxed) as *mut c_void;
-                CUR_UI_FONT_DPI.store(dpi as usize, Ordering::Relaxed);
+                CUR_UI_FONT_DPI.store(ui_dpi as usize, Ordering::Relaxed);
                 for &(id, _, _, _, _) in LAYOUT {
                     let c = GetDlgItem(hwnd, id as i32);
                     if !c.is_null() {
@@ -667,29 +667,36 @@ mod win_gui {
                 }
             }
             ID_RESTORE => {
-                match restore_ark_configs(&a.config_dir, false) {
-                    Ok(msg) => {
-                        let a2 = current_audit(true, false);
-                        refresh_status(hwnd, &a2);
-                        set_log(hwnd, &msg);
+                let cfg_dir = a.config_dir.clone();
+                spawn_bg_task(hwnd, "Restoring original configs (background)...", move || {
+                    match restore_ark_configs(&cfg_dir, false) {
+                        Ok(msg) => {
+                            let a2 = current_audit(true, false);
+                            (Some(a2), msg)
+                        }
+                        Err(e) => (None, format!("RESTORE_ERROR: {e}")),
                     }
-                    Err(e) => set_log(hwnd, &format!("RESTORE_ERROR: {e}")),
-                }
+                });
             }
             ID_GUARD => {
-                match guard_ark_boost_config(&a.config_dir, &plan, false) {
-                    Ok((dr, repaired)) => {
-                        if repaired {
-                            let a2 = current_audit(true, false);
-                            refresh_status(hwnd, &a2);
+                let cfg_dir = a.config_dir.clone();
+                let p_bg = plan.clone();
+                spawn_bg_task(hwnd, "Checking & repairing config drift (background)...", move || {
+                    match guard_ark_boost_config(&cfg_dir, &p_bg, false) {
+                        Ok((dr, repaired)) => {
+                            let msg = format!(
+                                "DRIFT_GUARD | files={} | drifted={} | repaired={repaired}\nReasons: {:?}",
+                                dr.files_present, dr.drifted, dr.reasons
+                            );
+                            if repaired {
+                                (Some(current_audit(true, false)), msg)
+                            } else {
+                                (None, msg)
+                            }
                         }
-                        set_log(
-                            hwnd,
-                            &format!("DRIFT_GUARD | files={} | drifted={} | repaired={repaired}\nReasons: {:?}", dr.files_present, dr.drifted, dr.reasons),
-                        );
+                        Err(e) => (None, format!("DRIFT_GUARD_ERROR: {e}")),
                     }
-                    Err(e) => set_log(hwnd, &format!("DRIFT_GUARD_ERROR: {e}")),
-                }
+                });
             }
             ID_DGPU => {
                 if let Some(exe) = &a.game_exe {
@@ -873,7 +880,6 @@ mod win_gui {
                 let new_dpi = (wp & 0xFFFF) as i32;
                 if new_dpi >= 72 {
                     CUR_DPI.store(new_dpi as usize, Ordering::Relaxed);
-                    recreate_fonts_for_dpi(hwnd, new_dpi);
                 }
                 // SAFETY: lp points to suggested RECT from Windows on WM_DPICHANGED.
                 unsafe {
@@ -884,8 +890,14 @@ mod win_gui {
                     let mut cr = ArkRect::default();
                     let _ = GetClientRect(hwnd, &mut cr);
                     let cur_dpi = CUR_DPI.load(Ordering::Relaxed) as i32;
-                    if cr.right > cr.left && cr.bottom > cr.top {
-                        apply_layout(hwnd, cr.right - cr.left, cr.bottom - cr.top, cur_dpi);
+                    let cw = cr.right - cr.left;
+                    let ch = cr.bottom - cr.top;
+                    if cw > 0 && ch > 0 {
+                        if new_dpi >= 72 {
+                            let eff_dpi_x = super::compute_eff_dpi_x(cw, cur_dpi);
+                            recreate_fonts_for_dpi(hwnd, eff_dpi_x, cur_dpi);
+                        }
+                        apply_layout(hwnd, cw, ch, cur_dpi);
                     }
                 }
                 return 0;

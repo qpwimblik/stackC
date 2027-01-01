@@ -1,4 +1,4 @@
-//! ArkBoost v2.8.3 — FastCDC Parallel `PTZ-LZ2` Dedup Save Archiver, Hardware SHA-NI SHA-256,
+//! ArkBoost v2.8.4 — FastCDC Parallel `PTZ-LZ2` Dedup Save Archiver, Hardware SHA-NI SHA-256,
 //! Entropy-Guided Storage Scanner (Parallel WOF), Parallel 64-Slot LRU Restore & BC7/BC6H Suite.
 //!
 //! Zero external crates, zero `.unwrap()`/`.expect()` outside `#[cfg(test)]`, zero DLL injection.
@@ -528,12 +528,14 @@ pub fn export_ark_wof_compression_script(
         }
         lines.push(")".to_string());
         lines.push("if ($Revert) {".to_string());
-        lines.push("  foreach ($f in ($lzx + $xp8)) { if (Test-Path -LiteralPath $f) { compact.exe /u $f | Out-Null } }".to_string());
-        lines.push("  Write-Output 'WOF_REVERT_DONE'".to_string());
+        lines.push("  $ok = 0; $skip = 0".to_string());
+        lines.push("  foreach ($f in ($lzx + $xp8)) { if (Test-Path -LiteralPath $f) { compact.exe /u $f | Out-Null; if ($LASTEXITCODE -eq 0) { $ok++ } else { $skip++ } } }".to_string());
+        lines.push("  Write-Output \"WOF_REVERT_DONE|ok=$ok|skip=$skip\"".to_string());
         lines.push("} else {".to_string());
-        lines.push("  foreach ($f in $lzx) { if (Test-Path -LiteralPath $f) { compact.exe /c /exe:lzx $f | Out-Null } }".to_string());
-        lines.push("  foreach ($f in $xp8) { if (Test-Path -LiteralPath $f) { compact.exe /c /exe:xpress8k $f | Out-Null } }".to_string());
-        lines.push("  Write-Output 'WOF_APPLY_DONE'".to_string());
+        lines.push("  $ok = 0; $skip = 0".to_string());
+        lines.push("  foreach ($f in $lzx) { if (Test-Path -LiteralPath $f) { compact.exe /c /exe:lzx $f | Out-Null; if ($LASTEXITCODE -eq 0) { $ok++ } else { $skip++ } } }".to_string());
+        lines.push("  foreach ($f in $xp8) { if (Test-Path -LiteralPath $f) { compact.exe /c /exe:xpress8k $f | Out-Null; if ($LASTEXITCODE -eq 0) { $ok++ } else { $skip++ } } }".to_string());
+        lines.push("  Write-Output \"WOF_APPLY_DONE|ok=$ok|skip=$skip\"".to_string());
         lines.push("}".to_string());
     }
     let body = lines.join("\r\n") + "\r\n";
@@ -922,11 +924,11 @@ fn decode_and_verify_arkz2_chunk(
     codec: u8,
     raw_len: usize,
     c_sha_exp: &[u8; 32],
-    payload: Vec<u8>,
+    payload: &[u8],
 ) -> Result<Vec<u8>, String> {
     let decoded = match codec {
-        0 => payload,
-        1 => ptz_lz2_decode(&payload, raw_len)
+        0 => payload.to_vec(),
+        1 => ptz_lz2_decode(payload, raw_len)
             .map_err(|e| format!("ARKZ v2 PTZ-LZ2 decode error: {e}"))?,
         _ => {
             return Err(format!("ARKZ v2 unknown chunk codec: {codec}"));
@@ -1116,7 +1118,7 @@ fn restore_arkz_v2(archive_path: &Path, dest_dir: &Path) -> Result<(usize, u64, 
             let mut win_decoded: HashMap<u32, Vec<u8>> = HashMap::with_capacity(misses.len());
             if misses.len() == 1 {
                 if let Some((cid, codec, raw_len, c_sha_exp, payload)) = misses.pop() {
-                    let dec = decode_and_verify_arkz2_chunk(codec, raw_len, &c_sha_exp, payload)?;
+                    let dec = decode_and_verify_arkz2_chunk(codec, raw_len, &c_sha_exp, &payload)?;
                     win_decoded.insert(cid, dec);
                 }
             } else if misses.len() >= 2 {
@@ -1131,7 +1133,7 @@ fn restore_arkz_v2(archive_path: &Path, dest_dir: &Path) -> Result<(usize, u64, 
                             codec,
                             raw_len,
                             c_sha_exp,
-                            payload.clone(),
+                            payload.as_slice(),
                         );
                         if let Ok(mut g) = slots[i].lock() {
                             *g = Some(res);
@@ -1472,7 +1474,7 @@ pub fn export_ark_sys_hygiene_script(
 // 5. DevKit / UE 5.5 Data Efficiency Header (`HyperDataPzr1.h`)
 // ============================================================================
 
-pub const HYPER_ARK_DATA_PZR1_H: &str = r#"// ArkHyperPathMod v2.8.3 — BC7/BC6H Plane De-Interleaver, 3-Probe Entropy Gate & Zen DDC Guide
+pub const HYPER_ARK_DATA_PZR1_H: &str = r#"// ArkHyperPathMod v2.8.4 — BC7/BC6H Plane De-Interleaver, 3-Probe Entropy Gate & Zen DDC Guide
 // Single-Player / Unofficial ARK DevKit (UE 5.5) only — zero external dependencies.
 #pragma once
 #include <cmath>

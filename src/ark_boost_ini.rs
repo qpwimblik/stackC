@@ -1,4 +1,4 @@
-//! ArkBoost v2.8.3 — Crash-Safe UE 5.5 INI Patcher, BattlEye-Safe Policy Isolation,
+//! ArkBoost v2.8.4 — Crash-Safe UE 5.5 INI Patcher, BattlEye-Safe Policy Isolation,
 //! Chaos Physics & Harmonic Substeps, Data-Efficiency Streaming + Net/Audio/GC Hygiene,
 //! Fast-Loading IoDispatcher + Async PSO Precaching + Level-Unload GC, Batched + LCN
 //! Active-Map/CurseForge Pre-Warmer, Two-Stage Overlapped Launch & Load-Burst Profiler.
@@ -2304,6 +2304,20 @@ pub fn run_ark_load_bench(audit: &ArkHostAudit) -> ArkLoadBenchReport {
     }
 }
 
+pub(crate) fn classify_govern_phase(applied: usize, denied: usize, any_burst: bool) -> &'static str {
+    if applied == 0 && denied > 0 {
+        if any_burst {
+            "battleye_loading_burst"
+        } else {
+            "battleye_protected"
+        }
+    } else if any_burst {
+        "loading_burst"
+    } else {
+        "gameplay"
+    }
+}
+
 pub fn govern_ark_once(audit: &ArkHostAudit) -> String {
     let pids = win_rt::find_ark_pids();
     if pids.is_empty() {
@@ -2334,7 +2348,7 @@ pub fn govern_ark_once(audit: &ArkHostAudit) -> String {
     let power_state = if audit.sys_env.on_battery { "battery" } else { "ac" };
     let mut applied = 0usize;
     let mut denied = 0usize;
-    let mut phase = "gameplay";
+    let mut any_burst = false;
     let mut max_io_mb_s = 0.0f64;
     let allow_affinity = audit.sys_env.processor_groups <= 1;
     for pid in &pids {
@@ -2347,19 +2361,17 @@ pub fn govern_ark_once(audit: &ArkHostAudit) -> String {
             denied += 1;
         }
         if is_burst {
-            phase = "loading_burst";
+            any_burst = true;
         }
         if io_mb_s > max_io_mb_s {
             max_io_mb_s = io_mb_s;
         }
     }
-    if applied == 0 && denied > 0 {
-        phase = "battleye_protected";
-    }
+    let phase = classify_govern_phase(applied, denied, any_burst);
     format!(
         "GOVERN|state={phase}|pids={}|applied={applied}|access_denied={denied}|io_mb_s={max_io_mb_s:.1}|affinity={:?}|vram={usage_mb}/{budget_mb}MB|vram_pct={vram_pct:.1}%|vram_warn={vram_warn}|vram_delta={vram_delta_mb:+}MB|spill_risk={vram_spill_risk}|power={power_state}",
         pids.len(),
-        if phase == "loading_burst" || phase == "battleye_protected" { None } else { aff }
+        if phase.contains("loading_burst") || phase == "battleye_protected" { None } else { aff }
     )
 }
 
@@ -2380,7 +2392,7 @@ pub fn watch_ark_session(audit: &ArkHostAudit, ticks: usize, interval_ms: u64) -
             .find_map(|tok| tok.strip_prefix("io_mb_s="))
             .and_then(|s| s.parse::<f64>().ok())
             .unwrap_or(0.0);
-        let is_burst = line.contains("state=loading_burst") || io_val >= 20.0;
+        let is_burst = line.contains("loading_burst") || io_val >= 20.0;
         if is_burst {
             if !in_burst {
                 in_burst = true;
@@ -3474,5 +3486,13 @@ mod tests {
         assert_eq!(select_ark_gameplay_affinity(true, 0xFF, false, 0, 1, 16), Some(0xFF));
         assert_eq!(select_ark_gameplay_affinity(false, 0, true, 0x0F, 1, 16), None);
         assert_eq!(select_ark_gameplay_affinity(false, 0, true, 0x3F, 1, 16), Some(0x3F));
+    }
+
+    #[test]
+    fn v284_battleye_loading_burst_state_preserved() {
+        assert_eq!(classify_govern_phase(0, 1, true), "battleye_loading_burst");
+        assert_eq!(classify_govern_phase(0, 1, false), "battleye_protected");
+        assert_eq!(classify_govern_phase(1, 0, true), "loading_burst");
+        assert_eq!(classify_govern_phase(1, 0, false), "gameplay");
     }
 }

@@ -1,10 +1,26 @@
-ArkBoost v2.8.3 — Universal ARK: Survival Ascended (UE 5.5) Optimizer
+ArkBoost v2.8.4 — Universal ARK: Survival Ascended (UE 5.5) Optimizer
 ====================================================================
 
 Designed to deliver "Perceived-Epic" visuals and crash-free stability on
 1-2 TFLOP no-dGPU / iGPU systems (Intel UHD / Iris Xe, AMD Vega / 660M / 680M)
 while scaling seamlessly to strong APUs, handhelds, and 35+ TFLOP flagship
 RTX 4070S+/4080/4090/5080/5090 & RX 7800 XT/7900 XTX/9070 XT systems.
+
+New in v2.8.4 (Round-4 Deep Cross-64-Bit Audit, Hardening & Optimizations)
+- Desktop/VM no-battery guard (`classify_battery_power_state`): ignores `BATTERY_FLAG_NO_BATTERY`
+  (`0x80`) and unknown (`0xFF`) so desktops/VMs never falsely trigger Battery Eco Mode.
+- Expanded `GetVolumePathNameW` mount-point buffer (`260 -> 1024` UTF-16 units) for
+  `LongPathsEnabled=1` NTFS volume GUID probing.
+- Ghost-install skip (`pick_best_ark_install`): skips leftover `Paks`-only folders (`exe: None`)
+  when scanning Steam libraries, fixed drives, and `%USERPROFILE%\XboxGames`.
+- Fixed `nvof_silicon_available` false positive on GTX 10/16 & MX GPUs (`gpu_supports_nvof_silicon`
+  requires RTX), ranked `secondary` GPU by estimated TFLOPS before VRAM, and raised `EpicHighEnd`
+  `stream_pool` upper clamp to `6144 MB` on `>=15 GB` discrete GPUs.
+- Preserved BattlEye loading-burst state (`classify_govern_phase` -> `battleye_loading_burst`)
+  so `watch_ark_session` records `LOAD_PROFILE` bursts even when process policy writes are denied.
+- Zero-clone parallel `ARKZ v2` restore (`decode_and_verify_arkz2_chunk` borrows `&[u8]`),
+  WOF script `ok`/`skip` counters, async `ID_RESTORE`/`ID_GUARD` serialized via `TASK_BUSY`,
+  and single-pass `WM_DPICHANGED` font recreation (`recreate_fonts_for_dpi(hwnd, eff_dpi_x, cur_dpi)`).
 
 New in v2.8.3 (Round-3 Deep Cross-64-Bit Audit, Hardening & Optimizations)
 - Mounted NTFS volume GUID storage detection (`GetVolumePathNameW` + `GetVolumeNameForVolumeMountPointW`

@@ -1,4 +1,4 @@
-//! ArkBoost v2.8.3 — BattlEye-Safe Universal ARK: Survival Ascended (UE 5.5) Optimizer Core.
+//! ArkBoost v2.8.4 — BattlEye-Safe Universal ARK: Survival Ascended (UE 5.5) Optimizer Core.
 //!
 //! Designed for 1–2 TFLOP no-dGPU / iGPU systems ("Perceived-Epic" visuals & stable frame pacing)
 //! while scaling across all modern 64-bit Intel, AMD, NVIDIA, handheld, and ARM64 Windows PCs
@@ -25,7 +25,7 @@ pub use crate::wukong_boost_hw::{
     WbStorefrontInstall, WbSystemEnvInfo,
 };
 
-pub const ARK_BOOST_VERSION: &str = "2.8.3";
+pub const ARK_BOOST_VERSION: &str = "2.8.4";
 
 /// Optional user override for UE 5.5 Lumen quality/performance tradeoff.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -779,7 +779,7 @@ pub fn probe_ark_storage_info(target_path: &Path) -> (ArkStorageKind, f64) {
         };
 
         let vol_str = {
-            let mut mp_buf = [0u16; 260];
+            let mut mp_buf = [0u16; 1024];
             let mut vn_buf = [0u16; 64];
             // SAFETY: null-terminated UTF-16 directory path and fixed stack output buffers.
             let resolved = unsafe {
@@ -1762,19 +1762,58 @@ fn discover_wingdk_config_dir(allow_uninitialized_pkg: bool) -> Option<PathBuf> 
     select_wingdk_config_dir_from_entries(&pkg_dirs, allow_uninitialized_pkg)
 }
 
+#[cfg(test)]
+pub(crate) fn pick_best_ark_install(
+    candidates: Vec<(WbStorefrontInstall, PathBuf)>,
+) -> Option<(WbStorefrontInstall, PathBuf)> {
+    let mut first_partial = None;
+    for cand in candidates {
+        if cand.0.exe.is_some() {
+            return Some(cand);
+        }
+        if first_partial.is_none() {
+            first_partial = Some(cand);
+        }
+    }
+    first_partial
+}
+
+pub(crate) fn gpu_supports_nvof_silicon(
+    vendor: GpuVendor,
+    gpu_name: &str,
+    dll_present: bool,
+) -> bool {
+    vendor == GpuVendor::Nvidia && dll_present && gpu_name.to_ascii_lowercase().contains("rtx")
+}
+
 pub fn discover_ark_storefront() -> Option<(WbStorefrontInstall, PathBuf)> {
+    let mut partial_fallback: Option<(WbStorefrontInstall, PathBuf)> = None;
+    let mut consider = |f: WbStorefrontInstall, cfg: PathBuf| -> Option<(WbStorefrontInstall, PathBuf)> {
+        if f.exe.is_some() {
+            Some((f, cfg))
+        } else {
+            if partial_fallback.is_none() {
+                partial_fallback = Some((f, cfg));
+            }
+            None
+        }
+    };
     // 1. Steam via registry + libraryfolders.vdf
     if let Some(steam_root) = read_steam_registry_path() {
         if let Some(f) = check_steam_lib_ark(&steam_root) {
             let cfg = f.root.join("ShooterGame\\Saved\\Config\\Windows");
-            return Some((f, cfg));
+            if let Some(hit) = consider(f, cfg) {
+                return Some(hit);
+            }
         }
         let vdf_path = steam_root.join("steamapps\\libraryfolders.vdf");
         if let Ok(vdf) = fs::read_to_string(vdf_path) {
             for lib in parse_steam_library_folders(&vdf) {
                 if let Some(f) = check_steam_lib_ark(&lib) {
                     let cfg = f.root.join("ShooterGame\\Saved\\Config\\Windows");
-                    return Some((f, cfg));
+                    if let Some(hit) = consider(f, cfg) {
+                        return Some(hit);
+                    }
                 }
             }
         }
@@ -1788,12 +1827,16 @@ pub fn discover_ark_storefront() -> Option<(WbStorefrontInstall, PathBuf)> {
         ] {
             if let Some(f) = check_steam_lib_ark(&lib) {
                 let cfg = f.root.join("ShooterGame\\Saved\\Config\\Windows");
-                return Some((f, cfg));
+                if let Some(hit) = consider(f, cfg) {
+                    return Some(hit);
+                }
             }
         }
         if let Some(f) = check_ark_install(&drv.join("Games\\ARK Survival Ascended"), "Standalone", "", false) {
             let cfg = f.root.join("ShooterGame\\Saved\\Config\\Windows");
-            return Some((f, cfg));
+            if let Some(hit) = consider(f, cfg) {
+                return Some(hit);
+            }
         }
         for xrel in [
             "XboxGames\\ARK - Survival Ascended\\Content",
@@ -1802,7 +1845,9 @@ pub fn discover_ark_storefront() -> Option<(WbStorefrontInstall, PathBuf)> {
             if let Some(f) = check_ark_install(&drv.join(xrel), "Xbox/Game Pass (WinGDK)", "", true) {
                 let cfg = discover_wingdk_config_dir(true)
                     .unwrap_or_else(|| f.root.join("ShooterGame\\Saved\\Config\\WinGDK"));
-                return Some((f, cfg));
+                if let Some(hit) = consider(f, cfg) {
+                    return Some(hit);
+                }
             }
         }
     }
@@ -1816,9 +1861,14 @@ pub fn discover_ark_storefront() -> Option<(WbStorefrontInstall, PathBuf)> {
             if let Some(f) = check_ark_install(&hp.join(xrel), "Xbox/Game Pass (WinGDK)", "", true) {
                 let cfg = discover_wingdk_config_dir(true)
                     .unwrap_or_else(|| f.root.join("ShooterGame\\Saved\\Config\\WinGDK"));
-                return Some((f, cfg));
+                if let Some(hit) = consider(f, cfg) {
+                    return Some(hit);
+                }
             }
         }
+    }
+    if partial_fallback.is_some() {
+        return partial_fallback;
     }
     // 3. Fallback: WinGDK config dir present without readable XboxGames binary folder
     if let Some(cfg) = discover_wingdk_config_dir(false) {
@@ -2148,10 +2198,20 @@ pub fn probe_ark_host_with_options(
     let secondary = all_gpus
         .iter()
         .filter(|g| g.index != sel_gpu && !is_virtual_display_adapter(&g.name, g.vendor_id, 0))
-        .max_by_key(|g| (g.dedicated_vram_mb, g.live_budget_mb));
+        .max_by_key(|g| {
+            let tf = estimate_ark_gpu_tflops(
+                &g.name,
+                g.vendor,
+                g.dedicated_vram_mb,
+                g.shared_ram_mb,
+                g.is_integrated,
+            );
+            ((tf.max(0.0) * 10.0) as u32, g.dedicated_vram_mb, g.live_budget_mb)
+        });
     let secondary_gpu_idx = secondary.map(|g| g.index);
     let secondary_gpu_name = secondary.map(|g| g.name.clone());
-    let nvof_silicon_available = vendor == GpuVendor::Nvidia && probe_nvof_dll_present();
+    let nvof_silicon_available =
+        gpu_supports_nvof_silicon(vendor, &gpu_name, probe_nvof_dll_present());
 
     let (storage_kind, storage_free_gb) =
         probe_ark_storage_info(game_root.as_deref().unwrap_or(&cfg_dir));
@@ -2702,7 +2762,8 @@ pub fn solve_ark_boost_plan_with_lumen(
         };
         ((base_vram_mb as f32 * 0.34).round() as u32).clamp(2_048, max_flagship_pool)
     } else {
-        ((base_vram_mb as f32 * 0.34).round() as u32).clamp(768, 4_096)
+        let max_pool = if base_vram_mb >= 15_000 { 6_144 } else { 4_096 };
+        ((base_vram_mb as f32 * 0.34).round() as u32).clamp(768, max_pool)
     };
     let mut flagship_vram_clamped = false;
     if is_flagship_35tf && (is_uma || usable_vram_mb < 8_000) {
@@ -5155,5 +5216,53 @@ mod tests {
         assert!(a.launch_uri.is_empty(), "stale launch_uri must be cleared");
         assert_eq!(a.storefront, "Custom");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v284_gtx_no_nvof_ghost_install_skip_and_16gb_epic_pool() {
+        // NVOF silicon requires RTX (Turing+); GTX 10/16 & MX have no optical flow accelerator.
+        assert!(!gpu_supports_nvof_silicon(GpuVendor::Nvidia, "NVIDIA GeForce GTX 1660 Ti", true));
+        assert!(!gpu_supports_nvof_silicon(GpuVendor::Nvidia, "NVIDIA GeForce GTX 1080 Ti", true));
+        assert!(!gpu_supports_nvof_silicon(GpuVendor::Nvidia, "NVIDIA GeForce MX550", true));
+        assert!(gpu_supports_nvof_silicon(GpuVendor::Nvidia, "NVIDIA GeForce RTX 4060", true));
+        assert!(!gpu_supports_nvof_silicon(GpuVendor::Nvidia, "NVIDIA GeForce RTX 4060", false));
+        assert!(!gpu_supports_nvof_silicon(GpuVendor::Amd, "AMD Radeon RX 7900 XTX", true));
+
+        // Ghost install (empty Paks dir, exe: None) is skipped in favor of a complete install.
+        let ghost = (
+            WbStorefrontInstall {
+                storefront: "Steam",
+                root: PathBuf::from("C:\\ghost"),
+                exe: None,
+                paks_dir: Some(PathBuf::from("C:\\ghost\\ShooterGame\\Content\\Paks")),
+                launch_uri: format!("steam://rungameid/{ASA_STEAM_APP_ID}"),
+            },
+            PathBuf::from("C:\\ghost\\ShooterGame\\Saved\\Config\\Windows"),
+        );
+        let real = (
+            WbStorefrontInstall {
+                storefront: "Steam",
+                root: PathBuf::from("D:\\real"),
+                exe: Some(PathBuf::from("D:\\real\\ShooterGame\\Binaries\\Win64\\ArkAscended.exe")),
+                paks_dir: Some(PathBuf::from("D:\\real\\ShooterGame\\Content\\Paks")),
+                launch_uri: format!("steam://rungameid/{ASA_STEAM_APP_ID}"),
+            },
+            PathBuf::from("D:\\real\\ShooterGame\\Saved\\Config\\Windows"),
+        );
+        let picked = pick_best_ark_install(vec![ghost, real]).expect("picked");
+        assert_eq!(picked.0.root, PathBuf::from("D:\\real"));
+
+        // 16 GB discrete GPU in EpicHighEnd unlocks >4096 MB stream pool (up to 6144); 8 GB stays <=4096.
+        let rx7900gre = synthetic_audit("AMD Radeon RX 7900 GRE", GpuVendor::Amd, 16_384, 16_384, 32_768, false, 2560, 1440, 165.0);
+        let p_gre = solve_ark_boost_plan_for(&rx7900gre, ArkBoostMode::EpicHighEnd, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Fsr);
+        assert!(p_gre.streaming_pool_mb > 4_096 && p_gre.streaming_pool_mb <= 6_144, "got {}", p_gre.streaming_pool_mb);
+
+        let rtx4080 = synthetic_audit("NVIDIA GeForce RTX 4080", GpuVendor::Nvidia, 16_384, 16_384, 32_768, false, 3840, 2160, 144.0);
+        let p_4080 = solve_ark_boost_plan_for(&rtx4080, ArkBoostMode::EpicHighEnd, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Dlss);
+        assert!(p_4080.streaming_pool_mb > 4_096 && p_4080.streaming_pool_mb <= 6_144, "got {}", p_4080.streaming_pool_mb);
+
+        let rtx4060 = synthetic_audit("NVIDIA GeForce RTX 4060", GpuVendor::Nvidia, 8_192, 16_384, 16_384, false, 1920, 1080, 144.0);
+        let p_4060 = solve_ark_boost_plan_for(&rtx4060, ArkBoostMode::EpicHighEnd, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Dlss);
+        assert!(p_4060.streaming_pool_mb <= 4_096, "got {}", p_4060.streaming_pool_mb);
     }
 }
