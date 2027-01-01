@@ -1,0 +1,776 @@
+//! ArkBoost v1.1.0 — Console-Free Per-Monitor DPI v2 Win32 Dashboard.
+//!
+//! Zero external crates, `WM_COMMAND` `BN_CLICKED` filtered, full `WM_DPICHANGED` child re-layout,
+//! CRLF-normalized 512 KiB Consolas log, clean `CoUninitialize`, `--stop-gui` support.
+//! `fan_out = 4`: `crate::ark_boost_core`, `crate::ark_boost_ini`, `crate::ide_win32`, `crate::wukong_boost_hw`.
+
+#[cfg(windows)]
+mod win_gui {
+    use std::ffi::c_void;
+    use std::path::PathBuf;
+    use std::ptr::{null, null_mut};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    use crate::ark_boost_core::{
+        apply_ark_host_overrides, default_ark_boost_data_dir, format_ark_audit,
+        format_ark_diagnostic_report, format_ark_plan, format_ark_profile_diff,
+        probe_ark_host_with_options, run_ark_roofline_bench,
+        solve_ark_boost_plan_for, ArkBoostMode, ArkHostAudit, ArkPolicyMode, ArkUpscaler,
+        ARK_BOOST_VERSION,
+    };
+    use crate::ark_boost_ini::{
+        apply_ark_boost_to_dir, apply_ark_nvapi_drs_isolated, export_ark_defender_script,
+        guard_ark_boost_config, is_ark_running, launch_ark_boosted, prewarm_ark_caches,
+        restore_ark_configs, run_ark_self_test,
+    };
+    use crate::ide_win32::{to_wide, UpdateWindow, HWND, LPARAM, LRESULT, MSG, WNDCLASSEXW, WPARAM};
+    use crate::wukong_boost_hw::set_windows_high_perf_gpu_pref;
+
+    const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
+    const WS_VISIBLE: u32 = 0x1000_0000;
+    const WS_CHILD: u32 = 0x4000_0000;
+    const WS_BORDER: u32 = 0x0080_0000;
+    const WS_VSCROLL: u32 = 0x0020_0000;
+    const WS_HSCROLL: u32 = 0x0010_0000;
+    const ES_MULTILINE: u32 = 0x0004;
+    const ES_AUTOVSCROLL: u32 = 0x0040;
+    const ES_AUTOHSCROLL: u32 = 0x0080;
+    const ES_READONLY: u32 = 0x0800;
+    const WM_DESTROY: u32 = 0x0002;
+    const WM_SIZE: u32 = 0x0005;
+    const WM_CLOSE: u32 = 0x0010;
+    const WM_GETMINMAXINFO: u32 = 0x0024;
+    const WM_DPICHANGED: u32 = 0x02E0;
+    const WM_COMMAND: u32 = 0x0111;
+    const WM_SETFONT: u32 = 0x0030;
+    const EM_SETLIMITTEXT: u32 = 0x00C5;
+    const SPI_GETWORKAREA: u32 = 0x0030;
+    const SW_RESTORE: i32 = 9;
+    const BN_CLICKED: usize = 0;
+    const CW_USEDEFAULT: i32 = 0x8000_0000u32 as i32;
+
+    const ID_MODE_AUTO: usize = 101;
+    const ID_MODE_1TF_EPIC: usize = 102;
+    const ID_MODE_1TF_FPS: usize = 103;
+    const ID_MODE_BAL: usize = 104;
+    const ID_MODE_EPIC: usize = 105;
+    const ID_MODE_4K30: usize = 106;
+    const ID_MODE_BEYOND: usize = 107;
+
+    const ID_POLICY: usize = 201;
+    const ID_UPSCALER: usize = 202;
+    const ID_GPU_CYC: usize = 203;
+    const ID_DISP_CYC: usize = 204;
+    const ID_ROOFLINE: usize = 205;
+
+    const ID_APPLY: usize = 301;
+    const ID_DOCTOR: usize = 302;
+    const ID_DIFF: usize = 303;
+    const ID_LAUNCH: usize = 304;
+    const ID_RESTORE: usize = 305;
+
+    const ID_AUDIT: usize = 401;
+    const ID_GUARD: usize = 402;
+    const ID_DGPU: usize = 403;
+    const ID_DEFENDER: usize = 404;
+    const ID_SELFTEST: usize = 405;
+    const ID_NV_DRS: usize = 406;
+
+    const ID_STATUS_LBL: usize = 501;
+    const ID_LOG: usize = 502;
+
+    const WIN_CLS_NAME: &str = "ArkBoostDashboard";
+    const BASE_W: i32 = 960;
+    const BASE_H: i32 = 680;
+    const LAYOUT: &[(usize, i32, i32, i32, i32)] = &[
+        (ID_STATUS_LBL, 14, 12, 920, 20),
+        // Row 1: 7 Modes (x=14..934, 12px gaps)
+        (ID_MODE_AUTO, 14, 38, 96, 28),
+        (ID_MODE_1TF_EPIC, 122, 38, 128, 28),
+        (ID_MODE_1TF_FPS, 262, 38, 118, 28),
+        (ID_MODE_BAL, 392, 38, 112, 28),
+        (ID_MODE_EPIC, 516, 38, 96, 28),
+        (ID_MODE_BEYOND, 624, 38, 174, 28),
+        (ID_MODE_4K30, 810, 38, 124, 28),
+        // Row 2: Policy / Upscaler / HW / Roofline
+        (ID_POLICY, 14, 74, 212, 28),
+        (ID_UPSCALER, 234, 74, 164, 28),
+        (ID_GPU_CYC, 406, 74, 152, 28),
+        (ID_DISP_CYC, 566, 74, 158, 28),
+        (ID_ROOFLINE, 732, 74, 202, 28),
+        // Row 3: Primary Actions
+        (ID_APPLY, 14, 110, 178, 28),
+        (ID_DOCTOR, 200, 110, 178, 28),
+        (ID_DIFF, 386, 110, 178, 28),
+        (ID_LAUNCH, 572, 110, 178, 28),
+        (ID_RESTORE, 758, 110, 176, 28),
+        // Row 4: 6 Utilities (x=14..934, 8px gaps)
+        (ID_AUDIT, 14, 146, 140, 28),
+        (ID_GUARD, 162, 146, 132, 28),
+        (ID_DGPU, 302, 146, 140, 28),
+        (ID_NV_DRS, 450, 146, 140, 28),
+        (ID_DEFENDER, 598, 146, 160, 28),
+        (ID_SELFTEST, 766, 146, 168, 28),
+    ];
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct ArkRect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct ArkPt {
+        x: i32,
+        y: i32,
+    }
+
+    #[repr(C)]
+    struct ArkMinMaxInfo {
+        reserved: ArkPt,
+        max_size: ArkPt,
+        max_pos: ArkPt,
+        min_track_size: ArkPt,
+        max_track_size: ArkPt,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleW(n: *const u16) -> *mut c_void;
+        fn GetProcAddress(h: isize, s: *const u8) -> *const c_void;
+        fn GetConsoleProcessList(l: *mut u32, c: u32) -> u32;
+        fn FreeConsole() -> i32;
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn RegisterClassExW(wc: *const WNDCLASSEXW) -> u16;
+        fn CreateWindowExW(
+            ex: u32, cls: *const u16, n: *const u16, st: u32,
+            x: i32, y: i32, w: i32, h: i32,
+            p: HWND, m: *mut c_void, i: *mut c_void, pr: *mut c_void,
+        ) -> HWND;
+        fn DefWindowProcW(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT;
+        fn GetMessageW(m: *mut MSG, h: HWND, a: u32, b: u32) -> i32;
+        fn TranslateMessage(m: *const MSG) -> i32;
+        fn DispatchMessageW(m: *const MSG) -> LRESULT;
+        fn PostQuitMessage(c: i32);
+        fn PostMessageW(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> i32;
+        fn FindWindowW(cls: *const u16, t: *const u16) -> HWND;
+        fn ShowWindow(h: HWND, cmd: i32) -> i32;
+        fn SetForegroundWindow(h: HWND) -> i32;
+        fn GetClientRect(h: HWND, r: *mut ArkRect) -> i32;
+        fn SetWindowTextW(h: HWND, t: *const u16) -> i32;
+        fn SendMessageW(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT;
+        fn MoveWindow(h: HWND, x: i32, y: i32, w: i32, hh: i32, r: i32) -> i32;
+        fn GetDlgItem(h: HWND, id: i32) -> HWND;
+        fn LoadCursorW(i: *mut c_void, n: *const u16) -> *mut c_void;
+        fn LoadImageW(i: *mut c_void, n: *const u16, ty: u32, cx: i32, cy: i32, l: u32) -> *mut c_void;
+        fn DestroyIcon(h: *mut c_void) -> i32;
+        fn GetSystemMetrics(i: i32) -> i32;
+        fn SystemParametersInfoW(a: u32, p: u32, pv: *mut c_void, wi: u32) -> i32;
+    }
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn CreateFontW(
+            h: i32, w: i32, e: i32, o: i32, wt: i32, it: u32, ul: u32, st: u32,
+            cs: u32, op: u32, cp: u32, q: u32, pf: u32, f: *const u16,
+        ) -> *mut c_void;
+        fn DeleteObject(o: *mut c_void) -> i32;
+    }
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoInitializeEx(r: *mut c_void, c: u32) -> i32;
+        fn CoUninitialize();
+    }
+
+    static SEL_MODE: Mutex<ArkBoostMode> = Mutex::new(ArkBoostMode::Auto);
+    static SEL_POLICY: Mutex<ArkPolicyMode> = Mutex::new(ArkPolicyMode::MultiplayerSafe);
+    static SEL_UPSCALER: Mutex<ArkUpscaler> = Mutex::new(ArkUpscaler::Tsr);
+    static SEL_GPU: AtomicUsize = AtomicUsize::new(usize::MAX);
+    static SEL_DISP: AtomicUsize = AtomicUsize::new(usize::MAX);
+    static GAME_DIR_OV: Mutex<Option<PathBuf>> = Mutex::new(None);
+    static CFG_DIR_OV: Mutex<Option<PathBuf>> = Mutex::new(None);
+    static H_ICON: AtomicUsize = AtomicUsize::new(0);
+    static H_MAIN: AtomicUsize = AtomicUsize::new(0);
+    static H_FONT_UI: AtomicUsize = AtomicUsize::new(0);
+    static H_FONT_MONO: AtomicUsize = AtomicUsize::new(0);
+    static CUR_DPI: AtomicUsize = AtomicUsize::new(96);
+
+    fn scaled(px: i32, dpi: i32) -> i32 {
+        ((px as i64 * dpi as i64) / 96).max(1) as i32
+    }
+
+    fn set_ctrl_text(hwnd: HWND, id: usize, text: &str) {
+        // SAFETY: valid child handle lookup inside our window.
+        unsafe {
+            let child = GetDlgItem(hwnd, id as i32);
+            if !child.is_null() {
+                let w = to_wide(text);
+                let _ = SetWindowTextW(child, w.as_ptr());
+            }
+        }
+    }
+
+    fn set_log(hwnd: HWND, text: &str) {
+        let crlf = text.replace("\r\n", "\n").replace('\n', "\r\n");
+        let clipped = if crlf.len() > 500_000 { &crlf[..500_000] } else { &crlf };
+        set_ctrl_text(hwnd, ID_LOG, clipped);
+    }
+
+    fn current_audit(run_bench: bool) -> ArkHostAudit {
+        let g = SEL_GPU.load(Ordering::Relaxed);
+        let d = SEL_DISP.load(Ordering::Relaxed);
+        let g_opt = if g == usize::MAX { None } else { Some(g as u32) };
+        let d_opt = if d == usize::MAX { None } else { Some(d as u32) };
+        let mut a = probe_ark_host_with_options(g_opt, d_opt, run_bench);
+        let gd = GAME_DIR_OV.lock().ok().and_then(|x| x.clone());
+        let cd = CFG_DIR_OV.lock().ok().and_then(|x| x.clone());
+        apply_ark_host_overrides(&mut a, gd.as_deref(), cd.as_deref());
+        a
+    }
+
+    fn cur_selection() -> (ArkBoostMode, ArkPolicyMode, ArkUpscaler) {
+        let m = SEL_MODE.lock().map(|x| *x).unwrap_or(ArkBoostMode::Auto);
+        let p = SEL_POLICY.lock().map(|x| *x).unwrap_or(ArkPolicyMode::MultiplayerSafe);
+        let u = SEL_UPSCALER.lock().map(|x| *x).unwrap_or(ArkUpscaler::Tsr);
+        (m, p, u)
+    }
+
+    fn refresh_status(hwnd: HWND, a: &ArkHostAudit) {
+        let (m, pol, up) = cur_selection();
+        let pol_short = if pol == ArkPolicyMode::MultiplayerSafe { "BattlEye-Safe" } else { "SP-Max" };
+        let line = format!(
+            "Mode: {} | Policy: {} | {} | {} ({:.1} TF, {}) | ASA: {}",
+            m.slug(),
+            pol_short,
+            up.slug().to_ascii_uppercase(),
+            a.gpu_name,
+            a.measured_tflops.unwrap_or(a.est_tflops),
+            a.roofline_class.label(),
+            if a.config_dir_exists { a.storefront } else { "Not Found" }
+        );
+        set_ctrl_text(hwnd, ID_STATUS_LBL, &line);
+        set_ctrl_text(
+            hwnd,
+            ID_POLICY,
+            if pol == ArkPolicyMode::MultiplayerSafe {
+                "Policy: BattlEye-Safe"
+            } else {
+                "Policy: Single-Player Max"
+            },
+        );
+        set_ctrl_text(hwnd, ID_UPSCALER, &format!("Upscaler: {}", up.slug().to_ascii_uppercase()));
+    }
+
+    fn get_window_dpi(hwnd: HWND) -> i32 {
+        // SAFETY: optional Win10 1607+ API lookup; falls back cleanly to 96 DPI.
+        unsafe {
+            let u32_mod = GetModuleHandleW(to_wide("user32.dll").as_ptr()) as isize;
+            if u32_mod != 0 && !hwnd.is_null() {
+                let p = GetProcAddress(u32_mod, b"GetDpiForWindow\0".as_ptr());
+                if !p.is_null() {
+                    let f: extern "system" fn(HWND) -> u32 = std::mem::transmute(p);
+                    let d = f(hwnd) as i32;
+                    if d >= 72 {
+                        return d;
+                    }
+                }
+            }
+        }
+        96
+    }
+
+    fn recreate_fonts_for_dpi(hwnd: HWND, dpi: i32) {
+        // SAFETY: replaces owned GDI fonts on DPI change and deletes old handles cleanly.
+        unsafe {
+            let ui_font = CreateFontW(-scaled(12, dpi), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, to_wide("Segoe UI").as_ptr());
+            let mono_font = CreateFontW(-scaled(13, dpi), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, to_wide("Consolas").as_ptr());
+            let old_ui = H_FONT_UI.swap(ui_font as usize, Ordering::Relaxed) as *mut c_void;
+            let old_mono = H_FONT_MONO.swap(mono_font as usize, Ordering::Relaxed) as *mut c_void;
+            for &(id, _, _, _, _) in LAYOUT {
+                let c = GetDlgItem(hwnd, id as i32);
+                if !c.is_null() {
+                    let _ = SendMessageW(c, WM_SETFONT, ui_font as usize, 1);
+                }
+            }
+            let log = GetDlgItem(hwnd, ID_LOG as i32);
+            if !log.is_null() {
+                let _ = SendMessageW(log, WM_SETFONT, mono_font as usize, 1);
+            }
+            if !old_ui.is_null() { let _ = DeleteObject(old_ui); }
+            if !old_mono.is_null() { let _ = DeleteObject(old_mono); }
+        }
+    }
+
+    fn enable_dpi_v2() {
+        // SAFETY: optional Win10+ API lookup via kernel32; ignored if unavailable.
+        unsafe {
+            let k32 = GetModuleHandleW(to_wide("user32.dll").as_ptr()) as isize;
+            if k32 != 0 {
+                let p = GetProcAddress(k32, b"SetProcessDpiAwarenessContext\0".as_ptr());
+                if !p.is_null() {
+                    let f: extern "system" fn(isize) -> i32 = std::mem::transmute(p);
+                    let _ = f(-4isize); // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+                }
+            }
+        }
+    }
+
+    fn apply_layout(hwnd: HWND, cw: i32, ch: i32, dpi: i32) {
+        // SAFETY: valid child controls owned by hwnd.
+        unsafe {
+            for &(id, x, y, w, h) in LAYOUT {
+                let child = GetDlgItem(hwnd, id as i32);
+                if !child.is_null() {
+                    let _ = MoveWindow(child, scaled(x, dpi), scaled(y, dpi), scaled(w, dpi), scaled(h, dpi), 1);
+                }
+            }
+            let log = GetDlgItem(hwnd, ID_LOG as i32);
+            if !log.is_null() {
+                let lx = scaled(14, dpi);
+                let ly = scaled(184, dpi);
+                let lw = (cw - scaled(28, dpi)).max(200);
+                let lh = (ch - ly - scaled(14, dpi)).max(120);
+                let _ = MoveWindow(log, lx, ly, lw, lh, 1);
+            }
+        }
+    }
+
+    fn handle_button(hwnd: HWND, id: usize) {
+        match id {
+            ID_MODE_AUTO => { if let Ok(mut g) = SEL_MODE.lock() { *g = ArkBoostMode::Auto; } }
+            ID_MODE_1TF_EPIC => { if let Ok(mut g) = SEL_MODE.lock() { *g = ArkBoostMode::PerceivedEpic1Tflop; } }
+            ID_MODE_1TF_FPS => { if let Ok(mut g) = SEL_MODE.lock() { *g = ArkBoostMode::MaxFps1Tflop; } }
+            ID_MODE_BAL => { if let Ok(mut g) = SEL_MODE.lock() { *g = ArkBoostMode::BalancedApuMid; } }
+            ID_MODE_EPIC => { if let Ok(mut g) = SEL_MODE.lock() { *g = ArkBoostMode::EpicHighEnd; } }
+            ID_MODE_BEYOND => { if let Ok(mut g) = SEL_MODE.lock() { *g = ArkBoostMode::BeyondEpic35Tf; } }
+            ID_MODE_4K30 => { if let Ok(mut g) = SEL_MODE.lock() { *g = ArkBoostMode::Tv4k30Hdr; } }
+            ID_POLICY => {
+                if let Ok(mut p) = SEL_POLICY.lock() {
+                    *p = if *p == ArkPolicyMode::MultiplayerSafe {
+                        ArkPolicyMode::SinglePlayerMax
+                    } else {
+                        ArkPolicyMode::MultiplayerSafe
+                    };
+                }
+            }
+            ID_UPSCALER => {
+                if let Ok(mut u) = SEL_UPSCALER.lock() {
+                    *u = u.next();
+                }
+            }
+            ID_GPU_CYC => {
+                let a = current_audit(false);
+                if !a.all_gpus.is_empty() {
+                    let cur = a.selected_gpu_idx as usize;
+                    let pos = a.all_gpus.iter().position(|g| g.index as usize == cur).unwrap_or(0);
+                    let next = a.all_gpus[(pos + 1) % a.all_gpus.len()].index as usize;
+                    SEL_GPU.store(next, Ordering::Relaxed);
+                }
+            }
+            ID_DISP_CYC => {
+                let a = current_audit(false);
+                if !a.all_displays.is_empty() {
+                    let cur = a.selected_display_idx as usize;
+                    let pos = a.all_displays.iter().position(|d| d.index as usize == cur).unwrap_or(0);
+                    let next = a.all_displays[(pos + 1) % a.all_displays.len()].index as usize;
+                    SEL_DISP.store(next, Ordering::Relaxed);
+                }
+            }
+            _ => {}
+        }
+
+        let a = current_audit(false);
+        let (mode, policy, up) = cur_selection();
+        let plan = solve_ark_boost_plan_for(&a, mode, policy, up);
+        refresh_status(hwnd, &a);
+
+        match id {
+            ID_MODE_AUTO | ID_MODE_1TF_EPIC | ID_MODE_1TF_FPS | ID_MODE_BAL | ID_MODE_EPIC
+            | ID_MODE_BEYOND | ID_MODE_4K30 | ID_POLICY | ID_UPSCALER | ID_GPU_CYC | ID_DISP_CYC => {
+                set_log(hwnd, &format_ark_plan(&plan));
+            }
+            ID_AUDIT => {
+                set_log(hwnd, &format!("{}\n{}", format_ark_audit(&a), format_ark_plan(&plan)));
+            }
+            ID_ROOFLINE => {
+                let br = run_ark_roofline_bench(a.selected_gpu_idx);
+                let a2 = current_audit(false);
+                let p2 = solve_ark_boost_plan_for(&a2, mode, policy, up);
+                refresh_status(hwnd, &a2);
+                set_log(
+                    hwnd,
+                    &format!(
+                        "=== Live D3D11 Roofline Benchmark ===\nOK={} | Adapter={} | {:.2} TF | {:.1} GB/s | {} ({:.0} ms)\nCache: {}\nNote : {}\n\n{}",
+                        br.ok, br.adapter_name, br.tflops_median, br.bw_gbs_median,
+                        br.roofline_class.label(), br.elapsed_ms, br.cache_path, br.note,
+                        format_ark_plan(&p2)
+                    ),
+                );
+            }
+            ID_DOCTOR => {
+                set_log(hwnd, &format_ark_diagnostic_report(&a, &plan));
+            }
+            ID_DIFF => {
+                set_log(hwnd, &format_ark_profile_diff(&plan));
+            }
+            ID_APPLY => {
+                match apply_ark_boost_to_dir(&a.config_dir, &plan, false) {
+                    Ok(rep) => {
+                        let pw = prewarm_ark_caches(&a, None);
+                        set_log(
+                            hwnd,
+                            &format!(
+                                "APPLY_OK | {} settings written | backups=(E:{},G:{},S:{}) | ro_cleared={}\nConfig Dir: {}\nPrewarm   : {:.1} MB / {} files in {:.0} ms ({:.0} MB/s)\n\n{}",
+                                rep.settings_written, rep.engine_backup, rep.gus_backup, rep.scalability_backup,
+                                rep.readonly_cleared, rep.config_dir, pw.warmed_mb, pw.files_warmed,
+                                pw.elapsed_ms, pw.throughput_mb_s, format_ark_plan(&plan)
+                            ),
+                        );
+                    }
+                    Err(e) => set_log(hwnd, &format!("APPLY_ERROR: {e}")),
+                }
+            }
+            ID_LAUNCH => {
+                if is_ark_running() {
+                    set_log(hwnd, "LAUNCH_SKIP: ArkAscended.exe is already running.");
+                } else {
+                    match launch_ark_boosted(&a, &plan) {
+                        Ok(msg) => set_log(hwnd, &msg),
+                        Err(e) => set_log(hwnd, &format!("LAUNCH_ERROR: {e}")),
+                    }
+                }
+            }
+            ID_RESTORE => {
+                match restore_ark_configs(&a.config_dir, false) {
+                    Ok(msg) => set_log(hwnd, &msg),
+                    Err(e) => set_log(hwnd, &format!("RESTORE_ERROR: {e}")),
+                }
+            }
+            ID_GUARD => {
+                match guard_ark_boost_config(&a.config_dir, &plan, false) {
+                    Ok((dr, repaired)) => set_log(
+                        hwnd,
+                        &format!("DRIFT_GUARD | files={} | drifted={} | repaired={repaired}\nReasons: {:?}", dr.files_present, dr.drifted, dr.reasons),
+                    ),
+                    Err(e) => set_log(hwnd, &format!("DRIFT_GUARD_ERROR: {e}")),
+                }
+            }
+            ID_DGPU => {
+                if let Some(exe) = &a.game_exe {
+                    match set_windows_high_perf_gpu_pref(exe) {
+                        Ok(()) => set_log(hwnd, &format!("Pinned High-Performance dGPU for {}", exe.display())),
+                        Err(e) => set_log(hwnd, &format!("GPU_PREF_ERROR: {e}")),
+                    }
+                } else {
+                    set_log(hwnd, "ArkAscended.exe not located — set --game-dir first.");
+                }
+            }
+            ID_NV_DRS => {
+                set_log(hwnd, &format!("=== Isolated Per-App NVIDIA DRS (ArkAscended.exe) ===\n{}", apply_ark_nvapi_drs_isolated(&a, &plan)));
+            }
+            ID_DEFENDER => {
+                let out_dir = default_ark_boost_data_dir();
+                match export_ark_defender_script(&out_dir, &a) {
+                    Ok(path) => set_log(hwnd, &format!("Exported auditable Defender exclusion script:\n{path}")),
+                    Err(e) => set_log(hwnd, &format!("DEFENDER_SCRIPT_ERROR: {e}")),
+                }
+            }
+            ID_SELFTEST => {
+                match run_ark_self_test() {
+                    Ok(msg) => set_log(hwnd, &msg),
+                    Err(e) => set_log(hwnd, &format!("SELF_TEST_FAIL: {e}")),
+                }
+            }
+            _ => {}
+        }
+    }
+
+    unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        match msg {
+            WM_COMMAND => {
+                let code = (wp >> 16) & 0xFFFF;
+                let id = wp & 0xFFFF;
+                if code == BN_CLICKED {
+                    handle_button(hwnd, id);
+                    return 0;
+                }
+            }
+            WM_SIZE => {
+                let cw = (lp & 0xFFFF) as i32;
+                let ch = ((lp >> 16) & 0xFFFF) as i32;
+                let dpi = CUR_DPI.load(Ordering::Relaxed) as i32;
+                apply_layout(hwnd, cw, ch, dpi);
+                return 0;
+            }
+            WM_GETMINMAXINFO => {
+                // SAFETY: lp points to MINMAXINFO provided by Windows.
+                unsafe {
+                    if lp != 0 {
+                        let dpi = CUR_DPI.load(Ordering::Relaxed) as i32;
+                        let mmi = &mut *(lp as *mut ArkMinMaxInfo);
+                        mmi.min_track_size.x = scaled(760, dpi);
+                        mmi.min_track_size.y = scaled(480, dpi);
+                        return 0;
+                    }
+                }
+            }
+            WM_DPICHANGED => {
+                let new_dpi = (wp & 0xFFFF) as i32;
+                if new_dpi >= 72 {
+                    CUR_DPI.store(new_dpi as usize, Ordering::Relaxed);
+                    recreate_fonts_for_dpi(hwnd, new_dpi);
+                }
+                // SAFETY: lp points to suggested RECT from Windows on WM_DPICHANGED.
+                unsafe {
+                    if lp != 0 {
+                        let r = &*(lp as *const ArkRect);
+                        let _ = MoveWindow(hwnd, r.left, r.top, r.right - r.left, r.bottom - r.top, 1);
+                    }
+                }
+                return 0;
+            }
+            WM_CLOSE => {
+                // Fall through to DefWindowProcW -> DestroyWindow -> WM_DESTROY
+                // so owned GDI fonts and icons are freed deterministically before PostQuitMessage.
+            }
+            WM_DESTROY => {
+                // SAFETY: releases owned GDI/Icon objects once.
+                unsafe {
+                    let f1 = H_FONT_UI.swap(0, Ordering::Relaxed) as *mut c_void;
+                    if !f1.is_null() { let _ = DeleteObject(f1); }
+                    let f2 = H_FONT_MONO.swap(0, Ordering::Relaxed) as *mut c_void;
+                    if !f2.is_null() { let _ = DeleteObject(f2); }
+                    let ic = H_ICON.swap(0, Ordering::Relaxed) as *mut c_void;
+                    if !ic.is_null() { let _ = DestroyIcon(ic); }
+                    PostQuitMessage(0);
+                }
+                return 0;
+            }
+            _ => {}
+        }
+        // SAFETY: forwards unhandled messages to Windows default procedure.
+        unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+    }
+
+    pub fn stop_other_ark_boost_instances() -> usize {
+        let cls = to_wide(WIN_CLS_NAME);
+        // SAFETY: finds existing ArkBoost window and sends WM_CLOSE.
+        unsafe {
+            let h = FindWindowW(cls.as_ptr(), null());
+            if !h.is_null() {
+                let _ = PostMessageW(h, WM_CLOSE, 0, 0);
+                return 1;
+            }
+        }
+        0
+    }
+
+    fn create_child(
+        parent: HWND,
+        class: &str,
+        text: &str,
+        style: u32,
+        id: usize,
+        inst: *mut c_void,
+        font: *mut c_void,
+    ) -> HWND {
+        // SAFETY: creates child control owned by parent.
+        unsafe {
+            let h = CreateWindowExW(
+                0,
+                to_wide(class).as_ptr(),
+                to_wide(text).as_ptr(),
+                WS_CHILD | WS_VISIBLE | style,
+                0, 0, 100, 24,
+                parent,
+                id as *mut c_void,
+                inst,
+                null_mut(),
+            );
+            if !h.is_null() && !font.is_null() {
+                let _ = SendMessageW(h, WM_SETFONT, font as usize, 1);
+            }
+            h
+        }
+    }
+
+    pub fn run_gui(game_dir: Option<PathBuf>, config_dir: Option<PathBuf>) -> Result<(), String> {
+        if let Ok(mut g) = GAME_DIR_OV.lock() { *g = game_dir; }
+        if let Ok(mut c) = CFG_DIR_OV.lock() { *c = config_dir; }
+        enable_dpi_v2();
+
+        // SAFETY: detach console only if this process is its sole owner.
+        unsafe {
+            let mut pids = [0u32; 4];
+            if GetConsoleProcessList(pids.as_mut_ptr(), 4) == 1 {
+                let _ = FreeConsole();
+            }
+            let _ = CoInitializeEx(null_mut(), 0x2);
+            let inst = GetModuleHandleW(null());
+
+            let cls_w = to_wide(WIN_CLS_NAME);
+            // Single-instance check: focus existing window instead of opening a duplicate.
+            let existing = FindWindowW(cls_w.as_ptr(), null());
+            if !existing.is_null() {
+                let _ = ShowWindow(existing, SW_RESTORE);
+                let _ = SetForegroundWindow(existing);
+                CoUninitialize();
+                return Ok(());
+            }
+
+            let icon_path = std::env::current_exe()
+                .ok()
+                .and_then(|e| e.parent().map(|d| d.join("ArkBoost.ico")));
+            let icon = icon_path
+                .filter(|p| p.is_file())
+                .map(|p| LoadImageW(null_mut(), to_wide(&p.to_string_lossy()).as_ptr(), 1, 32, 32, 0x10))
+                .unwrap_or(null_mut());
+            H_ICON.store(icon as usize, Ordering::Relaxed);
+
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                style: 0x0003,
+                lpfnWndProc: wnd_proc,
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: inst,
+                hIcon: icon,
+                hCursor: LoadCursorW(null_mut(), 32512 as *const u16),
+                hbrBackground: 16 as *mut c_void, // COLOR_BTNFACE + 1
+                lpszMenuName: null(),
+                lpszClassName: cls_w.as_ptr(),
+                hIconSm: icon,
+            };
+            let _ = RegisterClassExW(&wc);
+
+            let mut wa = ArkRect::default();
+            let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut wa as *mut ArkRect).cast(), 0);
+            let sw = (wa.right - wa.left).max(GetSystemMetrics(0));
+            let sh = (wa.bottom - wa.top).max(GetSystemMetrics(1));
+            let ww = BASE_W.min(sw - 20);
+            let wh = BASE_H.min(sh - 20);
+            let wx = wa.left + ((sw - ww) / 2).max(0);
+            let wy = wa.top + ((sh - wh) / 2).max(0);
+
+            let title = format!("ArkBoost v{ARK_BOOST_VERSION} — ARK: Survival Ascended (1–2TF to 35+TF Beyond-Epic, BattlEye-Safe)");
+            let hwnd = CreateWindowExW(
+                0, cls_w.as_ptr(), to_wide(&title).as_ptr(),
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                if wx > 0 { wx } else { CW_USEDEFAULT },
+                if wy > 0 { wy } else { CW_USEDEFAULT },
+                ww, wh, null_mut(), null_mut(), inst, null_mut(),
+            );
+            if hwnd.is_null() {
+                CoUninitialize();
+                return Err("Failed to create ArkBoost Win32 window".into());
+            }
+            H_MAIN.store(hwnd as usize, Ordering::Relaxed);
+
+            let dpi = get_window_dpi(hwnd);
+            CUR_DPI.store(dpi as usize, Ordering::Relaxed);
+            if dpi != 96 {
+                let s_ww = scaled(BASE_W, dpi).min(sw - 20);
+                let s_wh = scaled(BASE_H, dpi).min(sh - 20);
+                let s_wx = wa.left + ((sw - s_ww) / 2).max(0);
+                let s_wy = wa.top + ((sh - s_wh) / 2).max(0);
+                let _ = MoveWindow(hwnd, s_wx, s_wy, s_ww, s_wh, 1);
+            }
+
+            let ui_font = CreateFontW(-scaled(12, dpi), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, to_wide("Segoe UI").as_ptr());
+            let mono_font = CreateFontW(-scaled(13, dpi), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, to_wide("Consolas").as_ptr());
+            H_FONT_UI.store(ui_font as usize, Ordering::Relaxed);
+            H_FONT_MONO.store(mono_font as usize, Ordering::Relaxed);
+
+            let _ = create_child(hwnd, "STATIC", "Probing hardware...", 0, ID_STATUS_LBL, inst, ui_font);
+            let buttons: &[(usize, &str)] = &[
+                (ID_MODE_AUTO, "Auto"),
+                (ID_MODE_1TF_EPIC, "1-2TF Epic"),
+                (ID_MODE_1TF_FPS, "1-2TF FPS"),
+                (ID_MODE_BAL, "Balanced"),
+                (ID_MODE_EPIC, "Epic"),
+                (ID_MODE_BEYOND, "35+TF Beyond-Epic"),
+                (ID_MODE_4K30, "4K30 HDR"),
+                (ID_POLICY, "Policy: BattlEye-Safe"),
+                (ID_UPSCALER, "Upscaler: TSR"),
+                (ID_GPU_CYC, "Cycle GPU"),
+                (ID_DISP_CYC, "Cycle Display"),
+                (ID_ROOFLINE, "Live Roofline Bench"),
+                (ID_APPLY, "Apply Boost"),
+                (ID_DOCTOR, "Doctor (10-Check)"),
+                (ID_DIFF, "Profile Diff"),
+                (ID_LAUNCH, "Pre-Warm + Launch"),
+                (ID_RESTORE, "Restore Original"),
+                (ID_AUDIT, "Refresh Audit"),
+                (ID_GUARD, "Drift Guard"),
+                (ID_DGPU, "Pin High-Perf"),
+                (ID_NV_DRS, "NVIDIA DRS"),
+                (ID_DEFENDER, "Defender Script"),
+                (ID_SELFTEST, "Self-Test"),
+            ];
+            for &(id, lbl) in buttons {
+                let _ = create_child(hwnd, "BUTTON", lbl, 0, id, inst, ui_font);
+            }
+            let log = create_child(
+                hwnd,
+                "EDIT",
+                "",
+                WS_BORDER | WS_VSCROLL | WS_HSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_AUTOHSCROLL | ES_READONLY,
+                ID_LOG,
+                inst,
+                mono_font,
+            );
+            if !log.is_null() {
+                let _ = SendMessageW(log, EM_SETLIMITTEXT, 524_288, 0);
+            }
+
+            let mut cr = ArkRect::default();
+            let _ = GetClientRect(hwnd, &mut cr);
+            apply_layout(hwnd, (cr.right - cr.left).max(400), (cr.bottom - cr.top).max(300), dpi);
+            let a = current_audit(false);
+            let p = solve_ark_boost_plan_for(&a, ArkBoostMode::Auto, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Tsr);
+            refresh_status(hwnd, &a);
+            set_log(hwnd, &format!("{}\n{}", format_ark_audit(&a), format_ark_plan(&p)));
+            let _ = UpdateWindow(hwnd);
+
+            let mut msg: MSG = std::mem::zeroed();
+            while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                let _ = TranslateMessage(&msg);
+                let _ = DispatchMessageW(&msg);
+            }
+            CoUninitialize();
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+pub fn run_ark_boost_gui(
+    game_dir: Option<std::path::PathBuf>,
+    config_dir: Option<std::path::PathBuf>,
+) -> Result<(), String> {
+    win_gui::run_gui(game_dir, config_dir)
+}
+
+#[cfg(windows)]
+pub fn stop_other_ark_boost_instances() -> usize {
+    win_gui::stop_other_ark_boost_instances()
+}
+
+#[cfg(not(windows))]
+pub fn run_ark_boost_gui(
+    _game_dir: Option<std::path::PathBuf>,
+    _config_dir: Option<std::path::PathBuf>,
+) -> Result<(), String> {
+    Err("ArkBoost Win32 GUI is only available on Windows.".into())
+}
+
+#[cfg(not(windows))]
+pub fn stop_other_ark_boost_instances() -> usize {
+    0
+}

@@ -1,0 +1,2091 @@
+//! ArkBoost v1.0.0 — BattlEye-Safe Universal ARK: Survival Ascended (UE 5.5) Optimizer Core.
+//!
+//! Designed for 1–2 TFLOP no-dGPU / iGPU systems ("Perceived-Epic" visuals & stable frame pacing)
+//! while scaling across all modern 64-bit Intel, AMD, NVIDIA, handheld, and ARM64 Windows PCs
+//! (Steam AppID 2399830 + Xbox / Microsoft Store / Game Pass `WinGDK`).
+//!
+//! Zero external crates, zero hardcoded user paths, zero `.unwrap()`/`.expect()` outside `#[cfg(test)]`.
+//! `fan_out = 4`: `crate::deep_hw`, `crate::hyper_unreal_core`, `crate::sat_maxsat_ext`, `crate::wukong_boost_hw`.
+
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::deep_hw::{detect_cpu_topology, query_total_ram_mb, read_defender_exclusions_lower, CpuTopologyInfo};
+use crate::hyper_unreal_core::probe_ue_display_and_best_gpu;
+pub use crate::hyper_unreal_core::GpuVendor;
+use crate::sat_maxsat_ext::hsat_mx_solve_maxsat_hybrid;
+pub use crate::wukong_boost_hw::{
+    clear_windows_high_perf_gpu_pref, enumerate_dxgi_adapters, enumerate_dxgi_displays,
+    has_windows_high_perf_gpu_pref, is_intel_arc_rebar_warning, is_known_uma_adapter_name,
+    known_local_app_data_dir, probe_wb_system_env, query_live_vram_pressure,
+    read_steam_registry_path, run_d3d11_gpu_microbench, set_windows_high_perf_gpu_pref,
+    WbDisplayOutputInfo, WbGpuAdapterInfo, WbGpuBenchResult, WbStorefrontInstall, WbSystemEnvInfo,
+};
+
+pub const ARK_BOOST_VERSION: &str = "1.1.0";
+pub const ASA_STEAM_APP_ID: &str = "2399830";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ArkRooflineClass {
+    BandwidthBound,
+    #[default]
+    Balanced,
+    ComputeBound,
+}
+
+impl ArkRooflineClass {
+    pub fn label(self) -> &'static str {
+        match self {
+            ArkRooflineClass::BandwidthBound => "Bandwidth-Bound",
+            ArkRooflineClass::Balanced => "Balanced",
+            ArkRooflineClass::ComputeBound => "Compute-Bound",
+        }
+    }
+}
+
+/// Classifies Roofline bottleneck from FP32 TFLOPs and memory bandwidth (GB/s).
+pub fn classify_ark_roofline(tflops: f32, bw_gbs: f32) -> ArkRooflineClass {
+    let tf = tflops.max(0.2);
+    let bw = bw_gbs.max(10.0);
+    let ridge = (tf * 1000.0) / bw; // FLOP/byte
+    if bw >= 450.0 {
+        if ridge > 115.0 {
+            ArkRooflineClass::BandwidthBound
+        } else if ridge < 26.0 {
+            ArkRooflineClass::ComputeBound
+        } else {
+            ArkRooflineClass::Balanced
+        }
+    } else if ridge > 72.0 || (bw < 32.0 && ridge > 45.0) {
+        ArkRooflineClass::BandwidthBound
+    } else if ridge < 26.0 {
+        ArkRooflineClass::ComputeBound
+    } else {
+        ArkRooflineClass::Balanced
+    }
+}
+
+/// Exact 3D Pareto Hypervolume relative to origin `(0, 0, 0)` for `(Clarity, FrameHeadroom, UmaVramMargin)`.
+pub fn ark_pareto_hypervolume_3d(pts: &[(f64, f64, f64)]) -> f64 {
+    let mut xs: Vec<f64> = pts
+        .iter()
+        .map(|p| p.0.clamp(0.0, 1.0))
+        .filter(|&x| x > 0.0)
+        .collect();
+    xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    xs.dedup();
+    let mut vol = 0.0;
+    let mut prev_x = 0.0;
+    for x in xs {
+        let dx = x - prev_x;
+        prev_x = x;
+        if dx <= 0.0 {
+            continue;
+        }
+        let mut yz: Vec<(f64, f64)> = pts
+            .iter()
+            .filter(|p| p.0 >= x - 1e-12)
+            .map(|p| (p.1.clamp(0.0, 1.0), p.2.clamp(0.0, 1.0)))
+            .collect();
+        yz.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        let mut area = 0.0;
+        let mut max_z = 0.0;
+        for (y, z) in yz {
+            if z > max_z {
+                area += y * (z - max_z);
+                max_z = z;
+            }
+        }
+        vol += dx * area;
+    }
+    vol
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum ArkGpuTier {
+    #[default]
+    Tier0Ultra1Tflop,
+    Tier1Budget2Tflop,
+    Tier2ApuMid6Gb,
+    Tier3UpperMid10Gb,
+    Tier4Enthusiast16Gb,
+    Tier5Flagship35Tf,
+}
+
+impl ArkGpuTier {
+    pub fn label(self) -> &'static str {
+        match self {
+            ArkGpuTier::Tier0Ultra1Tflop => "Tier 0 — 1 TFLOP iGPU / No-dGPU",
+            ArkGpuTier::Tier1Budget2Tflop => "Tier 1 — 2 TFLOP APU / Handheld",
+            ArkGpuTier::Tier2ApuMid6Gb => "Tier 2 — Strong APU / Mainstream 6 GB",
+            ArkGpuTier::Tier3UpperMid10Gb => "Tier 3 — Upper Mid 8–12 GB dGPU",
+            ArkGpuTier::Tier4Enthusiast16Gb => "Tier 4 — Enthusiast 16+ GB dGPU",
+            ArkGpuTier::Tier5Flagship35Tf => "Tier 5 — Flagship 35+ TFLOP",
+        }
+    }
+
+    pub fn code(self) -> u32 {
+        match self {
+            ArkGpuTier::Tier0Ultra1Tflop => 0,
+            ArkGpuTier::Tier1Budget2Tflop => 1,
+            ArkGpuTier::Tier2ApuMid6Gb => 2,
+            ArkGpuTier::Tier3UpperMid10Gb => 3,
+            ArkGpuTier::Tier4Enthusiast16Gb => 4,
+            ArkGpuTier::Tier5Flagship35Tf => 5,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ArkBoostMode {
+    #[default]
+    Auto,
+    PerceivedEpic1Tflop,
+    MaxFps1Tflop,
+    BalancedApuMid,
+    EpicHighEnd,
+    BeyondEpic35Tf,
+    Tv4k30Hdr,
+}
+
+impl ArkBoostMode {
+    #[allow(clippy::should_implement_trait)]
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "1tf-epic" | "1tf_epic" | "perceived-epic" | "perceived_epic" | "1tflop" | "tier0"
+            | "igpu-epic" => ArkBoostMode::PerceivedEpic1Tflop,
+            "1tf-fps" | "1tf_fps" | "max-fps" | "max_fps" | "survival" | "2tflop" | "tier1"
+            | "low" | "eco" => ArkBoostMode::MaxFps1Tflop,
+            "balanced" | "bal" | "mid" | "apu" | "tier2" => ArkBoostMode::BalancedApuMid,
+            "epic" | "high" | "quality" | "ultra" | "enthusiast" | "tier4" => {
+                ArkBoostMode::EpicHighEnd
+            }
+            "beyond-epic" | "beyond_epic" | "beyond" | "35tf" | "flagship" | "tier5" => {
+                ArkBoostMode::BeyondEpic35Tf
+            }
+            "4k30" | "4k30hdr" | "hdr4k30" | "tv" => ArkBoostMode::Tv4k30Hdr,
+            _ => ArkBoostMode::Auto,
+        }
+    }
+
+    pub fn slug(self) -> &'static str {
+        match self {
+            ArkBoostMode::Auto => "auto",
+            ArkBoostMode::PerceivedEpic1Tflop => "1tf-epic",
+            ArkBoostMode::MaxFps1Tflop => "1tf-fps",
+            ArkBoostMode::BalancedApuMid => "balanced",
+            ArkBoostMode::EpicHighEnd => "epic",
+            ArkBoostMode::BeyondEpic35Tf => "beyond-epic",
+            ArkBoostMode::Tv4k30Hdr => "4k30",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ArkBoostMode::Auto => "Auto (Hardware-Matched)",
+            ArkBoostMode::PerceivedEpic1Tflop => "1–2TF Perceived-Epic",
+            ArkBoostMode::MaxFps1Tflop => "1–2TF Max-FPS Survival",
+            ArkBoostMode::BalancedApuMid => "Balanced APU / Mid dGPU",
+            ArkBoostMode::EpicHighEnd => "Epic High-End",
+            ArkBoostMode::BeyondEpic35Tf => "35+TF Beyond-Epic",
+            ArkBoostMode::Tv4k30Hdr => "4K 30 Hz HDR TV",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ArkPolicyMode {
+    /// Universal rendering/scalability/streaming settings safe for BattlEye & official servers.
+    #[default]
+    MultiplayerSafe,
+    /// Single-player / private servers: permits aggressive fog/grass/GI culling CVars.
+    SinglePlayerMax,
+}
+
+impl ArkPolicyMode {
+    #[allow(clippy::should_implement_trait)]
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "sp" | "single" | "singleplayer" | "single-player" | "max" | "offline" => {
+                ArkPolicyMode::SinglePlayerMax
+            }
+            _ => ArkPolicyMode::MultiplayerSafe,
+        }
+    }
+
+    pub fn slug(self) -> &'static str {
+        match self {
+            ArkPolicyMode::MultiplayerSafe => "mp",
+            ArkPolicyMode::SinglePlayerMax => "sp",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ArkPolicyMode::MultiplayerSafe => "BattlEye-Safe (MP/Official)",
+            ArkPolicyMode::SinglePlayerMax => "Single-Player Max",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ArkUpscaler {
+    #[default]
+    Tsr,
+    Fsr,
+    Xess,
+    Dlss,
+}
+
+impl ArkUpscaler {
+    #[allow(clippy::should_implement_trait)]
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "fsr" | "fsr3" => ArkUpscaler::Fsr,
+            "xess" => ArkUpscaler::Xess,
+            "dlss" => ArkUpscaler::Dlss,
+            _ => ArkUpscaler::Tsr,
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            ArkUpscaler::Tsr => ArkUpscaler::Fsr,
+            ArkUpscaler::Fsr => ArkUpscaler::Xess,
+            ArkUpscaler::Xess => ArkUpscaler::Dlss,
+            ArkUpscaler::Dlss => ArkUpscaler::Tsr,
+        }
+    }
+
+    pub fn slug(self) -> &'static str {
+        match self {
+            ArkUpscaler::Tsr => "tsr",
+            ArkUpscaler::Fsr => "fsr",
+            ArkUpscaler::Xess => "xess",
+            ArkUpscaler::Dlss => "dlss",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ArkUpscaler::Tsr => "TSR (R11G11B10)",
+            ArkUpscaler::Fsr => "FSR 3",
+            ArkUpscaler::Xess => "XeSS",
+            ArkUpscaler::Dlss => "DLSS",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ArkHostAudit {
+    pub gpu_name: String,
+    pub gpu_vendor: GpuVendor,
+    pub vram_mb: u64,
+    pub shared_ram_mb: u64,
+    pub is_integrated: bool,
+    pub est_tflops: f32,
+    pub measured_tflops: Option<f32>,
+    pub measured_bw_gbs: Option<f32>,
+    pub roofline_class: ArkRooflineClass,
+    pub live_vram_budget_mb: u64,
+    pub live_vram_usage_mb: u64,
+    pub rebar_warning: bool,
+    pub all_gpus: Vec<WbGpuAdapterInfo>,
+    pub selected_gpu_idx: u32,
+    pub all_displays: Vec<WbDisplayOutputInfo>,
+    pub selected_display_idx: u32,
+    pub tier: ArkGpuTier,
+    pub async_compute_safe: bool,
+    pub display_w: u32,
+    pub display_h: u32,
+    pub display_hz: f64,
+    pub hdr10_active: bool,
+    pub ram_mb: u64,
+    pub pagefile_risk: bool,
+    pub topology: CpuTopologyInfo,
+    pub sys_env: WbSystemEnvInfo,
+    pub config_dir: PathBuf,
+    pub config_dir_exists: bool,
+    pub storefront: &'static str,
+    pub launch_uri: String,
+    pub game_root: Option<PathBuf>,
+    pub game_exe: Option<PathBuf>,
+    pub paks_dir: Option<PathBuf>,
+    pub high_perf_gpu_pref_set: bool,
+    pub shader_cache_dirs: Vec<PathBuf>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ArkBoostPlan {
+    pub mode: ArkBoostMode,
+    pub policy: ArkPolicyMode,
+    pub upscaler: ArkUpscaler,
+    pub effective_tier: ArkGpuTier,
+    pub vendor: GpuVendor,
+    pub disp_w: u32,
+    pub disp_h: u32,
+    pub display_hz: f64,
+    pub hdr10_mode: bool,
+    pub is_uma: bool,
+    pub async_compute: bool,
+    pub use_reflex: bool,
+    pub one_frame_thread_lag: bool,
+    pub use_vsync: bool,
+    pub tonemap_sharpen: f32,
+    pub zero_gpu_companion: bool,
+    pub scale_pct: u32,
+    pub dyn_res_min_pct: u32,
+    pub dyn_res_max_pct: u32,
+    pub dyn_res_budget_ms: f32,
+    pub fps_cap: u32,
+    pub internal_w: u32,
+    pub internal_h: u32,
+    pub mip_lod_bias: f32,
+    pub view_mip_bias_offset: f32,
+    pub tsr_history_pct: u32,
+    pub tsr_r11g11b10: bool,
+    pub tsr_sample_count: u32,
+    pub tsr_rejection_samples: u32,
+    pub tsr_flicker_period: u32,
+    // ASA-specific volumetric, Lumen, VSM & foliage tuning
+    pub volumetric_clouds: bool,
+    pub cloud_ray_steps: u32,
+    pub cloud_shadow_map: bool,
+    pub volumetric_fog: bool,
+    pub fog_grid_px: u32,
+    pub fog_grid_z: u32,
+    pub lumen_gi_method: u32, // 0 = None (SP only), 1 = Lumen Software
+    pub lumen_probe_ds: u32,
+    pub lumen_radiance_probe_res: u32,
+    pub lumen_trace_budget: u32,
+    pub lumen_atlas_px: u32,
+    pub lumen_card_refresh: f32,
+    pub lumen_refl_ds: u32,
+    pub lumen_refl_max_rough: f32,
+    pub lumen_probe_accum: u32,
+    pub lumen_refl_accum: u32,
+    pub lumen_lighting_update: f32,
+    pub lumen_radiosity_update: f32,
+    pub vsm_physical_pages: u32,
+    pub vsm_lod_bias_local: f32,
+    pub vsm_smrt_rays: u32,
+    pub vsm_samples_local: u32,
+    pub vsm_wpo_disable_lod_bias: u32,
+    pub gtao_downsample: u32,
+    pub sss_half_res: bool,
+    pub water_single_layer_refl: bool,
+    pub view_distance_scale: f32,
+    pub foliage_wpo_disable_dist: u32,
+    pub foliage_lod_scale: f32,
+    pub foliage_interaction: bool,
+    pub fluid_interaction: bool,
+    // Single-player-only aggressive visibility CVars
+    pub sp_disable_base_fog: bool,
+    pub sp_grass_density_scale: f32,
+    pub sp_grass_size_scale: f32,
+    // Nanite & streaming pools
+    pub nanite_max_px_per_edge: f32,
+    pub nanite_pool_mb: u32,
+    pub streaming_pool_mb: u32,
+    pub streaming_temp_mb: u32,
+    pub streaming_frames_update: u32,
+    pub vt_pool_scale: f32,
+    pub vt_max_uploads: u32,
+    pub max_anisotropy: u32,
+    // Epic-preserving GameUserSettings [ScalabilityGroups] (0=Low,1=Med,2=High,3=Epic)
+    pub sg_texture: u32,
+    pub sg_view_distance: u32,
+    pub sg_foliage: u32,
+    pub sg_gi: u32,
+    pub sg_shadow: u32,
+    pub sg_reflection: u32,
+    pub sg_effects: u32,
+    pub sg_postprocess: u32,
+    pub sg_shading: u32,
+    pub sg_aa: u32,
+    // Solver metrics
+    pub maxsat_ok: bool,
+    pub hv_boost: f64,
+    pub hv_stock: f64,
+    pub hv_gain_pct: f64,
+    pub est_vram_mb: u64,
+    pub est_base_fps: f32,
+    pub est_stock_fps: f32,
+    pub est_stock_vram_mb: u64,
+    pub usable_vram_mb: u64,
+    pub note: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ArkRooflineBench {
+    pub adapter_index: u32,
+    pub adapter_name: String,
+    pub tflops_median: f32,
+    pub bw_gbs_median: f32,
+    pub roofline_class: ArkRooflineClass,
+    pub elapsed_ms: f64,
+    pub ok: bool,
+    pub cache_path: String,
+    pub note: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct ArkDoctorCheck {
+    pub id: &'static str,
+    pub status: &'static str,
+    pub detail: String,
+}
+
+pub fn default_ark_boost_data_dir() -> PathBuf {
+    if let Some(local) = known_local_app_data_dir() {
+        return local.join("ArkBoost");
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        return PathBuf::from(local).join("ArkBoost");
+    }
+    std::env::temp_dir().join("ArkBoost")
+}
+
+/// Saves Roofline calibration (`v=2` multi-GPU format) preserving other GPUs on multi-GPU hosts.
+pub fn save_ark_roofline_cache(gpu_name: &str, tflops: f32, bw_gbs: f32) -> Result<PathBuf, String> {
+    let dir = default_ark_boost_data_dir();
+    fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+    let p = dir.join("roofline_cache.txt");
+    let mut entries: Vec<(String, f32, f32)> = Vec::new();
+    if let Ok(txt) = fs::read_to_string(&p) {
+        if txt.lines().next().map(|l| l.trim() == "v=2").unwrap_or(false) {
+            for line in txt.lines().skip(1) {
+                if let Some(rest) = line.trim().strip_prefix("entry=") {
+                    let mut it = rest.split('|');
+                    if let (Some(g), Some(tf_s), Some(bw_s)) = (it.next(), it.next(), it.next()) {
+                        let tf = tf_s.parse::<f32>().unwrap_or(0.0);
+                        let bw = bw_s.parse::<f32>().unwrap_or(0.0);
+                        if !g.trim().eq_ignore_ascii_case(gpu_name.trim()) && tf > 0.05 && bw > 5.0 {
+                            entries.push((g.trim().to_string(), tf, bw));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    entries.insert(0, (gpu_name.trim().to_string(), tflops, bw_gbs));
+    entries.truncate(16);
+    let mut body = String::from("v=2\n");
+    for (g, tf, bw) in entries {
+        let _ = writeln!(body, "entry={g}|{tf:.3}|{bw:.2}");
+    }
+    let tmp = dir.join(format!("roofline_cache.txt.tmp.{}", std::process::id()));
+    fs::write(&tmp, &body).map_err(|e| format!("write roofline cache tmp: {e}"))?;
+    if fs::rename(&tmp, &p).is_err() {
+        let write_res = fs::write(&p, &body).map_err(|e| format!("write roofline cache: {e}"));
+        let _ = fs::remove_file(&tmp);
+        write_res?;
+    }
+    Ok(p)
+}
+
+/// Loads cached `v=2` Roofline calibration (`tflops, bw_gbs`) for the exact GPU name if present.
+pub fn load_ark_roofline_cache(gpu_name: &str) -> Option<(f32, f32)> {
+    let p = default_ark_boost_data_dir().join("roofline_cache.txt");
+    let txt = fs::read_to_string(p).ok()?;
+    let mut lines = txt.lines();
+    if lines.next().map(|l| l.trim() == "v=2") != Some(true) {
+        return None;
+    }
+    for line in lines {
+        if let Some(rest) = line.trim().strip_prefix("entry=") {
+            let mut it = rest.split('|');
+            if let (Some(g), Some(tf_s), Some(bw_s)) = (it.next(), it.next(), it.next()) {
+                if g.trim().eq_ignore_ascii_case(gpu_name.trim()) {
+                    let tf = tf_s.parse::<f32>().unwrap_or(0.0);
+                    let bw = bw_s.parse::<f32>().unwrap_or(0.0);
+                    if tf > 0.05 && bw > 5.0 {
+                        return Some((tf, bw));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Estimates FP32 peak TFLOPs from DXGI adapter description (2015–2026 GPUs) with VRAM/UMA fallback.
+pub fn estimate_ark_gpu_tflops(
+    adapter_name: &str,
+    vendor: GpuVendor,
+    vram_mb: u64,
+    shared_ram_mb: u64,
+    is_integrated: bool,
+) -> f32 {
+    let n = adapter_name.to_ascii_lowercase();
+    let table: &[(&str, f32)] = &[
+        // NVIDIA Laptop entries BEFORE desktop substrings
+        ("5090 laptop", 46.0), ("5080 laptop", 36.0), ("5070 ti laptop", 28.0), ("5070 laptop", 19.0),
+        ("5060 laptop", 12.8), ("4090 laptop", 40.0), ("4080 laptop", 34.0), ("4070 laptop", 15.6),
+        ("4060 laptop", 11.6), ("4050 laptop", 9.0), ("3080 ti laptop", 23.0), ("3080 laptop", 19.0),
+        ("3070 ti laptop", 18.0), ("3070 laptop", 16.0), ("3060 laptop", 10.9), ("3050 laptop", 5.5),
+        // NVIDIA Desktop / Workstation / MX
+        ("5090", 104.0), ("5080", 56.0), ("5070 ti", 44.0), ("5070", 31.0),
+        ("5060 ti", 23.7), ("5060", 19.2), ("5050", 13.0),
+        ("4090", 82.6), ("4080 super", 52.2), ("4080", 48.7), ("4070 ti super", 44.1),
+        ("4070 ti", 40.1), ("4070 super", 35.5), ("4070", 29.1),
+        ("4060 ti", 22.1), ("4060", 15.1), ("4050", 9.0),
+        ("3090 ti", 40.0), ("3090", 35.6), ("3080 ti", 34.1), ("3080", 29.8),
+        ("3070 ti", 21.7), ("3070", 20.3), ("3060 ti", 16.2), ("3060", 12.7),
+        ("3050 ti", 5.3), ("3050", 9.1),
+        ("2080 ti", 13.4), ("2080", 10.1), ("2070", 7.5), ("2060", 6.5),
+        ("1660 ti", 5.4), ("1660 super", 5.0), ("1660", 5.0), ("1650 super", 4.4), ("1650 ti", 2.6), ("1650", 3.0),
+        ("1080 ti", 11.3), ("1080", 8.9), ("1070 ti", 8.2), ("1070", 6.5),
+        ("1060", 4.4), ("1050 ti", 2.1), ("1050", 1.8), ("1030", 1.1),
+        ("mx570", 3.4), ("mx550", 2.4), ("mx450", 2.1), ("mx350", 1.5), ("mx330", 1.1),
+        ("mx250", 1.2), ("mx150", 1.1), ("940mx", 0.9),
+        // AMD RDNA 1-4 / Strix Halo / Handheld / Vega
+        ("9070 xt", 48.0), ("9070 gre", 34.0), ("9070", 36.0), ("9060 xt", 25.6), ("9060", 20.0),
+        ("7900 xtx", 61.4), ("7900 xt", 51.5), ("7900 gre", 46.0), ("7800 xt", 37.3),
+        ("7700 xt", 35.2), ("7600 xt", 22.6), ("7600", 21.7),
+        ("6950 xt", 23.6), ("6900 xt", 23.0), ("6800 xt", 20.7), ("6800", 16.2),
+        ("6750 xt", 13.3), ("6700 xt", 13.2), ("6700", 11.4), ("6650 xt", 10.8), ("6600 xt", 10.6),
+        ("6600", 8.9), ("6500 xt", 5.8), ("6400", 3.6),
+        ("5700 xt", 9.8), ("5700", 8.0), ("5600 xt", 7.2), ("5500 xt", 5.2),
+        ("rx 590", 7.1), ("rx 580", 6.2), ("rx 570", 5.1), ("rx 560", 2.6), ("rx 550", 1.2),
+        ("8060s", 14.0), ("8050s", 10.8), ("z1 extreme", 4.3), ("z2", 4.8), ("z1", 1.4),
+        ("890m", 5.2), ("880m", 4.1), ("780m", 4.1), ("760m", 2.8), ("740m", 1.4),
+        ("680m", 3.4), ("660m", 1.5), ("610m", 0.6), ("van gogh", 1.6), ("custom gpu 0405", 1.6),
+        ("vega 11", 1.8), ("vega 10", 1.6), ("vega 8", 1.4), ("vega 7", 1.5), ("vega 6", 1.2),
+        ("vega 3", 0.5), ("radeon(tm) graphics", 1.3),
+        // Intel Arc / Battlemage / Lunar Lake / Iris Xe / UHD / Qualcomm Adreno
+        ("b580", 13.5), ("b570", 10.8),
+        ("a770m", 16.9), ("a770", 19.7), ("a750", 17.2), ("a730m", 12.6), ("a580", 12.2),
+        ("a550m", 8.2), ("a380", 4.2), ("a370m", 4.2), ("a310", 3.1),
+        ("140v", 4.0), ("130v", 3.2), ("140t", 4.4), ("130t", 3.4), ("arc graphics", 4.3),
+        ("iris(r) xe", 1.9), ("iris xe", 1.9), ("iris plus", 1.1),
+        ("uhd 770", 0.8), ("uhd 750", 0.8), ("uhd 730", 0.6), ("uhd 630", 0.45), ("uhd", 0.55),
+        ("hd graphics", 0.45),
+        ("adreno x1-85", 3.8), ("adreno x1-45", 1.7), ("adreno", 2.2),
+        ("warp", 0.4), ("basic render", 0.4),
+    ];
+    for &(pat, tf) in table {
+        if n.contains(pat) {
+            return tf;
+        }
+    }
+    if is_integrated || vram_mb <= 1024 {
+        if shared_ram_mb >= 12_000 { 1.6 } else { 1.0 }
+    } else if vendor == GpuVendor::Nvidia {
+        (vram_mb as f32 / 1024.0 * 2.1).clamp(1.5, 45.0)
+    } else {
+        (vram_mb as f32 / 1024.0 * 1.6).clamp(1.2, 40.0)
+    }
+}
+
+pub fn classify_ark_gpu_tier(
+    tflops: f32,
+    vram_mb: u64,
+    shared_ram_mb: u64,
+    is_integrated: bool,
+) -> ArkGpuTier {
+    if tflops < 1.35 || (is_integrated && tflops < 1.6 && shared_ram_mb < 8_192) {
+        ArkGpuTier::Tier0Ultra1Tflop
+    } else if tflops < 3.6 || (is_integrated && vram_mb < 4_096 && tflops < 3.8) {
+        ArkGpuTier::Tier1Budget2Tflop
+    } else if tflops < 10.5 || vram_mb < 7_000 {
+        ArkGpuTier::Tier2ApuMid6Gb
+    } else if tflops < 24.0 || vram_mb < 14_000 {
+        if tflops >= 35.0 && vram_mb >= 11_500 && !is_integrated {
+            ArkGpuTier::Tier5Flagship35Tf
+        } else {
+            ArkGpuTier::Tier3UpperMid10Gb
+        }
+    } else if tflops >= 35.0 && !is_integrated {
+        ArkGpuTier::Tier5Flagship35Tf
+    } else {
+        ArkGpuTier::Tier4Enthusiast16Gb
+    }
+}
+
+pub fn supports_safe_async_compute(name: &str, vendor: GpuVendor, tier: ArkGpuTier) -> bool {
+    let n = name.to_ascii_lowercase();
+    if tier <= ArkGpuTier::Tier1Budget2Tflop {
+        return false; // iGPUs & 1–2 TFLOP APUs stall on async compute queue switching
+    }
+    if n.contains("uhd") || n.contains("hd graphics") || n.contains("iris") {
+        return false;
+    }
+    if n.contains("gtx 10") || n.contains("gtx 9") || n.contains("mx") || n.contains("warp") {
+        return false;
+    }
+    matches!(vendor, GpuVendor::Nvidia | GpuVendor::Amd | GpuVendor::Intel)
+}
+
+/// Returns `Dlss` only on NVIDIA RTX adapters; safely falls back to `Tsr` elsewhere.
+pub fn sanitize_upscaler_for_gpu(
+    requested: ArkUpscaler,
+    gpu_name: &str,
+    vendor: GpuVendor,
+) -> (ArkUpscaler, bool) {
+    if requested == ArkUpscaler::Dlss {
+        let is_rtx = vendor == GpuVendor::Nvidia && gpu_name.to_ascii_lowercase().contains("rtx");
+        if !is_rtx {
+            return (ArkUpscaler::Tsr, true);
+        }
+    }
+    (requested, false)
+}
+
+fn fixed_drive_roots() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetDriveTypeW(lp_root_path_name: *const u16) -> u32;
+        }
+        const DRIVE_FIXED: u32 = 3;
+        for ch in b'C'..=b'Z' {
+            let root_s = format!("{}:\\", ch as char);
+            let wide: Vec<u16> = root_s.encode_utf16().chain(std::iter::once(0)).collect();
+            // SAFETY: null-terminated UTF-16 drive root path.
+            let kind = unsafe { GetDriveTypeW(wide.as_ptr()) };
+            if kind == DRIVE_FIXED {
+                out.push(PathBuf::from(root_s));
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        for ch in b'C'..=b'Z' {
+            let p = PathBuf::from(format!("{}:\\", ch as char));
+            if p.is_dir() {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+fn check_ark_install(root: &Path, storefront: &'static str, launch_uri: &str, wingdk: bool) -> Option<WbStorefrontInstall> {
+    let exe_rel = if wingdk {
+        "ShooterGame\\Binaries\\WinGDK\\ArkAscended.exe"
+    } else {
+        "ShooterGame\\Binaries\\Win64\\ArkAscended.exe"
+    };
+    let exe = root.join(exe_rel);
+    if !exe.is_file() && !root.join("ShooterGame\\Content\\Paks").is_dir() {
+        return None;
+    }
+    let paks = root.join("ShooterGame\\Content\\Paks");
+    Some(WbStorefrontInstall {
+        storefront,
+        root: root.to_path_buf(),
+        exe: exe.is_file().then_some(exe),
+        paks_dir: paks.is_dir().then_some(paks),
+        launch_uri: launch_uri.to_string(),
+    })
+}
+
+fn parse_steam_library_folders(vdf: &str) -> Vec<PathBuf> {
+    let mut libs = Vec::new();
+    for line in vdf.lines() {
+        let tr = line.trim();
+        let tl = tr.to_ascii_lowercase();
+        if tl.starts_with("\"path\"") {
+            let parts: Vec<&str> = tr.split('"').collect();
+            // Expected layout: ["", "path", "\t\t", "D:\\SteamLibrary", ""]
+            if let Some(raw) = parts.get(3) {
+                let path = raw.replace("\\\\", "\\");
+                if !path.is_empty() {
+                    libs.push(PathBuf::from(path));
+                }
+            }
+        }
+    }
+    libs
+}
+
+fn check_steam_lib_ark(lib_root: &Path) -> Option<WbStorefrontInstall> {
+    let game = lib_root.join("steamapps\\common\\ARK Survival Ascended");
+    check_ark_install(
+        &game,
+        "Steam",
+        &format!("steam://rungameid/{ASA_STEAM_APP_ID}"),
+        false,
+    )
+}
+
+fn discover_wingdk_config_dir() -> Option<PathBuf> {
+    let local = known_local_app_data_dir()?;
+    let pkgs = local.join("Packages");
+    let rd = fs::read_dir(pkgs).ok()?;
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if name.contains("studiowildcard") {
+            let cfg = entry
+                .path()
+                .join("LocalCache\\Local\\ShooterGame\\Saved\\Config\\WinGDK");
+            if cfg.is_dir() {
+                return Some(cfg);
+            }
+        }
+    }
+    None
+}
+
+pub fn discover_ark_storefront() -> Option<(WbStorefrontInstall, PathBuf)> {
+    // 1. Steam via registry + libraryfolders.vdf
+    if let Some(steam_root) = read_steam_registry_path() {
+        if let Some(f) = check_steam_lib_ark(&steam_root) {
+            let cfg = f.root.join("ShooterGame\\Saved\\Config\\Windows");
+            return Some((f, cfg));
+        }
+        let vdf_path = steam_root.join("steamapps\\libraryfolders.vdf");
+        if let Ok(vdf) = fs::read_to_string(vdf_path) {
+            for lib in parse_steam_library_folders(&vdf) {
+                if let Some(f) = check_steam_lib_ark(&lib) {
+                    let cfg = f.root.join("ShooterGame\\Saved\\Config\\Windows");
+                    return Some((f, cfg));
+                }
+            }
+        }
+    }
+    // 2. Fixed-drive Steam / Standalone / XboxGames scan
+    for drv in fixed_drive_roots() {
+        for lib in [drv.join("SteamLibrary"), drv.join("Program Files (x86)\\Steam")] {
+            if let Some(f) = check_steam_lib_ark(&lib) {
+                let cfg = f.root.join("ShooterGame\\Saved\\Config\\Windows");
+                return Some((f, cfg));
+            }
+        }
+        if let Some(f) = check_ark_install(&drv.join("Games\\ARK Survival Ascended"), "Standalone", "", false) {
+            let cfg = f.root.join("ShooterGame\\Saved\\Config\\Windows");
+            return Some((f, cfg));
+        }
+        for xrel in [
+            "XboxGames\\ARK - Survival Ascended\\Content",
+            "XboxGames\\ARK Survival Ascended\\Content",
+        ] {
+            if let Some(f) = check_ark_install(&drv.join(xrel), "Xbox/Game Pass (WinGDK)", "", true) {
+                let cfg = discover_wingdk_config_dir()
+                    .unwrap_or_else(|| f.root.join("ShooterGame\\Saved\\Config\\WinGDK"));
+                return Some((f, cfg));
+            }
+        }
+    }
+    // Check %USERPROFILE%\XboxGames for per-user Store/Game Pass installs
+    if let Some(home) = std::env::var_os("USERPROFILE") {
+        let hp = PathBuf::from(home);
+        for xrel in [
+            "XboxGames\\ARK - Survival Ascended\\Content",
+            "XboxGames\\ARK Survival Ascended\\Content",
+        ] {
+            if let Some(f) = check_ark_install(&hp.join(xrel), "Xbox/Game Pass (WinGDK)", "", true) {
+                let cfg = discover_wingdk_config_dir()
+                    .unwrap_or_else(|| f.root.join("ShooterGame\\Saved\\Config\\WinGDK"));
+                return Some((f, cfg));
+            }
+        }
+    }
+    // 3. Fallback: WinGDK config dir present without readable XboxGames binary folder
+    if let Some(cfg) = discover_wingdk_config_dir() {
+        let dummy = WbStorefrontInstall {
+            storefront: "Xbox/Game Pass (WinGDK)",
+            root: cfg.clone(),
+            exe: None,
+            paks_dir: None,
+            launch_uri: String::new(),
+        };
+        return Some((dummy, cfg));
+    }
+    None
+}
+
+pub fn discover_ark_shader_cache_dirs(vendor: GpuVendor, game_root: Option<&Path>) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(gr) = game_root {
+        let saved = gr.join("ShooterGame\\Saved");
+        if saved.is_dir() {
+            out.push(saved);
+        }
+    }
+    if let Some(l) = known_local_app_data_dir() {
+        out.push(l.join("ShooterGame\\Saved"));
+        match vendor {
+            GpuVendor::Nvidia => {
+                out.push(l.join("NVIDIA\\DXCache"));
+                out.push(l.join("NVIDIA\\GLCache"));
+                out.push(l.join("NVIDIA Corporation\\NV_Cache"));
+            }
+            GpuVendor::Amd => {
+                out.push(l.join("AMD\\DxCache"));
+                out.push(l.join("AMD\\DxcCache"));
+            }
+            GpuVendor::Intel => {
+                out.push(l.join("Intel\\ShaderCache"));
+                out.push(l.join("Intel\\D3DSCache"));
+            }
+            GpuVendor::Other => {}
+        }
+        out.push(l.join("D3DSCache"));
+    }
+    out.into_iter().filter(|p| p.is_dir()).collect()
+}
+
+fn normalize_ark_game_root(raw: &Path) -> PathBuf {
+    let lc = raw.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
+    if lc == "win64" || lc == "wingdk" {
+        if let Some(root) = raw.parent().and_then(|p| p.parent()).and_then(|p| p.parent()) {
+            return root.to_path_buf();
+        }
+    } else if lc == "shootergame" {
+        if let Some(root) = raw.parent() {
+            return root.to_path_buf();
+        }
+    } else if lc == "arkascended.exe" {
+        if let Some(root) = raw.parent().and_then(|p| p.parent()).and_then(|p| p.parent()).and_then(|p| p.parent()) {
+            return root.to_path_buf();
+        }
+    }
+    raw.to_path_buf()
+}
+
+pub fn apply_ark_host_overrides(
+    audit: &mut ArkHostAudit,
+    game_dir: Option<&Path>,
+    config_dir: Option<&Path>,
+) {
+    if let Some(gd_raw) = game_dir {
+        let gd = normalize_ark_game_root(gd_raw);
+        audit.game_root = Some(gd.clone());
+        let win64 = gd.join("ShooterGame\\Binaries\\Win64\\ArkAscended.exe");
+        let wingdk = gd.join("ShooterGame\\Binaries\\WinGDK\\ArkAscended.exe");
+        if win64.is_file() {
+            audit.game_exe = Some(win64);
+            audit.storefront = "Custom (Steam/Win64)";
+            if config_dir.is_none() {
+                let c = gd.join("ShooterGame\\Saved\\Config\\Windows");
+                audit.config_dir_exists = c.is_dir();
+                audit.config_dir = c;
+            }
+        } else if wingdk.is_file() {
+            audit.game_exe = Some(wingdk);
+            audit.storefront = "Custom (WinGDK)";
+            if config_dir.is_none() {
+                let c = gd.join("ShooterGame\\Saved\\Config\\WinGDK");
+                audit.config_dir_exists = c.is_dir();
+                audit.config_dir = c;
+            }
+        }
+        let paks = gd.join("ShooterGame\\Content\\Paks");
+        if paks.is_dir() {
+            audit.paks_dir = Some(paks);
+        }
+        audit.high_perf_gpu_pref_set = audit
+            .game_exe
+            .as_ref()
+            .map(|e| has_windows_high_perf_gpu_pref(e))
+            .unwrap_or(false);
+    }
+    if let Some(cd) = config_dir {
+        audit.config_dir = cd.to_path_buf();
+        audit.config_dir_exists = cd.is_dir();
+    }
+}
+
+pub fn probe_ark_host() -> ArkHostAudit {
+    probe_ark_host_with_options(None, None, false)
+}
+
+pub fn probe_ark_host_with_options(
+    gpu_idx: Option<u32>,
+    disp_idx: Option<u32>,
+    run_bench: bool,
+) -> ArkHostAudit {
+    let all_gpus = enumerate_dxgi_adapters();
+    let all_displays = enumerate_dxgi_displays();
+    let disp_fb = if all_gpus.is_empty() || all_displays.is_empty() {
+        Some(probe_ue_display_and_best_gpu())
+    } else {
+        None
+    };
+
+    let (sel_gpu, gpu_name, vendor, vram_mb, shared_mb, is_uma, live_budget, live_usage, rebar_warn) =
+        if let Some(ad) = gpu_idx
+            .and_then(|ix| all_gpus.iter().find(|g| g.index == ix))
+            .or_else(|| {
+                all_gpus
+                    .iter()
+                    .max_by_key(|g| (!g.is_integrated as u8, g.dedicated_vram_mb, g.live_budget_mb))
+            })
+        {
+            (
+                ad.index,
+                ad.name.clone(),
+                ad.vendor,
+                ad.dedicated_vram_mb,
+                ad.shared_ram_mb,
+                ad.is_integrated,
+                ad.live_budget_mb,
+                ad.live_usage_mb,
+                is_intel_arc_rebar_warning(&ad.name, ad.vendor, ad.dedicated_vram_mb, ad.live_budget_mb),
+            )
+        } else if let Some(fb) = &disp_fb {
+            let v = GpuVendor::from_vendor_id(fb.vendor_id);
+            (
+                0,
+                fb.adapter_name.clone(),
+                v,
+                fb.dedicated_vram_mb,
+                fb.shared_ram_mb,
+                fb.is_integrated,
+                0,
+                0,
+                false,
+            )
+        } else {
+            (0, "Unknown GPU".to_string(), GpuVendor::Other, 0, 0, true, 0, 0, false)
+        };
+
+    let (sel_disp, dw, dh, dhz, hdr) = if let Some(d) = disp_idx
+        .and_then(|ix| all_displays.iter().find(|o| o.index == ix))
+        .or_else(|| all_displays.iter().find(|o| o.is_primary))
+        .or_else(|| all_displays.first())
+    {
+        (d.index, d.width.max(800), d.height.max(600), d.exact_hz.clamp(24.0, 480.0), d.hdr10_active)
+    } else if let Some(fb) = &disp_fb {
+        (
+            0,
+            fb.display_width.max(800),
+            fb.display_height.max(600),
+            fb.exact_hz.clamp(24.0, 480.0),
+            fb.hdr10_active,
+        )
+    } else {
+        (0, 1920, 1080, 60.0, false)
+    };
+
+    let est_tflops = estimate_ark_gpu_tflops(&gpu_name, vendor, vram_mb, shared_mb, is_uma);
+    let cached_rf = load_ark_roofline_cache(&gpu_name);
+    let (measured_tflops, measured_bw_gbs) = if run_bench {
+        let br = run_d3d11_gpu_microbench(sel_gpu);
+        if br.ok {
+            let _ = save_ark_roofline_cache(&gpu_name, br.sustained_tflops, br.sustained_bw_gbs);
+            (Some(br.sustained_tflops), Some(br.sustained_bw_gbs))
+        } else {
+            (cached_rf.map(|c| c.0), cached_rf.map(|c| c.1))
+        }
+    } else {
+        (cached_rf.map(|c| c.0), cached_rf.map(|c| c.1))
+    };
+    let eff_tflops = measured_tflops.unwrap_or(est_tflops);
+    let est_bw = measured_bw_gbs.unwrap_or_else(|| {
+        if is_uma {
+            45.0
+        } else if eff_tflops >= 35.0 {
+            (vram_mb as f32 / 1024.0 * 44.0).clamp(480.0, 1_800.0)
+        } else {
+            (vram_mb as f32 / 1024.0 * 32.0).clamp(48.0, 960.0)
+        }
+    });
+    let roofline_class = classify_ark_roofline(eff_tflops, est_bw);
+    let tier = classify_ark_gpu_tier(eff_tflops, vram_mb, shared_mb, is_uma);
+    let async_compute_safe = supports_safe_async_compute(&gpu_name, vendor, tier);
+    let ram_mb = query_total_ram_mb();
+    let sys_env = probe_wb_system_env();
+    // ASA uses heavy Nanite + asset streaming commit; warn below 20 GB commit on 16 GB or less RAM
+    let pagefile_risk = ram_mb > 0 && ram_mb <= 16_500 && sys_env.pagefile_mb < 16_384;
+
+    let (sf_name, uri, game_root, game_exe, paks_dir, cfg_dir) = match discover_ark_storefront() {
+        Some((f, c)) => (f.storefront, f.launch_uri, Some(f.root), f.exe, f.paks_dir, c),
+        None => {
+            let fallback = PathBuf::from(
+                "C:\\Program Files (x86)\\Steam\\steamapps\\common\\ARK Survival Ascended\\ShooterGame\\Saved\\Config\\Windows",
+            );
+            ("Not Found", String::new(), None, None, None, fallback)
+        }
+    };
+    let hp_pref = game_exe.as_ref().map(|e| has_windows_high_perf_gpu_pref(e)).unwrap_or(false);
+    let shader_cache_dirs = discover_ark_shader_cache_dirs(vendor, game_root.as_deref());
+
+    ArkHostAudit {
+        gpu_name,
+        gpu_vendor: vendor,
+        vram_mb,
+        shared_ram_mb: shared_mb,
+        is_integrated: is_uma,
+        est_tflops,
+        measured_tflops,
+        measured_bw_gbs,
+        roofline_class,
+        live_vram_budget_mb: live_budget,
+        live_vram_usage_mb: live_usage,
+        rebar_warning: rebar_warn,
+        all_gpus,
+        selected_gpu_idx: sel_gpu,
+        all_displays,
+        selected_display_idx: sel_disp,
+        tier,
+        async_compute_safe,
+        display_w: dw,
+        display_h: dh,
+        display_hz: dhz,
+        hdr10_active: hdr,
+        ram_mb,
+        pagefile_risk,
+        topology: detect_cpu_topology(),
+        sys_env,
+        config_dir_exists: cfg_dir.is_dir(),
+        config_dir: cfg_dir,
+        storefront: sf_name,
+        launch_uri: uri,
+        game_root,
+        game_exe,
+        paks_dir,
+        high_perf_gpu_pref_set: hp_pref,
+        shader_cache_dirs,
+    }
+}
+
+/// Runs a live hardware-timestamped D3D11 SM5.0 compute + bandwidth Roofline benchmark.
+pub fn run_ark_roofline_bench(adapter_idx: u32) -> ArkRooflineBench {
+    let br: WbGpuBenchResult = run_d3d11_gpu_microbench(adapter_idx);
+    if !br.ok {
+        return ArkRooflineBench {
+            adapter_index: adapter_idx,
+            adapter_name: br.adapter_name,
+            ok: false,
+            elapsed_ms: br.elapsed_ms,
+            note: br.note,
+            ..ArkRooflineBench::default()
+        };
+    }
+    let cache_path = save_ark_roofline_cache(&br.adapter_name, br.sustained_tflops, br.sustained_bw_gbs)
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    let cls = classify_ark_roofline(br.sustained_tflops, br.sustained_bw_gbs);
+    ArkRooflineBench {
+        adapter_index: br.adapter_index,
+        adapter_name: br.adapter_name,
+        tflops_median: br.sustained_tflops,
+        bw_gbs_median: br.sustained_bw_gbs,
+        roofline_class: cls,
+        elapsed_ms: br.elapsed_ms,
+        ok: true,
+        cache_path,
+        note: br.note,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ark_estimate_vram_mb(
+    tier: ArkGpuTier,
+    disp_w: u32,
+    disp_h: u32,
+    scale_pct: u32,
+    stream_pool_mb: u32,
+    nanite_pool_mb: u32,
+    vsm_pages: u32,
+    atlas_px: u32,
+    fp16_history: bool,
+    vol_clouds: bool,
+    vol_fog: bool,
+) -> u64 {
+    let base_engine = if tier <= ArkGpuTier::Tier1Budget2Tflop { 720u64 } else { 1_050u64 };
+    let out_mp = ((disp_w as f64 * disp_h as f64) / (1920.0 * 1080.0)).clamp(0.45, 4.5);
+    let out_rt_mb = out_mp * if fp16_history { 160.0 } else { 96.0 };
+    let int_rt_mb = out_mp * (scale_pct as f64 / 100.0).powi(2) * 380.0;
+    let vol_mb = if vol_clouds { 140.0 } else { 0.0 } + if vol_fog { 85.0 } else { 0.0 };
+    let vsm_mb = (vsm_pages as u64 / 8).max(48);
+    let atlas_mb = ((atlas_px as u64 * atlas_px as u64) / 43_690).max(24);
+    base_engine
+        + stream_pool_mb as u64
+        + nanite_pool_mb as u64
+        + vsm_mb
+        + atlas_mb
+        + (out_rt_mb + int_rt_mb + vol_mb).round() as u64
+}
+
+fn ark_compute_usable_vram_mb(audit: &ArkHostAudit) -> (bool, u64, u64) {
+    let is_uma = audit.is_integrated || audit.vram_mb <= 1024 || is_known_uma_adapter_name(&audit.gpu_name);
+    let ram_mb = audit.ram_mb.max(4_096);
+    let base_vram_mb = if is_uma {
+        let cap = if ram_mb <= 8_500 {
+            2_560
+        } else if ram_mb <= 12_500 {
+            4_096
+        } else {
+            (ram_mb / 2).clamp(2_048, 16_384)
+        };
+        audit.vram_mb.max(ram_mb / 3).min(cap)
+    } else if audit.live_vram_budget_mb >= 1_536 {
+        audit.live_vram_budget_mb.min(audit.vram_mb.max(audit.live_vram_budget_mb))
+    } else {
+        audit.vram_mb.max(2_048)
+    };
+    let usable_vram_mb = base_vram_mb.saturating_sub(if is_uma { 512 } else { 640 }).max(1_280);
+    (is_uma, base_vram_mb, usable_vram_mb)
+}
+
+/// Solves the optimal ARK: Survival Ascended (UE 5.5) operating point via `hsat_mx_solve_maxsat_hybrid`.
+pub fn solve_ark_boost_plan_for(
+    audit: &ArkHostAudit,
+    mode: ArkBoostMode,
+    policy: ArkPolicyMode,
+    requested_upscaler: ArkUpscaler,
+) -> ArkBoostPlan {
+    let (upscaler, upscaler_fallback) =
+        sanitize_upscaler_for_gpu(requested_upscaler, &audit.gpu_name, audit.gpu_vendor);
+    let tier = match mode {
+        ArkBoostMode::Auto => audit.tier,
+        ArkBoostMode::PerceivedEpic1Tflop => ArkGpuTier::Tier0Ultra1Tflop,
+        ArkBoostMode::MaxFps1Tflop => ArkGpuTier::Tier1Budget2Tflop,
+        ArkBoostMode::BalancedApuMid => ArkGpuTier::Tier2ApuMid6Gb,
+        ArkBoostMode::EpicHighEnd => ArkGpuTier::Tier4Enthusiast16Gb,
+        ArkBoostMode::BeyondEpic35Tf => ArkGpuTier::Tier5Flagship35Tf,
+        ArkBoostMode::Tv4k30Hdr => audit.tier,
+    };
+    let is_perceived_epic_1tf = mode == ArkBoostMode::PerceivedEpic1Tflop
+        || (mode == ArkBoostMode::Auto && audit.tier == ArkGpuTier::Tier0Ultra1Tflop);
+    let is_max_fps_1tf = mode == ArkBoostMode::MaxFps1Tflop;
+    let is_flagship_35tf = tier == ArkGpuTier::Tier5Flagship35Tf;
+    let hdr4k30 = mode == ArkBoostMode::Tv4k30Hdr;
+    let (is_uma, base_vram_mb, usable_vram_mb) = ark_compute_usable_vram_mb(audit);
+    let async_compute = if tier <= ArkGpuTier::Tier1Budget2Tflop || is_max_fps_1tf || is_perceived_epic_1tf {
+        false
+    } else {
+        audit.async_compute_safe
+    };
+
+    let disp_w = if hdr4k30 { 3840 } else { audit.display_w.max(800) };
+    let disp_h = if hdr4k30 { 2160 } else { audit.display_h.max(600) };
+    let out_mp = (disp_w as f32 * disp_h as f32) / (1920.0 * 1080.0);
+    let eff_tf = audit.measured_tflops.unwrap_or(audit.est_tflops).max(0.75);
+
+    // Base ASA preset parameters per tier
+    let (mut min_s, mut max_s, mut fps_cap, mut probe_ds, mut trace_b, mut atlas_px, refl_ds, mut refl_rough,
+         mut p_acc, mut r_acc, mut vsm_pages, mut smrt_rays, mut vol_clouds, mut cloud_steps, mut cloud_shadow,
+         mut vol_fog, mut fog_px, mut fog_z, mut nanite_edge, mut nanite_pool, mut stream_temp,
+         mut vt_scale, vt_up, aniso, zero_gpu, mut allow_fp16, mut wpo_dist, mut fol_lod,
+         mut fol_interact, mut fluid_interact) = match tier {
+        ArkGpuTier::Tier0Ultra1Tflop => (
+            35u32, 52u32, 30u32, 32u32, 64u32, 1024u32, 4u32, 0.25f32,
+            16u32, 16u32, 512u32, 1u32, false, 16u32, false,
+            false, 24u32, 32u32, 2.50f32, 192u32, 24u32,
+            0.50f32, 2u32, 8u32, true, false, 1800u32, 0.70f32,
+            false, false,
+        ),
+        ArkGpuTier::Tier1Budget2Tflop => (
+            40, 58, 36, 32, 96, 1024, 4, 0.30,
+            14, 14, 768, 2, false, 20, false,
+            false, 20, 48, 2.25, 256, 32,
+            0.65, 2, 8, true, false, 2200, 0.75,
+            false, false,
+        ),
+        ArkGpuTier::Tier2ApuMid6Gb => (
+            50, 67, 60, 16, 180, 2048, 2, 0.45,
+            12, 14, 1536, 2, true, 32, false,
+            true, 16, 64, 1.50, 384, 64,
+            0.85, 4, 16, false, false, 4000, 0.90,
+            true, true,
+        ),
+        ArkGpuTier::Tier3UpperMid10Gb => (
+            56, 75, 60, 16, 240, 4096, 2, 0.52,
+            12, 16, 2048, 4, true, 48, true,
+            true, 12, 64, 1.25, 512, 96,
+            1.00, 6, 16, false, false, 6000, 1.00,
+            true, true,
+        ),
+        ArkGpuTier::Tier4Enthusiast16Gb => (
+            62, 75, (audit.display_hz.round() as u32).clamp(60, 240), 16, 320, 4096, 1, 0.60,
+            14, 18, 4096, 4, true, 64, true,
+            true, 8, 128, 1.00, 768, 128,
+            1.25, 8, 16, false, true, 8500, 1.00,
+            true, true,
+        ),
+        ArkGpuTier::Tier5Flagship35Tf => {
+            let (f_atlas, f_vsm, f_nanite_pool, f_nanite_edge, f_trace, f_vt, f_temp) =
+                if base_vram_mb >= 20_000 {
+                    (8192u32, 8192u32, 1536u32, 0.50f32, 600u32, 2.00f32, 512u32)
+                } else if base_vram_mb >= 15_000 {
+                    (4096, 6144, 1024, 0.65, 480, 1.50, 256)
+                } else {
+                    (4096, 4096, 768, 0.75, 420, 1.25, 192)
+                };
+            let f_probe = if eff_tf >= 50.0 { 8u32 } else { 16u32 };
+            let f_clouds = if eff_tf >= 50.0 { 128u32 } else { 96u32 };
+            let f_fog_px = if eff_tf >= 50.0 { 4u32 } else { 8u32 };
+            let f_fog_z = if eff_tf >= 50.0 { 192u32 } else { 128u32 };
+            (
+                75u32, 100u32, (audit.display_hz.round() as u32).clamp(60, 240), f_probe, f_trace, f_atlas, 1u32, 0.75f32,
+                16u32, 18u32, f_vsm, 8u32, true, f_clouds, true,
+                true, f_fog_px, f_fog_z, f_nanite_edge, f_nanite_pool, f_temp,
+                f_vt, 16u32, 16u32, false, true, 16000u32, 1.35f32,
+                true, true,
+            )
+        }
+    };
+
+    // Perceived-Epic 1–2TF mode keeps subtle volumetric haze & software Lumen bounce;
+    // Max-FPS 1–2TF mode strips volumetrics completely and minimizes GI overhead.
+    let mut lumen_gi_method = 1u32;
+    let mut sp_disable_base_fog = false;
+    let mut sp_grass_density = 1.0f32;
+    let mut sp_grass_size = 1.0f32;
+    if is_perceived_epic_1tf && !is_max_fps_1tf {
+        vol_clouds = false;
+        cloud_shadow = false;
+        vol_fog = true;
+        fog_px = 32;
+        fog_z = 32;
+        nanite_edge = 2.00;
+        fol_lod = 0.85;
+        wpo_dist = 2000;
+        lumen_gi_method = 1;
+    } else if is_max_fps_1tf {
+        vol_clouds = false;
+        cloud_steps = 12;
+        cloud_shadow = false;
+        vol_fog = false;
+        fog_px = 32;
+        fog_z = 32;
+        nanite_edge = 2.75;
+        fol_lod = 0.55;
+        wpo_dist = 1200;
+        fol_interact = false;
+        fluid_interact = false;
+        smrt_rays = 1;
+        fps_cap = if audit.display_hz >= 115.0 { 40 } else { 45 };
+        if policy == ArkPolicyMode::SinglePlayerMax {
+            lumen_gi_method = 0; // Disable Lumen GI completely for maximum SP FPS
+            sp_disable_base_fog = true;
+            sp_grass_density = 0.35;
+            sp_grass_size = 0.65;
+        }
+    } else if policy == ArkPolicyMode::SinglePlayerMax && tier <= ArkGpuTier::Tier1Budget2Tflop {
+        sp_disable_base_fog = true;
+        sp_grass_density = 0.55;
+        sp_grass_size = 0.75;
+    }
+
+    // Resolution-aware scale bounds for 1440p / 4K targets
+    if out_mp >= 3.2 {
+        match tier {
+            ArkGpuTier::Tier0Ultra1Tflop => { min_s = 35; max_s = 45; }
+            ArkGpuTier::Tier1Budget2Tflop => { min_s = 35; max_s = 50; }
+            ArkGpuTier::Tier2ApuMid6Gb => { min_s = 40; max_s = 56; }
+            ArkGpuTier::Tier3UpperMid10Gb => { min_s = 45; max_s = 62; }
+            ArkGpuTier::Tier4Enthusiast16Gb | ArkGpuTier::Tier5Flagship35Tf => {}
+        }
+    } else if out_mp >= 1.6 && matches!(tier, ArkGpuTier::Tier1Budget2Tflop | ArkGpuTier::Tier2ApuMid6Gb) {
+        min_s = min_s.saturating_sub(5).max(35);
+    }
+
+    // Continuous Roofline scaling
+    let bw_gbs = audit.measured_bw_gbs.unwrap_or_else(|| {
+        if is_uma {
+            45.0
+        } else if eff_tf >= 35.0 {
+            (base_vram_mb as f32 / 1024.0 * 44.0).clamp(480.0, 1_800.0)
+        } else {
+            (base_vram_mb as f32 / 1024.0 * 32.0).clamp(48.0, 960.0)
+        }
+    });
+    let rf_class = classify_ark_roofline(eff_tf, bw_gbs);
+    let tf_norm = ((eff_tf - 1.0) / 30.0).clamp(0.0, 1.0);
+    if !is_flagship_35tf {
+        trace_b = ((trace_b as f32) * (0.85 + 0.30 * tf_norm)).round().clamp(48.0, 384.0) as u32;
+    }
+
+    match rf_class {
+        ArkRooflineClass::BandwidthBound => {
+            atlas_px = (atlas_px / 2).max(1024);
+            vsm_pages = ((vsm_pages as f32 * 0.78).round() as u32).max(512);
+            fog_px = (fog_px + 4).min(48);
+            vt_scale = (vt_scale * 0.85).max(0.45);
+            allow_fp16 = false;
+        }
+        ArkRooflineClass::ComputeBound => {
+            if !is_flagship_35tf {
+                probe_ds = 32;
+                trace_b = ((trace_b as f32 * 0.85).round() as u32).max(48);
+                refl_rough = (refl_rough - 0.06).max(0.20);
+                nanite_edge = (nanite_edge + 0.25).min(3.0);
+            }
+        }
+        ArkRooflineClass::Balanced => {}
+    }
+
+    // VRR / G-Sync & handheld cadence intelligence + battery guard
+    if tier == ArkGpuTier::Tier1Budget2Tflop && audit.display_hz >= 115.0 {
+        fps_cap = 40; // Exact 3:1 cadence on 120 Hz handhelds / laptops
+    } else if matches!(tier, ArkGpuTier::Tier3UpperMid10Gb | ArkGpuTier::Tier4Enthusiast16Gb | ArkGpuTier::Tier5Flagship35Tf)
+        && audit.display_hz >= 100.0
+    {
+        fps_cap = ((audit.display_hz.round() as u32).saturating_sub(3)).clamp(60, 237);
+    }
+    if mode == ArkBoostMode::Auto {
+        if audit.sys_env.on_battery {
+            fps_cap = if tier == ArkGpuTier::Tier0Ultra1Tflop { 30 } else { fps_cap.min(40) };
+        }
+        fps_cap = fps_cap.min((audit.display_hz.round() as u32).max(30));
+    }
+    if audit.hdr10_active && matches!(tier, ArkGpuTier::Tier3UpperMid10Gb | ArkGpuTier::Tier4Enthusiast16Gb | ArkGpuTier::Tier5Flagship35Tf) {
+        allow_fp16 = true;
+    }
+
+    let final_cap = if hdr4k30 { 30 } else { fps_cap };
+    let disp_hz = if hdr4k30 && audit.display_w < 3840 { 30.0 } else { audit.display_hz };
+    let mut stream_pool = if is_uma {
+        let max_uma_pool = if audit.ram_mb > 0 && audit.ram_mb <= 8_500 {
+            640
+        } else if audit.ram_mb > 0 && audit.ram_mb <= 12_500 {
+            1_024
+        } else {
+            1_536
+        };
+        (usable_vram_mb / 3).clamp(512, max_uma_pool) as u32
+    } else if is_flagship_35tf {
+        let max_flagship_pool = if base_vram_mb >= 20_000 {
+            10_240
+        } else if base_vram_mb >= 15_000 {
+            6_144
+        } else {
+            4_096
+        };
+        ((base_vram_mb as f32 * 0.34).round() as u32).clamp(2_048, max_flagship_pool)
+    } else {
+        ((base_vram_mb as f32 * 0.34).round() as u32).clamp(768, 4_096)
+    };
+    let mut flagship_vram_clamped = false;
+    if is_flagship_35tf && (is_uma || usable_vram_mb < 8_000) {
+        // Guard against OOM when BeyondEpic35Tf is manually forced on low-VRAM / iGPU hosts
+        flagship_vram_clamped = true;
+        allow_fp16 = false;
+        vol_clouds = false;
+        vol_fog = false;
+        min_s = 40;
+        max_s = 67;
+        atlas_px = atlas_px.min(1024);
+        vsm_pages = vsm_pages.min(512);
+        nanite_pool = nanite_pool.min(128);
+        stream_temp = stream_temp.min(24);
+        stream_pool = stream_pool.min((usable_vram_mb / 5).clamp(256, 512) as u32);
+    } else if is_flagship_35tf && !is_uma && base_vram_mb >= 11_500 {
+        allow_fp16 = true;
+    }
+    if is_uma && audit.ram_mb > 0 && audit.ram_mb <= 8_500 {
+        nanite_pool = nanite_pool.min(192);
+        stream_temp = stream_temp.min(24);
+        vsm_pages = vsm_pages.min(512);
+        atlas_px = 1024;
+    }
+
+    let tsr_flicker_period = if final_cap <= 42 {
+        p_acc = p_acc.min(12);
+        r_acc = r_acc.min(14);
+        2u32
+    } else {
+        3u32
+    };
+    let lumen_lighting_update = if is_flagship_35tf { 1.0 } else { (0.45 + 0.55 * tf_norm).clamp(0.45, 1.0) };
+    let lumen_radiosity_update = if is_flagship_35tf { 1.0 } else { (0.35 + 0.65 * tf_norm).clamp(0.35, 1.0) };
+    let budget_ms = (1000.0 / final_cap.max(24) as f32).clamp(4.0, 41.67);
+
+    // 12-variable HyperSAT MaxSAT operating-point solve:
+    // Vars 1..=10: internal scale [35, 40, 45, 50, 56, 62, 68, 75, 85, 100]
+    // Vars 11..=12: TSR history format (11 = R11G11B10, 12 = FP16)
+    let scales: [u32; 10] = [35, 40, 45, 50, 56, 62, 68, 75, 85, 100];
+    let mut hard: Vec<Vec<i32>> = vec![(1..=10).collect(), vec![11, 12]];
+    let mut soft: Vec<(u64, Vec<i32>)> = Vec::new();
+    for i in 1..=10i32 {
+        for j in (i + 1)..=10i32 {
+            hard.push(vec![-i, -j]);
+        }
+    }
+    hard.push(vec![-11, -12]);
+    if !allow_fp16 {
+        hard.push(vec![11]);
+    }
+    let px_ratio = ((disp_w as f32 * disp_h as f32) / (1920.0 * 1080.0)).max(0.35).powf(0.55);
+    let opt_relief = 1.0f32
+        + if !vol_clouds { 0.48 } else { 0.0 }
+        + if !vol_fog { 0.22 } else if fog_px >= 24 { 0.12 } else { 0.0 }
+        + if lumen_gi_method == 0 { 0.40 } else if probe_ds >= 32 { 0.25 } else { 0.0 }
+        + if vsm_pages <= 768 { 0.16 } else { 0.0 }
+        + if nanite_edge >= 2.0 { 0.12 } else { 0.0 };
+
+    for (idx, &sc) in scales.iter().enumerate() {
+        let v = (idx + 1) as i32;
+        let est_fps = (eff_tf * 8.2 * opt_relief / ((sc as f32 / 56.0).powf(1.85) * px_ratio))
+            .clamp(10.0, 240.0);
+        let est_vram = ark_estimate_vram_mb(
+            tier, disp_w, disp_h, sc, stream_pool, nanite_pool, vsm_pages, atlas_px,
+            allow_fp16, vol_clouds, vol_fog,
+        );
+        if sc < min_s || sc > max_s {
+            soft.push((360, vec![-v]));
+        }
+        if est_vram > usable_vram_mb {
+            let pen = ((est_vram - usable_vram_mb) / 2).clamp(120, 900);
+            soft.push((pen, vec![-v]));
+        }
+        let fps_short = ((final_cap as f32) - est_fps).max(0.0);
+        let cost = ((100 - sc) as u64 * 7) + ((fps_short * 52.0).round() as u64);
+        if cost > 0 {
+            soft.push((cost, vec![-v]));
+        }
+    }
+    soft.push(if allow_fp16 { (60, vec![12]) } else { (60, vec![11]) });
+
+    let sat = hsat_mx_solve_maxsat_hybrid(12, &hard, &soft, 4096);
+    let mut scale_idx = scales
+        .iter()
+        .position(|&s| s >= (min_s + max_s) / 2)
+        .unwrap_or(0);
+    let mut use_fp16 = false;
+    if sat.sat && sat.model.len() >= 12 {
+        for i in 0..10 {
+            if sat.model[i] > 0 {
+                scale_idx = i;
+                break;
+            }
+        }
+        use_fp16 = sat.model[11] > 0;
+    }
+
+    let scale_pct = scales[scale_idx].clamp(min_s, max_s);
+    let est_base_fps = (eff_tf * 8.2 * opt_relief / ((scale_pct as f32 / 56.0).powf(1.85) * px_ratio))
+        .clamp(10.0, 240.0);
+    let est_vram_mb = ark_estimate_vram_mb(
+        tier, disp_w, disp_h, scale_pct, stream_pool, nanite_pool, vsm_pages, atlas_px,
+        use_fp16, vol_clouds, vol_fog,
+    );
+    let internal_w = (((disp_w as f32 * scale_pct as f32) / 100.0).round() as u32).max(480);
+    let internal_h = (((disp_h as f32 * scale_pct as f32) / 100.0).round() as u32).max(270);
+    let mip_lod_bias = ((scale_pct as f32 / 100.0).log2() * 0.78).clamp(-1.35, -0.15);
+    let view_mip_bias_offset = ((scale_pct as f32 / 100.0).log2() * 0.58).clamp(-0.95, -0.10);
+
+    // Stock ASA Epic comparison for 3D Pareto Hypervolume
+    let stock_load_mul = 1.0f32
+        + if !vol_clouds { 0.48 } else { 0.0 }
+        + if !vol_fog { 0.22 } else if fog_px >= 24 { 0.12 } else { 0.0 }
+        + if lumen_gi_method == 0 { 0.40 } else if probe_ds >= 32 { 0.25 } else { 0.0 }
+        + if vsm_pages < 4096 { 0.14 } else { 0.0 }
+        + if atlas_px < 4096 { 0.08 } else { 0.0 }
+        + if !use_fp16 { 0.08 } else { 0.0 }
+        + if nanite_edge >= 2.0 { 0.12 } else { 0.0 };
+    let est_stock_fps = (est_base_fps / stock_load_mul).clamp(4.0, 240.0);
+    let est_stock_vram_mb = ark_estimate_vram_mb(
+        ArkGpuTier::Tier4Enthusiast16Gb, disp_w, disp_h, scale_pct,
+        stream_pool.max(2_048) + 768, 768, 4096, 4096, true, true, true,
+    );
+
+    let c_boost = ((scale_pct as f64 / 100.0) * 0.72
+        + if is_flagship_35tf { 0.28 } else if is_perceived_epic_1tf || tier >= ArkGpuTier::Tier2ApuMid6Gb { 0.22 } else { 0.14 })
+        .clamp(0.10, 1.0);
+    let h_boost = (est_base_fps as f64 / final_cap.max(24) as f64).clamp(0.10, 1.0);
+    let v_boost = (1.0 - (est_vram_mb as f64 / base_vram_mb.max(1_024) as f64)).clamp(0.06, 1.0);
+    let c_stock = (c_boost * 0.78).clamp(0.10, 0.92);
+    let h_stock = (est_stock_fps as f64 / final_cap.max(24) as f64).clamp(0.06, 1.0);
+    let v_stock = (1.0 - (est_stock_vram_mb as f64 / base_vram_mb.max(1_024) as f64)).clamp(0.04, 1.0);
+    let hv_boost = ark_pareto_hypervolume_3d(&[(c_boost, h_boost, v_boost)]);
+    let hv_stock = ark_pareto_hypervolume_3d(&[(c_stock, h_stock, v_stock)]);
+    let hv_gain_pct = if hv_stock > 1e-6 { ((hv_boost - hv_stock) / hv_stock) * 100.0 } else { 0.0 };
+
+    // Epic-preserving GameUserSettings [ScalabilityGroups]
+    // Textures & ViewDistance stay High/Epic even on 1–2 TFLOP Perceived-Epic!
+    let (sg_texture, sg_view_distance, sg_foliage, sg_gi, sg_shadow, sg_reflection, sg_effects, sg_postprocess, sg_shading, sg_aa) =
+        if is_max_fps_1tf {
+            (2, 2, 0, if lumen_gi_method == 0 { 0 } else { 1 }, 0, 0, 0, 1, 1, 1)
+        } else {
+            match tier {
+                ArkGpuTier::Tier0Ultra1Tflop => (3, 3, 2, 1, 1, 1, 1, 2, 2, 2),
+                ArkGpuTier::Tier1Budget2Tflop => (3, 3, 2, 2, 1, 1, 1, 2, 2, 2),
+                ArkGpuTier::Tier2ApuMid6Gb => (3, 3, 2, 2, 2, 2, 2, 2, 2, 2),
+                ArkGpuTier::Tier3UpperMid10Gb => (3, 3, 3, 2, 2, 2, 2, 3, 3, 3),
+                ArkGpuTier::Tier4Enthusiast16Gb | ArkGpuTier::Tier5Flagship35Tf => (3, 3, 3, 3, 3, 3, 3, 3, 3, 3),
+            }
+        };
+
+    let tsr_history_pct = if is_flagship_35tf && use_fp16 { 200 } else { 100 };
+    let tsr_rejection_samples = if is_flagship_35tf { 3 } else { 2 };
+    let lumen_radiance_probe_res = if is_flagship_35tf { 32 } else { 16 };
+    let lumen_card_refresh = if is_flagship_35tf { 0.25 } else { 0.125 };
+    let vsm_lod_bias_local = if is_flagship_35tf { -0.50 } else if tier == ArkGpuTier::Tier4Enthusiast16Gb { 0.0 } else { 0.50 };
+    let vsm_samples_local = if is_flagship_35tf { 4 } else { 2 };
+    let vsm_wpo_disable_lod_bias = if tier <= ArkGpuTier::Tier1Budget2Tflop {
+        3
+    } else if tier <= ArkGpuTier::Tier3UpperMid10Gb {
+        1
+    } else {
+        0
+    };
+    let one_frame_thread_lag = tier <= ArkGpuTier::Tier1Budget2Tflop;
+    let use_vsync = hdr4k30;
+    let tonemap_sharpen = if scale_pct <= 56 { 0.45 } else { 0.0 };
+    let gtao_downsample = if is_flagship_35tf { 0 } else { 1 };
+    let sss_half_res = !is_flagship_35tf;
+    let water_single_layer_refl = tier >= ArkGpuTier::Tier2ApuMid6Gb;
+    let view_distance_scale = if is_flagship_35tf { 1.25 } else { 1.0 };
+    let streaming_frames_update = if is_flagship_35tf { 3 } else { 5 };
+
+    let use_reflex = audit.gpu_vendor == GpuVendor::Nvidia && !zero_gpu;
+    let mut note = if audit.rebar_warning {
+        "WARNING: Intel Arc Resizable BAR looks disabled — enable ReBAR in BIOS for major UE 5.5 gains".to_string()
+    } else if flagship_vram_clamped {
+        "WARNING: Beyond-Epic forced on <8GB/UMA host — pools clamped to prevent OOM crash".to_string()
+    } else if is_flagship_35tf {
+        "35+TF Beyond-Epic: 200% FP16 TSR + full-res GTAO/SSS + 8K Lumen/VSM (VRAM-scaled) + VRR Reflex".to_string()
+    } else if is_max_fps_1tf && policy == ArkPolicyMode::SinglePlayerMax {
+        "1–2TF Max-FPS (Single-Player): clouds/fog/Lumen stripped + thinned grass for peak FPS".to_string()
+    } else if is_max_fps_1tf {
+        "1–2TF Max-FPS (BattlEye-Safe): clouds/fog off + R11G11B10 TSR + UMA VRAM guard".to_string()
+    } else if is_perceived_epic_1tf {
+        "1–2TF Perceived-Epic: Epic textures + sharp MipBias + Software Lumen + R11G11B10 TSR + clouds off".to_string()
+    } else if hdr4k30 {
+        "4K 30 Hz HDR TV lock: exact 33.33 ms pacing + sharp negative LOD + Software Lumen".to_string()
+    } else if mode == ArkBoostMode::Auto && audit.sys_env.on_battery {
+        "Battery Eco mode active: capped FPS for smooth handheld/laptop endurance".to_string()
+    } else {
+        "Balanced ASA UE 5.5 MaxSAT operating point (BattlEye-safe, zero injection)".to_string()
+    };
+    if upscaler_fallback {
+        note.push_str(" | DLSS requires NVIDIA RTX — safely fell back to TSR");
+    }
+
+    ArkBoostPlan {
+        mode,
+        policy,
+        upscaler,
+        effective_tier: tier,
+        vendor: audit.gpu_vendor,
+        disp_w,
+        disp_h,
+        display_hz: disp_hz,
+        hdr10_mode: hdr4k30 || audit.hdr10_active,
+        is_uma,
+        async_compute,
+        use_reflex,
+        one_frame_thread_lag,
+        use_vsync,
+        tonemap_sharpen,
+        zero_gpu_companion: zero_gpu,
+        scale_pct,
+        dyn_res_min_pct: min_s,
+        dyn_res_max_pct: max_s,
+        dyn_res_budget_ms: budget_ms,
+        fps_cap: final_cap,
+        internal_w,
+        internal_h,
+        mip_lod_bias,
+        view_mip_bias_offset,
+        tsr_history_pct,
+        tsr_r11g11b10: !use_fp16,
+        tsr_sample_count: if is_max_fps_1tf { 8 } else if tier >= ArkGpuTier::Tier3UpperMid10Gb { 32 } else { 16 },
+        tsr_rejection_samples,
+        tsr_flicker_period,
+        volumetric_clouds: vol_clouds,
+        cloud_ray_steps: cloud_steps,
+        cloud_shadow_map: cloud_shadow,
+        volumetric_fog: vol_fog,
+        fog_grid_px: fog_px,
+        fog_grid_z: fog_z,
+        lumen_gi_method,
+        lumen_probe_ds: probe_ds,
+        lumen_radiance_probe_res,
+        lumen_trace_budget: trace_b,
+        lumen_atlas_px: atlas_px,
+        lumen_card_refresh,
+        lumen_refl_ds: refl_ds,
+        lumen_refl_max_rough: refl_rough,
+        lumen_probe_accum: p_acc,
+        lumen_refl_accum: r_acc,
+        lumen_lighting_update,
+        lumen_radiosity_update,
+        vsm_physical_pages: vsm_pages,
+        vsm_lod_bias_local,
+        vsm_smrt_rays: smrt_rays,
+        vsm_samples_local,
+        vsm_wpo_disable_lod_bias,
+        gtao_downsample,
+        sss_half_res,
+        water_single_layer_refl,
+        view_distance_scale,
+        foliage_wpo_disable_dist: wpo_dist,
+        foliage_lod_scale: fol_lod,
+        foliage_interaction: fol_interact,
+        fluid_interaction: fluid_interact,
+        sp_disable_base_fog,
+        sp_grass_density_scale: sp_grass_density,
+        sp_grass_size_scale: sp_grass_size,
+        nanite_max_px_per_edge: nanite_edge,
+        nanite_pool_mb: nanite_pool,
+        streaming_pool_mb: stream_pool,
+        streaming_temp_mb: stream_temp,
+        streaming_frames_update,
+        vt_pool_scale: vt_scale,
+        vt_max_uploads: vt_up,
+        max_anisotropy: aniso,
+        sg_texture,
+        sg_view_distance,
+        sg_foliage,
+        sg_gi,
+        sg_shadow,
+        sg_reflection,
+        sg_effects,
+        sg_postprocess,
+        sg_shading,
+        sg_aa,
+        maxsat_ok: sat.sat,
+        hv_boost,
+        hv_stock,
+        hv_gain_pct,
+        est_vram_mb,
+        est_base_fps,
+        est_stock_fps,
+        est_stock_vram_mb,
+        usable_vram_mb,
+        note,
+    }
+}
+
+/// 10-signal system health & safety doctor for ARK: Survival Ascended.
+pub fn run_ark_doctor(audit: &ArkHostAudit, plan: &ArkBoostPlan) -> Vec<ArkDoctorCheck> {
+    let mut checks = Vec::with_capacity(10);
+    // 1. GPU & Roofline
+    let eff_tf = audit.measured_tflops.unwrap_or(audit.est_tflops);
+    checks.push(ArkDoctorCheck {
+        id: "01_GPU_ROOFLINE",
+        status: if audit.measured_tflops.is_some() { "PASS" } else { "INFO" },
+        detail: format!(
+            "{} | {:.2} TF ({}) | {}",
+            audit.gpu_name,
+            eff_tf,
+            if audit.measured_tflops.is_some() { "measured" } else { "estimated" },
+            audit.roofline_class.label()
+        ),
+    });
+    // 2. UMA / VRAM Headroom
+    checks.push(ArkDoctorCheck {
+        id: "02_VRAM_HEADROOM",
+        status: if plan.est_vram_mb <= plan.usable_vram_mb { "PASS" } else { "WARN" },
+        detail: format!(
+            "plan={} MB / usable={} MB ({})",
+            plan.est_vram_mb,
+            plan.usable_vram_mb,
+            if plan.is_uma { "UMA shared" } else { "dedicated" }
+        ),
+    });
+    // 3. RAM + Pagefile Commit (ASA requires large commit on 8–16 GB UMA laptops)
+    checks.push(ArkDoctorCheck {
+        id: "03_RAM_PAGEFILE",
+        status: if audit.pagefile_risk { "WARN" } else if audit.ram_mb >= 16_000 { "PASS" } else { "INFO" },
+        detail: format!(
+            "RAM={} MB | pagefile={} MB | commit_free={} MB{}",
+            audit.ram_mb,
+            audit.sys_env.pagefile_mb,
+            audit.sys_env.commit_free_mb,
+            if audit.pagefile_risk { " (recommend >=24 GB pagefile)" } else { "" }
+        ),
+    });
+    // 4. CPU Topology (Hybrid P-cores / X3D V-Cache / >64-thread groups)
+    checks.push(ArkDoctorCheck {
+        id: "04_CPU_TOPOLOGY",
+        status: "PASS",
+        detail: format!(
+            "groups={} | hybrid={} | vcache_l3={} | logical={}",
+            audit.sys_env.processor_groups,
+            audit.topology.is_hybrid,
+            audit.sys_env.has_asymmetric_l3,
+            std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
+        ),
+    });
+    // 5. Storefront & Config Path
+    checks.push(ArkDoctorCheck {
+        id: "05_GAME_CONFIG",
+        status: if audit.config_dir_exists { "PASS" } else { "WARN" },
+        detail: format!(
+            "storefront={} | cfg_exists={} | {}",
+            audit.storefront,
+            audit.config_dir_exists,
+            audit.config_dir.display()
+        ),
+    });
+    // 6. BattlEye Zero-Injection Compliance
+    checks.push(ArkDoctorCheck {
+        id: "06_BATTLEYE_SAFE",
+        status: if plan.policy == ArkPolicyMode::MultiplayerSafe { "PASS" } else { "INFO" },
+        detail: format!(
+            "zero DLL/hook/pak edits | policy={}",
+            plan.policy.label()
+        ),
+    });
+    // 7. Windows High-Perf GPU Preference
+    checks.push(ArkDoctorCheck {
+        id: "07_GPU_PREFERENCE",
+        status: if audit.is_integrated || audit.high_perf_gpu_pref_set { "PASS" } else { "INFO" },
+        detail: if audit.is_integrated {
+            "iGPU/UMA mode — no discrete switch required".to_string()
+        } else if audit.high_perf_gpu_pref_set {
+            "High-Performance dGPU pinned in Windows".to_string()
+        } else {
+            "Optional: pin ArkAscended.exe to High-Perf dGPU (Optimus)".to_string()
+        },
+    });
+    // 8. Intel Arc Resizable BAR
+    checks.push(ArkDoctorCheck {
+        id: "08_REBAR_CHECK",
+        status: if audit.rebar_warning { "WARN" } else { "PASS" },
+        detail: if audit.rebar_warning {
+            "Intel Arc ReBAR appears OFF — enable Above 4G / ReBAR in BIOS".to_string()
+        } else {
+            "No ReBAR restriction detected".to_string()
+        },
+    });
+    // 9. Power / Battery / GameMode / HAGS
+    checks.push(ArkDoctorCheck {
+        id: "09_POWER_OS",
+        status: if audit.sys_env.on_battery { "WARN" } else { "PASS" },
+        detail: format!(
+            "battery={} ({}%) | game_mode={:?} | hags={:?}",
+            audit.sys_env.on_battery,
+            audit.sys_env.battery_pct,
+            audit.sys_env.game_mode_enabled,
+            audit.sys_env.hags_enabled
+        ),
+    });
+    // 10. Shader Cache & Defender Exclusion
+    let def_lower = read_defender_exclusions_lower();
+    let game_excluded = audit
+        .game_root
+        .as_ref()
+        .map(|g| def_lower.contains(&g.to_string_lossy().to_ascii_lowercase()))
+        .unwrap_or(false);
+    checks.push(ArkDoctorCheck {
+        id: "10_CACHE_DEFENDER",
+        status: if !audit.shader_cache_dirs.is_empty() { "PASS" } else { "INFO" },
+        detail: format!(
+            "shader_cache_dirs={} | defender_excluded={}",
+            audit.shader_cache_dirs.len(),
+            game_excluded
+        ),
+    });
+    checks
+}
+
+pub fn format_ark_audit(a: &ArkHostAudit) -> String {
+    let mut s = String::new();
+    let _ = writeln!(s, "=== ArkBoost v{ARK_BOOST_VERSION} — System & ASA Host Audit ===");
+    let _ = writeln!(
+        s,
+        "GPU        : {} [{}] | VRAM={} MB | Shared={} MB | UMA={}",
+        a.gpu_name, a.gpu_vendor.label(), a.vram_mb, a.shared_ram_mb, a.is_integrated
+    );
+    let _ = writeln!(
+        s,
+        "Compute    : est={:.2} TF | measured={} | bw={} | Roofline={}",
+        a.est_tflops,
+        a.measured_tflops.map(|v| format!("{v:.2} TF")).unwrap_or_else(|| "not yet".into()),
+        a.measured_bw_gbs.map(|v| format!("{v:.1} GB/s")).unwrap_or_else(|| "est".into()),
+        a.roofline_class.label()
+    );
+    let _ = writeln!(
+        s,
+        "Tier       : {} | AsyncComputeSafe={}",
+        a.tier.label(), a.async_compute_safe
+    );
+    let _ = writeln!(
+        s,
+        "Display    : {}x{} @ {:.2} Hz | HDR10={} | AllGPUs={} | AllDisplays={}",
+        a.display_w, a.display_h, a.display_hz, a.hdr10_active, a.all_gpus.len(), a.all_displays.len()
+    );
+    let _ = writeln!(
+        s,
+        "Memory/CPU : RAM={} MB | Pagefile={} MB (risk={}) | Hybrid={} | VCacheL3={} | Battery={}",
+        a.ram_mb, a.sys_env.pagefile_mb, a.pagefile_risk,
+        a.topology.is_hybrid, a.sys_env.has_asymmetric_l3, a.sys_env.on_battery
+    );
+    let _ = writeln!(
+        s,
+        "ASA Install: {} | cfg_exists={} | HighPerfPref={}",
+        a.storefront, a.config_dir_exists, a.high_perf_gpu_pref_set
+    );
+    let _ = writeln!(s, "Config Dir : {}", a.config_dir.display());
+    if let Some(exe) = &a.game_exe {
+        let _ = writeln!(s, "Executable : {}", exe.display());
+    }
+    let _ = writeln!(s, "Cache Dirs : {}", a.shader_cache_dirs.len());
+    s
+}
+
+pub fn format_ark_plan(p: &ArkBoostPlan) -> String {
+    let mut s = String::new();
+    let _ = writeln!(s, "=== ArkBoost v{ARK_BOOST_VERSION} — Solved Operating Point ===");
+    let _ = writeln!(
+        s,
+        "Mode/Policy: {} | {} | Upscaler={}",
+        p.mode.label(), p.policy.label(), p.upscaler.label()
+    );
+    let _ = writeln!(
+        s,
+        "Tier/Disp  : {} | {}x{} @ {:.1} Hz (cap={} FPS, budget={:.2} ms)",
+        p.effective_tier.label(), p.disp_w, p.disp_h, p.display_hz, p.fps_cap, p.dyn_res_budget_ms
+    );
+    let _ = writeln!(
+        s,
+        "Resolution : {}% ({}x{}) | DynRes={}..{}% | MipBias={:.3} | ViewBias={:.3}",
+        p.scale_pct, p.internal_w, p.internal_h, p.dyn_res_min_pct, p.dyn_res_max_pct,
+        p.mip_lod_bias, p.view_mip_bias_offset
+    );
+    let _ = writeln!(
+        s,
+        "TSR/Lumen  : {}% {} | GI={} | ProbeDS={} Rad={} | TraceB={} | Atlas={} | ReflDS={} ({:.2})",
+        p.tsr_history_pct, if p.tsr_r11g11b10 { "R11G11B10" } else { "FP16" },
+        p.lumen_gi_method, p.lumen_probe_ds, p.lumen_radiance_probe_res, p.lumen_trace_budget,
+        p.lumen_atlas_px, p.lumen_refl_ds, p.lumen_refl_max_rough
+    );
+    let _ = writeln!(
+        s,
+        "ASA Heavy  : VolClouds={} (steps={}, shad={}) | VolFog={} (grid={}x{}) | WPO={} | FolLOD={:.2}",
+        p.volumetric_clouds, p.cloud_ray_steps, p.cloud_shadow_map,
+        p.volumetric_fog, p.fog_grid_px, p.fog_grid_z, p.foliage_wpo_disable_dist, p.foliage_lod_scale
+    );
+    let _ = writeln!(
+        s,
+        "Pools/VSM  : Stream={} MB | Nanite={} MB (edge={:.2}) | VSM={} (bias={:.2}, SMRT={}) | GTAO_DS={} SSS_Half={}",
+        p.streaming_pool_mb, p.nanite_pool_mb, p.nanite_max_px_per_edge,
+        p.vsm_physical_pages, p.vsm_lod_bias_local, p.vsm_smrt_rays,
+        p.gtao_downsample, p.sss_half_res
+    );
+    let _ = writeln!(
+        s,
+        "Scalability: Tex={} View={} Fol={} GI={} Shad={} Refl={} FX={} PP={} Shade={} AA={}",
+        p.sg_texture, p.sg_view_distance, p.sg_foliage, p.sg_gi, p.sg_shadow,
+        p.sg_reflection, p.sg_effects, p.sg_postprocess, p.sg_shading, p.sg_aa
+    );
+    let _ = writeln!(
+        s,
+        "Solver/Est : MaxSAT={} | EstFPS={:.1} (stock {:.1}) | VRAM={} MB / {} MB (stock {} MB) | HV={:+.1}%",
+        p.maxsat_ok, p.est_base_fps, p.est_stock_fps, p.est_vram_mb,
+        p.usable_vram_mb, p.est_stock_vram_mb, p.hv_gain_pct
+    );
+    let _ = writeln!(s, "Note       : {}", p.note);
+    s
+}
+
+pub fn format_ark_profile_diff(p: &ArkBoostPlan) -> String {
+    let mut s = String::new();
+    let _ = writeln!(s, "=== ArkBoost v{ARK_BOOST_VERSION} — Stock ASA Epic vs Boosted ===");
+    let _ = writeln!(s, "{:<26} | {:<20} | {}", "Subsystem", "Stock ASA Epic", "ArkBoost Plan");
+    let _ = writeln!(s, "---------------------------+----------------------+-----------------------------");
+    let _ = writeln!(s, "{:<26} | {:<20} | {} (steps={}, shad={})", "Volumetric Clouds", "On (full ray-march)", if p.volumetric_clouds { "On" } else { "Off" }, p.cloud_ray_steps, p.cloud_shadow_map);
+    let _ = writeln!(s, "{:<26} | {:<20} | {} (grid={}x{})", "Volumetric Fog", "On (8x128)", if p.volumetric_fog { "On" } else { "Off" }, p.fog_grid_px, p.fog_grid_z);
+    let _ = writeln!(s, "{:<26} | {:<20} | method={} ds={} b={} atlas={}", "Lumen GI", "Full (ds=16, 4096)", p.lumen_gi_method, p.lumen_probe_ds, p.lumen_trace_budget, p.lumen_atlas_px);
+    let _ = writeln!(s, "{:<26} | {:<20} | {}% {} ({:.3} bias)", "TSR History Format", "FP16 100%", p.tsr_history_pct, if p.tsr_r11g11b10 { "R11G11B10 (1/2 BW)" } else { "FP16 HDR" }, p.mip_lod_bias);
+    let _ = writeln!(s, "{:<26} | {:<20} | {} pages (bias={:.2}, SMRT={})", "Virtual Shadow Maps", "4096 pages", p.vsm_physical_pages, p.vsm_lod_bias_local, p.vsm_smrt_rays);
+    let _ = writeln!(s, "{:<26} | {:<20} | edge={:.2} WPO={} View={:.2}x", "Nanite / Foliage / View", "edge=1.00 / Full", p.nanite_max_px_per_edge, p.foliage_wpo_disable_dist, p.view_distance_scale);
+    let _ = writeln!(s, "{:<26} | {:<20} | GTAO_DS={} SSS_Half={}", "AO / Subsurface", "Downsampled / Half", p.gtao_downsample, p.sss_half_res);
+    let _ = writeln!(s, "{:<26} | {:<20} | {} MB (usable {})", "Est. VRAM / UMA", format!("{} MB", p.est_stock_vram_mb), p.est_vram_mb, p.usable_vram_mb);
+    let _ = writeln!(s, "{:<26} | {:<20} | {:.1} FPS (cap {})", "Est. Frame Rate", format!("{:.1} FPS", p.est_stock_fps), p.est_base_fps, p.fps_cap);
+    let _ = writeln!(s, "{:<26} | {:<20} | {:.4} ({:+.1}%)", "3D Pareto Hypervolume", format!("{:.4}", p.hv_stock), p.hv_boost, p.hv_gain_pct);
+    s
+}
+
+/// Scrubs Windows username paths before saving a shareable diagnostic report.
+pub fn format_ark_diagnostic_report(audit: &ArkHostAudit, plan: &ArkBoostPlan) -> String {
+    let mut raw = String::new();
+    raw.push_str(&format_ark_audit(audit));
+    raw.push('\n');
+    raw.push_str(&format_ark_plan(plan));
+    raw.push('\n');
+    raw.push_str("=== 10-Signal Doctor ===\n");
+    for c in run_ark_doctor(audit, plan) {
+        let _ = writeln!(raw, "[{}] {:<18} {}", c.status, c.id, c.detail);
+    }
+    if let Ok(user) = std::env::var("USERNAME") {
+        if !user.is_empty() {
+            raw = raw.replace(&format!("\\Users\\{user}\\"), "\\Users\\<USER>\\");
+            raw = raw.replace(&format!("\\users\\{user}\\"), "\\Users\\<USER>\\");
+        }
+    }
+    raw
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn synthetic_audit(
+        name: &str,
+        vendor: GpuVendor,
+        vram_mb: u64,
+        shared_mb: u64,
+        ram_mb: u64,
+        is_uma: bool,
+        dw: u32,
+        dh: u32,
+        hz: f64,
+    ) -> ArkHostAudit {
+        let est_tf = estimate_ark_gpu_tflops(name, vendor, vram_mb, shared_mb, is_uma);
+        let tier = classify_ark_gpu_tier(est_tf, vram_mb, shared_mb, is_uma);
+        ArkHostAudit {
+            gpu_name: name.to_string(),
+            gpu_vendor: vendor,
+            vram_mb,
+            shared_ram_mb: shared_mb,
+            is_integrated: is_uma,
+            est_tflops: est_tf,
+            measured_tflops: None,
+            measured_bw_gbs: None,
+            roofline_class: classify_ark_roofline(est_tf, if is_uma { 42.0 } else { 320.0 }),
+            live_vram_budget_mb: if is_uma { 0 } else { vram_mb.saturating_sub(512) },
+            live_vram_usage_mb: 0,
+            rebar_warning: false,
+            all_gpus: Vec::new(),
+            selected_gpu_idx: 0,
+            all_displays: Vec::new(),
+            selected_display_idx: 0,
+            tier,
+            async_compute_safe: supports_safe_async_compute(name, vendor, tier),
+            display_w: dw,
+            display_h: dh,
+            display_hz: hz,
+            hdr10_active: false,
+            ram_mb,
+            pagefile_risk: false,
+            topology: CpuTopologyInfo::default(),
+            sys_env: WbSystemEnvInfo::default(),
+            config_dir: PathBuf::from("C:\\Test\\Config\\Windows"),
+            config_dir_exists: false,
+            storefront: "Steam",
+            launch_uri: format!("steam://rungameid/{ASA_STEAM_APP_ID}"),
+            game_root: None,
+            game_exe: None,
+            paks_dir: None,
+            high_perf_gpu_pref_set: false,
+            shader_cache_dirs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn igpu_1tflop_perceived_epic_protects_uma_and_keeps_epic_textures() {
+        let a = synthetic_audit("Intel(R) UHD Graphics 770", GpuVendor::Intel, 128, 8192, 16384, true, 1920, 1080, 60.0);
+        let p = solve_ark_boost_plan_for(&a, ArkBoostMode::PerceivedEpic1Tflop, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Tsr);
+        assert!(p.maxsat_ok);
+        assert!(p.is_uma);
+        assert!(p.tsr_r11g11b10);
+        assert!(!p.volumetric_clouds);
+        assert_eq!(p.lumen_gi_method, 1);
+        assert_eq!(p.sg_texture, 3);
+        assert_eq!(p.sg_view_distance, 3);
+        assert!(p.mip_lod_bias < -0.2);
+        assert!(!p.sp_disable_base_fog);
+        assert!(p.hv_boost > p.hv_stock);
+    }
+
+    #[test]
+    fn handheld_2tflop_120hz_locks_40fps_cadence() {
+        let a = synthetic_audit("AMD Radeon 680M", GpuVendor::Amd, 4096, 8192, 16384, true, 1920, 1080, 120.0);
+        let p = solve_ark_boost_plan_for(&a, ArkBoostMode::Auto, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Fsr);
+        assert_eq!(p.effective_tier, ArkGpuTier::Tier1Budget2Tflop);
+        assert_eq!(p.fps_cap, 40);
+        assert!(!p.async_compute);
+        assert!(p.tsr_r11g11b10);
+    }
+
+    #[test]
+    fn ram_8gb_uma_caps_pools_tightly() {
+        let a = synthetic_audit("Intel(R) Iris(R) Xe Graphics", GpuVendor::Intel, 128, 4096, 8192, true, 1920, 1080, 60.0);
+        let p = solve_ark_boost_plan_for(&a, ArkBoostMode::PerceivedEpic1Tflop, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Xess);
+        assert!(p.streaming_pool_mb <= 640);
+        assert!(p.nanite_pool_mb <= 192);
+        assert!(p.vsm_physical_pages <= 512);
+        assert_eq!(p.lumen_atlas_px, 1024);
+    }
+
+    #[test]
+    fn rtx_5090_scales_to_tier5_beyond_epic_with_vrr_cap() {
+        let a = synthetic_audit("NVIDIA GeForce RTX 5090", GpuVendor::Nvidia, 32768, 32768, 65536, false, 3840, 2160, 144.0);
+        let p = solve_ark_boost_plan_for(&a, ArkBoostMode::Auto, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Dlss);
+        assert_eq!(p.effective_tier, ArkGpuTier::Tier5Flagship35Tf);
+        assert!(p.scale_pct >= 85);
+        assert_eq!(p.tsr_history_pct, 200);
+        assert!(!p.tsr_r11g11b10);
+        assert_eq!(p.lumen_probe_ds, 8);
+        assert_eq!(p.lumen_atlas_px, 8192);
+        assert_eq!(p.vsm_physical_pages, 8192);
+        assert!(p.nanite_max_px_per_edge <= 0.55);
+        assert_eq!(p.gtao_downsample, 0);
+        assert!(!p.sss_half_res);
+        assert_eq!(p.fps_cap, 141);
+        assert!(p.volumetric_clouds);
+        assert!(p.use_reflex);
+        assert!(p.async_compute);
+        assert_eq!(p.sg_texture, 3);
+        assert_eq!(p.sg_gi, 3);
+    }
+
+    #[test]
+    fn rtx_4070_super_12gb_flagship_caps_vram_pools_safely() {
+        let a = synthetic_audit("NVIDIA GeForce RTX 4070 SUPER", GpuVendor::Nvidia, 12288, 16384, 32768, false, 2560, 1440, 165.0);
+        let p = solve_ark_boost_plan_for(&a, ArkBoostMode::Auto, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Dlss);
+        assert_eq!(p.effective_tier, ArkGpuTier::Tier5Flagship35Tf);
+        assert_eq!(p.lumen_atlas_px, 4096);
+        assert_eq!(p.vsm_physical_pages, 4096);
+        assert!(p.streaming_pool_mb <= 4096);
+        assert_eq!(p.fps_cap, 162);
+    }
+
+    #[test]
+    fn policy_mode_isolates_sp_only_cvars() {
+        let a = synthetic_audit("AMD Radeon Vega 8", GpuVendor::Amd, 2048, 8192, 16384, true, 1920, 1080, 60.0);
+        let mp = solve_ark_boost_plan_for(&a, ArkBoostMode::MaxFps1Tflop, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Tsr);
+        let sp = solve_ark_boost_plan_for(&a, ArkBoostMode::MaxFps1Tflop, ArkPolicyMode::SinglePlayerMax, ArkUpscaler::Tsr);
+        assert!(!mp.sp_disable_base_fog);
+        assert_eq!(mp.lumen_gi_method, 1);
+        assert!(sp.sp_disable_base_fog);
+        assert_eq!(sp.lumen_gi_method, 0);
+        assert!(sp.sp_grass_density_scale < 0.5);
+    }
+
+    #[test]
+    fn dlss_falls_back_to_tsr_on_non_rtx_and_beyond_epic_clamps_on_uma() {
+        let amd = synthetic_audit("AMD Radeon RX 7900 XTX", GpuVendor::Amd, 24576, 16384, 32768, false, 3840, 2160, 144.0);
+        let p_amd = solve_ark_boost_plan_for(&amd, ArkBoostMode::BeyondEpic35Tf, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Dlss);
+        assert_eq!(p_amd.upscaler, ArkUpscaler::Tsr);
+        assert!(p_amd.note.contains("DLSS requires NVIDIA RTX"));
+        assert!(!p_amd.one_frame_thread_lag);
+
+        let gtx = synthetic_audit("NVIDIA GeForce GTX 1060", GpuVendor::Nvidia, 6144, 8192, 16384, false, 1920, 1080, 60.0);
+        let p_gtx = solve_ark_boost_plan_for(&gtx, ArkBoostMode::Auto, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Dlss);
+        assert_eq!(p_gtx.upscaler, ArkUpscaler::Tsr);
+
+        let uma = synthetic_audit("Intel(R) Iris(R) Xe Graphics", GpuVendor::Intel, 128, 4096, 8192, true, 1920, 1080, 60.0);
+        let p_uma = solve_ark_boost_plan_for(&uma, ArkBoostMode::BeyondEpic35Tf, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Tsr);
+        assert!(p_uma.est_vram_mb <= p_uma.usable_vram_mb, "UMA OOM: {} > {}", p_uma.est_vram_mb, p_uma.usable_vram_mb);
+        assert!(p_uma.note.contains("clamped"));
+
+        let p_low = solve_ark_boost_plan_for(&uma, ArkBoostMode::PerceivedEpic1Tflop, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Tsr);
+        assert!(p_low.one_frame_thread_lag);
+        assert_eq!(p_low.vsm_wpo_disable_lod_bias, 3);
+    }
+
+    #[test]
+    fn steam_vdf_parser_handles_case_insensitive_path_keys() {
+        let vdf = "\"libraryfolders\"\n{\n  \"0\"\n  {\n    \"Path\"\t\t\"D:\\\\SteamLibrary\"\n  }\n  \"1\"\n  {\n    \"path\"\t\t\"E:\\\\Games\\\\Steam\"\n  }\n}\n";
+        let libs = parse_steam_library_folders(vdf);
+        assert_eq!(libs.len(), 2);
+        assert_eq!(libs[0], PathBuf::from("D:\\SteamLibrary"));
+        assert_eq!(libs[1], PathBuf::from("E:\\Games\\Steam"));
+    }
+
+    #[test]
+    fn roofline_and_pareto_hypervolume_behave_monotonically() {
+        assert_eq!(classify_ark_roofline(1.9, 22.0), ArkRooflineClass::BandwidthBound);
+        assert_eq!(classify_ark_roofline(1.0, 64.0), ArkRooflineClass::ComputeBound);
+        assert_eq!(classify_ark_roofline(29.1, 504.0), ArkRooflineClass::Balanced);
+        let h1 = ark_pareto_hypervolume_3d(&[(0.5, 0.5, 0.5)]);
+        let h2 = ark_pareto_hypervolume_3d(&[(0.8, 0.8, 0.8)]);
+        assert!((h1 - 0.125).abs() < 1e-9);
+        assert!(h2 > h1);
+    }
+}

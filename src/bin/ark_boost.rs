@@ -1,0 +1,268 @@
+//! `ark_boost.exe` v1.1.0 — BattlEye-Safe Universal ARK: Survival Ascended (UE 5.5) Optimizer.
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use stackc::ark_boost_core::{
+    apply_ark_host_overrides, clear_windows_high_perf_gpu_pref, default_ark_boost_data_dir,
+    format_ark_audit, format_ark_diagnostic_report, format_ark_plan, format_ark_profile_diff,
+    probe_ark_host_with_options, run_ark_doctor, run_ark_roofline_bench,
+    set_windows_high_perf_gpu_pref, solve_ark_boost_plan_for, ArkBoostMode, ArkPolicyMode,
+    ArkUpscaler, ARK_BOOST_VERSION,
+};
+use stackc::ark_boost_gui::{run_ark_boost_gui, stop_other_ark_boost_instances};
+use stackc::ark_boost_ini::{
+    apply_ark_boost_to_dir, apply_ark_nvapi_drs_isolated, export_ark_defender_script,
+    guard_ark_boost_config, launch_ark_boosted, prewarm_ark_caches, restore_ark_configs,
+    run_ark_self_test, watch_ark_session,
+};
+
+fn parse_opt<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+    let eq = format!("{flag}=");
+    let mut i = 0usize;
+    while i < args.len() {
+        if let Some(v) = args[i].strip_prefix(&eq) {
+            return Some(v);
+        }
+        if args[i] == flag {
+            return args.get(i + 1).map(String::as_str);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_u64_opt(args: &[String], flag: &str) -> Result<Option<u64>, String> {
+    let Some(raw) = parse_opt(args, flag) else { return Ok(None); };
+    raw.parse::<u64>()
+        .map(Some)
+        .map_err(|_| format!("Invalid numeric value for {flag}: '{raw}'"))
+}
+
+fn collect_positional<'a>(args: &'a [String]) -> Vec<&'a str> {
+    const VALUE_FLAGS: &[&str] = &[
+        "--gpu", "--display", "--config-dir", "--game-dir", "--mode",
+        "--policy", "--upscaler", "--budget-mb", "--ticks", "--interval-ms",
+    ];
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if VALUE_FLAGS.contains(&a) {
+            i += 2;
+            continue;
+        }
+        if !a.starts_with('-')
+            || matches!(a, "--gui" | "--version" | "-V" | "--help" | "-h" | "--stop-gui")
+        {
+            out.push(a);
+        }
+        i += 1;
+    }
+    out
+}
+
+fn print_help() {
+    println!(
+        "ArkBoost v{ARK_BOOST_VERSION} — Universal ARK: Survival Ascended (UE 5.5) Optimizer\n\
+         Usage:\n\
+           ark_boost [--gui]                                    Launch native Win32 dashboard\n\
+           ark_boost audit [--gpu=N] [--display=N] [--bench]    Probe GPU, displays, UMA, RAM & ASA\n\
+           ark_boost solve [--mode=...] [--policy=mp|sp]        Solve MaxSAT operating point\n\
+           ark_boost roofline | bench-gpu [--gpu=N]             Live D3D11 compute+BW Roofline bench\n\
+           ark_boost doctor [--mode=...] [--policy=mp|sp]       10-signal health & safety check\n\
+           ark_boost profile-diff [--mode=...]                  Stock ASA Epic vs Boosted + 3D HV\n\
+           ark_boost apply [--mode=...] [--policy=mp|sp] [--force]\n\
+           ark_boost guard [--mode=...] [--force]               Check & repair config drift\n\
+           ark_boost restore [--force]                          Restore .pre_ark_boost.bak originals\n\
+           ark_boost prewarm [--budget-mb=N]                    QD=6 PrefetchVirtualMemory pre-warm\n\
+           ark_boost watch [--ticks=N] [--interval-ms=M]        2-phase governor + VRAM watchdog\n\
+           ark_boost launch [--mode=...]                        Pre-warm caches & launch ASA\n\
+           ark_boost gpu-pref [--set|--clear]                   Pin/clear Windows High-Perf dGPU\n\
+           ark_boost nv-drs [--mode=...]                        Isolated app-only NVIDIA DRS profile\n\
+           ark_boost defender-script                            Export Defender exclusion script\n\
+           ark_boost self-test                                  Verify 14/14 SAT + round-trip restore\n\
+           ark_boost --stop-gui | --version | --help\n\
+         Modes: auto | 1tf-epic | 1tf-fps | balanced | epic | beyond-epic | 4k30\n\
+         Flags: --policy=mp|sp  --upscaler=tsr|fsr|xess|dlss  --game-dir=<p>  --config-dir=<p>"
+    );
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let force = args.iter().any(|a| a == "--force");
+    let run_bench = args.iter().any(|a| a == "--bench");
+    let gpu_idx = match parse_u64_opt(&args, "--gpu") {
+        Ok(v) => v.map(|n| n as u32),
+        Err(e) => { eprintln!("ARK_BOOST_ARG_ERR|{e}"); return ExitCode::FAILURE; }
+    };
+    let disp_idx = match parse_u64_opt(&args, "--display") {
+        Ok(v) => v.map(|n| n as u32),
+        Err(e) => { eprintln!("ARK_BOOST_ARG_ERR|{e}"); return ExitCode::FAILURE; }
+    };
+    let budget_mb = match parse_u64_opt(&args, "--budget-mb") {
+        Ok(v) => v,
+        Err(e) => { eprintln!("ARK_BOOST_ARG_ERR|{e}"); return ExitCode::FAILURE; }
+    };
+    let ticks = match parse_u64_opt(&args, "--ticks") {
+        Ok(v) => v.map(|n| n as usize).unwrap_or(1),
+        Err(e) => { eprintln!("ARK_BOOST_ARG_ERR|{e}"); return ExitCode::FAILURE; }
+    };
+    let interval_ms = match parse_u64_opt(&args, "--interval-ms") {
+        Ok(v) => v.unwrap_or(2_000),
+        Err(e) => { eprintln!("ARK_BOOST_ARG_ERR|{e}"); return ExitCode::FAILURE; }
+    };
+    let mode = parse_opt(&args, "--mode").map(ArkBoostMode::from_str).unwrap_or(ArkBoostMode::Auto);
+    let policy = parse_opt(&args, "--policy").map(ArkPolicyMode::from_str).unwrap_or(ArkPolicyMode::MultiplayerSafe);
+    let upscaler = parse_opt(&args, "--upscaler").map(ArkUpscaler::from_str).unwrap_or(ArkUpscaler::Tsr);
+    let game_dir = parse_opt(&args, "--game-dir").map(PathBuf::from);
+    let cfg_dir = parse_opt(&args, "--config-dir").map(PathBuf::from);
+
+    let pos = collect_positional(&args);
+    let cmd = pos.first().copied().unwrap_or("--gui");
+    match cmd {
+        "--version" | "-V" => {
+            println!("ArkBoost {ARK_BOOST_VERSION}");
+            ExitCode::SUCCESS
+        }
+        "--help" | "-h" => {
+            print_help();
+            ExitCode::SUCCESS
+        }
+        "--stop-gui" => {
+            let n = stop_other_ark_boost_instances();
+            println!("ARK_BOOST_STOP_GUI|closed={n}");
+            ExitCode::SUCCESS
+        }
+        "--gui" | "gui" => match run_ark_boost_gui(game_dir, cfg_dir) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => { eprintln!("ARK_BOOST_GUI_ERR|{e}"); ExitCode::FAILURE }
+        },
+        "self-test" | "selftest" => match run_ark_self_test() {
+            Ok(msg) => { println!("{msg}"); ExitCode::SUCCESS }
+            Err(e) => { eprintln!("ARK_BOOST_SELF_TEST_FAIL|{e}"); ExitCode::FAILURE }
+        },
+        "roofline" | "bench-gpu" => {
+            let a = probe_ark_host_with_options(gpu_idx, disp_idx, false);
+            let br = run_ark_roofline_bench(a.selected_gpu_idx);
+            println!(
+                "ARK_ROOFLINE|ok={}|gpu={}|tflops={:.3}|bw_gbs={:.2}|class={}|elapsed_ms={:.1}|cache={}|note={}",
+                br.ok, br.adapter_name, br.tflops_median, br.bw_gbs_median,
+                br.roofline_class.label(), br.elapsed_ms, br.cache_path, br.note
+            );
+            if br.ok { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+        }
+        other => {
+            let mut a = probe_ark_host_with_options(gpu_idx, disp_idx, run_bench);
+            apply_ark_host_overrides(&mut a, game_dir.as_deref(), cfg_dir.as_deref());
+            let plan = solve_ark_boost_plan_for(&a, mode, policy, upscaler);
+            match other {
+                "audit" => {
+                    print!("{}", format_ark_audit(&a));
+                    ExitCode::SUCCESS
+                }
+                "solve" => {
+                    print!("{}", format_ark_plan(&plan));
+                    ExitCode::SUCCESS
+                }
+                "profile-diff" | "diff" => {
+                    print!("{}", format_ark_profile_diff(&plan));
+                    ExitCode::SUCCESS
+                }
+                "doctor" => {
+                    for c in run_ark_doctor(&a, &plan) {
+                        println!("[{}] {:<18} {}", c.status, c.id, c.detail);
+                    }
+                    ExitCode::SUCCESS
+                }
+                "export-report" => {
+                    let report = format_ark_diagnostic_report(&a, &plan);
+                    let out = pos.get(1).map(PathBuf::from).unwrap_or_else(|| {
+                        default_ark_boost_data_dir().join("ark_boost_report.txt")
+                    });
+                    if let Some(par) = out.parent() {
+                        let _ = std::fs::create_dir_all(par);
+                    }
+                    match std::fs::write(&out, &report) {
+                        Ok(()) => { println!("REPORT_OK|path={}", out.display()); ExitCode::SUCCESS }
+                        Err(e) => { eprintln!("REPORT_ERR|{e}"); ExitCode::FAILURE }
+                    }
+                }
+                "apply" => match apply_ark_boost_to_dir(&a.config_dir, &plan, force) {
+                    Ok(rep) => {
+                        println!(
+                            "APPLY_OK|dir={}|settings={}|ro_cleared={}|backups=(E:{},G:{},S:{})",
+                            rep.config_dir, rep.settings_written, rep.readonly_cleared,
+                            rep.engine_backup, rep.gus_backup, rep.scalability_backup
+                        );
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => { eprintln!("APPLY_ERR|{e}"); ExitCode::FAILURE }
+                },
+                "guard" => match guard_ark_boost_config(&a.config_dir, &plan, force) {
+                    Ok((dr, repaired)) => {
+                        println!("GUARD_OK|files={}|drifted={}|repaired={repaired}|reasons={:?}", dr.files_present, dr.drifted, dr.reasons);
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => { eprintln!("GUARD_ERR|{e}"); ExitCode::FAILURE }
+                },
+                "restore" => match restore_ark_configs(&a.config_dir, force) {
+                    Ok(msg) => { println!("{msg}"); ExitCode::SUCCESS }
+                    Err(e) => { eprintln!("RESTORE_ERR|{e}"); ExitCode::FAILURE }
+                },
+                "prewarm" => {
+                    let pw = prewarm_ark_caches(&a, budget_mb);
+                    println!(
+                        "PREWARM_OK|found={}|warmed={}|mb={:.1}|budget_mb={}|api_hits={}|ms={:.1}|mb_s={:.1}",
+                        pw.files_found, pw.files_warmed, pw.warmed_mb, pw.budget_mb,
+                        pw.prefetch_api_hits, pw.elapsed_ms, pw.throughput_mb_s
+                    );
+                    ExitCode::SUCCESS
+                }
+                "watch" => {
+                    print!("{}", watch_ark_session(&a, ticks, interval_ms));
+                    ExitCode::SUCCESS
+                }
+                "launch" => match launch_ark_boosted(&a, &plan) {
+                    Ok(msg) => { println!("{msg}"); ExitCode::SUCCESS }
+                    Err(e) => { eprintln!("LAUNCH_ERR|{e}"); ExitCode::FAILURE }
+                },
+                "gpu-pref" => {
+                    let Some(exe) = &a.game_exe else {
+                        eprintln!("GPU_PREF_ERR|ArkAscended.exe not found — pass --game-dir=<path>");
+                        return ExitCode::FAILURE;
+                    };
+                    if args.iter().any(|x| x == "--clear") {
+                        match clear_windows_high_perf_gpu_pref(exe) {
+                            Ok(()) => { println!("GPU_PREF_CLEARED|{}", exe.display()); ExitCode::SUCCESS }
+                            Err(e) => { eprintln!("GPU_PREF_ERR|{e}"); ExitCode::FAILURE }
+                        }
+                    } else if args.iter().any(|x| x == "--set") {
+                        match set_windows_high_perf_gpu_pref(exe) {
+                            Ok(()) => { println!("GPU_PREF_SET|{}", exe.display()); ExitCode::SUCCESS }
+                            Err(e) => { eprintln!("GPU_PREF_ERR|{e}"); ExitCode::FAILURE }
+                        }
+                    } else {
+                        println!("GPU_PREF|set={}|exe={}", a.high_perf_gpu_pref_set, exe.display());
+                        ExitCode::SUCCESS
+                    }
+                }
+                "nv-drs" => {
+                    println!("{}", apply_ark_nvapi_drs_isolated(&a, &plan));
+                    ExitCode::SUCCESS
+                }
+                "defender-script" => {
+                    match export_ark_defender_script(&default_ark_boost_data_dir(), &a) {
+                        Ok(p) => { println!("DEFENDER_SCRIPT_OK|path={p}"); ExitCode::SUCCESS }
+                        Err(e) => { eprintln!("DEFENDER_SCRIPT_ERR|{e}"); ExitCode::FAILURE }
+                    }
+                }
+                _ => {
+                    eprintln!("Unknown command: {other}");
+                    print_help();
+                    ExitCode::FAILURE
+                }
+            }
+        }
+    }
+}

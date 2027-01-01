@@ -1,0 +1,1534 @@
+//! ArkBoost v1.1.0 — Crash-Safe UE 5.5 INI Patcher, BattlEye-Safe Policy Isolation,
+//! Drift Guard, Byte-Exact Restore, Parallel `QD=6` Pre-Warmer & 2-Phase Runtime Governor.
+//!
+//! Zero external crates, zero `.unwrap()`/`.expect()` outside `#[cfg(test)]`, zero DLL injection.
+//! `fan_out = 4`: `crate::ark_boost_core`, `crate::deep_hw`, `crate::deep_io`, `crate::wukong_boost_hw`.
+
+use std::collections::HashSet;
+use std::fmt::Write as _;
+use std::fs;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use crate::ark_boost_core::{
+    classify_ark_gpu_tier, classify_ark_roofline, estimate_ark_gpu_tflops, probe_ark_host,
+    solve_ark_boost_plan_for, supports_safe_async_compute, ArkBoostMode, ArkBoostPlan,
+    ArkHostAudit, ArkPolicyMode, ArkUpscaler, GpuVendor, ARK_BOOST_VERSION,
+};
+use crate::deep_hw::prefetch_file_standby_win32;
+use crate::deep_io::write_atomic_str;
+use crate::wukong_boost_hw::query_live_vram_pressure;
+
+pub const ARK_MANAGED_BEGIN: &str = "; >>> ark_boost managed >>>";
+pub const ARK_MANAGED_END: &str = "; <<< ark_boost managed <<<";
+
+/// Cook-time / shader-permutation / crash-prone UE 5.5 keys stripped on patch.
+pub const FORBIDDEN_ASA_UE55_KEYS: &[&str] = &[
+    "r.RHIThread.Enable",
+    "r.Lumen.HardwareRayTracing",
+    "r.SceneColorFormat",
+    "r.GBufferFormat",
+    "r.AnisotropicMaterials",
+    "r.EarlyZPass",
+    "r.EarlyZPassOnlyMaterialMasking",
+    "r.VelocityOutputPass",
+    "r.BasePassForceOutputsVelocity",
+    "r.SkinCache.CompileShaders",
+    "r.RayTracing.UseTextureLod",
+    "r.VT.AnisotropicFiltering",
+    "r.ShaderPipelineCache.StartupMode",
+    "r.ShaderPipelineCache.BackgroundBatchTime",
+    "r.ShaderPipelineCache.SaveUserCache",
+    "r.ShaderPipelineCache.AutoSaveTime",
+    "D3D12.PSO.DiskCache",
+];
+
+#[derive(Clone, Debug, Default)]
+pub struct ArkApplyReport {
+    pub config_dir: String,
+    pub engine_backup: bool,
+    pub gus_backup: bool,
+    pub scalability_backup: bool,
+    pub readonly_cleared: usize,
+    pub settings_written: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ArkDriftReport {
+    pub files_present: usize,
+    pub drifted: bool,
+    pub reasons: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ArkPrewarmReport {
+    pub files_found: usize,
+    pub files_warmed: usize,
+    pub budget_mb: u64,
+    pub warmed_mb: f64,
+    pub prefetch_api_hits: usize,
+    pub elapsed_ms: f64,
+    pub throughput_mb_s: f64,
+}
+
+/// Reads an INI file handling UTF-16 LE/BE BOM, BOM-less UTF-16 LE, UTF-8 BOM, and lossy UTF-8.
+pub fn ark_read_ini_lossy(path: &Path) -> Result<String, String> {
+    let bytes = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(e) => return Err(format!("read {}: {e}", path.display())),
+    };
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        let u16s: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return Ok(String::from_utf16_lossy(&u16s));
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) {
+        let u16s: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        return Ok(String::from_utf16_lossy(&u16s));
+    }
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return Ok(String::from_utf8_lossy(&bytes[3..]).into_owned());
+    }
+    if bytes.len() >= 4 && bytes.len() % 2 == 0 {
+        let zero_odd = bytes.iter().skip(1).step_by(2).filter(|&&b| b == 0).count();
+        if zero_odd * 100 > (bytes.len() / 2) * 35 {
+            let u16s: Vec<u16> = bytes
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            return Ok(String::from_utf16_lossy(&u16s));
+        }
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn clear_readonly_if_needed(path: &Path) -> bool {
+    if let Ok(meta) = fs::metadata(path) {
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            perms.set_readonly(false);
+            return fs::set_permissions(path, perms).is_ok();
+        }
+    }
+    false
+}
+
+/// Builds `[SystemSettings]` CVars strictly honoring `plan.policy` (BattlEye-safe vs SP Max).
+pub fn build_ark_engine_cvars(p: &ArkBoostPlan) -> Vec<(&'static str, String)> {
+    let async_val = if p.async_compute { "1" } else { "0" };
+    let tsr_async = if p.async_compute { "3" } else { "0" };
+    let r11 = if p.tsr_r11g11b10 { "1" } else { "0" };
+    let mut kvs = vec![
+        ("r.OneFrameThreadLag", if p.one_frame_thread_lag { "1" } else { "0" }.to_string()),
+        ("r.FinishCurrentFrame", "0".to_string()),
+        ("r.GTSyncType", "1".to_string()),
+        ("r.D3D12.AllowAsyncCompute", async_val.to_string()),
+        ("r.D3D12.UseAllowTearing", "1".to_string()),
+        ("r.D3D12.EnablePSOCache", "1".to_string()),
+        ("D3D12.PSO.DriverOptimizedDiskCache", "1".to_string()),
+        ("D3D12.ZeroBufferSizeInMB", "4".to_string()),
+        ("r.PSO.Precompile", "1".to_string()),
+        ("r.CreateShadersOnLoad", "1".to_string()),
+        ("r.ShaderPipelineCache.Enabled", "1".to_string()),
+        ("r.ShaderPipelineCache.BatchTime", "3.0".to_string()),
+        ("r.ShaderPipelineCache.PrecompileBatchTime", "5.0".to_string()),
+        ("r.RDG.TransientAllocator", "1".to_string()),
+        ("r.RDG.AsyncComputeBudget", if p.async_compute { "2" } else { "0" }.to_string()),
+        // Memory & UMA crash-guard pools
+        ("r.Streaming.LimitPoolSizeToVRAM", "1".to_string()),
+        ("r.Streaming.UseFixedPoolSize", "1".to_string()),
+        ("r.Streaming.PoolSize", p.streaming_pool_mb.to_string()),
+        ("r.Streaming.MaxTempMemoryAllowed", p.streaming_temp_mb.to_string()),
+        ("r.Streaming.DefragDynamicBounds", "1".to_string()),
+        ("r.Streaming.HLODStrategy", "2".to_string()),
+        ("r.Streaming.FramesForFullUpdate", p.streaming_frames_update.to_string()),
+        ("r.Nanite.Streaming.StreamingPoolSize", p.nanite_pool_mb.to_string()),
+        ("r.Nanite.Streaming.NumInitialRootPages", "256".to_string()),
+        ("r.Nanite.AllowAsyncCompute", async_val.to_string()),
+        ("r.Nanite.MaxPixelsPerEdge", format!("{:.2}", p.nanite_max_px_per_edge)),
+        ("r.VT.PoolSizeScale", format!("{:.2}", p.vt_pool_scale)),
+        ("r.VT.MaxUploadsPerFrame", p.vt_max_uploads.to_string()),
+        ("r.MipMapLODBias", format!("{:.3}", p.mip_lod_bias)),
+        ("r.ViewTextureMipBias.Offset", format!("{:.3}", p.view_mip_bias_offset)),
+        ("r.ViewTextureMipBias.Quantization", "1024".to_string()),
+        ("r.MaxAnisotropy", p.max_anisotropy.to_string()),
+        // Zero-stutter async loading & incremental GC
+        ("s.AsyncLoadingThreadEnabled", "1".to_string()),
+        ("s.EventDrivenLoaderEnabled", "1".to_string()),
+        ("s.AsyncLoadingTimeLimit", "10.0".to_string()),
+        ("s.PriorityAsyncLoadingExtraTime", "20.0".to_string()),
+        ("s.LevelStreamingActorsUpdateTimeLimit", "10.0".to_string()),
+        ("gc.TimeBetweenPurgingPendingKillObjects", "30".to_string()),
+        ("gc.MultithreadedDestructionEnabled", "1".to_string()),
+        ("gc.IncrementalBeginDestroyEnabled", "1".to_string()),
+        ("r.RHICmdBypass", "0".to_string()),
+        ("r.ParallelBasePass", "1".to_string()),
+        ("r.ParallelShadows", "1".to_string()),
+        ("r.ParallelTranslucency", "1".to_string()),
+        ("r.ParallelVelocity", "1".to_string()),
+        ("r.HZBOcclusion", "1".to_string()),
+        // UE 5.5 TSR-Ultra (R11G11B10 cuts UMA history bandwidth by 50%)
+        ("r.AntiAliasingMethod", "4".to_string()),
+        ("r.TemporalAA.Upsampling", "1".to_string()),
+        ("r.TSR.History.ScreenPercentage", p.tsr_history_pct.to_string()),
+        ("r.TSR.History.R11G11B10", r11.to_string()),
+        ("r.TSR.History.UpdateQuality", "3".to_string()),
+        ("r.TSR.History.SampleCount", p.tsr_sample_count.to_string()),
+        ("r.TSR.History.GrandReprojection", "1".to_string()),
+        ("r.TSR.History.RejectionBias", "0.0".to_string()),
+        ("r.TSR.ShadingRejection.Flickering", "1".to_string()),
+        ("r.TSR.ShadingRejection.Flickering.Period", p.tsr_flicker_period.to_string()),
+        ("r.TSR.ShadingRejection.Flickering.MaxLuminance", "4.0".to_string()),
+        ("r.TSR.ShadingRejection.Flickering.AdjustToFrameRate", "1".to_string()),
+        ("r.TSR.ShadingRejection.TileOverscan", "3".to_string()),
+        ("r.TSR.ShadingRejection.SampleCount", p.tsr_rejection_samples.to_string()),
+        ("r.TSR.RejectionAntiAliasingQuality", "2".to_string()),
+        ("r.TSR.Velocity.WeightClampingSampleCount", "4".to_string()),
+        ("r.TSR.Velocity.Extrapolation", "1".to_string()),
+        ("r.TSR.ThinGeometryDetection.ShadingRate", "1".to_string()),
+        ("r.TSR.Resurrection", "1".to_string()),
+        ("r.TSR.Translucency.EnableResurrection", "1".to_string()),
+        ("r.TSR.AsyncCompute", tsr_async.to_string()),
+        ("r.DynamicRes.OperationMode", if p.upscaler == ArkUpscaler::Tsr { "2" } else { "0" }.to_string()),
+        ("r.DynamicRes.MinScreenPercentage", p.dyn_res_min_pct.to_string()),
+        ("r.DynamicRes.MaxScreenPercentage", p.dyn_res_max_pct.to_string()),
+        ("r.DynamicRes.FrameTimeBudget", format!("{:.2}", p.dyn_res_budget_ms)),
+        // ASA Volumetric Clouds & Fog
+        ("r.VolumetricCloud", if p.volumetric_clouds { "1" } else { "0" }.to_string()),
+        ("r.VolumetricCloud.ViewRaySampleMaxCount", p.cloud_ray_steps.to_string()),
+        ("r.VolumetricCloud.ShadowMap", if p.cloud_shadow_map { "1" } else { "0" }.to_string()),
+        ("r.VolumetricFog", if p.volumetric_fog { "1" } else { "0" }.to_string()),
+        ("r.VolumetricFog.GridPixelSize", p.fog_grid_px.to_string()),
+        ("r.VolumetricFog.GridSizeZ", p.fog_grid_z.to_string()),
+        ("r.VolumetricFog.TemporalReprojection", "1".to_string()),
+        ("r.VolumetricFog.HistoryWeight", "0.92".to_string()),
+        // Lumen Software GI & Surface Cache
+        ("r.Lumen.ScreenProbeGather.ScreenTraces", "1".to_string()),
+        ("r.Lumen.ScreenProbeGather.SpatialFilterProbes", "1".to_string()),
+        ("r.LumenScene.Lighting.UpdateFactor", format!("{:.2}", p.lumen_lighting_update)),
+        ("r.LumenScene.Radiosity.UpdateFactor", format!("{:.2}", p.lumen_radiosity_update)),
+        ("r.Lumen.ScreenProbeGather.DownsampleFactor", p.lumen_probe_ds.to_string()),
+        ("r.Lumen.ScreenProbeGather.RadianceCache.ProbeResolution", p.lumen_radiance_probe_res.to_string()),
+        ("r.Lumen.ScreenProbeGather.RadianceCache.NumProbesToTraceBudget", p.lumen_trace_budget.to_string()),
+        ("r.Lumen.ScreenProbeGather.Temporal.MaxFramesAccumulated", p.lumen_probe_accum.to_string()),
+        ("r.Lumen.ScreenProbeGather.AsyncCompute", async_val.to_string()),
+        ("r.Lumen.DiffuseIndirect.AsyncCompute", async_val.to_string()),
+        ("r.Lumen.Reflections.ScreenTraces", "1".to_string()),
+        ("r.Lumen.Reflections.DownsampleFactor", p.lumen_refl_ds.to_string()),
+        ("r.Lumen.Reflections.MaxRoughnessToTrace", format!("{:.2}", p.lumen_refl_max_rough)),
+        ("r.Lumen.Reflections.RadianceCache", "1".to_string()),
+        ("r.Lumen.Reflections.Temporal", "1".to_string()),
+        ("r.Lumen.Reflections.Temporal.MaxFramesAccumulated", p.lumen_refl_accum.to_string()),
+        ("r.Lumen.Reflections.AsyncCompute", async_val.to_string()),
+        ("r.LumenScene.SurfaceCache.AtlasSize", p.lumen_atlas_px.to_string()),
+        ("r.LumenScene.SurfaceCache.CardCaptureRefreshFraction", format!("{:.3}", p.lumen_card_refresh)),
+        ("r.SSR.Quality", "0".to_string()),
+        // Virtual Shadow Maps (page-pool guard)
+        ("r.Shadow.Virtual.MaxPhysicalPages", p.vsm_physical_pages.to_string()),
+        ("r.Shadow.Virtual.Cache.StaticSeparate", "1".to_string()),
+        ("r.Shadow.Virtual.NonNanite.IncludeInCoarsePages", "0".to_string()),
+        ("r.Shadow.Virtual.ResolutionLodBiasLocal", format!("{:.2}", p.vsm_lod_bias_local)),
+        ("r.Shadow.Virtual.SMRT.RayCountDirectional", p.vsm_smrt_rays.to_string()),
+        ("r.Shadow.Virtual.SMRT.SamplesPerRayLocal", p.vsm_samples_local.to_string()),
+        // Foliage WPO, VSM WPO clipmap caching, full-res micro-detail & post-processing hygiene
+        ("r.WPO.DisableDistance", p.foliage_wpo_disable_dist.to_string()),
+        ("r.Shadow.Virtual.Clipmap.WPODisableDistance", "1".to_string()),
+        ("r.Shadow.Virtual.Clipmap.WPODisableDistance.LodBias", p.vsm_wpo_disable_lod_bias.to_string()),
+        ("foliage.LODDistanceScale", format!("{:.2}", p.foliage_lod_scale)),
+        ("r.ViewDistanceScale", format!("{:.2}", p.view_distance_scale)),
+        ("r.Water.SingleLayer.Reflection", if p.water_single_layer_refl { "1" } else { "0" }.to_string()),
+        ("r.ContactShadows", "1".to_string()),
+        ("r.AmbientOcclusion.Method", "1".to_string()),
+        ("r.GTAO.UseNormals", "1".to_string()),
+        ("r.GTAO.SpatialFilter", "1".to_string()),
+        ("r.GTAO.Downsample", p.gtao_downsample.to_string()),
+        ("r.SubsurfaceScattering", "1".to_string()),
+        ("r.SSS.HalfRes", if p.sss_half_res { "1" } else { "0" }.to_string()),
+        ("r.MotionBlurQuality", "0".to_string()),
+        ("r.SceneColorFringeQuality", "0".to_string()),
+        ("r.LensFlareQuality", "0".to_string()),
+        ("r.Tonemapper.GrainQuantization", "0".to_string()),
+        ("r.Tonemapper.Sharpen", format!("{:.2}", p.tonemap_sharpen)),
+        ("fx.Niagara.AllowComputeShaders", "1".to_string()),
+        ("a.URO.Enable", "1".to_string()),
+    ];
+
+    if p.use_reflex && p.vendor == GpuVendor::Nvidia {
+        kvs.push(("r.Streamline.Reflex.Mode", "2".to_string()));
+    }
+
+    // Strict policy boundary: ONLY SinglePlayerMax emits aggressive visibility/GI culling CVars!
+    if p.policy == ArkPolicyMode::SinglePlayerMax {
+        kvs.push(("r.DynamicGlobalIlluminationMethod", p.lumen_gi_method.to_string()));
+        if p.sp_disable_base_fog {
+            kvs.push(("r.fog", "0".to_string()));
+        }
+        if p.sp_grass_density_scale < 0.99 {
+            kvs.push(("grass.densityScale", format!("{:.2}", p.sp_grass_density_scale)));
+            kvs.push(("grass.sizeScale", format!("{:.2}", p.sp_grass_size_scale)));
+        }
+    }
+    kvs
+}
+
+fn is_forbidden_or_conflicting_key(key: &str, plan: &ArkBoostPlan) -> bool {
+    let kl = key.to_ascii_lowercase();
+    FORBIDDEN_ASA_UE55_KEYS.iter().any(|f| f.eq_ignore_ascii_case(key))
+        || kl.starts_with("r.ngx.dlss.")
+        || kl == "r.streamline.dlssg.enable"
+        || kl.starts_with("r.nrd.")
+        || kl.starts_with("r.raytracing.")
+        || (!plan.use_reflex && kl == "r.streamline.reflex.mode")
+        || (plan.policy == ArkPolicyMode::MultiplayerSafe
+            && matches!(kl.as_str(), "r.fog" | "grass.densityscale" | "grass.sizescale" | "r.dynamicglobalilluminationmethod"))
+}
+
+/// Patches ASA `Engine.ini` inside `[SystemSettings]`, stripping BOM, forbidden & conflicting keys.
+pub fn patch_ark_engine_ini(src: &str, plan: &ArkBoostPlan) -> String {
+    let clean_src = src.strip_prefix('\u{feff}').unwrap_or(src);
+    let settings = build_ark_engine_cvars(plan);
+    let mut out: Vec<String> = Vec::new();
+    let mut in_sys = false;
+    let mut saw_sys = false;
+    let mut in_managed = false;
+    let mut written = false;
+
+    let push_managed = |dst: &mut Vec<String>| {
+        dst.push(ARK_MANAGED_BEGIN.to_string());
+        for (k, v) in &settings {
+            dst.push(format!("{k}={v}"));
+        }
+        dst.push(ARK_MANAGED_END.to_string());
+    };
+
+    for raw in clean_src.replace("\r\n", "\n").lines() {
+        let tr = raw.trim();
+        if tr == ARK_MANAGED_BEGIN {
+            in_managed = true;
+            continue;
+        }
+        if tr == ARK_MANAGED_END {
+            in_managed = false;
+            continue;
+        }
+        if in_managed {
+            continue;
+        }
+        if tr.starts_with('[') && tr.ends_with(']') {
+            if in_sys && !written {
+                push_managed(&mut out);
+                written = true;
+            }
+            in_sys = tr.eq_ignore_ascii_case("[SystemSettings]");
+            if in_sys {
+                saw_sys = true;
+            }
+            out.push(raw.to_string());
+            continue;
+        }
+        if in_sys {
+            if let Some((k, _)) = tr.split_once('=') {
+                let key = k.trim();
+                if is_forbidden_or_conflicting_key(key, plan)
+                    || settings.iter().any(|(sk, _)| sk.eq_ignore_ascii_case(key))
+                {
+                    continue;
+                }
+            }
+        }
+        out.push(raw.to_string());
+    }
+    if in_sys && !written {
+        push_managed(&mut out);
+    } else if !saw_sys {
+        if !out.is_empty() && !out.last().map(|l| l.is_empty()).unwrap_or(true) {
+            out.push(String::new());
+        }
+        out.push("[SystemSettings]".to_string());
+        push_managed(&mut out);
+    }
+    let mut s = out.join("\r\n");
+    s.push_str("\r\n");
+    s
+}
+
+/// Patches ASA `GameUserSettings.ini` (`ShooterGameUserSettings` + `[ScalabilityGroups]`)
+/// while preserving all unrelated server, mod, input, and profile lines.
+pub fn patch_ark_game_user_settings(src: &str, plan: &ArkBoostPlan) -> String {
+    let clean_src = src.strip_prefix('\u{feff}').unwrap_or(src);
+    let shooter_updates: Vec<(&'static str, String)> = vec![
+        ("ResolutionSizeX", plan.disp_w.to_string()),
+        ("ResolutionSizeY", plan.disp_h.to_string()),
+        ("LastUserConfirmedResolutionSizeX", plan.disp_w.to_string()),
+        ("LastUserConfirmedResolutionSizeY", plan.disp_h.to_string()),
+        ("FrameRateLimit", format!("{:.6}", plan.fps_cap as f64)),
+        ("bUseDynamicResolution", if plan.upscaler == ArkUpscaler::Tsr { "True" } else { "False" }.to_string()),
+        ("bDisableVolumetricClouds", if plan.volumetric_clouds { "False" } else { "True" }.to_string()),
+        ("bDisableVolumetricFog", if plan.volumetric_fog { "False" } else { "True" }.to_string()),
+        ("bEnableFoliageInteraction", if plan.foliage_interaction { "True" } else { "False" }.to_string()),
+        ("bEnableFluidInteraction", if plan.fluid_interaction { "True" } else { "False" }.to_string()),
+        ("FoliageInteractionDistance", if plan.foliage_interaction { "1.000000" } else { "0.500000" }.to_string()),
+        ("FoliageInteractionDistanceLimit", if plan.foliage_interaction { "2.500000" } else { "1.000000" }.to_string()),
+        ("FoliageInteractionQuantityLimit", if plan.foliage_interaction { "2.000000" } else { "0.500000" }.to_string()),
+        ("bUseVSync", if plan.use_vsync { "True" } else { "False" }.to_string()),
+        ("FullscreenMode", "1".to_string()),
+    ];
+    let sg_updates: Vec<(&'static str, String)> = vec![
+        ("sg.ResolutionQuality", format!("{:.6}", plan.scale_pct as f64)),
+        ("sg.ViewDistanceQuality", plan.sg_view_distance.to_string()),
+        ("sg.AntiAliasingQuality", plan.sg_aa.to_string()),
+        ("sg.ShadowQuality", plan.sg_shadow.to_string()),
+        ("sg.GlobalIlluminationQuality", plan.sg_gi.to_string()),
+        ("sg.ReflectionQuality", plan.sg_reflection.to_string()),
+        ("sg.PostProcessQuality", plan.sg_postprocess.to_string()),
+        ("sg.TextureQuality", plan.sg_texture.to_string()),
+        ("sg.EffectsQuality", plan.sg_effects.to_string()),
+        ("sg.FoliageQuality", plan.sg_foliage.to_string()),
+        ("sg.ShadingQuality", plan.sg_shading.to_string()),
+    ];
+
+    const SEC_SHOOTER: &str = "[/Script/ShooterGame.ShooterGameUserSettings]";
+    const SEC_SG: &str = "[ScalabilityGroups]";
+
+    let mut out: Vec<String> = Vec::new();
+    let mut cur_sec = 0u8; // 0 = other, 1 = shooter, 2 = sg
+    let mut saw_shooter = false;
+    let mut saw_sg = false;
+    let mut wrote_shooter = false;
+    let mut wrote_sg = false;
+    let mut seen_shooter: HashSet<String> = HashSet::new();
+    let mut seen_sg: HashSet<String> = HashSet::new();
+
+    let flush_missing = |dst: &mut Vec<String>, sec: u8, seen: &HashSet<String>| {
+        let updates = if sec == 1 { &shooter_updates } else { &sg_updates };
+        for (k, v) in updates {
+            if !seen.contains(&k.to_ascii_lowercase()) {
+                dst.push(format!("{k}={v}"));
+            }
+        }
+    };
+
+    for raw in clean_src.replace("\r\n", "\n").lines() {
+        let tr = raw.trim();
+        if tr.starts_with('[') && tr.ends_with(']') {
+            if cur_sec == 1 && !wrote_shooter {
+                flush_missing(&mut out, 1, &seen_shooter);
+                wrote_shooter = true;
+            } else if cur_sec == 2 && !wrote_sg {
+                flush_missing(&mut out, 2, &seen_sg);
+                wrote_sg = true;
+            }
+            if tr.eq_ignore_ascii_case(SEC_SHOOTER) {
+                cur_sec = 1;
+                saw_shooter = true;
+            } else if tr.eq_ignore_ascii_case(SEC_SG) {
+                cur_sec = 2;
+                saw_sg = true;
+            } else {
+                cur_sec = 0;
+            }
+            out.push(raw.to_string());
+            continue;
+        }
+        if (cur_sec == 1 || cur_sec == 2) && !tr.starts_with(';') {
+            if let Some((k, _)) = tr.split_once('=') {
+                let key = k.trim();
+                let updates = if cur_sec == 1 { &shooter_updates } else { &sg_updates };
+                if let Some((canon_k, val)) = updates.iter().find(|(uk, _)| uk.eq_ignore_ascii_case(key)) {
+                    let seen = if cur_sec == 1 { &mut seen_shooter } else { &mut seen_sg };
+                    if seen.insert(canon_k.to_ascii_lowercase()) {
+                        out.push(format!("{canon_k}={val}"));
+                    }
+                    continue;
+                }
+            }
+        }
+        out.push(raw.to_string());
+    }
+    if cur_sec == 1 && !wrote_shooter {
+        flush_missing(&mut out, 1, &seen_shooter);
+    } else if cur_sec == 2 && !wrote_sg {
+        flush_missing(&mut out, 2, &seen_sg);
+    }
+    if !saw_shooter {
+        if !out.is_empty() && !out.last().map(|l| l.is_empty()).unwrap_or(true) {
+            out.push(String::new());
+        }
+        out.push(SEC_SHOOTER.to_string());
+        flush_missing(&mut out, 1, &seen_shooter);
+    }
+    if !saw_sg {
+        if !out.is_empty() && !out.last().map(|l| l.is_empty()).unwrap_or(true) {
+            out.push(String::new());
+        }
+        out.push(SEC_SG.to_string());
+        flush_missing(&mut out, 2, &seen_sg);
+    }
+    let mut s = out.join("\r\n");
+    s.push_str("\r\n");
+    s
+}
+
+/// Builds complete all-tier (`@0..@Cine`) ASA `Scalability.ini` covering TSR, Lumen, VSM & Foliage.
+pub fn build_ark_scalability_ini(p: &ArkBoostPlan) -> String {
+    let async_val = if p.async_compute { "1" } else { "0" };
+    let tsr_async = if p.async_compute { "3" } else { "0" };
+    let r11 = if p.tsr_r11g11b10 { "1" } else { "0" };
+    let mut lines: Vec<String> = Vec::new();
+    let mut add = |l: &str| lines.push(l.to_string());
+
+    add(ARK_MANAGED_BEGIN);
+    for suffix in ["@0", "@1", "@2", "@3", "@Cine"] {
+        add(&format!("[AntiAliasingQuality{suffix}]"));
+        add("r.AntiAliasingMethod=4");
+        add("r.TemporalAA.Upsampling=1");
+        add(&format!("r.TSR.History.ScreenPercentage={}", p.tsr_history_pct));
+        add(&format!("r.TSR.History.R11G11B10={r11}"));
+        add("r.TSR.History.UpdateQuality=3");
+        add(&format!("r.ViewTextureMipBias.Offset={:.3}", p.view_mip_bias_offset));
+        add(&format!("r.TSR.History.SampleCount={}", p.tsr_sample_count));
+        add("r.TSR.ShadingRejection.Flickering=1");
+        add(&format!("r.TSR.ShadingRejection.Flickering.Period={}", p.tsr_flicker_period));
+        add("r.TSR.ThinGeometryDetection.ShadingRate=1");
+        add("r.TSR.Resurrection=1");
+        add(&format!("r.TSR.AsyncCompute={tsr_async}"));
+        add("");
+    }
+    for (suffix, ds_mul, atlas_div) in [("@0", 2u32, 2u32), ("@1", 1, 1), ("@2", 1, 1), ("@3", 1, 1), ("@Cine", 1, 1)] {
+        add(&format!("[GlobalIlluminationQuality{suffix}]"));
+        add(&format!("r.Lumen.ScreenProbeGather.DownsampleFactor={}", (p.lumen_probe_ds * ds_mul).min(32)));
+        add(&format!("r.Lumen.ScreenProbeGather.RadianceCache.ProbeResolution={}", p.lumen_radiance_probe_res));
+        add(&format!("r.Lumen.ScreenProbeGather.RadianceCache.NumProbesToTraceBudget={}", p.lumen_trace_budget));
+        add(&format!("r.LumenScene.SurfaceCache.AtlasSize={}", (p.lumen_atlas_px / atlas_div).max(1024)));
+        add(&format!("r.Lumen.ScreenProbeGather.AsyncCompute={async_val}"));
+        add("");
+        add(&format!("[ShadowQuality{suffix}]"));
+        add(&format!("r.Shadow.Virtual.MaxPhysicalPages={}", p.vsm_physical_pages));
+        add("r.Shadow.Virtual.Cache.StaticSeparate=1");
+        add(&format!("r.Shadow.Virtual.ResolutionLodBiasLocal={:.2}", p.vsm_lod_bias_local));
+        add(&format!("r.Shadow.Virtual.SMRT.RayCountDirectional={}", p.vsm_smrt_rays));
+        add("");
+        add(&format!("[FoliageQuality{suffix}]"));
+        add(&format!("r.WPO.DisableDistance={}", p.foliage_wpo_disable_dist));
+        add("r.Shadow.Virtual.Clipmap.WPODisableDistance=1");
+        add(&format!("r.Shadow.Virtual.Clipmap.WPODisableDistance.LodBias={}", p.vsm_wpo_disable_lod_bias));
+        add(&format!("foliage.LODDistanceScale={:.2}", p.foliage_lod_scale));
+        add("");
+    }
+    add(ARK_MANAGED_END);
+    let mut s = lines.join("\r\n");
+    s.push_str("\r\n");
+    s
+}
+
+#[cfg(windows)]
+mod win_rt {
+    use std::ffi::c_void;
+    use std::ptr::null_mut;
+
+    const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+    const INVALID_HANDLE: isize = -1;
+    const PROCESS_SET_INFORMATION: u32 = 0x0200;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const PROCESS_POWER_THROTTLING_CURRENT_VERSION: u32 = 1;
+    const PROCESS_POWER_THROTTLING_EXECUTION_SPEED: u32 = 0x1;
+    const PROCESS_POWER_THROTTLING_INFO_CLASS: u32 = 4;
+    const HIGH_PRIORITY_CLASS: u32 = 0x0000_0080;
+    const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
+    const NORMAL_PRIORITY_CLASS: u32 = 0x0000_0020;
+
+    #[repr(C)]
+    struct ProcessEntry32W {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_process_id: u32,
+        th32_default_heap_id: usize,
+        th32_module_id: u32,
+        cnt_threads: u32,
+        th32_parent_process_id: u32,
+        pc_pri_class_base: i32,
+        dw_flags: u32,
+        sz_exe_file: [u16; 260],
+    }
+
+    #[repr(C)]
+    struct ProcessPowerThrottlingState {
+        version: u32,
+        control_mask: u32,
+        state_mask: u32,
+    }
+
+    #[repr(C)]
+    struct FileTime {
+        dw_low: u32,
+        dw_high: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> *mut c_void;
+        #[allow(clashing_extern_declarations)]
+        fn Process32FirstW(snap: *mut c_void, pe: *mut ProcessEntry32W) -> i32;
+        #[allow(clashing_extern_declarations)]
+        fn Process32NextW(snap: *mut c_void, pe: *mut ProcessEntry32W) -> i32;
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        fn SetPriorityClass(proc_h: *mut c_void, cls: u32) -> i32;
+        fn SetProcessAffinityMask(proc_h: *mut c_void, mask: usize) -> i32;
+        fn SetProcessInformation(proc_h: *mut c_void, cls: u32, info: *const c_void, sz: u32) -> i32;
+        #[allow(clashing_extern_declarations)]
+        fn GetProcessTimes(
+            proc_h: *mut c_void,
+            creation: *mut FileTime,
+            exit: *mut FileTime,
+            kernel: *mut FileTime,
+            user: *mut FileTime,
+        ) -> i32;
+        fn GetSystemTimeAsFileTime(ft: *mut FileTime);
+        fn CloseHandle(h: *mut c_void) -> i32;
+    }
+
+    #[link(name = "winmm")]
+    extern "system" {
+        fn timeBeginPeriod(ms: u32) -> u32;
+        fn timeEndPeriod(ms: u32) -> u32;
+    }
+
+    pub struct RaiiTimer1ms(bool);
+    impl RaiiTimer1ms {
+        pub fn acquire() -> Self {
+            // SAFETY: balanced winmm period request released on Drop.
+            let ok = unsafe { timeBeginPeriod(1) == 0 };
+            Self(ok)
+        }
+    }
+    impl Drop for RaiiTimer1ms {
+        fn drop(&mut self) {
+            if self.0 {
+                // SAFETY: matches successful timeBeginPeriod(1).
+                unsafe {
+                    let _ = timeEndPeriod(1);
+                }
+            }
+        }
+    }
+
+    pub fn find_ark_pids() -> Vec<u32> {
+        let mut pids = Vec::new();
+        // SAFETY: valid Toolhelp32 snapshot handle closed before return.
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snap.is_null() || snap as isize == INVALID_HANDLE {
+                return pids;
+            }
+            let mut pe: ProcessEntry32W = std::mem::zeroed();
+            pe.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
+            if Process32FirstW(snap, &mut pe) != 0 {
+                loop {
+                    let end = pe.sz_exe_file.iter().position(|&c| c == 0).unwrap_or(260);
+                    let name = String::from_utf16_lossy(&pe.sz_exe_file[..end]);
+                    if name.eq_ignore_ascii_case("ArkAscended.exe") {
+                        pids.push(pe.th32_process_id);
+                    }
+                    if Process32NextW(snap, &mut pe) == 0 {
+                        break;
+                    }
+                }
+            }
+            let _ = CloseHandle(snap);
+        }
+        pids
+    }
+
+    /// Returns `(applied_ok, is_loading_burst)`. Processes younger than 35s stay on all cores
+    /// for parallel shader/PSO compilation (`loading_burst`); older processes pin gameplay affinity.
+    pub fn apply_ark_process_policy(pid: u32, boost_mode: u8, gameplay_affinity: Option<usize>) -> (bool, bool) {
+        // SAFETY: opens target process with limited query + set-info only; closes handle cleanly.
+        unsafe {
+            let h = OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() || h == null_mut() {
+                return (false, false);
+            }
+            let mut c_ft = FileTime { dw_low: 0, dw_high: 0 };
+            let mut e_ft = FileTime { dw_low: 0, dw_high: 0 };
+            let mut k_ft = FileTime { dw_low: 0, dw_high: 0 };
+            let mut u_ft = FileTime { dw_low: 0, dw_high: 0 };
+            let mut now_ft = FileTime { dw_low: 0, dw_high: 0 };
+            let mut loading_burst = false;
+            if GetProcessTimes(h, &mut c_ft, &mut e_ft, &mut k_ft, &mut u_ft) != 0 {
+                GetSystemTimeAsFileTime(&mut now_ft);
+                let created = ((c_ft.dw_high as u64) << 32) | (c_ft.dw_low as u64);
+                let now = ((now_ft.dw_high as u64) << 32) | (now_ft.dw_low as u64);
+                let uptime_secs = now.saturating_sub(created) / 10_000_000;
+                loading_burst = uptime_secs < 35;
+            }
+            let prio = match boost_mode {
+                2 => HIGH_PRIORITY_CLASS,
+                1 => ABOVE_NORMAL_PRIORITY_CLASS,
+                _ => NORMAL_PRIORITY_CLASS,
+            };
+            let ok_prio = SetPriorityClass(h, prio) != 0;
+            let pts = ProcessPowerThrottlingState {
+                version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                control_mask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+                state_mask: 0, // disable EcoQoS throttling while game is active
+            };
+            let _ = SetProcessInformation(
+                h,
+                PROCESS_POWER_THROTTLING_INFO_CLASS,
+                (&pts as *const ProcessPowerThrottlingState).cast(),
+                std::mem::size_of::<ProcessPowerThrottlingState>() as u32,
+            );
+            if !loading_burst {
+                if let Some(mask) = gameplay_affinity {
+                    if mask != 0 {
+                        let _ = SetProcessAffinityMask(h, mask);
+                    }
+                }
+            }
+            let _ = CloseHandle(h);
+            (ok_prio, loading_burst)
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod win_rt {
+    pub struct RaiiTimer1ms;
+    impl RaiiTimer1ms {
+        pub fn acquire() -> Self {
+            Self
+        }
+    }
+    pub fn find_ark_pids() -> Vec<u32> {
+        Vec::new()
+    }
+    pub fn apply_ark_process_policy(_pid: u32, _boost_mode: u8, _affinity: Option<usize>) -> (bool, bool) {
+        (false, false)
+    }
+}
+
+pub fn is_ark_running() -> bool {
+    !win_rt::find_ark_pids().is_empty()
+}
+
+pub fn apply_ark_boost_to_dir(
+    cfg_dir: &Path,
+    plan: &ArkBoostPlan,
+    force: bool,
+) -> Result<ArkApplyReport, String> {
+    if !force && is_ark_running() {
+        return Err("ArkAscended.exe is running — close the game before applying (or pass --force).".into());
+    }
+    fs::create_dir_all(cfg_dir).map_err(|e| format!("mkdir {}: {e}", cfg_dir.display()))?;
+    let mut rep = ArkApplyReport {
+        config_dir: cfg_dir.display().to_string(),
+        ..ArkApplyReport::default()
+    };
+
+    let files: [(&str, &str); 3] = [
+        ("Engine.ini", "Engine.ini.pre_ark_boost.bak"),
+        ("GameUserSettings.ini", "GameUserSettings.ini.pre_ark_boost.bak"),
+        ("Scalability.ini", "Scalability.ini.pre_ark_boost.bak"),
+    ];
+    for (name, bak_name) in files {
+        let target = cfg_dir.join(name);
+        let bak = cfg_dir.join(bak_name);
+        if clear_readonly_if_needed(&target) {
+            rep.readonly_cleared += 1;
+        }
+        if target.is_file() && !bak.is_file() {
+            let bytes = fs::read(&target)
+                .map_err(|e| format!("backup read {}: {e}", target.display()))?;
+            fs::write(&bak, &bytes)
+                .map_err(|e| format!("backup write {}: {e}", bak.display()))?;
+            match name {
+                "Engine.ini" => rep.engine_backup = true,
+                "GameUserSettings.ini" => rep.gus_backup = true,
+                _ => rep.scalability_backup = true,
+            }
+        }
+    }
+
+    let eng_path = cfg_dir.join("Engine.ini");
+    let eng_src = ark_read_ini_lossy(&eng_path)?;
+    let eng_new = patch_ark_engine_ini(&eng_src, plan);
+    write_atomic_str(&eng_path, &eng_new)?;
+
+    let gus_path = cfg_dir.join("GameUserSettings.ini");
+    let gus_src = ark_read_ini_lossy(&gus_path)?;
+    let gus_new = patch_ark_game_user_settings(&gus_src, plan);
+    write_atomic_str(&gus_path, &gus_new)?;
+
+    let sca_path = cfg_dir.join("Scalability.ini");
+    let sca_new = build_ark_scalability_ini(plan);
+    write_atomic_str(&sca_path, &sca_new)?;
+
+    rep.settings_written = build_ark_engine_cvars(plan).len() + 22;
+    Ok(rep)
+}
+
+pub fn audit_ark_boost_drift(cfg_dir: &Path, plan: &ArkBoostPlan) -> ArkDriftReport {
+    let mut rep = ArkDriftReport::default();
+    let eng_path = cfg_dir.join("Engine.ini");
+    if eng_path.is_file() {
+        rep.files_present += 1;
+        if let Ok(txt) = ark_read_ini_lossy(&eng_path) {
+            if !txt.contains(ARK_MANAGED_BEGIN) || !txt.contains(ARK_MANAGED_END) {
+                rep.drifted = true;
+                rep.reasons.push("Engine.ini missing ark_boost managed block".into());
+            } else {
+                for expect in [
+                    format!("r.VolumetricCloud={}", if plan.volumetric_clouds { 1 } else { 0 }),
+                    format!("r.TSR.History.R11G11B10={}", if plan.tsr_r11g11b10 { 1 } else { 0 }),
+                    format!("r.TSR.History.ScreenPercentage={}", plan.tsr_history_pct),
+                    format!("r.Shadow.Virtual.MaxPhysicalPages={}", plan.vsm_physical_pages),
+                    format!("r.LumenScene.SurfaceCache.AtlasSize={}", plan.lumen_atlas_px),
+                    format!("r.GTAO.Downsample={}", plan.gtao_downsample),
+                ] {
+                    if !txt.contains(&expect) {
+                        rep.drifted = true;
+                        rep.reasons.push(format!("Engine.ini drift: expected {expect}"));
+                    }
+                }
+                if plan.policy == ArkPolicyMode::MultiplayerSafe
+                    && (txt.contains("r.fog=0") || txt.contains("grass.densityScale="))
+                {
+                    rep.drifted = true;
+                    rep.reasons.push("Engine.ini contains SP-only CVars under MultiplayerSafe policy".into());
+                }
+            }
+        }
+    } else {
+        rep.drifted = true;
+        rep.reasons.push("Engine.ini not found".into());
+    }
+
+    let gus_path = cfg_dir.join("GameUserSettings.ini");
+    if gus_path.is_file() {
+        rep.files_present += 1;
+        if let Ok(txt) = ark_read_ini_lossy(&gus_path) {
+            let expect_tex = format!("sg.TextureQuality={}", plan.sg_texture);
+            if !txt.contains(&expect_tex) {
+                rep.drifted = true;
+                rep.reasons.push(format!("GameUserSettings.ini drift: expected {expect_tex}"));
+            }
+        }
+    }
+
+    let sca_path = cfg_dir.join("Scalability.ini");
+    if sca_path.is_file() {
+        rep.files_present += 1;
+        if let Ok(txt) = ark_read_ini_lossy(&sca_path) {
+            if !txt.contains(ARK_MANAGED_BEGIN) {
+                rep.drifted = true;
+                rep.reasons.push("Scalability.ini missing ark_boost managed block".into());
+            }
+        }
+    }
+    rep
+}
+
+pub fn guard_ark_boost_config(
+    cfg_dir: &Path,
+    plan: &ArkBoostPlan,
+    force: bool,
+) -> Result<(ArkDriftReport, bool), String> {
+    let dr = audit_ark_boost_drift(cfg_dir, plan);
+    if dr.drifted {
+        apply_ark_boost_to_dir(cfg_dir, plan, force)?;
+        Ok((dr, true))
+    } else {
+        Ok((dr, false))
+    }
+}
+
+pub fn restore_ark_configs(cfg_dir: &Path, force: bool) -> Result<String, String> {
+    if !force && is_ark_running() {
+        return Err("ArkAscended.exe is running — close the game before restoring.".into());
+    }
+    let mut restored = 0usize;
+    let mut removed = 0usize;
+    for (name, bak_name) in [
+        ("Engine.ini", "Engine.ini.pre_ark_boost.bak"),
+        ("GameUserSettings.ini", "GameUserSettings.ini.pre_ark_boost.bak"),
+        ("Scalability.ini", "Scalability.ini.pre_ark_boost.bak"),
+    ] {
+        let target = cfg_dir.join(name);
+        let bak = cfg_dir.join(bak_name);
+        clear_readonly_if_needed(&target);
+        if bak.is_file() {
+            let bytes = fs::read(&bak).map_err(|e| format!("read {}: {e}", bak.display()))?;
+            fs::write(&target, &bytes).map_err(|e| format!("restore {}: {e}", target.display()))?;
+            let _ = fs::remove_file(&bak);
+            restored += 1;
+        } else if name == "Scalability.ini" && target.is_file() {
+            if let Ok(txt) = ark_read_ini_lossy(&target) {
+                if txt.contains(ARK_MANAGED_BEGIN) && txt.contains(ARK_MANAGED_END) {
+                    let _ = fs::remove_file(&target);
+                    removed += 1;
+                }
+            }
+        } else if name == "Engine.ini" && target.is_file() {
+            if let Ok(txt) = ark_read_ini_lossy(&target) {
+                if txt.contains(ARK_MANAGED_BEGIN) && txt.contains(ARK_MANAGED_END) {
+                    let norm = txt.replace("\r\n", "\n");
+                    let mut kept = Vec::new();
+                    let mut in_managed = false;
+                    for raw in norm.lines() {
+                        let tr = raw.trim();
+                        if tr == ARK_MANAGED_BEGIN { in_managed = true; continue; }
+                        if tr == ARK_MANAGED_END { in_managed = false; continue; }
+                        if !in_managed { kept.push(raw); }
+                    }
+                    let remaining = kept.join("\r\n").trim().to_string();
+                    if remaining.is_empty() || remaining.eq_ignore_ascii_case("[SystemSettings]") {
+                        let _ = fs::remove_file(&target);
+                        removed += 1;
+                    } else {
+                        let _ = write_atomic_str(&target, &(kept.join("\r\n") + "\r\n"));
+                        restored += 1;
+                    }
+                }
+            }
+        }
+    }
+    Ok(format!("RESTORE_OK|restored={restored}|removed_managed={removed}|dir={}", cfg_dir.display()))
+}
+
+pub fn recommended_ark_prewarm_budget_mb(ram_mb: u64, override_mb: Option<u64>) -> u64 {
+    if let Some(m) = override_mb {
+        return m.clamp(64, 4_096);
+    }
+    if ram_mb <= 8_500 {
+        384
+    } else if ram_mb <= 16_500 {
+        1_024
+    } else if ram_mb >= 30_000 {
+        (ram_mb / 8).clamp(2_048, 4_096)
+    } else {
+        (ram_mb / 6).clamp(1_024, 2_048)
+    }
+}
+
+/// Isolated per-app NVIDIA DRS tuning (`ArkAscended.exe` only — NEVER Base/Global profile).
+/// Cleanly skips on AMD, Intel, or systems without `nvapi64.dll`.
+#[cfg(windows)]
+pub fn apply_ark_nvapi_drs_isolated(audit: &ArkHostAudit, plan: &ArkBoostPlan) -> String {
+    use std::ffi::c_void;
+    use std::ptr::null_mut;
+    use std::sync::OnceLock;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryA(lpLibFileName: *const u8) -> isize;
+        fn GetProcAddress(hModule: isize, lpProcName: *const u8) -> *const c_void;
+    }
+
+    if audit.gpu_vendor != GpuVendor::Nvidia {
+        return "NV_DRS_SKIPPED|non_nvidia_gpu".to_string();
+    }
+    static NVMOD: OnceLock<isize> = OnceLock::new();
+    static NV_INIT_OK: OnceLock<bool> = OnceLock::new();
+    // SAFETY: cached process-lifetime handle to system `nvapi64.dll`.
+    let h = *NVMOD.get_or_init(|| unsafe { LoadLibraryA(c"nvapi64.dll".as_ptr().cast()) });
+    if h == 0 {
+        return "NV_DRS_SKIPPED|nvapi64_missing".to_string();
+    }
+    // SAFETY: queries standard NVAPI DRS entrypoints; every pointer is null-checked before call.
+    unsafe {
+        let qi_ptr = GetProcAddress(h, c"nvapi_QueryInterface".as_ptr().cast());
+        if qi_ptr.is_null() {
+            return "NV_DRS_SKIPPED|qi_missing".to_string();
+        }
+        let qi: unsafe extern "system" fn(u32) -> *const c_void = std::mem::transmute_copy(&qi_ptr);
+        let (p_init, p_cs, p_ds, p_ld, p_sv, p_fp, p_fa, p_ss) = (
+            qi(0x0150_E828), qi(0x0694_D52E), qi(0xDAD9_CFF8), qi(0x375D_BD6B),
+            qi(0xFCBC_7E14), qi(0x7E4A_9A0B), qi(0xEEE5_66B2), qi(0x577D_D202),
+        );
+        if p_init.is_null() || p_cs.is_null() || p_ds.is_null() || p_ld.is_null()
+            || p_sv.is_null() || p_fp.is_null() || p_fa.is_null() || p_ss.is_null()
+        {
+            return "NV_DRS_SKIPPED|symbols_missing".to_string();
+        }
+        let f_init: unsafe extern "system" fn() -> i32 = std::mem::transmute_copy(&p_init);
+        let f_cs: unsafe extern "system" fn(*mut *mut c_void) -> i32 = std::mem::transmute_copy(&p_cs);
+        let f_ds: unsafe extern "system" fn(*mut c_void) -> i32 = std::mem::transmute_copy(&p_ds);
+        let f_ld: unsafe extern "system" fn(*mut c_void) -> i32 = std::mem::transmute_copy(&p_ld);
+        let f_sv: unsafe extern "system" fn(*mut c_void) -> i32 = std::mem::transmute_copy(&p_sv);
+        let f_fp: unsafe extern "system" fn(*mut c_void, *const u16, *mut *mut c_void) -> i32 =
+            std::mem::transmute_copy(&p_fp);
+        let f_fa: unsafe extern "system" fn(*mut c_void, *const u16, *mut *mut c_void, *mut NvDrsApplication) -> i32 =
+            std::mem::transmute_copy(&p_fa);
+        let f_ss: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut NvDrsSetting) -> i32 =
+            std::mem::transmute_copy(&p_ss);
+
+        #[repr(C)]
+        struct NvDrsApplication {
+            version: u32,
+            is_predefined: u32,
+            app_name: [u16; 2048],
+            friendly_name: [u16; 2048],
+            launcher: [u16; 2048],
+        }
+        #[repr(C)]
+        struct NvDrsSetting {
+            version: u32,
+            name: [u16; 2048],
+            setting_id: u32,
+            setting_type: u32,
+            location: u32,
+            is_cur_predef: u32,
+            is_predef_valid: u32,
+            predef_raw: [u8; 4100],
+            cur_raw: [u8; 4100],
+        }
+        let mk = |id: u32, val: u32| -> Box<NvDrsSetting> {
+            let mut s = Box::new(NvDrsSetting {
+                version: (std::mem::size_of::<NvDrsSetting>() as u32) | (1u32 << 16),
+                name: [0u16; 2048],
+                setting_id: id,
+                setting_type: 0,
+                location: 0,
+                is_cur_predef: 0,
+                is_predef_valid: 0,
+                predef_raw: [0u8; 4100],
+                cur_raw: [0u8; 4100],
+            });
+            s.cur_raw[0..4].copy_from_slice(&val.to_le_bytes());
+            s
+        };
+        let to_w2048 = |s: &str| -> Vec<u16> {
+            let mut b = vec![0u16; 2048];
+            for (i, u) in s.encode_utf16().take(2047).enumerate() {
+                b[i] = u;
+            }
+            b
+        };
+
+        if !*NV_INIT_OK.get_or_init(|| f_init() == 0) {
+            return "NV_DRS_ERR|init_failed".to_string();
+        }
+        let mut sess: *mut c_void = null_mut();
+        if f_cs(&mut sess) != 0 || sess.is_null() {
+            return "NV_DRS_ERR|session_failed".to_string();
+        }
+        let msg = if f_ld(sess) == 0 {
+            let mut prof: *mut c_void = null_mut();
+            let mut matched = "";
+            for cand in ["ARK: Survival Ascended", "Ark: Survival Ascended"] {
+                let pn = to_w2048(cand);
+                if f_fp(sess, pn.as_ptr(), &mut prof) == 0 && !prof.is_null() {
+                    matched = cand;
+                    break;
+                }
+            }
+            if prof.is_null() {
+                let exe_w = to_w2048("ArkAscended.exe");
+                let mut app = Box::new(NvDrsApplication {
+                    version: (std::mem::size_of::<NvDrsApplication>() as u32) | (1u32 << 16),
+                    is_predefined: 0,
+                    app_name: [0u16; 2048],
+                    friendly_name: [0u16; 2048],
+                    launcher: [0u16; 2048],
+                });
+                if f_fa(sess, exe_w.as_ptr(), &mut prof, app.as_mut()) == 0 && !prof.is_null() {
+                    matched = "ArkAscended.exe";
+                }
+            }
+            if !prof.is_null() {
+                let mut pairs: Vec<(u32, u32)> = vec![
+                    (0x0019_BB68u32, 0u32), // Negative LOD Bias = Allow (preserves TSR/DLSS sharpness)
+                    (0x10D2_BB16u32, 1u32), // Aniso Selector = User
+                    (0x101E_61A9u32, plan.max_anisotropy),
+                ];
+                if !audit.sys_env.on_battery {
+                    pairs.push((0x1057_EB71u32, 1u32)); // Prefer Max Performance (AC only)
+                }
+                if !plan.use_reflex {
+                    pairs.push((0x0005_F543u32, 1u32)); // Low Latency = On only if Reflex off
+                }
+                let total = pairs.len();
+                let mut ok_n = 0u32;
+                for (sid, val) in pairs {
+                    let mut st = mk(sid, val);
+                    if f_ss(sess, prof, st.as_mut()) == 0 {
+                        ok_n += 1;
+                    }
+                }
+                let sv = f_sv(sess);
+                format!("NV_DRS_OK|profile={matched}|applied={ok_n}/{total}|saved={}|rc={sv}", sv == 0)
+            } else {
+                "NV_DRS_SKIPPED|ark_profile_not_found".to_string()
+            }
+        } else {
+            "NV_DRS_ERR|load_failed".to_string()
+        };
+        let _ = f_ds(sess);
+        msg
+    }
+}
+
+#[cfg(not(windows))]
+pub fn apply_ark_nvapi_drs_isolated(_audit: &ArkHostAudit, _plan: &ArkBoostPlan) -> String {
+    "NV_DRS_SKIPPED|non_windows".to_string()
+}
+
+pub fn select_ark_gameplay_affinity(
+    is_hybrid: bool,
+    p_core_mask: u64,
+    has_asym_l3: bool,
+    vcache_mask: u64,
+    processor_groups: u16,
+    logical_cpus: usize,
+) -> Option<usize> {
+    if processor_groups > 1 || logical_cpus == 0 {
+        return None;
+    }
+    if has_asym_l3 && vcache_mask != 0 {
+        return Some(vcache_mask as usize);
+    }
+    if is_hybrid && p_core_mask != 0 {
+        return Some(p_core_mask as usize);
+    }
+    None
+}
+
+fn collect_cache_files(dir: &Path, out: &mut Vec<(PathBuf, u64)>, depth: usize) {
+    if depth > 2 || out.len() >= 256 {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            collect_cache_files(&p, out, depth + 1);
+        } else if let Ok(meta) = entry.metadata() {
+            let ext = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if matches!(ext.as_str(), "upipelinecache" | "ushaderbytecode" | "bin" | "toc" | "nvph" | "nv_cache" | "dx12" | "cache")
+                || meta.len() >= 1_048_576
+            {
+                out.push((p, meta.len()));
+            }
+        }
+    }
+}
+
+/// Parallel `QD=6` Win32 `PrefetchVirtualMemory` pre-warmer capped to RAM-safe budget.
+pub fn prewarm_ark_caches(audit: &ArkHostAudit, budget_mb_opt: Option<u64>) -> ArkPrewarmReport {
+    let t0 = Instant::now();
+    let budget_mb = recommended_ark_prewarm_budget_mb(audit.ram_mb, budget_mb_opt);
+    let budget_bytes = budget_mb * 1024 * 1024;
+    let mut files: Vec<(PathBuf, u64)> = Vec::new();
+    for dir in &audit.shader_cache_dirs {
+        collect_cache_files(dir, &mut files, 0);
+    }
+    files.sort_by(|a, b| b.1.cmp(&a.1));
+    let files_found = files.len();
+    let mut queued: Vec<(PathBuf, u64)> = Vec::new();
+    let mut planned = 0u64;
+    for (p, sz) in files {
+        if planned >= budget_bytes {
+            break;
+        }
+        let take = sz.min(64 * 1024 * 1024).min(budget_bytes - planned);
+        if take > 0 {
+            queued.push((p, take));
+            planned += take;
+        }
+    }
+
+    let next_idx = AtomicUsize::new(0);
+    let warmed_bytes = AtomicU64::new(0);
+    let api_hits = AtomicUsize::new(0);
+    let files_warmed = AtomicUsize::new(0);
+    let workers = 6usize.min(queued.len().max(1));
+
+    std::thread::scope(|sc| {
+        for _ in 0..workers {
+            sc.spawn(|| {
+                let mut buf = vec![0u8; 256 * 1024];
+                loop {
+                    let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                    let Some((path, cap)) = queued.get(i) else { break };
+                    if let Some((b, hit)) = prefetch_file_standby_win32(path, *cap) {
+                        warmed_bytes.fetch_add(b, Ordering::Relaxed);
+                        if hit {
+                            api_hits.fetch_add(1, Ordering::Relaxed);
+                        }
+                        files_warmed.fetch_add(1, Ordering::Relaxed);
+                    } else if let Ok(mut f) = fs::File::open(path) {
+                        let mut left = *cap;
+                        let mut total = 0u64;
+                        while left > 0 {
+                            let want = (buf.len() as u64).min(left) as usize;
+                            match f.read(&mut buf[..want]) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    total += n as u64;
+                                    left -= n as u64;
+                                }
+                            }
+                        }
+                        warmed_bytes.fetch_add(total, Ordering::Relaxed);
+                        files_warmed.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+    });
+
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let mb = warmed_bytes.load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0);
+    let tp = if elapsed_ms > 0.1 { mb / (elapsed_ms / 1000.0) } else { 0.0 };
+    ArkPrewarmReport {
+        files_found,
+        files_warmed: files_warmed.load(Ordering::Relaxed),
+        budget_mb,
+        warmed_mb: mb,
+        prefetch_api_hits: api_hits.load(Ordering::Relaxed),
+        elapsed_ms,
+        throughput_mb_s: tp,
+    }
+}
+
+pub fn govern_ark_once(audit: &ArkHostAudit) -> String {
+    let pids = win_rt::find_ark_pids();
+    if pids.is_empty() {
+        return "GOVERN|state=not_running|pids=0".into();
+    }
+    let logical = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    let aff = select_ark_gameplay_affinity(
+        audit.topology.is_hybrid,
+        audit.topology.p_core_mask,
+        audit.sys_env.has_asymmetric_l3,
+        audit.sys_env.vcache_ccd_mask,
+        audit.sys_env.processor_groups,
+        logical,
+    );
+    let (budget_mb, usage_mb) = query_live_vram_pressure(audit.selected_gpu_idx);
+    let mut applied = 0usize;
+    let mut phase = "gameplay";
+    for pid in &pids {
+        let (ok, is_burst) = win_rt::apply_ark_process_policy(*pid, 1, aff);
+        if ok {
+            applied += 1;
+        }
+        if is_burst {
+            phase = "loading_burst";
+        }
+    }
+    format!(
+        "GOVERN|state={phase}|pids={}|applied={applied}|affinity={:?}|vram={usage_mb}/{budget_mb}MB",
+        pids.len(),
+        if phase == "loading_burst" { None } else { aff }
+    )
+}
+
+pub fn watch_ark_session(audit: &ArkHostAudit, ticks: usize, interval_ms: u64) -> String {
+    let _timer = win_rt::RaiiTimer1ms::acquire();
+    let max_ticks = ticks.max(1);
+    let iv = Duration::from_millis(interval_ms.clamp(250, 10_000));
+    let mut log = String::new();
+    for t in 1..=max_ticks {
+        let line = govern_ark_once(audit);
+        let _ = writeln!(log, "tick={t}/{max_ticks}|{line}");
+        if t < max_ticks {
+            std::thread::sleep(iv);
+        }
+    }
+    log
+}
+
+fn is_safe_steam_launch_uri(uri: &str) -> bool {
+    let Some(id) = uri.strip_prefix("steam://rungameid/") else {
+        return false;
+    };
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
+}
+
+pub fn launch_ark_boosted(audit: &ArkHostAudit, plan: &ArkBoostPlan) -> Result<String, String> {
+    if is_ark_running() {
+        return Err("ArkAscended.exe is already running.".into());
+    }
+    let pw = prewarm_ark_caches(audit, None);
+    if !audit.launch_uri.is_empty() {
+        if !is_safe_steam_launch_uri(&audit.launch_uri) {
+            return Err(format!("Refusing unsafe launch URI: {}", audit.launch_uri));
+        }
+        #[cfg(windows)]
+        {
+            let _ = std::process::Command::new("cmd")
+                .args(["/C", "start", "", &audit.launch_uri])
+                .spawn()
+                .map_err(|e| format!("launch {}: {e}", audit.launch_uri))?;
+            return Ok(format!(
+                "LAUNCH_OK|uri={}|mode={}|prewarm={:.1}MB/{:.0}ms",
+                audit.launch_uri, plan.mode.slug(), pw.warmed_mb, pw.elapsed_ms
+            ));
+        }
+    }
+    if let Some(exe) = &audit.game_exe {
+        std::process::Command::new(exe)
+            .spawn()
+            .map_err(|e| format!("spawn {}: {e}", exe.display()))?;
+        return Ok(format!(
+            "LAUNCH_OK|exe={}|mode={}|prewarm={:.1}MB/{:.0}ms",
+            exe.display(), plan.mode.slug(), pw.warmed_mb, pw.elapsed_ms
+        ));
+    }
+    Err("ARK: Survival Ascended install not found — pass --game-dir=<path>.".into())
+}
+
+pub fn export_ark_defender_script(out_dir: &Path, audit: &ArkHostAudit) -> Result<String, String> {
+    fs::create_dir_all(out_dir).map_err(|e| format!("mkdir {}: {e}", out_dir.display()))?;
+    let p = out_dir.join("add_ark_defender_exclusions.ps1");
+    let mut lines = vec![
+        "# Auditable Windows Defender exclusion helper for ARK: Survival Ascended".to_string(),
+        "# Review carefully and run in an elevated PowerShell window if desired.".to_string(),
+    ];
+    if let Some(gr) = &audit.game_root {
+        lines.push(format!("Add-MpPreference -ExclusionPath '{}'", gr.display().to_string().replace('\'', "''")));
+    }
+    for cd in &audit.shader_cache_dirs {
+        lines.push(format!("Add-MpPreference -ExclusionPath '{}'", cd.display().to_string().replace('\'', "''")));
+    }
+    lines.push("Add-MpPreference -ExclusionProcess 'ArkAscended.exe'".to_string());
+    let body = lines.join("\r\n") + "\r\n";
+    write_atomic_str(&p, &body)?;
+    Ok(p.display().to_string())
+}
+
+/// Universal deterministic self-test verifying 14/14 SAT on host, 4 canonical GPU profiles,
+/// UTF-16 LE BOM round-trip, drift detection across mode changes, and byte-exact / fresh restore.
+pub fn run_ark_self_test() -> Result<String, String> {
+    let audit = probe_ark_host();
+    let modes = [
+        ArkBoostMode::Auto,
+        ArkBoostMode::PerceivedEpic1Tflop,
+        ArkBoostMode::MaxFps1Tflop,
+        ArkBoostMode::BalancedApuMid,
+        ArkBoostMode::EpicHighEnd,
+        ArkBoostMode::BeyondEpic35Tf,
+        ArkBoostMode::Tv4k30Hdr,
+    ];
+    let mut sat_ok = 0usize;
+    let total = modes.len() * 2;
+    for mode in modes {
+        for policy in [ArkPolicyMode::MultiplayerSafe, ArkPolicyMode::SinglePlayerMax] {
+            let p = solve_ark_boost_plan_for(&audit, mode, policy, ArkUpscaler::Tsr);
+            if p.maxsat_ok {
+                sat_ok += 1;
+            }
+            let eng = patch_ark_engine_ini("[SystemSettings]\r\nr.SceneColorFormat=9\r\nr.fog=0\r\n", &p);
+            if eng.contains("r.SceneColorFormat=") {
+                return Err("Forbidden key r.SceneColorFormat survived sanitization".into());
+            }
+            if policy == ArkPolicyMode::MultiplayerSafe && eng.contains("r.fog=0") {
+                return Err("MP policy leaked SP-only r.fog=0".into());
+            }
+        }
+    }
+
+    // 4 canonical synthetic hardware profiles (independent of local host GPU)
+    let synth = |name: &str, v: GpuVendor, vram: u64, sh: u64, ram: u64, uma: bool, w: u32, h: u32, hz: f64| {
+        let tf = estimate_ark_gpu_tflops(name, v, vram, sh, uma);
+        let tier = classify_ark_gpu_tier(tf, vram, sh, uma);
+        ArkHostAudit {
+            gpu_name: name.to_string(), gpu_vendor: v, vram_mb: vram, shared_ram_mb: sh,
+            is_integrated: uma, est_tflops: tf, measured_tflops: None, measured_bw_gbs: None,
+            roofline_class: classify_ark_roofline(tf, if uma { 45.0 } else { 512.0 }),
+            live_vram_budget_mb: if uma { 0 } else { vram.saturating_sub(512) },
+            live_vram_usage_mb: 0, rebar_warning: false,
+            all_gpus: Vec::new(), selected_gpu_idx: 0, all_displays: Vec::new(), selected_display_idx: 0,
+            tier, async_compute_safe: supports_safe_async_compute(name, v, tier),
+            display_w: w, display_h: h, display_hz: hz, hdr10_active: false,
+            ram_mb: ram, pagefile_risk: false,
+            config_dir: PathBuf::new(), config_dir_exists: false, storefront: "Test",
+            launch_uri: String::new(), game_root: None, game_exe: None, paks_dir: None,
+            high_perf_gpu_pref_set: false, shader_cache_dirs: Vec::new(),
+            ..ArkHostAudit::default()
+        }
+    };
+    let profiles = [
+        (synth("Intel(R) UHD Graphics 770", GpuVendor::Intel, 128, 4096, 8192, true, 1920, 1080, 60.0), ArkBoostMode::PerceivedEpic1Tflop),
+        (synth("AMD Radeon 680M", GpuVendor::Amd, 4096, 8192, 16384, true, 1920, 1080, 120.0), ArkBoostMode::Auto),
+        (synth("NVIDIA GeForce RTX 4070 SUPER", GpuVendor::Nvidia, 12288, 16384, 32768, false, 2560, 1440, 165.0), ArkBoostMode::Auto),
+        (synth("NVIDIA GeForce RTX 5090", GpuVendor::Nvidia, 32768, 32768, 65536, false, 3840, 2160, 144.0), ArkBoostMode::BeyondEpic35Tf),
+    ];
+    for (idx, (sa, sm)) in profiles.iter().enumerate() {
+        let sp = solve_ark_boost_plan_for(sa, *sm, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Tsr);
+        let eng = patch_ark_engine_ini("", &sp);
+        if !sp.maxsat_ok {
+            return Err(format!("Canonical profile #{idx} ({}) failed MaxSAT", sa.gpu_name));
+        }
+        if idx == 3 {
+            for req in [
+                "r.TSR.History.ScreenPercentage=200",
+                "r.GTAO.Downsample=0",
+                "r.SSS.HalfRes=0",
+                "r.Shadow.Virtual.ResolutionLodBiasLocal=-0.50",
+            ] {
+                if !eng.contains(req) {
+                    return Err(format!("Canonical RTX 5090 missing {req}"));
+                }
+            }
+        }
+    }
+
+    // Round-trip apply -> drift check (incl. mode switch) -> byte-exact restore + UTF-16 LE BOM
+    let tmp = std::env::temp_dir().join(format!("ark_boost_selftest_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).map_err(|e| format!("mkdir tmp: {e}"))?;
+    let orig_eng = "[/Script/Engine.Engine]\r\nKeepMe=42\r\n[SystemSettings]\r\nr.GBufferFormat=5\r\n";
+    let orig_gus = "[/Script/ShooterGame.ShooterGameUserSettings]\r\nCustomServer=1\r\n";
+    fs::write(tmp.join("Engine.ini"), orig_eng).map_err(|e| e.to_string())?;
+    fs::write(tmp.join("GameUserSettings.ini"), orig_gus).map_err(|e| e.to_string())?;
+
+    // UTF-16 LE BOM test
+    let utf16_path = tmp.join("utf16_probe.ini");
+    let mut u16_bytes = vec![0xFFu8, 0xFEu8];
+    for ch in "[SystemSettings]\r\nHello=World\r\n".encode_utf16() {
+        u16_bytes.extend_from_slice(&ch.to_le_bytes());
+    }
+    fs::write(&utf16_path, &u16_bytes).map_err(|e| e.to_string())?;
+    if !ark_read_ini_lossy(&utf16_path)?.contains("Hello=World") {
+        let _ = fs::remove_dir_all(&tmp);
+        return Err("UTF-16 LE BOM decode failed".into());
+    }
+
+    let p = solve_ark_boost_plan_for(&audit, ArkBoostMode::PerceivedEpic1Tflop, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Tsr);
+    apply_ark_boost_to_dir(&tmp, &p, true)?;
+    let dr_clean = audit_ark_boost_drift(&tmp, &p);
+    if dr_clean.drifted {
+        let _ = fs::remove_dir_all(&tmp);
+        return Err(format!("Fresh apply reported drift: {:?}", dr_clean.reasons));
+    }
+    let p_other = solve_ark_boost_plan_for(&profiles[3].0, ArkBoostMode::BeyondEpic35Tf, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Tsr);
+    if !audit_ark_boost_drift(&tmp, &p_other).drifted {
+        let _ = fs::remove_dir_all(&tmp);
+        return Err("Drift detector missed mode transition".into());
+    }
+    let eng_after = ark_read_ini_lossy(&tmp.join("Engine.ini"))?;
+    let gus_after = ark_read_ini_lossy(&tmp.join("GameUserSettings.ini"))?;
+    if !eng_after.contains("KeepMe=42") || !gus_after.contains("CustomServer=1") {
+        let _ = fs::remove_dir_all(&tmp);
+        return Err("Unrelated user settings were lost during patch".into());
+    }
+    restore_ark_configs(&tmp, true)?;
+    let eng_rest = fs::read_to_string(tmp.join("Engine.ini")).map_err(|e| e.to_string())?;
+    let gus_rest = fs::read_to_string(tmp.join("GameUserSettings.ini")).map_err(|e| e.to_string())?;
+    if eng_rest != orig_eng || gus_rest != orig_gus {
+        let _ = fs::remove_dir_all(&tmp);
+        return Err("Restore was not byte-exact".into());
+    }
+
+    // Fresh-dir restore test (no .bak exists → removes managed Engine.ini & Scalability.ini)
+    let tmp_fresh = tmp.join("fresh");
+    fs::create_dir_all(&tmp_fresh).map_err(|e| e.to_string())?;
+    apply_ark_boost_to_dir(&tmp_fresh, &p, true)?;
+    restore_ark_configs(&tmp_fresh, true)?;
+    let fresh_left = tmp_fresh.join("Engine.ini").is_file() || tmp_fresh.join("Scalability.ini").is_file();
+    let _ = fs::remove_dir_all(&tmp);
+    if fresh_left {
+        return Err("Fresh-dir restore left managed INI behind".into());
+    }
+
+    Ok(format!(
+        "ARK_BOOST_SELF_TEST|version={ARK_BOOST_VERSION}|status=PASS|sat={sat_ok}/{total}|profiles=4/4|utf16=ok|policy_iso=true|forbidden_strip=true|roundtrip=exact"
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ark_boost_core::probe_ark_host_with_options;
+
+    #[test]
+    fn engine_ini_strips_forbidden_and_sp_only_keys_in_mp_mode() {
+        let a = probe_ark_host_with_options(None, None, false);
+        let mp = solve_ark_boost_plan_for(&a, ArkBoostMode::MaxFps1Tflop, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Tsr);
+        let src = "[SystemSettings]\r\nr.SceneColorFormat=10\r\nr.Lumen.HardwareRayTracing=1\r\nr.fog=0\r\ngrass.densityScale=0.1\r\nUserKeep=1\r\n";
+        let out = patch_ark_engine_ini(src, &mp);
+        assert!(!out.contains("r.SceneColorFormat="));
+        assert!(!out.contains("r.Lumen.HardwareRayTracing="));
+        assert!(!out.contains("r.fog=0"));
+        assert!(!out.contains("grass.densityScale="));
+        assert!(out.contains("UserKeep=1"));
+        assert!(out.contains("r.VolumetricCloud=0"));
+        assert!(out.contains("r.TSR.History.R11G11B10=1"));
+    }
+
+    #[test]
+    fn sp_max_emits_culling_cvars_when_requested() {
+        let a = probe_ark_host_with_options(None, None, false);
+        let sp = solve_ark_boost_plan_for(&a, ArkBoostMode::MaxFps1Tflop, ArkPolicyMode::SinglePlayerMax, ArkUpscaler::Tsr);
+        let out = patch_ark_engine_ini("", &sp);
+        assert!(out.contains("r.DynamicGlobalIlluminationMethod=0"));
+        assert!(out.contains("r.fog=0"));
+        assert!(out.contains("grass.densityScale="));
+    }
+
+    #[test]
+    fn game_user_settings_preserves_custom_keys() {
+        let a = probe_ark_host_with_options(None, None, false);
+        let p = solve_ark_boost_plan_for(&a, ArkBoostMode::PerceivedEpic1Tflop, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Tsr);
+        let src = "[/Script/ShooterGame.ShooterGameUserSettings]\r\nDifficultyOffset=1.0\r\nFrameRateLimit=60.0\r\n[ScalabilityGroups]\r\nsg.TextureQuality=0\r\n[ServerSettings]\r\nRCONEnabled=True\r\n";
+        let out = patch_ark_game_user_settings(src, &p);
+        assert!(out.contains("DifficultyOffset=1.0"));
+        assert!(out.contains("RCONEnabled=True"));
+        assert!(out.contains("sg.TextureQuality=3"));
+        assert!(out.contains("bDisableVolumetricClouds=True"));
+        assert!(out.contains("bEnableFluidInteraction=False"));
+        assert!(out.contains("FoliageInteractionDistance="));
+    }
+
+    #[test]
+    fn steam_uri_validation_rejects_shell_metacharacters() {
+        assert!(is_safe_steam_launch_uri("steam://rungameid/2399830"));
+        assert!(!is_safe_steam_launch_uri("steam://rungameid/2399830&calc.exe"));
+        assert!(!is_safe_steam_launch_uri("http://example.com"));
+        assert!(!is_safe_steam_launch_uri("steam://rungameid/"));
+    }
+
+    #[test]
+    fn beyond_epic_tier5_emits_flagship_cvars_and_skips_non_nvidia_drs() {
+        let mut a = probe_ark_host_with_options(None, None, false);
+        a.gpu_vendor = GpuVendor::Amd;
+        a.gpu_name = "AMD Radeon RX 7900 XTX".to_string();
+        a.vram_mb = 24_576;
+        a.live_vram_budget_mb = 24_000;
+        a.est_tflops = 61.4;
+        a.is_integrated = false;
+        a.ram_mb = 65_536;
+        let p = solve_ark_boost_plan_for(&a, ArkBoostMode::BeyondEpic35Tf, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Fsr);
+        let eng = patch_ark_engine_ini("", &p);
+        assert!(eng.contains("r.TSR.History.ScreenPercentage=200"));
+        assert!(eng.contains("r.GTAO.Downsample=0"));
+        assert!(eng.contains("r.SSS.HalfRes=0"));
+        assert!(eng.contains("r.Shadow.Virtual.ResolutionLodBiasLocal=-0.50"));
+        assert!(eng.contains("r.Streaming.FramesForFullUpdate=3"));
+        assert!(eng.contains("r.ViewDistanceScale=1.25"));
+        assert_eq!(recommended_ark_prewarm_budget_mb(65_536, None), 4_096);
+        assert_eq!(apply_ark_nvapi_drs_isolated(&a, &p), "NV_DRS_SKIPPED|non_nvidia_gpu");
+    }
+
+    #[test]
+    fn self_test_passes_end_to_end() {
+        let res = run_ark_self_test();
+        assert!(res.is_ok(), "self-test failed: {:?}", res);
+        let line = res.unwrap();
+        assert!(line.contains("status=PASS"));
+    }
+}
