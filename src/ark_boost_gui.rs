@@ -1,4 +1,4 @@
-//! ArkBoost v2.6.0 — Console-Free Per-Monitor DPI v2 Win32 Dashboard.
+//! ArkBoost v2.7.0 — Console-Free Per-Monitor DPI v2 Win32 Dashboard.
 //!
 //! Zero external crates, `WM_COMMAND` `BN_CLICKED` filtered, full `WM_DPICHANGED` child re-layout,
 //! CRLF-normalized 512 KiB Consolas log, clean `CoUninitialize`, `--stop-gui` support.

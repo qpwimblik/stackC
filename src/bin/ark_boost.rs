@@ -1,15 +1,15 @@
-//! `ark_boost.exe` v2.6.0 — BattlEye-Safe Universal ARK: Survival Ascended (UE 5.5) Optimizer.
+//! `ark_boost.exe` v2.7.0 — BattlEye-Safe Universal ARK: Survival Ascended (UE 5.5) Optimizer.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use stackc::ark_boost_core::{
-    apply_ark_fast_load_override, apply_ark_host_overrides, clear_windows_high_perf_gpu_pref,
-    default_ark_boost_data_dir, format_ark_audit, format_ark_diagnostic_report,
-    format_ark_load_profile, format_ark_plan, format_ark_profile_diff, probe_ark_host_with_options,
-    run_ark_doctor, run_ark_roofline_bench, set_windows_high_perf_gpu_pref,
-    solve_ark_boost_plan_full, ArkBoostMode, ArkFrameGenMode, ArkPolicyMode, ArkUpscaler,
-    ARK_BOOST_VERSION,
+    apply_ark_fast_load_override, apply_ark_host_overrides, apply_ark_lumen_quality_override,
+    clear_windows_high_perf_gpu_pref, default_ark_boost_data_dir, format_ark_audit,
+    format_ark_diagnostic_report, format_ark_load_profile, format_ark_plan,
+    format_ark_profile_diff, probe_ark_host_with_options, run_ark_doctor, run_ark_roofline_bench,
+    set_windows_high_perf_gpu_pref, solve_ark_boost_plan_full, ArkBoostMode, ArkFrameGenMode,
+    ArkLumenQuality, ArkPolicyMode, ArkUpscaler, ARK_BOOST_VERSION,
 };
 use stackc::ark_boost_gui::{run_ark_boost_gui, stop_other_ark_boost_instances};
 use stackc::ark_boost_ini::{
@@ -74,6 +74,11 @@ fn validate_enum_flag(flag: &str, raw: &str) -> Result<(), String> {
                 | "sp" | "single" | "singleplayer" | "single-player" | "max" | "offline"
         ),
         "--upscaler" => matches!(val.as_str(), "tsr" | "fsr" | "fsr3" | "xess" | "dlss"),
+        "--lumen" => matches!(
+            val.as_str(),
+            "auto" | "perf" | "performance" | "fast" | "balanced" | "bal" | "med"
+                | "cinematic" | "cine" | "ultra" | "high"
+        ),
         "--fg" => matches!(
             val.as_str(),
             "auto" | "off" | "none" | "0" | "1x" | "2x" | "ext" | "external" | "optiflow"
@@ -87,6 +92,7 @@ fn validate_enum_flag(flag: &str, raw: &str) -> Result<(), String> {
         let hint = match flag {
             "--policy" => " (expected mp|sp)",
             "--upscaler" => " (expected tsr|fsr|xess|dlss)",
+            "--lumen" => " (expected auto|perf|balanced|cinematic)",
             "--fg" => " (expected auto|off|2x|engine)",
             _ => "",
         };
@@ -101,7 +107,7 @@ fn validate_cli_args(args: &[String]) -> Result<(), String> {
     ];
     const VALUE_FLAGS: &[&str] = &[
         "--gpu", "--display", "--config-dir", "--game-dir", "--mode",
-        "--policy", "--upscaler", "--fg", "--budget-mb", "--ticks", "--interval-ms", "--map",
+        "--policy", "--upscaler", "--lumen", "--fg", "--budget-mb", "--ticks", "--interval-ms", "--map",
     ];
     const PATH_FLAGS: &[&str] = &["--config-dir", "--game-dir"];
 
@@ -152,7 +158,7 @@ fn validate_cli_args(args: &[String]) -> Result<(), String> {
 fn collect_positional(args: &[String]) -> Vec<&str> {
     const VALUE_FLAGS: &[&str] = &[
         "--gpu", "--display", "--config-dir", "--game-dir", "--mode",
-        "--policy", "--upscaler", "--fg", "--budget-mb", "--ticks", "--interval-ms", "--map",
+        "--policy", "--upscaler", "--lumen", "--fg", "--budget-mb", "--ticks", "--interval-ms", "--map",
     ];
     let mut out = Vec::new();
     let mut i = 0usize;
@@ -191,7 +197,7 @@ fn print_help() {
            ark_boost restore-saves <in.arkz> <dest_dir>         SHA-256 verified restore (v1/v2)\n\
            ark_boost sys-hygiene-script                         Export reversible MM/ASPM script\n\
            ark_boost repair-cache [--apply]                     Dry-run/reversible PSO cache reset\n\
-           ark_boost export-devkit [out_dir]                    Export 14-file HyperPath+Phys+Data mod\n\
+           ark_boost export-devkit [out_dir]                    Export 15-file HyperPath+Phys+Data mod\n\
            ark_boost apply [--mode=...] [--policy=mp|sp] [--force]\n\
            ark_boost guard [--mode=...] [--force]               Check & repair config drift\n\
            ark_boost restore [--force]                          Restore .pre_ark_boost.bak originals\n\
@@ -207,7 +213,7 @@ fn print_help() {
            ark_boost self-test                                  Verify 14/14 SAT + HyperPath + Physics\n\
            ark_boost --stop-gui | --version | --help\n\
          Modes: auto | 1tf-epic | 1tf-fps | balanced | epic | beyond-epic | 4k30\n\
-         Flags: --policy=mp|sp  --upscaler=tsr|fsr|xess|dlss  --fg=auto|off|2x|engine  --game-dir=<p>"
+         Flags: --policy=mp|sp  --upscaler=tsr|fsr|xess|dlss  --lumen=auto|perf|balanced|cinematic  --fg=auto|off|2x|engine  --game-dir=<p>"
     );
 }
 
@@ -256,6 +262,7 @@ fn main() -> ExitCode {
     let mode = parse_opt(&args, "--mode").map(ArkBoostMode::from_str).unwrap_or(ArkBoostMode::Auto);
     let policy = parse_opt(&args, "--policy").map(ArkPolicyMode::from_str).unwrap_or(ArkPolicyMode::MultiplayerSafe);
     let upscaler = parse_opt(&args, "--upscaler").map(ArkUpscaler::from_str).unwrap_or(ArkUpscaler::Tsr);
+    let lumen_q = parse_opt(&args, "--lumen").map(ArkLumenQuality::parse).unwrap_or(ArkLumenQuality::Auto);
     let fg_mode = parse_opt(&args, "--fg").map(ArkFrameGenMode::from_str).unwrap_or(ArkFrameGenMode::Auto);
     let game_dir = parse_opt(&args, "--game-dir").map(PathBuf::from);
     let cfg_dir = parse_opt(&args, "--config-dir").map(PathBuf::from);
@@ -298,7 +305,9 @@ fn main() -> ExitCode {
             let mut a = probe_ark_host_with_options(gpu_idx, disp_idx, run_bench);
             apply_ark_host_overrides(&mut a, game_dir.as_deref(), cfg_dir.as_deref());
             let mut plan = solve_ark_boost_plan_full(&a, mode, policy, upscaler, fg_mode);
+            let usable_vram = plan.usable_vram_mb;
             apply_ark_fast_load_override(&mut plan, fast_load);
+            apply_ark_lumen_quality_override(&mut plan, lumen_q, usable_vram);
             match other {
                 "preflight-all" => {
                     let pf = run_ark_preflight_all(&a);

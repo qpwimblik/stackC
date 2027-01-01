@@ -1,10 +1,31 @@
-ArkBoost v2.6.0 — Universal ARK: Survival Ascended (UE 5.5) Optimizer
+ArkBoost v2.7.0 — Universal ARK: Survival Ascended (UE 5.5) Optimizer
 ====================================================================
 
 Designed to deliver "Perceived-Epic" visuals and crash-free stability on
 1-2 TFLOP no-dGPU / iGPU systems (Intel UHD / Iris Xe, AMD Vega / 660M / 680M)
 while scaling seamlessly to strong APUs, handhelds, and 35+ TFLOP flagship
 RTX 4070S+/4080/4090/5080/5090 & RX 7800 XT/7900 XTX/9070 XT systems.
+
+New in v2.7.0 (Lumen Quality, Optimality & Performance Overhaul + DevKit HyperLumen 2.1)
+- Fixed critical inverted/misnamed Surface Cache update-factor bug: replaced legacy
+  `r.LumenScene.Lighting.UpdateFactor=0.45..1.00` (stripped on patch & caught by drift guard)
+  with real UE 5.5 integer divisors `r.LumenScene.DirectLighting.UpdateFactor` (`64`/`32`/`16`)
+  and `r.LumenScene.Radiosity.UpdateFactor` (`128`/`64`/`32`) where higher = cheaper.
+- Added Short-Range AO bent normals & ASA foliage flicker controls:
+  `r.Lumen.ScreenProbeGather.ShortRangeAO.BentNormal`, `.DownsampleFactor`, `.Temporal=1`,
+  `.FoliageOcclusionStrength` (`0.45..0.65`), and `.MaxMultibounceAlbedo=0.85`.
+- Eliminated wasted foliage & matte ray tracing via
+  `r.Lumen.Reflections.MaxRoughnessToTraceForFoliage` (`0.00..0.20`),
+  `r.Lumen.ScreenProbeGather.MaxRoughnessToEvaluateRoughSpecular` (`0.40..0.80`),
+  `r.Lumen.Reflections.SmoothBias` (`0.12`/`0.00`), and `.BilateralFilter=1`.
+- Added tier-optimal `r.Lumen.ScreenProbeGather.StochasticInterpolation`,
+  `r.LumenScene.Radiosity.ProbeSpacing` (`8`/`4`/`2`), `r.LumenScene.GlobalSDF.Resolution`
+  (`128`/`252`/`384`), and `r.Lumen.TranslucencyVolume.GridPixelSize` (`64`/`32`/`16`),
+  priced into the 3D MaxSAT/Pareto solver & VRAM estimator, synced across `Scalability.ini`
+  (`@0..@Cine` incl. `[ReflectionQuality*]`), and exposed via `--lumen=auto|perf|balanced|cinematic`.
+- Expanded `ArkHyperPathMod` DevKit export from 14 to 15 files with SM6 compute shader
+  `Shaders/Private/HyperLumenZonalDenoiser.usf` (bent-normal multi-bounce + 3x3 variance
+  clamp + S^3 ZCBF normal-divergence barrier + `Hu4dZonalBounceProbe` zonal reuse).
 
 New in v2.6.0 (Next-Gen Fast-Loading Suite: Batched Prefetch, CurseForge Mods, .utoc & Physical Disk Bench)
 - Added multi-file batched `PrefetchVirtualMemory` (`prefetch_files_standby_batched_win32`,

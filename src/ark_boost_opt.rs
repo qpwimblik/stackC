@@ -1,4 +1,4 @@
-//! ArkBoost v2.6.0 — Cross-Vendor SM5.0 Pyramidal Optical Flow + `S^3` ZCBF Verifier,
+//! ArkBoost v2.7.0 — Cross-Vendor SM5.0 Pyramidal Optical Flow + `S^3` ZCBF Verifier,
 //! Multi-GPU Dual-Adapter Pre-Flight Bench, Reversible PSO/Shader Cache Repair &
 //! 1-Click ARK DevKit / UE 5.5 `HyperPath + HyperPhysics + HyperData` Mod Plugin Exporter.
 //!
@@ -645,6 +645,117 @@ pub fn repair_ark_shader_cache(
     ))
 }
 
+/// Pure SM6 HLSL: `HyperLumen 2.1` Zonal-Harmonic + Bent-Normal + `S^3` ZCBF Temporal Denoiser CS.
+pub const HYPER_LUMEN_ZONAL_DENOISER_USF: &str = r#"// ArkHyperPathMod v2.7.0 — HyperLumen 2.1 Zonal-Harmonic + S^3 ZCBF Temporal Denoiser (SM6)
+// Combines bent-normal multi-bounce cavity boosting, 3x3 moment variance clamping,
+// S^3 normal-divergence disocclusion barrier, and Hu4dZonalBounceProbe directional reuse.
+#include "/Plugin/ArkHyperPathMod/Private/HyperUnrealPath.ush"
+
+cbuffer HyperLumenDenoiserParams : register(b0) {
+    uint2 ViewSize;
+    float TemporalWeightMax;
+    float NormalBarrierCos;
+    float MaxMultibounceAlbedo;
+    float VarianceGamma;
+    float FoliageAoStrength;
+    float Pad0;
+};
+
+Texture2D<float4> InIrradiance : register(t0);
+Texture2D<float4> InHistory : register(t1);
+Texture2D<float4> InNormalAo : register(t2);      // xyz = current world normal, w = scalar AO
+Texture2D<float4> InPrevNormalDepth : register(t3); // xyz = previous world normal, w = prev depth
+Texture2D<float4> InBentNormalAlbedo : register(t4); // rgb = albedo, a = foliage mask [0..1]
+Texture2D<float2> InMotionPx : register(t5);      // pixel motion vector (cur -> prev)
+Texture2D<float> InDepth : register(t6);
+
+RWTexture2D<float4> OutDenoised : register(u0);
+
+float3 SafeNorm3(float3 v) {
+    float len2 = dot(v, v);
+    return (len2 > 1e-8) ? (v * rsqrt(len2)) : float3(0.0, 0.0, 1.0);
+}
+
+[numthreads(8, 8, 1)]
+void HyperLumenZonalDenoiserCS(uint3 dtid : SV_DispatchThreadID) {
+    if (dtid.x >= ViewSize.x || dtid.y >= ViewSize.y) {
+        return;
+    }
+
+    int2 p = int2(dtid.xy);
+    int2 maxCoord = int2(ViewSize) - int2(1, 1);
+
+    float4 curNrmAo = InNormalAo.Load(int3(p, 0));
+    float3 N = SafeNorm3(curNrmAo.xyz);
+    float4 albFol = InBentNormalAlbedo.Load(int3(p, 0));
+    float3 albedo = clamp(albFol.rgb, 0.0, MaxMultibounceAlbedo);
+    float folMask = saturate(albFol.a);
+
+    // 3x3 neighborhood moments + Hu4dZonalBounceProbe directional accumulation
+    float3 m1 = float3(0.0, 0.0, 0.0);
+    float3 m2 = float3(0.0, 0.0, 0.0);
+    Hu4dZonalBounceProbe probe;
+    probe.L0 = float3(0.0, 0.0, 0.0);
+    probe.Up = float3(0.0, 0.0, 0.0);
+    probe.Dn = float3(0.0, 0.0, 0.0);
+    probe.GlomeDir = float3(0.0, 0.0, 0.0);
+    probe.GlomeW = 0.0;
+
+    [unroll]
+    for (int dy = -1; dy <= 1; ++dy) {
+        [unroll]
+        for (int dx = -1; dx <= 1; ++dx) {
+            int2 q = clamp(p + int2(dx, dy), int2(0, 0), maxCoord);
+            float3 c = max(InIrradiance.Load(int3(q, 0)).rgb, 0.0);
+            float3 nq = SafeNorm3(InNormalAo.Load(int3(q, 0)).xyz);
+            float nw = pow(saturate(dot(N, nq)), 4.0);
+            m1 += c;
+            m2 += c * c;
+            probe = HuInject4dZonalBounce(probe, nq, c, nw);
+        }
+    }
+
+    float invN = 1.0 / 9.0;
+    float3 mu = m1 * invN;
+    float3 sigma = sqrt(max(m2 * invN - mu * mu, 0.0));
+    float3 cMin = max(mu - VarianceGamma * sigma, 0.0);
+    float3 cMax = mu + VarianceGamma * sigma;
+
+    float3 curRad = max(InIrradiance.Load(int3(p, 0)).rgb, 0.0);
+    float3 zonalRad = HuEval4dZonalBounce(probe, N);
+    float3 blendedCur = lerp(curRad, zonalRad, 0.25);
+
+    // Motion-reprojected history + S^3 ZCBF normal-divergence disocclusion barrier
+    float2 mv = InMotionPx.Load(int3(p, 0));
+    int2 prevP = int2(round(float2(p) + mv));
+    bool inBounds = (prevP.x >= 0 && prevP.y >= 0 && prevP.x <= maxCoord.x && prevP.y <= maxCoord.y);
+    float3 hist = blendedCur;
+    float histWeight = 0.0;
+    if (inBounds) {
+        float4 prevND = InPrevNormalDepth.Load(int3(prevP, 0));
+        float3 prevN = SafeNorm3(prevND.xyz);
+        float curDepth = InDepth.Load(int3(p, 0));
+        float cosAng = dot(N, prevN);
+        float depthRel = abs(curDepth - prevND.w) / max(curDepth, 1e-4);
+        // Smooth ZCBF barrier collapses history on torch/flyer/cave disocclusions
+        float nrmGate = smoothstep(NormalBarrierCos, min(NormalBarrierCos + 0.08, 0.999), cosAng);
+        float depGate = saturate(1.0 - depthRel * 10.0);
+        hist = clamp(max(InHistory.Load(int3(prevP, 0)).rgb, 0.0), cMin, cMax);
+        histWeight = TemporalWeightMax * nrmGate * depGate;
+    }
+
+    float3 temporalOut = lerp(blendedCur, hist, histWeight);
+
+    // Bent-normal multi-bounce AO with foliage flicker damping
+    float rawAo = saturate(curNrmAo.w);
+    float effAo = lerp(rawAo, lerp(1.0, rawAo, saturate(FoliageAoStrength)), folMask);
+    float3 multiBounce = effAo / max(1.0 - albedo * (1.0 - effAo), 0.15);
+    float3 finalIrr = max(temporalOut * multiBounce, 0.0);
+
+    OutDenoised[p] = float4(finalIrr, effAo);
+}
+"#;
+
 /// Exports a zero-dependency UE 5.5 / ARK DevKit `HyperPath` plugin (`ArkHyperPathMod/`).
 /// Intended strictly for single-player / private modded servers — zero BattlEye risk.
 pub fn export_ark_devkit_hyperpath_plugin(out_dir: &Path) -> Result<(PathBuf, usize), String> {
@@ -659,10 +770,10 @@ pub fn export_ark_devkit_hyperpath_plugin(out_dir: &Path) -> Result<(PathBuf, us
     let uplugin = format!(
         r#"{{
   "FileVersion": 3,
-  "Version": 5,
+  "Version": 6,
   "VersionName": "{ARK_BOOST_VERSION}",
   "FriendlyName": "ArkHyperPathMod",
-  "Description": "Zero-dependency HyperPath (HyperLumen 2.0 + HyperOptiFlow 2.0 + HyperTSR 6.0) + HyperPhysics (Graph-Colored XPBD, PGA3D Motors, Morton-23 + BalTrit64) + HyperData (BC7/BC6H de-interleaver, entropy gate & Zen DDC) plugin for ARK: Survival Ascended DevKit (UE 5.5). Single-player & unofficial modded servers only.",
+  "Description": "Zero-dependency HyperPath (HyperLumen 2.1 + HyperOptiFlow 2.0 + HyperTSR 6.0) + HyperPhysics (Graph-Colored XPBD, PGA3D Motors, Morton-23 + BalTrit64) + HyperData (BC7/BC6H de-interleaver, entropy gate & Zen DDC) plugin for ARK: Survival Ascended DevKit (UE 5.5). Single-player & unofficial modded servers only.",
   "Category": "Rendering",
   "CreatedBy": "stackC / ArkBoost Project",
   "EnabledByDefault": true,
@@ -741,11 +852,12 @@ IMPLEMENT_MODULE(FArkHyperPathModModule, ArkHyperPathMod)
          ======================================================================================\r\n\
          STRICTLY for Single-Player / Unofficial ARK DevKit modding.\r\n\
          Do NOT copy into retail BattlEye-protected Official multiplayer installs.\r\n\r\n\
-         Contents (14 files):\r\n\
+         Contents (15 files):\r\n\
            - ArkHyperPathMod.uplugin\r\n\
            - Shaders/Private/HyperUnrealPath.ush            (Analytic quadrics, Kulla-Conty, Glome GI, EWA + W1.58A8 SR)\r\n\
            - Shaders/Private/HyperUnrealOptiFlowPyramid.usf (3-level pyramidal + disentangled reflection flow CS)\r\n\
            - Shaders/Private/HyperUnrealTSR6.usf            (Demodulated HyperTSR 6.0 + 1-step IBP resolve CS)\r\n\
+           - Shaders/Private/HyperLumenZonalDenoiser.usf    (HyperLumen 2.1 zonal + bent-normal + ZCBF denoiser CS)\r\n\
            - Shaders/Private/HyperXpbdColorCS.usf           (Cross-vendor SM5.0+ Graph-Colored XPBD + ZCBF CS)\r\n\
            - Source/ArkHyperPathMod/ArkHyperPathMod.Build.cs\r\n\
            - Source/ArkHyperPathMod/Private/ArkHyperPathModModule.cpp\r\n\
@@ -763,6 +875,7 @@ IMPLEMENT_MODULE(FArkHyperPathModModule, ArkHyperPathMod)
         (shaders_priv.join("HyperUnrealPath.ush"), HYPER_UNREAL_PATH_USH),
         (shaders_priv.join("HyperUnrealOptiFlowPyramid.usf"), pyr_usf.as_str()),
         (shaders_priv.join("HyperUnrealTSR6.usf"), tsr6_usf.as_str()),
+        (shaders_priv.join("HyperLumenZonalDenoiser.usf"), HYPER_LUMEN_ZONAL_DENOISER_USF),
         (shaders_priv.join("HyperXpbdColorCS.usf"), HYPER_ARK_XPBD_COLOR_CS_USF),
         (mod_root.join("Source").join("ArkHyperPathMod").join("ArkHyperPathMod.Build.cs"), build_cs),
         (src_priv.join("ArkHyperPathModModule.cpp"), module_cpp),
@@ -829,17 +942,21 @@ mod tests {
     }
 
     #[test]
-    fn export_ark_devkit_hyperpath_plugin_writes_all_14_compile_ready_files() {
+    fn export_ark_devkit_hyperpath_plugin_writes_all_15_compile_ready_files() {
         let dir = std::env::temp_dir().join(format!("ark_devkit_exp_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let (root, count) = export_ark_devkit_hyperpath_plugin(&dir).expect("export");
-        assert_eq!(count, 14);
+        assert_eq!(count, 15);
         assert!(root.join("ArkHyperPathMod.uplugin").is_file());
         assert!(root.join("Shaders/Private/HyperUnrealPath.ush").is_file());
         let pyr_p = root.join("Shaders/Private/HyperUnrealOptiFlowPyramid.usf");
         let tsr_p = root.join("Shaders/Private/HyperUnrealTSR6.usf");
+        let lum_p = root.join("Shaders/Private/HyperLumenZonalDenoiser.usf");
         assert!(pyr_p.is_file());
         assert!(tsr_p.is_file());
+        assert!(lum_p.is_file());
+        let lum_txt = fs::read_to_string(&lum_p).expect("read lumen denoiser");
+        assert!(lum_txt.contains("HyperLumenZonalDenoiserCS") && lum_txt.contains("HuInject4dZonalBounce"));
         assert!(root.join("Shaders/Private/HyperXpbdColorCS.usf").is_file());
         assert!(root.join("Source/ArkHyperPathMod/ArkHyperPathMod.Build.cs").is_file());
         let mod_p = root.join("Source/ArkHyperPathMod/Private/ArkHyperPathModModule.cpp");

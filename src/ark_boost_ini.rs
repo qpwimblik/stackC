@@ -1,4 +1,4 @@
-//! ArkBoost v2.6.0 — Crash-Safe UE 5.5 INI Patcher, BattlEye-Safe Policy Isolation,
+//! ArkBoost v2.7.0 — Crash-Safe UE 5.5 INI Patcher, BattlEye-Safe Policy Isolation,
 //! Chaos Physics & Harmonic Substeps, Data-Efficiency Streaming + Net/Audio/GC Hygiene,
 //! Fast-Loading IoDispatcher + Async PSO Precaching + Level-Unload GC, Batched + LCN
 //! Active-Map/CurseForge Pre-Warmer, Two-Stage Overlapped Launch & Load-Burst Profiler.
@@ -54,6 +54,7 @@ pub const FORBIDDEN_ASA_UE55_KEYS: &[&str] = &[
     "r.ShaderPipelineCache.SaveUserCache",
     "r.ShaderPipelineCache.AutoSaveTime",
     "r.Nanite.AllowTessellation",
+    "r.LumenScene.Lighting.UpdateFactor",
     "D3D12.PSO.DiskCache",
     "D3D12.PSO.DriverOptimizedDiskCache",
 ];
@@ -311,11 +312,16 @@ pub fn build_ark_engine_cvars(p: &ArkBoostPlan) -> Vec<(&'static str, String)> {
         ("r.VolumetricFog.GridSizeZ", p.fog_grid_z.to_string()),
         ("r.VolumetricFog.TemporalReprojection", "1".to_string()),
         ("r.VolumetricFog.HistoryWeight", "0.92".to_string()),
-        // Lumen Software GI & Surface Cache
+        // Lumen Software GI, Surface Cache, SRAO & Reflections (UE 5.5 exact divisors: higher = cheaper)
         ("r.Lumen.ScreenProbeGather.ScreenTraces", "1".to_string()),
         ("r.Lumen.ScreenProbeGather.SpatialFilterProbes", "1".to_string()),
-        ("r.LumenScene.Lighting.UpdateFactor", format!("{:.2}", p.lumen_lighting_update)),
-        ("r.LumenScene.Radiosity.UpdateFactor", format!("{:.2}", p.lumen_radiosity_update)),
+        ("r.Lumen.ScreenProbeGather.StochasticInterpolation", if p.lumen_stochastic_interp { "1" } else { "0" }.to_string()),
+        ("r.Lumen.ScreenProbeGather.MaxRoughnessToEvaluateRoughSpecular", format!("{:.2}", p.lumen_rough_spec_max_rough)),
+        ("r.LumenScene.DirectLighting.UpdateFactor", p.lumen_direct_lighting_update.to_string()),
+        ("r.LumenScene.Radiosity.UpdateFactor", p.lumen_radiosity_update.to_string()),
+        ("r.LumenScene.Radiosity.ProbeSpacing", p.lumen_radiosity_probe_spacing.to_string()),
+        ("r.LumenScene.GlobalSDF.Resolution", p.lumen_global_sdf_res.to_string()),
+        ("r.Lumen.TranslucencyVolume.GridPixelSize", p.lumen_translucency_grid_px.to_string()),
         ("r.Lumen.ScreenProbeGather.DownsampleFactor", p.lumen_probe_ds.to_string()),
         ("r.Lumen.ScreenProbeGather.RadianceCache.ProbeResolution", p.lumen_radiance_probe_res.to_string()),
         ("r.Lumen.ScreenProbeGather.RadianceCache.NumProbesToTraceBudget", p.lumen_trace_budget.to_string()),
@@ -325,6 +331,9 @@ pub fn build_ark_engine_cvars(p: &ArkBoostPlan) -> Vec<(&'static str, String)> {
         ("r.Lumen.Reflections.ScreenTraces", "1".to_string()),
         ("r.Lumen.Reflections.DownsampleFactor", p.lumen_refl_ds.to_string()),
         ("r.Lumen.Reflections.MaxRoughnessToTrace", format!("{:.2}", p.lumen_refl_max_rough)),
+        ("r.Lumen.Reflections.MaxRoughnessToTraceForFoliage", format!("{:.2}", p.lumen_refl_foliage_max_rough)),
+        ("r.Lumen.Reflections.SmoothBias", format!("{:.2}", p.lumen_refl_smooth_bias)),
+        ("r.Lumen.Reflections.BilateralFilter", if p.lumen_refl_bilateral_filter { "1" } else { "0" }.to_string()),
         ("r.Lumen.Reflections.RadianceCache", "1".to_string()),
         ("r.Lumen.Reflections.Temporal", "1".to_string()),
         ("r.Lumen.Reflections.Temporal.MaxFramesAccumulated", p.lumen_refl_accum.to_string()),
@@ -337,6 +346,11 @@ pub fn build_ark_engine_cvars(p: &ArkBoostPlan) -> Vec<(&'static str, String)> {
         ("r.Lumen.ScreenProbeGather.TwoSidedFoliageBackfaceDiffuse", if p.lumen_foliage_backface { "1" } else { "0" }.to_string()),
         ("r.Lumen.Reflections.HierarchicalScreenTraces.MaxIterations", p.lumen_refl_screen_steps.to_string()),
         ("r.Lumen.ScreenProbeGather.ShortRangeAO", if p.lumen_diffuse_ssao { "0" } else { "1" }.to_string()),
+        ("r.Lumen.ScreenProbeGather.ShortRangeAO.BentNormal", if p.lumen_srao_bent_normal { "1" } else { "0" }.to_string()),
+        ("r.Lumen.ScreenProbeGather.ShortRangeAO.DownsampleFactor", p.lumen_srao_downsample.to_string()),
+        ("r.Lumen.ScreenProbeGather.ShortRangeAO.Temporal", if p.lumen_srao_temporal { "1" } else { "0" }.to_string()),
+        ("r.Lumen.ScreenProbeGather.ShortRangeAO.FoliageOcclusionStrength", format!("{:.2}", p.lumen_srao_foliage_strength)),
+        ("r.Lumen.ScreenProbeGather.ShortRangeAO.MaxMultibounceAlbedo", format!("{:.2}", p.lumen_srao_max_multibounce_albedo)),
         ("r.Lumen.DiffuseIndirect.SSAO", if p.lumen_diffuse_ssao { "1" } else { "0" }.to_string()),
         ("r.SSR.Quality", "0".to_string()),
         // Virtual Shadow Maps (page-pool guard)
@@ -411,6 +425,7 @@ fn is_forbidden_or_conflicting_key(key: &str, plan: &ArkBoostPlan) -> bool {
         || kl == "r.tsr.history.grandreprojection"
         || kl == "r.tsr.thingeometrydetection.shadingrate"
         || kl == "r.lumen.reflections.screentraces.maxsteps"
+        || kl == "r.lumenscene.lighting.updatefactor"
         || kl.starts_with("r.nrd.")
         || kl.starts_with("r.raytracing.")
         || (!plan.use_reflex
@@ -765,7 +780,22 @@ pub fn build_ark_scalability_ini(p: &ArkBoostPlan) -> String {
         add(&format!("r.Lumen.ScreenProbeGather.RadianceCache.ProbeResolution={}", p.lumen_radiance_probe_res));
         add(&format!("r.Lumen.ScreenProbeGather.RadianceCache.NumProbesToTraceBudget={}", p.lumen_trace_budget));
         add(&format!("r.LumenScene.SurfaceCache.AtlasSize={}", (p.lumen_atlas_px / atlas_div).max(1024)));
+        add(&format!("r.LumenScene.DirectLighting.UpdateFactor={}", p.lumen_direct_lighting_update));
+        add(&format!("r.LumenScene.Radiosity.UpdateFactor={}", p.lumen_radiosity_update));
+        add(&format!("r.LumenScene.Radiosity.ProbeSpacing={}", p.lumen_radiosity_probe_spacing));
+        add(&format!("r.LumenScene.GlobalSDF.Resolution={}", p.lumen_global_sdf_res));
+        add(&format!("r.Lumen.ScreenProbeGather.StochasticInterpolation={}", u8::from(p.lumen_stochastic_interp)));
+        add(&format!("r.Lumen.ScreenProbeGather.ShortRangeAO.BentNormal={}", u8::from(p.lumen_srao_bent_normal)));
+        add(&format!("r.Lumen.ScreenProbeGather.ShortRangeAO.DownsampleFactor={}", p.lumen_srao_downsample));
+        add(&format!("r.Lumen.ScreenProbeGather.ShortRangeAO.FoliageOcclusionStrength={:.2}", p.lumen_srao_foliage_strength));
         add(&format!("r.Lumen.ScreenProbeGather.AsyncCompute={async_val}"));
+        add("");
+        add(&format!("[ReflectionQuality{suffix}]"));
+        add(&format!("r.Lumen.Reflections.DownsampleFactor={}", p.lumen_refl_ds));
+        add(&format!("r.Lumen.Reflections.MaxRoughnessToTrace={:.2}", p.lumen_refl_max_rough));
+        add(&format!("r.Lumen.Reflections.MaxRoughnessToTraceForFoliage={:.2}", p.lumen_refl_foliage_max_rough));
+        add(&format!("r.Lumen.Reflections.SmoothBias={:.2}", p.lumen_refl_smooth_bias));
+        add(&format!("r.Lumen.Reflections.BilateralFilter={}", u8::from(p.lumen_refl_bilateral_filter)));
         add("");
         add(&format!("[ShadowQuality{suffix}]"));
         add(&format!("r.Shadow.Virtual.MaxPhysicalPages={}", p.vsm_physical_pages));
@@ -1162,6 +1192,11 @@ pub fn audit_ark_boost_drift(cfg_dir: &Path, plan: &ArkBoostPlan) -> ArkDriftRep
                     format!("r.TSR.History.ScreenPercentage={}", plan.tsr_history_pct),
                     format!("r.Shadow.Virtual.MaxPhysicalPages={}", plan.vsm_physical_pages),
                     format!("r.LumenScene.SurfaceCache.AtlasSize={}", plan.lumen_atlas_px),
+                    format!("r.LumenScene.DirectLighting.UpdateFactor={}", plan.lumen_direct_lighting_update),
+                    format!("r.LumenScene.Radiosity.UpdateFactor={}", plan.lumen_radiosity_update),
+                    format!("r.LumenScene.Radiosity.ProbeSpacing={}", plan.lumen_radiosity_probe_spacing),
+                    format!("r.LumenScene.GlobalSDF.Resolution={}", plan.lumen_global_sdf_res),
+                    format!("r.Lumen.ScreenProbeGather.ShortRangeAO.FoliageOcclusionStrength={:.2}", plan.lumen_srao_foliage_strength),
                     format!("r.Lumen.Reflections.HierarchicalScreenTraces.MaxIterations={}", plan.lumen_refl_screen_steps),
                     format!("r.Nanite.Tessellation={}", if plan.nanite_tessellation { 1 } else { 0 }),
                     format!("r.VRS.ContrastAdaptiveShading={}", if plan.vrs_contrast_adaptive { 1 } else { 0 }),
@@ -1179,6 +1214,10 @@ pub fn audit_ark_boost_drift(cfg_dir: &Path, plan: &ArkBoostPlan) -> ArkDriftRep
                         rep.drifted = true;
                         rep.reasons.push(format!("Engine.ini drift: expected {expect}"));
                     }
+                }
+                if has_active_ini_prefix(&txt, "r.lumenscene.lighting.updatefactor=") {
+                    rep.drifted = true;
+                    rep.reasons.push("Engine.ini contains legacy inverted r.LumenScene.Lighting.UpdateFactor".into());
                 }
                 if plan.policy == ArkPolicyMode::MultiplayerSafe
                     && (has_exact_ini_line(&txt, "r.fog=0")
@@ -3001,5 +3040,40 @@ mod tests {
         }
         assert!(matches!(lb.recommended_qd, 1 | 4 | 12));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn v270_lumen_exact_cvars_strip_legacy_lighting_update_and_sync_scalability() {
+        let a = probe_ark_host_with_options(None, None, false);
+        let p = solve_ark_boost_plan_for(&a, ArkBoostMode::BalancedApuMid, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Tsr);
+        let eng = patch_ark_engine_ini("[SystemSettings]\r\nr.LumenScene.Lighting.UpdateFactor=0.45\r\n", &p);
+        assert!(!eng.contains("r.LumenScene.Lighting.UpdateFactor="));
+        assert!(eng.contains(&format!("r.LumenScene.DirectLighting.UpdateFactor={}", p.lumen_direct_lighting_update)));
+        assert!(eng.contains(&format!("r.LumenScene.Radiosity.UpdateFactor={}", p.lumen_radiosity_update)));
+        assert!(eng.contains(&format!("r.LumenScene.Radiosity.ProbeSpacing={}", p.lumen_radiosity_probe_spacing)));
+        assert!(eng.contains(&format!("r.LumenScene.GlobalSDF.Resolution={}", p.lumen_global_sdf_res)));
+        assert!(eng.contains(&format!("r.Lumen.TranslucencyVolume.GridPixelSize={}", p.lumen_translucency_grid_px)));
+        assert!(eng.contains("r.Lumen.ScreenProbeGather.ShortRangeAO.BentNormal="));
+        assert!(eng.contains("r.Lumen.ScreenProbeGather.ShortRangeAO.FoliageOcclusionStrength="));
+        assert!(eng.contains("r.Lumen.ScreenProbeGather.ShortRangeAO.MaxMultibounceAlbedo=0.85"));
+        assert!(eng.contains("r.Lumen.Reflections.MaxRoughnessToTraceForFoliage="));
+        assert!(eng.contains("r.Lumen.Reflections.BilateralFilter=1"));
+        assert!(eng.contains("r.Lumen.ScreenProbeGather.StochasticInterpolation="));
+
+        let sca = build_ark_scalability_ini(&p);
+        assert!(sca.contains("[ReflectionQuality@3]"));
+        assert!(sca.contains(&format!("r.LumenScene.DirectLighting.UpdateFactor={}", p.lumen_direct_lighting_update)));
+        assert!(sca.contains("r.Lumen.Reflections.MaxRoughnessToTraceForFoliage="));
+
+        let dir = std::env::temp_dir().join(format!("ark_v270_drift_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        apply_ark_boost_to_dir(&dir, &p, true).expect("apply");
+        assert!(!audit_ark_boost_drift(&dir, &p).drifted);
+        let eng_p = dir.join("Engine.ini");
+        let bad = ark_read_ini_lossy(&eng_p).expect("read") + "\r\nr.LumenScene.Lighting.UpdateFactor=0.50\r\n";
+        fs::write(&eng_p, &bad).expect("write bad");
+        assert!(audit_ark_boost_drift(&dir, &p).drifted);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
