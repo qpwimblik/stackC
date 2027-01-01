@@ -1,4 +1,4 @@
-//! ArkBoost v2.7.0 — Crash-Safe UE 5.5 INI Patcher, BattlEye-Safe Policy Isolation,
+//! ArkBoost v2.8.0 — Crash-Safe UE 5.5 INI Patcher, BattlEye-Safe Policy Isolation,
 //! Chaos Physics & Harmonic Substeps, Data-Efficiency Streaming + Net/Audio/GC Hygiene,
 //! Fast-Loading IoDispatcher + Async PSO Precaching + Level-Unload GC, Batched + LCN
 //! Active-Map/CurseForge Pre-Warmer, Two-Stage Overlapped Launch & Load-Burst Profiler.
@@ -315,15 +315,26 @@ pub fn build_ark_engine_cvars(p: &ArkBoostPlan) -> Vec<(&'static str, String)> {
         // Lumen Software GI, Surface Cache, SRAO & Reflections (UE 5.5 exact divisors: higher = cheaper)
         ("r.Lumen.ScreenProbeGather.ScreenTraces", "1".to_string()),
         ("r.Lumen.ScreenProbeGather.SpatialFilterProbes", "1".to_string()),
+        ("r.Lumen.ScreenProbeGather.TracingOctahedronResolution", p.lumen_trace_oct_res.to_string()),
+        ("r.Lumen.ScreenProbeGather.AdaptiveProbeAllocationFraction", format!("{:.2}", p.lumen_adaptive_probe_frac)),
+        ("r.Lumen.ScreenProbeGather.IrradianceFormat", p.lumen_irradiance_format.to_string()),
         ("r.Lumen.ScreenProbeGather.StochasticInterpolation", if p.lumen_stochastic_interp { "1" } else { "0" }.to_string()),
         ("r.Lumen.ScreenProbeGather.MaxRoughnessToEvaluateRoughSpecular", format!("{:.2}", p.lumen_rough_spec_max_rough)),
+        ("r.Lumen.TraceMeshSDFs", if p.lumen_trace_mesh_sdfs { "1" } else { "0" }.to_string()),
+        ("r.Lumen.TraceMeshSDFs.TraceDistance", format!("{:.1}", p.lumen_mesh_sdf_dist_cm)),
+        ("r.LumenScene.Heightfield.MaxTracingSteps", p.lumen_heightfield_steps.to_string()),
         ("r.LumenScene.DirectLighting.UpdateFactor", p.lumen_direct_lighting_update.to_string()),
         ("r.LumenScene.Radiosity.UpdateFactor", p.lumen_radiosity_update.to_string()),
         ("r.LumenScene.Radiosity.ProbeSpacing", p.lumen_radiosity_probe_spacing.to_string()),
         ("r.LumenScene.GlobalSDF.Resolution", p.lumen_global_sdf_res.to_string()),
         ("r.Lumen.TranslucencyVolume.GridPixelSize", p.lumen_translucency_grid_px.to_string()),
+        ("r.Lumen.TranslucencyVolume.GridSizeZ", p.lumen_trans_grid_z.to_string()),
+        ("r.Lumen.TranslucencyVolume.TraceFromVolume", if p.lumen_trans_trace_from_vol { "1" } else { "0" }.to_string()),
+        ("r.Lumen.TranslucencyReflections.FrontLayer.Allow", if p.lumen_trans_front_layer { "1" } else { "0" }.to_string()),
         ("r.Lumen.ScreenProbeGather.DownsampleFactor", p.lumen_probe_ds.to_string()),
         ("r.Lumen.ScreenProbeGather.RadianceCache.ProbeResolution", p.lumen_radiance_probe_res.to_string()),
+        ("r.Lumen.ScreenProbeGather.RadianceCache.GridResolution", p.lumen_rad_cache_grid_res.to_string()),
+        ("r.Lumen.ScreenProbeGather.RadianceCache.NumFramesToKeepCachedProbes", p.lumen_rad_cache_keep_frames.to_string()),
         ("r.Lumen.ScreenProbeGather.RadianceCache.NumProbesToTraceBudget", p.lumen_trace_budget.to_string()),
         ("r.Lumen.ScreenProbeGather.Temporal.MaxFramesAccumulated", p.lumen_probe_accum.to_string()),
         ("r.Lumen.ScreenProbeGather.AsyncCompute", async_val.to_string()),
@@ -337,8 +348,10 @@ pub fn build_ark_engine_cvars(p: &ArkBoostPlan) -> Vec<(&'static str, String)> {
         ("r.Lumen.Reflections.RadianceCache", "1".to_string()),
         ("r.Lumen.Reflections.Temporal", "1".to_string()),
         ("r.Lumen.Reflections.Temporal.MaxFramesAccumulated", p.lumen_refl_accum.to_string()),
+        ("r.Lumen.Reflections.Temporal.DistanceThreshold", format!("{:.3}", p.lumen_refl_temporal_dist_thresh)),
         ("r.Lumen.Reflections.AsyncCompute", async_val.to_string()),
         ("r.LumenScene.SurfaceCache.AtlasSize", p.lumen_atlas_px.to_string()),
+        ("r.LumenScene.SurfaceCache.CardMaxResolution", p.lumen_card_max_res.to_string()),
         ("r.LumenScene.SurfaceCache.CardCaptureRefreshFraction", format!("{:.3}", p.lumen_card_refresh)),
         ("r.LumenScene.SurfaceCache.Feedback.MinPageHits", p.lumen_surface_min_hits.to_string()),
         ("r.Lumen.ScreenProbeGather.FullResolutionJitterWidth", format!("{:.2}", p.lumen_jitter_width)),
@@ -777,9 +790,15 @@ pub fn build_ark_scalability_ini(p: &ArkBoostPlan) -> String {
     for (suffix, ds_mul, atlas_div) in [("@0", 2u32, 2u32), ("@1", 1, 1), ("@2", 1, 1), ("@3", 1, 1), ("@Cine", 1, 1)] {
         add(&format!("[GlobalIlluminationQuality{suffix}]"));
         add(&format!("r.Lumen.ScreenProbeGather.DownsampleFactor={}", (p.lumen_probe_ds * ds_mul).min(32)));
+        add(&format!("r.Lumen.ScreenProbeGather.TracingOctahedronResolution={}", p.lumen_trace_oct_res));
+        add(&format!("r.Lumen.ScreenProbeGather.AdaptiveProbeAllocationFraction={:.2}", p.lumen_adaptive_probe_frac));
+        add(&format!("r.Lumen.TraceMeshSDFs={}", u8::from(p.lumen_trace_mesh_sdfs)));
+        add(&format!("r.LumenScene.Heightfield.MaxTracingSteps={}", p.lumen_heightfield_steps));
         add(&format!("r.Lumen.ScreenProbeGather.RadianceCache.ProbeResolution={}", p.lumen_radiance_probe_res));
+        add(&format!("r.Lumen.ScreenProbeGather.RadianceCache.GridResolution={}", p.lumen_rad_cache_grid_res));
         add(&format!("r.Lumen.ScreenProbeGather.RadianceCache.NumProbesToTraceBudget={}", p.lumen_trace_budget));
         add(&format!("r.LumenScene.SurfaceCache.AtlasSize={}", (p.lumen_atlas_px / atlas_div).max(1024)));
+        add(&format!("r.LumenScene.SurfaceCache.CardMaxResolution={}", p.lumen_card_max_res));
         add(&format!("r.LumenScene.DirectLighting.UpdateFactor={}", p.lumen_direct_lighting_update));
         add(&format!("r.LumenScene.Radiosity.UpdateFactor={}", p.lumen_radiosity_update));
         add(&format!("r.LumenScene.Radiosity.ProbeSpacing={}", p.lumen_radiosity_probe_spacing));
@@ -796,6 +815,8 @@ pub fn build_ark_scalability_ini(p: &ArkBoostPlan) -> String {
         add(&format!("r.Lumen.Reflections.MaxRoughnessToTraceForFoliage={:.2}", p.lumen_refl_foliage_max_rough));
         add(&format!("r.Lumen.Reflections.SmoothBias={:.2}", p.lumen_refl_smooth_bias));
         add(&format!("r.Lumen.Reflections.BilateralFilter={}", u8::from(p.lumen_refl_bilateral_filter)));
+        add(&format!("r.Lumen.Reflections.Temporal.DistanceThreshold={:.3}", p.lumen_refl_temporal_dist_thresh));
+        add(&format!("r.Lumen.TranslucencyReflections.FrontLayer.Allow={}", u8::from(p.lumen_trans_front_layer)));
         add("");
         add(&format!("[ShadowQuality{suffix}]"));
         add(&format!("r.Shadow.Virtual.MaxPhysicalPages={}", p.vsm_physical_pages));
@@ -1196,6 +1217,8 @@ pub fn audit_ark_boost_drift(cfg_dir: &Path, plan: &ArkBoostPlan) -> ArkDriftRep
                     format!("r.LumenScene.Radiosity.UpdateFactor={}", plan.lumen_radiosity_update),
                     format!("r.LumenScene.Radiosity.ProbeSpacing={}", plan.lumen_radiosity_probe_spacing),
                     format!("r.LumenScene.GlobalSDF.Resolution={}", plan.lumen_global_sdf_res),
+                    format!("r.Lumen.ScreenProbeGather.TracingOctahedronResolution={}", plan.lumen_trace_oct_res),
+                    format!("r.Lumen.TraceMeshSDFs={}", u8::from(plan.lumen_trace_mesh_sdfs)),
                     format!("r.Lumen.ScreenProbeGather.ShortRangeAO.FoliageOcclusionStrength={:.2}", plan.lumen_srao_foliage_strength),
                     format!("r.Lumen.Reflections.HierarchicalScreenTraces.MaxIterations={}", plan.lumen_refl_screen_steps),
                     format!("r.Nanite.Tessellation={}", if plan.nanite_tessellation { 1 } else { 0 }),
@@ -3075,5 +3098,32 @@ mod tests {
         fs::write(&eng_p, &bad).expect("write bad");
         assert!(audit_ark_boost_drift(&dir, &p).drifted);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v280_deep_lumen_octahedron_sdf_radiance_and_translucency_cvars_emit_cleanly() {
+        let a = probe_ark_host_with_options(None, None, false);
+        let p = solve_ark_boost_plan_for(&a, ArkBoostMode::BalancedApuMid, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Tsr);
+        let eng = patch_ark_engine_ini("", &p);
+        for req in [
+            "r.Lumen.ScreenProbeGather.TracingOctahedronResolution=",
+            "r.Lumen.ScreenProbeGather.AdaptiveProbeAllocationFraction=",
+            "r.Lumen.ScreenProbeGather.IrradianceFormat=",
+            "r.Lumen.TraceMeshSDFs=",
+            "r.Lumen.TraceMeshSDFs.TraceDistance=",
+            "r.LumenScene.Heightfield.MaxTracingSteps=",
+            "r.LumenScene.SurfaceCache.CardMaxResolution=",
+            "r.Lumen.ScreenProbeGather.RadianceCache.GridResolution=",
+            "r.Lumen.ScreenProbeGather.RadianceCache.NumFramesToKeepCachedProbes=",
+            "r.Lumen.TranslucencyReflections.FrontLayer.Allow=",
+            "r.Lumen.TranslucencyVolume.GridSizeZ=",
+            "r.Lumen.TranslucencyVolume.TraceFromVolume=",
+            "r.Lumen.Reflections.Temporal.DistanceThreshold=",
+        ] {
+            assert!(eng.contains(req), "missing deep Lumen CVar {req}");
+        }
+        let sca = build_ark_scalability_ini(&p);
+        assert!(sca.contains("r.Lumen.ScreenProbeGather.TracingOctahedronResolution="));
+        assert!(sca.contains("r.Lumen.TranslucencyReflections.FrontLayer.Allow="));
     }
 }

@@ -1,10 +1,31 @@
-ArkBoost v2.7.0 — Universal ARK: Survival Ascended (UE 5.5) Optimizer
+ArkBoost v2.8.0 — Universal ARK: Survival Ascended (UE 5.5) Optimizer
 ====================================================================
 
 Designed to deliver "Perceived-Epic" visuals and crash-free stability on
 1-2 TFLOP no-dGPU / iGPU systems (Intel UHD / Iris Xe, AMD Vega / 660M / 680M)
 while scaling seamlessly to strong APUs, handhelds, and 35+ TFLOP flagship
 RTX 4070S+/4080/4090/5080/5090 & RX 7800 XT/7900 XTX/9070 XT systems.
+
+New in v2.8.0 (Deep Lumen Ray/SDF/Radiance/Water Tuning, Solver-Integrated Preset & Live SM5.0 LumenCS Check)
+- Added 13 verified UE 5.5 deep Lumen controls:
+  `r.Lumen.ScreenProbeGather.TracingOctahedronResolution` (`4`/`8`/`12` — 4x fewer rays on 1-2 TF),
+  `.AdaptiveProbeAllocationFraction` (`0.25`/`0.50`/`0.75`), `.IrradianceFormat` (Oct/SH3),
+  `r.Lumen.TraceMeshSDFs` + `.TraceDistance` (`80`/`120`/`240` cm),
+  `r.LumenScene.Heightfield.MaxTracingSteps` (`16`/`24`/`48`),
+  `r.LumenScene.SurfaceCache.CardMaxResolution` (`128`/`256`/`512`),
+  `r.Lumen.ScreenProbeGather.RadianceCache.GridResolution` (`32`/`48`/`64`) &
+  `.NumFramesToKeepCachedProbes` (`48`/`32`/`16`),
+  `r.Lumen.TranslucencyReflections.FrontLayer.Allow`,
+  `r.Lumen.TranslucencyVolume.GridSizeZ` (`32`/`64`/`128`) & `.TraceFromVolume`, and
+  `r.Lumen.Reflections.Temporal.DistanceThreshold` (`0.040`/`0.025`/`0.015`).
+- Folded `--lumen=auto|perf|balanced|cinematic` directly inside `solve_ark_boost_plan_with_lumen`
+  so the 3D MaxSAT/Pareto solver reinvests Lumen Perf savings into higher resolution/FPS and prices
+  `CardMaxResolution` VRAM + ray costs accurately; added 1-click `Lumen: Auto` button on Row 2.
+- Added live SM5.0 `HyperLumen 2.1` GPU verification (`LumenCS`) onto the same shared
+  `ID3D11Device` inside `Pre-Flight All`, confirming finite bent-normal multi-bounce energy and
+  `S^3` ZCBF normal-divergence disocclusion rejection (`zcbf_disoccl=true`).
+- Synced deep Lumen CVars across `Scalability.ini` (`@0..@Cine`), added drift checks on
+  `TracingOctahedronResolution` and `TraceMeshSDFs`, and added `LumenRay` readout (`<= 104` chars).
 
 New in v2.7.0 (Lumen Quality, Optimality & Performance Overhaul + DevKit HyperLumen 2.1)
 - Fixed critical inverted/misnamed Surface Cache update-factor bug: replaced legacy

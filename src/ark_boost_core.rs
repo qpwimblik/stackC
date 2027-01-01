@@ -1,4 +1,4 @@
-//! ArkBoost v2.7.0 — BattlEye-Safe Universal ARK: Survival Ascended (UE 5.5) Optimizer Core.
+//! ArkBoost v2.8.0 — BattlEye-Safe Universal ARK: Survival Ascended (UE 5.5) Optimizer Core.
 //!
 //! Designed for 1–2 TFLOP no-dGPU / iGPU systems ("Perceived-Epic" visuals & stable frame pacing)
 //! while scaling across all modern 64-bit Intel, AMD, NVIDIA, handheld, and ARM64 Windows PCs
@@ -25,7 +25,7 @@ pub use crate::wukong_boost_hw::{
     WbStorefrontInstall, WbSystemEnvInfo,
 };
 
-pub const ARK_BOOST_VERSION: &str = "2.7.0";
+pub const ARK_BOOST_VERSION: &str = "2.8.0";
 
 /// Optional user override for UE 5.5 Lumen quality/performance tradeoff.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,6 +52,15 @@ impl ArkLumenQuality {
             Self::Perf => "Perf",
             Self::Balanced => "Balanced",
             Self::Cinematic => "Cinematic",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Auto => Self::Perf,
+            Self::Perf => Self::Balanced,
+            Self::Balanced => Self::Cinematic,
+            Self::Cinematic => Self::Auto,
         }
     }
 }
@@ -1027,6 +1036,20 @@ pub struct ArkBoostPlan {
     pub lumen_radiosity_probe_spacing: u32,
     pub lumen_global_sdf_res: u32,
     pub lumen_translucency_grid_px: u32,
+    // Deep UE 5.5 Lumen ray, Mesh SDF, Heightfield, Radiance Cache & Translucency controls
+    pub lumen_trace_oct_res: u32,
+    pub lumen_adaptive_probe_frac: f32,
+    pub lumen_irradiance_format: u32,
+    pub lumen_trace_mesh_sdfs: bool,
+    pub lumen_mesh_sdf_dist_cm: f32,
+    pub lumen_heightfield_steps: u32,
+    pub lumen_card_max_res: u32,
+    pub lumen_rad_cache_grid_res: u32,
+    pub lumen_rad_cache_keep_frames: u32,
+    pub lumen_trans_front_layer: bool,
+    pub lumen_trans_grid_z: u32,
+    pub lumen_trans_trace_from_vol: bool,
+    pub lumen_refl_temporal_dist_thresh: f32,
     pub vsm_physical_pages: u32,
     pub vsm_lod_bias_local: f32,
     pub vsm_smrt_rays: u32,
@@ -2095,6 +2118,7 @@ fn ark_estimate_vram_mb(
     vol_clouds: bool,
     vol_fog: bool,
     global_sdf_res: u32,
+    card_max_res: u32,
     lumen_gi_method: u32,
 ) -> u64 {
     let base_engine = if tier <= ArkGpuTier::Tier1Budget2Tflop { 720u64 } else { 1_050u64 };
@@ -2113,13 +2137,23 @@ fn ark_estimate_vram_mb(
     } else {
         0
     };
+    let card_delta_mb: i64 = if lumen_gi_method == 0 {
+        0
+    } else if card_max_res <= 128 {
+        -32
+    } else if card_max_res >= 512 {
+        96
+    } else {
+        0
+    };
     let raw = base_engine as i64
         + stream_pool_mb as i64
         + nanite_pool_mb as i64
         + vsm_mb as i64
         + atlas_mb as i64
         + (out_rt_mb + int_rt_mb + vol_mb).round() as i64
-        + sdf_delta_mb;
+        + sdf_delta_mb
+        + card_delta_mb;
     raw.max(512) as u64
 }
 
@@ -2162,6 +2196,19 @@ pub fn solve_ark_boost_plan_full(
     policy: ArkPolicyMode,
     requested_upscaler: ArkUpscaler,
     fg_mode: ArkFrameGenMode,
+) -> ArkBoostPlan {
+    solve_ark_boost_plan_with_lumen(audit, mode, policy, requested_upscaler, fg_mode, ArkLumenQuality::Auto)
+}
+
+/// Solver-integrated variant that applies `lumen_quality` **before** the 3D MaxSAT/Pareto solve
+/// so saved/added Lumen GPU and VRAM cost automatically adjusts resolution scale, FPS, and HV.
+pub fn solve_ark_boost_plan_with_lumen(
+    audit: &ArkHostAudit,
+    mode: ArkBoostMode,
+    policy: ArkPolicyMode,
+    requested_upscaler: ArkUpscaler,
+    fg_mode: ArkFrameGenMode,
+    lumen_quality: ArkLumenQuality,
 ) -> ArkBoostPlan {
     let (upscaler, upscaler_fallback) =
         sanitize_upscaler_for_gpu(requested_upscaler, &audit.gpu_name, audit.gpu_vendor);
@@ -2546,7 +2593,7 @@ pub fn solve_ark_boost_plan_full(
         3u32
     };
     // UE 5.5 Surface Cache UpdateFactors (HIGHER divisor = fewer texels/frame = CHEAPER; UE defaults 32/64)
-    let (lumen_direct_lighting_update, lumen_radiosity_update) =
+    let (mut lumen_direct_lighting_update, mut lumen_radiosity_update) =
         if tier <= ArkGpuTier::Tier1Budget2Tflop || is_constrained_uma {
             (64u32, 128u32)
         } else if flagship_full {
@@ -2554,10 +2601,10 @@ pub fn solve_ark_boost_plan_full(
         } else {
             (32u32, 64u32)
         };
-    let lumen_srao_bent_normal = tier >= ArkGpuTier::Tier2ApuMid6Gb && !is_max_fps_1tf;
-    let lumen_srao_downsample = if flagship_full { 1u32 } else { 2u32 };
+    let mut lumen_srao_bent_normal = tier >= ArkGpuTier::Tier2ApuMid6Gb && !is_max_fps_1tf;
+    let mut lumen_srao_downsample = if flagship_full { 1u32 } else { 2u32 };
     let lumen_srao_temporal = true;
-    let lumen_srao_foliage_strength = if tier <= ArkGpuTier::Tier1Budget2Tflop {
+    let mut lumen_srao_foliage_strength = if tier <= ArkGpuTier::Tier1Budget2Tflop {
         0.45f32
     } else if flagship_full {
         0.65f32
@@ -2565,7 +2612,7 @@ pub fn solve_ark_boost_plan_full(
         0.55f32
     };
     let lumen_srao_max_multibounce_albedo = 0.85f32;
-    let lumen_refl_foliage_max_rough =
+    let mut lumen_refl_foliage_max_rough =
         if tier <= ArkGpuTier::Tier1Budget2Tflop || is_constrained_uma {
             0.0f32
         } else if flagship_full {
@@ -2573,7 +2620,7 @@ pub fn solve_ark_boost_plan_full(
         } else {
             0.10f32
         };
-    let lumen_rough_spec_max_rough =
+    let mut lumen_rough_spec_max_rough =
         if tier <= ArkGpuTier::Tier1Budget2Tflop || is_constrained_uma {
             0.40f32
         } else if flagship_full {
@@ -2581,10 +2628,10 @@ pub fn solve_ark_boost_plan_full(
         } else {
             0.60f32
         };
-    let lumen_refl_smooth_bias = if tier <= ArkGpuTier::Tier2ApuMid6Gb { 0.12f32 } else { 0.0f32 };
+    let mut lumen_refl_smooth_bias = if tier <= ArkGpuTier::Tier2ApuMid6Gb { 0.12f32 } else { 0.0f32 };
     let lumen_refl_bilateral_filter = true;
-    let lumen_stochastic_interp = tier <= ArkGpuTier::Tier1Budget2Tflop || is_constrained_uma;
-    let lumen_radiosity_probe_spacing =
+    let mut lumen_stochastic_interp = tier <= ArkGpuTier::Tier1Budget2Tflop || is_constrained_uma;
+    let mut lumen_radiosity_probe_spacing =
         if tier <= ArkGpuTier::Tier1Budget2Tflop || is_constrained_uma {
             8u32
         } else if flagship_full {
@@ -2592,7 +2639,7 @@ pub fn solve_ark_boost_plan_full(
         } else {
             4u32
         };
-    let lumen_global_sdf_res =
+    let mut lumen_global_sdf_res =
         if tier <= ArkGpuTier::Tier1Budget2Tflop || is_constrained_uma || usable_vram_mb < 6_500 {
             128u32
         } else if flagship_full && base_vram_mb >= 16_000 {
@@ -2600,7 +2647,7 @@ pub fn solve_ark_boost_plan_full(
         } else {
             252u32
         };
-    let lumen_translucency_grid_px =
+    let mut lumen_translucency_grid_px =
         if tier <= ArkGpuTier::Tier1Budget2Tflop || is_constrained_uma {
             64u32
         } else if flagship_full {
@@ -2608,6 +2655,185 @@ pub fn solve_ark_boost_plan_full(
         } else {
             32u32
         };
+    // Deep UE 5.5 Lumen ray, Mesh SDF, Heightfield, Radiance Cache & Translucency defaults
+    let mut lumen_trace_oct_res =
+        if tier <= ArkGpuTier::Tier1Budget2Tflop || is_constrained_uma {
+            4u32
+        } else if flagship_full {
+            12u32
+        } else {
+            8u32
+        };
+    let mut lumen_adaptive_probe_frac =
+        if tier <= ArkGpuTier::Tier1Budget2Tflop || is_constrained_uma {
+            0.25f32
+        } else if flagship_full {
+            0.75f32
+        } else {
+            0.50f32
+        };
+    let mut lumen_irradiance_format = u32::from(tier <= ArkGpuTier::Tier1Budget2Tflop || is_constrained_uma);
+    let mut lumen_trace_mesh_sdfs = !(tier <= ArkGpuTier::Tier1Budget2Tflop || is_constrained_uma);
+    let mut lumen_mesh_sdf_dist_cm =
+        if tier <= ArkGpuTier::Tier1Budget2Tflop || is_constrained_uma {
+            80.0f32
+        } else if flagship_full {
+            240.0f32
+        } else {
+            120.0f32
+        };
+    let mut lumen_heightfield_steps =
+        if tier <= ArkGpuTier::Tier1Budget2Tflop || is_constrained_uma {
+            16u32
+        } else if flagship_full {
+            48u32
+        } else {
+            24u32
+        };
+    let mut lumen_card_max_res =
+        if tier <= ArkGpuTier::Tier1Budget2Tflop || is_constrained_uma || usable_vram_mb < 6_500 {
+            128u32
+        } else if flagship_full && base_vram_mb >= 16_000 {
+            512u32
+        } else {
+            256u32
+        };
+    let mut lumen_rad_cache_grid_res =
+        if tier <= ArkGpuTier::Tier1Budget2Tflop || is_constrained_uma {
+            32u32
+        } else if flagship_full {
+            64u32
+        } else {
+            48u32
+        };
+    let mut lumen_rad_cache_keep_frames =
+        if tier <= ArkGpuTier::Tier1Budget2Tflop || is_constrained_uma {
+            48u32
+        } else if flagship_full {
+            16u32
+        } else {
+            32u32
+        };
+    let mut lumen_trans_front_layer = !(tier <= ArkGpuTier::Tier1Budget2Tflop || is_constrained_uma);
+    let mut lumen_trans_grid_z =
+        if tier <= ArkGpuTier::Tier1Budget2Tflop || is_constrained_uma {
+            32u32
+        } else if flagship_full {
+            128u32
+        } else {
+            64u32
+        };
+    let mut lumen_trans_trace_from_vol = !(tier <= ArkGpuTier::Tier1Budget2Tflop || is_constrained_uma);
+    let mut lumen_refl_temporal_dist_thresh =
+        if tier <= ArkGpuTier::Tier1Budget2Tflop || is_constrained_uma {
+            0.040f32
+        } else if flagship_full {
+            0.015f32
+        } else {
+            0.025f32
+        };
+    let mut lumen_diffuse_ssao_pre = tier <= ArkGpuTier::Tier2ApuMid6Gb;
+
+    // Apply --lumen / GUI preset BEFORE MaxSAT so GPU/VRAM changes re-solve scale_pct, FPS & HV.
+    match lumen_quality {
+        ArkLumenQuality::Auto => {}
+        ArkLumenQuality::Perf => {
+            lumen_direct_lighting_update = 64;
+            lumen_radiosity_update = 128;
+            lumen_stochastic_interp = true;
+            lumen_radiosity_probe_spacing = 8;
+            lumen_global_sdf_res = 128;
+            lumen_translucency_grid_px = 64;
+            lumen_refl_foliage_max_rough = 0.0;
+            lumen_rough_spec_max_rough = 0.40;
+            lumen_refl_smooth_bias = 0.12;
+            lumen_srao_bent_normal = false;
+            lumen_srao_downsample = 2;
+            lumen_srao_foliage_strength = 0.45;
+            lumen_diffuse_ssao_pre = true;
+            lumen_trace_oct_res = 4;
+            lumen_adaptive_probe_frac = 0.25;
+            lumen_irradiance_format = 1;
+            lumen_trace_mesh_sdfs = false;
+            lumen_mesh_sdf_dist_cm = 80.0;
+            lumen_heightfield_steps = 16;
+            lumen_card_max_res = 128;
+            lumen_rad_cache_grid_res = 32;
+            lumen_rad_cache_keep_frames = 48;
+            lumen_trans_front_layer = false;
+            lumen_trans_grid_z = 32;
+            lumen_trans_trace_from_vol = false;
+            lumen_refl_temporal_dist_thresh = 0.040;
+        }
+        ArkLumenQuality::Balanced => {
+            lumen_direct_lighting_update = 32;
+            lumen_radiosity_update = 64;
+            lumen_stochastic_interp = false;
+            lumen_radiosity_probe_spacing = 4;
+            lumen_global_sdf_res = if usable_vram_mb < 6_500 { 128 } else { 252 };
+            lumen_translucency_grid_px = 32;
+            lumen_refl_foliage_max_rough = 0.10;
+            lumen_rough_spec_max_rough = 0.60;
+            lumen_refl_smooth_bias = 0.05;
+            lumen_srao_bent_normal = true;
+            lumen_srao_downsample = 2;
+            lumen_srao_foliage_strength = 0.55;
+            lumen_trace_oct_res = 8;
+            lumen_adaptive_probe_frac = 0.50;
+            lumen_irradiance_format = 0;
+            lumen_trace_mesh_sdfs = true;
+            lumen_mesh_sdf_dist_cm = 120.0;
+            lumen_heightfield_steps = 24;
+            lumen_card_max_res = if usable_vram_mb < 6_500 { 128 } else { 256 };
+            lumen_rad_cache_grid_res = 48;
+            lumen_rad_cache_keep_frames = 32;
+            lumen_trans_front_layer = true;
+            lumen_trans_grid_z = 64;
+            lumen_trans_trace_from_vol = true;
+            lumen_refl_temporal_dist_thresh = 0.025;
+        }
+        ArkLumenQuality::Cinematic => {
+            lumen_direct_lighting_update = 16;
+            lumen_radiosity_update = 32;
+            lumen_stochastic_interp = false;
+            lumen_radiosity_probe_spacing = if usable_vram_mb >= 10_000 { 2 } else { 4 };
+            lumen_global_sdf_res = if usable_vram_mb >= 14_000 {
+                384
+            } else if usable_vram_mb >= 6_500 {
+                252
+            } else {
+                128
+            };
+            lumen_translucency_grid_px = if usable_vram_mb >= 10_000 { 16 } else { 32 };
+            lumen_refl_foliage_max_rough = 0.20;
+            lumen_rough_spec_max_rough = 0.80;
+            lumen_refl_smooth_bias = 0.0;
+            lumen_srao_bent_normal = true;
+            lumen_srao_downsample = if usable_vram_mb >= 10_000 { 1 } else { 2 };
+            lumen_srao_foliage_strength = 0.65;
+            lumen_diffuse_ssao_pre = false;
+            lumen_trace_oct_res = 12;
+            lumen_adaptive_probe_frac = 0.75;
+            lumen_irradiance_format = 0;
+            lumen_trace_mesh_sdfs = true;
+            lumen_mesh_sdf_dist_cm = 240.0;
+            lumen_heightfield_steps = 48;
+            lumen_card_max_res = if usable_vram_mb >= 14_000 {
+                512
+            } else if usable_vram_mb >= 6_500 {
+                256
+            } else {
+                128
+            };
+            lumen_rad_cache_grid_res = 64;
+            lumen_rad_cache_keep_frames = 16;
+            lumen_trans_front_layer = true;
+            lumen_trans_grid_z = if usable_vram_mb >= 10_000 { 128 } else { 64 };
+            lumen_trans_trace_from_vol = true;
+            lumen_refl_temporal_dist_thresh = 0.015;
+        }
+    }
+
     let lumen_opt_delta: f32 =
         (if lumen_direct_lighting_update >= 64 && lumen_radiosity_update >= 128 {
             0.06
@@ -2625,7 +2851,29 @@ pub fn solve_ark_boost_plan_full(
             0.0
         })
         + if lumen_refl_foliage_max_rough <= 0.05 { 0.04 } else { 0.0 }
-        + if lumen_srao_downsample >= 2 { 0.03 } else { 0.0 };
+        + if lumen_srao_downsample >= 2 { 0.03 } else { 0.0 }
+        + (if lumen_trace_oct_res <= 4 {
+            0.10
+        } else if lumen_trace_oct_res >= 12 {
+            -0.04
+        } else {
+            0.0
+        })
+        + (if !lumen_trace_mesh_sdfs {
+            0.07
+        } else if lumen_mesh_sdf_dist_cm >= 220.0 {
+            -0.02
+        } else {
+            0.0
+        })
+        + (if lumen_heightfield_steps <= 16 {
+            0.03
+        } else if lumen_heightfield_steps >= 48 {
+            -0.015
+        } else {
+            0.0
+        })
+        + if !lumen_trans_front_layer { 0.02 } else { 0.0 };
     let _ = tf_norm;
     let budget_ms = (1000.0 / final_cap.max(24) as f32).clamp(4.0, 41.67);
 
@@ -2660,7 +2908,7 @@ pub fn solve_ark_boost_plan_full(
             .clamp(10.0, 240.0);
         let est_vram = ark_estimate_vram_mb(
             tier, disp_w, disp_h, sc, stream_pool, nanite_pool, vsm_pages, atlas_px,
-            allow_fp16, vol_clouds, vol_fog, lumen_global_sdf_res, lumen_gi_method,
+            allow_fp16, vol_clouds, vol_fog, lumen_global_sdf_res, lumen_card_max_res, lumen_gi_method,
         );
         if sc < min_s || sc > max_s {
             soft.push((360, vec![-v]));
@@ -2698,7 +2946,7 @@ pub fn solve_ark_boost_plan_full(
         .clamp(10.0, 240.0);
     let est_vram_mb = ark_estimate_vram_mb(
         tier, disp_w, disp_h, scale_pct, stream_pool, nanite_pool, vsm_pages, atlas_px,
-        use_fp16, vol_clouds, vol_fog, lumen_global_sdf_res, lumen_gi_method,
+        use_fp16, vol_clouds, vol_fog, lumen_global_sdf_res, lumen_card_max_res, lumen_gi_method,
     );
     let internal_w = (((disp_w as f32 * scale_pct as f32) / 100.0).round() as u32).max(480);
     let internal_h = (((disp_h as f32 * scale_pct as f32) / 100.0).round() as u32).max(270);
@@ -2719,7 +2967,7 @@ pub fn solve_ark_boost_plan_full(
     let est_stock_fps = (est_base_fps / stock_load_mul).clamp(4.0, 240.0);
     let est_stock_vram_mb = ark_estimate_vram_mb(
         ArkGpuTier::Tier4Enthusiast16Gb, disp_w, disp_h, scale_pct,
-        stream_pool.max(2_048) + 768, 768, 4096, 4096, true, true, true, 252, 1,
+        stream_pool.max(2_048) + 768, 768, 4096, 4096, true, true, true, 252, 256, 1,
     );
 
     let c_boost = ((scale_pct as f64 / 100.0) * 0.72
@@ -2792,7 +3040,7 @@ pub fn solve_ark_boost_plan_full(
     } else {
         4
     };
-    let lumen_diffuse_ssao = tier <= ArkGpuTier::Tier2ApuMid6Gb;
+    let lumen_diffuse_ssao = lumen_diffuse_ssao_pre;
     let nanite_tessellation =
         !(tier <= ArkGpuTier::Tier1Budget2Tflop || is_max_fps_1tf || flagship_vram_clamped);
     let vrs_contrast_adaptive = supports_vrs_tier2(&audit.gpu_name, audit.gpu_vendor)
@@ -2992,7 +3240,7 @@ pub fn solve_ark_boost_plan_full(
         lumen_refl_accum: r_acc,
         lumen_direct_lighting_update,
         lumen_radiosity_update,
-        lumen_quality: ArkLumenQuality::Auto,
+        lumen_quality,
         lumen_jitter_width,
         lumen_temporal_dist_thresh,
         lumen_foliage_backface,
@@ -3012,6 +3260,19 @@ pub fn solve_ark_boost_plan_full(
         lumen_radiosity_probe_spacing,
         lumen_global_sdf_res,
         lumen_translucency_grid_px,
+        lumen_trace_oct_res,
+        lumen_adaptive_probe_frac,
+        lumen_irradiance_format,
+        lumen_trace_mesh_sdfs,
+        lumen_mesh_sdf_dist_cm,
+        lumen_heightfield_steps,
+        lumen_card_max_res,
+        lumen_rad_cache_grid_res,
+        lumen_rad_cache_keep_frames,
+        lumen_trans_front_layer,
+        lumen_trans_grid_z,
+        lumen_trans_trace_from_vol,
+        lumen_refl_temporal_dist_thresh,
         vsm_physical_pages: vsm_pages,
         vsm_lod_bias_local,
         vsm_smrt_rays: smrt_rays,
@@ -3469,6 +3730,19 @@ pub fn apply_ark_lumen_quality_override(
             plan.lumen_srao_downsample = 2;
             plan.lumen_srao_foliage_strength = 0.45;
             plan.lumen_diffuse_ssao = true;
+            plan.lumen_trace_oct_res = 4;
+            plan.lumen_adaptive_probe_frac = 0.25;
+            plan.lumen_irradiance_format = 1;
+            plan.lumen_trace_mesh_sdfs = false;
+            plan.lumen_mesh_sdf_dist_cm = 80.0;
+            plan.lumen_heightfield_steps = 16;
+            plan.lumen_card_max_res = 128;
+            plan.lumen_rad_cache_grid_res = 32;
+            plan.lumen_rad_cache_keep_frames = 48;
+            plan.lumen_trans_front_layer = false;
+            plan.lumen_trans_grid_z = 32;
+            plan.lumen_trans_trace_from_vol = false;
+            plan.lumen_refl_temporal_dist_thresh = 0.040;
         }
         ArkLumenQuality::Balanced => {
             plan.lumen_direct_lighting_update = 32;
@@ -3483,6 +3757,19 @@ pub fn apply_ark_lumen_quality_override(
             plan.lumen_srao_bent_normal = true;
             plan.lumen_srao_downsample = 2;
             plan.lumen_srao_foliage_strength = 0.55;
+            plan.lumen_trace_oct_res = 8;
+            plan.lumen_adaptive_probe_frac = 0.50;
+            plan.lumen_irradiance_format = 0;
+            plan.lumen_trace_mesh_sdfs = true;
+            plan.lumen_mesh_sdf_dist_cm = 120.0;
+            plan.lumen_heightfield_steps = 24;
+            plan.lumen_card_max_res = if usable_vram_mb < 6_500 { 128 } else { 256 };
+            plan.lumen_rad_cache_grid_res = 48;
+            plan.lumen_rad_cache_keep_frames = 32;
+            plan.lumen_trans_front_layer = true;
+            plan.lumen_trans_grid_z = 64;
+            plan.lumen_trans_trace_from_vol = true;
+            plan.lumen_refl_temporal_dist_thresh = 0.025;
         }
         ArkLumenQuality::Cinematic => {
             plan.lumen_direct_lighting_update = 16;
@@ -3504,6 +3791,25 @@ pub fn apply_ark_lumen_quality_override(
             plan.lumen_srao_downsample = if usable_vram_mb >= 10_000 { 1 } else { 2 };
             plan.lumen_srao_foliage_strength = 0.65;
             plan.lumen_diffuse_ssao = false;
+            plan.lumen_trace_oct_res = 12;
+            plan.lumen_adaptive_probe_frac = 0.75;
+            plan.lumen_irradiance_format = 0;
+            plan.lumen_trace_mesh_sdfs = true;
+            plan.lumen_mesh_sdf_dist_cm = 240.0;
+            plan.lumen_heightfield_steps = 48;
+            plan.lumen_card_max_res = if usable_vram_mb >= 14_000 {
+                512
+            } else if usable_vram_mb >= 6_500 {
+                256
+            } else {
+                128
+            };
+            plan.lumen_rad_cache_grid_res = 64;
+            plan.lumen_rad_cache_keep_frames = 16;
+            plan.lumen_trans_front_layer = true;
+            plan.lumen_trans_grid_z = if usable_vram_mb >= 10_000 { 128 } else { 64 };
+            plan.lumen_trans_trace_from_vol = true;
+            plan.lumen_refl_temporal_dist_thresh = 0.015;
         }
     }
     plan.lumen_quality = q;
@@ -3620,6 +3926,15 @@ pub fn format_ark_plan(p: &ArkBoostPlan) -> String {
     );
     let _ = writeln!(
         s,
+        "LumenRay   : Oct={} Adap={:.2} {} | MSDF={}({:.0}) HF={} | Card={} RG={} Kp={} | FL={} TZ={} RT={:.3}",
+        p.lumen_trace_oct_res, p.lumen_adaptive_probe_frac,
+        if p.lumen_irradiance_format == 0 { "SH3" } else { "Oct" },
+        u8::from(p.lumen_trace_mesh_sdfs), p.lumen_mesh_sdf_dist_cm, p.lumen_heightfield_steps,
+        p.lumen_card_max_res, p.lumen_rad_cache_grid_res, p.lumen_rad_cache_keep_frames,
+        u8::from(p.lumen_trans_front_layer), p.lumen_trans_grid_z, p.lumen_refl_temporal_dist_thresh
+    );
+    let _ = writeln!(
+        s,
         "Physics    : {} | {}Hz ({}x{}) dt={:.4}s | iter={}/{} debris={} workers={} | {}",
         p.physics_tier.label(), p.phys_harmonic_hz, p.fps_cap, p.phys_substeps,
         p.phys_max_substep_dt, p.chaos_solver_iterations, p.chaos_pushout_iterations,
@@ -3671,7 +3986,7 @@ pub fn format_ark_profile_diff(p: &ArkBoostPlan) -> String {
     let _ = writeln!(s, "{:<26} | {:<20} | {} MB (usable {})", "Est. VRAM / UMA", format!("{} MB", p.est_stock_vram_mb), p.est_vram_mb, p.usable_vram_mb);
     let _ = writeln!(s, "{:<26} | {:<20} | {:.1} FPS (cap {})", "Est. Frame Rate", format!("{:.1} FPS", p.est_stock_fps), p.est_base_fps, p.fps_cap);
     let _ = writeln!(s, "{:<26} | {:<20} | {} (base {} x {} = {} FPS)", "OptiFlow / Frame Gen", "Off (Native 1x)", p.optiflow_backend.label(), p.fps_cap, p.optiflow_multiplier, p.presented_fps_target);
-    let _ = writeln!(s, "{:<26} | {:<20} | DiffSSAO={} Steps={} MinHits={} Upd={}/{} Spc={} SDF={}", "HyperPath Lumen", "Default Ray Cost", p.lumen_diffuse_ssao, p.lumen_refl_screen_steps, p.lumen_surface_min_hits, p.lumen_direct_lighting_update, p.lumen_radiosity_update, p.lumen_radiosity_probe_spacing, p.lumen_global_sdf_res);
+    let _ = writeln!(s, "{:<26} | {:<20} | DiffSSAO={} Steps={} MinHits={} Upd={}/{} Spc={} SDF={} Oct={} MSDF={}", "HyperPath Lumen", "Default Ray Cost", p.lumen_diffuse_ssao, p.lumen_refl_screen_steps, p.lumen_surface_min_hits, p.lumen_direct_lighting_update, p.lumen_radiosity_update, p.lumen_radiosity_probe_spacing, p.lumen_global_sdf_res, p.lumen_trace_oct_res, u8::from(p.lumen_trace_mesh_sdfs));
     let _ = writeln!(s, "{:<26} | {:<20} | {} {}Hz ({}x{}) iter={}/{} debris={}", "Chaos Physics", "Untuned (no sleep)", p.physics_tier.label(), p.phys_harmonic_hz, p.fps_cap, p.phys_substeps, p.chaos_solver_iterations, p.chaos_pushout_iterations, p.chaos_debris_budget);
     let _ = writeln!(s, "{:<26} | {:<20} | {} QD={} NaniteBW={:.1} CardsMin={}", "Data / Streaming", "Unpaced spikes", p.storage_kind.label(), p.storage_qd, p.nanite_bw_limit_mb_s, p.lumen_mesh_cards_min_size);
     let _ = writeln!(s, "{:<26} | {:<20} | GC={} HidMip={:.2} Audio={} Net={}B/s", "Net / Audio / GC", "Defaults (high churn)", p.gc_clustering, p.stream_hidden_prim_scale, p.audio_max_channels, p.net_max_client_rate);
@@ -4198,6 +4513,33 @@ mod tests {
         let txt = format_ark_plan(&pl);
         let lo = txt.lines().find(|l| l.starts_with("LumenOpt")).expect("LumenOpt line");
         assert!(lo.len() <= 104, "LumenOpt line too wide ({}): {lo}", lo.len());
+    }
+
+    #[test]
+    fn v280_solver_integrated_lumen_presets_recompute_pareto_and_deep_rays() {
+        let mid = synthetic_audit("NVIDIA GeForce RTX 4060", GpuVendor::Nvidia, 8192, 8192, 16384, false, 1920, 1080, 144.0);
+        let pp = solve_ark_boost_plan_with_lumen(&mid, ArkBoostMode::Auto, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Dlss, ArkFrameGenMode::Auto, ArkLumenQuality::Perf);
+        let pc = solve_ark_boost_plan_with_lumen(&mid, ArkBoostMode::Auto, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Dlss, ArkFrameGenMode::Auto, ArkLumenQuality::Cinematic);
+
+        assert_eq!(pp.lumen_trace_oct_res, 4);
+        assert!(!pp.lumen_trace_mesh_sdfs);
+        assert_eq!(pp.lumen_heightfield_steps, 16);
+        assert_eq!(pp.lumen_card_max_res, 128);
+        assert_eq!(pp.lumen_rad_cache_grid_res, 32);
+        assert!(!pp.lumen_trans_front_layer);
+
+        assert_eq!(pc.lumen_trace_oct_res, 12);
+        assert!(pc.lumen_trace_mesh_sdfs);
+        assert_eq!(pc.lumen_heightfield_steps, 48);
+        assert_eq!(pc.lumen_rad_cache_grid_res, 64);
+        assert!(pc.lumen_trans_front_layer);
+
+        assert!(pp.est_base_fps > pc.est_base_fps || pp.scale_pct > pc.scale_pct, "MaxSAT should turn Lumen Perf savings into FPS or scale");
+        assert!(pp.est_vram_mb <= pc.est_vram_mb);
+
+        let txt = format_ark_plan(&pc);
+        let lr = txt.lines().find(|l| l.starts_with("LumenRay")).expect("LumenRay line");
+        assert!(lr.len() <= 104, "LumenRay line too wide ({}): {lr}", lr.len());
     }
 
     #[test]

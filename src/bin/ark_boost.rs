@@ -1,15 +1,15 @@
-//! `ark_boost.exe` v2.7.0 — BattlEye-Safe Universal ARK: Survival Ascended (UE 5.5) Optimizer.
+//! `ark_boost.exe` v2.8.0 — BattlEye-Safe Universal ARK: Survival Ascended (UE 5.5) Optimizer.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use stackc::ark_boost_core::{
-    apply_ark_fast_load_override, apply_ark_host_overrides, apply_ark_lumen_quality_override,
-    clear_windows_high_perf_gpu_pref, default_ark_boost_data_dir, format_ark_audit,
-    format_ark_diagnostic_report, format_ark_load_profile, format_ark_plan,
-    format_ark_profile_diff, probe_ark_host_with_options, run_ark_doctor, run_ark_roofline_bench,
-    set_windows_high_perf_gpu_pref, solve_ark_boost_plan_full, ArkBoostMode, ArkFrameGenMode,
-    ArkLumenQuality, ArkPolicyMode, ArkUpscaler, ARK_BOOST_VERSION,
+    apply_ark_fast_load_override, apply_ark_host_overrides, clear_windows_high_perf_gpu_pref,
+    default_ark_boost_data_dir, format_ark_audit, format_ark_diagnostic_report,
+    format_ark_load_profile, format_ark_plan, format_ark_profile_diff, probe_ark_host_with_options,
+    run_ark_doctor, run_ark_roofline_bench, set_windows_high_perf_gpu_pref,
+    solve_ark_boost_plan_with_lumen, ArkBoostMode, ArkFrameGenMode, ArkLumenQuality,
+    ArkPolicyMode, ArkUpscaler, ARK_BOOST_VERSION,
 };
 use stackc::ark_boost_gui::{run_ark_boost_gui, stop_other_ark_boost_instances};
 use stackc::ark_boost_ini::{
@@ -304,10 +304,8 @@ fn main() -> ExitCode {
         other => {
             let mut a = probe_ark_host_with_options(gpu_idx, disp_idx, run_bench);
             apply_ark_host_overrides(&mut a, game_dir.as_deref(), cfg_dir.as_deref());
-            let mut plan = solve_ark_boost_plan_full(&a, mode, policy, upscaler, fg_mode);
-            let usable_vram = plan.usable_vram_mb;
+            let mut plan = solve_ark_boost_plan_with_lumen(&a, mode, policy, upscaler, fg_mode, lumen_q);
             apply_ark_fast_load_override(&mut plan, fast_load);
-            apply_ark_lumen_quality_override(&mut plan, lumen_q, usable_vram);
             match other {
                 "preflight-all" => {
                     let pf = run_ark_preflight_all(&a);

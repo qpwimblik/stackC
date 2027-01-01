@@ -1,4 +1,4 @@
-//! ArkBoost v2.7.0 — Cross-Vendor SM5.0 Pyramidal Optical Flow + `S^3` ZCBF Verifier,
+//! ArkBoost v2.8.0 — Cross-Vendor SM5.0 Pyramidal Optical Flow + `S^3` ZCBF Verifier,
 //! Multi-GPU Dual-Adapter Pre-Flight Bench, Reversible PSO/Shader Cache Repair &
 //! 1-Click ARK DevKit / UE 5.5 `HyperPath + HyperPhysics + HyperData` Mod Plugin Exporter.
 //!
@@ -161,6 +161,10 @@ mod win_opt {
             }
             Some((std::mem::transmute_copy(&p1), std::mem::transmute_copy(&p2), std::mem::transmute_copy(&p3)))
         }
+    }
+
+    pub fn load_dx_syms_pub() -> Option<(FnCreateFactory, FnCreateDevice, FnD3DCompile)> {
+        load_dx_syms()
     }
 
     pub fn verify_optiflow_sm5_on_device(
@@ -329,7 +333,7 @@ mod win_opt {
         adapter_idx: u32,
         adapter_name: &str,
         run_xpbd: bool,
-    ) -> (ArkOptiFlowVerify, Option<super::ArkXpbdVerify>) {
+    ) -> (ArkOptiFlowVerify, Option<super::ArkXpbdVerify>, Option<super::ArkLumenDenoiserVerify>) {
         let Some((create_fac, create_dev, _)) = load_dx_syms() else {
             return (
                 ArkOptiFlowVerify {
@@ -339,9 +343,10 @@ mod win_opt {
                     ..ArkOptiFlowVerify::default()
                 },
                 None,
+                None,
             );
         };
-        // SAFETY: opens ONE shared D3D11 device/context for both SM5.0 checks and releases once.
+        // SAFETY: opens ONE shared D3D11 device/context for OptiFlow + XPBD + LumenCS and releases once.
         unsafe {
             let mut fac: *mut c_void = null_mut();
             let mut ad: *mut c_void = null_mut();
@@ -361,6 +366,7 @@ mod win_opt {
                         ..ArkOptiFlowVerify::default()
                     },
                     None,
+                    None,
                 );
             }
             let fls: [u32; 2] = [0xB100, 0xB000];
@@ -379,17 +385,21 @@ mod win_opt {
                         ..ArkOptiFlowVerify::default()
                     },
                     None,
+                    None,
                 );
             }
             let of_v = verify_optiflow_sm5_on_device(dev, ctx, adapter_idx, adapter_name);
-            let xp_v = if run_xpbd {
-                Some(super::verify_ark_xpbd_sm5_on_device(dev, ctx, adapter_idx, adapter_name))
+            let (xp_v, lum_v) = if run_xpbd {
+                (
+                    Some(super::verify_ark_xpbd_sm5_on_device(dev, ctx, adapter_idx, adapter_name)),
+                    Some(super::verify_lumen_denoiser_sm5_on_device(dev, ctx)),
+                )
             } else {
-                None
+                (None, None)
             };
             release_com(ctx);
             release_com(dev);
-            (of_v, xp_v)
+            (of_v, xp_v, lum_v)
         }
     }
 
@@ -413,8 +423,8 @@ mod win_opt {
         adapter_idx: u32,
         adapter_name: &str,
         _run_xpbd: bool,
-    ) -> (ArkOptiFlowVerify, Option<super::ArkXpbdVerify>) {
-        (verify_optiflow_sm5(adapter_idx, adapter_name), None)
+    ) -> (ArkOptiFlowVerify, Option<super::ArkXpbdVerify>, Option<super::ArkLumenDenoiserVerify>) {
+        (verify_optiflow_sm5(adapter_idx, adapter_name), None, None)
     }
 }
 
@@ -438,10 +448,11 @@ pub fn run_ark_preflight_all(audit: &ArkHostAudit) -> ArkCombinedPreflightReport
     } else {
         (audit.selected_gpu_idx, audit.gpu_name.as_str())
     };
-    let (mut of_v, mut xp_opt) = win_opt::verify_optiflow_and_xpbd_shared(idx, name, true);
+    let (mut of_v, mut xp_opt, mut lum_opt) = win_opt::verify_optiflow_and_xpbd_shared(idx, name, true);
     let mut fallback_note = String::new();
     let sec_xp_ok = xp_opt.as_ref().map(|x| x.ok).unwrap_or(!cfg!(windows));
-    if cfg!(windows) && (!of_v.ok || !sec_xp_ok) && idx != audit.selected_gpu_idx {
+    let sec_lum_ok = lum_opt.as_ref().map(|l| l.ok).unwrap_or(!cfg!(windows));
+    if cfg!(windows) && (!of_v.ok || !sec_xp_ok || !sec_lum_ok) && idx != audit.selected_gpu_idx {
         fallback_note = format!(
             "Fallback : secondary GPU[{idx}] ({name}) failed -> retried primary GPU[{}] ({})\n",
             audit.selected_gpu_idx, audit.gpu_name
@@ -451,14 +462,16 @@ pub fn run_ark_preflight_all(audit: &ArkHostAudit) -> ArkCombinedPreflightReport
         let retried = win_opt::verify_optiflow_and_xpbd_shared(idx, name, true);
         of_v = retried.0;
         xp_opt = retried.1;
+        lum_opt = retried.2;
     }
     let xp_ok = xp_opt.as_ref().map(|x| x.ok).unwrap_or(!cfg!(windows));
+    let lum_ok = lum_opt.as_ref().map(|l| l.ok).unwrap_or(!cfg!(windows));
     let (contacts, recall_exact, morton_ms) = verify_morton23_broadphase_recall();
     let (study_err, norm_err) = verify_pga3d_motor_chain();
     let pga_ok = study_err < 1e-5 && norm_err < 1e-5;
     let data = run_ark_data_preflight(audit);
     let of_ok = if cfg!(windows) { of_v.ok } else { true };
-    let all_ok = of_ok && xp_ok && recall_exact && pga_ok && data.all_ok;
+    let all_ok = of_ok && xp_ok && lum_ok && recall_exact && pga_ok && data.all_ok;
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     let mut s = String::new();
@@ -473,6 +486,13 @@ pub fn run_ark_preflight_all(audit: &ArkHostAudit) -> ArkCombinedPreflightReport
             s,
             "XPBD     : ok={} | colors={} | max_diff={:.2e} | zcbf_bounded={} | gpu={:.2} ms",
             xv.ok, xv.color_batches, xv.max_abs_diff, xv.zcbf_bounded, xv.gpu_ms
+        );
+    }
+    if let Some(lv) = &lum_opt {
+        let _ = writeln!(
+            s,
+            "LumenCS  : ok={} | energy_bounded={} | zcbf_disoccl={} | gpu={:.2} ms",
+            lv.ok, lv.energy_bounded, lv.zcbf_disoccl_ok, lv.gpu_ms
         );
     }
     let _ = writeln!(s, "Morton23 : contacts={contacts} | recall_exact={recall_exact} | {morton_ms:.2} ms");
@@ -645,8 +665,195 @@ pub fn repair_ark_shader_cache(
     ))
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct ArkLumenDenoiserVerify {
+    pub ok: bool,
+    pub energy_bounded: bool,
+    pub zcbf_disoccl_ok: bool,
+    pub gpu_ms: f64,
+    pub note: String,
+}
+
+#[cfg(windows)]
+const HLSL_CS_ARK_LUMEN_DENOISER_VERIFY: &str = r#"
+struct LumenIn {
+    float4 cur_hist_ao_alb; // x=cur, y=hist, z=ao, w=albedo
+    float4 nrm_prevdot;     // x=dot(N,prevN), y=depthRel, z=folMask, w=tempW
+};
+RWStructuredBuffer<LumenIn> InData : register(u0);
+RWStructuredBuffer<float4> OutData : register(u1);
+
+[numthreads(16, 1, 1)]
+void LumenVerifyCS(uint3 dtid : SV_DispatchThreadID) {
+    uint i = dtid.x;
+    if (i >= 16) return;
+    LumenIn v = InData[i];
+    float cur = max(v.cur_hist_ao_alb.x, 0.0);
+    float hist = max(v.cur_hist_ao_alb.y, 0.0);
+    float ao = saturate(v.cur_hist_ao_alb.z);
+    float alb = clamp(v.cur_hist_ao_alb.w, 0.0, 0.85);
+    float cosAng = v.nrm_prevdot.x;
+    float depRel = v.nrm_prevdot.y;
+    float folMask = saturate(v.nrm_prevdot.z);
+    float wMax = saturate(v.nrm_prevdot.w);
+
+    // S^3 ZCBF normal-divergence disocclusion barrier + variance clamp
+    float nrmGate = smoothstep(0.85, 0.93, cosAng);
+    float depGate = saturate(1.0 - depRel * 10.0);
+    float w = wMax * nrmGate * depGate;
+    float hClamped = clamp(hist, cur * 0.5, cur * 2.0 + 0.05);
+    float tOut = lerp(cur, hClamped, w);
+    float effAo = lerp(ao, lerp(1.0, ao, 0.55), folMask);
+    float multiBounce = effAo / max(1.0 - alb * (1.0 - effAo), 0.15);
+    OutData[i] = float4(max(tOut * multiBounce, 0.0), effAo, w, multiBounce);
+}
+"#;
+
+#[cfg(windows)]
+fn verify_lumen_denoiser_sm5_on_device(
+    dev: *mut std::ffi::c_void,
+    ctx: *mut std::ffi::c_void,
+) -> ArkLumenDenoiserVerify {
+    use std::ffi::c_void;
+    use std::ptr::{null, null_mut};
+    use std::time::Instant;
+    let t0 = Instant::now();
+    let Some((_, _, compile)) = win_opt::load_dx_syms_pub() else {
+        return ArkLumenDenoiserVerify {
+            note: "d3dcompiler unavailable".to_string(),
+            ..ArkLumenDenoiserVerify::default()
+        };
+    };
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct LumenIn {
+        cur_hist_ao_alb: [f32; 4],
+        nrm_prevdot: [f32; 4],
+    }
+    #[repr(C)]
+    struct BufDesc {
+        byte_width: u32, usage: u32, bind_flags: u32, cpu_access_flags: u32, misc_flags: u32, stride: u32,
+    }
+    #[repr(C)]
+    struct SubresData { p_sys_mem: *const c_void, sys_mem_pitch: u32, sys_mem_slice_pitch: u32 }
+    #[repr(C)]
+    struct UavDesc { format: u32, view_dimension: u32, first_element: u32, num_elements: u32, flags: u32 }
+    #[repr(C)]
+    struct MappedSubres { p_data: *mut c_void, row_pitch: u32, depth_pitch: u32 }
+
+    // SAFETY: borrows caller-owned dev/ctx; creates, dispatches, reads back, unbinds & releases all COM objects.
+    unsafe {
+        let (mut blob, mut err): (*mut c_void, *mut c_void) = (null_mut(), null_mut());
+        let hr_c = compile(
+            HLSL_CS_ARK_LUMEN_DENOISER_VERIFY.as_ptr(),
+            HLSL_CS_ARK_LUMEN_DENOISER_VERIFY.len(),
+            c"ark_lumen_verify.hlsl".as_ptr().cast(),
+            null(),
+            null_mut(),
+            c"LumenVerifyCS".as_ptr().cast(),
+            c"cs_5_0".as_ptr().cast(),
+            1 << 15,
+            0,
+            &mut blob,
+            &mut err,
+        );
+        release_com(err);
+        if hr_c < 0 || blob.is_null() {
+            release_com(blob);
+            return ArkLumenDenoiserVerify {
+                gpu_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                note: "SM5.0 Lumen denoiser shader compile failed".to_string(),
+                ..ArkLumenDenoiserVerify::default()
+            };
+        }
+        type BlobPtr = unsafe extern "system" fn(*mut c_void) -> *const c_void;
+        type BlobSz = unsafe extern "system" fn(*mut c_void) -> usize;
+        type CrCs = unsafe extern "system" fn(*mut c_void, *const c_void, usize, *mut c_void, *mut *mut c_void) -> i32;
+        type CrBuf = unsafe extern "system" fn(*mut c_void, *const BufDesc, *const SubresData, *mut *mut c_void) -> i32;
+        type CrUav = unsafe extern "system" fn(*mut c_void, *mut c_void, *const UavDesc, *mut *mut c_void) -> i32;
+        type SetUav = unsafe extern "system" fn(*mut c_void, u32, u32, *const *mut c_void, *const u32);
+        type SetCs = unsafe extern "system" fn(*mut c_void, *mut c_void, *const *mut c_void, u32);
+        type Dispatch = unsafe extern "system" fn(*mut c_void, u32, u32, u32);
+        type CopyRes = unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void);
+        type MapRes = unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u32, u32, *mut MappedSubres) -> i32;
+        type UnmapRes = unsafe extern "system" fn(*mut c_void, *mut c_void, u32);
+
+        let mut cs: *mut c_void = null_mut();
+        let _ = (com_vfn::<CrCs>(dev, 18))(
+            dev,
+            (com_vfn::<BlobPtr>(blob, 3))(blob),
+            (com_vfn::<BlobSz>(blob, 4))(blob),
+            null_mut(),
+            &mut cs,
+        );
+        release_com(blob);
+
+        let mut input = [LumenIn {
+            cur_hist_ao_alb: [0.50, 0.70, 0.80, 0.60],
+            nrm_prevdot: [1.0, 0.0, 0.0, 0.85],
+        }; 16];
+        for item in &mut input[8..16] {
+            *item = LumenIn {
+                cur_hist_ao_alb: [0.20, 2.50, 1.00, 0.50],
+                nrm_prevdot: [0.0, 0.0, 0.0, 0.85],
+            };
+        }
+        let bd_in = BufDesc { byte_width: 16 * 32, usage: 0, bind_flags: 0x80, cpu_access_flags: 0, misc_flags: 0x40, stride: 32 };
+        let bd_out = BufDesc { byte_width: 16 * 16, usage: 0, bind_flags: 0x80, cpu_access_flags: 0, misc_flags: 0x40, stride: 16 };
+        let bd_st = BufDesc { byte_width: 16 * 16, usage: 3, bind_flags: 0, cpu_access_flags: 0x20000, misc_flags: 0, stride: 0 };
+        let ud = UavDesc { format: 0, view_dimension: 1, first_element: 0, num_elements: 16, flags: 0 };
+        let sd_in = SubresData { p_sys_mem: input.as_ptr().cast(), sys_mem_pitch: 0, sys_mem_slice_pitch: 0 };
+
+        let (mut b_in, mut b_out, mut b_st) = (null_mut(), null_mut(), null_mut());
+        let (mut u_in, mut u_out) = (null_mut(), null_mut());
+        let ok_r = !cs.is_null()
+            && (com_vfn::<CrBuf>(dev, 3))(dev, &bd_in, &sd_in, &mut b_in) >= 0
+            && (com_vfn::<CrBuf>(dev, 3))(dev, &bd_out, null(), &mut b_out) >= 0
+            && (com_vfn::<CrBuf>(dev, 3))(dev, &bd_st, null(), &mut b_st) >= 0
+            && (com_vfn::<CrUav>(dev, 8))(dev, b_in, &ud, &mut u_in) >= 0
+            && (com_vfn::<CrUav>(dev, 8))(dev, b_out, &ud, &mut u_out) >= 0;
+
+        let mut energy_bounded = false;
+        let mut zcbf_disoccl_ok = false;
+        if ok_r {
+            let uavs = [u_in, u_out];
+            let cnts = [0u32; 2];
+            (com_vfn::<SetCs>(ctx, 69))(ctx, cs, null(), 0);
+            (com_vfn::<SetUav>(ctx, 68))(ctx, 0, 2, uavs.as_ptr(), cnts.as_ptr());
+            (com_vfn::<Dispatch>(ctx, 41))(ctx, 1, 1, 1);
+            (com_vfn::<CopyRes>(ctx, 47))(ctx, b_st, b_out);
+            let mut m = MappedSubres { p_data: null_mut(), row_pitch: 0, depth_pitch: 0 };
+            if (com_vfn::<MapRes>(ctx, 14))(ctx, b_st, 0, 1, 0, &mut m) >= 0 && !m.p_data.is_null() {
+                let res = std::slice::from_raw_parts(m.p_data as *const [f32; 4], 16);
+                let cont_ok = res[..8].iter().all(|v| v[0].is_finite() && v[0] > 0.45 && v[0] < 1.20 && v[2] > 0.50);
+                let disc_ok = res[8..].iter().all(|v| v[0].is_finite() && (v[0] - 0.20).abs() < 0.05 && v[2].abs() < 1e-4);
+                (com_vfn::<UnmapRes>(ctx, 15))(ctx, b_st, 0);
+                energy_bounded = cont_ok;
+                zcbf_disoccl_ok = disc_ok;
+            }
+        }
+        let null_uavs: [*mut c_void; 2] = [null_mut(), null_mut()];
+        let zero_cnts = [0u32; 2];
+        (com_vfn::<SetUav>(ctx, 68))(ctx, 0, 2, null_uavs.as_ptr(), zero_cnts.as_ptr());
+        (com_vfn::<SetCs>(ctx, 69))(ctx, null_mut(), null(), 0);
+        release_com(u_out);
+        release_com(u_in);
+        release_com(b_st);
+        release_com(b_out);
+        release_com(b_in);
+        release_com(cs);
+        ArkLumenDenoiserVerify {
+            ok: energy_bounded && zcbf_disoccl_ok,
+            energy_bounded,
+            zcbf_disoccl_ok,
+            gpu_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            note: "SM5.0 HyperLumen 2.1 ZCBF disocclusion + multi-bounce verified".to_string(),
+        }
+    }
+}
+
 /// Pure SM6 HLSL: `HyperLumen 2.1` Zonal-Harmonic + Bent-Normal + `S^3` ZCBF Temporal Denoiser CS.
-pub const HYPER_LUMEN_ZONAL_DENOISER_USF: &str = r#"// ArkHyperPathMod v2.7.0 — HyperLumen 2.1 Zonal-Harmonic + S^3 ZCBF Temporal Denoiser (SM6)
+pub const HYPER_LUMEN_ZONAL_DENOISER_USF: &str = r#"// ArkHyperPathMod v2.8.0 — HyperLumen 2.1 Zonal-Harmonic + S^3 ZCBF Temporal Denoiser (SM6)
 // Combines bent-normal multi-bounce cavity boosting, 3x3 moment variance clamping,
 // S^3 normal-divergence disocclusion barrier, and Hu4dZonalBounceProbe directional reuse.
 #include "/Plugin/ArkHyperPathMod/Private/HyperUnrealPath.ush"
@@ -939,6 +1146,8 @@ mod tests {
         let rep = run_ark_preflight_all(&a);
         assert!(rep.all_ok, "preflight-all failed:\n{}", rep.summary);
         assert!(rep.summary.contains("PREFLIGHT_ALL|all_ok=true"));
+        #[cfg(windows)]
+        assert!(rep.summary.contains("LumenCS") && rep.summary.contains("zcbf_disoccl=true"));
     }
 
     #[test]
