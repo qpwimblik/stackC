@@ -653,6 +653,12 @@ fn main() -> ExitCode {
     let ubt_cfg = ubt_override.clone().unwrap_or_else(default_ubt_config_path);
 
     if args.iter().any(|a| a == "--from-installer") {
+        let is_sys = std::env::var("USERNAME").map(|u| u.eq_ignore_ascii_case("SYSTEM")).unwrap_or(false)
+            || std::env::var("USERPROFILE").map(|p| p.to_ascii_lowercase().ends_with("\\systemprofile")).unwrap_or(false);
+        if is_sys {
+            eprintln!("HYPER_UNREAL_SKIPPED|system_account");
+            return ExitCode::SUCCESS;
+        }
         handle_hu_installer_mode(&ubt_cfg);
         return ExitCode::SUCCESS;
     }

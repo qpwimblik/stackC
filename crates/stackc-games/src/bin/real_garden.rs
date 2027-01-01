@@ -163,34 +163,52 @@ extern "system" fn garden_wnd_proc(hwnd: isize, msg: u32, w_param: usize, l_para
     use win_ffi::*;
     match msg {
         WM_CLOSE => {
-            WIN_EV.with(|ev| ev.borrow_mut().should_quit = true);
-            unsafe { DestroyWindow(hwnd) };
+            WIN_EV.with(|ev| {
+                if let Ok(mut e) = ev.try_borrow_mut() {
+                    e.should_quit = true;
+                }
+            });
             0
         }
         WM_DESTROY => {
-            WIN_EV.with(|ev| ev.borrow_mut().should_quit = true);
+            WIN_EV.with(|ev| {
+                if let Ok(mut e) = ev.try_borrow_mut() {
+                    e.should_quit = true;
+                }
+            });
             unsafe { PostQuitMessage(0) };
+            0
+        }
+        0x0008 | 0x0215 => { // WM_KILLFOCUS | WM_CAPTURECHANGED
+            WIN_EV.with(|ev| {
+                if let Ok(mut e) = ev.try_borrow_mut() {
+                    e.lmb_down = false;
+                    e.rmb_down = false;
+                    e.drag_last = None;
+                }
+            });
             0
         }
         WM_ERASEBKGND => 1,
         WM_KEYDOWN => {
             let vk = w_param as u32;
             WIN_EV.with(|ev| {
-                let mut e = ev.borrow_mut();
-                match vk {
-                    0x1B => e.should_quit = true,
-                    0x31 | 0x61 => e.switch_vista = Some(GardenVista::KoiPondArch),
-                    0x32 | 0x62 => e.switch_vista = Some(GardenVista::RosePergolaFountain),
-                    0x33 | 0x63 => e.switch_vista = Some(GardenVista::MapleLanternPath),
-                    0x34 | 0x64 => e.switch_vista = Some(GardenVista::BotanicalMacro),
-                    0x09 | 0x20 | 0x27 => e.step_vista += 1,
-                    0x25 => e.step_vista -= 1,
-                    0x4D => e.toggle_mood = true,
-                    0x41 => e.toggle_orbit = true,
-                    0x48 => e.toggle_hud = true,
-                    0x47 => e.toggle_gpu_mode = true,
-                    0x52 => e.reset_cam = true,
-                    _ => {}
+                if let Ok(mut e) = ev.try_borrow_mut() {
+                    match vk {
+                        0x1B => e.should_quit = true,
+                        0x31 | 0x61 => e.switch_vista = Some(GardenVista::KoiPondArch),
+                        0x32 | 0x62 => e.switch_vista = Some(GardenVista::RosePergolaFountain),
+                        0x33 | 0x63 => e.switch_vista = Some(GardenVista::MapleLanternPath),
+                        0x34 | 0x64 => e.switch_vista = Some(GardenVista::BotanicalMacro),
+                        0x09 | 0x20 | 0x27 => e.step_vista += 1,
+                        0x25 => e.step_vista -= 1,
+                        0x4D => e.toggle_mood = true,
+                        0x41 => e.toggle_orbit = true,
+                        0x48 => e.toggle_hud = true,
+                        0x47 => e.toggle_gpu_mode = true,
+                        0x52 => e.reset_cam = true,
+                        _ => {}
+                    }
                 }
             });
             0
@@ -199,20 +217,22 @@ extern "system" fn garden_wnd_proc(hwnd: isize, msg: u32, w_param: usize, l_para
             let x = ((l_param as i32) & 0xFFFF) as i16 as i32;
             let y = ((l_param as i32) >> 16) as i16 as i32;
             WIN_EV.with(|ev| {
-                let mut e = ev.borrow_mut();
-                e.lmb_down = true;
-                e.drag_last = Some((x, y));
-                e.click_pos = Some((x, y));
+                if let Ok(mut e) = ev.try_borrow_mut() {
+                    e.lmb_down = true;
+                    e.drag_last = Some((x, y));
+                    e.click_pos = Some((x, y));
+                }
             });
             unsafe { SetCapture(hwnd) };
             0
         }
         WM_LBUTTONUP => {
             WIN_EV.with(|ev| {
-                let mut e = ev.borrow_mut();
-                e.lmb_down = false;
-                if !e.rmb_down {
-                    e.drag_last = None;
+                if let Ok(mut e) = ev.try_borrow_mut() {
+                    e.lmb_down = false;
+                    if !e.rmb_down {
+                        e.drag_last = None;
+                    }
                 }
             });
             unsafe { ReleaseCapture() };
@@ -222,20 +242,22 @@ extern "system" fn garden_wnd_proc(hwnd: isize, msg: u32, w_param: usize, l_para
             let x = ((l_param as i32) & 0xFFFF) as i16 as i32;
             let y = ((l_param as i32) >> 16) as i16 as i32;
             WIN_EV.with(|ev| {
-                let mut e = ev.borrow_mut();
-                e.rmb_down = true;
-                e.drag_last = Some((x, y));
-                e.hover_pos = Some((x, y));
+                if let Ok(mut e) = ev.try_borrow_mut() {
+                    e.rmb_down = true;
+                    e.drag_last = Some((x, y));
+                    e.hover_pos = Some((x, y));
+                }
             });
             unsafe { SetCapture(hwnd) };
             0
         }
         WM_RBUTTONUP => {
             WIN_EV.with(|ev| {
-                let mut e = ev.borrow_mut();
-                e.rmb_down = false;
-                if !e.lmb_down {
-                    e.drag_last = None;
+                if let Ok(mut e) = ev.try_borrow_mut() {
+                    e.rmb_down = false;
+                    if !e.lmb_down {
+                        e.drag_last = None;
+                    }
                 }
             });
             unsafe { ReleaseCapture() };
@@ -245,26 +267,31 @@ extern "system" fn garden_wnd_proc(hwnd: isize, msg: u32, w_param: usize, l_para
             let x = ((l_param as i32) & 0xFFFF) as i16 as i32;
             let y = ((l_param as i32) >> 16) as i16 as i32;
             WIN_EV.with(|ev| {
-                let mut e = ev.borrow_mut();
-                e.hover_pos = Some((x, y));
-                if let Some((lx, ly)) = e.drag_last {
-                    let dx = x - lx;
-                    let dy = y - ly;
-                    if e.lmb_down {
-                        e.orbit_dx += dx;
-                        e.orbit_dy += dy;
-                    } else if e.rmb_down {
-                        e.pan_dx += dx;
-                        e.pan_dy += dy;
+                if let Ok(mut e) = ev.try_borrow_mut() {
+                    e.hover_pos = Some((x, y));
+                    if let Some((lx, ly)) = e.drag_last {
+                        let dx = x - lx;
+                        let dy = y - ly;
+                        if e.lmb_down {
+                            e.orbit_dx += dx;
+                            e.orbit_dy += dy;
+                        } else if e.rmb_down {
+                            e.pan_dx += dx;
+                            e.pan_dy += dy;
+                        }
+                        e.drag_last = Some((x, y));
                     }
-                    e.drag_last = Some((x, y));
                 }
             });
             0
         }
         WM_MOUSEWHEEL => {
             let delta = ((w_param >> 16) as u16) as i16 as i32;
-            WIN_EV.with(|ev| ev.borrow_mut().wheel_delta += delta);
+            WIN_EV.with(|ev| {
+                if let Ok(mut e) = ev.try_borrow_mut() {
+                    e.wheel_delta += delta;
+                }
+            });
             0
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) },
@@ -820,6 +847,7 @@ fn main() -> ExitCode {
             std::thread::sleep(std::time::Duration::from_millis(4));
         }
 
+        drop(gl_assist);
         unsafe { win_ffi::DestroyWindow(hwnd) };
     }
 

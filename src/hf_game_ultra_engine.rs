@@ -434,8 +434,8 @@ pub fn fused_postprocess_cpu(hdr_rgb: &[[f32; 3]], w: usize, h: usize) -> Vec<u3
 }
 
 const HF_VRS_FUSED_POST_PTX: &str = concat!(
-    ".version 7.8\n",
-    ".target sm_80\n",
+    ".version 6.0\n",
+    ".target sm_50\n",
     ".address_size 64\n\n",
     ".visible .entry hf_vrs_fused_post_kernel(\n",
     "    .param .u64 p_hdr,\n",
@@ -551,15 +551,15 @@ fn run_cuda_fused_post_1080p(vrs: &VrsTileMap) -> Result<f64, String> {
 //    Sparse W1.58A8 Infill + AgX-asinh + Zero-Halo CAS + Blue-Noise Dither
 // ============================================================================
 
-/// Null-terminated 2D-grid PTX module (`sm_80`, `.version 7.8`, zero `div.u32`).
+/// Null-terminated 2D-grid PTX module (`sm_80`, `.version 6.0`, zero `div.u32`).
 /// - Kernel 1 (`hf_vrs_reproject_sparse_w158_kernel`): depth-validated reprojection +
 ///   background-weighted 4-tap sparse `W1.58A8` disocclusion infill.
 /// - Kernel 2 (`hf_vrs_agx_cas_dither_2d_kernel`): cooperative `18x18` `.shared` luma halo
 ///   (`bar.sync 0` before early exit), 2-bit VRS rate-guided zero-halo CAS, true AgX-inset
 ///   `asinh` highlight rolloff, and R2/IGN triangular blue-noise dither.
 pub const HF_GAME_ULTRA_V5_PTX: &str = concat!(
-    ".version 7.8\n",
-    ".target sm_80\n",
+    ".version 6.0\n",
+    ".target sm_50\n",
     ".address_size 64\n\n",
     ".visible .entry hf_vrs_reproject_sparse_w158_kernel(\n",
     "    .param .u64 p_prev_hdr,\n",
@@ -611,8 +611,8 @@ pub const HF_GAME_ULTRA_V5_PTX: &str = concat!(
     "    add.s32 %s8, %r7, %s6; max.s32 %s8, %s8, 0; min.s32 %s8, %s8, %s3;\n",
     "    mad.lo.u32 %r13, %s8, %r8, %s7; cvt.u64.u32 %rd6, %r13;\n",
     "    shl.b64 %rd8, %rd6, 2; add.u64 %rd11, %rd7, %rd8; ld.global.nc.f32 %f16, [%rd11];\n",
-    "    // Prefer farther (background) neighbors during disocclusion synthesis\n",
-    "    max.f32 %f17, %f16, 0.05;\n",
+    "    // Weight infill by depth proximity to current pixel z (%f2) so foreground edges don't bleed.\n",
+    "    sub.f32 %f17, %f16, %f2; abs.f32 %f17, %f17; add.f32 %f17, %f17, 0.25; rcp.approx.ftz.f32 %f17, %f17;\n",
     "    shl.b64 %rd8, %rd6, 4; add.u64 %rd11, %rd9, %rd8; ld.global.nc.v4.f32 {%f18, %f19, %f20, %f21}, [%rd11];\n",
     "    fma.rn.f32 %f12, %f18, %f17, %f12; fma.rn.f32 %f13, %f19, %f17, %f13; fma.rn.f32 %f14, %f20, %f17, %f14;\n",
     "    add.f32 %f15, %f15, %f17;\n",
@@ -650,7 +650,7 @@ pub const HF_GAME_ULTRA_V5_PTX: &str = concat!(
     "    mov.u32 %r14, %r12;\n",
     "TL_L:\n",
     "    setp.ge.u32 %p0, %r14, 324; @%p0 bra TL_D;\n",
-    "    div.u32 %r15, %r14, 18; mul.lo.u32 %r16, %r15, 18; sub.u32 %r16, %r14, %r16;\n",
+    "    mul.hi.u32 %r15, %r14, 0x38E38E39; shr.u32 %r15, %r15, 2; mad.lo.u32 %r16, %r15, 18, 0; sub.u32 %r16, %r14, %r16;\n",
     "    add.s32 %r17, %r10, %r16; sub.s32 %r17, %r17, 1; max.s32 %r17, %r17, 0; min.s32 %r17, %r17, %r8;\n",
     "    add.s32 %r18, %r11, %r15; sub.s32 %r18, %r18, 1; max.s32 %r18, %r18, 0; min.s32 %r18, %r18, %r9;\n",
     "    mad.lo.u32 %r19, %r18, %r6, %r17; cvt.u64.u32 %rd1, %r19; shl.b64 %rd1, %rd1, 4; add.u64 %rd1, %rd0, %rd1;\n",
@@ -678,6 +678,11 @@ pub const HF_GAME_ULTRA_V5_PTX: &str = concat!(
     "    sub.u32 %r24, %r25, 72; ld.shared.f32 %f10, [%r24]; ld.shared.f32 %f11, [%r25+72];\n",
     "    add.f32 %f12, %f8, %f9; add.f32 %f12, %f12, %f10; add.f32 %f12, %f12, %f11; mul.f32 %f12, %f12, 0.25;\n",
     "    sub.f32 %f12, %f7, %f12; mul.f32 %f12, %f12, %f5; max.f32 %f12, %f12, -0.06; min.f32 %f12, %f12, 0.06;\n",
+    "    min.f32 %f24, %f8, %f9; min.f32 %f24, %f24, %f10; min.f32 %f24, %f24, %f11;\n",
+    "    max.f32 %f25, %f8, %f9; max.f32 %f25, %f25, %f10; max.f32 %f25, %f25, %f11;\n",
+    "    sub.f32 %f24, %f24, %f7; min.f32 %f24, %f24, 0.0;\n",
+    "    sub.f32 %f25, %f25, %f7; max.f32 %f25, %f25, 0.0;\n",
+    "    max.f32 %f12, %f12, %f24; min.f32 %f12, %f12, %f25;\n",
     "    // Load center linear HDR color\n",
     "    mad.lo.u32 %r19, %r18, %r6, %r17; cvt.u64.u32 %rd5, %r19;\n",
     "    shl.b64 %rd6, %rd5, 4; add.u64 %rd6, %rd0, %rd6; ld.global.nc.v4.f32 {%f0, %f1, %f2, %f3}, [%rd6];\n",
@@ -698,9 +703,24 @@ pub const HF_GAME_ULTRA_V5_PTX: &str = concat!(
     "    mul.f32 %f21, %f13, 0f3F993356; fma.rn.f32 %f21, %f14, 0fBDC8BC98, %f21; fma.rn.f32 %f21, %f15, 0fBDCAD279, %f21;\n",
     "    mul.f32 %f22, %f13, 0fBD58A983; fma.rn.f32 %f22, %f14, 0f3F93714C, %f22; fma.rn.f32 %f22, %f15, 0fBDCAAA6B, %f22;\n",
     "    mul.f32 %f23, %f13, 0fBD58F849; fma.rn.f32 %f23, %f14, 0fBDC8C542, %f23; fma.rn.f32 %f23, %f15, 0f3F93568D, %f23;\n",
-    "    // IGN / triangular blue-noise dither eliminating 8-bit sky banding\n",
-    "    xor.b32 %r23, %r17, %r18; and.b32 %r23, %r23, 15; cvt.rn.f32.u32 %f24, %r23;\n",
-    "    fma.rn.f32 %f24, %f24, 0.0625, -0.5; mul.f32 %f24, %f24, 0f3B808081;\n",
+    "    // Branchless 3-sqrt minimax sRGB OETF (<0.05 LSB error, zero lg2/ex2 SFU stalls) + triangular IGN dither\n",
+    "    max.f32 %f21, %f21, 0.0; min.f32 %f21, %f21, 1.0;\n",
+    "    max.f32 %f22, %f22, 0.0; min.f32 %f22, %f22, 1.0;\n",
+    "    max.f32 %f23, %f23, 0.0; min.f32 %f23, %f23, 1.0;\n",
+    "    sqrt.rn.f32 %f25, %f21; sqrt.rn.f32 %f26, %f25; sqrt.rn.f32 %f27, %f26;\n",
+    "    mul.f32 %f24, %f21, -0.0225411470; fma.rn.f32 %f24, %f25, 0.662002687, %f24; fma.rn.f32 %f24, %f26, 0.684122060, %f24; fma.rn.f32 %f21, %f27, -0.323583601, %f24;\n",
+    "    sqrt.rn.f32 %f25, %f22; sqrt.rn.f32 %f26, %f25; sqrt.rn.f32 %f27, %f26;\n",
+    "    mul.f32 %f24, %f22, -0.0225411470; fma.rn.f32 %f24, %f25, 0.662002687, %f24; fma.rn.f32 %f24, %f26, 0.684122060, %f24; fma.rn.f32 %f22, %f27, -0.323583601, %f24;\n",
+    "    sqrt.rn.f32 %f25, %f23; sqrt.rn.f32 %f26, %f25; sqrt.rn.f32 %f27, %f26;\n",
+    "    mul.f32 %f24, %f23, -0.0225411470; fma.rn.f32 %f24, %f25, 0.662002687, %f24; fma.rn.f32 %f24, %f26, 0.684122060, %f24; fma.rn.f32 %f23, %f27, -0.323583601, %f24;\n",
+    "    max.f32 %f21, %f21, 0.0; min.f32 %f21, %f21, 1.0;\n",
+    "    max.f32 %f22, %f22, 0.0; min.f32 %f22, %f22, 1.0;\n",
+    "    max.f32 %f23, %f23, 0.0; min.f32 %f23, %f23, 1.0;\n",
+    "    cvt.rn.f32.u32 %f19, %r17; cvt.rn.f32.u32 %f20, %r18;\n",
+    "    mul.f32 %f24, %f19, 0.06711056; fma.rn.f32 %f24, %f20, 0.00583715, %f24; cvt.rmi.f32.f32 %f16, %f24; sub.f32 %f24, %f24, %f16; mul.f32 %f24, %f24, 52.9829189; cvt.rmi.f32.f32 %f16, %f24; sub.f32 %f24, %f24, %f16;\n",
+    "    add.f32 %f19, %f19, 5.0; add.f32 %f20, %f20, 3.0;\n",
+    "    mul.f32 %f17, %f19, 0.06711056; fma.rn.f32 %f17, %f20, 0.00583715, %f17; cvt.rmi.f32.f32 %f16, %f17; sub.f32 %f17, %f17, %f16; mul.f32 %f17, %f17, 52.9829189; cvt.rmi.f32.f32 %f16, %f17; sub.f32 %f17, %f17, %f16;\n",
+    "    add.f32 %f24, %f24, %f17; sub.f32 %f24, %f24, 1.0; mul.f32 %f24, %f24, 0f3B808081;\n",
     "    add.f32 %f21, %f21, %f24; add.f32 %f22, %f22, %f24; add.f32 %f23, %f23, %f24;\n",
     "    max.f32 %f21, %f21, 0.0; min.f32 %f21, %f21, 1.0; mul.f32 %f21, %f21, 255.0; cvt.rni.u32.f32 %r20, %f21;\n",
     "    max.f32 %f22, %f22, 0.0; min.f32 %f22, %f22, 1.0; mul.f32 %f22, %f22, 255.0; cvt.rni.u32.f32 %r21, %f22;\n",
@@ -728,8 +748,17 @@ pub fn cpu_vrs_agx_cas_dither_pixel(
     };
     let rate = vrs.get_tile_rate(x / GPU_TILE_DIM, y / GPU_TILE_DIM);
     let cas_s = match rate { 0 => 0.20_f32, 1 => 0.10, _ => 0.0 };
-    let avg = 0.25 * (luma(x.saturating_sub(1), y) + luma(x + 1, y) + luma(x, y.saturating_sub(1)) + luma(x, y + 1));
-    let detail = ((luma(x, y) - avg) * cas_s).clamp(-0.06, 0.06);
+    let l_c = luma(x, y);
+    let l_l = luma(x.saturating_sub(1), y);
+    let l_r = luma(x + 1, y);
+    let l_u = luma(x, y.saturating_sub(1));
+    let l_d = luma(x, y + 1);
+    let avg = 0.25 * (l_l + l_r + l_u + l_d);
+    let min_nb = l_l.min(l_r).min(l_u).min(l_d);
+    let max_nb = l_l.max(l_r).max(l_u).max(l_d);
+    let d_lo = (min_nb - l_c).min(0.0);
+    let d_hi = (max_nb - l_c).max(0.0);
+    let detail = ((l_c - avg) * cas_s).clamp(-0.06, 0.06).clamp(d_lo, d_hi);
     let c = hdr[y * w + x];
     let r = (c[0] + detail).max(0.0);
     let g = (c[1] + detail).max(0.0);
@@ -742,10 +771,20 @@ pub fn cpu_vrs_agx_cas_dither_pixel(
     let tr = (ir * f).asinh() * inv_n;
     let tg = (ig * f).asinh() * inv_n;
     let tb = (ib * f).asinh() * inv_n;
-    let dither = ((((x ^ y) & 15) as f32) * 0.0625 - 0.5) / 255.0;
-    let or = (1.196_879 * tr - 0.098_021 * tg - 0.099_030 * tb + dither).clamp(0.0, 1.0);
-    let og = (-0.052_897 * tr + 1.151_903 * tg - 0.098_961 * tb + dither).clamp(0.0, 1.0);
-    let ob = (-0.052_972 * tr - 0.098_043 * tg + 1.151_074 * tb + dither).clamp(0.0, 1.0);
+    let ign = |px: f32, py: f32| -> f32 {
+        (52.982_92_f32 * (0.067_110_56_f32 * px + 0.005_837_15_f32 * py).fract()).fract()
+    };
+    let dither = (ign(x as f32, y as f32) + ign((x + 5) as f32, (y + 3) as f32) - 1.0) / 255.0;
+    let to_srgb = |v: f32| -> f32 {
+        let c = v.clamp(0.0, 1.0);
+        let s1 = c.sqrt();
+        let s2 = s1.sqrt();
+        let s3 = s2.sqrt();
+        (0.662_002_7 * s1 + 0.684_122_05 * s2 - 0.323_583_6 * s3 - 0.022_541_147 * c).clamp(0.0, 1.0)
+    };
+    let or = (to_srgb(1.196_879 * tr - 0.098_021 * tg - 0.099_030 * tb) + dither).clamp(0.0, 1.0);
+    let og = (to_srgb(-0.052_897 * tr + 1.151_903 * tg - 0.098_961 * tb) + dither).clamp(0.0, 1.0);
+    let ob = (to_srgb(-0.052_972 * tr - 0.098_043 * tg + 1.151_074 * tb) + dither).clamp(0.0, 1.0);
     let r8 = (or * 255.0).round_ties_even() as u32;
     let g8 = (og * 255.0).round_ties_even() as u32;
     let b8 = (ob * 255.0).round_ties_even() as u32;

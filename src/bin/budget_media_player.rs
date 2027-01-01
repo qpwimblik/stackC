@@ -301,6 +301,8 @@ impl PlaybackSession {
             let mut clock_origin_wasapi = 0.0_f64;
             let mut audio_frames_written = 0u64;
             let mut media_pts_origin: Option<f64> = None;
+            let mut last_vol: f32 = -1.0;
+            let mut last_mute: Option<bool> = None;
 
             while !st_c.load(Ordering::Relaxed) {
                 if pa_c.load(Ordering::Relaxed) {
@@ -322,6 +324,7 @@ impl PlaybackSession {
                 if let Ok(mut sq) = sk_c.lock() {
                     if let Some(target_s) = sq.take() {
                         let _ = dec.seek_seconds(target_s);
+                        media_pts_origin = None;
                         upsampler.reset();
                         clock_base_s = target_s.max(0.0);
                         wall_origin = Instant::now();
@@ -343,9 +346,16 @@ impl PlaybackSession {
 
                 if let Some(ref mut w) = wasapi {
                     if let Ok(v) = vl_c.lock() {
-                        w.set_volume(*v);
+                        if (*v - last_vol).abs() > 1e-4 {
+                            w.set_volume(*v);
+                            last_vol = *v;
+                        }
                     }
-                    w.set_mute(mu_c.load(Ordering::Relaxed));
+                    let m = mu_c.load(Ordering::Relaxed);
+                    if last_mute != Some(m) {
+                        w.set_mute(m);
+                        last_mute = Some(m);
+                    }
                 }
                 if let Ok(ap) = ar_c.lock() {
                     upsampler.set_preset(*ap);
@@ -700,7 +710,7 @@ mod gui {
         ofn.lpstr_file = buf.as_mut_ptr();
         ofn.n_max_file = buf.len() as u32;
         ofn.lpstr_title = title.as_ptr();
-        ofn.flags = 0x0008_0000 | 0x0000_1000 | 0x0000_0800; // EXPLORER | FILEMUSTEXIST | PATHMUSTEXIST
+        ofn.flags = 0x0008_0000 | 0x0000_1000 | 0x0000_0800 | 0x0000_0008; // EXPLORER | FILEMUSTEXIST | PATHMUSTEXIST | NOCHANGEDIR
         if unsafe { GetOpenFileNameW(&mut ofn) } != 0 {
             let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
             Some(PathBuf::from(String::from_utf16_lossy(&buf[..end])))
@@ -1112,8 +1122,7 @@ fn main() -> ExitCode {
     let init_file = args
         .iter()
         .find(|a| !a.starts_with("--"))
-        .map(PathBuf::from)
-        .filter(|p| Path::new(p).is_file());
+        .map(PathBuf::from);
 
     #[cfg(windows)]
     {

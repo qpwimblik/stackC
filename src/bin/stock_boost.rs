@@ -50,7 +50,11 @@ fn sb_positional(args: &[String]) -> Vec<&str> {
 fn sb_load_skus(path_opt: Option<&str>) -> Result<Vec<SkuRecord>, String> {
     match path_opt {
         Some(p) => {
-            let text = fs::read_to_string(p).map_err(|e| format!("Failed to read '{p}': {e}"))?;
+            let meta = fs::metadata(p).map_err(|e| format!("Failed to stat '{p}': {e}"))?;
+    if meta.len() > 64 * 1024 * 1024 {
+        return Err(format!("Input '{p}' exceeds 64 MiB safety cap ({} bytes)", meta.len()));
+    }
+    let text = fs::read_to_string(p).map_err(|e| format!("Failed to read '{p}': {e}"))?;
             parse_inventory_csv(&text)
         }
         None => Ok(demo_warehouse_skus()),

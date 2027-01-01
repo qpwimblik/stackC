@@ -112,8 +112,16 @@ pub fn msi_insert_stream(
     let wname = msi_ffi::to_wide(name);
     let wpath = msi_ffi::to_wide(&file_path.to_string_lossy());
     let r1 = unsafe { msi_ffi::MsiRecordSetStringW(rec, 1, wname.as_ptr()) };
-    let r2 = unsafe { msi_ffi::MsiRecordSetStreamW(rec, 2, wpath.as_ptr()) };
-    let r3 = unsafe { msi_ffi::MsiViewExecute(view, rec) };
+    let r2 = if r1 == 0 {
+        unsafe { msi_ffi::MsiRecordSetStreamW(rec, 2, wpath.as_ptr()) }
+    } else {
+        0
+    };
+    let r3 = if r1 == 0 && r2 == 0 {
+        unsafe { msi_ffi::MsiViewExecute(view, rec) }
+    } else {
+        0
+    };
     unsafe {
         let _ = msi_ffi::MsiViewClose(view);
         let _ = msi_ffi::MsiCloseHandle(rec);
@@ -139,4 +147,45 @@ pub fn deterministic_guid(tag: &str, seed_hex: &str) -> String {
         hex_slice(17, 20),
         hex_slice(20, 32)
     )
+}
+
+/// Runs `makecab.exe` from a clean PID-scoped ASCII stage directory to avoid non-ASCII path failures.
+#[cfg(windows)]
+pub fn run_makecab_ascii_staged(
+    ddf_contents: &str,
+    files: &[(&std::path::Path, &str)],
+    out_cab: &std::path::Path,
+) -> Result<(), String> {
+    let stage = std::env::temp_dir().join(format!("sc_msi_stage_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&stage);
+    std::fs::create_dir_all(&stage).map_err(|e| format!("stage mkdir {}: {e}", stage.display()))?;
+    for &(src, staged_name) in files {
+        std::fs::copy(src, stage.join(staged_name))
+            .map_err(|e| format!("stage copy {} -> {staged_name}: {e}", src.display()))?;
+    }
+    let ddf_path = stage.join("pkg.ddf");
+    std::fs::write(&ddf_path, ddf_contents).map_err(|e| format!("write pkg.ddf: {e}"))?;
+    let out = std::process::Command::new("makecab.exe")
+        .args(["/F", "pkg.ddf"])
+        .current_dir(&stage)
+        .output()
+        .map_err(|e| format!("makecab_spawn_err:{e}"))?;
+    if !out.status.success() {
+        let _ = std::fs::remove_dir_all(&stage);
+        return Err(format!(
+            "makecab_failed: status={} stdout={} stderr={}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        ));
+    }
+    let cab_src = stage.join(out_cab.file_name().unwrap_or_else(|| std::ffi::OsStr::new("disk1.cab")));
+    if !cab_src.is_file() {
+        let _ = std::fs::remove_dir_all(&stage);
+        return Err(format!("makecab did not produce expected cabinet {}", cab_src.display()));
+    }
+    let copy_res = std::fs::copy(&cab_src, out_cab);
+    let _ = std::fs::remove_dir_all(&stage);
+    copy_res.map_err(|e| format!("copy cab {} -> {}: {e}", cab_src.display(), out_cab.display()))?;
+    Ok(())
 }

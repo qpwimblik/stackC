@@ -368,7 +368,6 @@ mod nv12_cuda_ffi {
 
     #[link(name = "kernel32")]
     extern "system" {
-        fn LoadLibraryA(lpLibFileName: *const u8) -> isize;
         fn GetProcAddress(hModule: isize, lpProcName: *const u8) -> *const c_void;
     }
 
@@ -415,8 +414,8 @@ mod nv12_cuda_ffi {
     const CU_EVENT_DISABLE_TIMING: u32 = 0x02;
 
     const NV12_CADENCE_PTX: &str = concat!(
-        ".version 7.8\n",
-        ".target sm_80\n",
+        ".version 6.0\n",
+        ".target sm_50\n",
         ".address_size 64\n\n",
         ".visible .entry hf_nv12_subpix_s3_warp_y(\n",
         "    .param .u64 p_y0,\n",
@@ -802,6 +801,10 @@ mod nv12_cuda_ffi {
         h_uv_out: *mut u8,
         h_y_cap: usize,
         h_uv_cap: usize,
+        max_y_bytes: usize,
+        max_uv_bytes: usize,
+        max_flow_bytes: usize,
+        max_mask_bytes: usize,
         pub pinned_3stream_active: bool,
         pub persistent_vram_bytes: usize,
         f_release: CuDevicePrimaryCtxReleaseFn,
@@ -835,7 +838,7 @@ mod nv12_cuda_ffi {
             static NVCUDA_DLL: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
             let dll = *NVCUDA_DLL.get_or_init(|| {
                 // SAFETY: Constant NUL-terminated CUDA driver DLL name loaded once per process.
-                unsafe { LoadLibraryA(b"nvcuda.dll\0".as_ptr()) }
+                stackc::deep_hw::load_system_dll_a(b"nvcuda.dll\0")
             });
             if dll == 0 {
                 return None;
@@ -1034,6 +1037,10 @@ mod nv12_cuda_ffi {
                     h_uv_out,
                     h_y_cap: if pinned_ok { max_y } else { 0 },
                     h_uv_cap: if pinned_ok { max_uv } else { 0 },
+                    max_y_bytes: max_y,
+                    max_uv_bytes: max_uv,
+                    max_flow_bytes: max_flow,
+                    max_mask_bytes: max_mask,
                     pinned_3stream_active: pinned_ok,
                     persistent_vram_bytes,
                     f_release,
@@ -1062,7 +1069,20 @@ mod nv12_cuda_ffi {
             flow: &[i16],
             mask: &[u8],
         ) -> bool {
-            // SAFETY: Persistent buffers were allocated to cover up to max_w*max_h; caller ensures resolution fits.
+            let flow_bytes = match flow.len().checked_mul(2) {
+                Some(b) => b,
+                None => return false,
+            };
+            if y0.len() > self.max_y_bytes
+                || y1.len() > self.max_y_bytes
+                || uv0.len() > self.max_uv_bytes
+                || uv1.len() > self.max_uv_bytes
+                || flow_bytes > self.max_flow_bytes
+                || mask.len() > self.max_mask_bytes
+            {
+                return false;
+            }
+            // SAFETY: Persistent buffers were allocated to cover max_*_bytes and lengths are verified above.
             unsafe {
                 if (self.f_ctx_set)(self.ctx) != 0 {
                     return false;
@@ -1194,7 +1214,10 @@ mod nv12_cuda_ffi {
         }
 
         pub fn download_outputs(&self, out_y: &mut [u8], out_uv: &mut [u8]) -> bool {
-            // SAFETY: Device buffers hold valid computed `out_y.len()` and `out_uv.len()` bytes.
+            if out_y.len() > self.max_y_bytes || out_uv.len() > self.max_uv_bytes {
+                return false;
+            }
+            // SAFETY: Device buffers hold valid computed `out_y.len()` and `out_uv.len()` bytes (<= max_*_bytes).
             unsafe {
                 if (self.f_ctx_set)(self.ctx) != 0 {
                     return false;
@@ -1373,14 +1396,14 @@ mod nv12_cuda_ffi {
             if w < 2 || h < 2 || bgra.len() < need_bgra || out_y.len() < need_y || out_uv.len() < need_uv {
                 return false;
             }
-            if need_bgra > 3840 * 2160 {
+            if need_bgra > self.max_y_bytes || need_y > self.max_y_bytes || need_uv > self.max_uv_bytes {
                 return false;
             }
             let cw = w / 2;
             let ch = h / 2;
             let gx = cw.div_ceil(16);
             let gy = ch.div_ceil(16);
-            // SAFETY: `d_y0` holds up to `3840*2160` bytes (`need_bgra <= 3840*2160`); output slices fit `need_y` and `need_uv`.
+            // SAFETY: Buffer lengths are verified against `self.max_y_bytes` / `self.max_uv_bytes`.
             unsafe {
                 if (self.f_ctx_set)(self.ctx) != 0 {
                     return false;

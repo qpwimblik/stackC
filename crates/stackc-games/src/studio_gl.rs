@@ -173,7 +173,7 @@ pub mod gl_studio {
             static OPENGL32_MOD: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
             let m = *OPENGL32_MOD.get_or_init(|| {
                 // SAFETY: Loads system OpenGL ICD loader once for the process lifetime.
-                LoadLibraryA(b"opengl32.dll\0".as_ptr())
+                stackc::deep_hw::load_system_dll_a(b"opengl32.dll\0")
             });
             if m == 0 {
                 return Err("opengl32_load_failed".into());
@@ -265,6 +265,7 @@ pub mod gl_studio {
     }
 
     pub struct GlRenderer {
+        pub hwnd: isize,
         pub hdc: isize,
         pub hglrc: isize,
         gl: GlFns,
@@ -337,8 +338,9 @@ pub mod gl_studio {
                 }
 
                 let p_swap = wglGetProcAddress(b"wglSwapIntervalEXT\0".as_ptr());
-                if !p_swap.is_null() {
-                    // SAFETY: `p_swap` is verified non-null and matches `FnWglSwapIntervalEXT`.
+                let swap_addr = p_swap as usize;
+                if swap_addr > 3 && swap_addr != usize::MAX {
+                    // SAFETY: `p_swap` excludes WGL error sentinels (0..=3, -1) and matches `FnWglSwapIntervalEXT`.
                     let swap_ext: FnWglSwapIntervalEXT = std::mem::transmute(p_swap);
                     swap_ext(1);
                 }
@@ -380,6 +382,7 @@ pub mod gl_studio {
                 };
 
                 let mut r = Self {
+                    hwnd,
                     hdc,
                     hglrc,
                     gl,
@@ -886,6 +889,13 @@ pub mod gl_studio {
                 let final_fbo = if offscreen_target {
                     let need_new = self.read_fbo.as_ref().map_or(true, |rf| rf.w != w || rf.h != h);
                     if need_new {
+                        if let Some(old) = self.read_fbo.take() {
+                            (self.gl.delete_fbos)(1, &old.fbo);
+                            glDeleteTextures(1, &old.tex);
+                            if old.rb != 0 {
+                                (self.gl.delete_rbos)(1, &old.rb);
+                            }
+                        }
                         let rf = self.make_target(w, h, false, false);
                         self.read_fbo = Some(rf);
                     }
@@ -946,6 +956,9 @@ pub mod gl_studio {
                 wglMakeCurrent(0, 0);
                 if self.hglrc != 0 {
                     wglDeleteContext(self.hglrc);
+                }
+                if self.hdc != 0 {
+                    ReleaseDC(self.hwnd, self.hdc);
                 }
             }
         }

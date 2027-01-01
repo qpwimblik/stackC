@@ -10,7 +10,7 @@
 
 /// PTX 7.8 (`.target sm_89`) source for the V5 ultra-throughput RWKV-7 fast path.
 pub const RWKV7_V5_PTX_SRC: &str = concat!(
-    ".version 7.8\n.target sm_89\n.address_size 64\n",
+    ".version 7.5\n.target sm_80\n.address_size 64\n",
 
     // =========================================================================
     // 1. rwkv7_v5_ln_only_kernel:
@@ -841,10 +841,12 @@ pub const RWKV7_V5_PTX_SRC: &str = concat!(
     " shr.u32 %r16, %r0, 3; and.b32 %r17, %r0, 7; mov.u32 %r1, %ctaid.x; shl.b32 %r1, %r1, 6; shl.b32 %r16, %r16, 2; add.u32 %r33, %r1, %r16;\n",
     " mov.u32 %r25, sm_q; mov.u32 %r26, sm_sc; mov.u32 %r27, sm_sum; mov.u32 %r32, 0;\n",
     "L5U_ROW: setp.ge.u32 %p0, %r32, 4; @%p0 bra L5U_END;\n",
-    " add.u32 %r2, %r33, %r32; setp.ge.u32 %p0, %r2, %r3; @%p0 bra L5U_END;\n",
-    " mul.wide.u32 %rd6, %r2, %r14; shl.b64 %rd7, %rd6, 4; add.u64 %rd2, %rd9, %rd7; shl.b64 %rd7, %rd6, 1; add.u64 %rd3, %rd10, %rd7;\n",
+    " add.u32 %r2, %r33, %r32;\n",
     " mov.f32 %f0,0f00000000; mov.f32 %f1,0f00000000; mov.f32 %f2,0f00000000; mov.f32 %f3,0f00000000;\n",
     " mov.f32 %f4,0f00000000; mov.f32 %f5,0f00000000; mov.f32 %f6,0f00000000; mov.f32 %f7,0f00000000;\n",
+    " mov.f32 %f11, 0f00000000;\n",
+    " setp.ge.u32 %p0, %r2, %r3; @%p0 bra L5U_R0;\n",
+    " mul.wide.u32 %rd6, %r2, %r14; shl.b64 %rd7, %rd6, 4; add.u64 %rd2, %rd9, %rd7; shl.b64 %rd7, %rd6, 1; add.u64 %rd3, %rd10, %rd7;\n",
     " mov.u32 %r18, %r17;\n",
     "L5U_GL: setp.ge.u32 %p1, %r18, %r14; @%p1 bra L5U_RED;\n",
     " shl.b32 %r19, %r18, 4; cvt.u64.u32 %rd7, %r19; add.u64 %rd8, %rd2, %rd7; ld.global.nc.v4.u32 {%r21,%r22,%r23,%r24}, [%rd8];\n",
@@ -873,7 +875,7 @@ pub const RWKV7_V5_PTX_SRC: &str = concat!(
     " mov.b32 %b0,%f12; shfl.sync.bfly.b32 %b1,%b0,4,0x1f,0xffffffff; mov.b32 %f13,%b1; add.f32 %f12,%f12,%f13;\n",
     " mov.b32 %b0,%f12; shfl.sync.bfly.b32 %b1,%b0,2,0x1f,0xffffffff; mov.b32 %f13,%b1; add.f32 %f12,%f12,%f13;\n",
     " mov.b32 %b0,%f12; shfl.sync.bfly.b32 %b1,%b0,1,0x1f,0xffffffff; mov.b32 %f13,%b1; add.f32 %f12,%f12,%f13;\n",
-    " setp.eq.u32 %p2, %r17, 0; @!%p2 bra L5U_RN;\n",
+    " setp.lt.u32 %p3, %r2, %r3; setp.eq.u32 %p2, %r17, 0; and.pred %p2, %p2, %p3; @!%p2 bra L5U_RN;\n",
     " add.u32 %r31, %r5, %r30; mul.wide.u32 %rd12, %r31, %r3; cvt.u64.u32 %rd13, %r2; add.u64 %rd12, %rd12, %rd13; shl.b64 %rd12, %rd12, 2; add.u64 %rd14, %rd5, %rd12;\n",
     " setp.eq.u32 %p2, %r4, 2; @%p2 bra L5U_ST;\n",
     " add.f32 %f12, %f12, %f11; mul.f32 %f12, %f12, 0f3F000000; tanh.approx.f32 %f12, %f12; fma.rn.f32 %f12, %f12, 0f3F000000, 0f3F000000;\n",

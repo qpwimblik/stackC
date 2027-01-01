@@ -396,23 +396,13 @@ pub const fn poly4_morton_dec16(n: u64) -> u64 {
 /// Recursive 3-level Snake tower decomposing one 16-bit integer down to 8 packed 2-bit channels.
 #[inline]
 pub const fn poly_tower_16_to_8x2b(v: u16) -> u16 {
-    let pairs8 = (poly8_snake_dec8(v as u64) & 0xFF) as u16;
-    let hi_pair = (pairs8 >> 4) & 0xF;
-    let lo_pair = pairs8 & 0xF;
-    let p_hi = (poly4_snake_dec16(hi_pair as u64) & 0xF) as u16;
-    let p_lo = (poly4_snake_dec16(lo_pair as u64) & 0xF) as u16;
-    let q = (((p_hi & 0xF) << 4) | (p_lo & 0xF)) as u64;
-    (poly2_cheb_dec32(q) & 0xFF) as u16
+    poly_tower16_down(v)
 }
 
 /// Recursive 3-level Snake tower reconstructing a 16-bit integer from 8 packed 2-bit channels.
 #[inline]
 pub const fn poly_tower_8x2b_to_16(packed: u16) -> u16 {
-    let q = (poly2_cheb_enc32((packed & 0xFF) as u64) & 0xFF) as u16;
-    let hi_nib = poly4_snake_enc16(((q >> 4) & 0xF) as u64) & 0xF;
-    let lo_nib = poly4_snake_enc16((q & 0xF) as u64) & 0xF;
-    let pairs8 = (hi_nib << 4) | lo_nib;
-    (poly8_snake_enc8(pairs8) & 0xFF) as u16
+    poly_tower16_up(packed)
 }
 
 // Wait: let's double check `poly_tower_16_to_8x2b`!
@@ -568,22 +558,26 @@ pub struct PolySwarPackPreset {
     pub rt_err: f32,
 }
 
-pub const POLY_SWAR_POW2_PRESETS: [PolySwarPackPreset; 6] = [
-    PolySwarPackPreset { s: 66, bins: 32, pow2_shift: 1, rt_err: 0.00322 },
-    PolySwarPackPreset { s: 6,  bins: 32, pow2_shift: 2, rt_err: 0.01244 },
-    PolySwarPackPreset { s: 4,  bins: 32, pow2_shift: 1, rt_err: 0.01865 },
-    PolySwarPackPreset { s: 3,  bins: 32, pow2_shift: 0, rt_err: 0.02120 },
-    PolySwarPackPreset { s: 34, bins: 32, pow2_shift: 5, rt_err: 0.00812 },
-    PolySwarPackPreset { s: 18, bins: 32, pow2_shift: 4, rt_err: 0.01105 },
+pub const POLY_SWAR_POW2_PRESETS: [PolySwarPackPreset; 9] = [
+    PolySwarPackPreset { s: 66, bins: 32,  pow2_shift: 6, rt_err: 0.00322 },
+    PolySwarPackPreset { s: 6,  bins: 32,  pow2_shift: 2, rt_err: 0.01244 },
+    PolySwarPackPreset { s: 4,  bins: 32,  pow2_shift: 1, rt_err: 0.01865 },
+    PolySwarPackPreset { s: 3,  bins: 32,  pow2_shift: 0, rt_err: 0.02120 },
+    PolySwarPackPreset { s: 34, bins: 32,  pow2_shift: 5, rt_err: 0.00812 },
+    PolySwarPackPreset { s: 18, bins: 32,  pow2_shift: 4, rt_err: 0.01105 },
+    PolySwarPackPreset { s: 10, bins: 64,  pow2_shift: 3, rt_err: 0.00273 },
+    PolySwarPackPreset { s: 66, bins: 128, pow2_shift: 6, rt_err: 0.00445 },
+    PolySwarPackPreset { s: 66, bins: 256, pow2_shift: 6, rt_err: 0.00137 },
 ];
 
-/// Fast division-free 5-bit (`0..31`) spatial bin quantization for normalized `[0, 1]` coordinates.
+/// Fast division-free power-of-2 spatial bin quantization (`0..bins-1`) for normalized `[0, 1]` coordinates.
 #[inline(always)]
 pub fn poly_swar_quant_bin_pow2(val01: f32, preset_idx: usize) -> u32 {
-    let p = POLY_SWAR_POW2_PRESETS[preset_idx.min(5)];
+    let p = POLY_SWAR_POW2_PRESETS[preset_idx.min(POLY_SWAR_POW2_PRESETS.len() - 1)];
     let clamped = if val01 < 0.0 { 0.0 } else if val01 > 1.0 { 1.0 } else { val01 };
-    let q = ((clamped * 255.0 + 0.5) as u32) >> (3 - p.pow2_shift.min(2));
-    (q >> p.pow2_shift.min(2)).min(p.bins - 1)
+    let bin_shift = 8u32.saturating_sub(p.bins.trailing_zeros());
+    let q = ((clamped * 255.0 + 0.5) as u32) >> bin_shift;
+    q.min(p.bins - 1)
 }
 
 #[inline(always)]

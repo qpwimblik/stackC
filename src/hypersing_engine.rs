@@ -682,6 +682,8 @@ pub fn sing_track_pitch_yin(pcm: &[f32], sr: u32) -> (Vec<f32>, Vec<f64>) {
     let mut prev_rms = 0.0_f32;
     let mut last_onset_t = -1.0_f64;
 
+    let mut d = vec![0.0_f32; tau_max + 1];
+    let mut cmnd = vec![1.0_f32; tau_max + 1];
     let mut pos = 0usize;
     let mut frame_i = 0usize;
     while pos + win <= pcm.len() {
@@ -701,7 +703,7 @@ pub fn sing_track_pitch_yin(pcm: &[f32], sr: u32) -> (Vec<f32>, Vec<f64>) {
             continue;
         }
 
-        let mut d = vec![0.0_f32; tau_max + 1];
+        d.fill(0.0);
         for tau in 1..=tau_max {
             let mut sum = 0.0_f32;
             for j in 0..half {
@@ -710,7 +712,7 @@ pub fn sing_track_pitch_yin(pcm: &[f32], sr: u32) -> (Vec<f32>, Vec<f64>) {
             }
             d[tau] = sum;
         }
-        let mut cmnd = vec![1.0_f32; tau_max + 1];
+        cmnd.fill(1.0);
         let mut run_sum = 0.0_f32;
         for tau in 1..=tau_max {
             run_sum += d[tau];
@@ -868,6 +870,15 @@ fn sing_klatt_voice_track(
     let mut trace = pitch_trace_10ms;
     let hop_trace = (sr / 100) as usize;
     let mut cur_idx = 0usize;
+    let f_mul = (cfg.formant_shift as f64 * formant_mul).clamp(0.70, 1.42);
+    let r1_c = (-std::f64::consts::PI * 68.0 / sr_f).exp();
+    let r2_c = (-std::f64::consts::PI * 88.0 / sr_f).exp();
+    let r3_c = (-std::f64::consts::PI * 125.0 / sr_f).exp();
+    let (c1, c2, c3) = (-(r1_c * r1_c), -(r2_c * r2_c), -(r3_c * r3_c));
+    let mut cached_syl_idx = usize::MAX;
+    let mut cached_form = (500.0_f64, 1500.0_f64, 2500.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+    let mut cached_b = (0.0_f64, 0.0_f64, 0.0_f64);
+    let mut cached_a = (0.0_f64, 0.0_f64, 0.0_f64);
 
     let mut s_i = 0usize;
     while s_i < n_samp {
@@ -926,26 +937,31 @@ fn sing_klatt_voice_track(
         let hi_n = white - hp_prev * 0.85;
         hp_prev = white;
 
-        let (vf1, vf2, vf3, fric, _nas, breath) = vowel_formants_for_syllable(&s.text);
+        if cached_syl_idx != cur_idx {
+            cached_syl_idx = cur_idx;
+            let fm = vowel_formants_for_syllable(&s.text);
+            cached_form = fm;
+            let b1 = 2.0 * r1_c * (tau * clamp_f64(fm.0 * f_mul, 90.0, sr_f * 0.44) / sr_f).cos();
+            let b2 = 2.0 * r2_c * (tau * clamp_f64(fm.1 * f_mul, 90.0, sr_f * 0.44) / sr_f).cos();
+            let b3 = 2.0 * r3_c * (tau * clamp_f64(fm.2 * f_mul, 90.0, sr_f * 0.44) / sr_f).cos();
+            cached_b = (b1, b2, b3);
+            cached_a = (1.0 - b1 - c1, 1.0 - b2 - c2, 1.0 - b3 - c3);
+        }
+        let (_vf1, _vf2, _vf3, fric, _nas, breath) = cached_form;
         let onset_env = if local_t < 0.042 { 1.0 - (local_t / 0.042) } else { 0.0 };
         let env = smoothstep_f64(0.0, 0.025, local_t) * (1.0 - smoothstep_f64(0.82, 1.0, u));
         let glot = lf_glottal_deriv(phase, 0.54, 0.028, alpha) * (1.0 - onset_env * 0.55);
         let exc = glot + hi_n * (breath * 0.14 + fric * onset_env * 0.36);
 
-        let f_mul = (cfg.formant_shift as f64 * formant_mul).clamp(0.70, 1.42);
-        let step_res = |inp: f64, f_hz: f64, bw_hz: f64, ry1: &mut f64, ry2: &mut f64| -> f64 {
-            let r = (-std::f64::consts::PI * bw_hz / sr_f).exp();
-            let c = -(r * r);
-            let b = 2.0 * r * (tau * clamp_f64(f_hz * f_mul, 90.0, sr_f * 0.44) / sr_f).cos();
-            let a = 1.0 - b - c;
-            let y = a * inp + b * (*ry1) + c * (*ry2);
-            *ry2 = *ry1;
-            *ry1 = y;
-            y
-        };
-        let r1 = step_res(exc, vf1, 68.0, &mut y1_1, &mut y2_1);
-        let r2 = step_res(r1, vf2, 88.0, &mut y1_2, &mut y2_2);
-        let r3 = step_res(r2, vf3, 125.0, &mut y1_3, &mut y2_3);
+        let r1 = cached_a.0 * exc + cached_b.0 * y1_1 + c1 * y2_1;
+        y2_1 = y1_1;
+        y1_1 = r1;
+        let r2 = cached_a.1 * r1 + cached_b.1 * y1_2 + c2 * y2_2;
+        y2_2 = y1_2;
+        y1_2 = r2;
+        let r3 = cached_a.2 * r2 + cached_b.2 * y1_3 + c3 * y2_3;
+        y2_3 = y1_3;
+        y1_3 = r3;
         let voice_s = ((r3 * 0.40 + hi_n * fric * onset_env * 0.18).tanh() * env * 0.68) as f32;
         out_buf[s_i] += voice_s;
         s_i += 1;
@@ -1005,7 +1021,7 @@ pub fn sing_apply_psola_autotune(
     raw_pitches_10ms: &[f32],
     target_pitches_10ms: &[f32],
 ) -> Vec<f32> {
-    if src_pcm.is_empty() || raw_pitches_10ms.is_empty() {
+    if src_pcm.is_empty() || raw_pitches_10ms.is_empty() || target_pitches_10ms.is_empty() {
         return src_pcm.to_vec();
     }
     let hop = ((src_sr / 100) as usize).max(160);
@@ -1014,8 +1030,9 @@ pub fn sing_apply_psola_autotune(
 
     let n_frames = raw_pitches_10ms.len().min(target_pitches_10ms.len());
     let mut syn_pos = 0usize;
+    let mut ana_pos = 0.0_f64;
     while syn_pos < src_pcm.len() {
-        let f_idx = (syn_pos / hop).min(n_frames.saturating_sub(1));
+        let f_idx = (syn_pos / hop).min(n_frames - 1);
         let f0_src = raw_pitches_10ms[f_idx];
         let f0_dst = target_pitches_10ms[f_idx];
         let period_src = if (70.0..=900.0).contains(&f0_src) {
@@ -1029,18 +1046,26 @@ pub fn sing_apply_psola_autotune(
             period_src
         };
 
-        let half_w = period_src.max(32).min(src_sr as usize / 40);
+        // Snap analysis grain center to the source pitch period so `syn_pos` stepping by `period_dst` shifts pitch cleanly.
+        let p_src = period_src.max(24);
+        let center_ana = ((syn_pos / p_src) * p_src).min(src_pcm.len().saturating_sub(1)) as isize;
+        let half_w = period_src.max(period_dst).max(32).min(src_sr as usize / 30);
         for d in -(half_w as isize)..=(half_w as isize) {
-            let s_idx = syn_pos as isize + d;
-            if s_idx < 0 || (s_idx as usize) >= src_pcm.len() {
+            let dst_idx = syn_pos as isize + d;
+            let src_idx = center_ana + d;
+            if dst_idx < 0 || (dst_idx as usize) >= src_pcm.len() {
+                continue;
+            }
+            if src_idx < 0 || (src_idx as usize) >= src_pcm.len() {
                 continue;
             }
             let u = ((d + half_w as isize) as f32) / ((2 * half_w) as f32).max(1.0);
             let w = 0.5 - 0.5 * (2.0 * std::f32::consts::PI * u).cos();
-            out[s_idx as usize] += src_pcm[s_idx as usize] * w;
-            norm[s_idx as usize] += w;
+            out[dst_idx as usize] += src_pcm[src_idx as usize] * w;
+            norm[dst_idx as usize] += w;
         }
         syn_pos += period_dst.max(24);
+        let _ = &mut ana_pos;
     }
     for (o, &nw) in out.iter_mut().zip(norm.iter()) {
         if nw > 1e-4 {
@@ -1325,5 +1350,19 @@ mod tests {
         let res_auto = sing_render_project(None, Some(&(tone, sr)), "La la", &cfg_auto).expect("autotune");
         assert_eq!(res_auto.sample_rate, 48_000);
         assert!(res_auto.wav_bytes.len() > 4096);
+    }
+
+    #[test]
+    fn pass4_psola_empty_target_and_pitch_shift() {
+        let sr = 48_000u32;
+        let pcm: Vec<f32> = (0..4800).map(|i| (i as f32 * 220.0 * std::f32::consts::TAU / sr as f32).sin()).collect();
+        let passthrough = sing_apply_psola_autotune(&pcm, sr, &[220.0; 10], &[]);
+        assert_eq!(passthrough.len(), pcm.len());
+        assert_eq!(passthrough[100], pcm[100]);
+        let shifted = sing_apply_psola_autotune(&pcm, sr, &[220.0; 10], &[330.0; 10]);
+        assert_eq!(shifted.len(), pcm.len());
+        assert!(shifted.iter().all(|v| v.is_finite()));
+        let energy: f32 = shifted.iter().map(|v| v * v).sum();
+        assert!(energy > 10.0);
     }
 }

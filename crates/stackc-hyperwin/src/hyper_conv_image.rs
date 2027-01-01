@@ -1091,8 +1091,12 @@ fn run_image_sr_stage(
             drop(eng);
             let (ew, eh) = (sw * ESR_SCALE, sh * ESR_SCALE);
             let n16 = hc_img_resize_rgb24_to_rgb16(&esr_buf, ew, eh, dw, dh);
-            fuse_on_gpu(&n16, None, 0.35, 0.0, dst)?;
-            Ok(("Real-ESRGAN DML 4x".to_string(), true))
+            if fuse_on_gpu(&n16, None, 0.35, 0.0, dst).is_ok() {
+                Ok(("Real-ESRGAN DML 4x".to_string(), true))
+            } else {
+                hc_img_process_cpu(&esr_buf, ew, eh, dw, dh, cfg, dst);
+                Ok(("Real-ESRGAN DML 4x (CPU HDR)".to_string(), false))
+            }
         };
         if is_upscale {
             run_image_neural_sr_branch(

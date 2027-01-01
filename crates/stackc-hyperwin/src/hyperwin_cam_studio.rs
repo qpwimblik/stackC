@@ -103,7 +103,6 @@ mod win32_cam {
 
     #[link(name = "kernel32")]
     extern "system" {
-        fn LoadLibraryA(lpLibFileName: *const u8) -> isize;
         fn GetProcAddress(hModule: isize, lpProcName: *const u8) -> *const c_void;
         fn FreeLibrary(hLibModule: isize) -> i32;
     }
@@ -271,7 +270,7 @@ mod win32_cam {
 
         // SAFETY: Standard LoadLibraryA + GetProcAddress + FreeLibrary on Windows Media Foundation DLLs.
         unsafe {
-            let h_plat = LoadLibraryA(b"mfplat.dll\0".as_ptr());
+            let h_plat = stackc::deep_hw::load_system_dll_a(b"mfplat.dll\0");
             if h_plat != 0 {
                 if !GetProcAddress(h_plat, b"MFStartup\0".as_ptr()).is_null() {
                     syms += 1;
@@ -282,14 +281,14 @@ mod win32_cam {
                 }
                 let _ = FreeLibrary(h_plat);
             }
-            let h_mf = LoadLibraryA(b"mf.dll\0".as_ptr());
+            let h_mf = stackc::deep_hw::load_system_dll_a(b"mf.dll\0");
             if h_mf != 0 {
                 if !GetProcAddress(h_mf, b"MFEnumDeviceSources\0".as_ptr()).is_null() {
                     syms += 1;
                 }
                 let _ = FreeLibrary(h_mf);
             }
-            let h_rw = LoadLibraryA(b"mfreadwrite.dll\0".as_ptr());
+            let h_rw = stackc::deep_hw::load_system_dll_a(b"mfreadwrite.dll\0");
             if h_rw != 0 {
                 if !GetProcAddress(h_rw, b"MFCreateSourceReaderFromMediaSource\0".as_ptr())
                     .is_null()
@@ -611,8 +610,8 @@ pub fn cam_studio_process_frame_cpu_ref(
 // ============================================================================
 
 const CAM_STUDIO_PTX: &str = concat!(
-    ".version 7.8\n",
-    ".target sm_80\n",
+    ".version 6.0\n",
+    ".target sm_50\n",
     ".address_size 64\n\n",
     ".visible .entry hf_cam_studio_bgra_to_nv12_p010(\n",
     "    .param .u64 p_curr,\n",
@@ -679,9 +678,12 @@ const CAM_STUDIO_PTX: &str = concat!(
     "    shl.b32 %r17, %r17, 6;\n",
     "    ld.param.u64 %rd8, [p_p010_y]; shl.b64 %rd9, %rd0, 1; add.u64 %rd8, %rd8, %rd9;\n",
     "    st.global.u16 [%rd8], %r17;\n\n",
-    "    // Interleaved UV for even (x, y)\n",
+    "    // Interleaved UV for even (x, y) strictly inside full 2x2 quad\n",
     "    and.b32 %r18, %r2, 1; and.b32 %r19, %r5, 1; or.b32 %r18, %r18, %r19;\n",
     "    setp.ne.u32 %p3, %r18, 0; @%p3 bra DONE;\n",
+    "    add.u32 %r18, %r2, 1; add.u32 %r19, %r5, 1;\n",
+    "    setp.ge.u32 %p3, %r18, %r6; @%p3 bra DONE;\n",
+    "    setp.ge.u32 %p3, %r19, %r7; @%p3 bra DONE;\n",
     "    mul.f32 %f13, %f0, 0fBDCF0069; // -0.101 * R\n",
     "    fma.rn.f32 %f13, %f1, 0fBEAD9168, %f13; // -0.339 * G\n",
     "    fma.rn.f32 %f13, %f2, 0f3EE0C49C, %f13; // +0.439 * B\n",

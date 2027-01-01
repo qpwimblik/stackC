@@ -394,11 +394,16 @@ pub fn hypermidi_resample_tspline_scalar(src: &[f32], pos0: f32, step: f32, out:
     }
     let hw = tspline_hyperfocal_weights(0.5, 1.25, 1.55, 0.30);
     let hf_blend = clamp_f64(hw[1] + hw[2], 0.0, 1.0) as f32;
-    let n_lim = src.len() - 3;
+    let max_idx = src.len() - 3;
     for (k, o) in out.iter_mut().enumerate() {
-        let p = (pos0 + (k as f32) * step).clamp(1.0, n_lim as f32);
-        let idx = p.floor() as usize;
-        let frac = p - (idx as f32);
+        let p_raw = pos0 + (k as f32) * step;
+        let (idx, frac) = if p_raw.is_finite() {
+            let p = p_raw.clamp(1.0, max_idx as f32);
+            let i = (p.floor() as usize).clamp(1, max_idx);
+            (i, (p - i as f32).clamp(0.0, 1.0))
+        } else {
+            (1, 0.0)
+        };
         let (w0, w1, w2, w3) = sf2_catmull_weights(frac, hf_blend);
         let s0 = src[idx - 1];
         let s1 = src[idx];
@@ -423,7 +428,8 @@ unsafe fn hypermidi_resample_tspline_avx2_inner(src: &[f32], pos0: f32, step: f3
     let hf_blend = clamp_f64(hw[1] + hw[2], 0.0, 1.0) as f32;
     let s_c = 1.0 - hf_blend * 0.08;
     let e_c = hf_blend * 0.04;
-    let n_lim = (src.len() - 3) as f32;
+    let max_idx = src.len() - 3;
+    let n_lim = max_idx as f32;
 
     let mut t_arr = [0.0f32; 8];
     let mut s0_arr = [0.0f32; 8];
@@ -442,9 +448,15 @@ unsafe fn hypermidi_resample_tspline_avx2_inner(src: &[f32], pos0: f32, step: f3
     let mut i = 0usize;
     while i + 8 <= out.len() {
         for lane in 0..8 {
-            let p = (pos0 + ((i + lane) as f32) * step).clamp(1.0, n_lim);
-            let idx = p.floor() as usize;
-            t_arr[lane] = p - (idx as f32);
+            let p_raw = pos0 + ((i + lane) as f32) * step;
+            let (idx, frac) = if p_raw.is_finite() {
+                let p = p_raw.clamp(1.0, n_lim);
+                let ii = (p.floor() as usize).clamp(1, max_idx);
+                (ii, (p - ii as f32).clamp(0.0, 1.0))
+            } else {
+                (1, 0.0)
+            };
+            t_arr[lane] = frac;
             s0_arr[lane] = *src.get_unchecked(idx - 1);
             s1_arr[lane] = *src.get_unchecked(idx);
             s2_arr[lane] = *src.get_unchecked(idx + 1);
@@ -755,18 +767,19 @@ fn synth_gm_voice_sample(v: &mut ActiveVoice, sr_f: f64, freq: f64, lfo_vib: f32
     if matches!(v.prog, 52..=54) {
         let glot = lf_glottal_deriv(v.phase, 0.55, 0.030, lf_alpha);
         let (f1, f2) = if v.prog == 52 { (680.0, 1220.0) } else { (450.0, 880.0) };
-        let step_f = |inp: f64, fhz: f64, bw: f64, ry1: &mut f64, ry2: &mut f64| -> f64 {
-            let r = (-std::f64::consts::PI * bw / sr_f).exp();
-            let c = -(r * r);
-            let b = 2.0 * r * (tau * clamp_f64(fhz, 80.0, sr_f * 0.44) / sr_f).cos();
-            let y = (1.0 - b - c) * inp + b * (*ry1) + c * (*ry2);
-            *ry2 = *ry1;
-            *ry1 = y;
-            y
-        };
-        let r1 = step_f(glot, f1, 75.0, &mut v.f1_y1, &mut v.f1_y2);
-        let r2 = step_f(r1, f2, 95.0, &mut v.f2_y1, &mut v.f2_y2);
-        return (r2 * 0.42).tanh() as f32;
+        let r1c = (-std::f64::consts::PI * 75.0 / sr_f).exp();
+        let c1 = -(r1c * r1c);
+        let b1 = 2.0 * r1c * (tau * clamp_f64(f1, 80.0, sr_f * 0.44) / sr_f).cos();
+        let y1 = (1.0 - b1 - c1) * glot + b1 * v.f1_y1 + c1 * v.f1_y2;
+        v.f1_y2 = v.f1_y1;
+        v.f1_y1 = y1;
+        let r2c = (-std::f64::consts::PI * 95.0 / sr_f).exp();
+        let c2 = -(r2c * r2c);
+        let b2 = 2.0 * r2c * (tau * clamp_f64(f2, 80.0, sr_f * 0.44) / sr_f).cos();
+        let y2 = (1.0 - b2 - c2) * y1 + b2 * v.f2_y1 + c2 * v.f2_y2;
+        v.f2_y2 = v.f2_y1;
+        v.f2_y1 = y2;
+        return (y2 * 0.42).tanh() as f32;
     }
 
     let raw = match v.prog {
@@ -1092,6 +1105,9 @@ pub fn hypermidi_render_smf_stereo(
 
         let n_blk = blk_end - blk_start;
         let dt_f = 1.0 / (sr_f as f32);
+        let lfo_start = lfo_phase;
+        let lfo_inc = (5.4 * 2.0 * std::f32::consts::PI) * dt_f;
+        lfo_phase = (lfo_phase + (n_blk as f32) * lfo_inc) % (2.0 * std::f32::consts::PI);
         let mut keep_idx = 0usize;
         while keep_idx < voices.len() {
             let ch = (voices[keep_idx].ch as usize).min(15);
@@ -1111,8 +1127,8 @@ pub fn hypermidi_render_smf_stereo(
                 } else {
                     v.env = (v.env + dt_f * 95.0).min(1.0);
                 }
-                lfo_phase += (5.4 * 2.0 * std::f32::consts::PI) * dt_f * 0.02;
-                let s = synth_gm_voice_sample(v, sr_f, freq, lfo_phase.sin() * mod_v, lf_alpha, sf2_opt)
+                let lfo_k = lfo_start + (k as f32) * lfo_inc;
+                let s = synth_gm_voice_sample(v, sr_f, freq, lfo_k.sin() * mod_v, lf_alpha, sf2_opt)
                     * v.env
                     * v.vel
                     * 0.28;
@@ -1477,5 +1493,20 @@ mod tests {
         let rep = run_hypermidi_audit_and_bench();
         assert!(rep.midi_score > 0.3 && rep.midi_score <= 1.0);
         assert!(rep.resampler_max_diff < 1e-4);
+    }
+
+    #[test]
+    fn pass4_resampler_clamps_nan_and_oob() {
+        let src: Vec<f32> = (0..64).map(|i| (i as f32) * 0.01).collect();
+        let mut out_s = [0.0_f32; 8];
+        let mut out_a = [0.0_f32; 8];
+        hypermidi_resample_tspline_scalar(&src, f32::NAN, 1.0, &mut out_s);
+        hypermidi_resample_tspline_fast(&src, f32::NAN, 1.0, &mut out_a);
+        assert!(out_s.iter().all(|v| v.is_finite()));
+        assert!(out_a.iter().all(|v| v.is_finite()));
+        hypermidi_resample_tspline_scalar(&src, 1.0e9, 1.0, &mut out_s);
+        hypermidi_resample_tspline_fast(&src, 1.0e9, 1.0, &mut out_a);
+        assert!(out_s.iter().all(|v| v.is_finite()));
+        assert!(out_a.iter().all(|v| v.is_finite()));
     }
 }

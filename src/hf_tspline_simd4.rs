@@ -9,16 +9,18 @@
 use crate::ecstatica_core::{dot3, sub3, NEAR_CLIP};
 use crate::hf_tspline_core::{HfTSplineSoA, TSplineMatTag};
 
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-#[inline(always)]
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
 unsafe fn rcp_nr_ps(x: std::arch::x86_64::__m128) -> std::arch::x86_64::__m128 {
     use std::arch::x86_64::*;
     let r = _mm_rcp_ps(x);
     _mm_mul_ps(r, _mm_fnmadd_ps(x, r, _mm_set1_ps(2.0)))
 }
 
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-#[inline(always)]
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
 unsafe fn rsqrt_nr_ps(x: std::arch::x86_64::__m128) -> std::arch::x86_64::__m128 {
     use std::arch::x86_64::*;
     let r = _mm_rsqrt_ps(x);
@@ -58,7 +60,6 @@ pub struct SheetPlanar4Out {
     pub den: [f32; 4],
 }
 
-#[cfg(any(test, not(all(target_arch = "x86_64", target_feature = "avx2"))))]
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn eval_lathe_4wide_scalar(
@@ -268,10 +269,10 @@ fn eval_lathe_4wide_scalar(
     out
 }
 
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-#[inline]
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
 #[allow(clippy::too_many_arguments)]
-fn eval_lathe_4wide_avx2(
+unsafe fn eval_lathe_4wide_avx2(
     ro: [f32; 3],
     rds: &[[f32; 3]; 4],
     t_lims: &[f32; 4],
@@ -332,8 +333,8 @@ fn eval_lathe_4wide_avx2(
         rd_z: [0.0; 4],
     };
 
-    // SAFETY: `x86-64-v3` (`avx2` + `fma` + `sse4.1`) is enabled globally; all stack arrays are 4x `f32`.
-    unsafe {
+    // SAFETY: Caller verified `cpu_has_avx2_fma()`; all stack arrays are 4x `f32`.
+    {
         let rx = _mm_set_ps(rds[3][0], rds[2][0], rds[1][0], rds[0][0]);
         let ry = _mm_set_ps(rds[3][1], rds[2][1], rds[1][1], rds[0][1]);
         let rz = _mm_set_ps(rds[3][2], rds[2][2], rds[1][2], rds[0][2]);
@@ -592,19 +593,19 @@ pub fn eval_lathe_4wide(
     soa: &HfTSplineSoA,
     idx: usize,
 ) -> LathePacket4Out {
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    #[cfg(target_arch = "x86_64")]
     {
-        eval_lathe_4wide_avx2(ro, rds, t_lims, active_mask, soa, idx)
+        if crate::ecstatica_core::cpu_has_avx2_fma() {
+            // SAFETY: runtime check confirmed AVX2 + FMA support.
+            return unsafe { eval_lathe_4wide_avx2(ro, rds, t_lims, active_mask, soa, idx) };
+        }
     }
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
-    {
-        eval_lathe_4wide_scalar(ro, rds, t_lims, active_mask, soa, idx)
-    }
+    eval_lathe_4wide_scalar(ro, rds, t_lims, active_mask, soa, idx)
 }
 
-/// Evaluates dual chord-half closest-approach seeds + radial cull simultaneously across 4 rays for `SweptTube`.
-#[inline]
-pub fn eval_swept_tube_4wide_seed(
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn eval_swept_tube_4wide_seed_avx2(
     ro: [f32; 3],
     rds: &[[f32; 3]; 4],
     t_lims: &[f32; 4],
@@ -612,25 +613,20 @@ pub fn eval_swept_tube_4wide_seed(
     soa: &HfTSplineSoA,
     idx: usize,
 ) -> SweptTubeSeed4Out {
+    use std::arch::x86_64::*;
+
     let mut out = SweptTubeSeed4Out {
         hit_mask: 0,
         did_proj: false,
         u: [0.0; 4],
         t_est: [0.0; 4],
     };
-    if active_mask == 0 {
-        return out;
-    }
     let p0 = soa.cp0[idx];
     let p_mid = soa.anchors[idx][2];
     let p3 = soa.cp3[idx];
     let r_cull2 = soa.lathe_r9[idx][0];
     let r_cull = soa.lathe_r9[idx][1];
-
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-    // SAFETY: `x86-64-v3` (`avx2` + `fma` + `sse4.1`) enabled; stack arrays hold 4 `f32` elements.
-    unsafe {
-        use std::arch::x86_64::*;
+    {
 
         let rx = _mm_set_ps(rds[3][0], rds[2][0], rds[1][0], rds[0][0]);
         let ry = _mm_set_ps(rds[3][1], rds[2][1], rds[1][1], rds[0][1]);
@@ -837,10 +833,41 @@ pub fn eval_swept_tube_4wide_seed(
         out.hit_mask = hm;
         _mm_storeu_ps(out.u.as_mut_ptr(), u_4);
         _mm_storeu_ps(out.t_est.as_mut_ptr(), t_4);
+        out
+    }
+}
+
+/// Evaluates dual chord-half closest-approach seeds + radial cull simultaneously across 4 rays for `SweptTube`.
+#[inline]
+pub fn eval_swept_tube_4wide_seed(
+    ro: [f32; 3],
+    rds: &[[f32; 3]; 4],
+    t_lims: &[f32; 4],
+    active_mask: u8,
+    soa: &HfTSplineSoA,
+    idx: usize,
+) -> SweptTubeSeed4Out {
+    let mut out = SweptTubeSeed4Out {
+        hit_mask: 0,
+        did_proj: false,
+        u: [0.0; 4],
+        t_est: [0.0; 4],
+    };
+    if active_mask == 0 {
         return out;
     }
-
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+    #[cfg(target_arch = "x86_64")]
+    {
+        if crate::ecstatica_core::cpu_has_avx2_fma() {
+            // SAFETY: runtime check confirmed AVX2 + FMA support.
+            return unsafe { eval_swept_tube_4wide_seed_avx2(ro, rds, t_lims, active_mask, soa, idx) };
+        }
+    }
+    let p0 = soa.cp0[idx];
+    let p_mid = soa.anchors[idx][2];
+    let p3 = soa.cp3[idx];
+    let r_cull2 = soa.lathe_r9[idx][0];
+    let r_cull = soa.lathe_r9[idx][1];
     {
         let closest = |rd: [f32; 3], a: [f32; 3], b: [f32; 3]| -> (f32, f32, f32) {
             let ch = sub3(b, a);
@@ -883,16 +910,25 @@ pub fn eval_swept_tube_4wide_seed(
     }
 }
 
-/// Evaluates up to 4 rays simultaneously against a planar `SurfaceSheet` (`lathe_r9[idx][0] < 1e-6`).
-#[inline]
-pub fn eval_surface_sheet_4wide_planar(
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn eval_surface_sheet_4wide_planar_avx2(
     ro: [f32; 3],
     rds: &[[f32; 3]; 4],
     t_lims: &[f32; 4],
     active_mask: u8,
-    soa: &HfTSplineSoA,
-    idx: usize,
+    p0: [f32; 3],
+    e10: [f32; 3],
+    e01: [f32; 3],
+    n_base: [f32; 3],
+    num: f32,
+    e10_2: f32,
+    e01_2: f32,
+    e10_01: f32,
+    inv_det: f32,
 ) -> SheetPlanar4Out {
+    use std::arch::x86_64::*;
     let mut out = SheetPlanar4Out {
         hit_mask: 0,
         t0: [0.0; 4],
@@ -900,26 +936,7 @@ pub fn eval_surface_sheet_4wide_planar(
         v: [0.0; 4],
         den: [0.0; 4],
     };
-    let sheet_p = soa.lathe_r9[idx];
-    let inv_det = sheet_p[4];
-    if active_mask == 0 || inv_det == 0.0 {
-        return out;
-    }
-    let p0 = soa.cp0[idx];
-    let p1 = soa.cp1[idx];
-    let p2 = soa.cp2[idx];
-    let e10 = sub3(p1, p0);
-    let e01 = sub3(p2, p0);
-    let n_base = soa.ax_y[idx];
-    let num = dot3(sub3(p0, ro), n_base);
-    let e10_2 = sheet_p[1];
-    let e01_2 = sheet_p[2];
-    let e10_01 = sheet_p[3];
-
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-    // SAFETY: `x86-64-v3` (`avx2` + `fma` + `sse4.1`) enabled; stack arrays hold 4 `f32` elements.
-    unsafe {
-        use std::arch::x86_64::*;
+    {
 
         let rx = _mm_set_ps(rds[3][0], rds[2][0], rds[1][0], rds[0][0]);
         let ry = _mm_set_ps(rds[3][1], rds[2][1], rds[1][1], rds[0][1]);
@@ -986,8 +1003,52 @@ pub fn eval_surface_sheet_4wide_planar(
         }
         return out;
     }
+}
 
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+/// Evaluates up to 4 rays simultaneously against a planar `SurfaceSheet` (`lathe_r9[idx][0] < 1e-6`).
+#[inline]
+pub fn eval_surface_sheet_4wide_planar(
+    ro: [f32; 3],
+    rds: &[[f32; 3]; 4],
+    t_lims: &[f32; 4],
+    active_mask: u8,
+    soa: &HfTSplineSoA,
+    idx: usize,
+) -> SheetPlanar4Out {
+    let mut out = SheetPlanar4Out {
+        hit_mask: 0,
+        t0: [0.0; 4],
+        u: [0.0; 4],
+        v: [0.0; 4],
+        den: [0.0; 4],
+    };
+    let sheet_p = soa.lathe_r9[idx];
+    let inv_det = sheet_p[4];
+    if active_mask == 0 || inv_det == 0.0 {
+        return out;
+    }
+    let p0 = soa.cp0[idx];
+    let p1 = soa.cp1[idx];
+    let p2 = soa.cp2[idx];
+    let e10 = sub3(p1, p0);
+    let e01 = sub3(p2, p0);
+    let n_base = soa.ax_y[idx];
+    let num = dot3(sub3(p0, ro), n_base);
+    let e10_2 = sheet_p[1];
+    let e01_2 = sheet_p[2];
+    let e10_01 = sheet_p[3];
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        if crate::ecstatica_core::cpu_has_avx2_fma() {
+            // SAFETY: runtime check confirmed AVX2 + FMA support.
+            return unsafe {
+                eval_surface_sheet_4wide_planar_avx2(
+                    ro, rds, t_lims, active_mask, p0, e10, e01, n_base, num, e10_2, e01_2, e10_01, inv_det,
+                )
+            };
+        }
+    }
     {
         for lane in 0..4usize {
             if (active_mask & (1u8 << lane)) == 0 {
@@ -1024,8 +1085,42 @@ pub fn eval_surface_sheet_4wide_planar(
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn cull_tspline_bounds_4wide_avx2(
+    ocx: f32,
+    ocy: f32,
+    ocz: f32,
+    cq: f32,
+    rds: &[[f32; 3]; 4],
+    max_ts: &[f32; 4],
+) -> u8 {
+    use std::arch::x86_64::*;
+    let zero = _mm_setzero_ps();
+    let rx = _mm_set_ps(rds[3][0], rds[2][0], rds[1][0], rds[0][0]);
+    let ry = _mm_set_ps(rds[3][1], rds[2][1], rds[1][1], rds[0][1]);
+    let rz = _mm_set_ps(rds[3][2], rds[2][2], rds[1][2], rds[0][2]);
+    let b = _mm_fmadd_ps(
+        _mm_set1_ps(ocx),
+        rx,
+        _mm_fmadd_ps(_mm_set1_ps(ocy), ry, _mm_mul_ps(_mm_set1_ps(ocz), rz)),
+    );
+    let disc = _mm_sub_ps(_mm_mul_ps(b, b), _mm_set1_ps(cq));
+    let ge_zero = _mm_cmpge_ps(disc, zero);
+    let sq = _mm_sqrt_ps(_mm_max_ps(disc, zero));
+    let neg_b = _mm_sub_ps(zero, b);
+    let t0 = _mm_sub_ps(neg_b, sq);
+    let t1 = _mm_add_ps(neg_b, sq);
+    let mt = _mm_loadu_ps(max_ts.as_ptr());
+    let valid = _mm_and_ps(
+        ge_zero,
+        _mm_and_ps(_mm_cmplt_ps(t0, mt), _mm_cmpgt_ps(t1, _mm_set1_ps(NEAR_CLIP))),
+    );
+    (_mm_movemask_ps(valid) & 0xF) as u8
+}
+
 /// 4-wide bounding-sphere packet culler across 4 rays (`mask` bits `0..3`).
-/// Uses AVX2/FMA 128-bit packed `f32x4` intrinsics when compiled with `x86-64-v3`.
+/// Uses runtime-dispatched AVX2/FMA 128-bit packed `f32x4` intrinsics when supported.
 #[inline(always)]
 pub fn cull_tspline_bounds_4wide(
     ro: [f32; 3],
@@ -1040,51 +1135,26 @@ pub fn cull_tspline_bounds_4wide(
     let br = soa.bound_r[idx];
     let cq = ocx * ocx + ocy * ocy + ocz * ocz - br * br;
 
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    #[cfg(target_arch = "x86_64")]
     {
-        // SAFETY: `avx2` + `fma` target features enabled at compile time; `rds` and `max_ts` are fixed 4-element arrays.
-        unsafe {
-            use std::arch::x86_64::*;
-            let zero = _mm_setzero_ps();
-            let rx = _mm_set_ps(rds[3][0], rds[2][0], rds[1][0], rds[0][0]);
-            let ry = _mm_set_ps(rds[3][1], rds[2][1], rds[1][1], rds[0][1]);
-            let rz = _mm_set_ps(rds[3][2], rds[2][2], rds[1][2], rds[0][2]);
-            let b = _mm_fmadd_ps(
-                _mm_set1_ps(ocx),
-                rx,
-                _mm_fmadd_ps(_mm_set1_ps(ocy), ry, _mm_mul_ps(_mm_set1_ps(ocz), rz)),
-            );
-            let disc = _mm_sub_ps(_mm_mul_ps(b, b), _mm_set1_ps(cq));
-            let ge_zero = _mm_cmpge_ps(disc, zero);
-            let sq = _mm_sqrt_ps(_mm_max_ps(disc, zero));
-            let neg_b = _mm_sub_ps(zero, b);
-            let t0 = _mm_sub_ps(neg_b, sq);
-            let t1 = _mm_add_ps(neg_b, sq);
-            let mt = _mm_loadu_ps(max_ts.as_ptr());
-            let valid = _mm_and_ps(
-                ge_zero,
-                _mm_and_ps(_mm_cmplt_ps(t0, mt), _mm_cmpgt_ps(t1, _mm_set1_ps(NEAR_CLIP))),
-            );
-            (_mm_movemask_ps(valid) & 0xF) as u8
+        if crate::ecstatica_core::cpu_has_avx2_fma() {
+            // SAFETY: runtime check confirmed AVX2 + FMA support.
+            return unsafe { cull_tspline_bounds_4wide_avx2(ocx, ocy, ocz, cq, rds, max_ts) };
         }
     }
-
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
-    {
-        let mut mask = 0u8;
-        for lane in 0..4usize {
-            let r = rds[lane];
-            let b = ocx * r[0] + ocy * r[1] + ocz * r[2];
-            let disc = b * b - cq;
-            if disc >= 0.0 {
-                let sq = disc.sqrt();
-                if (-b - sq) < max_ts[lane] && (-b + sq) > NEAR_CLIP {
-                    mask |= 1u8 << lane;
-                }
+    let mut mask = 0u8;
+    for lane in 0..4usize {
+        let r = rds[lane];
+        let b = ocx * r[0] + ocy * r[1] + ocz * r[2];
+        let disc = b * b - cq;
+        if disc >= 0.0 {
+            let sq = disc.sqrt();
+            if (-b - sq) < max_ts[lane] && (-b + sq) > NEAR_CLIP {
+                mask |= 1u8 << lane;
             }
         }
-        mask
     }
+    mask
 }
 
 // ============================================================================
@@ -1109,6 +1179,54 @@ pub struct LathePacket8Out {
     pub cap_y_dir: [f32; 8],
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn cull_tspline_bounds_8wide_avx2(
+    oc_cq: [f32; 4],
+    rds: &[[f32; 3]; 8],
+    max_ts: &[f32; 8],
+    active_mask: u8,
+) -> u8 {
+    use std::arch::x86_64::*;
+    let zero = _mm256_setzero_ps();
+    let rx = _mm256_set_ps(
+        rds[7][0], rds[6][0], rds[5][0], rds[4][0],
+        rds[3][0], rds[2][0], rds[1][0], rds[0][0],
+    );
+    let ry = _mm256_set_ps(
+        rds[7][1], rds[6][1], rds[5][1], rds[4][1],
+        rds[3][1], rds[2][1], rds[1][1], rds[0][1],
+    );
+    let rz = _mm256_set_ps(
+        rds[7][2], rds[6][2], rds[5][2], rds[4][2],
+        rds[3][2], rds[2][2], rds[1][2], rds[0][2],
+    );
+    let b = _mm256_fmadd_ps(
+        _mm256_set1_ps(oc_cq[0]),
+        rx,
+        _mm256_fmadd_ps(
+            _mm256_set1_ps(oc_cq[1]),
+            ry,
+            _mm256_mul_ps(_mm256_set1_ps(oc_cq[2]), rz),
+        ),
+    );
+    let disc = _mm256_sub_ps(_mm256_mul_ps(b, b), _mm256_set1_ps(oc_cq[3]));
+    let ge_zero = _mm256_cmp_ps(disc, zero, _CMP_GE_OQ);
+    let sq = _mm256_sqrt_ps(_mm256_max_ps(disc, zero));
+    let neg_b = _mm256_sub_ps(zero, b);
+    let t0 = _mm256_sub_ps(neg_b, sq);
+    let t1 = _mm256_add_ps(neg_b, sq);
+    let mt = _mm256_loadu_ps(max_ts.as_ptr());
+    let valid = _mm256_and_ps(
+        ge_zero,
+        _mm256_and_ps(
+            _mm256_cmp_ps(t0, mt, _CMP_LT_OQ),
+            _mm256_cmp_ps(t1, _mm256_set1_ps(NEAR_CLIP), _CMP_GT_OQ),
+        ),
+    );
+    ((_mm256_movemask_ps(valid) & 0xFF) as u8) & active_mask
+}
+
 /// 8-wide (`__m256` AVX2+FMA) bounding-sphere ray-packet culler using packed `oc_cq = [ocx, ocy, ocz, cq]`.
 #[inline(always)]
 pub fn cull_tspline_bounds_8wide(
@@ -1120,75 +1238,137 @@ pub fn cull_tspline_bounds_8wide(
     if active_mask == 0 {
         return 0;
     }
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    #[cfg(target_arch = "x86_64")]
     {
-        // SAFETY: `avx2` + `fma` enabled at compile time; inputs are fixed 8-element arrays.
-        unsafe {
-            use std::arch::x86_64::*;
-            let zero = _mm256_setzero_ps();
-            let rx = _mm256_set_ps(
-                rds[7][0], rds[6][0], rds[5][0], rds[4][0],
-                rds[3][0], rds[2][0], rds[1][0], rds[0][0],
-            );
-            let ry = _mm256_set_ps(
-                rds[7][1], rds[6][1], rds[5][1], rds[4][1],
-                rds[3][1], rds[2][1], rds[1][1], rds[0][1],
-            );
-            let rz = _mm256_set_ps(
-                rds[7][2], rds[6][2], rds[5][2], rds[4][2],
-                rds[3][2], rds[2][2], rds[1][2], rds[0][2],
-            );
-            let b = _mm256_fmadd_ps(
-                _mm256_set1_ps(oc_cq[0]),
-                rx,
-                _mm256_fmadd_ps(
-                    _mm256_set1_ps(oc_cq[1]),
-                    ry,
-                    _mm256_mul_ps(_mm256_set1_ps(oc_cq[2]), rz),
-                ),
-            );
-            let disc = _mm256_sub_ps(_mm256_mul_ps(b, b), _mm256_set1_ps(oc_cq[3]));
-            let ge_zero = _mm256_cmp_ps(disc, zero, _CMP_GE_OQ);
-            let sq = _mm256_sqrt_ps(_mm256_max_ps(disc, zero));
-            let neg_b = _mm256_sub_ps(zero, b);
-            let t0 = _mm256_sub_ps(neg_b, sq);
-            let t1 = _mm256_add_ps(neg_b, sq);
-            let mt = _mm256_loadu_ps(max_ts.as_ptr());
-            let valid = _mm256_and_ps(
-                ge_zero,
-                _mm256_and_ps(
-                    _mm256_cmp_ps(t0, mt, _CMP_LT_OQ),
-                    _mm256_cmp_ps(t1, _mm256_set1_ps(NEAR_CLIP), _CMP_GT_OQ),
-                ),
-            );
-            ((_mm256_movemask_ps(valid) & 0xFF) as u8) & active_mask
+        if crate::ecstatica_core::cpu_has_avx2_fma() {
+            // SAFETY: runtime check confirmed AVX2 + FMA support.
+            return unsafe { cull_tspline_bounds_8wide_avx2(oc_cq, rds, max_ts, active_mask) };
         }
     }
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
-    {
-        let [ocx, ocy, ocz, cq] = oc_cq;
-        let mut mask = 0u8;
-        for lane in 0..8usize {
-            if (active_mask & (1u8 << lane)) == 0 {
-                continue;
-            }
-            let r = rds[lane];
-            let b = ocx * r[0] + ocy * r[1] + ocz * r[2];
-            let disc = b * b - cq;
-            if disc >= 0.0 {
-                let sq = disc.sqrt();
-                if (-b - sq) < max_ts[lane] && (-b + sq) > NEAR_CLIP {
-                    mask |= 1u8 << lane;
-                }
+    let [ocx, ocy, ocz, cq] = oc_cq;
+    let mut mask = 0u8;
+    for lane in 0..8usize {
+        if (active_mask & (1u8 << lane)) == 0 {
+            continue;
+        }
+        let r = rds[lane];
+        let b = ocx * r[0] + ocy * r[1] + ocz * r[2];
+        let disc = b * b - cq;
+        if disc >= 0.0 {
+            let sq = disc.sqrt();
+            if (-b - sq) < max_ts[lane] && (-b + sq) > NEAR_CLIP {
+                mask |= 1u8 << lane;
             }
         }
-        mask
     }
+    mask
 }
 
-/// Evaluates up to 8 rays simultaneously against a planar `SurfaceSheet` using AVX2 `__m256`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn eval_sheet_planar_8wide_avx2(
+    ro: [f32; 3],
+    rds: &[[f32; 3]; 8],
+    t_lims: &[f32; 8],
+    active_mask: u8,
+    p0: [f32; 3],
+    e10: [f32; 3],
+    e01: [f32; 3],
+    n_base: [f32; 3],
+    num: f32,
+    e10_2: f32,
+    e01_2: f32,
+    e10_01: f32,
+    inv_det: f32,
+) -> SheetPlanar8Out {
+    use std::arch::x86_64::*;
+    let mut out = SheetPlanar8Out {
+        hit_mask: 0,
+        t0: [0.0; 8],
+        u: [0.0; 8],
+        v: [0.0; 8],
+        den: [0.0; 8],
+    };
+    let rx = _mm256_set_ps(
+        rds[7][0], rds[6][0], rds[5][0], rds[4][0],
+        rds[3][0], rds[2][0], rds[1][0], rds[0][0],
+    );
+    let ry = _mm256_set_ps(
+        rds[7][1], rds[6][1], rds[5][1], rds[4][1],
+        rds[3][1], rds[2][1], rds[1][1], rds[0][1],
+    );
+    let rz = _mm256_set_ps(
+        rds[7][2], rds[6][2], rds[5][2], rds[4][2],
+        rds[3][2], rds[2][2], rds[1][2], rds[0][2],
+    );
+    let zero = _mm256_setzero_ps();
+    let one = _mm256_set1_ps(1.0);
+    let near_v = _mm256_set1_ps(NEAR_CLIP);
+    let eps8 = _mm256_set1_ps(1e-4);
+    let uv_lo = _mm256_set1_ps(-1e-4);
+    let uv_hi = _mm256_set1_ps(1.0 + 1e-4);
+    let abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFF_FFFFu32 as i32));
+
+    let den8 = _mm256_fmadd_ps(
+        _mm256_set1_ps(n_base[0]),
+        rx,
+        _mm256_fmadd_ps(_mm256_set1_ps(n_base[1]), ry, _mm256_mul_ps(_mm256_set1_ps(n_base[2]), rz)),
+    );
+    let den_ok = _mm256_cmp_ps(_mm256_and_ps(den8, abs_mask), eps8, _CMP_GE_OQ);
+    let t_pl8 = _mm256_div_ps(_mm256_set1_ps(num), _mm256_blendv_ps(one, den8, den_ok));
+    let t_lim_v = _mm256_loadu_ps(t_lims.as_ptr());
+    let valid_t = _mm256_and_ps(
+        den_ok,
+        _mm256_and_ps(
+            _mm256_cmp_ps(t_pl8, near_v, _CMP_GT_OQ),
+            _mm256_cmp_ps(t_pl8, t_lim_v, _CMP_LT_OQ),
+        ),
+    );
+    if (_mm256_movemask_ps(valid_t) & (active_mask as i32)) == 0 {
+        return out;
+    }
+    let rel_x8 = _mm256_fmadd_ps(rx, t_pl8, _mm256_set1_ps(ro[0] - p0[0]));
+    let rel_y8 = _mm256_fmadd_ps(ry, t_pl8, _mm256_set1_ps(ro[1] - p0[1]));
+    let rel_z8 = _mm256_fmadd_ps(rz, t_pl8, _mm256_set1_ps(ro[2] - p0[2]));
+    let d_u8 = _mm256_fmadd_ps(
+        rel_x8,
+        _mm256_set1_ps(e10[0]),
+        _mm256_fmadd_ps(rel_y8, _mm256_set1_ps(e10[1]), _mm256_mul_ps(rel_z8, _mm256_set1_ps(e10[2]))),
+    );
+    let d_v8 = _mm256_fmadd_ps(
+        rel_x8,
+        _mm256_set1_ps(e01[0]),
+        _mm256_fmadd_ps(rel_y8, _mm256_set1_ps(e01[1]), _mm256_mul_ps(rel_z8, _mm256_set1_ps(e01[2]))),
+    );
+    let inv_det_v = _mm256_set1_ps(inv_det);
+    let uc8 = _mm256_mul_ps(
+        _mm256_fmsub_ps(d_u8, _mm256_set1_ps(e01_2), _mm256_mul_ps(d_v8, _mm256_set1_ps(e10_01))),
+        inv_det_v,
+    );
+    let vc8 = _mm256_mul_ps(
+        _mm256_fmsub_ps(_mm256_set1_ps(e10_2), d_v8, _mm256_mul_ps(_mm256_set1_ps(e10_01), d_u8)),
+        inv_det_v,
+    );
+    let in_uv = _mm256_and_ps(
+        _mm256_and_ps(_mm256_cmp_ps(uc8, uv_lo, _CMP_GE_OQ), _mm256_cmp_ps(uc8, uv_hi, _CMP_LE_OQ)),
+        _mm256_and_ps(_mm256_cmp_ps(vc8, uv_lo, _CMP_GE_OQ), _mm256_cmp_ps(vc8, uv_hi, _CMP_LE_OQ)),
+    );
+    let pass = _mm256_and_ps(valid_t, in_uv);
+    out.hit_mask = ((_mm256_movemask_ps(pass) & 0xFF) as u8) & active_mask;
+    if out.hit_mask != 0 {
+        let u_cl = _mm256_min_ps(one, _mm256_max_ps(zero, uc8));
+        let v_cl = _mm256_min_ps(one, _mm256_max_ps(zero, vc8));
+        _mm256_storeu_ps(out.t0.as_mut_ptr(), t_pl8);
+        _mm256_storeu_ps(out.u.as_mut_ptr(), u_cl);
+        _mm256_storeu_ps(out.v.as_mut_ptr(), v_cl);
+        _mm256_storeu_ps(out.den.as_mut_ptr(), den8);
+    }
+    out
+}
+
+/// Evaluates up to 8 rays simultaneously against a planar `SurfaceSheet` using runtime-dispatched AVX2 `__m256`.
 #[inline]
-#[cfg_attr(not(all(target_arch = "x86_64", target_feature = "avx2")), allow(unused_variables))]
 pub fn eval_sheet_planar_8wide(
     ro: [f32; 3],
     rds: &[[f32; 3]; 8],
@@ -1220,106 +1400,33 @@ pub fn eval_sheet_planar_8wide(
     let e01_2 = sheet_p[2];
     let e10_01 = sheet_p[3];
 
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-    // SAFETY: `avx2` + `fma` enabled at compile time; fixed 8-f32 arrays are valid.
-    unsafe {
-        use std::arch::x86_64::*;
-        let rx = _mm256_set_ps(
-            rds[7][0], rds[6][0], rds[5][0], rds[4][0],
-            rds[3][0], rds[2][0], rds[1][0], rds[0][0],
-        );
-        let ry = _mm256_set_ps(
-            rds[7][1], rds[6][1], rds[5][1], rds[4][1],
-            rds[3][1], rds[2][1], rds[1][1], rds[0][1],
-        );
-        let rz = _mm256_set_ps(
-            rds[7][2], rds[6][2], rds[5][2], rds[4][2],
-            rds[3][2], rds[2][2], rds[1][2], rds[0][2],
-        );
-        let zero = _mm256_setzero_ps();
-        let one = _mm256_set1_ps(1.0);
-        let near_v = _mm256_set1_ps(NEAR_CLIP);
-        let eps8 = _mm256_set1_ps(1e-4);
-        let uv_lo = _mm256_set1_ps(-1e-4);
-        let uv_hi = _mm256_set1_ps(1.0 + 1e-4);
-        let abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFF_FFFFu32 as i32));
-
-        let den8 = _mm256_fmadd_ps(
-            _mm256_set1_ps(n_base[0]),
-            rx,
-            _mm256_fmadd_ps(_mm256_set1_ps(n_base[1]), ry, _mm256_mul_ps(_mm256_set1_ps(n_base[2]), rz)),
-        );
-        let den_ok = _mm256_cmp_ps(_mm256_and_ps(den8, abs_mask), eps8, _CMP_GE_OQ);
-        let t_pl8 = _mm256_div_ps(_mm256_set1_ps(num), _mm256_blendv_ps(one, den8, den_ok));
-        let t_lim_v = _mm256_loadu_ps(t_lims.as_ptr());
-        let valid_t = _mm256_and_ps(
-            den_ok,
-            _mm256_and_ps(
-                _mm256_cmp_ps(t_pl8, near_v, _CMP_GT_OQ),
-                _mm256_cmp_ps(t_pl8, t_lim_v, _CMP_LT_OQ),
-            ),
-        );
-        if (_mm256_movemask_ps(valid_t) & (active_mask as i32)) == 0 {
-            return out;
-        }
-        let rel_x8 = _mm256_fmadd_ps(rx, t_pl8, _mm256_set1_ps(ro[0] - p0[0]));
-        let rel_y8 = _mm256_fmadd_ps(ry, t_pl8, _mm256_set1_ps(ro[1] - p0[1]));
-        let rel_z8 = _mm256_fmadd_ps(rz, t_pl8, _mm256_set1_ps(ro[2] - p0[2]));
-        let d_u8 = _mm256_fmadd_ps(
-            rel_x8,
-            _mm256_set1_ps(e10[0]),
-            _mm256_fmadd_ps(rel_y8, _mm256_set1_ps(e10[1]), _mm256_mul_ps(rel_z8, _mm256_set1_ps(e10[2]))),
-        );
-        let d_v8 = _mm256_fmadd_ps(
-            rel_x8,
-            _mm256_set1_ps(e01[0]),
-            _mm256_fmadd_ps(rel_y8, _mm256_set1_ps(e01[1]), _mm256_mul_ps(rel_z8, _mm256_set1_ps(e01[2]))),
-        );
-        let inv_det_v = _mm256_set1_ps(inv_det);
-        let uc8 = _mm256_mul_ps(
-            _mm256_fmsub_ps(d_u8, _mm256_set1_ps(e01_2), _mm256_mul_ps(d_v8, _mm256_set1_ps(e10_01))),
-            inv_det_v,
-        );
-        let vc8 = _mm256_mul_ps(
-            _mm256_fmsub_ps(_mm256_set1_ps(e10_2), d_v8, _mm256_mul_ps(_mm256_set1_ps(e10_01), d_u8)),
-            inv_det_v,
-        );
-        let in_uv = _mm256_and_ps(
-            _mm256_and_ps(_mm256_cmp_ps(uc8, uv_lo, _CMP_GE_OQ), _mm256_cmp_ps(uc8, uv_hi, _CMP_LE_OQ)),
-            _mm256_and_ps(_mm256_cmp_ps(vc8, uv_lo, _CMP_GE_OQ), _mm256_cmp_ps(vc8, uv_hi, _CMP_LE_OQ)),
-        );
-        let pass = _mm256_and_ps(valid_t, in_uv);
-        out.hit_mask = ((_mm256_movemask_ps(pass) & 0xFF) as u8) & active_mask;
-        if out.hit_mask != 0 {
-            let u_cl = _mm256_min_ps(one, _mm256_max_ps(zero, uc8));
-            let v_cl = _mm256_min_ps(one, _mm256_max_ps(zero, vc8));
-            _mm256_storeu_ps(out.t0.as_mut_ptr(), t_pl8);
-            _mm256_storeu_ps(out.u.as_mut_ptr(), u_cl);
-            _mm256_storeu_ps(out.v.as_mut_ptr(), v_cl);
-            _mm256_storeu_ps(out.den.as_mut_ptr(), den8);
-        }
-        out
-    }
-
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+    #[cfg(target_arch = "x86_64")]
     {
-        let lo_rds = [rds[0], rds[1], rds[2], rds[3]];
-        let hi_rds = [rds[4], rds[5], rds[6], rds[7]];
-        let lo_lim = [t_lims[0], t_lims[1], t_lims[2], t_lims[3]];
-        let hi_lim = [t_lims[4], t_lims[5], t_lims[6], t_lims[7]];
-        let lo = eval_surface_sheet_4wide_planar(ro, &lo_rds, &lo_lim, active_mask & 0xF, soa, idx);
-        let hi = eval_surface_sheet_4wide_planar(ro, &hi_rds, &hi_lim, (active_mask >> 4) & 0xF, soa, idx);
-        out.hit_mask = lo.hit_mask | (hi.hit_mask << 4);
-        out.t0[..4].copy_from_slice(&lo.t0);
-        out.t0[4..].copy_from_slice(&hi.t0);
-        out.u[..4].copy_from_slice(&lo.u);
-        out.u[4..].copy_from_slice(&hi.u);
-        out.v[..4].copy_from_slice(&lo.v);
-        out.v[4..].copy_from_slice(&hi.v);
-        out.den[..4].copy_from_slice(&lo.den);
-        out.den[4..].copy_from_slice(&hi.den);
-        out
+        if crate::ecstatica_core::cpu_has_avx2_fma() {
+            // SAFETY: runtime check confirmed AVX2 + FMA support.
+            return unsafe {
+                eval_sheet_planar_8wide_avx2(
+                    ro, rds, t_lims, active_mask, p0, e10, e01, n_base, num, e10_2, e01_2, e10_01, inv_det,
+                )
+            };
+        }
     }
+    let lo_rds = [rds[0], rds[1], rds[2], rds[3]];
+    let hi_rds = [rds[4], rds[5], rds[6], rds[7]];
+    let lo_lim = [t_lims[0], t_lims[1], t_lims[2], t_lims[3]];
+    let hi_lim = [t_lims[4], t_lims[5], t_lims[6], t_lims[7]];
+    let lo = eval_surface_sheet_4wide_planar(ro, &lo_rds, &lo_lim, active_mask & 0xF, soa, idx);
+    let hi = eval_surface_sheet_4wide_planar(ro, &hi_rds, &hi_lim, (active_mask >> 4) & 0xF, soa, idx);
+    out.hit_mask = lo.hit_mask | (hi.hit_mask << 4);
+    out.t0[..4].copy_from_slice(&lo.t0);
+    out.t0[4..].copy_from_slice(&hi.t0);
+    out.u[..4].copy_from_slice(&lo.u);
+    out.u[4..].copy_from_slice(&hi.u);
+    out.v[..4].copy_from_slice(&lo.v);
+    out.v[4..].copy_from_slice(&hi.v);
+    out.den[..4].copy_from_slice(&lo.den);
+    out.den[4..].copy_from_slice(&hi.den);
+    out
 }
 
 /// Evaluates up to 8 rays simultaneously against a `RevolutionLathe` with 8-wide AVX2 bounding clip.

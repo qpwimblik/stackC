@@ -1,7 +1,7 @@
 //! Native RTX 4050 CUDA PTX Mini-Batch AdamW Trainer for `4+4 x 256 MiB` LM4 Coding Support.
 //!
 //! Acyclic leaf (`fan_out = 4` -> `altbt_swar`, `deep_io`, `deep_lm4_coding_opt`, `deep_lm4_cuda`).
-//! Dynamically loads `nvcuda.dll` (PTX 7.8, `.target sm_80`), runs fused batch forward + softmax CE
+//! Dynamically loads `nvcuda.dll` (PTX 7.8, `.target sm_50`), runs fused batch forward + softmax CE
 //! + clipped gradient accumulation + decoupled FP32 AdamW update on the RTX 4050 when VRAM permits,
 //! and provides an exact CPU fallback (`max_diff < 1e-4`).
 
@@ -131,7 +131,6 @@ mod lm4cuda_rt {
 
     #[link(name = "kernel32")]
     extern "system" {
-        fn LoadLibraryA(lpLibFileName: *const u8) -> isize;
         fn GetProcAddress(hModule: isize, lpProcName: *const u8) -> *const c_void;
     }
 
@@ -155,8 +154,8 @@ mod lm4cuda_rt {
     // PTX 7.8 kernel: computes softmax CE errors for each batch sample (grid=(B,1,1), block=(16,1,1))
     // followed by exact clipped decoupled FP32 AdamW update over readout[16,64] (grid=(16,1,1), block=(64,1,1)).
     const LM4CUDA_PTX_SRC: &str = concat!(
-        ".version 7.8\n",
-        ".target sm_80\n",
+        ".version 6.0\n",
+        ".target sm_50\n",
         ".address_size 64\n",
         ".visible .entry lm4_batch_ce_err(\n",
         "    .param .u64 p_ro, .param .u64 p_h, .param .u64 p_tgt,\n",
@@ -367,7 +366,7 @@ mod lm4cuda_rt {
         fn init() -> Result<Self, String> {
             // SAFETY: Loads system NVIDIA driver library and queries documented CUDA Driver symbols.
             unsafe {
-                let lib = LoadLibraryA(b"nvcuda.dll\0".as_ptr());
+                let lib = stackc::deep_hw::load_system_dll_a(b"nvcuda.dll\0");
                 if lib == 0 {
                     return Err("nvcuda.dll unavailable".to_string());
                 }
@@ -523,15 +522,23 @@ mod lm4cuda_rt {
                             -1
                         };
                         let mut losses1 = vec![0.0_f32; b];
+                        let (mut t_ro, mut t_m, mut t_v) = (
+                            vec![[0.0_f32; LM4C_STATE_DIM]; readout.len()],
+                            vec![[0.0_f32; LM4C_STATE_DIM]; m_buf.len()],
+                            vec![[0.0_f32; LM4C_STATE_DIM]; v_buf.len()],
+                        );
                         if rc3 == 0
                             && (api.cu_ctx_sync)() == 0
-                            && (api.cu_dtoh)(readout.as_mut_ptr() as *mut c_void, d_ro, ro_bytes) == 0
-                            && (api.cu_dtoh)(m_buf.as_mut_ptr() as *mut c_void, d_m, ro_bytes) == 0
-                            && (api.cu_dtoh)(v_buf.as_mut_ptr() as *mut c_void, d_v, ro_bytes) == 0
+                            && (api.cu_dtoh)(t_ro.as_mut_ptr() as *mut c_void, d_ro, ro_bytes) == 0
+                            && (api.cu_dtoh)(t_m.as_mut_ptr() as *mut c_void, d_m, ro_bytes) == 0
+                            && (api.cu_dtoh)(t_v.as_mut_ptr() as *mut c_void, d_v, ro_bytes) == 0
                             && (api.cu_dtoh)(losses1.as_mut_ptr() as *mut c_void, d_loss, loss_bytes) == 0
                         {
                             let loss_after = losses1.iter().sum::<f32>() / (b as f32);
                             if loss_before.is_finite() && loss_after.is_finite() {
+                                readout.copy_from_slice(&t_ro);
+                                m_buf.copy_from_slice(&t_m);
+                                v_buf.copy_from_slice(&t_v);
                                 res = Some((loss_before, loss_after));
                             }
                         }

@@ -1,13 +1,14 @@
-//! ArkBoost v2.8.4 — Console-Free Per-Monitor DPI v2 Win32 Dashboard.
+//! ArkBoost v2.12.1 — Console-Free Per-Monitor DPI v2 Win32 Dashboard.
 //!
 //! Zero external crates, `WM_COMMAND` `BN_CLICKED` filtered, full `WM_DPICHANGED` child re-layout,
 //! CRLF-normalized 512 KiB Consolas log, clean `CoUninitialize`, `--stop-gui` support.
-//! `fan_out = 4`: `crate::ark_boost_core`, `crate::ark_boost_ini`, `crate::ark_boost_opt`, `crate::ide_win32`.
+//! `fan_out = 4`: `crate::ark_boost_core`, `crate::ark_boost_opt`, `crate::ark_boost_runtime`, `crate::ide_win32`.
 
 use std::path::PathBuf;
 
 use crate::ark_boost_core::{
-    ArkBoostMode, ArkFrameGenMode, ArkLumenQuality, ArkPolicyMode, ArkUpscaler,
+    ArkBoostMode, ArkFeatureToggle, ArkFrameGenMode, ArkGameplayProfile, ArkLumenQuality,
+    ArkPhysicsTier, ArkPolicyMode, ArkQualityBias, ArkUpscaler,
 };
 
 #[derive(Clone, Debug, Default)]
@@ -22,22 +23,40 @@ pub struct ArkGuiInitOpts {
     pub game_dir: Option<PathBuf>,
     pub config_dir: Option<PathBuf>,
     pub fast_load: bool,
+    pub keep_all_on: bool,
+    pub respect_ingame: bool,
+    pub clouds: ArkFeatureToggle,
+    pub fog: ArkFeatureToggle,
+    pub interactions: ArkFeatureToggle,
+    pub quality_bias: ArkQualityBias,
+    pub profile: ArkGameplayProfile,
+    pub map_hint: Option<String>,
+    pub physics_override: Option<ArkPhysicsTier>,
+    pub async_physics_override: Option<ArkFeatureToggle>,
+    pub bias_explicit: bool,
 }
 
 pub(crate) fn compute_eff_dpi_x(cw: i32, dpi: i32) -> i32 {
-    ((cw as i64 * 96) / 948).min(dpi as i64).max(56) as i32
+    ((cw as i64 * 96) / 948).min(dpi as i64).max(40) as i32
+}
+
+pub(crate) fn compute_eff_dpi_y(ch: i32, dpi: i32) -> i32 {
+    ((ch as i64 * 96) / 460).min(dpi as i64).max(56) as i32
 }
 
 pub(crate) fn clip_log_utf8_crlf(text: &str, max_bytes: usize) -> String {
-    let crlf = text.replace("\r\n", "\n").replace('\n', "\r\n");
-    if crlf.len() <= max_bytes {
-        return crlf;
+    let clean = text.replace('\0', "").replace("\r\n", "\n").replace('\n', "\r\n");
+    if clean.len() <= max_bytes {
+        return clean;
     }
     let mut end = max_bytes;
-    while end > 0 && !crlf.is_char_boundary(end) {
+    while end > 0 && !clean.is_char_boundary(end) {
         end -= 1;
     }
-    crlf[..end].to_string()
+    if end > 0 && clean.as_bytes()[end - 1] == b'\r' {
+        end -= 1;
+    }
+    clean[..end].to_string()
 }
 
 #[cfg(windows)]
@@ -45,20 +64,24 @@ mod win_gui {
     use std::ffi::c_void;
     use std::path::PathBuf;
     use std::ptr::{null, null_mut};
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::Mutex;
 
     use crate::ark_boost_core::{
         apply_ark_fast_load_override, apply_ark_host_overrides, default_ark_boost_data_dir,
-        format_ark_audit, format_ark_diagnostic_report, format_ark_plan, format_ark_profile_diff,
-        probe_ark_host_with_options, run_ark_roofline_bench, set_windows_high_perf_gpu_pref,
-        solve_ark_boost_plan_with_lumen, ArkBoostMode, ArkFrameGenMode, ArkHostAudit,
-        ArkLumenQuality, ArkPolicyMode, ArkUpscaler, ARK_BOOST_VERSION,
+        detect_active_ark_map_hint, explain_ark_plan_costs, format_ark_audit,
+        format_ark_diagnostic_report, format_ark_load_profile, format_ark_plan,
+        format_ark_profile_diff, probe_ark_host_with_options, run_ark_roofline_bench_sustained,
+        set_windows_dx_flip_vrr_prefs, set_windows_high_perf_gpu_pref, simulate_ark_whatif_matrix,
+        solve_ark_boost_plan_opts, ArkBoostMode, ArkFeatureToggle, ArkFrameGenMode,
+        ArkGameplayProfile, ArkHostAudit, ArkLumenQuality, ArkPhysicsTier, ArkPolicyMode,
+        ArkQualityBias, ArkSolveOpts, ArkUpscaler, ARK_BOOST_VERSION,
     };
-    use crate::ark_boost_ini::{
-        apply_ark_boost_to_dir, apply_ark_nvapi_drs_isolated, export_ark_defender_script,
-        guard_ark_boost_config, is_ark_running, launch_ark_boosted_parallel, prewarm_ark_caches,
-        restore_ark_configs, run_ark_load_bench, run_ark_self_test,
+    use crate::ark_boost_runtime::{
+        apply_ark_boost_to_dir, apply_ark_nvapi_drs_isolated, audit_vendor_driver_parity,
+        export_ark_defender_script, format_ark_live_console_presets, guard_ark_boost_config,
+        is_ark_running, launch_ark_boosted_parallel, preview_ark_ini_diff,
+        prewarm_ark_caches_for_map, restore_ark_configs, run_ark_load_bench, run_ark_self_test,
     };
     use crate::ark_boost_opt::{
         export_ark_devkit_hyperpath_plugin, repair_ark_shader_cache, run_ark_data_preflight,
@@ -68,6 +91,8 @@ mod win_gui {
 
     const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
     const WS_VISIBLE: u32 = 0x1000_0000;
+    const WS_CLIPCHILDREN: u32 = 0x0200_0000;
+    const WS_TABSTOP: u32 = 0x0001_0000;
     const WS_CHILD: u32 = 0x4000_0000;
     const WS_BORDER: u32 = 0x0080_0000;
     const WS_VSCROLL: u32 = 0x0020_0000;
@@ -111,6 +136,7 @@ mod win_gui {
     const ID_DIFF: usize = 303;
     const ID_LAUNCH: usize = 304;
     const ID_RESTORE: usize = 305;
+    const ID_SIMULATE: usize = 306;
 
     const ID_AUDIT: usize = 401;
     const ID_GUARD: usize = 402;
@@ -126,12 +152,27 @@ mod win_gui {
     const ID_DATA_BENCH: usize = 415;
     const ID_PREFLIGHT_ALL: usize = 416;
 
+    const ID_KEEP_ALL: usize = 421;
+    const ID_CLOUDS: usize = 422;
+    const ID_FOG: usize = 423;
+    const ID_INTERACT: usize = 424;
+    const ID_BIAS: usize = 425;
+    const ID_DX_PREFS: usize = 426;
+    const ID_PHYSICS: usize = 427;
+
+    const ID_EXPLAIN: usize = 431;
+    const ID_LIVE_CVARS: usize = 432;
+    const ID_VENDOR_PARITY: usize = 433;
+    const ID_LOAD_PROFILE: usize = 434;
+    const ID_INI_DIFF: usize = 435;
+    const ID_PROFILE: usize = 436;
+
     const ID_STATUS_LBL: usize = 501;
     const ID_LOG: usize = 502;
 
     const WIN_CLS_NAME: &str = "ArkBoostDashboard";
     const BASE_W: i32 = 964;
-    const BASE_H: i32 = 716;
+    const BASE_H: i32 = 776;
     const LAYOUT: &[(usize, i32, i32, i32, i32)] = &[
         (ID_STATUS_LBL, 14, 12, 920, 20),
         // Row 1: 7 Modes (x=14..934, 12px gaps)
@@ -146,16 +187,17 @@ mod win_gui {
         (ID_POLICY, 14, 74, 164, 28),
         (ID_UPSCALER, 186, 74, 114, 28),
         (ID_LUMEN, 308, 74, 128, 28),
-        (ID_FG, 444, 74, 102, 28),
-        (ID_GPU_CYC, 554, 74, 114, 28),
-        (ID_DISP_CYC, 676, 74, 124, 28),
-        (ID_ROOFLINE, 808, 74, 126, 28),
-        // Row 3: Primary Actions
-        (ID_APPLY, 14, 110, 178, 28),
-        (ID_DOCTOR, 200, 110, 178, 28),
-        (ID_DIFF, 386, 110, 178, 28),
-        (ID_LAUNCH, 572, 110, 178, 28),
-        (ID_RESTORE, 758, 110, 176, 28),
+        (ID_FG, 444, 74, 114, 28),
+        (ID_GPU_CYC, 566, 74, 114, 28),
+        (ID_DISP_CYC, 688, 74, 118, 28),
+        (ID_ROOFLINE, 814, 74, 120, 28),
+        // Row 3: Primary Actions (6 buttons across x=14..934, 8px gaps)
+        (ID_APPLY, 14, 110, 140, 28),
+        (ID_DOCTOR, 162, 110, 144, 28),
+        (ID_DIFF, 314, 110, 140, 28),
+        (ID_SIMULATE, 462, 110, 148, 28),
+        (ID_LAUNCH, 618, 110, 162, 28),
+        (ID_RESTORE, 788, 110, 146, 28),
         // Row 4: 6 Utilities (x=14..934, 8px gaps)
         (ID_AUDIT, 14, 146, 140, 28),
         (ID_GUARD, 162, 146, 132, 28),
@@ -170,6 +212,21 @@ mod win_gui {
         (ID_LOAD_BENCH, 450, 182, 140, 28),
         (ID_CACHE_REP, 598, 182, 160, 28),
         (ID_DEVKIT, 766, 182, 168, 28),
+        // Row 6: Any-Setting-ON Feature Locks, Physics Tier, Pareto Bias & Cross-Vendor DX Flip/VRR (x=14..934)
+        (ID_KEEP_ALL, 14, 218, 176, 28),
+        (ID_CLOUDS, 198, 218, 110, 28),
+        (ID_FOG, 316, 218, 96, 28),
+        (ID_INTERACT, 420, 218, 120, 28),
+        (ID_PHYSICS, 548, 218, 134, 28),
+        (ID_BIAS, 690, 218, 118, 28),
+        (ID_DX_PREFS, 816, 218, 118, 28),
+        // Row 7: Profile, Cost X-Ray, Live CVars, INI Dry-Run Diff, Vendor Parity & Load/Mod Profile (x=14..934)
+        (ID_PROFILE, 14, 254, 146, 28),
+        (ID_EXPLAIN, 168, 254, 146, 28),
+        (ID_LIVE_CVARS, 322, 254, 146, 28),
+        (ID_INI_DIFF, 476, 254, 146, 28),
+        (ID_VENDOR_PARITY, 630, 254, 146, 28),
+        (ID_LOAD_PROFILE, 784, 254, 150, 28),
     ];
 
     #[repr(C)]
@@ -223,17 +280,20 @@ mod win_gui {
         ) -> HWND;
         fn DefWindowProcW(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT;
         fn GetMessageW(m: *mut MSG, h: HWND, a: u32, b: u32) -> i32;
+        fn IsDialogMessageW(h: HWND, m: *mut MSG) -> i32;
         fn TranslateMessage(m: *const MSG) -> i32;
         fn DispatchMessageW(m: *const MSG) -> LRESULT;
         fn PostQuitMessage(c: i32);
         fn PostMessageW(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> i32;
         fn FindWindowW(cls: *const u16, t: *const u16) -> HWND;
+        fn UnregisterClassW(cls: *const u16, inst: *mut c_void) -> i32;
         fn ShowWindow(h: HWND, cmd: i32) -> i32;
         fn SetForegroundWindow(h: HWND) -> i32;
         fn GetClientRect(h: HWND, r: *mut ArkRect) -> i32;
         fn SetWindowTextW(h: HWND, t: *const u16) -> i32;
         fn SendMessageW(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT;
         fn MoveWindow(h: HWND, x: i32, y: i32, w: i32, hh: i32, r: i32) -> i32;
+        fn SetWindowPos(h: HWND, after: HWND, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
         fn GetDlgItem(h: HWND, id: i32) -> HWND;
         fn LoadCursorW(i: *mut c_void, n: *const u16) -> *mut c_void;
         fn LoadImageW(i: *mut c_void, n: *const u16, ty: u32, cx: i32, cy: i32, l: u32) -> *mut c_void;
@@ -262,6 +322,20 @@ mod win_gui {
     static SEL_UPSCALER: Mutex<ArkUpscaler> = Mutex::new(ArkUpscaler::Tsr);
     static SEL_LUMEN: Mutex<ArkLumenQuality> = Mutex::new(ArkLumenQuality::Auto);
     static SEL_FG: Mutex<ArkFrameGenMode> = Mutex::new(ArkFrameGenMode::Auto);
+    static SEL_FEATURE_MODE: AtomicUsize = AtomicUsize::new(0); // 0=Auto, 1=KeepAllON, 2=RespectInGame
+    static SEL_CLOUDS: Mutex<ArkFeatureToggle> = Mutex::new(ArkFeatureToggle::Auto);
+    static SEL_FOG: Mutex<ArkFeatureToggle> = Mutex::new(ArkFeatureToggle::Auto);
+    static SEL_INTERACT: Mutex<ArkFeatureToggle> = Mutex::new(ArkFeatureToggle::Auto);
+    fn lock_rec<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+        m.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    static SEL_PHYSICS: Mutex<Option<ArkPhysicsTier>> = Mutex::new(None);
+    static SEL_ASYNC_PHYSICS: Mutex<Option<ArkFeatureToggle>> = Mutex::new(None);
+    static SEL_BIAS: Mutex<ArkQualityBias> = Mutex::new(ArkQualityBias::Balanced);
+    static SEL_BIAS_EXPLICIT: AtomicBool = AtomicBool::new(false);
+    static SEL_PROFILE: Mutex<ArkGameplayProfile> = Mutex::new(ArkGameplayProfile::Standard);
+    static MAP_HINT_OV: Mutex<Option<String>> = Mutex::new(None);
     static SEL_GPU: AtomicUsize = AtomicUsize::new(usize::MAX);
     static SEL_DISP: AtomicUsize = AtomicUsize::new(usize::MAX);
     static SEL_FAST_LOAD: AtomicBool = AtomicBool::new(false);
@@ -269,7 +343,10 @@ mod win_gui {
     static CFG_DIR_OV: Mutex<Option<PathBuf>> = Mutex::new(None);
     static CACHED_AUDIT: Mutex<Option<ArkHostAudit>> = Mutex::new(None);
     static TASK_BUSY: AtomicBool = AtomicBool::new(false);
-    static TASK_RESULT: Mutex<Option<(Option<ArkHostAudit>, String)>> = Mutex::new(None);
+    static IS_CLOSING: AtomicBool = AtomicBool::new(false);
+    static WORKER_HANDLE: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
+    static TASK_GEN: AtomicU64 = AtomicU64::new(0);
+    static TASK_RESULT: Mutex<Option<(u64, Option<ArkHostAudit>, String)>> = Mutex::new(None);
     static H_ICON: AtomicUsize = AtomicUsize::new(0);
     static H_MAIN: AtomicUsize = AtomicUsize::new(0);
     static H_FONT_UI: AtomicUsize = AtomicUsize::new(0);
@@ -319,25 +396,73 @@ mod win_gui {
         a
     }
 
-    fn cur_selection() -> (ArkBoostMode, ArkPolicyMode, ArkUpscaler, ArkFrameGenMode, ArkLumenQuality) {
-        let m = SEL_MODE.lock().map(|x| *x).unwrap_or(ArkBoostMode::Auto);
-        let p = SEL_POLICY.lock().map(|x| *x).unwrap_or(ArkPolicyMode::MultiplayerSafe);
-        let u = SEL_UPSCALER.lock().map(|x| *x).unwrap_or(ArkUpscaler::Tsr);
-        let fg = SEL_FG.lock().map(|x| *x).unwrap_or(ArkFrameGenMode::Auto);
-        let lum = SEL_LUMEN.lock().map(|x| *x).unwrap_or(ArkLumenQuality::Auto);
-        (m, p, u, fg, lum)
+    fn cur_solve_opts_for(a: &ArkHostAudit) -> ArkSolveOpts {
+        let fm = SEL_FEATURE_MODE.load(Ordering::Relaxed);
+        ArkSolveOpts {
+            mode: SEL_MODE.lock().map(|x| *x).unwrap_or(ArkBoostMode::Auto),
+            policy: SEL_POLICY.lock().map(|x| *x).unwrap_or(ArkPolicyMode::MultiplayerSafe),
+            upscaler: SEL_UPSCALER.lock().map(|x| *x).unwrap_or(ArkUpscaler::Tsr),
+            fg_mode: SEL_FG.lock().map(|x| *x).unwrap_or(ArkFrameGenMode::Auto),
+            lumen_quality: SEL_LUMEN.lock().map(|x| *x).unwrap_or(ArkLumenQuality::Auto),
+            keep_all_on: fm == 1,
+            respect_ingame: fm == 2,
+            clouds: *lock_rec(&SEL_CLOUDS),
+            fog: *lock_rec(&SEL_FOG),
+            interactions: *lock_rec(&SEL_INTERACT),
+            quality_bias: *lock_rec(&SEL_BIAS),
+            ingame_prefs: None,
+            map_hint: lock_rec(&MAP_HINT_OV)
+                .clone()
+                .or_else(|| detect_active_ark_map_hint(&a.config_dir, a.game_root.as_deref())),
+            profile: *lock_rec(&SEL_PROFILE),
+            bias_explicit: SEL_BIAS_EXPLICIT.load(Ordering::Relaxed),
+            scale_step_delta: 0,
+            physics_override: *lock_rec(&SEL_PHYSICS),
+            async_physics_override: *lock_rec(&SEL_ASYNC_PHYSICS),
+        }
+    }
+
+    fn cur_solve_opts() -> ArkSolveOpts {
+        let fm = SEL_FEATURE_MODE.load(Ordering::Relaxed);
+        ArkSolveOpts {
+            mode: *lock_rec(&SEL_MODE),
+            policy: *lock_rec(&SEL_POLICY),
+            upscaler: *lock_rec(&SEL_UPSCALER),
+            fg_mode: *lock_rec(&SEL_FG),
+            lumen_quality: *lock_rec(&SEL_LUMEN),
+            keep_all_on: fm == 1,
+            respect_ingame: fm == 2,
+            clouds: *lock_rec(&SEL_CLOUDS),
+            fog: *lock_rec(&SEL_FOG),
+            interactions: *lock_rec(&SEL_INTERACT),
+            quality_bias: *lock_rec(&SEL_BIAS),
+            ingame_prefs: None,
+            map_hint: lock_rec(&MAP_HINT_OV).clone(),
+            profile: *lock_rec(&SEL_PROFILE),
+            bias_explicit: SEL_BIAS_EXPLICIT.load(Ordering::Relaxed),
+            scale_step_delta: 0,
+            physics_override: *lock_rec(&SEL_PHYSICS),
+            async_physics_override: *lock_rec(&SEL_ASYNC_PHYSICS),
+        }
     }
 
     fn refresh_status(hwnd: HWND, a: &ArkHostAudit) {
-        let (m, pol, up, fg, lum) = cur_selection();
-        let pol_short = if pol == ArkPolicyMode::MultiplayerSafe { "BattlEye-Safe" } else { "SP-Max" };
+        let opts = cur_solve_opts();
+        let pol_short = if opts.policy == ArkPolicyMode::MultiplayerSafe { "BattlEye-Safe" } else { "SP-Max" };
+        let fm_lbl = if opts.keep_all_on {
+            "Features: Keep All ON"
+        } else if opts.respect_ingame {
+            "Features: Respect In-Game"
+        } else {
+            "Features: Auto"
+        };
         let line = format!(
             "Mode: {} | {} | {} | Lumen:{} | FG:{} | {} ({:.1} TF) | ASA: {}",
-            m.slug(),
+            opts.mode.slug(),
             pol_short,
-            up.slug().to_ascii_uppercase(),
-            lum.label(),
-            fg.label(),
+            opts.upscaler.slug().to_ascii_uppercase(),
+            opts.lumen_quality.label(),
+            opts.fg_mode.label(),
             a.gpu_name,
             a.measured_tflops.unwrap_or(a.est_tflops),
             if a.config_dir_exists { a.storefront } else { "Not Found" }
@@ -346,15 +471,35 @@ mod win_gui {
         set_ctrl_text(
             hwnd,
             ID_POLICY,
-            if pol == ArkPolicyMode::MultiplayerSafe {
+            if opts.policy == ArkPolicyMode::MultiplayerSafe {
                 "Policy: BattlEye-Safe"
             } else {
                 "Policy: Single-Player Max"
             },
         );
-        set_ctrl_text(hwnd, ID_UPSCALER, &format!("Upscaler: {}", up.slug().to_ascii_uppercase()));
-        set_ctrl_text(hwnd, ID_LUMEN, &format!("Lumen: {}", lum.label()));
-        set_ctrl_text(hwnd, ID_FG, &format!("FG: {}", fg.label()));
+        set_ctrl_text(hwnd, ID_UPSCALER, &format!("Upscaler: {}", opts.upscaler.slug().to_ascii_uppercase()));
+        set_ctrl_text(hwnd, ID_LUMEN, &format!("Lumen: {}", opts.lumen_quality.label()));
+        set_ctrl_text(hwnd, ID_FG, &format!("FG: {}", opts.fg_mode.label()));
+        set_ctrl_text(hwnd, ID_KEEP_ALL, fm_lbl);
+        set_ctrl_text(hwnd, ID_CLOUDS, &format!("Clouds: {}", opts.clouds.label()));
+        set_ctrl_text(hwnd, ID_FOG, &format!("Fog: {}", opts.fog.label()));
+        set_ctrl_text(hwnd, ID_INTERACT, &format!("Interact: {}", opts.interactions.label()));
+        let phys_lbl = match opts.physics_override {
+            None => "Auto",
+            Some(ArkPhysicsTier::CompactUma) => "Compact",
+            Some(ArkPhysicsTier::BalancedParallel) => "Balanced",
+            Some(ArkPhysicsTier::FlagshipHighRate) => "Flagship",
+        };
+        set_ctrl_text(hwnd, ID_PHYSICS, &format!("Physics: {phys_lbl}"));
+        set_ctrl_text(hwnd, ID_BIAS, &format!("Bias: {}", opts.quality_bias.label()));
+        let prof_short = match opts.profile {
+            ArkGameplayProfile::Standard => "Standard",
+            ArkGameplayProfile::Pvp => "PvP",
+            ArkGameplayProfile::PveScenic => "Scenic",
+            ArkGameplayProfile::BossRaid => "BossRaid",
+            ArkGameplayProfile::ModdedHeavy => "Modded",
+        };
+        set_ctrl_text(hwnd, ID_PROFILE, &format!("Profile: {prof_short}"));
     }
 
     fn get_window_dpi(hwnd: HWND) -> i32 {
@@ -449,22 +594,14 @@ mod win_gui {
     }
 
     fn enable_dpi_v2() {
-        // SAFETY: optional Win10+ API lookup via kernel32; ignored if unavailable.
-        unsafe {
-            let k32 = GetModuleHandleW(to_wide("user32.dll").as_ptr()) as isize;
-            if k32 != 0 {
-                let p = GetProcAddress(k32, c"SetProcessDpiAwarenessContext".as_ptr().cast());
-                if !p.is_null() {
-                    let f: extern "system" fn(isize) -> i32 = std::mem::transmute(p);
-                    let _ = f(-4isize); // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
-                }
-            }
-        }
+        crate::ide_win32::enable_per_monitor_dpi_v2();
     }
 
     fn apply_layout(hwnd: HWND, cw: i32, ch: i32, dpi: i32) {
         let eff_dpi_x = super::compute_eff_dpi_x(cw, dpi);
-        recreate_ui_font_only(hwnd, eff_dpi_x);
+        let eff_dpi_y = super::compute_eff_dpi_y(ch, dpi);
+        let font_dpi = eff_dpi_x.min(eff_dpi_y);
+        recreate_ui_font_only(hwnd, font_dpi);
         // SAFETY: valid child controls owned by hwnd.
         unsafe {
             for &(id, x, y, w, h) in LAYOUT {
@@ -473,9 +610,9 @@ mod win_gui {
                     let _ = MoveWindow(
                         child,
                         scaled(x, eff_dpi_x),
-                        scaled(y, dpi),
+                        scaled(y, eff_dpi_y),
                         scaled(w, eff_dpi_x),
-                        scaled(h, dpi),
+                        scaled(h, eff_dpi_y),
                         1,
                     );
                 }
@@ -483,9 +620,9 @@ mod win_gui {
             let log = GetDlgItem(hwnd, ID_LOG as i32);
             if !log.is_null() {
                 let lx = scaled(14, eff_dpi_x);
-                let ly = scaled(220, dpi);
-                let lw = (cw - scaled(28, eff_dpi_x)).max(200);
-                let lh = (ch - ly - scaled(14, dpi)).max(120);
+                let ly = scaled(292, eff_dpi_y);
+                let lw = (cw - scaled(28, eff_dpi_x)).max(160);
+                let lh = (ch - ly - scaled(14, eff_dpi_y)).max(48);
                 let _ = MoveWindow(log, lx, ly, lw, lh, 1);
             }
         }
@@ -505,6 +642,9 @@ mod win_gui {
         label: &str,
         work: impl FnOnce() -> (Option<ArkHostAudit>, String) + Send + 'static,
     ) {
+        if IS_CLOSING.load(Ordering::Acquire) {
+            return;
+        }
         if TASK_BUSY
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
@@ -512,17 +652,23 @@ mod win_gui {
             set_log(hwnd, "A background task is already running — please wait for it to finish.");
             return;
         }
+        let my_gen = TASK_GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         set_log(hwnd, label);
         // SAFETY: ensures the running indicator paints immediately before returning to the message loop.
         unsafe { let _ = UpdateWindow(hwnd); }
-        std::thread::spawn(move || {
+        let spawn_res = std::thread::Builder::new().spawn(move || {
             let mut guard = BusyResetGuard(true);
-            let result = work();
-            if let Ok(mut g) = TASK_RESULT.lock() {
-                *g = Some(result);
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+            let (audit_opt, text) = match res {
+                Ok(pair) => pair,
+                Err(_) => (None, "BACKGROUND_TASK_ERROR: worker panicked".to_string()),
+            };
+            {
+                let mut g = lock_rec(&TASK_RESULT);
+                *g = Some((my_gen, audit_opt, text));
             }
             let target = H_MAIN.load(Ordering::Relaxed) as HWND;
-            if !target.is_null() {
+            if !target.is_null() && !IS_CLOSING.load(Ordering::Acquire) {
                 // SAFETY: `target` is our live main window handle (cleared on WM_DESTROY).
                 let posted = unsafe { PostMessageW(target, WM_ARK_TASK_DONE, 0, 0) != 0 };
                 if posted {
@@ -530,6 +676,17 @@ mod win_gui {
                 }
             }
         });
+        match spawn_res {
+            Ok(jh) => {
+                if let Some(prev) = lock_rec(&WORKER_HANDLE).replace(jh) {
+                    if prev.is_finished() { let _ = prev.join(); }
+                }
+            }
+            Err(e) => {
+                TASK_BUSY.store(false, Ordering::Release);
+                set_log(hwnd, &format!("BACKGROUND_TASK_SPAWN_ERROR: {e}"));
+            }
+        }
     }
 
     fn handle_button(hwnd: HWND, id: usize) {
@@ -565,6 +722,51 @@ mod win_gui {
                     *fg = fg.next();
                 }
             }
+            ID_KEEP_ALL => {
+                let cur = SEL_FEATURE_MODE.load(Ordering::Relaxed);
+                SEL_FEATURE_MODE.store((cur + 1) % 3, Ordering::Relaxed);
+            }
+            ID_CLOUDS => {
+                if let Ok(mut c) = SEL_CLOUDS.lock() {
+                    *c = c.next();
+                }
+            }
+            ID_FOG => {
+                if let Ok(mut f) = SEL_FOG.lock() {
+                    *f = f.next();
+                }
+            }
+            ID_INTERACT => {
+                if let Ok(mut it) = SEL_INTERACT.lock() {
+                    *it = it.next();
+                }
+            }
+            ID_PHYSICS => {
+                if let Ok(mut ph) = SEL_PHYSICS.lock() {
+                    *ph = match *ph {
+                        None => Some(ArkPhysicsTier::CompactUma),
+                        Some(ArkPhysicsTier::CompactUma) => Some(ArkPhysicsTier::BalancedParallel),
+                        Some(ArkPhysicsTier::BalancedParallel) => Some(ArkPhysicsTier::FlagshipHighRate),
+                        Some(ArkPhysicsTier::FlagshipHighRate) => None,
+                    };
+                }
+            }
+            ID_BIAS => {
+                let mut b = lock_rec(&SEL_BIAS);
+                *b = b.next();
+                SEL_BIAS_EXPLICIT.store(true, Ordering::Relaxed);
+            }
+            ID_PROFILE => {
+                if let Ok(mut pr) = SEL_PROFILE.lock() {
+                    *pr = match *pr {
+                        ArkGameplayProfile::Standard => ArkGameplayProfile::Pvp,
+                        ArkGameplayProfile::Pvp => ArkGameplayProfile::PveScenic,
+                        ArkGameplayProfile::PveScenic => ArkGameplayProfile::BossRaid,
+                        ArkGameplayProfile::BossRaid => ArkGameplayProfile::ModdedHeavy,
+                        ArkGameplayProfile::ModdedHeavy => ArkGameplayProfile::Standard,
+                    };
+                }
+            }
             ID_GPU_CYC => {
                 let a = current_audit(false, false);
                 if !a.all_gpus.is_empty() {
@@ -586,35 +788,79 @@ mod win_gui {
             _ => {}
         }
 
-        let force_refresh = matches!(id, ID_AUDIT | ID_GPU_CYC | ID_DISP_CYC);
+        let force_refresh = matches!(id, ID_GPU_CYC | ID_DISP_CYC);
         let a = current_audit(force_refresh, false);
-        let (mode, policy, up, fg, lum) = cur_selection();
-        let mut plan = solve_ark_boost_plan_with_lumen(&a, mode, policy, up, fg, lum);
+        let opts = cur_solve_opts_for(&a);
+        let mut plan = solve_ark_boost_plan_opts(&a, &opts);
         apply_ark_fast_load_override(&mut plan, SEL_FAST_LOAD.load(Ordering::Relaxed));
         refresh_status(hwnd, &a);
 
         match id {
             ID_MODE_AUTO | ID_MODE_1TF_EPIC | ID_MODE_1TF_FPS | ID_MODE_BAL | ID_MODE_EPIC
-            | ID_MODE_BEYOND | ID_MODE_4K30 | ID_POLICY | ID_UPSCALER | ID_LUMEN | ID_FG | ID_GPU_CYC | ID_DISP_CYC => {
+            | ID_MODE_BEYOND | ID_MODE_4K30 | ID_POLICY | ID_UPSCALER | ID_LUMEN | ID_FG
+            | ID_KEEP_ALL | ID_CLOUDS | ID_FOG | ID_INTERACT | ID_PHYSICS | ID_BIAS | ID_PROFILE
+            | ID_GPU_CYC | ID_DISP_CYC => {
+                TASK_GEN.fetch_add(1, Ordering::AcqRel);
                 set_log(hwnd, &format_ark_plan(&plan));
             }
             ID_AUDIT => {
-                set_log(hwnd, &format!("{}\n{}", format_ark_audit(&a), format_ark_plan(&plan)));
+                let fast_load = SEL_FAST_LOAD.load(Ordering::Relaxed);
+                let opts_bg = opts.clone();
+                spawn_bg_task(hwnd, "Refreshing hardware & ASA host audit (background)...", move || {
+                    let a2 = current_audit(true, false);
+                    let mut p2 = solve_ark_boost_plan_opts(&a2, &opts_bg);
+                    apply_ark_fast_load_override(&mut p2, fast_load);
+                    (Some(a2.clone()), format!("{}\n{}", format_ark_audit(&a2), format_ark_plan(&p2)))
+                });
             }
             ID_ROOFLINE => {
                 let g_idx = a.selected_gpu_idx;
-                spawn_bg_task(hwnd, "Running live D3D11 Roofline benchmark (background)...", move || {
-                    let br = run_ark_roofline_bench(g_idx);
+                let opts_bg = opts.clone();
+                spawn_bg_task(hwnd, "Running sustained D3D11 Roofline benchmark (background)...", move || {
+                    let br = run_ark_roofline_bench_sustained(g_idx);
                     let a2 = current_audit(true, false);
-                    let mut p2 = solve_ark_boost_plan_with_lumen(&a2, mode, policy, up, fg, lum);
+                    let mut p2 = solve_ark_boost_plan_opts(&a2, &opts_bg);
                     apply_ark_fast_load_override(&mut p2, SEL_FAST_LOAD.load(Ordering::Relaxed));
                     let text = format!(
-                        "=== Live D3D11 Roofline Benchmark ===\nOK={} | Adapter={} | {:.2} TF | {:.1} GB/s | {} ({:.0} ms)\nCache: {}\nNote : {}\n\n{}",
-                        br.ok, br.adapter_name, br.tflops_median, br.bw_gbs_median,
+                        "=== Sustained D3D11 Roofline Benchmark ===\nOK={} | Adapter={} | {:.2} TF | {:.1} GB/s | throttle={:.2}x | {} ({:.0} ms)\nCache: {}\nNote : {}\n\n{}",
+                        br.ok, br.adapter_name, br.tflops_median, br.bw_gbs_median, br.throttle_ratio,
                         br.roofline_class.label(), br.elapsed_ms, br.cache_path, br.note,
                         format_ark_plan(&p2)
                     );
                     (Some(a2), text)
+                });
+            }
+            ID_SIMULATE => {
+                let a_bg = a.clone();
+                let o_bg = opts.clone();
+                spawn_bg_task(hwnd, "Solving 9-config What-If Pareto Matrix (background)...", move || {
+                    (None, simulate_ark_whatif_matrix(&a_bg, &o_bg))
+                });
+            }
+            ID_EXPLAIN => {
+                let a_bg = a.clone();
+                let o_bg = opts.clone();
+                spawn_bg_task(hwnd, "Computing Per-Setting Cost X-Ray (background)...", move || {
+                    (None, explain_ark_plan_costs(&a_bg, &o_bg))
+                });
+            }
+            ID_LIVE_CVARS => {
+                TASK_GEN.fetch_add(1, Ordering::AcqRel);
+                set_log(hwnd, &format_ark_live_console_presets(&plan, None));
+            }
+            ID_INI_DIFF => {
+                TASK_GEN.fetch_add(1, Ordering::AcqRel);
+                set_log(hwnd, &preview_ark_ini_diff(&a.config_dir, &plan));
+            }
+            ID_VENDOR_PARITY => {
+                TASK_GEN.fetch_add(1, Ordering::AcqRel);
+                set_log(hwnd, &audit_vendor_driver_parity(&a, &plan));
+            }
+            ID_LOAD_PROFILE => {
+                let a_bg = a.clone();
+                let p_bg = plan.clone();
+                spawn_bg_task(hwnd, "Inspecting .utoc/CurseForge/Cache load profile (background)...", move || {
+                    (None, format_ark_load_profile(&a_bg, &p_bg))
                 });
             }
             ID_DOCTOR => {
@@ -625,16 +871,18 @@ mod win_gui {
                 });
             }
             ID_DIFF => {
+                TASK_GEN.fetch_add(1, Ordering::AcqRel);
                 set_log(hwnd, &format_ark_profile_diff(&plan));
             }
             ID_APPLY => {
                 let cfg_dir = a.config_dir.clone();
                 let p_bg = plan.clone();
+                let mh_bg = opts.map_hint.clone();
                 spawn_bg_task(hwnd, "Applying ArkBoost & pre-warming caches (background)...", move || {
                     match apply_ark_boost_to_dir(&cfg_dir, &p_bg, false) {
                         Ok(rep) => {
                             let a2 = current_audit(true, false);
-                            let pw = prewarm_ark_caches(&a2, None);
+                            let pw = prewarm_ark_caches_for_map(&a2, None, mh_bg.as_deref());
                             let text = format!(
                                 "APPLY_OK | {} settings written | backups=(E:{},G:{},S:{}) | ro_cleared={}\nConfig Dir: {}\nPrewarm   : {:.1} MB / {} files in {:.0} ms ({:.0} MB/s)\n\n{}",
                                 rep.settings_written, rep.engine_backup, rep.gus_backup, rep.scalability_backup,
@@ -649,15 +897,17 @@ mod win_gui {
             }
             ID_LAUNCH => {
                 if is_ark_running() {
+                    TASK_GEN.fetch_add(1, Ordering::AcqRel);
                     set_log(hwnd, "LAUNCH_SKIP: ArkAscended.exe is already running.");
                 } else {
                     let a_bg = a.clone();
                     let p_bg = plan.clone();
+                    let mh_bg = opts.map_hint.clone();
                     spawn_bg_task(
                         hwnd,
                         "Stage-1 critical warm & launching ASA (Stage-2 overlapped)...",
                         move || {
-                            let msg = match launch_ark_boosted_parallel(&a_bg, &p_bg, false, None, false) {
+                            let msg = match launch_ark_boosted_parallel(&a_bg, &p_bg, false, mh_bg.as_deref(), false) {
                                 Ok(m) => m,
                                 Err(e) => format!("LAUNCH_ERROR: {e}"),
                             };
@@ -699,6 +949,7 @@ mod win_gui {
                 });
             }
             ID_DGPU => {
+                TASK_GEN.fetch_add(1, Ordering::AcqRel);
                 if let Some(exe) = &a.game_exe {
                     match set_windows_high_perf_gpu_pref(exe) {
                         Ok(()) => {
@@ -707,6 +958,27 @@ mod win_gui {
                             set_log(hwnd, &format!("Pinned High-Performance dGPU for {}", exe.display()));
                         }
                         Err(e) => set_log(hwnd, &format!("GPU_PREF_ERROR: {e}")),
+                    }
+                } else {
+                    set_log(hwnd, "ArkAscended.exe not located — set --game-dir first.");
+                }
+            }
+            ID_DX_PREFS => {
+                TASK_GEN.fetch_add(1, Ordering::AcqRel);
+                if let Some(exe) = &a.game_exe {
+                    match set_windows_dx_flip_vrr_prefs(exe) {
+                        Ok(()) => {
+                            let a2 = current_audit(true, false);
+                            refresh_status(hwnd, &a2);
+                            set_log(
+                                hwnd,
+                                &format!(
+                                    "Enabled cross-vendor DirectX Flip-Model + VRR optimization (SwapEffectUpgradeEnable=1, VRROptimizeEnable=1) for:\n{}",
+                                    exe.display()
+                                ),
+                            );
+                        }
+                        Err(e) => set_log(hwnd, &format!("DX_PREFS_ERROR: {e}")),
                     }
                 } else {
                     set_log(hwnd, "ArkAscended.exe not located — set --game-dir first.");
@@ -725,6 +997,7 @@ mod win_gui {
                 );
             }
             ID_DEFENDER => {
+                TASK_GEN.fetch_add(1, Ordering::AcqRel);
                 let out_dir = default_ark_boost_data_dir();
                 match export_ark_defender_script(&out_dir, &a) {
                     Ok(path) => set_log(hwnd, &format!("Exported auditable Defender exclusion script:\n{path}")),
@@ -807,6 +1080,7 @@ mod win_gui {
                 });
             }
             ID_DEVKIT => {
+                TASK_GEN.fetch_add(1, Ordering::AcqRel);
                 let out_dir = default_ark_boost_data_dir();
                 match export_ark_devkit_hyperpath_plugin(&out_dir) {
                     Ok((root, n)) => set_log(
@@ -834,11 +1108,13 @@ mod win_gui {
             WM_ARK_TASK_DONE => {
                 let res = TASK_RESULT.lock().ok().and_then(|mut g| g.take());
                 TASK_BUSY.store(false, Ordering::Release);
-                if let Some((audit_opt, text)) = res {
-                    if let Some(a2) = audit_opt {
-                        refresh_status(hwnd, &a2);
+                if let Some((msg_gen, audit_opt, text)) = res {
+                    if msg_gen == TASK_GEN.load(Ordering::Acquire) {
+                        if let Some(a2) = audit_opt {
+                            refresh_status(hwnd, &a2);
+                        }
+                        set_log(hwnd, &text);
                     }
-                    set_log(hwnd, &text);
                 }
                 return 0;
             }
@@ -885,18 +1161,17 @@ mod win_gui {
                 unsafe {
                     if lp != 0 {
                         let r = &*(lp as *const ArkRect);
-                        let _ = MoveWindow(hwnd, r.left, r.top, r.right - r.left, r.bottom - r.top, 1);
+                        // SWP_NOZORDER (0x0004) | SWP_NOACTIVATE (0x0010)
+                        let _ = SetWindowPos(hwnd, null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top, 0x0014);
                     }
                     let mut cr = ArkRect::default();
                     let _ = GetClientRect(hwnd, &mut cr);
                     let cur_dpi = CUR_DPI.load(Ordering::Relaxed) as i32;
                     let cw = cr.right - cr.left;
                     let ch = cr.bottom - cr.top;
-                    if cw > 0 && ch > 0 {
-                        if new_dpi >= 72 {
-                            let eff_dpi_x = super::compute_eff_dpi_x(cw, cur_dpi);
-                            recreate_fonts_for_dpi(hwnd, eff_dpi_x, cur_dpi);
-                        }
+                    if cw > 0 && ch > 0 && new_dpi >= 72 {
+                        let font_dpi = super::compute_eff_dpi_x(cw, cur_dpi).min(super::compute_eff_dpi_y(ch, cur_dpi));
+                        recreate_fonts_for_dpi(hwnd, font_dpi, cur_dpi);
                         apply_layout(hwnd, cw, ch, cur_dpi);
                     }
                 }
@@ -907,17 +1182,14 @@ mod win_gui {
                 // so owned GDI fonts and icons are freed deterministically before PostQuitMessage.
             }
             WM_DESTROY => {
-                // SAFETY: releases owned GDI/Icon objects once.
-                unsafe {
-                    let f1 = H_FONT_UI.swap(0, Ordering::Relaxed) as *mut c_void;
-                    if !f1.is_null() { let _ = DeleteObject(f1); }
-                    let f2 = H_FONT_MONO.swap(0, Ordering::Relaxed) as *mut c_void;
-                    if !f2.is_null() { let _ = DeleteObject(f2); }
-                    let ic = H_ICON.swap(0, Ordering::Relaxed) as *mut c_void;
-                    if !ic.is_null() { let _ = DestroyIcon(ic); }
-                    H_MAIN.store(0, Ordering::Relaxed);
-                    PostQuitMessage(0);
+                // Defer GDI/Icon destruction until after the message loop exits so children never hold freed handles.
+                IS_CLOSING.store(true, Ordering::Release);
+                H_MAIN.store(0, Ordering::Relaxed);
+                if let Some(jh) = lock_rec(&WORKER_HANDLE).take() {
+                    let _ = jh.join();
                 }
+                // SAFETY: posts WM_QUIT to exit message loop cleanly.
+                unsafe { PostQuitMessage(0); }
                 return 0;
             }
             _ => {}
@@ -974,11 +1246,28 @@ mod win_gui {
         if let Ok(mut u) = SEL_UPSCALER.lock() { *u = opts.upscaler; }
         if let Ok(mut fg) = SEL_FG.lock() { *fg = opts.fg_mode; }
         if let Ok(mut lm) = SEL_LUMEN.lock() { *lm = opts.lumen_q; }
+        SEL_FEATURE_MODE.store(
+            if opts.keep_all_on { 1 } else if opts.respect_ingame { 2 } else { 0 },
+            Ordering::Relaxed,
+        );
+        if let Ok(mut c) = SEL_CLOUDS.lock() { *c = opts.clouds; }
+        if let Ok(mut f) = SEL_FOG.lock() { *f = opts.fog; }
+        if let Ok(mut it) = SEL_INTERACT.lock() { *it = opts.interactions; }
+        *lock_rec(&SEL_PHYSICS) = opts.physics_override;
+        *lock_rec(&SEL_ASYNC_PHYSICS) = opts.async_physics_override;
+        *lock_rec(&SEL_BIAS) = opts.quality_bias;
+        SEL_BIAS_EXPLICIT.store(opts.bias_explicit, Ordering::Relaxed);
+        *lock_rec(&SEL_PROFILE) = opts.profile;
+        *lock_rec(&MAP_HINT_OV) = opts.map_hint;
         SEL_GPU.store(opts.gpu_idx.map(|v| v as usize).unwrap_or(usize::MAX), Ordering::Relaxed);
         SEL_DISP.store(opts.disp_idx.map(|v| v as usize).unwrap_or(usize::MAX), Ordering::Relaxed);
         SEL_FAST_LOAD.store(opts.fast_load, Ordering::Relaxed);
-        if let Ok(mut g) = GAME_DIR_OV.lock() { *g = opts.game_dir; }
-        if let Ok(mut c) = CFG_DIR_OV.lock() { *c = opts.config_dir; }
+        *lock_rec(&GAME_DIR_OV) = opts.game_dir;
+        *lock_rec(&CFG_DIR_OV) = opts.config_dir;
+        *lock_rec(&CACHED_AUDIT) = None;
+        *lock_rec(&TASK_RESULT) = None;
+        TASK_BUSY.store(false, Ordering::Release);
+        IS_CLOSING.store(false, Ordering::Release);
         enable_dpi_v2();
 
         // SAFETY: detach console only if this process is its sole owner.
@@ -1043,12 +1332,13 @@ mod win_gui {
             let title = format!("ArkBoost v{ARK_BOOST_VERSION} — ARK: Survival Ascended (OptiFlow + HyperPath + Physics + Data)");
             let hwnd = CreateWindowExW(
                 0, cls_w.as_ptr(), to_wide(&title).as_ptr(),
-                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
                 if wa_w > 0 && wa_h > 0 { wx } else { CW_USEDEFAULT },
                 if wa_w > 0 && wa_h > 0 { wy } else { CW_USEDEFAULT },
                 ww, wh, null_mut(), null_mut(), inst, null_mut(),
             );
             if hwnd.is_null() {
+                let _ = UnregisterClassW(cls_w.as_ptr(), inst);
                 let ic = H_ICON.swap(0, Ordering::Relaxed) as *mut c_void;
                 if !ic.is_null() { let _ = DestroyIcon(ic); }
                 if co_ok { CoUninitialize(); }
@@ -1095,6 +1385,7 @@ mod win_gui {
                 (ID_APPLY, "Apply Boost"),
                 (ID_DOCTOR, "Doctor (16-Check)"),
                 (ID_DIFF, "Profile Diff"),
+                (ID_SIMULATE, "What-If Matrix"),
                 (ID_LAUNCH, "Pre-Warm + Launch"),
                 (ID_RESTORE, "Restore Original"),
                 (ID_AUDIT, "Refresh Audit"),
@@ -1109,15 +1400,28 @@ mod win_gui {
                 (ID_LOAD_BENCH, "Load Bench"),
                 (ID_CACHE_REP, "Repair PSO Cache"),
                 (ID_DEVKIT, "Export DevKit Mod"),
+                (ID_KEEP_ALL, "Features: Auto"),
+                (ID_CLOUDS, "Clouds: Auto"),
+                (ID_FOG, "Fog: Auto"),
+                (ID_INTERACT, "Interact: Auto"),
+                (ID_PHYSICS, "Physics: Auto"),
+                (ID_BIAS, "Bias: Balanced"),
+                (ID_DX_PREFS, "DX Flip/VRR"),
+                (ID_PROFILE, "Profile: Standard"),
+                (ID_EXPLAIN, "Cost X-Ray"),
+                (ID_LIVE_CVARS, "Live Console CVars"),
+                (ID_INI_DIFF, "INI Dry-Run Diff"),
+                (ID_VENDOR_PARITY, "Driver / Upscaler"),
+                (ID_LOAD_PROFILE, "Load && Mod Profile"),
             ];
             for &(id, lbl) in buttons {
-                let _ = create_child(hwnd, "BUTTON", lbl, 0, id, inst, ui_font);
+                let _ = create_child(hwnd, "BUTTON", lbl, WS_TABSTOP, id, inst, ui_font);
             }
             let log = create_child(
                 hwnd,
                 "EDIT",
                 "",
-                WS_BORDER | WS_VSCROLL | WS_HSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_AUTOHSCROLL | ES_READONLY,
+                WS_TABSTOP | WS_BORDER | WS_VSCROLL | WS_HSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_AUTOHSCROLL | ES_READONLY,
                 ID_LOG,
                 inst,
                 mono_font,
@@ -1129,10 +1433,11 @@ mod win_gui {
             let mut cr = ArkRect::default();
             let _ = GetClientRect(hwnd, &mut cr);
             apply_layout(hwnd, (cr.right - cr.left).max(400), (cr.bottom - cr.top).max(300), dpi);
+            let _ = ShowWindow(hwnd, 5); // SW_SHOW
             let _ = UpdateWindow(hwnd);
             let a = current_audit(true, false);
-            let (m0, pol0, up0, fg0, lum0) = cur_selection();
-            let mut p = solve_ark_boost_plan_with_lumen(&a, m0, pol0, up0, fg0, lum0);
+            let opts0 = cur_solve_opts_for(&a);
+            let mut p = solve_ark_boost_plan_opts(&a, &opts0);
             apply_ark_fast_load_override(&mut p, SEL_FAST_LOAD.load(Ordering::Relaxed));
             refresh_status(hwnd, &a);
             set_log(hwnd, &format!("{}\n{}", format_ark_audit(&a), format_ark_plan(&p)));
@@ -1140,9 +1445,18 @@ mod win_gui {
 
             let mut msg: MSG = std::mem::zeroed();
             while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-                let _ = TranslateMessage(&msg);
-                let _ = DispatchMessageW(&msg);
+                if IsDialogMessageW(hwnd, &mut msg) == 0 {
+                    let _ = TranslateMessage(&msg);
+                    let _ = DispatchMessageW(&msg);
+                }
             }
+            let f1 = H_FONT_UI.swap(0, Ordering::Relaxed) as *mut c_void;
+            if !f1.is_null() { let _ = DeleteObject(f1); }
+            let f2 = H_FONT_MONO.swap(0, Ordering::Relaxed) as *mut c_void;
+            if !f2.is_null() { let _ = DeleteObject(f2); }
+            let ic = H_ICON.swap(0, Ordering::Relaxed) as *mut c_void;
+            if !ic.is_null() { let _ = DestroyIcon(ic); }
+            let _ = UnregisterClassW(cls_w.as_ptr(), inst);
             if co_ok { CoUninitialize(); }
         }
         Ok(())

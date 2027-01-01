@@ -16,7 +16,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const HYPER_UNREAL_VERSION: &str = "4.0.1";
+pub const HYPER_UNREAL_VERSION: &str = "4.1.0";
 pub const UBT_MARKER: &str = "<!-- hyper_unreal managed -->";
 
 /// Writes text to `path`, emitting a clear Perforce/VCS-friendly error if the file is read-only.
@@ -156,7 +156,10 @@ pub fn parse_launcher_installed_dat(json: &str) -> Vec<UeEngineEntry> {
             }
             let obj = &json[start..i];
             // Only inspect leaf installation objects (skip outer wrapper containing nested objects).
-            if obj[1..obj.len().saturating_sub(1)].contains('{') {
+            if depth != 0 || obj.len() < 2 {
+                break;
+            }
+            if obj[1..obj.len() - 1].contains('{') {
                 i = start + 1;
                 continue;
             }

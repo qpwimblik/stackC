@@ -66,11 +66,13 @@ pub fn zpt_map_client_to_canvas(
 }
 
 fn truncate_display(s: &str, max_chars: usize) -> String {
-    if s.len() <= max_chars || max_chars < 4 {
+    let total = s.chars().count();
+    if total <= max_chars || max_chars < 4 {
         return s.to_string();
     }
-    let tail_n = max_chars - 3;
-    format!("...{}", &s[s.len() - tail_n..])
+    let skip_n = total - (max_chars - 3);
+    let tail: String = s.chars().skip(skip_n).collect();
+    format!("...{}", tail)
 }
 
 fn zpt_cpu_pills() -> [&'static str; 6] {
@@ -677,8 +679,8 @@ impl ZptStudioApp {
         let end = self.log_lines.len().saturating_sub(self.scroll_row);
         let start = end.saturating_sub(max_vis);
         for (i, line) in self.log_lines[start..end].iter().enumerate() {
-            let shown = &line[..line.len().min(144)];
-            draw_text_rgba(&mut self.rgba, ZPT_GUI_W, ZPT_GUI_H, 34, 412 + (i as i32) * 20, 1, shown, [186, 228, 198, 255], true, true, false);
+            let shown: String = line.chars().take(144).collect();
+            draw_text_rgba(&mut self.rgba, ZPT_GUI_W, ZPT_GUI_H, 34, 412 + (i as i32) * 20, 1, &shown, [186, 228, 198, 255], true, true, false);
         }
     }
 
@@ -722,8 +724,10 @@ impl ZptStudioApp {
                 rep.file_count, rep.unique_blobs, rep.dedup_saved_bytes,
                 rep.total_raw_bytes, rep.archive_bytes, rep.ratio, rep.archive_sha256_ok
             );
-            draw_text_rgba(&mut self.rgba, ZPT_GUI_W, ZPT_GUI_H, 34, 193, 1, &l1[..l1.len().min(144)], [220, 238, 255, 255], true, true, false);
-            draw_text_rgba(&mut self.rgba, ZPT_GUI_W, ZPT_GUI_H, 34, 214, 1, &l2[..l2.len().min(144)], [144, 238, 192, 255], true, true, false);
+            let l1_s: String = l1.chars().take(144).collect();
+            let l2_s: String = l2.chars().take(144).collect();
+            draw_text_rgba(&mut self.rgba, ZPT_GUI_W, ZPT_GUI_H, 34, 193, 1, &l1_s, [220, 238, 255, 255], true, true, false);
+            draw_text_rgba(&mut self.rgba, ZPT_GUI_W, ZPT_GUI_H, 34, 214, 1, &l2_s, [144, 238, 192, 255], true, true, false);
         } else {
             draw_text_rgba(&mut self.rgba, ZPT_GUI_W, ZPT_GUI_H, 34, 204, 1, "Drop any .zpt file here or click [OPEN .ZPT] to inspect contents, verify SHA-256, and unpack.", [172, 206, 238, 255], true, true, false);
         }
@@ -832,5 +836,13 @@ mod tests {
         assert_eq!(app.render_zpt_studio().len(), ZPT_GUI_W * ZPT_GUI_H * 4);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn truncate_display_handles_multibyte_utf8() {
+        let s = "αβγδεζηθικλμνξοπρστυφχψω";
+        let out = truncate_display(s, 8);
+        assert!(out.starts_with("..."));
+        assert_eq!(out.chars().count(), 8);
     }
 }

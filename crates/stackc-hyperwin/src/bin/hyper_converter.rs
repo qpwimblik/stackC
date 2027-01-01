@@ -9,7 +9,7 @@
 
 use std::env;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 
@@ -249,7 +249,7 @@ fn run_self_test(on_log: &mut dyn FnMut(&str)) -> Result<ConversionVerifyReport,
     let mp4_out = dir.join("merged_4k60_dovi_flac2496_eac3.mp4");
 
     on_log("[self-test] Synthesizing test MP3 (44.1 kHz, 192 kbps)...");
-    let ok_mp3 = Command::new(&tools.ffmpeg)
+    let ok_mp3 = hc_cmd_no_window(&tools.ffmpeg)
         .args([
             "-v", "error", "-y", "-f", "lavfi",
             "-i", "sine=frequency=1000:sample_rate=44100:duration=2",
@@ -275,7 +275,7 @@ fn run_self_test(on_log: &mut dyn FnMut(&str)) -> Result<ConversionVerifyReport,
     }
 
     on_log("[self-test] Synthesizing multi-input clips (720p24 + 1080p30)...");
-    let ok_c1 = Command::new(&tools.ffmpeg)
+    let ok_c1 = hc_cmd_no_window(&tools.ffmpeg)
         .args([
             "-v", "error", "-y",
             "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=24:duration=0.4",
@@ -285,7 +285,7 @@ fn run_self_test(on_log: &mut dyn FnMut(&str)) -> Result<ConversionVerifyReport,
         .arg(&clip1)
         .status()
         .map_err(|e| format!("synth clip1: {}", e))?;
-    let ok_c2 = Command::new(&tools.ffmpeg)
+    let ok_c2 = hc_cmd_no_window(&tools.ffmpeg)
         .args([
             "-v", "error", "-y",
             "-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=30:duration=0.4",
@@ -454,7 +454,7 @@ fn run_self_test(on_log: &mut dyn FnMut(&str)) -> Result<ConversionVerifyReport,
     let png_24mp = dir.join("test_out_24mp_hdr16.png");
     let png_1mp = dir.join("test_out_1mp_hdr16.png");
     on_log("[self-test] Synthesizing test JPG (1500x1000, 3:2)...");
-    let ok_jpg = Command::new(&tools.ffmpeg)
+    let ok_jpg = hc_cmd_no_window(&tools.ffmpeg)
         .args([
             "-v", "error", "-y", "-f", "lavfi",
             "-i", "mandelbrot=size=1500x1000:rate=1",
@@ -532,7 +532,7 @@ fn run_self_test_sr_and_lowres(
     let clip360 = dir.join("clip_360p24_motion.mp4");
     let ofa_stress_out = dir.join("clip_360p_4k60_forced_ofa.mp4");
     on_log("[self-test] Running 360p -> 4K60 HDR10 forced-OFA GPU artifact stress test...");
-    let ok_360 = Command::new(&tools.ffmpeg)
+    let ok_360 = hc_cmd_no_window(&tools.ffmpeg)
         .args([
             "-v", "error", "-y",
             "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24:duration=0.6",
@@ -613,7 +613,7 @@ fn run_self_test_sr_and_lowres(
         let clip240 = dir.join("clip_240p24_lowres.mp4");
         let out240 = dir.join("clip_240p_4k60_cascade_hdr10.mp4");
         on_log("[self-test] Running 240p -> 4K60 HDR10 low-res music-video upgrade check...");
-        let ok_240 = Command::new(&tools.ffmpeg)
+        let ok_240 = hc_cmd_no_window(&tools.ffmpeg)
             .args([
                 "-v", "error", "-y",
                 "-f", "lavfi", "-i", "testsrc2=size=426x240:rate=24:duration=0.35",
@@ -657,7 +657,7 @@ fn run_self_test_sr_and_lowres(
     let clip_ntsc = dir.join("clip_360p_2997.mp4");
     let out_ntsc = dir.join("clip_360p_4k_native_hdr10.mp4");
     on_log("[self-test] Running 29.97fps (30000/1001) -> 4K Native HDR10 cadence check...");
-    let ok_ntsc = Command::new(&tools.ffmpeg)
+    let ok_ntsc = hc_cmd_no_window(&tools.ffmpeg)
         .args([
             "-v", "error", "-y",
             "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30000/1001:duration=0.5",
@@ -1055,6 +1055,7 @@ mod win32_gui {
     #[link(name = "user32")]
     extern "system" {
         fn SetTimer(hwnd: HWND, id: usize, elapse: u32, f: usize) -> usize;
+        fn KillTimer(hwnd: HWND, id: usize) -> i32;
     }
 
     const WM_DESTROY: u32 = 0x0002;
@@ -1554,17 +1555,25 @@ mod win32_gui {
                 let filt = wide_filter(&[("Media Files", "*.mp4;*.flac;*.png;*.jpg;*.jpeg;*.mkv;*.mov;*.mp3"), ("All Files", "*.*")]);
                 let picked = hc_pick_files(hwnd, "Inspect Converted File", &filt, false);
                 if let Some(p) = picked.into_iter().next() {
-                    let res = hc_inspect_any(&p);
+                    let (tx, rx) = mpsc::channel();
                     SHELL.with(|cell| {
                         if let Ok(mut opt) = cell.try_borrow_mut() {
                             if let Some(sh) = opt.as_mut() {
-                                match res {
-                                    Ok(rep) => {
-                                        sh.gui.status_line = rep.summary.clone();
-                                        sh.gui.last_verify = Some(rep);
-                                    }
-                                    Err(e) => sh.gui.status_line = format!("Inspect ERR: {}", e),
-                                }
+                                sh.gui.busy = true;
+                                sh.gui.progress = 0.25;
+                                sh.gui.status_line = format!("Inspecting {}...", p.file_name().and_then(|s| s.to_str()).unwrap_or("file"));
+                                sh.rx = Some(rx);
+                            }
+                        }
+                    });
+                    thread::spawn(move || {
+                        let res = hc_inspect_any(&p);
+                        match res {
+                            Ok(rep) => {
+                                let _ = tx.send(WorkerMsg::Done(rep.summary.clone(), None, Some(rep)));
+                            }
+                            Err(e) => {
+                                let _ = tx.send(WorkerMsg::Done(format!("Inspect ERR: {}", e), None, None));
                             }
                         }
                     });
@@ -1666,9 +1675,13 @@ mod win32_gui {
                 0
             }
             WM_DESTROY => {
-                unsafe { PostQuitMessage(0) };
+                unsafe {
+                    KillTimer(hwnd, TIMER_POLL);
+                    PostQuitMessage(0);
+                }
                 0
             }
+            0x0014 => 1, // WM_ERASEBKGND: suppress GDI flicker on 120ms timer repaint
             _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
         }
     }
@@ -1810,3 +1823,5 @@ mod tests {
             .ends_with("sample_merged_4k24_hdr10.mp4"));
     }
 }
+
+use stackc_hyperwin::hyper_conv_media::hc_cmd_no_window;

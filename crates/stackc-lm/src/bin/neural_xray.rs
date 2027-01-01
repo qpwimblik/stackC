@@ -45,8 +45,8 @@ fn launch_workshop() -> Result<String, String> {
     let path_str = html.display().to_string();
     #[cfg(windows)]
     {
-        Command::new("cmd")
-            .args(["/C", "start", "", &path_str])
+        Command::new("explorer.exe")
+            .arg(&path_str)
             .spawn()
             .map_err(|e| format!("Failed to open browser: {e}"))?;
         Ok(format!("Launched Neural X-Ray Workshop: {path_str}"))
@@ -145,7 +145,7 @@ fn main() {
             }
         }
         "audit-gguf" => {
-            let Some(path_str) = args.get(1) else {
+            let Some(path_str) = pos.get(1) else {
                 eprintln!("ERROR: missing <file.gguf>");
                 print_usage();
                 process::exit(2);
@@ -171,7 +171,7 @@ fn main() {
             }
         }
         "diff-gguf" => {
-            let (Some(base_s), Some(mod_s)) = (args.get(1), args.get(2)) else {
+            let (Some(base_s), Some(mod_s)) = (pos.get(1), pos.get(2)) else {
                 eprintln!("ERROR: missing <base.gguf> <mod.gguf>");
                 print_usage();
                 process::exit(2);

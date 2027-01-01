@@ -376,7 +376,6 @@ extern "system" fn studio_wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
         WM_ERASEBKGND => 1,
         WM_CLOSE => {
             push_studio_ui_event(UiEvent::Close);
-            unsafe { DestroyWindow(hwnd) };
             0
         }
         WM_DESTROY => {

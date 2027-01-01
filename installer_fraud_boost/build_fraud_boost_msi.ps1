@@ -64,13 +64,13 @@ $ddfPath = Join-Path $stage 'FraudBoost.ddf'
 $ddfLines = @(
     '.OPTION EXPLICIT',
     '.Set CabinetNameTemplate=FraudBoost.cab',
-    ('.Set DiskDirectory1=' + $stage),
+    '.Set DiskDirectory1=.',
     '.Set CompressionType=MSZIP',
     '.Set Cabinet=ON',
     '.Set Compress=ON',
     '.Set MaxDiskSize=0'
 )
-foreach ($p in $payloadDefs) { $ddfLines += ('"' + $p.Src + '" ' + $p.Id) }
+foreach ($p in $payloadDefs) { Copy-Item -Force $p.Src (Join-Path $stage $p.Id); $ddfLines += ('"' + $p.Id + '" ' + $p.Id) }
 Set-Content -Path $ddfPath -Value ($ddfLines -join "`r`n") -Encoding ASCII
 Push-Location $stage
 try {
@@ -137,14 +137,14 @@ foreach ($stmt in $ddl) { Exec-Sql $db $stmt }
 $si = $db.SummaryInformation(20)
 $si.Property(1)  = 1252
 $si.Property(2)  = 'FraudBoost Installation Database'
-$si.Property(3)  = 'FraudBoost v1.0.0 — Offline Fraud Detection & Forensic Workstation (Static-CRT x64)'
+$si.Property(3)  = 'FraudBoost v1.0.0 â€” Offline Fraud Detection & Forensic Workstation (Static-CRT x64)'
 $si.Property(4)  = 'stackC / FraudBoost Project'
 $si.Property(5)  = 'Fraud;AML;Forensics;SAR;HyperSAT;MUS;ChromaSAT;Morton23;BalTrit64;SHA256;ZCBF;Offline;x64'
 $si.Property(6)  = '100% offline fraud detection suite: Bierman RLS + S^3 drift + live feedback, SWAR21 Pareto + Conic BnB + ZCBF false-decline barrier, ChromaSAT K4 mule rings + Morton23 impossible travel, HyperSAT MUS policy debugger, BalTrit64 duplicate invoices, and SHA-256 sealed SAR reports.'
 $si.Property(7)  = 'x64;1033'
 $si.Property(9)  = ('{' + [guid]::NewGuid().ToString().ToUpper() + '}')
 $si.Property(14) = 500
-$si.Property(15) = 2
+$si.Property(15) = 10
 $si.Property(18) = 'FraudBoost Native MSI Builder'
 $si.Property(19) = 2
 $si.Persist()
@@ -158,7 +158,7 @@ $props = [ordered]@{
     'Manufacturer'           = 'stackC / FraudBoost Project'
     'ProductLanguage'        = '1033'
     'REINSTALLMODE'          = 'amus'
-    'ALLUSERS'               = '2'
+    'ALLUSERS'               = '2'; 'MSIINSTALLPERUSER'='1'
     'ADD_STARTMENU'          = '1'
     'ADD_DESKTOP'            = '1'
     'ADD_PATH'               = '1'
@@ -166,7 +166,7 @@ $props = [ordered]@{
     'ARPCOMMENTS'            = '100% offline fraud detection & forensic workstation powered by stackC (zero cloud, SHA-256 evidence seals).'
     'DefaultUIFont'          = 'DlgFont8'
     'ErrorDialog'            = 'ErrorDlg'
-    'SecureCustomProperties' = 'ADD_STARTMENU;ADD_DESKTOP;ADD_PATH;INSTALLFOLDER;MSIINSTALLPERUSER;OLD_VERSION_FOUND;OLD_FB_EXE'
+    'SecureCustomProperties' = 'ADD_STARTMENU;ADD_DESKTOP;ADD_PATH;INSTALLFOLDER;MSIINSTALLPERUSER;OLD_VERSION_FOUND;OLD_FB_EXE;NEWER_VERSION_FOUND;CLI_INSTALLFOLDER;PERUSER_DIR_SET'
 }
 foreach ($k in $props.Keys) {
     Exec-Sql $db ('INSERT INTO `Property` (`Property`, `Value`) VALUES ({0}, {1})' -f (SqlStr $k), (SqlStr $props[$k]))
@@ -176,7 +176,7 @@ Exec-Sql $db 'INSERT INTO `LaunchCondition` (`Condition`, `Description`) VALUES 
 
 $dirs = @(
     @('TARGETDIR',            $null,                  'SourceDir'),
-    @('ProgramFiles64Folder', 'TARGETDIR',            '.:PFiles64'),
+    @('ProgramFiles64Folder', 'TARGETDIR',            '.:PFiles64'),@('LocalAppDataFolder','TARGETDIR','.:LocalApp'),@('UserProgramsFolder','LocalAppDataFolder','Programs'),
     @('INSTALLFOLDER',        'ProgramFiles64Folder', 'FBOOST|FraudBoost'),
     @('ProgramMenuFolder',    'TARGETDIR',            '.:Programs'),
     @('StartMenuSubFolder',   'ProgramMenuFolder',    'FBOOST|FraudBoost'),
@@ -248,6 +248,11 @@ foreach ($s in $shortcuts) {
 }
 
 Exec-Sql $db ('INSERT INTO `Upgrade` (`UpgradeCode`, `VersionMin`, `VersionMax`, `Language`, `Attributes`, `Remove`, `ActionProperty`) VALUES ({0}, ''0.0.0'', ''1.0.0'', NULL, 768, NULL, ''OLD_VERSION_FOUND'')' -f (SqlStr $upgradeGuid))
+Exec-Sql $db 'INSERT INTO `LaunchCondition` (`Condition`,`Description`) VALUES (''NOT NEWER_VERSION_FOUND'',''A newer version of FraudBoost is already installed.'')'
+Exec-Sql $db 'INSERT INTO `Upgrade` (`UpgradeCode`,`VersionMin`,`VersionMax`,`Language`,`Attributes`,`Remove`,`ActionProperty`) VALUES (''{C73E91A4-6B28-4F19-A5D3-91E8C4B62033}'',''1.0.0'',NULL,NULL,2,NULL,''NEWER_VERSION_FOUND'')'
+Exec-Sql $db 'INSERT INTO `CustomAction` (`Action`,`Type`,`Source`,`Target`) VALUES (''SaveCliInstallDir'',51,''CLI_INSTALLFOLDER'',''[INSTALLFOLDER]'')'
+Exec-Sql $db 'INSERT INTO `CustomAction` (`Action`,`Type`,`Source`,`Target`) VALUES (''SetPerUserInstallDir'',35,''INSTALLFOLDER'',''[LocalAppDataFolder]Programs\FraudBoost'')'
+Exec-Sql $db 'INSERT INTO `CustomAction` (`Action`,`Type`,`Source`,`Target`) VALUES (''MarkPerUserDirSet'',51,''PERUSER_DIR_SET'',''1'')'
 Exec-Sql $db 'INSERT INTO `RegLocator` (`Signature_`, `Root`, `Key`, `Name`, `Type`) VALUES (''RegOldFbExeMachine'', 2, ''SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\fraud_boost.exe'', NULL, 17)'
 Exec-Sql $db 'INSERT INTO `RegLocator` (`Signature_`, `Root`, `Key`, `Name`, `Type`) VALUES (''RegOldFbExeUser'', 1, ''SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\fraud_boost.exe'', NULL, 17)'
 Exec-Sql $db 'INSERT INTO `AppSearch` (`Property`, `Signature_`) VALUES (''OLD_FB_EXE'', ''RegOldFbExeMachine'')'
@@ -277,7 +282,7 @@ $dialogs = @(
     @('ExitDlg',        50, 50, 360, 150, 3, 'FraudBoost Setup Complete',     'FinishBtn',         'FinishBtn',  'FinishBtn'),
     @('UserExitDlg',    50, 50, 360, 140, 3, 'Setup Cancelled',               'FinishBtn',         'FinishBtn',  'FinishBtn'),
     @('FatalErrorDlg',  50, 50, 360, 140, 3, 'Setup Error',                   'FinishBtn',         'FinishBtn',  'FinishBtn'),
-    @('ErrorDlg',       50, 10, 270, 105, 65543, 'Installer Information',     'Y',                 'Y',          'C')
+    @('FilesInUse',50,50,370,230,19,'Files in Use','Retry','Retry','Exit'), @('ErrorDlg',       50, 10, 270, 105, 65543, 'Installer Information',     'O','O','C')
 )
 foreach ($dlg in $dialogs) {
     Exec-Sql $db ('INSERT INTO `Dialog` (`Dialog`, `HCentering`, `VCentering`, `Width`, `Height`, `Attributes`, `Title`, `Control_First`, `Control_Default`, `Control_Cancel`) VALUES ({0}, {1}, {2}, {3}, {4}, {5}, {6}, {7}, {8}, {9})' -f (SqlStr $dlg[0]), $dlg[1], $dlg[2], $dlg[3], $dlg[4], $dlg[5], (SqlStr $dlg[6]), (SqlStr $dlg[7]), (SqlStr $dlg[8]), (SqlStr $dlg[9]))
@@ -323,9 +328,7 @@ $controls = @(
     @('UserExitDlg',   'FinishBtn',  'PushButton',280,104,  64, 18, 3,     $null, '&Finish', 'FinishBtn', $null),
     @('FatalErrorDlg', 'FE_Text',    'Text',       18, 22, 324, 48, 65539, $null, 'FraudBoost Setup ended prematurely because of an error.', $null, $null),
     @('FatalErrorDlg', 'FinishBtn',  'PushButton',280,104,  64, 18, 3,     $null, '&Finish', 'FinishBtn', $null),
-    @('ErrorDlg',      'ErrorText',  'Text',       14, 14, 240, 56, 3,     $null, 'Information text', $null, $null),
-    @('ErrorDlg',      'Y',          'PushButton', 60, 76,  54, 18, 3,     $null, '&Yes', 'C', $null),
-    @('ErrorDlg',      'C',          'PushButton',126, 76,  54, 18, 3,     $null, '&Cancel', 'Y', $null)
+    @('FilesInUse','FIUTitle','Text',18,12,334,18,65539,$null,'{\DlgTitle}Files in Use',$null,$null),@('FilesInUse','FIUDesc','Text',18,32,334,28,65539,$null,'The following applications are using files that need to be updated. Close them and click Retry.',$null,$null),@('FilesInUse','FIUList','ListBox',18,64,334,120,7,'FileInUseProcess',$null,'Retry',$null),@('FilesInUse','Retry','PushButton',146,196,64,18,3,$null,'&Retry','Ignore',$null),@('FilesInUse','Ignore','PushButton',216,196,64,18,3,$null,'&Ignore','Exit',$null),@('FilesInUse','Exit','PushButton',286,196,64,18,3,$null,'E&xit','FIUList',$null), @('ErrorDlg','ErrorText','Text',14,14,240,56,3,$null,'Information text',$null,$null),@('ErrorDlg','O','PushButton',10,76,46,18,3,$null,'&OK','Y',$null),@('ErrorDlg','Y','PushButton',60,76,46,18,3,$null,'&Yes','N',$null),@('ErrorDlg','N','PushButton',110,76,46,18,3,$null,'&No','C',$null),@('ErrorDlg','C','PushButton',160,76,50,18,3,$null,'&Cancel','R',$null),@('ErrorDlg','R','PushButton',214,76,46,18,3,$null,'&Retry','I',$null),@('ErrorDlg','I','PushButton',60,76,46,18,3,$null,'&Ignore','A',$null),@('ErrorDlg','A','PushButton',110,76,46,18,3,$null,'&Abort','O',$null)
 )
 foreach ($ct in $controls) {
     Exec-Sql $db ('INSERT INTO `Control` (`Dialog_`, `Control`, `Type`, `X`, `Y`, `Width`, `Height`, `Attributes`, `Property`, `Text`, `Control_Next`, `Help`) VALUES ({0}, {1}, {2}, {3}, {4}, {5}, {6}, {7}, {8}, {9}, {10}, {11})' -f (SqlStr $ct[0]), (SqlStr $ct[1]), (SqlStr $ct[2]), $ct[3], $ct[4], $ct[5], $ct[6], $ct[7], (SqlStr $ct[8]), (SqlStr $ct[9]), (SqlStr $ct[10]), (SqlStr $ct[11]))
@@ -350,8 +353,7 @@ $events = @(
     @('ExitDlg',        'FinishBtn',  'EndDialog',         'Return',        '1', 1),
     @('UserExitDlg',    'FinishBtn',  'EndDialog',         'Exit',          '1', 1),
     @('FatalErrorDlg',  'FinishBtn',  'EndDialog',         'Exit',          '1', 1),
-    @('ErrorDlg',       'Y',          'EndDialog',         'ErrorYes',      '1', 1),
-    @('ErrorDlg',       'C',          'EndDialog',         'ErrorCancel',   '1', 1)
+    @('FilesInUse','Retry','EndDialog','Retry','1',1),@('FilesInUse','Ignore','EndDialog','Ignore','1',1),@('FilesInUse','Exit','EndDialog','Exit','1',1), @('ErrorDlg','O','EndDialog','ErrorOk','1',1),@('ErrorDlg','Y','EndDialog','ErrorYes','1',1),@('ErrorDlg','N','EndDialog','ErrorNo','1',1),@('ErrorDlg','C','EndDialog','ErrorCancel','1',1),@('ErrorDlg','R','EndDialog','ErrorRetry','1',1),@('ErrorDlg','I','EndDialog','ErrorIgnore','1',1),@('ErrorDlg','A','EndDialog','ErrorAbort','1',1)
 )
 foreach ($ev in $events) {
     Exec-Sql $db ('INSERT INTO `ControlEvent` (`Dialog_`, `Control_`, `Event`, `Argument`, `Condition`, `Ordering`) VALUES ({0}, {1}, {2}, {3}, {4}, {5})' -f (SqlStr $ev[0]), (SqlStr $ev[1]), (SqlStr $ev[2]), (SqlStr $ev[3]), (SqlStr $ev[4]), $ev[5])
@@ -359,13 +361,13 @@ foreach ($ev in $events) {
 Exec-Sql $db 'INSERT INTO `EventMapping` (`Dialog_`, `Control_`, `Event`, `Attribute`) VALUES (''ProgressDlg'', ''StatusLbl'', ''ActionText'', ''Text'')'
 Exec-Sql $db 'INSERT INTO `EventMapping` (`Dialog_`, `Control_`, `Event`, `Attribute`) VALUES (''ProgressDlg'', ''ProgBar'', ''SetProgress'', ''Progress'')'
 
-foreach ($q in @(@('LaunchConditions',$null,100),@('FindRelatedProducts',$null,200),@('AppSearch',$null,300),@('CostInitialize',$null,800),@('FileCost',$null,900),@('CostFinalize',$null,1000),@('SetupDlg','NOT Installed',1200),@('MaintenanceDlg','Installed',1250),@('ProgressDlg',$null,1280),@('ExecuteAction',$null,1300),@('ExitDlg',$null,-1),@('UserExitDlg',$null,-2),@('FatalErrorDlg',$null,-3))) {
+foreach ($q in @(@('FindRelatedProducts',$null,100),@('LaunchConditions',$null,200),@('AppSearch',$null,300),@('SaveCliInstallDir','INSTALLFOLDER',750),@('CostInitialize',$null,800),@('FileCost',$null,900),@('CostFinalize',$null,1000),@('SetPerUserInstallDir','NOT Installed AND NOT ALLUSERS=1 AND NOT CLI_INSTALLFOLDER AND NOT PERUSER_DIR_SET',1050),@('MarkPerUserDirSet','NOT Installed AND NOT ALLUSERS=1 AND NOT PERUSER_DIR_SET',1051),@('SetupDlg','NOT Installed',1200),@('MaintenanceDlg','Installed',1250),@('ProgressDlg',$null,1280),@('ExecuteAction',$null,1300),@('ExitDlg',$null,-1),@('UserExitDlg',$null,-2),@('FatalErrorDlg',$null,-3))) {
     Exec-Sql $db ('INSERT INTO `InstallUISequence` (`Action`, `Condition`, `Sequence`) VALUES ({0}, {1}, {2})' -f (SqlStr $q[0]), (SqlStr $q[1]), $q[2])
 }
-foreach ($q in @(@('LaunchConditions',$null,100),@('FindRelatedProducts',$null,200),@('AppSearch',$null,300),@('CostInitialize',$null,800),@('FileCost',$null,900),@('CostFinalize',$null,1000),@('StopOldFraudBoostBeforeUpgrade','OLD_VERSION_FOUND AND OLD_FB_EXE',1340),@('StopFraudBoostOnUpgrade','Installed',1350),@('InstallValidate',$null,1400),@('InstallInitialize',$null,1500),@('RemoveExistingProducts',$null,1525),@('ProcessComponents',$null,1600),@('UnpublishFeatures',$null,1800),@('RemoveRegistryValues',$null,2600),@('RemoveShortcuts',$null,3200),@('RemoveEnvironmentStrings',$null,3300),@('RemoveFiles',$null,3500),@('RemoveFolders',$null,3600),@('CreateFolders',$null,3700),@('InstallFiles',$null,4000),@('CreateShortcuts',$null,4500),@('WriteRegistryValues',$null,5000),@('WriteEnvironmentStrings',$null,5200),@('RegisterUser',$null,6000),@('RegisterProduct',$null,6100),@('PublishFeatures',$null,6300),@('PublishProduct',$null,6400),@('InstallFinalize',$null,6600))) {
+foreach ($q in @(@('FindRelatedProducts',$null,100),@('LaunchConditions',$null,200),@('AppSearch',$null,300),@('SaveCliInstallDir','INSTALLFOLDER',750),@('CostInitialize',$null,800),@('FileCost',$null,900),@('CostFinalize',$null,1000),@('SetPerUserInstallDir','NOT Installed AND NOT ALLUSERS=1 AND NOT CLI_INSTALLFOLDER AND NOT PERUSER_DIR_SET',1050),@('MarkPerUserDirSet','NOT Installed AND NOT ALLUSERS=1 AND NOT PERUSER_DIR_SET',1051),@('StopOldFraudBoostBeforeUpgrade','OLD_VERSION_FOUND AND OLD_FB_EXE',1340),@('StopFraudBoostOnUpgrade','Installed',1350),@('InstallValidate',$null,1400),@('InstallInitialize',$null,1500),@('RemoveExistingProducts',$null,1525),@('ProcessComponents',$null,1600),@('UnpublishFeatures',$null,1800),@('RemoveRegistryValues',$null,2600),@('RemoveShortcuts',$null,3200),@('RemoveEnvironmentStrings',$null,3300),@('RemoveFiles',$null,3500),@('RemoveFolders',$null,3600),@('CreateFolders',$null,3700),@('InstallFiles',$null,4000),@('CreateShortcuts',$null,4500),@('WriteRegistryValues',$null,5000),@('WriteEnvironmentStrings',$null,5200),@('RegisterUser',$null,6000),@('RegisterProduct',$null,6100),@('PublishFeatures',$null,6300),@('PublishProduct',$null,6400),@('InstallFinalize',$null,6600))) {
     Exec-Sql $db ('INSERT INTO `InstallExecuteSequence` (`Action`, `Condition`, `Sequence`) VALUES ({0}, {1}, {2})' -f (SqlStr $q[0]), (SqlStr $q[1]), $q[2])
 }
-foreach ($q in @(@('CostInitialize',$null,800),@('FileCost',$null,900),@('CostFinalize',$null,1000),@('InstallValidate',$null,1400),@('InstallInitialize',$null,1500),@('InstallAdminPackage',$null,3900),@('InstallFiles',$null,4000),@('InstallFinalize',$null,6600))) {
+foreach ($q in @(@('SaveCliInstallDir','INSTALLFOLDER',750),@('CostInitialize',$null,800),@('FileCost',$null,900),@('CostFinalize',$null,1000),@('SetPerUserInstallDir','NOT Installed AND NOT ALLUSERS=1 AND NOT CLI_INSTALLFOLDER AND NOT PERUSER_DIR_SET',1050),@('MarkPerUserDirSet','NOT Installed AND NOT ALLUSERS=1 AND NOT PERUSER_DIR_SET',1051),@('InstallValidate',$null,1400),@('InstallInitialize',$null,1500),@('InstallAdminPackage',$null,3900),@('InstallFiles',$null,4000),@('InstallFinalize',$null,6600))) {
     Exec-Sql $db ('INSERT INTO `AdminExecuteSequence` (`Action`, `Condition`, `Sequence`) VALUES ({0}, {1}, {2})' -f (SqlStr $q[0]), (SqlStr $q[1]), $q[2])
 }
 

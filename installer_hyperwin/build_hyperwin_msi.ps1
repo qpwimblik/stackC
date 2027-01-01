@@ -1,3 +1,4 @@
+param([switch]$AllowDynamicCrt)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $stage = Join-Path $root 'target\hyperwin_msi_stage'
@@ -29,6 +30,17 @@ $payloadDefs = @(
 )
 foreach ($p in $payloadDefs) {
     if (-not (Test-Path $p.Src)) { throw ('Missing HyperWin payload file: ' + $p.Src) }
+    if ($p.Src -match '\.exe$') {
+        $peBytes = [IO.File]::ReadAllBytes($p.Src); $peOff = [BitConverter]::ToInt32($peBytes, 0x3C)
+        $peMachine = [BitConverter]::ToUInt16($peBytes, $peOff + 4)
+        if ($peMachine -ne 0x8664) { throw ('PE is not x64: ' + $p.Src) }
+        $nSec = [BitConverter]::ToUInt16($peBytes, $peOff + 6); $optSz = [BitConverter]::ToUInt16($peBytes, $peOff + 20); $magic = [BitConverter]::ToUInt16($peBytes, $peOff + 24)
+        $impRva = [BitConverter]::ToUInt32($peBytes, $peOff + 24 + $(if ($magic -eq 0x20B) { 120 } else { 104 })); $secOff = $peOff + 24 + $optSz
+        function Convert-RvaToOff([uint32]$rva) { for ($i=0; $i -lt $nSec; $i++) { $o=$secOff+$i*40; $va=[BitConverter]::ToUInt32($peBytes,$o+12); $vs=[BitConverter]::ToUInt32($peBytes,$o+8); $rp=[BitConverter]::ToUInt32($peBytes,$o+20); $rs=[BitConverter]::ToUInt32($peBytes,$o+16); if ($rva -ge $va -and $rva -lt ($va+[Math]::Max($vs,$rs))) { return ($rp+($rva-$va)) } }; return -1 }
+        $impOff = Convert-RvaToOff $impRva; $peDlls = @()
+        while ($impOff -ge 0) { $nr=[BitConverter]::ToUInt32($peBytes,$impOff+12); if ($nr -eq 0){break}; $no=Convert-RvaToOff $nr; if ($no -lt 0){break}; $dn=''; while($peBytes[$no] -ne 0){$dn+=[char]$peBytes[$no];$no++}; $peDlls+=$dn; $impOff+=20 }
+        if (-not $AllowDynamicCrt) { $dyn = $peDlls | Where-Object { $_ -match '^(?i)(VCRUNTIME140|MSVCP140|api-ms-win-crt-|ucrtbase\.dll$)' }; if ($dyn) { throw ('Dynamic CRT in ' + $p.Src + ': ' + ($dyn -join ',')) } }
+    }
 }
 
 $cabPath = Join-Path $stage 'HyperWinGovernor.cab'
@@ -36,14 +48,14 @@ $ddfPath = Join-Path $stage 'HyperWinGovernor.ddf'
 $ddfLines = @(
     '.OPTION EXPLICIT',
     '.Set CabinetNameTemplate=HyperWinGovernor.cab',
-    ('.Set DiskDirectory1=' + $stage),
+    '.Set DiskDirectory1=.',
     '.Set CompressionType=MSZIP',
     '.Set Cabinet=ON',
     '.Set Compress=ON',
     '.Set MaxDiskSize=0'
 )
-foreach ($p in $payloadDefs) { $ddfLines += ('"' + $p.Src + '" ' + $p.Id) }
-Set-Content -Path $ddfPath -Value ($ddfLines -join "`r`n") -Encoding ASCII
+foreach ($p in $payloadDefs) { Copy-Item -Force $p.Src (Join-Path $stage $p.Id); $ddfLines += ('"' + $p.Id + '" ' + $p.Id) }
+Set-Content -Path $ddfPath -Value ($ddfLines -join "`r`n") -Encoding Default
 Push-Location $stage
 try {
     & makecab.exe /V0 /F $ddfPath | Out-Null
@@ -74,6 +86,7 @@ function SqlStr([object]$val) {
 
 $ddl = @(
     'CREATE TABLE `Property` (`Property` CHAR(72) NOT NULL, `Value` LONGCHAR NOT NULL LOCALIZABLE PRIMARY KEY `Property`)',
+    'CREATE TABLE `LaunchCondition` (`Condition` CHAR(255) NOT NULL, `Description` CHAR(255) NOT NULL LOCALIZABLE PRIMARY KEY `Condition`)',
     'CREATE TABLE `Directory` (`Directory` CHAR(72) NOT NULL, `Directory_Parent` CHAR(72), `DefaultDir` CHAR(255) NOT NULL LOCALIZABLE PRIMARY KEY `Directory`)',
     'CREATE TABLE `Feature` (`Feature` CHAR(38) NOT NULL, `Feature_Parent` CHAR(38), `Title` CHAR(64) LOCALIZABLE, `Description` CHAR(255) LOCALIZABLE, `Display` SHORT, `Level` SHORT NOT NULL, `Directory_` CHAR(72), `Attributes` SHORT NOT NULL PRIMARY KEY `Feature`)',
     'CREATE TABLE `Component` (`Component` CHAR(72) NOT NULL, `ComponentId` CHAR(38), `Directory_` CHAR(72) NOT NULL, `Attributes` SHORT NOT NULL, `Condition` CHAR(255), `KeyPath` CHAR(72) PRIMARY KEY `Component`)',
@@ -115,7 +128,7 @@ $si.Property(6)  = '64-bit Hybrid P/E-Core + MemPrio Governor, AAA Perf/W Pacer,
 $si.Property(7)  = 'x64;1033'
 $si.Property(9)  = ('{' + [guid]::NewGuid().ToString().ToUpper() + '}')
 $si.Property(14) = 200
-$si.Property(15) = 2
+$si.Property(15) = 10
 $si.Property(18) = 'HyperWin Governor Native MSI Builder'
 $si.Property(19) = 2
 $si.Persist()
@@ -140,7 +153,7 @@ $props = [ordered]@{
     'ARPCOMMENTS'            = '64-bit Windows 10/11 HyperWin Governor, NetShieldBoost DDoS/Timing Shield, HyperConverter 4K/1080p HDR, HyperRWKV 3B & Sniffnet'
     'DefaultUIFont'          = 'DlgFont8'
     'ErrorDialog'            = 'ErrorDlg'
-    'SecureCustomProperties' = 'ADD_STARTMENU;ADD_DESKTOP;ADD_AUTOSTART;ADD_PATH;LAUNCH_AFTER_INSTALL;DOWNLOAD_RWKV;INSTALLFOLDER;OLD_VERSION_FOUND'
+    'SecureCustomProperties' = 'ADD_STARTMENU;ADD_DESKTOP;ADD_AUTOSTART;ADD_PATH;LAUNCH_AFTER_INSTALL;DOWNLOAD_RWKV;INSTALLFOLDER;OLD_VERSION_FOUND;NEWER_VERSION_FOUND;CLI_INSTALLFOLDER;PERUSER_DIR_SET;MSIINSTALLPERUSER'
 }
 foreach ($k in $props.Keys) {
     Exec-Sql $db ('INSERT INTO `Property` (`Property`, `Value`) VALUES ({0}, {1})' -f (SqlStr $k), (SqlStr $props[$k]))
@@ -148,7 +161,7 @@ foreach ($k in $props.Keys) {
 
 $dirs = @(
     @('TARGETDIR',            $null,                   'SourceDir'),
-    @('ProgramFiles64Folder', 'TARGETDIR',             '.:PFiles64'),
+    @('ProgramFiles64Folder', 'TARGETDIR',             '.:PFiles64'),@('LocalAppDataFolder','TARGETDIR','.:LocalApp'),@('UserProgramsFolder','LocalAppDataFolder','Programs'),
     @('INSTALLFOLDER',        'ProgramFiles64Folder',  'HYPRWIN|HyperWin Governor'),
     @('ProgramMenuFolder',    'TARGETDIR',             '.:Programs'),
     @('StartMenuSubFolder',   'ProgramMenuFolder',     'HYPRWIN|HyperWin Governor'),
@@ -194,7 +207,7 @@ $rCab = $wi.CreateRecord(1); $rCab.SetStream(1, $cabPath); $vCab.Execute($rCab);
 $vIco = $db.OpenView('INSERT INTO `Icon` (`Name`, `Data`) VALUES (''HyperWin_Governor.ico'', ?)')
 $rIco = $wi.CreateRecord(1); $rIco.SetStream(1, $icoPath); $vIco.Execute($rIco); $vIco.Close()
 
-Exec-Sql $db 'INSERT INTO `Environment` (`Environment`, `Name`, `Value`, `Component_`) VALUES (''EnvHwPath'', ''=*PATH'', ''[~];[INSTALLFOLDER]'', ''CompHwPath'')'
+Exec-Sql $db 'INSERT INTO `Environment` (`Environment`, `Name`, `Value`, `Component_`) VALUES (''EnvHwPath'', ''=-*PATH'', ''[~];[INSTALLFOLDER]'', ''CompHwPath'')'
 
 $regs = @(
     @('RegHwAppPath',       2, 'SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\hyperwin_governor.exe', $null, '[INSTALLFOLDER]hyperwin_governor.exe', 'CompHwAppPaths'),
@@ -229,6 +242,12 @@ foreach ($s in $shortcuts) {
 }
 
 Exec-Sql $db 'INSERT INTO `Upgrade` (`UpgradeCode`, `VersionMin`, `VersionMax`, `Language`, `Attributes`, `Remove`, `ActionProperty`) VALUES (''{9C42E801-7D3A-4B18-9F11-8811223344FF}'', ''0.0.0'', ''4.9.0'', NULL, 768, NULL, ''OLD_VERSION_FOUND'')'
+Exec-Sql $db 'INSERT INTO `LaunchCondition` (`Condition`,`Description`) VALUES (''VersionNT64 >= 603'',''HyperWin requires 64-bit Windows.'')'
+Exec-Sql $db 'INSERT INTO `LaunchCondition` (`Condition`,`Description`) VALUES (''NOT NEWER_VERSION_FOUND'',''A newer version of HyperWin is already installed.'')'
+Exec-Sql $db 'INSERT INTO `Upgrade` (`UpgradeCode`,`VersionMin`,`VersionMax`,`Language`,`Attributes`,`Remove`,`ActionProperty`) VALUES (''{9C42E801-7D3A-4B18-9F11-8811223344FF}'',''4.9.0'',NULL,NULL,2,NULL,''NEWER_VERSION_FOUND'')'
+Exec-Sql $db 'INSERT INTO `CustomAction` (`Action`,`Type`,`Source`,`Target`) VALUES (''SaveCliInstallDir'',51,''CLI_INSTALLFOLDER'',''[INSTALLFOLDER]'')'
+Exec-Sql $db 'INSERT INTO `CustomAction` (`Action`,`Type`,`Source`,`Target`) VALUES (''SetPerUserInstallDir'',35,''INSTALLFOLDER'',''[LocalAppDataFolder]Programs\HyperWin'')'
+Exec-Sql $db 'INSERT INTO `CustomAction` (`Action`,`Type`,`Source`,`Target`) VALUES (''MarkPerUserDirSet'',51,''PERUSER_DIR_SET'',''1'')'
 Exec-Sql $db 'INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES (''StopHyperWinDaemon'', 82, ''FileHwExe'', ''--stop-daemon'')'
 Exec-Sql $db 'INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES (''LaunchHyperWinNow'', 210, ''FileHwExe'', ''--from-installer'')'
 Exec-Sql $db 'INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES (''LaunchRwkvSetupNow'', 210, ''FileHwRwkvChat'', ''--from-installer'')'
@@ -258,7 +277,7 @@ $dialogs = @(
     @('ExitDlg',        50, 50, 360, 160, 3, 'HyperWin Governor Setup Complete',     'FinishBtn',         'FinishBtn',  'FinishBtn'),
     @('UserExitDlg',    50, 50, 360, 140, 3, 'HyperWin Governor Setup Cancelled',    'FinishBtn',         'FinishBtn',  'FinishBtn'),
     @('FatalErrorDlg',  50, 50, 360, 140, 3, 'HyperWin Governor Setup Error',        'FinishBtn',         'FinishBtn',  'FinishBtn'),
-    @('ErrorDlg',       50, 10, 270, 105, 65543, 'Installer Information',            'Y',                 'Y',          'C')
+    @('FilesInUse',50,50,370,230,19,'Files in Use','Retry','Retry','Exit'), @('ErrorDlg',       50, 10, 270, 105, 65543, 'Installer Information',            'O','O','C')
 )
 foreach ($dlg in $dialogs) {
     Exec-Sql $db ('INSERT INTO `Dialog` (`Dialog`, `HCentering`, `VCentering`, `Width`, `Height`, `Attributes`, `Title`, `Control_First`, `Control_Default`, `Control_Cancel`) VALUES ({0}, {1}, {2}, {3}, {4}, {5}, {6}, {7}, {8}, {9})' -f (SqlStr $dlg[0]), $dlg[1], $dlg[2], $dlg[3], $dlg[4], $dlg[5], (SqlStr $dlg[6]), (SqlStr $dlg[7]), (SqlStr $dlg[8]), (SqlStr $dlg[9]))
@@ -308,9 +327,7 @@ $controls = @(
     @('UserExitDlg',   'FinishBtn',  'PushButton',280,104,  64, 18, 3,     $null, '&Finish', 'FinishBtn', $null),
     @('FatalErrorDlg', 'FE_Text',    'Text',       18, 22, 324, 48, 65539, $null, 'HyperWin Governor Setup ended prematurely because of an error.', $null, $null),
     @('FatalErrorDlg', 'FinishBtn',  'PushButton',280,104,  64, 18, 3,     $null, '&Finish', 'FinishBtn', $null),
-    @('ErrorDlg',      'ErrorText',  'Text',       14, 14, 240, 56, 3,     $null, 'Information text', $null, $null),
-    @('ErrorDlg',      'Y',          'PushButton', 60, 76,  54, 18, 3,     $null, '&Yes', 'C', $null),
-    @('ErrorDlg',      'C',          'PushButton',126, 76,  54, 18, 3,     $null, '&Cancel', 'Y', $null)
+    @('FilesInUse','FIUTitle','Text',18,12,334,18,65539,$null,'{\DlgTitle}Files in Use',$null,$null),@('FilesInUse','FIUDesc','Text',18,32,334,28,65539,$null,'The following applications are using files that need to be updated. Close them and click Retry.',$null,$null),@('FilesInUse','FIUList','ListBox',18,64,334,120,7,'FileInUseProcess',$null,'Retry',$null),@('FilesInUse','Retry','PushButton',146,196,64,18,3,$null,'&Retry','Ignore',$null),@('FilesInUse','Ignore','PushButton',216,196,64,18,3,$null,'&Ignore','Exit',$null),@('FilesInUse','Exit','PushButton',286,196,64,18,3,$null,'E&xit','FIUList',$null), @('ErrorDlg','ErrorText','Text',14,14,240,56,3,$null,'Information text',$null,$null),@('ErrorDlg','O','PushButton',10,76,46,18,3,$null,'&OK','Y',$null),@('ErrorDlg','Y','PushButton',60,76,46,18,3,$null,'&Yes','N',$null),@('ErrorDlg','N','PushButton',110,76,46,18,3,$null,'&No','C',$null),@('ErrorDlg','C','PushButton',160,76,50,18,3,$null,'&Cancel','R',$null),@('ErrorDlg','R','PushButton',214,76,46,18,3,$null,'&Retry','I',$null),@('ErrorDlg','I','PushButton',60,76,46,18,3,$null,'&Ignore','A',$null),@('ErrorDlg','A','PushButton',110,76,46,18,3,$null,'&Abort','O',$null)
 )
 foreach ($ct in $controls) {
     Exec-Sql $db ('INSERT INTO `Control` (`Dialog_`, `Control`, `Type`, `X`, `Y`, `Width`, `Height`, `Attributes`, `Property`, `Text`, `Control_Next`, `Help`) VALUES ({0}, {1}, {2}, {3}, {4}, {5}, {6}, {7}, {8}, {9}, {10}, {11})' -f (SqlStr $ct[0]), (SqlStr $ct[1]), (SqlStr $ct[2]), $ct[3], $ct[4], $ct[5], $ct[6], $ct[7], (SqlStr $ct[8]), (SqlStr $ct[9]), (SqlStr $ct[10]), (SqlStr $ct[11]))
@@ -337,8 +354,7 @@ $events = @(
     @('ExitDlg',        'FinishBtn',  'EndDialog',         'Return',              '1', 3),
     @('UserExitDlg',    'FinishBtn',  'EndDialog',         'Exit',                '1', 1),
     @('FatalErrorDlg',  'FinishBtn',  'EndDialog',         'Exit',                '1', 1),
-    @('ErrorDlg',       'Y',          'EndDialog',         'ErrorYes',            '1', 1),
-    @('ErrorDlg',       'C',          'EndDialog',         'ErrorCancel',         '1', 1)
+    @('FilesInUse','Retry','EndDialog','Retry','1',1),@('FilesInUse','Ignore','EndDialog','Ignore','1',1),@('FilesInUse','Exit','EndDialog','Exit','1',1), @('ErrorDlg','O','EndDialog','ErrorOk','1',1),@('ErrorDlg','Y','EndDialog','ErrorYes','1',1),@('ErrorDlg','N','EndDialog','ErrorNo','1',1),@('ErrorDlg','C','EndDialog','ErrorCancel','1',1),@('ErrorDlg','R','EndDialog','ErrorRetry','1',1),@('ErrorDlg','I','EndDialog','ErrorIgnore','1',1),@('ErrorDlg','A','EndDialog','ErrorAbort','1',1)
 )
 foreach ($ev in $events) {
     Exec-Sql $db ('INSERT INTO `ControlEvent` (`Dialog_`, `Control_`, `Event`, `Argument`, `Condition`, `Ordering`) VALUES ({0}, {1}, {2}, {3}, {4}, {5})' -f (SqlStr $ev[0]), (SqlStr $ev[1]), (SqlStr $ev[2]), (SqlStr $ev[3]), (SqlStr $ev[4]), $ev[5])
@@ -346,13 +362,13 @@ foreach ($ev in $events) {
 Exec-Sql $db 'INSERT INTO `EventMapping` (`Dialog_`, `Control_`, `Event`, `Attribute`) VALUES (''ProgressDlg'', ''StatusLbl'', ''ActionText'', ''Text'')'
 Exec-Sql $db 'INSERT INTO `EventMapping` (`Dialog_`, `Control_`, `Event`, `Attribute`) VALUES (''ProgressDlg'', ''ProgBar'', ''SetProgress'', ''Progress'')'
 
-foreach ($q in @(@('LaunchConditions',$null,100),@('FindRelatedProducts',$null,200),@('AppSearch',$null,300),@('CostInitialize',$null,800),@('FileCost',$null,900),@('CostFinalize',$null,1000),@('SetupDlg','NOT Installed',1200),@('MaintenanceDlg','Installed',1250),@('ProgressDlg',$null,1280),@('ExecuteAction',$null,1300),@('ExitDlg',$null,-1),@('UserExitDlg',$null,-2),@('FatalErrorDlg',$null,-3))) {
+foreach ($q in @(@('FindRelatedProducts',$null,100),@('LaunchConditions',$null,200),@('AppSearch',$null,300),@('SaveCliInstallDir','INSTALLFOLDER',750),@('CostInitialize',$null,800),@('FileCost',$null,900),@('CostFinalize',$null,1000),@('SetPerUserInstallDir','NOT Installed AND NOT ALLUSERS=1 AND NOT CLI_INSTALLFOLDER AND NOT PERUSER_DIR_SET',1050),@('MarkPerUserDirSet','NOT Installed AND NOT ALLUSERS=1 AND NOT PERUSER_DIR_SET',1051),@('SetupDlg','NOT Installed',1200),@('MaintenanceDlg','Installed',1250),@('ProgressDlg',$null,1280),@('ExecuteAction',$null,1300),@('ExitDlg',$null,-1),@('UserExitDlg',$null,-2),@('FatalErrorDlg',$null,-3))) {
     Exec-Sql $db ('INSERT INTO `InstallUISequence` (`Action`, `Condition`, `Sequence`) VALUES ({0}, {1}, {2})' -f (SqlStr $q[0]), (SqlStr $q[1]), $q[2])
 }
-foreach ($q in @(@('LaunchConditions',$null,100),@('FindRelatedProducts',$null,200),@('CostInitialize',$null,800),@('FileCost',$null,900),@('CostFinalize',$null,1000),@('InstallValidate',$null,1400),@('InstallInitialize',$null,1500),@('RemoveExistingProducts',$null,1525),@('StopHyperWinDaemon','Installed',1550),@('ProcessComponents',$null,1600),@('UnpublishFeatures',$null,1800),@('RemoveRegistryValues',$null,2600),@('RemoveShortcuts',$null,3200),@('RemoveEnvironmentStrings',$null,3300),@('RemoveFiles',$null,3500),@('RemoveFolders',$null,3600),@('CreateFolders',$null,3700),@('InstallFiles',$null,4000),@('CreateShortcuts',$null,4500),@('WriteRegistryValues',$null,5000),@('WriteEnvironmentStrings',$null,5200),@('RegisterUser',$null,6000),@('RegisterProduct',$null,6100),@('PublishFeatures',$null,6300),@('PublishProduct',$null,6400),@('InstallFinalize',$null,6600),@('LaunchHyperWinNow','NOT REMOVE~="ALL" AND UILevel<5',6650),@('LaunchRwkvSetupNow','NOT REMOVE~="ALL" AND UILevel<5 AND DOWNLOAD_RWKV=1',6660))) {
+foreach ($q in @(@('FindRelatedProducts',$null,100),@('LaunchConditions',$null,200),@('SaveCliInstallDir','INSTALLFOLDER',750),@('CostInitialize',$null,800),@('FileCost',$null,900),@('CostFinalize',$null,1000),@('SetPerUserInstallDir','NOT Installed AND NOT ALLUSERS=1 AND NOT CLI_INSTALLFOLDER AND NOT PERUSER_DIR_SET',1050),@('MarkPerUserDirSet','NOT Installed AND NOT ALLUSERS=1 AND NOT PERUSER_DIR_SET',1051),@('InstallValidate',$null,1400),@('InstallInitialize',$null,1500),@('RemoveExistingProducts',$null,1525),@('StopHyperWinDaemon','Installed',1350),@('ProcessComponents',$null,1600),@('UnpublishFeatures',$null,1800),@('RemoveRegistryValues',$null,2600),@('RemoveShortcuts',$null,3200),@('RemoveEnvironmentStrings',$null,3300),@('RemoveFiles',$null,3500),@('RemoveFolders',$null,3600),@('CreateFolders',$null,3700),@('InstallFiles',$null,4000),@('CreateShortcuts',$null,4500),@('WriteRegistryValues',$null,5000),@('WriteEnvironmentStrings',$null,5200),@('RegisterUser',$null,6000),@('RegisterProduct',$null,6100),@('PublishFeatures',$null,6300),@('PublishProduct',$null,6400),@('InstallFinalize',$null,6600),@('LaunchHyperWinNow','NOT REMOVE~="ALL" AND UILevel<5',6650),@('LaunchRwkvSetupNow','NOT REMOVE~="ALL" AND UILevel<5 AND DOWNLOAD_RWKV=1',6660))) {
     Exec-Sql $db ('INSERT INTO `InstallExecuteSequence` (`Action`, `Condition`, `Sequence`) VALUES ({0}, {1}, {2})' -f (SqlStr $q[0]), (SqlStr $q[1]), $q[2])
 }
-foreach ($q in @(@('CostInitialize',$null,800),@('FileCost',$null,900),@('CostFinalize',$null,1000),@('InstallValidate',$null,1400),@('InstallInitialize',$null,1500),@('InstallAdminPackage',$null,3900),@('InstallFiles',$null,4000),@('InstallFinalize',$null,6600))) {
+foreach ($q in @(@('SaveCliInstallDir','INSTALLFOLDER',750),@('CostInitialize',$null,800),@('FileCost',$null,900),@('CostFinalize',$null,1000),@('SetPerUserInstallDir','NOT Installed AND NOT ALLUSERS=1 AND NOT CLI_INSTALLFOLDER AND NOT PERUSER_DIR_SET',1050),@('MarkPerUserDirSet','NOT Installed AND NOT ALLUSERS=1 AND NOT PERUSER_DIR_SET',1051),@('InstallValidate',$null,1400),@('InstallInitialize',$null,1500),@('InstallAdminPackage',$null,3900),@('InstallFiles',$null,4000),@('InstallFinalize',$null,6600))) {
     Exec-Sql $db ('INSERT INTO `AdminExecuteSequence` (`Action`, `Condition`, `Sequence`) VALUES ({0}, {1}, {2})' -f (SqlStr $q[0]), (SqlStr $q[1]), $q[2])
 }
 

@@ -96,8 +96,9 @@ impl DosShellEnv {
                     continue;
                 }
             }
-            out.push(bytes[i] as char);
-            i += 1;
+            let ch = line[i..].chars().next().unwrap_or('\0');
+            out.push(ch);
+            i += ch.len_utf8();
         }
         out
     }
@@ -211,7 +212,8 @@ fn cmd_dos_dir(rest: &str, vfs: &DosVfs) -> String {
         for (idx, it) in filtered.iter().enumerate() {
             if it.is_dir { dir_cnt += 1; } else { file_cnt += 1; total_bytes += it.size; }
             let cell = if it.is_dir { format!("[{}]", it.name) } else { it.name.clone() };
-            row.push_str(&format!("{:<16}", &cell[..cell.len().min(15)]));
+            let truncated: String = cell.chars().take(15).collect();
+            row.push_str(&format!("{:<16}", truncated));
             if idx % 4 == 3 {
                 lines.push(row.trim_end().to_string());
                 row.clear();

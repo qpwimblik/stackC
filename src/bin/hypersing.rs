@@ -103,6 +103,13 @@ mod hypersing_msi {
             return Err(format!("open Icon view rc={}", rc));
         }
         let rec = unsafe { msi_ffi::MsiCreateRecord(2) };
+        if rec == 0 {
+            unsafe {
+                let _ = msi_ffi::MsiViewClose(view);
+                let _ = msi_ffi::MsiCloseHandle(view);
+            }
+            return Err("MsiCreateRecord(2) failed".into());
+        }
         let wname = msi_ffi::to_wide("HyperSingIcon.ico");
         let wpath = msi_ffi::to_wide(&ico_path.to_string_lossy());
         let r1 = unsafe { msi_ffi::MsiRecordSetStringW(rec, 1, wname.as_ptr()) };
@@ -146,14 +153,19 @@ mod hypersing_msi {
         let cab_path = stage.join("hypersing.cab");
         let ddf_path = stage.join("hypersing.ddf");
         let ddf = format!(
-            ".OPTION EXPLICIT\r\n.Set CabinetNameTemplate=hypersing.cab\r\n.Set DiskDirectoryTemplate={}\r\n.Set CompressionType=LZX\r\n.Set CompressionMemory=21\r\n.Set Cabinet=ON\r\n.Set Compress=ON\r\n.Set MaxDiskSize=0\r\n\"{}\" File_SingExe\r\n\"{}\" File_DemoMid\r\n\"{}\" File_DemoTxt\r\n",
-            stage.display(),
+            ".OPTION EXPLICIT\r\n.Set CabinetNameTemplate=hypersing.cab\r\n.Set DiskDirectoryTemplate=.\r\n.Set CompressionType=LZX\r\n.Set CompressionMemory=21\r\n.Set Cabinet=ON\r\n.Set Compress=ON\r\n.Set MaxDiskSize=0\r\n\"{}\" File_SingExe\r\n\"{}\" File_DemoMid\r\n\"{}\" File_DemoTxt\r\n",
             exe_stage.display(),
             mid_stage.display(),
             lyr_stage.display()
         );
         fs::write(&ddf_path, ddf).map_err(|e| format!("write_ddf:{}", e))?;
-        let cab_out = Command::new("makecab.exe")
+        let mut cab_cmd = Command::new("makecab.exe");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cab_cmd.creation_flags(0x0800_0000);
+        }
+        let cab_out = cab_cmd
             .args(["/F", &ddf_path.to_string_lossy()])
             .current_dir(&stage)
             .output()
@@ -666,12 +678,82 @@ mod hypersing_win {
                 let mut rect = RECT { left: 0, top: 0, right: 1, bottom: 1 };
                 let _ = GetClientRect(hwnd, &mut rect);
                 if let Some((sx, sy)) = sing_map_client(cx, cy, rect.right - rect.left, rect.bottom - rect.top) {
-                    SING_SHELL.with(|cell| {
-                        if let Some(ref mut sh) = *cell.borrow_mut() {
-                            let act = sh.gui.sing_hit_test(sx, sy);
-                            dispatch_sing_action(hwnd, sh, act);
-                        }
+                    let act = SING_SHELL.with(|cell| {
+                        cell.borrow().as_ref().map(|sh| sh.gui.sing_hit_test(sx, sy))
                     });
+                    if let Some(act) = act {
+                        match act {
+                            HyperSingAction::LoadMidi => {
+                                if let Some(p) = sing_file_dialog(hwnd, &[("MIDI Files (*.mid;*.midi)", "*.mid;*.midi")], false) {
+                                    SING_SHELL.with(|cell| {
+                                        if let Some(ref mut sh) = *cell.borrow_mut() {
+                                            load_path_into_shell(sh, &p);
+                                            sh.gui.draw_hypersing_dashboard();
+                                            let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
+                                        }
+                                    });
+                                }
+                            }
+                            HyperSingAction::LoadSound => {
+                                if let Some(p) = sing_file_dialog(hwnd, &[("Audio Files (*.wav;*.mp3;*.m4a;*.ogg)", "*.wav;*.mp3;*.m4a;*.ogg")], false) {
+                                    SING_SHELL.with(|cell| {
+                                        if let Some(ref mut sh) = *cell.borrow_mut() {
+                                            load_path_into_shell(sh, &p);
+                                            sh.gui.draw_hypersing_dashboard();
+                                            let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
+                                        }
+                                    });
+                                }
+                            }
+                            HyperSingAction::LoadLyricsTxt => {
+                                if let Some(p) = sing_file_dialog(hwnd, &[("Text Lyrics (*.txt)", "*.txt")], false) {
+                                    SING_SHELL.with(|cell| {
+                                        if let Some(ref mut sh) = *cell.borrow_mut() {
+                                            load_path_into_shell(sh, &p);
+                                            sh.gui.draw_hypersing_dashboard();
+                                            let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
+                                        }
+                                    });
+                                }
+                            }
+                            HyperSingAction::ExportWav => {
+                                let wav_data = SING_SHELL.with(|cell| {
+                                    let mut guard = cell.borrow_mut();
+                                    let sh = guard.as_mut()?;
+                                    if sh.gui.rendered.is_none() {
+                                        let edited = read_lyrics_edit(sh.edit_hwnd);
+                                        if !edited.is_empty() { sh.gui.lyrics = edited; }
+                                        if let Ok(r) = sing_render_project(sh.gui.midi.as_ref(), sh.gui.sound_pcm.as_ref(), &sh.gui.lyrics, &sh.gui.cfg) {
+                                            sh.gui.rendered = Some(r);
+                                        }
+                                    }
+                                    sh.gui.rendered.as_ref().map(|r| (r.sample_rate, r.wav_bytes.clone()))
+                                });
+                                if let Some((sr, bytes)) = wav_data {
+                                    if let Some(out) = sing_file_dialog(hwnd, &[("WAV Audio (*.wav)", "*.wav")], true) {
+                                        let status = match fs::write(&out, &bytes) {
+                                            Ok(()) => format!("Exported mastered {}Hz WAV to {}", sr, out.display()),
+                                            Err(e) => format!("Export failed: {}", e),
+                                        };
+                                        SING_SHELL.with(|cell| {
+                                            if let Some(ref mut sh) = *cell.borrow_mut() {
+                                                sh.gui.status_line = status;
+                                                sh.gui.draw_hypersing_dashboard();
+                                                let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
+                                            }
+                                        });
+                                    }
+                                }
+                            }
+                            _ => {
+                                SING_SHELL.with(|cell| {
+                                    if let Some(ref mut sh) = *cell.borrow_mut() {
+                                        dispatch_sing_action(hwnd, sh, act);
+                                    }
+                                });
+                            }
+                        }
+                    }
                 }
                 0
             }

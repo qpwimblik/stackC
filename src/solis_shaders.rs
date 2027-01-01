@@ -1310,12 +1310,18 @@ void main() {
         vec2(0.75, -0.35), vec2(-0.41, -0.78), vec2(-0.14, 0.92), vec2(0.91, 0.24)
     );
     float rad = cocC * 4.2;
+    float ign = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+    float ang = ign * 6.2831853;
+    mat2 rot = mat2(cos(ang), -sin(ang), sin(ang), cos(ang));
+    bool cBg = c.a >= 0.0;
     vec3 acc = c.rgb;
     float wTot = 1.0;
     for (int i = 0; i < 12; i++) {
-        vec2 uv = clamp(vUv + vogel[i] * rad * uTexel, vec2(0.0), vec2(1.0));
+        vec2 uv = clamp(vUv + (rot * vogel[i]) * rad * uTexel, vec2(0.0), vec2(1.0));
         vec4 sc = texture(uHdrTex, uv);
-        float tw = 0.25 + 0.75 * min(abs(sc.a), 1.0);
+        float tw = cBg
+            ? ((sc.a < 0.0) ? min(-sc.a, 1.0) * 1.25 : ((sc.a >= c.a - 0.05) ? (0.25 + 0.75 * min(sc.a, 1.0)) : 0.0))
+            : (0.20 + 0.80 * clamp(-sc.a, 0.0, 1.0));
         acc += sc.rgb * tw;
         wTot += tw;
     }
@@ -1331,7 +1337,7 @@ void main() {
     vec3 c = texture(uHdrTex, vUv).rgb;
     float lum = dot(c, vec3(0.2126, 0.7152, 0.0722));
     float ex = max(lum - 0.88, 0.0);
-    float w = max((ex * ex) / max(ex + 0.32, 1e-4), 0.0);
+    float w = max((ex * ex) / max(ex + 0.32, 1e-4), 0.0) / max(lum, 1e-4);
     FragColor = vec4(c * w, 1.0);
 }
 "#;
@@ -1360,16 +1366,40 @@ uniform sampler2D uBloomTex;
 uniform float uBloomStrength;
 uniform float uExposure;
 
-vec3 aces(vec3 x) {
-    return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+vec3 agxAsinh(vec3 x) {
+    vec3 v = max(x, vec3(0.0));
+    const mat3 inset = mat3(
+        0.842479, 0.042328, 0.042375,
+        0.078433, 0.878468, 0.078433,
+        0.079223, 0.079166, 0.879143
+    );
+    const mat3 outset = mat3(
+        1.196879, -0.052897, -0.052972,
+       -0.098021,  1.151903, -0.098043,
+       -0.099030, -0.098961,  1.151074
+    );
+    vec3 iv = inset * v;
+    float invN = 1.0 / asinh(4.0);
+    vec3 mapped = log(iv + sqrt(iv * iv + 1.0)) * invN;
+    return clamp(outset * mapped, 0.0, 1.0);
+}
+
+vec3 linearToSrgb(vec3 c) {
+    vec3 x = clamp(c, 0.0, 1.0);
+    vec3 lo = x * 12.92;
+    vec3 hi = 1.055 * pow(max(x, vec3(0.0)), vec3(1.0 / 2.4)) - 0.055;
+    return mix(hi, lo, vec3(lessThanEqual(x, vec3(0.0031308))));
 }
 
 void main() {
     vec2 d = vUv - vec2(0.5);
     float vig = clamp(1.0 - dot(d, d) * 0.34, 0.74, 1.0);
     vec3 hdr = texture(uHdrTex, vUv).rgb + texture(uBloomTex, vUv).rgb * uBloomStrength;
-    vec3 col = pow(aces(hdr * uExposure * vig), vec3(1.0 / 2.2));
-    FragColor = vec4(col, 1.0);
+    vec3 col = linearToSrgb(agxAsinh(hdr * uExposure * vig));
+    float ign0 = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+    float ign1 = fract(52.9829189 * fract(dot(gl_FragCoord.xy + vec2(5.0, 3.0), vec2(0.06711056, 0.00583715))));
+    float dither = (ign0 + ign1 - 1.0) / 255.0;
+    FragColor = vec4(clamp(col + vec3(dither), 0.0, 1.0), 1.0);
 }
 "#;
 

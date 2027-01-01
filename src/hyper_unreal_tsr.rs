@@ -568,8 +568,8 @@ pub fn format_hlsl_opt_report(r: &HlslOptReport) -> String {
 const UPLUGIN_JSON: &str = r#"{
   "FileVersion": 3,
   "Version": 10,
-  "VersionName": "4.0.1",
-  "FriendlyName": "HyperUnreal Boost v4.0.1 (HyperPath)",
+  "VersionName": "4.1.0",
+  "FriendlyName": "HyperUnreal Boost v4.1.0 (HyperPath)",
   "Description": "Compile-ready cross-vendor AMD/NVIDIA UE5 plugin (MSVC cl.exe + clang-cl, UE 5.0–5.7+) with HyperPath (HyperLumen 2.0 analytic C2/ReservoirGI/4D Zonal Bounce, HyperOptiFlow 2.0 3-level pyramid + disentangled reflection flow, demodulated HyperTSR 6.0 Structure-Tensor EWA + W1.58A8 + IBP), RDG FSceneViewExtensionBase, Blueprint library, SM6 HLSL, and zero-dep C++17/20 headers.",
   "Category": "Rendering",
   "CanContainContent": false,
@@ -809,7 +809,7 @@ inline void FastRsqrt8x(const float* src, float* dst, size_t n) noexcept {
 } // namespace HyperUnreal
 "#;
 
-const SHIPPING_TARGET_SNIPPET: &str = r#"// HyperUnrealBoost v4.0.1 — Optimal UE 5.4-5.7+ Shipping *.Target.cs Flags
+const SHIPPING_TARGET_SNIPPET: &str = r#"// HyperUnrealBoost v4.1.0 — Optimal UE 5.4-5.7+ Shipping *.Target.cs Flags
 // Paste inside your GameTarget(TargetInfo Target) constructor:
 DefaultBuildSettings = BuildSettingsVersion.V5;
 if (Configuration == UnrealTargetConfiguration.Shipping)
@@ -1206,16 +1206,17 @@ pub fn install_plugin_to_project(project_dir: &Path) -> Result<String, String> {
         } else if let Some(arr_start) = txt.find("\"Plugins\"").and_then(|p| txt[p..].find('[').map(|o| p + o)) {
             let abs_pos = txt[arr_start..].find("\"HyperUnrealBoost\"").map(|o| arr_start + o);
             if let Some(pos) = abs_pos {
-            // If already registered with `"Enabled": false`, re-enable it cleanly.
+            // If already registered with `"Enabled": false` anywhere in enclosing `{...}`, re-enable it cleanly.
+            let win_start = txt[arr_start..pos].rfind('{').map(|o| arr_start + o).unwrap_or(pos);
             let win_end = txt[pos..].find('}').map(|o| pos + o).unwrap_or(txt.len());
-            let obj = &txt[pos..win_end];
+            let obj = &txt[win_start..win_end];
             if let Some(ep) = obj.find("\"Enabled\"") {
                 let after_e = &obj[ep + "\"Enabled\"".len()..];
                 if let Some(col) = after_e.find(':') {
                     let val_part = &after_e[col + 1..];
                     let ws_len = val_part.len() - val_part.trim_start().len();
                     if val_part[ws_len..].starts_with("false") {
-                        let abs_f = pos + ep + "\"Enabled\"".len() + col + 1 + ws_len;
+                        let abs_f = win_start + ep + "\"Enabled\"".len() + col + 1 + ws_len;
                         let updated = format!("{}true{}", &txt[..abs_f], &txt[abs_f + 5..]);
                         write_text_checked(&up.path, &updated)?;
                         return Ok(format!("{plugin_path} (re-enabled in {})", up.path.display()));

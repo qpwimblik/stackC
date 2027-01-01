@@ -1218,7 +1218,7 @@ pub fn s3_geodesic_crossover_6d(
     let conflict = sig_a.sign_conflict_mask(sig_b);
     for (d, val) in u_out.iter_mut().enumerate() {
         let g_step = guan_gray_trit_step(step_idx + d, d) as f64;
-        let jitter = if (conflict & (1u64 << d)) != 0 {
+        let jitter = if (conflict & (0b111u64 << (3 * d))) != 0 {
             0.14 * g_step
         } else {
             0.02 * g_step

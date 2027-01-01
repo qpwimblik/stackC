@@ -120,11 +120,11 @@ impl DosCpu {
                 } else {
                     self.regs[0] = 0x0681;
                     self.regs[1] = 0;
-                    self.regs[2] = 0;
+                    self.regs[3] = 0;
                     let mut edx = 1u32;
                     if feat.has_mmx && cfg.mmx { edx |= 1 << 23; }
                     if feat.has_sse1 && cfg.sse { edx |= 1 << 25; }
-                    self.regs[3] = edx;
+                    self.regs[2] = edx;
                 }
             }
             0xA3 | 0xAB | 0xB3 | 0xBA | 0xBB => self.dos_ext_bit_test(op2, op32, seg_ovr, vid, smc_on),
@@ -507,16 +507,37 @@ impl DosCpu {
                         self.regs[0] = prod as u32;
                         self.regs[2] = (prod >> 32) as u32;
                     }
-                    6 if v != 0 => {
-                        let num = ((self.regs[2] as u64) << 32) | (self.regs[0] as u64);
-                        self.regs[0] = (num / (v as u64)) as u32;
-                        self.regs[2] = (num % (v as u64)) as u32;
+                    6 => {
+                        if v == 0 {
+                            self.fault_msg = Some("DIV divide by zero (#DE)".into());
+                            self.halted = true;
+                        } else {
+                            let num = ((self.regs[2] as u64) << 32) | (self.regs[0] as u64);
+                            let q = num / (v as u64);
+                            if let Ok(q32) = u32::try_from(q) {
+                                self.regs[0] = q32;
+                                self.regs[2] = (num % (v as u64)) as u32;
+                            } else {
+                                self.fault_msg = Some("DIV overflow (#DE)".into());
+                                self.halted = true;
+                            }
+                        }
                     }
-                    7 if v != 0 => {
+                    7 => {
                         let num = (((self.regs[2] as u64) << 32) | (self.regs[0] as u64)) as i64;
                         let d = (v as i32) as i64;
-                        self.regs[0] = (num / d) as u32;
-                        self.regs[2] = (num % d) as u32;
+                        if let (Some(q), Some(r)) = (num.checked_div(d), num.checked_rem(d)) {
+                            if let Ok(q32) = i32::try_from(q) {
+                                self.regs[0] = q32 as u32;
+                                self.regs[2] = (r as i32) as u32;
+                            } else {
+                                self.fault_msg = Some("IDIV overflow (#DE)".into());
+                                self.halted = true;
+                            }
+                        } else {
+                            self.fault_msg = Some("IDIV overflow (#DE)".into());
+                            self.halted = true;
+                        }
                     }
                     _ => {}
                 }
@@ -655,10 +676,11 @@ impl DosCpu {
                     0 => st0 + sti,
                     1 => st0 * sti,
                     2 | 3 => { self.fpu.fpu_cmp(st0, sti); if sub == 3 { let _ = self.fpu.fpu_pop(); } return; }
-                    4 => if to_i { sti - st0 } else { st0 - sti },
-                    5 => if to_i { st0 - sti } else { sti - st0 },
-                    6 => if to_i { sti / st0 } else { st0 / sti },
-                    _ => if to_i { st0 / sti } else { sti / st0 },
+                    // Hardware encodes DC/DE sub=4/5/6/7 in reverse mnemonic order, so formula matches D8.
+                    4 => st0 - sti,
+                    5 => sti - st0,
+                    6 => st0 / sti,
+                    _ => sti / st0,
                 };
                 self.fpu.fpu_set(dst, res);
                 if op == 0xDE { let _ = self.fpu.fpu_pop(); }
@@ -946,16 +968,37 @@ impl DosCpu {
                 }
                 4 => self.w16(0, (self.r8(0) as u16) * (v as u16)),
                 5 => self.w16(0, ((self.r8(0) as i8 as i16) * (v as i8 as i16)) as u16),
-                6 if v != 0 => {
-                    let ax = self.r16(0);
-                    self.w8(0, (ax / (v as u16)) as u8);
-                    self.w8(4, (ax % (v as u16)) as u8);
+                6 => {
+                    if v == 0 {
+                        self.fault_msg = Some("DIV divide by zero (#DE)".into());
+                        self.halted = true;
+                    } else {
+                        let ax = self.r16(0);
+                        let q = ax / (v as u16);
+                        if let Ok(q8) = u8::try_from(q) {
+                            self.w8(0, q8);
+                            self.w8(4, (ax % (v as u16)) as u8);
+                        } else {
+                            self.fault_msg = Some("DIV overflow (#DE)".into());
+                            self.halted = true;
+                        }
+                    }
                 }
-                7 if v != 0 => {
+                7 => {
                     let ax = self.r16(0) as i16;
                     let d = (v as i8) as i16;
-                    self.w8(0, (ax / d) as u8);
-                    self.w8(4, (ax % d) as u8);
+                    if let (Some(q), Some(r)) = (ax.checked_div(d), ax.checked_rem(d)) {
+                        if let Ok(q8) = i8::try_from(q) {
+                            self.w8(0, q8 as u8);
+                            self.w8(4, (r as i8) as u8);
+                        } else {
+                            self.fault_msg = Some("IDIV overflow (#DE)".into());
+                            self.halted = true;
+                        }
+                    } else {
+                        self.fault_msg = Some("IDIV overflow (#DE)".into());
+                        self.halted = true;
+                    }
                 }
                 _ => {}
             }
@@ -981,16 +1024,37 @@ impl DosCpu {
                     self.w16(0, (prod & 0xFFFF) as u16);
                     self.w16(2, (prod >> 16) as u16);
                 }
-                6 if v != 0 => {
-                    let num = ((self.r16(2) as u32) << 16) | (self.r16(0) as u32);
-                    self.w16(0, (num / (v as u32)) as u16);
-                    self.w16(2, (num % (v as u32)) as u16);
+                6 => {
+                    if v == 0 {
+                        self.fault_msg = Some("DIV divide by zero (#DE)".into());
+                        self.halted = true;
+                    } else {
+                        let num = ((self.r16(2) as u32) << 16) | (self.r16(0) as u32);
+                        let q = num / (v as u32);
+                        if let Ok(q16) = u16::try_from(q) {
+                            self.w16(0, q16);
+                            self.w16(2, (num % (v as u32)) as u16);
+                        } else {
+                            self.fault_msg = Some("DIV overflow (#DE)".into());
+                            self.halted = true;
+                        }
+                    }
                 }
-                7 if v != 0 => {
+                7 => {
                     let num = (((self.r16(2) as u32) << 16) | (self.r16(0) as u32)) as i32;
                     let d = (v as i16) as i32;
-                    self.w16(0, (num / d) as u16);
-                    self.w16(2, (num % d) as u16);
+                    if let (Some(q), Some(r)) = (num.checked_div(d), num.checked_rem(d)) {
+                        if let Ok(q16) = i16::try_from(q) {
+                            self.w16(0, q16 as u16);
+                            self.w16(2, (r as i16) as u16);
+                        } else {
+                            self.fault_msg = Some("IDIV overflow (#DE)".into());
+                            self.halted = true;
+                        }
+                    } else {
+                        self.fault_msg = Some("IDIV overflow (#DE)".into());
+                        self.halted = true;
+                    }
                 }
                 _ => {}
             }
@@ -1356,7 +1420,12 @@ impl DosCpu {
         let mut seg_ovr: Option<usize> = None;
         let mut op32 = false;
         let mut rep_mode = 0u8;
+        let mut prefix_count = 0usize;
         let op = loop {
+            if prefix_count >= 14 {
+                self.halted = true;
+                return;
+            }
             let b = self.fetch_u8();
             match b {
                 0x26 => seg_ovr = Some(0),
@@ -1371,6 +1440,7 @@ impl DosCpu {
                 0xF3 => rep_mode = 3,
                 other => break other,
             }
+            prefix_count += 1;
         };
 
         if op32 && era.features().has_386 && self.dos_ext_exec_op32_alu_mov(op, seg_ovr, vid, smc_on) {
@@ -1791,5 +1861,91 @@ mod tests {
         cpu3.step_budget(20, &mut vfs, &mut vid, &cfg, &plan, &pool);
         assert!(cpu3.pmode_requested);
         assert!(cpu3.halted);
+    }
+
+    #[test]
+    fn idiv_signed_min_by_neg_one_faults_cleanly_8_16_32() {
+        let cfg = DosConfig::default();
+        let plan = crate::dos_cfg::solve_dos_resources_sat(&cfg);
+        let pool = ParallelPool::new(Some(1));
+        let mut vfs = DosVfs::default();
+        let mut vid = DosVideoState::default();
+
+        // 8-bit IDIV BL: AX=0x8000 (-32768), BL=0xFF (-1)
+        let mut c8 = DosCpu::new();
+        c8.load_com(&[0xB8, 0x00, 0x80, 0xB3, 0xFF, 0xF6, 0xFB], "").expect("load c8");
+        c8.step_budget(10, &mut vfs, &mut vid, &cfg, &plan, &pool);
+        assert!(c8.halted && c8.fault_msg.is_some(), "expected #DE fault on 8-bit IDIV MIN/-1");
+
+        // 16-bit IDIV BX: DX:AX=0x8000:0x0000 (i32::MIN), BX=0xFFFF (-1)
+        let mut c16 = DosCpu::new();
+        c16.load_com(&[0xBA, 0x00, 0x80, 0xB8, 0x00, 0x00, 0xBB, 0xFF, 0xFF, 0xF7, 0xFB], "").expect("load c16");
+        c16.step_budget(10, &mut vfs, &mut vid, &cfg, &plan, &pool);
+        assert!(c16.halted && c16.fault_msg.is_some(), "expected #DE fault on 16-bit IDIV MIN/-1");
+
+        // 32-bit IDIV EBX: EDX:EAX=0x80000000:0x00000000 (i64::MIN), EBX=0xFFFFFFFF (-1)
+        let mut c32 = DosCpu::new();
+        let p32: Vec<u8> = vec![
+            0x66, 0xBA, 0x00, 0x00, 0x00, 0x80, // MOV EDX, 0x80000000
+            0x66, 0x31, 0xC0,                   // XOR EAX, EAX
+            0x66, 0xBB, 0xFF, 0xFF, 0xFF, 0xFF, // MOV EBX, 0xFFFFFFFF
+            0x66, 0xF7, 0xFB,                   // IDIV EBX
+        ];
+        c32.load_com(&p32, "").expect("load c32");
+        c32.step_budget(10, &mut vfs, &mut vid, &cfg, &plan, &pool);
+        assert!(c32.halted && c32.fault_msg.is_some(), "expected #DE fault on 32-bit IDIV MIN/-1");
+    }
+
+    #[test]
+    fn cpuid_edx_x87_sub_div_and_div0_fault_regressions() {
+        let mut cfg = DosConfig::default();
+        cfg.apply_era_preset(CpuEra::Pentium3);
+        let plan = crate::dos_cfg::solve_dos_resources_sat(&cfg);
+        let pool = ParallelPool::new(Some(1));
+        let mut vfs = DosVfs::default();
+        let mut vid = DosVideoState::default();
+
+        // CPUID leaf 1: EDX (regs[2]) holds feature bits, EBX (regs[3]) must not be overwritten with EDX flags.
+        let mut cc = DosCpu::new();
+        cc.load_com(&[0xB8, 0x01, 0x00, 0x0F, 0xA2, 0xF4], "").expect("load cpuid");
+        cc.step_budget(10, &mut vfs, &mut vid, &cfg, &plan, &pool);
+        assert!(cc.regs[2] & (1 << 25) != 0, "expected SSE bit in EDX (regs[2]), got {:#x}", cc.regs[2]);
+        assert_eq!(cc.regs[3], 0, "expected EBX (regs[3]) == 0, got {:#x}", cc.regs[3]);
+
+        // DIV BL with BL=0 must fault cleanly with #DE.
+        let mut cd = DosCpu::new();
+        cd.load_com(&[0xB8, 0x0A, 0x00, 0xB3, 0x00, 0xF6, 0xF3], "").expect("load div0");
+        cd.step_budget(10, &mut vfs, &mut vid, &cfg, &plan, &pool);
+        assert!(cd.halted && cd.fault_msg.is_some(), "expected #DE fault on DIV 0");
+
+        // x87 FSUB ST(1), ST(0) (0xDC 0xE9) with ST(0)=2, ST(1)=10 -> ST(1)=8 (not -8).
+        let mut cf = DosCpu::new();
+        cf.fpu.fpu_push(10.0); // ST(1)
+        cf.fpu.fpu_push(2.0);  // ST(0)
+        cf.load_com(&[0xDC, 0xE9, 0xF4], "").expect("load x87 fsub");
+        cf.step_budget(10, &mut vfs, &mut vid, &cfg, &plan, &pool);
+        assert!((cf.fpu.fpu_get(1) - 8.0).abs() < 1e-9, "0xDC E9 FSUB ST(1),ST(0) got {}", cf.fpu.fpu_get(1));
+
+        // x87 FDIVP ST(1), ST(0) (0xDE 0xF9) with ST(0)=2, ST(1)=10 -> ST(0)=5 (after pop).
+        let mut cdiv = DosCpu::new();
+        cdiv.fpu.fpu_push(10.0);
+        cdiv.fpu.fpu_push(2.0);
+        cdiv.load_com(&[0xDE, 0xF9, 0xF4], "").expect("load x87 fdivp");
+        cdiv.step_budget(10, &mut vfs, &mut vid, &cfg, &plan, &pool);
+        assert!((cdiv.fpu.fpu_get(0) - 5.0).abs() < 1e-9, "0xDE F9 FDIVP ST(1),ST(0) got {}", cdiv.fpu.fpu_get(0));
+    }
+
+    #[test]
+    fn excessive_prefix_bytes_halt_cpu() {
+        let cfg = DosConfig::default();
+        let plan = crate::dos_cfg::solve_dos_resources_sat(&cfg);
+        let pool = ParallelPool::new(Some(1));
+        let mut vfs = DosVfs::default();
+        let mut vid = DosVideoState::default();
+        let mut cpu = DosCpu::new();
+        let prog = [0x66u8; 16];
+        cpu.load_com(&prog, "").expect("load");
+        cpu.step_budget(4, &mut vfs, &mut vid, &cfg, &plan, &pool);
+        assert!(cpu.halted, "expected 15+ prefix bytes to halt cleanly");
     }
 }

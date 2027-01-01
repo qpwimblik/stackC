@@ -1415,12 +1415,26 @@ fn shade_tspline_tile_job(
                                 &hit, rd, cam, tsplines, tgrid_ro, rp, lanterns, inv_asinh_far,
                             )
                         };
-                        if shaded[3].abs() >= 0.08 {
+                        let pidx_shaded = if hit.edge_cov < 0.995 {
+                            // SAFETY: `pidx` is uniquely owned by this tile worker.
+                            let prev_hdr = unsafe { *hdr_ptr.get_mut(pidx) };
+                            let a = hit.edge_cov;
+                            let ia = 1.0 - a;
+                            [
+                                prev_hdr[0] * ia + shaded[0] * a,
+                                prev_hdr[1] * ia + shaded[1] * a,
+                                prev_hdr[2] * ia + shaded[2] * a,
+                                shaded[3],
+                            ]
+                        } else {
+                            shaded
+                        };
+                        if pidx_shaded[3].abs() >= 0.08 {
                             tile_dof = true;
                         }
                         unsafe {
                             z_ptr.write(pidx, hit.t);
-                            hdr_ptr.write(pidx, shaded);
+                            hdr_ptr.write(pidx, pidx_shaded);
                         }
                     }
                 }
@@ -1473,6 +1487,10 @@ fn is_smooth_tspline_quad(
         && d.mat == a.mat;
     let n_dot_min = if is_foliage_quad { n_dot_foliage } else { n_dot_std };
     (same_group || is_foliage_quad)
+        && a.edge_cov >= 0.995
+        && b.edge_cov >= 0.995
+        && c.edge_cov >= 0.995
+        && d.edge_cov >= 0.995
         && a.mat == b.mat
         && a.mat == c.mat
         && a.mat == d.mat
@@ -1514,16 +1532,22 @@ fn shade_tspline_quad_smooth(
     let max_dr = s00[0].max(s10[0]).max(s01[0]).max(s11[0]) - s00[0].min(s10[0]).min(s01[0]).min(s11[0]);
     let max_dg = s00[1].max(s10[1]).max(s01[1]).max(s11[1]) - s00[1].min(s10[1]).min(s01[1]).min(s11[1]);
     let max_db = s00[2].max(s10[2]).max(s01[2]).max(s11[2]) - s00[2].min(s10[2]).min(s01[2]).min(s11[2]);
+    let max_rgb = s00[0].max(s00[1]).max(s00[2])
+        .max(s10[0].max(s10[1]).max(s10[2]))
+        .max(s01[0].max(s01[1]).max(s01[2]))
+        .max(s11[0].max(s11[1]).max(s11[2]))
+        .max(0.0);
     let max_d = max_dr.max(max_dg).max(max_db);
+    let rel_d = max_d / (max_rgb + 0.14);
     let is_foliage = a.mat == TSplineMatTag::FoliageSss && a.detail_freq > 12.0;
     let n_dot_interp = if is_foliage { 0.78 } else { 0.86 };
     let d_lim_interp = if is_foliage || (a.clearcoat <= 0.02 && a.metal <= 0.05) { 0.26 } else { 0.22 };
-    let shade_interp = max_d < d_lim_interp
+    let shade_interp = rel_d < d_lim_interp
         && dot3(a.normal, d.normal) > n_dot_interp
         && dot3(b.normal, c.normal) > n_dot_interp;
     let inv_dx = 1.0 / ((cx1 - px0).max(1) as f32);
     let inv_dy = 1.0 / ((cy1 - py0).max(1) as f32);
-    if !shade_interp && max_d < 2.20 && (px1 - px0) == 4 && (py1 - py0) == 4 {
+    if !shade_interp && rel_d < 1.65 && (px1 - px0) == 4 && (py1 - py0) == 4 {
         let shade_bi = |mx: usize, my: usize| -> [f32; 4] {
             let fx = (mx - px0) as f32 * inv_dx;
             let fy = (my - py0) as f32 * inv_dy;
@@ -1563,14 +1587,15 @@ fn shade_tspline_quad_smooth(
                 patch_idx: a.patch_idx,
                 blend_group: a.blend_group,
                 did_hf_z_blend: a.did_hf_z_blend,
+                edge_cov: (a.edge_cov * w00 + b.edge_cov * w10 + c.edge_cov * w01 + d.edge_cov * w11).clamp(0.35, 1.0),
             };
             shade_tspline_hyperfocal(&interp, rd, cam, tsplines, tgrid_ro, rp, lanterns, inv_asinh_far)
         };
         let sm20 = shade_bi(px0 + 2, py0);
         let sm02 = shade_bi(px0, py0 + 2);
         let sm22 = shade_bi(px0 + 2, py0 + 2);
-        let sm32 = shade_bi(px0 + 3, py0 + 2);
-        let sm23 = shade_bi(px0 + 2, py0 + 3);
+        let sm32 = shade_bi(cx1, py0 + 2);
+        let sm23 = shade_bi(px0 + 2, cy1);
         let dx_c = cx1 - px0;
         let dy_c = cy1 - py0;
         let sub_grid = [
@@ -1677,6 +1702,7 @@ fn shade_tspline_quad_smooth(
                     patch_idx: a.patch_idx,
                     blend_group: a.blend_group,
                     did_hf_z_blend: a.did_hf_z_blend,
+                    edge_cov: (a.edge_cov * w00 + b.edge_cov * w10 + c.edge_cov * w01 + d.edge_cov * w11).clamp(0.35, 1.0),
                 };
                 shade_tspline_hyperfocal(
                     &interp, rd, cam, tsplines, tgrid_ro, rp, lanterns, inv_asinh_far,
@@ -1939,14 +1965,28 @@ fn shade_tspline_quad_adaptive_2x2(
                     &hit, rd, cam, tsplines, tgrid_ro, rp, lanterns, inv_asinh_far,
                 )
             };
-            if shaded[3].abs() >= 0.08 {
+            let pidx = row + px0 + lane;
+            let out_shaded = if hit.edge_cov < 0.995 {
+                // SAFETY: `pidx` is uniquely owned by this subquad worker.
+                let prev_hdr = unsafe { *hdr_ptr.get_mut(pidx) };
+                let a = hit.edge_cov;
+                let ia = 1.0 - a;
+                [
+                    prev_hdr[0] * ia + shaded[0] * a,
+                    prev_hdr[1] * ia + shaded[1] * a,
+                    prev_hdr[2] * ia + shaded[2] * a,
+                    shaded[3],
+                ]
+            } else {
+                shaded
+            };
+            if out_shaded[3].abs() >= 0.08 {
                 *tile_dof = true;
             }
-            let pidx = row + px0 + lane;
             // SAFETY: `pidx` is uniquely owned by this subquad worker.
             unsafe {
                 z_ptr.write(pidx, hit.t);
-                hdr_ptr.write(pidx, shaded);
+                hdr_ptr.write(pidx, out_shaded);
             }
         }
     }

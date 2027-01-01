@@ -27,19 +27,30 @@ fn fb_parse_opt<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
 
 fn fb_parse_feedback(args: &[String]) -> Vec<(String, bool)> {
     let mut out = Vec::new();
-    for a in args {
-        if let Some(spec) = a.strip_prefix("--feedback=") {
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        let spec_opt = if let Some(s) = a.strip_prefix("--feedback=") {
+            Some(s)
+        } else if a == "--feedback" {
+            i += 1;
+            args.get(i).map(|s| s.as_str())
+        } else {
+            None
+        };
+        if let Some(spec) = spec_opt {
             if let Some((tid, lbl)) = spec.split_once('=') {
                 let is_fraud = matches!(lbl.trim().to_ascii_uppercase().as_str(), "FRAUD" | "1" | "TRUE");
                 out.push((tid.trim().to_string(), is_fraud));
             }
         }
+        i += 1;
     }
     out
 }
 
 fn fb_positional(args: &[String]) -> Vec<&str> {
-    const VALUE_FLAGS: &[&str] = &["--policy", "--out-queue", "--out-sar"];
+    const VALUE_FLAGS: &[&str] = &["--policy", "--out-queue", "--out-sar", "--feedback"];
     let mut out = Vec::new();
     let mut i = 0usize;
     while i < args.len() {
@@ -54,7 +65,11 @@ fn fb_positional(args: &[String]) -> Vec<&str> {
 fn fb_load_txns(path_opt: Option<&str>) -> Result<Vec<TxnRecord>, String> {
     match path_opt {
         Some(p) => {
-            let text = fs::read_to_string(p).map_err(|e| format!("Failed to read '{p}': {e}"))?;
+            let meta = fs::metadata(p).map_err(|e| format!("Failed to stat '{p}': {e}"))?;
+    if meta.len() > 64 * 1024 * 1024 {
+        return Err(format!("Input '{p}' exceeds 64 MiB safety cap ({} bytes)", meta.len()));
+    }
+    let text = fs::read_to_string(p).map_err(|e| format!("Failed to read '{p}': {e}"))?;
             parse_casebook_csv(&text)
         }
         None => Ok(demo_fraud_casebook()),

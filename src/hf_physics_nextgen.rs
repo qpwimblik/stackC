@@ -9,10 +9,12 @@
 use std::ffi::c_void;
 use std::time::Instant;
 
-use crate::altbt_swar::{morton23_enc, BalTrit64};
+pub use crate::altbt_swar::BalTrit64;
 use crate::ecstatica_core::{dot3, sub3};
-use crate::hf_particulate::{FieldController, HfParticulateField};
-use crate::hf_tspline_core::{HfTSplineSoA, TSplinePatchKind};
+pub use crate::hf_particulate::{
+    FieldController, FieldControllerKind, HfParticulateField, HF_FIBER_ANISO_LUT,
+};
+pub use crate::hf_tspline_core::{HfTSplineSoA, TSplinePatchKind};
 use crate::hf_tspline_cuda::CudaMiniRuntime;
 
 // ============================================================================
@@ -35,7 +37,8 @@ pub struct ColoredXpbdBatches {
 }
 
 pub fn color_xpbd_constraints(n_verts: usize, constraints: &[(usize, usize, f32, f32)]) -> ColoredXpbdBatches {
-    let mut used_mask = vec![0u64; n_verts];
+    // 256-color bitmask graph coloring + per-batch spatial edge sorting (4x color headroom vs 64-color)
+    let mut used_mask = vec![[0u64; 4]; n_verts];
     let mut batches: Vec<Vec<XpbdEdgeGpu>> = Vec::new();
     let mut spillover = Vec::new();
 
@@ -44,27 +47,38 @@ pub fn color_xpbd_constraints(n_verts: usize, constraints: &[(usize, usize, f32,
             continue;
         }
         let edge = XpbdEdgeGpu { i: i as u32, j: j as u32, rest, compliance: comp.max(0.0) };
-        let used = used_mask[i] | used_mask[j];
-        let avail = !used;
-        if avail != 0 {
-            let color = avail.trailing_zeros() as usize;
-            let bit = 1u64 << color;
-            used_mask[i] |= bit;
-            used_mask[j] |= bit;
-            while batches.len() <= color {
-                batches.push(Vec::new());
+        let mut placed = false;
+        for w in 0..4usize {
+            let avail = !(used_mask[i][w] | used_mask[j][w]);
+            if avail != 0 {
+                let bit_idx = avail.trailing_zeros() as usize;
+                let color = w * 64 + bit_idx;
+                let bit = 1u64 << bit_idx;
+                used_mask[i][w] |= bit;
+                used_mask[j][w] |= bit;
+                while batches.len() <= color {
+                    batches.push(Vec::new());
+                }
+                batches[color].push(edge);
+                placed = true;
+                break;
             }
-            batches[color].push(edge);
-        } else {
+        }
+        if !placed {
             spillover.push(edge);
+        }
+    }
+    for b in &mut batches {
+        if b.len() > 32 {
+            b.sort_unstable_by_key(|e| e.i);
         }
     }
     ColoredXpbdBatches { batches, spillover }
 }
 
 const HF_XPBD_COLOR_PTX_SRC: &str = concat!(
-    ".version 7.8\n",
-    ".target sm_80\n",
+    ".version 6.5\n",
+    ".target sm_60\n",
     ".address_size 64\n\n",
     ".visible .entry hf_xpbd_color_batch_kernel(\n",
     "    .param .u64 p_px,\n",
@@ -271,6 +285,7 @@ pub struct PersistentXpbdCudaPipeline {
     fn_brick: usize,
     stream: usize,
     n_verts: usize,
+    inv_h2: f32,
     batches_meta: Vec<(u32, u32)>,
     d_px: u64, d_py: u64, d_pz: u64,
     d_ox: u64, d_oy: u64, d_oz: u64,
@@ -281,6 +296,27 @@ pub struct PersistentXpbdCudaPipeline {
     pub graph_used: bool,
 }
 
+fn select_xpbd_ptx_for_sm(sm: u32) -> Option<String> {
+    if sm < 50 {
+        return None;
+    }
+    let target_sm = if sm < 60 {
+        "sm_50"
+    } else if sm < 75 {
+        "sm_60"
+    } else if sm < 80 {
+        "sm_75"
+    } else {
+        "sm_80"
+    };
+    let base = HF_XPBD_COLOR_PTX_SRC.replace(".target sm_60", &format!(".target {target_sm}"));
+    Some(if sm >= 80 {
+        base.replace(".version 6.5", ".version 7.0")
+    } else {
+        base
+    })
+}
+
 impl PersistentXpbdCudaPipeline {
     pub fn try_init(n_verts: usize, colored: &ColoredXpbdBatches, inv_h2: f32) -> Option<Self> {
         Self::try_init_phys_nextgen(n_verts, colored, inv_h2)
@@ -288,7 +324,8 @@ impl PersistentXpbdCudaPipeline {
 
     fn try_init_phys_nextgen(n_verts: usize, colored: &ColoredXpbdBatches, inv_h2: f32) -> Option<Self> {
         let rt = CudaMiniRuntime::new().ok()?;
-        let module = rt.load_ptx_module(HF_XPBD_COLOR_PTX_SRC.as_bytes()).ok()?;
+        let ptx_src = select_xpbd_ptx_for_sm(rt.sm_arch())?;
+        let module = rt.load_ptx_module(ptx_src.as_bytes()).ok()?;
         let get = |s: &[u8]| rt.get_fn(module, s).ok();
         let (fn_predict, fn_slice, fn_vel, fn_bp, fn_brick) = match (
             get(b"hf_xpbd_predict_kernel\0"),
@@ -302,25 +339,61 @@ impl PersistentXpbdCudaPipeline {
         };
         let stream = rt.create_stream().unwrap_or(0);
         let mut flat = Vec::new();
-        let mut meta = Vec::with_capacity(colored.batches.len());
+        let mut meta = Vec::with_capacity(colored.batches.len() + colored.spillover.len());
         for b in &colored.batches {
             if !b.is_empty() {
                 meta.push((flat.len() as u32, b.len() as u32));
                 flat.extend_from_slice(b);
             }
         }
-        let d_edges_all = rt.alloc_u64(flat.len().max(1) * 16).ok()?;
-        if !flat.is_empty() {
-            let _ = rt.htod_slice(d_edges_all, &flat);
+        // Never silently drop >256-color spillover edges on GPU: schedule each serially in its own 1-edge slice.
+        for e in &colored.spillover {
+            meta.push((flat.len() as u32, 1));
+            flat.push(*e);
+        }
+        let mut owned: Vec<u64> = Vec::with_capacity(12);
+        let cleanup = |ptrs: Vec<u64>| {
+            for p in ptrs { rt.free(p); }
+            if stream != 0 { rt.destroy_stream(stream); }
+            rt.unload_module(module);
+        };
+        let d_edges_all = match rt.alloc_u64(flat.len().max(1) * 16) {
+            Ok(p) => { owned.push(p); p }
+            Err(_) => { cleanup(owned); return None; }
+        };
+        if !flat.is_empty() && rt.htod_slice(d_edges_all, &flat).is_err() {
+            cleanup(owned);
+            return None;
         }
         let n = n_verts.max(1);
+        let zero_scratch = vec![0u8; n * 4];
+        let mut alloc_t = |bytes: usize, zero: bool| -> Option<u64> {
+            let p = rt.alloc_u64(bytes).ok()?;
+            owned.push(p);
+            if zero {
+                let z = if bytes == zero_scratch.len() { &zero_scratch[..] } else { return None; };
+                rt.htod_slice(p, z).ok()?;
+            }
+            Some(p)
+        };
+        let (d_px, d_py, d_pz, d_ox, d_oy, d_oz, d_vx, d_vy, d_vz, d_w) = match (
+            alloc_t(n * 4, false), alloc_t(n * 4, false), alloc_t(n * 4, false),
+            alloc_t(n * 4, true), alloc_t(n * 4, true), alloc_t(n * 4, true),
+            alloc_t(n * 4, true), alloc_t(n * 4, true), alloc_t(n * 4, true),
+            alloc_t(n * 4, false),
+        ) {
+            (Some(a), Some(b), Some(c), Some(d), Some(e), Some(f), Some(g), Some(h), Some(i), Some(j)) => {
+                (a, b, c, d, e, f, g, h, i, j)
+            }
+            _ => {
+                cleanup(owned);
+                return None;
+            }
+        };
         let mut s = Self {
-            d_px: rt.alloc_u64(n * 4).ok()?, d_py: rt.alloc_u64(n * 4).ok()?, d_pz: rt.alloc_u64(n * 4).ok()?,
-            d_ox: rt.alloc_u64(n * 4).ok()?, d_oy: rt.alloc_u64(n * 4).ok()?, d_oz: rt.alloc_u64(n * 4).ok()?,
-            d_vx: rt.alloc_u64(n * 4).ok()?, d_vy: rt.alloc_u64(n * 4).ok()?, d_vz: rt.alloc_u64(n * 4).ok()?,
-            d_w: rt.alloc_u64(n * 4).ok()?, d_edges_all,
+            d_px, d_py, d_pz, d_ox, d_oy, d_oz, d_vx, d_vy, d_vz, d_w, d_edges_all,
             rt, module, fn_predict, fn_slice, fn_vel, fn_bp, fn_brick, stream,
-            n_verts: n, batches_meta: meta,
+            n_verts: n, inv_h2, batches_meta: meta,
             solve_graph: 0, solve_graph_exec: 0, step_graph: 0, step_graph_exec: 0, graph_used: false,
         };
         s.capture_phys_graphs(inv_h2);
@@ -337,50 +410,17 @@ impl PersistentXpbdCudaPipeline {
         let mut dt = 1.0_f32 / 240.0;
         let mut inv_dt = 240.0_f32;
         let mut gy = -9.81_f32;
-        let mut damp = 0.995_f32;
+        // Substep-invariant exp(-0.25 * dt) damping instead of destructive 0.995/substep (70%/s loss)
+        let mut damp = (-0.25_f32 * dt).exp();
         let mut ih2 = inv_h2;
         let gn = (pn.div_ceil(256)).max(1);
 
         // 1. Capture constraint-only graph for exact parity vs solve_colored_xpbd_cpu_ref
         let mut ok_s = false;
-        if self.rt.begin_stream_capture(self.stream).is_ok() {
-            let mut l_ok = true;
-            for &(off, len) in &self.batches_meta {
-                let (mut poff, mut plen) = (off, len);
-                let mut prm: [*mut c_void; 8] = [
-                    &mut p_px as *mut _ as *mut c_void, &mut p_py as *mut _ as *mut c_void,
-                    &mut p_pz as *mut _ as *mut c_void, &mut p_w as *mut _ as *mut c_void,
-                    &mut p_e as *mut _ as *mut c_void, &mut poff as *mut _ as *mut c_void,
-                    &mut plen as *mut _ as *mut c_void, &mut ih2 as *mut _ as *mut c_void,
-                ];
-                // SAFETY: Persistent buffers match 8-param slice kernel; color edges are conflict-free.
-                if unsafe { self.rt.launch_kernel_on_stream(self.fn_slice, [len.div_ceil(256).max(1), 1, 1], [256, 1, 1], 0, self.stream, &mut prm) }.is_err() {
-                    l_ok = false; break;
-                }
-            }
-            if let Ok(gr) = self.rt.end_stream_capture(self.stream) {
-                if l_ok {
-                    if let Ok(ex) = self.rt.instantiate_graph(gr) {
-                        self.solve_graph = gr; self.solve_graph_exec = ex; ok_s = true;
-                    } else { self.rt.destroy_graph(gr); }
-                } else { self.rt.destroy_graph(gr); }
-            }
-        }
-
-        // 2. Capture full 240Hz substep graph: predict -> all color slices -> vel_update
         let mut ok_f = false;
-        if self.rt.begin_stream_capture(self.stream).is_ok() {
-            let mut prm_p: [*mut c_void; 13] = [
-                &mut p_px as *mut _ as *mut c_void, &mut p_py as *mut _ as *mut c_void, &mut p_pz as *mut _ as *mut c_void,
-                &mut p_ox as *mut _ as *mut c_void, &mut p_oy as *mut _ as *mut c_void, &mut p_oz as *mut _ as *mut c_void,
-                &mut p_vx as *mut _ as *mut c_void, &mut p_vy as *mut _ as *mut c_void, &mut p_vz as *mut _ as *mut c_void,
-                &mut p_w as *mut _ as *mut c_void, &mut pn as *mut _ as *mut c_void,
-                &mut dt as *mut _ as *mut c_void, &mut gy as *mut _ as *mut c_void,
-            ];
-            let mut l_ok = unsafe {
-                self.rt.launch_kernel_on_stream(self.fn_predict, [gn, 1, 1], [256, 1, 1], 0, self.stream, &mut prm_p).is_ok()
-            };
-            if l_ok {
+        self.rt.with_capture_lock(|| {
+            if self.rt.begin_stream_capture(self.stream).is_ok() {
+                let mut l_ok = true;
                 for &(off, len) in &self.batches_meta {
                     let (mut poff, mut plen) = (off, len);
                     let mut prm: [*mut c_void; 8] = [
@@ -389,42 +429,100 @@ impl PersistentXpbdCudaPipeline {
                         &mut p_e as *mut _ as *mut c_void, &mut poff as *mut _ as *mut c_void,
                         &mut plen as *mut _ as *mut c_void, &mut ih2 as *mut _ as *mut c_void,
                     ];
+                    // SAFETY: Persistent buffers match 8-param slice kernel; color edges are conflict-free.
                     if unsafe { self.rt.launch_kernel_on_stream(self.fn_slice, [len.div_ceil(256).max(1), 1, 1], [256, 1, 1], 0, self.stream, &mut prm) }.is_err() {
                         l_ok = false; break;
                     }
                 }
+                if let Ok(gr) = self.rt.end_stream_capture(self.stream) {
+                    if l_ok {
+                        if let Ok(ex) = self.rt.instantiate_graph(gr) {
+                            self.solve_graph = gr; self.solve_graph_exec = ex; ok_s = true;
+                        } else { self.rt.destroy_graph(gr); }
+                    } else { self.rt.destroy_graph(gr); }
+                }
             }
-            if l_ok {
-                let mut prm_v: [*mut c_void; 13] = [
+
+            // 2. Capture full 240Hz substep graph: predict -> all color slices -> vel_update
+            if self.rt.begin_stream_capture(self.stream).is_ok() {
+                let mut prm_p: [*mut c_void; 13] = [
                     &mut p_px as *mut _ as *mut c_void, &mut p_py as *mut _ as *mut c_void, &mut p_pz as *mut _ as *mut c_void,
                     &mut p_ox as *mut _ as *mut c_void, &mut p_oy as *mut _ as *mut c_void, &mut p_oz as *mut _ as *mut c_void,
                     &mut p_vx as *mut _ as *mut c_void, &mut p_vy as *mut _ as *mut c_void, &mut p_vz as *mut _ as *mut c_void,
                     &mut p_w as *mut _ as *mut c_void, &mut pn as *mut _ as *mut c_void,
-                    &mut inv_dt as *mut _ as *mut c_void, &mut damp as *mut _ as *mut c_void,
+                    &mut dt as *mut _ as *mut c_void, &mut gy as *mut _ as *mut c_void,
                 ];
-                l_ok = unsafe {
-                    self.rt.launch_kernel_on_stream(self.fn_vel, [gn, 1, 1], [256, 1, 1], 0, self.stream, &mut prm_v).is_ok()
+                let mut l_ok = unsafe {
+                    self.rt.launch_kernel_on_stream(self.fn_predict, [gn, 1, 1], [256, 1, 1], 0, self.stream, &mut prm_p).is_ok()
                 };
-            }
-            if let Ok(gr) = self.rt.end_stream_capture(self.stream) {
                 if l_ok {
-                    if let Ok(ex) = self.rt.instantiate_graph(gr) {
-                        self.step_graph = gr; self.step_graph_exec = ex; ok_f = true;
+                    for &(off, len) in &self.batches_meta {
+                        let (mut poff, mut plen) = (off, len);
+                        let mut prm: [*mut c_void; 8] = [
+                            &mut p_px as *mut _ as *mut c_void, &mut p_py as *mut _ as *mut c_void,
+                            &mut p_pz as *mut _ as *mut c_void, &mut p_w as *mut _ as *mut c_void,
+                            &mut p_e as *mut _ as *mut c_void, &mut poff as *mut _ as *mut c_void,
+                            &mut plen as *mut _ as *mut c_void, &mut ih2 as *mut _ as *mut c_void,
+                        ];
+                        if unsafe { self.rt.launch_kernel_on_stream(self.fn_slice, [len.div_ceil(256).max(1), 1, 1], [256, 1, 1], 0, self.stream, &mut prm) }.is_err() {
+                            l_ok = false; break;
+                        }
+                    }
+                }
+                if l_ok {
+                    let mut prm_v: [*mut c_void; 13] = [
+                        &mut p_px as *mut _ as *mut c_void, &mut p_py as *mut _ as *mut c_void, &mut p_pz as *mut _ as *mut c_void,
+                        &mut p_ox as *mut _ as *mut c_void, &mut p_oy as *mut _ as *mut c_void, &mut p_oz as *mut _ as *mut c_void,
+                        &mut p_vx as *mut _ as *mut c_void, &mut p_vy as *mut _ as *mut c_void, &mut p_vz as *mut _ as *mut c_void,
+                        &mut p_w as *mut _ as *mut c_void, &mut pn as *mut _ as *mut c_void,
+                        &mut inv_dt as *mut _ as *mut c_void, &mut damp as *mut _ as *mut c_void,
+                    ];
+                    l_ok = unsafe {
+                        self.rt.launch_kernel_on_stream(self.fn_vel, [gn, 1, 1], [256, 1, 1], 0, self.stream, &mut prm_v).is_ok()
+                    };
+                }
+                if let Ok(gr) = self.rt.end_stream_capture(self.stream) {
+                    if l_ok {
+                        if let Ok(ex) = self.rt.instantiate_graph(gr) {
+                            self.step_graph = gr; self.step_graph_exec = ex; ok_f = true;
+                        } else { self.rt.destroy_graph(gr); }
                     } else { self.rt.destroy_graph(gr); }
-                } else { self.rt.destroy_graph(gr); }
+                }
             }
-        }
+        });
         self.graph_used = ok_s && ok_f;
     }
 
     pub fn bench_solve_only(&self, px: &mut [f32], py: &mut [f32], pz: &mut [f32], inv_m: &[f32]) -> Result<f32, String> {
+        let n = px.len();
+        if n > self.n_verts || py.len() != n || pz.len() != n || inv_m.len() != n {
+            return Err("PersistentXpbdCudaPipeline::bench_solve_only slice bounds mismatch".to_string());
+        }
         self.rt.htod_slice(self.d_px, px)?;
         self.rt.htod_slice(self.d_py, py)?;
         self.rt.htod_slice(self.d_pz, pz)?;
         self.rt.htod_slice(self.d_w, inv_m)?;
+        self.rt.sync()?;
         let t0 = Instant::now();
         if self.solve_graph_exec != 0 {
             self.rt.launch_graph(self.solve_graph_exec, self.stream)?;
+        } else {
+            let (mut p_px, mut p_py, mut p_pz, mut p_w, mut p_e) =
+                (self.d_px, self.d_py, self.d_pz, self.d_w, self.d_edges_all);
+            let mut ih2 = self.inv_h2;
+            for &(off, len) in &self.batches_meta {
+                let (mut poff, mut plen) = (off, len);
+                let mut prm: [*mut c_void; 8] = [
+                    &mut p_px as *mut _ as *mut c_void, &mut p_py as *mut _ as *mut c_void,
+                    &mut p_pz as *mut _ as *mut c_void, &mut p_w as *mut _ as *mut c_void,
+                    &mut p_e as *mut _ as *mut c_void, &mut poff as *mut _ as *mut c_void,
+                    &mut plen as *mut _ as *mut c_void, &mut ih2 as *mut _ as *mut c_void,
+                ];
+                // SAFETY: device buffers match 8-param slice kernel signature.
+                unsafe {
+                    self.rt.launch_kernel_on_stream(self.fn_slice, [len.div_ceil(256).max(1), 1, 1], [256, 1, 1], 0, self.stream, &mut prm)?;
+                }
+            }
         }
         if self.stream != 0 { self.rt.await_cuda_stream(self.stream)?; } else { self.rt.sync()?; }
         let ms = t0.elapsed().as_secs_f32() * 1000.0;
@@ -435,12 +533,13 @@ impl PersistentXpbdCudaPipeline {
     }
 
     pub fn bench_substeps_ms(&self, iters: u32) -> Result<f32, String> {
+        if self.step_graph_exec == 0 {
+            return Err("PersistentXpbdCudaPipeline::bench_substeps_ms: CUDA graph not captured".to_string());
+        }
         let n_it = iters.max(1);
         let t0 = Instant::now();
         for _ in 0..n_it {
-            if self.step_graph_exec != 0 {
-                self.rt.launch_graph(self.step_graph_exec, self.stream)?;
-            }
+            self.rt.launch_graph(self.step_graph_exec, self.stream)?;
         }
         if self.stream != 0 { self.rt.await_cuda_stream(self.stream)?; } else { self.rt.sync()?; }
         Ok((t0.elapsed().as_secs_f32() * 1000.0) / (n_it as f32))
@@ -451,12 +550,19 @@ impl PersistentXpbdCudaPipeline {
         let max_pairs = (n * 16).max(64);
         let pr: Vec<[f32; 4]> = (0..n).map(|i| [pts[i][0], pts[i][1], pts[i][2], rads[i]]).collect();
         let d_pr = self.rt.alloc_u64(pr.len().max(1) * 16)?;
-        let d_out = self.rt.alloc_u64(max_pairs * 8)?;
-        let d_cnt = self.rt.alloc_u64(16)?;
+        let d_out = match self.rt.alloc_u64(max_pairs * 8) {
+            Ok(p) => p,
+            Err(e) => { self.rt.free(d_pr); return Err(e); }
+        };
+        let d_cnt = match self.rt.alloc_u64(16) {
+            Ok(p) => p,
+            Err(e) => { self.rt.free(d_pr); self.rt.free(d_out); return Err(e); }
+        };
         let zero = [0u32; 1];
         let res = (|| -> Result<(Vec<(usize, usize)>, f32), String> {
             self.rt.htod_slice(d_pr, &pr)?;
             self.rt.htod_slice(d_cnt, &zero)?;
+            self.rt.sync()?;
             let (mut p0, mut p1, mut p2, mut pn, mut pm) = (d_pr, d_out, d_cnt, n as u32, max_pairs as u32);
             let mut prm: [*mut c_void; 5] = [
                 &mut p0 as *mut _ as *mut c_void, &mut p1 as *mut _ as *mut c_void,
@@ -484,11 +590,15 @@ impl PersistentXpbdCudaPipeline {
         let nb = pool.active_bricks_cnt;
         if nb == 0 { return Ok(0.0); }
         let d_b = self.rt.alloc_u64(nb * 1024)?;
-        let d_m = self.rt.alloc_u64(nb * 16)?;
+        let d_m = match self.rt.alloc_u64(nb * 16) {
+            Ok(p) => p,
+            Err(e) => { self.rt.free(d_b); return Err(e); }
+        };
         let res = (|| -> Result<f32, String> {
             self.rt.htod_slice(d_b, &pool.bricks)?;
             let m_raw: Vec<[u64; 2]> = pool.masks.iter().map(|m| [m.pos, m.neg]).collect();
             self.rt.htod_slice(d_m, &m_raw)?;
+            self.rt.sync()?;
             let (mut p0, mut p1, mut pn, mut pd) = (d_b, d_m, nb as u32, damp);
             let mut prm: [*mut c_void; 4] = [
                 &mut p0 as *mut _ as *mut c_void, &mut p1 as *mut _ as *mut c_void,
@@ -570,9 +680,31 @@ pub fn solve_colored_xpbd_cuda(
     colored: &ColoredXpbdBatches,
     inv_h2: f32,
 ) -> Result<f32, String> {
-    let n = px.len().max(1);
-    let max_batch = colored.batches.iter().map(|b| b.len()).max().unwrap_or(1).max(1);
-    let module = rt.load_ptx_module(HF_XPBD_COLOR_PTX_SRC.as_bytes())?;
+    let n = px.len();
+    if n == 0 {
+        return Ok(0.0);
+    }
+    if py.len() != n || pz.len() != n || inv_mass.len() != n {
+        return Err("solve_colored_xpbd_cuda: mismatched SoA slice lengths".to_string());
+    }
+    for b in &colored.batches {
+        if b.iter().any(|e| e.i as usize >= n || e.j as usize >= n) {
+            return Err("solve_colored_xpbd_cuda: edge vertex index out of bounds".to_string());
+        }
+    }
+    if colored.spillover.iter().any(|e| e.i as usize >= n || e.j as usize >= n) {
+        return Err("solve_colored_xpbd_cuda: spillover edge vertex index out of bounds".to_string());
+    }
+    let max_batch = colored
+        .batches
+        .iter()
+        .map(|b| b.len())
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    let ptx_src = select_xpbd_ptx_for_sm(rt.sm_arch())
+        .ok_or_else(|| format!("CUDA SM {} < sm_50 unsupported", rt.sm_arch()))?;
+    let module = rt.load_ptx_module(ptx_src.as_bytes())?;
     let func = match rt.get_fn(module, b"hf_xpbd_color_batch_kernel\0") {
         Ok(f) => f,
         Err(e) => {
@@ -580,11 +712,28 @@ pub fn solve_colored_xpbd_cuda(
             return Err(e);
         }
     };
-    let d_px = rt.alloc_u64(n * 4)?;
-    let d_py = rt.alloc_u64(n * 4)?;
-    let d_pz = rt.alloc_u64(n * 4)?;
-    let d_w = rt.alloc_u64(n * 4)?;
-    let d_edges = rt.alloc_u64(max_batch * 16)?;
+    let mut owned: Vec<u64> = Vec::with_capacity(5);
+    let mut alloc_c = |bytes: usize| -> Result<u64, String> {
+        let p = rt.alloc_u64(bytes)?;
+        owned.push(p);
+        Ok(p)
+    };
+    let (d_px, d_py, d_pz, d_w, d_edges) = match (
+        alloc_c(n * 4),
+        alloc_c(n * 4),
+        alloc_c(n * 4),
+        alloc_c(n * 4),
+        alloc_c(max_batch * 16),
+    ) {
+        (Ok(a), Ok(b), Ok(c), Ok(d), Ok(e)) => (a, b, c, d, e),
+        _ => {
+            for p in owned {
+                rt.free(p);
+            }
+            rt.unload_module(module);
+            return Err("solve_colored_xpbd_cuda: device alloc failed".to_string());
+        }
+    };
     let res = (|| -> Result<f32, String> {
         rt.htod_slice(d_px, px)?;
         rt.htod_slice(d_py, py)?;
@@ -611,6 +760,24 @@ pub fn solve_colored_xpbd_cuda(
             // SAFETY: PTX parameters match signature and color batch vertices are conflict-free.
             unsafe {
                 rt.launch_kernel(func, [((batch.len() as u32) + 255) / 256, 1, 1], [256, 1, 1], 0, &mut params)?;
+            }
+        }
+        // Solve any >256-color spillover edges serially so GPU matches CPU exactly.
+        for e in &colored.spillover {
+            rt.htod_slice(d_edges, std::slice::from_ref(e))?;
+            let mut p5 = 1u32;
+            let mut params: [*mut c_void; 7] = [
+                &mut p0 as *mut u64 as *mut c_void,
+                &mut p1 as *mut u64 as *mut c_void,
+                &mut p2 as *mut u64 as *mut c_void,
+                &mut p3 as *mut u64 as *mut c_void,
+                &mut p4 as *mut u64 as *mut c_void,
+                &mut p5 as *mut u32 as *mut c_void,
+                &mut p6 as *mut f32 as *mut c_void,
+            ];
+            // SAFETY: 1-edge serial slice avoids all write conflicts.
+            unsafe {
+                rt.launch_kernel(func, [1, 1, 1], [1, 1, 1], 0, &mut params)?;
             }
         }
         rt.sync()?;
@@ -710,11 +877,23 @@ impl NarrowBandBrickPool {
 // ============================================================================
 
 #[inline]
+fn part1by2_64(x: u32) -> u64 {
+    let mut v = (x & 0x000F_FFFF) as u64;
+    v = (v | (v << 32)) & 0x001F_0000_0000_FFFF;
+    v = (v | (v << 16)) & 0x001F_0000_FF00_00FF;
+    v = (v | (v << 8)) & 0x100F_00F0_0F00_F00F;
+    v = (v | (v << 4)) & 0x10C3_0C30_C30C_30C3;
+    v = (v | (v << 2)) & 0x1249_2492_4924_9249;
+    v
+}
+
+#[inline]
 fn cell_hash_key(ix: i32, iy: i32, iz: i32) -> u64 {
-    let qx = (ix + 1024).max(0) as u32;
-    let qy = (iy + 1024).max(0) as u32;
-    let qz = (iz + 1024).max(0) as u32;
-    (((qz as u64) & 0xFFFF) << 44) | morton23_enc(qx, qy, (qz % 3) as u8)
+    // True 60-bit 3D Morton key with clamped 20-bit signed offsets (+/-524,288 cells, zero overflow).
+    let qx = (ix.clamp(-524_288, 524_287) + 524_288) as u32;
+    let qy = (iy.clamp(-524_288, 524_287) + 524_288) as u32;
+    let qz = (iz.clamp(-524_288, 524_287) + 524_288) as u32;
+    part1by2_64(qx) | (part1by2_64(qy) << 1) | (part1by2_64(qz) << 2)
 }
 
 pub fn morton23_broadphase_contacts(
@@ -726,23 +905,46 @@ pub fn morton23_broadphase_contacts(
     if n < 2 {
         return Vec::new();
     }
-    let inv_c = 1.0 / cell_size.max(0.05);
-    let mut keys: Vec<(u64, u32)> = Vec::with_capacity(n);
-    for (i, p) in pos[..n].iter().enumerate() {
+    // 2-level hierarchical split: keep oversized bodies out of the fine hash grid so one giant
+    // radius never collapses small bodies into O(N^2) single-cell buckets.
+    let mut sorted_r: Vec<f32> = radius[..n].iter().copied().filter(|r| r.is_finite()).collect();
+    sorted_r.sort_unstable_by(|a, b| a.total_cmp(b));
+    let med_r = sorted_r.get(sorted_r.len() / 2).copied().unwrap_or(0.5);
+    let large_thresh = (med_r * 3.0).max(cell_size * 1.5);
+    let mut fine_ids: Vec<usize> = Vec::with_capacity(n);
+    let mut large_ids: Vec<usize> = Vec::new();
+    let mut fine_max_r = 0.0_f32;
+    for i in 0..n {
+        let r = radius[i];
+        if r.is_finite() && r > large_thresh && n > 64 {
+            large_ids.push(i);
+        } else {
+            fine_ids.push(i);
+            if r.is_finite() && r > fine_max_r {
+                fine_max_r = r;
+            }
+        }
+    }
+    let effective_cell = cell_size.max(2.0 * fine_max_r).max(0.05);
+    let inv_c = 1.0 / effective_cell;
+    let mut keys: Vec<(u64, u32)> = Vec::with_capacity(fine_ids.len());
+    for &i in &fine_ids {
+        let p = pos[i];
         let k = cell_hash_key(
-            (p[0] * inv_c).floor() as i32,
-            (p[1] * inv_c).floor() as i32,
-            (p[2] * inv_c).floor() as i32,
+            (p[0] * inv_c).floor().clamp(-524_287.0, 524_286.0) as i32,
+            (p[1] * inv_c).floor().clamp(-524_287.0, 524_286.0) as i32,
+            (p[2] * inv_c).floor().clamp(-524_287.0, 524_286.0) as i32,
         );
         keys.push((k, i as u32));
     }
     keys.sort_unstable_by_key(|x| x.0);
 
     let mut contacts = Vec::new();
-    for (idx, p) in pos[..n].iter().enumerate() {
-        let cx = (p[0] * inv_c).floor() as i32;
-        let cy = (p[1] * inv_c).floor() as i32;
-        let cz = (p[2] * inv_c).floor() as i32;
+    for &idx in &fine_ids {
+        let p = pos[idx];
+        let cx = (p[0] * inv_c).floor().clamp(-524_287.0, 524_286.0) as i32;
+        let cy = (p[1] * inv_c).floor().clamp(-524_287.0, 524_286.0) as i32;
+        let cz = (p[2] * inv_c).floor().clamp(-524_287.0, 524_286.0) as i32;
         for dz in -1..=1 {
             for dy in -1..=1 {
                 for dx in -1..=1 {
@@ -756,13 +958,32 @@ pub fn morton23_broadphase_contacts(
                         if j <= idx {
                             continue;
                         }
-                        let d = sub3(pos[j], *p);
+                        let d = sub3(pos[j], p);
                         let r_sum = radius[idx] + radius[j];
                         if dot3(d, d) <= r_sum * r_sum {
                             contacts.push((idx, j));
                         }
                     }
                 }
+            }
+        }
+    }
+    // Check oversized bodies against all others cleanly (exact recall at multi-scale)
+    for (li_pos, &li) in large_ids.iter().enumerate() {
+        let pl = pos[li];
+        let rl = radius[li];
+        for &j in &fine_ids {
+            let d = sub3(pos[j], pl);
+            let rs = rl + radius[j];
+            if dot3(d, d) <= rs * rs {
+                contacts.push(if li < j { (li, j) } else { (j, li) });
+            }
+        }
+        for &lj in &large_ids[(li_pos + 1)..] {
+            let d = sub3(pos[lj], pl);
+            let rs = rl + radius[lj];
+            if dot3(d, d) <= rs * rs {
+                contacts.push(if li < lj { (li, lj) } else { (lj, li) });
             }
         }
     }
@@ -802,33 +1023,86 @@ pub fn swept_ccd_vs_tsplines(
         if disc < 0.0 {
             continue;
         }
-        let s = (-b - disc.sqrt()).max(0.0);
-        if s > len {
+        let sq = disc.sqrt();
+        let t_near = -b - sq;
+        let t_far = -b + sq;
+        if t_far < 0.0 || t_near > len {
             continue;
         }
+        let s = t_near.max(0.0);
         if matches!(soa.kind[i], TSplinePatchKind::SweptTube) {
             let pts = [soa.cp0[i], soa.cp1[i], soa.cp2[i], soa.cp3[i]];
             for seg_i in 0..3usize {
-                let mid = [
-                    0.5 * (pts[seg_i][0] + pts[seg_i + 1][0]),
-                    0.5 * (pts[seg_i][1] + pts[seg_i + 1][1]),
-                    0.5 * (pts[seg_i][2] + pts[seg_i + 1][2]),
-                ];
-                let ch = sub3(pts[seg_i + 1], pts[seg_i]);
-                let sr = (0.5 * dot3(ch, ch).sqrt() + 0.5 * (soa.radii[i][seg_i] + soa.radii[i][seg_i + 1])) + rad;
-                let oc_c = sub3(p0, mid);
-                let bc = dot3(oc_c, dir);
-                let dc = bc * bc - (dot3(oc_c, oc_c) - sr * sr);
-                if dc >= 0.0 {
-                    let sc = (-bc - dc.sqrt()).max(0.0);
-                    let u = sc / len;
-                    if u <= 1.0 && u < best_t {
-                        best_t = u;
-                        let hp = [p0[0] + seg[0] * u, p0[1] + seg[1] * u, p0[2] + seg[2] * u];
-                        let nraw = sub3(hp, mid);
-                        let nl = dot3(nraw, nraw).sqrt().max(1e-5);
-                        best_hit = hp;
-                        best_n = [nraw[0] / nl, nraw[1] / nl, nraw[2] / nl];
+                // Exact analytical swept-segment vs tapered capsule (end-spheres + finite rounded frustum)
+                let a = pts[seg_i];
+                let b_pt = pts[seg_i + 1];
+                let ra = soa.radii[i][seg_i] + rad;
+                let rb = soa.radii[i][seg_i + 1] + rad;
+                let ba = sub3(b_pt, a);
+                let baba = dot3(ba, ba);
+                // 1) Check both rounded end-spheres
+                for &(sc, sr) in &[(a, ra), (b_pt, rb)] {
+                    let oc_s = sub3(p0, sc);
+                    let bs = dot3(oc_s, dir);
+                    let ds = bs * bs - (dot3(oc_s, oc_s) - sr * sr);
+                    if ds >= 0.0 {
+                        let sqs = ds.sqrt();
+                        let tn = -bs - sqs;
+                        let tf = -bs + sqs;
+                        if tf >= 0.0 && tn <= len {
+                            let u = tn.max(0.0) / len;
+                            if u <= 1.0 && u < best_t {
+                                let hp = [p0[0] + seg[0] * u, p0[1] + seg[1] * u, p0[2] + seg[2] * u];
+                                let nraw = sub3(hp, sc);
+                                let nl = dot3(nraw, nraw).sqrt();
+                                best_t = u;
+                                best_hit = hp;
+                                best_n = if nl > 1e-6 { [nraw[0] / nl, nraw[1] / nl, nraw[2] / nl] } else { [0.0, 1.0, 0.0] };
+                            }
+                        }
+                    }
+                }
+                // 2) Check finite cylinder/cone wall between `a` and `b_pt`
+                if baba > 1e-8 {
+                    let ba_len = baba.sqrt();
+                    let ax = [ba[0] / ba_len, ba[1] / ba_len, ba[2] / ba_len];
+                    let oa = sub3(p0, a);
+                    let d_ax = dot3(dir, ax);
+                    let o_ax = dot3(oa, ax);
+                    let dr = (rb - ra) / ba_len;
+                    let k2 = 1.0 - d_ax * d_ax * (1.0 + dr * dr);
+                    let k1 = dot3(dir, oa) - d_ax * (o_ax * (1.0 + dr * dr) + ra * dr);
+                    let k0 = dot3(oa, oa) - o_ax * o_ax * (1.0 + dr * dr) - 2.0 * ra * dr * o_ax - ra * ra;
+                    if k2.abs() > 1e-6 {
+                        let dc = k1 * k1 - k2 * k0;
+                        if dc >= 0.0 {
+                            let sqc = dc.sqrt();
+                            let t0 = (-k1 - sqc) / k2;
+                            let t1 = (-k1 + sqc) / k2;
+                            let (tn, tf) = if t0 <= t1 { (t0, t1) } else { (t1, t0) };
+                            if tf >= 0.0 && tn <= len {
+                                let t_cand = tn.max(0.0);
+                                let hp = [p0[0] + dir[0] * t_cand, p0[1] + dir[1] * t_cand, p0[2] + dir[2] * t_cand];
+                                let h_ax = dot3(sub3(hp, a), ax);
+                                if h_ax >= 0.0 && h_ax <= ba_len {
+                                    let u = t_cand / len;
+                                    if u < best_t {
+                                        let cp = [a[0] + ax[0] * h_ax, a[1] + ax[1] * h_ax, a[2] + ax[2] * h_ax];
+                                        let rad_v = sub3(hp, cp);
+                                        let rvl = dot3(rad_v, rad_v).sqrt();
+                                        let nraw = if rvl > 1e-6 {
+                                            [rad_v[0] / rvl - ax[0] * dr, rad_v[1] / rvl - ax[1] * dr, rad_v[2] / rvl - ax[2] * dr]
+                                        } else {
+                                            [0.0, 1.0, 0.0]
+                                        };
+                                        let nl = dot3(nraw, nraw).sqrt().max(1e-6);
+                                        best_t = u;
+                                        best_hit = hp;
+                                        best_n = [nraw[0] / nl, nraw[1] / nl, nraw[2] / nl];
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -855,6 +1129,7 @@ pub fn swept_ccd_vs_tsplines(
 pub struct FixedStepPhysicsClock {
     pub fixed_dt: f32,
     pub accum: f32,
+    accum_f64: f64,
 }
 
 impl Default for FixedStepPhysicsClock {
@@ -868,17 +1143,23 @@ impl FixedStepPhysicsClock {
         Self {
             fixed_dt: 1.0 / hz.clamp(60.0, 480.0),
             accum: 0.0,
+            accum_f64: 0.0,
         }
     }
 
     pub fn step_clock_240hz(&mut self, frame_dt: f32) -> (usize, f32) {
-        self.accum = (self.accum + frame_dt.clamp(0.0, 0.10)).min(self.fixed_dt * 8.0);
+        if !frame_dt.is_finite() || frame_dt <= 0.0 {
+            return (0, (self.accum_f64 / self.fixed_dt as f64).clamp(0.0, 1.0) as f32);
+        }
+        let fdt = self.fixed_dt as f64;
+        self.accum_f64 = (self.accum_f64 + (frame_dt.clamp(0.0, 0.10) as f64)).min(fdt * 16.0);
         let mut steps = 0usize;
-        while self.accum >= self.fixed_dt {
-            self.accum -= self.fixed_dt;
+        while self.accum_f64 >= fdt {
+            self.accum_f64 -= fdt;
             steps += 1;
         }
-        let alpha = (self.accum / self.fixed_dt).clamp(0.0, 1.0);
+        self.accum = self.accum_f64 as f32;
+        let alpha = (self.accum_f64 / fdt).clamp(0.0, 1.0) as f32;
         (steps, alpha)
     }
 

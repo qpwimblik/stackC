@@ -273,14 +273,19 @@ impl TSplineGpuPackedTextures {
         self.bounce_dn = tgrid.bounce_dn;
         for tid in 0..num_tiles {
             let cnt = tgrid.tile_counts.get(tid).copied().unwrap_or(0) as usize;
+            let clamped = cnt.min(MAX_TILE_TSPLINES);
+            let tile_src = tid * MAX_TILE_TSPLINES;
+            let first_patch = if clamped > 0 {
+                tgrid.tile_ids.get(tile_src).copied().unwrap_or(0) as f32
+            } else {
+                0.0
+            };
             let base_h = tid * 4;
             self.tile_hdr_rgba32f[base_h] = cnt as f32;
-            self.tile_hdr_rgba32f[base_h + 1] = tx as f32;
+            self.tile_hdr_rgba32f[base_h + 1] = first_patch;
             self.tile_hdr_rgba32f[base_h + 2] = ty as f32;
             self.tile_hdr_rgba32f[base_h + 3] = n as f32;
 
-            let clamped = cnt.min(MAX_TILE_TSPLINES);
-            let tile_src = tid * MAX_TILE_TSPLINES;
             for k in 0..clamped {
                 let dst = (tile_src + k) * 4;
                 self.tile_idx_rgba32f[dst] = tgrid.tile_ids.get(tile_src + k).copied().unwrap_or(0) as f32;
@@ -394,7 +399,6 @@ uniform sampler2D uCpuHdrTex;
 uniform sampler2D uCpuZTex;
 uniform sampler2D uPatchTex;
 uniform sampler2D uTileHdrTex;
-uniform sampler2D uTileIdxTex;
 uniform sampler2D uShadowTex;
 
 uniform vec2 uRes;
@@ -510,21 +514,15 @@ void main() {
     int cnt = int(th.x + 0.5);
     int tid = tileCoord.y * uTileDim.x + tileCoord.x;
 
-    vec3 approxN = normalize(vec3(-dFdx(z), -dFdy(z), 0.035));
+    vec3 approxN = normalize(vec3(-dFdx(z), -dFdy(z), max(z * 0.015, 0.004)));
     vec3 approxWorldN = normalize(
         approxN.x * uCamRight - approxN.y * uCamUp - approxN.z * rd
     );
 
-    float tileBoost = 0.0;
-    if (cnt > 0) {
-        vec2 idxZero = texelFetch(uTileIdxTex, ivec2(0, tid), 0).xy;
-        int firstPatch = int(idxZero.x + 0.5);
-        TSplinePatchData pd = unpackTSplinePatch(firstPatch);
-        tileBoost = clamp(pd.clearcoat * 0.65 + pd.sss * 0.45 + 0.35, 0.25, 1.25);
-    }
+    float tileBoost = (cnt > 0) ? 0.55 : 0.0;
 
     float shTerm = 1.0;
-    for (int si = 0; si < 6; ++si) {
+    for (int si = 0; si < 16; ++si) {
         if (si >= uShadowCount) break;
         vec4 s0 = texelFetch(uShadowTex, ivec2(0, si), 0);
         vec3 toS = s0.xyz - p;
@@ -572,14 +570,22 @@ void main() {
         vec2(-0.63, -0.11), vec2(0.38, -0.59), vec2(0.22, 0.72), vec2(-0.73, 0.36),
         vec2(0.75, -0.35), vec2(-0.41, -0.78), vec2(-0.14, 0.92), vec2(0.91, 0.24)
     );
+    float ign = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+    float ang = ign * 6.2831853;
+    float ca = cos(ang), sa = sin(ang);
+    mat2 rot = mat2(ca, -sa, sa, ca);
     float rad = coc * 4.2 * clamp(uDofStrength, 0.0, 2.0);
+    float cCoC = abs(center.a);
+    bool cNear = center.a < 0.0;
     vec3 acc = center.rgb;
     float wTot = 1.0;
     int stepN = (coc < 0.36) ? 2 : 1;
     for (int i = 0; i < 12; i += stepN) {
-        vec2 uv = clamp(vUv + vogel[i] * rad * uTexel, vec2(0.0), vec2(1.0));
+        vec2 uv = clamp(vUv + (rot * vogel[i]) * rad * uTexel, vec2(0.0), vec2(1.0));
         vec4 sc = texture(uHdrTex, uv);
-        float w = 0.25 + 0.75 * min(abs(sc.a), 1.0);
+        float sCoC = abs(sc.a);
+        float nearOk = (sc.a < 0.0) ? 1.0 : clamp((sCoC + 0.05) / max(cCoC, 0.05), 0.15, 1.0);
+        float w = (cNear ? 1.0 : nearOk) * (0.25 + 0.75 * min(sCoC, 1.0));
         acc += sc.rgb * w;
         wTot += w;
     }
@@ -591,11 +597,19 @@ pub const TSPLINE_BRIGHT_FS: &str = r#"#version 330 core
 in vec2 vUv;
 out vec4 FragColor;
 uniform sampler2D uHdrTex;
+uniform vec2 uTexel;
+float karisW(vec3 c) { return 1.0 / (1.0 + dot(c, vec3(0.2126, 0.7152, 0.0722))); }
 void main() {
-    vec3 p = texture(uHdrTex, vUv).rgb;
+    // 4-tap Karis-weighted firefly-safe bright downsample
+    vec3 c0 = texture(uHdrTex, vUv + uTexel * vec2(-0.5, -0.5)).rgb;
+    vec3 c1 = texture(uHdrTex, vUv + uTexel * vec2( 0.5, -0.5)).rgb;
+    vec3 c2 = texture(uHdrTex, vUv + uTexel * vec2(-0.5,  0.5)).rgb;
+    vec3 c3 = texture(uHdrTex, vUv + uTexel * vec2( 0.5,  0.5)).rgb;
+    float w0 = karisW(c0), w1 = karisW(c1), w2 = karisW(c2), w3 = karisW(c3);
+    vec3 p = (c0 * w0 + c1 * w1 + c2 * w2 + c3 * w3) / max(w0 + w1 + w2 + w3, 1e-4);
     float lum = dot(p, vec3(0.2126, 0.7152, 0.0722));
     float ex = max(lum - 0.96, 0.0);
-    float thr = max((ex * ex) / max(ex + 0.32, 1e-4), 0.0);
+    float thr = max((ex * ex) / max(ex + 0.32, 1e-4), 0.0) / max(lum, 1e-4);
     FragColor = vec4(p * thr, 1.0);
 }
 "#;
@@ -606,13 +620,17 @@ out vec4 FragColor;
 uniform sampler2D uSrc;
 uniform vec2 uTexel;
 void main() {
-    const float w[5] = float[5](0.227027, 0.1945946, 0.1216216, 0.054054, 0.016216);
-    vec3 acc = texture(uSrc, vUv).rgb * w[0];
-    for (int k = 1; k < 5; ++k) {
-        vec2 o = uTexel * float(k);
-        acc += (texture(uSrc, vUv + o).rgb + texture(uSrc, vUv - o).rgb) * w[k];
-    }
-    FragColor = vec4(acc, 1.0);
+    // 3x3 tent filter (symmetric dual-filter downsample/upsample pyramid)
+    vec3 s = texture(uSrc, vUv).rgb * 4.0;
+    s += texture(uSrc, vUv + vec2( uTexel.x, 0.0)).rgb * 2.0;
+    s += texture(uSrc, vUv + vec2(-uTexel.x, 0.0)).rgb * 2.0;
+    s += texture(uSrc, vUv + vec2(0.0,  uTexel.y)).rgb * 2.0;
+    s += texture(uSrc, vUv + vec2(0.0, -uTexel.y)).rgb * 2.0;
+    s += texture(uSrc, vUv + vec2( uTexel.x,  uTexel.y)).rgb;
+    s += texture(uSrc, vUv + vec2(-uTexel.x,  uTexel.y)).rgb;
+    s += texture(uSrc, vUv + vec2( uTexel.x, -uTexel.y)).rgb;
+    s += texture(uSrc, vUv + vec2(-uTexel.x, -uTexel.y)).rgb;
+    FragColor = vec4(s * (1.0 / 16.0), 1.0);
 }
 "#;
 
@@ -625,8 +643,30 @@ uniform vec2 uTexel;
 uniform float uBloomStrength;
 uniform float uExposure;
 
-vec3 aces(vec3 x) {
-    return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+vec3 agxAsinh(vec3 x) {
+    vec3 v = max(x, vec3(0.0));
+    const mat3 inset = mat3(
+        0.842479, 0.042328, 0.042375,
+        0.078433, 0.878468, 0.078433,
+        0.079223, 0.079166, 0.879143
+    );
+    const mat3 outset = mat3(
+        1.196879, -0.052897, -0.052972,
+       -0.098021,  1.151903, -0.098043,
+       -0.099030, -0.098961,  1.151074
+    );
+    vec3 iv = inset * v;
+    float invN = 1.0 / asinh(4.0);
+    vec3 mapped = log(iv + sqrt(iv * iv + 1.0)) * invN;
+    return clamp(outset * mapped, 0.0, 1.0);
+}
+
+vec3 linearToSrgb(vec3 c) {
+    vec3 x = clamp(c, 0.0, 1.0);
+    vec3 s1 = sqrt(x);
+    vec3 s2 = sqrt(s1);
+    vec3 s3 = sqrt(s2);
+    return clamp(-0.0225411470 * x + 0.662002687 * s1 + 0.684122060 * s2 - 0.323583601 * s3, 0.0, 1.0);
 }
 
 void main() {
@@ -639,15 +679,23 @@ void main() {
     vec3 d1 = texture(uHdrTex, vUv - vec2(0.0, uTexel.y)).rgb;
     vec3 lumaW = vec3(0.2126, 0.7152, 0.0722);
     float lc = dot(c0, lumaW);
-    float lmax = max(max(lc, max(dot(l1, lumaW), dot(r1, lumaW))), max(dot(u1, lumaW), dot(d1, lumaW)));
-    float lmin = min(min(lc, min(dot(l1, lumaW), dot(r1, lumaW))), min(dot(u1, lumaW), dot(d1, lumaW)));
+    float ll = dot(l1, lumaW), lr = dot(r1, lumaW);
+    float lu = dot(u1, lumaW), ld = dot(d1, lumaW);
+    float lmax = max(max(lc, max(ll, lr)), max(lu, ld));
+    float lmin = min(min(lc, min(ll, lr)), min(lu, ld));
     float lumaSpan = lmax - lmin;
+    float edgeX = abs(lu + ld - 2.0 * lc);
+    float edgeY = abs(ll + lr - 2.0 * lc);
+    vec3 edgeDir = (edgeX > edgeY) ? 0.5 * (l1 + r1) : 0.5 * (u1 + d1);
     vec3 aaHdr = (lumaSpan > 0.14)
-        ? mix(c0, 0.25 * (l1 + r1 + u1 + d1), clamp((lumaSpan - 0.14) * 1.4, 0.0, 0.42))
+        ? mix(c0, edgeDir, clamp((lumaSpan - 0.14) * 1.6, 0.0, 0.45))
         : c0;
     vec3 hdr = aaHdr + texture(uBloomTex, vUv).rgb * uBloomStrength;
-    vec3 col = pow(aces(hdr * uExposure * vig), vec3(1.0 / 2.2));
-    FragColor = vec4(col, 1.0);
+    vec3 srgb = linearToSrgb(agxAsinh(hdr * uExposure * vig));
+    float ign0 = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+    float ign1 = fract(52.9829189 * fract(dot(gl_FragCoord.xy + vec2(5.0, 3.0), vec2(0.06711056, 0.00583715))));
+    float dither = (ign0 + ign1 - 1.0) / 255.0;
+    FragColor = vec4(clamp(srgb + vec3(dither), 0.0, 1.0), 1.0);
 }
 "#;
 
@@ -718,6 +766,8 @@ mod win_gl {
     pub const GL_COLOR_ATTACHMENT0: u32 = 0x8CE0;
     pub const GL_FRAMEBUFFER_COMPLETE: u32 = 0x8CD5;
     pub const GL_ARRAY_BUFFER: u32 = 0x8892;
+    pub const GL_PIXEL_UNPACK_BUFFER: u32 = 0x88EC;
+    pub const GL_STREAM_DRAW: u32 = 0x88E0;
     pub const GL_STATIC_DRAW: u32 = 0x88E4;
     pub const GL_VERTEX_SHADER: u32 = 0x8B31;
     pub const GL_FRAGMENT_SHADER: u32 = 0x8B30;
@@ -778,7 +828,6 @@ mod win_gl {
     #[link(name = "kernel32")]
     extern "system" {
         fn GetModuleHandleW(lpModuleName: *const u16) -> *mut c_void;
-        fn LoadLibraryA(lpLibFileName: *const u8) -> isize;
         pub fn GetProcAddress(hModule: isize, lpProcName: *const u8) -> *const c_void;
     }
 
@@ -932,7 +981,7 @@ mod win_gl {
 
     impl GlFns {
         pub unsafe fn load() -> Result<Self, String> {
-            let m = LoadLibraryA(b"opengl32.dll\0".as_ptr());
+            let m = crate::deep_hw::load_system_dll_a(b"opengl32.dll\0");
             Ok(Self {
                 create_shader: load_fn!(m, FnCreateShader, "glCreateShader"),
                 shader_source: load_fn!(m, FnShaderSource, "glShaderSource"),
@@ -1057,6 +1106,10 @@ mod win_gl {
         }
         let tmp_h = tmp_hwnd as isize;
         let tmp_hdc = GetDC(tmp_h);
+        if tmp_hdc == 0 {
+            DestroyWindow(tmp_hwnd);
+            return None;
+        }
         if setup_wgl_pixel_format(tmp_hdc, depth_bits, stencil_bits).is_err() {
             ReleaseDC(tmp_h, tmp_hdc);
             DestroyWindow(tmp_hwnd);
@@ -1065,18 +1118,24 @@ mod win_gl {
         let tmp_rc = wglCreateContext(tmp_hdc);
         let mut p_fn = None;
         if tmp_rc != 0 {
-            wglMakeCurrent(tmp_hdc, tmp_rc);
-            let p = wglGetProcAddress(b"wglCreateContextAttribsARB\0".as_ptr());
-            if !p.is_null() {
-                // SAFETY: `p` is verified non-null on an active WGL context and matches `FnWglCreateContextAttribsARB`.
-                p_fn = Some(std::mem::transmute::<*const c_void, FnWglCreateContextAttribsARB>(p));
+            if wglMakeCurrent(tmp_hdc, tmp_rc) != 0 {
+                let p = wglGetProcAddress(b"wglCreateContextAttribsARB\0".as_ptr());
+                if is_valid_wgl_proc(p) {
+                    // SAFETY: `p` excludes WGL error sentinels (0..=3, -1) on an active WGL context.
+                    p_fn = Some(std::mem::transmute::<*const c_void, FnWglCreateContextAttribsARB>(p));
+                }
+                wglMakeCurrent(0, 0);
             }
-            wglMakeCurrent(0, 0);
             wglDeleteContext(tmp_rc);
         }
         ReleaseDC(tmp_h, tmp_hdc);
         DestroyWindow(tmp_hwnd);
         p_fn
+    }
+
+    #[inline]
+    pub fn is_valid_wgl_proc(p: *const c_void) -> bool {
+        !matches!(p as usize, 0 | 1 | 2 | 3 | usize::MAX)
     }
 
     unsafe fn make_nearest_tex() -> u32 {
@@ -1129,8 +1188,8 @@ mod win_gl {
             return Err("wglMakeCurrent_failed".into());
         }
         let p_swap = wglGetProcAddress(b"wglSwapIntervalEXT\0".as_ptr());
-        if !p_swap.is_null() {
-            // SAFETY: `p_swap` is verified non-null and matches `FnWglSwapIntervalEXT`.
+        if is_valid_wgl_proc(p_swap) {
+            // SAFETY: `p_swap` excludes WGL error sentinels and matches `FnWglSwapIntervalEXT`.
             let swap_ext: FnWglSwapIntervalEXT = std::mem::transmute(p_swap);
             swap_ext(1);
         }
@@ -1169,7 +1228,13 @@ mod win_gl {
         };
 
         let v = compile_one(GL_VERTEX_SHADER, vs)?;
-        let f = compile_one(GL_FRAGMENT_SHADER, fs)?;
+        let f = match compile_one(GL_FRAGMENT_SHADER, fs) {
+            Ok(sh) => sh,
+            Err(e) => {
+                (gl.delete_shader)(v);
+                return Err(e);
+            }
+        };
         let p = (gl.create_program)();
         (gl.attach_shader)(p, v);
         (gl.attach_shader)(p, f);
@@ -1342,6 +1407,31 @@ mod win_gl {
         }
     }
 
+    pub unsafe fn upload_tex_rgba16f_pbo(
+        gl: &GlFns,
+        pbo: u32,
+        tex: u32,
+        cur_w: &mut usize,
+        cur_h: &mut usize,
+        w: usize,
+        h: usize,
+        data_f16: &[u16],
+    ) {
+        let bytes = data_f16.len() * 2;
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+        (gl.bind_buffer)(GL_PIXEL_UNPACK_BUFFER, pbo);
+        (gl.buffer_data)(GL_PIXEL_UNPACK_BUFFER, bytes as isize, data_f16.as_ptr() as *const c_void, GL_STREAM_DRAW);
+        glBindTexture(GL_TEXTURE_2D, tex);
+        if *cur_w != w || *cur_h != h {
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, w as i32, h as i32, 0, GL_RGBA, GL_HALF_FLOAT, std::ptr::null());
+            *cur_w = w;
+            *cur_h = h;
+        } else {
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w as i32, h as i32, GL_RGBA, GL_HALF_FLOAT, std::ptr::null());
+        }
+        (gl.bind_buffer)(GL_PIXEL_UNPACK_BUFFER, 0);
+    }
+
     pub unsafe fn alloc_data_tex() -> u32 {
         make_nearest_tex()
     }
@@ -1353,7 +1443,7 @@ pub unsafe fn get_gl_proc_addr(
     name: &[u8],
 ) -> Option<*const std::ffi::c_void> {
     let p = win_gl::wglGetProcAddress(name.as_ptr());
-    if !p.is_null() {
+    if win_gl::is_valid_wgl_proc(p) {
         return Some(p);
     }
     if opengl_mod != 0 {
@@ -1388,16 +1478,16 @@ pub struct GlTSplineHybridAssist {
     patch_dim: (usize, usize),
     tile_hdr_tex: u32,
     tile_hdr_dim: (usize, usize),
-    tile_idx_tex: u32,
-    tile_idx_dim: (usize, usize),
     shadow_tex: u32,
     shadow_dim: (usize, usize),
+    hdr_pbos: [u32; 2],
+    pbo_idx: usize,
+    hdr_f16_scratch: Vec<u16>,
     hud_tex: u32,
     hud_dim: (usize, usize),
     hdr: Option<win_gl::Target>,
     dof: Option<win_gl::Target>,
-    b0: Option<win_gl::Target>,
-    b1: Option<win_gl::Target>,
+    bloom_mips: [Option<win_gl::Target>; 4],
     fbo_w: usize,
     fbo_h: usize,
     bw: usize,
@@ -1410,20 +1500,49 @@ impl GlTSplineHybridAssist {
         audit_tspline_gpu_shaders()?;
         unsafe {
             let (hdc, hglrc, gl) = win_gl::create_context(hwnd)?;
-            let p_hybrid = win_gl::compile_program(&gl, TSPLINE_QUAD_VS, TSPLINE_HYBRID_FS)?;
-            let p_dof = win_gl::compile_program(&gl, TSPLINE_QUAD_VS, TSPLINE_DOF_FS)?;
-            let p_bright = win_gl::compile_program(&gl, TSPLINE_QUAD_VS, TSPLINE_BRIGHT_FS)?;
-            let p_blur = win_gl::compile_program(&gl, TSPLINE_QUAD_VS, TSPLINE_BLUR_FS)?;
-            let p_comp = win_gl::compile_program(&gl, TSPLINE_QUAD_VS, TSPLINE_COMP_FS)?;
-            let p_hud = win_gl::compile_program(&gl, TSPLINE_HUD_VS, TSPLINE_HUD_FS)?;
+            let mut progs: Vec<win_gl::Program> = Vec::with_capacity(6);
+            let specs = [
+                (TSPLINE_QUAD_VS, TSPLINE_HYBRID_FS),
+                (TSPLINE_QUAD_VS, TSPLINE_DOF_FS),
+                (TSPLINE_QUAD_VS, TSPLINE_BRIGHT_FS),
+                (TSPLINE_QUAD_VS, TSPLINE_BLUR_FS),
+                (TSPLINE_QUAD_VS, TSPLINE_COMP_FS),
+                (TSPLINE_HUD_VS, TSPLINE_HUD_FS),
+            ];
+            for (vs, fs) in specs {
+                match win_gl::compile_program(&gl, vs, fs) {
+                    Ok(p) => progs.push(p),
+                    Err(e) => {
+                        for old in progs {
+                            if old.prog != 0 {
+                                (gl.delete_program)(old.prog);
+                            }
+                        }
+                        win_gl::wglMakeCurrent(0, 0);
+                        win_gl::wglDeleteContext(hglrc);
+                        win_gl::ReleaseDC(hwnd, hdc);
+                        return Err(e);
+                    }
+                }
+            }
+            let mut it = progs.into_iter();
+            let (Some(p_hybrid), Some(p_dof), Some(p_bright), Some(p_blur), Some(p_comp), Some(p_hud)) =
+                (it.next(), it.next(), it.next(), it.next(), it.next(), it.next())
+            else {
+                win_gl::wglMakeCurrent(0, 0);
+                win_gl::wglDeleteContext(hglrc);
+                win_gl::ReleaseDC(hwnd, hdc);
+                return Err("program_init_incomplete".into());
+            };
             let (quad_vao, quad_vbo) = win_gl::build_quad(&gl);
 
             let cpu_hdr_tex = win_gl::alloc_data_tex();
             let cpu_z_tex = win_gl::alloc_data_tex();
             let patch_tex = win_gl::alloc_data_tex();
             let tile_hdr_tex = win_gl::alloc_data_tex();
-            let tile_idx_tex = win_gl::alloc_data_tex();
             let shadow_tex = win_gl::alloc_data_tex();
+            let mut hdr_pbos = [0u32; 2];
+            (gl.gen_buffers)(2, hdr_pbos.as_mut_ptr());
 
             let mut hud_tex = 0u32;
             win_gl::glGenTextures(1, &mut hud_tex);
@@ -1455,16 +1574,16 @@ impl GlTSplineHybridAssist {
                 patch_dim: (0, 0),
                 tile_hdr_tex,
                 tile_hdr_dim: (0, 0),
-                tile_idx_tex,
-                tile_idx_dim: (0, 0),
                 shadow_tex,
                 shadow_dim: (0, 0),
+                hdr_pbos,
+                pbo_idx: 0,
+                hdr_f16_scratch: Vec::new(),
                 hud_tex,
                 hud_dim: (0, 0),
                 hdr: None,
                 dof: None,
-                b0: None,
-                b1: None,
+                bloom_mips: [None, None, None, None],
                 fbo_w: 0,
                 fbo_h: 0,
                 bw: 64,
@@ -1482,8 +1601,11 @@ impl GlTSplineHybridAssist {
         if self.hdr.is_none() {
             self.hdr = Some(win_gl::make_target(&self.gl, w, h, &mut self.use_fp16));
             self.dof = Some(win_gl::make_target(&self.gl, w, h, &mut self.use_fp16));
-            self.b0 = Some(win_gl::make_target(&self.gl, bw, bh, &mut self.use_fp16));
-            self.b1 = Some(win_gl::make_target(&self.gl, bw, bh, &mut self.use_fp16));
+            for lvl in 0..4usize {
+                let mw = (bw >> lvl).max(8);
+                let mh = (bh >> lvl).max(8);
+                self.bloom_mips[lvl] = Some(win_gl::make_target(&self.gl, mw, mh, &mut self.use_fp16));
+            }
         } else {
             if let Some(mut hdr) = self.hdr.take() {
                 win_gl::size_target(&self.gl, &mut hdr, w, h, &mut self.use_fp16);
@@ -1493,13 +1615,13 @@ impl GlTSplineHybridAssist {
                 win_gl::size_target(&self.gl, &mut dof, w, h, &mut self.use_fp16);
                 self.dof = Some(dof);
             }
-            if let Some(mut b0) = self.b0.take() {
-                win_gl::size_target(&self.gl, &mut b0, bw, bh, &mut self.use_fp16);
-                self.b0 = Some(b0);
-            }
-            if let Some(mut b1) = self.b1.take() {
-                win_gl::size_target(&self.gl, &mut b1, bw, bh, &mut self.use_fp16);
-                self.b1 = Some(b1);
+            for lvl in 0..4usize {
+                let mw = (bw >> lvl).max(8);
+                let mh = (bh >> lvl).max(8);
+                if let Some(mut t) = self.bloom_mips[lvl].take() {
+                    win_gl::size_target(&self.gl, &mut t, mw, mh, &mut self.use_fp16);
+                    self.bloom_mips[lvl] = Some(t);
+                }
             }
         }
         self.fbo_w = w;
@@ -1560,9 +1682,21 @@ impl GlTSplineHybridAssist {
             win_gl::wglMakeCurrent(self.hdc, self.hglrc);
             self.ensure_fbos(w, h);
 
-            // SAFETY: `cpu_hdr.len() >= w * h` is checked above and `[f32; 4]` is tightly packed `w * h * 4` f32s.
+            // Double-buffered PBO GL_RGBA16F upload (2x lower PCIe bandwidth vs RGBA32F)
             let hdr_flat = std::slice::from_raw_parts(cpu_hdr.as_ptr() as *const f32, w * h * 4);
-            win_gl::upload_tex_rgba32f(self.cpu_hdr_tex, &mut self.cpu_hdr_dim.0, &mut self.cpu_hdr_dim.1, w, h, hdr_flat);
+            let need_f16 = w * h * 4;
+            if self.hdr_f16_scratch.len() != need_f16 {
+                self.hdr_f16_scratch.resize(need_f16, 0);
+            }
+            for (dst, &src) in self.hdr_f16_scratch.iter_mut().zip(hdr_flat.iter()) {
+                *dst = crate::deep_io::f32_to_f16_bits(src);
+            }
+            let pbo = self.hdr_pbos[self.pbo_idx];
+            self.pbo_idx ^= 1;
+            win_gl::upload_tex_rgba16f_pbo(
+                &self.gl, pbo, self.cpu_hdr_tex,
+                &mut self.cpu_hdr_dim.0, &mut self.cpu_hdr_dim.1, w, h, &self.hdr_f16_scratch,
+            );
             win_gl::upload_tex_r32f(self.cpu_z_tex, &mut self.cpu_z_dim.0, &mut self.cpu_z_dim.1, w, h, &cpu_z[..w * h]);
             if assist_4d {
                 win_gl::upload_tex_rgba32f(
@@ -1581,29 +1715,25 @@ impl GlTSplineHybridAssist {
                     pack.tiles_y,
                     &pack.tile_hdr_rgba32f,
                 );
-                win_gl::upload_tex_rgba32f(
-                    self.tile_idx_tex,
-                    &mut self.tile_idx_dim.0,
-                    &mut self.tile_idx_dim.1,
-                    pack.tile_idx_w,
-                    pack.tile_idx_h,
-                    &pack.tile_idx_rgba32f,
-                );
+                let sh_rows = pack.shadow_count.max(1);
+                let sh_len = sh_rows * pack.shadow_w * 4;
                 win_gl::upload_tex_rgba32f(
                     self.shadow_tex,
                     &mut self.shadow_dim.0,
                     &mut self.shadow_dim.1,
                     pack.shadow_w,
-                    pack.shadow_h,
-                    &pack.shadow_rgba32f,
+                    sh_rows,
+                    &pack.shadow_rgba32f[..sh_len.min(pack.shadow_rgba32f.len())],
                 );
             }
 
-            let (Some(hdr_t), Some(dof_t), Some(b0_t), Some(b1_t)) = (
+            let (Some(hdr_t), Some(dof_t), Some(m0), Some(m1), Some(m2), Some(m3)) = (
                 self.hdr.as_ref(),
                 self.dof.as_ref(),
-                self.b0.as_ref(),
-                self.b1.as_ref(),
+                self.bloom_mips[0].as_ref(),
+                self.bloom_mips[1].as_ref(),
+                self.bloom_mips[2].as_ref(),
+                self.bloom_mips[3].as_ref(),
             ) else {
                 return;
             };
@@ -1611,10 +1741,9 @@ impl GlTSplineHybridAssist {
             let hdr_tex = hdr_t.tex;
             let dof_fbo = dof_t.fbo;
             let dof_tex = dof_t.tex;
-            let b0_fbo = b0_t.fbo;
-            let b0_tex = b0_t.tex;
-            let b1_fbo = b1_t.fbo;
-            let b1_tex = b1_t.tex;
+            let mip_fbos = [m0.fbo, m1.fbo, m2.fbo, m3.fbo];
+            let mip_texs = [m0.tex, m1.tex, m2.tex, m3.tex];
+            let mip_dims = [(m0.w, m0.h), (m1.w, m1.h), (m2.w, m2.h), (m3.w, m3.h)];
 
             win_gl::glDisable(win_gl::GL_DEPTH_TEST);
             win_gl::glDisable(win_gl::GL_BLEND);
@@ -1630,8 +1759,7 @@ impl GlTSplineHybridAssist {
                 (1u32, self.cpu_z_tex, "uCpuZTex"),
                 (2u32, self.patch_tex, "uPatchTex"),
                 (3u32, self.tile_hdr_tex, "uTileHdrTex"),
-                (4u32, self.tile_idx_tex, "uTileIdxTex"),
-                (5u32, self.shadow_tex, "uShadowTex"),
+                (4u32, self.shadow_tex, "uShadowTex"),
             ];
             for &(unit, tid, uname) in &tex_bindings {
                 (self.gl.active_texture)(win_gl::GL_TEXTURE0 + unit);
@@ -1668,25 +1796,42 @@ impl GlTSplineHybridAssist {
             (self.gl.uniform1f)(self.p_dof.loc("uDofStrength"), rp.dof_strength);
             win_gl::glDrawArrays(win_gl::GL_TRIANGLE_STRIP, 0, 4);
 
-            // Pass 3: Half-res Bloom extract + separable H/V Gaussian blur
-            (self.gl.bind_fbo)(win_gl::GL_FRAMEBUFFER, b0_fbo);
-            win_gl::glViewport(0, 0, self.bw as i32, self.bh as i32);
+            // Pass 3: 4-mip Karis-weighted bloom downsample + 3x3 tent additive upsample pyramid
+            (self.gl.bind_fbo)(win_gl::GL_FRAMEBUFFER, mip_fbos[0]);
+            win_gl::glViewport(0, 0, mip_dims[0].0 as i32, mip_dims[0].1 as i32);
             (self.gl.use_program)(self.p_bright.prog);
             win_gl::glBindTexture(win_gl::GL_TEXTURE_2D, dof_tex);
             (self.gl.uniform1i)(self.p_bright.loc("uHdrTex"), 0);
+            (self.gl.uniform2f)(self.p_bright.loc("uTexel"), 1.0 / (w as f32), 1.0 / (h as f32));
             win_gl::glDrawArrays(win_gl::GL_TRIANGLE_STRIP, 0, 4);
 
             (self.gl.use_program)(self.p_blur.prog);
-            (self.gl.bind_fbo)(win_gl::GL_FRAMEBUFFER, b1_fbo);
-            win_gl::glBindTexture(win_gl::GL_TEXTURE_2D, b0_tex);
             (self.gl.uniform1i)(self.p_blur.loc("uSrc"), 0);
-            (self.gl.uniform2f)(self.p_blur.loc("uTexel"), 1.0 / (self.bw as f32), 0.0);
-            win_gl::glDrawArrays(win_gl::GL_TRIANGLE_STRIP, 0, 4);
-
-            (self.gl.bind_fbo)(win_gl::GL_FRAMEBUFFER, b0_fbo);
-            win_gl::glBindTexture(win_gl::GL_TEXTURE_2D, b1_tex);
-            (self.gl.uniform2f)(self.p_blur.loc("uTexel"), 0.0, 1.0 / (self.bh as f32));
-            win_gl::glDrawArrays(win_gl::GL_TRIANGLE_STRIP, 0, 4);
+            for lvl in 1..4usize {
+                (self.gl.bind_fbo)(win_gl::GL_FRAMEBUFFER, mip_fbos[lvl]);
+                win_gl::glViewport(0, 0, mip_dims[lvl].0 as i32, mip_dims[lvl].1 as i32);
+                win_gl::glBindTexture(win_gl::GL_TEXTURE_2D, mip_texs[lvl - 1]);
+                (self.gl.uniform2f)(
+                    self.p_blur.loc("uTexel"),
+                    1.0 / (mip_dims[lvl - 1].0 as f32),
+                    1.0 / (mip_dims[lvl - 1].1 as f32),
+                );
+                win_gl::glDrawArrays(win_gl::GL_TRIANGLE_STRIP, 0, 4);
+            }
+            win_gl::glEnable(win_gl::GL_BLEND);
+            win_gl::glBlendFunc(1, 1); // GL_ONE, GL_ONE additive tent upsample
+            for lvl in (0..3usize).rev() {
+                (self.gl.bind_fbo)(win_gl::GL_FRAMEBUFFER, mip_fbos[lvl]);
+                win_gl::glViewport(0, 0, mip_dims[lvl].0 as i32, mip_dims[lvl].1 as i32);
+                win_gl::glBindTexture(win_gl::GL_TEXTURE_2D, mip_texs[lvl + 1]);
+                (self.gl.uniform2f)(
+                    self.p_blur.loc("uTexel"),
+                    1.0 / (mip_dims[lvl + 1].0 as f32),
+                    1.0 / (mip_dims[lvl + 1].1 as f32),
+                );
+                win_gl::glDrawArrays(win_gl::GL_TRIANGLE_STRIP, 0, 4);
+            }
+            win_gl::glDisable(win_gl::GL_BLEND);
 
             // Pass 4: Composite ACES + Vignette to screen + optional HUD blend
             (self.gl.bind_fbo)(win_gl::GL_FRAMEBUFFER, 0);
@@ -1696,7 +1841,7 @@ impl GlTSplineHybridAssist {
             win_gl::glBindTexture(win_gl::GL_TEXTURE_2D, dof_tex);
             (self.gl.uniform1i)(self.p_comp.loc("uHdrTex"), 0);
             (self.gl.active_texture)(win_gl::GL_TEXTURE0 + 1);
-            win_gl::glBindTexture(win_gl::GL_TEXTURE_2D, b0_tex);
+            win_gl::glBindTexture(win_gl::GL_TEXTURE_2D, mip_texs[0]);
             (self.gl.uniform1i)(self.p_comp.loc("uBloomTex"), 1);
             (self.gl.uniform2f)(self.p_comp.loc("uTexel"), 1.0 / (w as f32), 1.0 / (h as f32));
             (self.gl.uniform1f)(self.p_comp.loc("uBloomStrength"), rp.bloom_strength);
@@ -1716,6 +1861,14 @@ impl GlTSplineHybridAssist {
 
             win_gl::SwapBuffers(self.hdc);
         }
+    }
+
+    /// Registers a GL_TEXTURE_2D with CUDA for zero-copy GPU-to-GL presentation interop.
+    /// Returns the registered `CUgraphicsResource` handle on success.
+    pub fn present_cuda_gl_texture(&mut self, rt: &crate::hf_cuda_runtime::CudaMiniRuntime, gl_tex: u32) -> Result<usize, String> {
+        // SAFETY: Active WGL context on `self.hdc`/`self.hglrc` before registering `gl_tex`.
+        unsafe { win_gl::wglMakeCurrent(self.hdc, self.hglrc); }
+        rt.register_gl_image(gl_tex, win_gl::GL_TEXTURE_2D, 0)
     }
 
     pub fn present_cpu_rgba(&mut self, w: usize, h: usize, rgba: &[u8]) {
@@ -1749,14 +1902,17 @@ impl Drop for GlTSplineHybridAssist {
                 self.cpu_z_tex,
                 self.patch_tex,
                 self.tile_hdr_tex,
-                self.tile_idx_tex,
                 self.shadow_tex,
                 self.hud_tex,
             ];
             win_gl::glDeleteTextures(texs.len() as i32, texs.as_ptr());
+            (self.gl.delete_buffers)(2, self.hdr_pbos.as_ptr());
             let mut fbo_ids = Vec::new();
             let mut fbo_texs = Vec::new();
-            for tgt in [&self.hdr, &self.dof, &self.b0, &self.b1].into_iter().flatten() {
+            for tgt in [&self.hdr, &self.dof, &self.bloom_mips[0], &self.bloom_mips[1], &self.bloom_mips[2], &self.bloom_mips[3]]
+                .into_iter()
+                .flatten()
+            {
                 fbo_ids.push(tgt.fbo);
                 fbo_texs.push(tgt.tex);
             }

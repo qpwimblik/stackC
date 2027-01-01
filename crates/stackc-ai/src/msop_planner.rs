@@ -1694,10 +1694,11 @@ pub fn run_research_sweep(pool: &ParallelPool, spec: &str) -> String {
 }
 
 pub fn save_snapshot(path: &str, snap: &MsopSnapshot) -> Result<(), String> {
-    if path.contains("..") {
+    if path.contains("..") || Path::new(path).is_absolute() {
         return Err("sandbox_path_denied".into());
     }
-    if let Some(par) = Path::new(path).parent() {
+    let p = Path::new(path);
+    if let Some(par) = p.parent() {
         if !par.as_os_str().is_empty() {
             let _ = fs::create_dir_all(par);
         }
@@ -1710,11 +1711,25 @@ pub fn save_snapshot(path: &str, snap: &MsopSnapshot) -> Result<(), String> {
     for (k, v) in &snap.metrics {
         lines.push(format!("M|{}|{:.6}", k, v));
     }
-    fs::write(path, lines.join("\n") + "\n").map_err(|e| format!("write_err:{}", e))
+    let tmp = p.with_extension("msop.tmp");
+    let bak = p.with_extension("msop.bak");
+    fs::write(&tmp, lines.join("\n") + "\n").map_err(|e| format!("write_err:{}", e))?;
+    if p.exists() {
+        let _ = fs::remove_file(&bak);
+        fs::rename(p, &bak).map_err(|e| format!("backup_err:{}", e))?;
+        if let Err(e) = fs::rename(&tmp, p) {
+            let _ = fs::rename(&bak, p);
+            return Err(format!("rename_err:{}", e));
+        }
+        let _ = fs::remove_file(&bak);
+        Ok(())
+    } else {
+        fs::rename(&tmp, p).map_err(|e| format!("rename_err:{}", e))
+    }
 }
 
 pub fn load_snapshot(path: &str) -> Result<MsopSnapshot, String> {
-    if path.contains("..") {
+    if path.contains("..") || Path::new(path).is_absolute() {
         return Err("sandbox_path_denied".into());
     }
     let txt = fs::read_to_string(path).map_err(|e| format!("read_err:{}", e))?;

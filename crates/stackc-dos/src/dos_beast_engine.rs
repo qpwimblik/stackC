@@ -293,8 +293,18 @@ pub fn install_beast_engine_windows() -> Result<PathBuf, String> {
          Remove-Item -Force $zip -ErrorAction SilentlyContinue"
     );
 
-    let out = Command::new("powershell.exe")
+    #[cfg(windows)]
+    let mut cmd = {
+        use std::os::windows::process::CommandExt;
+        let mut c = Command::new("powershell.exe");
+        c.creation_flags(0x0800_0000);
+        c
+    };
+    #[cfg(not(windows))]
+    let mut cmd = Command::new("powershell.exe");
+    let out = cmd
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps_script])
+        .stdin(Stdio::null())
         .output()
         .map_err(|e| format!("powershell launch failed: {}", e))?;
     if !out.status.success() {
@@ -1158,9 +1168,10 @@ pub fn stage_hyperdos_glsl_for_runtime(
         let rt_crt = rt_dir.join("resources").join("shaders").join("crt");
         if rt_crt.is_dir() {
             let rt_glsl = rt_crt.join("hyperdos_crt_hyperfocal.glsl");
-            fs::write(&rt_glsl, &glsl)
-                .map_err(|e| format!("write {}: {}", rt_glsl.display(), e))?;
-            return Ok(Some("crt/hyperdos_crt_hyperfocal".to_string()));
+            // Standard non-admin Windows installs in Program Files are read-only; fall back cleanly.
+            if fs::write(&rt_glsl, &glsl).is_ok() {
+                return Ok(Some("crt/hyperdos_crt_hyperfocal".to_string()));
+            }
         }
     }
     Ok(None)

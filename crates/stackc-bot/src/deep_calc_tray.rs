@@ -587,58 +587,55 @@ unsafe extern "system" fn tray_wnd_proc(
                     }
                 }
                 CMD_CHECK_UPDATE => {
-                    if let Ok(guard) = lock.lock() {
-                        if let Some(ref rt) = *guard {
-                            let ws = rt.shared.cfg.workspace.clone();
-                            let chk = check_update(&rt.shared.cur_exe, &rt.shared.cfg.update_source);
-                            let msg_body = if chk.available {
-                                match apply_update_atomic(
-                                    &rt.shared.cur_exe,
-                                    &rt.shared.cfg.update_source,
-                                    true,
-                                    rt.shared.cfg_override.as_deref(),
-                                ) {
-                                    Ok((true, sha)) => {
-                                        rt.shared.shutdown.store(true, Ordering::Relaxed);
-                                        format!("Updated & restarting ({}..)", &sha[..12.min(sha.len())])
-                                    }
-                                    Ok((false, _)) => "Already up to date.".into(),
-                                    Err(e) => format!("Update check error: {}", e),
+                    // Clone shared handle and release TRAY_RT lock before blocking update I/O.
+                    let shared_opt = lock.lock().ok().and_then(|g| g.as_ref().map(|rt| Arc::clone(&rt.shared)));
+                    if let Some(shared) = shared_opt {
+                        let chk = check_update(&shared.cur_exe, &shared.cfg.update_source);
+                        let msg_body = if chk.available {
+                            match apply_update_atomic(
+                                &shared.cur_exe,
+                                &shared.cfg.update_source,
+                                true,
+                                shared.cfg_override.as_deref(),
+                            ) {
+                                Ok((true, sha)) => {
+                                    shared.shutdown.store(true, Ordering::Relaxed);
+                                    let short: String = sha.chars().take(12).collect();
+                                    format!("Updated & restarting ({}..)", short)
                                 }
-                            } else {
-                                format!("Offline auto-update status: {}", chk.reason)
-                            };
-                            let _ = ws;
-                            if let Ok(mut s) = rt.shared.snap.lock() {
-                                s.balloon_pending = Some(("sc_top_runs Deep Calc Update".into(), msg_body));
+                                Ok((false, _)) => "Already up to date.".into(),
+                                Err(e) => format!("Update check error: {}", e),
                             }
+                        } else {
+                            format!("Offline auto-update status: {}", chk.reason)
+                        };
+                        if let Ok(mut s) = shared.snap.lock() {
+                            s.balloon_pending = Some(("sc_top_runs Deep Calc Update".into(), msg_body));
                         }
                     }
                 }
                 CMD_PRUNE_LOGS => {
-                    if let Ok(guard) = lock.lock() {
-                        if let Some(ref rt) = *guard {
-                            let lp = stackc_ai::deep_docs_facade::deep_log_pruner::prune_all_logs(&rt.shared.cfg.workspace, false);
-                            let msg_body = stackc_ai::deep_docs_facade::deep_log_pruner::format_log_prune_compact(&lp);
-                            if let Ok(mut s) = rt.shared.snap.lock() {
-                                s.balloon_pending = Some(("sc_top_runs Deep Calc Logs".into(), msg_body));
-                            }
+                    let shared_opt = lock.lock().ok().and_then(|g| g.as_ref().map(|rt| Arc::clone(&rt.shared)));
+                    if let Some(shared) = shared_opt {
+                        let lp = stackc_ai::deep_docs_facade::deep_log_pruner::prune_all_logs(&shared.cfg.workspace, false);
+                        let msg_body = stackc_ai::deep_docs_facade::deep_log_pruner::format_log_prune_compact(&lp);
+                        if let Ok(mut s) = shared.snap.lock() {
+                            s.balloon_pending = Some(("sc_top_runs Deep Calc Logs".into(), msg_body));
                         }
                     }
                 }
                 CMD_ROLL_WORK_NOW => {
-                    if let Ok(guard) = lock.lock() {
-                        if let Some(ref rt) = *guard {
-                            let msg_body = match stackc_ai::deep_facade::deep_rolling_work::roll_work_now(
-                                &rt.shared.cfg.workspace,
-                                "all",
-                            ) {
-                                Ok((rolled, compact)) => format!("Rolled {} streams | {}", rolled, compact),
-                                Err(e) => format!("Roll error: {}", e),
-                            };
-                            if let Ok(mut s) = rt.shared.snap.lock() {
-                                s.balloon_pending = Some(("sc_top_runs Deep Calc Rolling Work".into(), msg_body));
-                            }
+                    let shared_opt = lock.lock().ok().and_then(|g| g.as_ref().map(|rt| Arc::clone(&rt.shared)));
+                    if let Some(shared) = shared_opt {
+                        let msg_body = match stackc_ai::deep_facade::deep_rolling_work::roll_work_now(
+                            &shared.cfg.workspace,
+                            "all",
+                        ) {
+                            Ok((rolled, compact)) => format!("Rolled {} streams | {}", rolled, compact),
+                            Err(e) => format!("Roll error: {}", e),
+                        };
+                        if let Ok(mut s) = shared.snap.lock() {
+                            s.balloon_pending = Some(("sc_top_runs Deep Calc Rolling Work".into(), msg_body));
                         }
                     }
                 }
@@ -1048,7 +1045,7 @@ fn spawn_deep_worker(shared: Arc<TrayShared>) -> thread::JoinHandle<()> {
                         };
                         let gpu_tag = if rep.hw.gpu.cuda_ready { "RTX:CUDA" } else { "CPU" };
                         let arch_sum = stackc_ai::deep_facade::deep_arch_audit::read_arch_audit_summary(&shared.cfg.workspace);
-                        let mut tip = format!(
+                        let tip: String = format!(
                             "SC Bot | BREW {} {} | C{} | {} | H{} B{} | G={}",
                             pwr_tag,
                             gpu_tag,
@@ -1057,8 +1054,10 @@ fn spawn_deep_worker(shared: Arc<TrayShared>) -> thread::JoinHandle<()> {
                             arch_sum.arch_health,
                             bug_sum.open_critical + bug_sum.open_high,
                             gr_sum.new_count
-                        );
-                        tip.truncate(120);
+                        )
+                        .chars()
+                        .take(120)
+                        .collect();
                         s.tooltip = tip;
                         if show_balloon {
                             if let Some(msg) = rep.new_good_result.clone() {
@@ -1263,6 +1262,11 @@ fn run_deep_calc_tray_daemon_impl(
         }
         if sae_worker.is_finished() {
             let _ = sae_worker.join();
+        }
+        if let Some(mu) = TRAY_RT.get() {
+            if let Ok(mut g) = mu.lock() {
+                *g = None;
+            }
         }
         stackc::win_tray_common::destroy_tray_icons(&icons);
     }

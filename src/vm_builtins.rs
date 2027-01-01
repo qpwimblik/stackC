@@ -67,6 +67,10 @@ fn vm_compact1by2_64(mut x: u64) -> i64 {
     }
 
     #[inline(never)]
+fn req_arg<'a>(args: &'a [Expr], idx: usize, name: &str) -> Result<&'a Expr, String> {
+    args.get(idx).ok_or_else(|| format!("Builtin '{name}' expects at least {} argument(s), got {}", idx + 1, args.len()))
+}
+
 fn eval_bit_call_builtin<H: VmBuiltinHost>(
     host: &mut H,
         name: &str,
@@ -263,16 +267,19 @@ fn poly_icbrt_u128(n: u128) -> u128 {
 
 fn poly_num_i128(s: i64, k: i128) -> i128 {
         if k <= 0 { return 0; }
-        let d = (s.max(3) - 2) as i128;
-        k * (d * k - (d - 2)) / 2
+        let d = (s.max(3).saturating_sub(2)) as i128;
+        let inner = d.saturating_mul(k).saturating_sub(d - 2);
+        k.saturating_mul(inner) / 2
     }
 
 fn poly_shell_i128(s: i64, n: i64) -> i128 {
         if n <= 1 { return 1; }
-        let d = (s.max(3) - 2) as i128;
-        let disc = 8 * d * (n as i128 - 1) + (d - 2) * (d - 2);
+        let d = (s.max(3).saturating_sub(2)) as i128;
+        let t1 = (8i128).saturating_mul(d).saturating_mul(n as i128 - 1);
+        let t2 = (d - 2).saturating_mul(d - 2);
+        let disc = t1.saturating_add(t2);
         let r = poly_isqrt_u128(disc.max(0) as u128) as i128;
-        (r + d - 2) / (2 * d) + 1
+        (r.saturating_add(d - 2)) / (2 * d) + 1
     }
 
 fn poly_enc_i64(s: i64, a: i64, b: i64) -> i64 {
@@ -813,7 +820,7 @@ fn eval_core_str_fs_builtin<H: VmBuiltinHost>(
                         Ok(Value::Void)
                     }
                     "len" => {
-                        return match host.eval_arg(&args[0], env)? {
+                        return match host.eval_arg(req_arg(args, 0, name)?, env)? {
                             Value::List(l) => Ok(Value::Int(l.data.len() as i64)),
                             Value::Str(s) => Ok(Value::Int(s.len() as i64)),
                             Value::Vec4(_) => Ok(Value::Int(4)),
@@ -823,8 +830,8 @@ fn eval_core_str_fs_builtin<H: VmBuiltinHost>(
                     }
                     "min" | "max" => {
                         if args.len() == 2 {
-                            let a = host.eval_arg(&args[0], env)?;
-                            let b = host.eval_arg(&args[1], env)?;
+                            let a = host.eval_arg(req_arg(args, 0, name)?, env)?;
+                            let b = host.eval_arg(req_arg(args, 1, name)?, env)?;
                             let is_min = name == "min";
                             let pick = |x: f64, y: f64| if is_min { x.min(y) } else { x.max(y) };
                             return match (a, b) {
@@ -845,46 +852,46 @@ fn eval_core_str_fs_builtin<H: VmBuiltinHost>(
                         Ok(Value::Float(m))
                     }
                     "abs" => {
-                        return match host.eval_arg(&args[0], env)? {
+                        return match host.eval_arg(req_arg(args, 0, name)?, env)? {
                             Value::Vec2(v) => Ok(Value::Vec2([v[0].abs(), v[1].abs()])),
                             Value::Vec3(v) => Ok(Value::Vec3([v[0].abs(), v[1].abs(), v[2].abs()])),
                             Value::Vec4(v) => Ok(Value::Vec4([v[0].abs(), v[1].abs(), v[2].abs(), v[3].abs()])),
                             x => Ok(Value::Float(x.as_f64().abs())),
                         };
                     }
-                    "int" => Ok(Value::Int(host.eval_arg(&args[0], env)?.as_i64())),
-                    "float" => Ok(Value::Float(host.eval_arg(&args[0], env)?.as_f64())),
-                    "str" => Ok(Value::Str(host.eval_arg(&args[0], env)?.to_string())),
+                    "int" => Ok(Value::Int(host.eval_arg(req_arg(args, 0, name)?, env)?.as_i64())),
+                    "float" => Ok(Value::Float(host.eval_arg(req_arg(args, 0, name)?, env)?.as_f64())),
+                    "str" => Ok(Value::Str(host.eval_arg(req_arg(args, 0, name)?, env)?.to_string())),
                     "clock_ms" => Ok(Value::Float(host.elapsed_ms())),
                     "args_len" => Ok(Value::Int(std::env::args().count() as i64)),
                     "arg_at" => {
-                        let i = host.eval_arg(&args[0], env)?.as_i64();
+                        let i = host.eval_arg(req_arg(args, 0, name)?, env)?.as_i64();
                         let s = if i >= 0 { std::env::args().nth(i as usize).unwrap_or_default() } else { String::new() };
                         Ok(Value::Str(s))
                     }
                     "pid" => Ok(Value::Int(std::process::id() as i64)),
                     "read_file" => {
-                        let p = host.eval_arg(&args[0], env)?.to_string();
+                        let p = host.eval_arg(req_arg(args, 0, name)?, env)?.to_string();
                         Ok(Value::Str(std::fs::read_to_string(&p).unwrap_or_default()))
                     }
                     "write_file" => {
-                        let p = host.eval_arg(&args[0], env)?.to_string();
-                        let c = host.eval_arg(&args[1], env)?.to_string();
+                        let p = host.eval_arg(req_arg(args, 0, name)?, env)?.to_string();
+                        let c = host.eval_arg(req_arg(args, 1, name)?, env)?.to_string();
                         if let Some(par) = std::path::Path::new(&p).parent() {
                             if !par.as_os_str().is_empty() { let _ = std::fs::create_dir_all(par); }
                         }
                         Ok(Value::Int(if std::fs::write(&p, c).is_ok() { 1 } else { 0 }))
                     }
                     "file_exists" => {
-                        let p = host.eval_arg(&args[0], env)?.to_string();
+                        let p = host.eval_arg(req_arg(args, 0, name)?, env)?.to_string();
                         Ok(Value::Bool(std::path::Path::new(&p).exists()))
                     }
                     "remove_file" => {
-                        let p = host.eval_arg(&args[0], env)?.to_string();
+                        let p = host.eval_arg(req_arg(args, 0, name)?, env)?.to_string();
                         Ok(Value::Int(if std::fs::remove_file(&p).is_ok() { 1 } else { 0 }))
                     }
                     "list_dir" => {
-                        let d = host.eval_arg(&args[0], env)?.to_string();
+                        let d = host.eval_arg(req_arg(args, 0, name)?, env)?.to_string();
                         let s = if let Ok(rd) = std::fs::read_dir(&d) {
                             let mut n: Vec<String> = rd.filter_map(|e| e.ok()).filter_map(|e| e.file_name().into_string().ok()).collect();
                             n.sort();
@@ -893,11 +900,11 @@ fn eval_core_str_fs_builtin<H: VmBuiltinHost>(
                         Ok(Value::Str(s))
                     }
                     "path_dir" => {
-                        let p = host.eval_arg(&args[0], env)?.to_string();
+                        let p = host.eval_arg(req_arg(args, 0, name)?, env)?.to_string();
                         Ok(Value::Str(std::path::Path::new(&p).parent().and_then(|x| x.to_str()).unwrap_or("").to_string()))
                     }
                     "path_name" => {
-                        let p = host.eval_arg(&args[0], env)?.to_string();
+                        let p = host.eval_arg(req_arg(args, 0, name)?, env)?.to_string();
                         Ok(Value::Str(std::path::Path::new(&p).file_name().and_then(|x| x.to_str()).unwrap_or("").to_string()))
                     }
                     "exe_dir" => {
@@ -906,8 +913,8 @@ fn eval_core_str_fs_builtin<H: VmBuiltinHost>(
                     }
                     "temp_dir" => Ok(Value::Str(std::env::temp_dir().to_string_lossy().to_string())),
                     "exec_cmd" => {
-                        let prog = host.eval_arg(&args[0], env)?.to_string();
-                        let arg_nl = host.eval_arg(&args[1], env)?.to_string();
+                        let prog = host.eval_arg(req_arg(args, 0, name)?, env)?.to_string();
+                        let arg_nl = host.eval_arg(req_arg(args, 1, name)?, env)?.to_string();
                         let mut cmd = std::process::Command::new(&prog);
                         for a in arg_nl.split('\n') { if !a.is_empty() { cmd.arg(a); } }
                         let code = match cmd.status() {
@@ -917,8 +924,8 @@ fn eval_core_str_fs_builtin<H: VmBuiltinHost>(
                         Ok(Value::Int(code))
                     }
                     "exec_capture" => {
-                        let prog = host.eval_arg(&args[0], env)?.to_string();
-                        let arg_nl = host.eval_arg(&args[1], env)?.to_string();
+                        let prog = host.eval_arg(req_arg(args, 0, name)?, env)?.to_string();
+                        let arg_nl = host.eval_arg(req_arg(args, 1, name)?, env)?.to_string();
                         let mut cmd = std::process::Command::new(&prog);
                         for a in arg_nl.split('\n') { if !a.is_empty() { cmd.arg(a); } }
                         let out_s = match cmd.output() {
@@ -927,76 +934,79 @@ fn eval_core_str_fs_builtin<H: VmBuiltinHost>(
                         };
                         Ok(Value::Str(out_s))
                     }
-                    "str_len" => Ok(Value::Int(host.eval_arg(&args[0], env)?.to_string().len() as i64)),
+                    "str_len" => Ok(Value::Int(host.eval_arg(req_arg(args, 0, name)?, env)?.to_string().len() as i64)),
                     "str_byte" => {
-                        let s = host.eval_arg(&args[0], env)?.to_string();
-                        let idx = host.eval_arg(&args[1], env)?.as_i64();
+                        let s = host.eval_arg(req_arg(args, 0, name)?, env)?.to_string();
+                        let idx = host.eval_arg(req_arg(args, 1, name)?, env)?.as_i64();
                         let b = if idx >= 0 { s.as_bytes().get(idx as usize).copied().map(|v| v as i64).unwrap_or(-1) } else { -1 };
                         Ok(Value::Int(b))
                     }
                     "str_slice" => {
-                        let s = host.eval_arg(&args[0], env)?.to_string();
-                        let a = host.eval_arg(&args[1], env)?.as_i64().max(0) as usize;
-                        let b = host.eval_arg(&args[2], env)?.as_i64().max(0) as usize;
+                        let s = host.eval_arg(req_arg(args, 0, name)?, env)?.to_string();
+                        let a = host.eval_arg(req_arg(args, 1, name)?, env)?.as_i64().max(0) as usize;
+                        let b = host.eval_arg(req_arg(args, 2, name)?, env)?.as_i64().max(0) as usize;
                         let lo = a.min(s.len()); let hi = b.min(s.len());
                         let out_s = if lo < hi { String::from_utf8_lossy(&s.as_bytes()[lo..hi]).to_string() } else { String::new() };
                         Ok(Value::Str(out_s))
                     }
                     "str_find" => {
-                        let h = host.eval_arg(&args[0], env)?.to_string();
-                        let n = host.eval_arg(&args[1], env)?.to_string();
-                        let from = host.eval_arg(&args[2], env)?.as_i64().max(0) as usize;
-                        let start = from.min(h.len());
+                        let h = host.eval_arg(req_arg(args, 0, name)?, env)?.to_string();
+                        let n = host.eval_arg(req_arg(args, 1, name)?, env)?.to_string();
+                        let from = host.eval_arg(req_arg(args, 2, name)?, env)?.as_i64().max(0) as usize;
+                        let mut start = from.min(h.len());
+                        while start < h.len() && !h.is_char_boundary(start) {
+                            start += 1;
+                        }
                         let res = if n.is_empty() { start as i64 } else { h[start..].find(&n).map(|k| (start + k) as i64).unwrap_or(-1) };
                         Ok(Value::Int(res))
                     }
                     "str_starts_with" => {
-                        let s = host.eval_arg(&args[0], env)?.to_string();
-                        let p = host.eval_arg(&args[1], env)?.to_string();
+                        let s = host.eval_arg(req_arg(args, 0, name)?, env)?.to_string();
+                        let p = host.eval_arg(req_arg(args, 1, name)?, env)?.to_string();
                         Ok(Value::Bool(s.starts_with(&p)))
                     }
                     "str_ends_with" => {
-                        let s = host.eval_arg(&args[0], env)?.to_string();
-                        let p = host.eval_arg(&args[1], env)?.to_string();
+                        let s = host.eval_arg(req_arg(args, 0, name)?, env)?.to_string();
+                        let p = host.eval_arg(req_arg(args, 1, name)?, env)?.to_string();
                         Ok(Value::Bool(s.ends_with(&p)))
                     }
                     "str_contains" => {
-                        let s = host.eval_arg(&args[0], env)?.to_string();
-                        let p = host.eval_arg(&args[1], env)?.to_string();
+                        let s = host.eval_arg(req_arg(args, 0, name)?, env)?.to_string();
+                        let p = host.eval_arg(req_arg(args, 1, name)?, env)?.to_string();
                         Ok(Value::Bool(s.contains(&p)))
                     }
                     "str_replace" => {
-                        let s = host.eval_arg(&args[0], env)?.to_string();
-                        let a = host.eval_arg(&args[1], env)?.to_string();
-                        let b = host.eval_arg(&args[2], env)?.to_string();
+                        let s = host.eval_arg(req_arg(args, 0, name)?, env)?.to_string();
+                        let a = host.eval_arg(req_arg(args, 1, name)?, env)?.to_string();
+                        let b = host.eval_arg(req_arg(args, 2, name)?, env)?.to_string();
                         Ok(Value::Str(if a.is_empty() { s } else { s.replace(&a, &b) }))
                     }
-                    "str_trim" => Ok(Value::Str(host.eval_arg(&args[0], env)?.to_string().trim().to_string())),
+                    "str_trim" => Ok(Value::Str(host.eval_arg(req_arg(args, 0, name)?, env)?.to_string().trim().to_string())),
                     "str_from_byte" => {
-                        let b = host.eval_arg(&args[0], env)?.as_i64().clamp(0, 127) as u8 as char;
+                        let b = host.eval_arg(req_arg(args, 0, name)?, env)?.as_i64().clamp(0, 127) as u8 as char;
                         Ok(Value::Str(b.to_string()))
                     }
-                    "str_to_int" => Ok(Value::Int(host.eval_arg(&args[0], env)?.to_string().trim().parse::<i64>().unwrap_or(0))),
-                    "str_to_float" => Ok(Value::Float(host.eval_arg(&args[0], env)?.to_string().trim().parse::<f64>().unwrap_or(0.0))),
+                    "str_to_int" => Ok(Value::Int(host.eval_arg(req_arg(args, 0, name)?, env)?.to_string().trim().parse::<i64>().unwrap_or(0))),
+                    "str_to_float" => Ok(Value::Float(host.eval_arg(req_arg(args, 0, name)?, env)?.to_string().trim().parse::<f64>().unwrap_or(0.0))),
                     "str_split_count" => {
-                        let s = host.eval_arg(&args[0], env)?.to_string();
-                        let sep = host.eval_arg(&args[1], env)?.to_string();
+                        let s = host.eval_arg(req_arg(args, 0, name)?, env)?.to_string();
+                        let sep = host.eval_arg(req_arg(args, 1, name)?, env)?.to_string();
                         let c = if s.is_empty() || sep.is_empty() { if s.is_empty() { 0 } else { 1 } } else { s.split(&sep).count() as i64 };
                         Ok(Value::Int(c))
                     }
                     "str_split_at" => {
-                        let s = host.eval_arg(&args[0], env)?.to_string();
-                        let sep = host.eval_arg(&args[1], env)?.to_string();
-                        let idx = host.eval_arg(&args[2], env)?.as_i64();
+                        let s = host.eval_arg(req_arg(args, 0, name)?, env)?.to_string();
+                        let sep = host.eval_arg(req_arg(args, 1, name)?, env)?.to_string();
+                        let idx = host.eval_arg(req_arg(args, 2, name)?, env)?.as_i64();
                         let res = if idx >= 0 && !sep.is_empty() { s.split(&sep).nth(idx as usize).unwrap_or("").to_string() } else { String::new() };
                         Ok(Value::Str(res))
                     }
                     "str_escape_json" => {
-                        let s = host.eval_arg(&args[0], env)?.to_string();
+                        let s = host.eval_arg(req_arg(args, 0, name)?, env)?.to_string();
                         Ok(Value::Str(crate::telemetry::escape_json(&s)))
                     }
                     "str_quote" => {
-                        let s = host.eval_arg(&args[0], env)?.to_string();
+                        let s = host.eval_arg(req_arg(args, 0, name)?, env)?.to_string();
                         Ok(Value::Str(format!("{:?}", s)))
                     }
                     n if n.starts_with("win_") => {
@@ -1021,12 +1031,12 @@ fn eval_core_str_fs_builtin<H: VmBuiltinHost>(
                         });
                     }
                     "vec2" => {
-                        let x = host.eval_arg(&args[0], env)?.as_f64();
+                        let x = host.eval_arg(req_arg(args, 0, name)?, env)?.as_f64();
                         let y = args.get(1).map(|e| host.eval_arg(e, env)).transpose()?.map(|v| v.as_f64()).unwrap_or(x);
                         Ok(Value::Vec2([x, y]))
                     }
                     "vec3" => {
-                        let a0 = host.eval_arg(&args[0], env)?;
+                        let a0 = host.eval_arg(req_arg(args, 0, name)?, env)?;
                         if let Value::Vec2(p) = a0 {
                             let z = args.get(1).map(|e| host.eval_arg(e, env)).transpose()?.map(|v| v.as_f64()).unwrap_or(0.0);
                             return Ok(Value::Vec3([p[0], p[1], z]));
@@ -1037,7 +1047,7 @@ fn eval_core_str_fs_builtin<H: VmBuiltinHost>(
                         Ok(Value::Vec3([x, y, z]))
                     }
                     "vec4" => {
-                        let a0 = host.eval_arg(&args[0], env)?;
+                        let a0 = host.eval_arg(req_arg(args, 0, name)?, env)?;
                         if let Value::Vec3(w) = a0 {
                             let a = args.get(1).map(|e| host.eval_arg(e, env)).transpose()?.map(|v| v.as_f64()).unwrap_or(1.0);
                             return Ok(Value::Vec4([w[0], w[1], w[2], a]));
@@ -1049,28 +1059,28 @@ fn eval_core_str_fs_builtin<H: VmBuiltinHost>(
                         Ok(Value::Vec4([x, y, z, w]))
                     }
                     "bit_and" => {
-                        let a = host.eval_arg(&args[0], env)?.as_i64();
-                        let b = host.eval_arg(&args[1], env)?.as_i64();
+                        let a = host.eval_arg(req_arg(args, 0, name)?, env)?.as_i64();
+                        let b = host.eval_arg(req_arg(args, 1, name)?, env)?.as_i64();
                         Ok(Value::Int(a & b))
                     }
                     "bit_or" => {
-                        let a = host.eval_arg(&args[0], env)?.as_i64();
-                        let b = host.eval_arg(&args[1], env)?.as_i64();
+                        let a = host.eval_arg(req_arg(args, 0, name)?, env)?.as_i64();
+                        let b = host.eval_arg(req_arg(args, 1, name)?, env)?.as_i64();
                         Ok(Value::Int(a | b))
                     }
                     "bit_xor" => {
-                        let a = host.eval_arg(&args[0], env)?.as_i64();
-                        let b = host.eval_arg(&args[1], env)?.as_i64();
+                        let a = host.eval_arg(req_arg(args, 0, name)?, env)?.as_i64();
+                        let b = host.eval_arg(req_arg(args, 1, name)?, env)?.as_i64();
                         Ok(Value::Int(a ^ b))
                     }
                     "bit_shl" => {
-                        let a = host.eval_arg(&args[0], env)?.as_i64();
-                        let s = host.eval_arg(&args[1], env)?.as_i64();
+                        let a = host.eval_arg(req_arg(args, 0, name)?, env)?.as_i64();
+                        let s = host.eval_arg(req_arg(args, 1, name)?, env)?.as_i64();
                         Ok(Value::Int(a.wrapping_shl((s & 63) as u32)))
                     }
                     "bit_shr" => {
-                        let a = host.eval_arg(&args[0], env)?.as_i64();
-                        let s = host.eval_arg(&args[1], env)?.as_i64();
+                        let a = host.eval_arg(req_arg(args, 0, name)?, env)?.as_i64();
+                        let s = host.eval_arg(req_arg(args, 1, name)?, env)?.as_i64();
                         Ok(Value::Int(a.wrapping_shr((s & 63) as u32)))
                     }
                     "call_depth" | "call_ctx" | "call_set_stride" | "call_set_mode"
@@ -1132,31 +1142,31 @@ fn eval_pack_noise_reflect_builtin<H: VmBuiltinHost>(
 ) -> Result<Value, String> {
     match name {
                     "pack_q16" => {
-                        let a = host.eval_arg(&args[0], env)?.as_f64();
-                        let b = host.eval_arg(&args[1], env)?.as_f64();
-                        let lo = host.eval_arg(&args[2], env)?.as_f64();
-                        let hi = host.eval_arg(&args[3], env)?.as_f64();
+                        let a = host.eval_arg(req_arg(args, 0, name)?, env)?.as_f64();
+                        let b = host.eval_arg(req_arg(args, 1, name)?, env)?.as_f64();
+                        let lo = host.eval_arg(req_arg(args, 2, name)?, env)?.as_f64();
+                        let hi = host.eval_arg(req_arg(args, 3, name)?, env)?.as_f64();
                         let span = (hi - lo).abs().max(1e-12);
                         let qa = (((a - lo) / span).clamp(0.0, 1.0) * 65535.0 + 0.5) as i64;
                         let qb = (((b - lo) / span).clamp(0.0, 1.0) * 65535.0 + 0.5) as i64;
                         Ok(Value::Int((qa & 0xFFFF) | ((qb & 0xFFFF) << 16)))
                     }
                     "unpack_q16_x" => {
-                        let p = host.eval_arg(&args[0], env)?.as_i64();
-                        let lo = host.eval_arg(&args[1], env)?.as_f64();
-                        let hi = host.eval_arg(&args[2], env)?.as_f64();
+                        let p = host.eval_arg(req_arg(args, 0, name)?, env)?.as_i64();
+                        let lo = host.eval_arg(req_arg(args, 1, name)?, env)?.as_f64();
+                        let hi = host.eval_arg(req_arg(args, 2, name)?, env)?.as_f64();
                         Ok(Value::Float(lo + ((p & 0xFFFF) as f64 / 65535.0) * (hi - lo)))
                     }
                     "unpack_q16_y" => {
-                        let p = host.eval_arg(&args[0], env)?.as_i64();
-                        let lo = host.eval_arg(&args[1], env)?.as_f64();
-                        let hi = host.eval_arg(&args[2], env)?.as_f64();
+                        let p = host.eval_arg(req_arg(args, 0, name)?, env)?.as_i64();
+                        let lo = host.eval_arg(req_arg(args, 1, name)?, env)?.as_f64();
+                        let hi = host.eval_arg(req_arg(args, 2, name)?, env)?.as_f64();
                         Ok(Value::Float(lo + (((p >> 16) & 0xFFFF) as f64 / 65535.0) * (hi - lo)))
                     }
                     "pack_q10" => {
-                        let v = match host.eval_arg(&args[0], env)? { Value::Vec3(u) => u, _ => [0.0; 3] };
-                        let lo = host.eval_arg(&args[1], env)?.as_f64();
-                        let hi = host.eval_arg(&args[2], env)?.as_f64();
+                        let v = match host.eval_arg(req_arg(args, 0, name)?, env)? { Value::Vec3(u) => u, _ => [0.0; 3] };
+                        let lo = host.eval_arg(req_arg(args, 1, name)?, env)?.as_f64();
+                        let hi = host.eval_arg(req_arg(args, 2, name)?, env)?.as_f64();
                         let inv = 1.0 / (hi - lo).abs().max(1e-12);
                         let qx = (((v[0] - lo) * inv).clamp(0.0, 1.0) * 1023.0 + 0.5) as i64;
                         let qy = (((v[1] - lo) * inv).clamp(0.0, 1.0) * 1023.0 + 0.5) as i64;
@@ -1164,9 +1174,9 @@ fn eval_pack_noise_reflect_builtin<H: VmBuiltinHost>(
                         Ok(Value::Int((qx & 0x3FF) | ((qy & 0x3FF) << 10) | ((qz & 0x3FF) << 20)))
                     }
                     "unpack_q10" => {
-                        let p = host.eval_arg(&args[0], env)?.as_i64();
-                        let lo = host.eval_arg(&args[1], env)?.as_f64();
-                        let hi = host.eval_arg(&args[2], env)?.as_f64();
+                        let p = host.eval_arg(req_arg(args, 0, name)?, env)?.as_i64();
+                        let lo = host.eval_arg(req_arg(args, 1, name)?, env)?.as_f64();
+                        let hi = host.eval_arg(req_arg(args, 2, name)?, env)?.as_f64();
                         let s = (hi - lo) / 1023.0;
                         return Ok(Value::Vec3([
                             lo + ((p & 0x3FF) as f64) * s,
@@ -1175,7 +1185,7 @@ fn eval_pack_noise_reflect_builtin<H: VmBuiltinHost>(
                         ]));
                     }
                     "oct_encode" => {
-                        let n = match host.eval_arg(&args[0], env)? { Value::Vec3(u) => u, _ => [0.0, 0.0, 1.0] };
+                        let n = match host.eval_arg(req_arg(args, 0, name)?, env)? { Value::Vec3(u) => u, _ => [0.0, 0.0, 1.0] };
                         let l1 = (n[0].abs() + n[1].abs() + n[2].abs()).max(1e-12);
                         let (mut px, mut py) = (n[0] / l1, n[1] / l1);
                         if n[2] < 0.0 {
@@ -1186,7 +1196,7 @@ fn eval_pack_noise_reflect_builtin<H: VmBuiltinHost>(
                         Ok(Value::Vec2([px, py]))
                     }
                     "oct_decode" => {
-                        let e = match host.eval_arg(&args[0], env)? { Value::Vec2(u) => u, _ => [0.0; 2] };
+                        let e = match host.eval_arg(req_arg(args, 0, name)?, env)? { Value::Vec2(u) => u, _ => [0.0; 2] };
                         let (mut x, mut y) = (e[0], e[1]);
                         let z = 1.0 - x.abs() - y.abs();
                         if z < 0.0 {
@@ -1198,12 +1208,12 @@ fn eval_pack_noise_reflect_builtin<H: VmBuiltinHost>(
                         Ok(Value::Vec3([x / l, y / l, z / l]))
                     }
                     "hash1" => {
-                        let x = host.eval_arg(&args[0], env)?.as_f64();
+                        let x = host.eval_arg(req_arg(args, 0, name)?, env)?.as_f64();
                         let s = (x * 127.1).sin() * 43758.5453123;
                         Ok(Value::Float(s - s.floor()))
                     }
                     "noise2" => {
-                        let p = match host.eval_arg(&args[0], env)? { Value::Vec2(u) => u, v => [v.as_f64(), 0.0] };
+                        let p = match host.eval_arg(req_arg(args, 0, name)?, env)? { Value::Vec2(u) => u, v => [v.as_f64(), 0.0] };
                         let h2 = |ix: f64, iy: f64| -> f64 { let s = (ix * 127.1 + iy * 311.7).sin() * 43758.5453123; s - s.floor() };
                         let (ix, iy) = (p[0].floor(), p[1].floor());
                         let (fx, fy) = (p[0] - ix, p[1] - iy);
@@ -1213,7 +1223,7 @@ fn eval_pack_noise_reflect_builtin<H: VmBuiltinHost>(
                         Ok(Value::Float(ab + (cd - ab) * uy))
                     }
                     "noise3" => {
-                        let p = match host.eval_arg(&args[0], env)? { Value::Vec3(u) => u, _ => [0.0; 3] };
+                        let p = match host.eval_arg(req_arg(args, 0, name)?, env)? { Value::Vec3(u) => u, _ => [0.0; 3] };
                         let h3 = |ix: f64, iy: f64, iz: f64| -> f64 { let s = (ix * 127.1 + iy * 311.7 + iz * 74.7).sin() * 43758.5453123; s - s.floor() };
                         let (ix, iy, iz) = (p[0].floor(), p[1].floor(), p[2].floor());
                         let (fx, fy, fz) = (p[0] - ix, p[1] - iy, p[2] - iz);
@@ -1226,8 +1236,8 @@ fn eval_pack_noise_reflect_builtin<H: VmBuiltinHost>(
                         Ok(Value::Float(y0 + (y1 - y0) * uz))
                     }
                     "fbm2" => {
-                        let mut p = match host.eval_arg(&args[0], env)? { Value::Vec2(u) => u, v => [v.as_f64(), 0.0] };
-                        let oct = host.eval_arg(&args[1], env)?.as_i64().clamp(1, 8);
+                        let mut p = match host.eval_arg(req_arg(args, 0, name)?, env)? { Value::Vec2(u) => u, v => [v.as_f64(), 0.0] };
+                        let oct = host.eval_arg(req_arg(args, 1, name)?, env)?.as_i64().clamp(1, 8);
                         let h2 = |ix: f64, iy: f64| -> f64 { let s = (ix * 127.1 + iy * 311.7).sin() * 43758.5453123; s - s.floor() };
                         let (mut sum, mut amp) = (0.0, 0.5);
                         for _ in 0..oct {
@@ -1243,8 +1253,8 @@ fn eval_pack_noise_reflect_builtin<H: VmBuiltinHost>(
                         Ok(Value::Float(sum))
                     }
                     "fbm3" => {
-                        let mut p = match host.eval_arg(&args[0], env)? { Value::Vec3(u) => u, _ => [0.0; 3] };
-                        let oct = host.eval_arg(&args[1], env)?.as_i64().clamp(1, 8);
+                        let mut p = match host.eval_arg(req_arg(args, 0, name)?, env)? { Value::Vec3(u) => u, _ => [0.0; 3] };
+                        let oct = host.eval_arg(req_arg(args, 1, name)?, env)?.as_i64().clamp(1, 8);
                         let h3 = |ix: f64, iy: f64, iz: f64| -> f64 { let s = (ix * 127.1 + iy * 311.7 + iz * 74.7).sin() * 43758.5453123; s - s.floor() };
                         let (mut sum, mut amp) = (0.0, 0.5);
                         for _ in 0..oct {
@@ -1263,13 +1273,13 @@ fn eval_pack_noise_reflect_builtin<H: VmBuiltinHost>(
                         Ok(Value::Float(sum))
                     }
                     "list_sum" => {
-                        if let Value::List(l) = host.eval_arg(&args[0], env)? {
+                        if let Value::List(l) = host.eval_arg(req_arg(args, 0, name)?, env)? {
                             return Ok(Value::Float(l.data.iter().map(|x| x.as_f64()).sum()));
                         }
                         Ok(Value::Float(0.0))
                     }
                     "list_dot" => {
-                        if let (Value::List(a), Value::List(b)) = (host.eval_arg(&args[0], env)?, host.eval_arg(&args[1], env)?) {
+                        if let (Value::List(a), Value::List(b)) = (host.eval_arg(req_arg(args, 0, name)?, env)?, host.eval_arg(req_arg(args, 1, name)?, env)?) {
                             let s: f64 = a.data.iter().zip(b.data.iter()).map(|(x, y)| x.as_f64() * y.as_f64()).sum();
                             return Ok(Value::Float(s));
                         }
@@ -1281,7 +1291,7 @@ fn eval_pack_noise_reflect_builtin<H: VmBuiltinHost>(
                                 return Ok(Value::Str(rv.ptype.clone()));
                             }
                         }
-                        let v = host.eval_arg(&args[0], env)?;
+                        let v = host.eval_arg(req_arg(args, 0, name)?, env)?;
                         let t = match v {
                             Value::Int(_) => "i64",
                             Value::Float(_) => "f64",
@@ -1305,7 +1315,7 @@ fn eval_pack_noise_reflect_builtin<H: VmBuiltinHost>(
                                 return Ok(Value::Int(rv.mem_bytes as i64));
                             }
                         }
-                        let v = host.eval_arg(&args[0], env)?;
+                        let v = host.eval_arg(req_arg(args, 0, name)?, env)?;
                         let sz = match v {
                             Value::Vec2(_) => 16,
                             Value::Vec3(_) | Value::Vec4(_) | Value::Quat(_) | Value::Rgba(_) => 32,
@@ -1328,7 +1338,7 @@ fn eval_pack_noise_reflect_builtin<H: VmBuiltinHost>(
                         Ok(Value::Str(res))
                     }
                     "reflect_stack_info" => {
-                        let sn = host.eval_arg(&args[0], env)?.to_string();
+                        let sn = host.eval_arg(req_arg(args, 0, name)?, env)?.to_string();
                         let js = if let Some(s) = host.stacks().get(&sn) {
                             let eff = (s.reclaimed_bytes as f64) / (s.peak_bytes.max(1) as f64);
                             format!(
@@ -1341,19 +1351,19 @@ fn eval_pack_noise_reflect_builtin<H: VmBuiltinHost>(
                         Ok(Value::Str(js))
                     }
                     "reflect_stack_live" => {
-                        let sn = host.eval_arg(&args[0], env)?.to_string();
+                        let sn = host.eval_arg(req_arg(args, 0, name)?, env)?.to_string();
                         Ok(Value::Int(host.stacks().get(&sn).map(|s| s.live_bytes as i64).unwrap_or(0)))
                     }
                     "reflect_stack_reclaimed" => {
-                        let sn = host.eval_arg(&args[0], env)?.to_string();
+                        let sn = host.eval_arg(req_arg(args, 0, name)?, env)?.to_string();
                         Ok(Value::Int(host.stacks().get(&sn).map(|s| s.reclaimed_bytes as i64).unwrap_or(0)))
                     }
                     "reflect_stack_cap" => {
-                        let sn = host.eval_arg(&args[0], env)?.to_string();
+                        let sn = host.eval_arg(req_arg(args, 0, name)?, env)?.to_string();
                         Ok(Value::Int(host.stacks().get(&sn).map(|s| s.cap_bytes as i64).unwrap_or(0)))
                     }
                     "reflect_gc_efficiency" => {
-                        let sn = host.eval_arg(&args[0], env)?.to_string();
+                        let sn = host.eval_arg(req_arg(args, 0, name)?, env)?.to_string();
                         let eff = host.stacks().get(&sn)
                             .map(|s| {
                                 if s.peak_bytes + s.reclaimed_bytes == 0 {
@@ -1366,7 +1376,7 @@ fn eval_pack_noise_reflect_builtin<H: VmBuiltinHost>(
                         Ok(Value::Float(eff))
                     }
                     "reflect_gc_sweep" => {
-                        let sn = host.eval_arg(&args[0], env)?.to_string();
+                        let sn = host.eval_arg(req_arg(args, 0, name)?, env)?.to_string();
                         let freed = if let Some(s) = host.stacks_mut().get_mut(&sn) {
                             if s.gc_mode == "off" {
                                 0
@@ -1387,7 +1397,7 @@ fn eval_pack_noise_reflect_builtin<H: VmBuiltinHost>(
                         Ok(Value::Int(freed))
                     }
                     "reflect_fn_sig" => {
-                        let fnm = host.eval_arg(&args[0], env)?.to_string();
+                        let fnm = host.eval_arg(req_arg(args, 0, name)?, env)?.to_string();
                         Ok(Value::Str(host.fn_sigs().get(&fnm).cloned().unwrap_or_default()))
                     }
                     "reflect_fields_count" => {
@@ -1405,36 +1415,36 @@ fn eval_scalar_vec_math_builtin<H: VmBuiltinHost>(
 ) -> Result<Value, String> {
     match name {
                     "rgba" => {
-                        let r = host.eval_arg(&args[0], env)?.as_f64();
-                        let g = host.eval_arg(&args[1], env)?.as_f64();
-                        let b = host.eval_arg(&args[2], env)?.as_f64();
+                        let r = host.eval_arg(req_arg(args, 0, name)?, env)?.as_f64();
+                        let g = host.eval_arg(req_arg(args, 1, name)?, env)?.as_f64();
+                        let b = host.eval_arg(req_arg(args, 2, name)?, env)?.as_f64();
                         let a = args.get(3).map(|e| host.eval_arg(e, env)).transpose()?.map(|v| v.as_f64()).unwrap_or(1.0);
                         Ok(Value::Rgba([r, g, b, a]))
                     }
                     "img" => {
-                        let w = host.eval_arg(&args[0], env)?.as_i64().max(1) as usize;
-                        let h = host.eval_arg(&args[1], env)?.as_i64().max(1) as usize;
-                        Ok(Value::Img(Box::new(StackImg::new(w, h))))
+                        let w = host.eval_arg(req_arg(args, 0, name)?, env)?.as_i64().max(1) as usize;
+                        let h = host.eval_arg(req_arg(args, 1, name)?, env)?.as_i64().max(1) as usize;
+                        Ok(Value::Img(Box::new(StackImg::try_new(w, h, crate::vm_types::MAX_STACK_ALLOC_BYTES)?)))
                     }
                     "quat" => {
-                        let x = host.eval_arg(&args[0], env)?.as_f64();
-                        let y = host.eval_arg(&args[1], env)?.as_f64();
-                        let z = host.eval_arg(&args[2], env)?.as_f64();
-                        let w = host.eval_arg(&args[3], env)?.as_f64();
+                        let x = host.eval_arg(req_arg(args, 0, name)?, env)?.as_f64();
+                        let y = host.eval_arg(req_arg(args, 1, name)?, env)?.as_f64();
+                        let z = host.eval_arg(req_arg(args, 2, name)?, env)?.as_f64();
+                        let w = host.eval_arg(req_arg(args, 3, name)?, env)?.as_f64();
                         Ok(Value::Quat([x, y, z, w]))
                     }
                     "quat_axis_angle" => {
-                        let ax = match host.eval_arg(&args[0], env)? {
+                        let ax = match host.eval_arg(req_arg(args, 0, name)?, env)? {
                             Value::Vec3(v) => v,
                             _ => [0.0, 1.0, 0.0],
                         };
-                        let ang = host.eval_arg(&args[1], env)?.as_f64() * 0.5;
+                        let ang = host.eval_arg(req_arg(args, 1, name)?, env)?.as_f64() * 0.5;
                         let len = (ax[0]*ax[0] + ax[1]*ax[1] + ax[2]*ax[2]).sqrt().max(1e-12);
                         let s = ang.sin() / len;
                         Ok(Value::Quat([ax[0] * s, ax[1] * s, ax[2] * s, ang.cos()]))
                     }
                     "quat_mul" => {
-                        if let (Value::Quat(a), Value::Quat(b)) = (host.eval_arg(&args[0], env)?, host.eval_arg(&args[1], env)?) {
+                        if let (Value::Quat(a), Value::Quat(b)) = (host.eval_arg(req_arg(args, 0, name)?, env)?, host.eval_arg(req_arg(args, 1, name)?, env)?) {
                             return Ok(Value::Quat([
                                 a[3]*b[0] + a[0]*b[3] + a[1]*b[2] - a[2]*b[1],
                                 a[3]*b[1] - a[0]*b[2] + a[1]*b[3] + a[2]*b[0],
@@ -1445,7 +1455,7 @@ fn eval_scalar_vec_math_builtin<H: VmBuiltinHost>(
                         Ok(Value::Quat([0.0, 0.0, 0.0, 1.0]))
                     }
                     "quat_rotate" => {
-                        if let (Value::Quat(q), Value::Vec3(v)) = (host.eval_arg(&args[0], env)?, host.eval_arg(&args[1], env)?) {
+                        if let (Value::Quat(q), Value::Vec3(v)) = (host.eval_arg(req_arg(args, 0, name)?, env)?, host.eval_arg(req_arg(args, 1, name)?, env)?) {
                             let u = [q[0], q[1], q[2]];
                             let s = q[3];
                             let dot_uv = u[0]*v[0] + u[1]*v[1] + u[2]*v[2];
@@ -1465,8 +1475,8 @@ fn eval_scalar_vec_math_builtin<H: VmBuiltinHost>(
                         Ok(Value::Vec3([0.0; 3]))
                     }
                     "quat_slerp" => {
-                        if let (Value::Quat(a), Value::Quat(mut b)) = (host.eval_arg(&args[0], env)?, host.eval_arg(&args[1], env)?) {
-                            let t = host.eval_arg(&args[2], env)?.as_f64();
+                        if let (Value::Quat(a), Value::Quat(mut b)) = (host.eval_arg(req_arg(args, 0, name)?, env)?, host.eval_arg(req_arg(args, 1, name)?, env)?) {
+                            let t = host.eval_arg(req_arg(args, 2, name)?, env)?.as_f64();
                             let mut dot = a[0]*b[0] + a[1]*b[1] + a[2]*b[2] + a[3]*b[3];
                             if dot < 0.0 {
                                 dot = -dot;
@@ -1486,9 +1496,9 @@ fn eval_scalar_vec_math_builtin<H: VmBuiltinHost>(
                         Ok(Value::Quat([0.0, 0.0, 0.0, 1.0]))
                     }
                     "fma" => {
-                        let a = host.eval_arg(&args[0], env)?;
-                        let b = host.eval_arg(&args[1], env)?;
-                        let c = host.eval_arg(&args[2], env)?;
+                        let a = host.eval_arg(req_arg(args, 0, name)?, env)?;
+                        let b = host.eval_arg(req_arg(args, 1, name)?, env)?;
+                        let c = host.eval_arg(req_arg(args, 2, name)?, env)?;
                         return match (a, b, c) {
                             (Value::Vec3(va), Value::Vec3(vb), Value::Vec3(vc)) => Ok(Value::Vec3([va[0].mul_add(vb[0], vc[0]), va[1].mul_add(vb[1], vc[1]), va[2].mul_add(vb[2], vc[2])])),
                             (Value::Vec2(va), Value::Vec2(vb), Value::Vec2(vc)) => Ok(Value::Vec2([va[0].mul_add(vb[0], vc[0]), va[1].mul_add(vb[1], vc[1])])),
@@ -1497,22 +1507,24 @@ fn eval_scalar_vec_math_builtin<H: VmBuiltinHost>(
                         };
                     }
                     "select" => {
-                        let cond = host.eval_arg(&args[0], env)?.as_bool();
-                        Ok(if cond { host.eval_arg(&args[1], env)? } else { host.eval_arg(&args[2], env)? })
+                        let cond = host.eval_arg(req_arg(args, 0, name)?, env)?.as_bool();
+                        Ok(if cond { host.eval_arg(req_arg(args, 1, name)?, env)? } else { host.eval_arg(req_arg(args, 2, name)?, env)? })
                     }
                     "clamp" => {
-                        let x = host.eval_arg(&args[0], env)?;
-                        let lo = host.eval_arg(&args[1], env)?.as_f64();
-                        let hi = host.eval_arg(&args[2], env)?.as_f64();
+                        let x = host.eval_arg(req_arg(args, 0, name)?, env)?;
+                        let lo = host.eval_arg(req_arg(args, 1, name)?, env)?.as_f64();
+                        let hi = host.eval_arg(req_arg(args, 2, name)?, env)?.as_f64();
+                        let (l, h) = if lo <= hi { (lo, hi) } else if hi < lo { (hi, lo) } else { (f64::NEG_INFINITY, f64::INFINITY) };
+                        let cl = |v: f64| v.max(l).min(h);
                         return match x {
-                            Value::Vec3(v) => Ok(Value::Vec3([v[0].clamp(lo, hi), v[1].clamp(lo, hi), v[2].clamp(lo, hi)])),
-                            Value::Vec2(v) => Ok(Value::Vec2([v[0].clamp(lo, hi), v[1].clamp(lo, hi)])),
-                            Value::Rgba(v) => Ok(Value::Rgba([v[0].clamp(lo, hi), v[1].clamp(lo, hi), v[2].clamp(lo, hi), v[3].clamp(lo, hi)])),
-                            other => Ok(Value::Float(other.as_f64().clamp(lo, hi))),
+                            Value::Vec3(v) => Ok(Value::Vec3([cl(v[0]), cl(v[1]), cl(v[2])])),
+                            Value::Vec2(v) => Ok(Value::Vec2([cl(v[0]), cl(v[1])])),
+                            Value::Rgba(v) => Ok(Value::Rgba([cl(v[0]), cl(v[1]), cl(v[2]), cl(v[3])])),
+                            other => Ok(Value::Float(cl(other.as_f64()))),
                         };
                     }
                     "saturate" => {
-                        let x = host.eval_arg(&args[0], env)?;
+                        let x = host.eval_arg(req_arg(args, 0, name)?, env)?;
                         return match x {
                             Value::Vec3(v) => Ok(Value::Vec3([v[0].clamp(0.0, 1.0), v[1].clamp(0.0, 1.0), v[2].clamp(0.0, 1.0)])),
                             Value::Rgba(v) => Ok(Value::Rgba([v[0].clamp(0.0, 1.0), v[1].clamp(0.0, 1.0), v[2].clamp(0.0, 1.0), v[3].clamp(0.0, 1.0)])),
@@ -1520,9 +1532,9 @@ fn eval_scalar_vec_math_builtin<H: VmBuiltinHost>(
                         };
                     }
                     "mix" => {
-                        let a = host.eval_arg(&args[0], env)?;
-                        let b = host.eval_arg(&args[1], env)?;
-                        let t = host.eval_arg(&args[2], env)?.as_f64();
+                        let a = host.eval_arg(req_arg(args, 0, name)?, env)?;
+                        let b = host.eval_arg(req_arg(args, 1, name)?, env)?;
+                        let t = host.eval_arg(req_arg(args, 2, name)?, env)?.as_f64();
                         return match (a, b) {
                             (Value::Vec3(va), Value::Vec3(vb)) => Ok(Value::Vec3([va[0] + (vb[0]-va[0])*t, va[1] + (vb[1]-va[1])*t, va[2] + (vb[2]-va[2])*t])),
                             (Value::Vec2(va), Value::Vec2(vb)) => Ok(Value::Vec2([va[0] + (vb[0]-va[0])*t, va[1] + (vb[1]-va[1])*t])),
@@ -1531,20 +1543,22 @@ fn eval_scalar_vec_math_builtin<H: VmBuiltinHost>(
                         };
                     }
                     "step" => {
-                        let edge = host.eval_arg(&args[0], env)?.as_f64();
-                        let x = host.eval_arg(&args[1], env)?.as_f64();
+                        let edge = host.eval_arg(req_arg(args, 0, name)?, env)?.as_f64();
+                        let x = host.eval_arg(req_arg(args, 1, name)?, env)?.as_f64();
                         Ok(Value::Float(if x < edge { 0.0 } else { 1.0 }))
                     }
                     "smoothstep" => {
-                        let e0 = host.eval_arg(&args[0], env)?.as_f64();
-                        let e1 = host.eval_arg(&args[1], env)?.as_f64();
-                        let x = host.eval_arg(&args[2], env)?.as_f64();
-                        let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+                        let e0 = host.eval_arg(req_arg(args, 0, name)?, env)?.as_f64();
+                        let e1 = host.eval_arg(req_arg(args, 1, name)?, env)?.as_f64();
+                        let x = host.eval_arg(req_arg(args, 2, name)?, env)?.as_f64();
+                        let d = e1 - e0;
+                        let denom = if d >= 0.0 { d.max(1e-12) } else { d.min(-1e-12) };
+                        let t = ((x - e0) / denom).clamp(0.0, 1.0);
                         Ok(Value::Float(t * t * (3.0 - 2.0 * t)))
                     }
                     "fract" => {
                         let f = |v: f64| v - v.floor();
-                        return match host.eval_arg(&args[0], env)? {
+                        return match host.eval_arg(req_arg(args, 0, name)?, env)? {
                             Value::Vec2(v) => Ok(Value::Vec2([f(v[0]), f(v[1])])),
                             Value::Vec3(v) => Ok(Value::Vec3([f(v[0]), f(v[1]), f(v[2])])),
                             Value::Vec4(v) => Ok(Value::Vec4([f(v[0]), f(v[1]), f(v[2]), f(v[3])])),
@@ -1552,7 +1566,7 @@ fn eval_scalar_vec_math_builtin<H: VmBuiltinHost>(
                         };
                     }
                     "floor" => {
-                        return match host.eval_arg(&args[0], env)? {
+                        return match host.eval_arg(req_arg(args, 0, name)?, env)? {
                             Value::Vec2(v) => Ok(Value::Vec2([v[0].floor(), v[1].floor()])),
                             Value::Vec3(v) => Ok(Value::Vec3([v[0].floor(), v[1].floor(), v[2].floor()])),
                             Value::Vec4(v) => Ok(Value::Vec4([v[0].floor(), v[1].floor(), v[2].floor(), v[3].floor()])),
@@ -1560,7 +1574,7 @@ fn eval_scalar_vec_math_builtin<H: VmBuiltinHost>(
                         };
                     }
                     "ceil" => {
-                        return match host.eval_arg(&args[0], env)? {
+                        return match host.eval_arg(req_arg(args, 0, name)?, env)? {
                             Value::Vec2(v) => Ok(Value::Vec2([v[0].ceil(), v[1].ceil()])),
                             Value::Vec3(v) => Ok(Value::Vec3([v[0].ceil(), v[1].ceil(), v[2].ceil()])),
                             Value::Vec4(v) => Ok(Value::Vec4([v[0].ceil(), v[1].ceil(), v[2].ceil(), v[3].ceil()])),
@@ -1569,7 +1583,7 @@ fn eval_scalar_vec_math_builtin<H: VmBuiltinHost>(
                     }
                     "sign" => {
                         let f = |v: f64| if v > 0.0 { 1.0 } else if v < 0.0 { -1.0 } else { 0.0 };
-                        return match host.eval_arg(&args[0], env)? {
+                        return match host.eval_arg(req_arg(args, 0, name)?, env)? {
                             Value::Vec2(v) => Ok(Value::Vec2([f(v[0]), f(v[1])])),
                             Value::Vec3(v) => Ok(Value::Vec3([f(v[0]), f(v[1]), f(v[2])])),
                             Value::Vec4(v) => Ok(Value::Vec4([f(v[0]), f(v[1]), f(v[2]), f(v[3])])),
@@ -1577,16 +1591,16 @@ fn eval_scalar_vec_math_builtin<H: VmBuiltinHost>(
                         };
                     }
                     "sqrt" => {
-                        return match host.eval_arg(&args[0], env)? {
+                        return match host.eval_arg(req_arg(args, 0, name)?, env)? {
                             Value::Vec2(v) => Ok(Value::Vec2([v[0].max(0.0).sqrt(), v[1].max(0.0).sqrt()])),
                             Value::Vec3(v) => Ok(Value::Vec3([v[0].max(0.0).sqrt(), v[1].max(0.0).sqrt(), v[2].max(0.0).sqrt()])),
                             Value::Vec4(v) => Ok(Value::Vec4([v[0].max(0.0).sqrt(), v[1].max(0.0).sqrt(), v[2].max(0.0).sqrt(), v[3].max(0.0).sqrt()])),
                             x => Ok(Value::Float(x.as_f64().max(0.0).sqrt())),
                         };
                     }
-                    "rsqrt" => Ok(Value::Float(1.0 / host.eval_arg(&args[0], env)?.as_f64().max(1e-12).sqrt())),
+                    "rsqrt" => Ok(Value::Float(1.0 / host.eval_arg(req_arg(args, 0, name)?, env)?.as_f64().max(1e-12).sqrt())),
                     "sin" => {
-                        return match host.eval_arg(&args[0], env)? {
+                        return match host.eval_arg(req_arg(args, 0, name)?, env)? {
                             Value::Vec2(v) => Ok(Value::Vec2([v[0].sin(), v[1].sin()])),
                             Value::Vec3(v) => Ok(Value::Vec3([v[0].sin(), v[1].sin(), v[2].sin()])),
                             Value::Vec4(v) => Ok(Value::Vec4([v[0].sin(), v[1].sin(), v[2].sin(), v[3].sin()])),
@@ -1594,16 +1608,16 @@ fn eval_scalar_vec_math_builtin<H: VmBuiltinHost>(
                         };
                     }
                     "cos" => {
-                        return match host.eval_arg(&args[0], env)? {
+                        return match host.eval_arg(req_arg(args, 0, name)?, env)? {
                             Value::Vec2(v) => Ok(Value::Vec2([v[0].cos(), v[1].cos()])),
                             Value::Vec3(v) => Ok(Value::Vec3([v[0].cos(), v[1].cos(), v[2].cos()])),
                             Value::Vec4(v) => Ok(Value::Vec4([v[0].cos(), v[1].cos(), v[2].cos(), v[3].cos()])),
                             x => Ok(Value::Float(x.as_f64().cos())),
                         };
                     }
-                    "tan" => Ok(Value::Float(host.eval_arg(&args[0], env)?.as_f64().tan())),
+                    "tan" => Ok(Value::Float(host.eval_arg(req_arg(args, 0, name)?, env)?.as_f64().tan())),
                     "sinh" => {
-                        return match host.eval_arg(&args[0], env)? {
+                        return match host.eval_arg(req_arg(args, 0, name)?, env)? {
                             Value::Vec2(v) => Ok(Value::Vec2([v[0].sinh(), v[1].sinh()])),
                             Value::Vec3(v) => Ok(Value::Vec3([v[0].sinh(), v[1].sinh(), v[2].sinh()])),
                             Value::Vec4(v) => Ok(Value::Vec4([v[0].sinh(), v[1].sinh(), v[2].sinh(), v[3].sinh()])),
@@ -1611,7 +1625,7 @@ fn eval_scalar_vec_math_builtin<H: VmBuiltinHost>(
                         };
                     }
                     "cosh" => {
-                        return match host.eval_arg(&args[0], env)? {
+                        return match host.eval_arg(req_arg(args, 0, name)?, env)? {
                             Value::Vec2(v) => Ok(Value::Vec2([v[0].cosh(), v[1].cosh()])),
                             Value::Vec3(v) => Ok(Value::Vec3([v[0].cosh(), v[1].cosh(), v[2].cosh()])),
                             Value::Vec4(v) => Ok(Value::Vec4([v[0].cosh(), v[1].cosh(), v[2].cosh(), v[3].cosh()])),
@@ -1619,7 +1633,7 @@ fn eval_scalar_vec_math_builtin<H: VmBuiltinHost>(
                         };
                     }
                     "tanh" => {
-                        return match host.eval_arg(&args[0], env)? {
+                        return match host.eval_arg(req_arg(args, 0, name)?, env)? {
                             Value::Vec2(v) => Ok(Value::Vec2([v[0].tanh(), v[1].tanh()])),
                             Value::Vec3(v) => Ok(Value::Vec3([v[0].tanh(), v[1].tanh(), v[2].tanh()])),
                             Value::Vec4(v) => Ok(Value::Vec4([v[0].tanh(), v[1].tanh(), v[2].tanh(), v[3].tanh()])),
@@ -1627,7 +1641,7 @@ fn eval_scalar_vec_math_builtin<H: VmBuiltinHost>(
                         };
                     }
                     "asinh" => {
-                        return match host.eval_arg(&args[0], env)? {
+                        return match host.eval_arg(req_arg(args, 0, name)?, env)? {
                             Value::Vec2(v) => Ok(Value::Vec2([v[0].asinh(), v[1].asinh()])),
                             Value::Vec3(v) => Ok(Value::Vec3([v[0].asinh(), v[1].asinh(), v[2].asinh()])),
                             Value::Vec4(v) => Ok(Value::Vec4([v[0].asinh(), v[1].asinh(), v[2].asinh(), v[3].asinh()])),
@@ -1635,7 +1649,7 @@ fn eval_scalar_vec_math_builtin<H: VmBuiltinHost>(
                         };
                     }
                     "acosh" => {
-                        return match host.eval_arg(&args[0], env)? {
+                        return match host.eval_arg(req_arg(args, 0, name)?, env)? {
                             Value::Vec2(v) => Ok(Value::Vec2([v[0].max(1.0).acosh(), v[1].max(1.0).acosh()])),
                             Value::Vec3(v) => Ok(Value::Vec3([v[0].max(1.0).acosh(), v[1].max(1.0).acosh(), v[2].max(1.0).acosh()])),
                             Value::Vec4(v) => Ok(Value::Vec4([v[0].max(1.0).acosh(), v[1].max(1.0).acosh(), v[2].max(1.0).acosh(), v[3].max(1.0).acosh()])),
@@ -1644,21 +1658,21 @@ fn eval_scalar_vec_math_builtin<H: VmBuiltinHost>(
                     }
                     "atanh" => {
                         let c = |x: f64| x.clamp(-0.999999999999, 0.999999999999).atanh();
-                        return match host.eval_arg(&args[0], env)? {
+                        return match host.eval_arg(req_arg(args, 0, name)?, env)? {
                             Value::Vec2(v) => Ok(Value::Vec2([c(v[0]), c(v[1])])),
                             Value::Vec3(v) => Ok(Value::Vec3([c(v[0]), c(v[1]), c(v[2])])),
                             Value::Vec4(v) => Ok(Value::Vec4([c(v[0]), c(v[1]), c(v[2]), c(v[3])])),
                             x => Ok(Value::Float(c(x.as_f64()))),
                         };
                     }
-                    "asin" => Ok(Value::Float(host.eval_arg(&args[0], env)?.as_f64().clamp(-1.0, 1.0).asin())),
-                    "acos" => Ok(Value::Float(host.eval_arg(&args[0], env)?.as_f64().clamp(-1.0, 1.0).acos())),
-                    "atan2" => Ok(Value::Float(host.eval_arg(&args[0], env)?.as_f64().atan2(host.eval_arg(&args[1], env)?.as_f64()))),
-                    "exp" => Ok(Value::Float(host.eval_arg(&args[0], env)?.as_f64().exp())),
-                    "log" => Ok(Value::Float(host.eval_arg(&args[0], env)?.as_f64().max(1e-12).ln())),
+                    "asin" => Ok(Value::Float(host.eval_arg(req_arg(args, 0, name)?, env)?.as_f64().clamp(-1.0, 1.0).asin())),
+                    "acos" => Ok(Value::Float(host.eval_arg(req_arg(args, 0, name)?, env)?.as_f64().clamp(-1.0, 1.0).acos())),
+                    "atan2" => Ok(Value::Float(host.eval_arg(req_arg(args, 0, name)?, env)?.as_f64().atan2(host.eval_arg(req_arg(args, 1, name)?, env)?.as_f64()))),
+                    "exp" => Ok(Value::Float(host.eval_arg(req_arg(args, 0, name)?, env)?.as_f64().exp())),
+                    "log" => Ok(Value::Float(host.eval_arg(req_arg(args, 0, name)?, env)?.as_f64().max(1e-12).ln())),
                     "pow" => {
-                        let a = host.eval_arg(&args[0], env)?;
-                        let b = host.eval_arg(&args[1], env)?;
+                        let a = host.eval_arg(req_arg(args, 0, name)?, env)?;
+                        let b = host.eval_arg(req_arg(args, 1, name)?, env)?;
                         return match (a, b) {
                             (Value::Vec2(v), s) => { let sv = s.as_f64(); Ok(Value::Vec2([v[0].powf(sv), v[1].powf(sv)])) }
                             (Value::Vec3(v), s) => { let sv = s.as_f64(); Ok(Value::Vec3([v[0].powf(sv), v[1].powf(sv), v[2].powf(sv)])) }
@@ -1667,8 +1681,8 @@ fn eval_scalar_vec_math_builtin<H: VmBuiltinHost>(
                         };
                     }
                     "modf" => {
-                        let a = host.eval_arg(&args[0], env)?.as_f64();
-                        let b = host.eval_arg(&args[1], env)?.as_f64();
+                        let a = host.eval_arg(req_arg(args, 0, name)?, env)?.as_f64();
+                        let b = host.eval_arg(req_arg(args, 1, name)?, env)?.as_f64();
                         Ok(Value::Float(if b == 0.0 { 0.0 } else { a - b * (a / b).floor() }))
                     }
         _ => unreachable!(),
@@ -1683,8 +1697,8 @@ fn eval_linalg_mat_builtin<H: VmBuiltinHost>(
 ) -> Result<Value, String> {
     match name {
                     "dot" => {
-                        let a = host.eval_arg(&args[0], env)?;
-                        let b = host.eval_arg(&args[1], env)?;
+                        let a = host.eval_arg(req_arg(args, 0, name)?, env)?;
+                        let b = host.eval_arg(req_arg(args, 1, name)?, env)?;
                         return match (a, b) {
                             (Value::Vec2(x), Value::Vec2(y)) => Ok(Value::Float(x[0]*y[0] + x[1]*y[1])),
                             (Value::Vec3(x), Value::Vec3(y)) => Ok(Value::Float(x[0]*y[0] + x[1]*y[1] + x[2]*y[2])),
@@ -1695,13 +1709,13 @@ fn eval_linalg_mat_builtin<H: VmBuiltinHost>(
                         };
                     }
                     "cross" => {
-                        if let (Value::Vec3(a), Value::Vec3(b)) = (host.eval_arg(&args[0], env)?, host.eval_arg(&args[1], env)?) {
+                        if let (Value::Vec3(a), Value::Vec3(b)) = (host.eval_arg(req_arg(args, 0, name)?, env)?, host.eval_arg(req_arg(args, 1, name)?, env)?) {
                             return Ok(Value::Vec3([a[1]*b[2] - a[2]*b[1], a[2]*b[0] - a[0]*b[2], a[0]*b[1] - a[1]*b[0]]));
                         }
                         Ok(Value::Vec3([0.0; 3]))
                     }
                     "length" => {
-                        return match host.eval_arg(&args[0], env)? {
+                        return match host.eval_arg(req_arg(args, 0, name)?, env)? {
                             Value::Vec2(v) => Ok(Value::Float((v[0]*v[0] + v[1]*v[1]).sqrt())),
                             Value::Vec3(v) => Ok(Value::Float((v[0]*v[0] + v[1]*v[1] + v[2]*v[2]).sqrt())),
                             Value::Vec4(v) => Ok(Value::Float((v[0]*v[0] + v[1]*v[1] + v[2]*v[2] + v[3]*v[3]).sqrt())),
@@ -1709,8 +1723,8 @@ fn eval_linalg_mat_builtin<H: VmBuiltinHost>(
                         };
                     }
                     "distance" => {
-                        let a = host.eval_arg(&args[0], env)?;
-                        let b = host.eval_arg(&args[1], env)?;
+                        let a = host.eval_arg(req_arg(args, 0, name)?, env)?;
+                        let b = host.eval_arg(req_arg(args, 1, name)?, env)?;
                         return match (a, b) {
                             (Value::Vec2(x), Value::Vec2(y)) => Ok(Value::Float(((x[0]-y[0]).powi(2) + (x[1]-y[1]).powi(2)).sqrt())),
                             (Value::Vec3(x), Value::Vec3(y)) => Ok(Value::Float(((x[0]-y[0]).powi(2) + (x[1]-y[1]).powi(2) + (x[2]-y[2]).powi(2)).sqrt())),
@@ -1721,7 +1735,7 @@ fn eval_linalg_mat_builtin<H: VmBuiltinHost>(
                         };
                     }
                     "normalize" => {
-                        return match host.eval_arg(&args[0], env)? {
+                        return match host.eval_arg(req_arg(args, 0, name)?, env)? {
                             Value::Vec2(v) => { let l = (v[0]*v[0]+v[1]*v[1]).sqrt().max(1e-12); Ok(Value::Vec2([v[0]/l, v[1]/l])) }
                             Value::Vec3(v) => { let l = (v[0]*v[0]+v[1]*v[1]+v[2]*v[2]).sqrt().max(1e-12); Ok(Value::Vec3([v[0]/l, v[1]/l, v[2]/l])) }
                             Value::Vec4(v) => { let l = (v[0]*v[0]+v[1]*v[1]+v[2]*v[2]+v[3]*v[3]).sqrt().max(1e-12); Ok(Value::Vec4([v[0]/l, v[1]/l, v[2]/l, v[3]/l])) }
@@ -1730,15 +1744,15 @@ fn eval_linalg_mat_builtin<H: VmBuiltinHost>(
                         };
                     }
                     "reflect" => {
-                        if let (Value::Vec3(i), Value::Vec3(n)) = (host.eval_arg(&args[0], env)?, host.eval_arg(&args[1], env)?) {
+                        if let (Value::Vec3(i), Value::Vec3(n)) = (host.eval_arg(req_arg(args, 0, name)?, env)?, host.eval_arg(req_arg(args, 1, name)?, env)?) {
                             let d = 2.0 * (i[0]*n[0] + i[1]*n[1] + i[2]*n[2]);
                             return Ok(Value::Vec3([i[0] - d*n[0], i[1] - d*n[1], i[2] - d*n[2]]));
                         }
                         Ok(Value::Vec3([0.0; 3]))
                     }
                     "refract" => {
-                        if let (Value::Vec3(i), Value::Vec3(n)) = (host.eval_arg(&args[0], env)?, host.eval_arg(&args[1], env)?) {
-                            let eta = host.eval_arg(&args[2], env)?.as_f64();
+                        if let (Value::Vec3(i), Value::Vec3(n)) = (host.eval_arg(req_arg(args, 0, name)?, env)?, host.eval_arg(req_arg(args, 1, name)?, env)?) {
+                            let eta = host.eval_arg(req_arg(args, 2, name)?, env)?.as_f64();
                             let d = i[0]*n[0] + i[1]*n[1] + i[2]*n[2];
                             let k = 1.0 - eta * eta * (1.0 - d * d);
                             if k < 0.0 {
@@ -1755,7 +1769,10 @@ fn eval_linalg_mat_builtin<H: VmBuiltinHost>(
                         Ok(Value::Mat(Box::new(m)))
                     }
                     "mat4_mul" => {
-                        if let (Value::Mat(a), Value::Mat(b)) = (host.eval_arg(&args[0], env)?, host.eval_arg(&args[1], env)?) {
+                        if let (Value::Mat(a), Value::Mat(b)) = (host.eval_arg(req_arg(args, 0, name)?, env)?, host.eval_arg(req_arg(args, 1, name)?, env)?) {
+                            if a.data.len() < 16 || b.data.len() < 16 {
+                                return Err("mat4_mul requires 4x4 matrices (16 elements)".into());
+                            }
                             let mut out = StackMat::new(4, 4, 0.0);
                             for r in 0..4 {
                                 for c in 0..4 {
@@ -1771,7 +1788,10 @@ fn eval_linalg_mat_builtin<H: VmBuiltinHost>(
                         Ok(Value::Mat(Box::new(StackMat::new(4, 4, 0.0))))
                     }
                     "mat4_mul_vec" => {
-                        if let (Value::Mat(m), Value::Vec4(v)) = (host.eval_arg(&args[0], env)?, host.eval_arg(&args[1], env)?) {
+                        if let (Value::Mat(m), Value::Vec4(v)) = (host.eval_arg(req_arg(args, 0, name)?, env)?, host.eval_arg(req_arg(args, 1, name)?, env)?) {
+                            if m.data.len() < 16 {
+                                return Err("mat4_mul_vec requires a 4x4 matrix (16 elements)".into());
+                            }
                             let mut out = [0.0; 4];
                             for (slot, row_idx) in out.iter_mut().zip(0..4) {
                                 *slot = m.data[row_idx*4]*v[0] + m.data[row_idx*4+1]*v[1] + m.data[row_idx*4+2]*v[2] + m.data[row_idx*4+3]*v[3];
@@ -1781,10 +1801,10 @@ fn eval_linalg_mat_builtin<H: VmBuiltinHost>(
                         Ok(Value::Vec4([0.0; 4]))
                     }
                     "mat4_perspective" => {
-                        let fov = host.eval_arg(&args[0], env)?.as_f64();
-                        let aspect = host.eval_arg(&args[1], env)?.as_f64();
-                        let near = host.eval_arg(&args[2], env)?.as_f64();
-                        let far = host.eval_arg(&args[3], env)?.as_f64();
+                        let fov = host.eval_arg(req_arg(args, 0, name)?, env)?.as_f64();
+                        let aspect = host.eval_arg(req_arg(args, 1, name)?, env)?.as_f64();
+                        let near = host.eval_arg(req_arg(args, 2, name)?, env)?.as_f64();
+                        let far = host.eval_arg(req_arg(args, 3, name)?, env)?.as_f64();
                         let f = 1.0 / (fov * 0.5).tan();
                         let mut m = StackMat::new(4, 4, 0.0);
                         m.data[0] = f / aspect;
@@ -1796,9 +1816,9 @@ fn eval_linalg_mat_builtin<H: VmBuiltinHost>(
                     }
                     "mat4_lookat" => {
                         if let (Value::Vec3(eye), Value::Vec3(tgt), Value::Vec3(up)) = (
-                            host.eval_arg(&args[0], env)?,
-                            host.eval_arg(&args[1], env)?,
-                            host.eval_arg(&args[2], env)?,
+                            host.eval_arg(req_arg(args, 0, name)?, env)?,
+                            host.eval_arg(req_arg(args, 1, name)?, env)?,
+                            host.eval_arg(req_arg(args, 2, name)?, env)?,
                         ) {
                             let f = [tgt[0]-eye[0], tgt[1]-eye[1], tgt[2]-eye[2]];
                             let fl = (f[0]*f[0]+f[1]*f[1]+f[2]*f[2]).sqrt().max(1e-12);
@@ -1817,32 +1837,32 @@ fn eval_linalg_mat_builtin<H: VmBuiltinHost>(
                         Ok(Value::Mat(Box::new(StackMat::new(4, 4, 0.0))))
                     }
                     "mat4_rotate_x" => {
-                        let r = host.eval_arg(&args[0], env)?.as_f64();
+                        let r = host.eval_arg(req_arg(args, 0, name)?, env)?.as_f64();
                         let (s, c) = r.sin_cos();
                         let mut m = StackMat::new(4, 4, 0.0);
                         m.data[0] = 1.0; m.data[5] = c; m.data[6] = -s; m.data[9] = s; m.data[10] = c; m.data[15] = 1.0;
                         Ok(Value::Mat(Box::new(m)))
                     }
                     "mat4_rotate_y" => {
-                        let r = host.eval_arg(&args[0], env)?.as_f64();
+                        let r = host.eval_arg(req_arg(args, 0, name)?, env)?.as_f64();
                         let (s, c) = r.sin_cos();
                         let mut m = StackMat::new(4, 4, 0.0);
                         m.data[0] = c; m.data[2] = s; m.data[5] = 1.0; m.data[8] = -s; m.data[10] = c; m.data[15] = 1.0;
                         Ok(Value::Mat(Box::new(m)))
                     }
                     "mat4_translate" => {
-                        let x = host.eval_arg(&args[0], env)?.as_f64();
-                        let y = host.eval_arg(&args[1], env)?.as_f64();
-                        let z = host.eval_arg(&args[2], env)?.as_f64();
+                        let x = host.eval_arg(req_arg(args, 0, name)?, env)?.as_f64();
+                        let y = host.eval_arg(req_arg(args, 1, name)?, env)?.as_f64();
+                        let z = host.eval_arg(req_arg(args, 2, name)?, env)?.as_f64();
                         let mut m = StackMat::new(4, 4, 0.0);
                         m.data[0]=1.0; m.data[5]=1.0; m.data[10]=1.0; m.data[15]=1.0;
                         m.data[3]=x; m.data[7]=y; m.data[11]=z;
                         Ok(Value::Mat(Box::new(m)))
                     }
                     "mat4_scale" => {
-                        let x = host.eval_arg(&args[0], env)?.as_f64();
-                        let y = host.eval_arg(&args[1], env)?.as_f64();
-                        let z = host.eval_arg(&args[2], env)?.as_f64();
+                        let x = host.eval_arg(req_arg(args, 0, name)?, env)?.as_f64();
+                        let y = host.eval_arg(req_arg(args, 1, name)?, env)?.as_f64();
+                        let z = host.eval_arg(req_arg(args, 2, name)?, env)?.as_f64();
                         let mut m = StackMat::new(4, 4, 0.0);
                         m.data[0]=x; m.data[5]=y; m.data[10]=z; m.data[15]=1.0;
                         Ok(Value::Mat(Box::new(m)))

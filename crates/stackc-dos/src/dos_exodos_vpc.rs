@@ -1076,7 +1076,8 @@ pub fn select_primary_game_executable(dir: &Path) -> Option<PathBuf> {
             if stem.replace(' ', "") == dir_stem {
                 score += 400;
             }
-            if stem.starts_with(&dir_stem[..dir_stem.len().min(4)]) && dir_stem.len() >= 3 {
+            let pfx: String = dir_stem.chars().take(4).collect();
+            if stem.starts_with(&pfx) && dir_stem.chars().count() >= 3 {
                 score += 120;
             }
             if name_low.ends_with(".exe") {

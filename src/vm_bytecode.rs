@@ -101,6 +101,7 @@ pub enum BcNumOp {
     SubF64(u16, u16, u16),
     MulF64(u16, u16, u16),
     DivF64(u16, u16, u16),
+    DivI64ToF64(u16, u16, u16),
     ModF64(u16, u16, u16),
     NegF64(u16, u16),
     FmaF64(u16, u16, u16, u16),
@@ -326,23 +327,22 @@ impl BcCompiler {
 
                 let had_var = self.vars.get(var).copied();
                 let var_r = match had_var {
-                    Some(r) => {
-                        self.emit(BcOp::Mov(r, cur_tmp));
-                        r
-                    }
+                    Some(r) => r,
                     None => {
-                        self.vars.insert(var.clone(), cur_tmp);
-                        cur_tmp
+                        let r = self.alloc_reg()?;
+                        self.vars.insert(var.clone(), r);
+                        r
                     }
                 };
 
                 let check_pc = self.emit(BcOp::ForCheck {
-                    cur: var_r,
+                    cur: cur_tmp,
                     end: end_r,
                     step: step_r,
                     exit_pc: 0,
                 });
                 let body_pc = self.code.len();
+                self.emit(BcOp::Mov(var_r, cur_tmp));
                 self.loops.push(LoopCtx {
                     break_patches: Vec::new(),
                     continue_patches: Vec::new(),
@@ -354,7 +354,7 @@ impl BcCompiler {
                     self.patch_jmp(cpc, step_pc);
                 }
                 self.emit(BcOp::ForStepI64 {
-                    cur: var_r,
+                    cur: cur_tmp,
                     end: end_r,
                     step: step_r,
                     body_pc,
@@ -778,18 +778,23 @@ impl FastNumCompiler {
 
                 let had = self.vars.get(var).copied();
                 let var_r = match had {
-                    Some((r, NumTy::I64)) => { self.emit(BcNumOp::Mov(r, cur)); r }
+                    Some((r, NumTy::I64)) => r,
                     Some(_) => return None,
-                    None => { self.vars.insert(var.clone(), (cur, NumTy::I64)); cur }
+                    None => {
+                        let r = self.alloc_r()?;
+                        self.vars.insert(var.clone(), (r, NumTy::I64));
+                        r
+                    }
                 };
-                let ck = self.emit(BcNumOp::ForCheckI64 { cur: var_r, end: end_c, step: step_c, exit_pc: 0 });
+                let ck = self.emit(BcNumOp::ForCheckI64 { cur, end: end_c, step: step_c, exit_pc: 0 });
                 let body_pc = self.code.len();
+                self.emit(BcNumOp::Mov(var_r, cur));
                 self.loops.push(LoopCtx { break_patches: Vec::new(), continue_patches: Vec::new() });
                 self.block(body)?;
                 let lc = self.loops.pop()?;
                 let step_pc = self.code.len();
                 for cpc in lc.continue_patches { self.patch(cpc, step_pc); }
-                self.emit(BcNumOp::ForStepI64 { cur: var_r, end: end_c, step: step_c, body_pc });
+                self.emit(BcNumOp::ForStepI64 { cur, end: end_c, step: step_c, body_pc });
                 let exit_pc = self.code.len();
                 self.patch(ck, exit_pc);
                 for bpc in lc.break_patches { self.patch(bpc, exit_pc); }
@@ -844,6 +849,11 @@ impl FastNumCompiler {
     }
     fn emit_bin(&mut self, op: &str, l: u16, lt: NumTy, r: u16, rt: NumTy) -> Option<(u16, NumTy)> {
         if op == "/" {
+            if lt == NumTy::I64 && rt == NumTy::I64 {
+                let d = self.alloc_r()?;
+                self.emit(BcNumOp::DivI64ToF64(d, l, r));
+                return Some((d, NumTy::F64));
+            }
             let lf = self.coerce_f64(l, lt)?;
             let rf = self.coerce_f64(r, rt)?;
             let d = self.alloc_r()?;
@@ -1046,13 +1056,14 @@ fn exec_fast_num_fn(fnum: &CompiledFastNumFn, args: &[Value]) -> Result<Value, S
         match code[pc] {
             BcNumOp::LoadU64(d, v) => { regs[d as usize] = v; pc += 1; }
             BcNumOp::Mov(d, s) => { regs[d as usize] = regs[s as usize]; pc += 1; }
-            BcNumOp::AddI64(d, a, b) => { regs[d as usize] = (regs[a as usize] as i64 + regs[b as usize] as i64) as u64; pc += 1; }
-            BcNumOp::SubI64(d, a, b) => { regs[d as usize] = (regs[a as usize] as i64 - regs[b as usize] as i64) as u64; pc += 1; }
-            BcNumOp::MulI64(d, a, b) => { regs[d as usize] = (regs[a as usize] as i64 * regs[b as usize] as i64) as u64; pc += 1; }
+            BcNumOp::AddI64(d, a, b) => { regs[d as usize] = (regs[a as usize] as i64).wrapping_add(regs[b as usize] as i64) as u64; pc += 1; }
+            BcNumOp::SubI64(d, a, b) => { regs[d as usize] = (regs[a as usize] as i64).wrapping_sub(regs[b as usize] as i64) as u64; pc += 1; }
+            BcNumOp::MulI64(d, a, b) => { regs[d as usize] = (regs[a as usize] as i64).wrapping_mul(regs[b as usize] as i64) as u64; pc += 1; }
             BcNumOp::ModI64(d, a, b) => {
+                let x = regs[a as usize] as i64;
                 let y = regs[b as usize] as i64;
                 if y == 0 { return Err("Integer modulo by zero".into()); }
-                regs[d as usize] = ((regs[a as usize] as i64) % y) as u64;
+                regs[d as usize] = (if x == i64::MIN && y == -1 { 0 } else { x % y }) as u64;
                 pc += 1;
             }
             BcNumOp::BitAndI64(d, a, b) => { regs[d as usize] = regs[a as usize] & regs[b as usize]; pc += 1; }
@@ -1060,7 +1071,11 @@ fn exec_fast_num_fn(fnum: &CompiledFastNumFn, args: &[Value]) -> Result<Value, S
             BcNumOp::BitXorI64(d, a, b) => { regs[d as usize] = regs[a as usize] ^ regs[b as usize]; pc += 1; }
             BcNumOp::BitShlI64(d, a, b) => { regs[d as usize] = (regs[a as usize] as i64).wrapping_shl((regs[b as usize] & 63) as u32) as u64; pc += 1; }
             BcNumOp::BitShrI64(d, a, b) => { regs[d as usize] = (regs[a as usize] as i64).wrapping_shr((regs[b as usize] & 63) as u32) as u64; pc += 1; }
-            BcNumOp::NegI64(d, a) => { regs[d as usize] = (-(regs[a as usize] as i64)) as u64; pc += 1; }
+            BcNumOp::NegI64(d, a) => {
+                let v = (regs[a as usize] as i64).checked_neg().ok_or("Integer overflow in unary '-'")?;
+                regs[d as usize] = v as u64;
+                pc += 1;
+            }
             BcNumOp::I64ToF64(d, a) => { regs[d as usize] = ((regs[a as usize] as i64) as f64).to_bits(); pc += 1; }
             BcNumOp::F64ToI64(d, a) => { regs[d as usize] = (f64::from_bits(regs[a as usize]) as i64) as u64; pc += 1; }
             BcNumOp::BoolToF64(d, a) => { regs[d as usize] = (if regs[a as usize] != 0 { 1.0_f64 } else { 0.0_f64 }).to_bits(); pc += 1; }
@@ -1071,6 +1086,12 @@ fn exec_fast_num_fn(fnum: &CompiledFastNumFn, args: &[Value]) -> Result<Value, S
             BcNumOp::SubF64(d, a, b) => { regs[d as usize] = (f64::from_bits(regs[a as usize]) - f64::from_bits(regs[b as usize])).to_bits(); pc += 1; }
             BcNumOp::MulF64(d, a, b) => { regs[d as usize] = (f64::from_bits(regs[a as usize]) * f64::from_bits(regs[b as usize])).to_bits(); pc += 1; }
             BcNumOp::DivF64(d, a, b) => { regs[d as usize] = (f64::from_bits(regs[a as usize]) / f64::from_bits(regs[b as usize])).to_bits(); pc += 1; }
+            BcNumOp::DivI64ToF64(d, a, b) => {
+                let y = regs[b as usize] as i64;
+                if y == 0 { return Err("Division by zero".into()); }
+                regs[d as usize] = ((regs[a as usize] as i64) as f64 / y as f64).to_bits();
+                pc += 1;
+            }
             BcNumOp::ModF64(d, a, b) => { regs[d as usize] = (f64::from_bits(regs[a as usize]) % f64::from_bits(regs[b as usize])).to_bits(); pc += 1; }
             BcNumOp::NegF64(d, a) => { regs[d as usize] = (-f64::from_bits(regs[a as usize])).to_bits(); pc += 1; }
             BcNumOp::FmaF64(d, a, b, c) => {
@@ -1079,7 +1100,7 @@ fn exec_fast_num_fn(fnum: &CompiledFastNumFn, args: &[Value]) -> Result<Value, S
             }
             BcNumOp::SinF64(d, a) => { regs[d as usize] = f64::from_bits(regs[a as usize]).sin().to_bits(); pc += 1; }
             BcNumOp::CosF64(d, a) => { regs[d as usize] = f64::from_bits(regs[a as usize]).cos().to_bits(); pc += 1; }
-            BcNumOp::SqrtF64(d, a) => { regs[d as usize] = f64::from_bits(regs[a as usize]).sqrt().to_bits(); pc += 1; }
+            BcNumOp::SqrtF64(d, a) => { regs[d as usize] = f64::from_bits(regs[a as usize]).max(0.0).sqrt().to_bits(); pc += 1; }
             BcNumOp::RsqrtF64(d, a) => { regs[d as usize] = (1.0 / f64::from_bits(regs[a as usize]).max(1e-12).sqrt()).to_bits(); pc += 1; }
             BcNumOp::AbsF64(d, a) => { regs[d as usize] = f64::from_bits(regs[a as usize]).abs().to_bits(); pc += 1; }
             BcNumOp::FloorF64(d, a) => { regs[d as usize] = f64::from_bits(regs[a as usize]).floor().to_bits(); pc += 1; }
@@ -1090,7 +1111,11 @@ fn exec_fast_num_fn(fnum: &CompiledFastNumFn, args: &[Value]) -> Result<Value, S
             BcNumOp::MinF64(d, a, b) => { regs[d as usize] = f64::from_bits(regs[a as usize]).min(f64::from_bits(regs[b as usize])).to_bits(); pc += 1; }
             BcNumOp::MaxF64(d, a, b) => { regs[d as usize] = f64::from_bits(regs[a as usize]).max(f64::from_bits(regs[b as usize])).to_bits(); pc += 1; }
             BcNumOp::ClampF64(d, a, lo, hi) => {
-                regs[d as usize] = f64::from_bits(regs[a as usize]).clamp(f64::from_bits(regs[lo as usize]), f64::from_bits(regs[hi as usize])).to_bits();
+                let x = f64::from_bits(regs[a as usize]);
+                let l = f64::from_bits(regs[lo as usize]);
+                let h = f64::from_bits(regs[hi as usize]);
+                let (lo_v, hi_v) = if l <= h { (l, h) } else if h < l { (h, l) } else { (f64::NEG_INFINITY, f64::INFINITY) };
+                regs[d as usize] = x.max(lo_v).min(hi_v).to_bits();
                 pc += 1;
             }
             BcNumOp::EqI64(d, a, b) => { regs[d as usize] = (regs[a as usize] == regs[b as usize]) as u64; pc += 1; }
@@ -1116,10 +1141,13 @@ fn exec_fast_num_fn(fnum: &CompiledFastNumFn, args: &[Value]) -> Result<Value, S
             }
             BcNumOp::ForStepI64 { cur, end, step, body_pc } => {
                 let s = regs[step as usize] as i64;
-                let next = (regs[cur as usize] as i64) + s;
                 let e = regs[end as usize] as i64;
-                regs[cur as usize] = next as u64;
-                pc = if (s > 0 && next < e) || (s < 0 && next > e) { body_pc } else { pc + 1 };
+                if let Some(next) = (regs[cur as usize] as i64).checked_add(s) {
+                    regs[cur as usize] = next as u64;
+                    pc = if (s > 0 && next < e) || (s < 0 && next > e) { body_pc } else { pc + 1 };
+                } else {
+                    pc += 1;
+                }
             }
             BcNumOp::RetI64(r) => return Ok(Value::Int(regs[r as usize] as i64)),
             BcNumOp::RetF64(r) => return Ok(Value::Float(f64::from_bits(regs[r as usize]))),
@@ -1180,29 +1208,37 @@ pub fn exec_compiled_fn(cfn: &CompiledBcFn, args: &[Value]) -> Result<Value, Str
             }
             BcOp::Add(d, a, b) => {
                 regs[d as usize] = match (&regs[a as usize], &regs[b as usize]) {
-                    (Value::Int(x), Value::Int(y)) => Value::Int(x + y),
+                    (Value::Int(x), Value::Int(y)) => Value::Int(x.wrapping_add(*y)),
                     (x, y) => Value::Float(x.as_f64() + y.as_f64()),
                 };
                 pc += 1;
             }
             BcOp::Sub(d, a, b) => {
                 regs[d as usize] = match (&regs[a as usize], &regs[b as usize]) {
-                    (Value::Int(x), Value::Int(y)) => Value::Int(x - y),
+                    (Value::Int(x), Value::Int(y)) => Value::Int(x.wrapping_sub(*y)),
                     (x, y) => Value::Float(x.as_f64() - y.as_f64()),
                 };
                 pc += 1;
             }
             BcOp::Mul(d, a, b) => {
                 regs[d as usize] = match (&regs[a as usize], &regs[b as usize]) {
-                    (Value::Int(x), Value::Int(y)) => Value::Int(x * y),
+                    (Value::Int(x), Value::Int(y)) => Value::Int(x.wrapping_mul(*y)),
                     (x, y) => Value::Float(x.as_f64() * y.as_f64()),
                 };
                 pc += 1;
             }
             BcOp::Div(d, a, b) => {
-                let x = regs[a as usize].as_f64();
-                let y = regs[b as usize].as_f64();
-                regs[d as usize] = Value::Float(x / y);
+                match (&regs[a as usize], &regs[b as usize]) {
+                    (Value::Int(x), Value::Int(y)) => {
+                        if *y == 0 {
+                            return Err("Division by zero".into());
+                        }
+                        regs[d as usize] = Value::Float(*x as f64 / *y as f64);
+                    }
+                    (x, y) => {
+                        regs[d as usize] = Value::Float(x.as_f64() / y.as_f64());
+                    }
+                }
                 pc += 1;
             }
             BcOp::Mod(d, a, b) => {
@@ -1211,7 +1247,7 @@ pub fn exec_compiled_fn(cfn: &CompiledBcFn, args: &[Value]) -> Result<Value, Str
                         if *y == 0 {
                             return Err("Integer modulo by zero".into());
                         }
-                        Value::Int(x % y)
+                        Value::Int(if *x == i64::MIN && *y == -1 { 0 } else { x % y })
                     }
                     (x, y) => Value::Float(x.as_f64() % y.as_f64()),
                 };
@@ -1261,7 +1297,7 @@ pub fn exec_compiled_fn(cfn: &CompiledBcFn, args: &[Value]) -> Result<Value, Str
             }
             BcOp::Neg(d, a) => {
                 regs[d as usize] = match regs[a as usize] {
-                    Value::Int(x) => Value::Int(-x),
+                    Value::Int(x) => Value::Int(x.checked_neg().ok_or("Integer overflow in unary '-'")?),
                     Value::Float(x) => Value::Float(-x),
                     _ => return Err("Bytecode VM unsupported unary '-' operand".into()),
                 };
@@ -1304,7 +1340,7 @@ pub fn exec_compiled_fn(cfn: &CompiledBcFn, args: &[Value]) -> Result<Value, Str
                 pc += 1;
             }
             BcOp::Sqrt(d, a) => {
-                regs[d as usize] = Value::Float(regs[a as usize].as_f64().sqrt());
+                regs[d as usize] = Value::Float(regs[a as usize].as_f64().max(0.0).sqrt());
                 pc += 1;
             }
             BcOp::Rsqrt(d, a) => {
@@ -1366,7 +1402,8 @@ pub fn exec_compiled_fn(cfn: &CompiledBcFn, args: &[Value]) -> Result<Value, Str
                 let fa = regs[a as usize].as_f64();
                 let flo = regs[lo as usize].as_f64();
                 let fhi = regs[hi as usize].as_f64();
-                regs[d as usize] = Value::Float(fa.clamp(flo, fhi));
+                let (l, h) = if flo <= fhi { (flo, fhi) } else if fhi < flo { (fhi, flo) } else { (f64::NEG_INFINITY, f64::INFINITY) };
+                regs[d as usize] = Value::Float(fa.max(l).min(h));
                 pc += 1;
             }
             BcOp::Select(d, c, a, b) => {
@@ -1452,11 +1489,14 @@ pub fn exec_compiled_fn(cfn: &CompiledBcFn, args: &[Value]) -> Result<Value, Str
                 body_pc,
             } => {
                 let s = regs[step as usize].as_i64();
-                let next = regs[cur as usize].as_i64() + s;
                 let e = regs[end as usize].as_i64();
-                regs[cur as usize] = Value::Int(next);
-                if (s > 0 && next < e) || (s < 0 && next > e) {
-                    pc = body_pc;
+                if let Some(next) = regs[cur as usize].as_i64().checked_add(s) {
+                    regs[cur as usize] = Value::Int(next);
+                    if (s > 0 && next < e) || (s < 0 && next > e) {
+                        pc = body_pc;
+                    } else {
+                        pc += 1;
+                    }
                 } else {
                     pc += 1;
                 }
@@ -1522,5 +1562,58 @@ fn main() -> void {
         let diff = (bc_val.as_f64() - printed).abs();
         assert!(diff < 1e-12, "bc={} vm={} diff={}", bc_val.as_f64(), printed, diff);
         assert!(bc_ms <= vm_ms + 5.0, "bc_ms={} vm_ms={}", bc_ms, vm_ms);
+    }
+
+    #[test]
+    fn pass2_bytecode_vm_edge_ops_no_panic() {
+        let src = r#"
+@mem(16KB);
+@cache(4KB);
+@call(4KB);
+
+fn mod_edge(in i_a: i64, in i_b: i64) -> i64 {
+  return i_a % i_b;
+}
+
+fn neg_edge(in i_a: i64) -> i64 {
+  return -i_a;
+}
+
+fn clamp_edge(in f_x: f64, in f_lo: f64, in f_hi: f64) -> f64 {
+  return clamp(f_x, f_lo, f_hi);
+}
+
+fn for_overflow_edge(in i_start: i64, in i_end: i64) -> i64 {
+  i_cnt = 0;
+  for i_k in i_start..i_end step 2 {
+    i_cnt = i_cnt + 1;
+    if i_cnt > 10 {
+      break;
+    }
+  }
+  return i_cnt;
+}
+
+fn main() -> void {
+  print(mod_edge(7, 3));
+}
+"#;
+        let prog = parse_source(src).expect("parse");
+        let rep = verify_program(&prog, None);
+        assert!(rep.ok, "verify failed: {:?}", rep.diagnostics);
+
+        let f_mod = try_compile_fn(prog.functions.iter().find(|f| f.name == "mod_edge").unwrap()).unwrap();
+        assert_eq!(exec_compiled_fn(&f_mod, &[Value::Int(i64::MIN), Value::Int(-1)]).unwrap().as_i64(), 0);
+
+        let f_neg = try_compile_fn(prog.functions.iter().find(|f| f.name == "neg_edge").unwrap()).unwrap();
+        assert!(exec_compiled_fn(&f_neg, &[Value::Int(i64::MIN)]).is_err());
+
+        let f_clamp = try_compile_fn(prog.functions.iter().find(|f| f.name == "clamp_edge").unwrap()).unwrap();
+        let cv = exec_compiled_fn(&f_clamp, &[Value::Float(3.0), Value::Float(5.0), Value::Float(1.0)]).unwrap();
+        assert!(cv.as_f64().is_finite());
+
+        let f_for = try_compile_fn(prog.functions.iter().find(|f| f.name == "for_overflow_edge").unwrap()).unwrap();
+        let cnt = exec_compiled_fn(&f_for, &[Value::Int(i64::MAX - 2), Value::Int(i64::MAX)]).unwrap().as_i64();
+        assert!(cnt >= 1 && cnt <= 2, "unexpected loop count={cnt}");
     }
 }

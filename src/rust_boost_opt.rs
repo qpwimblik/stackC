@@ -156,6 +156,13 @@ pub fn strip_c_like_comments_and_strings(src: &str) -> Vec<(usize, String)> {
                     continue;
                 }
             }
+            if bytes[i] >= 0x80 {
+                if let Some(ch) = line[i..].chars().next() {
+                    clean.push(ch);
+                    i += ch.len_utf8();
+                    continue;
+                }
+            }
             clean.push(bytes[i] as char);
             i += 1;
         }
@@ -187,8 +194,10 @@ pub fn normalize_expr_for_egraph(raw: &str) -> String {
         while let Some(pos) = s.find(&pat) {
             let before = &s[..pos];
             let start = before
-                .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                .map(|p| p + 1)
+                .char_indices()
+                .rev()
+                .find(|&(_, c)| !(c.is_ascii_alphanumeric() || c == '_'))
+                .map(|(p, c)| p + c.len_utf8())
                 .unwrap_or(0);
             let ident = &before[start..];
             if ident.is_empty() {
@@ -1399,5 +1408,11 @@ fn mod_cases(x: f32, n: u32, s: i32, w: u64) -> u32 {
         assert_eq!(names, vec!["f0.rs", "f1.rs", "f2.rs", "f3.rs", "f4.rs", "f5.rs"]);
         let j = format_opt_rs_batch_json(&reps);
         assert!(j.starts_with('{') && j.contains("\"files_scanned\":6") && j.contains("\"fastmod_candidates\":["));
+    }
+
+    #[test]
+    fn normalize_expr_for_egraph_handles_multibyte_utf8_before_sqrt() {
+        let out = normalize_expr_for_egraph("/* αβγδ — π */ x.sqrt()");
+        assert!(out.contains("sqrt(x)"), "unexpected output: {out}");
     }
 }

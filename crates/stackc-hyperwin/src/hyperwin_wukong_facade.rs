@@ -27,6 +27,17 @@ use crate::hyperwin_tsr_ultra::{
 use stackc_lm::deep_sfb_jspace::{format_sfb_jspace_cli_report, run_sfb_jspace_audit_and_bench};
 
 pub fn handle_wukong_and_av_cli_flags(args: &[String]) -> Option<ExitCode> {
+    if args.iter().any(|a| a == "--wukong-boost-audit") {
+        let s = stackc::wukong_boost_core::self_test_wukong_boost();
+        println!("{s}");
+        return Some(if s.contains("status=PASS") { ExitCode::SUCCESS } else { ExitCode::FAILURE });
+    }
+    if args.iter().any(|a| a == "--ark-boost-audit") {
+        return Some(match stackc::ark_boost_runtime::run_ark_self_test() {
+            Ok(s) => { println!("{s}"); ExitCode::SUCCESS }
+            Err(e) => { eprintln!("{e}"); ExitCode::FAILURE }
+        });
+    }
     if let Some(rc) = handle_av_sync_cli_flags(args) {
         return Some(rc);
     }

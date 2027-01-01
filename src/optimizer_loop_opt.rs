@@ -21,7 +21,7 @@ fn is_pure_math_fn(name: &str) -> bool {
     )
 }
 
-fn is_pure_expr(e: &Expr) -> bool {
+pub(crate) fn is_pure_expr(e: &Expr) -> bool {
     match e {
         Expr::Int { .. } | Expr::Float { .. } | Expr::Bool { .. } | Expr::VarRef { .. } => true,
         Expr::Str { .. } => false,
@@ -131,6 +131,34 @@ fn collect_writes_stmts(stmts: &[Stmt], out: &mut HashSet<String>, counts: &mut 
             {
                 out.insert(target.clone());
             }
+            Stmt::ExprStmt { expr: Expr::Call { args, .. }, .. } => {
+                for a in args {
+                    if let Expr::VarRef { name, .. } = a {
+                        out.insert(name.clone());
+                        *counts.entry(name.clone()).or_insert(0) += 1;
+                    }
+                }
+            }
+            Stmt::Spawn { call, .. } => {
+                for a in &call.args {
+                    if matches!(a.mode.as_str(), "out" | "inout" | "reduce") {
+                        if let Expr::VarRef { name, .. } = &a.expr {
+                            out.insert(name.clone());
+                            *counts.entry(name.clone()).or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
+            Stmt::Dispatch { args, .. } => {
+                for a in args {
+                    if matches!(a.mode.as_str(), "out" | "inout" | "reduce") {
+                        if let Expr::VarRef { name, .. } = &a.expr {
+                            out.insert(name.clone());
+                            *counts.entry(name.clone()).or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -206,9 +234,11 @@ fn collect_cse_candidates(e: &Expr, counts: &mut HashMap<String, (usize, Expr)>)
     }
     match e {
         Expr::UnaryOp { operand, .. } | Expr::Pipe { target: operand, .. } => collect_cse_candidates(operand, counts),
-        Expr::BinOp { left, right, .. } => {
+        Expr::BinOp { op, left, right, .. } => {
             collect_cse_candidates(left, counts);
-            collect_cse_candidates(right, counts);
+            if !matches!(op.as_str(), "&&" | "||") {
+                collect_cse_candidates(right, counts);
+            }
         }
         Expr::Call { args, .. } => {
             for a in args { collect_cse_candidates(a, counts); }
@@ -250,22 +280,81 @@ fn replace_expr_key(e: Expr, target_key: &str, tmp_name: &str, hits: &mut usize)
 fn infer_var_prefix(e: &Expr) -> &'static str {
     match e {
         Expr::Int { .. } => "i",
+        Expr::Float { .. } => "f",
         Expr::Bool { .. } => "b",
-        Expr::Call { name, .. } if matches!(name.as_str(), "int" | "bit_and" | "bit_or" | "bit_xor" | "bit_not" | "bit_shl" | "bit_shr") => "i",
-        Expr::BinOp { left, right, op, .. } => {
-            if matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||") {
-                "b"
-            } else if matches!(left.as_ref(), Expr::Float { .. }) || matches!(right.as_ref(), Expr::Float { .. }) {
-                "f"
-            } else if matches!(left.as_ref(), Expr::VarRef { name, .. } if name.starts_with("f_"))
-                || matches!(right.as_ref(), Expr::VarRef { name, .. } if name.starts_with("f_"))
-            {
-                "f"
+        Expr::Call { name, .. }
+            if matches!(
+                name.as_str(),
+                "int" | "bit_and" | "bit_or" | "bit_xor" | "bit_not" | "bit_shl" | "bit_shr"
+            ) =>
+        {
+            "i"
+        }
+        Expr::Call { name, args, .. }
+            if matches!(
+                name.as_str(),
+                "float"
+                    | "sqrt"
+                    | "rsqrt"
+                    | "sin"
+                    | "cos"
+                    | "tan"
+                    | "asin"
+                    | "acos"
+                    | "atan"
+                    | "atan2"
+                    | "sinh"
+                    | "cosh"
+                    | "tanh"
+                    | "asinh"
+                    | "exp"
+                    | "ln"
+                    | "log2"
+                    | "pow"
+                    | "floor"
+                    | "ceil"
+                    | "round"
+                    | "fma"
+            ) =>
+        {
+            if let Some(a0) = args.first() {
+                let ap = infer_var_prefix(a0);
+                if matches!(ap, "v" | "w" | "p") {
+                    ap
+                } else {
+                    "f"
+                }
             } else {
                 "f"
             }
         }
-        _ => "f",
+        Expr::BinOp { left, right, op, .. } => {
+            if matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||") {
+                "b"
+            } else {
+                let lp = infer_var_prefix(left);
+                let rp = infer_var_prefix(right);
+                if lp == "i" && rp == "i" && op != "/" {
+                    "i"
+                } else if (lp == "f" || lp == "i") && (rp == "f" || rp == "i") {
+                    "f"
+                } else {
+                    ""
+                }
+            }
+        }
+        Expr::UnaryOp { op, operand, .. } => {
+            if op == "!" {
+                "b"
+            } else {
+                let p = infer_var_prefix(operand);
+                if matches!(p, "i" | "f") { p } else { "" }
+            }
+        }
+        Expr::VarRef { name, .. } if name.starts_with("i_") => "i",
+        Expr::VarRef { name, .. } if name.starts_with("f_") => "f",
+        Expr::VarRef { name, .. } if name.starts_with("b_") => "b",
+        _ => "",
     }
 }
 
@@ -337,22 +426,18 @@ fn strength_reduce_expr(e: Expr, nonneg_ints: &HashSet<String>, stats: &mut OptS
                             line,
                         };
                     }
-                    if op == "/" {
-                        stats.strength_reduced += 1;
-                        return Expr::Call {
-                            name: "bit_shr".into(),
-                            args: vec![l, Expr::Int { val: d.trailing_zeros() as i64, line }],
-                            line,
-                        };
-                    }
                 }
             }
-            // Reciprocal constant multiply for finite nonzero float divisors
+            // Exact normal power-of-two float divisors only (prevents IEEE-754 rounding drift e.g. / 3.0, / 49.0).
             if op == "/" {
                 if let Expr::Float { val: c, .. } = &r {
-                    if c.is_finite() && *c != 0.0 && c.abs() != 1.0 && !matches!(l, Expr::Float { .. } | Expr::Int { .. }) {
+                    if c.is_normal()
+                        && (c.to_bits() & ((1u64 << 52) - 1)) == 0
+                        && c.abs() != 1.0
+                        && !matches!(l, Expr::Float { .. } | Expr::Int { .. })
+                    {
                         let inv = 1.0_f64 / *c;
-                        if inv.is_normal() && (inv * *c - 1.0).abs() <= 1e-15 {
+                        if inv.is_normal() {
                             stats.strength_reduced += 1;
                             return Expr::BinOp {
                                 op: "*".into(),
@@ -395,12 +480,68 @@ fn subst_int_in_expr(e: &Expr, var: &str, val: i64) -> Expr {
             line: *line,
         },
         Expr::Index { target, index, index2, line } => Expr::Index {
-            target: target.clone(),
+            target: Box::new(subst_int_in_expr(target, var, val)),
             index: Box::new(subst_int_in_expr(index, var, val)),
             index2: index2.as_ref().map(|i2| Box::new(subst_int_in_expr(i2, var, val))),
             line: *line,
         },
+        Expr::Slice { target, start, end, line } => Expr::Slice {
+            target: Box::new(subst_int_in_expr(target, var, val)),
+            start: Box::new(subst_int_in_expr(start, var, val)),
+            end: Box::new(subst_int_in_expr(end, var, val)),
+            line: *line,
+        },
+        Expr::VecLit { elements, line } => Expr::VecLit {
+            elements: elements.iter().map(|a| subst_int_in_expr(a, var, val)).collect(),
+            line: *line,
+        },
+        Expr::ListLit { elements, line } => Expr::ListLit {
+            elements: elements.iter().map(|a| subst_int_in_expr(a, var, val)).collect(),
+            line: *line,
+        },
+        Expr::MatLit { rows, cols, fill, line } => Expr::MatLit {
+            rows: Box::new(subst_int_in_expr(rows, var, val)),
+            cols: Box::new(subst_int_in_expr(cols, var, val)),
+            fill: fill.as_ref().map(|f| Box::new(subst_int_in_expr(f, var, val))),
+            line: *line,
+        },
+        Expr::Pipe { target, line } => Expr::Pipe {
+            target: Box::new(subst_int_in_expr(target, var, val)),
+            line: *line,
+        },
+        Expr::MethodCall { target, method, args, line } => Expr::MethodCall {
+            target: target.clone(),
+            method: method.clone(),
+            args: args.iter().map(|a| subst_int_in_expr(a, var, val)).collect(),
+            line: *line,
+        },
+        Expr::FieldAccess { target, field, line } => Expr::FieldAccess {
+            target: Box::new(subst_int_in_expr(target, var, val)),
+            field: field.clone(),
+            line: *line,
+        },
         other => other.clone(),
+    }
+}
+
+fn expr_has_region_ref(e: &Expr) -> bool {
+    match e {
+        Expr::RegionExpr { .. } => true,
+        Expr::UnaryOp { operand, .. } | Expr::Pipe { target: operand, .. } | Expr::FieldAccess { target: operand, .. } => {
+            expr_has_region_ref(operand)
+        }
+        Expr::BinOp { left, right, .. } => expr_has_region_ref(left) || expr_has_region_ref(right),
+        Expr::Call { args, .. } | Expr::MethodCall { args, .. } | Expr::VecLit { elements: args, .. } | Expr::ListLit { elements: args, .. } => {
+            args.iter().any(expr_has_region_ref)
+        }
+        Expr::Index { target, index, index2, .. } => {
+            expr_has_region_ref(target) || expr_has_region_ref(index) || index2.as_ref().is_some_and(|x| expr_has_region_ref(x))
+        }
+        Expr::Slice { target, start, end, .. } => expr_has_region_ref(target) || expr_has_region_ref(start) || expr_has_region_ref(end),
+        Expr::MatLit { rows, cols, fill, .. } => {
+            expr_has_region_ref(rows) || expr_has_region_ref(cols) || fill.as_ref().is_some_and(|x| expr_has_region_ref(x))
+        }
+        _ => false,
     }
 }
 
@@ -409,15 +550,21 @@ fn can_unroll_simple_body(body: &[Stmt], loop_var: &str) -> bool {
         return false;
     }
     body.iter().all(|st| match st {
-        Stmt::VarAssign { name, capacity, cap2, in_cache, in_shared, stack_name, .. } => {
+        Stmt::VarAssign { name, value, capacity, cap2, in_cache, in_shared, stack_name, .. } => {
             name != loop_var
+                && !expr_has_region_ref(value)
                 && capacity.is_none()
                 && cap2.is_none()
                 && !*in_cache
                 && !*in_shared
                 && stack_name.is_none()
         }
-        Stmt::IndexAssign { target, .. } => target != loop_var,
+        Stmt::IndexAssign { target, index, index2, value, .. } => {
+            target != loop_var
+                && !expr_has_region_ref(index)
+                && !index2.as_ref().is_some_and(|x| expr_has_region_ref(x))
+                && !expr_has_region_ref(value)
+        }
         _ => false,
     })
 }
@@ -681,5 +828,28 @@ fn main() -> void {
         let v0: f64 = vm0.stdout.trim().parse().expect("f0");
         let v1: f64 = vm1.stdout.trim().parse().expect("f1");
         assert!((v0 - v1).abs() < 1e-9, "mismatch v0={v0} v1={v1}");
+    }
+
+    #[test]
+    fn non_power_of_two_float_div_is_not_strength_reduced() {
+        let src = r#"
+@mem(4KB);
+@cache(1KB);
+@call(1KB);
+fn f(f_x: f64) -> f64 {
+  return f_x / 49.0;
+}
+fn main() -> void {
+  print(f(49.0));
+}
+"#;
+        let mut prog = parse_source(src).expect("parse");
+        let mut st = OptStats::default();
+        run_loop_and_cse_passes(&mut prog, &mut st);
+        assert_eq!(st.strength_reduced, 0, "x / 49.0 must not be strength-reduced: {:?}", st);
+        let rep = crate::verifier::verify_program(&prog, None);
+        assert!(rep.ok);
+        let vm = crate::vm::run_program(&prog, &rep);
+        assert!(vm.ok && vm.stdout.trim() == "1.0", "vm={:?}", vm);
     }
 }

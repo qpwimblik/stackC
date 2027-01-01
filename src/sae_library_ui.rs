@@ -358,8 +358,10 @@ mod win_ui {
             let bpp = u16::from_le_bytes([bytes[28], bytes[29]]) as usize;
             if iw == 0 || ih == 0 || (bpp != 24 && bpp != 32) { return; }
             let ch = bpp / 8;
-            let row_b = (iw * ch + 3) & !3;
-            let mut bgra = vec![255u8; iw * ih * 4];
+            let Some(row_b) = iw.checked_mul(ch).and_then(|v| v.checked_add(3)).map(|v| v & !3) else { return; };
+            let Some(rgba_len) = iw.checked_mul(ih).and_then(|v| v.checked_mul(4)) else { return; };
+            if rgba_len > 64 * 1024 * 1024 { return; }
+            let mut bgra = vec![255u8; rgba_len];
             for ry in 0..ih {
                 let sy = if ih_raw > 0 { ih - 1 - ry } else { ry };
                 let srow = off + sy * row_b;
@@ -1134,7 +1136,13 @@ mod win_ui {
             ACT_AI_STATUS => {
                 if !st.cur_sae.is_empty() && sae::sc_sae_verify(&st.cur_sae) {
                     let out = if let Some(runner) = resolve_runner_exe(&st.cfg.sae_lib_dir) {
-                        Command::new(runner).args([&format!("--{}", st.profile), "--ai-cmd", "status", &st.cur_sae]).output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_else(|e| e.to_string())
+                        let mut cmd = Command::new(runner);
+                        #[cfg(windows)]
+                        {
+                            use std::os::windows::process::CommandExt;
+                            cmd.creation_flags(0x0800_0000);
+                        }
+                        cmd.args([&format!("--{}", st.profile), "--ai-cmd", "status", &st.cur_sae]).output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_else(|e| e.to_string())
                     } else {
                         sae::sc_sae_exec_capture_sandboxed(&st.cur_sae, &st.profile, "status", "")
                     };
@@ -1370,6 +1378,11 @@ mod win_ui {
                 if !ptr.is_null() {
                     let boxed = Box::from_raw(ptr);
                     SetWindowLongPtrW(hwnd, -21, 0);
+                    if let Ok(mut slot) = hosted_slot().lock() {
+                        if *slot == hwnd as usize {
+                            *slot = 0;
+                        }
+                    }
                     cleanup_icon_caches(&boxed.ico_prefix, &boxed.main_icon_cache);
                     if !boxed.cur_hicon.is_null() { DestroyIcon(boxed.cur_hicon); }
                     for f in [boxed.font_bold, boxed.font_mono, boxed.font_small] {
@@ -1436,8 +1449,10 @@ mod win_ui {
     }
 
     pub fn open_or_focus_hosted(cfg: SaeUpdaterConfig, bridge: UpdaterUiBridge) {
-        let mut slot = match hosted_slot().lock() { Ok(g) => g, Err(p) => p.into_inner() };
-        let existing = (*slot) as HWND;
+        let existing = {
+            let slot = match hosted_slot().lock() { Ok(g) => g, Err(p) => p.into_inner() };
+            (*slot) as HWND
+        };
         if !existing.is_null() {
             unsafe {
                 let ptr = GetWindowLongPtrW(existing, -21) as *mut LibWinState;
@@ -1456,6 +1471,7 @@ mod win_ui {
             }
         }
         if let Some(hwnd) = create_library_window(cfg, bridge, "balanced", true, false) {
+            let mut slot = match hosted_slot().lock() { Ok(g) => g, Err(p) => p.into_inner() };
             *slot = hwnd as usize;
         }
     }

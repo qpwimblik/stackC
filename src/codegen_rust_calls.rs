@@ -360,7 +360,7 @@ fn emit_math_vec_call<H: RsExprEmitter>(
             } else if t2 == "i64" && t1 == "f64" {
                 b = format!("({} as f64)", b);
             }
-            Some(format!("sc_select({}, {}, {})", c, a, b))
+            Some(format!("(if ({}) {{ {} }} else {{ {} }})", c, a, b))
         }
         "dot" if args.len() >= 2 => Some(format!(
             "({}).sc_dot({})",

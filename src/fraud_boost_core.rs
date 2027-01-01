@@ -225,45 +225,17 @@ pub fn demo_fraud_casebook() -> Vec<TxnRecord> {
 // RFC-4180 CSV Import / Export
 // ============================================================================
 
+#[inline]
 fn parse_csv_line(line: &str) -> Vec<String> {
-    let mut fields = Vec::new();
-    let mut cur = String::new();
-    let mut in_quotes = false;
-    let bytes = line.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let ch = bytes[i];
-        if in_quotes {
-            if ch == b'"' {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
-                    cur.push('"');
-                    i += 2;
-                    continue;
-                }
-                in_quotes = false;
-            } else {
-                cur.push(ch as char);
-            }
-        } else if ch == b'"' {
-            in_quotes = true;
-        } else if ch == b',' {
-            fields.push(cur.trim().to_string());
-            cur.clear();
-        } else {
-            cur.push(ch as char);
-        }
-        i += 1;
-    }
-    fields.push(cur.trim().to_string());
-    fields
+    crate::deep_io::parse_csv_line(line)
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .collect()
 }
 
+#[inline]
 fn csv_escape(s: &str) -> String {
-    if s.contains(',') || s.contains('"') || s.contains('\n') || s.contains('\r') {
-        format!("\"{}\"", s.replace('"', "\"\""))
-    } else {
-        s.to_string()
-    }
+    crate::deep_io::csv_escape(s)
 }
 
 pub fn export_sample_casebook_csv(txns: &[TxnRecord]) -> String {
@@ -779,24 +751,39 @@ pub fn analyze_rings_and_morton(txns: &[TxnRecord]) -> RingMortonReport {
     // Link accounts sharing device_id, ip_subnet, or payout_dest
     let mut edges: Vec<(usize, usize)> = Vec::new();
     let mut deg = vec![0usize; n_acct];
+    let mut edge_set: HashSet<(usize, usize)> = HashSet::new();
     let mut add_edge = |u: usize, v: usize| {
         if u == v { return; }
-        let e = if u < v { (u, v) } else { (v, u) };
-        if !edges.contains(&e) {
+        let e = (u.min(v), u.max(v));
+        if edge_set.insert(e) {
             edges.push(e);
             deg[u] += 1;
             deg[v] += 1;
         }
     };
-    for i in 0..txns.len() {
-        for j in (i + 1)..txns.len() {
-            let a = &txns[i];
-            let b = &txns[j];
-            if a.account_id == b.account_id { continue; }
-            if a.device_id == b.device_id || a.ip_subnet == b.ip_subnet || a.payout_dest == b.payout_dest {
-                if let (Some(&u), Some(&v)) = (acct_idx.get(&a.account_id), acct_idx.get(&b.account_id)) {
-                    add_edge(u, v);
-                }
+    let mut by_device: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut by_ip: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut by_payout: HashMap<&str, Vec<usize>> = HashMap::new();
+    for t in txns {
+        if let Some(&u) = acct_idx.get(&t.account_id) {
+            if !t.device_id.is_empty() {
+                let v = by_device.entry(t.device_id.as_str()).or_default();
+                if !v.contains(&u) { v.push(u); }
+            }
+            if !t.ip_subnet.is_empty() {
+                let v = by_ip.entry(t.ip_subnet.as_str()).or_default();
+                if !v.contains(&u) { v.push(u); }
+            }
+            if !t.payout_dest.is_empty() {
+                let v = by_payout.entry(t.payout_dest.as_str()).or_default();
+                if !v.contains(&u) { v.push(u); }
+            }
+        }
+    }
+    for group in by_device.values().chain(by_ip.values()).chain(by_payout.values()) {
+        for i in 0..group.len() {
+            for j in (i + 1)..group.len() {
+                add_edge(group[i], group[j]);
             }
         }
     }
@@ -925,12 +912,8 @@ pub struct PolicyAuditReport {
 }
 
 fn build_dimacs(num_vars: usize, rules: &[&PolicyRule]) -> String {
-    let mut s = format!("p cnf {} {}\n", num_vars, rules.len());
-    for r in rules {
-        s.push_str(&r.clause);
-        s.push('\n');
-    }
-    s
+    let cls: Vec<&str> = rules.iter().map(|r| r.clause.as_str()).collect();
+    crate::hypersat::build_dimacs_cnf(num_vars, &cls)
 }
 
 pub fn check_fraud_policies(opt: &FraudOptReport, inject_conflict: bool) -> PolicyAuditReport {
@@ -1530,5 +1513,17 @@ mod tests {
     fn test_fraud_boost_self_test_passes() {
         let (ok, msg) = run_self_test();
         assert!(ok, "self-test failed: {msg}");
+    }
+
+    #[test]
+    fn test_csv_utf8_and_k4_ring_hashmap_detector() {
+        let row = parse_csv_line("\"José Café\",\"Müller GmbH\",\"a, \"\"b\"\"\"");
+        assert_eq!(row, vec!["José Café", "Müller GmbH", "a, \"b\""]);
+
+        let txns = demo_fraud_casebook();
+        let rings = analyze_rings_and_morton(&txns);
+        assert_eq!(rings.ring_accounts.len(), 4, "expected K4 ring of 4 mule accounts, got {:?}", rings.ring_accounts);
+        assert_eq!(rings.pod_verified_ok, rings.pod_edges);
+        assert_eq!(rings.pod_conflicts, 0);
     }
 }

@@ -103,6 +103,7 @@ fn eval_candidate(
     sc: ScaleCandidate,
     use_fg: bool,
     use_rr: bool,
+    gpu_perf_scale: f32,
 ) -> (f32, f32, u64, f32) {
     let px_ratio = ((spec.display_w as f32) * (spec.display_h as f32)) / (1920.0 * 1080.0);
     let res_factor = px_ratio.max(0.5).powf(0.58);
@@ -115,7 +116,8 @@ fn eval_candidate(
     } else {
         1.0
     };
-    let base_fps = (sc.base_fps_1080_rt * rt_mult * rr_fps_mult * preset_fps_mult) / res_factor;
+    let perf_scale = gpu_perf_scale.clamp(0.25, 4.0);
+    let base_fps = (sc.base_fps_1080_rt * rt_mult * rr_fps_mult * preset_fps_mult * perf_scale) / res_factor;
     let disp_fps = if use_fg {
         (base_fps * 1.72).min(effective_display_fps_cap(spec.target_hz) as f32)
     } else {
@@ -134,6 +136,15 @@ fn eval_candidate(
 /// Solves globally optimal `(scale, preset, FG, RR)` via regret-weighted `HyperSAT` RC2 MaxSAT
 /// and compares the Ada-adaptive Pareto frontier vs stock static DLSS using exact 3D Hypervolume.
 pub fn solve_dlss_optimal_operating_point(spec: &DlssTargetSpec) -> DlssOperatingPointPlan {
+    solve_dlss_optimal_operating_point_scaled(spec, 1.0)
+}
+
+/// GPU-scaled variant of `solve_dlss_optimal_operating_point` (`gpu_perf_scale` clamped `0.25..=4.0`).
+pub fn solve_dlss_optimal_operating_point_scaled(
+    spec: &DlssTargetSpec,
+    gpu_perf_scale: f32,
+) -> DlssOperatingPointPlan {
+    let perf_scale = gpu_perf_scale.clamp(0.25, 4.0);
     let usable_mb = spec.total_vram_mb.saturating_sub(640).max(2048);
     let fixed_30hz = spec.target_hz > 0 && spec.target_hz <= 35;
     let min_base_fps = if fixed_30hz {
@@ -188,7 +199,7 @@ pub fn solve_dlss_optimal_operating_point(spec: &DlssTargetSpec) -> DlssOperatin
         let use_fg = out.model[9] == 1;
         let use_rr = out.model[11] == 1;
         let (base_fps, _disp_fps, vram_mb, _clar) =
-            eval_candidate(spec, SCALE_CANDIDATES[s_idx], use_fg, use_rr);
+            eval_candidate(spec, SCALE_CANDIDATES[s_idx], use_fg, use_rr, perf_scale);
         if vram_mb <= usable_mb && base_fps >= min_base_fps {
             chosen = (s_idx, use_fg, use_rr);
             solved = true;
@@ -204,14 +215,14 @@ pub fn solve_dlss_optimal_operating_point(spec: &DlssTargetSpec) -> DlssOperatin
     let sc = SCALE_CANDIDATES[chosen.0];
     let (preset_hex, preset_lbl) = select_ada_optimal_dlss_preset(sc.pct, spec.dlss45_gen2_ok);
     let (lod_steps, lod_f) = exact_dlss_lod_bias_steps(sc.pct);
-    let (base_fps, disp_fps, vram_mb, clarity) = eval_candidate(spec, sc, chosen.1, chosen.2);
+    let (base_fps, disp_fps, vram_mb, clarity) = eval_candidate(spec, sc, chosen.1, chosen.2, perf_scale);
 
     // Compare exact 3D Pareto Hypervolume [clarity, disp_fps, vram_headroom] adaptive vs stock.
     let mut adaptive_pts = Vec::with_capacity(SCALE_CANDIDATES.len());
     let mut stock_pts = Vec::with_capacity(SCALE_CANDIDATES.len());
     let norm_hz = spec.target_hz.clamp(24, 480) as f32;
     for cand in SCALE_CANDIDATES {
-        let (_bf, df, vm, cl) = eval_candidate(spec, cand, !fixed_30hz && spec.dlss4_fg_ok, spec.dlss4_rr_ok);
+        let (_bf, df, vm, cl) = eval_candidate(spec, cand, !fixed_30hz && spec.dlss4_fg_ok, spec.dlss4_rr_ok, perf_scale);
         let hr = (usable_mb.saturating_sub(vm) as f64 / usable_mb as f64).clamp(0.01, 1.0);
         adaptive_pts.push([
             ((cl + 4.0) / 120.0).clamp(0.01, 1.0) as f64,
@@ -317,6 +328,7 @@ fn eval_joint_cand(
     use_rr: bool,
     reflex_boost: bool,
     chromasat_saved_mb: u64,
+    gpu_perf_scale: f32,
 ) -> (f32, f32, f32, u64, f32) {
     let px_ratio = ((spec.display_w as f32) * (spec.display_h as f32)) / (1920.0 * 1080.0);
     let res_factor = px_ratio.max(0.5).powf(0.57);
@@ -330,7 +342,8 @@ fn eval_joint_cand(
     let rr_fps_mult = if use_rr { 1.12 } else { 1.0 };
     let (_, preset_lbl) = select_ada_optimal_dlss_preset(sc.pct, spec.dlss45_gen2_ok);
     let preset_mult = if preset_lbl.starts_with('M') || preset_lbl.starts_with('L') { 0.96 } else { 1.0 };
-    let base_fps = (sc.base_fps_1080_rt * rt_mult * rr_fps_mult * preset_mult * tdp_scale * mem_pen) / res_factor;
+    let perf_scale = gpu_perf_scale.clamp(0.25, 4.0);
+    let base_fps = (sc.base_fps_1080_rt * rt_mult * rr_fps_mult * preset_mult * tdp_scale * mem_pen * perf_scale) / res_factor;
     let cap_hz = effective_display_fps_cap(spec.target_hz) as f32;
     let (fg_mult, fg_mb, fg_lat_ms, fg_q) = match fg_mode {
         1 => (1.76_f32, 280u64, 5.2_f32, 4.0_f32),
@@ -353,8 +366,17 @@ fn eval_joint_cand(
 /// Unified single-pass `HyperSAT` + `ChromaSAT` + `Tropical Min-Plus` + `SWAR21` + exact 3D
 /// Hypervolume co-optimizer for DLSS-SR/RR, Frame Generation, Reflex, and 6 GB VRAM pools.
 pub fn solve_joint_dlss_fg_optimal_plan(spec: &JointDlssFgSpec) -> JointDlssFgPlan {
+    solve_joint_dlss_fg_optimal_plan_scaled(spec, 1.0)
+}
+
+/// GPU-scaled variant of `solve_joint_dlss_fg_optimal_plan` (`gpu_perf_scale` clamped `0.25..=4.0`).
+pub fn solve_joint_dlss_fg_optimal_plan_scaled(
+    spec: &JointDlssFgSpec,
+    gpu_perf_scale: f32,
+) -> JointDlssFgPlan {
+    let perf_scale = gpu_perf_scale.clamp(0.25, 4.0);
     let usable_mb = spec.total_vram_mb.saturating_sub(640).max(2048);
-    let vpart = solve_rt_vram_partition_maxsat(spec.total_vram_mb, 640, true, spec.rt_heavy);
+    let vpart = solve_rt_vram_partition_maxsat(spec.total_vram_mb, 640, spec.dlss4_fg_ok, spec.dlss4_rr_ok);
     let chroma_saved = vpart.chromasat_saved_mb;
     let fixed_30hz = spec.target_hz > 0 && spec.target_hz <= 35;
     let min_base_fps = if fixed_30hz {
@@ -407,7 +429,7 @@ pub fn solve_joint_dlss_fg_optimal_plan(spec: &JointDlssFgSpec) -> JointDlssFgPl
         let fg_mode = if out.model[9] == 1 { 1 } else if out.model[10] == 1 { 2 } else { 0 };
         let use_rr = out.model[12] == 1;
         let rfx_boost = out.model[14] == 1;
-        let (bf, _df, _lat, vm, _q) = eval_joint_cand(spec, SCALE_CANDIDATES[s_idx], fg_mode, use_rr, rfx_boost, chroma_saved);
+        let (bf, _df, _lat, vm, _q) = eval_joint_cand(spec, SCALE_CANDIDATES[s_idx], fg_mode, use_rr, rfx_boost, chroma_saved, perf_scale);
         if vm <= usable_mb && bf >= min_base_fps {
             chosen = (s_idx, fg_mode, use_rr, rfx_boost);
             maxsat_ok = true;
@@ -424,7 +446,7 @@ pub fn solve_joint_dlss_fg_optimal_plan(spec: &JointDlssFgSpec) -> JointDlssFgPl
     let sc = SCALE_CANDIDATES[chosen.0];
     let (preset_hex, preset_lbl) = select_ada_optimal_dlss_preset(sc.pct, spec.dlss45_gen2_ok);
     let (lod_steps, lod_f) = exact_dlss_lod_bias_steps(sc.pct);
-    let (bf, df, lat, vm, _q) = eval_joint_cand(spec, sc, chosen.1, chosen.2, chosen.3, chroma_saved);
+    let (bf, df, lat, vm, _q) = eval_joint_cand(spec, sc, chosen.1, chosen.2, chosen.3, chroma_saved, perf_scale);
     let fg_name = match chosen.1 { 1 => "DLSS4_AI_FG_2x", 2 => "Adaptive_OFA_V5", _ => "FG_Off" };
     let norm_hz = spec.target_hz.clamp(24, 480);
     let tp = solve_fg_tropical_half_period_pacing(bf, norm_hz, 1.35);
@@ -434,7 +456,7 @@ pub fn solve_joint_dlss_fg_optimal_plan(spec: &JointDlssFgSpec) -> JointDlssFgPl
     let mut stock_pts = Vec::with_capacity(SCALE_CANDIDATES.len());
     let best_fg = if fixed_30hz { 0 } else if spec.dlss4_fg_ok && spec.hags_enabled { 1 } else { 2 };
     for cand in SCALE_CANDIDATES {
-        let (_b, d_a, l_a, v_a, q_a) = eval_joint_cand(spec, cand, best_fg, spec.dlss4_rr_ok, true, chroma_saved);
+        let (_b, d_a, l_a, v_a, q_a) = eval_joint_cand(spec, cand, best_fg, spec.dlss4_rr_ok, true, chroma_saved, perf_scale);
         let clarity_n = ((q_a + 4.0) / 124.0).clamp(0.01, 1.0);
         let fluid_n = (d_a / norm_hz as f32).clamp(0.01, 1.0);
         let lat_vram_n = (0.55 * (1.0 - (l_a / 90.0)) + 0.45 * (usable_mb.saturating_sub(v_a) as f32 / usable_mb as f32)).clamp(0.01, 1.0);
@@ -444,13 +466,13 @@ pub fn solve_joint_dlss_fg_optimal_plan(spec: &JointDlssFgSpec) -> JointDlssFgPl
             fluid_n as f64,
             lat_vram_n as f64,
         ));
-        let (_bs, d_s, l_s, v_s, q_s) = eval_joint_cand(spec, cand, if fixed_30hz { 0 } else { 2 }, false, false, 0);
+        let (_bs, d_s, l_s, v_s, q_s) = eval_joint_cand(spec, cand, if fixed_30hz { 0 } else { 2 }, false, false, 0, perf_scale);
         let cl_s = ((q_s - 11.0).max(1.0) / 124.0).clamp(0.01, 1.0);
         let fl_s = ((d_s * 0.85) / norm_hz as f32).clamp(0.01, 1.0);
         let lv_s = (0.55 * (1.0 - ((l_s + 9.0) / 90.0)) + 0.45 * (usable_mb.saturating_sub(v_s + 180) as f32 / usable_mb as f32)).clamp(0.01, 1.0);
         stock_pts.push([cl_s as f64, fl_s as f64, lv_s as f64]);
     }
-    let swar21_pareto_count = swar21_pareto_nondominated(&swar_packed).len();
+    let swar21_pareto_count = swar21_pareto_nondominated(&swar_packed).into_iter().filter(|&b| b).count();
     let hv_joint = exact_hypervolume_3d(&joint_pts, [0.0, 0.0, 0.0]);
     let hv_stock = exact_hypervolume_3d(&stock_pts, [0.0, 0.0, 0.0]).max(1e-6);
     let hv_gain_pct = ((hv_joint - hv_stock) / hv_stock) * 100.0;
@@ -889,7 +911,7 @@ pub fn run_dlss_4stage_audit_and_bench() -> Dlss4StageReport {
         dlss4_fg_ok: fg_ok,
         dlss4_rr_ok: rr_ok,
         vrr_enabled: disp.vrr_enabled,
-        hags_enabled: true,
+        hags_enabled: disp.hags_enabled,
     });
     let j_4k = solve_joint_dlss_fg_optimal_plan(&JointDlssFgSpec {
         display_label: "4K_60Hz_TV".to_string(),
@@ -905,7 +927,7 @@ pub fn run_dlss_4stage_audit_and_bench() -> Dlss4StageReport {
         dlss4_fg_ok: fg_ok,
         dlss4_rr_ok: rr_ok,
         vrr_enabled: disp.vrr_enabled,
-        hags_enabled: true,
+        hags_enabled: disp.hags_enabled,
     });
     let spec_4k30_hdr = DlssTargetSpec {
         display_label: "4K_30Hz_HDR_TV".to_string(),
@@ -932,7 +954,7 @@ pub fn run_dlss_4stage_audit_and_bench() -> Dlss4StageReport {
         dlss4_fg_ok: fg_ok,
         dlss4_rr_ok: rr_ok,
         vrr_enabled: false,
-        hags_enabled: true,
+        hags_enabled: disp.hags_enabled,
     });
     Dlss4StageReport {
         nvapi,
@@ -1231,13 +1253,32 @@ fn upsert_dlss_ui_tuple(line: &str, key: &str, val: &str) -> String {
 /// Restores clean Wukong `GameUserSettings.ini` DLSS (`SuperResolutionSampling=2`, FG ON,
 /// 8-px aligned render dimensions, and `GSStreamingPoolSize=2048`).
 pub fn patch_wukong_game_user_settings_dlss_clean(src: &str, scale_pct: u32) -> String {
+    patch_wukong_game_user_settings_dlss_for(src, scale_pct, 1920, 1080, 2048)
+}
+
+/// Display-resolution and VRAM-pool parameterized Wukong `GameUserSettings.ini` DLSS patcher.
+pub fn patch_wukong_game_user_settings_dlss_for(
+    src: &str,
+    scale_pct: u32,
+    display_w: u32,
+    display_h: u32,
+    pool_mb: u32,
+) -> String {
     let eff = scale_pct.clamp(50, 75);
-    let (img_q, res_q, iw, ih) = if eff == 67 {
+    let dw = display_w.max(1280);
+    let dh = display_h.max(720);
+    let eff_pool = pool_mb.clamp(1024, 8192);
+    let pool_s = eff_pool.to_string();
+    let (img_q, res_q, iw, ih) = if eff == 67 && dw == 1920 && dh == 1080 {
         ("667".to_string(), "66.6999969".to_string(), 1280u32, 720u32)
+    } else if eff == 67 {
+        let w = ((dw * eff) / 100) & !7;
+        let h = ((dh * eff) / 100) & !7;
+        ("667".to_string(), "66.6999969".to_string(), w.max(640), h.max(360))
     } else {
-        let w = ((1920 * eff) / 100) & !7;
-        let h = ((1080 * eff) / 100) & !7;
-        ((eff * 10).to_string(), eff.to_string(), w.max(960), h.max(540))
+        let w = ((dw * eff) / 100) & !7;
+        let h = ((dh * eff) / 100) & !7;
+        ((eff * 10).to_string(), eff.to_string(), w.max(640), h.max(360))
     };
     let iw_s = iw.to_string();
     let ih_s = ih.to_string();
@@ -1277,7 +1318,7 @@ pub fn patch_wukong_game_user_settings_dlss_clean(src: &str, scale_pct: u32) -> 
                 "sg.ResolutionQuality" => Some(res_q.as_str()),
                 "sg.AntiAliasingQuality" => Some("2"),
                 "r.RayTracing.EnableInGame" => Some("True"),
-                "GSStreamingPoolSize" => Some("2048"),
+                "GSStreamingPoolSize" => Some(pool_s.as_str()),
                 _ => None,
             };
             if let Some(v) = repl {
@@ -1305,11 +1346,13 @@ fn patch_live_wukong_dlss_inis(scale_pct: u32) -> Result<String, String> {
     if !eng_path.exists() || !gus_path.exists() {
         return Err(format!("missing_cfg_dir={}", cfg_dir.display()));
     }
-    let eng_src = fs::read_to_string(&eng_path).map_err(|e| format!("read Engine.ini: {e}"))?;
-    let gus_src = fs::read_to_string(&gus_path).map_err(|e| format!("read GameUserSettings.ini: {e}"))?;
-    fs::write(&eng_path, patch_wukong_engine_ini_dlss_clean(&eng_src))
+    let eng_src = stackc::wukong_boost_ini::wb_read_ini_lossy(&eng_path)?;
+    let gus_src = stackc::wukong_boost_ini::wb_read_ini_lossy(&gus_path)?;
+    let eng_out = patch_wukong_engine_ini_dlss_clean(&eng_src);
+    let gus_out = patch_wukong_game_user_settings_dlss_clean(&gus_src, scale_pct);
+    stackc::deep_io::write_durable_with_backup(&eng_path, eng_out.as_bytes())
         .map_err(|e| format!("write Engine.ini: {e}"))?;
-    fs::write(&gus_path, patch_wukong_game_user_settings_dlss_clean(&gus_src, scale_pct))
+    stackc::deep_io::write_durable_with_backup(&gus_path, gus_out.as_bytes())
         .map_err(|e| format!("write GameUserSettings.ini: {e}"))?;
     Ok(format!("ini_clean_dir={}", cfg_dir.display()))
 }
@@ -1415,5 +1458,53 @@ mod tests {
         let syn_games = vec![GameFgAuditEntry { game_name: "TestGame".into(), driver_override_upgrades: true, ..Default::default() }];
         let cs = audit_dlss_fg_live_conflicts(&syn_nv, &syn_gpu, &syn_disp, &syn_games);
         assert_eq!(cs.len(), 6, "expected all 6 conflicts caught, got: {:?}", cs);
+    }
+
+    #[test]
+    fn dlss_scaled_solvers_and_4k_gus_patcher_verify() {
+        let spec = DlssTargetSpec {
+            display_label: "4K_Test".to_string(),
+            display_w: 3840,
+            display_h: 2160,
+            target_hz: 120,
+            total_vram_mb: 16384,
+            rt_heavy: true,
+            dlss45_gen2_ok: true,
+            dlss4_fg_ok: true,
+            dlss4_rr_ok: true,
+        };
+        let p_slow = solve_dlss_optimal_operating_point_scaled(&spec, 0.5);
+        let p_fast = solve_dlss_optimal_operating_point_scaled(&spec, 2.0);
+        assert!(p_fast.est_base_fps > p_slow.est_base_fps);
+        let jspec = JointDlssFgSpec {
+            display_label: "4K_Joint".to_string(),
+            display_w: 3840,
+            display_h: 2160,
+            target_hz: 120,
+            total_vram_mb: 16384,
+            vram_used_mb: 4096,
+            gpu_power_limit_w: 100.0,
+            mem_ctrl_util_pct: 40,
+            rt_heavy: true,
+            dlss45_gen2_ok: true,
+            dlss4_fg_ok: false,
+            dlss4_rr_ok: false,
+            vrr_enabled: true,
+            hags_enabled: true,
+        };
+        let j_slow = solve_joint_dlss_fg_optimal_plan_scaled(&jspec, 0.5);
+        let j_fast = solve_joint_dlss_fg_optimal_plan_scaled(&jspec, 2.0);
+        assert!(j_fast.est_base_fps > j_slow.est_base_fps);
+        assert!(!j_fast.use_dlss4_rr && j_fast.fg_mode != "DLSS4_AI_FG_2x");
+
+        let sample_ini = "[/Script/Engine.GameUserSettings]\r\nDesiredScreenWidth=1920\r\nDesiredScreenHeight=1080\r\nGSStreamingPoolSize=2048\r\nUISettingData=((\"ImageQuality\", \"1000\"))\r\n";
+        let patched_4k = patch_wukong_game_user_settings_dlss_for(sample_ini, 58, 3840, 2160, 4096);
+        assert!(patched_4k.contains("DesiredScreenWidth=2224\r\n"));
+        assert!(patched_4k.contains("DesiredScreenHeight=1248\r\n"));
+        assert!(patched_4k.contains("GSStreamingPoolSize=4096\r\n"));
+        let patched_1080 = patch_wukong_game_user_settings_dlss_clean(sample_ini, 67);
+        assert!(patched_1080.contains("DesiredScreenWidth=1280\r\n"));
+        assert!(patched_1080.contains("DesiredScreenHeight=720\r\n"));
+        assert!(patched_1080.contains("GSStreamingPoolSize=2048\r\n"));
     }
 }

@@ -522,7 +522,7 @@ pub fn bench_rwkv7_i2_cmix_roofline(ws: &Path) -> Result<RwkvI2RooflineReport, S
         let mut fb = [0u8; 1];
         r.read_exact(&mut fb).map_err(|e| format!("v9 flags: {}", e))?;
         let ck_i3 = (fb[0] & 0x01) != 0;
-        let cv_i3 = (fb[0] & 0x02) != 0;
+        let ck_wht = (fb[0] & 0x04) != 0;
         let want = target_layers.contains(&il);
         for mi in 0..6 {
             let mr = v9_rd_u32(&mut r)? as usize;
@@ -532,16 +532,63 @@ pub fn bench_rwkv7_i2_cmix_roofline(ws: &Path) -> Result<RwkvI2RooflineReport, S
                 let mq = v9_read_raw(&mut r, ql)?;
                 let sl = v9_rd_u32(&mut r)? as usize;
                 let ms = v9_read_raw(&mut r, sl)?;
-                let is_i3 = if mi == 4 { ck_i3 } else { cv_i3 };
                 let n_rows = mr.min(256);
                 let mut row_f = vec![0.0f32; mc];
                 let mut rec_p = vec![0.0f32; mc];
                 let mut rec_w = vec![0.0f32; mc];
                 for rr in 0..n_rows {
-                    if is_i3 {
+                    if mi == 5 {
+                        // c_v is always column-major G64-I4: [col][d/32][16B], scale [col][d/64] f16.
+                        // Decode row `rr` across all `mc` columns.
+                        let chunks_32 = mr / 32;
+                        let groups_64 = mr / 64;
+                        let col_q_bytes = chunks_32 * 16;
+                        let col_s_bytes = groups_64 * 2;
+                        let g = rr / 64;
+                        let r_in_g = rr & 63;
+                        let half = r_in_g / 32;
+                        let lane = r_in_g & 31;
+                        let b_idx = lane & 15;
+                        let is_hi = lane >= 16;
+                        for col in 0..mc {
+                            let s_off = col * col_s_bytes + g * 2;
+                            let sf = if s_off + 2 <= ms.len() {
+                                let bits = u16::from_le_bytes([ms[s_off], ms[s_off + 1]]);
+                                let sign = ((bits & 0x8000) as u32) << 16;
+                                let exp = ((bits >> 10) & 0x1F) as u32;
+                                let mant = (bits & 0x03FF) as u32;
+                                if exp == 0 {
+                                    if mant == 0 {
+                                        f32::from_bits(sign)
+                                    } else {
+                                        let mut m = mant;
+                                        let mut e = 113u32;
+                                        while (m & 0x0400) == 0 { m <<= 1; e -= 1; }
+                                        f32::from_bits(sign | (e << 23) | ((m & 0x03FF) << 13))
+                                    }
+                                } else if exp == 31 {
+                                    f32::from_bits(sign | 0x7F80_0000 | (mant << 13))
+                                } else {
+                                    f32::from_bits(sign | ((exp + 112) << 23) | (mant << 13))
+                                }
+                            } else {
+                                0.0
+                            };
+                            let q_off = col * col_q_bytes + (g * 2 + half) * 16 + b_idx;
+                            let byte = mq.get(q_off).copied().unwrap_or(0x88);
+                            let nib = if is_hi { byte >> 4 } else { byte & 0x0F };
+                            row_f[col] = (nib as i32 - 8) as f32 * sf;
+                        }
+                    } else if ck_i3 {
                         dequantize_g64_i3_row(&mq, &ms, rr, mc, &mut row_f);
+                        if ck_wht {
+                            wht64_inplace_f32(&mut row_f);
+                        }
                     } else {
                         dequantize_g64_i4_row(&mq, &ms, rr, mc, &mut row_f);
+                        if ck_wht {
+                            wht64_inplace_f32(&mut row_f);
+                        }
                     }
                     let pk_p = quantize_wht64_g64_i2_row(&row_f, false);
                     dequantize_wht64_g64_i2_row(&pk_p, false, &mut rec_p);

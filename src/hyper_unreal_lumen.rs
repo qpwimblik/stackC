@@ -80,8 +80,9 @@ pub fn solve_ue_lumen_plan_for(
     };
     let surface_cache_atlas = if vram_mb <= 6_400 { 2048 } else { 4096 };
     let async_compute = match vendor {
-        GpuVendor::Amd | GpuVendor::Nvidia => true,
-        GpuVendor::Intel | GpuVendor::Other => vram_mb >= 8_000,
+        GpuVendor::Amd | GpuVendor::Nvidia => vram_mb >= 4_000,
+        GpuVendor::Intel => vram_mb >= 6_000,
+        GpuVendor::Other => vram_mb >= 8_000,
     };
     let vendor_note = match vendor {
         GpuVendor::Nvidia => if hw_ray_tracing {

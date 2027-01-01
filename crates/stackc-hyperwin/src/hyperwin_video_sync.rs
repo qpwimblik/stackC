@@ -206,8 +206,6 @@ mod win32_vsync {
 
     #[link(name = "kernel32")]
     extern "system" {
-        fn LoadLibraryA(lpLibFileName: *const u8) -> isize;
-        fn FreeLibrary(hLibModule: isize) -> i32;
         fn GetProcAddress(hModule: isize, lpProcName: *const u8) -> *const c_void;
     }
 
@@ -240,8 +238,8 @@ mod win32_vsync {
     ) -> i32;
 
     const CUDA_VSR_1080P_PTX: &str = concat!(
-        ".version 7.8\n",
-        ".target sm_80\n",
+        ".version 6.0\n",
+        ".target sm_50\n",
         ".address_size 64\n\n",
         ".visible .entry hf_vsr_fused_skip_1080p(\n",
         "    .param .u64 p_prev,\n",
@@ -358,7 +356,7 @@ mod win32_vsync {
 
     fn init_cuda_vsr_1080p_ctx() -> Option<CudaVsr1080pCtx> {
         // SAFETY: Loads standard CUDA Driver DLL (`nvcuda.dll`) once for the process lifetime.
-        let hmod = unsafe { LoadLibraryA(b"nvcuda.dll\0".as_ptr()) };
+        let hmod = stackc::deep_hw::load_system_dll_a(b"nvcuda.dll\0");
         if hmod == 0 {
             return None;
         }
@@ -367,8 +365,6 @@ mod win32_vsync {
                 // SAFETY: Null-terminated ASCII CUDA driver symbol lookup.
                 let p = unsafe { GetProcAddress(hmod, $sym.as_ptr()) };
                 if p.is_null() {
-                    // SAFETY: Releases `hmod` obtained from `LoadLibraryA` above on init failure.
-                    unsafe { let _ = FreeLibrary(hmod); }
                     return None;
                 }
                 // SAFETY: Signature matches documented NVIDIA Driver API ABI.
@@ -392,19 +388,16 @@ mod win32_vsync {
 
         let mut dev = 0i32;
         let mut ctx = 0usize;
-        // SAFETY: Standard CUDA context acquisition on GPU device 0; cleaned up on any failure.
+        // SAFETY: Standard CUDA context acquisition on GPU device 0; never FreeLibrary(nvcuda.dll).
         unsafe {
             if cu_init(0) != 0 || cu_dev_get(&mut dev, 0) != 0 {
-                let _ = FreeLibrary(hmod);
                 return None;
             }
             if cu_ctx_retain(&mut ctx, dev) != 0 {
-                let _ = FreeLibrary(hmod);
                 return None;
             }
             if cu_ctx_set(ctx) != 0 {
                 let _ = cu_ctx_release(dev);
-                let _ = FreeLibrary(hmod);
                 return None;
             }
         }
@@ -414,13 +407,11 @@ mod win32_vsync {
         unsafe {
             if cu_mod_load(&mut hmod_cu, CUDA_VSR_1080P_PTX.as_ptr(), 0, std::ptr::null_mut(), std::ptr::null_mut()) != 0 {
                 let _ = cu_ctx_release(dev);
-                let _ = FreeLibrary(hmod);
                 return None;
             }
             if cu_mod_fn(&mut kfn, hmod_cu, b"hf_vsr_fused_skip_1080p\0".as_ptr()) != 0 {
                 let _ = cu_mod_unload(hmod_cu);
                 let _ = cu_ctx_release(dev);
-                let _ = FreeLibrary(hmod);
                 return None;
             }
         }

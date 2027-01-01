@@ -372,6 +372,9 @@ pub fn rs_encode_parity_shards(data_shards: &[&[u8]], parity_count: usize) -> Ve
         return Vec::new();
     }
     let len = data_shards[0].len();
+    if data_shards.iter().any(|s| s.len() != len) {
+        return Vec::new();
+    }
     let enc = rs_build_encoding_matrix(k, k + parity_count);
     let mut parities = Vec::with_capacity(parity_count);
     for p in 0..parity_count {
@@ -392,18 +395,26 @@ pub fn rs_recover_shards(shards: &mut [Option<Vec<u8>>], data_count: usize) -> R
         return Err("invalid Reed-Solomon shard geometry".into());
     }
     let mut present: Vec<usize> = Vec::with_capacity(data_count);
-    let mut shard_len = 0usize;
+    let mut shard_len: Option<usize> = None;
     for (i, sh) in shards.iter().enumerate() {
         if let Some(v) = sh {
-            shard_len = v.len();
-            present.push(i);
-            if present.len() == data_count { break; }
+            if let Some(expected) = shard_len {
+                if v.len() != expected {
+                    return Err("mismatched Reed-Solomon shard lengths".into());
+                }
+            } else {
+                shard_len = Some(v.len());
+            }
+            if present.len() < data_count {
+                present.push(i);
+            }
         }
     }
+    let shard_len = shard_len.unwrap_or(0);
     if present.len() < data_count {
         return Err(format!("not enough shards: have {}, need {}", present.len(), data_count));
     }
-    if (0..data_count).all(|i| shards[i].is_some()) {
+    if shards.iter().all(|s| s.is_some()) {
         return Ok(());
     }
     let enc = rs_build_encoding_matrix(data_count, total);
@@ -653,33 +664,41 @@ unsafe fn tropical_gemm_avx2(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: u
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn tropical_apsp_row_avx2(row_i: &mut [f32], row_p: &[f32], dip: f32, n: usize) {
+    use core::arch::x86_64::*;
+    let vd = _mm256_set1_ps(dip);
+    let mut j = 0usize;
+    while j + 8 <= n {
+        let vc = _mm256_loadu_ps(row_i.as_ptr().add(j));
+        let vp = _mm256_loadu_ps(row_p.as_ptr().add(j));
+        _mm256_storeu_ps(row_i.as_mut_ptr().add(j), _mm256_min_ps(vc, _mm256_add_ps(vd, vp)));
+        j += 8;
+    }
+    while j < n {
+        let cand = dip + row_p[j];
+        if cand < row_i[j] { row_i[j] = cand; }
+        j += 1;
+    }
+}
+
 /// Computes all-pairs shortest paths via tropical min-plus closure (Floyd-Warshall with AVX2 row sweep).
 pub fn tropical_apsp_f32(dist: &mut [f32], n: usize) {
     if dist.len() < n * n { return; }
+    let mut row_p = vec![0.0_f32; n];
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = std::is_x86_feature_detected!("avx2") && n >= 8;
     for p in 0..n {
-        let row_p = dist[p * n..(p + 1) * n].to_vec();
+        row_p.copy_from_slice(&dist[p * n..(p + 1) * n]);
         for i in 0..n {
             let dip = dist[i * n + p];
             if !dip.is_finite() { continue; }
             let row_i = &mut dist[i * n..(i + 1) * n];
             #[cfg(target_arch = "x86_64")]
-            if std::is_x86_feature_detected!("avx2") && n >= 8 {
-                unsafe {
-                    use core::arch::x86_64::*;
-                    let vd = _mm256_set1_ps(dip);
-                    let mut j = 0usize;
-                    while j + 8 <= n {
-                        let vc = _mm256_loadu_ps(row_i.as_ptr().add(j));
-                        let vp = _mm256_loadu_ps(row_p.as_ptr().add(j));
-                        _mm256_storeu_ps(row_i.as_mut_ptr().add(j), _mm256_min_ps(vc, _mm256_add_ps(vd, vp)));
-                        j += 8;
-                    }
-                    while j < n {
-                        let cand = dip + row_p[j];
-                        if cand < row_i[j] { row_i[j] = cand; }
-                        j += 1;
-                    }
-                }
+            if use_avx2 {
+                // SAFETY: `avx2` verified at runtime above; `row_i` and `row_p` both have length `n`.
+                unsafe { tropical_apsp_row_avx2(row_i, &row_p, dip, n); }
                 continue;
             }
             for j in 0..n {

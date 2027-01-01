@@ -319,10 +319,48 @@ fn hv_phys_block_sad_flow(prev: &[u8], cur: &[u8], w: usize, h: usize) -> Vec<(f
         for gx in 0..GW {
             let x0 = (gx * w / GW + 4).min(w.saturating_sub(bw));
             let y0 = (gy * h / GH + 4).min(h.saturating_sub(bh));
-            let mut best_sad = u64::MAX;
+            // Compute block variance first so flat textureless regions abstain to (0, 0).
+            let (mut s1, mut s2, mut sc) = (0.0f64, 0.0f64, 0.0f64);
+            let mut vy = 2usize;
+            while vy + 2 < bh - 4 {
+                let py = (y0 + vy).min(h - 1);
+                let mut vx = 2usize;
+                while vx + 2 < bw - 4 {
+                    let px = (x0 + vx).min(w - 1);
+                    let lum = prev[py * w + px] as f64;
+                    s1 += lum;
+                    s2 += lum * lum;
+                    sc += 1.0;
+                    vx += 4;
+                }
+                vy += 4;
+            }
+            let mean_b = s1 / sc.max(1.0);
+            let var_b = (s2 / sc.max(1.0) - mean_b * mean_b).max(0.0);
+            if var_b < 12.0 {
+                vecs.push((0.0, 0.0));
+                continue;
+            }
+            // Evaluate (0, 0) first as zero-motion tie-breaking baseline.
+            let mut sad0 = 0u64;
+            let mut y = 2usize;
+            while y + 2 < bh - 4 {
+                let py = (y0 + y).min(h - 1);
+                let mut x = 2usize;
+                while x + 2 < bw - 4 {
+                    let px = (x0 + x).min(w - 1);
+                    sad0 += (prev[py * w + px] as i32 - cur[py * w + px] as i32).unsigned_abs() as u64;
+                    x += 4;
+                }
+                y += 4;
+            }
+            let mut best_sad = sad0;
             let mut best = (0.0f32, 0.0f32);
             for dy in -SR..=SR {
                 for dx in -SR..=SR {
+                    if dx == 0 && dy == 0 {
+                        continue;
+                    }
                     let mut sad = 0u64;
                     let mut y = 2usize;
                     while y + 2 < bh - 4 {
@@ -427,23 +465,45 @@ fn hv_phys_eval_physics_gray(frames: &[Vec<u8>], aw: usize, ah: usize, prompt: &
             gravity_ok: true, sat_passed: true, score: 0.8, should_retry: false,
         };
     }
-    let mut prev_flow: Option<(f32, f32)> = None;
+    let mut v_prev1: Option<(f32, f32)> = None;
+    let mut v_prev2: Option<(f32, f32)> = None;
     let mut prev_mass = hv_phys_edge_mass(&frames[0], aw, ah);
     let (mut max_jerk, mut max_mass_drift, mut max_rigidity_err) = (0.0f32, 0.0f32, 0.0f32);
     let (mut vy_sum, mut vy_cnt) = (0.0f32, 0.0f32);
+    let mut xs = Vec::with_capacity(16);
+    let mut ys = Vec::with_capacity(16);
     for pair in frames.windows(2) {
         let vecs = hv_phys_block_sad_flow(&pair[0], &pair[1], aw, ah);
         let vn = vecs.len().max(1) as f32;
-        let mx = vecs.iter().map(|v| v.0).sum::<f32>() / vn;
-        let my = vecs.iter().map(|v| v.1).sum::<f32>() / vn;
-        let var = vecs.iter().map(|v| (v.0 - mx).powi(2) + (v.1 - my).powi(2)).sum::<f32>() / vn;
+        xs.clear();
+        ys.clear();
+        for &(vx, vy) in &vecs {
+            xs.push(vx);
+            ys.push(vy);
+        }
+        xs.sort_by(|a, b| a.total_cmp(b));
+        ys.sort_by(|a, b| a.total_cmp(b));
+        let med_x = xs[xs.len() / 2];
+        let med_y = ys[ys.len() / 2];
+        // Subtract median camera flow to isolate local non-rigid residual motion.
+        let mut res_var = 0.0f32;
+        for &(vx, vy) in &vecs {
+            let rx = vx - med_x;
+            let ry = vy - med_y;
+            res_var += rx * rx + ry * ry;
+        }
+        let var = res_var / vn;
         max_rigidity_err = max_rigidity_err.max((var.sqrt() / 5.5).clamp(0.0, 2.0));
-        if let Some((pmx, pmy)) = prev_flow {
-            let j = ((mx - pmx).powi(2) + (my - pmy).powi(2)).sqrt() / 6.0;
+        // True 2nd-order finite-difference jerk: ||v_t - 2*v_{t-1} + v_{t-2}||
+        if let (Some((v1x, v1y)), Some((v2x, v2y))) = (v_prev1, v_prev2) {
+            let jx = med_x - 2.0 * v1x + v2x;
+            let jy = med_y - 2.0 * v1y + v2y;
+            let j = (jx * jx + jy * jy).sqrt() / 6.0;
             max_jerk = max_jerk.max(j.clamp(0.0, 2.0));
         }
-        prev_flow = Some((mx, my));
-        vy_sum += my;
+        v_prev2 = v_prev1;
+        v_prev1 = Some((med_x, med_y));
+        vy_sum += med_y;
         vy_cnt += 1.0;
         let cur_mass = hv_phys_edge_mass(&pair[1], aw, ah);
         let denom = prev_mass.max(cur_mass).max(0.04);
@@ -483,9 +543,24 @@ pub fn hv_phys_compare_gray_baltrit64(a: &[u8], b: &[u8], deadzone: f32) -> (f32
     let ldelta = ((mb - ma).abs() / 255.0) as f32;
     let mut probe = [0.0f32; 64];
     let stride = (n / 64).max(1);
+    let row_w = if n == 160 * 96 { 160usize } else { (n as f64).sqrt().round().max(1.0) as usize };
+    let h = n / row_w.max(1);
     for (i, slot) in probe.iter_mut().enumerate() {
         let off = (i * stride).min(n - 1);
-        *slot = (b[off] as f32 - a[off] as f32) / 255.0;
+        let bx = (off % row_w).min(row_w.saturating_sub(1));
+        let by = (off / row_w).min(h.saturating_sub(1));
+        let (mut sum_a, mut sum_b, mut cnt) = (0.0f32, 0.0f32, 0.0f32);
+        for dy in 0..4usize {
+            let py = (by + dy).min(h.saturating_sub(1));
+            for dx in 0..4usize {
+                let px = (bx + dx).min(row_w.saturating_sub(1));
+                let idx = (py * row_w + px).min(n - 1);
+                sum_a += a[idx] as f32;
+                sum_b += b[idx] as f32;
+                cnt += 1.0;
+            }
+        }
+        *slot = ((sum_b - sum_a) / cnt.max(1.0)) / 255.0;
     }
     let bt = BalTrit64::from_f32_deadzone(&probe, deadzone);
     (ldelta, (bt.pos.count_ones() + bt.neg.count_ones()) as f32 / 64.0)
@@ -583,9 +658,8 @@ pub fn hv_phys_unified_beat_audit(
     } else {
         0.0
     };
-    let phys_slice_end = grays.len().min(16);
     let physics = if check_physics {
-        hv_phys_eval_physics_gray(&grays[..phys_slice_end], AW, AH, prompt)
+        hv_phys_eval_physics_gray(&grays, AW, AH, prompt)
     } else {
         PhysicsAuditReport { max_jerk: 0.0, mass_drift: 0.0, rigidity_err: 0.0, gravity_ok: true, sat_passed: true, score: 1.0, should_retry: false }
     };
@@ -755,19 +829,29 @@ pub fn hv_phys_render_3d_motion_proxy(
                 }
             }
             3 => {
-                // Real Newtonian falling & bouncing rigid body (e = 0.62) + contact shadow
-                body_vy += G * dt;
-                body_y += body_vy * dt;
-                if body_y > FLOOR_Y {
-                    body_y = FLOOR_Y;
-                    body_vy = -body_vy * 0.62;
+                // Real Newtonian falling & bouncing rigid body (e = 0.62) with substepping & contact radius
+                let rad_norm = 0.085f32;
+                let floor_center = FLOOR_Y - rad_norm;
+                let substeps = 4usize;
+                let sub_dt = dt / substeps as f32;
+                for _ in 0..substeps {
+                    body_vy += G * sub_dt;
+                    body_y += body_vy * sub_dt;
+                    if body_y >= floor_center {
+                        body_y = floor_center;
+                        if body_vy.abs() < 0.08 {
+                            body_vy = 0.0;
+                        } else {
+                            body_vy = -body_vy * 0.62;
+                        }
+                    }
                 }
                 let cx = (uw as f32 * (0.30 + 0.40 * (fi as f32 / fcount.max(1) as f32))) as isize;
                 let cy = (body_y * uh as f32) as isize;
-                let rad = (uh as f32 * 0.085) as isize;
+                let rad = (uh as f32 * rad_norm) as isize;
                 // Ground contact shadow shrinks with height
-                let sh_y = (FLOOR_Y * uh as f32 + rad as f32 * 0.7) as isize;
-                let sh_s = (1.0 - (FLOOR_Y - body_y).clamp(0.0, 0.7)).max(0.35);
+                let sh_y = (FLOOR_Y * uh as f32) as isize;
+                let sh_s = (1.0 - (floor_center - body_y).clamp(0.0, 0.7)).max(0.35);
                 let sh_rx = (rad as f32 * 1.15 * sh_s) as isize;
                 for dy in -4..=4 {
                     let yy = sh_y + dy;

@@ -733,7 +733,30 @@ pub fn save_cfg(path: &Path, cfg: &DosConfig) -> Result<(), String> {
             let _ = fs::create_dir_all(p);
         }
     }
-    fs::write(path, cfg.to_ini_string()).map_err(|e| format!("write {}: {}", path.display(), e))
+    let tmp = path.with_extension("cfg.tmp");
+    let bak = path.with_extension("cfg.bak");
+    fs::write(&tmp, cfg.to_ini_string()).map_err(|e| format!("write {}: {}", tmp.display(), e))?;
+    if path.exists() {
+        if cfg.atomic_save_backup {
+            let _ = fs::remove_file(&bak);
+            fs::rename(path, &bak).map_err(|e| format!("backup {}: {}", path.display(), e))?;
+            if let Err(e) = fs::rename(&tmp, path) {
+                let _ = fs::rename(&bak, path);
+                return Err(format!("rename {}: {}", path.display(), e));
+            }
+        } else {
+            let _ = fs::remove_file(&bak);
+            fs::rename(path, &bak).map_err(|e| format!("backup {}: {}", path.display(), e))?;
+            if let Err(e) = fs::rename(&tmp, path) {
+                let _ = fs::rename(&bak, path);
+                return Err(format!("rename {}: {}", path.display(), e));
+            }
+            let _ = fs::remove_file(&bak);
+        }
+    } else {
+        fs::rename(&tmp, path).map_err(|e| format!("rename {}: {}", path.display(), e))?;
+    }
+    Ok(())
 }
 
 fn dir_is_writable_non_pf(dir: &Path) -> bool {

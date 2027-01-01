@@ -4,12 +4,16 @@
 //!
 //! Zero external crates, zero `.unwrap()`/`.expect()` outside `#[cfg(test)]`,
 //! `OnceLock`-cached DLL handles (zero `LoadLibrary` leaks).
-//! `fan_out = 2`: `crate::bmp_shaders`, `crate::hyper_unreal_core`.
+//! `fan_out = 2`: `crate::bmp_shaders`, `crate::deep_hw`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::hyper_unreal_core::GpuVendor;
+#[cfg(windows)]
+pub(crate) use crate::bmp_shaders::{com_vfn, release_com};
+#[cfg(windows)]
+pub use crate::deep_hw::load_system_dll_a;
+pub use crate::deep_hw::{is_known_uma_adapter_name, is_virtual_display_adapter, GpuVendor};
 
 #[derive(Clone, Debug, Default)]
 pub struct WbGpuAdapterInfo {
@@ -56,10 +60,10 @@ pub fn wb_hw_median3(a: f32, b: f32, c: f32) -> f32 {
     v[1]
 }
 
-/// Parses Win32 `SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX` (`RelationCache = 2`) L3 entries in Group 0.
-/// `CACHE_RELATIONSHIP`: Level@8, CacheSize@12..16, Reserved[18]@20..38, GroupCount@38..40,
-/// GroupMask.Mask@40..48, GroupMask.Group@48..50 (minimum record size 56 bytes).
-pub fn parse_cache_l3_slices_win32(buf: &[u8]) -> Vec<(u32, u64)> {
+/// Parses Win32 `SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX` (`RelationCache = 2`) L3 entries
+/// across all processor groups (for >64-thread multi-group X3D / EPYC / Threadripper systems).
+/// Returns `(cache_size_bytes, group, mask)`.
+pub fn parse_cache_l3_slices_all_groups_win32(buf: &[u8]) -> Vec<(u32, u16, u64)> {
     let mut slices = Vec::new();
     let mut off = 0usize;
     while off + 56 <= buf.len() {
@@ -67,19 +71,36 @@ pub fn parse_cache_l3_slices_win32(buf: &[u8]) -> Vec<(u32, u64)> {
         let sz = u32::from_ne_bytes([buf[off + 4], buf[off + 5], buf[off + 6], buf[off + 7]]) as usize;
         if sz == 0 || off + sz > buf.len() { break; }
         if rel == 2 && buf[off + 8] == 3 && sz >= 56 {
-            let group = u16::from_ne_bytes([buf[off + 48], buf[off + 49]]);
-            if group == 0 {
+            let ctype = u32::from_ne_bytes([buf[off + 16], buf[off + 17], buf[off + 18], buf[off + 19]]);
+            if ctype == 0 || ctype == 2 {
                 let cache_sz = u32::from_ne_bytes([buf[off + 12], buf[off + 13], buf[off + 14], buf[off + 15]]);
-                let mask = u64::from_ne_bytes([
-                    buf[off + 40], buf[off + 41], buf[off + 42], buf[off + 43],
-                    buf[off + 44], buf[off + 45], buf[off + 46], buf[off + 47],
-                ]);
-                if mask != 0 { slices.push((cache_sz, mask)); }
+                let gcnt = u16::from_ne_bytes([buf[off + 38], buf[off + 39]]).max(1) as usize;
+                for g in 0..gcnt {
+                    let go = off + 40 + g * 16;
+                    if go + 10 > off + sz { break; }
+                    let mask = u64::from_ne_bytes([
+                        buf[go], buf[go + 1], buf[go + 2], buf[go + 3],
+                        buf[go + 4], buf[go + 5], buf[go + 6], buf[go + 7],
+                    ]);
+                    let group = u16::from_ne_bytes([buf[go + 8], buf[go + 9]]);
+                    if mask != 0 { slices.push((cache_sz, group, mask)); }
+                }
             }
         }
         off += sz;
     }
     slices
+}
+
+/// Parses Win32 `SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX` (`RelationCache = 2`) L3 entries in Group 0.
+/// `CACHE_RELATIONSHIP`: Level@8, CacheSize@12..16, Reserved[18]@20..38, GroupCount@38..40,
+/// GroupMask.Mask@40..48, GroupMask.Group@48..50 (minimum record size 56 bytes).
+pub fn parse_cache_l3_slices_win32(buf: &[u8]) -> Vec<(u32, u64)> {
+    parse_cache_l3_slices_all_groups_win32(buf)
+        .into_iter()
+        .filter(|&(_, group, _)| group == 0)
+        .map(|(sz, _, mask)| (sz, mask))
+        .collect()
 }
 
 #[derive(Clone, Debug, Default)]
@@ -117,38 +138,27 @@ pub fn classify_battery_power_state(
     (on_batt, pct)
 }
 
-/// Detects integrated/APU/handheld GPUs even when BIOS carves out 2–8 GB dedicated UMA memory.
-pub fn is_known_uma_adapter_name(name: &str) -> bool {
-    let n = name.to_ascii_lowercase();
-    if n.contains("vega 64") || n.contains("vega 56") || n.contains("vega frontier") {
-        return false;
-    }
-    const PATS: &[&str] = &[
-        "vega 3", "vega 6", "vega 7", "vega 8", "vega 10", "vega 11",
-        "610m", "660m", "680m", "740m", "760m", "780m", "820m", "840m", "860m", "880m", "890m",
-        "8040s", "8050s", "8060s", "ryzen z1", "z1 extreme", "z2 extreme", "z2 go",
-        "van gogh", "custom gpu 0405",
-        "radeon(tm) graphics", "amd radeon graphics", "radeon(tm) vega", "iris", "uhd", "hd graphics",
-        "intel(r) graphics", "intel graphics",
-        "arc graphics", "arc(tm) graphics",
-        "140v", "130v", "140t", "130t", "adreno x2", "adreno", "snapdragon",
-    ];
-    PATS.iter().any(|p| n.contains(p))
+/// Normalizes a Windows path for registry keys/lookups:
+/// converts `\\?\UNC\server\share` -> `\\server\share`, strips `\\?\`, and replaces `/` -> `\`.
+pub fn wb_normalize_win32_path(p: &Path) -> String {
+    let raw = p.display().to_string();
+    let stripped = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\unc\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw
+    };
+    stripped.replace('/', "\\")
 }
 
-/// Detects software, remote, or virtual indirect display adapters (WARP/Parsec/DisplayLink/VM).
-pub fn is_virtual_display_adapter(name: &str, vendor_id: u32, flags: u32) -> bool {
-    if (flags & 3) != 0 || vendor_id == 0x1414 {
-        return true;
-    }
-    let n = name.to_ascii_lowercase();
-    const VPATS: &[&str] = &[
-        "parsec", "virtual display", "virtual monitor", "indirect display", "iddsample",
-        "luminoncore", "meta virtual", "oculus", "sunshine", "apollo", "suda", "vdd by mtt",
-        "rdpdd", "remote display", "hyper-v", "qxl", "virtio", "splashtop", "duet", "anydesk",
-        "citrix", "spacedesk", "displaylink", "basic render", "vmware", "virtualbox",
-    ];
-    VPATS.iter().any(|p| n.contains(p))
+/// Returns `true` for real HDR `DXGI_COLOR_SPACE_TYPE` values verified against `dxgicommon.h`:
+/// `1` (Win11 scRGB linear HDR), `12` (HDR10 RGB Full), `13` (HDMI YCbCr G2084 Left),
+/// `14` (HDR10 RGB Studio), `16` (HDMI YCbCr G2084 TopLeft).
+pub fn is_dxgi_hdr_color_space(cs: u32) -> bool {
+    matches!(cs, 1 | 12 | 13 | 14 | 16)
 }
 
 /// Checks if an Intel Arc discrete GPU is likely missing Resizable BAR (ReBAR).
@@ -168,7 +178,10 @@ pub fn pick_vcache_ccd_mask(slices: &[(u32, u64)]) -> (u64, bool) {
     let max_l3 = slices.iter().map(|s| s.0).max().unwrap_or(0);
     let min_l3 = slices.iter().map(|s| s.0).min().unwrap_or(0);
     if max_l3 > min_l3.saturating_mul(3) / 2 && max_l3 >= 64 * 1024 * 1024 {
-        let mask = slices.iter().find(|s| s.0 == max_l3).map(|s| s.1).unwrap_or(0);
+        let mask = slices
+            .iter()
+            .filter(|s| s.0 == max_l3)
+            .fold(0u64, |acc, s| acc | s.1);
         return (mask, mask != 0);
     }
     (0, false)
@@ -178,41 +191,94 @@ pub fn pick_vcache_ccd_mask(slices: &[(u32, u64)]) -> (u64, bool) {
 pub fn parse_epic_item_manifest(json: &str) -> Option<(String, String)> {
     fn json_str_val(src: &str, key: &str) -> Option<String> {
         let pat = format!("\"{key}\"");
-        let pos = src.find(&pat)?;
-        let after = &src[pos + pat.len()..];
-        let colon = after.find(':')?;
-        let val = after[colon + 1..].trim_start();
-        let rest = val.strip_prefix('"')?;
-        let mut out = String::new();
-        let mut esc = false;
-        for ch in rest.chars() {
-            if esc {
-                out.push(match ch {
-                    '\\' => '\\',
-                    '"' => '"',
-                    'n' => '\n',
-                    't' => '\t',
-                    other => other,
-                });
-                esc = false;
+        let mut search_from = 0usize;
+        while let Some(rel_pos) = src[search_from..].find(&pat) {
+            let pos = search_from + rel_pos;
+            let after = &src[pos + pat.len()..];
+            search_from = pos + pat.len();
+            let Some(after_colon) = after.trim_start().strip_prefix(':') else {
                 continue;
-            }
-            if ch == '\\' {
-                esc = true;
-            } else if ch == '"' {
-                return Some(out);
-            } else {
+            };
+            let val = after_colon.trim_start();
+            let Some(rest) = val.strip_prefix('"') else {
+                continue;
+            };
+            let mut out = String::new();
+            let mut chars = rest.chars();
+            while let Some(ch) = chars.next() {
+                if ch == '\\' {
+                    let esc = chars.next()?;
+                    match esc {
+                        '\\' => out.push('\\'),
+                        '"' => out.push('"'),
+                        '/' => out.push('/'),
+                        'n' => out.push('\n'),
+                        'r' => out.push('\r'),
+                        't' => out.push('\t'),
+                        'u' => {
+                            let mut code = 0u32;
+                            let mut ok = true;
+                            for _ in 0..4 {
+                                match chars.next().and_then(|d| d.to_digit(16)) {
+                                    Some(v) => code = (code << 4) | v,
+                                    None => { ok = false; break; }
+                                }
+                            }
+                            if ok {
+                                if (0xD800..=0xDBFF).contains(&code) {
+                                    let mut peek = chars.clone();
+                                    if peek.next() == Some('\\') && peek.next() == Some('u') {
+                                        let mut low = 0u32;
+                                        let mut ok2 = true;
+                                        for _ in 0..4 {
+                                            match peek.next().and_then(|d| d.to_digit(16)) {
+                                                Some(v) => low = (low << 4) | v,
+                                                None => { ok2 = false; break; }
+                                            }
+                                        }
+                                        if ok2 && (0xDC00..=0xDFFF).contains(&low) {
+                                            chars = peek;
+                                            if let Some(c) = char::from_u32(0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00)) {
+                                                out.push(c);
+                                            }
+                                        }
+                                    }
+                                } else if let Some(c) = char::from_u32(code) {
+                                    out.push(c);
+                                }
+                            }
+                        }
+                        other => out.push(other),
+                    }
+                    continue;
+                }
+                if ch == '"' {
+                    return Some(out);
+                }
                 out.push(ch);
             }
+            return None;
         }
         None
     }
     let name = json_str_val(json, "DisplayName").unwrap_or_default();
     let app = json_str_val(json, "AppName").unwrap_or_default();
+    let launch_exe = json_str_val(json, "LaunchExecutable").unwrap_or_default();
     let loc = json_str_val(json, "InstallLocation")?;
     let nl = name.to_ascii_lowercase();
     let al = app.to_ascii_lowercase();
-    if nl.contains("wukong") || nl.contains("black myth") || al.contains("wukong") {
+    let el = launch_exe.to_ascii_lowercase();
+    if nl.contains("benchmark") || name.contains("性能测试") || al.contains("benchmark") {
+        return None;
+    }
+    let matched = nl.contains("wukong")
+        || nl.contains("black myth")
+        || al.contains("wukong")
+        || name.contains("黑神话")
+        || name.contains("悟空")
+        || el.contains("b1.exe")
+        || el.contains("b1-win64-shipping.exe");
+    if matched {
         let uri = if app.is_empty() {
             String::new()
         } else {
@@ -224,18 +290,41 @@ pub fn parse_epic_item_manifest(json: &str) -> Option<(String, String)> {
     }
 }
 
-/// Non-destructively updates or clears `GpuPreference=` inside a Windows
-/// `UserGpuPreferences` semicolon-delimited string while preserving sibling keys
-/// (e.g., `AutoHDREnable`, `SwapEffectUpgradeEnable`, `VRROptimizeEnable`).
-pub fn merge_user_gpu_pref_value(existing: Option<&str>, set_high_perf: bool) -> Option<String> {
+/// Non-destructively updates or clears `GpuPreference=`, `SwapEffectUpgradeEnable=`,
+/// and `VRROptimizeEnable=` inside a Windows `UserGpuPreferences` semicolon-delimited string
+/// while preserving sibling keys (e.g., `AutoHDREnable`).
+pub fn merge_user_dx_prefs_value(
+    existing: Option<&str>,
+    high_perf: Option<bool>,
+    flip_vrr: Option<bool>,
+) -> Option<String> {
     let mut tokens: Vec<String> = existing
         .unwrap_or("")
         .split(';')
         .map(str::trim)
-        .filter(|t| !t.is_empty() && !t.to_ascii_lowercase().starts_with("gpupreference="))
+        .filter(|t| {
+            if t.is_empty() {
+                return false;
+            }
+            let lo = t.to_ascii_lowercase();
+            if high_perf.is_some() && lo.starts_with("gpupreference=") {
+                return false;
+            }
+            if flip_vrr.is_some()
+                && (lo.starts_with("swapeffectupgradeenable=")
+                    || lo.starts_with("vrroptimizeenable="))
+            {
+                return false;
+            }
+            true
+        })
         .map(str::to_string)
         .collect();
-    if set_high_perf {
+    if flip_vrr == Some(true) {
+        tokens.push("SwapEffectUpgradeEnable=1".to_string());
+        tokens.push("VRROptimizeEnable=1".to_string());
+    }
+    if high_perf == Some(true) {
         tokens.push("GpuPreference=2".to_string());
     }
     if tokens.is_empty() {
@@ -245,15 +334,22 @@ pub fn merge_user_gpu_pref_value(existing: Option<&str>, set_high_perf: bool) ->
     }
 }
 
+/// Non-destructively updates or clears `GpuPreference=` inside a Windows
+/// `UserGpuPreferences` semicolon-delimited string while preserving sibling keys
+/// (e.g., `AutoHDREnable`, `SwapEffectUpgradeEnable`, `VRROptimizeEnable`).
+pub fn merge_user_gpu_pref_value(existing: Option<&str>, set_high_perf: bool) -> Option<String> {
+    merge_user_dx_prefs_value(existing, Some(set_high_perf), None)
+}
+
 #[cfg(windows)]
 mod win_hw {
     use super::{
-        is_intel_arc_rebar_warning, is_known_uma_adapter_name, is_virtual_display_adapter,
-        merge_user_gpu_pref_value, parse_cache_l3_slices_win32, pick_vcache_ccd_mask,
+        is_known_uma_adapter_name, is_virtual_display_adapter,
+        pick_vcache_ccd_mask,
         wb_hw_median3, WbDisplayOutputInfo, WbGpuAdapterInfo, WbGpuBenchResult, WbSystemEnvInfo,
     };
     use crate::bmp_shaders::{com_vfn, release_com};
-    use crate::hyper_unreal_core::GpuVendor;
+    use crate::deep_hw::{load_system_dll_a, GpuVendor};
     use std::ffi::c_void;
     use std::path::Path;
     use std::ptr::{null, null_mut};
@@ -272,7 +368,6 @@ mod win_hw {
 
     const DXGI_MEMORY_SEGMENT_GROUP_LOCAL: u32 = 0;
     const DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL: u32 = 1;
-    const DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020: u32 = 12;
     const DXGI_ADAPTER_FLAG_SOFTWARE: u32 = 2;
 
     #[repr(C)]
@@ -406,8 +501,9 @@ mod win_hw {
 
     #[link(name = "kernel32")]
     extern "system" {
-        fn LoadLibraryA(name: *const u8) -> isize;
+        fn LoadLibraryExA(name: *const u8, hfile: *mut c_void, flags: u32) -> isize;
         fn GetProcAddress(hmod: isize, sym: *const u8) -> *const c_void;
+        fn GetLastError() -> u32;
         fn GlobalMemoryStatusEx(ms: *mut MemoryStatusEx) -> i32;
         fn GetSystemPowerStatus(sps: *mut SystemPowerStatus) -> i32;
         fn GetActiveProcessorGroupCount() -> u16;
@@ -455,9 +551,30 @@ mod win_hw {
         String::from_utf16_lossy(&buf[..len])
     }
 
+    fn load_system32_dll(name: &std::ffi::CStr) -> isize {
+        load_system_dll_a(name.to_bytes_with_nul())
+    }
+
+    pub type FnCreateDxgiFactory1 = unsafe extern "system" fn(*const [u8; 16], *mut *mut c_void) -> i32;
+    pub type FnD3d11CreateDevice = unsafe extern "system" fn(
+        *mut c_void, u32, isize, u32, *const u32, u32, u32,
+        *mut *mut c_void, *mut u32, *mut *mut c_void,
+    ) -> i32;
+    pub type FnD3dCompile = unsafe extern "system" fn(
+        *const u8, usize, *const u8, *const c_void, *mut c_void,
+        *const u8, *const u8, u32, u32, *mut *mut c_void, *mut *mut c_void,
+    ) -> i32;
+
+    pub fn load_dx_syms() -> Option<(FnCreateDxgiFactory1, FnD3d11CreateDevice, FnD3dCompile)> {
+        let f1 = dxgi_create_factory_fn()?;
+        let f2 = d3d11_create_device_fn()?;
+        let f3 = d3d_compile_fn()?;
+        Some((f1, f2, f3))
+    }
+
     fn dxgi_create_factory_fn() -> Option<unsafe extern "system" fn(*const [u8; 16], *mut *mut c_void) -> i32> {
         static MOD: OnceLock<isize> = OnceLock::new();
-        let h = *MOD.get_or_init(|| unsafe { LoadLibraryA(c"dxgi.dll".as_ptr().cast()) });
+        let h = *MOD.get_or_init(|| load_system32_dll(c"dxgi.dll"));
         if h == 0 {
             return None;
         }
@@ -468,19 +585,9 @@ mod win_hw {
         }
     }
 
-    type FnD3d11CreateDevice = unsafe extern "system" fn(
-        *mut c_void, u32, isize, u32, *const u32, u32, u32,
-        *mut *mut c_void, *mut u32, *mut *mut c_void,
-    ) -> i32;
-
-    type FnD3dCompile = unsafe extern "system" fn(
-        *const u8, usize, *const u8, *const c_void, *mut c_void,
-        *const u8, *const u8, u32, u32, *mut *mut c_void, *mut *mut c_void,
-    ) -> i32;
-
     fn d3d11_create_device_fn() -> Option<FnD3d11CreateDevice> {
         static MOD: OnceLock<isize> = OnceLock::new();
-        let h = *MOD.get_or_init(|| unsafe { LoadLibraryA(c"d3d11.dll".as_ptr().cast()) });
+        let h = *MOD.get_or_init(|| load_system32_dll(c"d3d11.dll"));
         if h == 0 {
             return None;
         }
@@ -493,9 +600,15 @@ mod win_hw {
 
     fn d3d_compile_fn() -> Option<FnD3dCompile> {
         static MOD: OnceLock<isize> = OnceLock::new();
-        let h = *MOD.get_or_init(|| unsafe {
-            for dll in [c"d3dcompiler_47.dll", c"d3dcompiler_46.dll", c"d3dcompiler_43.dll"] {
-                let m = LoadLibraryA(dll.as_ptr().cast());
+        let h = *MOD.get_or_init(|| {
+            let cands = [c"d3dcompiler_47.dll", c"d3dcompiler_46.dll", c"d3dcompiler_43.dll"];
+            for dll in cands {
+                let m = load_system32_dll(dll);
+                if m != 0 { return m; }
+            }
+            for dll in cands {
+                // SAFETY: optional fallback only for redistributable `d3dcompiler_*.dll` in app/System32.
+                let m = unsafe { LoadLibraryExA(dll.as_ptr().cast(), null_mut(), 0x0000_0A00) };
                 if m != 0 { return m; }
             }
             0
@@ -513,8 +626,8 @@ mod win_hw {
     pub fn known_local_app_data_dir() -> Option<std::path::PathBuf> {
         static S32: OnceLock<isize> = OnceLock::new();
         static O32: OnceLock<isize> = OnceLock::new();
-        let hs = *S32.get_or_init(|| unsafe { LoadLibraryA(c"shell32.dll".as_ptr().cast()) });
-        let ho = *O32.get_or_init(|| unsafe { LoadLibraryA(c"ole32.dll".as_ptr().cast()) });
+        let hs = *S32.get_or_init(|| load_system_dll_a(b"shell32.dll\0"));
+        let ho = *O32.get_or_init(|| load_system_dll_a(b"ole32.dll\0"));
         if hs == 0 || ho == 0 { return None; }
         const FOLDERID_LOCAL_APPDATA: [u8; 16] = [
             0x85, 0x27, 0xB3, 0xF1, 0xBA, 0x6F, 0xCF, 0x4F,
@@ -572,18 +685,65 @@ mod win_hw {
         (budget_mb, usage_mb)
     }
 
-    pub fn enumerate_dxgi_adapters() -> Vec<WbGpuAdapterInfo> {
-        let Some(create_fac) = dxgi_create_factory_fn() else { return Vec::new() };
+    /// Probes real ReBAR / GPU Upload Heap support on discrete Intel Arc via D3D12 OPTIONS16.
+    unsafe fn probe_d3d12_gpu_upload_heap(adapter: *mut c_void) -> Option<bool> {
+        type FnD3d12CreateDevice = unsafe extern "system" fn(
+            *mut c_void, u32, *const [u8; 16], *mut *mut c_void,
+        ) -> i32;
+        #[repr(C)]
+        struct D3d12Options16 {
+            dynamic_depth_bias_supported: i32,
+            gpu_upload_heap_supported: i32,
+        }
+        const IID_ID3D12DEVICE: [u8; 16] = [
+            0xf1, 0x19, 0x98, 0x18, 0xb6, 0x1d, 0x57, 0x4b,
+            0xbe, 0x54, 0x18, 0x21, 0x33, 0x9b, 0x85, 0xf7,
+        ];
+        const D3D_FEATURE_LEVEL_11_0: u32 = 0xb000;
+        const D3D12_FEATURE_D3D12_OPTIONS16: u32 = 45;
+        static D3D12_MOD: OnceLock<isize> = OnceLock::new();
+        let h = *D3D12_MOD.get_or_init(|| load_system32_dll(c"d3d12.dll"));
+        if h == 0 { return None; }
+        let p = GetProcAddress(h, c"D3D12CreateDevice".as_ptr().cast());
+        if p.is_null() { return None; }
+        let create_dev: FnD3d12CreateDevice = std::mem::transmute_copy(&p);
+        let mut dev: *mut c_void = null_mut();
+        if create_dev(adapter, D3D_FEATURE_LEVEL_11_0, &IID_ID3D12DEVICE, &mut dev) < 0 || dev.is_null() {
+            return None;
+        }
+        type CheckFeatureSupport = unsafe extern "system" fn(*mut c_void, u32, *mut c_void, u32) -> i32;
+        let cfs: CheckFeatureSupport = com_vfn(dev, 13);
+        let mut opts16 = D3d12Options16 { dynamic_depth_bias_supported: 0, gpu_upload_heap_supported: 0 };
+        let hr = cfs(
+            dev,
+            D3D12_FEATURE_D3D12_OPTIONS16,
+            (&mut opts16 as *mut D3d12Options16).cast(),
+            std::mem::size_of::<D3d12Options16>() as u32,
+        );
+        release_com(dev);
+        if hr >= 0 { Some(opts16.gpu_upload_heap_supported != 0) } else { None }
+    }
+
+    /// Single-pass DXGI adapter + display enumeration sharing one `IDXGIFactory1`.
+    pub fn enumerate_dxgi_adapters_and_displays() -> (Vec<WbGpuAdapterInfo>, Vec<WbDisplayOutputInfo>) {
+        let Some(create_fac) = dxgi_create_factory_fn() else { return (Vec::new(), Vec::new()) };
         let mut primary = Vec::new();
         let mut fallback = Vec::new();
+        let mut displays = Vec::new();
         unsafe {
             let mut fac: *mut c_void = null_mut();
             if create_fac(&IID_IDXGIFACTORY1, &mut fac) < 0 || fac.is_null() {
-                return primary;
+                return (primary, displays);
             }
             type EnumAd1 = unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32;
             type GetDesc1 = unsafe extern "system" fn(*mut c_void, *mut DxgiAdapterDesc1) -> i32;
+            type EnumOut = unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32;
+            type GetOutDesc = unsafe extern "system" fn(*mut c_void, *mut DxgiOutputDesc) -> i32;
+            type QI = unsafe extern "system" fn(*mut c_void, *const [u8; 16], *mut *mut c_void) -> i32;
+            type GetOutDesc1 = unsafe extern "system" fn(*mut c_void, *mut DxgiOutputDesc1) -> i32;
             let enum_ad: EnumAd1 = com_vfn(fac, 12);
+            let mut disp_idx = 0u32;
+            let mut seen_devs: Vec<String> = Vec::new();
             for i in 0..16u32 {
                 let mut ad: *mut c_void = null_mut();
                 if enum_ad(fac, i, &mut ad) < 0 || ad.is_null() {
@@ -598,7 +758,11 @@ mod win_hw {
                     let shared_mb = (d.shared_system_memory as u64) / (1024 * 1024);
                     let is_uma = vram_mb <= 1024 || is_known_uma_adapter_name(&name);
                     let (budget_mb, usage_mb) = query_adapter3_vram(ad, is_uma);
-                    let rebar_warn = is_intel_arc_rebar_warning(&name, vendor, vram_mb, budget_mb);
+                    let rebar_warn = if vendor == GpuVendor::Intel && !is_uma && vram_mb >= 2_048 {
+                        probe_d3d12_gpu_upload_heap(ad).map(|sup| !sup).unwrap_or(false)
+                    } else {
+                        false
+                    };
                     let info = WbGpuAdapterInfo {
                         index: i, name: name.clone(), vendor, vendor_id: d.vendor_id,
                         device_id: d.device_id, dedicated_vram_mb: vram_mb, shared_ram_mb: shared_mb,
@@ -611,11 +775,75 @@ mod win_hw {
                         primary.push(info);
                     }
                 }
+                let enum_out: EnumOut = com_vfn(ad, 7);
+                for oi in 0..8u32 {
+                    let mut op: *mut c_void = null_mut();
+                    if enum_out(ad, oi, &mut op) < 0 || op.is_null() {
+                        break;
+                    }
+                    let mut od: DxgiOutputDesc = std::mem::zeroed();
+                    let gd_out: GetOutDesc = com_vfn(op, 7);
+                    if gd_out(op, &mut od) >= 0 && od.attached_to_desktop != 0 {
+                        let dev = utf16_z_to_string(&od.device_name);
+                        let dev_lc = dev.to_ascii_lowercase();
+                        let mut w = (od.desktop_coords[2] - od.desktop_coords[0]).max(0) as u32;
+                        let mut h = (od.desktop_coords[3] - od.desktop_coords[1]).max(0) as u32;
+                        let mut hz = 60.0f64;
+                        let mut dm: DevModeW = std::mem::zeroed();
+                        dm.dm_size = std::mem::size_of::<DevModeW>() as u16;
+                        if EnumDisplaySettingsW(od.device_name.as_ptr(), u32::MAX, &mut dm) != 0 {
+                            if dm.dm_pels_width > 0 { w = dm.dm_pels_width; }
+                            if dm.dm_pels_height > 0 { h = dm.dm_pels_height; }
+                            if dm.dm_display_frequency >= 23 {
+                                hz = match dm.dm_display_frequency {
+                                    23 => 23.976, 29 => 29.97, 59 => 59.94, 119 => 119.88,
+                                    143 => 143.98, 239 => 239.96, 359 => 359.94,
+                                    479 => 479.96, 539 => 539.96,
+                                    v => v as f64,
+                                };
+                            }
+                        }
+                        if w == 0 || h == 0 || seen_devs.contains(&dev_lc) {
+                            release_com(op);
+                            continue;
+                        }
+                        seen_devs.push(dev_lc);
+                        let mut hdr = false;
+                        let mut bpc = 8u32;
+                        let mut o6: *mut c_void = null_mut();
+                        let qi: QI = com_vfn(op, 0);
+                        if qi(op, &IID_IDXGIOUTPUT6, &mut o6) >= 0 && !o6.is_null() {
+                            let mut d1: DxgiOutputDesc1 = std::mem::zeroed();
+                            let gd1: GetOutDesc1 = com_vfn(o6, 27);
+                            if gd1(o6, &mut d1) >= 0 {
+                                bpc = d1.bits_per_color;
+                                hdr = super::is_dxgi_hdr_color_space(d1.color_space);
+                            }
+                            release_com(o6);
+                        }
+                        displays.push(WbDisplayOutputInfo {
+                            index: disp_idx,
+                            device_name: dev,
+                            width: w,
+                            height: h,
+                            exact_hz: hz,
+                            hdr10_active: hdr,
+                            bits_per_color: bpc,
+                            is_primary: od.desktop_coords[0] == 0 && od.desktop_coords[1] == 0,
+                        });
+                        disp_idx += 1;
+                    }
+                    release_com(op);
+                }
                 release_com(ad);
             }
             release_com(fac);
         }
-        if !primary.is_empty() { primary } else { fallback }
+        (if !primary.is_empty() { primary } else { fallback }, displays)
+    }
+
+    pub fn enumerate_dxgi_adapters() -> Vec<WbGpuAdapterInfo> {
+        enumerate_dxgi_adapters_and_displays().0
     }
 
     pub fn query_live_vram_pressure(adapter_idx: u32) -> (u64, u64) {
@@ -651,91 +879,7 @@ mod win_hw {
     }
 
     pub fn enumerate_dxgi_displays() -> Vec<WbDisplayOutputInfo> {
-        let Some(create_fac) = dxgi_create_factory_fn() else { return Vec::new() };
-        let mut out = Vec::new();
-        unsafe {
-            let mut fac: *mut c_void = null_mut();
-            if create_fac(&IID_IDXGIFACTORY1, &mut fac) < 0 || fac.is_null() {
-                return out;
-            }
-            type EnumAd1 = unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32;
-            type EnumOut = unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32;
-            type GetOutDesc = unsafe extern "system" fn(*mut c_void, *mut DxgiOutputDesc) -> i32;
-            type QI = unsafe extern "system" fn(*mut c_void, *const [u8; 16], *mut *mut c_void) -> i32;
-            type GetOutDesc1 = unsafe extern "system" fn(*mut c_void, *mut DxgiOutputDesc1) -> i32;
-            let enum_ad: EnumAd1 = com_vfn(fac, 12);
-            let mut idx = 0u32;
-            let mut seen_devs: Vec<String> = Vec::new();
-            for ai in 0..16u32 {
-                let mut ad: *mut c_void = null_mut();
-                if enum_ad(fac, ai, &mut ad) < 0 || ad.is_null() {
-                    break;
-                }
-                let enum_out: EnumOut = com_vfn(ad, 7);
-                for oi in 0..8u32 {
-                    let mut op: *mut c_void = null_mut();
-                    if enum_out(ad, oi, &mut op) < 0 || op.is_null() {
-                        break;
-                    }
-                    let mut od: DxgiOutputDesc = std::mem::zeroed();
-                    let gd: GetOutDesc = com_vfn(op, 7);
-                    if gd(op, &mut od) >= 0 && od.attached_to_desktop != 0 {
-                        let dev = utf16_z_to_string(&od.device_name);
-                        let dev_lc = dev.to_ascii_lowercase();
-                        let mut w = (od.desktop_coords[2] - od.desktop_coords[0]).max(0) as u32;
-                        let mut h = (od.desktop_coords[3] - od.desktop_coords[1]).max(0) as u32;
-                        let mut hz = 60.0f64;
-                        let mut dm: DevModeW = std::mem::zeroed();
-                        dm.dm_size = std::mem::size_of::<DevModeW>() as u16;
-                        if EnumDisplaySettingsW(od.device_name.as_ptr(), u32::MAX, &mut dm) != 0 {
-                            if dm.dm_pels_width > 0 { w = dm.dm_pels_width; }
-                            if dm.dm_pels_height > 0 { h = dm.dm_pels_height; }
-                            if dm.dm_display_frequency >= 23 {
-                                hz = match dm.dm_display_frequency {
-                                    23 => 23.976, 29 => 29.97, 59 => 59.94, 119 => 119.88,
-                                    143 => 143.98, 239 => 239.96, 359 => 359.94,
-                                    479 => 479.96, 539 => 539.96,
-                                    v => v as f64,
-                                };
-                            }
-                        }
-                        if w == 0 || h == 0 || seen_devs.contains(&dev_lc) {
-                            release_com(op);
-                            continue;
-                        }
-                        seen_devs.push(dev_lc);
-                        let mut hdr = false;
-                        let mut bpc = 8u32;
-                        let mut o6: *mut c_void = null_mut();
-                        let qi: QI = com_vfn(op, 0);
-                        if qi(op, &IID_IDXGIOUTPUT6, &mut o6) >= 0 && !o6.is_null() {
-                            let mut d1: DxgiOutputDesc1 = std::mem::zeroed();
-                            let gd1: GetOutDesc1 = com_vfn(o6, 27);
-                            if gd1(o6, &mut d1) >= 0 {
-                                bpc = d1.bits_per_color;
-                                hdr = d1.color_space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
-                            }
-                            release_com(o6);
-                        }
-                        out.push(WbDisplayOutputInfo {
-                            index: idx,
-                            device_name: dev,
-                            width: w,
-                            height: h,
-                            exact_hz: hz,
-                            hdr10_active: hdr,
-                            bits_per_color: bpc,
-                            is_primary: od.desktop_coords[0] == 0 && od.desktop_coords[1] == 0,
-                        });
-                        idx += 1;
-                    }
-                    release_com(op);
-                }
-                release_com(ad);
-            }
-            release_com(fac);
-        }
-        out
+        enumerate_dxgi_adapters_and_displays().1
     }
 
     unsafe fn compile_cs_hw(
@@ -836,6 +980,7 @@ void main(uint3 dtid : SV_DispatchThreadID) {
             let _ = (com_vfn::<GetDesc1>(ad, 10))(ad, &mut desc);
             let name = utf16_z_to_string(&desc.description);
             let vram_mb = (desc.dedicated_video_memory as u64) / (1024 * 1024);
+            let shared_mb = (desc.shared_system_memory as u64) / (1024 * 1024);
 
             let fls: [u32; 2] = [0xB100, 0xB000]; // D3D_FEATURE_LEVEL_11_1 first, fallback 11_0
             let (mut dev, mut ctx, mut got_fl) = (null_mut(), null_mut(), 0u32);
@@ -898,26 +1043,50 @@ void main(uint3 dtid : SV_DispatchThreadID) {
             let _ = (com_vfn::<CrCs>(dev, 18))(dev, dx_init.as_ptr().cast(), dx_init.len(), null_mut(), &mut cs_init);
             let _ = (com_vfn::<CrCs>(dev, 18))(dev, dx_bw.as_ptr().cast(), dx_bw.len(), null_mut(), &mut cs_bw);
 
-            // Adaptive working set: 128 MiB (64+64) on >=4 GB GPUs to defeat L2/L3 caches, 32 MiB on low-VRAM/UMA.
-            let n_elem: u32 = if vram_mb >= 4096 { 4_194_304 } else { 1_048_576 };
-            let bd_s = D3d11BufferDesc { byte_width: n_elem * 16, usage: 0, bind_flags: 0x08 | 0x80, cpu_access_flags: 0, misc_flags: 0x40, structure_byte_stride: 16 };
-            let bd_d = D3d11BufferDesc { byte_width: n_elem * 16, usage: 0, bind_flags: 0x80, cpu_access_flags: 0, misc_flags: 0x40, structure_byte_stride: 16 };
-            let sdesc = D3d11SrvDesc { format: 0, view_dimension: 1, first_element: 0, num_elements: n_elem, pad: [0, 0] };
-            let udesc = D3d11UavDesc { format: 0, view_dimension: 1, first_element: 0, num_elements: n_elem, flags: 0 };
+            // Adaptive working set with OOM fallback: include UMA shared memory so APUs
+            // and 12 GB GPUs (RX 6700 XT reporting ~11,996 MB) defeat SLC / Infinity Cache.
+            let eff_mem_mb = vram_mb.max(shared_mb / 2);
+            let candidates: &[u32] = if eff_mem_mb >= 11_000 {
+                &[16_777_216, 4_194_304, 1_048_576]
+            } else if eff_mem_mb >= 3_500 {
+                &[4_194_304, 1_048_576]
+            } else {
+                &[1_048_576]
+            };
             let qd_dj = D3d11QueryDesc { query: 3, misc_flags: 0 }; // D3D11_QUERY_TIMESTAMP_DISJOINT
             let qd_ts = D3d11QueryDesc { query: 2, misc_flags: 0 }; // D3D11_QUERY_TIMESTAMP
 
             let (mut buf_s, mut buf_d, mut srv_s, mut uav_s, mut uav_d) = (null_mut(), null_mut(), null_mut(), null_mut(), null_mut());
             let (mut q_dj, mut q_t0, mut q_t1) = (null_mut(), null_mut(), null_mut());
-            let ok = !cs_fma.is_null() && !cs_init.is_null() && !cs_bw.is_null()
-                && (com_vfn::<CrBuf>(dev, 3))(dev, &bd_s, null(), &mut buf_s) >= 0
-                && (com_vfn::<CrBuf>(dev, 3))(dev, &bd_d, null(), &mut buf_d) >= 0
-                && (com_vfn::<CrSrv>(dev, 7))(dev, buf_s, &sdesc, &mut srv_s) >= 0
-                && (com_vfn::<CrUav>(dev, 8))(dev, buf_s, &udesc, &mut uav_s) >= 0
-                && (com_vfn::<CrUav>(dev, 8))(dev, buf_d, &udesc, &mut uav_d) >= 0
-                && (com_vfn::<CrQ>(dev, 24))(dev, &qd_dj, &mut q_dj) >= 0
-                && (com_vfn::<CrQ>(dev, 24))(dev, &qd_ts, &mut q_t0) >= 0
-                && (com_vfn::<CrQ>(dev, 24))(dev, &qd_ts, &mut q_t1) >= 0;
+            let mut n_elem: u32 = candidates[candidates.len() - 1];
+            let mut ok = false;
+            if !cs_fma.is_null() && !cs_init.is_null() && !cs_bw.is_null() {
+                for &cand in candidates {
+                    let bd_s = D3d11BufferDesc { byte_width: cand * 16, usage: 0, bind_flags: 0x08 | 0x80, cpu_access_flags: 0, misc_flags: 0x40, structure_byte_stride: 16 };
+                    let bd_d = D3d11BufferDesc { byte_width: cand * 16, usage: 0, bind_flags: 0x80, cpu_access_flags: 0, misc_flags: 0x40, structure_byte_stride: 16 };
+                    let sdesc = D3d11SrvDesc { format: 0, view_dimension: 1, first_element: 0, num_elements: cand, pad: [0, 0] };
+                    let udesc = D3d11UavDesc { format: 0, view_dimension: 1, first_element: 0, num_elements: cand, flags: 0 };
+                    let got = (com_vfn::<CrBuf>(dev, 3))(dev, &bd_s, null(), &mut buf_s) >= 0
+                        && (com_vfn::<CrBuf>(dev, 3))(dev, &bd_d, null(), &mut buf_d) >= 0
+                        && (com_vfn::<CrSrv>(dev, 7))(dev, buf_s, &sdesc, &mut srv_s) >= 0
+                        && (com_vfn::<CrUav>(dev, 8))(dev, buf_s, &udesc, &mut uav_s) >= 0
+                        && (com_vfn::<CrUav>(dev, 8))(dev, buf_d, &udesc, &mut uav_d) >= 0
+                        && (com_vfn::<CrQ>(dev, 24))(dev, &qd_dj, &mut q_dj) >= 0
+                        && (com_vfn::<CrQ>(dev, 24))(dev, &qd_ts, &mut q_t0) >= 0
+                        && (com_vfn::<CrQ>(dev, 24))(dev, &qd_ts, &mut q_t1) >= 0;
+                    if got {
+                        n_elem = cand;
+                        ok = true;
+                        break;
+                    }
+                    release_com(q_t1); release_com(q_t0); release_com(q_dj);
+                    release_com(uav_d); release_com(uav_s); release_com(srv_s);
+                    release_com(buf_d); release_com(buf_s);
+                    q_t1 = null_mut(); q_t0 = null_mut(); q_dj = null_mut();
+                    uav_d = null_mut(); uav_s = null_mut(); srv_s = null_mut();
+                    buf_d = null_mut(); buf_s = null_mut();
+                }
+            }
 
             let result = if ok {
                 let begin_q: BeginQ = com_vfn(ctx, 27);
@@ -930,8 +1099,7 @@ void main(uint3 dtid : SV_DispatchThreadID) {
                 let null_p: *mut c_void = null_mut();
                 let bw_groups = n_elem / 1024;
 
-                let time_pass = |groups: u32, passes: u32| -> f64 {
-                    let wt0 = Instant::now();
+                let time_pass = |groups: u32, passes: u32| -> Option<f64> {
                     begin_q(ctx, q_dj);
                     end_q(ctx, q_t0);
                     for _ in 0..passes { disp(ctx, groups, 1, 1); }
@@ -939,12 +1107,18 @@ void main(uint3 dtid : SV_DispatchThreadID) {
                     end_q(ctx, q_dj);
                     let (mut dj, mut ts0, mut ts1) = (D3d11TimestampDisjoint::default(), 0u64, 0u64);
                     let ok_dj = wait_query_u64(ctx, q_dj, (&mut dj as *mut D3d11TimestampDisjoint).cast(), std::mem::size_of::<D3d11TimestampDisjoint>() as u32, 6);
+                    if !ok_dj || dj.disjoint != 0 || dj.frequency == 0 {
+                        return None;
+                    }
                     let ok_0 = wait_query_u64(ctx, q_t0, (&mut ts0 as *mut u64).cast(), 8, 2);
+                    if !ok_0 {
+                        return None;
+                    }
                     let ok_1 = wait_query_u64(ctx, q_t1, (&mut ts1 as *mut u64).cast(), 8, 2);
-                    if ok_dj && ok_0 && ok_1 && dj.disjoint == 0 && dj.frequency > 0 && ts1 > ts0 {
-                        (ts1 - ts0) as f64 / dj.frequency as f64
+                    if ok_1 && ts1 > ts0 {
+                        Some((ts1 - ts0) as f64 / dj.frequency as f64)
                     } else {
-                        wt0.elapsed().as_secs_f64().max(1e-5)
+                        None
                     }
                 };
 
@@ -954,38 +1128,82 @@ void main(uint3 dtid : SV_DispatchThreadID) {
                 disp(ctx, bw_groups, 1, 1);
                 set_uav(ctx, 0, 1, &null_p, &zero); // unbind uav_s before SRV bind
 
-                // Clock-ramp wake + adaptive TDR-proof warm-up + 3-sample trimmed median FP32 FMA
+                // Clock-ramp wake + adaptive TDR-proof occupancy/pass sizing + 3-sample trimmed median FP32 FMA
                 set_cs(ctx, cs_fma, null(), 0);
                 set_uav(ctx, 0, 1, &uav_d, &zero);
-                let _ = time_pass(256, 1); // Wake dGPU from idle P8 clocks before sizing passes
-                let warm_s = time_pass(1024, 2);
-                if warm_s < 0.08 {
-                    let _ = time_pass(1024, 2); // Lock sustained P0 boost clocks
+                let _ = time_pass(256, 1); // Wake dGPU from idle P8 clocks before sizing
+                let warm_256 = time_pass(256, 1).or_else(|| time_pass(256, 1));
+                if let Some(ws) = warm_256 {
+                    if ws > 0.0 && ws < 0.02 {
+                        let _ = time_pass(1024, 1); // Lock sustained P0 boost clocks
+                    }
                 }
-                let fma_passes: u32 = if warm_s > 0.12 { 4 } else if warm_s > 0.035 { 8 } else { 16 };
+                let (fma_groups, fma_passes): (u32, u32) = match warm_256 {
+                    None => (256, 2),
+                    Some(ws) if ws > 0.08 => (256, 2),
+                    Some(ws) if ws > 0.025 => (512, 3),
+                    Some(ws) if ws > 0.008 => (1024, 6),
+                    Some(_) => (2048, 8),
+                };
                 let mut tf_s = [0.0f32; 3];
-                let flops = (fma_passes as f64) * (1024.0 * 64.0) * 131_072.0;
-                for s in &mut tf_s { *s = (flops / time_pass(1024, fma_passes).max(1e-6) / 1e12) as f32; }
+                let mut fma_ok = true;
+                let flops = (fma_passes as f64) * (fma_groups as f64 * 64.0) * 131_072.0;
+                for s in &mut tf_s {
+                    let mut got_dt = None;
+                    for _ in 0..3 {
+                        if let Some(dt) = time_pass(fma_groups, fma_passes) {
+                            if dt > 1e-6 { got_dt = Some(dt); break; }
+                        }
+                    }
+                    match got_dt {
+                        Some(dt) => *s = (flops / dt / 1e12) as f32,
+                        None => { fma_ok = false; break; }
+                    }
+                }
 
                 // Adaptive TDR-proof warm-up + 3-sample trimmed median Streaming Bandwidth (SRV t0 -> UAV u0)
                 set_cs(ctx, cs_bw, null(), 0);
                 set_srv(ctx, 0, 1, &srv_s);
                 set_uav(ctx, 0, 1, &uav_d, &zero);
                 let _ = time_pass(bw_groups, 1); // Wake memory controller / L2 path
-                let bw_warm_s = time_pass(bw_groups, 1);
-                let bw_passes: u32 = if bw_warm_s > 0.08 { 2 } else if bw_warm_s > 0.02 { 4 } else { 8 };
+                let bw_warm_opt = time_pass(bw_groups, 1).or_else(|| time_pass(bw_groups, 1));
+                let bw_passes: u32 = match bw_warm_opt {
+                    None => 1,
+                    Some(ws) if ws > 0.08 => 1,
+                    Some(ws) if ws > 0.03 => 2,
+                    Some(ws) if ws > 0.012 => 4,
+                    Some(_) => 8,
+                };
                 let mut bw_s = [0.0f32; 3];
+                let mut bw_ok = true;
                 let bytes = (bw_passes as f64) * (n_elem as f64) * 32.0;
-                for s in &mut bw_s { *s = (bytes / time_pass(bw_groups, bw_passes).max(1e-6) / 1e9) as f32; }
+                for s in &mut bw_s {
+                    let mut got_dt = None;
+                    for _ in 0..3 {
+                        if let Some(dt) = time_pass(bw_groups, bw_passes) {
+                            if dt > 1e-6 { got_dt = Some(dt); break; }
+                        }
+                    }
+                    match got_dt {
+                        Some(dt) => *s = (bytes / dt / 1e9) as f32,
+                        None => { bw_ok = false; break; }
+                    }
+                }
                 set_srv(ctx, 0, 1, &null_p);
+                set_uav(ctx, 0, 1, &null_p, &zero);
+                set_cs(ctx, null_mut(), null(), 0);
 
-                let tf = wb_hw_median3(tf_s[0], tf_s[1], tf_s[2]);
-                let bw = wb_hw_median3(bw_s[0], bw_s[1], bw_s[2]);
+                let tf = if fma_ok { wb_hw_median3(tf_s[0], tf_s[1], tf_s[2]) } else { 0.0 };
+                let bw = if bw_ok { wb_hw_median3(bw_s[0], bw_s[1], bw_s[2]) } else { 0.0 };
                 WbGpuBenchResult {
                     adapter_index: adapter_idx, adapter_name: name, sustained_tflops: tf,
                     sustained_bw_gbs: bw, elapsed_ms: t_all.elapsed().as_secs_f64() * 1000.0,
-                    ok: tf.is_finite() && bw.is_finite() && tf > 0.05 && bw > 5.0,
-                    note: format!("HW-timestamped 3-sample SM5.0 ({} MiB stream)", (n_elem as u64 * 32) / (1024 * 1024)),
+                    ok: fma_ok && bw_ok && tf.is_finite() && bw.is_finite() && tf > 0.05 && bw > 5.0,
+                    note: if fma_ok && bw_ok {
+                        format!("HW-timestamped 3-sample SM5.0 ({} MiB stream)", (n_elem as u64 * 32) / (1024 * 1024))
+                    } else {
+                        "D3D11 timestamp query disjoint or unavailable".to_string()
+                    },
                 }
             } else {
                 WbGpuBenchResult { adapter_index: adapter_idx, adapter_name: name, elapsed_ms: t_all.elapsed().as_secs_f64() * 1000.0, ok: false, note: "D3D11 Roofline resource setup failed".to_string(), ..Default::default() }
@@ -1029,10 +1247,17 @@ void main(uint3 dtid : SV_DispatchThreadID) {
             let mut buf = vec![0u16; 1024];
             let mut ty = 0u32;
             let mut sz = (buf.len() * 2) as u32;
-            let rc = RegQueryValueExW(hkey, nw.as_ptr(), null_mut(), &mut ty, buf.as_mut_ptr().cast(), &mut sz);
+            let mut rc = RegQueryValueExW(hkey, nw.as_ptr(), null_mut(), &mut ty, buf.as_mut_ptr().cast(), &mut sz);
+            if rc == 234 && sz > 0 && sz <= 128 * 1024 {
+                // ERROR_MORE_DATA: grow buffer and re-read
+                buf.resize(((sz as usize) + 1) / 2, 0u16);
+                sz = (buf.len() * 2) as u32;
+                rc = RegQueryValueExW(hkey, nw.as_ptr(), null_mut(), &mut ty, buf.as_mut_ptr().cast(), &mut sz);
+            }
             RegCloseKey(hkey);
             if rc == 0 && (ty == REG_SZ || ty == REG_EXPAND_SZ) {
-                Some(utf16_z_to_string(&buf))
+                let n_u16 = ((sz as usize) / 2).min(buf.len());
+                Some(utf16_z_to_string(&buf[..n_u16]))
             } else {
                 None
             }
@@ -1040,18 +1265,54 @@ void main(uint3 dtid : SV_DispatchThreadID) {
     }
 
     fn detect_vcache_ccd_win32() -> (u64, bool) {
+        const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
         let mut needed = 0u32;
         unsafe {
             let _ = GetLogicalProcessorInformationEx(2, null_mut(), &mut needed);
             if needed == 0 || needed > 256 * 1024 {
                 return (0, false);
             }
-            let mut buf = vec![0u8; needed as usize];
-            if GetLogicalProcessorInformationEx(2, buf.as_mut_ptr(), &mut needed) == 0 {
+            let mut aligned = vec![0u64; (needed as usize).div_ceil(8)];
+            let mut ok = false;
+            for _ in 0..2 {
+                let mut cur = (aligned.len() * 8) as u32;
+                if GetLogicalProcessorInformationEx(2, aligned.as_mut_ptr().cast(), &mut cur) != 0 {
+                    needed = cur;
+                    ok = true;
+                    break;
+                }
+                if GetLastError() == ERROR_INSUFFICIENT_BUFFER && cur > 0 && cur <= 256 * 1024 {
+                    aligned.resize((cur as usize).div_ceil(8), 0u64);
+                } else {
+                    break;
+                }
+            }
+            if !ok {
                 return (0, false);
             }
-            let slices = parse_cache_l3_slices_win32(&buf[..needed as usize]);
-            pick_vcache_ccd_mask(&slices)
+            let raw = std::slice::from_raw_parts(aligned.as_ptr().cast::<u8>(), (needed as usize).min(aligned.len() * 8));
+            let all = super::parse_cache_l3_slices_all_groups_win32(raw);
+            let mut has_asym = false;
+            let mut global_max = 0u32;
+            if let (Some(min_sz), Some(max_sz)) = (
+                all.iter().map(|&(s, _, _)| s).min(),
+                all.iter().map(|&(s, _, _)| s).max(),
+            ) {
+                global_max = max_sz;
+                has_asym = all.len() >= 2
+                    && max_sz >= 64 * 1024 * 1024
+                    && max_sz > min_sz.saturating_mul(3) / 2;
+            }
+            let g0: Vec<(u32, u64)> = all
+                .iter()
+                .filter(|&&(_, g, _)| g == 0)
+                .map(|&(s, _, m)| (s, m))
+                .collect();
+            let (mut mask, g0_asym) = pick_vcache_ccd_mask(&g0);
+            if has_asym && !g0_asym && global_max >= 64 * 1024 * 1024 {
+                mask = g0.iter().filter(|&&(s, _)| s == global_max).fold(0u64, |acc, &(_, m)| acc | m);
+            }
+            (mask, has_asym || g0_asym)
         }
     }
 
@@ -1096,56 +1357,132 @@ void main(uint3 dtid : SV_DispatchThreadID) {
         }
     }
 
-    pub fn set_windows_high_perf_gpu_pref(exe_path: &Path) -> Result<(), String> {
+    pub fn probe_live_battery_state() -> (bool, u8) {
+        let mut sps = SystemPowerStatus::default();
+        unsafe {
+            if GetSystemPowerStatus(&mut sps) != 0 {
+                super::classify_battery_power_state(
+                    sps.ac_line_status,
+                    sps.battery_flag,
+                    sps.battery_life_percent,
+                )
+            } else {
+                (false, 100)
+            }
+        }
+    }
+
+    fn write_user_dx_prefs(
+        exe_path: &Path,
+        high_perf: Option<bool>,
+        flip_vrr: Option<bool>,
+    ) -> Result<(), String> {
         let mut hkey: *mut c_void = null_mut();
         let sub_s = "Software\\Microsoft\\DirectX\\UserGpuPreferences";
-        let name_s = exe_path.display().to_string();
+        let name_s = super::wb_normalize_win32_path(exe_path);
         let existing = read_reg_string(true, sub_s, &name_s);
-        let merged = merge_user_gpu_pref_value(existing.as_deref(), true)
-            .unwrap_or_else(|| "GpuPreference=2;".to_string());
+        let merged = super::merge_user_dx_prefs_value(existing.as_deref(), high_perf, flip_vrr);
         let sub = wide_z(sub_s);
         let name = wide_z(&name_s);
-        let val = wide_z(&merged);
         unsafe {
-            let rc = RegCreateKeyExW(HKEY_CURRENT_USER, sub.as_ptr(), 0, null(), 0, KEY_WRITE, null_mut(), &mut hkey, null_mut());
-            if rc != 0 {
-                return Err(format!("RegCreateKeyExW failed ({rc})"));
+            if let Some(val_s) = merged {
+                let rc = RegCreateKeyExW(
+                    HKEY_CURRENT_USER,
+                    sub.as_ptr(),
+                    0,
+                    null(),
+                    0,
+                    KEY_WRITE,
+                    null_mut(),
+                    &mut hkey,
+                    null_mut(),
+                );
+                if rc != 0 {
+                    return Err(format!("RegCreateKeyExW failed ({rc})"));
+                }
+                let val = wide_z(&val_s);
+                let rc2 = RegSetValueExW(
+                    hkey,
+                    name.as_ptr(),
+                    0,
+                    REG_SZ,
+                    val.as_ptr().cast(),
+                    (val.len() * 2) as u32,
+                );
+                RegCloseKey(hkey);
+                if rc2 != 0 {
+                    Err(format!("RegSetValueExW failed ({rc2})"))
+                } else {
+                    Ok(())
+                }
+            } else {
+                if RegOpenKeyExW(HKEY_CURRENT_USER, sub.as_ptr(), 0, KEY_WRITE, &mut hkey) != 0 {
+                    return Ok(());
+                }
+                let _ = RegDeleteValueW(hkey, name.as_ptr());
+                RegCloseKey(hkey);
+                Ok(())
             }
-            let rc2 = RegSetValueExW(hkey, name.as_ptr(), 0, REG_SZ, val.as_ptr().cast(), (val.len() * 2) as u32);
-            RegCloseKey(hkey);
-            if rc2 != 0 { Err(format!("RegSetValueExW failed ({rc2})")) } else { Ok(()) }
         }
+    }
+
+    pub fn set_windows_high_perf_gpu_pref(exe_path: &Path) -> Result<(), String> {
+        write_user_dx_prefs(exe_path, Some(true), None)
     }
 
     pub fn clear_windows_high_perf_gpu_pref(exe_path: &Path) -> Result<(), String> {
-        let mut hkey: *mut c_void = null_mut();
-        let sub_s = "Software\\Microsoft\\DirectX\\UserGpuPreferences";
-        let name_s = exe_path.display().to_string();
-        let existing = read_reg_string(true, sub_s, &name_s);
-        let remaining = merge_user_gpu_pref_value(existing.as_deref(), false);
-        let sub = wide_z(sub_s);
-        let name = wide_z(&name_s);
-        unsafe {
-            if RegOpenKeyExW(HKEY_CURRENT_USER, sub.as_ptr(), 0, KEY_WRITE, &mut hkey) != 0 {
-                return Ok(());
-            }
-            let rc = if let Some(rem) = remaining {
-                let val = wide_z(&rem);
-                RegSetValueExW(hkey, name.as_ptr(), 0, REG_SZ, val.as_ptr().cast(), (val.len() * 2) as u32)
-            } else {
-                let _ = RegDeleteValueW(hkey, name.as_ptr());
-                0
-            };
-            RegCloseKey(hkey);
-            if rc != 0 { Err(format!("RegSetValueExW failed ({rc})")) } else { Ok(()) }
-        }
+        write_user_dx_prefs(exe_path, Some(false), None)
     }
 
     pub fn has_windows_high_perf_gpu_pref(exe_path: &Path) -> bool {
-        read_reg_string(true, "Software\\Microsoft\\DirectX\\UserGpuPreferences", &exe_path.display().to_string())
-            .map(|v| v.split(';').any(|t| t.trim().eq_ignore_ascii_case("GpuPreference=2")))
-            .unwrap_or(false)
+        let clean = super::wb_normalize_win32_path(exe_path);
+        read_reg_string(
+            true,
+            "Software\\Microsoft\\DirectX\\UserGpuPreferences",
+            &clean,
+        )
+        .map(|v| v.split(';').any(|t| t.trim().eq_ignore_ascii_case("GpuPreference=2")))
+        .unwrap_or(false)
     }
+
+    pub fn set_windows_dx_flip_vrr_prefs(exe_path: &Path) -> Result<(), String> {
+        write_user_dx_prefs(exe_path, None, Some(true))
+    }
+
+    pub fn clear_windows_dx_flip_vrr_prefs(exe_path: &Path) -> Result<(), String> {
+        write_user_dx_prefs(exe_path, None, Some(false))
+    }
+
+    pub fn has_windows_dx_flip_vrr_prefs(exe_path: &Path) -> bool {
+        let clean = super::wb_normalize_win32_path(exe_path);
+        read_reg_string(
+            true,
+            "Software\\Microsoft\\DirectX\\UserGpuPreferences",
+            &clean,
+        )
+        .map(|v| {
+            let mut has_swap = false;
+            let mut has_vrr = false;
+            for tok in v.split(';') {
+                let tr = tok.trim();
+                if tr.eq_ignore_ascii_case("SwapEffectUpgradeEnable=1") {
+                    has_swap = true;
+                } else if tr.eq_ignore_ascii_case("VRROptimizeEnable=1") {
+                    has_vrr = true;
+                }
+            }
+            has_swap && has_vrr
+        })
+        .unwrap_or(false)
+    }
+}
+
+#[cfg(windows)]
+pub use win_hw::{load_dx_syms, FnCreateDxgiFactory1, FnD3d11CreateDevice, FnD3dCompile};
+
+pub fn enumerate_dxgi_adapters_and_displays() -> (Vec<WbGpuAdapterInfo>, Vec<WbDisplayOutputInfo>) {
+    #[cfg(windows)] { win_hw::enumerate_dxgi_adapters_and_displays() }
+    #[cfg(not(windows))] { (Vec::new(), Vec::new()) }
 }
 
 pub fn enumerate_dxgi_adapters() -> Vec<WbGpuAdapterInfo> {
@@ -1175,6 +1512,11 @@ pub fn probe_wb_system_env() -> WbSystemEnvInfo {
     #[cfg(not(windows))] { WbSystemEnvInfo::default() }
 }
 
+pub fn probe_live_battery_state() -> (bool, u8) {
+    #[cfg(windows)] { win_hw::probe_live_battery_state() }
+    #[cfg(not(windows))] { (false, 100) }
+}
+
 pub fn set_windows_high_perf_gpu_pref(exe_path: &Path) -> Result<(), String> {
     #[cfg(windows)] { win_hw::set_windows_high_perf_gpu_pref(exe_path) }
     #[cfg(not(windows))] { let _ = exe_path; Ok(()) }
@@ -1187,6 +1529,21 @@ pub fn clear_windows_high_perf_gpu_pref(exe_path: &Path) -> Result<(), String> {
 
 pub fn has_windows_high_perf_gpu_pref(exe_path: &Path) -> bool {
     #[cfg(windows)] { win_hw::has_windows_high_perf_gpu_pref(exe_path) }
+    #[cfg(not(windows))] { let _ = exe_path; false }
+}
+
+pub fn set_windows_dx_flip_vrr_prefs(exe_path: &Path) -> Result<(), String> {
+    #[cfg(windows)] { win_hw::set_windows_dx_flip_vrr_prefs(exe_path) }
+    #[cfg(not(windows))] { let _ = exe_path; Ok(()) }
+}
+
+pub fn clear_windows_dx_flip_vrr_prefs(exe_path: &Path) -> Result<(), String> {
+    #[cfg(windows)] { win_hw::clear_windows_dx_flip_vrr_prefs(exe_path) }
+    #[cfg(not(windows))] { let _ = exe_path; Ok(()) }
+}
+
+pub fn has_windows_dx_flip_vrr_prefs(exe_path: &Path) -> bool {
+    #[cfg(windows)] { win_hw::has_windows_dx_flip_vrr_prefs(exe_path) }
     #[cfg(not(windows))] { let _ = exe_path; false }
 }
 
@@ -1214,16 +1571,23 @@ pub fn read_wegame_registry_roots() -> Vec<PathBuf> {
 pub fn read_steam_registry_path() -> Option<PathBuf> {
     #[cfg(windows)]
     {
+        let mut fallback: Option<PathBuf> = None;
         for (hkcu, sub, val) in [
             (true, "Software\\Valve\\Steam", "SteamPath"),
             (false, "SOFTWARE\\WOW6432Node\\Valve\\Steam", "InstallPath"),
             (false, "SOFTWARE\\Valve\\Steam", "InstallPath"),
         ] {
             if let Some(s) = win_hw::read_reg_string(hkcu, sub, val).filter(|s| !s.is_empty()) {
-                return Some(PathBuf::from(s.replace('/', "\\")));
+                let p = PathBuf::from(s.replace('/', "\\"));
+                if p.is_dir() {
+                    return Some(p);
+                }
+                if fallback.is_none() {
+                    fallback = Some(p);
+                }
             }
         }
-        None
+        fallback
     }
     #[cfg(not(windows))] { None }
 }
@@ -1242,15 +1606,23 @@ pub fn discover_epic_wukong_installs() -> Vec<WbStorefrontInstall> {
         if p.extension().and_then(|e| e.to_str()).unwrap_or("").eq_ignore_ascii_case("item") {
             if let Ok(txt) = fs::read_to_string(&p) {
                 if let Some((loc, uri)) = parse_epic_item_manifest(&txt) {
-                    let root = PathBuf::from(loc);
+                    let root = PathBuf::from(wb_normalize_win32_path(Path::new(&loc)));
+                    let rlow = root.to_string_lossy().to_ascii_lowercase();
+                    if rlow.contains("benchmark") || root.to_string_lossy().contains("性能测试") {
+                        continue;
+                    }
                     let exe_a = root.join("b1").join("Binaries").join("Win64").join("b1-Win64-Shipping.exe");
                     let exe = if exe_a.is_file() { Some(exe_a) } else { None };
                     let paks = root.join("b1").join("Content").join("Paks");
+                    let paks_dir = if paks.is_dir() { Some(paks) } else { None };
+                    if exe.is_none() && paks_dir.is_none() {
+                        continue;
+                    }
                     out.push(WbStorefrontInstall {
                         storefront: "Epic Games",
                         root,
                         exe,
-                        paks_dir: if paks.is_dir() { Some(paks) } else { None },
+                        paks_dir,
                         launch_uri: uri,
                     });
                 }
@@ -1275,6 +1647,8 @@ mod tests {
         assert_eq!(got.0, "E:\\EpicGames\\BlackMythWukong");
         assert!(got.1.contains("b1_epic_app"));
         assert!(parse_epic_item_manifest(r#"{"DisplayName":"Fortnite","InstallLocation":"C:\\F"}"#).is_none());
+        assert!(parse_epic_item_manifest(r#"{"DisplayName":"黑神话：悟空","LaunchExecutable":"b1.exe","InstallLocation":"D:\\BMW"}"#).is_some());
+        assert!(parse_epic_item_manifest(r#"{"DisplayName":"Black Myth: Wukong Benchmark Tool","InstallLocation":"D:\\BMWBench"}"#).is_none());
     }
 
     #[test]
@@ -1369,5 +1743,88 @@ mod tests {
         assert_eq!(classify_battery_power_state(0, 0xFF, 255), (false, 100));
         assert_eq!(classify_battery_power_state(0, 1, 65), (true, 65));
         assert_eq!(classify_battery_power_state(1, 8, 82), (false, 82));
+    }
+
+    #[test]
+    fn dx_flip_vrr_pref_merge_preserves_siblings_and_clears_cleanly() {
+        assert_eq!(
+            merge_user_dx_prefs_value(Some("AutoHDREnable=2097;"), None, Some(true)),
+            Some("AutoHDREnable=2097;SwapEffectUpgradeEnable=1;VRROptimizeEnable=1;".to_string())
+        );
+        assert_eq!(
+            merge_user_dx_prefs_value(
+                Some("AutoHDREnable=2097;GpuPreference=2;SwapEffectUpgradeEnable=0;"),
+                None,
+                Some(true),
+            ),
+            Some("AutoHDREnable=2097;GpuPreference=2;SwapEffectUpgradeEnable=1;VRROptimizeEnable=1;".to_string())
+        );
+        assert_eq!(
+            merge_user_dx_prefs_value(
+                Some("AutoHDREnable=2097;SwapEffectUpgradeEnable=1;VRROptimizeEnable=1;GpuPreference=2;"),
+                None,
+                Some(false),
+            ),
+            Some("AutoHDREnable=2097;GpuPreference=2;".to_string())
+        );
+        assert_eq!(
+            merge_user_dx_prefs_value(
+                Some("SwapEffectUpgradeEnable=1;VRROptimizeEnable=1;"),
+                None,
+                Some(false),
+            ),
+            None
+        );
+        assert_eq!(
+            merge_user_dx_prefs_value(None, Some(true), Some(true)),
+            Some("SwapEffectUpgradeEnable=1;VRROptimizeEnable=1;GpuPreference=2;".to_string())
+        );
+    }
+
+    #[test]
+    fn cache_l3_slices_all_groups_parses_multigroup_and_group1() {
+        let mut buf = vec![0u8; 72];
+        // CACHE_RELATIONSHIP with GroupCount = 2 (total size 72 = 40 + 2*16)
+        buf[0..4].copy_from_slice(&2u32.to_ne_bytes()); // RelationCache
+        buf[4..8].copy_from_slice(&72u32.to_ne_bytes()); // Size
+        buf[8] = 3; // Level 3
+        buf[12..16].copy_from_slice(&(96u32 * 1024 * 1024).to_ne_bytes()); // 96 MiB V-Cache
+        buf[16..20].copy_from_slice(&0u32.to_ne_bytes()); // Unified
+        buf[38..40].copy_from_slice(&2u16.to_ne_bytes()); // GroupCount = 2
+        buf[40..48].copy_from_slice(&0x00FFu64.to_ne_bytes()); // Group 0 mask
+        buf[48..50].copy_from_slice(&0u16.to_ne_bytes()); // Group 0
+        buf[56..64].copy_from_slice(&0xFF00u64.to_ne_bytes()); // Group 1 mask
+        buf[64..66].copy_from_slice(&1u16.to_ne_bytes()); // Group 1
+        let all = parse_cache_l3_slices_all_groups_win32(&buf);
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0], (96 * 1024 * 1024, 0, 0x00FF));
+        assert_eq!(all[1], (96 * 1024 * 1024, 1, 0xFF00));
+        let g0 = parse_cache_l3_slices_win32(&buf);
+        assert_eq!(g0, vec![(96 * 1024 * 1024, 0x00FF)]);
+    }
+
+    #[test]
+    fn v360_hdr_colorspace_vcache_strix_point_epic_zh_benchmark_and_path_norm() {
+        assert!(is_dxgi_hdr_color_space(1));
+        assert!(is_dxgi_hdr_color_space(12));
+        assert!(is_dxgi_hdr_color_space(13));
+        assert!(is_dxgi_hdr_color_space(14));
+        assert!(is_dxgi_hdr_color_space(16));
+        assert!(!is_dxgi_hdr_color_space(0));
+        assert!(!is_dxgi_hdr_color_space(10)); // SDR YCbCr G22 P2020
+
+        assert_eq!(wb_normalize_win32_path(Path::new(r"\\?\UNC\srv\share/b1/b1.exe")), r"\\srv\share\b1\b1.exe");
+        assert_eq!(wb_normalize_win32_path(Path::new(r"\\?\C:/Games/Wukong/b1.exe")), r"C:\Games\Wukong\b1.exe");
+
+        // Strix Point 16 MiB + 8 MiB L3 is NOT X3D V-Cache.
+        let strix = [(16 * 1024 * 1024, 0x00FFu64), (8 * 1024 * 1024, 0xFF00u64)];
+        assert_eq!(pick_vcache_ccd_mask(&strix), (0, false));
+
+        // Chinese benchmark manifest rejected; embedded key name inside DisplayName ignored.
+        let zh_bench = r#"{"DisplayName":"黑神话：悟空 性能测试工具","InstallLocation":"D:/Epic/BMWBench","AppName":"b1bench"}"#;
+        assert!(parse_epic_item_manifest(zh_bench).is_none());
+        let tricky = r#"{"Note":"fake \"InstallLocation\" text","DisplayName":"Black Myth: Wukong","InstallLocation":"D:/Epic/Wukong","AppName":"wukong123"}"#;
+        let parsed = parse_epic_item_manifest(tricky).unwrap();
+        assert_eq!(parsed.0, "D:/Epic/Wukong");
     }
 }

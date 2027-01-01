@@ -69,9 +69,58 @@ pub struct GlideTexture {
     pub w: usize,
     pub h: usize,
     pub rgba: Vec<[u8; 4]>,
+    pub mips: Vec<(usize, usize, Vec<[u8; 4]>)>,
 }
 
 impl GlideTexture {
+    fn build_mips(w: usize, h: usize, base: &[[u8; 4]]) -> Vec<(usize, usize, Vec<[u8; 4]>)> {
+        static SRGB_TO_LIN: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+        let lut = SRGB_TO_LIN.get_or_init(|| {
+            let mut t = [0.0_f32; 256];
+            for (i, slot) in t.iter_mut().enumerate() {
+                let s = i as f32 / 255.0;
+                *slot = if s <= 0.040_45 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) };
+            }
+            t
+        });
+        let lin_to_srgb = |x: f32| -> u8 {
+            let c = x.clamp(0.0, 1.0);
+            let s = if c <= 0.003_130_8 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 };
+            (s * 255.0).round().clamp(0.0, 255.0) as u8
+        };
+        let mut mips = Vec::new();
+        let (mut cw, mut ch) = (w, h);
+        let mut prev: &[[u8; 4]] = base;
+        while cw > 1 || ch > 1 {
+            let nw = (cw / 2).max(1);
+            let nh = (ch / 2).max(1);
+            let mut level = vec![[0u8; 4]; nw * nh];
+            for y in 0..nh {
+                let y0 = (y * 2).min(ch - 1);
+                let y1 = (y0 + 1).min(ch - 1);
+                for x in 0..nw {
+                    let x0 = (x * 2).min(cw - 1);
+                    let x1 = (x0 + 1).min(cw - 1);
+                    let c00 = prev[y0 * cw + x0];
+                    let c10 = prev[y0 * cw + x1];
+                    let c01 = prev[y1 * cw + x0];
+                    let c11 = prev[y1 * cw + x1];
+                    level[y * nw + x] = [
+                        lin_to_srgb(0.25 * (lut[c00[0] as usize] + lut[c10[0] as usize] + lut[c01[0] as usize] + lut[c11[0] as usize])),
+                        lin_to_srgb(0.25 * (lut[c00[1] as usize] + lut[c10[1] as usize] + lut[c01[1] as usize] + lut[c11[1] as usize])),
+                        lin_to_srgb(0.25 * (lut[c00[2] as usize] + lut[c10[2] as usize] + lut[c01[2] as usize] + lut[c11[2] as usize])),
+                        ((c00[3] as u16 + c10[3] as u16 + c01[3] as u16 + c11[3] as u16 + 2) >> 2) as u8,
+                    ];
+                }
+            }
+            mips.push((nw, nh, level));
+            cw = nw;
+            ch = nh;
+            prev = &mips[mips.len() - 1].2;
+        }
+        mips
+    }
+
     pub fn checker_checker_stone(w: usize, h: usize, warm: bool) -> Self {
         let mut rgba = vec![[0u8; 4]; w * h];
         for y in 0..h {
@@ -96,22 +145,38 @@ impl GlideTexture {
                 ];
             }
         }
-        Self { w, h, rgba }
+        let mips = Self::build_mips(w, h, &rgba);
+        Self { w, h, rgba, mips }
     }
 
-    pub fn sample_bilinear(&self, u: f32, v: f32) -> [f32; 4] {
-        let fu = u.rem_euclid(1.0) * (self.w as f32);
-        let fv = v.rem_euclid(1.0) * (self.h as f32);
-        let x0 = (fu.floor() as usize) % self.w;
-        let y0 = (fv.floor() as usize) % self.h;
-        let x1 = (x0 + 1) % self.w;
-        let y1 = (y0 + 1) % self.h;
-        let tx = fu - fu.floor();
-        let ty = fv - fv.floor();
-        let c00 = self.rgba[y0 * self.w + x0];
-        let c10 = self.rgba[y0 * self.w + x1];
-        let c01 = self.rgba[y1 * self.w + x0];
-        let c11 = self.rgba[y1 * self.w + x1];
+    #[inline]
+    fn sample_bilinear_level(rgba: &[[u8; 4]], w: usize, h: usize, u: f32, v: f32) -> [f32; 4] {
+        let fu = u.rem_euclid(1.0) * (w as f32);
+        let fv = v.rem_euclid(1.0) * (h as f32);
+        let fx = fu.floor();
+        let fy = fv.floor();
+        let x0i = fx as usize;
+        let y0i = fy as usize;
+        let (x0, x1) = if w.is_power_of_two() {
+            let m = w - 1;
+            (x0i & m, (x0i + 1) & m)
+        } else {
+            let a = x0i % w;
+            (a, (a + 1) % w)
+        };
+        let (y0, y1) = if h.is_power_of_two() {
+            let m = h - 1;
+            (y0i & m, (y0i + 1) & m)
+        } else {
+            let a = y0i % h;
+            (a, (a + 1) % h)
+        };
+        let tx = fu - fx;
+        let ty = fv - fy;
+        let c00 = rgba[y0 * w + x0];
+        let c10 = rgba[y0 * w + x1];
+        let c01 = rgba[y1 * w + x0];
+        let c11 = rgba[y1 * w + x1];
         let w00 = (1.0 - tx) * (1.0 - ty);
         let w10 = tx * (1.0 - ty);
         let w01 = (1.0 - tx) * ty;
@@ -127,7 +192,48 @@ impl GlideTexture {
         out
     }
 
+    pub fn sample_bilinear(&self, u: f32, v: f32) -> [f32; 4] {
+        if self.w == 0 || self.h == 0 || self.rgba.len() < self.w.saturating_mul(self.h) {
+            return [0.0; 4];
+        }
+        Self::sample_bilinear_level(&self.rgba, self.w, self.h, u, v)
+    }
+
+    pub fn sample_trilinear(&self, u: f32, v: f32, lod: f32) -> [f32; 4] {
+        if self.w == 0 || self.h == 0 || self.rgba.len() < self.w.saturating_mul(self.h) {
+            return [0.0; 4];
+        }
+        if self.mips.is_empty() || lod <= 0.0 {
+            return Self::sample_bilinear_level(&self.rgba, self.w, self.h, u, v);
+        }
+        let max_l = self.mips.len() as f32;
+        let cl = lod.clamp(0.0, max_l);
+        let l0 = cl.floor() as usize;
+        let l1 = (l0 + 1).min(self.mips.len());
+        let frac = cl - (l0 as f32);
+        let a = if l0 == 0 {
+            Self::sample_bilinear_level(&self.rgba, self.w, self.h, u, v)
+        } else {
+            let (mw, mh, ref buf) = self.mips[l0 - 1];
+            Self::sample_bilinear_level(buf, mw, mh, u, v)
+        };
+        if l1 == l0 || frac <= 1e-4 {
+            return a;
+        }
+        let (mw, mh, ref buf) = self.mips[l1 - 1];
+        let b = Self::sample_bilinear_level(buf, mw, mh, u, v);
+        [
+            a[0] + (b[0] - a[0]) * frac,
+            a[1] + (b[1] - a[1]) * frac,
+            a[2] + (b[2] - a[2]) * frac,
+            a[3] + (b[3] - a[3]) * frac,
+        ]
+    }
+
     pub fn sample_nearest(&self, u: f32, v: f32) -> [f32; 4] {
+        if self.w == 0 || self.h == 0 || self.rgba.len() < self.w.saturating_mul(self.h) {
+            return [0.0; 4];
+        }
         let x = ((u.rem_euclid(1.0) * (self.w as f32)) as usize) % self.w;
         let y = ((v.rem_euclid(1.0) * (self.h as f32)) as usize) % self.h;
         let c = self.rgba[y * self.w + x];
@@ -168,6 +274,8 @@ pub struct Voodoo3dfxRasterizer {
     pub zbuf: Vec<f32>,
     pub textures: Vec<GlideTexture>,
     pub tris: Vec<VoodooTri>,
+    tile_tris: Vec<Vec<u32>>,
+    active_tiles: Vec<usize>,
     pub stats: VoodooStats,
 }
 
@@ -190,6 +298,8 @@ impl Voodoo3dfxRasterizer {
                 GlideTexture::checker_checker_stone(128, 128, false),
             ],
             tris: Vec::with_capacity(256),
+            tile_tris: Vec::new(),
+            active_tiles: Vec::new(),
             stats: VoodooStats::default(),
         }
     }
@@ -211,7 +321,7 @@ impl Voodoo3dfxRasterizer {
 
     pub fn submit_triangle(&mut self, a: GlideVertex, b: GlideVertex, c: GlideVertex, tex_idx: usize, alpha_blend: bool) {
         let area2 = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
-        if area2.abs() < 0.25 {
+        if !area2.is_finite() || area2.abs() < 0.25 || self.textures.is_empty() {
             return;
         }
         let min_x = a.x.min(b.x).min(c.x).floor().max(0.0) as i32;
@@ -223,7 +333,7 @@ impl Voodoo3dfxRasterizer {
         }
         self.tris.push(VoodooTri {
             v: [a, b, c],
-            tex_idx: tex_idx % self.textures.len().max(1),
+            tex_idx: tex_idx % self.textures.len(),
             alpha_blend,
             area2,
             min_x,
@@ -240,7 +350,13 @@ impl Voodoo3dfxRasterizer {
         let tx_n = (w + 15) / 16;
         let ty_n = (h + 15) / 16;
         let total_tiles = tx_n * ty_n;
-        let mut tile_tris: Vec<Vec<u32>> = vec![Vec::new(); total_tiles];
+        let mut tile_tris = std::mem::take(&mut self.tile_tris);
+        if tile_tris.len() != total_tiles {
+            tile_tris.resize_with(total_tiles, Vec::new);
+        }
+        for v in &mut tile_tris {
+            v.clear();
+        }
         for (ti, tri) in self.tris.iter().enumerate() {
             let x0 = (tri.min_x as usize) / 16;
             let x1 = (tri.max_x as usize) / 16;
@@ -252,11 +368,13 @@ impl Voodoo3dfxRasterizer {
                 }
             }
         }
-        let mut active_tiles: Vec<usize> = tile_tris
-            .iter()
-            .enumerate()
-            .filter_map(|(i, v)| if v.is_empty() { None } else { Some(i) })
-            .collect();
+        let mut active_tiles = std::mem::take(&mut self.active_tiles);
+        active_tiles.clear();
+        for (i, v) in tile_tris.iter().enumerate() {
+            if !v.is_empty() {
+                active_tiles.push(i);
+            }
+        }
         if cfg.tdfx_tile_lpt_split {
             active_tiles.sort_unstable_by(|&a, &b| tile_tris[b].len().cmp(&tile_tris[a].len()));
         }
@@ -272,6 +390,10 @@ impl Voodoo3dfxRasterizer {
         let c_ptr = SendSlicePtr::new(&mut self.color);
         let z_ptr = SendSlicePtr::new(&mut self.zbuf);
         let px_count = std::sync::atomic::AtomicUsize::new(0);
+        #[cfg(target_arch = "x86_64")]
+        let use_avx2 = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma");
+        #[cfg(not(target_arch = "x86_64"))]
+        let use_avx2 = false;
 
         pool.par_for(active_ref.len(), 1, |js, je| {
             let mut local_px = 0usize;
@@ -293,72 +415,268 @@ impl Voodoo3dfxRasterizer {
                         continue;
                     }
                     let inv_a = 1.0 / tri.area2;
-                    let tex = &texs_ref[tri.tex_idx];
+                    let Some(tex) = texs_ref.get(tri.tex_idx) else {
+                        continue;
+                    };
                     let [v0, v1, v2] = tri.v;
+                    // Incremental edge steppers + top-left fill rule bias prevent cracks/double-draws on shared edges.
+                    let sign = if tri.area2 >= 0.0 { 1.0_f32 } else { -1.0_f32 };
+                    let e0_dx = -(v2.y - v1.y) * inv_a;
+                    let e0_dy = (v2.x - v1.x) * inv_a;
+                    let e1_dx = -(v0.y - v2.y) * inv_a;
+                    let e1_dy = (v0.x - v2.x) * inv_a;
+                    let e2_dx = -(v1.y - v0.y) * inv_a;
+                    let e2_dy = (v1.x - v0.x) * inv_a;
+                    let is_tl = |ax: f32, ay: f32, bx: f32, by: f32| -> bool {
+                        let dy = (by - ay) * sign;
+                        let dx = (bx - ax) * sign;
+                        dy < 0.0 || (dy == 0.0 && dx > 0.0)
+                    };
+                    let b0 = if is_tl(v1.x, v1.y, v2.x, v2.y) { 0.0_f32 } else { 1e-6_f32 };
+                    let b1 = if is_tl(v2.x, v2.y, v0.x, v0.y) { 0.0_f32 } else { 1e-6_f32 };
+                    let b2 = if is_tl(v0.x, v0.y, v1.x, v1.y) { 0.0_f32 } else { 1e-6_f32 };
+                    let (r0w, g0w, b0w, a0w) = (v0.r * v0.oow, v0.g * v0.oow, v0.b * v0.oow, v0.a * v0.oow);
+                    let (r1w, g1w, b1w, a1w) = (v1.r * v1.oow, v1.g * v1.oow, v1.b * v1.oow, v1.a * v1.oow);
+                    let (r2w, g2w, b2w, a2w) = (v2.r * v2.oow, v2.g * v2.oow, v2.b * v2.oow, v2.a * v2.oow);
+                    // Per-triangle perspective-correct attribute derivatives for per-tile mipmap LOD.
+                    let oow_dx = v0.oow * e0_dx + v1.oow * e1_dx + v2.oow * e2_dx;
+                    let oow_dy = v0.oow * e0_dy + v1.oow * e1_dy + v2.oow * e2_dy;
+                    let sow_dx = v0.sow * e0_dx + v1.sow * e1_dx + v2.sow * e2_dx;
+                    let sow_dy = v0.sow * e0_dy + v1.sow * e1_dy + v2.sow * e2_dy;
+                    let tow_dx = v0.tow * e0_dx + v1.tow * e1_dx + v2.tow * e2_dx;
+                    let tow_dy = v0.tow * e0_dy + v1.tow * e1_dy + v2.tow * e2_dy;
+
+                    let x_start = (xa as f32) + 0.5;
+                    let y_start = (ya as f32) + 0.5;
+                    let mut e0_row = ((v2.x - v1.x) * (y_start - v1.y) - (v2.y - v1.y) * (x_start - v1.x)) * inv_a;
+                    let mut e1_row = ((v0.x - v2.x) * (y_start - v2.y) - (v0.y - v2.y) * (x_start - v2.x)) * inv_a;
+                    let mut e2_row = ((v1.x - v0.x) * (y_start - v0.y) - (v1.y - v0.y) * (x_start - v0.x)) * inv_a;
+
+                    // 4-corner tile trivial-reject / trivial-accept test.
+                    let tw_s = ((xb - xa).saturating_sub(1)) as f32;
+                    let th_s = ((yb - ya).saturating_sub(1)) as f32;
+                    let e0_corners = [
+                        e0_row,
+                        e0_row + e0_dx * tw_s,
+                        e0_row + e0_dy * th_s,
+                        e0_row + e0_dx * tw_s + e0_dy * th_s,
+                    ];
+                    let e1_corners = [
+                        e1_row,
+                        e1_row + e1_dx * tw_s,
+                        e1_row + e1_dy * th_s,
+                        e1_row + e1_dx * tw_s + e1_dy * th_s,
+                    ];
+                    let e2_corners = [
+                        e2_row,
+                        e2_row + e2_dx * tw_s,
+                        e2_row + e2_dy * th_s,
+                        e2_row + e2_dx * tw_s + e2_dy * th_s,
+                    ];
+                    if e0_corners.iter().all(|&e| e < b0)
+                        || e1_corners.iter().all(|&e| e < b1)
+                        || e2_corners.iter().all(|&e| e < b2)
+                    {
+                        continue;
+                    }
+                    let trivial_accept = e0_corners.iter().all(|&e| e >= b0)
+                        && e1_corners.iter().all(|&e| e >= b1)
+                        && e2_corners.iter().all(|&e| e >= b2);
+
+                    // Per-tile midpoint perspective-correct mipmap LOD.
+                    let tile_lod = if bilinear {
+                        let e0_c = e0_row + 0.5 * (e0_dx * tw_s + e0_dy * th_s);
+                        let e1_c = e1_row + 0.5 * (e1_dx * tw_s + e1_dy * th_s);
+                        let e2_c = e2_row + 0.5 * (e2_dx * tw_s + e2_dy * th_s);
+                        let oow_c = (v0.oow * e0_c + v1.oow * e1_c + v2.oow * e2_c).max(1e-5);
+                        let inv_wc = 1.0 / oow_c;
+                        let u_c = (v0.sow * e0_c + v1.sow * e1_c + v2.sow * e2_c) * inv_wc;
+                        let v_c = (v0.tow * e0_c + v1.tow * e1_c + v2.tow * e2_c) * inv_wc;
+                        let du_dx = (sow_dx - u_c * oow_dx) * inv_wc * (tex.w as f32);
+                        let dv_dx = (tow_dx - v_c * oow_dx) * inv_wc * (tex.h as f32);
+                        let du_dy = (sow_dy - u_c * oow_dy) * inv_wc * (tex.w as f32);
+                        let dv_dy = (tow_dy - v_c * oow_dy) * inv_wc * (tex.h as f32);
+                        let rho = (du_dx * du_dx + dv_dx * dv_dx)
+                            .max(du_dy * du_dy + dv_dy * dv_dy)
+                            .sqrt();
+                        rho.max(1.0).log2()
+                    } else {
+                        0.0
+                    };
+
                     for py in ya..yb {
-                        let y = (py as f32) + 0.5;
-                        for px in xa..xb {
-                            let x = (px as f32) + 0.5;
-                            let e0 = ((v2.x - v1.x) * (y - v1.y) - (v2.y - v1.y) * (x - v1.x)) * inv_a;
-                            let e1 = ((v0.x - v2.x) * (y - v2.y) - (v0.y - v2.y) * (x - v2.x)) * inv_a;
-                            let e2 = ((v1.x - v0.x) * (y - v0.y) - (v1.y - v0.y) * (x - v0.x)) * inv_a;
-                            if e0 < 0.0 || e1 < 0.0 || e2 < 0.0 {
-                                continue;
+                        let mut e0 = e0_row;
+                        let mut e1 = e1_row;
+                        let mut e2 = e2_row;
+                        let mut px = xa;
+                        #[cfg(target_arch = "x86_64")]
+                        if use_avx2 {
+                            #[target_feature(enable = "avx2,fma")]
+                            unsafe fn eval_edge_z_mask8(
+                                e0: f32, e1: f32, e2: f32,
+                                e0_dx: f32, e1_dx: f32, e2_dx: f32,
+                                b0: f32, b1: f32, b2: f32,
+                                z0: f32, z1: f32, z2: f32,
+                                trivial: bool,
+                                cur_z_ptr: *const f32,
+                                z24: bool,
+                            ) -> (u8, [f32; 8]) {
+                                use std::arch::x86_64::*;
+                                let lanes = _mm256_setr_ps(0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0);
+                                let ve0 = _mm256_fmadd_ps(_mm256_set1_ps(e0_dx), lanes, _mm256_set1_ps(e0));
+                                let ve1 = _mm256_fmadd_ps(_mm256_set1_ps(e1_dx), lanes, _mm256_set1_ps(e1));
+                                let ve2 = _mm256_fmadd_ps(_mm256_set1_ps(e2_dx), lanes, _mm256_set1_ps(e2));
+                                let mut mask = if trivial {
+                                    0xFFu8
+                                } else {
+                                    let m0 = _mm256_cmp_ps(ve0, _mm256_set1_ps(b0), _CMP_GE_OQ);
+                                    let m1 = _mm256_cmp_ps(ve1, _mm256_set1_ps(b1), _CMP_GE_OQ);
+                                    let m2 = _mm256_cmp_ps(ve2, _mm256_set1_ps(b2), _CMP_GE_OQ);
+                                    _mm256_movemask_ps(_mm256_and_ps(_mm256_and_ps(m0, m1), m2)) as u8
+                                };
+                                let vz_raw = _mm256_fmadd_ps(
+                                    _mm256_set1_ps(z0), ve0,
+                                    _mm256_fmadd_ps(_mm256_set1_ps(z1), ve1, _mm256_mul_ps(_mm256_set1_ps(z2), ve2)),
+                                );
+                                let vz = _mm256_min_ps(_mm256_max_ps(vz_raw, _mm256_setzero_ps()), _mm256_set1_ps(1.0));
+                                if z24 && mask != 0 {
+                                    let cur_z = _mm256_loadu_ps(cur_z_ptr);
+                                    mask &= _mm256_movemask_ps(_mm256_cmp_ps(vz, cur_z, _CMP_LT_OQ)) as u8;
+                                }
+                                let mut z_arr = [0.0_f32; 8];
+                                _mm256_storeu_ps(z_arr.as_mut_ptr(), vz);
+                                (mask, z_arr)
                             }
-                            let z = (v0.z * e0 + v1.z * e1 + v2.z * e2).clamp(0.0, 1.0);
-                            let idx = py * w + px;
-                            if z24 {
-                                // SAFETY: disjoint 16x16 tile pixel ownership in parallel worker.
-                                let cur_z = unsafe { *z_ptr.get_mut(idx) };
-                                if z >= cur_z {
-                                    continue;
+                            while px + 8 <= xb {
+                                let row_idx = py * w + px;
+                                // SAFETY: runtime AVX2+FMA checked; row_idx..row_idx+8 inside tile bounds.
+                                let (mut mask, z_arr) = unsafe {
+                                    eval_edge_z_mask8(
+                                        e0, e1, e2, e0_dx, e1_dx, e2_dx, b0, b1, b2,
+                                        v0.z, v1.z, v2.z, trivial_accept, z_ptr.get_mut(row_idx), z24,
+                                    )
+                                };
+                                while mask != 0 {
+                                    let lane = mask.trailing_zeros() as usize;
+                                    mask &= mask - 1;
+                                    let lf = lane as f32;
+                                    let le0 = e0 + e0_dx * lf;
+                                    let le1 = e1 + e1_dx * lf;
+                                    let le2 = e2 + e2_dx * lf;
+                                    let z = z_arr[lane];
+                                    let cpx = px + lane;
+                                    let idx = row_idx + lane;
+                                    let oow = (v0.oow * le0 + v1.oow * le1 + v2.oow * le2).max(1e-5);
+                                    let inv_w = 1.0 / oow;
+                                    let u = (v0.sow * le0 + v1.sow * le1 + v2.sow * le2) * inv_w;
+                                    let v = (v0.tow * le0 + v1.tow * le1 + v2.tow * le2) * inv_w;
+                                    let tc = if bilinear { tex.sample_trilinear(u, v, tile_lod) } else { tex.sample_nearest(u, v) };
+                                    let mut r = tc[0] * (r0w * le0 + r1w * le1 + r2w * le2) * inv_w;
+                                    let mut g = tc[1] * (g0w * le0 + g1w * le1 + g2w * le2) * inv_w;
+                                    let mut b = tc[2] * (b0w * le0 + b1w * le1 + b2w * le2) * inv_w;
+                                    let alpha = (a0w * le0 + a1w * le1 + a2w * le2) * inv_w * tc[3];
+                                    if fog {
+                                        let fog_f = ((z - 0.15) * 1.15).clamp(0.0, 0.72);
+                                        r = r * (1.0 - fog_f) + 0.08 * fog_f;
+                                        g = g * (1.0 - fog_f) + 0.12 * fog_f;
+                                        b = b * (1.0 - fog_f) + 0.22 * fog_f;
+                                    }
+                                    if tri.alpha_blend && alpha < 0.99 {
+                                        // SAFETY: exclusive tile pixel ownership.
+                                        let dst = unsafe { *c_ptr.get_mut(idx) };
+                                        r = r * alpha + (dst[0] as f32 / 255.0) * (1.0 - alpha);
+                                        g = g * alpha + (dst[1] as f32 / 255.0) * (1.0 - alpha);
+                                        b = b * alpha + (dst[2] as f32 / 255.0) * (1.0 - alpha);
+                                    } else if z24 {
+                                        // SAFETY: exclusive tile pixel ownership.
+                                        unsafe { z_ptr.write(idx, z); }
+                                    }
+                                    let d = if dither { VOODOO_DITHER_4X4[py & 3][cpx & 3] * (2.5 / 255.0) } else { 0.0 };
+                                    let out_px = [
+                                        ((r + d) * 255.0).clamp(0.0, 255.0) as u8,
+                                        ((g + d) * 255.0).clamp(0.0, 255.0) as u8,
+                                        ((b + d) * 255.0).clamp(0.0, 255.0) as u8,
+                                        255,
+                                    ];
+                                    // SAFETY: exclusive tile pixel ownership.
+                                    unsafe { c_ptr.write(idx, out_px); }
+                                    local_px += 1;
+                                }
+                                e0 += e0_dx * 8.0;
+                                e1 += e1_dx * 8.0;
+                                e2 += e2_dx * 8.0;
+                                px += 8;
+                            }
+                        }
+                        let _ = use_avx2;
+                        while px < xb {
+                            if trivial_accept || (e0 >= b0 && e1 >= b1 && e2 >= b2) {
+                                let z = (v0.z * e0 + v1.z * e1 + v2.z * e2).clamp(0.0, 1.0);
+                                let idx = py * w + px;
+                                let mut pass = true;
+                                if z24 {
+                                    // SAFETY: disjoint 16x16 tile pixel ownership in parallel worker.
+                                    let cur_z = unsafe { *z_ptr.get_mut(idx) };
+                                    pass = z < cur_z;
+                                }
+                                if pass {
+                                    let oow = (v0.oow * e0 + v1.oow * e1 + v2.oow * e2).max(1e-5);
+                                    let inv_w = 1.0 / oow;
+                                    let u = (v0.sow * e0 + v1.sow * e1 + v2.sow * e2) * inv_w;
+                                    let v = (v0.tow * e0 + v1.tow * e1 + v2.tow * e2) * inv_w;
+                                    let tc = if bilinear { tex.sample_trilinear(u, v, tile_lod) } else { tex.sample_nearest(u, v) };
+                                    let mut r = tc[0] * (r0w * e0 + r1w * e1 + r2w * e2) * inv_w;
+                                    let mut g = tc[1] * (g0w * e0 + g1w * e1 + g2w * e2) * inv_w;
+                                    let mut b = tc[2] * (b0w * e0 + b1w * e1 + b2w * e2) * inv_w;
+                                    let alpha = (a0w * e0 + a1w * e1 + a2w * e2) * inv_w * tc[3];
+                                    if fog {
+                                        let fog_f = ((z - 0.15) * 1.15).clamp(0.0, 0.72);
+                                        r = r * (1.0 - fog_f) + 0.08 * fog_f;
+                                        g = g * (1.0 - fog_f) + 0.12 * fog_f;
+                                        b = b * (1.0 - fog_f) + 0.22 * fog_f;
+                                    }
+                                    if tri.alpha_blend && alpha < 0.99 {
+                                        // SAFETY: exclusive tile pixel ownership.
+                                        let dst = unsafe { *c_ptr.get_mut(idx) };
+                                        r = r * alpha + (dst[0] as f32 / 255.0) * (1.0 - alpha);
+                                        g = g * alpha + (dst[1] as f32 / 255.0) * (1.0 - alpha);
+                                        b = b * alpha + (dst[2] as f32 / 255.0) * (1.0 - alpha);
+                                    } else if z24 {
+                                        // SAFETY: exclusive tile pixel ownership.
+                                        unsafe { z_ptr.write(idx, z); }
+                                    }
+                                    let d = if dither { VOODOO_DITHER_4X4[py & 3][px & 3] * (2.5 / 255.0) } else { 0.0 };
+                                    let out_px = [
+                                        ((r + d) * 255.0).clamp(0.0, 255.0) as u8,
+                                        ((g + d) * 255.0).clamp(0.0, 255.0) as u8,
+                                        ((b + d) * 255.0).clamp(0.0, 255.0) as u8,
+                                        255,
+                                    ];
+                                    // SAFETY: exclusive tile pixel ownership.
+                                    unsafe { c_ptr.write(idx, out_px); }
+                                    local_px += 1;
                                 }
                             }
-                            let oow = (v0.oow * e0 + v1.oow * e1 + v2.oow * e2).max(1e-5);
-                            let inv_w = 1.0 / oow;
-                            let u = (v0.sow * e0 + v1.sow * e1 + v2.sow * e2) * inv_w;
-                            let v = (v0.tow * e0 + v1.tow * e1 + v2.tow * e2) * inv_w;
-                            let tc = if bilinear { tex.sample_bilinear(u, v) } else { tex.sample_nearest(u, v) };
-                            let mut r = tc[0] * (v0.r * e0 + v1.r * e1 + v2.r * e2);
-                            let mut g = tc[1] * (v0.g * e0 + v1.g * e1 + v2.g * e2);
-                            let mut b = tc[2] * (v0.b * e0 + v1.b * e1 + v2.b * e2);
-                            let alpha = (v0.a * e0 + v1.a * e1 + v2.a * e2) * tc[3];
-                            if fog {
-                                let fog_f = ((z - 0.15) * 1.15).clamp(0.0, 0.72);
-                                r = r * (1.0 - fog_f) + 0.08 * fog_f;
-                                g = g * (1.0 - fog_f) + 0.12 * fog_f;
-                                b = b * (1.0 - fog_f) + 0.22 * fog_f;
-                            }
-                            if tri.alpha_blend && alpha < 0.99 {
-                                // SAFETY: exclusive tile pixel ownership.
-                                let dst = unsafe { *c_ptr.get_mut(idx) };
-                                r = r * alpha + (dst[0] as f32 / 255.0) * (1.0 - alpha);
-                                g = g * alpha + (dst[1] as f32 / 255.0) * (1.0 - alpha);
-                                b = b * alpha + (dst[2] as f32 / 255.0) * (1.0 - alpha);
-                            } else if z24 {
-                                // SAFETY: exclusive tile pixel ownership.
-                                unsafe { z_ptr.write(idx, z); }
-                            }
-                            let d = if dither { VOODOO_DITHER_4X4[py & 3][px & 3] * (2.5 / 255.0) } else { 0.0 };
-                            let out_px = [
-                                ((r + d) * 255.0).clamp(0.0, 255.0) as u8,
-                                ((g + d) * 255.0).clamp(0.0, 255.0) as u8,
-                                ((b + d) * 255.0).clamp(0.0, 255.0) as u8,
-                                255,
-                            ];
-                            // SAFETY: exclusive tile pixel ownership.
-                            unsafe { c_ptr.write(idx, out_px); }
-                            local_px += 1;
+                            e0 += e0_dx;
+                            e1 += e1_dx;
+                            e2 += e2_dx;
+                            px += 1;
                         }
+                        e0_row += e0_dy;
+                        e1_row += e1_dy;
+                        e2_row += e2_dy;
                     }
                 }
             }
             px_count.fetch_add(local_px, std::sync::atomic::Ordering::Relaxed);
         });
 
+        let active_cnt = active_tiles.len();
+        self.tile_tris = tile_tris;
+        self.active_tiles = active_tiles;
         self.stats = VoodooStats {
             tris: self.tris.len(),
-            active_tiles: active_tiles.len(),
+            active_tiles: active_cnt,
             pixels_shaded: px_count.load(std::sync::atomic::Ordering::Relaxed),
             render_ms: t0.elapsed().as_secs_f64() * 1000.0,
         };
@@ -379,6 +697,7 @@ pub struct DosVideoState {
     pub vbe_h: usize,
     pub dirty_tiles: Vec<BalTrit64>,
     pub hercules_persist: Vec<f32>,
+    src_rgb_scratch: Vec<[u8; 3]>,
     pub voodoo: Voodoo3dfxRasterizer,
 }
 
@@ -413,6 +732,7 @@ impl Default for DosVideoState {
             vbe_h: 480,
             dirty_tiles: vec![BalTrit64::ZERO; 32],
             hercules_persist: Vec::new(),
+            src_rgb_scratch: Vec::new(),
             voodoo: Voodoo3dfxRasterizer::new(640, 480),
         };
         s.clear_text();
@@ -425,12 +745,23 @@ impl DosVideoState {
         self.mode = mode;
         match mode {
             DosVideoMode::Text80x25 => self.clear_text(),
-            DosVideoMode::Hercules
-            | DosVideoMode::Cga4
+            DosVideoMode::Hercules => {
+                self.vram_8bit.resize(720 * 348, 0);
+                self.vram_8bit.fill(0);
+            }
+            DosVideoMode::ModeX => {
+                self.vram_8bit.resize(320 * 240, 0);
+                self.vram_8bit.fill(0);
+            }
+            DosVideoMode::Cga4
             | DosVideoMode::Tandy16
             | DosVideoMode::Ega16
-            | DosVideoMode::Mode13h
-            | DosVideoMode::ModeX => self.vram_8bit.fill(0),
+            | DosVideoMode::Mode13h => {
+                if self.vram_8bit.len() < 64 * 1024 {
+                    self.vram_8bit.resize(64 * 1024, 0);
+                }
+                self.vram_8bit.fill(0);
+            }
             DosVideoMode::VesaVbe { w, h, .. } => {
                 self.vbe_w = w.max(320);
                 self.vbe_h = h.max(200);
@@ -461,7 +792,9 @@ impl DosVideoState {
             0x08 => {
                 if self.cursor_x > 0 {
                     self.cursor_x -= 1;
-                    self.text_buf[self.cursor_y * 80 + self.cursor_x] = ((self.cur_attr as u16) << 8) | 0x20;
+                    if self.cursor_y < 25 && self.cursor_x < 80 {
+                        self.text_buf[self.cursor_y * 80 + self.cursor_x] = ((self.cur_attr as u16) << 8) | 0x20;
+                    }
                 }
             }
             c => {
@@ -632,16 +965,17 @@ impl DosVideoState {
                 let n = self.vram_8bit.len();
                 for y in 0..348usize {
                     let sy = y / 2;
-                    for x in 0..320usize {
-                        let ring = ((x as i32 - 160).pow(2) + (sy as i32 - 87).pow(2)) as usize;
-                        let checker = ((x / 12) + (sy / 8)) & 1 == 0;
+                    for x in 0..720usize {
+                        let hx = x / 2;
+                        let ring = ((hx as i32 - 180).pow(2) + (sy as i32 - 87).pow(2)) as usize;
+                        let checker = ((hx / 12) + (sy / 8)) & 1 == 0;
                         let diag = ((x + y + shift) % 24) < 3;
                         let val = if diag || (ring > 1800 && ring < 2500) || (sy > 130 && checker) {
                             1
                         } else {
                             0
                         };
-                        self.vram_8bit[(y * 180 + x / 2) % n] = val;
+                        self.vram_8bit[(y * 720 + x) % n] = val;
                     }
                 }
             }
@@ -739,7 +1073,8 @@ impl DosVideoState {
         };
         let (herc_fg, herc_bg) = hercules_phosphor_rgb(&cfg.hercules_phosphor);
 
-        let mut src_rgb = vec![[0u8; 3]; src_w * src_h];
+        let mut src_rgb = std::mem::take(&mut self.src_rgb_scratch);
+        src_rgb.resize(src_w * src_h, [0u8; 3]);
         match self.mode {
             DosVideoMode::Text80x25 => {
                 for sy in 0..400usize {
@@ -764,7 +1099,7 @@ impl DosVideoState {
                 let n = self.vram_8bit.len();
                 for sy in 0..348usize {
                     for sx in 0..720usize {
-                        let idx = self.vram_8bit[(sy * 180 + (sx / 4)) % n];
+                        let idx = self.vram_8bit[(sy * 720 + sx) % n];
                         src_rgb[sy * 720 + sx] = if (idx & 1) != 0 { herc_fg } else { herc_bg };
                     }
                 }
@@ -827,6 +1162,7 @@ impl DosVideoState {
             pool,
             Some(&mut self.hercules_persist),
         );
+        self.src_rgb_scratch = src_rgb;
     }
 
     /// Renders the active DOS video mode directly at full native monitor aspect-fit resolution.
@@ -960,5 +1296,78 @@ mod tests {
         assert_eq!(fs_rgba.len(), 1440 * 1080 * 4);
         assert!(fs_rgba.chunks_exact(4).any(|p| p[0] > 140 || p[1] > 140));
         assert!(fs_rgba.chunks_exact(4).all(|p| p[3] == 255));
+    }
+
+    #[test]
+    fn pass4_modex_voodoo_and_tty_bounds() {
+        let mut vid = DosVideoState::default();
+        vid.set_mode(DosVideoMode::ModeX);
+        assert_eq!(vid.vram_8bit.len(), 320 * 240);
+        vid.set_mode(DosVideoMode::Hercules);
+        assert_eq!(vid.vram_8bit.len(), 720 * 348);
+
+        vid.cursor_y = 30;
+        vid.cursor_x = 5;
+        vid.put_char_tty(0x08);
+
+        let mut rast = Voodoo3dfxRasterizer::new(64, 64);
+        rast.textures.clear();
+        let v_nan = GlideVertex { x: f32::NAN, y: 0.0, z: 0.5, oow: 1.0, r: 1.0, g: 1.0, b: 1.0, a: 1.0, sow: 0.0, tow: 0.0 };
+        let v0 = GlideVertex { x: 0.0, y: 0.0, z: 0.5, oow: 1.0, r: 1.0, g: 1.0, b: 1.0, a: 1.0, sow: 0.0, tow: 0.0 };
+        let v1 = GlideVertex { x: 20.0, y: 0.0, z: 0.5, oow: 1.0, r: 1.0, g: 1.0, b: 1.0, a: 1.0, sow: 1.0, tow: 0.0 };
+        let v2 = GlideVertex { x: 0.0, y: 20.0, z: 0.5, oow: 1.0, r: 1.0, g: 1.0, b: 1.0, a: 1.0, sow: 0.0, tow: 1.0 };
+        rast.submit_triangle(v_nan, v1, v2, 0, false);
+        rast.submit_triangle(v0, v1, v2, 0, false);
+        assert!(rast.tris.is_empty());
+
+        let empty_tex = GlideTexture { w: 0, h: 0, rgba: Vec::new(), mips: Vec::new() };
+        assert_eq!(empty_tex.sample_bilinear(0.5, 0.5), [0.0; 4]);
+        assert_eq!(empty_tex.sample_nearest(0.5, 0.5), [0.0; 4]);
+        assert_eq!(empty_tex.sample_trilinear(0.5, 0.5, 1.5), [0.0; 4]);
+
+        // Mipmap pyramid & seam-free shared-edge top-left rasterization check.
+        let tex = GlideTexture::checker_checker_stone(64, 64, true);
+        assert_eq!(tex.mips.len(), 6);
+        assert_eq!((tex.mips[0].0, tex.mips[0].1), (32, 32));
+        let s0 = tex.sample_trilinear(0.25, 0.25, 0.0);
+        let s2 = tex.sample_trilinear(0.25, 0.25, 2.0);
+        assert!(s0[3] > 0.99 && s2[3] > 0.99);
+
+        let mut r2 = Voodoo3dfxRasterizer::new(64, 64);
+        let cfg = DosConfig::default();
+        let pool = ParallelPool::new(Some(2));
+        r2.begin_frame([0, 0, 0]);
+        let a = GlideVertex { x: 8.0, y: 8.0, z: 0.4, oow: 1.0, r: 1.0, g: 1.0, b: 1.0, a: 1.0, sow: 0.0, tow: 0.0 };
+        let b = GlideVertex { x: 40.0, y: 8.0, z: 0.4, oow: 1.0, r: 1.0, g: 1.0, b: 1.0, a: 1.0, sow: 1.0, tow: 0.0 };
+        let c = GlideVertex { x: 40.0, y: 40.0, z: 0.4, oow: 1.0, r: 1.0, g: 1.0, b: 1.0, a: 1.0, sow: 1.0, tow: 1.0 };
+        let d = GlideVertex { x: 8.0, y: 40.0, z: 0.4, oow: 1.0, r: 1.0, g: 1.0, b: 1.0, a: 1.0, sow: 0.0, tow: 1.0 };
+        r2.submit_triangle(a, b, c, 0, false);
+        r2.submit_triangle(a, c, d, 0, false);
+        r2.flush(&pool, &cfg);
+        // No crack along shared diagonal (x == y for x in 10..38)
+        for k in 10..38usize {
+            let px = r2.color[k * 64 + k];
+            assert!(px[0] > 0 || px[1] > 0 || px[2] > 0, "crack at diagonal ({k}, {k})");
+        }
+
+        // Alpha-blended shared-edge test: zero double-drawn seam pixels.
+        let mut r3 = Voodoo3dfxRasterizer::new(64, 64);
+        r3.textures = vec![GlideTexture { w: 1, h: 1, rgba: vec![[255, 255, 255, 255]], mips: Vec::new() }];
+        let mut cfg_a = DosConfig::default();
+        cfg_a.tdfx_dither = false;
+        cfg_a.tdfx_fog = false;
+        cfg_a.tdfx_bilinear = false;
+        r3.begin_frame([0, 0, 0]);
+        let aa = GlideVertex { x: 8.0, y: 8.0, z: 0.4, oow: 1.0, r: 1.0, g: 1.0, b: 1.0, a: 0.5, sow: 0.5, tow: 0.5 };
+        let bb = GlideVertex { x: 40.0, y: 8.0, z: 0.4, oow: 1.0, r: 1.0, g: 1.0, b: 1.0, a: 0.5, sow: 0.5, tow: 0.5 };
+        let cc = GlideVertex { x: 40.0, y: 40.0, z: 0.4, oow: 1.0, r: 1.0, g: 1.0, b: 1.0, a: 0.5, sow: 0.5, tow: 0.5 };
+        let dd = GlideVertex { x: 8.0, y: 40.0, z: 0.4, oow: 1.0, r: 1.0, g: 1.0, b: 1.0, a: 0.5, sow: 0.5, tow: 0.5 };
+        r3.submit_triangle(aa, bb, cc, 0, true);
+        r3.submit_triangle(aa, cc, dd, 0, true);
+        r3.flush(&pool, &cfg_a);
+        for k in 10..38usize {
+            let px = r3.color[k * 64 + k];
+            assert!(px[0] <= 130 && px[0] >= 120, "double-blended or cracked seam at ({k}, {k}): r={}", px[0]);
+        }
     }
 }

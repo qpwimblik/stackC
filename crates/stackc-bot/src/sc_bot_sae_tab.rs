@@ -242,11 +242,14 @@ impl SaeTabState {
         if self.cur_sae.is_empty() || !sae::sc_sae_verify(&self.cur_sae) {
             self.status_msg = "Select a verified installed .sae app to launch.".to_string();
         } else if let Some(runner) = resolve_runner_exe(&self.sae_cfg.sae_lib_dir) {
-            match Command::new(&runner)
-                .arg(format!("--{}", self.profile))
-                .arg(&self.cur_sae)
-                .spawn()
+            let mut cmd = Command::new(&runner);
+            cmd.arg(format!("--{}", self.profile)).arg(&self.cur_sae);
+            #[cfg(windows)]
             {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000);
+            }
+            match cmd.spawn() {
                 Ok(_) => {
                     let nm = self
                         .selected_idx

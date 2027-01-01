@@ -39,6 +39,13 @@ impl Drop for Rwkv7GpuGraph {
         #[cfg(windows)]
         match self {
             Rwkv7GpuGraph::V3 { bufs, .. } => {
+                if bufs.stream != 0 {
+                    let st = bufs.stream;
+                    let _ = cuda_rt::with_api(|api| {
+                        let _ = cuda_rt::sync_stream(api, st);
+                        Some(())
+                    });
+                }
                 let mut exs = Vec::new();
                 if let Ok(eg) = bufs.decode_exec.lock() { if *eg != 0 { exs.push(*eg); } }
                 if let Ok(cg) = bufs.decode_chain4_exec.lock() { if *cg != 0 { exs.push(*cg); } }
@@ -127,10 +134,10 @@ impl Rwkv7GpuGraph {
             let _ = cuda_rt::memset_zero(d_scratch, scratch_bytes);
             let _ = cuda_rt::memset_zero(d_state, state_bytes);
             let _ = cuda_rt::memset_zero(d_state_bak, state_bytes);
-            let (d_lm1b, d_lm1s) = if is_v4 && lm1b_bytes > 0 && lm1s_bytes > 0 {
+            let (d_lm1b, d_lm1s, lm1b_cap, lm1s_cap) = if is_v4 && lm1b_bytes > 0 && lm1s_bytes > 0 {
                 let (Some(b), Some(s)) = (try_a(lm1b_bytes), try_a(lm1s_bytes)) else { fail(allocated); return None; };
-                (b, s)
-            } else { (0, 0) };
+                (b, s, lm1b_bytes, lm1s_bytes)
+            } else { (0, 0, 0, 0) };
             let stream = cuda_rt::with_api(|api| {
                 let mut st = 0usize;
                 if let Some(f) = api.cu_stream_create {
@@ -158,7 +165,7 @@ impl Rwkv7GpuGraph {
             }).unwrap_or((std::ptr::null_mut(), std::ptr::null_mut()));
             Some(Rwkv7GpuGraph::V3 {
                 bufs: cuda_rt::V3Bufs {
-                    is_v4, is_v5, is_v6, is_v7, l2_pinned, d_w, d_s, d_lq, d_ls, d_vecs, d_emb, d_lm1b, d_lm1s,
+                    is_v4, is_v5, is_v6, is_v7, l2_pinned, d_w, d_s, d_lq, d_ls, d_vecs, d_emb, d_lm1b, d_lm1s, lm1b_cap, lm1s_cap,
                     d_svd_bq: 0, d_svd_bs: 0, d_svd_qq: 0, d_svd_qs: 0, svd_rank: 0,
                     d_ckp_w1b: 0, d_ckp_thr: 0, ckp_layer_slot: Vec::new(), last_ck_pcnt: Mutex::new(0),
                     medusa4: Mutex::new(None),
@@ -310,11 +317,12 @@ impl Rwkv7GpuGraph {
     pub fn prefill_and_scatter_batch_slot_from_state(&self, toks: &[u32], init_state: Option<&[u8]>, slot: usize, bn: usize, batch_state_ptr: u64) -> Option<u32> {
         #[cfg(windows)]
         if let Rwkv7GpuGraph::V3 { bufs, .. } = self {
+            if bn == 0 || bn > bufs.max_chunk.max(1) || slot >= bn || batch_state_ptr == 0 { return None; }
             let loaded = init_state.map(|sb| self.import_state_bytes(sb)).unwrap_or(false);
             if !loaded { let _ = self.reset_state(); }
             let last = self.prefill_tokens_v3(toks, true, false)?;
-            let (d, nl) = (bufs.glob.d, bufs.glob.n_layers);
-            let wkv_b = if bufs.is_v4 { d * 64 * 2 } else { d * 64 * 4 };
+            let (d, nl, hs) = (bufs.glob.d, bufs.glob.n_layers, bufs.glob.head_size);
+            let wkv_b = if bufs.is_v4 { d * hs * 2 } else { d * hs * 4 };
             let ok = cuda_rt::with_api(|api| unsafe {
                 let dtod = api.cu_dtod_async?;
                 let (src_ffn, src_wkv) = (bufs.d_state + (nl * d * 4) as u64, bufs.d_state + (2 * nl * d * 4) as u64);
@@ -325,7 +333,7 @@ impl Rwkv7GpuGraph {
                     if dtod(dst_ffn + d_d, src_ffn + s_d, d * 4, bufs.stream) != 0 { return None; }
                     if dtod(dst_wkv + ((il * bn + slot) * wkv_b) as u64, src_wkv + (il * wkv_b) as u64, wkv_b, bufs.stream) != 0 { return None; }
                 }
-                cuda_rt::sync_stream(api, bufs.stream);
+                if !cuda_rt::sync_stream(api, bufs.stream) { return None; }
                 Some(())
             }).is_some();
             return if ok { Some(last) } else { None };
@@ -367,12 +375,20 @@ impl Rwkv7GpuGraph {
         #[cfg(windows)] { if let Rwkv7GpuGraph::V3 { bufs, .. } = self { bufs.layer_tmix_is_i3 = flags; } }
         #[cfg(not(windows))] { let _ = flags; }
     }
+    pub fn max_chunk(&self) -> usize {
+        #[cfg(windows)]
+        if let Rwkv7GpuGraph::V3 { bufs, .. } = self {
+            return bufs.max_chunk.max(1);
+        }
+        1
+    }
     pub fn alloc_batch_state(&self, bn: usize) -> Option<u64> {
         #[cfg(windows)]
         if let Rwkv7GpuGraph::V3 { bufs, .. } = self {
-            let bn = bn.clamp(1, bufs.max_chunk);
-            let bs = if bufs.is_v4 { (bufs.glob.n_layers * bn * (2 * bufs.glob.d * 4 + bufs.glob.d * 64 * 2)).max(16) }
-                else { (bufs.glob.n_layers * bn * (2 * bufs.glob.d + bufs.glob.d * 64) * 4).max(16) };
+            if bn == 0 || bn > bufs.max_chunk.max(1) { return None; }
+            let hs = bufs.glob.head_size;
+            let bs = if bufs.is_v4 { (bufs.glob.n_layers * bn * (2 * bufs.glob.d * 4 + bufs.glob.d * hs * 2)).max(16) }
+                else { (bufs.glob.n_layers * bn * (2 * bufs.glob.d + bufs.glob.d * hs) * 4).max(16) };
             if !cuda_rt::check_free_vram((bs as u64).saturating_add(64 * 1024 * 1024)) { return None; }
             let ptr = cuda_rt::alloc_dev(bs)?;
             let _ = cuda_rt::memset_zero(ptr, bs);
@@ -387,10 +403,11 @@ impl Rwkv7GpuGraph {
     pub fn prefill_and_scatter_batch_slot(&self, toks: &[u32], slot: usize, bn: usize, batch_state_ptr: u64) -> Option<u32> {
         #[cfg(windows)]
         if let Rwkv7GpuGraph::V3 { bufs, .. } = self {
+            if bn == 0 || bn > bufs.max_chunk.max(1) || slot >= bn || batch_state_ptr == 0 { return None; }
             let _ = self.reset_state();
             let last = self.prefill_tokens_v3(toks, true, false)?;
-            let (d, nl) = (bufs.glob.d, bufs.glob.n_layers);
-            let wkv_b = if bufs.is_v4 { d * 64 * 2 } else { d * 64 * 4 };
+            let (d, nl, hs) = (bufs.glob.d, bufs.glob.n_layers, bufs.glob.head_size);
+            let wkv_b = if bufs.is_v4 { d * hs * 2 } else { d * hs * 4 };
             let ok = cuda_rt::with_api(|api| unsafe {
                 let dtod = api.cu_dtod_async?;
                 let (src_ffn, src_wkv) = (bufs.d_state + (nl * d * 4) as u64, bufs.d_state + (2 * nl * d * 4) as u64);
@@ -401,7 +418,7 @@ impl Rwkv7GpuGraph {
                     if dtod(dst_ffn + d_d, src_ffn + s_d, d * 4, bufs.stream) != 0 { return None; }
                     if dtod(dst_wkv + ((il * bn + slot) * wkv_b) as u64, src_wkv + (il * wkv_b) as u64, wkv_b, bufs.stream) != 0 { return None; }
                 }
-                cuda_rt::sync_stream(api, bufs.stream);
+                if !cuda_rt::sync_stream(api, bufs.stream) { return None; }
                 Some(())
             }).is_some();
             return if ok { Some(last) } else { None };
@@ -418,8 +435,9 @@ impl Rwkv7GpuGraph {
     pub fn scatter_current_state_to_batch_slot(&self, slot: usize, bn: usize, batch_state_ptr: u64) -> bool {
         #[cfg(windows)]
         if let Rwkv7GpuGraph::V3 { bufs, .. } = self {
-            let (d, nl) = (bufs.glob.d, bufs.glob.n_layers);
-            let wkv_b = if bufs.is_v4 { d * 64 * 2 } else { d * 64 * 4 };
+            if bn == 0 || bn > bufs.max_chunk.max(1) || slot >= bn || batch_state_ptr == 0 { return false; }
+            let (d, nl, hs) = (bufs.glob.d, bufs.glob.n_layers, bufs.glob.head_size);
+            let wkv_b = if bufs.is_v4 { d * hs * 2 } else { d * hs * 4 };
             return cuda_rt::with_api(|api| unsafe {
                 let dtod = api.cu_dtod_async?;
                 let (src_ffn, src_wkv) = (bufs.d_state + (nl * d * 4) as u64, bufs.d_state + (2 * nl * d * 4) as u64);
@@ -430,7 +448,7 @@ impl Rwkv7GpuGraph {
                     if dtod(dst_ffn + d_d, src_ffn + s_d, d * 4, bufs.stream) != 0 { return None; }
                     if dtod(dst_wkv + ((il * bn + slot) * wkv_b) as u64, src_wkv + (il * wkv_b) as u64, wkv_b, bufs.stream) != 0 { return None; }
                 }
-                cuda_rt::sync_stream(api, bufs.stream);
+                if !cuda_rt::sync_stream(api, bufs.stream) { return None; }
                 Some(())
             }).is_some();
         }
@@ -476,6 +494,7 @@ impl Rwkv7GpuGraph {
             let clora_on = bufs.d_clora_a != 0 && bufs.clora_n.lock().ok().map(|g| *g > 0).unwrap_or(false);
             let ck_pred_on = bufs.d_ckp_w1b != 0 && bufs.ckp_layer_slot.iter().any(|&v| v != 0xFF);
             let ck_skip = if ck_pred_on {
+                let _ = cuda_rt::with_api(|api| { let _ = cuda_rt::sync_stream(api, bufs.stream); Some(()) });
                 let ly = cuda_rt::V3Layout::build(bufs.d_scratch, bufs.glob.d, bufs.glob.ffn, bufs.glob.n_layers, bufs.glob.vocab, bufs.max_chunk);
                 let mut pc = 0u32;
                 if cuda_rt::dtoh_bytes(&mut pc as *mut u32 as *mut c_void, ly.p_ck_pcnt, 4) {
@@ -553,11 +572,11 @@ impl Rwkv7GpuGraph {
         #[cfg(not(windows))] { let _ = flags; }
     }
     pub fn upload_v4_lm1b(&self, raw: &[u8]) -> bool {
-        #[cfg(windows)] { if let Rwkv7GpuGraph::V3 { bufs, .. } = self { return bufs.d_lm1b != 0 && cuda_rt::htod_bytes(bufs.d_lm1b, raw.len(), 0, raw.as_ptr() as *const c_void, raw.len()); } }
+        #[cfg(windows)] { if let Rwkv7GpuGraph::V3 { bufs, .. } = self { return bufs.d_lm1b != 0 && raw.len() <= bufs.lm1b_cap && cuda_rt::htod_bytes(bufs.d_lm1b, bufs.lm1b_cap, 0, raw.as_ptr() as *const c_void, raw.len()); } }
         let _ = raw; false
     }
     pub fn upload_v4_lm1s(&self, raw: &[u8]) -> bool {
-        #[cfg(windows)] { if let Rwkv7GpuGraph::V3 { bufs, .. } = self { return bufs.d_lm1s != 0 && cuda_rt::htod_bytes(bufs.d_lm1s, raw.len(), 0, raw.as_ptr() as *const c_void, raw.len()); } }
+        #[cfg(windows)] { if let Rwkv7GpuGraph::V3 { bufs, .. } = self { return bufs.d_lm1s != 0 && raw.len() <= bufs.lm1s_cap && cuda_rt::htod_bytes(bufs.d_lm1s, bufs.lm1s_cap, 0, raw.as_ptr() as *const c_void, raw.len()); } }
         let _ = raw; false
     }
     pub fn decode_chain4_v3(&self, first_tok: u32) -> Option<[u32; 4]> {
@@ -654,10 +673,11 @@ impl Rwkv7GpuGraph {
         #[cfg(windows)]
         if let Rwkv7GpuGraph::V3 { bufs, .. } = self {
             let bn = bn.clamp(1, bufs.max_chunk);
+            let hs = bufs.glob.head_size.max(1);
             let b_state_bytes = if bufs.is_v4 {
-                (bufs.glob.n_layers * bn * (2 * bufs.glob.d * 4 + bufs.glob.d * 64 * 2)).max(16)
+                (bufs.glob.n_layers * bn * (2 * bufs.glob.d * 4 + bufs.glob.d * hs * 2)).max(16)
             } else {
-                (bufs.glob.n_layers * bn * (2 * bufs.glob.d + bufs.glob.d * 64) * 4).max(16)
+                (bufs.glob.n_layers * bn * (2 * bufs.glob.d + bufs.glob.d * hs) * 4).max(16)
             };
             if !cuda_rt::check_free_vram((b_state_bytes as u64).saturating_add(64 * 1024 * 1024)) { return None; }
             let d_bs = cuda_rt::alloc_dev(b_state_bytes)?;

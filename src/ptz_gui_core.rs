@@ -86,11 +86,13 @@ pub fn ptz_fmt_bytes(n: usize) -> String {
 }
 
 fn ptz_trim_tail(s: &str, max_chars: usize) -> String {
-    if s.len() <= max_chars || max_chars < 4 {
+    if s.chars().count() <= max_chars || max_chars < 4 {
         return s.to_string();
     }
     let keep = max_chars - 3;
-    format!("...{}", &s[s.len() - keep..])
+    let total = s.chars().count();
+    let tail: String = s.chars().skip(total.saturating_sub(keep)).collect();
+    format!("...{tail}")
 }
 
 pub struct PtzGuiState {
@@ -871,8 +873,10 @@ impl PtzGuiState {
                 "RAW {} -> {} ({:.2}X RATIO / {:.1}% SAVED) | SEAL_OK={}   (Double-click a row to extract)",
                 ptz_fmt_bytes(rep.total_raw_bytes), ptz_fmt_bytes(rep.archive_bytes), rep.ratio, rep.saved_pct, rep.seal_ok
             );
-            draw_text_rgba(&mut self.rgba, PTZ_W, PTZ_H, 36, 198, 1, &s1[..s1.len().min(156)], [220, 238, 255, 255], true, true, false);
-            draw_text_rgba(&mut self.rgba, PTZ_W, PTZ_H, 36, 218, 1, &s2[..s2.len().min(156)], [144, 238, 192, 255], true, true, false);
+            let s1_tr: String = s1.chars().take(156).collect();
+            let s2_tr: String = s2.chars().take(156).collect();
+            draw_text_rgba(&mut self.rgba, PTZ_W, PTZ_H, 36, 198, 1, &s1_tr, [220, 238, 255, 255], true, true, false);
+            draw_text_rgba(&mut self.rgba, PTZ_W, PTZ_H, 36, 218, 1, &s2_tr, [144, 238, 192, 255], true, true, false);
         } else {
             draw_text_rgba(&mut self.rgba, PTZ_W, PTZ_H, 36, 208, 1, "Drop any .ptz archive onto this window or click [OPEN .PTZ] to inspect and extract.", [172, 206, 238, 255], true, true, false);
         }

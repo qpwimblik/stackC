@@ -137,12 +137,12 @@ pub fn superopt_catmull_rom_weight_certified() -> (u32, u32, bool) {
 // 4. Live CUDA PTX `HF_HYPERTSR_V2_PTX` (2x S^3 Geodesic Resolve + Zero-Halo)
 // ============================================================================
 
-/// Null-terminated PTX kernel (`sm_70`, `.version 7.8`, CUDA 13.5 safe — no special regs in `mad`).
+/// Null-terminated PTX kernel (`sm_70`, `.version 6.0`, CUDA 13.5 safe — no special regs in `mad`).
 /// 2x temporal upscaler with Halton unjitter, 4D Glome `S^3` geodesic history gating, and
 /// zero-halo `W1.58A8` micro-clarity strictly clamped to `[min_nb, max_nb]`.
 pub const HF_HYPERTSR_V2_PTX: &str = concat!(
-    ".version 7.8\n",
-    ".target sm_70\n",
+    ".version 6.0\n",
+    ".target sm_50\n",
     ".address_size 64\n\n",
     ".visible .entry hf_hypertsr_v2_s3_resolve_kernel(\n",
     "    .param .u64 p_lr,\n",
@@ -341,10 +341,22 @@ fn run_cuda_hypertsr_v2_1080p() -> Result<(f64, u8, f32), String> {
     }
     let (jx, jy) = halton_jitter_23(1);
     let d_lr = cu.alloc_u64(lr.len() * 4)?;
-    let d_hist = cu.alloc_u64(hist.len() * 4)?;
-    let d_out = cu.alloc_u64(hist.len() * 4)?;
-    let mod_h = cu.load_ptx_module(HF_HYPERTSR_V2_PTX.as_bytes())?;
-    let fn_h = cu.get_fn(mod_h, c"hf_hypertsr_v2_s3_resolve_kernel".to_bytes_with_nul())?;
+    let d_hist = match cu.alloc_u64(hist.len() * 4) {
+        Ok(p) => p,
+        Err(e) => { cu.free(d_lr); return Err(e); }
+    };
+    let d_out = match cu.alloc_u64(hist.len() * 4) {
+        Ok(p) => p,
+        Err(e) => { cu.free(d_hist); cu.free(d_lr); return Err(e); }
+    };
+    let mod_h = match cu.load_ptx_module(HF_HYPERTSR_V2_PTX.as_bytes()) {
+        Ok(m) => m,
+        Err(e) => { cu.free(d_out); cu.free(d_hist); cu.free(d_lr); return Err(e); }
+    };
+    let fn_h = match cu.get_fn(mod_h, c"hf_hypertsr_v2_s3_resolve_kernel".to_bytes_with_nul()) {
+        Ok(f) => f,
+        Err(e) => { cu.unload_module(mod_h); cu.free(d_out); cu.free(d_hist); cu.free(d_lr); return Err(e); }
+    };
 
     cu.htod_slice(d_lr, &lr)?;
     cu.htod_slice(d_hist, &hist)?;
@@ -527,14 +539,14 @@ impl HyperTsr3Uniforms {
     }
 }
 
-/// Null-terminated 2-kernel HyperTSR 3.0 CUDA PTX (`sm_70`, `.version 7.8`, CUDA 13.5 safe).
+/// Null-terminated 2-kernel HyperTSR 3.0 CUDA PTX (`sm_70`, `.version 6.0`, CUDA 13.5 safe).
 /// Kernel 1: 3x3 closest-depth / max-velocity MV dilation + disocclusion reactivity.
 /// Kernel 2: 20x20 shared-memory `asinh`-HDR LR tile, separable Catmull-Rom reconstruction,
 ///           3x3 YCoCg variance clipping, 12-tap Filmic Catmull-Rom history warp, smooth `C^1`
 ///           Hermite `S^3` geodesic gate, recursive sample-age `.w`, arbitrary scale `>= 1x`.
 pub const HF_HYPERTSR_V3_PTX: &str = concat!(
-    ".version 7.8\n",
-    ".target sm_70\n",
+    ".version 6.0\n",
+    ".target sm_50\n",
     ".address_size 64\n\n",
     ".visible .entry hf_hypertsr_v3_dilate_mv_kernel(\n",
     "    .param .u64 p_mv,\n",
@@ -548,7 +560,7 @@ pub const HF_HYPERTSR_V3_PTX: &str = concat!(
     "    .reg .u32 %r<16>;\n",
     "    .reg .s32 %s<10>;\n",
     "    .reg .u64 %rd<12>;\n",
-    "    .reg .f32 %f<24>;\n",
+    "    .reg .f32 %f<28>;\n",
     "    ld.param.u64 %rd5, [p_u];\n",
     "    ld.global.u32 %r4, [%rd5+0];\n",   // lw
     "    ld.global.u32 %r5, [%rd5+4];\n",   // lh
@@ -583,6 +595,7 @@ pub const HF_HYPERTSR_V3_PTX: &str = concat!(
     "    mov.f32 %f6, %f9; mov.f32 %f7, %f9; mov.f32 %f8, %f9;\n",
     "DM_NO_DC:\n",
     "    mov.f32 %f10, 0f00000000;\n", // max_dv
+    "    mov.f32 %f19, %f9; mov.f32 %f20, %f9; mov.f32 %f21, %f9; mov.f32 %f22, %f9;\n", // z_l, z_r, z_u, z_d
     "    sub.s32 %s6, %r4, 1; sub.s32 %s7, %r5, 1;\n",
     "    mov.s32 %s0, -1;\n",
     "DM_DY:\n",
@@ -608,6 +621,10 @@ pub const HF_HYPERTSR_V3_PTX: &str = concat!(
     "DM_USE_DEPTH:\n",
     "    cvt.u64.u32 %rd6, %r11; shl.b64 %rd6, %rd6, 2; add.u64 %rd6, %rd1, %rd6;\n",
     "    ld.global.nc.f32 %f15, [%rd6];\n",
+    "    setp.eq.s32 %p6, %s0, 0; setp.eq.s32 %p7, %s1, -1; and.pred %p7, %p6, %p7; @%p7 mov.f32 %f19, %f15;\n",
+    "    setp.eq.s32 %p7, %s1, 1; and.pred %p7, %p6, %p7; @%p7 mov.f32 %f20, %f15;\n",
+    "    setp.eq.s32 %p6, %s1, 0; setp.eq.s32 %p7, %s0, -1; and.pred %p7, %p6, %p7; @%p7 mov.f32 %f21, %f15;\n",
+    "    setp.eq.s32 %p7, %s0, 1; and.pred %p7, %p6, %p7; @%p7 mov.f32 %f22, %f15;\n",
     "    min.f32 %f6, %f6, %f15; max.f32 %f7, %f7, %f15;\n",
     "    setp.lt.f32 %p6, %f15, %f8;\n",
     "    selp.f32 %f8, %f15, %f8, %p6;\n",
@@ -621,13 +638,19 @@ pub const HF_HYPERTSR_V3_PTX: &str = concat!(
     "    cvt.u64.u32 %rd6, %r8; shl.b64 %rd6, %rd6, 3; add.u64 %rd6, %rd3, %rd6;\n",
     "    st.global.v2.f32 [%rd6], {%f3, %f4};\n",
     "    mov.f32 %f16, 0f00000000;\n",
+    "    mov.f32 %f23, 0f00000000;\n", // 2nd-order planar curvature Laplacian
     "    @!%p4 bra DM_SKIP_DJ;\n",
-    "    sub.f32 %f16, %f7, %f6; max.f32 %f17, %f9, 0f3D4CCCCD; div.rn.f32 %f16, %f16, %f17;\n",
+    "    max.f32 %f17, %f9, 0f3D4CCCCD;\n",
+    "    sub.f32 %f16, %f7, %f6; rcp.approx.f32 %f17, %f17; mul.f32 %f16, %f16, %f17;\n",
     "    max.f32 %f16, %f16, 0f00000000; min.f32 %f16, %f16, 0f3F800000;\n",
+    "    add.f32 %f23, %f19, %f20; add.f32 %f23, %f23, %f21; add.f32 %f23, %f23, %f22;\n",
+    "    fma.rn.f32 %f23, %f9, 0fC0800000, %f23; abs.f32 %f23, %f23; mul.f32 %f23, %f23, %f17;\n",
+    "    max.f32 %f23, %f23, 0f00000000; min.f32 %f23, %f23, 0f3F800000;\n",
     "DM_SKIP_DJ:\n",
     "    mul.f32 %f18, %f10, 0f42200000; max.f32 %f18, %f18, 0f00000000; min.f32 %f18, %f18, 0f3F800000;\n",
     "    fma.rn.f32 %f0, %f16, 0f3F19999A, %f0;\n", // +0.60 * depth_jump
     "    fma.rn.f32 %f0, %f18, 0f3EB33333, %f0;\n", // +0.35 * mv_div
+    "    fma.rn.f32 %f0, %f23, 0f3E4CCCCD, %f0;\n", // +0.20 * curvature_laplacian
     "    max.f32 %f0, %f0, 0f00000000; min.f32 %f0, %f0, 0f3F800000;\n",
     "    cvt.u64.u32 %rd6, %r8; shl.b64 %rd6, %rd6, 2; add.u64 %rd6, %rd4, %rd6;\n",
     "    st.global.f32 [%rd6], %f0;\n",
@@ -817,9 +840,21 @@ pub const HF_HYPERTSR_V3_PTX: &str = concat!(
     "    setp.ge.f32 %p5, %f59, 0f00000000; setp.le.f32 %p6, %f59, %f61; and.pred %p5, %p5, %p6;\n",
     "    and.pred %p4, %p4, %p5;\n",
     "    @!%p4 bra RS_WRITE;\n",
-    // 12-tap Filmic Catmull-Rom history reprojection (skips 4 extreme corners)
+    // 12-tap Filmic Catmull-Rom history reprojection (with exact 1-tap fast path when subpixel offset ~ 0)
     "    cvt.rmi.f32.f32 %f62, %f58; sub.f32 %f63, %f58, %f62; cvt.rzi.s32.f32 %s6, %f62;\n",
     "    cvt.rmi.f32.f32 %f62, %f59; sub.f32 %f64, %f59, %f62; cvt.rzi.s32.f32 %s7, %f62;\n",
+    "    ld.param.u64 %rd3, [p_hr_hist];\n",
+    "    sub.s32 %s14, %r6, 1; sub.s32 %s15, %r7, 1;\n",
+    "    add.f32 %f42, %f63, %f64;\n",
+    "    setp.lt.f32 %p4, %f42, 0f38D1B717; @!%p4 bra CR_H_FULL;\n",
+    "    max.s32 %s12, %s6, 0; min.s32 %s12, %s12, %s14;\n",
+    "    max.s32 %s13, %s7, 0; min.s32 %s13, %s13, %s15;\n",
+    "    mov.b32 %r23, %s12; mov.b32 %r24, %s13; mad.lo.u32 %r25, %r24, %r6, %r23;\n",
+    "    cvt.u64.u32 %rd6, %r25; shl.b64 %rd6, %rd6, 4; add.u64 %rd6, %rd3, %rd6;\n",
+    "    ld.global.nc.v4.f32 {%f73, %f74, %f75, %f83}, [%rd6];\n",
+    "    max.f32 %f73, %f73, 0f00000000; max.f32 %f74, %f74, 0f00000000; max.f32 %f75, %f75, 0f00000000;\n",
+    "    bra CR_H_LIFT;\n",
+    "CR_H_FULL:\n",
     "    fma.rn.f32 %f42, %f63, 0fBF000000, 0f3F800000; fma.rn.f32 %f42, %f63, %f42, 0fBF000000; mul.f32 %f65, %f63, %f42;\n",
     "    mul.f32 %f43, %f63, %f63;\n",
     "    fma.rn.f32 %f42, %f63, 0f3FC00000, 0fC0200000; fma.rn.f32 %f66, %f43, %f42, 0f3F800000;\n",
@@ -830,8 +865,6 @@ pub const HF_HYPERTSR_V3_PTX: &str = concat!(
     "    fma.rn.f32 %f42, %f64, 0f3FC00000, 0fC0200000; fma.rn.f32 %f70, %f43, %f42, 0f3F800000;\n",
     "    fma.rn.f32 %f42, %f64, 0fBFC00000, 0f40000000; fma.rn.f32 %f42, %f64, %f42, 0f3F000000; mul.f32 %f71, %f64, %f42;\n",
     "    fma.rn.f32 %f42, %f64, 0f3F000000, 0fBF000000; mul.f32 %f72, %f43, %f42;\n",
-    "    ld.param.u64 %rd3, [p_hr_hist];\n",
-    "    sub.s32 %s14, %r6, 1; sub.s32 %s15, %r7, 1;\n",
     "    mov.f32 %f73, 0f00000000; mov.f32 %f74, 0f00000000; mov.f32 %f75, 0f00000000; mov.f32 %f76, 0f00000000;\n", // h rgb, wsum
     "    mov.s32 %s8, 0;\n",
     "CR_H_Y:\n",
@@ -855,6 +888,10 @@ pub const HF_HYPERTSR_V3_PTX: &str = concat!(
     "    mov.b32 %r25, %s11; add.u32 %r25, %r24, %r25;\n",
     "    cvt.u64.u32 %rd6, %r25; shl.b64 %rd6, %rd6, 4; add.u64 %rd6, %rd3, %rd6;\n",
     "    ld.global.nc.v4.f32 {%f79, %f80, %f81, %f82}, [%rd6];\n",
+    // Karis 1 / (1 + luma) weighting prevents bright HDR sparks from ringing 12-tap history
+    "    mul.f32 %f82, %f79, 0f3E59B3D0; fma.rn.f32 %f82, %f80, 0f3F371759, %f82; fma.rn.f32 %f82, %f81, 0f3D93DD98, %f82;\n",
+    "    max.f32 %f82, %f82, 0f00000000; add.f32 %f82, %f82, 0f3F800000; rcp.approx.ftz.f32 %f82, %f82;\n",
+    "    mul.f32 %f78, %f78, %f82;\n",
     "    fma.rn.f32 %f73, %f79, %f78, %f73; fma.rn.f32 %f74, %f80, %f78, %f74; fma.rn.f32 %f75, %f81, %f78, %f75;\n",
     "    add.f32 %f76, %f76, %f78;\n",
     "CR_H_NX:\n",
@@ -862,7 +899,7 @@ pub const HF_HYPERTSR_V3_PTX: &str = concat!(
     "CR_H_NY:\n",
     "    add.s32 %s8, %s8, 1; bra CR_H_Y;\n",
     "CR_H_DONE:\n",
-    "    rcp.rn.f32 %f76, %f76;\n",
+    "    rcp.approx.ftz.f32 %f76, %f76;\n",
     "    mul.f32 %f73, %f73, %f76; max.f32 %f73, %f73, 0f00000000;\n",
     "    mul.f32 %f74, %f74, %f76; max.f32 %f74, %f74, 0f00000000;\n",
     "    mul.f32 %f75, %f75, %f76; max.f32 %f75, %f75, 0f00000000;\n",
@@ -872,6 +909,7 @@ pub const HF_HYPERTSR_V3_PTX: &str = concat!(
     "    mov.b32 %r23, %s12; mov.b32 %r24, %s13; mad.lo.u32 %r25, %r24, %r6, %r23;\n",
     "    cvt.u64.u32 %rd6, %r25; shl.b64 %rd6, %rd6, 4; add.u64 %rd6, %rd3, %rd6;\n",
     "    ld.global.nc.f32 %f83, [%rd6+12];\n", // prev_age
+    "CR_H_LIFT:\n",
     // Lift history sample to asinh-HDR
     "    mul.f32 %f73, %f73, %f3; fma.rn.f32 %f84, %f73, %f73, 0f3F800000; sqrt.rn.f32 %f84, %f84; add.f32 %f73, %f73, %f84; lg2.approx.f32 %f73, %f73; mul.f32 %f73, %f73, 0f3F317218; mul.f32 %f73, %f73, %f4;\n",
     "    mul.f32 %f74, %f74, %f3; fma.rn.f32 %f84, %f74, %f74, 0f3F800000; sqrt.rn.f32 %f84, %f84; add.f32 %f74, %f74, %f84; lg2.approx.f32 %f74, %f74; mul.f32 %f74, %f74, 0f3F317218; mul.f32 %f74, %f74, %f4;\n",
@@ -883,26 +921,35 @@ pub const HF_HYPERTSR_V3_PTX: &str = concat!(
     "    add.f32 %f86, %f86, %f87; fma.rn.f32 %f86, %f86, 0f3DF5C28F, %f57;\n", // mv_px*0.12 + react
     "    max.f32 %f86, %f86, 0f00000000; min.f32 %f86, %f86, 0f3F800000;\n",
     "    fma.rn.f32 %f86, %f86, 0fBF07AE14, 0f3FA00000; mul.f32 %f85, %f85, %f86;\n", // gamma*(1.25 - 0.53*m)
-    // YCoCg 3x3 variance clip
+    // Ray-to-AABB YCoCg 3x3 variance clip (preserves hue direction) intersected with [min3x3, max3x3]
     "    sub.f32 %f88, %f73, %f75;\n",                 // h_co
     "    fma.rn.f32 %f89, %f88, 0f3F000000, %f75;\n",
     "    sub.f32 %f90, %f74, %f89;\n",                 // h_cg
     "    fma.rn.f32 %f89, %f90, 0f3F000000, %f89;\n", // h_y
-    "    mul.f32 %f91, %f23, %f85; sub.f32 %f92, %f20, %f91; add.f32 %f93, %f20, %f91; max.f32 %f89, %f89, %f92; min.f32 %f89, %f89, %f93;\n",
-    "    mul.f32 %f91, %f24, %f85; sub.f32 %f92, %f21, %f91; add.f32 %f93, %f21, %f91; max.f32 %f88, %f88, %f92; min.f32 %f88, %f88, %f93;\n",
-    "    mul.f32 %f91, %f25, %f85; sub.f32 %f92, %f22, %f91; add.f32 %f93, %f22, %f91; max.f32 %f90, %f90, %f92; min.f32 %f90, %f90, %f93;\n",
-    // Back to RGB (asinh space)
+    "    sub.f32 %f91, %f89, %f20; fma.rn.f32 %f92, %f23, %f85, 0f3727C5AC; rcp.approx.ftz.f32 %f92, %f92; abs.f32 %f93, %f91; mul.f32 %f93, %f93, %f92;\n",
+    "    sub.f32 %f94, %f88, %f21; fma.rn.f32 %f95, %f24, %f85, 0f3727C5AC; rcp.approx.ftz.f32 %f95, %f95; abs.f32 %f96, %f94; mul.f32 %f96, %f96, %f95;\n",
+    "    max.f32 %f93, %f93, %f96;\n",
+    "    sub.f32 %f97, %f90, %f22; fma.rn.f32 %f95, %f25, %f85, 0f3727C5AC; rcp.approx.ftz.f32 %f95, %f95; abs.f32 %f96, %f97; mul.f32 %f96, %f96, %f95;\n",
+    "    max.f32 %f93, %f93, %f96;\n",
+    "    max.f32 %f93, %f93, 0f3F800000; rcp.approx.ftz.f32 %f93, %f93;\n",
+    "    fma.rn.f32 %f89, %f91, %f93, %f20;\n",
+    "    fma.rn.f32 %f88, %f94, %f93, %f21;\n",
+    "    fma.rn.f32 %f90, %f97, %f93, %f22;\n",
+    // Back to RGB (asinh space) & intersect with local [min3x3, max3x3]
     "    fma.rn.f32 %f94, %f90, 0fBF000000, %f89;\n", // tmp = y - 0.5*cg
     "    add.f32 %f74, %f90, %f94; max.f32 %f74, %f74, 0f00000000;\n", // g
     "    fma.rn.f32 %f75, %f88, 0fBF000000, %f94; max.f32 %f75, %f75, 0f00000000;\n", // b
     "    add.f32 %f73, %f75, %f88; max.f32 %f73, %f73, 0f00000000;\n", // r
+    "    max.f32 %f73, %f73, %f26; min.f32 %f73, %f73, %f29;\n",
+    "    max.f32 %f74, %f74, %f27; min.f32 %f74, %f74, %f30;\n",
+    "    max.f32 %f75, %f75, %f28; min.f32 %f75, %f75, %f31;\n",
     // Smooth C^1 Hermite S^3 geodesic gate
     "    mul.f32 %f95, %f48, %f48; fma.rn.f32 %f95, %f49, %f49, %f95; fma.rn.f32 %f95, %f50, %f50, %f95;\n",
     "    mul.f32 %f96, %f73, %f73; fma.rn.f32 %f96, %f74, %f74, %f96; fma.rn.f32 %f96, %f75, %f75, %f96;\n",
     "    mul.f32 %f97, %f48, %f73; fma.rn.f32 %f97, %f49, %f74, %f97; fma.rn.f32 %f97, %f50, %f75, %f97;\n",
     "    mul.f32 %f97, %f97, 0f40800000;\n",
     "    add.f32 %f98, %f95, 0fBF800000; add.f32 %f99, %f96, 0fBF800000; fma.rn.f32 %f97, %f98, %f99, %f97;\n",
-    "    add.f32 %f98, %f95, 0f3F800000; add.f32 %f99, %f96, 0f3F800000; mul.f32 %f98, %f98, %f99; rcp.rn.f32 %f98, %f98;\n",
+    "    add.f32 %f98, %f95, 0f3F800000; add.f32 %f99, %f96, 0f3F800000; mul.f32 %f98, %f98, %f99; rcp.approx.ftz.f32 %f98, %f98;\n",
     "    mul.f32 %f97, %f97, %f98;\n", // cos_sim
     "    ld.global.f32 %f100, [%rd5+40]; ld.global.f32 %f101, [%rd5+44];\n", // s3_lo, s3_inv_span
     "    sub.f32 %f97, %f97, %f100; mul.f32 %f97, %f97, %f101;\n",
@@ -911,7 +958,7 @@ pub const HF_HYPERTSR_V3_PTX: &str = concat!(
     // Recursive sample age & Kalman alpha
     "    sub.f32 %f104, 0f3F800000, %f57; mul.f32 %f104, %f104, %f102; mul.f32 %f83, %f83, %f104;\n",
     "    add.f32 %f54, %f83, 0f3F800000; min.f32 %f54, %f54, 0f41800000;\n", // clamp <= 16.0
-    "    rcp.rn.f32 %f105, %f54;\n",
+    "    rcp.approx.ftz.f32 %f105, %f54;\n",
     "    ld.global.f32 %f106, [%rd5+32];\n", // base_alpha
     "    add.f32 %f106, %f106, %f17; fma.rn.f32 %f106, %f57, 0f3F266666, %f106;\n",
     "    max.f32 %f105, %f105, %f106; max.f32 %f105, %f105, 0f3D75C28F; min.f32 %f105, %f105, 0f3F733333;\n",
@@ -991,6 +1038,7 @@ pub fn cpu_hypertsr3_resolve_frame(
                 let mut best_sp2 = cm[0] * cm[0] + cm[1] * cm[1];
                 let zc = depth.and_then(|d| d.get(i)).copied().unwrap_or(1.0);
                 let (mut z_min, mut z_max, mut z_best) = (zc, zc, zc);
+                let (mut z_l, mut z_r, mut z_u, mut z_d) = (zc, zc, zc, zc);
                 let mut max_dv = 0.0_f32;
                 for dy in -1..=1isize {
                     let py = ((y as isize) + dy).clamp(0, lh as isize - 1) as usize;
@@ -1002,6 +1050,10 @@ pub fn cpu_hypertsr3_resolve_frame(
                         max_dv = max_dv.max(dv);
                         if let Some(d_buf) = depth {
                             let nz = d_buf[ni];
+                            if dy == 0 && dx == -1 { z_l = nz; }
+                            if dy == 0 && dx == 1 { z_r = nz; }
+                            if dx == 0 && dy == -1 { z_u = nz; }
+                            if dx == 0 && dy == 1 { z_d = nz; }
                             z_min = z_min.min(nz);
                             z_max = z_max.max(nz);
                             if nz < z_best {
@@ -1018,13 +1070,17 @@ pub fn cpu_hypertsr3_resolve_frame(
                     }
                 }
                 mv_dil[i] = best_mv;
-                let dj = if depth.is_some() {
-                    ((z_max - z_min) / zc.max(0.05)).clamp(0.0, 1.0)
+                let (dj, lap) = if depth.is_some() {
+                    let denom = zc.max(0.05);
+                    (
+                        ((z_max - z_min) / denom).clamp(0.0, 1.0),
+                        ((z_l + z_r + z_u + z_d - 4.0 * zc).abs() / denom).clamp(0.0, 1.0),
+                    )
                 } else {
-                    0.0
+                    (0.0, 0.0)
                 };
                 let mv_div = (max_dv * 40.0).clamp(0.0, 1.0);
-                r0 = (r0 + 0.60 * dj + 0.35 * mv_div).clamp(0.0, 1.0);
+                r0 = (r0 + 0.60 * dj + 0.35 * mv_div + 0.20 * lap).clamp(0.0, 1.0);
             }
             react[i] = r0.clamp(0.0, 1.0);
         }
@@ -1124,10 +1180,13 @@ pub fn cpu_hypertsr3_resolve_frame(
                             let px = (hix + i - 1).clamp(0, hw as isize - 1) as usize;
                             let wt = hwy[j as usize] * hwx[i as usize];
                             let hp = hr_hist[py * hw + px];
-                            hr[0] += hp[0] * wt;
-                            hr[1] += hp[1] * wt;
-                            hr[2] += hp[2] * wt;
-                            hw_sum += wt;
+                            let luma = (0.2126 * hp[0] + 0.7152 * hp[1] + 0.0722 * hp[2]).max(0.0);
+                            let kw = 1.0 / (1.0 + luma);
+                            let w_eff = wt * kw;
+                            hr[0] += hp[0] * w_eff;
+                            hr[1] += hp[1] * w_eff;
+                            hr[2] += hp[2] * w_eff;
+                            hw_sum += w_eff;
                         }
                     }
                     let inv_ws = 1.0 / hw_sum;
@@ -1142,15 +1201,25 @@ pub fn cpu_hypertsr3_resolve_frame(
                     let ha = asinh_lift_rgb(hist_lin, u.focus, u.inv_focus);
                     let mv_px = (m[0] * hw as f32).abs() + (m[1] * hh as f32).abs();
                     let g_mod = (1.25 - 0.53 * (mv_px * 0.12 + rc).clamp(0.0, 1.0)) * u.gamma_scale;
-                    let co = (ha[0] - ha[2]).clamp(mu[1] - sig[1] * g_mod, mu[1] + sig[1] * g_mod);
-                    let tmp_in = ha[2] + 0.5 * (ha[0] - ha[2]);
-                    let cg = (ha[1] - tmp_in).clamp(mu[2] - sig[2] * g_mod, mu[2] + sig[2] * g_mod);
-                    let yy = (tmp_in + 0.5 * (ha[1] - tmp_in)).clamp(mu[0] - sig[0] * g_mod, mu[0] + sig[0] * g_mod);
+                    let h_co0 = ha[0] - ha[2];
+                    let tmp_in = ha[2] + 0.5 * h_co0;
+                    let h_cg0 = ha[1] - tmp_in;
+                    let h_y0 = tmp_in + 0.5 * h_cg0;
+                    let dy = h_y0 - mu[0];
+                    let dco = h_co0 - mu[1];
+                    let dcg = h_cg0 - mu[2];
+                    let ty = dy.abs() / (sig[0] * g_mod + 1e-5);
+                    let tco = dco.abs() / (sig[1] * g_mod + 1e-5);
+                    let tcg = dcg.abs() / (sig[2] * g_mod + 1e-5);
+                    let inv_t = 1.0 / ty.max(tco).max(tcg).max(1.0);
+                    let yy = mu[0] + dy * inv_t;
+                    let co = mu[1] + dco * inv_t;
+                    let cg = mu[2] + dcg * inv_t;
                     let tmp_o = yy - 0.5 * cg;
                     let h_cl = [
-                        (tmp_o - 0.5 * co + co).max(0.0),
-                        (tmp_o + cg).max(0.0),
-                        (tmp_o - 0.5 * co).max(0.0),
+                        (tmp_o - 0.5 * co + co).max(0.0).clamp(mn[0], mx[0]),
+                        (tmp_o + cg).max(0.0).clamp(mn[1], mx[1]),
+                        (tmp_o - 0.5 * co).max(0.0).clamp(mn[2], mx[2]),
                     ];
                     let sc = cur_a[0] * cur_a[0] + cur_a[1] * cur_a[1] + cur_a[2] * cur_a[2];
                     let sh = h_cl[0] * h_cl[0] + h_cl[1] * h_cl[1] + h_cl[2] * h_cl[2];
@@ -1199,6 +1268,10 @@ pub struct HyperTsr3Pipeline {
     d_uniforms: u64,
     graphs: [usize; 2],
     graph_exec: [usize; 2],
+    ext_key: (u64, u64, u64, u64),
+    ext_graphs: [usize; 2],
+    ext_graph_exec: [usize; 2],
+    h_uniforms: *mut HyperTsr3Uniforms,
     ping: usize,
     has_hist: bool,
     pub graph_used: bool,
@@ -1229,21 +1302,49 @@ impl HyperTsr3Pipeline {
         let stream = rt.create_stream().unwrap_or(0);
         let lr_n = lw.max(1) * lh.max(1);
         let hr_n = hw.max(1) * hh.max(1);
-        let d_lr = rt.alloc_u64(lr_n * 16).ok()?;
-        let d_mv = rt.alloc_u64(lr_n * 8).ok()?;
-        let d_depth = rt.alloc_u64(lr_n * 4).ok()?;
-        let d_react_in = rt.alloc_u64(lr_n * 4).ok()?;
-        let d_mv_dil = rt.alloc_u64(lr_n * 8).ok()?;
-        let d_react_out = rt.alloc_u64(lr_n * 4).ok()?;
-        let d_h0 = rt.alloc_u64(hr_n * 16).ok()?;
-        let d_h1 = rt.alloc_u64(hr_n * 16).ok()?;
-        let d_uniforms = rt.alloc_u64(std::mem::size_of::<HyperTsr3Uniforms>()).ok()?;
+        let mut allocs: Vec<u64> = Vec::with_capacity(9);
+        let mut try_a = |bytes: usize| -> Option<u64> {
+            let p = rt.alloc_u64(bytes).ok()?;
+            allocs.push(p);
+            Some(p)
+        };
+        let (Some(d_lr), Some(d_mv), Some(d_depth), Some(d_react_in), Some(d_mv_dil), Some(d_react_out), Some(d_h0), Some(d_h1), Some(d_uniforms)) = (
+            try_a(lr_n * 16),
+            try_a(lr_n * 8),
+            try_a(lr_n * 4),
+            try_a(lr_n * 4),
+            try_a(lr_n * 8),
+            try_a(lr_n * 4),
+            try_a(hr_n * 16),
+            try_a(hr_n * 16),
+            try_a(std::mem::size_of::<HyperTsr3Uniforms>()),
+        ) else {
+            for p in allocs {
+                rt.free(p);
+            }
+            if stream != 0 {
+                rt.destroy_stream(stream);
+            }
+            rt.unload_module(module);
+            return None;
+        };
         let init_u = HyperTsr3Uniforms::new(lw, lh, hw, hh, 0.0, 0.0, 0.5, false);
+        let h_uniforms = rt
+            .alloc_pinned_host(std::mem::size_of::<HyperTsr3Uniforms>())
+            .map(|p| p.cast::<HyperTsr3Uniforms>())
+            .unwrap_or(std::ptr::null_mut());
+        if !h_uniforms.is_null() {
+            // SAFETY: `h_uniforms` holds one `HyperTsr3Uniforms` in pinned host memory.
+            unsafe { *h_uniforms = init_u; }
+        }
         let _ = rt.htod_slice(d_uniforms, std::slice::from_ref(&init_u));
         let _ = rt.htod_slice(d_lr, &vec![0.0_f32; lr_n * 4]);
         let _ = rt.htod_slice(d_mv, &vec![0.0_f32; lr_n * 2]);
         let _ = rt.htod_slice(d_depth, &vec![1.0_f32; lr_n]);
         let _ = rt.htod_slice(d_react_in, &vec![0.0_f32; lr_n]);
+        let zero_hr = vec![[0.0_f32; 4]; hr_n];
+        let _ = rt.htod_slice(d_h0, &zero_hr);
+        let _ = rt.htod_slice(d_h1, &zero_hr);
         let mut s = Self {
             rt,
             module,
@@ -1264,6 +1365,10 @@ impl HyperTsr3Pipeline {
             d_uniforms,
             graphs: [0, 0],
             graph_exec: [0, 0],
+            ext_key: (0, 0, 0, 0),
+            ext_graphs: [0, 0],
+            ext_graph_exec: [0, 0],
+            h_uniforms,
             ping: 0,
             has_hist: false,
             graph_used: false,
@@ -1310,6 +1415,16 @@ impl HyperTsr3Pipeline {
                 self.graphs[slot] = g;
                 self.graph_exec[slot] = exec;
             } else {
+                for s in 0..2 {
+                    if self.graph_exec[s] != 0 {
+                        self.rt.destroy_graph_exec(self.graph_exec[s]);
+                        self.graph_exec[s] = 0;
+                    }
+                    if self.graphs[s] != 0 {
+                        self.rt.destroy_graph(self.graphs[s]);
+                        self.graphs[s] = 0;
+                    }
+                }
                 ok_all = false;
                 break;
             }
@@ -1319,6 +1434,129 @@ impl HyperTsr3Pipeline {
 
     pub fn reset_history(&mut self) {
         self.has_hist = false;
+    }
+
+    /// Zero-copy device-to-device resolve chaining directly from `HyperRt5Pipeline::output_device_ptrs`.
+    /// Lazily caches a 2-slot ping-pong CUDA Graph per external pointer tuple and replays with zero recapture.
+    /// Returns the persistent output HR device pointer (`d_hist[slot ^ 1]`).
+    pub fn resolve_device_ptrs(
+        &mut self,
+        d_lr_hdr: u64,
+        d_mv: u64,
+        d_depth: u64,
+        d_react: u64,
+        u: &HyperTsr3Uniforms,
+    ) -> Result<u64, String> {
+        let mut eff_u = *u;
+        eff_u.has_hist = u32::from(self.has_hist && u.has_hist != 0);
+        if !self.h_uniforms.is_null() && self.stream != 0 {
+            // SAFETY: `h_uniforms` is pinned and `await_cuda_stream` ensures it completes before next write.
+            unsafe {
+                *self.h_uniforms = eff_u;
+                self.rt.htod_async(self.d_uniforms, std::slice::from_ref(&*self.h_uniforms), self.stream)?;
+            }
+        } else {
+            self.rt.htod_slice(self.d_uniforms, std::slice::from_ref(&eff_u))?;
+        }
+        let key = (d_lr_hdr, d_mv, d_depth, d_react);
+        if key != self.ext_key && self.stream != 0 && self.rt.supports_cuda_graphs() {
+            for s in 0..2 {
+                if self.ext_graph_exec[s] != 0 {
+                    self.rt.destroy_graph_exec(self.ext_graph_exec[s]);
+                    self.ext_graph_exec[s] = 0;
+                }
+                if self.ext_graphs[s] != 0 {
+                    self.rt.destroy_graph(self.ext_graphs[s]);
+                    self.ext_graphs[s] = 0;
+                }
+            }
+            let g_lr = [(self.lw as u32).div_ceil(16), (self.lh as u32).div_ceil(16), 1];
+            let g_hr = [(self.hw as u32).div_ceil(16), (self.hh as u32).div_ceil(16), 1];
+            let mut ok_ext = true;
+            for slot in 0..2usize {
+                let (mut p_mv, mut p_d, mut p_ri) = (d_mv, d_depth, d_react);
+                let (mut p_md, mut p_ro, mut p_u) = (self.d_mv_dil, self.d_react_out, self.d_uniforms);
+                let (mut p_lr, mut p_hi, mut p_ho) = (d_lr_hdr, self.d_hist[slot], self.d_hist[slot ^ 1]);
+                let mut prm1: [*mut c_void; 6] = [
+                    &mut p_mv as *mut _ as *mut c_void,
+                    &mut p_d as *mut _ as *mut c_void,
+                    &mut p_ri as *mut _ as *mut c_void,
+                    &mut p_md as *mut _ as *mut c_void,
+                    &mut p_ro as *mut _ as *mut c_void,
+                    &mut p_u as *mut _ as *mut c_void,
+                ];
+                let mut prm2: [*mut c_void; 6] = [
+                    &mut p_lr as *mut _ as *mut c_void,
+                    &mut p_md as *mut _ as *mut c_void,
+                    &mut p_ro as *mut _ as *mut c_void,
+                    &mut p_hi as *mut _ as *mut c_void,
+                    &mut p_ho as *mut _ as *mut c_void,
+                    &mut p_u as *mut _ as *mut c_void,
+                ];
+                let cap = self.rt.capture_graph_pair(self.stream, || {
+                    // SAFETY: Caller supplies live device buffers matching `(lw, lh)` layout.
+                    unsafe {
+                        self.rt.launch_kernel_on_stream(self.fn_dilate, g_lr, [16, 16, 1], 0, self.stream, &mut prm1)?;
+                        self.rt.launch_kernel_on_stream(self.fn_resolve, g_hr, [16, 16, 1], 0, self.stream, &mut prm2)
+                    }
+                });
+                if let Ok((g, ex)) = cap {
+                    self.ext_graphs[slot] = g;
+                    self.ext_graph_exec[slot] = ex;
+                } else {
+                    for s in 0..2 {
+                        if self.ext_graph_exec[s] != 0 {
+                            self.rt.destroy_graph_exec(self.ext_graph_exec[s]);
+                            self.ext_graph_exec[s] = 0;
+                        }
+                        if self.ext_graphs[s] != 0 {
+                            self.rt.destroy_graph(self.ext_graphs[s]);
+                            self.ext_graphs[s] = 0;
+                        }
+                    }
+                    ok_ext = false;
+                    break;
+                }
+            }
+            self.ext_key = if ok_ext { key } else { (0, 0, 0, 0) };
+        }
+        let slot = self.ping;
+        if self.ext_graph_exec[slot] != 0 {
+            self.rt.launch_graph(self.ext_graph_exec[slot], self.stream)?;
+        } else {
+            let g_lr = [(self.lw as u32).div_ceil(16), (self.lh as u32).div_ceil(16), 1];
+            let g_hr = [(self.hw as u32).div_ceil(16), (self.hh as u32).div_ceil(16), 1];
+            let (mut p_mv, mut p_d, mut p_ri) = (d_mv, d_depth, d_react);
+            let (mut p_md, mut p_ro, mut p_u) = (self.d_mv_dil, self.d_react_out, self.d_uniforms);
+            let (mut p_lr, mut p_hi, mut p_ho) = (d_lr_hdr, self.d_hist[slot], self.d_hist[slot ^ 1]);
+            let mut prm1: [*mut c_void; 6] = [
+                &mut p_mv as *mut _ as *mut c_void,
+                &mut p_d as *mut _ as *mut c_void,
+                &mut p_ri as *mut _ as *mut c_void,
+                &mut p_md as *mut _ as *mut c_void,
+                &mut p_ro as *mut _ as *mut c_void,
+                &mut p_u as *mut _ as *mut c_void,
+            ];
+            let mut prm2: [*mut c_void; 6] = [
+                &mut p_lr as *mut _ as *mut c_void,
+                &mut p_md as *mut _ as *mut c_void,
+                &mut p_ro as *mut _ as *mut c_void,
+                &mut p_hi as *mut _ as *mut c_void,
+                &mut p_ho as *mut _ as *mut c_void,
+                &mut p_u as *mut _ as *mut c_void,
+            ];
+            // SAFETY: Caller supplies live device buffers matching `(lw, lh)` layout.
+            unsafe {
+                self.rt.launch_kernel_on_stream(self.fn_dilate, g_lr, [16, 16, 1], 0, self.stream, &mut prm1)?;
+                self.rt.launch_kernel_on_stream(self.fn_resolve, g_hr, [16, 16, 1], 0, self.stream, &mut prm2)?;
+            }
+        }
+        if self.stream != 0 {
+            self.rt.await_cuda_stream(self.stream)?;
+        }
+        self.has_hist = true;
+        self.ping = slot ^ 1;
+        Ok(self.d_hist[slot ^ 1])
     }
 
     pub fn resolve_frame_gpu(
@@ -1388,7 +1626,21 @@ impl HyperTsr3Pipeline {
     }
 
     pub fn bench_graph_replay_ms(&mut self, iters: u32) -> Result<f64, String> {
+        if !self.graph_used {
+            return Err("cuda_graphs_not_captured".into());
+        }
         let slot = self.ping;
+        for i in 0..2usize {
+            let s = (slot + i) & 1;
+            if self.graph_exec[s] != 0 {
+                self.rt.launch_graph(self.graph_exec[s], self.stream)?;
+            }
+        }
+        if self.stream != 0 {
+            self.rt.await_cuda_stream(self.stream)?;
+        } else {
+            self.rt.sync()?;
+        }
         let t0 = Instant::now();
         for i in 0..iters.max(1) {
             let s = (slot + (i as usize)) & 1;
@@ -1410,6 +1662,12 @@ impl Drop for HyperTsr3Pipeline {
         for slot in 0..2 {
             self.rt.destroy_graph_exec(self.graph_exec[slot]);
             self.rt.destroy_graph(self.graphs[slot]);
+            self.rt.destroy_graph_exec(self.ext_graph_exec[slot]);
+            self.rt.destroy_graph(self.ext_graphs[slot]);
+        }
+        if !self.h_uniforms.is_null() {
+            // SAFETY: `h_uniforms` was allocated via `alloc_pinned_host`.
+            unsafe { self.rt.free_pinned_host(self.h_uniforms.cast::<u8>()); }
         }
         if self.stream != 0 {
             self.rt.destroy_stream(self.stream);
@@ -1541,6 +1799,22 @@ fn run_hypertsr3_moving_bench_and_parity() -> (bool, bool, f64, f32, f32, f32) {
                     let i = hy * hw + hx;
                     for c in 0..3 {
                         parity_err = parity_err.max((gpu_out[i][c] - cpu_hist[i][c]).abs());
+                    }
+                }
+            }
+            // Verify fractional-MV 12-tap Karis Catmull-Rom branch (CR_H_FULL) against CPU ref
+            let frac_mv = vec![[-1.35_f32 / (hw as f32), 0.42_f32 / (hh as f32)]; lw * lh];
+            let frac_cpu = cpu_hypertsr3_resolve_frame(&last_lr, Some(&frac_mv), Some(&last_z), Some(&last_react), &last_hist_in, &last_u);
+            let _ = pipe_sm.rt.htod_slice(pipe_sm.d_hist[0], &last_hist_in);
+            pipe_sm.has_hist = true;
+            pipe_sm.ping = 0;
+            if pipe_sm.resolve_frame_gpu(&last_lr, &frac_mv, &last_z, &last_react, &last_u, &mut gpu_out).is_ok() {
+                for hy in 2..(hh - 2) {
+                    for hx in 2..(hw - 2) {
+                        let i = hy * hw + hx;
+                        for c in 0..3 {
+                            parity_err = parity_err.max((gpu_out[i][c] - frac_cpu[i][c]).abs());
+                        }
                     }
                 }
             }

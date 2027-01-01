@@ -129,8 +129,8 @@ pub fn eval_controller_vel_rho(ctrl: &FieldController, p: [f32; 3], time: f32) -
             let up = [0.0, 1.0, 0.0];
             let v = [
                 (dir[0] * c * 0.65 + up[0] * s * 0.55) * ctrl.strength * env,
-                s * 0.55 * ctrl.strength * env,
-                (dir[2] * c * 0.65) * ctrl.strength * env,
+                (dir[1] * c * 0.65 + up[1] * s * 0.55) * ctrl.strength * env,
+                (dir[2] * c * 0.65 + up[2] * s * 0.55) * ctrl.strength * env,
             ];
             (v, ctrl.density_emit * env * (0.5 + 0.5 * c.max(0.0)))
         }
@@ -177,7 +177,9 @@ pub fn eval_controller_vel_rho(ctrl: &FieldController, p: [f32; 3], time: f32) -
             }
             let env = (1.0 - dn.abs() / (rad * 0.65)).clamp(0.0, 1.0)
                 * (-rp2 / rad2.max(1e-4)).exp();
-            let push = if dn >= 0.0 { 1.0 } else { -1.0 };
+            // Smooth C1 push eliminates infinite divergence and chatter across dn = 0.
+            let eps = (0.08 * rad).max(0.02);
+            let push = dn / (dn.abs() + eps);
             (mul3_v(n, push * ctrl.strength * env), 0.0)
         }
         FieldControllerKind::ConvergingNozzle => {
@@ -327,8 +329,8 @@ pub struct HfFiberPreset {
 }
 
 /// Verified `sc_top_runs_deep_calc` optimal fiber anisotropy LUT anchors (`7.29x .. 35.15x`,
-/// integrating `DEEP_CALC_GOOD_RESULTS` #39-#41).
-pub const HF_FIBER_ANISO_LUT: [HfFiberPreset; 10] = [
+/// integrating `DEEP_CALC_GOOD_RESULTS` #39-#41 & harvested #56/#62/#69).
+pub const HF_FIBER_ANISO_LUT: [HfFiberPreset; 12] = [
     HfFiberPreset {
         name: "FIBER_HYPER_35X",
         ecc: 0.454,
@@ -344,6 +346,22 @@ pub const HF_FIBER_ANISO_LUT: [HfFiberPreset; 10] = [
         aniso: 34.95,
         lineiness: 0.92,
         grain: 0.5037,
+    },
+    HfFiberPreset {
+        name: "FIBER_HYPER_35C",
+        ecc: 0.466,
+        focus: 1.748,
+        aniso: 34.92,
+        lineiness: 0.92,
+        grain: 0.5053,
+    },
+    HfFiberPreset {
+        name: "FIBER_HYPER_34D",
+        ecc: 0.450,
+        focus: 1.813,
+        aniso: 34.62,
+        lineiness: 0.92,
+        grain: 0.5017,
     },
     HfFiberPreset {
         name: "FIBER_HYPER_27X",
@@ -417,24 +435,28 @@ pub fn hf_fiber_preset_by_lineiness(lineiness: f32) -> &'static HfFiberPreset {
     let lin = lineiness.clamp(0.0, 1.0);
     if lin >= 0.95 {
         &HF_FIBER_ANISO_LUT[0]
-    } else if lin >= 0.93 {
+    } else if lin >= 0.94 {
         &HF_FIBER_ANISO_LUT[1]
-    } else if lin >= 0.90 {
+    } else if lin >= 0.93 {
         &HF_FIBER_ANISO_LUT[2]
-    } else if lin >= 0.85 {
+    } else if lin >= 0.92 {
         &HF_FIBER_ANISO_LUT[3]
-    } else if lin >= 0.78 {
+    } else if lin >= 0.90 {
         &HF_FIBER_ANISO_LUT[4]
-    } else if lin >= 0.68 {
+    } else if lin >= 0.85 {
         &HF_FIBER_ANISO_LUT[5]
-    } else if lin >= 0.56 {
+    } else if lin >= 0.78 {
         &HF_FIBER_ANISO_LUT[6]
-    } else if lin >= 0.42 {
+    } else if lin >= 0.68 {
         &HF_FIBER_ANISO_LUT[7]
-    } else if lin >= 0.25 {
+    } else if lin >= 0.56 {
         &HF_FIBER_ANISO_LUT[8]
-    } else {
+    } else if lin >= 0.42 {
         &HF_FIBER_ANISO_LUT[9]
+    } else if lin >= 0.25 {
+        &HF_FIBER_ANISO_LUT[10]
+    } else {
+        &HF_FIBER_ANISO_LUT[11]
     }
 }
 
@@ -619,12 +641,6 @@ pub struct HfParticulateField {
     inv_dx: Vec<f32>,
     inv_dy: Vec<f32>,
     inv_dz: Vec<f32>,
-    cxp: Vec<f32>,
-    cxm: Vec<f32>,
-    cyp: Vec<f32>,
-    cym: Vec<f32>,
-    czp: Vec<f32>,
-    czm: Vec<f32>,
     pub vx: Vec<f32>,
     pub vy: Vec<f32>,
     pub vz: Vec<f32>,
@@ -668,28 +684,18 @@ impl HfParticulateField {
         }
         let n_tot = nx * ny * nz;
         let he = [half_ext[0].max(0.5), half_ext[1].max(0.5), half_ext[2].max(0.5)];
-        let mk_stencil = |knots: &[f32]| -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+        let mk_inv_d = |knots: &[f32]| -> Vec<f32> {
             let m = knots.len();
             let mut inv_d = vec![0.0_f32; m];
-            let mut cp = vec![0.0_f32; m];
-            let mut cm = vec![0.0_f32; m];
             for i in 1..(m - 1) {
                 let d = (knots[i + 1] - knots[i - 1]).abs().max(0.05);
                 inv_d[i] = 1.0 / d;
-                if i + 2 < m {
-                    let dp = (knots[i + 2] - knots[i]).abs().max(0.05);
-                    cp[i] = 1.0 / (d * dp);
-                }
-                if i >= 2 {
-                    let dm = (knots[i] - knots[i - 2]).abs().max(0.05);
-                    cm[i] = 1.0 / (d * dm);
-                }
             }
-            (inv_d, cp, cm)
+            inv_d
         };
-        let (inv_dx, cxp, cxm) = mk_stencil(&knot_x);
-        let (inv_dy, cyp, cym) = mk_stencil(&knot_y);
-        let (inv_dz, czp, czm) = mk_stencil(&knot_z);
+        let inv_dx = mk_inv_d(&knot_x);
+        let inv_dy = mk_inv_d(&knot_y);
+        let inv_dz = mk_inv_d(&knot_z);
         Self {
             origin,
             half_ext: he,
@@ -708,12 +714,6 @@ impl HfParticulateField {
             inv_dx,
             inv_dy,
             inv_dz,
-            cxp,
-            cxm,
-            cyp,
-            cym,
-            czp,
-            czm,
             vx: vec![0.0; n_tot],
             vy: vec![0.0; n_tot],
             vz: vec![0.0; n_tot],
@@ -733,6 +733,13 @@ impl HfParticulateField {
 
     #[inline]
     pub fn recenter(&mut self, new_origin: [f32; 3]) {
+        let d2 = (new_origin[0] - self.origin[0]).powi(2)
+            + (new_origin[1] - self.origin[1]).powi(2)
+            + (new_origin[2] - self.origin[2]).powi(2);
+        if d2 > 0.0025 {
+            // Clear stale grid-local pressure warm-start when the origin shifts.
+            self.phi.fill(0.0);
+        }
         self.origin = new_origin;
     }
 
@@ -844,7 +851,8 @@ impl HfParticulateField {
                     self.ty[id] = tan[1];
                     self.tz[id] = tan[2];
                     self.lineiness_grid[id] = lin_acc.clamp(0.0, 1.0);
-                    self.phi[id] = 0.0;
+                    // Temporally warm-start pressure potential phi (damped 0.85) instead of zeroing every frame.
+                    self.phi[id] *= 0.85;
                 }
             }
         }
@@ -877,12 +885,12 @@ impl HfParticulateField {
             }
         }
 
-        if vort_eps > 1e-4 && self.nx >= 5 && self.ny >= 5 && self.nz >= 5 {
-            for z in 2..(self.nz - 2) {
+        if vort_eps > 1e-4 && self.nx >= 4 && self.ny >= 4 && self.nz >= 4 {
+            for z in 1..(self.nz - 1) {
                 let dz = (self.knot_z[z + 1] - self.knot_z[z - 1]).abs().max(0.05);
-                for y in 2..(self.ny - 2) {
+                for y in 1..(self.ny - 1) {
                     let dy = (self.knot_y[y + 1] - self.knot_y[y - 1]).abs().max(0.05);
-                    for x in 2..(self.nx - 2) {
+                    for x in 1..(self.nx - 1) {
                         let dx = (self.knot_x[x + 1] - self.knot_x[x - 1]).abs().max(0.05);
                         let m_xp = dot3_at(&self.curl_x, &self.curl_y, &self.curl_z, self.idx(x + 1, y, z));
                         let m_xm = dot3_at(&self.curl_x, &self.curl_y, &self.curl_z, self.idx(x - 1, y, z));
@@ -893,45 +901,60 @@ impl HfParticulateField {
                         let g = norm3([(m_xp - m_xm) / dx, (m_yp - m_ym) / dy, (m_zp - m_zm) / dz]);
                         let id = self.idx(x, y, z);
                         let f = cross3(g, [self.curl_x[id], self.curl_y[id], self.curl_z[id]]);
-                        self.vx[id] += f[0] * vort_eps;
-                        self.vy[id] += f[1] * vort_eps;
-                        self.vz[id] += f[2] * vort_eps;
+                        // Cell-size * reference-dt scaling keeps confinement uniform across stretched knots
+                        let h_loc = (dx * dy * dz).cbrt() * 0.5;
+                        let s_vc = vort_eps * h_loc * 0.08;
+                        self.vx[id] += f[0] * s_vc;
+                        self.vy[id] += f[1] * s_vc;
+                        self.vz[id] += f[2] * s_vc;
                     }
                 }
             }
             let _ = self.compute_divergence_rms();
         }
 
-        // Incompressible Helmholtz pressure-Poisson solve matching exact discrete D2 * G2 operator (SOR omega = 1.42)
+        // Compact 7-point Red-Black Gauss-Seidel SOR on stretched grid (true race-free coloring,
+        // eliminates 8-subgrid ±2 checkerboard nullspace).
         if proj_iters > 0 && self.nx >= 4 && self.ny >= 4 && self.nz >= 4 {
             let omega = 1.42_f32;
             let om1 = 1.0 - omega;
             let nx = self.nx;
             let nxy = self.nx * self.ny;
-            let n2x = nx * 2;
-            let n2xy = nxy * 2;
             for _ in 0..proj_iters {
-                for z in 1..(self.nz - 1) {
-                    let czp = self.czp[z];
-                    let czm = self.czm[z];
-                    let z_off = z * nxy;
-                    for y in 1..(self.ny - 1) {
-                        let cyp = self.cyp[y];
-                        let cym = self.cym[y];
-                        let row = z_off + y * nx;
-                        for x in 1..(nx - 1) {
-                            let cxp = self.cxp[x];
-                            let cxm = self.cxm[x];
-                            let id = row + x;
-                            let diag = (cxp + cxm + cyp + cym + czp + czm).max(1e-5);
-                            let mut rhs = -self.div_buf[id];
-                            if cxp > 0.0 { rhs += cxp * self.phi[id + 2]; }
-                            if cxm > 0.0 { rhs += cxm * self.phi[id - 2]; }
-                            if cyp > 0.0 { rhs += cyp * self.phi[id + n2x]; }
-                            if cym > 0.0 { rhs += cym * self.phi[id - n2x]; }
-                            if czp > 0.0 { rhs += czp * self.phi[id + n2xy]; }
-                            if czm > 0.0 { rhs += czm * self.phi[id - n2xy]; }
-                            self.phi[id] = self.phi[id] * om1 + (rhs / diag) * omega;
+                for color in 0..2usize {
+                    for z in 1..(self.nz - 1) {
+                        let dz_p = (self.knot_z[z + 1] - self.knot_z[z]).abs().max(0.025);
+                        let dz_m = (self.knot_z[z] - self.knot_z[z - 1]).abs().max(0.025);
+                        let dz_c = 0.5 * (dz_p + dz_m);
+                        let czp = 1.0 / (dz_p * dz_c);
+                        let czm = 1.0 / (dz_m * dz_c);
+                        let z_off = z * nxy;
+                        for y in 1..(self.ny - 1) {
+                            let dy_p = (self.knot_y[y + 1] - self.knot_y[y]).abs().max(0.025);
+                            let dy_m = (self.knot_y[y] - self.knot_y[y - 1]).abs().max(0.025);
+                            let dy_c = 0.5 * (dy_p + dy_m);
+                            let cyp = 1.0 / (dy_p * dy_c);
+                            let cym = 1.0 / (dy_m * dy_c);
+                            let row = z_off + y * nx;
+                            let mut x = 1 + ((y + z + color) & 1);
+                            while x < nx - 1 {
+                                let dx_p = (self.knot_x[x + 1] - self.knot_x[x]).abs().max(0.025);
+                                let dx_m = (self.knot_x[x] - self.knot_x[x - 1]).abs().max(0.025);
+                                let dx_c = 0.5 * (dx_p + dx_m);
+                                let cxp = 1.0 / (dx_p * dx_c);
+                                let cxm = 1.0 / (dx_m * dx_c);
+                                let id = row + x;
+                                let diag = (cxp + cxm + cyp + cym + czp + czm).max(1e-5);
+                                let rhs = -self.div_buf[id]
+                                    + cxp * self.phi[id + 1]
+                                    + cxm * self.phi[id - 1]
+                                    + cyp * self.phi[id + nx]
+                                    + cym * self.phi[id - nx]
+                                    + czp * self.phi[id + nxy]
+                                    + czm * self.phi[id - nxy];
+                                self.phi[id] = self.phi[id] * om1 + (rhs / diag) * omega;
+                                x += 2;
+                            }
                         }
                     }
                 }
@@ -1059,29 +1082,48 @@ impl HfParticulateField {
         let [i0, i1, i2, i3] = is;
         let [j0, j1, j2, j3] = js;
         let [k0, k1, k2, k3] = ks;
-        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-        unsafe {
-            use std::arch::x86_64::*;
-            let mut acc_v = _mm_setzero_ps();
-            for dk in 0..4usize {
-                let zk = *[k0, k1, k2, k3].get_unchecked(dk);
-                let z_off = zk * nxy;
-                let w_k = wz[dk];
-                for dj in 0..4usize {
-                    let yj = *[j0, j1, j2, j3].get_unchecked(dj);
-                    let row = z_off + yj * self.nx;
-                    let w_jk = w_k * wy[dj];
-                    acc_v = _mm_fmadd_ps(_mm_loadu_ps(self.vel_rho.get_unchecked(row + i0).as_ptr()), _mm_set1_ps(w_jk * wx[0]), acc_v);
-                    acc_v = _mm_fmadd_ps(_mm_loadu_ps(self.vel_rho.get_unchecked(row + i1).as_ptr()), _mm_set1_ps(w_jk * wx[1]), acc_v);
-                    acc_v = _mm_fmadd_ps(_mm_loadu_ps(self.vel_rho.get_unchecked(row + i2).as_ptr()), _mm_set1_ps(w_jk * wx[2]), acc_v);
-                    acc_v = _mm_fmadd_ps(_mm_loadu_ps(self.vel_rho.get_unchecked(row + i3).as_ptr()), _mm_set1_ps(w_jk * wx[3]), acc_v);
+        #[cfg(target_arch = "x86_64")]
+        {
+            #[target_feature(enable = "avx2,fma")]
+            #[allow(clippy::too_many_arguments)]
+            unsafe fn sample_vel_avx2(
+                vel_rho: &[[f32; 4]],
+                nx: usize,
+                nxy: usize,
+                i0: usize, i1: usize, i2: usize, i3: usize,
+                j0: usize, j1: usize, j2: usize, j3: usize,
+                k0: usize, k1: usize, k2: usize, k3: usize,
+                wx: &[f32; 4], wy: &[f32; 4], wz: &[f32; 4],
+            ) -> ([f32; 3], f32) {
+                use std::arch::x86_64::*;
+                let mut acc_v = _mm_setzero_ps();
+                for dk in 0..4usize {
+                    let zk = *[k0, k1, k2, k3].get_unchecked(dk);
+                    let z_off = zk * nxy;
+                    let w_k = wz[dk];
+                    for dj in 0..4usize {
+                        let yj = *[j0, j1, j2, j3].get_unchecked(dj);
+                        let row = z_off + yj * nx;
+                        let w_jk = w_k * wy[dj];
+                        acc_v = _mm_fmadd_ps(_mm_loadu_ps(vel_rho.get_unchecked(row + i0).as_ptr()), _mm_set1_ps(w_jk * wx[0]), acc_v);
+                        acc_v = _mm_fmadd_ps(_mm_loadu_ps(vel_rho.get_unchecked(row + i1).as_ptr()), _mm_set1_ps(w_jk * wx[1]), acc_v);
+                        acc_v = _mm_fmadd_ps(_mm_loadu_ps(vel_rho.get_unchecked(row + i2).as_ptr()), _mm_set1_ps(w_jk * wx[2]), acc_v);
+                        acc_v = _mm_fmadd_ps(_mm_loadu_ps(vel_rho.get_unchecked(row + i3).as_ptr()), _mm_set1_ps(w_jk * wx[3]), acc_v);
+                    }
                 }
+                let mut acc = [0.0_f32; 4];
+                _mm_storeu_ps(acc.as_mut_ptr(), acc_v);
+                ([acc[0], acc[1], acc[2]], acc[3])
             }
-            let mut acc = [0.0_f32; 4];
-            _mm_storeu_ps(acc.as_mut_ptr(), acc_v);
-            return ([acc[0], acc[1], acc[2]], acc[3]);
+            if crate::ecstatica_core::cpu_has_avx2_fma() {
+                return unsafe {
+                    sample_vel_avx2(
+                        &self.vel_rho, self.nx, nxy, i0, i1, i2, i3, j0, j1, j2, j3, k0, k1, k2, k3,
+                        &wx, &wy, &wz,
+                    )
+                };
+            }
         }
-        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
         {
         let mut acc = [0.0_f32; 4];
         unsafe {
@@ -1396,6 +1438,9 @@ impl ParticleSoA {
         let mut x = x_in;
         let mut y = y_in;
         let mut z = z_in;
+        let mut pvx = ovx;
+        let mut pvy = ovy;
+        let mut pvz = ovz;
         let mut age = age_in + dt;
         if age >= m_age {
             age -= m_age;
@@ -1410,13 +1455,17 @@ impl ParticleSoA {
             x = anchor[0] + ang.cos() * rr;
             y = anchor[1] + ((fi * 0.61).fract() - 0.5) * 0.35;
             z = anchor[2] + ang.sin() * rr;
+            // Reset stale downstream velocity on respawn to prevent teleport streak artifacts.
+            let v_emit = field.sample_velocity_linear_fast([x, y, z]);
+            pvx = v_emit[0];
+            pvy = v_emit[1];
+            pvz = v_emit[2];
         }
-        let v0 = field.sample_velocity_linear_fast([x, y, z]);
-        let mid = [x + v0[0] * d_half, y + v0[1] * d_half, z + v0[2] * d_half];
+        let mid = [x + pvx * d_half, y + pvy * d_half, z + pvz * d_half];
         let (v1, rho1) = field.sample_velocity_fast(mid);
-        let nvx = ovx + (v1[0] - ovx) * drag_k;
-        let nvy = ovy + (v1[1] - ovy) * drag_k;
-        let nvz = ovz + (v1[2] - ovz) * drag_k;
+        let nvx = pvx + (v1[0] - pvx) * drag_k;
+        let nvy = pvy + (v1[1] - pvy) * drag_k;
+        let nvz = pvz + (v1[2] - pvz) * drag_k;
         ([x + nvx * dt, y + nvy * dt, z + nvz * dt], [nvx, nvy, nvz], rho1, age)
     }
 
@@ -1427,7 +1476,7 @@ impl ParticleSoA {
         dt: f32,
         drag: f32,
     ) {
-        let drag_k = drag.clamp(0.05, 1.0);
+        let drag_k = (1.0 - (-drag.max(0.0) * 12.0 * dt.max(0.0)).exp()).clamp(0.02, 1.0);
         let d_half = dt * 0.5;
         for i in 0..self.count {
             let (p_next, v_next, rho1, age) = Self::advect_index(
@@ -1489,7 +1538,7 @@ impl ParticleSoA {
     ) -> ParticleStepStats {
         let t0 = Instant::now();
         let n = self.count;
-        let drag_k = drag.clamp(0.05, 1.0);
+        let drag_k = (1.0 - (-drag.max(0.0) * 12.0 * dt.max(0.0)).exp()).clamp(0.02, 1.0);
         let d_half = dt * 0.5;
 
         let px_ptr = SendSlicePtr::new(&mut self.px);
@@ -1846,9 +1895,8 @@ impl StrandSoA {
         lo: usize,
         hi: usize,
     ) -> (f32, f32, usize) {
-        let dt2 = dt * dt;
         let iters = solve_iters.clamp(1, 6);
-        let damp = 0.92_f32;
+        let damp = (-3.5_f32 * dt.max(0.0)).exp();
         let mut local_max_err = 0.0_f32;
         let mut local_align_sum = 0.0_f32;
         let mut local_cnt = 0usize;
@@ -1862,35 +1910,23 @@ impl StrandSoA {
                 let id = base + k;
                 let pos = [px[id], py[id], pz[id]];
                 let vel_f = field.sample_velocity_linear_fast(pos);
-                let vx = (pos[0] - prx[id]) * damp + (vel_f[0] * wind_gain + rdir[0] * k_stiff * 1.4) * dt;
-                let vy = (pos[1] - pry[id]) * damp + (vel_f[1] * wind_gain + rdir[1] * k_stiff * 1.4 - gravity * 9.8 * dt) * dt;
-                let vz = (pos[2] - prz[id]) * damp + (vel_f[2] * wind_gain + rdir[2] * k_stiff * 1.4) * dt;
-                let mut nx = pos[0] + vx + vel_f[0] * dt2;
-                let mut ny = pos[1] + vy + vel_f[1] * dt2;
-                let mut nz = pos[2] + vz + vel_f[2] * dt2;
-                for anc in anchors {
-                    let dx = nx - anc[0];
-                    let dy = ny - anc[1];
-                    let dz = nz - anc[2];
-                    let d2 = dx * dx + dy * dy + dz * dz;
-                    if d2 < 0.16 && d2 > 1e-8 {
-                        let d = d2.sqrt();
-                        let inv = 0.40 / d;
-                        nx = anc[0] + dx * inv;
-                        ny = anc[1] + dy * inv;
-                        nz = anc[2] + dz * inv;
-                    }
-                }
+                let dt2 = dt * dt;
+                // Consistent Verlet units: displacement * exp(-c*dt) + (wind + stiffness - g) * dt^2
+                let dx_v = (pos[0] - prx[id]) * damp + (vel_f[0] * wind_gain + rdir[0] * k_stiff * 1.4) * dt2;
+                let dy_v = (pos[1] - pry[id]) * damp + (vel_f[1] * wind_gain + rdir[1] * k_stiff * 1.4 - gravity * 9.8) * dt2;
+                let dz_v = (pos[2] - prz[id]) * damp + (vel_f[2] * wind_gain + rdir[2] * k_stiff * 1.4) * dt2;
                 prx[id] = pos[0];
                 pry[id] = pos[1];
                 prz[id] = pos[2];
-                px[id] = nx;
-                py[id] = ny;
-                pz[id] = nz;
+                px[id] = pos[0] + dx_v;
+                py[id] = pos[1] + dy_v;
+                pz[id] = pos[2] + dz_v;
             }
             px[base] = root[0];
             py[base] = root[1];
             pz[base] = root[2];
+            // Follow-the-leader distance projection + post-projection collider push-out
+            // (so distance constraints never pull hair/scarf back inside colliders).
             for _ in 0..iters {
                 for k in 1..segs {
                     let id = base + k;
@@ -1903,6 +1939,18 @@ impl StrandSoA {
                     px[id] = px[prev_id] + dx * scale;
                     py[id] = py[prev_id] + dy * scale;
                     pz[id] = pz[prev_id] + dz * scale;
+                    for anc in anchors {
+                        let cx = px[id] - anc[0];
+                        let cy = py[id] - anc[1];
+                        let cz = pz[id] - anc[2];
+                        let d2 = cx * cx + cy * cy + cz * cz;
+                        if d2 < 0.16 && d2 > 1e-8 {
+                            let inv = 0.40 / d2.sqrt();
+                            px[id] = anc[0] + cx * inv;
+                            py[id] = anc[1] + cy * inv;
+                            pz[id] = anc[2] + cz * inv;
+                        }
+                    }
                 }
             }
             for k in 1..segs {
@@ -2008,19 +2056,24 @@ impl StrandSoA {
         let rz_s = &self.rz;
         let stiff_s = &self.stiffness;
 
-        let chunk_stats = std::sync::Mutex::new(Vec::<(f32, f32, usize)>::with_capacity(64));
+        let max_err_bits = std::sync::atomic::AtomicU32::new(0.0_f32.to_bits());
+        let align_bits = std::sync::atomic::AtomicU64::new(0.0_f64.to_bits());
+        let cnt_total = std::sync::atomic::AtomicUsize::new(0);
         let step_range = |lo: usize, hi: usize| -> (f32, f32, usize) {
-            // SAFETY: exclusive SendSlicePtr chunks per worker range within `0..ns * segs`.
+            let count = hi - lo;
+            let off = lo * segs;
+            let len = count * segs;
+            // SAFETY: exclusive SendSlicePtr chunks per worker range `[off..off + len]` within `0..ns * segs`.
             unsafe {
-                let px = std::slice::from_raw_parts_mut(px_ptr.get_mut(0), ns * segs); // SAFETY: allocated ns*segs
-                let py = std::slice::from_raw_parts_mut(py_ptr.get_mut(0), ns * segs); // SAFETY: allocated ns*segs
-                let pz = std::slice::from_raw_parts_mut(pz_ptr.get_mut(0), ns * segs); // SAFETY: allocated ns*segs
-                let prx = std::slice::from_raw_parts_mut(prx_ptr.get_mut(0), ns * segs); // SAFETY: allocated ns*segs
-                let pry = std::slice::from_raw_parts_mut(pry_ptr.get_mut(0), ns * segs); // SAFETY: allocated ns*segs
-                let prz = std::slice::from_raw_parts_mut(prz_ptr.get_mut(0), ns * segs); // SAFETY: allocated ns*segs
-                let tx = std::slice::from_raw_parts_mut(tx_ptr.get_mut(0), ns * segs); // SAFETY: allocated ns*segs
-                let ty = std::slice::from_raw_parts_mut(ty_ptr.get_mut(0), ns * segs); // SAFETY: allocated ns*segs
-                let tz = std::slice::from_raw_parts_mut(tz_ptr.get_mut(0), ns * segs); // SAFETY: allocated ns*segs
+                let px = std::slice::from_raw_parts_mut(px_ptr.add_ptr(off), len);
+                let py = std::slice::from_raw_parts_mut(py_ptr.add_ptr(off), len);
+                let pz = std::slice::from_raw_parts_mut(pz_ptr.add_ptr(off), len);
+                let prx = std::slice::from_raw_parts_mut(prx_ptr.add_ptr(off), len);
+                let pry = std::slice::from_raw_parts_mut(pry_ptr.add_ptr(off), len);
+                let prz = std::slice::from_raw_parts_mut(prz_ptr.add_ptr(off), len);
+                let tx = std::slice::from_raw_parts_mut(tx_ptr.add_ptr(off), len);
+                let ty = std::slice::from_raw_parts_mut(ty_ptr.add_ptr(off), len);
+                let tz = std::slice::from_raw_parts_mut(tz_ptr.add_ptr(off), len);
                 Self::step_range_slices(
                     px,
                     py,
@@ -2028,13 +2081,13 @@ impl StrandSoA {
                     prx,
                     pry,
                     prz,
-                    rx_s.as_slice(),
-                    ry_s.as_slice(),
-                    rz_s.as_slice(),
+                    &rx_s[lo..hi],
+                    &ry_s[lo..hi],
+                    &rz_s[lo..hi],
                     tx,
                     ty,
                     tz,
-                    stiff_s.as_slice(),
+                    &stiff_s[lo..hi],
                     segs,
                     rl,
                     field,
@@ -2043,8 +2096,8 @@ impl StrandSoA {
                     gravity,
                     wind_gain,
                     solve_iters,
-                    lo,
-                    hi,
+                    0,
+                    count,
                 )
             }
         };
@@ -2061,24 +2114,39 @@ impl StrandSoA {
         }
 
         pool.par_for(ns, 64, |lo, hi| {
-            let st = step_range(lo, hi);
-            if let Ok(mut g) = chunk_stats.lock() {
-                g.push(st);
+            let (me, al, c) = step_range(lo, hi);
+            let mut cur_me = max_err_bits.load(std::sync::atomic::Ordering::Relaxed);
+            while me > f32::from_bits(cur_me) {
+                match max_err_bits.compare_exchange_weak(
+                    cur_me,
+                    me.to_bits(),
+                    std::sync::atomic::Ordering::Relaxed,
+                    std::sync::atomic::Ordering::Relaxed,
+                ) {
+                    Ok(_) => break,
+                    Err(v) => cur_me = v,
+                }
             }
+            let al64 = al as f64;
+            let mut cur_al = align_bits.load(std::sync::atomic::Ordering::Relaxed);
+            loop {
+                let next_al = (f64::from_bits(cur_al) + al64).to_bits();
+                match align_bits.compare_exchange_weak(
+                    cur_al,
+                    next_al,
+                    std::sync::atomic::Ordering::Relaxed,
+                    std::sync::atomic::Ordering::Relaxed,
+                ) {
+                    Ok(_) => break,
+                    Err(v) => cur_al = v,
+                }
+            }
+            cnt_total.fetch_add(c, std::sync::atomic::Ordering::Relaxed);
         });
 
-        let mut max_err = 0.0_f32;
-        let mut align_sum = 0.0_f32;
-        let mut cnt = 0usize;
-        if let Ok(g) = chunk_stats.lock() {
-            for &(me, al, c) in g.iter() {
-                if me > max_err {
-                    max_err = me;
-                }
-                align_sum += al;
-                cnt += c;
-            }
-        }
+        let max_err = f32::from_bits(max_err_bits.load(std::sync::atomic::Ordering::Relaxed));
+        let align_sum = f64::from_bits(align_bits.load(std::sync::atomic::Ordering::Relaxed)) as f32;
+        let cnt = cnt_total.load(std::sync::atomic::Ordering::Relaxed);
         StrandStepStats {
             n_strands: ns,
             n_vertices: ns * segs,

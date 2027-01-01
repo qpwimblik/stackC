@@ -1280,15 +1280,17 @@ impl HyperDosMachine {
             }
             if up.starts_with("FOR ") && up.contains(" IN ") && up.contains(" DO ") {
                 if let (Some(lp), Some(rp)) = (l.find('('), l.find(')')) {
-                    if let Some(do_idx) = l.to_ascii_uppercase().find(" DO ") {
-                        let var_tok = l[4..].split_whitespace().next().unwrap_or("%%f");
-                        let list_str = &l[lp + 1..rp];
-                        let body = l[do_idx + 4..].trim();
-                        for item in list_str.split([',', ' ']).filter(|s| !s.is_empty()) {
-                            let expanded_cmd = body.replace(var_tok, item);
-                            last = self.exec_command(&expanded_cmd, Some(pool));
+                    if rp > lp {
+                        if let Some(do_idx) = l.to_ascii_uppercase().find(" DO ") {
+                            let var_tok = l[4..].split_whitespace().next().unwrap_or("%%f");
+                            let list_str = &l[lp + 1..rp];
+                            let body = l[do_idx + 4..].trim();
+                            for item in list_str.split([',', ' ']).filter(|s| !s.is_empty()) {
+                                let expanded_cmd = body.replace(var_tok, item);
+                                last = self.exec_command(&expanded_cmd, Some(pool));
+                            }
+                            continue;
                         }
-                        continue;
                     }
                 }
             }
@@ -1887,13 +1889,15 @@ impl HyperDosMachine {
             self.cfg.joypad_preset.to_ascii_uppercase(),
             self.cfg.joypad_deadzone
         );
-        draw_text_rgba(&mut self.rgba, GUI_W, GUI_H, 34, body_y0 + 38, 1, &dev_line[..dev_line.len().min(142)], [210, 232, 255, 255], true, true, false);
+        let dev_shown: String = dev_line.chars().take(142).collect();
+        draw_text_rgba(&mut self.rgba, GUI_W, GUI_H, 34, body_y0 + 38, 1, &dev_shown, [210, 232, 255, 255], true, true, false);
         let hint_col = if self.joy.setup.awaiting_key || self.joy.setup.learn_mode {
             [255, 232, 100, 255]
         } else {
             [168, 228, 188, 255]
         };
-        draw_text_rgba(&mut self.rgba, GUI_W, GUI_H, 34, body_y0 + 56, 1, &self.joy.setup.status_hint[..self.joy.setup.status_hint.len().min(142)], hint_col, true, true, false);
+        let hint_shown: String = self.joy.setup.status_hint.chars().take(142).collect();
+        draw_text_rgba(&mut self.rgba, GUI_W, GUI_H, 34, body_y0 + 56, 1, &hint_shown, hint_col, true, true, false);
 
         let btn_y0 = body_y0 + 86;
         let btn_y1 = body_y0 + 114;
@@ -2029,13 +2033,13 @@ impl HyperDosMachine {
                 let start = end.saturating_sub(max_vis);
                 for (i, line) in self.lines[start..end].iter().enumerate() {
                     let y = body_y0 + 10 + (i as i32) * 18;
-                    let shown = &line[..line.len().min(76)];
-                    draw_text_rgba(&mut self.rgba, GUI_W, GUI_H, 22, y, 2, shown, [186, 228, 196, 255], false, false, false);
+                    let shown: String = line.chars().take(76).collect();
+                    draw_text_rgba(&mut self.rgba, GUI_W, GUI_H, 22, y, 2, &shown, [186, 228, 196, 255], false, false, false);
                 }
                 let py = body_y0 + 10 + (end.saturating_sub(start) as i32) * 18;
                 let pline = format!("{}{}_", self.prompt_prefix(), self.input_line);
-                let pshown = &pline[..pline.len().min(76)];
-                draw_text_rgba(&mut self.rgba, GUI_W, GUI_H, 22, py, 2, pshown, [255, 232, 120, 255], false, false, false);
+                let pshown: String = pline.chars().take(76).collect();
+                draw_text_rgba(&mut self.rgba, GUI_W, GUI_H, 22, py, 2, &pshown, [255, 232, 120, 255], false, false, false);
             }
             HyperViewMode::Graphics | HyperViewMode::VbeDemo | HyperViewMode::Glide3dfxDemo => {
                 let vw = 768usize;
@@ -2064,8 +2068,8 @@ impl HyperDosMachine {
                 fill_rect_rgba(&mut self.rgba, GUI_W, GUI_H, 12, body_y0, (GUI_W as i32) - 12, body_y1, [12, 18, 30, 255], false);
                 let cfg_txt = self.cfg.to_ini_string();
                 for (i, l) in cfg_txt.lines().take(29).enumerate() {
-                    let shown = &l[..l.len().min(76)];
-                    draw_text_rgba(&mut self.rgba, GUI_W, GUI_H, 24, body_y0 + 12 + (i as i32) * 18, 2, shown, [196, 224, 255, 255], false, true, false);
+                    let shown: String = l.chars().take(76).collect();
+                    draw_text_rgba(&mut self.rgba, GUI_W, GUI_H, 24, body_y0 + 12 + (i as i32) * 18, 2, &shown, [196, 224, 255, 255], false, true, false);
                 }
             }
             HyperViewMode::HelpOverlay => {

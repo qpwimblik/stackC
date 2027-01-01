@@ -89,9 +89,12 @@ mod win32_hw {
             buffer: *mut u8,
             returned_length: *mut u32,
         ) -> i32;
-        pub fn LoadLibraryA(lpLibFileName: *const u8) -> isize;
-        pub fn GetProcAddress(hModule: isize, lpProcName: *const u8) -> *const std::ffi::c_void;
+        pub fn LoadLibraryExA(lpLibFileName: *const u8, hFile: HANDLE, dwFlags: u32) -> isize;
+        pub fn LoadLibraryExW(lpLibFileName: *const u16, hFile: HANDLE, dwFlags: u32) -> isize;
         pub fn FreeLibrary(hLibModule: isize) -> i32;
+        pub fn GetLogicalDrives() -> u32;
+        pub fn GetDriveTypeA(lpRootPathName: *const u8) -> u32;
+        pub fn GetProcAddress(hModule: isize, lpProcName: *const u8) -> *const std::ffi::c_void;
         pub fn CreateToolhelp32Snapshot(dwFlags: u32, th32ProcessID: u32) -> HANDLE;
         pub fn Process32FirstW(hSnapshot: HANDLE, lppe: *mut ProcessEntry32W) -> i32;
         pub fn Process32NextW(hSnapshot: HANDLE, lppe: *mut ProcessEntry32W) -> i32;
@@ -315,7 +318,8 @@ pub fn detect_simd_isa() -> String {
         }
         #[cfg(target_arch = "x86_64")]
         {
-            let has_avxvnni = std::arch::x86_64::__cpuid(0).eax >= 7
+            let has_avxvnni = std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::x86_64::__cpuid(0).eax >= 7
                 && std::arch::x86_64::__cpuid_count(7, 0).eax >= 1
                 && (std::arch::x86_64::__cpuid_count(7, 1).eax & (1 << 4)) != 0;
             if has_avxvnni {
@@ -425,11 +429,13 @@ fn read_hklm_u64(subkey_path: &str, value_name: &str) -> Option<u64> {
     if rc_q != 0 {
         return None;
     }
-    if sz >= 8 {
+    const REG_DWORD: u32 = 4;
+    const REG_QWORD: u32 = 11;
+    if dtype == REG_QWORD && sz >= 8 {
         Some(u64::from_le_bytes([
             buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
         ]))
-    } else if sz >= 4 {
+    } else if dtype == REG_DWORD && sz >= 4 {
         Some(u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as u64)
     } else {
         None
@@ -445,15 +451,18 @@ fn probe_cuda_and_nvml(info: &mut GpuHardwareInfo) {
     type CuDeviceTotalMemV2 = unsafe extern "system" fn(*mut u64, i32) -> i32;
     type CuDeviceGetAttribute = unsafe extern "system" fn(*mut i32, i32, i32) -> i32;
 
-    let h_cuda = unsafe { win32_hw::LoadLibraryA(b"nvcuda.dll\0".as_ptr()) };
+    // Cache nvcuda.dll and nvml.dll process-lifetime so driver worker threads are never unloaded mid-process.
+    static CUDA_MOD: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
+    static CUDA_INIT_OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let h_cuda = *CUDA_MOD.get_or_init(|| load_system_dll_a(b"nvcuda.dll\0"));
     if h_cuda != 0 {
         unsafe {
-            let p_init = win32_hw::GetProcAddress(h_cuda, b"cuInit\0".as_ptr());
-            let p_cnt = win32_hw::GetProcAddress(h_cuda, b"cuDeviceGetCount\0".as_ptr());
-            let p_get = win32_hw::GetProcAddress(h_cuda, b"cuDeviceGet\0".as_ptr());
-            let p_name = win32_hw::GetProcAddress(h_cuda, b"cuDeviceGetName\0".as_ptr());
-            let p_mem = win32_hw::GetProcAddress(h_cuda, b"cuDeviceTotalMem_v2\0".as_ptr());
-            let p_attr = win32_hw::GetProcAddress(h_cuda, b"cuDeviceGetAttribute\0".as_ptr());
+            let p_init = win32_hw::GetProcAddress(h_cuda, c"cuInit".as_ptr().cast());
+            let p_cnt = win32_hw::GetProcAddress(h_cuda, c"cuDeviceGetCount".as_ptr().cast());
+            let p_get = win32_hw::GetProcAddress(h_cuda, c"cuDeviceGet".as_ptr().cast());
+            let p_name = win32_hw::GetProcAddress(h_cuda, c"cuDeviceGetName".as_ptr().cast());
+            let p_mem = win32_hw::GetProcAddress(h_cuda, c"cuDeviceTotalMem_v2".as_ptr().cast());
+            let p_attr = win32_hw::GetProcAddress(h_cuda, c"cuDeviceGetAttribute".as_ptr().cast());
             if !p_init.is_null() && !p_cnt.is_null() && !p_get.is_null() {
                 // SAFETY: non-null symbol address from GetProcAddress on loaded nvcuda.dll matches C ABI signature.
                 let cu_init: CuInit = std::mem::transmute(p_init);
@@ -461,7 +470,8 @@ fn probe_cuda_and_nvml(info: &mut GpuHardwareInfo) {
                 let cu_cnt: CuDeviceGetCount = std::mem::transmute(p_cnt);
                 // SAFETY: non-null symbol address from GetProcAddress on loaded nvcuda.dll matches C ABI signature.
                 let cu_get: CuDeviceGet = std::mem::transmute(p_get);
-                if cu_init(0) == 0 {
+                let inited = *CUDA_INIT_OK.get_or_init(|| cu_init(0) == 0);
+                if inited {
                     let mut cnt = 0i32;
                     let mut dev = 0i32;
                     if cu_cnt(&mut cnt) == 0 && cnt > 0 && cu_get(&mut dev, 0) == 0 {
@@ -506,7 +516,6 @@ fn probe_cuda_and_nvml(info: &mut GpuHardwareInfo) {
                     }
                 }
             }
-            let _ = win32_hw::FreeLibrary(h_cuda);
         }
     }
 
@@ -528,27 +537,42 @@ fn probe_cuda_and_nvml(info: &mut GpuHardwareInfo) {
         memory: u32,
     }
     type NvmlInitV2 = unsafe extern "system" fn() -> i32;
-    type NvmlShutdown = unsafe extern "system" fn() -> i32;
     type NvmlHandleIdx = unsafe extern "system" fn(u32, *mut usize) -> i32;
     type NvmlMemInfo = unsafe extern "system" fn(usize, *mut NvmlMemory) -> i32;
     type NvmlTemp = unsafe extern "system" fn(usize, u32, *mut u32) -> i32;
     type NvmlUtilFn = unsafe extern "system" fn(usize, *mut NvmlUtil) -> i32;
 
-    let h_nvml = unsafe { win32_hw::LoadLibraryA(b"nvml.dll\0".as_ptr()) };
+    static NVML_MOD: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
+    static NVML_INIT_OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let h_nvml = *NVML_MOD.get_or_init(|| {
+        let h = load_system_dll_a(b"nvml.dll\0");
+        if h != 0 {
+            return h;
+        }
+        if let Some(pf) = std::env::var_os("ProgramFiles") {
+            let p = format!(r"{}\NVIDIA Corporation\NVSMI\nvml.dll", pf.to_string_lossy());
+            let w: Vec<u16> = p.encode_utf16().chain(std::iter::once(0)).collect();
+            let h2 = unsafe { win32_hw::LoadLibraryExW(w.as_ptr(), std::ptr::null_mut(), 0x0000_0008) };
+            if h2 != 0 {
+                return h2;
+            }
+        }
+        0
+    });
     if h_nvml != 0 {
         unsafe {
-            let p_init = win32_hw::GetProcAddress(h_nvml, b"nvmlInit_v2\0".as_ptr());
-            let p_shut = win32_hw::GetProcAddress(h_nvml, b"nvmlShutdown\0".as_ptr());
-            let p_hdl = win32_hw::GetProcAddress(h_nvml, b"nvmlDeviceGetHandleByIndex_v2\0".as_ptr());
-            let p_mem = win32_hw::GetProcAddress(h_nvml, b"nvmlDeviceGetMemoryInfo\0".as_ptr());
-            let p_tmp = win32_hw::GetProcAddress(h_nvml, b"nvmlDeviceGetTemperature\0".as_ptr());
-            let p_utl = win32_hw::GetProcAddress(h_nvml, b"nvmlDeviceGetUtilizationRates\0".as_ptr());
+            let p_init = win32_hw::GetProcAddress(h_nvml, c"nvmlInit_v2".as_ptr().cast());
+            let p_hdl = win32_hw::GetProcAddress(h_nvml, c"nvmlDeviceGetHandleByIndex_v2".as_ptr().cast());
+            let p_mem = win32_hw::GetProcAddress(h_nvml, c"nvmlDeviceGetMemoryInfo".as_ptr().cast());
+            let p_tmp = win32_hw::GetProcAddress(h_nvml, c"nvmlDeviceGetTemperature".as_ptr().cast());
+            let p_utl = win32_hw::GetProcAddress(h_nvml, c"nvmlDeviceGetUtilizationRates".as_ptr().cast());
             if !p_init.is_null() && !p_hdl.is_null() {
                 // SAFETY: non-null symbol address from GetProcAddress on loaded nvml.dll matches C ABI signature.
                 let init_fn: NvmlInitV2 = std::mem::transmute(p_init);
                 // SAFETY: non-null symbol address from GetProcAddress on loaded nvml.dll matches C ABI signature.
                 let hdl_fn: NvmlHandleIdx = std::mem::transmute(p_hdl);
-                if init_fn() == 0 {
+                let inited = *NVML_INIT_OK.get_or_init(|| init_fn() == 0);
+                if inited {
                     let mut dev_hdl: usize = 0;
                     if hdl_fn(0, &mut dev_hdl) == 0 && dev_hdl != 0 {
                         if !p_mem.is_null() {
@@ -579,14 +603,8 @@ fn probe_cuda_and_nvml(info: &mut GpuHardwareInfo) {
                             }
                         }
                     }
-                    if !p_shut.is_null() {
-                        // SAFETY: non-null symbol address from GetProcAddress on loaded nvml.dll matches C ABI signature.
-                        let shut_fn: NvmlShutdown = std::mem::transmute(p_shut);
-                        let _ = shut_fn();
-                    }
                 }
             }
-            let _ = win32_hw::FreeLibrary(h_nvml);
         }
     }
 }
@@ -595,10 +613,13 @@ fn probe_cuda_and_nvml(info: &mut GpuHardwareInfo) {
 /// (recovering NVIDIA RTX model/VRAM/driver even when Optimus/Eco mode has powered it off).
 #[cfg(windows)]
 pub fn probe_gpu_hardware() -> GpuHardwareInfo {
+    let sys_root = std::env::var_os("SystemRoot")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
     let mut info = GpuHardwareInfo {
         nvidia_sm: "unknown".to_string(),
         nvidia_state: "NONE".to_string(),
-        vulkan_present: Path::new("C:\\Windows\\System32\\vulkan-1.dll").is_file(),
+        vulkan_present: sys_root.join("System32").join("vulkan-1.dll").is_file(),
         ..GpuHardwareInfo::default()
     };
     probe_cuda_and_nvml(&mut info);
@@ -666,10 +687,22 @@ pub fn detect_cpu_topology() -> CpuTopologyInfo {
             is_hybrid: false,
         };
     }
-    let mut buf = vec![0u8; len as usize];
-    let ok = unsafe {
-        win32_hw::GetLogicalProcessorInformationEx(0, buf.as_mut_ptr(), &mut len) != 0
-    };
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+    let mut aligned = vec![0u64; (len as usize).div_ceil(8)];
+    let mut ok = false;
+    for _ in 0..2 {
+        let mut cur = (aligned.len() * 8) as u32;
+        if unsafe { win32_hw::GetLogicalProcessorInformationEx(0, aligned.as_mut_ptr().cast(), &mut cur) != 0 } {
+            len = cur;
+            ok = true;
+            break;
+        }
+        if unsafe { win32_hw::GetLastError() } == ERROR_INSUFFICIENT_BUFFER && cur > 0 && cur <= 128 * 1024 {
+            aligned.resize((cur as usize).div_ceil(8), 0u64);
+        } else {
+            break;
+        }
+    }
     if !ok {
         let lp = thread::available_parallelism().map_or(4, |n| n.get());
         return CpuTopologyInfo {
@@ -685,11 +718,14 @@ pub fn detect_cpu_topology() -> CpuTopologyInfo {
 
     let mut cores: Vec<(u8, u16, u64)> = Vec::new();
     let mut off = 0usize;
-    let total = (len as usize).min(buf.len());
-    while off + 48 <= total {
+    let total = (len as usize).min(aligned.len() * 8);
+    // SAFETY: `aligned` holds at least `total` initialized bytes returned by GetLogicalProcessorInformationEx.
+    let buf: &[u8] = unsafe { std::slice::from_raw_parts(aligned.as_ptr().cast::<u8>(), total) };
+    let min_rec = if cfg!(target_pointer_width = "64") { 48usize } else { 44usize };
+    while off + min_rec <= total {
         let rel = u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
         let sz = u32::from_le_bytes([buf[off + 4], buf[off + 5], buf[off + 6], buf[off + 7]]) as usize;
-        if sz < 48 || off + sz > total {
+        if sz < min_rec || off + sz > total {
             break;
         }
         if rel == 0 {
@@ -710,26 +746,45 @@ pub fn detect_cpu_topology() -> CpuTopologyInfo {
         off += sz;
     }
 
+    if cores.is_empty() {
+        let lp = thread::available_parallelism().map_or(4, |n| n.get());
+        return CpuTopologyInfo {
+            cpu_brand: brand,
+            physical_cores: lp,
+            p_core_threads: lp,
+            e_core_threads: 0,
+            p_core_mask: if lp >= 64 { u64::MAX } else { (1u64 << lp) - 1 },
+            e_core_mask: 0,
+            is_hybrid: false,
+        };
+    }
+
     let max_eff = cores.iter().map(|(e, _, _)| *e).max().unwrap_or(0);
     let min_eff = cores.iter().map(|(e, _, _)| *e).min().unwrap_or(0);
     let is_hybrid = max_eff > min_eff;
     let mut p_mask = 0u64;
     let mut e_mask = 0u64;
+    let mut p_threads_all = 0usize;
+    let mut e_threads_all = 0usize;
     for (eff, group, mask) in &cores {
-        if *group != 0 {
-            continue;
-        }
+        let cnt = mask.count_ones() as usize;
         if !is_hybrid || *eff == max_eff {
-            p_mask |= *mask;
+            p_threads_all += cnt;
+            if *group == 0 {
+                p_mask |= *mask;
+            }
         } else {
-            e_mask |= *mask;
+            e_threads_all += cnt;
+            if *group == 0 {
+                e_mask |= *mask;
+            }
         }
     }
     CpuTopologyInfo {
         cpu_brand: brand,
         physical_cores: cores.len().max(1),
-        p_core_threads: p_mask.count_ones() as usize,
-        e_core_threads: e_mask.count_ones() as usize,
+        p_core_threads: p_threads_all,
+        e_core_threads: e_threads_all,
         p_core_mask: p_mask,
         e_core_mask: e_mask,
         is_hybrid,
@@ -850,8 +905,9 @@ fn sample_power_and_cpu() -> (bool, u8, f64) {
     let mut batt_pct = 100u8;
     unsafe {
         if win32_hw::GetSystemPowerStatus(&mut pwr) != 0 {
-            on_ac = pwr.ac_line_status != 0;
-            batt_pct = pwr.battery_life_percent;
+            let has_batt = (pwr.battery_flag & 0x80) == 0 && pwr.battery_flag != 0xFF;
+            on_ac = pwr.ac_line_status != 0 || !has_batt;
+            batt_pct = if pwr.battery_life_percent <= 100 { pwr.battery_life_percent } else { 100 };
         }
     }
     let read_times = || -> Option<(u64, u64)> {
@@ -938,7 +994,7 @@ pub fn probe_hardware_with_policy(
     batt_pct: usize,
     idle_boost_secs: u64,
 ) -> HardwareProfile {
-    let logical_cpus = thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 64);
+    let logical_cpus = thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 256);
     let topo = detect_cpu_topology();
     let gpu = probe_gpu_hardware();
     let simd_isa = detect_simd_isa();
@@ -1175,12 +1231,12 @@ pub fn prefetch_file_standby_win32(path: &Path, max_bytes: u64) -> Option<(u64, 
             return None;
         }
         static K32_MOD: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
-        let hk32 = *K32_MOD.get_or_init(|| win32_hw::LoadLibraryA(b"kernel32.dll\0".as_ptr()));
+        let hk32 = *K32_MOD.get_or_init(|| load_system_dll_a(b"kernel32.dll\0"));
         let pf_fn: Option<win32_hw::FnPrefetchVm> = if hk32 != 0
             && std::mem::size_of::<win32_hw::FnPrefetchVm>()
                 == std::mem::size_of::<*const std::ffi::c_void>()
         {
-            let p = win32_hw::GetProcAddress(hk32, b"PrefetchVirtualMemory\0".as_ptr());
+            let p = win32_hw::GetProcAddress(hk32, c"PrefetchVirtualMemory".as_ptr().cast());
             if p.is_null() {
                 None
             } else {
@@ -1276,7 +1332,7 @@ pub fn prefetch_files_standby_batched_win32(items: &[(std::path::PathBuf, u64)])
 
     static K32_MOD_BATCH: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
     // SAFETY: cached process-lifetime handle to `kernel32.dll`.
-    let hk32 = *K32_MOD_BATCH.get_or_init(|| unsafe { win32_hw::LoadLibraryA(c"kernel32.dll".as_ptr().cast()) });
+    let hk32 = *K32_MOD_BATCH.get_or_init(|| load_system_dll_a(b"kernel32.dll\0"));
     let pf_fn: Option<win32_hw::FnPrefetchVm> = if hk32 != 0
         && std::mem::size_of::<win32_hw::FnPrefetchVm>()
             == std::mem::size_of::<*const std::ffi::c_void>()
@@ -1295,6 +1351,7 @@ pub fn prefetch_files_standby_batched_win32(items: &[(std::path::PathBuf, u64)])
     let mut api_hits = 0usize;
     let mut file_hit = vec![false; items.len()];
     let mut file_ok = vec![false; items.len()];
+    let mut file_done = vec![false; items.len()];
     let mut file_offset = vec![0u64; items.len()];
     let mut file_target = vec![0u64; items.len()];
     let mut open_handles: Vec<Option<MappedFile>> = (0..items.len()).map(|_| None).collect();
@@ -1310,9 +1367,13 @@ pub fn prefetch_files_standby_batched_win32(items: &[(std::path::PathBuf, u64)])
             let mut scan = cursor;
 
             while scan < items.len() && wave_views.len() < MAX_WAVE_VIEWS && wave_bytes < MAX_WAVE_BYTES {
+                if file_done[scan] {
+                    scan += 1;
+                    continue;
+                }
                 let (ref path, cap) = items[scan];
                 if cap == 0 {
-                    file_offset[scan] = file_target[scan];
+                    file_done[scan] = true;
                     scan += 1;
                     continue;
                 }
@@ -1328,18 +1389,21 @@ pub fn prefetch_files_standby_batched_win32(items: &[(std::path::PathBuf, u64)])
                         std::ptr::null_mut(),
                     );
                     if hf.is_null() || (hf as isize) == -1 {
+                        file_done[scan] = true;
                         scan += 1;
                         continue;
                     }
                     let mut fsize = 0i64;
                     if win32_hw::GetFileSizeEx(hf, &mut fsize) == 0 || fsize <= 0 {
                         let _ = win32_hw::CloseHandle(hf);
+                        file_done[scan] = true;
                         scan += 1;
                         continue;
                     }
                     let target = (fsize as u64).min(cap);
                     if target == 0 {
                         let _ = win32_hw::CloseHandle(hf);
+                        file_done[scan] = true;
                         scan += 1;
                         continue;
                     }
@@ -1353,6 +1417,7 @@ pub fn prefetch_files_standby_batched_win32(items: &[(std::path::PathBuf, u64)])
                     );
                     if hmap.is_null() {
                         let _ = win32_hw::CloseHandle(hf);
+                        file_done[scan] = true;
                         scan += 1;
                         continue;
                     }
@@ -1363,6 +1428,7 @@ pub fn prefetch_files_standby_batched_win32(items: &[(std::path::PathBuf, u64)])
                 let target = file_target[scan];
                 let mut off = file_offset[scan];
                 let Some(ref mf) = open_handles[scan] else {
+                    file_done[scan] = true;
                     scan += 1;
                     continue;
                 };
@@ -1391,6 +1457,11 @@ pub fn prefetch_files_standby_batched_win32(items: &[(std::path::PathBuf, u64)])
                     );
                     if base.is_null() {
                         off = target;
+                        file_done[scan] = true;
+                        if let Some(m) = open_handles[scan].take() {
+                            let _ = win32_hw::CloseHandle(m.hmap);
+                            let _ = win32_hw::CloseHandle(m.hf);
+                        }
                         break;
                     }
                     wave_views.push(ViewSlice { base, len: view_len, file_idx: scan });
@@ -1403,6 +1474,7 @@ pub fn prefetch_files_standby_batched_win32(items: &[(std::path::PathBuf, u64)])
                 }
                 file_offset[scan] = off;
                 if off >= target {
+                    file_done[scan] = true;
                     scan += 1;
                 } else {
                     break;
@@ -1410,7 +1482,13 @@ pub fn prefetch_files_standby_batched_win32(items: &[(std::path::PathBuf, u64)])
             }
 
             if wave_views.is_empty() {
-                cursor = scan.max(cursor + 1);
+                while cursor < items.len() && file_done[cursor] {
+                    cursor += 1;
+                }
+                if cursor == scan && cursor < items.len() {
+                    file_done[cursor] = true;
+                    cursor += 1;
+                }
                 continue;
             }
 
@@ -1440,17 +1518,14 @@ pub fn prefetch_files_standby_batched_win32(items: &[(std::path::PathBuf, u64)])
 
             // Close completed file handles immediately to keep kernel handle count low.
             for idx in cursor..items.len().min(scan + 1) {
-                if file_offset[idx] >= file_target[idx] {
+                if file_done[idx] {
                     if let Some(mf) = open_handles[idx].take() {
                         let _ = win32_hw::CloseHandle(mf.hmap);
                         let _ = win32_hw::CloseHandle(mf.hf);
                     }
                 }
             }
-            while cursor < items.len() && open_handles[cursor].is_none() && cursor < scan {
-                cursor += 1;
-            }
-            if cursor < items.len() && open_handles[cursor].is_none() && file_offset[cursor] >= file_target[cursor] {
+            while cursor < items.len() && file_done[cursor] {
                 cursor += 1;
             }
         }
@@ -1682,21 +1757,27 @@ pub fn run_quiet_stdout(bin: &str, args: &[&str]) -> Option<String> {
     Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-/// Returns semicolon-joined Windows Defender exclusion paths in lowercase (empty on non-Windows).
-/// Uses direct `advapi32` registry enumeration (`<0.2 ms`) instead of spawning PowerShell (`~545 ms`).
-pub fn read_defender_exclusions_lower() -> String {
+/// Returns lowercase Windows Defender exclusion paths, or `Err(win32_error)` when
+/// registry access is denied (`ERROR_ACCESS_DENIED == 5`, common on non-admin Windows 11).
+pub fn read_defender_exclusions_status() -> Result<Vec<String>, u32> {
     #[cfg(windows)]
     {
-        const SUBKEYS: [&str; 2] = [
+        const SUBKEYS: [&str; 4] = [
             "SOFTWARE\\Microsoft\\Windows Defender\\Exclusions\\Paths",
             "SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Exclusions\\Paths",
+            "SOFTWARE\\Microsoft\\Windows Defender\\Exclusions\\Processes",
+            "SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Exclusions\\Processes",
         ];
         const MAX_ENTRIES_PER_KEY: u32 = 1024;
         const ERROR_MORE_DATA: i32 = 234;
+        const ERROR_ACCESS_DENIED: i32 = 5;
         const KEY_WOW64_64KEY: u32 = 0x0100;
         let mut paths: Vec<String> = Vec::new();
         let mut name_buf = vec![0u16; 2048];
-        for sk in SUBKEYS {
+        let mut opened_any = false;
+        let mut saw_access_denied = false;
+        let mut saw_primary_access_denied = false;
+        for (si, sk) in SUBKEYS.iter().enumerate() {
             let wsub = win32_hw::to_wide(sk);
             let mut hkey: win32_hw::HANDLE = std::ptr::null_mut();
             // SAFETY: null-terminated UTF-16 subkey; key handle closed if opened.
@@ -1710,8 +1791,15 @@ pub fn read_defender_exclusions_lower() -> String {
                 )
             };
             if rc_open != 0 || hkey.is_null() {
+                if rc_open == ERROR_ACCESS_DENIED {
+                    saw_access_denied = true;
+                    if si == 0 {
+                        saw_primary_access_denied = true;
+                    }
+                }
                 continue;
             }
+            opened_any = true;
             for idx in 0..MAX_ENTRIES_PER_KEY {
                 let mut cch = name_buf.len() as u32;
                 // SAFETY: `hkey` is open; `name_buf` holds `cch` UTF-16 units.
@@ -1745,12 +1833,24 @@ pub fn read_defender_exclusions_lower() -> String {
                 win32_hw::RegCloseKey(hkey);
             }
         }
-        paths.join(";")
+        if (!opened_any && saw_access_denied) || (saw_primary_access_denied && paths.is_empty()) {
+            Err(ERROR_ACCESS_DENIED as u32)
+        } else {
+            Ok(paths)
+        }
     }
     #[cfg(not(windows))]
     {
-        String::new()
+        Ok(Vec::new())
     }
+}
+
+/// Returns semicolon-joined Windows Defender exclusion paths in lowercase (empty on non-Windows).
+/// Uses direct `advapi32` registry enumeration (`<0.2 ms`) instead of spawning PowerShell (`~545 ms`).
+pub fn read_defender_exclusions_lower() -> String {
+    read_defender_exclusions_status()
+        .map(|v| v.join(";"))
+        .unwrap_or_default()
 }
 
 /// Parses `--flag=value` or `--flag value` from CLI arguments without external crates.
@@ -1880,16 +1980,193 @@ pub fn terminate_hung_exe_instances(_target_exe: &Path) -> usize {
     0
 }
 
+/// GPU hardware vendor enum shared across HyperUnreal, WukongBoost, ArkBoost, and DXGI probes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum GpuVendor {
+    Amd,
+    Nvidia,
+    Intel,
+    #[default]
+    Other,
+}
+
+impl GpuVendor {
+    pub fn from_vendor_id(vid: u32) -> Self {
+        match vid {
+            0x1002 => GpuVendor::Amd,
+            0x10DE => GpuVendor::Nvidia,
+            0x8086 => GpuVendor::Intel,
+            _ => GpuVendor::Other,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            GpuVendor::Amd => "AMD Radeon",
+            GpuVendor::Nvidia => "NVIDIA GeForce/RTX",
+            GpuVendor::Intel => "Intel Graphics",
+            GpuVendor::Other => "Generic GPU",
+        }
+    }
+}
+
+/// Detects integrated/APU/handheld GPUs even when BIOS carves out 2–8 GB dedicated UMA memory.
+pub fn is_known_uma_adapter_name(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    if n.contains("vega 64") || n.contains("vega 56") || n.contains("vega frontier") {
+        return false;
+    }
+    if n.contains("nvidia") || n.contains("geforce") || n.contains("quadro") || n.contains("rtx ") || n.contains("gtx ") {
+        return false;
+    }
+    const PATS: &[&str] = &[
+        "vega 3", "vega 6", "vega 7", "vega 8", "vega 10", "vega 11",
+        "610m", "660m", "680m", "740m", "760m", "780m", "820m", "840m", "860m", "880m", "890m",
+        "8020s", "8030s", "8040s", "8050s", "8060s", "ryzen ai max",
+        "ryzen z1", "z1 extreme", "z2 extreme", "z2 go",
+        "van gogh", "custom gpu 0405", "custom gpu 0932",
+        "radeon(tm) graphics", "amd radeon graphics", "radeon(tm) vega", "iris", "uhd", "hd graphics",
+        "intel(r) graphics", "intel graphics", "xe graphics",
+        "arc graphics", "arc(tm) graphics",
+        "120v", "120t", "130v", "130t", "140v", "140t",
+        "b350", "b360", "b370", "b380", "b390",
+        "adreno x2", "adreno", "snapdragon",
+    ];
+    PATS.iter().any(|p| n.contains(p))
+}
+
+/// Detects software, remote, or virtual indirect display adapters (WARP/Parsec/DisplayLink/VM).
+pub fn is_virtual_display_adapter(name: &str, vendor_id: u32, flags: u32) -> bool {
+    if (flags & 3) != 0 || vendor_id == 0x1414 {
+        return true;
+    }
+    let n = name.to_ascii_lowercase();
+    const VPATS: &[&str] = &[
+        "parsec", "virtual display", "virtual monitor", "indirect display", "iddsample",
+        "luminoncore", "meta virtual", "oculus", "sunshine", "apollo", "suda", "vdd by mtt",
+        "rdpdd", "remote display", "hyper-v", "qxl", "virtio", "splashtop", "duet", "anydesk",
+        "citrix", "spacedesk", "displaylink", "basic render", "vmware", "virtualbox",
+    ];
+    VPATS.iter().any(|p| n.contains(p))
+}
+
+/// Loads a signed Windows system DLL strictly from System32 (`LOAD_LIBRARY_SEARCH_SYSTEM32`).
+#[cfg(windows)]
+pub fn load_system_dll_a(name_z: &[u8]) -> isize {
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+    if name_z.is_empty() { return 0; }
+    let mut stack_buf = [0u8; 128];
+    let ptr = if name_z.last() == Some(&0) {
+        name_z.as_ptr()
+    } else if name_z.len() < stack_buf.len() {
+        stack_buf[..name_z.len()].copy_from_slice(name_z);
+        stack_buf[name_z.len()] = 0;
+        stack_buf.as_ptr()
+    } else {
+        return 0;
+    };
+    // SAFETY: `ptr` is NUL-terminated ASCII; restricts search strictly to System32.
+    unsafe { win32_hw::LoadLibraryExA(ptr, std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) }
+}
+
+/// Loads a signed Windows system DLL strictly from System32 using wide string name.
+#[cfg(windows)]
+pub fn load_system_dll_w(name: &str) -> isize {
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+    if name.is_empty() { return 0; }
+    let w = win32_hw::to_wide(name);
+    // SAFETY: `w` is NUL-terminated UTF-16; restricts search strictly to System32.
+    unsafe { win32_hw::LoadLibraryExW(w.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) }
+}
+
+/// Checks whether a system DLL exists in System32 without executing DllMain.
+#[cfg(windows)]
+pub fn system_dll_exists_a(name_z: &[u8]) -> bool {
+    const FLAGS: u32 = 0x0000_0800 | 0x0000_0002; // SEARCH_SYSTEM32 | AS_DATAFILE
+    if name_z.is_empty() { return false; }
+    let mut stack_buf = [0u8; 128];
+    let ptr = if name_z.last() == Some(&0) {
+        name_z.as_ptr()
+    } else if name_z.len() < stack_buf.len() {
+        stack_buf[..name_z.len()].copy_from_slice(name_z);
+        stack_buf[name_z.len()] = 0;
+        stack_buf.as_ptr()
+    } else {
+        return false;
+    };
+    // SAFETY: loads as datafile strictly from System32 and releases handle immediately.
+    unsafe {
+        let h = win32_hw::LoadLibraryExA(ptr, std::ptr::null_mut(), FLAGS);
+        if h != 0 {
+            let _ = win32_hw::FreeLibrary(h);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Enumerates mounted fixed local drive roots (e.g. `["C:\\", "D:\\"]`).
+pub fn fixed_drive_roots() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        let mut out = Vec::new();
+        // SAFETY: `GetLogicalDrives` returns a 26-bit mask of mounted drives.
+        let mask = unsafe { win32_hw::GetLogicalDrives() };
+        for i in 0..26u8 {
+            if (mask & (1u32 << i)) == 0 { continue; }
+            let ch = (b'A' + i) as char;
+            let root_z = [b'A' + i, b':', b'\\', 0];
+            // SAFETY: 4-byte NUL-terminated ASCII drive root.
+            if unsafe { win32_hw::GetDriveTypeA(root_z.as_ptr()) } == 3 {
+                out.push(format!("{ch}:\\"));
+            }
+        }
+        out
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+/// Reads a `REG_DWORD` value from the Windows registry (`root` e.g. `HKEY_LOCAL_MACHINE`).
+#[cfg(windows)]
+pub fn reg_read_dword(root: usize, subkey: &str, value_name: &str) -> Option<u32> {
+    let sub_w = win32_hw::to_wide(subkey);
+    let val_w = win32_hw::to_wide(value_name);
+    let mut hkey: win32_hw::HANDLE = std::ptr::null_mut();
+    // SAFETY: read-only registry open/query with properly sized stack DWORD buffer.
+    unsafe {
+        if win32_hw::RegOpenKeyExW(root as win32_hw::HANDLE, sub_w.as_ptr(), 0, win32_hw::KEY_READ, &mut hkey) != 0 || hkey.is_null() {
+            return None;
+        }
+        let mut ty: u32 = 0;
+        let mut data: u32 = 0;
+        let mut cb: u32 = 4;
+        let rc = win32_hw::RegQueryValueExW(
+            hkey,
+            val_w.as_ptr(),
+            std::ptr::null_mut(),
+            &mut ty,
+            (&mut data as *mut u32).cast::<u8>(),
+            &mut cb,
+        );
+        let _ = win32_hw::RegCloseKey(hkey);
+        if rc == 0 && ty == 4 && cb == 4 { Some(data) } else { None }
+    }
+}
+
 /// Enables Per-Monitor DPI Awareness v2 on Windows 10 1703+ (safe no-op on older Windows/non-Windows).
 pub fn enable_per_monitor_dpi_v2() {
     #[cfg(windows)]
     unsafe {
         static U32_MOD: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
-        let h_u32 = *U32_MOD.get_or_init(|| win32_hw::LoadLibraryA(b"user32.dll\0".as_ptr()));
+        let h_u32 = *U32_MOD.get_or_init(|| load_system_dll_a(b"user32.dll\0"));
         if h_u32 == 0 {
             return;
         }
-        let p = win32_hw::GetProcAddress(h_u32, b"SetProcessDpiAwarenessContext\0".as_ptr());
+        let p = win32_hw::GetProcAddress(h_u32, c"SetProcessDpiAwarenessContext".as_ptr().cast());
         if !p.is_null() {
             type FnDpi = unsafe extern "system" fn(*mut std::ffi::c_void) -> i32;
             // SAFETY: `p` is non-null `SetProcessDpiAwarenessContext` from `user32.dll`.

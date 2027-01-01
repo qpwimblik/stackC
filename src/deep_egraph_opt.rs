@@ -9,8 +9,9 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::ast::Expr;
-use crate::deep_egraph::{
-    eg_extract_best, eg_verify_equiv, EGraph, EgCostModel, EgExpr, IntervalF64,
+pub use crate::deep_egraph::{
+    eg_extract_best, eg_parse_expr, eg_verify_equiv, egraph_saturate_and_extract_ex, EGraph,
+    EgCostModel, EgExpr, IntervalF64,
 };
 use crate::hf_algebra_core::{goldilocks_add, goldilocks_mul, goldilocks_sub, GOLDILOCKS_P};
 use crate::hypersat::solve_clauses;
@@ -193,8 +194,21 @@ pub fn eg_verify_bitvec_sat_miter(orig: &EgExpr, opt: &EgExpr, width_bits: usize
 
 /// Certified equivalence verifier choosing the strongest formal oracle for the expression class.
 pub fn eg_verify_certified(orig: &EgExpr, opt: &EgExpr) -> (&'static str, bool) {
+    fn consts_fit_i8(e: &EgExpr) -> bool {
+        match e {
+            EgExpr::Num(v) => (-128..=127).contains(v),
+            EgExpr::Sym(_) => true,
+            EgExpr::Un(_, a) => consts_fit_i8(a),
+            EgExpr::Bin(_, a, b) => consts_fit_i8(a) && consts_fit_i8(b),
+            EgExpr::Tri(_, a, b, c) => consts_fit_i8(a) && consts_fit_i8(b) && consts_fit_i8(c),
+        }
+    }
     if eg_is_pure_bitwise(orig) && eg_is_pure_bitwise(opt) {
-        ("sat_miter", eg_verify_bitvec_sat_miter(orig, opt, 8))
+        if consts_fit_i8(orig) && consts_fit_i8(opt) {
+            ("sat_miter", eg_verify_bitvec_sat_miter(orig, opt, 8))
+        } else {
+            ("sat_miter_64", eg_verify_bitvec_sat_miter(orig, opt, 32))
+        }
     } else if eg_is_ring_poly(orig) && eg_is_ring_poly(opt) {
         ("schwartz_zippel_fp", eg_verify_schwartz_zippel_fp(orig, opt))
     } else {
@@ -209,8 +223,19 @@ pub fn eg_verify_certified(orig: &EgExpr, opt: &EgExpr) -> (&'static str, bool) 
 fn ast_to_eg(e: &Expr, is_float: &mut bool, is_int: &mut bool) -> Option<EgExpr> {
     Some(match e {
         Expr::Int { val, .. } => { *is_int = true; EgExpr::Num(*val) }
+        Expr::Float { val, .. } if val.is_finite() && val.fract() == 0.0 && val.abs() <= 1e9 => {
+            *is_float = true;
+            EgExpr::Num(*val as i64)
+        }
         Expr::VarRef { name, .. } => {
-            if name.starts_with("f_") { *is_float = true; }
+            if name.starts_with("f_") {
+                *is_float = true;
+            } else if name.starts_with("i_") {
+                *is_int = true;
+            } else {
+                // Reject non-scalar/untyped vars (str, vec, mat, list, etc.) from ring superopt.
+                return None;
+            }
             EgExpr::Sym(name.clone())
         }
         Expr::UnaryOp { op, operand, .. } => {
@@ -227,6 +252,7 @@ fn ast_to_eg(e: &Expr, is_float: &mut bool, is_int: &mut bool) -> Option<EgExpr>
                 "+" => EgExpr::Bin("+", l, r),
                 "-" => EgExpr::Bin("-", l, r),
                 "*" => EgExpr::Bin("*", l, r),
+                "/" => { *is_float = true; EgExpr::Bin("/", l, r) }
                 _ => return None,
             }
         }
@@ -234,7 +260,25 @@ fn ast_to_eg(e: &Expr, is_float: &mut bool, is_int: &mut bool) -> Option<EgExpr>
             ("bit_and", 2) => { *is_int = true; EgExpr::Bin("&", Box::new(ast_to_eg(&args[0], is_float, is_int)?), Box::new(ast_to_eg(&args[1], is_float, is_int)?)) }
             ("bit_or", 2) => { *is_int = true; EgExpr::Bin("|", Box::new(ast_to_eg(&args[0], is_float, is_int)?), Box::new(ast_to_eg(&args[1], is_float, is_int)?)) }
             ("bit_xor", 2) => { *is_int = true; EgExpr::Bin("^", Box::new(ast_to_eg(&args[0], is_float, is_int)?), Box::new(ast_to_eg(&args[1], is_float, is_int)?)) }
+            ("bit_shl", 2) => { *is_int = true; EgExpr::Bin("shl", Box::new(ast_to_eg(&args[0], is_float, is_int)?), Box::new(ast_to_eg(&args[1], is_float, is_int)?)) }
+            ("bit_shr", 2) => { *is_int = true; EgExpr::Bin("shr", Box::new(ast_to_eg(&args[0], is_float, is_int)?), Box::new(ast_to_eg(&args[1], is_float, is_int)?)) }
             ("bit_not", 1) => { *is_int = true; EgExpr::Un("bnot", Box::new(ast_to_eg(&args[0], is_float, is_int)?)) }
+            ("min", 2) => EgExpr::Bin("min", Box::new(ast_to_eg(&args[0], is_float, is_int)?), Box::new(ast_to_eg(&args[1], is_float, is_int)?)),
+            ("max", 2) => EgExpr::Bin("max", Box::new(ast_to_eg(&args[0], is_float, is_int)?), Box::new(ast_to_eg(&args[1], is_float, is_int)?)),
+            ("sqrt", 1) => { *is_float = true; EgExpr::Un("sqrt", Box::new(ast_to_eg(&args[0], is_float, is_int)?)) }
+            ("rsqrt", 1) => { *is_float = true; EgExpr::Un("rsqrt", Box::new(ast_to_eg(&args[0], is_float, is_int)?)) }
+            ("sinh", 1) => { *is_float = true; EgExpr::Un("sinh", Box::new(ast_to_eg(&args[0], is_float, is_int)?)) }
+            ("cosh", 1) => { *is_float = true; EgExpr::Un("cosh", Box::new(ast_to_eg(&args[0], is_float, is_int)?)) }
+            ("asinh", 1) => { *is_float = true; EgExpr::Un("asinh", Box::new(ast_to_eg(&args[0], is_float, is_int)?)) }
+            ("fma", 3) => {
+                *is_float = true;
+                EgExpr::Tri(
+                    "fma",
+                    Box::new(ast_to_eg(&args[0], is_float, is_int)?),
+                    Box::new(ast_to_eg(&args[1], is_float, is_int)?),
+                    Box::new(ast_to_eg(&args[2], is_float, is_int)?),
+                )
+            }
             ("abs", 1) => EgExpr::Un("abs", Box::new(ast_to_eg(&args[0], is_float, is_int)?)),
             _ => return None,
         },
@@ -242,22 +286,43 @@ fn ast_to_eg(e: &Expr, is_float: &mut bool, is_int: &mut bool) -> Option<EgExpr>
     })
 }
 
-fn eg_to_ast(e: &EgExpr, line: usize) -> Option<Expr> {
+fn eg_to_ast(e: &EgExpr, is_fp: bool, line: usize) -> Option<Expr> {
     Some(match e {
-        EgExpr::Num(val) => Expr::Int { val: *val, line },
+        EgExpr::Num(val) => if is_fp { Expr::Float { val: *val as f64, line } } else { Expr::Int { val: *val, line } },
         EgExpr::Sym(name) => Expr::VarRef { name: name.clone(), line },
-        EgExpr::Un("neg", a) => Expr::UnaryOp { op: "-".into(), operand: Box::new(eg_to_ast(a, line)?), line },
-        EgExpr::Un("bnot", a) => Expr::Call { name: "bit_not".into(), args: vec![eg_to_ast(a, line)?], line },
-        EgExpr::Un("abs", a) => Expr::Call { name: "abs".into(), args: vec![eg_to_ast(a, line)?], line },
+        EgExpr::Un("neg", a) => Expr::UnaryOp { op: "-".into(), operand: Box::new(eg_to_ast(a, is_fp, line)?), line },
+        EgExpr::Un("bnot", a) if !is_fp => Expr::Call { name: "bit_not".into(), args: vec![eg_to_ast(a, is_fp, line)?], line },
+        EgExpr::Un("abs", a) => Expr::Call { name: "abs".into(), args: vec![eg_to_ast(a, is_fp, line)?], line },
+        EgExpr::Un(op @ ("sqrt" | "rsqrt" | "sinh" | "cosh" | "asinh"), a) if is_fp => {
+            Expr::Call { name: (*op).into(), args: vec![eg_to_ast(a, is_fp, line)?], line }
+        }
         EgExpr::Bin(op @ ("+" | "-" | "*"), a, b) => Expr::BinOp {
             op: (*op).to_string(),
-            left: Box::new(eg_to_ast(a, line)?),
-            right: Box::new(eg_to_ast(b, line)?),
+            left: Box::new(eg_to_ast(a, is_fp, line)?),
+            right: Box::new(eg_to_ast(b, is_fp, line)?),
             line,
         },
-        EgExpr::Bin("&", a, b) => Expr::Call { name: "bit_and".into(), args: vec![eg_to_ast(a, line)?, eg_to_ast(b, line)?], line },
-        EgExpr::Bin("|", a, b) => Expr::Call { name: "bit_or".into(), args: vec![eg_to_ast(a, line)?, eg_to_ast(b, line)?], line },
-        EgExpr::Bin("^", a, b) => Expr::Call { name: "bit_xor".into(), args: vec![eg_to_ast(a, line)?, eg_to_ast(b, line)?], line },
+        EgExpr::Bin("/", a, b) if is_fp => Expr::BinOp {
+            op: "/".to_string(),
+            left: Box::new(eg_to_ast(a, is_fp, line)?),
+            right: Box::new(eg_to_ast(b, is_fp, line)?),
+            line,
+        },
+        EgExpr::Bin(op @ ("min" | "max"), a, b) => Expr::Call {
+            name: (*op).to_string(),
+            args: vec![eg_to_ast(a, is_fp, line)?, eg_to_ast(b, is_fp, line)?],
+            line,
+        },
+        EgExpr::Bin("&", a, b) if !is_fp => Expr::Call { name: "bit_and".into(), args: vec![eg_to_ast(a, is_fp, line)?, eg_to_ast(b, is_fp, line)?], line },
+        EgExpr::Bin("|", a, b) if !is_fp => Expr::Call { name: "bit_or".into(), args: vec![eg_to_ast(a, is_fp, line)?, eg_to_ast(b, is_fp, line)?], line },
+        EgExpr::Bin("^", a, b) if !is_fp => Expr::Call { name: "bit_xor".into(), args: vec![eg_to_ast(a, is_fp, line)?, eg_to_ast(b, is_fp, line)?], line },
+        EgExpr::Bin("shl", a, b) if !is_fp => Expr::Call { name: "bit_shl".into(), args: vec![eg_to_ast(a, is_fp, line)?, eg_to_ast(b, is_fp, line)?], line },
+        EgExpr::Bin("shr", a, b) if !is_fp => Expr::Call { name: "bit_shr".into(), args: vec![eg_to_ast(a, is_fp, line)?, eg_to_ast(b, is_fp, line)?], line },
+        EgExpr::Tri("fma", a, b, c) if is_fp => Expr::Call {
+            name: "fma".into(),
+            args: vec![eg_to_ast(a, is_fp, line)?, eg_to_ast(b, is_fp, line)?, eg_to_ast(c, is_fp, line)?],
+            line,
+        },
         _ => return None,
     })
 }
@@ -282,6 +347,7 @@ pub fn eg_superoptimize_ast_expr(
         return expr;
     }
     let mut g = EGraph::eg_new();
+    g.eg_set_allow_int_shifts(!is_fp);
     let root = orig.eg_insert_into(&mut g);
     for s in nonneg_ints {
         g.eg_set_sym_interval(s, IntervalF64::NONNEG);
@@ -297,7 +363,7 @@ pub fn eg_superoptimize_ast_expr(
     if !ok {
         return expr;
     }
-    let Some(rebuilt) = eg_to_ast(&opt, line) else {
+    let Some(rebuilt) = eg_to_ast(&opt, is_fp, line) else {
         return expr;
     };
     stats.folded_exprs += 1;

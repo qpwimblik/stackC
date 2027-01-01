@@ -710,9 +710,19 @@ pub fn detect_cpu_gemv_isa() -> (bool, bool, bool) {
     {
         let avx2 = std::is_x86_feature_detected!("avx2");
         let gfni = std::is_x86_feature_detected!("gfni");
-        // Check CPUID leaf 7 subleaf 1 EAX bit 4 for AVX-VNNI (Alder Lake).
-        let cpuid1 = std::arch::x86_64::__cpuid_count(7, 1);
-        let avxvnni = (cpuid1.eax & (1 << 4)) != 0;
+        // Check CPUID max leaf >= 7, subleaf 0 max subleaf >= 1, and leaf 7.1 EAX bit 4 for AVX-VNNI.
+        let max_leaf = std::arch::x86_64::__cpuid(0).eax;
+        let avxvnni = if avx2 && max_leaf >= 7 {
+            let leaf7_0 = std::arch::x86_64::__cpuid_count(7, 0);
+            if leaf7_0.eax >= 1 {
+                let cpuid1 = std::arch::x86_64::__cpuid_count(7, 1);
+                (cpuid1.eax & (1 << 4)) != 0
+            } else {
+                false
+            }
+        } else {
+            false
+        };
         (avx2, avxvnni, gfni)
     }
     #[cfg(not(target_arch = "x86_64"))]
@@ -1133,7 +1143,17 @@ pub fn cpu_bt2r_gemv_simd(
     if r_n == 0 {
         return "noop";
     }
-    let pad_cols = layer.plane1.blocks_per_row * 128;
+    let bpr = layer.plane1.blocks_per_row;
+    if bpr == 0 || bpr != layer.plane2.blocks_per_row {
+        return "invalid_bpr";
+    }
+    let Some(need_blks) = r_n.checked_mul(bpr) else {
+        return "blk_overflow";
+    };
+    if layer.plane1.blocks.len() < need_blks || layer.plane2.blocks.len() < need_blks {
+        return "blk_oob";
+    }
+    let pad_cols = bpr * 128;
     let mut x_pad = vec![0i8; pad_cols];
     let n = x_i8.len().min(layer.cols).min(pad_cols);
     x_pad[..n].copy_from_slice(&x_i8[..n]);

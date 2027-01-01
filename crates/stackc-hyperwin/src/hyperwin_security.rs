@@ -431,7 +431,6 @@ mod win32_sec {
     const KEY_READ: u32 = 0x0002_0019;
     const REG_SZ: u32 = 1;
     const REG_EXPAND_SZ: u32 = 2;
-    const REG_DWORD: u32 = 4;
 
     const AF_INET: u32 = 2;
     const AF_INET6: u32 = 23;
@@ -523,7 +522,6 @@ mod win32_sec {
 
     #[link(name = "kernel32")]
     extern "system" {
-        fn LoadLibraryA(lp_lib_file_name: *const u8) -> isize;
         fn GetProcAddress(h_module: isize, lp_proc_name: *const u8) -> *const c_void;
     }
 
@@ -540,34 +538,10 @@ mod win32_sec {
         v
     }
 
+    #[inline]
     pub fn reg_read_dword(hklm: bool, subkey: &str, value_name: &str) -> Option<u32> {
-        let root = if hklm { HKEY_LOCAL_MACHINE } else { HKEY_CURRENT_USER };
-        let sub_w = to_wide_z(subkey);
-        let val_w = to_wide_z(value_name);
-        let mut hkey: HANDLE = std::ptr::null_mut();
-        // SAFETY: Valid UTF-16 registry names and stack u32 output closed cleanly via `RegCloseKey`.
-        unsafe {
-            if RegOpenKeyExW(root, sub_w.as_ptr(), 0, KEY_READ, &mut hkey) != 0 || hkey.is_null() {
-                return None;
-            }
-            let mut typ = 0u32;
-            let mut data = [0u8; 4];
-            let mut sz = 4u32;
-            let rc = RegQueryValueExW(
-                hkey,
-                val_w.as_ptr(),
-                std::ptr::null_mut(),
-                &mut typ,
-                data.as_mut_ptr(),
-                &mut sz,
-            );
-            RegCloseKey(hkey);
-            if rc == 0 && typ == REG_DWORD && sz == 4 {
-                Some(u32::from_le_bytes(data))
-            } else {
-                None
-            }
-        }
+        let root = if hklm { 0x8000_0002 } else { 0x8000_0001 };
+        stackc::deep_hw::reg_read_dword(root, subkey, value_name)
     }
 
     pub fn reg_read_sz(hklm: bool, subkey: &str, value_name: &str) -> Option<String> {
@@ -691,7 +665,7 @@ mod win32_sec {
         let fn_addr = *WVT_FN.get_or_init(|| {
             // SAFETY: Loads `wintrust.dll` once for process lifetime and resolves `WinVerifyTrust`.
             unsafe {
-                let hmod = LoadLibraryA(b"wintrust.dll\0".as_ptr());
+                let hmod = stackc::deep_hw::load_system_dll_a(b"wintrust.dll\0");
                 if hmod == 0 {
                     return 0;
                 }
@@ -805,16 +779,26 @@ mod win32_sec {
                 0,
             );
             if (4..=(4 * 1024 * 1024)).contains(&sz4) {
-                let mut buf = vec![0u8; sz4 as usize + 64];
+                let mut buf = vec![0u8; (sz4 as usize).saturating_add(sz4 as usize / 4).saturating_add(2048)];
                 let mut cap = buf.len() as u32;
-                if GetExtendedTcpTable(
-                    buf.as_mut_ptr(),
-                    &mut cap,
-                    1,
-                    AF_INET,
-                    TCP_TABLE_OWNER_PID_ALL,
-                    0,
-                ) == 0
+                let mut rc4 = 122u32;
+                for _ in 0..3 {
+                    rc4 = GetExtendedTcpTable(
+                        buf.as_mut_ptr(),
+                        &mut cap,
+                        1,
+                        AF_INET,
+                        TCP_TABLE_OWNER_PID_ALL,
+                        0,
+                    );
+                    if rc4 != 122 {
+                        break;
+                    }
+                    let next_len = (cap as usize).max(buf.len()).saturating_add(buf.len() / 2).saturating_add(2048);
+                    buf.resize(next_len.min(8 * 1024 * 1024), 0);
+                    cap = buf.len() as u32;
+                }
+                if rc4 == 0
                 {
                     let n = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
                     let max_rows = buf.len().saturating_sub(4) / 24;
@@ -862,16 +846,26 @@ mod win32_sec {
                 0,
             );
             if (4..=(4 * 1024 * 1024)).contains(&sz6) {
-                let mut buf = vec![0u8; sz6 as usize + 64];
+                let mut buf = vec![0u8; (sz6 as usize).saturating_add(sz6 as usize / 4).saturating_add(2048)];
                 let mut cap = buf.len() as u32;
-                if GetExtendedTcpTable(
-                    buf.as_mut_ptr(),
-                    &mut cap,
-                    1,
-                    AF_INET6,
-                    TCP_TABLE_OWNER_PID_ALL,
-                    0,
-                ) == 0
+                let mut rc6 = 122u32;
+                for _ in 0..3 {
+                    rc6 = GetExtendedTcpTable(
+                        buf.as_mut_ptr(),
+                        &mut cap,
+                        1,
+                        AF_INET6,
+                        TCP_TABLE_OWNER_PID_ALL,
+                        0,
+                    );
+                    if rc6 != 122 {
+                        break;
+                    }
+                    let next_len = (cap as usize).max(buf.len()).saturating_add(buf.len() / 2).saturating_add(2048);
+                    buf.resize(next_len.min(8 * 1024 * 1024), 0);
+                    cap = buf.len() as u32;
+                }
+                if rc6 == 0
                 {
                     let n = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
                     let max_rows = buf.len().saturating_sub(4) / 56;
@@ -932,16 +926,26 @@ mod win32_sec {
             if sz < 4 || sz > 4 * 1024 * 1024 {
                 return (0, None);
             }
-            let mut buf = vec![0u8; sz as usize + 64];
+            let mut buf = vec![0u8; (sz as usize).saturating_add(sz as usize / 4).saturating_add(2048)];
             let mut cap = buf.len() as u32;
-            if GetExtendedTcpTable(
-                buf.as_mut_ptr(),
-                &mut cap,
-                1,
-                AF_INET,
-                TCP_TABLE_OWNER_PID_ALL,
-                0,
-            ) != 0
+            let mut rc = 122u32;
+            for _ in 0..3 {
+                rc = GetExtendedTcpTable(
+                    buf.as_mut_ptr(),
+                    &mut cap,
+                    1,
+                    AF_INET,
+                    TCP_TABLE_OWNER_PID_ALL,
+                    0,
+                );
+                if rc != 122 {
+                    break;
+                }
+                let next_len = (cap as usize).max(buf.len()).saturating_add(buf.len() / 2).saturating_add(2048);
+                buf.resize(next_len.min(8 * 1024 * 1024), 0);
+                cap = buf.len() as u32;
+            }
+            if rc != 0
             {
                 return (0, None);
             }
@@ -1530,13 +1534,10 @@ pub fn arm_or_check_canary_watch(arm_if_missing: bool) -> CanaryWatchReport {
     match fs::read(&p1) {
         Ok(bytes) => {
             let ent = compute_byte_entropy(&bytes);
-            let p2_ok = if p2.is_file() {
-                fs::read(&p2)
+            let p2_ok = p2.is_file()
+                && fs::read(&p2)
                     .map(|b2| ct_eq_bytes(&b2, expected2))
-                    .unwrap_or(false)
-            } else {
-                true
-            };
+                    .unwrap_or(false);
             if ct_eq_bytes(&bytes, expected1) && p2_ok {
                 CanaryWatchReport {
                     armed: true,

@@ -158,6 +158,18 @@ pub fn discover_media_tools() -> Result<ToolPaths, String> {
     }
     ff_cands.push(PathBuf::from(r"C:\Program Files\Shotcut\ffmpeg.exe"));
     ff_cands.push(PathBuf::from(r"C:\Program Files\ffmpeg\bin\ffmpeg.exe"));
+    ff_cands.push(PathBuf::from(r"C:\ffmpeg\bin\ffmpeg.exe"));
+    if let Some(local) = env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+        ff_cands.push(local.join("Programs").join("HyperCutout").join("bin").join("ffmpeg.exe"));
+        ff_cands.push(local.join("Programs").join("HyperVideo").join("bin").join("ffmpeg.exe"));
+        ff_cands.push(local.join("Microsoft").join("WinGet").join("Links").join("ffmpeg.exe"));
+    }
+    if let Some(home) = env::var_os("USERPROFILE").map(PathBuf::from) {
+        ff_cands.push(home.join("scoop").join("shims").join("ffmpeg.exe"));
+    }
+    if let Some(pd) = env::var_os("ProgramData").map(PathBuf::from) {
+        ff_cands.push(pd.join("chocolatey").join("bin").join("ffmpeg.exe"));
+    }
 
     let ffmpeg = ff_cands
         .into_iter()
@@ -421,7 +433,13 @@ fn parse_stream_side_data(st: &JsonVal, v: &mut VideoStreamProbe) {
 /// Probes any audio/video file using `ffprobe` JSON output.
 pub fn probe_media(path: &Path) -> Result<MediaProbeInfo, String> {
     let tools = discover_media_tools()?;
-    let out = Command::new(&tools.ffprobe)
+    let mut cmd = Command::new(&tools.ffprobe);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = cmd
         .args([
             "-v",
             "error",
@@ -429,6 +447,7 @@ pub fn probe_media(path: &Path) -> Result<MediaProbeInfo, String> {
             "json",
             "-show_format",
             "-show_streams",
+            "-i",
         ])
         .arg(path)
         .output()
@@ -776,6 +795,17 @@ pub fn verify_converted_output_with_expected_fps(
     } else {
         Err("File has neither video nor audio streams".to_string())
     }
+}
+
+/// Creates a `Command` configured with `CREATE_NO_WINDOW` on Windows to avoid console flashes.
+pub fn hc_cmd_no_window(prog: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut cmd = Command::new(prog);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd
 }
 
 #[cfg(test)]

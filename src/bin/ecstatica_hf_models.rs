@@ -937,6 +937,8 @@ fn main() -> ExitCode {
             std::thread::sleep(std::time::Duration::from_millis(4));
         }
 
+        // Stop any async PlaySoundW(SND_MEMORY | SND_ASYNC) before `last_voice_wav` drops.
+        unsafe { let _ = win_ffi::PlaySoundW(std::ptr::null(), 0, 0); }
         unsafe { win_ffi::DestroyWindow(hwnd) };
     }
 

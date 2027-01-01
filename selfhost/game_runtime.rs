@@ -161,7 +161,7 @@ mod sc_game_ffi {
     extern "system" {
         pub fn AttachConsole(dwProcessId: u32) -> i32;
         pub fn GetModuleHandleW(lpModuleName: *const u16) -> isize;
-        pub fn LoadLibraryA(lpLibFileName: *const u8) -> isize;
+        pub fn LoadLibraryExA(lpLibFileName: *const u8, hFile: *mut c_void, dwFlags: u32) -> isize;
         pub fn GetProcAddress(hModule: isize, lpProcName: *const u8) -> *const c_void;
         pub fn GlobalAlloc(uFlags: u32, dwBytes: usize) -> isize;
         pub fn GlobalLock(hMem: isize) -> *mut c_void;
@@ -349,7 +349,7 @@ mod sc_game_ffi {
     unsafe fn get_xinput_fn() -> Option<FnXInputGetState> {
         *XINPUT_GET_STATE.get_or_init(|| {
             for dll in [b"xinput1_4.dll\0".as_slice(), b"xinput9_1_0.dll\0".as_slice()] {
-                let hmod = LoadLibraryA(dll.as_ptr());
+                let hmod = LoadLibraryExA(dll.as_ptr(), std::ptr::null_mut(), 0x0000_0800);
                 if hmod != 0 {
                     let p = GetProcAddress(hmod, b"XInputGetState\0".as_ptr());
                     if !p.is_null() {
@@ -455,7 +455,7 @@ mod sc_game_ffi {
 
     pub unsafe fn dwm_flush_once() {
         let f = DWM_FLUSH.get_or_init(|| {
-            let hmod = LoadLibraryA(b"dwmapi.dll\0".as_ptr());
+            let hmod = LoadLibraryExA(b"dwmapi.dll\0".as_ptr(), std::ptr::null_mut(), 0x0000_0800);
             if hmod == 0 { return None; }
             let p = GetProcAddress(hmod, b"DwmFlush\0".as_ptr());
             if p.is_null() { None } else { Some(std::mem::transmute::<*const c_void, FnDwmFlush>(p)) }
@@ -2152,6 +2152,8 @@ fn game_play_wav(path: &str, loop_flag: i64) -> i64 {
     if ok != 0 { 1 } else { 0 }
 }
 
+static ACTIVE_GAME_WAV: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
+
 #[allow(dead_code)]
 fn game_play_wav_mem(wav: &[u8], loop_flag: i64) -> i64 {
     if wav.len() < 44 {
@@ -2168,7 +2170,11 @@ fn game_play_wav_mem(wav: &[u8], loop_flag: i64) -> i64 {
     if loop_flag != 0 {
         flags |= 0x0000_0008; // SND_LOOP
     }
-    let ok = unsafe { sc_game_ffi::PlaySoundW(wav.as_ptr() as *const u16, 0, flags) };
+    let mut guard = ACTIVE_GAME_WAV.lock().unwrap_or_else(|e| e.into_inner());
+    unsafe { let _ = sc_game_ffi::PlaySoundW(std::ptr::null(), 0, 0); }
+    guard.clear();
+    guard.extend_from_slice(wav);
+    let ok = unsafe { sc_game_ffi::PlaySoundW(guard.as_ptr() as *const u16, 0, flags) };
     if ok != 0 { 1 } else { 0 }
 }
 
@@ -2180,7 +2186,9 @@ fn game_stop_audio() {
     if any_hidden {
         return;
     }
+    let mut guard = ACTIVE_GAME_WAV.lock().unwrap_or_else(|e| e.into_inner());
     unsafe { let _ = sc_game_ffi::PlaySoundW(std::ptr::null(), 0, 0); }
+    guard.clear();
 }
 
 fn game_destroy(win: i64) {

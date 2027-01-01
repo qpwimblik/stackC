@@ -160,7 +160,9 @@ mod gov_win32 {
 
 pub fn govern_ue_processes_once() -> UeGovernorTickReport {
     let topo = detect_cpu_topology();
-    let full_mask = topo.p_core_mask | topo.e_core_mask;
+    let logical_total = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let allow_affinity = topo.is_hybrid && logical_total <= 64 && topo.p_core_mask != 0;
+    let full_mask = if allow_affinity { topo.p_core_mask | topo.e_core_mask } else { 0 };
     let mut editor_pids = Vec::new();
     let mut build_pids = Vec::new();
     let mut shader_worker_pids = Vec::new();

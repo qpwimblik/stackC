@@ -1611,12 +1611,17 @@ pub fn rwkv_tr_verify_rust_behavior(prompt: &str, code: &str) -> Result<(), Stri
     } else {
         return Ok(());
     };
+    for pat in ["unsafe", "extern", "std::", "include_", "macro_rules!", "env!", "option_env!", "asm!", "#![", "#["] {
+        if code.contains(pat) {
+            return Err(format!("bhv_disallowed_token: {}", pat));
+        }
+    }
     let seq = RUSTC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("stackc_bhv_{}_{}", std::process::id(), seq));
     let _ = fs::create_dir_all(&dir);
     let src_p = dir.join("bhv.rs");
     let exe_p = dir.join("bhv.exe");
-    let harness = format!("{}\nfn main() {{ {} }}\n", code, asserts);
+    let harness = format!("#![forbid(unsafe_code)]\n{}\nfn main() {{ {} }}\n", code, asserts);
     if let Err(e) = fs::write(&src_p, harness.as_bytes()) {
         let _ = fs::remove_dir_all(&dir);
         return Err(format!("bhv_write: {}", e));
@@ -1633,15 +1638,42 @@ pub fn rwkv_tr_verify_rust_behavior(prompt: &str, code: &str) -> Result<(), Stri
         Ok(o) if o.status.success() => {
             let mut rcmd = std::process::Command::new(&exe_p);
             configure_hidden_command(&mut rcmd, true);
-            rcmd.stdin(std::process::Stdio::null());
-            match rcmd.output() {
-                Ok(ro) if ro.status.success() => Ok(()),
-                Ok(ro) => Err(format!("behavior_fail: {}", String::from_utf8_lossy(&ro.stderr).lines().next().unwrap_or("assert failed").trim())),
+            rcmd.stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped());
+            match rcmd.spawn() {
+                Ok(mut child) => {
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                    loop {
+                        match child.try_wait() {
+                            Ok(Some(st)) => {
+                                break if st.success() {
+                                    Ok(())
+                                } else {
+                                    Err("behavior_fail".to_string())
+                                };
+                            }
+                            Ok(None) if std::time::Instant::now() < deadline => {
+                                std::thread::sleep(std::time::Duration::from_millis(20));
+                            }
+                            Ok(None) => {
+                                let _ = child.kill();
+                                let _ = child.wait();
+                                break Err("bhv_timeout".to_string());
+                            }
+                            Err(e) => {
+                                let _ = child.kill();
+                                let _ = child.wait();
+                                break Err(format!("bhv_wait: {}", e));
+                            }
+                        }
+                    }
+                }
                 Err(e) => Err(format!("bhv_run: {}", e)),
             }
         }
         Ok(_) => Err("behavior_compile_fail".to_string()),
-        Err(_) => Ok(()),
+        Err(e) => Err(format!("rustc_spawn_failed: {}", e)),
     };
     let _ = fs::remove_dir_all(&dir);
     res

@@ -12,12 +12,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use crate::bmp_d3d11_video::{probe_display_and_gpu, BudgetGpuDisplayAudit};
-use crate::bmp_shaders::{com_vfn, release_com};
+use crate::bmp_d3d11_video::{com_vfn, probe_display_and_gpu, release_com, BudgetGpuDisplayAudit};
 use crate::deep_hw::{
-    detect_cpu_topology, prefetch_file_standby_win32, query_total_ram_gb, query_total_ram_mb,
+    detect_cpu_topology, is_known_uma_adapter_name, is_virtual_display_adapter, load_system_dll_a,
+    prefetch_file_standby_win32, query_total_ram_gb, query_total_ram_mb,
     read_defender_exclusions_lower, CpuTopologyInfo,
 };
+pub use crate::deep_hw::GpuVendor;
 use crate::hyper_unreal_compat::{
     discover_all_ue_engines, merge_ubt_xml_preserving_siblings, parse_uproject_in_dir,
     probe_vs_and_sdk, write_text_checked, VsToolchainInfo,
@@ -26,35 +27,6 @@ pub use crate::hyper_unreal_compat::HYPER_UNREAL_VERSION;
 use crate::hyperwin_math_compiler_opt::{detect_host_cpu_isa_caps, HostCpuIsaCaps};
 
 const UBT_MANAGED_MARKER: &str = "<!-- hyper_unreal managed -->";
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum GpuVendor {
-    Amd,
-    Nvidia,
-    Intel,
-    #[default]
-    Other,
-}
-
-impl GpuVendor {
-    pub fn from_vendor_id(vid: u32) -> Self {
-        match vid {
-            0x1002 => GpuVendor::Amd,
-            0x10DE => GpuVendor::Nvidia,
-            0x8086 => GpuVendor::Intel,
-            _ => GpuVendor::Other,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            GpuVendor::Amd => "AMD Radeon",
-            GpuVendor::Nvidia => "NVIDIA GeForce/RTX",
-            GpuVendor::Intel => "Intel Graphics",
-            GpuVendor::Other => "Generic GPU",
-        }
-    }
-}
 
 #[derive(Clone, Debug, Default)]
 pub struct HyperUnrealAudit {
@@ -123,7 +95,7 @@ pub fn default_hyper_unreal_data_dir() -> PathBuf {
 pub fn recommended_ubt_jobs(logical_cpus: usize, ram_gb: usize) -> usize {
     let cpus = logical_cpus.max(1);
     let ram_cap = if ram_gb > 0 { (ram_gb / 2).max(2) } else { cpus };
-    ram_cap.min(cpus).clamp(2, 64)
+    ram_cap.min(cpus).clamp(2, 256)
 }
 
 pub fn recommended_ubt_mem_per_action_bytes(ram_gb: usize) -> u64 {
@@ -167,14 +139,13 @@ fn probe_best_ue_gpu() -> Option<(u32, String, u64)> {
     }
     #[link(name = "kernel32")]
     extern "system" {
-        fn LoadLibraryA(name: *const u8) -> isize;
         fn GetProcAddress(hmod: isize, sym: *const u8) -> *const c_void;
     }
     type FnCreateDxgi = unsafe extern "system" fn(*const [u8; 16], *mut *mut c_void) -> i32;
     fn cached_create_dxgi_factory1() -> Option<FnCreateDxgi> {
         static FN: std::sync::OnceLock<Option<FnCreateDxgi>> = std::sync::OnceLock::new();
         *FN.get_or_init(|| unsafe {
-            let h_dxgi = LoadLibraryA(c"dxgi.dll".as_ptr().cast());
+            let h_dxgi = load_system_dll_a(b"dxgi.dll\0");
             if h_dxgi == 0 {
                 return None;
             }
@@ -204,20 +175,33 @@ fn probe_best_ue_gpu() -> Option<(u32, String, u64)> {
             }
             let desc_fn: FnDesc = com_vfn(adp, 10);
             let mut desc = std::mem::zeroed::<DxgiAdapterDesc1>();
-            if desc_fn(adp, &mut desc) == 0 && (desc.flags & 2) == 0 {
+            if desc_fn(adp, &mut desc) == 0 && (desc.flags & 3) == 0 {
                 let end = desc.description.iter().position(|&c| c == 0).unwrap_or(128);
                 let name = String::from_utf16_lossy(&desc.description[..end])
                     .trim()
                     .to_string();
                 let vram_mb = (desc.dedicated_video_memory as u64) / (1024 * 1024);
-                let is_discrete_vendor = matches!(desc.vendor_id, 0x10DE | 0x1002);
+                let nl = name.to_ascii_lowercase();
+                if is_virtual_display_adapter(&name, desc.vendor_id, desc.flags) {
+                    release_com(adp);
+                    continue;
+                }
+                let is_uma = is_known_uma_adapter_name(&name) || vram_mb < 1024;
+                let is_discrete = !is_uma
+                    && (matches!(desc.vendor_id, 0x10DE | 0x1002)
+                        || (desc.vendor_id == 0x8086 && vram_mb >= 2_048 && nl.contains("arc")));
                 let take = match &best {
                     None => true,
-                    Some((bv, _, bm)) => {
-                        vram_mb > *bm
-                            || (vram_mb == *bm
-                                && is_discrete_vendor
-                                && !matches!(*bv, 0x10DE | 0x1002))
+                    Some((bv, bn, bm)) => {
+                        let b_uma = is_known_uma_adapter_name(bn) || *bm < 1024;
+                        let b_disc = !b_uma
+                            && (matches!(*bv, 0x10DE | 0x1002)
+                                || (*bv == 0x8086 && *bm >= 2_048 && bn.to_ascii_lowercase().contains("arc")));
+                        if is_discrete != b_disc {
+                            is_discrete
+                        } else {
+                            vram_mb > *bm
+                        }
                     }
                 };
                 if take {
@@ -240,15 +224,15 @@ fn probe_best_ue_gpu() -> Option<(u32, String, u64)> {
 pub fn probe_ue_display_and_best_gpu() -> BudgetGpuDisplayAudit {
     let mut display = probe_display_and_gpu();
     if let Some((vid, name, vram_mb)) = probe_best_ue_gpu() {
-        if vram_mb > display.dedicated_vram_mb
-            || (vram_mb == display.dedicated_vram_mb
-                && matches!(vid, 0x10DE | 0x1002)
-                && !matches!(display.vendor_id, 0x10DE | 0x1002))
-        {
+        let cur_uma = is_known_uma_adapter_name(&display.adapter_name) || display.dedicated_vram_mb < 1024;
+        let new_uma = is_known_uma_adapter_name(&name) || vram_mb < 1024;
+        let cur_disc = !cur_uma && matches!(display.vendor_id, 0x10DE | 0x1002 | 0x8086);
+        let new_disc = !new_uma && matches!(vid, 0x10DE | 0x1002 | 0x8086);
+        if (new_disc && !cur_disc) || (new_disc == cur_disc && vram_mb > display.dedicated_vram_mb) {
             display.vendor_id = vid;
             display.adapter_name = name;
             display.dedicated_vram_mb = vram_mb;
-            display.is_integrated = vram_mb < 1024 && !matches!(vid, 0x10DE | 0x1002);
+            display.is_integrated = new_uma;
             display.detail = format!(
                 "{} ({} MiB VRAM) | {}x{} @ {:.2} Hz | HDR10={} ({} bpc, {:.0} nits) | SM5.0={}",
                 display.adapter_name,
@@ -423,7 +407,7 @@ pub fn apply_ubt_boost(
 ) -> Result<UbtApplyReport, String> {
     let audit = probe_hyper_unreal_host(Some(cfg_path));
     let jobs = jobs_override
-        .map(|j| j.clamp(1, 64))
+        .map(|j| j.clamp(1, 256))
         .unwrap_or(audit.recommended_compile_jobs);
     let mem_bytes = recommended_ubt_mem_per_action_bytes(audit.total_ram_gb);
 
@@ -630,11 +614,12 @@ fn collect_hot_ue_files(dir: &Path, budget_bytes: u64) -> Vec<(PathBuf, u64)> {
                 }
             }
         }
-        if found.len() >= 256 {
+        if found.len() >= 4096 {
             break;
         }
     }
     found.sort_by_key(|x| std::cmp::Reverse(x.2));
+    found.truncate(256);
     let mut out = Vec::new();
     let mut total = 0u64;
     for (p, sz, _) in found {

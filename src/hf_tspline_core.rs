@@ -15,10 +15,10 @@ use crate::ecstatica_core::{
 use crate::hyperfocal::{
     hf_asinh_fast_f32, hf_cantilever_sway_f32, hf_embedded_particulate_weight,
     hf_frustum_clip_margin, hf_fullview_cascade_f32, hf_impulse_falloff_f32,
-    hf_select_quant_preset, hf_sky_scatter_transmittance, hf_z_encode_f32, pn_hyp_fwd_confocal,
+    hf_select_quant_preset, hf_sky_scatter_transmittance, pn_hyp_fwd_confocal,
     tspline_hyperfocal_weights_4x, HfFocusCacheF32,
 };
-use crate::poly_swar::{poly4_snake_enc, poly8_snake_enc8, poly_swar_quant_bin_pow2};
+use crate::poly_swar::{poly4_snake_enc, poly8_snake_enc8};
 
 pub const MAX_TILE_TSPLINES: usize = 96;
 pub const MAX_TSPLINES: usize = 512;
@@ -162,6 +162,7 @@ pub struct TSplineResolvedPixel {
     pub patch_idx: u16,
     pub blend_group: u16,
     pub did_hf_z_blend: bool,
+    pub edge_cov: f32,
 }
 
 /// Cache-aligned Structure-of-Arrays storing analytic Hyper-Focal T-Spline patches.
@@ -391,9 +392,10 @@ pub fn eval_hf_meridian_r_dr_fast(radii: [f32; 4], u: f32, foc: f32, inv_af: f32
     let t = u.clamp(0.0, 1.0);
     let tj = tjunc.clamp(0.0, 1.0);
     let s = t + (t * t * (3.0 - 2.0 * t) - t) * (tj * 0.28);
+    let ds_dt = 1.0 + (6.0 * t * (1.0 - t) - 1.0) * (tj * 0.28);
     let x = (2.0 * s - 1.0) * foc;
     let uh = (0.5 + 0.5 * hf_asinh_fast_f32(x) * inv_af).clamp(0.0, 1.0);
-    let duh_dt = (foc * inv_af) / (1.0 + x * x).sqrt().max(1e-4);
+    let duh_dt = ((foc * inv_af) / (1.0 + x * x).sqrt().max(1e-4)) * ds_dt;
     if tjunc >= 0.90 {
         // S^1 Hyper-Focal Spheroidal Dome Meridian (`tjunc >= 0.90`): broad rounded crown without pinched poles
         let angle = uh * PI;
@@ -894,7 +896,6 @@ pub struct TSplineTileGrid {
     pub patch_min_z: Vec<f32>,
     pub patch_oc_cq: Vec<[f32; 4]>,
     pub patch_macro_w: Vec<f32>,
-    pub patch_z_quant: Vec<u32>,
     pub active_tiles: Vec<u32>,
     pub shadow_casters: Vec<u16>,
     pub visible_count: usize,
@@ -968,7 +969,6 @@ impl TSplineTileGrid {
             patch_min_z: vec![FAR_VIEW_DIST; MAX_TSPLINES],
             patch_oc_cq: Vec::with_capacity(MAX_TSPLINES),
             patch_macro_w: vec![0.0; MAX_TSPLINES],
-            patch_z_quant: vec![0; MAX_TSPLINES],
             active_tiles: Vec::with_capacity(nt),
             shadow_casters: Vec::with_capacity(MAX_TSPLINES),
             visible_count: 0,
@@ -1267,22 +1267,12 @@ impl TSplineTileGrid {
         let n = soa.count.min(MAX_TSPLINES);
         let q_preset = hf_select_quant_preset(n);
         self.quant_bits = q_preset.bits;
-        let pow2_idx = if q_preset.dim >= 12 {
-            0
-        } else if q_preset.dim >= 9 {
-            1
-        } else if q_preset.dim >= 5 {
-            2
-        } else {
-            3
-        };
         if n == 0 {
             return;
         }
         self.patch_min_z.resize(n, FAR_VIEW_DIST);
         self.patch_oc_cq.resize(n, [0.0; 4]);
         self.patch_macro_w.resize(n, 0.0);
-        self.patch_z_quant.resize(n, 0);
 
         let planes = cam.frustum_planes();
         let mut bt_outside = [false; MAX_TSPLINES];
@@ -1349,8 +1339,6 @@ impl TSplineTileGrid {
             }
             let min_ray_z = (dist_sq.sqrt() - br).max(NEAR_CLIP);
             self.patch_min_z[i] = min_ray_z;
-            let z_hf = hf_z_encode_f32(min_ray_z, NEAR_CLIP, FAR_VIEW_DIST, focus);
-            self.patch_z_quant[i] = poly_swar_quant_bin_pow2(z_hf, pow2_idx);
             let (macro_w, _, bal_tier) = hf_fullview_cascade_f32(min_ray_z, NEAR_CLIP, FAR_VIEW_DIST, ecc, focus);
             self.patch_macro_w[i] = macro_w;
             let tier_u8 = if bal_tier < 0 { 0u8 } else if bal_tier == 0 { 1u8 } else { 2u8 };
@@ -1462,7 +1450,7 @@ impl TSplineTileGrid {
         let tiles_x = self.tiles_x;
         let tile_min_tier = &self.tile_min_tier;
         let tile_counts = &self.tile_counts;
-        self.active_tiles.sort_by_cached_key(|&tid| {
+        self.active_tiles.sort_unstable_by_key(|&tid| {
             let t = tid as usize;
             let cnt = tile_counts[t] as u64;
             let bucket: u64 = if cnt >= 24 {

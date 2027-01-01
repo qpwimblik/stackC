@@ -4,16 +4,71 @@
 //! `FSceneViewExtensionBase` Plugin Wiring.
 //!
 //! Zero external crates, zero hardcoded user paths, zero `.unwrap()`/`.expect()` outside `#[cfg(test)]`.
-//! Module `fan_out = 2`: `crate::hyper_unreal_compat`, `crate::hyper_unreal_core`.
+//! Module `fan_out = 4`: `crate::deep_egraph`, `crate::deep_egraph_opt`,
+//! `crate::hyper_unreal_compat`, `crate::hyper_unreal_core`.
 
 use std::fs;
 use std::path::Path;
 
+use crate::deep_egraph::{eg_parse_expr, egraph_saturate_and_extract, EgCostModel};
+use crate::deep_egraph_opt::eg_verify_certified;
 use crate::hyper_unreal_compat::{
     backup_ini_once, ini_has_key_in_section, merge_ini_section_managed, parse_uproject_in_dir,
     strip_managed_ini_block, write_text_checked, HYPER_UNREAL_VERSION,
 };
 use crate::hyper_unreal_core::{probe_ue_display_and_best_gpu, GpuVendor};
+
+/// Certified E-Graph superoptimization report for canonical `HyperPath` / `HyperXPBD` HLSL kernels.
+#[derive(Clone, Debug, Default)]
+pub struct HyperPathEgraphReport {
+    pub kernels_checked: usize,
+    pub kernels_certified: usize,
+    pub avg_saved_pct: f32,
+    pub details: Vec<String>,
+}
+
+/// Runs `deep_egraph` equality saturation + `deep_egraph_opt` certified equivalence oracles
+/// over 4 canonical math expressions from `HyperOptiFlow`, `HyperLumenDenoiser`, `HyperTSR6`, and `HyperXPBD`.
+pub fn verify_hyperpath_egraph_kernels() -> HyperPathEgraphReport {
+    const KERNELS: &[(&str, &str)] = &[
+        ("fma_blend", "a * b + c"),
+        ("factor_luma", "(a * c) + (b * c)"),
+        ("zcbf_abs_sq", "abs(pow2(x))"),
+        ("bitmask_ident", "(x & y) + (x | y)"),
+    ];
+    let mut rep = HyperPathEgraphReport {
+        kernels_checked: KERNELS.len(),
+        ..HyperPathEgraphReport::default()
+    };
+    let mut sum_saved = 0.0f32;
+    for &(name, expr) in KERNELS {
+        if let (Ok(orig_ast), Ok(eg)) = (
+            eg_parse_expr(expr),
+            egraph_saturate_and_extract(expr, EgCostModel::Fma, 6),
+        ) {
+            if let Ok(opt_ast) = eg_parse_expr(&eg.opt_expr) {
+                let (method, ok) = eg_verify_certified(&orig_ast, &opt_ast);
+                let improved = eg.cost_after < eg.cost_before;
+                if ok && improved {
+                    rep.kernels_certified += 1;
+                    sum_saved += eg.saved_pct;
+                }
+                rep.details.push(format!(
+                    "{name}: '{expr}' => '{}' ({}->{}, {:.1}%, {method}={ok})",
+                    eg.opt_expr, eg.cost_before, eg.cost_after, eg.saved_pct
+                ));
+            } else {
+                rep.details.push(format!("{name}: parse opt failed"));
+            }
+        } else {
+            rep.details.push(format!("{name}: saturate failed"));
+        }
+    }
+    if rep.kernels_certified > 0 {
+        rep.avg_saved_pct = sum_saved / rep.kernels_certified as f32;
+    }
+    rep
+}
 
 /// Full Pareto-solved `HyperPath` (`HyperLumen 2.0` + `HyperOptiFlow 2.0` + `HyperTSR 6.0`) plan.
 #[derive(Clone, Debug)]
@@ -72,16 +127,17 @@ pub fn solve_hyperpath_plan_for(
         "ultraperf" | "ultra" | "u" => "ultra",
         _ => "balanced",
     };
-    let hz = display_hz.clamp(24.0, 480.0);
+    let hz = display_hz.clamp(24.0, 540.0);
     let is_4k = display_w >= 3200 || display_h >= 1800;
     let is_1440 = display_w >= 2400 || display_h >= 1350;
-    let budget_ms = (1000.0 / hz).clamp(2.0, 42.0) as f32;
+    let budget_ms = (1000.0 / hz).clamp(1.85, 42.0) as f32;
 
     let auto_hw = matches!(p_norm, "quality" | "balanced")
         && match vendor {
             GpuVendor::Nvidia => vram_mb >= 8_000,
             GpuVendor::Amd => vram_mb >= 10_000,
-            GpuVendor::Intel | GpuVendor::Other => false,
+            GpuVendor::Intel => vram_mb >= 8_000,
+            GpuVendor::Other => false,
         };
     let hw_rt = hw_rt_override.unwrap_or(auto_hw);
     let async_compute = match vendor {
@@ -356,9 +412,10 @@ float HuPathLuma(float3 rgb) {
 }
 
 float4 HuPathLiftS3(float3 c) {
-    float s = dot(c, c);
+    float3 cc = clamp(c, 0.0, 65504.0);
+    float s = dot(cc, cc);
     float inv = rcp(s + 1.0);
-    return float4(2.0 * c * inv, (s - 1.0) * inv);
+    return float4(2.0 * cc * inv, (s - 1.0) * inv);
 }
 
 // ============================================================================
@@ -678,9 +735,14 @@ HuReservoirGI HuReservoirMerge(
     if (src.SampleCount == 0u || flowConf <= 0.15) {
         return dst;
     }
+    // Reject GI reservoir reuse across sharp geometric creases/silhouettes
+    if (dst.SampleCount > 0u && dot(src.HitNormal, dst.HitNormal) < 0.72) {
+        return dst;
+    }
     uint clampedM = min(src.SampleCount, max(maxM, 1u));
     float jac = HuReservoirJacobian(srcX, dstX, src.HitPos, src.HitNormal);
-    float wSrc = max(src.TargetPdf * src.WeightSum * jac * saturate(flowConf), 0.0)
+    // Cancel src.TargetPdf via unbiased MIS weight W_src = WeightSum / (TargetPdf * M) instead of squaring it.
+    float wSrc = max(src.WeightSum * jac * saturate(flowConf), 0.0)
                / max((float)max(src.SampleCount, 1u), 1.0);
     float wScaled = wSrc * (float)clampedM;
     dst.WeightSum += wScaled;
@@ -722,8 +784,8 @@ float3 HuStructureTensorEwa3x3(float3 p[9], out float coherence, out float2 tang
     float l2 = 0.5 * (tr - detTerm);
     coherence = saturate((l1 - l2) / max(l1 + l2 + 1e-4, 1e-4));
     float2 grad = float2(gx, gy);
-    float gl = max(length(grad), 1e-5);
-    tangent = float2(-grad.y / gl, grad.x / gl);
+    float rawGl = length(grad);
+    tangent = (rawGl > 1e-5) ? float2(-grad.y / rawGl, grad.x / rawGl) : float2(1.0, 0.0);
 
     float3 sumC = float3(0.0, 0.0, 0.0);
     float sumW = 0.0;
@@ -787,7 +849,63 @@ float3 HuIbpBackProjectStep(
     return clamp(max(outC, 0.0), minNb, maxNb);
 }
 
-// Demodulated HyperTSR 6.0 resolve: separate diffuse irradiance + specular radiance, then albedo multiply.
+// Demodulated HyperTSR 6.0 resolve: separate diffuse irradiance + specular radiance,
+// YCoCg variance clipping (mu +- 1.25*sigma intersected with [min, max]), Karis specular clamp.
+float3 HuRgbToYCoCg(float3 c) {
+    float co = c.r - c.b;
+    float t = c.b + 0.5 * co;
+    float cg = c.g - t;
+    float y = t + 0.5 * cg;
+    return float3(y, co, cg);
+}
+
+float3 HuYCoCgToRgb(float3 ycc) {
+    float t = ycc.x - 0.5 * ycc.z;
+    float g = ycc.z + t;
+    float b = t - 0.5 * ycc.y;
+    float r = b + ycc.y;
+    return max(float3(r, g, b), 0.0);
+}
+
+float3 HuDemodulatedHyperTsr6ResolveEx(
+    float3 currIrrad,
+    float3 histIrrad,
+    float3 currSpec,
+    float3 histSpec,
+    float3 albedo,
+    float3 minIrrNb,
+    float3 maxIrrNb,
+    float3 avgIrrNb,
+    float3 muYcc,
+    float3 sigYcc,
+    float3 minSpecNb,
+    float3 maxSpecNb,
+    float flowConf,
+    float reflConf,
+    float zcbfGamma,
+    float ibpStrength
+) {
+    float4 s3c = HuPathLiftS3(currIrrad);
+    float4 s3h = HuPathLiftS3(histIrrad);
+    float sim = dot(s3c, s3h);
+    float span = max(HuPathLuma(maxIrrNb - minIrrNb), 0.02);
+    float dI = abs(HuPathLuma(currIrrad) - HuPathLuma(histIrrad)) / span;
+    float zcbf = rcp(1.0 + max(zcbfGamma, 0.25) * dI * dI);
+    float wIrr = lerp(0.20, 0.88, smoothstep(0.80, 0.95, sim)) * saturate(zcbf * lerp(0.20, 1.0, saturate(flowConf)));
+
+    // Variance-clipped YCoCg history intersected with local 3x3 [minIrrNb, maxIrrNb]
+    float3 hYcc = HuRgbToYCoCg(histIrrad);
+    float3 hClipYcc = clamp(hYcc, muYcc - 1.25 * sigYcc, muYcc + 1.25 * sigYcc);
+    float3 histClamped = clamp(HuYCoCgToRgb(hClipYcc), minIrrNb, maxIrrNb);
+    float3 mergedIrr = lerp(currIrrad, histClamped, wIrr);
+    float3 ibpIrr = HuIbpBackProjectStep(mergedIrr, currIrrad, avgIrrNb, ibpStrength, minIrrNb, maxIrrNb);
+
+    float wSpec = saturate(reflConf) * 0.84;
+    float3 histSpecClamped = clamp(histSpec, minSpecNb, maxSpecNb);
+    float3 mergedSpec = max(lerp(currSpec, histSpecClamped, wSpec), 0.0);
+    return max(ibpIrr * max(albedo, 0.0) + mergedSpec, 0.0);
+}
+
 float3 HuDemodulatedHyperTsr6Resolve(
     float3 currIrrad,
     float3 histIrrad,
@@ -802,19 +920,14 @@ float3 HuDemodulatedHyperTsr6Resolve(
     float zcbfGamma,
     float ibpStrength
 ) {
-    float4 s3c = HuPathLiftS3(currIrrad);
-    float4 s3h = HuPathLiftS3(histIrrad);
-    float sim = dot(s3c, s3h);
-    float span = max(HuPathLuma(maxIrrNb - minIrrNb), 0.02);
-    float dI = abs(HuPathLuma(currIrrad) - HuPathLuma(histIrrad)) / span;
-    float zcbf = rcp(1.0 + max(zcbfGamma, 0.25) * dI * dI);
-    float wIrr = ((sim > 0.90) ? 0.88 : 0.20) * saturate(zcbf * lerp(0.20, 1.0, saturate(flowConf)));
-    float3 mergedIrr = lerp(currIrrad, clamp(histIrrad, minIrrNb, maxIrrNb), wIrr);
-    float3 ibpIrr = HuIbpBackProjectStep(mergedIrr, currIrrad, avgIrrNb, ibpStrength, minIrrNb, maxIrrNb);
-
-    float wSpec = saturate(reflConf) * 0.84;
-    float3 mergedSpec = max(lerp(currSpec, histSpec, wSpec), 0.0);
-    return max(ibpIrr * max(albedo, 0.0) + mergedSpec, 0.0);
+    float3 muYcc = HuRgbToYCoCg(avgIrrNb);
+    float3 sigYcc = max(abs(HuRgbToYCoCg(maxIrrNb) - HuRgbToYCoCg(minIrrNb)) * 0.5, float3(0.01, 0.01, 0.01));
+    return HuDemodulatedHyperTsr6ResolveEx(
+        currIrrad, histIrrad, currSpec, histSpec, albedo,
+        minIrrNb, maxIrrNb, avgIrrNb, muYcc, sigYcc,
+        min(currSpec, histSpec), max(currSpec, currSpec * 1.15 + 0.01),
+        flowConf, reflConf, zcbfGamma, ibpStrength
+    );
 }
 
 // ============================================================================
@@ -853,6 +966,7 @@ cbuffer HuPyramidParams : register(b0) {
 
 groupshared float gsPyrPrev[24][24];
 groupshared float gsPyrCurr[18][18];
+groupshared int2 gsBlockSeed;
 
 float HuPyrLoadLuma(Texture2D<float4> tex, int2 coord, int2 dims) {
     int2 c = clamp(coord, int2(0, 0), max(dims - int2(1, 1), int2(0, 0)));
@@ -911,9 +1025,21 @@ void HuOptiFlowDownsample2xCS(uint3 dtid : SV_DispatchThreadID) {
 // Coarse-to-fine SM6 pyramid optical flow (gsPrev 24x24 + Census8 + convex sub-pixel + 3x3 FB gate).
 [numthreads(16, 16, 1)]
 void HuOptiFlowPyramidLevelCS(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
-    int2 currBase = int2(gid.xy * 16u) - int2(1, 1);
-    int2 prevBase = int2(gid.xy * 16u) - int2(4, 4);
     uint tid = gtid.y * 16u + gtid.x;
+    if (tid == 0u) {
+        int2 bSeed = int2(0, 0);
+        if (gPyrHasCoarse > 0.5) {
+            int2 bc = clamp(int2((gid.xy * 16u + 8u) / 2u), int2(0, 0), max(gPyrCoarseDims - int2(1, 1), int2(0, 0)));
+            float2 bf = gPyrCoarseFlowTex.Load(int3(bc, 0)).xy * max(gPyrCoarseScale, 1.0);
+            bSeed = clamp((int2)round(bf), int2(-24, -24), int2(24, 24));
+        }
+        gsBlockSeed = bSeed;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    int2 blockSeed = gsBlockSeed;
+
+    int2 currBase = int2(gid.xy * 16u) - int2(1, 1);
+    int2 prevBase = int2(gid.xy * 16u) + blockSeed - int2(4, 4);
 
     uint cy0 = tid / 18u;
     uint cx0 = tid - cy0 * 18u;
@@ -944,7 +1070,7 @@ void HuOptiFlowPyramidLevelCS(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_
     }
 
     int2 lc = int2(gtid.xy) + int2(1, 1);
-    int2 lp = int2(gtid.xy) + int2(4, 4);
+    int2 lp = int2(gtid.xy) - blockSeed + int2(4, 4);
     float cLuma = gsPyrCurr[lc.y][lc.x];
     float edgeGrad = abs(gsPyrCurr[lc.y][lc.x + 1] - gsPyrCurr[lc.y][lc.x - 1])
                    + abs(gsPyrCurr[lc.y + 1][lc.x] - gsPyrCurr[lc.y - 1][lc.x]);
@@ -962,8 +1088,16 @@ void HuOptiFlowPyramidLevelCS(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_
 
     float2 seed = float2(0.0, 0.0);
     if (gPyrHasCoarse > 0.5) {
-        int2 cc = clamp(int2(dtid.xy / 2u), int2(0, 0), max(gPyrCoarseDims - int2(1, 1), int2(0, 0)));
-        seed = gPyrCoarseFlowTex.Load(int3(cc, 0)).xy * max(gPyrCoarseScale, 1.0);
+        float2 cf = (float2(dtid.xy) + 0.5) * 0.5 - 0.5;
+        int2 cMax = max(gPyrCoarseDims - int2(1, 1), int2(0, 0));
+        int2 c0 = clamp(int2(floor(cf)), int2(0, 0), cMax);
+        int2 c1 = clamp(c0 + int2(1, 1), int2(0, 0), cMax);
+        float2 ft = saturate(cf - floor(cf));
+        float2 s00 = gPyrCoarseFlowTex.Load(int3(c0.x, c0.y, 0)).xy;
+        float2 s10 = gPyrCoarseFlowTex.Load(int3(c1.x, c0.y, 0)).xy;
+        float2 s01 = gPyrCoarseFlowTex.Load(int3(c0.x, c1.y, 0)).xy;
+        float2 s11 = gPyrCoarseFlowTex.Load(int3(c1.x, c1.y, 0)).xy;
+        seed = lerp(lerp(s00, s10, ft.x), lerp(s01, s11, ft.x), ft.y) * max(gPyrCoarseScale, 1.0);
     }
     int2 seedI = clamp((int2)round(seed), int2(-28, -28), int2(28, 28));
     int2 pCoord = int2(dtid.xy);
@@ -1056,7 +1190,9 @@ void HuDisentangledReflFlowCS(uint3 dtid : SV_DispatchThreadID) {
     float2 mvFlow = flow.xy;
     float flowConf = saturate(flow.z);
     float edgeGrad = flow.w;
-    float2 mvGeom = geom.xy;
+    // Decode UE5 GBufferVelocityTexture UNORM16 NDC velocity into pixel space.
+    float2 ndcMv = (geom.x > 0.0 || geom.y > 0.0) ? ((geom.xy - 0.5) * (1.0 / 0.499)) : float2(0.0, 0.0);
+    float2 mvGeom = ndcMv * float2(gPyrDims) * 0.5;
     float roughness = saturate(geom.z);
     float lumaVar = max(geom.w, 0.0);
 
@@ -1114,16 +1250,42 @@ cbuffer HuTsr6Params : register(b0) {
 
 groupshared float3 gsTsrIrr[18][18];
 
-float3 HuLoadBilinearClamped(Texture2D<float4> tex, float2 coord, int2 lim) {
+// 5-tap Jimenez Catmull-Rom history filter (sharp reprojection without bilinear blur or ringing)
+float3 HuLoadCatmullRom5Tap(Texture2D<float4> tex, float2 coord, int2 lim) {
     float2 cl = clamp(coord, float2(0.0, 0.0), float2(lim));
-    int2 i0 = (int2)floor(cl);
-    int2 i1 = min(i0 + int2(1, 1), lim);
-    float2 f = cl - float2(i0);
-    float3 c00 = max(tex.Load(int3(i0.x, i0.y, 0)).rgb, 0.0);
-    float3 c10 = max(tex.Load(int3(i1.x, i0.y, 0)).rgb, 0.0);
-    float3 c01 = max(tex.Load(int3(i0.x, i1.y, 0)).rgb, 0.0);
+    float2 pos = floor(cl);
+    float2 f = cl - pos;
+    float2 f2 = f * f;
+    float2 f3 = f2 * f;
+    float2 w0 = f2 - 0.5 * (f3 + f);
+    float2 w1 = 1.5 * f3 - 2.5 * f2 + 1.0;
+    float2 w3 = 0.5 * (f3 - f2);
+    float2 w2 = 1.0 - w0 - w1 - w3;
+    float2 w12 = w1 + w2;
+    float2 t12 = w2 / max(w12, 1e-5);
+
+    int2 i0 = clamp(int2(pos) - int2(1, 1), int2(0, 0), lim);
+    int2 i1 = clamp(int2(pos), int2(0, 0), lim);
+    int2 i2 = clamp(int2(pos) + int2(1, 1), int2(0, 0), lim);
+    int2 i3 = clamp(int2(pos) + int2(2, 2), int2(0, 0), lim);
+
+    float3 sT = lerp(max(tex.Load(int3(i1.x, i0.y, 0)).rgb, 0.0), max(tex.Load(int3(i2.x, i0.y, 0)).rgb, 0.0), t12.x);
+    float3 sL = lerp(max(tex.Load(int3(i0.x, i1.y, 0)).rgb, 0.0), max(tex.Load(int3(i0.x, i2.y, 0)).rgb, 0.0), t12.y);
     float3 c11 = max(tex.Load(int3(i1.x, i1.y, 0)).rgb, 0.0);
-    return lerp(lerp(c00, c10, f.x), lerp(c01, c11, f.x), f.y);
+    float3 c21 = max(tex.Load(int3(i2.x, i1.y, 0)).rgb, 0.0);
+    float3 c12 = max(tex.Load(int3(i1.x, i2.y, 0)).rgb, 0.0);
+    float3 c22 = max(tex.Load(int3(i2.x, i2.y, 0)).rgb, 0.0);
+    float3 sC = lerp(lerp(c11, c21, t12.x), lerp(c12, c22, t12.x), t12.y);
+    float3 sR = lerp(max(tex.Load(int3(i3.x, i1.y, 0)).rgb, 0.0), max(tex.Load(int3(i3.x, i2.y, 0)).rgb, 0.0), t12.y);
+    float3 sB = lerp(max(tex.Load(int3(i1.x, i3.y, 0)).rgb, 0.0), max(tex.Load(int3(i2.x, i3.y, 0)).rgb, 0.0), t12.x);
+
+    float wt = w12.x * w0.y;
+    float wl = w0.x * w12.y;
+    float wc = w12.x * w12.y;
+    float wr = w3.x * w12.y;
+    float wb = w12.x * w3.y;
+    float wSum = max(wt + wl + wc + wr + wb, 1e-5);
+    return max((sT * wt + sL * wl + sC * wc + sR * wr + sB * wb) / wSum, 0.0);
 }
 
 [numthreads(16, 16, 1)]
@@ -1151,6 +1313,8 @@ void HuHyperTsr6ResolveCS(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_Grou
     float3 minNb = float3(1e20, 1e20, 1e20);
     float3 maxNb = float3(0.0, 0.0, 0.0);
     float3 sumNb = float3(0.0, 0.0, 0.0);
+    float3 m1Ycc = float3(0.0, 0.0, 0.0);
+    float3 m2Ycc = float3(0.0, 0.0, 0.0);
     uint pi = 0u;
     [unroll]
     for (int ky = -1; ky <= 1; ++ky) {
@@ -1161,9 +1325,14 @@ void HuHyperTsr6ResolveCS(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_Grou
             minNb = min(minNb, v);
             maxNb = max(maxNb, v);
             sumNb += v;
+            float3 ycc = HuRgbToYCoCg(v);
+            m1Ycc += ycc;
+            m2Ycc += ycc * ycc;
         }
     }
     float3 avgNb = sumNb * (1.0 / 9.0);
+    float3 muYcc = m1Ycc * (1.0 / 9.0);
+    float3 sigYcc = sqrt(max(m2Ycc * (1.0 / 9.0) - muYcc * muYcc, 0.0));
     float coh = 0.0;
     float2 edgeTan = float2(1.0, 0.0);
     float3 ewa = HuStructureTensorEwa3x3(p, coh, edgeTan);
@@ -1172,12 +1341,43 @@ void HuHyperTsr6ResolveCS(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_Grou
     int2 c = int2(dtid.xy);
     float4 flow = gTsrFlowTex.Load(int3(c, 0));
     float2 histCoord = float2(c) + flow.xy;
-    float3 histIrr = HuLoadBilinearClamped(gTsrHistIrrTex, histCoord, lim);
-    float3 currSpec = max(gTsrCurrSpecTex.Load(int3(c, 0)).rgb, 0.0);
-    float3 histSpec = HuLoadBilinearClamped(gTsrHistSpecTex, histCoord, lim);
-    float3 albedo = max(gTsrAlbedoTex.Load(int3(c, 0)).rgb, 0.0);
-    float reflConf = (flow.w > 0.0) ? saturate(flow.w) : saturate(flow.z);
-    float3 outRgb = HuDemodulatedHyperTsr6Resolve(
+    float3 histIrr = HuLoadCatmullRom5Tap(gTsrHistIrrTex, histCoord, lim);
+    uint sw, sh;
+    gTsrCurrSpecTex.GetDimensions(sw, sh);
+    int2 specLim = int2(max(sw, 1u) - 1u, max(sh, 1u) - 1u);
+    uint hsw, hsh;
+    gTsrHistSpecTex.GetDimensions(hsw, hsh);
+    int2 histSpecLim = int2(max(hsw, 1u) - 1u, max(hsh, 1u) - 1u);
+    float3 currSpec = max(gTsrCurrSpecTex.Load(int3(min(c, specLim), 0)).rgb, 0.0);
+    float3 histSpec = HuLoadCatmullRom5Tap(gTsrHistSpecTex, min(histCoord, float2(histSpecLim)), histSpecLim);
+    // Karis-weighted 3x3 specular neighborhood bounds (suppresses specular firefly ghosting)
+    float3 minSpecNb = currSpec;
+    float3 maxSpecNb = currSpec;
+    float3 spSum = float3(0.0, 0.0, 0.0);
+    float spW = 0.0;
+    [unroll]
+    for (int sy = -1; sy <= 1; ++sy) {
+        [unroll]
+        for (int sx = -1; sx <= 1; ++sx) {
+            int2 sc = clamp(c + int2(sx, sy), int2(0, 0), specLim);
+            float3 sv = max(gTsrCurrSpecTex.Load(int3(sc, 0)).rgb, 0.0);
+            float kw = rcp(1.0 + HuPathLuma(sv));
+            spSum += sv * kw;
+            spW += kw;
+            minSpecNb = min(minSpecNb, sv);
+            maxSpecNb = max(maxSpecNb, sv);
+        }
+    }
+    float3 spAvg = spSum / max(spW, 1e-5);
+    minSpecNb = min(minSpecNb, spAvg);
+    maxSpecNb = max(maxSpecNb, spAvg);
+
+    uint aw, ah;
+    gTsrAlbedoTex.GetDimensions(aw, ah);
+    int2 ac = min(c, int2(max(aw, 1u) - 1u, max(ah, 1u) - 1u));
+    float3 albedo = max(gTsrAlbedoTex.Load(int3(ac, 0)).rgb, 0.0);
+    float reflConf = saturate(flow.z);
+    float3 outRgb = HuDemodulatedHyperTsr6ResolveEx(
         srIrr,
         histIrr,
         currSpec,
@@ -1186,6 +1386,10 @@ void HuHyperTsr6ResolveCS(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_Grou
         minNb,
         maxNb,
         avgNb,
+        muYcc,
+        sigYcc,
+        minSpecNb,
+        maxSpecNb,
         flow.z,
         reflConf,
         gTsrZcbfGamma,
@@ -1390,7 +1594,8 @@ struct ReservoirGI {
         if (!std::isfinite(src.TargetPdf) || !std::isfinite(src.WeightSum)) return;
         const float conf = flowConf > 1.f ? 1.f : flowConf;
         const uint32_t mCap = src.SampleCount < (maxM > 0u ? maxM : 1u) ? src.SampleCount : (maxM > 0u ? maxM : 1u);
-        const float wAvg = (src.TargetPdf * src.WeightSum * conf) / static_cast<float>(src.SampleCount);
+        // Cancel src.TargetPdf cleanly instead of squaring it on repeated temporal merges.
+        const float wAvg = (src.WeightSum * conf) / static_cast<float>(src.SampleCount);
         const float wScaled = wAvg * static_cast<float>(mCap);
         WeightSum += wScaled;
         const uint32_t mLim = (maxM > 0u ? maxM : 1u) * 2u;
@@ -1459,21 +1664,21 @@ struct HyperPathBudgetGovernor {
 } // namespace HyperUnreal
 "#;
 
-pub const HYPER_UNREAL_OPTIFLOW_PYRAMID_USF: &str = r#"// HyperUnrealBoost v4.0.1 — RDG Compute Shader Entry for HyperOptiFlow 2.0 Pyramid
+pub const HYPER_UNREAL_OPTIFLOW_PYRAMID_USF: &str = r#"// HyperUnrealBoost v4.1.0 — RDG Compute Shader Entry for HyperOptiFlow 2.0 Pyramid
 #include "/Engine/Public/Platform.ush"
 #define HU_UE_SHADER_PARAMS 1
 #define HU_HYPERPATH_DEFINE_PYRAMID_CS 1
 #include "/Plugin/HyperUnrealBoost/Private/HyperUnrealPath.ush"
 "#;
 
-pub const HYPER_UNREAL_TSR6_USF: &str = r#"// HyperUnrealBoost v4.0.1 — RDG Compute Shader Entry for Demodulated HyperTSR 6.0
+pub const HYPER_UNREAL_TSR6_USF: &str = r#"// HyperUnrealBoost v4.1.0 — RDG Compute Shader Entry for Demodulated HyperTSR 6.0
 #include "/Engine/Public/Platform.ush"
 #define HU_UE_SHADER_PARAMS 1
 #define HU_HYPERPATH_DEFINE_TSR6_CS 1
 #include "/Plugin/HyperUnrealBoost/Private/HyperUnrealPath.ush"
 "#;
 
-pub const HYPER_UNREAL_VIEW_EXT_H: &str = r#"// HyperUnrealBoost v4.0.1 — UE 5.0-5.7+ RDG & FSceneViewExtensionBase Integration
+pub const HYPER_UNREAL_VIEW_EXT_H: &str = r#"// HyperUnrealBoost v4.1.0 — UE 5.0-5.7+ RDG & FSceneViewExtensionBase Integration
 #pragma once
 
 #include "CoreMinimal.h"
@@ -1585,6 +1790,10 @@ public:
     static void DispatchOptiFlowPyramidLevel(FRDGBuilder& GraphBuilder, const FGlobalShaderMap* ShaderMap, FRDGTextureRef PrevTex, FRDGTextureRef CurrTex, FRDGTextureRef CoarseFlowTex, FRDGTextureRef OutFlowTex, FIntPoint Dims, FIntPoint CoarseDims, bool bHasCoarse, float DisoccSigmaPx = 1.25f);
     static void DispatchDisentangledReflFlow(FRDGBuilder& GraphBuilder, const FGlobalShaderMap* ShaderMap, FRDGTextureRef FlowTex, FRDGTextureRef GeomMvTex, FRDGTextureRef OutReflTex, FIntPoint Dims);
     static void DispatchHyperTsr6Resolve(FRDGBuilder& GraphBuilder, const FGlobalShaderMap* ShaderMap, FRDGTextureRef CurrIrrTex, FRDGTextureRef HistIrrTex, FRDGTextureRef CurrSpecTex, FRDGTextureRef HistSpecTex, FRDGTextureRef AlbedoTex, FRDGTextureRef FlowTex, FRDGTextureRef OutColorTex, FIntPoint Dims, float IbpStrength = 0.38f, float ZcbfGamma = 1.50f, float MicroSrStrength = 0.45f);
+
+private:
+    TRefCountPtr<IPooledRenderTarget> PrevSceneColorRT;
+    TRefCountPtr<IPooledRenderTarget> PrevResolvedRT;
 };
 
 UCLASS()
@@ -1599,13 +1808,15 @@ private:
 };
 "#;
 
-pub const HYPER_UNREAL_VIEW_EXT_CPP: &str = r#"// HyperUnrealBoost v4.0.1 — UE 5.0-5.7+ RDG & FSceneViewExtensionBase Implementation
+pub const HYPER_UNREAL_VIEW_EXT_CPP: &str = r#"// HyperUnrealBoost v4.1.0 — UE 5.0-5.7+ RDG & FSceneViewExtensionBase Implementation
 #include "HyperUnrealViewExtension.h"
 #include "Engine/Engine.h"
 #include "HAL/IConsoleManager.h"
 #include "PostProcess/PostProcessInputs.h"
 #include "RenderGraphUtils.h"
+#include "RenderTargetPool.h"
 #include "ShaderParameterUtils.h"
+#include "SystemTextures.h"
 
 IMPLEMENT_GLOBAL_SHADER(FHuOptiFlowDownsample2xCS, "/Plugin/HyperUnrealBoost/Private/HyperUnrealOptiFlowPyramid.usf", "HuOptiFlowDownsample2xCS", SF_Compute);
 IMPLEMENT_GLOBAL_SHADER(FHuOptiFlowPyramidCS, "/Plugin/HyperUnrealBoost/Private/HyperUnrealOptiFlowPyramid.usf", "HuOptiFlowPyramidLevelCS", SF_Compute);
@@ -1624,7 +1835,73 @@ FHyperUnrealPathViewExtension::FHyperUnrealPathViewExtension(const FAutoRegister
 void FHyperUnrealPathViewExtension::PrePostProcessPass_RenderThread(FRDGBuilder& GraphBuilder, const FSceneView& View, const FPostProcessingInputs& Inputs)
 {
     if (CVarHuPathEnable.GetValueOnRenderThread() == 0) return;
-    (void)GraphBuilder; (void)View; (void)Inputs;
+    if (GUsingNullRHI || View.GetFeatureLevel() < ERHIFeatureLevel::SM6 || View.bIsSceneCapture || View.bIsReflectionCapture) return;
+    if (!Inputs.SceneTextures) return;
+    const FGlobalShaderMap* ShaderMap = GetGlobalShaderMap(View.GetFeatureLevel());
+    if (!ShaderMap) return;
+    const FSceneTextureUniformParameters* SceneTextures = Inputs.SceneTextures->GetContents();
+    if (!SceneTextures) return;
+    FRDGTextureRef SceneColorTex = SceneTextures->SceneColorTexture;
+    FRDGTextureRef VelocityTex = SceneTextures->GBufferVelocityTexture;
+    if (!SceneColorTex || !VelocityTex || SceneColorTex->Desc.NumSamples > 1) return;
+    const FIntPoint Dims = SceneColorTex->Desc.Extent;
+    const int32 Levels = FMath::Clamp(CVarHuPyramidLevels.GetValueOnRenderThread(), 1, 3);
+    const float IbpStrength = FMath::Clamp(CVarHuTsr6IbpStrength.GetValueOnRenderThread(), 0.0f, 0.85f);
+
+    // Register pooled previous-frame history textures (fallback cleanly on frame 0 / resize).
+    FRDGTextureRef PrevSceneTex = (PrevSceneColorRT.IsValid() && PrevSceneColorRT->GetDesc().Extent == Dims)
+        ? GraphBuilder.RegisterExternalTexture(PrevSceneColorRT, TEXT("HyperOptiFlow.PrevSceneColor"))
+        : SceneColorTex;
+    FRDGTextureRef PrevResTex = (PrevResolvedRT.IsValid() && PrevResolvedRT->GetDesc().Extent == Dims)
+        ? GraphBuilder.RegisterExternalTexture(PrevResolvedRT, TEXT("HyperTSR6.PrevResolved"))
+        : SceneColorTex;
+    FRDGTextureRef BlackDummy = GSystemTextures.GetBlackDummy(GraphBuilder);
+    FRDGTextureRef WhiteDummy = GSystemTextures.GetWhiteDummy(GraphBuilder);
+
+    // Build distinct per-level pyramid & flow textures (PF_FloatRGBA preserves .z conf & .w edgeGrad/VRRT).
+    FRDGTextureRef CurrPyr[3] = { SceneColorTex, nullptr, nullptr };
+    FRDGTextureRef PrevPyr[3] = { PrevSceneTex, nullptr, nullptr };
+    FRDGTextureRef FlowPyr[3] = { nullptr, nullptr, nullptr };
+    FIntPoint LvDims[3];
+    for (int32 Lv = 0; Lv < Levels; ++Lv)
+    {
+        LvDims[Lv] = FIntPoint(FMath::Max(1, Dims.X >> Lv), FMath::Max(1, Dims.Y >> Lv));
+        FRDGTextureDesc FlowDesc = FRDGTextureDesc::Create2D(LvDims[Lv], PF_FloatRGBA, FClearValueBinding::Black, TexCreate_ShaderResource | TexCreate_UAV);
+        FlowPyr[Lv] = GraphBuilder.CreateTexture(FlowDesc, TEXT("HyperOptiFlow.VelocityLv"));
+        if (Lv > 0)
+        {
+            FRDGTextureDesc PyrDesc = FRDGTextureDesc::Create2D(LvDims[Lv], PF_FloatRGBA, FClearValueBinding::Black, TexCreate_ShaderResource | TexCreate_UAV);
+            CurrPyr[Lv] = GraphBuilder.CreateTexture(PyrDesc, TEXT("HyperOptiFlow.CurrPyr"));
+            PrevPyr[Lv] = GraphBuilder.CreateTexture(PyrDesc, TEXT("HyperOptiFlow.PrevPyr"));
+            DispatchOptiFlowDownsample2x(GraphBuilder, ShaderMap, CurrPyr[Lv - 1], CurrPyr[Lv], LvDims[Lv], LvDims[Lv - 1]);
+            DispatchOptiFlowDownsample2x(GraphBuilder, ShaderMap, PrevPyr[Lv - 1], PrevPyr[Lv], LvDims[Lv], LvDims[Lv - 1]);
+        }
+    }
+    // Coarse-to-fine optical flow with distinct SRV coarse input and UAV fine output (zero aliasing).
+    for (int32 Lv = Levels - 1; Lv >= 0; --Lv)
+    {
+        const bool bHasCoarse = (Lv < Levels - 1);
+        FRDGTextureRef CoarseIn = bHasCoarse ? FlowPyr[Lv + 1] : BlackDummy;
+        FIntPoint CoarseDims = bHasCoarse ? LvDims[Lv + 1] : FIntPoint(1, 1);
+        DispatchOptiFlowPyramidLevel(GraphBuilder, ShaderMap, PrevPyr[Lv], CurrPyr[Lv], CoarseIn, FlowPyr[Lv], LvDims[Lv], CoarseDims, bHasCoarse);
+    }
+
+    FRDGTextureDesc ReflDesc = FRDGTextureDesc::Create2D(Dims, PF_FloatRGBA, FClearValueBinding::Black, TexCreate_ShaderResource | TexCreate_UAV);
+    FRDGTextureRef ReflFlowTex = GraphBuilder.CreateTexture(ReflDesc, TEXT("HyperOptiFlow.ReflFlow"));
+    DispatchDisentangledReflFlow(GraphBuilder, ShaderMap, FlowPyr[0], VelocityTex, ReflFlowTex, Dims);
+
+    FRDGTextureDesc OutDesc = SceneColorTex->Desc;
+    OutDesc.Flags |= TexCreate_ShaderResource | TexCreate_UAV;
+    FRDGTextureRef ResolvedTex = GraphBuilder.CreateTexture(OutDesc, TEXT("HyperTSR6.Resolved"));
+    // Pass full SceneColorTex / PrevResTex with WhiteDummy albedo and BlackDummy specular (energy-preserving: irr * 1 + 0).
+    DispatchHyperTsr6Resolve(GraphBuilder, ShaderMap, SceneColorTex, PrevResTex, BlackDummy, BlackDummy, WhiteDummy, ReflFlowTex, ResolvedTex, Dims, IbpStrength);
+
+    // Copy raw pre-resolved SceneColorTex before overwriting it so PrevSceneColorRT stores true prior-frame input.
+    FRDGTextureRef RawSceneCopy = GraphBuilder.CreateTexture(OutDesc, TEXT("HyperTSR6.RawSceneCopy"));
+    AddCopyTexturePass(GraphBuilder, SceneColorTex, RawSceneCopy);
+    GraphBuilder.QueueTextureExtraction(RawSceneCopy, &PrevSceneColorRT);
+    GraphBuilder.QueueTextureExtraction(ResolvedTex, &PrevResolvedRT);
+    AddCopyTexturePass(GraphBuilder, ResolvedTex, SceneColorTex);
 }
 
 void FHyperUnrealPathViewExtension::DispatchOptiFlowDownsample2x(FRDGBuilder& GraphBuilder, const FGlobalShaderMap* ShaderMap, FRDGTextureRef SrcTex, FRDGTextureRef OutTex, FIntPoint OutDims, FIntPoint SrcDims)
@@ -1855,5 +2132,17 @@ float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
             );
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hyperpath_egraph_kernels_certify_all_four() {
+        let rep = verify_hyperpath_egraph_kernels();
+        assert_eq!(rep.kernels_checked, 4);
+        assert_eq!(
+            rep.kernels_certified, 4,
+            "expected 4/4 certified E-Graph kernels, got:\n{}",
+            rep.details.join("\n")
+        );
+        assert!(rep.avg_saved_pct > 0.0);
     }
 }

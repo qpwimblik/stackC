@@ -107,6 +107,8 @@ mod win32_ptz_app {
 
     #[link(name = "ole32")]
     extern "system" {
+        fn CoInitializeEx(pv_reserved: *mut std::ffi::c_void, dw_co_init: u32) -> i32;
+        fn CoUninitialize();
         fn CoTaskMemFree(pv: *mut std::ffi::c_void);
     }
 
@@ -197,7 +199,7 @@ mod win32_ptz_app {
         type SetDpiCtxFn = unsafe extern "system" fn(isize) -> i32;
         // SAFETY: Dynamically queries user32 SetProcessDpiAwarenessContext with safe SetProcessDPIAware fallback.
         unsafe {
-            let u32_mod = LoadLibraryA(b"user32.dll\0".as_ptr());
+            let u32_mod = stackc::deep_hw::load_system_dll_a(b"user32.dll\0");
             if u32_mod != 0 {
                 let p = GetProcAddress(u32_mod, b"SetProcessDpiAwarenessContext\0".as_ptr());
                 if !p.is_null() {
@@ -225,8 +227,18 @@ mod win32_ptz_app {
             lparam: 0,
             i_image: 0,
         };
-        // SAFETY: Stack-allocated BrowseInfoW with valid owner HWND; PIDL freed via CoTaskMemFree.
+        // SAFETY: Initialize COM STA for SHBrowseForFolderW and uninitialize only if we initialized it (S_OK/S_FALSE).
         unsafe {
+            struct ComGuard(bool);
+            impl Drop for ComGuard {
+                fn drop(&mut self) {
+                    if self.0 {
+                        unsafe { CoUninitialize() };
+                    }
+                }
+            }
+            let hr = CoInitializeEx(std::ptr::null_mut(), 0x2); // COINIT_APARTMENTTHREADED
+            let _com_guard = ComGuard(hr == 0 || hr == 1);
             let pidl = SHBrowseForFolderW(&mut bi);
             if pidl.is_null() {
                 return None;
@@ -351,8 +363,10 @@ mod win32_ptz_app {
         let raw_s = abs.display().to_string();
         let clean_s = raw_s.strip_prefix("\\\\?\\").unwrap_or(&raw_s);
         if select_in_explorer {
-            let arg = format!("/select,\"{}\"", clean_s);
-            let _ = std::process::Command::new("explorer.exe").arg(arg).spawn();
+            use std::os::windows::process::CommandExt;
+            let safe = clean_s.replace('"', "");
+            let arg = format!("/select,\"{}\"", safe);
+            let _ = std::process::Command::new("explorer.exe").raw_arg(arg).spawn();
         } else {
             let _ = std::fs::create_dir_all(clean_s);
             let op = to_wide("open");
@@ -679,6 +693,9 @@ mod win32_ptz_app {
                 0
             }
             WM_COPYDATA => {
+                if lparam == 0 {
+                    return 0;
+                }
                 // SAFETY: Windows delivers valid COPYDATASTRUCT in lparam during synchronous SendMessageW(WM_COPYDATA).
                 let cds = &*(lparam as *const COPYDATASTRUCT);
                 if cds.dw_data == PTZ_IPC_MAGIC && !cds.lp_data.is_null() && cds.cb_data > 0 && cds.cb_data <= 1_048_576 {
@@ -723,7 +740,6 @@ mod win32_ptz_app {
                         if let Some(ref mut st) = *cell.borrow_mut() {
                             let next = !st.is_fullscreen;
                             set_ptz_fullscreen(hwnd, st, next);
-                            st.suppress_next_char = true;
                         }
                     });
                     InvalidateRect(hwnd, std::ptr::null(), 0);

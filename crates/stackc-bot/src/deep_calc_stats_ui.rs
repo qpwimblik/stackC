@@ -214,6 +214,7 @@ mod win_stats {
         fn GetDC(hwnd: isize) -> isize;
         fn ReleaseDC(hwnd: isize, hdc: isize) -> i32;
         fn GetClientRect(hwnd: HWND, r: *mut RECT) -> i32;
+        fn SendMessageW(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> isize;
         fn LoadCursorW(hi: HINSTANCE, name: *const u16) -> HICON;
         fn SetWindowLongPtrW(hwnd: HWND, idx: i32, val: isize) -> isize;
         fn GetWindowLongPtrW(hwnd: HWND, idx: i32) -> isize;
@@ -1642,12 +1643,12 @@ mod win_stats {
                 cb_cls_extra: 0,
                 cb_wnd_extra: 0,
                 h_instance: hi,
-                h_icon: win_icon,
+                h_icon: null_mut(),
                 h_cursor: cur,
                 hbr_background: null_mut(),
                 lpsz_menu_name: null(),
                 lpsz_class_name: cls.as_ptr(),
-                h_icon_sm: win_icon,
+                h_icon_sm: null_mut(),
             };
             let _ = RegisterClassExW(&wc);
             let wnd_title = wt::to_wide("SC Bot — Deep Calc Command Center, SAE & AI Chat");
@@ -1678,6 +1679,10 @@ mod win_stats {
                 return None;
             }
             apply_dwm_chrome(hwnd);
+            if !win_icon.is_null() {
+                SendMessageW(hwnd, 0x0080, 0, win_icon as isize);
+                SendMessageW(hwnd, 0x0080, 1, win_icon as isize);
+            }
             let segoe = wt::to_wide("Segoe UI");
             let mono = wt::to_wide("Consolas");
             let font_title = CreateFontW(-20, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0, segoe.as_ptr());
@@ -1750,7 +1755,7 @@ mod win_stats {
                     (*ptr).cfg = cfg;
                     (*ptr).bridge = bridge;
                     if let Some(t) = initial_tab {
-                        (*ptr).tab = t.min(6);
+                        (*ptr).tab = t.min(7);
                         if (*ptr).tab == 1 {
                             (*ptr).sae_tab.refresh_if_changed();
                         } else if (*ptr).tab == 6 {
@@ -1776,7 +1781,7 @@ mod win_stats {
                 unsafe {
                     let ptr = GetWindowLongPtrW(hwnd, -21) as *mut StatsWinState;
                     if !ptr.is_null() {
-                        (*ptr).tab = t.min(6);
+                        (*ptr).tab = t.min(7);
                         if (*ptr).tab == 1 {
                             (*ptr).sae_tab.refresh_if_changed();
                         } else if (*ptr).tab == 6 {
@@ -1816,13 +1821,17 @@ mod win_stats {
     }
 
     pub fn destroy_stats() {
-        let mut slot = match stats_slot().lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
+        let existing = {
+            let mut slot = match stats_slot().lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            let h = (*slot) as HWND;
+            *slot = 0;
+            h
         };
-        let existing = (*slot) as HWND;
-        *slot = 0;
         if !existing.is_null() {
+            // Release mutex BEFORE DestroyWindow so synchronous WM_DESTROY cannot self-deadlock.
             unsafe {
                 DestroyWindow(existing);
             }

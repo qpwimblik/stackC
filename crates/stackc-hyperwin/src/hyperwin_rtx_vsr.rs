@@ -214,8 +214,6 @@ mod win32_vsr {
 
     #[link(name = "kernel32")]
     extern "system" {
-        fn LoadLibraryA(lpLibFileName: *const u8) -> isize;
-        fn FreeLibrary(hLibModule: isize) -> i32;
         fn GetProcAddress(hModule: isize, lpProcName: *const u8) -> *const c_void;
     }
 
@@ -315,74 +313,40 @@ mod win32_vsr {
     }
 
     pub fn probe_nvapi64() -> (bool, bool, u32, String) {
-        // SAFETY: Standard Win32 dynamic load of system `nvapi64.dll` with matching `FreeLibrary`.
-        let hmod = unsafe { LoadLibraryA(b"nvapi64.dll\0".as_ptr()) };
-        if hmod == 0 {
-            return (false, false, 0, String::new());
-        }
-        // SAFETY: `nvapi_QueryInterface\0` is null-terminated ASCII exported by `nvapi64.dll`.
-        let qi_ptr = unsafe { GetProcAddress(hmod, b"nvapi_QueryInterface\0".as_ptr()) };
-        if qi_ptr.is_null() {
-            // SAFETY: Releases module handle loaded above.
-            unsafe {
-                FreeLibrary(hmod);
+        // Initialize NVAPI once for process lifetime (never call NvAPI_Unload or FreeLibrary(nvapi64.dll)).
+        static NVAPI_INFO: std::sync::OnceLock<(bool, bool, u32, String)> = std::sync::OnceLock::new();
+        NVAPI_INFO.get_or_init(|| {
+            // SAFETY: Loads system `nvapi64.dll` once for process lifetime.
+            let hmod = stackc::deep_hw::load_system_dll_a(b"nvapi64.dll\0");
+            if hmod == 0 {
+                return (false, false, 0, String::new());
             }
-            return (true, false, 0, String::new());
-        }
-        // SAFETY: `nvapi_QueryInterface` follows the C `u32 -> *const c_void` ABI on 64-bit Windows.
-        let qi: unsafe extern "C" fn(u32) -> *const c_void = unsafe { std::mem::transmute(qi_ptr) };
-        // SAFETY: NVAPI documented interface ID `0x0150E828` (`NvAPI_Initialize`).
-        let init_ptr = unsafe { qi(0x0150_E828) };
-        if init_ptr.is_null() {
-            // SAFETY: Releases module handle loaded above.
-            unsafe {
-                FreeLibrary(hmod);
+            let qi_ptr = unsafe { GetProcAddress(hmod, b"nvapi_QueryInterface\0".as_ptr()) };
+            if qi_ptr.is_null() {
+                return (true, false, 0, String::new());
             }
-            return (true, false, 0, String::new());
-        }
-        // SAFETY: Valid `NvAPI_Initialize` function pointer (`fn() -> i32`).
-        let init_fn: unsafe extern "C" fn() -> i32 = unsafe { std::mem::transmute(init_ptr) };
-        // SAFETY: Initializes NVAPI session inside our process.
-        let init_rc = unsafe { init_fn() };
-        if init_rc != 0 {
-            // SAFETY: Releases module handle loaded above.
-            unsafe {
-                FreeLibrary(hmod);
+            let qi: unsafe extern "C" fn(u32) -> *const c_void = unsafe { std::mem::transmute(qi_ptr) };
+            let init_ptr = unsafe { qi(0x0150_E828) };
+            if init_ptr.is_null() {
+                return (true, false, 0, String::new());
             }
-            return (true, false, 0, String::new());
-        }
-
-        let mut drv_ver = 0u32;
-        let mut branch_str = String::new();
-        // SAFETY: NVAPI documented ID `0x2926AAAD` (`NvAPI_SYS_GetDriverAndBranchVersion`).
-        let ver_ptr = unsafe { qi(0x2926_AAAD) };
-        if !ver_ptr.is_null() {
-            // SAFETY: `NvAPI_SYS_GetDriverAndBranchVersion(*mut u32, *mut u8) -> i32`.
-            let ver_fn: unsafe extern "C" fn(*mut u32, *mut u8) -> i32 = unsafe { std::mem::transmute(ver_ptr) };
-            let mut branch_buf = [0u8; 64];
-            // SAFETY: Valid pointers to stack `drv_ver` and 64-byte `NvAPI_ShortString` buffer.
-            let ver_rc = unsafe { ver_fn(&mut drv_ver, branch_buf.as_mut_ptr()) };
-            if ver_rc == 0 {
-                let nul = branch_buf.iter().position(|&b| b == 0).unwrap_or(branch_buf.len());
-                branch_str = String::from_utf8_lossy(&branch_buf[..nul]).into_owned();
+            let init_fn: unsafe extern "C" fn() -> i32 = unsafe { std::mem::transmute(init_ptr) };
+            if unsafe { init_fn() } != 0 {
+                return (true, false, 0, String::new());
             }
-        }
-
-        // SAFETY: NVAPI documented ID `0xD22BDD7E` (`NvAPI_Unload`).
-        let unload_ptr = unsafe { qi(0xD22B_DD7E) };
-        if !unload_ptr.is_null() {
-            // SAFETY: Valid `NvAPI_Unload` function pointer (`fn() -> i32`).
-            let unload_fn: unsafe extern "C" fn() -> i32 = unsafe { std::mem::transmute(unload_ptr) };
-            // SAFETY: Unloads NVAPI session cleanly before `FreeLibrary`.
-            unsafe {
-                unload_fn();
+            let mut drv_ver = 0u32;
+            let mut branch_str = String::new();
+            let ver_ptr = unsafe { qi(0x2926_AAAD) };
+            if !ver_ptr.is_null() {
+                let ver_fn: unsafe extern "C" fn(*mut u32, *mut u8) -> i32 = unsafe { std::mem::transmute(ver_ptr) };
+                let mut branch_buf = [0u8; 64];
+                if unsafe { ver_fn(&mut drv_ver, branch_buf.as_mut_ptr()) } == 0 {
+                    let nul = branch_buf.iter().position(|&b| b == 0).unwrap_or(branch_buf.len());
+                    branch_str = String::from_utf8_lossy(&branch_buf[..nul]).into_owned();
+                }
             }
-        }
-        // SAFETY: Releases `nvapi64.dll` module handle.
-        unsafe {
-            FreeLibrary(hmod);
-        }
-        (true, true, drv_ver, branch_str)
+            (true, true, drv_ver, branch_str)
+        }).clone()
     }
 
     pub fn probe_store_video_extensions() -> (bool, bool, bool, bool) {

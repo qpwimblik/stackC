@@ -1682,7 +1682,8 @@ pub mod color3_rt {
                 self.parent_stack.pop();
                 self.rollback(mark);
                 if self.aborted { return false; }
-                if let Some(&(pv, pc)) = self.parent_stack.last() {
+                if self.parent_stack.len() == 1 {
+                    let (pv, pc) = self.parent_stack[0];
                     self.record_nogood(pv, pc, best_v, c);
                 }
             }

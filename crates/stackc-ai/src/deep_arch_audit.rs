@@ -677,13 +677,12 @@ fn inspect_rust_file_arch(workspace: &Path, abs_path: &Path) -> Option<ParsedRus
             continue;
         }
         if pending_cfg_test {
-            if opens > 0 {
-                test_brace_depth = (opens - closes).max(1);
+            if opens > closes {
+                test_brace_depth = opens - closes;
                 pending_cfg_test = false;
-            } else if !trimmed.is_empty() && !trimmed.starts_with('#') && trimmed.ends_with(';') {
+                continue;
+            } else if opens > 0 || (!trimmed.is_empty() && !trimmed.starts_with('#') && trimmed.ends_with(';')) {
                 pending_cfg_test = false;
-            }
-            if test_brace_depth > 0 {
                 continue;
             }
         }
@@ -1361,5 +1360,16 @@ mod tests {
         assert!(mods.iter().any(|m| m == "deep_egraph"), "mods={:?}", mods);
         assert!(mods.iter().any(|m| m == "deep_neuro_foundry"), "mods={:?}", mods);
         assert!(!filters.is_empty(), "filters={:?}", filters);
+    }
+
+    #[test]
+    fn single_line_cfg_test_does_not_swallow_following_code() {
+        let tmp = std::env::temp_dir().join(format!("stackc_arch_cfgtest_{}.rs", std::process::id()));
+        let sample = "#[cfg(test)]\nmod t {}\npub fn live_fn() { let a = 1; }\n";
+        std::fs::write(&tmp, sample).expect("write");
+        let pf = inspect_rust_file_arch(tmp.parent().expect("parent"), &tmp);
+        let _ = std::fs::remove_file(&tmp);
+        assert!(pf.is_some());
+        assert!(pf.expect("pf").fn_count >= 1, "single-line #[cfg(test)] swallowed live_fn");
     }
 }

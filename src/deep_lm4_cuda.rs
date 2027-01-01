@@ -65,7 +65,6 @@ mod cuda_rt {
 
     #[link(name = "kernel32")]
     extern "system" {
-        fn LoadLibraryA(lpLibFileName: *const u8) -> isize;
         fn GetProcAddress(hModule: isize, lpProcName: *const u8) -> *const c_void;
     }
 
@@ -98,8 +97,8 @@ mod cuda_rt {
     ) -> i32;
 
     const LM4_PTX_SRC: &str = concat!(
-        ".version 7.8\n",
-        ".target sm_80\n",
+        ".version 7.0\n",
+        ".target sm_75\n",
         ".address_size 64\n",
         "\n",
         // =====================================================================
@@ -929,7 +928,7 @@ mod cuda_rt {
         fn init_with_err() -> Result<Self, String> {
             // SAFETY: Dynamic load of Windows CUDA driver DLL with verified null checks on every symbol.
             unsafe {
-                let lib = LoadLibraryA(b"nvcuda.dll\0".as_ptr());
+                let lib = crate::deep_hw::load_system_dll_a(b"nvcuda.dll\0");
                 if lib == 0 {
                     return Err("nvcuda.dll_not_found".to_string());
                 }
@@ -970,10 +969,52 @@ mod cuda_rt {
                 if rc_init != 0 {
                     return Err(format!("cuInit_rc={}", rc_init));
                 }
+                type CuDeviceGetCountFn = unsafe extern "system" fn(*mut i32) -> i32;
+                type CuDeviceGetAttrFn = unsafe extern "system" fn(*mut i32, i32, i32) -> i32;
+                type CuCtxReleaseFn = unsafe extern "system" fn(i32) -> i32;
+                type CuModuleUnloadFn = unsafe extern "system" fn(usize) -> i32;
+                let cu_attr = load_cuda_fn::<CuDeviceGetAttrFn>(lib, b"cuDeviceGetAttribute\0");
+                let cu_ctx_release = load_cuda_fn::<CuCtxReleaseFn>(lib, b"cuDevicePrimaryCtxRelease_v2\0")
+                    .or_else(|| load_cuda_fn::<CuCtxReleaseFn>(lib, b"cuDevicePrimaryCtxRelease\0"));
+                let cu_mod_unload = load_cuda_fn::<CuModuleUnloadFn>(lib, b"cuModuleUnload\0");
+
+                let mut dev_count = 1i32;
+                if let Some(f_cnt) = load_cuda_fn::<CuDeviceGetCountFn>(lib, b"cuDeviceGetCount\0") {
+                    let _ = f_cnt(&mut dev_count);
+                }
                 let mut dev = 0i32;
-                let rc_dg = cu_dev_get(&mut dev, 0);
-                if rc_dg != 0 {
-                    return Err(format!("cuDeviceGet_rc={}", rc_dg));
+                let mut best_score = -1i64;
+                let mut found_dev = false;
+                for idx in 0..dev_count.max(1) {
+                    let mut cand = 0i32;
+                    if cu_dev_get(&mut cand, idx) != 0 { continue; }
+                    let mut score = 0i64;
+                    if let Some(attr) = cu_attr {
+                        let (mut major, mut minor, mut sms) = (0i32, 0i32, 0i32);
+                        if attr(&mut major, 75, cand) == 0 && attr(&mut minor, 76, cand) == 0 {
+                            let sm = major * 10 + minor;
+                            if sm < 75 { continue; }
+                            let _ = attr(&mut sms, 16, cand); // CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT
+                            score = (sms as i64) * 1000 + sm as i64;
+                        }
+                    }
+                    if score > best_score {
+                        best_score = score;
+                        dev = cand;
+                        found_dev = true;
+                    }
+                }
+                if !found_dev {
+                    let rc_dg = cu_dev_get(&mut dev, 0);
+                    if rc_dg != 0 {
+                        return Err(format!("cuDeviceGet_rc={}", rc_dg));
+                    }
+                    if let Some(attr) = cu_attr {
+                        let (mut major, mut minor) = (0i32, 0i32);
+                        if attr(&mut major, 75, dev) == 0 && attr(&mut minor, 76, dev) == 0 && (major * 10 + minor) < 75 {
+                            return Err(format!("lm4_ptx_requires_sm75 (detected sm_{}{})", major, minor));
+                        }
+                    }
                 }
                 let mut name_buf = [0u8; 128];
                 let mut dev_name = "NVIDIA GPU".to_string();
@@ -991,6 +1032,7 @@ mod cuda_rt {
                 }
                 let rc_set = cu_ctx_set(ctx);
                 if rc_set != 0 {
+                    if let Some(rel) = cu_ctx_release { let _ = rel(dev); }
                     return Err(format!("cuCtxSetCurrent_rc={}", rc_set));
                 }
 
@@ -1009,6 +1051,7 @@ mod cuda_rt {
                     opt_vals.as_mut_ptr(),
                 );
                 if rc_mod != 0 || module == 0 {
+                    if let Some(rel) = cu_ctx_release { let _ = rel(dev); }
                     let end = err_log.iter().position(|&b| b == 0).unwrap_or(err_log.len());
                     let msg = String::from_utf8_lossy(&err_log[..end]).trim().to_string();
                     return Err(format!("cuModuleLoadDataEx_rc={}:{}", rc_mod, msg));
@@ -1023,6 +1066,8 @@ mod cuda_rt {
                     || cu_mod_fn(&mut fn_merge, module, b"lm4_eval_merge_grid_kernel\0".as_ptr()) != 0
                     || cu_mod_fn(&mut fn_hf_batch, module, b"lm4_hf_conformal_batch_kernel\0".as_ptr()) != 0
                 {
+                    if let Some(ul) = cu_mod_unload { let _ = ul(module); }
+                    if let Some(rel) = cu_ctx_release { let _ = rel(dev); }
                     return Err("cuModuleGetFunction_failed".to_string());
                 }
 
@@ -1283,7 +1328,29 @@ mod cuda_rt {
         if inp.num_total == 0 || inp.num_cands == 0 {
             return None;
         }
-        let pairs = inp.num_cands * inp.num_total;
+        let pairs = inp.num_cands.checked_mul(inp.num_total)?;
+        let need_slots = inp.num_slots.checked_mul(LM4_GPU_STATE_DIM)?;
+        let need_smode = inp.num_cands.checked_mul(inp.num_slots)?;
+        let samp_h = inp.num_total.checked_mul(LM4_GPU_STATE_DIM)?;
+        let samp_k = inp.num_total.checked_mul(LM4_GPU_HEADS)?;
+        let max_aidx = (inp.alpha_h.len() / samp_h).min(inp.alpha_keys.len() / samp_k);
+        if max_aidx == 0
+            || (inp.num_slots > 0
+                && (inp.slot_keys.len() < inp.num_slots
+                    || inp.main_w.len() < need_slots
+                    || inp.train_w.len() < need_slots
+                    || inp.conflict_masks.len() < inp.num_slots
+                    || inp.main_fisher_hi.len() < inp.num_slots))
+            || inp.readout_main.len() < LM4_GPU_OUT_CLASSES * LM4_GPU_STATE_DIM
+            || inp.readout_train.len() < LM4_GPU_OUT_CLASSES * LM4_GPU_STATE_DIM
+            || inp.targets.len() < inp.num_total
+            || inp.cand_alpha.len() < inp.num_cands
+            || inp.cand_alpha_idx.len() < inp.num_cands
+            || inp.cand_slot_mode.len() < need_smode
+            || inp.cand_alpha_idx.iter().any(|&idx| (idx as usize) >= max_aidx)
+        {
+            return None;
+        }
         with_engine(|eng| {
             let t0 = Instant::now();
             let d_skeys = eng.upload_slice(0, inp.slot_keys)?;
@@ -1492,18 +1559,27 @@ mod cuda_rt {
     }
 
     pub fn slab_free(d_slab: u64, d_scales: u64) {
-        let _ = with_engine(|eng| {
-            // SAFETY: Frees device allocations created by `slab_alloc` once on Drop.
-            unsafe {
-                if d_slab != 0 {
-                    let _ = (eng.cu_free)(d_slab);
-                }
-                if d_scales != 0 {
-                    let _ = (eng.cu_free)(d_scales);
+        if d_slab == 0 && d_scales == 0 {
+            return;
+        }
+        // Bypass free-VRAM threshold so slabs can always be freed under low-VRAM pressure.
+        if let Some(slot) = CUDA_ENGINE.get() {
+            if let Ok(mut guard) = slot.lock() {
+                if let Ok(eng) = guard.as_mut() {
+                    // SAFETY: Frees device allocations created by `slab_alloc` once on Drop.
+                    unsafe {
+                        if (eng.cu_ctx_set)(eng.ctx) == 0 {
+                            if d_slab != 0 {
+                                let _ = (eng.cu_free)(d_slab);
+                            }
+                            if d_scales != 0 {
+                                let _ = (eng.cu_free)(d_scales);
+                            }
+                        }
+                    }
                 }
             }
-            Some(())
-        });
+        }
     }
 
     pub fn slab_upload_bytes(base_ptr: u64, cap: usize, off: usize, src: *const c_void, nbytes: usize) -> bool {

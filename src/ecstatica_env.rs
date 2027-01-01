@@ -124,6 +124,9 @@ pub struct SkyCloudLut {
     pub tex: Vec<[f32; 4]>,
     cached_mood: usize,
     cached_time: f32,
+    cached_sun_dir: [f32; 3],
+    cached_ecc: f32,
+    cached_focus: f32,
 }
 
 impl SkyCloudLut {
@@ -132,15 +135,29 @@ impl SkyCloudLut {
             tex: vec![[0.0; 4]; CLOUD_LUT_W * CLOUD_LUT_H],
             cached_mood: usize::MAX,
             cached_time: -1e9,
+            cached_sun_dir: [0.0; 3],
+            cached_ecc: -1.0,
+            cached_focus: -1.0,
         }
     }
 
     pub fn update(&mut self, pool: &ParallelPool, rp: &RenderParams) {
-        if self.cached_mood == rp.mood_id && (self.cached_time - rp.time).abs() < 0.12 {
+        let sun_same = (self.cached_sun_dir[0] - rp.sun_dir[0]).abs() < 1e-4
+            && (self.cached_sun_dir[1] - rp.sun_dir[1]).abs() < 1e-4
+            && (self.cached_sun_dir[2] - rp.sun_dir[2]).abs() < 1e-4;
+        if self.cached_mood == rp.mood_id
+            && (self.cached_time - rp.time).abs() < 0.12
+            && sun_same
+            && (self.cached_ecc - rp.ecc).abs() < 1e-3
+            && (self.cached_focus - rp.focus).abs() < 1e-3
+        {
             return;
         }
         self.cached_mood = rp.mood_id;
         self.cached_time = rp.time;
+        self.cached_sun_dir = rp.sun_dir;
+        self.cached_ecc = rp.ecc;
+        self.cached_focus = rp.focus;
         let ptr = SendSlicePtr::new(&mut self.tex);
         pool.par_for(CLOUD_LUT_H, 4, |y0, y1| {
             let night_k = rp.star_intensity.clamp(0.0, 1.0);
@@ -1065,42 +1082,44 @@ pub fn eval_analytic_shadow_and_ao_capped(
                 ao *= (1.0 - occ * 0.42).clamp(0.35, 1.0);
             }
         }
-        let t_proj = dot3(rel, sun_dir);
-        if t_proj > 0.02 && t_proj < 85.0 {
-            let closest = [
-                rel[0] - sun_dir[0] * t_proj,
-                rel[1] - sun_dir[1] * t_proj,
-                rel[2] - sun_dir[2] * t_proj,
-            ];
-            let perp2 = dot3(closest, closest);
-            let cone_pad = br + 0.12 * t_proj + 0.25;
-            if perp2 < cone_pad * cone_pad {
-                let o = soa.transform_dir(ei, [-rel[0], -rel[1], -rel[2]]);
-                // Prevent self-shadowing artifacts inside the surface's own ellipsoid
-                if dot3(o, o) < 1.02 {
-                    continue;
-                }
-                let (d, inv_a) = if ei < grid.ellip_sun_d.len() {
-                    unsafe { (*grid.ellip_sun_d.get_unchecked(ei), *grid.ellip_sun_inv_a.get_unchecked(ei)) }
-                } else {
-                    let sd_v = soa.transform_dir(ei, sun_dir);
-                    (sd_v, 1.0 / dot3(sd_v, sd_v).max(1e-8))
-                };
-                let b = dot3(o, d);
-                let t_u = (-b * inv_a).max(0.0);
-                let q_min = [o[0] + d[0] * t_u, o[1] + d[1] * t_u, o[2] + d[2] * t_u];
-                let r_u2 = dot3(q_min, q_min);
-                let width = 0.18 + 0.022 * t_proj;
-                let pen_max = 0.88 + width;
-                if r_u2 < pen_max * pen_max {
-                    let pen = ((r_u2.sqrt() - 0.88) / width).clamp(0.0, 1.0);
-                    let s_val = pen * pen * (3.0 - 2.0 * pen);
-                    sh = sh.min(0.18 + 0.82 * s_val);
-                    if sh < 0.20 {
-                        break;
+        if sh >= 0.20 {
+            let t_proj = dot3(rel, sun_dir);
+            if t_proj > 0.02 && t_proj < 85.0 {
+                let closest = [
+                    rel[0] - sun_dir[0] * t_proj,
+                    rel[1] - sun_dir[1] * t_proj,
+                    rel[2] - sun_dir[2] * t_proj,
+                ];
+                let perp2 = dot3(closest, closest);
+                let cone_pad = br + 0.12 * t_proj + 0.25;
+                if perp2 < cone_pad * cone_pad {
+                    let o = soa.transform_dir(ei, [-rel[0], -rel[1], -rel[2]]);
+                    // Prevent self-shadowing artifacts inside the surface's own ellipsoid
+                    if dot3(o, o) < 1.02 {
+                        continue;
+                    }
+                    let (d, inv_a) = if ei < grid.ellip_sun_d.len() {
+                        unsafe { (*grid.ellip_sun_d.get_unchecked(ei), *grid.ellip_sun_inv_a.get_unchecked(ei)) }
+                    } else {
+                        let sd_v = soa.transform_dir(ei, sun_dir);
+                        (sd_v, 1.0 / dot3(sd_v, sd_v).max(1e-8))
+                    };
+                    let b = dot3(o, d);
+                    let t_u = (-b * inv_a).max(0.0);
+                    let q_min = [o[0] + d[0] * t_u, o[1] + d[1] * t_u, o[2] + d[2] * t_u];
+                    let r_u2 = dot3(q_min, q_min);
+                    let width = 0.18 + 0.022 * t_proj;
+                    let pen_max = 0.88 + width;
+                    if r_u2 < pen_max * pen_max {
+                        let pen = ((r_u2.sqrt() - 0.88) / width).clamp(0.0, 1.0);
+                        let s_val = pen * pen * (3.0 - 2.0 * pen);
+                        sh = sh.min(0.18 + 0.82 * s_val);
                     }
                 }
             }
+        }
+        if sh < 0.20 && ao <= 0.35 {
+            break;
         }
     }
     (sh, ao.clamp(0.32, 1.0))
@@ -1332,7 +1351,7 @@ pub(crate) fn eval_hyperfocal_pbr_with_lut(
     let a = r_aa * r_aa;
     let a2 = a * a;
     let den = (ndh * ndh) * (a2 - 1.0) + 1.0;
-    let d_ggx = a2 / (PI * den * den).max(1e-5);
+    let d_ggx = a2 / (PI * den * den).max(1e-12);
     let om = 1.0 - vdh;
     let om5 = om * om * om * om * om;
     let f0 = mix3([0.04, 0.04, 0.04], malb, mmetal);
@@ -1342,26 +1361,24 @@ pub(crate) fn eval_hyperfocal_pbr_with_lut(
         f0[2] + (1.0 - f0[2]) * om5,
     ];
     let k_g = (r_aa + 1.0) * (r_aa + 1.0) * 0.125;
-    let g_v = ndv / (ndv * (1.0 - k_g) + k_g);
-    let g_l = ndl / (ndl * (1.0 - k_g) + k_g);
-    let g = g_v * g_l;
+    let vis = 0.25 / ((ndv * (1.0 - k_g) + k_g) * (ndl * (1.0 - k_g) + k_g)).max(2.5e-4);
+    let ggx_term = d_ggx * vis;
     let kulla = [
         1.0 + f0[0] * (r_aa * 0.45),
         1.0 + f0[1] * (r_aa * 0.45),
         1.0 + f0[2] * (r_aa * 0.45),
     ];
-    let spec_den = (4.0 * ndv * ndl).max(0.001);
     let mut spec = [
-        (fres[0] * d_ggx * g / spec_den) * kulla[0],
-        (fres[1] * d_ggx * g / spec_den) * kulla[1],
-        (fres[2] * d_ggx * g / spec_den) * kulla[2],
+        fres[0] * ggx_term * kulla[0],
+        fres[1] * ggx_term * kulla[1],
+        fres[2] * ggx_term * kulla[2],
     ];
 
     // Dual-lobe automotive clearcoat specular on ceramic hulls & wet rock
     if clearcoat > 0.02 {
         let cc_a2 = 0.055_f32.powi(4);
         let cc_den = (ndh * ndh) * (cc_a2 - 1.0) + 1.0;
-        let cc_d = cc_a2 / (PI * cc_den * cc_den).max(1e-5);
+        let cc_d = cc_a2 / (PI * cc_den * cc_den).max(1e-12);
         let cc_f = 0.04 + 0.96 * om5;
         let cc_val = (cc_d * cc_f * 0.25 * clearcoat).min(6.0);
         spec[0] += cc_val;
@@ -1407,16 +1424,23 @@ pub(crate) fn eval_hyperfocal_pbr_with_lut(
     let r_warp = (0.5 + 0.5 * hf_asinh_fast_f32(refl_dir[1] * foc) * rp.inv_asinh_focus).clamp(0.0, 1.0);
     let env_refl = mix3(rp.sky_horizon, rp.sky_zenith, r_warp);
     let om_v = 1.0 - ndv;
-    let f_env = om_v * om_v * om_v * om_v;
+    let om_v2 = om_v * om_v;
+    let om_v5 = om_v2 * om_v2 * om_v;
+    let f_env = [
+        f0[0] + ((1.0 - r_aa).max(f0[0]) - f0[0]) * om_v5,
+        f0[1] + ((1.0 - r_aa).max(f0[1]) - f0[1]) * om_v5,
+        f0[2] + ((1.0 - r_aa).max(f0[2]) - f0[2]) * om_v5,
+    ];
+    let ibl_spec_col = mix3(env_refl, amb, r_aa * r_aa);
     let cc_boost = 1.0 + clearcoat * 0.65;
     let ibl = [
-        (malb[0] * amb[0] * (1.0 - 0.62 * mmetal) + (f0[0] + env_refl[0] * 0.42 * cc_boost) * f_env * (1.05 - 0.68 * r_aa))
+        (malb[0] * amb[0] * (1.0 - mmetal) + f_env[0] * ibl_spec_col[0] * cc_boost)
             * kulla[0]
             * ao,
-        (malb[1] * amb[1] * (1.0 - 0.62 * mmetal) + (f0[1] + env_refl[1] * 0.42 * cc_boost) * f_env * (1.05 - 0.68 * r_aa))
+        (malb[1] * amb[1] * (1.0 - mmetal) + f_env[1] * ibl_spec_col[1] * cc_boost)
             * kulla[1]
             * ao,
-        (malb[2] * amb[2] * (1.0 - 0.62 * mmetal) + (f0[2] + env_refl[2] * 0.42 * cc_boost) * f_env * (1.05 - 0.68 * r_aa))
+        (malb[2] * amb[2] * (1.0 - mmetal) + f_env[2] * ibl_spec_col[2] * cc_boost)
             * kulla[2]
             * ao,
     ];
@@ -1561,7 +1585,7 @@ pub(crate) fn eval_road_pbr_fast(
     let a = r_aa * r_aa;
     let a2 = a * a;
     let den = (ndh * ndh) * (a2 - 1.0) + 1.0;
-    let d_ggx = a2 / (PI * den * den).max(1e-5);
+    let d_ggx = a2 / (PI * den * den).max(1e-12);
     let om = 1.0 - vdh;
     let om5 = om * om * om * om * om;
     let f0 = mix3([0.04, 0.04, 0.04], alb, metal);
@@ -1571,17 +1595,17 @@ pub(crate) fn eval_road_pbr_fast(
         f0[2] + (1.0 - f0[2]) * om5,
     ];
     let k_g = (r_aa + 1.0) * (r_aa + 1.0) * 0.125;
-    let g = (ndv / (ndv * (1.0 - k_g) + k_g)) * (ndl / (ndl * (1.0 - k_g) + k_g));
+    let vis = 0.25 / ((ndv * (1.0 - k_g) + k_g) * (ndl * (1.0 - k_g) + k_g)).max(2.5e-4);
+    let ggx_term = d_ggx * vis;
     let kulla = [
         1.0 + f0[0] * (r_aa * 0.45),
         1.0 + f0[1] * (r_aa * 0.45),
         1.0 + f0[2] * (r_aa * 0.45),
     ];
-    let spec_den = (4.0 * ndv * ndl).max(0.001);
     let spec = [
-        (fres[0] * d_ggx * g / spec_den) * kulla[0],
-        (fres[1] * d_ggx * g / spec_den) * kulla[1],
-        (fres[2] * d_ggx * g / spec_den) * kulla[2],
+        fres[0] * ggx_term * kulla[0],
+        fres[1] * ggx_term * kulla[1],
+        fres[2] * ggx_term * kulla[2],
     ];
 
     let inv_pi = 1.0 / PI;
@@ -1601,12 +1625,20 @@ pub(crate) fn eval_road_pbr_fast(
     let r_warp = (0.5 + 0.5 * hf_asinh_fast_f32(refl_dir[1] * foc) * rp.inv_asinh_focus).clamp(0.0, 1.0);
     let env_refl = mix3(rp.sky_horizon, rp.sky_zenith, r_warp);
     let om_v = 1.0 - ndv;
-    let f_env = om_v * om_v * om_v * om_v;
+    let om_v2 = om_v * om_v;
+    let om_v5 = om_v2 * om_v2 * om_v;
+    let f_env_s = om_v2 * om_v2;
+    let f_env = [
+        f0[0] + ((1.0 - r_aa).max(f0[0]) - f0[0]) * om_v5,
+        f0[1] + ((1.0 - r_aa).max(f0[1]) - f0[1]) * om_v5,
+        f0[2] + ((1.0 - r_aa).max(f0[2]) - f0[2]) * om_v5,
+    ];
+    let ibl_spec_col = mix3(env_refl, amb, r_aa * r_aa);
     let wet_f = if is_curb {
         0.0
     } else {
         let asinh_f = 1.0 / rp.inv_asinh_focus.max(1e-4);
-        ((0.04 + 0.44 * f_env)
+        ((0.04 + 0.44 * f_env_s)
             * (0.32 + 0.68 * tire_polish.clamp(0.0, 1.0))
             * (0.88 + 0.08 * rp.ecc.clamp(0.0, 2.5))
             * (1.0 + 0.05 * asinh_f))
@@ -1614,18 +1646,18 @@ pub(crate) fn eval_road_pbr_fast(
     };
     let sheen_gain = wet_f * (0.28 + 0.16 * sh) * (1.0 - r_aa * 0.55);
     let ibl = [
-        (alb[0] * amb[0] * (1.0 - 0.62 * metal)
-            + (f0[0] + env_refl[0] * 0.42) * f_env * (1.05 - 0.68 * r_aa)
+        (alb[0] * amb[0] * (1.0 - metal)
+            + f_env[0] * ibl_spec_col[0]
             + env_refl[0] * sheen_gain)
             * kulla[0]
             * ao,
-        (alb[1] * amb[1] * (1.0 - 0.62 * metal)
-            + (f0[1] + env_refl[1] * 0.42) * f_env * (1.05 - 0.68 * r_aa)
+        (alb[1] * amb[1] * (1.0 - metal)
+            + f_env[1] * ibl_spec_col[1]
             + env_refl[1] * sheen_gain)
             * kulla[1]
             * ao,
-        (alb[2] * amb[2] * (1.0 - 0.62 * metal)
-            + (f0[2] + env_refl[2] * 0.42) * f_env * (1.05 - 0.68 * r_aa)
+        (alb[2] * amb[2] * (1.0 - metal)
+            + f_env[2] * ibl_spec_col[2]
             + env_refl[2] * sheen_gain)
             * kulla[2]
             * ao,

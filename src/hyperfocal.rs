@@ -676,7 +676,7 @@ pub fn hf_plume_converge_fast(
     let sigma = (r_env * ax_env * core_boost * 1.55).clamp(0.0, 2.4);
 
     let freq = (2.4 + 1.8 * m_cl) * std::f32::consts::TAU;
-    let x = ((du * freq) * std::f32::consts::FRAC_1_PI * 0.5 + 0.25).fract();
+    let x = ((du * freq) * std::f32::consts::FRAC_1_PI * 0.5 + 0.25).rem_euclid(1.0);
     let t = (x - 0.5).abs() * 4.0 - 1.0;
     let node_wave = (1.0 - t * t).clamp(0.0, 1.0);
     let core_r = 1.0 / (1.0 + rn2 * 4.8 + 11.5 * rn2 * rn2);
@@ -905,7 +905,7 @@ pub fn hf_exhaust_de_laval_fast(
     let sigma = (r_env * ax_env * throat_boost * 1.62).clamp(0.0, 2.5);
 
     let freq = (2.6 + 2.1 * pr) * std::f32::consts::TAU;
-    let x = ((du * freq) * std::f32::consts::FRAC_1_PI * 0.5 + 0.25).fract();
+    let x = ((du * freq) * std::f32::consts::FRAC_1_PI * 0.5 + 0.25).rem_euclid(1.0);
     let t = (x - 0.5).abs() * 4.0 - 1.0;
     let node_wave = (1.0 - t * t).clamp(0.0, 1.0);
     let node_cu = node_wave * node_wave * node_wave;
@@ -926,7 +926,14 @@ pub fn hf_exhaust_de_laval_fast(
 /// Branchless register-only IEEE-754 exponential-mantissa `asinh(x)` approximation (`err < 1e-5`).
 #[inline]
 pub fn hf_asinh_fast_f32(x: f32) -> f32 {
+    if !x.is_finite() {
+        return x;
+    }
     let ax = x.abs();
+    if ax > 1.0e18 {
+        let res = ax.ln() + std::f32::consts::LN_2;
+        return if x < 0.0 { -res } else { res };
+    }
     let y = ax + (ax * ax + 1.0).sqrt();
     let bits = y.to_bits();
     let sub = bits.wrapping_sub(0x3F35_04F3);

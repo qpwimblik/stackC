@@ -802,6 +802,7 @@ pub struct PtzRangeDec<'a> {
     pos: usize,
     range: u32,
     code: u32,
+    pub eof_overread: bool,
 }
 
 impl<'a> PtzRangeDec<'a> {
@@ -818,6 +819,7 @@ impl<'a> PtzRangeDec<'a> {
             pos: 5,
             range: u32::MAX,
             code,
+            eof_overread: false,
         })
     }
 
@@ -840,6 +842,7 @@ impl<'a> PtzRangeDec<'a> {
                 self.pos += 1;
                 b
             } else {
+                self.eof_overread = true;
                 0
             };
             self.code = (self.code << 8) | (nb as u32);
@@ -1615,7 +1618,7 @@ fn ptz_bwt_decode_block(enc: &[u8], max_out: usize) -> Result<Vec<u8>, String> {
     let n = u32::from_le_bytes([enc[0], enc[1], enc[2], enc[3]]) as usize;
     let primary_idx = u32::from_le_bytes([enc[4], enc[5], enc[6], enc[7]]) as usize;
     let tok_cnt = u32::from_le_bytes([enc[8], enc[9], enc[10], enc[11]]) as usize;
-    if n > max_out || (n > 0 && primary_idx >= n) {
+    if n > max_out || tok_cnt > n || (n > 0 && primary_idx >= n) {
         return Err("PBW2 invalid block header".into());
     }
     let mut dec = PtzRangeDec::new(&enc[12..])?;
@@ -1631,7 +1634,7 @@ fn ptz_bwt_decode_block(enc: &[u8], max_out: usize) -> Result<Vec<u8>, String> {
     for i in 0..256 {
         mtf_tbl[i] = i as u8;
     }
-    let mut bwt = Vec::with_capacity(n);
+    let mut bwt = Vec::with_capacity(n.min(1 << 20));
     let mut zacc = 0usize;
     let mut zpow = 1usize;
 
@@ -1642,12 +1645,20 @@ fn ptz_bwt_decode_block(enc: &[u8], max_out: usize) -> Result<Vec<u8>, String> {
             let rp = run_pos.min(15);
             let rb = dec.decode_bit(p_run[prev_run_b][rp]);
             ptz_adapt_rc(&mut p_run[prev_run_b][rp], rb, 4);
-            zacc += (1 + rb as usize) * zpow;
-            zpow <<= 1;
+            let inc = (1usize + rb as usize)
+                .checked_mul(zpow)
+                .ok_or_else(|| "PBW2 zero run mul overflow".to_string())?;
+            zacc = zacc
+                .checked_add(inc)
+                .ok_or_else(|| "PBW2 zero run add overflow".to_string())?;
+            if zpow == 0 || zpow > n {
+                return Err("PBW2 zero run shift overflow".into());
+            }
+            zpow = zpow.saturating_mul(2);
             prev_run_b = rb as usize;
             run_pos += 1;
             prev_state = (prev_state >> 1).min(3);
-            if bwt.len() + zacc > n {
+            if bwt.len().saturating_add(zacc) > n {
                 return Err("PBW2 zero run overflow".into());
             }
         } else {
@@ -2102,5 +2113,22 @@ mod tests {
         oom[20..24].copy_from_slice(&(u32::MAX).to_le_bytes());
         oom[56 + 7 + 1] = 0;
         assert!(ptz_lz2_decode(&oom, 64).is_err());
+    }
+
+    #[test]
+    fn ptz_bwt_decode_rejects_crafted_tok_cnt_and_huge_zero_run() {
+        // 1. tok_cnt > n must fail cleanly without panic or OOM
+        let mut bad_tok = vec![0u8; 24];
+        bad_tok[0..4].copy_from_slice(&8u32.to_le_bytes());   // n = 8
+        bad_tok[4..8].copy_from_slice(&0u32.to_le_bytes());   // primary_idx = 0
+        bad_tok[8..12].copy_from_slice(&99u32.to_le_bytes()); // tok_cnt = 99 > n
+        assert!(ptz_bwt_decode_block(&bad_tok, 64).is_err());
+
+        // 2. All-0xFF range-coder stream drives zero-run decoding until zpow > n / overflow check
+        let mut huge_run = vec![0xFFu8; 4096];
+        huge_run[0..4].copy_from_slice(&16u32.to_le_bytes());  // n = 16
+        huge_run[4..8].copy_from_slice(&0u32.to_le_bytes());   // primary_idx = 0
+        huge_run[8..12].copy_from_slice(&16u32.to_le_bytes()); // tok_cnt = 16
+        assert!(ptz_bwt_decode_block(&huge_run, 64).is_err());
     }
 }

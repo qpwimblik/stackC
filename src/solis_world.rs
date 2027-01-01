@@ -122,7 +122,7 @@ impl GameState {
             kart_pitch: 0.0,
             drift_slip: 0.0,
             boost_charge: 0.85,
-            speed_kmh: init_mps * 2.55,
+            speed_kmh: init_mps * 3.6,
             kart_hover_y: 0.85,
             kart_pos: k_pos,
             kart_fwd: node.fwd,
@@ -185,6 +185,9 @@ impl GameState {
             cam_clip_pull_in: 0.0,
             companion_lat_vel: [0.0; 3],
             player_ellip_end: 0,
+            static_ellip_count: 0,
+            static_mood_idx: usize::MAX,
+            static_lanterns: Vec::with_capacity(HARMONY_GATES),
             kart_speed_mps: init_mps,
             kart_air_y: 0.0,
             kart_air_vel: 0.0,
@@ -490,7 +493,14 @@ impl GameState {
         self.weight_shift_long += ((a_long / 20.0).clamp(-1.0, 1.0) - self.weight_shift_long) * (1.0 - (-d * 14.0).exp());
 
         let old_s = self.kart_s;
-        self.kart_s = (self.kart_s + self.kart_speed * d).rem_euclid(1.0);
+        let s_step_pre = (8.0 / tot_len).clamp(0.002, 0.015);
+        let (node_pre_c, _) = self.track.sample(old_s);
+        let (np_prev, _) = self.track.sample((old_s - s_step_pre).rem_euclid(1.0));
+        let (np_next, _) = self.track.sample((old_s + s_step_pre).rem_euclid(1.0));
+        let curv_lat_pre = dot3(sub3(np_next.fwd, np_prev.fwd), node_pre_c.right) / (tot_len * 2.0 * s_step_pre).max(1.0);
+        // Frenet apex arc-length factor: inside line covers shorter distance, outside covers longer.
+        let arc_scale = (1.0 - curv_lat_pre * self.kart_lat).clamp(0.65, 1.35);
+        self.kart_s = (self.kart_s + self.kart_speed * d / arc_scale).rem_euclid(1.0);
 
         // Curvature-aware centripetal lateral momentum, banking & hyper-focal Pacejka skirt traction
         let (node_raw, _) = self.track.sample(self.kart_s);
@@ -499,7 +509,7 @@ impl GameState {
         let (n_next, _) = self.track.sample((self.kart_s + s_step).rem_euclid(1.0));
         let curv_lat = dot3(sub3(n_next.fwd, n_prev.fwd), node_raw.right) / (tot_len * 2.0 * s_step).max(1.0);
         let v_world = self.kart_speed_mps;
-        let centrifugal = curv_lat * v_world * v_world * 0.046;
+        let centrifugal = (curv_lat * v_world * v_world * 0.12).clamp(-26.0, 26.0);
         let bank_gravity = -node_raw.bank.sin() * 9.81;
         let steer_cmd = if has_manual {
             inp.steer
@@ -552,31 +562,29 @@ impl GameState {
         if self.kart_lat > wall_limit {
             self.kart_lat = wall_limit;
             if self.lat_vel > 0.0 {
-                self.lat_vel = -self.lat_vel * 0.44 - 0.85;
-            } else {
-                self.lat_vel -= 0.45;
+                let impact = self.lat_vel;
+                self.lat_vel = -impact * 0.44;
+                self.roll_vel += (impact * 0.30).clamp(0.5, 3.8);
+                self.hover_vel += (impact * 0.12).clamp(0.2, 1.5);
+                self.kart_speed_mps = (self.kart_speed_mps * 0.965).max(10.0);
+                self.kart_speed = self.kart_speed_mps / tot_len;
+                self.curb_impact_timer = 0.25;
+                self.just_hit_curb = true;
+                self.harmony_pulse = self.harmony_pulse.max(0.45);
             }
-            self.kart_speed_mps = (self.kart_speed_mps * 0.965).max(10.0);
-            self.kart_speed = self.kart_speed_mps / tot_len;
-            self.roll_vel += 3.8;
-            self.hover_vel += 1.5;
-            self.curb_impact_timer = 0.25;
-            self.just_hit_curb = true;
-            self.harmony_pulse = self.harmony_pulse.max(0.45);
         } else if self.kart_lat < -wall_limit {
             self.kart_lat = -wall_limit;
             if self.lat_vel < 0.0 {
-                self.lat_vel = -self.lat_vel * 0.44 + 0.85;
-            } else {
-                self.lat_vel += 0.45;
+                let impact = -self.lat_vel;
+                self.lat_vel = impact * 0.44;
+                self.roll_vel -= (impact * 0.30).clamp(0.5, 3.8);
+                self.hover_vel += (impact * 0.12).clamp(0.2, 1.5);
+                self.kart_speed_mps = (self.kart_speed_mps * 0.965).max(10.0);
+                self.kart_speed = self.kart_speed_mps / tot_len;
+                self.curb_impact_timer = 0.25;
+                self.just_hit_curb = true;
+                self.harmony_pulse = self.harmony_pulse.max(0.45);
             }
-            self.kart_speed_mps = (self.kart_speed_mps * 0.965).max(10.0);
-            self.kart_speed = self.kart_speed_mps / tot_len;
-            self.roll_vel -= 3.8;
-            self.hover_vel += 1.5;
-            self.curb_impact_timer = 0.25;
-            self.just_hit_curb = true;
-            self.harmony_pulse = self.harmony_pulse.max(0.45);
         }
 
         (boosting, old_s, steer_cmd, wall_limit)
@@ -614,27 +622,37 @@ impl GameState {
                 self.rivals[ci].lat -= push_l;
                 self.kart_s = (self.kart_s + push_s).rem_euclid(1.0);
                 self.rivals[ci].s = (self.rivals[ci].s - push_s).rem_euclid(1.0);
+                let (r_node_w, _) = self.track.sample(self.rivals[ci].s);
+                let rival_wall = (r_node_w.half_w - 0.72).max(2.4);
                 if self.kart_lat.abs() > wall_limit {
                     let excess = self.kart_lat.signum() * (self.kart_lat.abs() - wall_limit);
                     self.kart_lat = self.kart_lat.clamp(-wall_limit, wall_limit);
-                    self.rivals[ci].lat = (self.rivals[ci].lat - excess).clamp(-wall_limit, wall_limit);
+                    self.rivals[ci].lat = (self.rivals[ci].lat - excess).clamp(-rival_wall, rival_wall);
                 }
-                if self.rivals[ci].lat.abs() > wall_limit {
-                    let excess = self.rivals[ci].lat.signum() * (self.rivals[ci].lat.abs() - wall_limit);
-                    self.rivals[ci].lat = self.rivals[ci].lat.clamp(-wall_limit, wall_limit);
+                if self.rivals[ci].lat.abs() > rival_wall {
+                    let excess = self.rivals[ci].lat.signum() * (self.rivals[ci].lat.abs() - rival_wall);
+                    self.rivals[ci].lat = self.rivals[ci].lat.clamp(-rival_wall, rival_wall);
                     self.kart_lat = (self.kart_lat - excess).clamp(-wall_limit, wall_limit);
                 }
-                self.lat_vel += nl * 5.2;
-                self.rivals[ci].lat_vel -= nl * 4.8;
-                self.kart_speed_mps = (self.kart_speed_mps + ns * 4.5).clamp(10.0, 92.0);
-                self.rivals[ci].speed_mps = (self.rivals[ci].speed_mps - ns * 4.2).clamp(14.0, 76.0);
-                self.kart_speed = self.kart_speed_mps / tot_len;
-                self.rivals[ci].speed_s = self.rivals[ci].speed_mps / tot_len;
-                self.kart_yaw_vel -= nl * 1.65;
-                self.rivals[ci].yaw_vel += nl * 1.45;
-                self.roll_vel -= nl * 2.4;
-                self.rivals[ci].roll_vel += nl * 2.1;
-                self.hover_vel += 1.1;
+                // Momentum-conserving equal-mass relative-velocity impulse (e = 0.48)
+                let rv_l = self.lat_vel - self.rivals[ci].lat_vel;
+                let rv_s = self.kart_speed_mps - self.rivals[ci].speed_mps;
+                let vn = rv_l * nl + rv_s * ns;
+                if vn < 0.0 {
+                    let j_imp = -0.74 * vn; // -(1 + 0.48) * vn / 2.0
+                    self.lat_vel += nl * j_imp;
+                    self.rivals[ci].lat_vel -= nl * j_imp;
+                    self.kart_speed_mps = (self.kart_speed_mps + ns * j_imp).clamp(10.0, 92.0);
+                    self.rivals[ci].speed_mps = (self.rivals[ci].speed_mps - ns * j_imp).clamp(14.0, 76.0);
+                    self.kart_speed = self.kart_speed_mps / tot_len;
+                    self.rivals[ci].speed_s = self.rivals[ci].speed_mps / tot_len;
+                    let spin = (j_imp * 0.22).clamp(0.2, 2.2);
+                    self.kart_yaw_vel -= nl * spin;
+                    self.rivals[ci].yaw_vel += nl * spin;
+                    self.roll_vel -= nl * spin * 1.3;
+                    self.rivals[ci].roll_vel += nl * spin * 1.15;
+                }
+                self.hover_vel += 0.9;
                 self.kart_bump_timer = 0.28;
                 self.just_bumped_kart = true;
                 self.harmony_pulse = self.harmony_pulse.max(0.55);
@@ -643,8 +661,11 @@ impl GameState {
                 self.companion_lat_vel[ci] = self.rivals[ci].lat_vel;
             }
         }
-        // Pairwise rival-to-rival separation & impulse response
+        // Pairwise rival-to-rival separation & momentum-conserving 3D impulse response
         for (a, b) in [(0usize, 1usize), (0, 2), (1, 2)] {
+            if (self.rivals[a].air_y - self.rivals[b].air_y).abs() >= 1.35 {
+                continue;
+            }
             let mut ds = self.rivals[a].s - self.rivals[b].s;
             if ds > 0.5 { ds -= 1.0; } else if ds < -0.5 { ds += 1.0; }
             let ds_w = ds * tot_len;
@@ -653,11 +674,28 @@ impl GameState {
             if d2 < kart_min_sep * kart_min_sep {
                 let dist = d2.sqrt().max(1e-4);
                 let overlap = 1.92 - dist;
-                let nl = dl / dist;
-                self.rivals[a].lat = (self.rivals[a].lat + nl * overlap * 0.5).clamp(-wall_limit, wall_limit);
-                self.rivals[b].lat = (self.rivals[b].lat - nl * overlap * 0.5).clamp(-wall_limit, wall_limit);
-                self.rivals[a].lat_vel += nl * 2.4;
-                self.rivals[b].lat_vel -= nl * 2.4;
+                let (nl, ns) = if dist > 1e-4 { (dl / dist, ds_w / dist) } else { (1.0, 0.0) };
+                let (ra_node, _) = self.track.sample(self.rivals[a].s);
+                let (rb_node, _) = self.track.sample(self.rivals[b].s);
+                let wall_a = (ra_node.half_w - 0.72).max(2.4);
+                let wall_b = (rb_node.half_w - 0.72).max(2.4);
+                let push_s = (ns * overlap * 0.5) / tot_len;
+                self.rivals[a].lat = (self.rivals[a].lat + nl * overlap * 0.5).clamp(-wall_a, wall_a);
+                self.rivals[b].lat = (self.rivals[b].lat - nl * overlap * 0.5).clamp(-wall_b, wall_b);
+                self.rivals[a].s = (self.rivals[a].s + push_s).rem_euclid(1.0);
+                self.rivals[b].s = (self.rivals[b].s - push_s).rem_euclid(1.0);
+                let rv_l = self.rivals[a].lat_vel - self.rivals[b].lat_vel;
+                let rv_s = self.rivals[a].speed_mps - self.rivals[b].speed_mps;
+                let vn = rv_l * nl + rv_s * ns;
+                if vn < 0.0 {
+                    let j_imp = -0.72 * vn;
+                    self.rivals[a].lat_vel += nl * j_imp;
+                    self.rivals[b].lat_vel -= nl * j_imp;
+                    self.rivals[a].speed_mps = (self.rivals[a].speed_mps + ns * j_imp).clamp(14.0, 76.0);
+                    self.rivals[b].speed_mps = (self.rivals[b].speed_mps - ns * j_imp).clamp(14.0, 76.0);
+                    self.rivals[a].speed_s = self.rivals[a].speed_mps / tot_len;
+                    self.rivals[b].speed_s = self.rivals[b].speed_mps / tot_len;
+                }
                 self.rivals[a].sync_pose(&self.track);
                 self.rivals[b].sync_pose(&self.track);
                 self.companions[a] = (self.rivals[a].s, self.rivals[a].lat);
@@ -665,7 +703,7 @@ impl GameState {
             }
         }
 
-        self.speed_kmh = self.kart_speed_mps * 2.55;
+        self.speed_kmh = self.kart_speed_mps * 3.6;
         if self.kart_s < old_s && (old_s - self.kart_s) > 0.5 {
             self.lap += 1;
             self.last_lap_time = self.lap_time;
@@ -715,7 +753,13 @@ impl GameState {
         };
         let yaw_acc = (desired_slip - self.drift_slip) * 44.0 - self.kart_yaw_vel * 9.0;
         self.kart_yaw_vel = (self.kart_yaw_vel + yaw_acc * d).clamp(-5.0, 5.0);
-        self.drift_slip = (self.drift_slip + self.kart_yaw_vel * d).clamp(-0.55, 0.55);
+        let raw_slip = self.drift_slip + self.kart_yaw_vel * d;
+        if raw_slip.abs() > 0.55 {
+            self.drift_slip = raw_slip.clamp(-0.55, 0.55);
+            self.kart_yaw_vel = 0.0;
+        } else {
+            self.drift_slip = raw_slip;
+        }
 
         let (node, _) = self.track.sample(self.kart_s);
 
@@ -768,23 +812,41 @@ impl GameState {
             t_pitch_c += lz * f_i * 0.22;
         }
         self.hover_vel += (f_heave + self.road_rumble * 1.45) * d;
-        self.kart_hover_y = (self.kart_hover_y + self.hover_vel * d).clamp(0.54, 1.24);
+        let raw_hy = self.kart_hover_y + self.hover_vel * d;
+        if !(0.54..=1.24).contains(&raw_hy) {
+            self.kart_hover_y = raw_hy.clamp(0.54, 1.24);
+            self.hover_vel = 0.0;
+        } else {
+            self.kart_hover_y = raw_hy;
+        }
 
         let desired_roll = -steer_cmd * (if inp.drift { 0.34 } else { 0.24 }) - node.bank * 0.65 - self.weight_shift_lat * 0.14;
         let roll_acc = (desired_roll - self.kart_roll) * 48.0 - self.roll_vel * 9.5 + t_roll_c;
         self.roll_vel += roll_acc * d;
-        self.kart_roll = (self.kart_roll + self.roll_vel * d).clamp(-0.48, 0.48);
+        let raw_roll = self.kart_roll + self.roll_vel * d;
+        if raw_roll.abs() > 0.48 {
+            self.kart_roll = raw_roll.clamp(-0.48, 0.48);
+            self.roll_vel = 0.0;
+        } else {
+            self.kart_roll = raw_roll;
+        }
 
         let desired_pitch = if self.is_airborne {
             (self.kart_air_vel * 0.025).clamp(-0.14, 0.16)
         } else {
-            (-self.weight_shift_long * 0.085
+            (self.weight_shift_long * 0.085
                 + if boosting || self.pad_boost_timer > 0.1 { 0.055 } else { 0.0 })
                 .clamp(-0.16, 0.18)
         };
         let pitch_acc = (desired_pitch - self.kart_pitch) * 42.0 - self.pitch_vel * 9.0 + t_pitch_c;
         self.pitch_vel += pitch_acc * d;
-        self.kart_pitch = (self.kart_pitch + self.pitch_vel * d).clamp(-0.22, 0.22);
+        let raw_pitch = self.kart_pitch + self.pitch_vel * d;
+        if raw_pitch.abs() > 0.22 {
+            self.kart_pitch = raw_pitch.clamp(-0.22, 0.22);
+            self.pitch_vel = 0.0;
+        } else {
+            self.kart_pitch = raw_pitch;
+        }
 
         let (sr, cr) = self.kart_roll.sin_cos();
         let yaw_slip = self.drift_slip;
@@ -1039,13 +1101,16 @@ impl GameState {
                 self.hair_strands.py[i],
                 self.hair_strands.pz[i],
             ];
-            let mut mixed = mix3(self.ponytail_main[i], sp, 0.14);
+            let old_p = self.ponytail_main[i];
+            let mut mixed = mix3(old_p, sp, 0.14);
             push_out_sphere(&mut mixed, helm_c, 0.25);
             push_out_sphere(&mut mixed, torso_c, 0.36);
             push_out_sphere(&mut mixed, hull_c, 0.46);
             if mixed[1] < scarf_min_y {
                 mixed[1] = scarf_min_y;
             }
+            // Shift previous position by blend delta so Verlet integration does not inject phantom velocity.
+            self.ponytail_main_prev[i] = add3(self.ponytail_main_prev[i], sub3(mixed, old_p));
             self.ponytail_main[i] = mixed;
             if i < 7 && self.hair_strands.n_strands >= 4 {
                 let sidx = 3 * segs_h + i;
@@ -1054,13 +1119,15 @@ impl GameState {
                     self.hair_strands.py[sidx],
                     self.hair_strands.pz[sidx],
                 ];
-                let mut sm = mix3(self.scarf_pts[i], sp, 0.12);
+                let old_s = self.scarf_pts[i];
+                let mut sm = mix3(old_s, sp, 0.12);
                 push_out_sphere(&mut sm, helm_c, 0.34);
                 push_out_sphere(&mut sm, torso_c, 0.38);
                 push_out_sphere(&mut sm, hull_c, 0.46);
                 if sm[1] < scarf_min_y {
                     sm[1] = scarf_min_y;
                 }
+                self.scarf_prev[i] = add3(self.scarf_prev[i], sub3(sm, old_s));
                 self.scarf_pts[i] = sm;
             }
         }
@@ -1071,23 +1138,30 @@ impl GameState {
         self.cam_clip_pull_in = pull_in;
     }
     pub fn step(&mut self, dt: f32, inp: InputState) {
-        let d = dt.clamp(0.001, 0.05);
-        self.time += d;
-        self.lap_time += d;
+        let total_d = dt.clamp(0.001, 0.05);
         self.just_passed_gate = false;
         self.just_hit_pad = false;
         self.just_finished_lap = false;
         self.just_hit_curb = false;
         self.just_bumped_kart = false;
-        self.harmony_pulse = (self.harmony_pulse - d * 1.4).max(0.0);
-        self.pad_boost_timer = (self.pad_boost_timer - d).max(0.0);
-        self.curb_impact_timer = (self.curb_impact_timer - d).max(0.0);
-        self.kart_bump_timer = (self.kart_bump_timer - d).max(0.0);
-        self.landing_pulse = (self.landing_pulse - d * 2.2).max(0.0);
         let tot_len = self.track.total_len.max(100.0);
-        let (boosting, old_s, steer_cmd, wall_limit) = self.step_rivals_and_long_lat(d, tot_len, inp);
-        self.step_collisions_and_suspension(d, tot_len, inp, boosting, old_s, steer_cmd, wall_limit);
-        self.step_cloth_and_field(d, boosting);
+        let max_sub_dt = 1.0 / 120.0_f32;
+        let n_sub = (total_d / max_sub_dt).ceil().clamp(1.0, 6.0) as usize;
+        let d = total_d / n_sub as f32;
+        let mut last_boosting = false;
+        for _ in 0..n_sub {
+            self.time += d;
+            self.lap_time += d;
+            self.harmony_pulse = (self.harmony_pulse - d * 1.4).max(0.0);
+            self.pad_boost_timer = (self.pad_boost_timer - d).max(0.0);
+            self.curb_impact_timer = (self.curb_impact_timer - d).max(0.0);
+            self.kart_bump_timer = (self.kart_bump_timer - d).max(0.0);
+            self.landing_pulse = (self.landing_pulse - d * 2.2).max(0.0);
+            let (boosting, old_s, steer_cmd, wall_limit) = self.step_rivals_and_long_lat(d, tot_len, inp);
+            self.step_collisions_and_suspension(d, tot_len, inp, boosting, old_s, steer_cmd, wall_limit);
+            last_boosting = boosting;
+        }
+        self.step_cloth_and_field(total_d, last_boosting);
     }
 
     /// Resolve raw desired camera eye + look target and enforce full track-deck, water-plane & solid-obstacle clip guard.
@@ -1145,14 +1219,18 @@ impl GameState {
         // 1. Solid-ellipsoid spring-arm pull-in (ignores player's own ellipsoids `0..player_ellip_end` & glow/cloud)
         let arm = sub3(safe_eye, anchor);
         let arm_len = dot3(arm, arm).sqrt().max(1e-4);
-        let start_i = self.player_ellip_end.min(self.soa.count);
-        if start_i < self.soa.count && arm_len > 0.5 {
+        let skip_lo = self.static_ellip_count.min(self.soa.count);
+        let skip_hi = self.player_ellip_end.min(self.soa.count);
+        if self.soa.count > skip_hi.saturating_sub(skip_lo) && arm_len > 0.5 {
             let mut best_t = 1.0_f32;
             for step in 1..=8 {
                 let t = (step as f32) / 8.0;
                 let sample = add3(anchor, mul3(arm, t));
                 let mut blocked = false;
-                for i in start_i..self.soa.count {
+                for i in 0..self.soa.count {
+                    if i >= skip_lo && i < skip_hi {
+                        continue;
+                    }
                     let mat = self.soa.mat_id[i];
                     if self.soa.emissive[i] >= 0.8 || mat == MaterialKind::CloudMist as u8 || mat == MaterialKind::PlasmaRing as u8 {
                         continue;

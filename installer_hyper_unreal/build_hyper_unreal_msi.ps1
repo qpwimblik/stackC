@@ -1,4 +1,5 @@
-﻿$ErrorActionPreference = 'Stop'
+﻿param([switch]$AllowDynamicCrt, [string]$BuildProfile = 'release-max')
+$ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $stage = Join-Path $root 'target\hu_msi_stage'
 if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
@@ -7,7 +8,7 @@ New-Item -ItemType Directory -Force -Path $stage | Out-Null
 $icoPath = Join-Path $PSScriptRoot 'HyperUnreal.ico'
 & (Join-Path $PSScriptRoot 'generate_hu_icon.ps1') -OutPath $icoPath
 
-$exeSrc = Join-Path $root 'target\release\hyper_unreal.exe'
+$exeSrc = Join-Path $root ('target\' + $BuildProfile + '\hyper_unreal.exe')
 $readmeSrc = Join-Path $PSScriptRoot 'README_HYPER_UNREAL.txt'
 
 $payloadDefs = @(
@@ -19,22 +20,65 @@ foreach ($p in $payloadDefs) {
     if (-not (Test-Path $p.Src)) { throw ('Missing HyperUnreal payload file: ' + $p.Src) }
 }
 
+# Verify PE imports of hyper_unreal.exe (must be static-CRT standalone unless -AllowDynamicCrt)
+$peBytes = [IO.File]::ReadAllBytes($exeSrc)
+$peOff = [BitConverter]::ToInt32($peBytes, 0x3C)
+$peMachine = [BitConverter]::ToUInt16($peBytes, $peOff + 4)
+if ($peMachine -ne 0x8664) { throw ('hyper_unreal.exe is not x64 PE (Machine=0x{0:X4})' -f $peMachine) }
+Write-Output ('HU_PE_MACHINE=0x{0:X4}' -f $peMachine)
+$nSec = [BitConverter]::ToUInt16($peBytes, $peOff + 6)
+$optSz = [BitConverter]::ToUInt16($peBytes, $peOff + 20)
+$magic = [BitConverter]::ToUInt16($peBytes, $peOff + 24)
+$impRva = [BitConverter]::ToUInt32($peBytes, $peOff + 24 + $(if ($magic -eq 0x20B) { 120 } else { 104 }))
+$secOff = $peOff + 24 + $optSz
+function Convert-RvaToOff([uint32]$rva) {
+    for ($i = 0; $i -lt $nSec; $i++) {
+        $o = $secOff + $i * 40
+        $va = [BitConverter]::ToUInt32($peBytes, $o + 12)
+        $vs = [BitConverter]::ToUInt32($peBytes, $o + 8)
+        $rp = [BitConverter]::ToUInt32($peBytes, $o + 20)
+        $rs = [BitConverter]::ToUInt32($peBytes, $o + 16)
+        if ($rva -ge $va -and $rva -lt ($va + [Math]::Max($vs, $rs))) { return ($rp + ($rva - $va)) }
+    }
+    return -1
+}
+$impOff = Convert-RvaToOff $impRva
+$peDlls = @()
+while ($impOff -ge 0) {
+    $nameRva = [BitConverter]::ToUInt32($peBytes, $impOff + 12)
+    if ($nameRva -eq 0) { break }
+    $no = Convert-RvaToOff $nameRva
+    if ($no -lt 0) { break }
+    $dn = ''
+    while ($peBytes[$no] -ne 0) { $dn += [char]$peBytes[$no]; $no++ }
+    $peDlls += $dn
+    $impOff += 20
+}
+Write-Output ('HU_PE_IMPORTS=' + ($peDlls -join ','))
+if (-not $AllowDynamicCrt) {
+    $dynCrt = $peDlls | Where-Object { $_ -match '^(?i)(VCRUNTIME140|MSVCP140|api-ms-win-crt-|ucrtbase\.dll$)' }
+    if ($dynCrt) { throw ('hyper_unreal.exe imports dynamic CRT (' + ($dynCrt -join ', ') + '); rebuild with -C target-feature=+crt-static') }
+}
+
 $cabPath = Join-Path $stage 'HyperUnreal.cab'
 $ddfPath = Join-Path $stage 'HyperUnreal.ddf'
 $ddfLines = @(
     '.OPTION EXPLICIT',
     '.Set CabinetNameTemplate=HyperUnreal.cab',
-    ('.Set DiskDirectory1=' + $stage),
+    '.Set DiskDirectory1=.',
     '.Set CompressionType=MSZIP',
     '.Set Cabinet=ON',
     '.Set Compress=ON',
     '.Set MaxDiskSize=0'
 )
-foreach ($p in $payloadDefs) { $ddfLines += ('"' + $p.Src + '" ' + $p.Id) }
+foreach ($p in $payloadDefs) {
+    Copy-Item -Force $p.Src (Join-Path $stage $p.Id)
+    $ddfLines += ('"' + $p.Id + '" ' + $p.Id)
+}
 Set-Content -Path $ddfPath -Value ($ddfLines -join "`r`n") -Encoding ASCII
 Push-Location $stage
 try {
-    & makecab.exe /V0 /F $ddfPath | Out-Null
+    & makecab.exe /V0 /F HyperUnreal.ddf | Out-Null
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path $cabPath)) { throw "makecab failed ($LASTEXITCODE)" }
 } finally { Pop-Location }
 
@@ -62,6 +106,7 @@ function SqlStr([object]$val) {
 
 $ddl = @(
     'CREATE TABLE `Property` (`Property` CHAR(72) NOT NULL, `Value` LONGCHAR NOT NULL LOCALIZABLE PRIMARY KEY `Property`)',
+    'CREATE TABLE `LaunchCondition` (`Condition` CHAR(255) NOT NULL, `Description` CHAR(255) NOT NULL LOCALIZABLE PRIMARY KEY `Condition`)',
     'CREATE TABLE `Directory` (`Directory` CHAR(72) NOT NULL, `Directory_Parent` CHAR(72), `DefaultDir` CHAR(255) NOT NULL LOCALIZABLE PRIMARY KEY `Directory`)',
     'CREATE TABLE `Feature` (`Feature` CHAR(38) NOT NULL, `Feature_Parent` CHAR(38), `Title` CHAR(64) LOCALIZABLE, `Description` CHAR(255) LOCALIZABLE, `Display` SHORT, `Level` SHORT NOT NULL, `Directory_` CHAR(72), `Attributes` SHORT NOT NULL PRIMARY KEY `Feature`)',
     'CREATE TABLE `Component` (`Component` CHAR(72) NOT NULL, `ComponentId` CHAR(38), `Directory_` CHAR(72) NOT NULL, `Attributes` SHORT NOT NULL, `Condition` CHAR(255), `KeyPath` CHAR(72) PRIMARY KEY `Component`)',
@@ -94,14 +139,14 @@ foreach ($stmt in $ddl) { Exec-Sql $db $stmt }
 $si = $db.SummaryInformation(20)
 $si.Property(1)  = 1252
 $si.Property(2)  = 'HyperUnreal Installation Database'
-$si.Property(3)  = 'HyperUnreal v4.0.1 (HyperPath) — UE 5.0-5.7+ Compatibility Edition (AMD & NVIDIA, x64)'
+$si.Property(3)  = 'HyperUnreal v4.1.0 (HyperPath) — UE 5.0-5.7+ Compatibility Edition (AMD & NVIDIA, x64)'
 $si.Property(4)  = 'stackC / HyperUnreal Project'
 $si.Property(5)  = 'Unreal Engine 5;UE5;TSR;UBT;AMD;NVIDIA;HLSL;E-Graph;Oodle;IoStore;PTZ2;x64'
 $si.Property(6)  = 'Cross-vendor AMD & NVIDIA UE5 TSR-Ultra, UBT BuildConfiguration tuner, PrefetchVirtualMemory pre-warmer, drop-in HLSL/C++20 plugin, E-Graph opt-hlsl, and package size suite.'
 $si.Property(7)  = 'x64;1033'
 $si.Property(9)  = ('{' + [guid]::NewGuid().ToString().ToUpper() + '}')
 $si.Property(14) = 500
-$si.Property(15) = 2
+$si.Property(15) = 10
 $si.Property(18) = 'HyperUnreal Native MSI Builder'
 $si.Property(19) = 2
 $si.Persist()
@@ -110,11 +155,12 @@ $props = [ordered]@{
     'ProductCode'            = ('{' + [guid]::NewGuid().ToString().ToUpper() + '}')
     'UpgradeCode'            = '{D95B34A1-8E21-4F77-B3C2-941E72A6D805}'
     'ProductName'            = 'HyperUnreal'
-    'ProductVersion'         = '4.0.1'
+    'ProductVersion'         = '4.1.0'
     'Manufacturer'           = 'stackC / HyperUnreal Project'
     'ProductLanguage'        = '1033'
     'REINSTALLMODE'          = 'amus'
     'ALLUSERS'               = '2'
+    'MSIINSTALLPERUSER'      = '1'
     'ADD_STARTMENU'          = '1'
     'ADD_PATH'               = '1'
     'APPLY_UBT_BOOST'        = '1'
@@ -122,7 +168,7 @@ $props = [ordered]@{
     'ARPCOMMENTS'            = 'AMD & NVIDIA UE5 TSR-Ultra, UBT parallel compiler booster, PrefetchVM pre-warmer, drop-in plugin, E-Graph opt-hlsl & package size suite.'
     'DefaultUIFont'          = 'DlgFont8'
     'ErrorDialog'            = 'ErrorDlg'
-    'SecureCustomProperties' = 'ADD_STARTMENU;ADD_PATH;APPLY_UBT_BOOST;INSTALLFOLDER;MSIINSTALLPERUSER;OLD_VERSION_FOUND'
+    'SecureCustomProperties' = 'ADD_STARTMENU;ADD_PATH;APPLY_UBT_BOOST;INSTALLFOLDER;CLI_INSTALLFOLDER;PERUSER_DIR_SET;MSIINSTALLPERUSER;OLD_VERSION_FOUND;NEWER_VERSION_FOUND'
 }
 foreach ($k in $props.Keys) {
     Exec-Sql $db ('INSERT INTO `Property` (`Property`, `Value`) VALUES ({0}, {1})' -f (SqlStr $k), (SqlStr $props[$k]))
@@ -131,6 +177,8 @@ foreach ($k in $props.Keys) {
 $dirs = @(
     @('TARGETDIR',            $null,                   'SourceDir'),
     @('ProgramFiles64Folder', 'TARGETDIR',             '.:PFiles64'),
+    @('LocalAppDataFolder',   'TARGETDIR',             '.:LocalApp'),
+    @('UserProgramsFolder',   'LocalAppDataFolder',    'Programs'),
     @('INSTALLFOLDER',        'ProgramFiles64Folder',  'HUNREAL|HyperUnreal'),
     @('ProgramMenuFolder',    'TARGETDIR',             '.:Programs'),
     @('StartMenuSubFolder',   'ProgramMenuFolder',     'HUNREAL|HyperUnreal')
@@ -139,7 +187,7 @@ foreach ($d in $dirs) {
     Exec-Sql $db ('INSERT INTO `Directory` (`Directory`, `Directory_Parent`, `DefaultDir`) VALUES ({0}, {1}, {2})' -f (SqlStr $d[0]), (SqlStr $d[1]), (SqlStr $d[2]))
 }
 
-Exec-Sql $db 'INSERT INTO `Feature` (`Feature`, `Feature_Parent`, `Title`, `Description`, `Display`, `Level`, `Directory_`, `Attributes`) VALUES (''HuMain'', NULL, ''HyperUnreal v4.0.1 (64-bit)'', ''Installs hyper_unreal.exe (GUI + CLI), adds it to PATH, and safely tunes UE5 UBT BuildConfiguration.xml.'', 1, 1, ''INSTALLFOLDER'', 16)'
+Exec-Sql $db 'INSERT INTO `Feature` (`Feature`, `Feature_Parent`, `Title`, `Description`, `Display`, `Level`, `Directory_`, `Attributes`) VALUES (''HuMain'', NULL, ''HyperUnreal v4.1.0 (64-bit)'', ''Installs hyper_unreal.exe (GUI + CLI), adds it to PATH, and safely tunes UE5 UBT BuildConfiguration.xml.'', 1, 1, ''INSTALLFOLDER'', 16)'
 
 $comps = @(
     @('CompHuExe',         '{D95B0001-8E21-4F77-B3C2-941E72A60001}', 'INSTALLFOLDER',      256, $null,                           'FileHuExe'),
@@ -170,8 +218,8 @@ $rCab = $wi.CreateRecord(1); $rCab.SetStream(1, $cabPath); $vCab.Execute($rCab);
 $vIco = $db.OpenView('INSERT INTO `Icon` (`Name`, `Data`) VALUES (''HyperUnreal.ico'', ?)')
 $rIco = $wi.CreateRecord(1); $rIco.SetStream(1, $icoPath); $vIco.Execute($rIco); $vIco.Close()
 
-Exec-Sql $db 'INSERT INTO `Environment` (`Environment`, `Name`, `Value`, `Component_`) VALUES (''EnvHuPathMachine'', ''=*PATH'', ''[~];[INSTALLFOLDER]'', ''CompHuPathMachine'')'
-Exec-Sql $db 'INSERT INTO `Environment` (`Environment`, `Name`, `Value`, `Component_`) VALUES (''EnvHuPathUser'', ''=PATH'', ''[~];[INSTALLFOLDER]'', ''CompHuPathUser'')'
+Exec-Sql $db 'INSERT INTO `Environment` (`Environment`, `Name`, `Value`, `Component_`) VALUES (''EnvHuPathMachine'', ''=-*PATH'', ''[~];[INSTALLFOLDER]'', ''CompHuPathMachine'')'
+Exec-Sql $db 'INSERT INTO `Environment` (`Environment`, `Name`, `Value`, `Component_`) VALUES (''EnvHuPathUser'', ''=-PATH'', ''[~];[INSTALLFOLDER]'', ''CompHuPathUser'')'
 
 $regs = @(
     @('RegHuAppPath',         -1, 'SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\hyper_unreal.exe', $null, '[INSTALLFOLDER]hyper_unreal.exe', 'CompHuAppPaths'),
@@ -184,10 +232,10 @@ foreach ($r in $regs) {
 }
 
 Exec-Sql $db 'INSERT INTO `CreateFolder` (`Directory_`, `Component_`) VALUES (''StartMenuSubFolder'', ''CompHuStart'')'
-Exec-Sql $db 'INSERT INTO `RemoveFile` (`FileKey`, `Component_`, `FileName`, `DirProperty`, `InstallMode`) VALUES (''RemHuStart'', ''CompHuStart'', ''*'', ''StartMenuSubFolder'', 2)'
+Exec-Sql $db 'INSERT INTO `RemoveFile` (`FileKey`, `Component_`, `FileName`, `DirProperty`, `InstallMode`) VALUES (''RemHuStart'', ''CompHuStart'', NULL, ''StartMenuSubFolder'', 2)'
 
 $shortcuts = @(
-    @('ScHuGui',     'StartMenuSubFolder', 'DASH|HyperUnreal Dashboard',   'CompHuStart', '[#FileHuExe]', '--gui',               'Open HyperUnreal v4.0.1 native Win32 dashboard',       'HyperUnreal.ico', 0, 'INSTALLFOLDER'),
+    @('ScHuGui',     'StartMenuSubFolder', 'DASH|HyperUnreal Dashboard',   'CompHuStart', '[#FileHuExe]', '--gui',               'Open HyperUnreal v4.1.0 native Win32 dashboard',       'HyperUnreal.ico', 0, 'INSTALLFOLDER'),
     @('ScHuAudit',   'StartMenuSubFolder', 'AUDIT|HyperUnreal Audit',      'CompHuStart', '[#FileHuExe]', 'audit --pause',       'Probe GPU vendor, CPU topology, RAM & UE5 installs',   'HyperUnreal.ico', 0, 'INSTALLFOLDER'),
     @('ScHuDoctor',  'StartMenuSubFolder', 'DOCTOR|HyperUnreal Doctor',    'CompHuStart', '[#FileHuExe]', 'doctor --pause',      'Check UBT, LLD, TSR, IoStore & Defender status',     'HyperUnreal.ico', 0, 'INSTALLFOLDER'),
     @('ScHuBoost',   'StartMenuSubFolder', 'BOOST|Boost UE5 UBT Builds',   'CompHuStart', '[#FileHuExe]', 'boost-ubt --pause',   'Apply RAM-guarded BuildConfiguration.xml',           'HyperUnreal.ico', 0, 'INSTALLFOLDER'),
@@ -198,9 +246,15 @@ foreach ($s in $shortcuts) {
     Exec-Sql $db ('INSERT INTO `Shortcut` (`Shortcut`, `Directory_`, `Name`, `Component_`, `Target`, `Arguments`, `Description`, `Hotkey`, `Icon_`, `IconIndex`, `ShowCmd`, `WkDir`) VALUES ({0}, {1}, {2}, {3}, {4}, {5}, {6}, NULL, {7}, {8}, 1, {9})' -f (SqlStr $s[0]), (SqlStr $s[1]), (SqlStr $s[2]), (SqlStr $s[3]), (SqlStr $s[4]), (SqlStr $s[5]), (SqlStr $s[6]), (SqlStr $s[7]), $s[8], (SqlStr $s[9]))
 }
 
-Exec-Sql $db 'INSERT INTO `Upgrade` (`UpgradeCode`, `VersionMin`, `VersionMax`, `Language`, `Attributes`, `Remove`, `ActionProperty`) VALUES (''{D95B34A1-8E21-4F77-B3C2-941E72A6D805}'', ''0.0.0'', ''4.0.1'', NULL, 768, NULL, ''OLD_VERSION_FOUND'')'
+Exec-Sql $db 'INSERT INTO `Upgrade` (`UpgradeCode`, `VersionMin`, `VersionMax`, `Language`, `Attributes`, `Remove`, `ActionProperty`) VALUES (''{D95B34A1-8E21-4F77-B3C2-941E72A6D805}'', ''0.0.0'', ''4.1.0'', NULL, 768, NULL, ''OLD_VERSION_FOUND'')'
+Exec-Sql $db 'INSERT INTO `Upgrade` (`UpgradeCode`, `VersionMin`, `VersionMax`, `Language`, `Attributes`, `Remove`, `ActionProperty`) VALUES (''{D95B34A1-8E21-4F77-B3C2-941E72A6D805}'', ''4.1.0'', NULL, NULL, 2, NULL, ''NEWER_VERSION_FOUND'')'
+Exec-Sql $db 'INSERT INTO `LaunchCondition` (`Condition`, `Description`) VALUES (''VersionNT64 >= 603'', ''HyperUnreal requires 64-bit Windows 8.1, 10, or 11.'')'
+Exec-Sql $db 'INSERT INTO `LaunchCondition` (`Condition`, `Description`) VALUES (''NOT NEWER_VERSION_FOUND'', ''A newer version of HyperUnreal is already installed. Uninstall it before installing v4.1.0.'')'
+Exec-Sql $db 'INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES (''SaveCliInstallDir'', 51, ''CLI_INSTALLFOLDER'', ''[INSTALLFOLDER]'')'
+Exec-Sql $db 'INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES (''SetPerUserInstallDir'', 35, ''INSTALLFOLDER'', ''[LocalAppDataFolder]Programs\HyperUnreal'')'
+Exec-Sql $db 'INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES (''MarkPerUserDirSet'', 51, ''PERUSER_DIR_SET'', ''1'')'
 Exec-Sql $db 'INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES (''ApplyHyperUnrealOnInstall'', 82, ''FileHuExe'', ''--from-installer'')'
-Exec-Sql $db 'INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES (''RestoreHyperUnrealOnRemove'', 82, ''FileHuExe'', ''restore-ubt --quiet'')'
+Exec-Sql $db 'INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES (''RestoreHyperUnrealOnRemove'', 1106, ''FileHuExe'', ''restore-ubt --quiet'')'
 
 Exec-Sql $db 'INSERT INTO `TextStyle` (`TextStyle`, `FaceName`, `Size`, `Color`, `StyleBits`) VALUES (''DlgFont8'', ''Segoe UI'', 9, 0, 0)'
 Exec-Sql $db 'INSERT INTO `TextStyle` (`TextStyle`, `FaceName`, `Size`, `Color`, `StyleBits`) VALUES (''DlgTitle'', ''Segoe UI'', 11, 0, 1)'
@@ -214,24 +268,25 @@ foreach ($u in @(@('bytes','bytes'),@('KB','KB'),@('MB','MB'),@('GB','GB'),@('Ne
 foreach ($a in @(@('CostFinalize','Computing disk space...',$null),@('InstallValidate','Validating installation...',$null),@('InstallFiles','Installing HyperUnreal...','File: [1]'),@('CreateShortcuts','Creating shortcuts...','Shortcut: [1]'),@('WriteRegistryValues','Registering HyperUnreal...','Key: [1]'),@('WriteEnvironmentStrings','Updating PATH...','Variable: [1]'),@('RemoveFiles','Removing files...','File: [1]'))) {
     Exec-Sql $db ('INSERT INTO `ActionText` (`Action`, `Description`, `Template`) VALUES ({0}, {1}, {2})' -f (SqlStr $a[0]), (SqlStr $a[1]), (SqlStr $a[2]))
 }
-Exec-Sql $db 'INSERT INTO `Error` (`Error`, `Message`) VALUES (1707, ''Installation completed successfully.'')'
+foreach ($err in @(@(1303,'Access denied creating directory: [2]. Verify permissions or choose another folder.'),@(1310,'Error writing to file: [2]. Verify you have access to that directory.'),@(1324,'The folder path [2] contains an invalid character.'),@(1325,'[2] is not a valid short file name.'),@(1603,'A fatal error occurred during installation.'),@(1707,'Installation completed successfully.'),@(1910,'Could not remove shortcut [2]. Verify the shortcut file exists.'),@(1925,'You do not have sufficient privileges to complete this installation for all users.'),@(2819,'Control [3] on dialog [2] needs a property linked to it.'))) { Exec-Sql $db ('INSERT INTO `Error` (`Error`, `Message`) VALUES ({0}, {1})' -f $err[0], (SqlStr $err[1])) }
 
 $dialogs = @(
-    @('SetupDlg',       50, 50, 384, 280, 3, 'HyperUnreal v4.0.1 Setup (x64)', 'InstallFolderEdit', 'InstallBtn', 'CancelBtn'),
+    @('SetupDlg',       50, 50, 384, 280, 3, 'HyperUnreal v4.1.0 Setup (x64)', 'InstallFolderEdit', 'InstallBtn', 'CancelBtn'),
     @('BrowseDlg',      50, 50, 370, 250, 3, 'Change Installation Folder',     'PathEdit',          'OKBtn',      'CancelBtn'),
     @('MaintenanceDlg', 50, 50, 360, 180, 3, 'HyperUnreal Maintenance',        'RepairBtn',         'RepairBtn',  'CancelBtn'),
     @('ProgressDlg',    50, 50, 360, 150, 1, 'Installing HyperUnreal...',      'CancelBtn',         'CancelBtn',  'CancelBtn'),
     @('ExitDlg',        50, 50, 360, 150, 3, 'HyperUnreal Setup Complete',     'FinishBtn',         'FinishBtn',  'FinishBtn'),
     @('UserExitDlg',    50, 50, 360, 140, 3, 'Setup Cancelled',                'FinishBtn',         'FinishBtn',  'FinishBtn'),
     @('FatalErrorDlg',  50, 50, 360, 140, 3, 'Setup Error',                    'FinishBtn',         'FinishBtn',  'FinishBtn'),
-    @('ErrorDlg',       50, 10, 270, 105, 65543, 'Installer Information',      'Y',                 'Y',          'C')
+    @('FilesInUse',     50, 50, 370, 230, 19, 'Files in Use',                'Retry',             'Retry',      'Exit'),
+    @('ErrorDlg',       50, 10, 270, 105, 65543, 'Installer Information',      'O',                 'O',          'C')
 )
 foreach ($dlg in $dialogs) {
     Exec-Sql $db ('INSERT INTO `Dialog` (`Dialog`, `HCentering`, `VCentering`, `Width`, `Height`, `Attributes`, `Title`, `Control_First`, `Control_Default`, `Control_Cancel`) VALUES ({0}, {1}, {2}, {3}, {4}, {5}, {6}, {7}, {8}, {9})' -f (SqlStr $dlg[0]), $dlg[1], $dlg[2], $dlg[3], $dlg[4], $dlg[5], (SqlStr $dlg[6]), (SqlStr $dlg[7]), (SqlStr $dlg[8]), (SqlStr $dlg[9]))
 }
 
 $controls = @(
-    @('SetupDlg', 'TitleBanner',       'Text',       18,  14, 348, 22, 65539, $null,             '{\DlgTitle}HyperUnreal v4.0.1 Setup (x64)', $null, $null),
+    @('SetupDlg', 'TitleBanner',       'Text',       18,  14, 348, 22, 65539, $null,             '{\DlgTitle}HyperUnreal v4.1.0 Setup (x64)', $null, $null),
     @('SetupDlg', 'SubText',           'Text',       18,  38, 348, 30, 65539, $null,             'AMD && NVIDIA UE5 TSR-Ultra, UBT build booster, PrefetchVM pre-warmer, drop-in plugin, E-Graph opt-hlsl && package size suite.', $null, $null),
     @('SetupDlg', 'FolderLbl',         'Text',       18,  76, 300, 14, 65539, $null,             '&Install Location:', $null, $null),
     @('SetupDlg', 'InstallFolderEdit', 'PathEdit',   18,  92, 278, 18, 7,     'INSTALLFOLDER',   $null, 'BrowseBtn', $null),
@@ -270,9 +325,20 @@ $controls = @(
     @('UserExitDlg',   'FinishBtn',  'PushButton',280,104,  64, 18, 3,     $null, '&Finish', 'FinishBtn', $null),
     @('FatalErrorDlg', 'FE_Text',    'Text',       18, 22, 324, 48, 65539, $null, 'HyperUnreal Setup ended prematurely because of an error.', $null, $null),
     @('FatalErrorDlg', 'FinishBtn',  'PushButton',280,104,  64, 18, 3,     $null, '&Finish', 'FinishBtn', $null),
+    @('FilesInUse',    'FIUTitle',   'Text',       18, 12, 334, 18, 65539, $null, '{\DlgTitle}Files in Use', $null, $null),
+    @('FilesInUse',    'FIUDesc',    'Text',       18, 32, 334, 28, 65539, $null, 'The following applications are using files that need to be updated. Close them and click Retry.', $null, $null),
+    @('FilesInUse',    'FIUList',    'ListBox',    18, 64, 334,120, 7,     'FileInUseProcess', $null, 'Retry', $null),
+    @('FilesInUse',    'Retry',      'PushButton',146,196,  64, 18, 3,     $null, '&Retry', 'Ignore', $null),
+    @('FilesInUse',    'Ignore',     'PushButton',216,196,  64, 18, 3,     $null, '&Ignore', 'Exit', $null),
+    @('FilesInUse',    'Exit',       'PushButton',286,196,  64, 18, 3,     $null, 'E&xit', 'FIUList', $null),
     @('ErrorDlg',      'ErrorText',  'Text',       14, 14, 240, 56, 3,     $null, 'Information text', $null, $null),
-    @('ErrorDlg',      'Y',          'PushButton', 60, 76,  54, 18, 3,     $null, '&Yes', 'C', $null),
-    @('ErrorDlg',      'C',          'PushButton',126, 76,  54, 18, 3,     $null, '&Cancel', 'Y', $null)
+    @('ErrorDlg',      'O',          'PushButton', 10, 76,  46, 18, 3,     $null, '&OK', 'Y', $null),
+    @('ErrorDlg',      'Y',          'PushButton', 60, 76,  46, 18, 3,     $null, '&Yes', 'N', $null),
+    @('ErrorDlg',      'N',          'PushButton',110, 76,  46, 18, 3,     $null, '&No', 'C', $null),
+    @('ErrorDlg',      'C',          'PushButton',160, 76,  50, 18, 3,     $null, '&Cancel', 'R', $null),
+    @('ErrorDlg',      'R',          'PushButton',214, 76,  46, 18, 3,     $null, '&Retry', 'I', $null),
+    @('ErrorDlg',      'I',          'PushButton', 60, 76,  46, 18, 3,     $null, '&Ignore', 'A', $null),
+    @('ErrorDlg',      'A',          'PushButton',110, 76,  46, 18, 3,     $null, '&Abort', 'O', $null)
 )
 foreach ($ct in $controls) {
     Exec-Sql $db ('INSERT INTO `Control` (`Dialog_`, `Control`, `Type`, `X`, `Y`, `Width`, `Height`, `Attributes`, `Property`, `Text`, `Control_Next`, `Help`) VALUES ({0}, {1}, {2}, {3}, {4}, {5}, {6}, {7}, {8}, {9}, {10}, {11})' -f (SqlStr $ct[0]), (SqlStr $ct[1]), (SqlStr $ct[2]), $ct[3], $ct[4], $ct[5], $ct[6], $ct[7], (SqlStr $ct[8]), (SqlStr $ct[9]), (SqlStr $ct[10]), (SqlStr $ct[11]))
@@ -281,7 +347,8 @@ foreach ($ct in $controls) {
 $events = @(
     @('SetupDlg',       'BrowseBtn',  '[_BrowseProperty]', 'INSTALLFOLDER', '1', 1),
     @('SetupDlg',       'BrowseBtn',  'SpawnDialog',       'BrowseDlg',     '1', 2),
-    @('SetupDlg',       'InstallBtn', 'EndDialog',         'Return',        '1', 1),
+    @('SetupDlg',       'InstallBtn', 'SetTargetPath',     'INSTALLFOLDER', '1', 1),
+    @('SetupDlg',       'InstallBtn', 'EndDialog',         'Return',        '1', 2),
     @('SetupDlg',       'CancelBtn',  'EndDialog',         'Exit',          '1', 1),
     @('BrowseDlg',      'UpBtn',      'DirectoryListUp',   '0',             '1', 1),
     @('BrowseDlg',      'OKBtn',      'SetTargetPath',     '[_BrowseProperty]', '1', 1),
@@ -297,8 +364,16 @@ $events = @(
     @('ExitDlg',        'FinishBtn',  'EndDialog',         'Return',        '1', 1),
     @('UserExitDlg',    'FinishBtn',  'EndDialog',         'Exit',          '1', 1),
     @('FatalErrorDlg',  'FinishBtn',  'EndDialog',         'Exit',          '1', 1),
+    @('FilesInUse',     'Retry',      'EndDialog',         'Retry',         '1', 1),
+    @('FilesInUse',     'Ignore',     'EndDialog',         'Ignore',        '1', 1),
+    @('FilesInUse',     'Exit',       'EndDialog',         'Exit',          '1', 1),
+    @('ErrorDlg',       'O',          'EndDialog',         'ErrorOk',       '1', 1),
     @('ErrorDlg',       'Y',          'EndDialog',         'ErrorYes',      '1', 1),
-    @('ErrorDlg',       'C',          'EndDialog',         'ErrorCancel',   '1', 1)
+    @('ErrorDlg',       'N',          'EndDialog',         'ErrorNo',       '1', 1),
+    @('ErrorDlg',       'C',          'EndDialog',         'ErrorCancel',   '1', 1),
+    @('ErrorDlg',       'R',          'EndDialog',         'ErrorRetry',    '1', 1),
+    @('ErrorDlg',       'I',          'EndDialog',         'ErrorIgnore',   '1', 1),
+    @('ErrorDlg',       'A',          'EndDialog',         'ErrorAbort',    '1', 1)
 )
 foreach ($ev in $events) {
     Exec-Sql $db ('INSERT INTO `ControlEvent` (`Dialog_`, `Control_`, `Event`, `Argument`, `Condition`, `Ordering`) VALUES ({0}, {1}, {2}, {3}, {4}, {5})' -f (SqlStr $ev[0]), (SqlStr $ev[1]), (SqlStr $ev[2]), (SqlStr $ev[3]), (SqlStr $ev[4]), $ev[5])
@@ -306,10 +381,10 @@ foreach ($ev in $events) {
 Exec-Sql $db 'INSERT INTO `EventMapping` (`Dialog_`, `Control_`, `Event`, `Attribute`) VALUES (''ProgressDlg'', ''StatusLbl'', ''ActionText'', ''Text'')'
 Exec-Sql $db 'INSERT INTO `EventMapping` (`Dialog_`, `Control_`, `Event`, `Attribute`) VALUES (''ProgressDlg'', ''ProgBar'', ''SetProgress'', ''Progress'')'
 
-foreach ($q in @(@('LaunchConditions',$null,100),@('FindRelatedProducts',$null,200),@('AppSearch',$null,300),@('CostInitialize',$null,800),@('FileCost',$null,900),@('CostFinalize',$null,1000),@('SetupDlg','NOT Installed',1200),@('MaintenanceDlg','Installed',1250),@('ProgressDlg',$null,1280),@('ExecuteAction',$null,1300),@('ExitDlg',$null,-1),@('UserExitDlg',$null,-2),@('FatalErrorDlg',$null,-3))) {
+foreach ($q in @(@('FindRelatedProducts',$null,100),@('LaunchConditions',$null,200),@('AppSearch',$null,300),@('SaveCliInstallDir','INSTALLFOLDER',750),@('CostInitialize',$null,800),@('FileCost',$null,900),@('CostFinalize',$null,1000),@('SetPerUserInstallDir','NOT Installed AND NOT ALLUSERS=1 AND NOT CLI_INSTALLFOLDER AND NOT PERUSER_DIR_SET',1050),@('MarkPerUserDirSet','NOT Installed AND NOT ALLUSERS=1 AND NOT PERUSER_DIR_SET',1051),@('SetupDlg','NOT Installed',1200),@('MaintenanceDlg','Installed',1250),@('ProgressDlg',$null,1280),@('ExecuteAction',$null,1300),@('ExitDlg',$null,-1),@('UserExitDlg',$null,-2),@('FatalErrorDlg',$null,-3))) {
     Exec-Sql $db ('INSERT INTO `InstallUISequence` (`Action`, `Condition`, `Sequence`) VALUES ({0}, {1}, {2})' -f (SqlStr $q[0]), (SqlStr $q[1]), $q[2])
 }
-foreach ($q in @(@('LaunchConditions',$null,100),@('FindRelatedProducts',$null,200),@('CostInitialize',$null,800),@('FileCost',$null,900),@('CostFinalize',$null,1000),@('InstallValidate',$null,1400),@('InstallInitialize',$null,1500),@('RemoveExistingProducts',$null,1525),@('ProcessComponents',$null,1600),@('UnpublishFeatures',$null,1800),@('RemoveRegistryValues',$null,2600),@('RemoveShortcuts',$null,3200),@('RemoveEnvironmentStrings',$null,3300),@('RestoreHyperUnrealOnRemove','REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE',3450),@('RemoveFiles',$null,3500),@('RemoveFolders',$null,3600),@('CreateFolders',$null,3700),@('InstallFiles',$null,4000),@('CreateShortcuts',$null,4500),@('WriteRegistryValues',$null,5000),@('WriteEnvironmentStrings',$null,5200),@('RegisterUser',$null,6000),@('RegisterProduct',$null,6100),@('PublishFeatures',$null,6300),@('PublishProduct',$null,6400),@('InstallFinalize',$null,6600),@('ApplyHyperUnrealOnInstall','APPLY_UBT_BOOST=1 AND NOT REMOVE~="ALL"',6650))) {
+foreach ($q in @(@('FindRelatedProducts',$null,100),@('LaunchConditions',$null,200),@('SaveCliInstallDir','INSTALLFOLDER',750),@('CostInitialize',$null,800),@('FileCost',$null,900),@('CostFinalize',$null,1000),@('SetPerUserInstallDir','NOT Installed AND NOT ALLUSERS=1 AND NOT CLI_INSTALLFOLDER AND NOT PERUSER_DIR_SET',1050),@('MarkPerUserDirSet','NOT Installed AND NOT ALLUSERS=1 AND NOT PERUSER_DIR_SET',1051),@('InstallValidate',$null,1400),@('InstallInitialize',$null,1500),@('RemoveExistingProducts',$null,1525),@('ProcessComponents',$null,1600),@('UnpublishFeatures',$null,1800),@('RemoveRegistryValues',$null,2600),@('RemoveShortcuts',$null,3200),@('RemoveEnvironmentStrings',$null,3300),@('RestoreHyperUnrealOnRemove','REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE',3450),@('RemoveFiles',$null,3500),@('RemoveFolders',$null,3600),@('CreateFolders',$null,3700),@('InstallFiles',$null,4000),@('CreateShortcuts',$null,4500),@('WriteRegistryValues',$null,5000),@('WriteEnvironmentStrings',$null,5200),@('RegisterUser',$null,6000),@('RegisterProduct',$null,6100),@('PublishFeatures',$null,6300),@('PublishProduct',$null,6400),@('InstallFinalize',$null,6600),@('ApplyHyperUnrealOnInstall','APPLY_UBT_BOOST=1 AND NOT Installed AND NOT REMOVE~="ALL"',6650))) {
     Exec-Sql $db ('INSERT INTO `InstallExecuteSequence` (`Action`, `Condition`, `Sequence`) VALUES ({0}, {1}, {2})' -f (SqlStr $q[0]), (SqlStr $q[1]), $q[2])
 }
 foreach ($q in @(@('CostInitialize',$null,800),@('FileCost',$null,900),@('CostFinalize',$null,1000),@('InstallValidate',$null,1400),@('InstallInitialize',$null,1500),@('InstallAdminPackage',$null,3900),@('InstallFiles',$null,4000),@('InstallFinalize',$null,6600))) {

@@ -333,10 +333,12 @@ pub mod ffi {
         pub fn init() -> Result<Self, String> {
             // SAFETY: Loads system nvcuda.dll and initializes primary CUDA context + PTX modules.
             unsafe {
-                let lib = LoadLibraryA(b"nvcuda.dll\0".as_ptr());
+                let lib = stackc::deep_hw::load_system_dll_a(b"nvcuda.dll\0");
                 if lib == 0 { return Err("no nvcuda.dll".into()); }
                 let cu_init: CuInitFn = load_fn(lib, b"cuInit\0").ok_or("cuInit")?;
                 let cu_dg: CuDeviceGetFn = load_fn(lib, b"cuDeviceGet\0").ok_or("cuDeviceGet")?;
+                type CuDeviceGetAttrFn = unsafe extern "system" fn(*mut i32, i32, i32) -> i32;
+                let cu_attr: Option<CuDeviceGetAttrFn> = load_fn(lib, b"cuDeviceGetAttribute\0");
                 let cu_cr: CuDevicePrimaryCtxRetainFn = load_fn(lib, b"cuDevicePrimaryCtxRetain\0").ok_or("ctxRetain")?;
                 let cu_ctx_set: CuCtxSetCurrentFn = load_fn(lib, b"cuCtxSetCurrent\0").ok_or("ctxSet")?;
                 let cu_ctx_sync: CuCtxSyncFn = load_fn(lib, b"cuCtxSynchronize\0").ok_or("ctxSync")?;
@@ -352,38 +354,76 @@ pub mod ffi {
                 if cu_init(0) != 0 { return Err("cuInit failed".into()); }
                 let mut dev = 0i32;
                 if cu_dg(&mut dev, 0) != 0 { return Err("cuDeviceGet failed".into()); }
+                if let Some(get_attr) = cu_attr {
+                    let (mut major, mut minor) = (0i32, 0i32);
+                    // CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR = 75, MINOR = 76
+                    if get_attr(&mut major, 75, dev) == 0 && get_attr(&mut minor, 76, dev) == 0 && major < 8 {
+                        return Err(format!("rwkv7_v4_v8_requires_sm80 (detected sm_{}{})", major, minor));
+                    }
+                }
                 let mut ctx = 0usize;
-                if cu_cr(&mut ctx, dev) != 0 || cu_ctx_set(ctx) != 0 { return Err("ctx failed".into()); }
+                if cu_cr(&mut ctx, dev) != 0 { return Err("ctx failed".into()); }
+                type CuPrimaryCtxRelFn = unsafe extern "system" fn(i32) -> i32;
+                let cu_ctx_rel: Option<CuPrimaryCtxRelFn> = load_fn(lib, b"cuDevicePrimaryCtxRelease_v2\0")
+                    .or_else(|| load_fn(lib, b"cuDevicePrimaryCtxRelease\0"));
+                if cu_ctx_set(ctx) != 0 {
+                    if let Some(r) = cu_ctx_rel { let _ = r(dev); }
+                    return Err("ctx set failed".into());
+                }
 
-                let mv3 = jit_ptx(cu_mload, RWKV7_V3_PTX_SRC, "v3")?;
-                let mv4 = jit_ptx(cu_mload, RWKV7_V4_PTX_SRC, "v4")
-                    .or_else(|_| {
-                        let fb = RWKV7_V4_PTX_SRC.replace(".target sm_89", ".target sm_80");
-                        jit_ptx(cu_mload, &fb, "v4_sm80")
-                    })?;
-                let mv5 = jit_ptx(cu_mload, RWKV7_V5_PTX_SRC, "v5")
-                    .or_else(|_| {
-                        let fb = RWKV7_V5_PTX_SRC.replace(".target sm_89", ".target sm_80");
-                        jit_ptx(cu_mload, &fb, "v5_sm80")
-                    })?;
-                let mv6 = jit_ptx(cu_mload, RWKV7_V6_PTX_SRC, "v6")
-                    .or_else(|_| {
-                        let fb = RWKV7_V6_PTX_SRC.replace(".target sm_89", ".target sm_80");
-                        jit_ptx(cu_mload, &fb, "v6_sm80")
-                    })?;
-                let mv7 = jit_ptx(cu_mload, RWKV7_V7_PTX_SRC, "v7")
-                    .or_else(|_| {
-                        let fb = RWKV7_V7_PTX_SRC.replace(".target sm_89", ".target sm_80");
-                        jit_ptx(cu_mload, &fb, "v7_sm80")
-                    })?;
-                let mv8 = jit_ptx(cu_mload, RWKV7_V8_PTX_SRC, "v8")
-                    .or_else(|_| {
-                        let fb = RWKV7_V8_PTX_SRC.replace(".target sm_89", ".target sm_80");
-                        jit_ptx(cu_mload, &fb, "v8_sm80")
-                    })?;
+                type CuModUnloadFn = unsafe extern "system" fn(usize) -> i32;
+                let cu_munload: Option<CuModUnloadFn> = load_fn(lib, b"cuModuleUnload\0");
+                let mut loaded_mods: Vec<usize> = Vec::with_capacity(6);
+                let abort = |mods: Vec<usize>| {
+                    if let Some(u) = cu_munload {
+                        for m in mods { let _ = u(m); }
+                    }
+                    if let Some(r) = cu_ctx_rel {
+                        let _ = r(dev);
+                    }
+                };
+                let mv3 = match jit_ptx(cu_mload, RWKV7_V3_PTX_SRC, "v3") {
+                    Ok(m) => { loaded_mods.push(m); m }
+                    Err(e) => { abort(loaded_mods); return Err(e); }
+                };
+                let mv4 = match jit_ptx(cu_mload, RWKV7_V4_PTX_SRC, "v4") {
+                    Ok(m) => { loaded_mods.push(m); m }
+                    Err(e) => { abort(loaded_mods); return Err(e); }
+                };
+                let mv5 = match jit_ptx(cu_mload, RWKV7_V5_PTX_SRC, "v5") {
+                    Ok(m) => { loaded_mods.push(m); m }
+                    Err(e) => { abort(loaded_mods); return Err(e); }
+                };
+                let mv6 = match jit_ptx(cu_mload, RWKV7_V6_PTX_SRC, "v6") {
+                    Ok(m) => { loaded_mods.push(m); m }
+                    Err(e) => { abort(loaded_mods); return Err(e); }
+                };
+                let mv7 = match jit_ptx(cu_mload, RWKV7_V7_PTX_SRC, "v7").or_else(|_| {
+                    let fb = RWKV7_V7_PTX_SRC
+                        .replace(".version 7.8", ".version 7.5")
+                        .replace(".target sm_89", ".target sm_80");
+                    jit_ptx(cu_mload, &fb, "v7_sm80")
+                }) {
+                    Ok(m) => { loaded_mods.push(m); m }
+                    Err(e) => { abort(loaded_mods); return Err(e); }
+                };
+                let mv8 = match jit_ptx(cu_mload, RWKV7_V8_PTX_SRC, "v8").or_else(|_| {
+                    let fb = RWKV7_V8_PTX_SRC
+                        .replace(".version 7.8", ".version 7.5")
+                        .replace(".target sm_89", ".target sm_80");
+                    jit_ptx(cu_mload, &fb, "v8_sm80")
+                }) {
+                    Ok(m) => { loaded_mods.push(m); m }
+                    Err(e) => { abort(loaded_mods); return Err(e); }
+                };
                 let gf = |m: usize, nm: &[u8]| -> Result<usize, String> {
                     let mut f = 0usize;
-                    if cu_mfn(&mut f, m, nm.as_ptr()) != 0 { Err(format!("missing fn {:?}", nm)) } else { Ok(f) }
+                    if cu_mfn(&mut f, m, nm.as_ptr()) != 0 {
+                        abort(loaded_mods.clone());
+                        Err(format!("missing fn {:?}", nm))
+                    } else {
+                        Ok(f)
+                    }
                 };
                 Ok(Self {
                     ctx, _mod_v3: mv3, _mod_v4: mv4, _mod_v5: mv5, _mod_v6: mv6, _mod_v7: mv7, _mod_v8: mv8,
@@ -779,9 +819,13 @@ pub fn load_ck_pred_sidecar(path: &std::path::Path, n_layers: usize, d: usize, f
     if fl != n_layers || fd != d || ff != ffn || nw32 != fd / 32 || fd % 32 != 0 { return None; }
     let layer_slot = rd_sc_vec(&raw, &mut off, fl)?;
     let n_en = layer_slot.iter().filter(|&&s| s != 0xFF).count();
-    if n_en == 0 { return None; }
-    let w1b = rd_sc_vec(&raw, &mut off, n_en * ff * nw32 * 4)?;
-    let thr_i16 = rd_sc_vec(&raw, &mut off, n_en * ff * 2)?;
+    if n_en == 0 || layer_slot.iter().filter(|&&s| s != 0xFF).any(|&s| (s as usize) >= n_en) {
+        return None;
+    }
+    let w1b_len = n_en.checked_mul(ff)?.checked_mul(nw32)?.checked_mul(4)?;
+    let thr_len = n_en.checked_mul(ff)?.checked_mul(2)?;
+    let w1b = rd_sc_vec(&raw, &mut off, w1b_len)?;
+    let thr_i16 = rd_sc_vec(&raw, &mut off, thr_len)?;
     Some(CkPredSidecar { n_layers: fl, d: fd, ffn: ff, nw32, layer_slot, w1b, thr_i16 })
 }
 
@@ -796,21 +840,29 @@ pub fn load_medusa4_sidecar(path: &std::path::Path, d: usize) -> Option<Medusa4R
     let fnh = rd_sc_u32(&raw, &mut off)? as usize;
     let conf_thr = f32::from_bits(rd_sc_u32(&raw, &mut off)?);
     if fd != d || fh == 0 || fk == 0 || fnh == 0 || fnh > 6 { return None; }
+    let vm_bytes = fk.checked_mul(4)?;
+    if off.checked_add(vm_bytes)? > raw.len() { return None; }
     let mut vocab_map = Vec::with_capacity(fk);
     for _ in 0..fk { vocab_map.push(rd_sc_u32(&raw, &mut off)?); }
     let rd_f32s = |raw: &[u8], off: &mut usize, n: usize| -> Option<Vec<f32>> {
-        if *off + n * 4 > raw.len() { return None; }
+        let nb = n.checked_mul(4)?;
+        let end = off.checked_add(nb)?;
+        if end > raw.len() { return None; }
         let mut v = Vec::with_capacity(n);
         for i in 0..n {
             let p = *off + i * 4;
             v.push(f32::from_le_bytes([raw[p], raw[p + 1], raw[p + 2], raw[p + 3]]));
         }
-        *off += n * 4;
+        *off = end;
         Some(v)
     };
-    let w1 = rd_f32s(&raw, &mut off, fnh * fh * fd)?;
-    let b1 = rd_f32s(&raw, &mut off, fnh * fh)?;
-    let w2 = rd_f32s(&raw, &mut off, fnh * fk * fh)?;
-    let b2 = rd_f32s(&raw, &mut off, fnh * fk)?;
+    let w1_n = fnh.checked_mul(fh)?.checked_mul(fd)?;
+    let b1_n = fnh.checked_mul(fh)?;
+    let w2_n = fnh.checked_mul(fk)?.checked_mul(fh)?;
+    let b2_n = fnh.checked_mul(fk)?;
+    let w1 = rd_f32s(&raw, &mut off, w1_n)?;
+    let b1 = rd_f32s(&raw, &mut off, b1_n)?;
+    let w2 = rd_f32s(&raw, &mut off, w2_n)?;
+    let b2 = rd_f32s(&raw, &mut off, b2_n)?;
     Some(Medusa4Runtime { d: fd, hidden: fh, top_k: fk, n_heads: fnh, conf_thr, vocab_map, w1, b1, w2, b2 })
 }

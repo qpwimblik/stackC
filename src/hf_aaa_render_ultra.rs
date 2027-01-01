@@ -251,12 +251,12 @@ pub fn superopt_pbr_ggx_fresnel_certified() -> (u32, u32, bool) {
     }
 }
 
-/// Null-terminated PTX kernel (`sm_70`, `.version 7.8`, CUDA 13.5 safe — no special regs in `mad`).
+/// Null-terminated PTX kernel (`sm_70`, `.version 6.0`, CUDA 13.5 safe — no special regs in `mad`).
 /// Zero-overdraw `1920x1080` single-pass `VisBuf64` material shade + Toksvig curvature roughness
 /// Specular AA + `AgX-asinh`-style hue-preserving compression + triangular spatial dither.
 pub const HF_AAA_VISBUF_AGX_PTX: &str = concat!(
-    ".version 7.8\n",
-    ".target sm_70\n",
+    ".version 6.0\n",
+    ".target sm_50\n",
     ".address_size 64\n\n",
     ".visible .entry hf_aaa_visbuf_agx_dither_kernel(\n",
     "    .param .u64 p_vis,\n",
@@ -287,8 +287,7 @@ pub const HF_AAA_VISBUF_AGX_PTX: &str = concat!(
     "    cvt.u64.u32 %rd3, %r11;\n",
     "    shl.b64 %rd4, %rd3, 3;\n", // VisBuf64 = 8 bytes
     "    add.u64 %rd1, %rd1, %rd4;\n",
-    "    ld.global.u32 %r12, [%rd1];\n",      // meshlet_tri
-    "    ld.global.u32 %r13, [%rd1+4];\n",    // bary_uv16
+    "    ld.global.v2.u32 {%r12, %r13}, [%rd1];\n", // meshlet_tri, bary_uv16 (coalesced 64-bit)
     "    and.b32 %r14, %r13, 65535; cvt.rn.f32.u32 %f1, %r14; mul.f32 %f1, %f1, 0f37800080;\n", // u
     "    shr.u32 %r15, %r13, 16; cvt.rn.f32.u32 %f2, %r15; mul.f32 %f2, %f2, 0f37800080;\n",    // v
     "    and.b32 %r16, %r12, 255; cvt.rn.f32.u32 %f3, %r16; mul.f32 %f3, %f3, 0f3B808081;\n",   // tri id norm
@@ -485,10 +484,10 @@ pub struct GpuMeshletDesc32 {
     pub vtx_base_cnt_mat: [u32; 4],
 }
 
-/// Null-terminated 4-kernel GameRender Ultra 5.0 PTX (`.version 7.8`, `sm_80`).
+/// Null-terminated 4-kernel GameRender Ultra 5.0 PTX (`.version 6.0`, `sm_80`).
 pub const HF_AAA_RENDER_V5_PTX: &str = concat!(
-    ".version 7.8\n",
-    ".target sm_80\n",
+    ".version 6.0\n",
+    ".target sm_50\n",
     ".address_size 64\n\n",
     ".visible .entry hf_aaa_clear_vis_cnt_kernel(.param .u64 p_cnt)\n{\n",
     "    .reg .u64 %rd1;\n",
@@ -503,11 +502,11 @@ pub const HF_AAA_RENDER_V5_PTX: &str = concat!(
     "    .param .u32 p_h,\n",
     "    .param .u32 p_tx\n",
     ")\n{\n",
-    "    .shared .align 4 .b8 sm_z[1024];\n",
+    "    .shared .align 4 .b8 sm_z[32];\n",
     "    .reg .pred %p<4>;\n",
     "    .reg .u32 %r<16>;\n",
     "    .reg .u64 %rd<6>;\n",
-    "    .reg .f32 %f<4>;\n",
+    "    .reg .f32 %f<5>;\n",
     "    mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mad.lo.u32 %r3, %r0, %r1, %r2;\n",
     "    mov.u32 %r4, %ctaid.y; mov.u32 %r5, %ntid.y; mov.u32 %r6, %tid.y; mad.lo.u32 %r7, %r4, %r5, %r6;\n",
     "    ld.param.u32 %r8, [p_w]; ld.param.u32 %r9, [p_h];\n",
@@ -518,21 +517,27 @@ pub const HF_AAA_RENDER_V5_PTX: &str = concat!(
     "    @%p0 mad.lo.u32 %r11, %r7, %r8, %r3;\n",
     "    @%p0 cvt.u64.u32 %rd1, %r11; @%p0 shl.b64 %rd1, %rd1, 2; @%p0 add.u64 %rd0, %rd0, %rd1;\n",
     "    @%p0 ld.global.nc.f32 %f0, [%rd0];\n",
-    "    mov.u32 %r12, sm_z; shl.b32 %r13, %r10, 2; add.u32 %r14, %r12, %r13; st.shared.f32 [%r14], %f0;\n",
+    "    // Warp-shuffle butterfly max reduction (5 steps, 0 barriers within warp)\n",
+    "    shfl.sync.bfly.b32 %f1, %f0, 16, 31, 0xffffffff; max.f32 %f0, %f0, %f1;\n",
+    "    shfl.sync.bfly.b32 %f1, %f0, 8,  31, 0xffffffff; max.f32 %f0, %f0, %f1;\n",
+    "    shfl.sync.bfly.b32 %f1, %f0, 4,  31, 0xffffffff; max.f32 %f0, %f0, %f1;\n",
+    "    shfl.sync.bfly.b32 %f1, %f0, 2,  31, 0xffffffff; max.f32 %f0, %f0, %f1;\n",
+    "    shfl.sync.bfly.b32 %f1, %f0, 1,  31, 0xffffffff; max.f32 %f0, %f0, %f1;\n",
+    "    and.b32 %r11, %r10, 31; shr.u32 %r13, %r10, 5;\n",
+    "    mov.u32 %r12, sm_z;\n",
+    "    setp.eq.u32 %p2, %r11, 0;\n",
+    "    @%p2 shl.b32 %r14, %r13, 2; @%p2 add.u32 %r14, %r12, %r14; @%p2 st.shared.f32 [%r14], %f0;\n",
     "    bar.sync 0;\n",
-    "    mov.u32 %r15, 128;\n",
-    "HZ_L:\n",
-    "    setp.eq.u32 %p2, %r15, 0; @%p2 bra HZ_D;\n",
-    "    setp.lt.u32 %p3, %r10, %r15;\n",
-    "    @%p3 add.u32 %r11, %r10, %r15; @%p3 shl.b32 %r11, %r11, 2; @%p3 add.u32 %r11, %r12, %r11;\n",
-    "    @%p3 ld.shared.f32 %f1, [%r11]; @%p3 ld.shared.f32 %f2, [%r14]; @%p3 max.f32 %f2, %f2, %f1; @%p3 st.shared.f32 [%r14], %f2;\n",
-    "    bar.sync 0;\n",
-    "    shr.u32 %r15, %r15, 1; bra HZ_L;\n",
-    "HZ_D:\n",
+    "    setp.lt.u32 %p3, %r10, 8;\n",
+    "    @!%p3 bra DONE;\n",
+    "    shl.b32 %r14, %r10, 2; add.u32 %r14, %r12, %r14; ld.shared.f32 %f0, [%r14];\n",
+    "    shfl.sync.bfly.b32 %f1, %f0, 4, 31, 0xff; max.f32 %f0, %f0, %f1;\n",
+    "    shfl.sync.bfly.b32 %f1, %f0, 2, 31, 0xff; max.f32 %f0, %f0, %f1;\n",
+    "    shfl.sync.bfly.b32 %f1, %f0, 1, 31, 0xff; max.f32 %f0, %f0, %f1;\n",
     "    setp.eq.u32 %p2, %r10, 0; @!%p2 bra DONE;\n",
-    "    ld.shared.f32 %f3, [%r12]; ld.param.u32 %r8, [p_tx]; mad.lo.u32 %r11, %r4, %r8, %r0;\n",
+    "    ld.param.u32 %r8, [p_tx]; mad.lo.u32 %r11, %r4, %r8, %r0;\n",
     "    ld.param.u64 %rd2, [p_hiz0]; cvt.u64.u32 %rd3, %r11; shl.b64 %rd3, %rd3, 2; add.u64 %rd2, %rd2, %rd3;\n",
-    "    st.global.f32 [%rd2], %f3;\n",
+    "    st.global.f32 [%rd2], %f0;\n",
     "DONE:\n",
     "    ret;\n",
     "}\n\n",
@@ -565,16 +570,24 @@ pub const HF_AAA_RENDER_V5_PTX: &str = concat!(
     "    setp.lt.f32 %p2, %f11, %f13; setp.gt.f32 %p3, %f12, %f9; or.pred %p2, %p2, %p3; @%p2 bra DONE;\n",
     "    add.f32 %f11, %f1, %f3; sub.f32 %f12, %f1, %f3; neg.f32 %f13, %f10;\n",
     "    setp.lt.f32 %p2, %f11, %f13; setp.gt.f32 %p3, %f12, %f10; or.pred %p2, %p2, %p3; @%p2 bra DONE;\n",
-    "    // Real GPU Hi-Z tile max-Z test on projected sphere center\n",
-    "    div.rn.f32 %f14, %f0, %f9; fma.rn.f32 %f14, %f14, 0.5, 0.5;\n",
-    "    div.rn.f32 %f15, %f1, %f10; fma.rn.f32 %f15, %f15, -0.5, 0.5;\n",
+    "    // Conservative 2x2 projected AABB corner Hi-Z max-Z test (avoids false culling behind thin occluders)\n",
     "    ld.param.u32 %r5, [p_tx]; ld.param.u32 %r6, [p_ty];\n",
-    "    cvt.rn.f32.u32 %f16, %r5; mul.f32 %f14, %f14, %f16; cvt.rzi.s32.f32 %s0, %f14;\n",
-    "    cvt.rn.f32.u32 %f16, %r6; mul.f32 %f15, %f15, %f16; cvt.rzi.s32.f32 %s1, %f15;\n",
     "    sub.s32 %s2, %r5, 1; sub.s32 %s3, %r6, 1;\n",
-    "    max.s32 %s0, %s0, 0; min.s32 %s0, %s0, %s2; max.s32 %s1, %s1, 0; min.s32 %s1, %s1, %s3;\n",
-    "    mad.lo.s32 %r7, %s1, %r5, %s0; ld.param.u64 %rd2, [p_hiz0];\n",
-    "    cvt.u64.u32 %rd3, %r7; shl.b64 %rd3, %rd3, 2; add.u64 %rd2, %rd2, %rd3; ld.global.nc.f32 %f17, [%rd2];\n",
+    "    sub.f32 %f14, %f0, %f3; div.rn.f32 %f14, %f14, %f9; fma.rn.f32 %f14, %f14, 0.5, 0.5;\n",
+    "    cvt.rn.f32.u32 %f16, %r5; mul.f32 %f14, %f14, %f16; cvt.rzi.s32.f32 %s0, %f14;\n",
+    "    add.f32 %f14, %f0, %f3; div.rn.f32 %f14, %f14, %f9; fma.rn.f32 %f14, %f14, 0.5, 0.5;\n",
+    "    mul.f32 %f14, %f14, %f16; cvt.rzi.s32.f32 %s4, %f14;\n",
+    "    add.f32 %f15, %f1, %f3; div.rn.f32 %f15, %f15, %f10; fma.rn.f32 %f15, %f15, -0.5, 0.5;\n",
+    "    cvt.rn.f32.u32 %f16, %r6; mul.f32 %f15, %f15, %f16; cvt.rzi.s32.f32 %s1, %f15;\n",
+    "    sub.f32 %f15, %f1, %f3; div.rn.f32 %f15, %f15, %f10; fma.rn.f32 %f15, %f15, -0.5, 0.5;\n",
+    "    mul.f32 %f15, %f15, %f16; cvt.rzi.s32.f32 %s5, %f15;\n",
+    "    max.s32 %s0, %s0, 0; min.s32 %s0, %s0, %s2; max.s32 %s4, %s4, 0; min.s32 %s4, %s4, %s2;\n",
+    "    max.s32 %s1, %s1, 0; min.s32 %s1, %s1, %s3; max.s32 %s5, %s5, 0; min.s32 %s5, %s5, %s3;\n",
+    "    ld.param.u64 %rd2, [p_hiz0];\n",
+    "    mad.lo.s32 %r7, %s1, %r5, %s0; cvt.u64.u32 %rd3, %r7; shl.b64 %rd3, %rd3, 2; add.u64 %rd3, %rd2, %rd3; ld.global.nc.f32 %f17, [%rd3];\n",
+    "    mad.lo.s32 %r7, %s1, %r5, %s4; cvt.u64.u32 %rd3, %r7; shl.b64 %rd3, %rd3, 2; add.u64 %rd3, %rd2, %rd3; ld.global.nc.f32 %f16, [%rd3]; max.f32 %f17, %f17, %f16;\n",
+    "    mad.lo.s32 %r7, %s5, %r5, %s0; cvt.u64.u32 %rd3, %r7; shl.b64 %rd3, %rd3, 2; add.u64 %rd3, %rd2, %rd3; ld.global.nc.f32 %f16, [%rd3]; max.f32 %f17, %f17, %f16;\n",
+    "    mad.lo.s32 %r7, %s5, %r5, %s4; cvt.u64.u32 %rd3, %r7; shl.b64 %rd3, %rd3, 2; add.u64 %rd3, %rd2, %rd3; ld.global.nc.f32 %f16, [%rd3]; max.f32 %f17, %f17, %f16;\n",
     "    add.f32 %f17, %f17, 0.05; setp.gt.f32 %p4, %f4, %f17; @%p4 bra DONE;\n",
     "    ld.param.u64 %rd4, [p_vis_cnt]; atom.global.add.u32 %r8, [%rd4], 1;\n",
     "    ld.param.u64 %rd5, [p_vis_ids]; cvt.u64.u32 %rd6, %r8; shl.b64 %rd6, %rd6, 2; add.u64 %rd5, %rd5, %rd6;\n",
@@ -592,7 +605,7 @@ pub const HF_AAA_RENDER_V5_PTX: &str = concat!(
     "    .param .u32 p_n_verts,\n",
     "    .param .f32 p_focus\n",
     ")\n{\n",
-    "    .reg .pred %p<4>;\n",
+    "    .reg .pred %p<6>;\n",
     "    .reg .u32 %r<22>;\n",
     "    .reg .s32 %s<4>;\n",
     "    .reg .u64 %rd<12>;\n",
@@ -603,7 +616,7 @@ pub const HF_AAA_RENDER_V5_PTX: &str = concat!(
     "    setp.ge.u32 %p0, %r3, %r8; setp.ge.u32 %p1, %r7, %r9; or.pred %p0, %p0, %p1; @%p0 bra DONE;\n",
     "    mad.lo.u32 %r10, %r7, %r8, %r3; cvt.u64.u32 %rd0, %r10;\n",
     "    shl.b64 %rd1, %rd0, 3; ld.param.u64 %rd2, [p_vis]; add.u64 %rd2, %rd2, %rd1;\n",
-    "    ld.global.nc.u32 %r11, [%rd2+0]; ld.global.nc.u32 %r12, [%rd2+4];\n",
+    "    ld.global.nc.v2.u32 {%r11, %r12}, [%rd2];\n",
     "    // Barycentric UV from VisBuf64\n",
     "    and.b32 %r13, %r12, 65535; cvt.rn.f32.u32 %f0, %r13; mul.f32 %f0, %f0, 0f37800080;\n",
     "    shr.u32 %r14, %r12, 16; cvt.rn.f32.u32 %f1, %r14; mul.f32 %f1, %f1, 0f37800080;\n",
@@ -611,12 +624,16 @@ pub const HF_AAA_RENDER_V5_PTX: &str = concat!(
     "    ld.param.u32 %r15, [p_n_verts]; shr.u32 %r16, %r11, 8; add.u32 %r16, %r16, %r11; and.b32 %r16, %r16, 255;\n",
     "    rem.u32 %r16, %r16, %r15;\n",
     "    ld.param.u64 %rd3, [p_verts12]; cvt.u64.u32 %rd4, %r16; mul.lo.u64 %rd4, %rd4, 12; add.u64 %rd3, %rd3, %rd4;\n",
-    "    ld.global.nc.s16 %s0, [%rd3+4]; ld.global.nc.s16 %s1, [%rd3+6];\n",
+    "    ld.global.nc.u32 %r16, [%rd3+4]; bfe.s32 %s0, %r16, 0, 16; bfe.s32 %s1, %r16, 16, 16;\n",
     "    ld.global.nc.u32 %r17, [%rd3+8];\n", // rgb9e5 probe
-    "    // Decode OctSnorm16 normal\n",
+    "    // Decode OctSnorm16 normal (full octahedral unfold for z < 0)\n",
     "    cvt.rn.f32.s32 %f2, %s0; mul.f32 %f2, %f2, 0f38000100;\n",
     "    cvt.rn.f32.s32 %f3, %s1; mul.f32 %f3, %f3, 0f38000100;\n",
     "    abs.f32 %f4, %f2; abs.f32 %f5, %f3; mov.f32 %f6, 1.0; sub.f32 %f4, %f6, %f4; sub.f32 %f4, %f4, %f5;\n",
+    "    setp.lt.f32 %p2, %f4, 0.0;\n",
+    "    abs.f32 %f29, %f3; sub.f32 %f29, %f6, %f29; setp.ge.f32 %p3, %f2, 0.0; neg.f32 %f30, %f29; selp.f32 %f29, %f29, %f30, %p3;\n",
+    "    abs.f32 %f31, %f2; sub.f32 %f31, %f6, %f31; setp.ge.f32 %p4, %f3, 0.0; neg.f32 %f32, %f31; selp.f32 %f31, %f31, %f32, %p4;\n",
+    "    selp.f32 %f2, %f29, %f2, %p2; selp.f32 %f3, %f31, %f3, %p2;\n",
     "    mul.f32 %f7, %f2, %f2; fma.rn.f32 %f7, %f3, %f3, %f7; fma.rn.f32 %f7, %f4, %f4, %f7;\n",
     "    sqrt.rn.f32 %f7, %f7; max.f32 %f7, %f7, 1e-5; div.rn.f32 %f7, %f6, %f7;\n",
     "    mul.f32 %f2, %f2, %f7; mul.f32 %f3, %f3, %f7; mul.f32 %f4, %f4, %f7;\n",
@@ -645,8 +662,24 @@ pub const HF_AAA_RENDER_V5_PTX: &str = concat!(
     "    mul.f32 %f25, %f18, 0f3F993356; fma.rn.f32 %f25, %f19, 0fBDC8BC98, %f25; fma.rn.f32 %f25, %f20, 0fBDCAD279, %f25;\n",
     "    mul.f32 %f26, %f18, 0fBD58A983; fma.rn.f32 %f26, %f19, 0f3F93714C, %f26; fma.rn.f32 %f26, %f20, 0fBDCAAA6B, %f26;\n",
     "    mul.f32 %f27, %f18, 0fBD58F849; fma.rn.f32 %f27, %f19, 0fBDC8C542, %f27; fma.rn.f32 %f27, %f20, 0f3F93568D, %f27;\n",
-    "    xor.b32 %r20, %r3, %r7; and.b32 %r20, %r20, 15; cvt.rn.f32.u32 %f28, %r20;\n",
-    "    fma.rn.f32 %f28, %f28, 0.0625, -0.5; mul.f32 %f28, %f28, 0f3B808081;\n",
+    "    // Branchless 3-sqrt minimax sRGB OETF (<0.05 LSB error, zero lg2/ex2 SFU stalls) + triangular IGN dither\n",
+    "    max.f32 %f25, %f25, 0.0; min.f32 %f25, %f25, 1.0;\n",
+    "    max.f32 %f26, %f26, 0.0; min.f32 %f26, %f26, 1.0;\n",
+    "    max.f32 %f27, %f27, 0.0; min.f32 %f27, %f27, 1.0;\n",
+    "    sqrt.rn.f32 %f34, %f25; sqrt.rn.f32 %f35, %f34; sqrt.rn.f32 %f36, %f35;\n",
+    "    mul.f32 %f29, %f25, -0.0225411470; fma.rn.f32 %f29, %f34, 0.662002687, %f29; fma.rn.f32 %f29, %f35, 0.684122060, %f29; fma.rn.f32 %f25, %f36, -0.323583601, %f29;\n",
+    "    sqrt.rn.f32 %f34, %f26; sqrt.rn.f32 %f35, %f34; sqrt.rn.f32 %f36, %f35;\n",
+    "    mul.f32 %f29, %f26, -0.0225411470; fma.rn.f32 %f29, %f34, 0.662002687, %f29; fma.rn.f32 %f29, %f35, 0.684122060, %f29; fma.rn.f32 %f26, %f36, -0.323583601, %f29;\n",
+    "    sqrt.rn.f32 %f34, %f27; sqrt.rn.f32 %f35, %f34; sqrt.rn.f32 %f36, %f35;\n",
+    "    mul.f32 %f29, %f27, -0.0225411470; fma.rn.f32 %f29, %f34, 0.662002687, %f29; fma.rn.f32 %f29, %f35, 0.684122060, %f29; fma.rn.f32 %f27, %f36, -0.323583601, %f29;\n",
+    "    max.f32 %f25, %f25, 0.0; min.f32 %f25, %f25, 1.0;\n",
+    "    max.f32 %f26, %f26, 0.0; min.f32 %f26, %f26, 1.0;\n",
+    "    max.f32 %f27, %f27, 0.0; min.f32 %f27, %f27, 1.0;\n",
+    "    cvt.rn.f32.u32 %f29, %r3; cvt.rn.f32.u32 %f30, %r7;\n",
+    "    mul.f32 %f31, %f29, 0.06711056; fma.rn.f32 %f31, %f30, 0.00583715, %f31; cvt.rmi.f32.f32 %f32, %f31; sub.f32 %f31, %f31, %f32; mul.f32 %f31, %f31, 52.9829189; cvt.rmi.f32.f32 %f32, %f31; sub.f32 %f31, %f31, %f32;\n",
+    "    add.f32 %f29, %f29, 5.0; add.f32 %f30, %f30, 3.0;\n",
+    "    mul.f32 %f33, %f29, 0.06711056; fma.rn.f32 %f33, %f30, 0.00583715, %f33; cvt.rmi.f32.f32 %f32, %f33; sub.f32 %f33, %f33, %f32; mul.f32 %f33, %f33, 52.9829189; cvt.rmi.f32.f32 %f32, %f33; sub.f32 %f33, %f33, %f32;\n",
+    "    add.f32 %f28, %f31, %f33; sub.f32 %f28, %f28, 1.0; mul.f32 %f28, %f28, 0f3B808081;\n",
     "    add.f32 %f25, %f25, %f28; add.f32 %f26, %f26, %f28; add.f32 %f27, %f27, %f28;\n",
     "    max.f32 %f25, %f25, 0.0; min.f32 %f25, %f25, 1.0; mul.f32 %f25, %f25, 255.0; cvt.rni.u32.f32 %r18, %f25;\n",
     "    max.f32 %f26, %f26, 0.0; min.f32 %f26, %f26, 1.0; mul.f32 %f26, %f26, 255.0; cvt.rni.u32.f32 %r19, %f26;\n",
@@ -674,9 +707,17 @@ pub fn cpu_aaa_visbuf_pbr_agx_pixel(
     let add = u * 0.35 + v * 0.30;
     let hdr = [rad[0] * lit + add, rad[1] * lit + add, rad[2] * lit + add];
     let mut rgb = tonemap_agx_asinh(hdr, focus);
-    let dither = ((((x ^ y) & 15) as f32) * 0.0625 - 0.5) / 255.0;
+    let ign = |px: f32, py: f32| -> f32 {
+        (52.982_92_f32 * (0.067_110_56_f32 * px + 0.005_837_15_f32 * py).fract()).fract()
+    };
+    let dither = (ign(x as f32, y as f32) + ign((x + 5) as f32, (y + 3) as f32) - 1.0) / 255.0;
     for ch in &mut rgb {
-        *ch = (*ch + dither).clamp(0.0, 1.0);
+        let c = ch.clamp(0.0, 1.0);
+        let s1 = c.sqrt();
+        let s2 = s1.sqrt();
+        let s3 = s2.sqrt();
+        let srgb = (0.662_002_7 * s1 + 0.684_122_05 * s2 - 0.323_583_6 * s3 - 0.022_541_147 * c).clamp(0.0, 1.0);
+        *ch = (srgb + dither).clamp(0.0, 1.0);
     }
     0xFF00_0000
         | (((rgb[2] * 255.0).round_ties_even() as u32) << 16)

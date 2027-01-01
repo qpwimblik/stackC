@@ -27,12 +27,12 @@ in vec2 vUv;uniform sampler2D uHdrTex;out vec4 fragColor;void main(){vec3 c=text
 "#;
 
 pub const BLUR_FS: &str = r#"#version 330 core
-in vec2 vUv;uniform sampler2D uSrc;uniform vec2 uTexel;out vec4 fragColor;void main(){vec3 sum=texture(uSrc,vUv).rgb*.227027+(texture(uSrc,vUv+uTexel*1.2).rgb+texture(uSrc,vUv-uTexel*1.2).rgb)*.194595+(texture(uSrc,vUv+uTexel*2.4).rgb+texture(uSrc,vUv-uTexel*2.4).rgb)*.121622+(texture(uSrc,vUv+uTexel*3.6).rgb+texture(uSrc,vUv-uTexel*3.6).rgb)*.054054;fragColor=vec4(sum,1.);}
+in vec2 vUv;uniform sampler2D uSrc;uniform vec2 uTexel;out vec4 fragColor;void main(){vec3 sum=texture(uSrc,vUv).rgb*.227027+(texture(uSrc,vUv+uTexel*1.2).rgb+texture(uSrc,vUv-uTexel*1.2).rgb)*.194595+(texture(uSrc,vUv+uTexel*2.4).rgb+texture(uSrc,vUv-uTexel*2.4).rgb)*.121622+(texture(uSrc,vUv+uTexel*3.6).rgb+texture(uSrc,vUv-uTexel*3.6).rgb)*.054054;fragColor=vec4(sum*(1.0/0.967569),1.);}
 "#;
 
 pub const COMP_FS: &str = r#"#version 330 core
 in vec2 vUv;uniform sampler2D uHdrTex,uBloomTex;uniform vec2 uRes;out vec4 fragColor;
-const float BAYER16[16]=float[16](0.,8.,2.,10.,12.,4.,14.,6.,3.,11.,1.,9.,15.,7.,13.,5.);vec3 aces(vec3 x){return clamp((x*(2.51*x+.03))/(x*(2.43*x+.59)+.14),0.,1.);}float bayer(vec2 p){ivec2 c=ivec2(mod(p,4.));return(BAYER16[clamp(c.y*4+c.x,0,15)]+.5)/16.;}void main(){vec3 c=texture(uHdrTex,vUv).rgb+texture(uBloomTex,vUv).rgb*.28;vec2 d=vUv-.5;c*=1.-smoothstep(.35,.95,dot(d,d)*1.35)*.30;c=pow(max(aces(c*1.08),vec3(0.)),vec3(1./2.2))+(bayer(vUv*uRes)-.5)/255.;fragColor=vec4(clamp(c,0.,1.),1.);}"#;
+vec3 agxAsinh(vec3 x){vec3 v=max(x,vec3(0.));const mat3 inset=mat3(.842479,.042328,.042375,.078433,.878468,.078433,.079223,.079166,.879143);const mat3 outset=mat3(1.196879,-.052897,-.052972,-.098021,1.151903,-.098043,-.099030,-.098961,1.151074);vec3 iv=inset*v;float invN=1./asinh(4.);return clamp(outset*(log(iv+sqrt(iv*iv+1.))*invN),0.,1.);}vec3 linearToSrgb(vec3 c){vec3 x=clamp(c,0.,1.);return mix(1.055*pow(max(x,vec3(0.)),vec3(1./2.4))-.055,x*12.92,vec3(lessThanEqual(x,vec3(.0031308))));}void main(){vec3 c=texture(uHdrTex,vUv).rgb+texture(uBloomTex,vUv).rgb*.28;vec2 d=vUv-.5;c*=1.-smoothstep(.35,.95,dot(d,d)*1.35)*.30;float ign0=fract(52.9829189*fract(dot(gl_FragCoord.xy,vec2(.06711056,.00583715)))),ign1=fract(52.9829189*fract(dot(gl_FragCoord.xy+vec2(5.,3.),vec2(.06711056,.00583715))));c=linearToSrgb(agxAsinh(c*1.08))+(ign0+ign1-1.)/255.;fragColor=vec4(clamp(c,0.,1.),1.);}"#;
 
 pub const HUD_VS: &str = r#"#version 330 core
 layout(location=0) in vec2 aPos;

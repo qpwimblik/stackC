@@ -56,7 +56,7 @@ impl PgaMotor3D {
     pub fn normalize_motor(&self) -> Self {
         let a = self.m;
         let l2 = a[0] * a[0] + a[1] * a[1] + a[2] * a[2] + a[3] * a[3];
-        if l2 <= 1e-12 {
+        if !(l2 > 1e-12) {
             return Self::identity();
         }
         let inv = 1.0 / l2.sqrt();
@@ -127,16 +127,238 @@ impl PgaMotor3D {
         [rp[0] + tr[0], rp[1] + tr[1], rp[2] + tr[2]]
     }
 
-    /// Exact screw linear interpolation (`ScLERP`) between two unit motors.
+    /// Exact Lie-algebra `se(3)` logarithm mapping a unit motor to its 6D twist `[wx, wy, wz, vx, vy, vz]`.
+    #[inline]
+    pub fn log_bivector(&self) -> [f32; 6] {
+        let mut n = self.normalize_motor();
+        if n.m[0] < 0.0 {
+            for c in &mut n.m {
+                *c = -*c;
+            }
+        }
+        let r = n.m[0].clamp(-1.0, 1.0);
+        let rx = n.m[1];
+        let ry = n.m[2];
+        let rz = n.m[3];
+        let v2 = rx * rx + ry * ry + rz * rz;
+        let t = n.translation();
+        // Rotation vector phi = 2 * omega_half = theta * u
+        let (half_ang, wx, wy, wz) = if v2 < 1e-10 {
+            (v2.sqrt(), rx, ry, rz)
+        } else {
+            let len = v2.sqrt();
+            let ha = len.atan2(r);
+            let sc = ha / len;
+            (ha, rx * sc, ry * sc, rz * sc)
+        };
+        let phi = [2.0 * wx, 2.0 * wy, 2.0 * wz];
+        let theta = 2.0 * half_ang;
+        // Inverse left-Jacobian V^{-1}(phi) applied to translation t:
+        // V^{-1} = I - 0.5*[phi]_x + alpha*[phi]_x^2, alpha = (1/theta^2)*(1 - (theta*cos(theta/2))/(2*sin(theta/2)))
+        let alpha = if theta < 1e-3 {
+            1.0 / 12.0 + (theta * theta) / 720.0
+        } else {
+            let half_cot = (0.5 * theta).cos() / (0.5 * theta).sin();
+            (1.0 - 0.5 * theta * half_cot) / (theta * theta)
+        };
+        let c1 = [
+            phi[1] * t[2] - phi[2] * t[1],
+            phi[2] * t[0] - phi[0] * t[2],
+            phi[0] * t[1] - phi[1] * t[0],
+        ];
+        let c2 = [
+            phi[1] * c1[2] - phi[2] * c1[1],
+            phi[2] * c1[0] - phi[0] * c1[2],
+            phi[0] * c1[1] - phi[1] * c1[0],
+        ];
+        let rho = [
+            t[0] - 0.5 * c1[0] + alpha * c2[0],
+            t[1] - 0.5 * c1[1] + alpha * c2[1],
+            t[2] - 0.5 * c1[2] + alpha * c2[2],
+        ];
+        [wx, wy, wz, 0.5 * rho[0], 0.5 * rho[1], 0.5 * rho[2]]
+    }
+
+    /// Exact Lie-algebra `se(3)` exponential mapping a 6D twist `[wx, wy, wz, vx, vy, vz]` to a unit motor.
+    #[inline]
+    pub fn exp_bivector(b: [f32; 6]) -> Self {
+        let half_ang = (b[0] * b[0] + b[1] * b[1] + b[2] * b[2]).sqrt();
+        let (s, k) = if half_ang > 1e-6 {
+            (half_ang.cos(), half_ang.sin() / half_ang)
+        } else {
+            (1.0 - 0.5 * half_ang * half_ang, 1.0 - (half_ang * half_ang) / 6.0)
+        };
+        let (x, y, z) = (b[0] * k, b[1] * k, b[2] * k);
+        let phi = [2.0 * b[0], 2.0 * b[1], 2.0 * b[2]];
+        let rho = [2.0 * b[3], 2.0 * b[4], 2.0 * b[5]];
+        let theta = 2.0 * half_ang;
+        let (a_jac, b_jac) = if theta < 1e-3 {
+            let t2 = theta * theta;
+            (0.5 - t2 / 24.0, 1.0 / 6.0 - t2 / 120.0)
+        } else {
+            let t2 = theta * theta;
+            ((1.0 - theta.cos()) / t2, (theta - theta.sin()) / (t2 * theta))
+        };
+        let c1 = [
+            phi[1] * rho[2] - phi[2] * rho[1],
+            phi[2] * rho[0] - phi[0] * rho[2],
+            phi[0] * rho[1] - phi[1] * rho[0],
+        ];
+        let c2 = [
+            phi[1] * c1[2] - phi[2] * c1[1],
+            phi[2] * c1[0] - phi[0] * c1[2],
+            phi[0] * c1[1] - phi[1] * c1[0],
+        ];
+        let tx = rho[0] + a_jac * c1[0] + b_jac * c2[0];
+        let ty = rho[1] + a_jac * c1[1] + b_jac * c2[1];
+        let tz = rho[2] + a_jac * c1[2] + b_jac * c2[2];
+        Self {
+            m: [
+                s,
+                x,
+                y,
+                z,
+                0.5 * (tx * s + ty * z - tz * y),
+                0.5 * (ty * s + tz * x - tx * z),
+                0.5 * (tz * s + tx * y - ty * x),
+                -0.5 * (tx * x + ty * y + tz * z),
+            ],
+        }
+        .normalize_motor()
+    }
+
+    /// Exact constant-velocity screw linear interpolation (`ScLERP`) on `SE(3)`.
     #[inline]
     pub fn sclerp(&self, other: &Self, t: f32) -> Self {
-        let dot = self.m[0] * other.m[0] + self.m[1] * other.m[1] + self.m[2] * other.m[2] + self.m[3] * other.m[3];
-        let sgn = if dot < 0.0 { -1.0 } else { 1.0 };
-        let mut out = [0.0f32; 8];
-        for (i, slot) in out.iter_mut().enumerate() {
-            *slot = self.m[i] * (1.0 - t) + other.m[i] * (t * sgn);
+        let rel = self.reverse().compose(other);
+        let lb = rel.log_bivector();
+        let scaled = [lb[0] * t, lb[1] * t, lb[2] * t, lb[3] * t, lb[4] * t, lb[5] * t];
+        self.compose(&Self::exp_bivector(scaled)).normalize_motor()
+    }
+
+    /// Catto 1-iteration implicit Euler gyroscopic stability step + exact `SE(3)` pose integration.
+    /// `ang_vel` and `inertia_body` are both expressed in the **body** frame.
+    pub fn step_rigid_body_gyro(
+        &mut self,
+        lin_vel: [f32; 3],
+        ang_vel: &mut [f32; 3],
+        inertia_body: [f32; 3],
+        dt: f32,
+    ) {
+        if !(dt > 1e-7) {
+            return;
         }
-        Self { m: out }.normalize_motor()
+        let ix = inertia_body[0].max(1e-6);
+        let iy = inertia_body[1].max(1e-6);
+        let iz = inertia_body[2].max(1e-6);
+        let w = *ang_vel;
+        let iw = [ix * w[0], iy * w[1], iz * w[2]];
+        // True Catto implicit Euler gyroscopic step: solve (I + dt * df/dw) * dw = dt * (w x I*w).
+        let f = [
+            dt * (w[1] * iw[2] - w[2] * iw[1]),
+            dt * (w[2] * iw[0] - w[0] * iw[2]),
+            dt * (w[0] * iw[1] - w[1] * iw[0]),
+        ];
+        let a01 = dt * (iz - iy) * w[2];
+        let a02 = dt * (iz - iy) * w[1];
+        let a10 = dt * (ix - iz) * w[2];
+        let a12 = dt * (ix - iz) * w[0];
+        let a20 = dt * (iy - ix) * w[1];
+        let a21 = dt * (iy - ix) * w[0];
+        // Cofactors of 3x3 Jacobian J = [[ix, a01, a02], [a10, iy, a12], [a20, a21, iz]]
+        let c00 = iy * iz - a12 * a21;
+        let c01 = -(a10 * iz - a12 * a20);
+        let c02 = a10 * a21 - iy * a20;
+        let det = ix * c00 + a01 * c01 + a02 * c02;
+        if det.abs() > 1e-12 && det.is_finite() {
+            let c10 = -(a01 * iz - a02 * a21);
+            let c11 = ix * iz - a02 * a20;
+            let c12 = -(ix * a21 - a01 * a20);
+            let c20 = a01 * a12 - a02 * iy;
+            let c21 = -(ix * a12 - a02 * a10);
+            let c22 = ix * iy - a01 * a10;
+            let inv_det = 1.0 / det;
+            ang_vel[0] -= (c00 * f[0] + c10 * f[1] + c20 * f[2]) * inv_det;
+            ang_vel[1] -= (c01 * f[0] + c11 * f[1] + c21 * f[2]) * inv_det;
+            ang_vel[2] -= (c02 * f[0] + c12 * f[1] + c22 * f[2]) * inv_det;
+        } else {
+            ang_vel[0] -= f[0] / ix;
+            ang_vel[1] -= f[1] / iy;
+            ang_vel[2] -= f[2] / iz;
+        }
+        // `ang_vel` is already in body frame; do not un-rotate by `self.reverse()`.
+        let w_body = *ang_vel;
+        let half_dt = 0.5 * dt;
+        let dq = Self::exp_bivector([w_body[0] * half_dt, w_body[1] * half_dt, w_body[2] * half_dt, 0.0, 0.0, 0.0]);
+        let mut next = self.compose(&dq).normalize_motor();
+        let tr = self.translation();
+        let nt = [tr[0] + lin_vel[0] * dt, tr[1] + lin_vel[1] * dt, tr[2] + lin_vel[2] * dt];
+        let (s, x, y, z) = (next.m[0], next.m[1], next.m[2], next.m[3]);
+        next.m[4] = 0.5 * (nt[0] * s + nt[1] * z - nt[2] * y);
+        next.m[5] = 0.5 * (nt[1] * s + nt[2] * x - nt[0] * z);
+        next.m[6] = 0.5 * (nt[2] * s + nt[0] * y - nt[1] * x);
+        next.m[7] = -0.5 * (nt[0] * x + nt[1] * y + nt[2] * z);
+        *self = next.normalize_motor();
+    }
+
+    /// Runtime-dispatched 8-wide AVX2+FMA batch motor transform for bones/particles.
+    pub fn transform_points_8x_soa(
+        &self,
+        px: &[f32; 8],
+        py: &[f32; 8],
+        pz: &[f32; 8],
+    ) -> ([f32; 8], [f32; 8], [f32; 8]) {
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            // SAFETY: Runtime check verified AVX2+FMA; arrays are fixed 8 elements.
+            return unsafe { self.transform_points_8x_soa_avx2(px, py, pz) };
+        }
+        let mut ox = [0.0f32; 8];
+        let mut oy = [0.0f32; 8];
+        let mut oz = [0.0f32; 8];
+        for i in 0..8 {
+            let p = self.transform_point([px[i], py[i], pz[i]]);
+            ox[i] = p[0];
+            oy[i] = p[1];
+            oz[i] = p[2];
+        }
+        (ox, oy, oz)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn transform_points_8x_soa_avx2(
+        &self,
+        px: &[f32; 8],
+        py: &[f32; 8],
+        pz: &[f32; 8],
+    ) -> ([f32; 8], [f32; 8], [f32; 8]) {
+        use core::arch::x86_64::*;
+        let tr = self.translation();
+        let w = _mm256_set1_ps(self.m[0]);
+        let qx = _mm256_set1_ps(self.m[1]);
+        let qy = _mm256_set1_ps(self.m[2]);
+        let qz = _mm256_set1_ps(self.m[3]);
+        let two = _mm256_set1_ps(2.0);
+        let vx = _mm256_loadu_ps(px.as_ptr());
+        let vy = _mm256_loadu_ps(py.as_ptr());
+        let vz = _mm256_loadu_ps(pz.as_ptr());
+        let tx = _mm256_mul_ps(two, _mm256_fmsub_ps(qy, vz, _mm256_mul_ps(qz, vy)));
+        let ty = _mm256_mul_ps(two, _mm256_fmsub_ps(qz, vx, _mm256_mul_ps(qx, vz)));
+        let tz = _mm256_mul_ps(two, _mm256_fmsub_ps(qx, vy, _mm256_mul_ps(qy, vx)));
+        let qtx = _mm256_fmsub_ps(qy, tz, _mm256_mul_ps(qz, ty));
+        let qty = _mm256_fmsub_ps(qz, tx, _mm256_mul_ps(qx, tz));
+        let qtz = _mm256_fmsub_ps(qx, ty, _mm256_mul_ps(qy, tx));
+        let rx = _mm256_add_ps(_mm256_fmadd_ps(w, tx, _mm256_add_ps(vx, qtx)), _mm256_set1_ps(tr[0]));
+        let ry = _mm256_add_ps(_mm256_fmadd_ps(w, ty, _mm256_add_ps(vy, qty)), _mm256_set1_ps(tr[1]));
+        let rz = _mm256_add_ps(_mm256_fmadd_ps(w, tz, _mm256_add_ps(vz, qtz)), _mm256_set1_ps(tr[2]));
+        let mut ox = [0.0f32; 8];
+        let mut oy = [0.0f32; 8];
+        let mut oz = [0.0f32; 8];
+        _mm256_storeu_ps(ox.as_mut_ptr(), rx);
+        _mm256_storeu_ps(oy.as_mut_ptr(), ry);
+        _mm256_storeu_ps(oz.as_mut_ptr(), rz);
+        (ox, oy, oz)
     }
 }
 
@@ -174,13 +396,20 @@ impl PluckerLine3D {
         ])
     }
 
-    /// Reciprocal product gives shortest signed distance between skew lines.
+    /// Reciprocal product gives shortest signed distance between skew lines (or parallel separation).
     #[inline]
     pub fn signed_distance_line(&self, other: &Self) -> f32 {
         let c = cross3(self.d, other.d);
         let cl = dot3(c, c).sqrt();
         if cl <= 1e-6 {
-            return 0.0;
+            let sgn = if dot3(self.d, other.d) >= 0.0 { 1.0 } else { -1.0 };
+            let dm = [
+                other.m[0] * sgn - self.m[0],
+                other.m[1] * sgn - self.m[1],
+                other.m[2] * sgn - self.m[2],
+            ];
+            let dl = dot3(self.d, self.d).sqrt().max(1e-6);
+            return dot3(dm, dm).sqrt() / dl;
         }
         (dot3(self.d, other.m) + dot3(other.d, self.m)) / cl
     }
@@ -189,7 +418,8 @@ impl PluckerLine3D {
     pub fn point_dist_sq(&self, p: [f32; 3]) -> f32 {
         let w = cross3(p, self.d);
         let diff = [w[0] - self.m[0], w[1] - self.m[1], w[2] - self.m[2]];
-        dot3(diff, diff)
+        let d2 = dot3(self.d, self.d).max(1e-12);
+        dot3(diff, diff) / d2
     }
 }
 
@@ -296,9 +526,14 @@ impl ProjQuadric3D {
             let disc = b * b - a * c;
             if disc < 0.0 { return None; }
             let sq = disc.sqrt();
-            let inv_a = 1.0 / a;
-            let t0 = (-b - sq) * inv_a;
-            let t1 = (-b + sq) * inv_a;
+            // Citardauq stable quadratic prevents catastrophic cancellation when |a*c| << b^2.
+            let q_root = -(b + if b >= 0.0 { sq } else { -sq });
+            let (t0, t1) = if q_root.abs() > 1e-12 {
+                (q_root / a, c / q_root)
+            } else {
+                let inv_a = 1.0 / a;
+                ((-b - sq) * inv_a, (-b + sq) * inv_a)
+            };
             let (tn, tf) = if t0 <= t1 { (t0, t1) } else { (t1, t0) };
             if tn >= t_min && tn <= t_max {
                 tn
@@ -366,9 +601,17 @@ impl ProjQuadric3D {
         let ok_d = _mm256_cmp_ps(disc, zero, _CMP_GE_OQ);
         let ok_a = _mm256_cmp_ps(_mm256_and_ps(a, _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFF_FFFFu32 as i32))), _mm256_set1_ps(1e-7), _CMP_GT_OQ);
         let sq = _mm256_sqrt_ps(_mm256_max_ps(disc, zero));
-        let neg_b = _mm256_sub_ps(zero, b);
-        let t0 = _mm256_div_ps(_mm256_sub_ps(neg_b, sq), a);
-        let t1 = _mm256_div_ps(_mm256_add_ps(neg_b, sq), a);
+        let sign_bit = _mm256_set1_ps(-0.0);
+        let b_sign = _mm256_and_ps(b, sign_bit);
+        let q_root = _mm256_sub_ps(zero, _mm256_add_ps(b, _mm256_or_ps(sq, b_sign)));
+        let safe_q = _mm256_blendv_ps(
+            _mm256_set1_ps(1.0),
+            q_root,
+            _mm256_cmp_ps(_mm256_andnot_ps(sign_bit, q_root), _mm256_set1_ps(1e-12), _CMP_GT_OQ),
+        );
+        let safe_a = _mm256_blendv_ps(_mm256_set1_ps(1.0), a, ok_a);
+        let t0 = _mm256_div_ps(q_root, safe_a);
+        let t1 = _mm256_div_ps(c, safe_q);
         let tn = _mm256_min_ps(t0, t1);
         let tf = _mm256_max_ps(t0, t1);
         let v_tmin = _mm256_set1_ps(t_min);
@@ -381,13 +624,15 @@ impl ProjQuadric3D {
         let res = _mm256_blendv_ps(inf, best, valid);
         let mut out = [f32::INFINITY; 8];
         _mm256_storeu_ps(out.as_mut_ptr(), res);
-        // Handle degenerate near-linear rays (parabolic axis-aligned rays) cleanly on scalar lane
-        let mut a_arr = [0.0f32; 8];
-        _mm256_storeu_ps(a_arr.as_mut_ptr(), a);
-        for i in 0..8 {
-            if a_arr[i].abs() <= 1e-7 {
-                if let Some((t, _)) = self.intersect_ray_scalar(ro, [rdx[i], rdy[i], rdz[i]], t_min, t_max) {
-                    out[i] = t;
+        // Fast-path skip scalar check when all 8 lanes have non-degenerate `a`.
+        if _mm256_movemask_ps(ok_a) != 0xFF {
+            let mut a_arr = [0.0f32; 8];
+            _mm256_storeu_ps(a_arr.as_mut_ptr(), a);
+            for i in 0..8 {
+                if a_arr[i].abs() <= 1e-7 {
+                    if let Some((t, _)) = self.intersect_ray_scalar(ro, [rdx[i], rdy[i], rdz[i]], t_min, t_max) {
+                        out[i] = t;
+                    }
                 }
             }
         }
@@ -501,6 +746,9 @@ pub fn quadric_tile_cull_conservative(
     t_min: f32,
     t_max: f32,
 ) -> bool {
+    if t_min > t_max {
+        return true;
+    }
     let m = q.q;
     let qo0 = m[0] * ro[0] + m[1] * ro[1] + m[2] * ro[2] + m[3];
     let qo1 = m[1] * ro[0] + m[4] * ro[1] + m[5] * ro[2] + m[6];
@@ -519,6 +767,14 @@ pub fn quadric_tile_cull_conservative(
         return true;
     }
     // Check full quadratic polynomial f(t) = a*t^2 + 2*b*t + c does not straddle zero over [t_min, t_max]
+    // Fold any existing e[2] noise terms into `err` before reusing noise slot 2 for `t_aff` (prevents false correlation/culls).
+    let strip_e2 = |x: AffineF32| AffineF32 {
+        c0: x.c0,
+        e: [x.e[0], x.e[1], 0.0],
+        err: x.err + x.e[2].abs(),
+    };
+    let a = strip_e2(a);
+    let b = strip_e2(b);
     let t_aff = AffineF32::from_axis(0.5 * (t_min + t_max), 0.5 * (t_max - t_min), 2);
     let f_t = a.mul_aff(t_aff.sqr()).add_aff(b.scale(2.0).mul_aff(t_aff)).add_aff(AffineF32::from_const(c_val));
     let (flo, fhi) = f_t.bounds();
@@ -597,5 +853,53 @@ mod tests {
         // Far miss tile must actually cull!
         let miss = [AffineF32::from_axis(2.5, 0.1, 0), AffineF32::from_axis(0.0, 0.1, 1), AffineF32::from_const(1.0)];
         assert!(quadric_tile_cull_conservative(&sp, ro, miss, 0.1, 20.0));
+        assert!(quadric_tile_cull_conservative(&sp, ro, miss, 20.0, 0.1));
+    }
+
+    #[test]
+    fn exact_sclerp_nan_guard_and_gyro_stability() {
+        let nan_m = PgaMotor3D { m: [f32::NAN; 8] }.normalize_motor();
+        assert!(nan_m.m.iter().all(|v| v.is_finite()));
+        assert!((nan_m.m[0] - 1.0).abs() < 1e-6);
+
+        let m0 = PgaMotor3D::identity();
+        let m1 = PgaMotor3D::from_axis_angle_trans([0.0, 1.0, 0.0], std::f32::consts::PI - 0.02, [2.0, 0.0, 0.0]);
+        let q25 = m0.sclerp(&m1, 0.25).rotate_dir([1.0, 0.0, 0.0]);
+        let expected = ((std::f32::consts::PI - 0.02) * 0.25).cos();
+        assert!((q25[0] - expected).abs() < 1e-3, "ScLERP angular drift: {} vs {}", q25[0], expected);
+
+        let mut body = PgaMotor3D::identity();
+        let mut w = [1.5f32, 3.2, -0.8];
+        let i_b = [1.0, 2.5, 4.0];
+        let e0 = 0.5 * (i_b[0] * w[0] * w[0] + i_b[1] * w[1] * w[1] + i_b[2] * w[2] * w[2]);
+        for _ in 0..120 {
+            body.step_rigid_body_gyro([0.0; 3], &mut w, i_b, 1.0 / 120.0);
+        }
+        let e1 = 0.5 * (i_b[0] * w[0] * w[0] + i_b[1] * w[1] * w[1] + i_b[2] * w[2] * w[2]);
+        assert!(e1.is_finite() && (e1 - e0).abs() / e0 < 0.15, "gyro energy blowup: {e0} -> {e1}");
+    }
+
+    #[test]
+    fn catto_implicit_gyro_does_not_grow_energy_on_large_dt() {
+        let mut body = PgaMotor3D::identity();
+        let mut w = [1.0f32, 1.0, 1.0];
+        let i_b = [1.0f32, 2.0, 3.0];
+        let e0 = 0.5 * (i_b[0] * w[0] * w[0] + i_b[1] * w[1] * w[1] + i_b[2] * w[2] * w[2]);
+        body.step_rigid_body_gyro([0.0; 3], &mut w, i_b, 0.5);
+        let e1 = 0.5 * (i_b[0] * w[0] * w[0] + i_b[1] * w[1] * w[1] + i_b[2] * w[2] * w[2]);
+        assert!(e1.is_finite() && e1 <= e0 + 1e-5, "implicit gyro grew energy: {e0} -> {e1}");
+    }
+
+    #[test]
+    fn sclerp_half_squared_matches_full_motor() {
+        let m1 = PgaMotor3D::from_axis_angle_trans([0.0, 1.0, 0.0], 1.1, [2.0, -1.0, 3.0]);
+        let half = PgaMotor3D::identity().sclerp(&m1, 0.5);
+        let sq = half.compose(&half).normalize_motor();
+        let p = [1.0_f32, 0.5, -0.25];
+        let a = m1.transform_point(p);
+        let b = sq.transform_point(p);
+        for c in 0..3 {
+            assert!((a[c] - b[c]).abs() < 1e-3, "axis {c}: {} vs {}", a[c], b[c]);
+        }
     }
 }

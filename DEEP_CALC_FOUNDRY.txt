@@ -1,1 +1,1 @@
-FOUNDRY1|elites=16/16|ver=13470|cut=0|rnd=13470|vad=4|top=1.54
+FOUNDRY1|elites=16/16|ver=13522|cut=0|rnd=13522|vad=4|top=1.54

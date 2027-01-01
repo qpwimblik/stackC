@@ -104,11 +104,15 @@ pub fn detect_host_cpu_isa_caps() -> HostCpuIsaCaps {
             // SAFETY: CPUID leaf 7 subleaves 0 and 1 are unprivileged standard x86_64 CPUID queries.
             unsafe {
                 let max_leaf = core::arch::x86_64::__cpuid(0).eax;
-                if max_leaf >= 7 {
+                if max_leaf >= 7 && std::is_x86_feature_detected!("avx2") {
                     let sub0 = core::arch::x86_64::__cpuid_count(7, 0);
-                    let sub1 = core::arch::x86_64::__cpuid_count(7, 1);
                     let has_gfni = (sub0.ecx & (1 << 8)) != 0;
-                    let has_avxvnni = (sub1.eax & (1 << 4)) != 0;
+                    let has_avxvnni = if sub0.eax >= 1 {
+                        let sub1 = core::arch::x86_64::__cpuid_count(7, 1);
+                        (sub1.eax & (1 << 4)) != 0
+                    } else {
+                        false
+                    };
                     (has_avxvnni, has_gfni)
                 } else {
                     (false, false)
@@ -183,14 +187,20 @@ unsafe fn fast_rsqrt_avx2_inner(src: &[f32], dst: &mut [f32]) {
     let n = src.len();
     let half = _mm256_set1_ps(0.5);
     let one_five = _mm256_set1_ps(1.5);
+    let zero = _mm256_setzero_ps();
+    let pinf = _mm256_set1_ps(f32::INFINITY);
     let mut i = 0usize;
     while i + 8 <= n {
         // SAFETY: `i + 8 <= n` ensures valid unaligned load/store on both slices.
         let vx = _mm256_loadu_ps(src.as_ptr().add(i));
+        let valid = _mm256_and_ps(
+            _mm256_cmp_ps(vx, zero, _CMP_GT_OQ),
+            _mm256_cmp_ps(vx, pinf, _CMP_LT_OQ),
+        );
         let y0 = _mm256_rsqrt_ps(vx);
         let hx = _mm256_mul_ps(vx, half);
         let nr = _mm256_fnmadd_ps(_mm256_mul_ps(y0, y0), hx, one_five);
-        let y = _mm256_mul_ps(y0, nr);
+        let y = _mm256_and_ps(_mm256_mul_ps(y0, nr), valid);
         _mm256_storeu_ps(dst.as_mut_ptr().add(i), y);
         i += 8;
     }
@@ -416,25 +426,57 @@ unsafe fn fast_atan2_avx2_inner(ys: &[f32], xs: &[f32], dst: &mut [f32]) {
     while i < n { dst[i] = ys[i].atan2(xs[i]); i += 1; }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn fast_log2_avx2_inner(src: &[f32], dst: &mut [f32], n: usize) {
+    use core::arch::x86_64::*;
+    let l2e = _mm256_set1_ps(std::f32::consts::LOG2_E);
+    let min_x = _mm256_set1_ps(1e-30);
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let x = _mm256_max_ps(_mm256_loadu_ps(src.as_ptr().add(i)), min_x);
+        _mm256_storeu_ps(dst.as_mut_ptr().add(i), _mm256_mul_ps(avx2_fast_ln_pos(x), l2e));
+        i += 8;
+    }
+    while i < n { dst[i] = src[i].max(1e-30).log2(); i += 1; }
+}
+
 /// 8-wide AVX2+FMA `log2(x)` (`x > 0`) reusing range-reduced `avx2_fast_ln_pos`.
 pub fn fast_log2_8x_slice(src: &[f32], dst: &mut [f32]) {
     let n = src.len().min(dst.len());
     #[cfg(target_arch = "x86_64")]
     if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
-        unsafe {
-            use core::arch::x86_64::*;
-            let l2e = _mm256_set1_ps(std::f32::consts::LOG2_E);
-            let mut i = 0usize;
-            while i + 8 <= n {
-                let x = _mm256_max_ps(_mm256_loadu_ps(src.as_ptr().add(i)), _mm256_set1_ps(1e-30));
-                _mm256_storeu_ps(dst.as_mut_ptr().add(i), _mm256_mul_ps(avx2_fast_ln_pos(x), l2e));
-                i += 8;
-            }
-            while i < n { dst[i] = src[i].max(1e-30).log2(); i += 1; }
-        }
+        // SAFETY: `avx2` and `fma` checked dynamically above.
+        unsafe { fast_log2_avx2_inner(src, dst, n); }
         return;
     }
     for i in 0..n { dst[i] = src[i].max(1e-30).log2(); }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn fast_tanh_avx2_inner(src: &[f32], dst: &mut [f32], n: usize) {
+    use core::arch::x86_64::*;
+    let abs_m = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFF_FFFFu32 as i32));
+    let sgn_m = _mm256_set1_ps(-0.0);
+    let one = _mm256_set1_ps(1.0);
+    let neg_two = _mm256_set1_ps(-2.0);
+    let lim = _mm256_set1_ps(9.0);
+    let mut tmp_in = [0.0f32; 8];
+    let mut tmp_ex = [0.0f32; 8];
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let x = _mm256_loadu_ps(src.as_ptr().add(i));
+        let sgn = _mm256_and_ps(x, sgn_m);
+        let ax = _mm256_min_ps(_mm256_and_ps(x, abs_m), lim);
+        _mm256_storeu_ps(tmp_in.as_mut_ptr(), _mm256_mul_ps(ax, neg_two));
+        fast_exp_avx2_inner(&tmp_in, &mut tmp_ex);
+        let e = _mm256_loadu_ps(tmp_ex.as_ptr());
+        let t = _mm256_div_ps(_mm256_sub_ps(one, e), _mm256_add_ps(one, e));
+        _mm256_storeu_ps(dst.as_mut_ptr().add(i), _mm256_or_ps(t, sgn));
+        i += 8;
+    }
+    while i < n { dst[i] = src[i].tanh(); i += 1; }
 }
 
 /// 8-wide AVX2+FMA `tanh(x)` via clamped `(exp(2x) - 1) / (exp(2x) + 1)` with odd symmetry.
@@ -442,30 +484,8 @@ pub fn fast_tanh_8x_slice(src: &[f32], dst: &mut [f32]) {
     let n = src.len().min(dst.len());
     #[cfg(target_arch = "x86_64")]
     if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
-        unsafe {
-            use core::arch::x86_64::*;
-            let abs_m = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFF_FFFFu32 as i32));
-            let sgn_m = _mm256_set1_ps(-0.0);
-            let one = _mm256_set1_ps(1.0);
-            let two = _mm256_set1_ps(2.0);
-            let lim = _mm256_set1_ps(9.0);
-            let mut tmp_in = [0.0f32; 8];
-            let mut tmp_ex = [0.0f32; 8];
-            let mut i = 0usize;
-            while i + 8 <= n {
-                let x = _mm256_loadu_ps(src.as_ptr().add(i));
-                let sgn = _mm256_and_ps(x, sgn_m);
-                let ax = _mm256_min_ps(_mm256_and_ps(x, abs_m), lim);
-                _mm256_storeu_ps(tmp_in.as_mut_ptr(), _mm256_mul_ps(ax, _mm256_set1_ps(-2.0)));
-                fast_exp_avx2_inner(&tmp_in, &mut tmp_ex);
-                let e = _mm256_loadu_ps(tmp_ex.as_ptr());
-                let t = _mm256_div_ps(_mm256_sub_ps(one, e), _mm256_add_ps(one, e));
-                let _ = two;
-                _mm256_storeu_ps(dst.as_mut_ptr().add(i), _mm256_or_ps(t, sgn));
-                i += 8;
-            }
-            while i < n { dst[i] = src[i].tanh(); i += 1; }
-        }
+        // SAFETY: `avx2` and `fma` checked dynamically above.
+        unsafe { fast_tanh_avx2_inner(src, dst, n); }
         return;
     }
     for i in 0..n { dst[i] = src[i].tanh(); }
@@ -744,8 +764,6 @@ mod win32_math_comp {
 
     #[link(name = "kernel32")]
     extern "system" {
-        fn LoadLibraryA(lpLibFileName: *const u8) -> isize;
-        fn FreeLibrary(hLibModule: isize) -> i32;
         fn GetProcAddress(hModule: isize, lpProcName: *const u8) -> *const c_void;
     }
 
@@ -775,7 +793,8 @@ mod win32_math_comp {
         };
         let rust_lld_available = !lld_path.is_empty() && Path::new(&lld_path).is_file();
 
-        let cfg_txt = fs::read_to_string(r"C:\Users\qpwim\.gemini\antigravity\scratch\stackC\.cargo\config.toml")
+        let ws_dir = std::env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf());
+        let cfg_txt = fs::read_to_string(ws_dir.join(".cargo").join("config.toml"))
             .or_else(|_| fs::read_to_string(".cargo/config.toml"))
             .unwrap_or_default();
         let cargo_target_cpu = if cfg_txt.contains("target-cpu=native") {
@@ -831,25 +850,31 @@ mod win32_math_comp {
         let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
         let op = wide("runas");
         let file = wide("powershell.exe");
-        let ps = "-NoProfile -ExecutionPolicy Bypass -Command \"Add-MpPreference -ExclusionPath 'C:\\Users\\qpwim\\.gemini\\antigravity\\scratch\\stackC\\target',\\\"$env:USERPROFILE\\.cargo\\\",\\\"$env:USERPROFILE\\.rustup\\\" -ErrorAction SilentlyContinue\"";
-        let params = wide(ps);
-        // SAFETY: Dynamic lookup of ShellExecuteW in shell32.dll avoids clashing extern signatures.
+        let ws_dir = std::env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf());
+        let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| ws_dir.join("target"));
+        let target_ps = target_dir.to_string_lossy().replace('\'', "''");
+        let ps = format!(
+            "-NoProfile -ExecutionPolicy Bypass -Command \"Add-MpPreference -ExclusionPath '{target_ps}',\\\"$env:USERPROFILE\\.cargo\\\",\\\"$env:USERPROFILE\\.rustup\\\" -ErrorAction SilentlyContinue\""
+        );
+        let params = wide(&ps);
+        static SHELL32_H: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
+        // SAFETY: Dynamic lookup of ShellExecuteW in shell32.dll cached for process lifetime (never unloaded).
         unsafe {
-            let h_sh = LoadLibraryA(b"shell32.dll\0".as_ptr());
+            let h_sh = *SHELL32_H.get_or_init(|| crate::deep_hw::load_system_dll_a(b"shell32.dll\0"));
             if h_sh == 0 {
                 return "shell32.dll unavailable".to_string();
             }
             let p = GetProcAddress(h_sh, b"ShellExecuteW\0".as_ptr());
             if p.is_null() {
-                FreeLibrary(h_sh);
                 return "ShellExecuteW export missing".to_string();
             }
             // SAFETY: `p` matches Win32 `ShellExecuteW` stdcall signature.
             let se: ShellExecFn = std::mem::transmute_copy(&p);
             let rc = se(0, op.as_ptr(), file.as_ptr(), params.as_ptr(), std::ptr::null(), 0);
-            FreeLibrary(h_sh);
             if rc > 32 {
-                "UAC launched: Defender exclusions added for stackC\\target, .cargo, .rustup".to_string()
+                "UAC launched: Defender exclusions added for target, .cargo, .rustup".to_string()
             } else {
                 format!("Dev Runtime UAC cancelled/declined (rc={})", rc)
             }
@@ -1035,5 +1060,21 @@ mod tests {
         let ones = [1.0_f64; 3];
         assert!((compensated_sum2_f64(&vals) - 1.0).abs() == 0.0);
         assert!((compensated_dot2_f64(&vals, &ones) - 1.0).abs() == 0.0);
+    }
+
+    #[test]
+    fn pass4_fast_rsqrt_handles_nan_inf_nonpos() {
+        let src = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -4.0, 4.0, 1.0, 0.25, 16.0];
+        let mut dst = [99.0_f32; 9];
+        fast_rsqrt_8x_slice(&src, &mut dst);
+        assert!(dst[0].is_nan() || dst[0] == 0.0);
+        assert_eq!(dst[1], 0.0);
+        assert_eq!(dst[2], 0.0);
+        assert_eq!(dst[3], 0.0);
+        assert_eq!(dst[4], 0.0);
+        assert!((dst[5] - 0.5).abs() < 1e-3);
+        assert!((dst[6] - 1.0).abs() < 1e-3);
+        assert!((dst[7] - 2.0).abs() < 1e-3);
+        assert!((dst[8] - 0.25).abs() < 1e-3);
     }
 }

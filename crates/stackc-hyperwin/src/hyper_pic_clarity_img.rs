@@ -8,8 +8,8 @@ use stackc::hf_tspline_cuda::CudaMiniRuntime;
 
 /// Shared-memory Super-Clarity 16-bit image kernel supporting GPU **PQ, HLG, and SDR16**.
 pub const HC_CLARITY_IMG_PTX: &str = concat!(
-    ".version 7.8\n",
-    ".target sm_70\n",
+    ".version 6.0\n",
+    ".target sm_50\n",
     ".address_size 64\n\n",
     ".visible .entry hc_clarity_img_rgb48be(\n",
     "    .param .u64 p_src,\n",
@@ -211,9 +211,12 @@ pub const HC_CLARITY_IMG_PTX: &str = concat!(
     "    @%p6 bra IMG_HLG_ENC;\n",
     "    // PQ mode (hdr_kind == 0): divide by 10000 nits\n",
     "    mul.f32 %f39, %f39, 0f38D1B717;\n",
-    "    mul.f32 %f33, %f33, %f39; max.f32 %f33, %f33, 0f340637BD; min.f32 %f33, %f33, 0f3F800000;\n",
-    "    mul.f32 %f34, %f34, %f39; max.f32 %f34, %f34, 0f340637BD; min.f32 %f34, %f34, 0f3F800000;\n",
-    "    mul.f32 %f35, %f35, %f39; max.f32 %f35, %f35, 0f340637BD; min.f32 %f35, %f35, 0f3F800000;\n",
+    "    mul.f32 %f33, %f33, %f39; max.f32 %f33, %f33, 0f00000000; min.f32 %f33, %f33, 0f3F800000;\n",
+    "    mul.f32 %f34, %f34, %f39; max.f32 %f34, %f34, 0f00000000; min.f32 %f34, %f34, 0f3F800000;\n",
+    "    mul.f32 %f35, %f35, %f39; max.f32 %f35, %f35, 0f00000000; min.f32 %f35, %f35, 0f3F800000;\n",
+    "    setp.le.f32 %p8, %f33, 0f00000000; max.f32 %f33, %f33, 0f340637BD;\n",
+    "    setp.le.f32 %p9, %f34, 0f00000000; max.f32 %f34, %f34, 0f340637BD;\n",
+    "    setp.le.f32 %p10, %f35, 0f00000000; max.f32 %f35, %f35, 0f340637BD;\n",
     "    lg2.approx.f32 %f40, %f33; mul.f32 %f40, %f40, 0f3E233333; ex2.approx.f32 %f40, %f40;\n",
     "    fma.rn.f32 %f41, %f40, 0f41970000, 0f3F560000; fma.rn.f32 %f42, %f40, 0f41958000, 0f3F800000;\n",
     "    div.rn.f32 %f43, %f41, %f42; max.f32 %f43, %f43, 0f340637BD; lg2.approx.f32 %f43, %f43; mul.f32 %f43, %f43, 0f429DB800; ex2.approx.f32 %f30, %f43;\n",
@@ -223,6 +226,9 @@ pub const HC_CLARITY_IMG_PTX: &str = concat!(
     "    lg2.approx.f32 %f40, %f35; mul.f32 %f40, %f40, 0f3E233333; ex2.approx.f32 %f40, %f40;\n",
     "    fma.rn.f32 %f41, %f40, 0f41970000, 0f3F560000; fma.rn.f32 %f42, %f40, 0f41958000, 0f3F800000;\n",
     "    div.rn.f32 %f43, %f41, %f42; max.f32 %f43, %f43, 0f340637BD; lg2.approx.f32 %f43, %f43; mul.f32 %f43, %f43, 0f429DB800; ex2.approx.f32 %f32, %f43;\n",
+    "    selp.f32 %f30, 0f00000000, %f30, %p8;\n",
+    "    selp.f32 %f31, 0f00000000, %f31, %p9;\n",
+    "    selp.f32 %f32, 0f00000000, %f32, %p10;\n",
     "    bra IMG_WRITE_U16_BE;\n",
     "IMG_HLG_ENC:\n",
     "    // ARIB STD-B67 HLG encoding on GPU (normalized by peak_nits)\n",
@@ -269,8 +275,8 @@ pub const HC_CLARITY_IMG_PTX: &str = concat!(
 /// Photo Mastering (`sRGB EOTF`, BT.2087, scene-adaptive `C^2` BT.2408 knee, constant-hue specular
 /// roll-off, PQ/HLG/sRGB16, R2 blue-noise sub-LSB dither).
 pub const HC_IMG_VSR_FUSE_PTX: &str = concat!(
-    ".version 7.8\n",
-    ".target sm_70\n",
+    ".version 6.0\n",
+    ".target sm_50\n",
     ".address_size 64\n\n",
     ".visible .entry hc_img_r10_accum_d4_s3(\n",
     "    .param .u64 p_r10,\n",

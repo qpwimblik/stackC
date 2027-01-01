@@ -350,6 +350,15 @@ impl FixedVideoRagVault {
         let max_raw_bytes = hv_dir_take_u32(&b, &mut p)? as usize;
         let tick = hv_dir_take_u64(&b, &mut p)?;
         let count = hv_dir_take_u32(&b, &mut p)? as usize;
+        let max_count = max_slots.min(100_000);
+        if count > max_count {
+            return Err(format!("HVDR slot count {} exceeds limit {}", count, max_count));
+        }
+        let min_entry_bytes = 38usize; // 2*u64 + 2 + u64 + u32 + u32 + u32 + u32
+        let need_bytes = count.checked_mul(min_entry_bytes).ok_or_else(|| "HVDR slot table size overflow".to_string())?;
+        if p.checked_add(need_bytes).is_none_or(|end| end > b.len()) {
+            return Err(format!("HVDR vault truncated for {} slots", count));
+        }
 
         let mut sigs = Vec::with_capacity(count);
         let mut metas = Vec::with_capacity(count);

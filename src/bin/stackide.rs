@@ -156,20 +156,20 @@ impl IdeState {
         cf.dwEffects = 0;
         SendMessageW(self.hwnd_editor, EM_SETCHARFORMAT, SCF_ALL, &cf as *const _ as LPARAM);
 
-        // Build line start offsets in RichEdit character coordinates (CRLF -> 1 char in RichEdit 4.1+)
-        let lines: Vec<&str> = src.split('\n').collect();
+        // Build line start offsets in RichEdit UTF-16 character coordinates (strip trailing `\r`).
+        let lines: Vec<&str> = src.split('\n').map(|s| s.strip_suffix('\r').unwrap_or(s)).collect();
         let mut line_starts = Vec::with_capacity(lines.len() + 1);
         let mut acc = 0isize;
         for ln in &lines {
             line_starts.push(acc);
-            acc += ln.chars().count() as isize + 1;
+            acc += ln.encode_utf16().count() as isize + 1;
         }
 
         // Color comments first by scanning lines
         for (idx, ln) in lines.iter().enumerate() {
             if let Some(pos) = ln.find("//") {
-                let start = line_starts[idx] + ln[..pos].chars().count() as isize;
-                let end = line_starts[idx] + ln.chars().count() as isize;
+                let start = line_starts[idx] + ln[..pos].encode_utf16().count() as isize;
+                let end = line_starts[idx] + ln.encode_utf16().count() as isize;
                 let mut cfc = CHARFORMAT2W::default();
                 cfc.cbSize = std::mem::size_of::<CHARFORMAT2W>() as u32;
                 cfc.dwMask = CFM_COLOR;
@@ -400,6 +400,7 @@ impl IdeState {
             cmd.creation_flags(0x0800_0000);
         }
         let status = cmd
+            .arg("--edition=2021")
             .arg("-C")
             .arg("opt-level=3")
             .arg("-C")
@@ -1096,17 +1097,30 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             PostQuitMessage(0);
             0
         }
+        0x0082 => { // WM_NCDESTROY
+            let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut IdeState;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            if !p.is_null() {
+                let boxed = Box::from_raw(p);
+                for f in [boxed.font_ui, boxed.font_ui_bold, boxed.font_mono, boxed.font_small] {
+                    if !f.is_null() {
+                        DeleteObject(f as *mut std::ffi::c_void);
+                    }
+                }
+            }
+            0
+        }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }
 
-unsafe fn create_ide(initial_file: Option<&Path>, smoke_test: bool) -> Result<Box<IdeState>, String> {
+unsafe fn create_ide(initial_file: Option<&Path>, smoke_test: bool) -> Result<*mut IdeState, String> {
     SetProcessDPIAware();
     let hinst = GetModuleHandleW(null());
     static RICHEDIT_DLL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     let rich_dll = *RICHEDIT_DLL.get_or_init(|| {
         // SAFETY: Loads system RichEdit DLL once for the process lifetime.
-        LoadLibraryW(to_wide("msftedit.dll").as_ptr()) as usize
+        load_system_dll_w("msftedit.dll") as usize
     });
     let is_richedit = rich_dll != 0;
     let edit_cls = to_wide(if is_richedit { "RICHEDIT50W" } else { "EDIT" });
@@ -1234,7 +1248,7 @@ unsafe fn create_ide(initial_file: Option<&Path>, smoke_test: bool) -> Result<Bo
     }
     SendMessageW(hwnd_combo_fmt, CB_SETCURSEL, 0, 0);
 
-    let mut state = Box::new(IdeState {
+    let state = Box::new(IdeState {
         hwnd_main: hwnd,
         hwnd_combo_ex,
         hwnd_combo_fmt,
@@ -1260,27 +1274,29 @@ unsafe fn create_ide(initial_file: Option<&Path>, smoke_test: bool) -> Result<Bo
         height: 850,
     });
 
-    SetWindowLongPtrW(hwnd, GWLP_USERDATA, &mut *state as *mut IdeState as isize);
+    let hwnd_main = hwnd;
+    let raw_ptr = Box::into_raw(state);
+    SetWindowLongPtrW(hwnd_main, GWLP_USERDATA, raw_ptr as isize);
 
     let mut rc = RECT::default();
-    GetClientRect(hwnd, &mut rc);
-    state.relayout(rc.right - rc.left, rc.bottom - rc.top);
+    GetClientRect(hwnd_main, &mut rc);
+    (*raw_ptr).relayout(rc.right - rc.left, rc.bottom - rc.top);
 
     let default_target = initial_file
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| examples_dir.join("07_tiled_dsp_benchmark.sc"));
     if default_target.exists() {
-        state.load_file(&default_target);
-        state.action_check();
-        state.action_run();
+        (*raw_ptr).load_file(&default_target);
+        (*raw_ptr).action_check();
+        (*raw_ptr).action_run();
     }
 
     if !smoke_test {
-        ShowWindow(hwnd, SW_SHOW);
-        UpdateWindow(hwnd);
+        ShowWindow(hwnd_main, SW_SHOW);
+        UpdateWindow(hwnd_main);
     }
 
-    Ok(state)
+    Ok(raw_ptr)
 }
 
 fn main() -> ExitCode {
@@ -1292,73 +1308,82 @@ fn main() -> ExitCode {
     let init_file = args.iter().find(|a| !a.starts_with('-')).map(PathBuf::from);
 
     unsafe {
-        let mut state = match create_ide(init_file.as_deref(), smoke) {
+        let state_ptr = match create_ide(init_file.as_deref(), smoke) {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("IDE init error: {}", e);
                 return ExitCode::from(1);
             }
         };
+        struct SmokeDestroyGuard(*mut std::ffi::c_void);
+        impl Drop for SmokeDestroyGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    unsafe { DestroyWindow(self.0); }
+                }
+            }
+        }
+        let hwnd_main = (*state_ptr).hwnd_main;
 
         if smoke {
-            state.action_check();
-            if !state.last_report.as_ref().map(|r| r.ok).unwrap_or(false) {
+            let _guard = SmokeDestroyGuard(hwnd_main);
+            (*state_ptr).action_check();
+            if !(*state_ptr).last_report.as_ref().map(|r| r.ok).unwrap_or(false) {
                 eprintln!("IDE smoke check failed");
                 return ExitCode::from(1);
             }
-            state.action_run();
-            if !state.last_run.as_ref().map(|r| r.ok).unwrap_or(false) {
+            (*state_ptr).action_run();
+            if !(*state_ptr).last_run.as_ref().map(|r| r.ok).unwrap_or(false) {
                 eprintln!("IDE smoke run failed");
                 return ExitCode::from(1);
             }
-            state.action_emit("ir");
-            let ir = get_window_text(state.hwnd_codegen);
+            (*state_ptr).action_emit("ir");
+            let ir = get_window_text((*state_ptr).hwnd_codegen);
             if !ir.contains("PIPE_STREAM") {
                 eprintln!("IDE smoke IR missing PIPE_STREAM");
                 return ExitCode::from(1);
             }
-            state.action_emit("c");
-            if !get_window_text(state.hwnd_codegen).contains("g_sc_mem_stack") {
+            (*state_ptr).action_emit("c");
+            if !get_window_text((*state_ptr).hwnd_codegen).contains("g_sc_mem_stack") {
                 eprintln!("IDE smoke C11 missing g_sc_mem_stack");
                 return ExitCode::from(1);
             }
-            state.action_emit("rs");
-            if !get_window_text(state.hwnd_codegen).contains("std::thread::scope") {
+            (*state_ptr).action_emit("rs");
+            if !get_window_text((*state_ptr).hwnd_codegen).contains("std::thread::scope") {
                 eprintln!("IDE smoke Rust missing std::thread::scope");
                 return ExitCode::from(1);
             }
-            let gfx_ex = state.examples_dir.join("09_gfx3d_raymarch_pbr.sc");
+            let gfx_ex = (*state_ptr).examples_dir.join("09_gfx3d_raymarch_pbr.sc");
             if gfx_ex.exists() {
-                state.load_file(&gfx_ex);
-                state.action_check();
-                if !state.last_report.as_ref().map(|r| r.ok).unwrap_or(false) {
+                (*state_ptr).load_file(&gfx_ex);
+                (*state_ptr).action_check();
+                if !(*state_ptr).last_report.as_ref().map(|r| r.ok).unwrap_or(false) {
                     eprintln!("IDE smoke check failed on 09_gfx3d_raymarch_pbr.sc");
                     return ExitCode::from(1);
                 }
-                state.action_run();
-                if state.last_run.as_ref().and_then(|r| r.last_framebuffer.as_ref()).is_none() {
+                (*state_ptr).action_run();
+                if (*state_ptr).last_run.as_ref().and_then(|r| r.last_framebuffer.as_ref()).is_none() {
                     eprintln!("IDE smoke run missing framebuffer on 09_gfx3d_raymarch_pbr.sc");
                     return ExitCode::from(1);
                 }
-                state.action_emit("wgsl");
-                if !get_window_text(state.hwnd_codegen).contains("@compute") {
+                (*state_ptr).action_emit("wgsl");
+                if !get_window_text((*state_ptr).hwnd_codegen).contains("@compute") {
                     eprintln!("IDE smoke WGSL missing @compute");
                     return ExitCode::from(1);
                 }
-                state.set_tab(4);
+                (*state_ptr).set_tab(4);
                 let hdc_fb = CreateCompatibleDC(null_mut());
-                state.paint(hdc_fb);
+                (*state_ptr).paint(hdc_fb);
                 DeleteDC(hdc_fb);
             }
-            state.set_tab(1);
+            (*state_ptr).set_tab(1);
             let hdc_smoke = CreateCompatibleDC(null_mut());
-            state.paint(hdc_smoke);
+            (*state_ptr).paint(hdc_smoke);
             DeleteDC(hdc_smoke);
-            state.set_tab(2);
+            (*state_ptr).set_tab(2);
             let hdc_smoke2 = CreateCompatibleDC(null_mut());
-            state.paint(hdc_smoke2);
+            (*state_ptr).paint(hdc_smoke2);
             DeleteDC(hdc_smoke2);
-            DestroyWindow(state.hwnd_main);
             println!("IDE SMOKE TEST OK");
             let _ = std::io::Write::flush(&mut std::io::stdout());
             return ExitCode::SUCCESS;
@@ -1367,15 +1392,18 @@ fn main() -> ExitCode {
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             if msg.message == WM_KEYDOWN {
-                if msg.wParam == VK_F5 {
-                    state.action_check();
-                    continue;
-                } else if msg.wParam == VK_F6 {
-                    state.action_run();
-                    continue;
-                } else if msg.wParam == 'S' as usize && (GetKeyState(VK_CONTROL) as u16 & 0x8000) != 0 {
-                    state.action_save();
-                    continue;
+                let p = GetWindowLongPtrW(hwnd_main, GWLP_USERDATA) as *mut IdeState;
+                if !p.is_null() {
+                    if msg.wParam == VK_F5 {
+                        (*p).action_check();
+                        continue;
+                    } else if msg.wParam == VK_F6 {
+                        (*p).action_run();
+                        continue;
+                    } else if msg.wParam == 'S' as usize && (GetKeyState(VK_CONTROL) as u16 & 0x8000) != 0 {
+                        (*p).action_save();
+                        continue;
+                    }
                 }
             }
             TranslateMessage(&msg);

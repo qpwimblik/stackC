@@ -125,7 +125,6 @@ mod fs_win32 {
 
     #[link(name = "kernel32")]
     extern "system" {
-        fn LoadLibraryA(lp_lib_file_name: *const u8) -> isize;
         fn GetProcAddress(h_module: isize, lp_proc_name: *const u8) -> *const c_void;
         fn FreeLibrary(h_lib_module: isize) -> i32;
         fn GetDiskFreeSpaceExW(
@@ -207,7 +206,7 @@ mod fs_win32 {
         };
         // SAFETY: Dynamic lookup avoids symbol clash with `deep_hw.rs`; `MemStatExRaw` matches `MEMORYSTATUSEX`.
         unsafe {
-            let h = LoadLibraryA(b"kernel32.dll\0".as_ptr());
+            let h = stackc::deep_hw::load_system_dll_a(b"kernel32.dll\0");
             if h != 0 {
                 let p = GetProcAddress(h, b"GlobalMemoryStatusEx\0".as_ptr());
                 if !p.is_null() {

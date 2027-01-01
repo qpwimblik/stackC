@@ -101,19 +101,18 @@ fn check_nvenc_create_instance_sym() -> bool {
     use std::ffi::c_void;
     #[link(name = "kernel32")]
     extern "system" {
-        fn LoadLibraryA(lpLibFileName: *const u8) -> isize;
         fn GetProcAddress(hModule: isize, lpProcName: *const u8) -> *const c_void;
-        fn FreeLibrary(hLibModule: isize) -> i32;
     }
-    // SAFETY: Standard read-only symbol verification on NVIDIA NVENC runtime DLL.
+    // SAFETY: Standard read-only symbol verification on NVIDIA NVENC runtime DLL (cached for process lifetime).
     unsafe {
-        let h = LoadLibraryA(b"nvEncodeAPI64.dll\0".as_ptr());
-        if h == 0 {
-            return false;
-        }
-        let ok = !GetProcAddress(h, b"NvEncodeAPICreateInstance\0".as_ptr()).is_null();
-        let _ = FreeLibrary(h);
-        ok
+        static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *OK.get_or_init(|| {
+            let h = stackc::deep_hw::load_system_dll_a(b"nvEncodeAPI64.dll\0");
+            if h == 0 {
+                return false;
+            }
+            !GetProcAddress(h, b"NvEncodeAPICreateInstance\0".as_ptr()).is_null()
+        })
     }
 }
 
@@ -134,15 +133,16 @@ pub fn probe_ada_nvenc_silicon() -> AdaNvencCaps {
     let sil: AdaVideoSiliconCaps = probe_ada_video_silicon_caps();
     let sym_ok = sil.nvenc_dll_ok && check_nvenc_create_instance_sym();
     let major = parse_major_ver(&sil.nvenc_api_ver);
-    let cuda_ok = CudaMiniRuntime::new().is_ok();
-    let ada_hw = sil.nvenc_dll_ok && sym_ok && sil.nvdec_av1_ok && major >= 12;
+    let sm_arch = CudaMiniRuntime::new().map(|rt| rt.sm_arch()).unwrap_or(0);
+    let cuda_ok = sm_arch > 0;
+    let ada_hw = sil.nvenc_dll_ok && sym_ok && sil.nvdec_av1_ok && major >= 12 && sm_arch >= 89;
 
     AdaNvencCaps {
         nvenc_dll_ok: sil.nvenc_dll_ok,
         nvenc_api_ver: sil.nvenc_api_ver.clone(),
         nvenc_major: major,
         nvenc_create_instance_sym_ok: sym_ok,
-        zero_copy_cuda_nvenc_ok: sym_ok && cuda_ok,
+        zero_copy_cuda_nvenc_ok: sym_ok && cuda_ok && major >= 13,
         ada_8th_gen_hw: ada_hw,
         av1_8bit_ok: ada_hw,
         av1_10bit_p010_ok: ada_hw,
@@ -151,13 +151,18 @@ pub fn probe_ada_nvenc_silicon() -> AdaNvencCaps {
         qp_delta_map_ok: sil.nvenc_dll_ok && sym_ok,
         spatial_temporal_aq_ok: sil.nvenc_dll_ok && sym_ok,
         lookahead_32_ok: sil.nvenc_dll_ok && sym_ok && major >= 11,
-        b_ref_middle_ok: sil.nvenc_dll_ok && sym_ok && major >= 11,
+        b_ref_middle_ok: sil.nvenc_dll_ok && sym_ok && major >= 11 && sm_arch >= 75,
         intra_refresh_ok: sil.nvenc_dll_ok && sym_ok,
         vram_enc_budget_mb: 240,
-        note: if ada_hw {
+        note: if ada_hw && major >= 13 {
             format!(
                 "Ada 8th-Gen NVENC v{} (AV1 10b + HEVC P010 + QP-Delta ROI + ZeroCopy CUDA={})",
                 sil.nvenc_api_ver, cuda_ok
+            )
+        } else if sil.nvenc_dll_ok && major < 13 {
+            format!(
+                "NVENC v{} (< 13.0; direct zero-copy needs R570+, FFmpeg NVENC fallback active)",
+                sil.nvenc_api_ver
             )
         } else if sil.nvenc_dll_ok {
             format!("NVENC v{} ready (HEVC/H264 hardware)", sil.nvenc_api_ver)
@@ -334,8 +339,14 @@ mod tests {
         if caps.nvenc_dll_ok {
             assert!(caps.nvenc_create_instance_sym_ok);
             assert!(caps.qp_delta_map_ok);
-            assert!(caps.ada_8th_gen_hw);
-            assert!(caps.av1_10bit_p010_ok);
+            let sm_arch = CudaMiniRuntime::new().map(|rt| rt.sm_arch()).unwrap_or(0);
+            if sm_arch >= 89 {
+                assert!(caps.ada_8th_gen_hw);
+                assert!(caps.av1_10bit_p010_ok);
+            } else {
+                assert!(!caps.ada_8th_gen_hw);
+                assert!(!caps.av1_10bit_p010_ok);
+            }
         }
     }
 }

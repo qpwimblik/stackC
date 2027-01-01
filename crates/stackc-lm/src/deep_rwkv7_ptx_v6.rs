@@ -17,7 +17,7 @@ pub const BT7M_V6_MAGIC: &[u8; 8] = b"BT7M0006";
 
 /// PTX 7.8 (`.target sm_89`) source for the V6 RWKV-7 engine.
 pub const RWKV7_V6_PTX_SRC: &str = concat!(
-    ".version 7.8\n.target sm_89\n.address_size 64\n",
+    ".version 7.5\n.target sm_80\n.address_size 64\n",
 
     // =========================================================================
     // 1. rwkv7_v6_lerp6_quant_wht_kernel:
@@ -1308,11 +1308,11 @@ pub const RWKV7_V6_PTX_SRC: &str = concat!(
     " add.u32 %r5, %r5, 128; bra LRP_LLRL;\n",
     "LRP_SY: bar.sync 0;\n",
     " shr.u32 %r10, %r0, 3; and.b32 %r11, %r0, 7; mov.u32 %r12, %ctaid.x; mad.lo.u32 %r13, %r12, 16, %r10;\n",
-    " ld.param.u32 %r1, [p_n_cand]; mov.f32 %f0, 0fFF7FFFFF; mov.u32 %r26, 0; mov.pred %p5, 0; ld.param.f32 %f7, [p_rep_pen];\n",
-    " setp.ge.u32 %p0, %r13, %r1; @%p0 bra LRP_R2;\n",
+    " ld.param.u32 %r1, [p_n_cand]; mov.f32 %f0, 0f00000000; mov.u32 %r26, 0; mov.pred %p5, 0; ld.param.f32 %f7, [p_rep_pen];\n",
+    " setp.ge.u32 %p0, %r13, %r1; @%p0 bra LRP_RED;\n",
     " ld.param.u64 %rd9, [p_cand]; cvt.u64.u32 %rd10, %r13; shl.b64 %rd10, %rd10, 2; add.u64 %rd9, %rd9, %rd10; ld.global.u32 %r26, [%rd9];\n",
-    " setp.ge.u32 %p0, %r26, %r3; @%p0 bra LRP_R2;\n",
-    " mov.pred %p5, 1; mov.f32 %f0, 0f00000000;\n",
+    " setp.ge.u32 %p0, %r26, %r3; @%p0 bra LRP_RED;\n",
+    " mov.pred %p5, 1;\n",
     " mul.wide.u32 %rd6, %r26, %r2; shl.b64 %rd7, %rd6, 5; add.u64 %rd0, %rd0, %rd7; shl.b64 %rd7, %rd6, 1; add.u64 %rd1, %rd1, %rd7;\n",
     " mov.u32 %r14, %r11; mov.u32 %r15, sm_asc; mov.u32 %r16, sm_asum;\n",
     "LRP_GL: setp.ge.u32 %p1, %r14, %r2; @%p1 bra LRP_RED;\n",
@@ -1358,7 +1358,7 @@ pub const RWKV7_V6_PTX_SRC: &str = concat!(
     " setp.eq.u32 %p4, %r18, %r26; @!%p4 bra LRP_LBN;\n",
     " mov.u32 %r30, sm_lbias; add.u32 %r32, %r30, %r17; ld.shared.f32 %f8, [%r32]; add.f32 %f0, %f0, %f8; bra LRP_R2;\n",
     "LRP_LBN: add.u32 %r28, %r28, 1; bra LRP_LBL;\n",
-    "LRP_R2: setp.eq.u32 %p1, %r11, 0; @!%p1 bra LRP_SYNC;\n",
+    "LRP_R2: @!%p5 mov.f32 %f0, 0fFF7FFFFF; setp.eq.u32 %p1, %r11, 0; @!%p1 bra LRP_SYNC;\n",
     " shl.b32 %r25, %r10, 2; mov.u32 %r17, sm_bv; add.u32 %r17, %r17, %r25; st.shared.f32 [%r17], %f0;\n",
     " mov.u32 %r17, sm_bi; add.u32 %r17, %r17, %r25; st.shared.u32 [%r17], %r26;\n",
     "LRP_SYNC: bar.sync 0; setp.eq.u32 %p1, %r0, 0; @!%p1 bra LRP_END;\n",
@@ -1384,6 +1384,7 @@ pub const RWKV7_V6_PTX_SRC: &str = concat!(
     " .reg .pred %p<2>; .reg .u32 %r<12>; .reg .b32 %b<2>; .reg .u64 %rd<8>; .reg .f32 %f<8>;\n",
     " mov.u32 %r0, %tid.x; shr.u32 %r1, %r0, 5; and.b32 %r2, %r0, 31;\n",
     " ld.param.u32 %r3, [p_d]; ld.param.u32 %r4, [p_r]; ld.param.u32 %r5, [p_k];\n",
+    " setp.eq.u32 %p0, %r3, 0; @%p0 ret; min.u32 %r4, %r4, 32;\n",
     " ld.param.u64 %rd0, [p_x]; mov.u32 %r6, sm_x; mov.f32 %f0, 0f00000000; mov.u32 %r7, %r0;\n",
     "CLB_L: setp.ge.u32 %p0, %r7, %r3; @%p0 bra CLB_RED;\n",
     " shl.b32 %r8, %r7, 2; cvt.u64.u32 %rd1, %r8; add.u64 %rd2, %rd0, %rd1; ld.global.f32 %f1, [%rd2];\n",
@@ -1426,14 +1427,15 @@ pub const RWKV7_V6_PTX_SRC: &str = concat!(
     " ld.shared.f32 %f1, [%r9+24]; add.f32 %f0, %f0, %f1; ld.shared.f32 %f1, [%r9+28]; add.f32 %f0, %f0, %f1;\n",
     " shl.b32 %r8, %r10, 2; mov.u32 %r9, sm_h; add.u32 %r9, %r9, %r8; st.shared.f32 [%r9], %f0;\n",
     "CLB_AN: bar.sync 0; add.u32 %r10, %r10, 1; bra CLB_AL;\n",
-    "CLB_B0: setp.lt.u32 %p0, %r0, %r5; @!%p0 bra CLB_END;\n",
-    " ld.param.u64 %rd2, [p_b]; ld.param.u64 %rd3, [p_bias]; ld.param.f32 %f4, [p_scale];\n",
-    " mul.wide.u32 %rd4, %r0, %r4; shl.b64 %rd4, %rd4, 2; add.u64 %rd2, %rd2, %rd4;\n",
+    "CLB_B0: mov.u32 %r7, %r0; ld.param.u64 %rd2, [p_b]; ld.param.u64 %rd3, [p_bias]; ld.param.f32 %f4, [p_scale];\n",
+    "CLB_BL: setp.ge.u32 %p0, %r7, %r5; @%p0 bra CLB_END;\n",
+    " mul.wide.u32 %rd4, %r7, %r4; shl.b64 %rd4, %rd4, 2; add.u64 %rd4, %rd2, %rd4;\n",
     " mov.f32 %f0, 0f00000000; mov.u32 %r10, 0;\n",
     "CLB_BD: setp.ge.u32 %p1, %r10, %r4; @%p1 bra CLB_BS;\n",
     " shl.b32 %r8, %r10, 2; mov.u32 %r9, sm_h; add.u32 %r9, %r9, %r8; ld.shared.f32 %f1, [%r9];\n",
-    " cvt.u64.u32 %rd5, %r8; add.u64 %rd6, %rd2, %rd5; ld.global.nc.f32 %f2, [%rd6];\n",
+    " cvt.u64.u32 %rd5, %r8; add.u64 %rd6, %rd4, %rd5; ld.global.nc.f32 %f2, [%rd6];\n",
     " fma.rn.f32 %f0, %f1, %f2, %f0; add.u32 %r10, %r10, 1; bra CLB_BD;\n",
-    "CLB_BS: mul.f32 %f0, %f0, %f4; cvt.u64.u32 %rd5, %r0; shl.b64 %rd5, %rd5, 2; add.u64 %rd6, %rd3, %rd5; st.global.f32 [%rd6], %f0;\n",
+    "CLB_BS: mul.f32 %f0, %f0, %f4; cvt.u64.u32 %rd5, %r7; shl.b64 %rd5, %rd5, 2; add.u64 %rd6, %rd3, %rd5; st.global.f32 [%rd6], %f0;\n",
+    " add.u32 %r7, %r7, 256; bra CLB_BL;\n",
     "CLB_END: ret;\n}\n\0",
 );

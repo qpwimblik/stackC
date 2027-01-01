@@ -449,7 +449,8 @@ fn find_rust_lld_path() -> Option<PathBuf> {
 }
 
 fn configure_rustc_opt_cmd(cmd: &mut Command, fat_lto: bool) {
-    cmd.arg("-C").arg("opt-level=3")
+    cmd.arg("--edition=2021")
+        .arg("-C").arg("opt-level=3")
         .arg("-C").arg("target-cpu=native")
         .arg("-C").arg(if fat_lto { "lto=fat" } else { "lto=thin" })
         .arg("-C").arg("codegen-units=1")

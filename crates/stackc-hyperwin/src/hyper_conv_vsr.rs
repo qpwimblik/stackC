@@ -575,6 +575,11 @@ mod d3d_vsr {
             if self.out_stg.is_null() {
                 return Err("staging readback texture not created".to_string());
             }
+            let pw = pw.min(self.dw);
+            let ph = ph.min(self.dh);
+            if pw == 0 || ph == 0 {
+                return Ok(Vec::new());
+            }
             let x0 = x0.min(self.dw.saturating_sub(pw));
             let y0 = y0.min(self.dh.saturating_sub(ph));
             let mut out = vec![0u16; pw * ph];
@@ -812,18 +817,16 @@ pub fn hc_vsr_runtime_active_cached() -> bool {
 // ============================================================================
 
 /// Pillar 1: `HyperSAT` (`CdclSolver`) formal gate verifying RTX VSR preconditions & GPU headroom.
-pub fn hc_vsr_hypersat_gate(
+pub fn hc_vsr_hypersat_gate_with_telemetry(
     sw: usize,
     sh: usize,
     dw: usize,
     dh: usize,
     src_is_hdr: bool,
     vsr_active: bool,
+    free_vram_mb: u64,
+    temp_c: f32,
 ) -> (bool, String) {
-    let free_vram_mb = probe_lm4_gpu_status().free_vram_mb;
-    let tele = probe_rtx_video_engine();
-    let temp_c = if tele.temp_c > 1.0 { tele.temp_c } else { 55.0 };
-
     let res_min_ok = sh >= 360;
     let res_max_ok = sh <= 1440;
     let upscale_ok = dw > sw || dh > sh;
@@ -864,6 +867,20 @@ pub fn hc_vsr_hypersat_gate(
         )
     };
     (ok, reason)
+}
+
+pub fn hc_vsr_hypersat_gate(
+    sw: usize,
+    sh: usize,
+    dw: usize,
+    dh: usize,
+    src_is_hdr: bool,
+    vsr_active: bool,
+) -> (bool, String) {
+    let free_vram_mb = probe_lm4_gpu_status().free_vram_mb;
+    let tele = probe_rtx_video_engine();
+    let temp_c = if tele.temp_c > 1.0 { tele.temp_c } else { 55.0 };
+    hc_vsr_hypersat_gate_with_telemetry(sw, sh, dw, dh, src_is_hdr, vsr_active, free_vram_mb, temp_c)
 }
 
 /// Pillar 2: `SWAR21` 3-engine Pareto auto-selector ranking RTX VSR vs Real-ESRGAN vs Analytic CUDA.
@@ -1053,7 +1070,7 @@ impl RtxVsrFrameEngine {
         let mut pipe = d3d_vsr::D3dVsrPipeline::new(sw, sh, dw, dh, true)?;
         let probe_nv12 = build_probe_nv12(pipe.sw, pipe.sh);
         pipe.upload_nv12(&probe_nv12)?;
-        let (x0, y0) = (pipe.dw / 2 - 64, pipe.dh / 2 - 64);
+        let (x0, y0) = ((pipe.dw / 2).saturating_sub(64), (pipe.dh / 2).saturating_sub(64));
         pipe.blt_vsr(false, 0)?;
         let p0 = pipe.readback_patch_g10(x0, y0, 128, 128)?;
         pipe.blt_vsr(true, 1)?;
@@ -1140,6 +1157,7 @@ impl RtxVsrFrameEngine {
 
         if static_hit {
             self.frames_skipped += 1;
+            self.ofa_flow = None;
             if let Some(ref mut gc) = self.gpu_conv {
                 gc.reuse_prev_slot();
             }
@@ -1528,27 +1546,43 @@ pub fn hc_vsr_plan_image_tiles(
 
     let mut tiles = Vec::with_capacity(best_nx * best_ny);
     for iy in 0..best_ny {
+        let in_y0 = if best_ny == 1 {
+            0
+        } else if iy + 1 == best_ny {
+            sh.saturating_sub(tih) & !1
+        } else {
+            ((iy * sh) / best_ny)
+                .saturating_sub(pad_in)
+                .min(sh.saturating_sub(tih))
+                & !1
+        };
         let out_y0 = if best_ny == 1 {
             0
         } else if iy + 1 == best_ny {
             dh.saturating_sub(toh)
         } else {
-            ((iy * dh) / best_ny).saturating_sub(poy).min(dh.saturating_sub(toh))
+            ((in_y0 as f64 * dh as f64 / sh as f64).round() as usize)
+                .min(dh.saturating_sub(toh))
         };
-        let in_y0 = ((out_y0 as f64 * sh as f64 / dh as f64).round() as usize)
-            .min(sh.saturating_sub(tih))
-            & !1;
         for ix in 0..best_nx {
+            let in_x0 = if best_nx == 1 {
+                0
+            } else if ix + 1 == best_nx {
+                sw.saturating_sub(tiw) & !1
+            } else {
+                ((ix * sw) / best_nx)
+                    .saturating_sub(pad_in)
+                    .min(sw.saturating_sub(tiw))
+                    & !1
+            };
             let out_x0 = if best_nx == 1 {
                 0
             } else if ix + 1 == best_nx {
                 dw.saturating_sub(tow)
             } else {
-                ((ix * dw) / best_nx).saturating_sub(pox).min(dw.saturating_sub(tow))
+                ((in_x0 as f64 * dw as f64 / sw as f64).round() as usize)
+                    .min(dw.saturating_sub(tow))
             };
-            let in_x0 = ((out_x0 as f64 * sw as f64 / dw as f64).round() as usize)
-                .min(sw.saturating_sub(tiw))
-                & !1;
             tiles.push(ImgVsrTile {
                 in_x0,
                 in_y0,
@@ -1715,7 +1749,7 @@ pub fn hc_vsr_upscale_rgb24_image(
         // Differential activation proof before running tiles (zero silent blurry bypass).
         let probe_nv12 = build_probe_nv12(pipe.sw, pipe.sh);
         pipe.upload_nv12(&probe_nv12)?;
-        let (px0, py0) = (pipe.dw / 2 - 64, pipe.dh / 2 - 64);
+        let (px0, py0) = ((pipe.dw / 2).saturating_sub(64), (pipe.dh / 2).saturating_sub(64));
         pipe.blt_vsr(false, 0)?;
         let p0 = pipe.readback_patch_g10(px0, py0, 128, 128)?;
         pipe.blt_vsr(true, 1)?;
@@ -1872,11 +1906,15 @@ mod tests {
 
     #[test]
     fn vsr_hypersat_gate_and_swar21_pareto_selector() {
-        let (ok, msg) = hc_vsr_hypersat_gate(640, 360, 3840, 2160, false, true);
+        let (ok, msg) = hc_vsr_hypersat_gate_with_telemetry(640, 360, 3840, 2160, false, true, 4096, 55.0);
         assert!(ok, "expected SAT for 360p->4K SDR VSR: {}", msg);
-        let (bad_hdr, _) = hc_vsr_hypersat_gate(640, 360, 3840, 2160, true, true);
+        let (bad_temp, _) = hc_vsr_hypersat_gate_with_telemetry(640, 360, 3840, 2160, false, true, 4096, 90.0);
+        assert!(!bad_temp, "expected UNSAT for over-temp 90C GPU");
+        let (bad_vram, _) = hc_vsr_hypersat_gate_with_telemetry(640, 360, 3840, 2160, false, true, 500, 55.0);
+        assert!(!bad_vram, "expected UNSAT for low VRAM");
+        let (bad_hdr, _) = hc_vsr_hypersat_gate_with_telemetry(640, 360, 3840, 2160, true, true, 4096, 55.0);
         assert!(!bad_hdr, "expected UNSAT for HDR source");
-        let (bad_tiny, _) = hc_vsr_hypersat_gate(320, 240, 3840, 2160, false, true);
+        let (bad_tiny, _) = hc_vsr_hypersat_gate_with_telemetry(320, 240, 3840, 2160, false, true, 4096, 55.0);
         assert!(!bad_tiny, "expected UNSAT for sub-360p");
 
         assert_eq!(hc_vsr_pareto_select_engine(640, 360, 3840, 2160, false, true, true), AutoSrChoice::RtxVsr);

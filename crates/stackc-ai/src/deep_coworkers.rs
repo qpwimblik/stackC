@@ -1206,8 +1206,8 @@ impl CoWorker32 {
                 order = screened;
             }
         }
-        let mut best: Option<(CoWorker32, f32, bool, f32)> = None;
-        for idx in order {
+        let mut best: Option<(usize, f32, bool, f32, f32)> = None;
+        for idx in order.into_iter().take(4) {
             let (spec, ref cand) = candidates[idx];
             let v_after = cand.cw_eval_loss(eval_samples);
             let a_after = cand.cw_eval_loss(anchor_samples);
@@ -1215,16 +1215,17 @@ impl CoWorker32 {
                 let score = v_after + 0.5 * a_after;
                 let replace = match best {
                     None => true,
-                    Some((_, _, _, best_sc)) => score < best_sc,
+                    Some((_, _, _, best_sc, _)) => score < best_sc,
                 };
                 if replace {
-                    best = Some((cand.clone(), spec.tau, spec.use_slerp, score));
+                    best = Some((idx, spec.tau, spec.use_slerp, score, v_after));
                 }
             }
         }
-        if let Some((mut win, tau, used_slerp, _)) = best {
+        if let Some((best_idx, tau, used_slerp, _, best_v_after)) = best {
+            let (_, mut win) = candidates.swap_remove(best_idx);
             win.evolution_gen = self.evolution_gen + 1;
-            win.last_loss = win.cw_eval_loss(eval_samples);
+            win.last_loss = best_v_after;
             win.plasticity = teacher.plasticity;
             *self = win;
             return (true, tau, used_slerp);

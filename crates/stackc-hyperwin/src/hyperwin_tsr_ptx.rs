@@ -16,8 +16,8 @@ use stackc::hf_tspline_cuda::CudaMiniRuntime;
 
 /// CUDA 13.5-safe PTX 7.5 (`sm_75`): TSR-Ultra 5.0 OFA-fused linear-light anti-banding kernel.
 pub const HF_TSR_ULTRA5_OFAFUSED_LINEAR_ZCBF_PTX: &str = concat!(
-    ".version 7.5\n",
-    ".target sm_75\n",
+    ".version 6.0\n",
+    ".target sm_50\n",
     ".address_size 64\n\n",
     ".visible .entry hf_tsr_ultra5_ofafused_linear_zcbf_bgra(\n",
     "    .param .u64 p_prev,\n",
@@ -131,6 +131,8 @@ pub const HF_TSR_ULTRA5_OFAFUSED_LINEAR_ZCBF_PTX: &str = concat!(
     "    setp.ne.u64 %p17, %rd9, 0;\n",
     "    @!%p17 bra U5_NO_FLOW_DEC;\n",
     "    shr.u32 %r32, %r0, 2; shr.u32 %r33, %r1, 2;\n",
+    "    shr.u32 %r34, %r31, 2; max.u32 %r34, %r34, 1; sub.u32 %r34, %r34, 1; min.u32 %r32, %r32, %r34;\n",
+    "    shr.u32 %r34, %r3, 2; max.u32 %r34, %r34, 1; sub.u32 %r34, %r34, 1; min.u32 %r33, %r33, %r34;\n",
     "    mul.wide.u32 %rd8, %r32, 4; mad.lo.u32 %r34, %r33, %r31, 0; mul.wide.u32 %rd10, %r34, 1;\n",
     "    add.u64 %rd10, %rd9, %rd10; add.u64 %rd10, %rd10, %rd8; ld.global.u32 %r37, [%rd10];\n",
     "    mov.b32 %rs0, %r37; shl.b32 %rs0, %rs0, 16; shr.s32 %rs0, %rs0, 16; cvt.rn.f32.s32 %f70, %rs0; mul.f32 %f70, %f70, 0f3D000000;\n",
@@ -156,14 +158,25 @@ pub const HF_TSR_ULTRA5_OFAFUSED_LINEAR_ZCBF_PTX: &str = concat!(
     "    setp.lt.f32 %p16, %f38, %f37;\n",
     "    or.pred %p8, %p8, %p16;\n",
     "    @!%p8 bra U5_NO_SHIMMER;\n",
-    // Motion-compensated prev_mc: reuse decoded OFA 4x4 S10.5 flow if p_flow_bwd != 0, else 5-point +-2px search
+    // 4-tap bilinear subpixel OFA prev_mc fetch (eliminates nearest-snap jitter on fractional flows)
     "    @!%p17 bra U5_FALLBACK_5PT;\n",
-    "    cvt.rn.f32.u32 %f72, %r0; add.f32 %f72, %f72, %f70; max.f32 %f72, %f72, 0f00000000; cvt.rn.f32.u32 %f73, %r8; min.f32 %f72, %f72, %f73; cvt.rni.u32.f32 %r35, %f72;\n",
-    "    cvt.rn.f32.u32 %f72, %r1; add.f32 %f72, %f72, %f71; max.f32 %f72, %f72, 0f00000000; cvt.rn.f32.u32 %f73, %r9; min.f32 %f72, %f72, %f73; cvt.rni.u32.f32 %r36, %f72;\n",
-    "    mad.lo.u32 %r36, %r36, %r2, %r35; mul.wide.u32 %rd8, %r36, 4; add.u64 %rd8, %rd0, %rd8; ld.global.u32 %r37, [%rd8];\n",
-    "    and.b32 %r22, %r37, 255; cvt.rn.f32.u32 %f5, %r22;\n",
-    "    shr.u32 %r22, %r37, 8; and.b32 %r22, %r22, 255; cvt.rn.f32.u32 %f6, %r22;\n",
-    "    shr.u32 %r22, %r37, 16; and.b32 %r22, %r22, 255; cvt.rn.f32.u32 %f7, %r22;\n",
+    "    cvt.rn.f32.u32 %f72, %r0; add.f32 %f72, %f72, %f70; max.f32 %f72, %f72, 0f00000000; cvt.rn.f32.u32 %f73, %r8; min.f32 %f72, %f72, %f73;\n",
+    "    cvt.rmi.f32.f32 %f74, %f72; sub.f32 %f75, %f72, %f74; cvt.rzi.u32.f32 %r32, %f74; add.u32 %r33, %r32, 1; min.u32 %r33, %r33, %r8;\n",
+    "    cvt.rn.f32.u32 %f72, %r1; add.f32 %f72, %f72, %f71; max.f32 %f72, %f72, 0f00000000; cvt.rn.f32.u32 %f73, %r9; min.f32 %f72, %f72, %f73;\n",
+    "    cvt.rmi.f32.f32 %f74, %f72; sub.f32 %f76, %f72, %f74; cvt.rzi.u32.f32 %r34, %f74; add.u32 %r35, %r34, 1; min.u32 %r35, %r35, %r9;\n",
+    "    mad.lo.u32 %r36, %r34, %r2, %r32; mul.wide.u32 %rd8, %r36, 4; add.u64 %rd8, %rd0, %rd8; ld.global.nc.u32 %r37, [%rd8];\n",
+    "    mad.lo.u32 %r36, %r34, %r2, %r33; mul.wide.u32 %rd8, %r36, 4; add.u64 %rd8, %rd0, %rd8; ld.global.nc.u32 %r40, [%rd8];\n",
+    "    mad.lo.u32 %r36, %r35, %r2, %r32; mul.wide.u32 %rd8, %r36, 4; add.u64 %rd8, %rd0, %rd8; ld.global.nc.u32 %r41, [%rd8];\n",
+    "    mad.lo.u32 %r36, %r35, %r2, %r33; mul.wide.u32 %rd8, %r36, 4; add.u64 %rd8, %rd0, %rd8; ld.global.nc.u32 %r42, [%rd8];\n",
+    "    and.b32 %r22, %r37, 255; cvt.rn.f32.u32 %f70, %r22; and.b32 %r22, %r40, 255; cvt.rn.f32.u32 %f71, %r22; sub.f32 %f71, %f71, %f70; fma.rn.f32 %f70, %f71, %f75, %f70;\n",
+    "    and.b32 %r22, %r41, 255; cvt.rn.f32.u32 %f71, %r22; and.b32 %r22, %r42, 255; cvt.rn.f32.u32 %f72, %r22; sub.f32 %f72, %f72, %f71; fma.rn.f32 %f71, %f72, %f75, %f71;\n",
+    "    sub.f32 %f71, %f71, %f70; fma.rn.f32 %f5, %f71, %f76, %f70;\n",
+    "    shr.u32 %r22, %r37, 8; and.b32 %r22, %r22, 255; cvt.rn.f32.u32 %f70, %r22; shr.u32 %r22, %r40, 8; and.b32 %r22, %r22, 255; cvt.rn.f32.u32 %f71, %r22; sub.f32 %f71, %f71, %f70; fma.rn.f32 %f70, %f71, %f75, %f70;\n",
+    "    shr.u32 %r22, %r41, 8; and.b32 %r22, %r22, 255; cvt.rn.f32.u32 %f71, %r22; shr.u32 %r22, %r42, 8; and.b32 %r22, %r22, 255; cvt.rn.f32.u32 %f72, %r22; sub.f32 %f72, %f72, %f71; fma.rn.f32 %f71, %f72, %f75, %f71;\n",
+    "    sub.f32 %f71, %f71, %f70; fma.rn.f32 %f6, %f71, %f76, %f70;\n",
+    "    shr.u32 %r22, %r37, 16; and.b32 %r22, %r22, 255; cvt.rn.f32.u32 %f70, %r22; shr.u32 %r22, %r40, 16; and.b32 %r22, %r22, 255; cvt.rn.f32.u32 %f71, %r22; sub.f32 %f71, %f71, %f70; fma.rn.f32 %f70, %f71, %f75, %f70;\n",
+    "    shr.u32 %r22, %r41, 16; and.b32 %r22, %r22, 255; cvt.rn.f32.u32 %f71, %r22; shr.u32 %r22, %r42, 16; and.b32 %r22, %r22, 255; cvt.rn.f32.u32 %f72, %r22; sub.f32 %f72, %f72, %f71; fma.rn.f32 %f71, %f72, %f75, %f71;\n",
+    "    sub.f32 %f71, %f71, %f70; fma.rn.f32 %f7, %f71, %f76, %f70;\n",
     "    bra U5_SHIMMER_FILTER;\n",
     "U5_FALLBACK_5PT:\n",
     "    setp.gt.u32 %p10, %r0, 1; selp.u32 %r32, %r0, 2, %p10; sub.u32 %r32, %r32, 2;\n",
@@ -203,7 +216,12 @@ pub const HF_TSR_ULTRA5_OFAFUSED_LINEAR_ZCBF_PTX: &str = concat!(
     "    setp.lt.f32 %p12, %f73, %f29;\n",
     "    selp.f32 %f5, %f70, %f5, %p12; selp.f32 %f6, %f71, %f6, %p12; selp.f32 %f7, %f72, %f7, %p12;\n",
     "U5_SHIMMER_FILTER:\n",
-    // S^3 inverse-stereographic cosine between raw curr and prev_mc
+    // Clamp outlier (bright firefly OR dark hole) to cardinal envelope [nb_min4, nb_max4] before S^3/ZCBF
+    "    max.f32 %f2, %f2, %f20; min.f32 %f2, %f2, %f23;\n",
+    "    max.f32 %f3, %f3, %f21; min.f32 %f3, %f3, %f24;\n",
+    "    max.f32 %f4, %f4, %f22; min.f32 %f4, %f4, %f25;\n",
+    "    mul.f32 %f33, %f2, 0f3DE978D5; fma.rn.f32 %f33, %f3, 0f3F1645A2, %f33; fma.rn.f32 %f33, %f4, 0f3E991687, %f33;\n",
+    // S^3 inverse-stereographic cosine between clamped curr and prev_mc
     "    mul.f32 %f40, %f2, 0f3B808081; mul.f32 %f41, %f3, 0f3B808081; mul.f32 %f42, %f4, 0f3B808081;\n",
     "    mul.f32 %f43, %f40, %f40; fma.rn.f32 %f43, %f41, %f41, %f43; fma.rn.f32 %f43, %f42, %f42, %f43;\n",
     "    add.f32 %f44, %f43, 0f3F800000; div.rn.f32 %f44, 0f3F800000, %f44;\n",
@@ -220,10 +238,6 @@ pub const HF_TSR_ULTRA5_OFAFUSED_LINEAR_ZCBF_PTX: &str = concat!(
     "    sub.f32 %f58, %f53, 0f3F800000; mul.f32 %f58, %f58, %f54;\n",
     "    mul.f32 %f59, %f45, %f55; fma.rn.f32 %f59, %f46, %f56, %f59;\n",
     "    fma.rn.f32 %f59, %f47, %f57, %f59; fma.rn.f32 %f59, %f48, %f58, %f59;\n",
-    // Clamp outlier (bright firefly OR dark hole) to cardinal envelope [nb_min4, nb_max4]
-    "    max.f32 %f2, %f2, %f20; min.f32 %f2, %f2, %f23;\n",
-    "    max.f32 %f3, %f3, %f21; min.f32 %f3, %f3, %f24;\n",
-    "    max.f32 %f4, %f4, %f22; min.f32 %f4, %f4, %f25;\n",
     // SFB-J ZCBF anti-ghosting barrier
     "    mul.f32 %f75, %f5, 0f3DE978D5; fma.rn.f32 %f75, %f6, 0f3F1645A2, %f75; fma.rn.f32 %f75, %f7, 0f3E991687, %f75;\n",
     "    sub.f32 %f76, %f33, %f75; abs.f32 %f76, %f76;\n",
@@ -236,9 +250,10 @@ pub const HF_TSR_ULTRA5_OFAFUSED_LINEAR_ZCBF_PTX: &str = concat!(
     "    and.pred %p9, %p9, %p13;\n",
     "    @!%p9 bra U5_NO_SHIMMER;\n",
     "    sub.f32 %f78, 0f3F800000, %f76;\n",
-    "    mul.f32 %f2, %f2, %f78; fma.rn.f32 %f2, %f5, %f76, %f2;\n",
-    "    mul.f32 %f3, %f3, %f78; fma.rn.f32 %f3, %f6, %f76, %f3;\n",
-    "    mul.f32 %f4, %f4, %f78; fma.rn.f32 %f4, %f7, %f76, %f4;\n",
+    // Linear-light ZCBF blend (c^2 -> lerp -> sqrt) prevents darkening across high-contrast edges
+    "    mul.f32 %f2, %f2, %f2; mul.f32 %f5, %f5, %f5; mul.f32 %f2, %f2, %f78; fma.rn.f32 %f2, %f5, %f76, %f2; sqrt.rn.f32 %f2, %f2;\n",
+    "    mul.f32 %f3, %f3, %f3; mul.f32 %f6, %f6, %f6; mul.f32 %f3, %f3, %f78; fma.rn.f32 %f3, %f6, %f76, %f3; sqrt.rn.f32 %f3, %f3;\n",
+    "    mul.f32 %f4, %f4, %f4; mul.f32 %f7, %f7, %f7; mul.f32 %f4, %f4, %f78; fma.rn.f32 %f4, %f7, %f76, %f4; sqrt.rn.f32 %f4, %f4;\n",
     "    max.f32 %f2, %f2, %f20; min.f32 %f2, %f2, %f23;\n",
     "    max.f32 %f3, %f3, %f21; min.f32 %f3, %f3, %f24;\n",
     "    max.f32 %f4, %f4, %f22; min.f32 %f4, %f4, %f25;\n",
@@ -299,17 +314,18 @@ pub const HF_TSR_ULTRA5_OFAFUSED_LINEAR_ZCBF_PTX: &str = concat!(
     "    sub.f32 %f114, %f109, %f113; fma.rn.f32 %f101, %f114, 0f3DF5C28F, %f101;\n",
     "    abs.f32 %f102, %f101; fma.rn.f32 %f102, %f102, 0f40200000, 0f3F800000; div.rn.f32 %f101, %f101, %f102;\n",
     "    add.f32 %f111, %f109, %f101; max.f32 %f111, %f111, 0f00000000; sqrt.rn.f32 %f111, %f111;\n",
-    "    fma.rn.f32 %f101, %f111, 0f437F0000, 0f00000000; sub.f32 %f101, %f101, %f107;\n",
+    "    fma.rn.f32 %f101, %f111, 0f437F0000, 0f00000000;\n", // y_new
     // Spatial anti-banding triangular hash dither (+-0.45 LSB), clamped strictly inside [min9, max9]
     "    mul.lo.u32 %r40, %r0, 73; mad.lo.u32 %r40, %r1, 151, %r40;\n",
     "    shr.u32 %r41, %r0, 1; mul.lo.u32 %r41, %r41, 29;\n",
     "    shr.u32 %r42, %r1, 1; mad.lo.u32 %r41, %r42, 53, %r41;\n",
     "    xor.b32 %r40, %r40, %r41; and.b32 %r40, %r40, 255;\n",
     "    cvt.rn.f32.u32 %f115, %r40; fma.rn.f32 %f115, %f115, 0f3B808081, 0fBF000000; mul.f32 %f115, %f115, 0f3F666666;\n",
-    "    add.f32 %f101, %f101, %f115;\n",
-    "    add.f32 %f2, %f2, %f101; max.f32 %f2, %f2, %f60; min.f32 %f2, %f2, %f63;\n",
-    "    add.f32 %f3, %f3, %f101; max.f32 %f3, %f3, %f61; min.f32 %f3, %f3, %f64;\n",
-    "    add.f32 %f4, %f4, %f101; max.f32 %f4, %f4, %f62; min.f32 %f4, %f4, %f65;\n",
+    // Chroma-preserving multiplicative luma sharpening ratio: y_new / max(y_c, 1e-4)
+    "    max.f32 %f102, %f107, 0f38D1B717; div.rn.f32 %f101, %f101, %f102;\n",
+    "    fma.rn.f32 %f2, %f2, %f101, %f115; max.f32 %f2, %f2, %f60; min.f32 %f2, %f2, %f63;\n",
+    "    fma.rn.f32 %f3, %f3, %f101, %f115; max.f32 %f3, %f3, %f61; min.f32 %f3, %f3, %f64;\n",
+    "    fma.rn.f32 %f4, %f4, %f101, %f115; max.f32 %f4, %f4, %f62; min.f32 %f4, %f4, %f65;\n",
     "    max.f32 %f2, %f2, 0f00000000; min.f32 %f2, %f2, 0f437F0000;\n",
     "    max.f32 %f3, %f3, 0f00000000; min.f32 %f3, %f3, 0f437F0000;\n",
     "    max.f32 %f4, %f4, 0f00000000; min.f32 %f4, %f4, 0f437F0000;\n",
@@ -436,9 +452,23 @@ pub fn cpu_tsr_ultra5_ofafused_pixel_ref(
     let is_dark = y_raw * firefly_ratio + 16.0 < yn_min4;
     if is_bright || is_dark {
         let best_p = if let Some((dx, dy)) = decoded_flow {
-            let mx = (x as f32 + dx).clamp(0.0, (w - 1) as f32).round() as usize;
-            let my = (y as f32 + dy).clamp(0.0, (h - 1) as f32).round() as usize;
-            to_f3(read_px(prev, mx, my))
+            let sx = (x as f32 + dx).clamp(0.0, (w - 1) as f32);
+            let sy = (y as f32 + dy).clamp(0.0, (h - 1) as f32);
+            let x0 = sx.floor() as usize;
+            let y0 = sy.floor() as usize;
+            let x1 = (x0 + 1).min(w - 1);
+            let y1 = (y0 + 1).min(h - 1);
+            let fx = sx - x0 as f32;
+            let fy = sy - y0 as f32;
+            let p00 = to_f3(read_px(prev, x0, y0));
+            let p10 = to_f3(read_px(prev, x1, y0));
+            let p01 = to_f3(read_px(prev, x0, y1));
+            let p11 = to_f3(read_px(prev, x1, y1));
+            [
+                (p00[0] + (p10[0] - p00[0]) * fx) * (1.0 - fy) + (p01[0] + (p11[0] - p01[0]) * fx) * fy,
+                (p00[1] + (p10[1] - p00[1]) * fx) * (1.0 - fy) + (p01[1] + (p11[1] - p01[1]) * fx) * fy,
+                (p00[2] + (p10[2] - p00[2]) * fx) * (1.0 - fy) + (p01[2] + (p11[2] - p01[2]) * fx) * fy,
+            ]
         } else {
             let mut bp = p_xy;
             let mut best_sad = sad_xy;
@@ -456,16 +486,20 @@ pub fn cpu_tsr_ultra5_ofafused_pixel_ref(
             }
             bp
         };
-        let cos_s3 = s3_cos_sim_rgb255(c_raw, best_p);
         for ch in 0..3 {
             c[ch] = c[ch].clamp(nb_min4[ch], nb_max4[ch]);
         }
+        let y_clamped = luma_bgra(c);
+        let cos_s3 = s3_cos_sim_rgb255(c, best_p);
         let y_prev_mc = luma_bgra(best_p);
-        let w_zcbf = zcbf_barrier_weight(y_raw, y_prev_mc, yn_max4 - yn_min4, zcbf_gamma);
+        let w_zcbf = zcbf_barrier_weight(y_clamped, y_prev_mc, yn_max4 - yn_min4, zcbf_gamma);
         if cos_s3 > 0.90 && w_zcbf > 0.0 {
             let keep = 1.0_f32 - w_zcbf;
             for ch in 0..3 {
-                c[ch] = (c[ch] * keep + best_p[ch] * w_zcbf).clamp(nb_min4[ch], nb_max4[ch]);
+                c[ch] = ((c[ch] * c[ch]) * keep + (best_p[ch] * best_p[ch]) * w_zcbf)
+                    .max(0.0)
+                    .sqrt()
+                    .clamp(nb_min4[ch], nb_max4[ch]);
             }
         }
     }
@@ -509,10 +543,10 @@ pub fn cpu_tsr_ultra5_ofafused_pixel_ref(
         ^ (x >> 1).wrapping_mul(29).wrapping_add((y >> 1).wrapping_mul(53)))
         & 255;
     let dither = (h_d as f32 * inv255 - 0.5) * 0.9;
-    let delta_tot = (y_new - y_c) + dither;
+    let luma_scale = y_new / y_c.max(1e-4_f32);
     let mut out = [0u8; 4];
     for ch in 0..3 {
-        out[ch] = (c[ch] + delta_tot).clamp(min9[ch], max9[ch]).round().clamp(0.0, 255.0) as u8;
+        out[ch] = (c[ch] * luma_scale + dither).clamp(min9[ch], max9[ch]).round().clamp(0.0, 255.0) as u8;
     }
     out[3] = 255;
     out
@@ -536,7 +570,7 @@ pub fn cpu_tsr_ultra2_aniso_zcbf_pixel_ref(
 
 pub use cpu_tsr_ultra2_aniso_zcbf_pixel_ref as cpu_tsr_ultra3_shared_luma_zcbf_pixel_ref;
 
-type GraphKey = (u64, u64, u64, u32, u32, u32, u32, u32, u32, u32);
+type GraphKey = (u64, u64, u64, u64, u32, u32, u32, u32, u32, u32, u32);
 
 struct CachedGraph {
     key: GraphKey,
@@ -559,7 +593,7 @@ pub struct TsrUltra2PostCuda {
     h_out: *mut u8,
     pinned_bytes: usize,
     has_prev: bool,
-    graphs: [Option<CachedGraph>; 2],
+    graphs: [Option<CachedGraph>; 3],
     pub pinned_dma_active: bool,
     pub graph_used: bool,
 }
@@ -672,7 +706,7 @@ impl TsrUltra2PostCuda {
             h_out,
             pinned_bytes,
             has_prev: false,
-            graphs: [None, None],
+            graphs: [None, None, None],
             pinned_dma_active,
             graph_used: false,
         })
@@ -727,20 +761,22 @@ impl TsrUltra2PostCuda {
         d_out: u64,
         d_flow_bwd: u64,
         flow_stride: u32,
+        w: usize,
+        h: usize,
         cl: f32,
         fr: f32,
         zg: f32,
         hl: u32,
     ) -> Result<(), String> {
         let (mut dp, mut dc, mut do_, mut dfb) = (d_prev, d_curr, d_out, d_flow_bwd);
-        let (mut fs_u, mut wu, mut hu) = (flow_stride, self.w as u32, self.h as u32);
+        let (mut fs_u, mut wu, mut hu) = (flow_stride, w.max(1) as u32, h.max(1) as u32);
         let (mut cl_v, mut fr_v, mut zg_v, mut hl_v) = (cl, fr, zg, hl);
         let gx = wu.div_ceil(16);
         let gy = hu.div_ceil(16);
-        let key: GraphKey = (dp, dc, dfb, fs_u, wu, hu, cl.to_bits(), fr.to_bits(), zg.to_bits(), hl);
+        let key: GraphKey = (dp, dc, do_, dfb, fs_u, wu, hu, cl.to_bits(), fr.to_bits(), zg.to_bits(), hl);
 
         if self.rt.supports_cuda_graphs() && self.stream != 0 {
-            let slot_idx = usize::from(dp < dc);
+            let slot_idx = if dp > dc { 0 } else if dp < dc { 1 } else { 2 };
             if let Some(ref g) = self.graphs[slot_idx] {
                 if g.key == key {
                     self.rt.launch_graph(g.exec, self.stream)?;
@@ -830,15 +866,17 @@ impl TsrUltra2PostCuda {
             self.d_out,
             d_flow_bwd,
             flow_stride,
+            self.w,
+            self.h,
             clarity.clamp(0.0, 0.50),
             firefly_ratio.clamp(1.1, 3.0),
             zcbf_gamma.clamp(0.0, 1.0),
             u32::from(hud_lock),
         )?;
         if self.pinned_dma_active && !self.h_out.is_null() && self.pinned_bytes >= need {
-            // SAFETY: `self.h_out` is a live portable pinned allocation of `pinned_bytes >= need`.
+            // SAFETY: `self.h_out` is a live portable pinned allocation; awaited before reading.
             let pin_out = unsafe { std::slice::from_raw_parts_mut(self.h_out, need) };
-            self.rt.dtoh_async(pin_out, self.d_out, self.stream)?;
+            unsafe { self.rt.dtoh_async(pin_out, self.d_out, self.stream)?; }
             if self.stream != 0 {
                 self.rt.await_cuda_stream(self.stream)?;
             } else {
@@ -846,7 +884,8 @@ impl TsrUltra2PostCuda {
             }
             out[..need].copy_from_slice(pin_out);
         } else {
-            self.rt.dtoh_async(&mut out[..need], self.d_out, self.stream)?;
+            // SAFETY: `out` stays live until `await_cuda_stream`/`sync` completes below.
+            unsafe { self.rt.dtoh_async(&mut out[..need], self.d_out, self.stream)?; }
             if self.stream != 0 {
                 self.rt.await_cuda_stream(self.stream)?;
             } else {
@@ -881,37 +920,36 @@ impl TsrUltra2PostCuda {
         }
         let t0 = Instant::now();
         if self.pinned_dma_active && !self.h_curr.is_null() && self.pinned_bytes >= need {
-            // SAFETY: `self.h_curr` is a live portable pinned allocation of `pinned_bytes >= need`.
+            // SAFETY: `self.h_curr` is a live portable pinned allocation; awaited before return.
             let pin_in = unsafe { std::slice::from_raw_parts_mut(self.h_curr, need) };
             pin_in.copy_from_slice(&curr[..need]);
-            self.rt.htod_async(self.d_curr, pin_in, self.stream)?;
+            unsafe { self.rt.htod_async(self.d_curr, pin_in, self.stream)?; }
         } else {
-            self.rt.htod_async(self.d_curr, &curr[..need], self.stream)?;
+            // SAFETY: `curr` stays borrowed until `await_cuda_stream`/`sync` below completes.
+            unsafe { self.rt.htod_async(self.d_curr, &curr[..need], self.stream)?; }
         }
         if reset {
-            if self.stream != 0 {
-                self.rt.await_cuda_stream(self.stream)?;
-            }
-            self.rt.memcpy_dtod(self.d_prev, self.d_curr, need)?;
-            self.rt.sync()?;
+            // Zero-copy scene-cut: launch with (d_curr, d_curr) instead of DtoD copy + sync!
             self.has_prev = true;
         }
-        let (dp, dc, do_) = (self.d_prev, self.d_curr, self.d_out);
+        let (dp, dc, do_, sw, sh) = (if reset { self.d_curr } else { self.d_prev }, self.d_curr, self.d_out, self.w, self.h);
         self.launch_cached_or_direct(
             dp,
             dc,
             do_,
             0,
             0,
+            sw,
+            sh,
             clarity.clamp(0.0, 0.50),
             firefly_ratio.clamp(1.1, 3.0),
             zcbf_gamma.clamp(0.0, 1.0),
             u32::from(hud_lock),
         )?;
         if self.pinned_dma_active && !self.h_out.is_null() && self.pinned_bytes >= need {
-            // SAFETY: `self.h_out` is a live portable pinned allocation of `pinned_bytes >= need`.
+            // SAFETY: `self.h_out` is a live portable pinned allocation; awaited before reading.
             let pin_out = unsafe { std::slice::from_raw_parts_mut(self.h_out, need) };
-            self.rt.dtoh_async(pin_out, self.d_out, self.stream)?;
+            unsafe { self.rt.dtoh_async(pin_out, self.d_out, self.stream)?; }
             if self.stream != 0 {
                 self.rt.await_cuda_stream(self.stream)?;
             } else {
@@ -919,7 +957,8 @@ impl TsrUltra2PostCuda {
             }
             out[..need].copy_from_slice(pin_out);
         } else {
-            self.rt.dtoh_async(&mut out[..need], self.d_out, self.stream)?;
+            // SAFETY: `out` stays live until `await_cuda_stream`/`sync` completes below.
+            unsafe { self.rt.dtoh_async(&mut out[..need], self.d_out, self.stream)?; }
             if self.stream != 0 {
                 self.rt.await_cuda_stream(self.stream)?;
             } else {
@@ -952,13 +991,15 @@ impl TsrUltra2PostCuda {
         self.rt.htod_slice(self.d_prev, &prev[..need])?;
         self.rt.htod_slice(self.d_curr, &curr[..need])?;
         let t0 = Instant::now();
-        let (dp, dc, do_) = (self.d_prev, self.d_curr, self.d_out);
+        let (dp, dc, do_, sw, sh) = (self.d_prev, self.d_curr, self.d_out, self.w, self.h);
         self.launch_cached_or_direct(
             dp,
             dc,
             do_,
             0,
             0,
+            sw,
+            sh,
             clarity.clamp(0.0, 0.50),
             firefly_ratio.clamp(1.1, 3.0),
             zcbf_gamma.clamp(0.0, 1.0),
@@ -991,8 +1032,6 @@ impl TsrUltra2PostCuda {
         if d_prev == 0 || d_curr == 0 || d_out == 0 {
             return Err("tsr_ultra5_null_dev_ptr".to_string());
         }
-        self.w = w.max(1);
-        self.h = h.max(1);
         let t0 = Instant::now();
         self.launch_cached_or_direct(
             d_prev,
@@ -1000,6 +1039,8 @@ impl TsrUltra2PostCuda {
             d_out,
             0,
             0,
+            w,
+            h,
             clarity.clamp(0.0, 0.50),
             firefly_ratio.clamp(1.1, 3.0),
             zcbf_gamma.clamp(0.0, 1.0),

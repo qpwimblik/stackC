@@ -19,8 +19,8 @@ pub const REC_THUMB_BYTES: usize = REC_THUMB_W * REC_THUMB_H;
 /// 2. `hf_rec_bgra_to_nv12_dither_thumb`: BT.709 limited-range 8-bit NV12 + +-0.45 LSB anti-band dither.
 /// 3. `hf_rec_thumb_160x90_from_y`: 160x90 u8 luma thumbnail for BalTrit64 cut/dup + ROI QP-delta map.
 pub const HF_REC_CONVERT_PTX: &str = concat!(
-    ".version 7.8\n",
-    ".target sm_75\n",
+    ".version 6.0\n",
+    ".target sm_50\n",
     ".address_size 64\n\n",
     // =========================================================================
     // Kernel 1: BGRA8 -> P010LE (BT.709 limited range, +-0.45 LSB dither)
@@ -553,9 +553,9 @@ impl RecCudaConvertSession {
             self.rt.launch_kernel_on_stream(self.fn_thumb, [10, 6, 1], [16, 16, 1], 0, self.stream, &mut p2)?;
         }
         if self.pinned_ok && !self.h_thumb.is_null() {
-            // SAFETY: `self.h_thumb` is a live portable pinned allocation of `REC_THUMB_BYTES`.
+            // SAFETY: `self.h_thumb` is a live portable pinned allocation; awaited before reading.
             let pin_t = unsafe { std::slice::from_raw_parts_mut(self.h_thumb, REC_THUMB_BYTES) };
-            self.rt.dtoh_async(pin_t, self.d_thumb, self.stream)?;
+            unsafe { self.rt.dtoh_async(pin_t, self.d_thumb, self.stream)?; }
             if self.stream != 0 {
                 self.rt.await_cuda_stream(self.stream)?;
             } else {
@@ -563,7 +563,8 @@ impl RecCudaConvertSession {
             }
             out_thumb[..REC_THUMB_BYTES].copy_from_slice(pin_t);
         } else {
-            self.rt.dtoh_async(&mut out_thumb[..REC_THUMB_BYTES], self.d_thumb, self.stream)?;
+            // SAFETY: `out_thumb` stays live until `await_cuda_stream`/`sync` completes below.
+            unsafe { self.rt.dtoh_async(&mut out_thumb[..REC_THUMB_BYTES], self.d_thumb, self.stream)?; }
             if self.stream != 0 {
                 self.rt.await_cuda_stream(self.stream)?;
             } else {
@@ -580,12 +581,13 @@ impl RecCudaConvertSession {
         }
         let t0 = Instant::now();
         if self.pinned_ok && !self.h_bgra.is_null() {
-            // SAFETY: `self.h_bgra` is a live portable pinned allocation of `self.bgra_bytes`.
+            // SAFETY: `self.h_bgra` is a live portable pinned allocation; stream awaited in `run_kernels_and_fetch_thumb`.
             let pin_in = unsafe { std::slice::from_raw_parts_mut(self.h_bgra, self.bgra_bytes) };
             pin_in.copy_from_slice(&bgra[..self.bgra_bytes]);
-            self.rt.htod_async(self.d_bgra, pin_in, self.stream)?;
+            unsafe { self.rt.htod_async(self.d_bgra, pin_in, self.stream)?; }
         } else {
-            self.rt.htod_async(self.d_bgra, &bgra[..self.bgra_bytes], self.stream)?;
+            // SAFETY: `bgra` stays borrowed and live until `run_kernels_and_fetch_thumb` syncs `self.stream`.
+            unsafe { self.rt.htod_async(self.d_bgra, &bgra[..self.bgra_bytes], self.stream)?; }
         }
         self.run_kernels_and_fetch_thumb(self.d_bgra, out_thumb)?;
         Ok(t0.elapsed().as_secs_f64() * 1000.0)

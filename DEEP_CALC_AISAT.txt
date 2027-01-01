@@ -1,1 +1,1 @@
-AISAT1|banks=4x4MiB=16MiB|steps=5523|solves=4626|repairs=32/105(30%)|dpo=17|cred=+0.0%|us=137.72|val=0.1162|hot=27
+AISAT1|banks=4x4MiB=16MiB|steps=5561|solves=4647|repairs=32/105(30%)|dpo=17|cred=+0.0%|us=53.64|val=0.1292|hot=27

@@ -477,12 +477,22 @@ impl FrameSimulator {
                 self.next_cache_slot += 1;
                 s
             });
-            if let Some(vs) = self.vars.get_mut(&root) {
+            let stack_opt = if let Some(vs) = self.vars.get_mut(&root) {
                 vs.in_cache = true;
                 vs.cache_bytes = cb;
                 vs.cache_slot = Some(assigned_slot);
+                vs.stack_name.clone()
+            } else {
+                None
+            };
+            if let Some(sn) = stack_opt {
+                let cur = self.cur_stack_usage.entry(sn.clone()).or_insert((0, 0));
+                cur.1 += cb;
+                let pk = self.peak_stack_usage.entry(sn).or_insert((0, 0));
+                pk.1 = pk.1.max(cur.1);
+            } else {
+                self.live_cache += cb;
             }
-            self.live_cache += cb;
             self.update_peaks();
         }
     }
@@ -1180,7 +1190,7 @@ impl FrameSimulator {
             }
         }
         let lanes = match (width, height) {
-            (Expr::Int { val: w, .. }, Expr::Int { val: h, .. }) => ((*w).max(1) * (*h).max(1)) as usize,
+            (Expr::Int { val: w, .. }, Expr::Int { val: h, .. }) => ((*w).max(1) as usize).saturating_mul((*h).max(1) as usize),
             _ => 64,
         };
         v.add_par_lanes(lanes.min(1024));
@@ -1249,8 +1259,12 @@ impl FrameSimulator {
             let idx = k.find('[')?;
             let base = &k[..idx];
             let rest = k.get(idx + 1..k.len().checked_sub(1)?)?;
-            let (lo_s, hi_s) = rest.split_once("..")?;
-            Some((base, lo_s.parse().ok()?, hi_s.parse().ok()?))
+            if let Some((lo_s, hi_s)) = rest.split_once("..") {
+                Some((base, lo_s.parse().ok()?, hi_s.parse().ok()?))
+            } else {
+                let i: i64 = rest.parse().ok()?;
+                Some((base, i, i.saturating_add(1)))
+            }
         }
         fn keys_conflict(a: &str, b: &str) -> bool {
             if a == b { return true; }

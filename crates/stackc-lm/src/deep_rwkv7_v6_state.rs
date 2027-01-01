@@ -393,8 +393,19 @@ impl PersistentDraftTable {
         }
         w.flush().map_err(|e| format!("flush draft: {}", e))?;
         drop(w);
-        if path.exists() { let _ = fs::remove_file(&path); }
-        fs::rename(&tmp, &path).map_err(|e| format!("rename draft: {}", e))
+        if path.exists() {
+            let bak = path.with_extension("rwkvdr.bak");
+            let _ = fs::remove_file(&bak);
+            fs::rename(&path, &bak).map_err(|e| format!("backup draft: {}", e))?;
+            if let Err(e) = fs::rename(&tmp, &path) {
+                let _ = fs::rename(&bak, &path);
+                return Err(format!("rename draft: {}", e));
+            }
+            let _ = fs::remove_file(&bak);
+            Ok(())
+        } else {
+            fs::rename(&tmp, &path).map_err(|e| format!("rename draft: {}", e))
+        }
     }
 
     pub fn load_from_disk(&self, ws: &Path) -> usize {
@@ -465,8 +476,18 @@ impl PersistentPrefixDiskCache {
         w.write_all(state_bytes).map_err(|e| format!("wr state: {}", e))?;
         w.flush().map_err(|e| format!("flush st: {}", e))?;
         drop(w);
-        if path.exists() { let _ = fs::remove_file(&path); }
-        fs::rename(&tmp, &path).map_err(|e| format!("rename st: {}", e))?;
+        if path.exists() {
+            let bak = path.with_extension("rwkvst.bak");
+            let _ = fs::remove_file(&bak);
+            fs::rename(&path, &bak).map_err(|e| format!("backup st: {}", e))?;
+            if let Err(e) = fs::rename(&tmp, &path) {
+                let _ = fs::rename(&bak, &path);
+                return Err(format!("rename st: {}", e));
+            }
+            let _ = fs::remove_file(&bak);
+        } else {
+            fs::rename(&tmp, &path).map_err(|e| format!("rename st: {}", e))?;
+        }
         Self::prune_old(&d);
         Ok(())
     }
@@ -541,6 +562,8 @@ enum JsonFsmState {
     ExpectArrValOrEnd,
     ValStr,
     ValEsc,
+    KeyHex(u8),
+    ValHex(u8),
     LitTrue(u8),
     LitFalse(u8),
     LitNull(u8),
@@ -559,10 +582,11 @@ enum JsonFsmState {
 #[derive(Clone, Copy, Debug)]
 pub struct RwkvJsonFsm {
     state: JsonFsmState,
-    stack: [u8; 4], // 1 = object, 2 = array
+    stack: [u8; 8], // 1 = object, 2 = array
     depth: usize,
     ws_run: u8,
-    str_len: u8,
+    str_len: u16,
+    utf8_rem: u8,
     req_keys: [[u8; 24]; 4],
     req_lens: [u8; 4],
     req_count: u8,
@@ -576,10 +600,11 @@ impl RwkvJsonFsm {
     pub fn new_after_open_brace() -> Self {
         Self {
             state: JsonFsmState::ObjKey,
-            stack: [1, 0, 0, 0],
+            stack: [1, 0, 0, 0, 0, 0, 0, 0],
             depth: 1,
             ws_run: 0,
             str_len: 0,
+            utf8_rem: 0,
             req_keys: [[0u8; 24]; 4],
             req_lens: [0u8; 4],
             req_count: 0,
@@ -711,7 +736,7 @@ impl RwkvJsonFsm {
 
     fn start_value(&mut self, b: u8) -> bool {
         match b {
-            b'"' => { self.state = JsonFsmState::ValStr; true }
+            b'"' => { self.utf8_rem = 0; self.state = JsonFsmState::ValStr; true }
             b'{' => self.push_container(1, JsonFsmState::ObjKeyOrEnd),
             b'[' => self.push_container(2, JsonFsmState::ExpectArrValOrEnd),
             b't' => { self.state = JsonFsmState::LitTrue(1); true }
@@ -726,6 +751,7 @@ impl RwkvJsonFsm {
 
     fn step_after_val(&mut self, b: u8) -> bool {
         if Self::is_ws(b) {
+            self.state = JsonFsmState::AfterVal;
             return true;
         }
         let top = if self.depth > 0 { self.stack[self.depth - 1] } else { 0 };
@@ -746,7 +772,12 @@ impl RwkvJsonFsm {
     pub fn step_byte(&mut self, b: u8) -> bool {
         let in_str = matches!(
             self.state,
-            JsonFsmState::KeyStr | JsonFsmState::KeyEsc | JsonFsmState::ValStr | JsonFsmState::ValEsc
+            JsonFsmState::KeyStr
+                | JsonFsmState::KeyEsc
+                | JsonFsmState::KeyHex(_)
+                | JsonFsmState::ValStr
+                | JsonFsmState::ValEsc
+                | JsonFsmState::ValHex(_)
         );
         if !in_str {
             if Self::is_ws(b) {
@@ -762,7 +793,7 @@ impl RwkvJsonFsm {
             JsonFsmState::Done => false,
             JsonFsmState::ObjKeyOrEnd => {
                 if Self::is_ws(b) { true }
-                else if b == b'"' { self.str_len = 0; self.state = JsonFsmState::KeyStr; true }
+                else if b == b'"' { self.str_len = 0; self.utf8_rem = 0; self.state = JsonFsmState::KeyStr; true }
                 else if b == b'}' { self.pop_container(1) }
                 else { false }
             }
@@ -770,6 +801,7 @@ impl RwkvJsonFsm {
                 if Self::is_ws(b) { true }
                 else if b == b'"' {
                     self.str_len = 0;
+                    self.utf8_rem = 0;
                     self.cur_key_len = 0;
                     self.cur_key_top = self.depth == 1;
                     self.state = JsonFsmState::KeyStr;
@@ -777,7 +809,7 @@ impl RwkvJsonFsm {
                 } else { false }
             }
             JsonFsmState::KeyStr => match b {
-                b'"' => {
+                b'"' if self.utf8_rem == 0 => {
                     if self.cur_key_top && self.req_count > 0 {
                         let klen = self.cur_key_len as usize;
                         for i in 0..(self.req_count as usize) {
@@ -793,17 +825,41 @@ impl RwkvJsonFsm {
                     true
                 }
                 b'\\' => {
-                    if self.str_len >= 96 { return false; }
+                    if self.utf8_rem != 0 || self.str_len >= 512 { return false; }
                     self.str_len = self.str_len.saturating_add(1);
                     self.state = JsonFsmState::KeyEsc;
                     true
                 }
                 0x20..=0x7E => {
-                    if self.str_len >= 96 { return false; }
+                    if self.utf8_rem != 0 || self.str_len >= 512 { return false; }
                     if self.cur_key_top && (self.cur_key_len as usize) < 24 {
                         self.cur_key[self.cur_key_len as usize] = b;
                         self.cur_key_len += 1;
                     }
+                    self.str_len = self.str_len.saturating_add(1);
+                    true
+                }
+                0x80..=0xBF if self.utf8_rem > 0 => {
+                    if self.str_len >= 512 { return false; }
+                    self.utf8_rem -= 1;
+                    self.str_len = self.str_len.saturating_add(1);
+                    true
+                }
+                0xC2..=0xDF if self.utf8_rem == 0 => {
+                    if self.str_len >= 512 { return false; }
+                    self.utf8_rem = 1;
+                    self.str_len = self.str_len.saturating_add(1);
+                    true
+                }
+                0xE0..=0xEF if self.utf8_rem == 0 => {
+                    if self.str_len >= 512 { return false; }
+                    self.utf8_rem = 2;
+                    self.str_len = self.str_len.saturating_add(1);
+                    true
+                }
+                0xF0..=0xF4 if self.utf8_rem == 0 => {
+                    if self.str_len >= 512 { return false; }
+                    self.utf8_rem = 3;
                     self.str_len = self.str_len.saturating_add(1);
                     true
                 }
@@ -814,8 +870,20 @@ impl RwkvJsonFsm {
                     self.state = JsonFsmState::KeyStr;
                     true
                 }
+                b'u' => {
+                    self.state = JsonFsmState::KeyHex(0);
+                    true
+                }
                 _ => false,
             },
+            JsonFsmState::KeyHex(n) => {
+                if b.is_ascii_hexdigit() {
+                    self.state = if n + 1 >= 4 { JsonFsmState::KeyStr } else { JsonFsmState::KeyHex(n + 1) };
+                    true
+                } else {
+                    false
+                }
+            }
             JsonFsmState::AfterKey => {
                 if Self::is_ws(b) { true }
                 else if b == b':' { self.state = JsonFsmState::ExpectVal; true }
@@ -830,15 +898,39 @@ impl RwkvJsonFsm {
                 else { self.str_len = 0; self.start_value(b) }
             }
             JsonFsmState::ValStr => match b {
-                b'"' => { self.str_len = 0; self.state = JsonFsmState::AfterVal; true }
+                b'"' if self.utf8_rem == 0 => { self.str_len = 0; self.state = JsonFsmState::AfterVal; true }
                 b'\\' => {
-                    if self.str_len >= 96 { return false; }
+                    if self.utf8_rem != 0 || self.str_len >= 512 { return false; }
                     self.str_len = self.str_len.saturating_add(1);
                     self.state = JsonFsmState::ValEsc;
                     true
                 }
                 0x20..=0x7E => {
-                    if self.str_len >= 96 { return false; }
+                    if self.utf8_rem != 0 || self.str_len >= 512 { return false; }
+                    self.str_len = self.str_len.saturating_add(1);
+                    true
+                }
+                0x80..=0xBF if self.utf8_rem > 0 => {
+                    if self.str_len >= 512 { return false; }
+                    self.utf8_rem -= 1;
+                    self.str_len = self.str_len.saturating_add(1);
+                    true
+                }
+                0xC2..=0xDF if self.utf8_rem == 0 => {
+                    if self.str_len >= 512 { return false; }
+                    self.utf8_rem = 1;
+                    self.str_len = self.str_len.saturating_add(1);
+                    true
+                }
+                0xE0..=0xEF if self.utf8_rem == 0 => {
+                    if self.str_len >= 512 { return false; }
+                    self.utf8_rem = 2;
+                    self.str_len = self.str_len.saturating_add(1);
+                    true
+                }
+                0xF0..=0xF4 if self.utf8_rem == 0 => {
+                    if self.str_len >= 512 { return false; }
+                    self.utf8_rem = 3;
                     self.str_len = self.str_len.saturating_add(1);
                     true
                 }
@@ -849,8 +941,20 @@ impl RwkvJsonFsm {
                     self.state = JsonFsmState::ValStr;
                     true
                 }
+                b'u' => {
+                    self.state = JsonFsmState::ValHex(0);
+                    true
+                }
                 _ => false,
             },
+            JsonFsmState::ValHex(n) => {
+                if b.is_ascii_hexdigit() {
+                    self.state = if n + 1 >= 4 { JsonFsmState::ValStr } else { JsonFsmState::ValHex(n + 1) };
+                    true
+                } else {
+                    false
+                }
+            }
             JsonFsmState::LitTrue(idx) => {
                 let want = [0u8, b'r', b'u', b'e'][idx as usize];
                 if b != want { return false; }
@@ -1249,18 +1353,24 @@ impl ChatStopDetector {
 
     pub fn push_piece(&mut self, piece: &str) -> bool {
         if piece.is_empty() { return false; }
+        let prev_len = self.buf.len();
         self.buf.push_str(piece);
+        // Compute a char-boundary-aligned tail window so stop checks are O(window) instead of O(N^2).
+        let mut win_start = prev_len.saturating_sub(128);
+        while win_start > 0 && !self.buf.is_char_boundary(win_start) {
+            win_start -= 1;
+        }
+        let tail = &self.buf[win_start..];
         for pat in CHAT_STOP_PATTERNS {
-            if self.buf.contains(pat) {
+            if tail.contains(pat) {
                 return true;
             }
         }
         // Excessive blank lines (4+ newlines) signal end-of-response drift while allowing normal `\n\n` paragraphs.
-        if self.buf.contains("\n\n\n\n") {
-            if let Some(pos) = self.buf.find("\n\n\n\n") {
-                if self.buf[..pos].trim().len() >= 16 {
-                    self.buf.truncate(pos);
-                }
+        if let Some(rel) = tail.find("\n\n\n\n") {
+            let pos = win_start + rel;
+            if self.buf[..pos].trim().len() >= 16 {
+                self.buf.truncate(pos);
             }
             return true;
         }
@@ -1268,8 +1378,8 @@ impl ChatStopDetector {
         {
             let mut run = 0usize;
             let mut run_start = 0usize;
-            let mut off = 0usize;
-            for line in self.buf.split_inclusive('\n') {
+            let mut off = win_start;
+            for line in tail.split_inclusive('\n') {
                 let lt = line.trim();
                 if !lt.is_empty() && lt.len() <= 24 && lt.ends_with(':') {
                     if run == 0 {
@@ -1287,19 +1397,22 @@ impl ChatStopDetector {
                 off += line.len();
             }
         }
-        if self.buf.matches("</think>").count() >= 2 {
-            return true;
-        }
-        if !self.buf.contains("<think>") {
-            if let Some(pos) = self.buf.find("</think>") {
-                if self.buf[..pos].chars().filter(|c| c.is_alphanumeric()).count() >= 12 {
-                    return true;
+        if tail.contains("</think>") {
+            if self.buf.matches("</think>").count() >= 2 {
+                return true;
+            }
+            if !self.buf.contains("<think>") {
+                if let Some(pos) = self.buf.find("</think>") {
+                    if self.buf[..pos].chars().filter(|c| c.is_alphanumeric()).count() >= 12 {
+                        return true;
+                    }
                 }
             }
         }
         // Runaway hyphen-chain breaker (e.g. "hyper-virtual-memory-system-for-...").
-        for tok in self.buf.split_whitespace() {
-            if tok.bytes().filter(|&b| b == b'-').count() >= 5 {
+        // Require alphabetic characters so markdown dividers (`-----`) and ASCII tables never trip it.
+        for tok in tail.split_whitespace() {
+            if tok.bytes().any(|b| b.is_ascii_alphabetic()) && tok.bytes().filter(|&b| b == b'-').count() >= 5 {
                 if let Some(pos) = self.buf.rfind(tok) {
                     let keep = self.buf[..pos].trim_end().len();
                     if keep >= 4 {
@@ -1497,5 +1610,43 @@ impl RwkvScOpsFsm {
             }
         }
         allowed
+    }
+}
+
+#[cfg(test)]
+mod pass4_tests {
+    use super::*;
+
+    #[test]
+    fn json_fsm_accepts_utf8_and_unicode_escape_and_rejects_unclosed_utf8() {
+        let valid = r#"{"msg":"caf\u00e9 — 日本語"}"#.as_bytes();
+        let mut fsm = RwkvJsonFsm::new_after_open_brace();
+        for &b in &valid[1..] {
+            assert!(fsm.step_byte(b), "rejected byte 0x{:02x}", b);
+        }
+        assert!(fsm.is_complete());
+
+        let mut bad = RwkvJsonFsm::new_after_open_brace();
+        for &b in br#""k":""# {
+            assert!(bad.step_byte(b));
+        }
+        assert!(bad.step_byte(0xC3));
+        assert!(!bad.step_byte(b'"'));
+    }
+
+    #[test]
+    fn chat_stop_detector_allows_markdown_divider() {
+        let mut det = ChatStopDetector::new();
+        assert!(!det.push_piece("Section one\n\n-----\n\nSection two continues normally."));
+    }
+
+    #[test]
+    fn json_fsm_accepts_whitespace_after_value() {
+        let valid = br#"{"a": 1 , "b": true }"#;
+        let mut fsm = RwkvJsonFsm::new_after_open_brace();
+        for &b in &valid[1..] {
+            assert!(fsm.step_byte(b), "rejected byte 0x{:02x} in state {:?}", b, fsm.state);
+        }
+        assert!(fsm.is_complete());
     }
 }

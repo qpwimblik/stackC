@@ -31,26 +31,48 @@ fn main() -> ExitCode {
     }
     let pos: Vec<&str> = args.iter().map(String::as_str).filter(|a| !a.starts_with('-')).collect();
     let cmd = pos.first().copied().unwrap_or("chase");
-    let load = |p: Option<&str>| -> Vec<u8> {
-        p.and_then(|f| fs::read(f).ok()).filter(|b| b.len() >= 1024).unwrap_or_else(|| demo_noisy_signal(65_536))
+    let load = |p: Option<&str>| -> Result<Vec<u8>, String> {
+        match p {
+            Some(f) => {
+                use std::io::Read;
+                let mut b = Vec::new();
+                fs::File::open(f)
+                    .and_then(|file| file.take(262_144).read_to_end(&mut b))
+                    .map_err(|e| format!("Failed to read input '{f}': {e}"))?;
+                if b.len() < 1024 {
+                    return Err(format!("Input file '{f}' too small ({} B; need >= 1024 B)", b.len()));
+                }
+                Ok(b)
+            }
+            None => Ok(demo_noisy_signal(65_536)),
+        }
     };
     let ok = match cmd {
         "self-test" => { let (ok, m) = run_self_test(); println!("{m}"); ok }
-        "chase" => { println!("{}", format_chase_report(&chase_noisy_signal(&load(pos.get(1).copied())))); true }
+        "chase" => match load(pos.get(1).copied()) {
+            Ok(b) => { println!("{}", format_chase_report(&chase_noisy_signal(&b))); true }
+            Err(e) => { eprintln!("ENTROPY_BOOST_ERR|{e}"); false }
+        },
         "bench-1mb" => { println!("{}", format_bench_1mb_report(&benchmark_1mb_throughput())); true }
         "compare" => { println!("{}", format_comparison_report(&run_adversarial_comparison(32_768))); true }
-        "proof-lhl" => {
-            let ch = chase_noisy_signal(&load(pos.get(1).copied()));
-            let out = extract_pure_lhl_from_signal(&ch.chased_bytes, 32_768, ch.oversample_ratio.min(2));
-            println!("{}", format_suite_report(&run_full_randomness_suite("EntropyBoost_Chased_Pure_LHL", &out)));
-            true
-        }
-        "proof-hybrid" => {
-            let ch = chase_noisy_signal(&load(pos.get(1).copied()));
-            let out = generate_hybrid_chacha20_lhl_bytes(32_768, &ch.chased_bytes);
-            println!("{}", format_suite_report(&run_full_randomness_suite("EntropyBoost_Hybrid_ChaCha20_LHL", &out)));
-            true
-        }
+        "proof-lhl" => match load(pos.get(1).copied()) {
+            Ok(b) => {
+                let ch = chase_noisy_signal(&b);
+                let out = extract_pure_lhl_from_signal(&ch.chased_bytes, 32_768, ch.oversample_ratio);
+                println!("{}", format_suite_report(&run_full_randomness_suite("EntropyBoost_Chased_Pure_LHL", &out)));
+                true
+            }
+            Err(e) => { eprintln!("ENTROPY_BOOST_ERR|{e}"); false }
+        },
+        "proof-hybrid" => match load(pos.get(1).copied()) {
+            Ok(b) => {
+                let ch = chase_noisy_signal(&b);
+                let out = generate_hybrid_chacha20_lhl_bytes(32_768, &ch.chased_bytes);
+                println!("{}", format_suite_report(&run_full_randomness_suite("EntropyBoost_Hybrid_ChaCha20_LHL", &out)));
+                true
+            }
+            Err(e) => { eprintln!("ENTROPY_BOOST_ERR|{e}"); false }
+        },
         "generate-1mb" => {
             let Some(out_p) = pos.get(1) else { eprintln!("Usage: entropy_boost generate-1mb <out.bin>"); return ExitCode::FAILURE; };
             let ch = chase_noisy_signal(&demo_noisy_signal(65_536));

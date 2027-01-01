@@ -18,7 +18,7 @@ use crate::deep_hw::{detect_cpu_topology, prefetch_file_standby_win32, probe_gpu
 use crate::hypersat::solve_clauses;
 use crate::sae::sc_sae_rt::{sha256_bytes, sha256_hex};
 use crate::wukong_boost_hw::{
-    enumerate_dxgi_adapters, enumerate_dxgi_displays, has_windows_high_perf_gpu_pref,
+    enumerate_dxgi_adapters_and_displays, has_windows_high_perf_gpu_pref,
     known_local_app_data_dir, probe_wb_system_env, read_steam_registry_path,
     set_windows_high_perf_gpu_pref,
 };
@@ -198,19 +198,19 @@ pub fn physics_spec(preset: TkPhysicsPreset) -> TkPhysicsSpec {
         TkPhysicsPreset::ProGripDrift => mk(
             preset, true, 360.0, 0.27, 0.24, 42000.0, true, 0.18, 0.16, 0.18, 12.0, 4.5,
             "0.16 1.0 0.32", "0:1.8 12:6.6 28:13.5 48:26", "0:0.10 0.5:0.10 0.5:0.17 1.0:0.17", 0.06,
-            1080.0, 27.5, 360.0, 44.0, 22.0, 1.09, 2.85, 0.34, 0.48, 0.45, 0.92,
+            1080.0, 27.5, 360.0, 34.0, 20.0, 1.09, 2.85, 0.34, 0.48, 0.45, 0.92,
             "5.5 8.5", "340 460", 15.5, 18.0, 5.8, 17.5, 2400, 120, 8, 1200,
         ),
         TkPhysicsPreset::HyperVelocity144 => mk(
-            preset, true, 420.0, 0.25, 0.22, 48000.0, true, 0.12, 0.12, 0.22, 18.5, 6.0,
+            preset, true, 420.0, 0.25, 0.25, 54000.0, true, 0.12, 0.12, 0.22, 18.5, 6.0,
             "0.12 1.0 0.24", "0:1.7 15:6.4 35:13.0 60:24", "0:0.08 0.5:0.08 0.5:0.14 1.0:0.14", 0.05,
-            1320.0, 34.0, 365.0, 48.0, 26.0, 1.12, 3.05, 0.28, 0.40, 0.38, 0.88,
-            "7.5 11.5", "480 620", 18.0, 22.0, 7.8, 22.0, 2100, 110, 8, 1500,
+            1320.0, 34.0, 365.0, 36.0, 22.0, 1.12, 3.05, 0.28, 0.40, 0.38, 0.88,
+            "7.5 11.5", "480 620", 18.0, 22.0, 7.8, 22.0, 2850, 150, 8, 1500,
         ),
         TkPhysicsPreset::RealisticHeavy => mk(
             preset, true, 310.0, 0.31, 0.32, 39000.0, true, 0.24, 0.22, 0.24, 9.5, 3.2,
             "0.22 1.0 0.42", "0:2.2 12:8.0 26:16.0 45:31", "0:0.15 0.5:0.15 0.5:0.24 1.0:0.24", 0.09,
-            1160.0, 26.5, 440.0, 40.0, 20.0, 1.07, 2.65, 0.44, 0.60, 0.58, 0.95,
+            1160.0, 26.5, 440.0, 31.0, 18.0, 1.07, 2.65, 0.44, 0.60, 0.58, 0.95,
             "4.8 7.2", "300 420", 14.0, 15.0, 4.8, 16.0, 3600, 190, 8, 1400,
         ),
     }
@@ -440,8 +440,9 @@ fn discover_stk_from_uninstall_registry() -> Vec<PathBuf> {
             let mut sub_buf = [0u16; 256];
             let mut sub_len = sub_buf.len() as u32;
             let rc = unsafe { RegEnumKeyExW(hbase, idx, sub_buf.as_mut_ptr(), &mut sub_len, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) };
-            if rc != 0 { break; }
+            if rc == 259 { break; }
             idx += 1;
+            if rc != 0 { continue; }
             let mut hsub: *mut c_void = std::ptr::null_mut();
             if unsafe { RegOpenKeyExW(hbase, sub_buf.as_ptr(), 0, KEY_READ, &mut hsub) } != 0 {
                 continue;
@@ -530,7 +531,7 @@ pub fn audit_host_and_stk_with_override(custom_dir: Option<&Path>) -> TkHostAudi
     let stk_config_exists = cfg_opt.as_ref().map(|p| p.is_file()).unwrap_or(false);
     let raw_cfg = cfg_opt.as_ref().filter(|p| p.is_file()).and_then(|p| fs::read_to_string(p).ok()).unwrap_or_default();
     let gpu = probe_gpu_hardware();
-    let adapters = enumerate_dxgi_adapters();
+    let (adapters, displays) = enumerate_dxgi_adapters_and_displays();
     let best_dxgi = adapters
         .iter()
         .filter(|ad| !ad.is_integrated)
@@ -577,7 +578,6 @@ pub fn audit_host_and_stk_with_override(custom_dir: Option<&Path>) -> TkHostAudi
     let cpu = detect_cpu_topology();
     let sys_env = probe_wb_system_env();
     let ram_mb = query_total_ram_mb();
-    let displays = enumerate_dxgi_displays();
     let display_count = displays.len().max(1);
     let max_display_w = displays.iter().map(|d| d.width).max().unwrap_or(1920);
     let max_display_h = displays.iter().map(|d| d.height).max().unwrap_or(1080);
@@ -880,6 +880,7 @@ vec2 RayCastHyperPathRtx(vec3 dir, vec3 startPos, mat4 projection_matrix,
     vec4 H = H0;
     float tCur = t0;
     float tPrev = t0;
+    float stepScale = 1.0;
     bool hit = false;
 
     for (int i = 0; i < 24; i++)
@@ -901,8 +902,9 @@ vec2 RayCastHyperPathRtx(vec3 dir, vec3 startPos, mat4 projection_matrix,
             break;
         }
         tPrev = tCur;
-        tCur += 1.0;
-        H += dH;
+        tCur += stepScale;
+        H += dH * stepScale;
+        stepScale = min(stepScale * 1.15, 3.5);
     }
     if (!hit) return vec2(-1.0);
 
@@ -1073,6 +1075,8 @@ void main(void)
 
     // 1. Tier-Adaptive Golden-Angle Cosine-Weighted HyperPath Multi-Bounce Diffuse GI
     vec3 giAccum = vec3(0.0);
+    float rawRough = 1.0 - clamp(specval, 0.0, 1.0);
+    float diffLod = clamp(rawRough * 2.0, 0.0, 3.0);
     for (int r = 0; r < RTX_GI_RAYS; r++)
     {
         float j0 = fract(jBase + float(r) / float(RTX_GI_RAYS));
@@ -1090,9 +1094,10 @@ void main(void)
             {
                 vec3 surfP = getPosFromUVDepth(vec3(hc, hz), u_inverse_projection_matrix).xyz;
                 float dd = length(hitPos) - length(surfP);
-                if (dd > -0.10 && dd < 2.2)
+                float thickLim = clamp(0.08 * length(surfP), 0.35, 2.8);
+                if (dd > -0.10 && dd < thickLim)
                 {
-                    vec3 rawHit = textureLod(albedo, hc, 0.0).rgb;
+                    vec3 rawHit = textureLod(albedo, hc, diffLod).rgb;
                     if (any(isnan(rawHit)) || any(isinf(rawHit))) rawHit = baseDiff;
                     vec3 hitLit = clamp(rawHit, vec3(0.0), vec3(4.0));
                     float ef = GetEdgeFade(hc, vp_s, vp_o) * distFade;
@@ -1104,6 +1109,16 @@ void main(void)
         giAccum += baseDiff;
     }
     vec3 giFinal = giAccum / float(RTX_GI_RAYS);
+    // 2x2 quad cross-bilateral GI denoise (smooths 1-2 ray noise without crossing depth/normal edges)
+    vec3 giX = giFinal - dFdxFine(giFinal) * (2.0 * float(int(gl_FragCoord.x) & 1) - 1.0);
+    vec3 giY = giFinal - dFdyFine(giFinal) * (2.0 * float(int(gl_FragCoord.y) & 1) - 1.0);
+    float zX = z - dFdxFine(z) * (2.0 * float(int(gl_FragCoord.x) & 1) - 1.0);
+    float zY = z - dFdyFine(z) * (2.0 * float(int(gl_FragCoord.y) & 1) - 1.0);
+    vec3 nX = normal - dFdxFine(normal) * (2.0 * float(int(gl_FragCoord.x) & 1) - 1.0);
+    vec3 nY = normal - dFdyFine(normal) * (2.0 * float(int(gl_FragCoord.y) & 1) - 1.0);
+    float wX = exp(-abs(z - zX) * 600.0) * smoothstep(0.85, 0.99, dot(normal, tk_safe_norm(nX)));
+    float wY = exp(-abs(z - zY) * 600.0) * smoothstep(0.85, 0.99, dot(normal, tk_safe_norm(nY)));
+    giFinal = (giFinal + giX * wX + giY * wY) / (1.0 + wX + wY);
 
     // 2. Adaptive Glossy Reflection (1 ray for sharp mirror >= 0.68, up to RTX_GLOSSY_MAX_RAYS for rough glossy)
     vec3 reflected = reflect(-eyedir, normal);
@@ -1135,7 +1150,8 @@ void main(void)
                     if (sdd > -0.10 && sdd < 1.5)
                     {
                         float mirror = texture(ntex, sc).z;
-                        vec3 rawSpec = textureLod(albedo, sc, 0.0).rgb;
+                        float specLod = clamp(rawRough * rawRough * 4.5, 0.0, 4.0);
+                        vec3 rawSpec = textureLod(albedo, sc, specLod).rgb;
                         if (any(isnan(rawSpec)) || any(isinf(rawSpec))) rawSpec = baseSpec;
                         vec3 hCol = clamp(rawSpec, vec3(0.0), vec3(8.0));
                         float w = GetEdgeFade(sc, vp_s, vp_o) * distFade;
@@ -1203,6 +1219,10 @@ float tk_contact_shadow(vec3 viewPos, vec3 normView, vec3 sunDirView, vec2 fragX
 
     float occ = 0.0;
     float invSteps = 1.0 / float(RTX_CONTACT_STEPS);
+    float ip22 = u_inverse_projection_matrix[2][2];
+    float ip32 = u_inverse_projection_matrix[3][2];
+    float ip23 = u_inverse_projection_matrix[2][3];
+    float ip33 = u_inverse_projection_matrix[3][3];
     for (int i = 0; i < RTX_CONTACT_STEPS; i++)
     {
         if (H.w <= 0.05) break;
@@ -1212,8 +1232,9 @@ float tk_contact_shadow(vec3 viewPos, vec3 normView, vec3 sunDirView, vec2 fragX
         float sd = texture(dtex, suv).x;
         if (sd < 0.9998)
         {
-            vec3 surfPos = getPosFromUVDepth(vec3(suv, sd), u_inverse_projection_matrix).xyz;
-            float deltaDist = length(p) - length(surfPos);
+            float zc = sd * 2.0 - 1.0;
+            float surfZ = (ip22 * zc + ip32) / max(abs(ip23 * zc + ip33), 1e-6);
+            float deltaDist = abs(p.z) - abs(surfZ);
             if (deltaDist > 0.028 && deltaDist < 0.34)
             {
                 float edgeFade = smoothstep(0.0, 0.04, min(min(suv.x, 1.0 - suv.x), min(suv.y, 1.0 - suv.y)));
@@ -1321,6 +1342,10 @@ float tk_contact_shadow(vec3 viewPos, vec3 normView, vec3 sunDirView, vec2 fragX
 
     float occ = 0.0;
     float invSteps = 1.0 / float(RTX_CONTACT_STEPS);
+    float ip22 = u_inverse_projection_matrix[2][2];
+    float ip32 = u_inverse_projection_matrix[3][2];
+    float ip23 = u_inverse_projection_matrix[2][3];
+    float ip33 = u_inverse_projection_matrix[3][3];
     for (int i = 0; i < RTX_CONTACT_STEPS; i++)
     {
         if (H.w <= 0.05) break;
@@ -1330,8 +1355,9 @@ float tk_contact_shadow(vec3 viewPos, vec3 normView, vec3 sunDirView, vec2 fragX
         float sd = texture(dtex, suv).x;
         if (sd < 0.9998)
         {
-            vec3 surfPos = getPosFromUVDepth(vec3(suv, sd), u_inverse_projection_matrix).xyz;
-            float deltaDist = length(p) - length(surfPos);
+            float zc = sd * 2.0 - 1.0;
+            float surfZ = (ip22 * zc + ip32) / max(abs(ip23 * zc + ip33), 1e-6);
+            float deltaDist = abs(p.z) - abs(surfZ);
             if (deltaDist > 0.028 && deltaDist < 0.34)
             {
                 float edgeFade = smoothstep(0.0, 0.04, min(min(suv.x, 1.0 - suv.x), min(suv.y, 1.0 - suv.y)));
@@ -1347,7 +1373,7 @@ float tk_contact_shadow(vec3 viewPos, vec3 normView, vec3 sunDirView, vec2 fragX
 
 float getShadowFactor(vec3 pos, int index)
 {
-    vec4 shadowcoord = (u_shadow_projection_view_matrices[index] * u_inverse_view_matrix * vec4(pos, 1.0));
+    vec4 shadowcoord = (u_shadow_projection_view_matrices[index] * (u_inverse_view_matrix * vec4(pos, 1.0)));
     shadowcoord.xy /= max(abs(shadowcoord.w), 1e-5);
     vec2 shadowtexcoord = shadowcoord.xy * 0.5 + 0.5;
     float d = 0.5 * shadowcoord.z + 0.5;
@@ -1588,6 +1614,10 @@ float tk_contact_shadow(vec3 viewPos, vec3 normView, vec3 sunDirView, vec2 fragX
 
     float occ = 0.0;
     float invSteps = 1.0 / float(RTX_CONTACT_STEPS);
+    float ip22 = u_inverse_projection_matrix[2][2];
+    float ip32 = u_inverse_projection_matrix[3][2];
+    float ip23 = u_inverse_projection_matrix[2][3];
+    float ip33 = u_inverse_projection_matrix[3][3];
     for (int i = 0; i < RTX_CONTACT_STEPS; i++)
     {
         if (H.w <= 0.05) break;
@@ -1597,8 +1627,9 @@ float tk_contact_shadow(vec3 viewPos, vec3 normView, vec3 sunDirView, vec2 fragX
         float sd = texture(dtex, suv).x;
         if (sd < 0.9998)
         {
-            vec3 surfPos = getPosFromUVDepth(vec3(suv, sd), u_inverse_projection_matrix).xyz;
-            float deltaDist = length(p) - length(surfPos);
+            float zc = sd * 2.0 - 1.0;
+            float surfZ = (ip22 * zc + ip32) / max(abs(ip23 * zc + ip33), 1e-6);
+            float deltaDist = abs(p.z) - abs(surfZ);
             if (deltaDist > 0.028 && deltaDist < 0.34)
             {
                 float edgeFade = smoothstep(0.0, 0.04, min(min(suv.x, 1.0 - suv.x), min(suv.y, 1.0 - suv.y)));
@@ -1725,23 +1756,11 @@ void main() {
     float z = texture(dtex, screen_uv).x;
     vec4 xpos = getPosFromUVDepth(vec3(screen_uv, z), u_inverse_projection_matrix);
 
-    // Compute all shadow positions & dFdx/dFdy Jacobians BEFORE skybox early-out (uniform quad derivatives)
-    vec4 posTmp = (u_shadow_projection_view_matrices[0] * u_inverse_view_matrix * vec4(xpos.xyz, 1.0));
-    vec3 position1 = posTmp.xyz * (1.0 / max(abs(posTmp.w), 1e-5)) * 0.5 + 0.5;
-
-    posTmp = (u_shadow_projection_view_matrices[1] * u_inverse_view_matrix * vec4(xpos.xyz, 1.0));
-    vec3 position2 = posTmp.xyz * (1.0 / max(abs(posTmp.w), 1e-5)) * 0.5 + 0.5;
-
-    posTmp = (u_shadow_projection_view_matrices[2] * u_inverse_view_matrix * vec4(xpos.xyz, 1.0));
-    vec3 position3 = posTmp.xyz * (1.0 / max(abs(posTmp.w), 1e-5)) * 0.5 + 0.5;
-
-    posTmp = (u_shadow_projection_view_matrices[3] * u_inverse_view_matrix * vec4(xpos.xyz, 1.0));
-    vec3 position4 = posTmp.xyz * (1.0 / max(abs(posTmp.w), 1e-5)) * 0.5 + 0.5;
-
-    vec2 dz_duv1 = computeReceiverPlaneDepthBias(position1);
-    vec2 dz_duv2 = computeReceiverPlaneDepthBias(position2);
-    vec2 dz_duv3 = computeReceiverPlaneDepthBias(position3);
-    vec2 dz_duv4 = computeReceiverPlaneDepthBias(position4);
+    // Hoist world-space position & screen derivatives ONCE before skybox early-out,
+    // then project only the active cascade(s) using chain-rule Jacobians.
+    vec4 worldPos = u_inverse_view_matrix * vec4(xpos.xyz, 1.0);
+    vec4 dWdx = dFdx(worldPos);
+    vec4 dWdy = dFdy(worldPos);
 
     if (z >= 0.9998)
     {
@@ -1762,29 +1781,77 @@ void main() {
 
     float safe_ov = max(overlap_proportion, 1e-4);
     float factor = 1.0;
-    if (xpos.z < blend_start(split0)) {
-        factor = getShadowFactor(position1, penumbra0, dz_duv1, 0.0);
-    } else if (xpos.z < split0) {
-        float factor1 = getShadowFactor(position1, penumbra0, dz_duv1, 0.0);
-        float factor2 = getShadowFactor(position2, penumbra1, dz_duv2, 1.0);
-        factor = mix(factor1, factor2, (xpos.z - blend_start(split0)) / (max(split0, 1e-4) * safe_ov));
-    } else if (xpos.z < blend_start(split1)) {
-        factor = getShadowFactor(position2, penumbra1, dz_duv2, 1.0);
+    vec3 p1, p2, p3, p4;
+    vec2 j1, j2, j3, j4;
+    if (xpos.z < split0) {
+        vec4 t0 = u_shadow_projection_view_matrices[0] * worldPos;
+        float iw0 = 1.0 / max(abs(t0.w), 1e-5);
+        p1 = t0.xyz * iw0 * 0.5 + 0.5;
+        vec3 dx0 = (u_shadow_projection_view_matrices[0] * dWdx).xyz * (0.5 * iw0);
+        vec3 dy0 = (u_shadow_projection_view_matrices[0] * dWdy).xyz * (0.5 * iw0);
+        float det0 = dx0.x * dy0.y - dy0.x * dx0.y;
+        j1 = (abs(det0) < 1e-10) ? vec2(0.0) : clamp(vec2(dy0.y * dx0.z - dx0.y * dy0.z, -dy0.x * dx0.z + dx0.x * dy0.z) / det0, vec2(-0.05), vec2(0.05));
+        factor = getShadowFactor(p1, penumbra0, j1, 0.0);
+        if (xpos.z >= blend_start(split0)) {
+            vec4 t1 = u_shadow_projection_view_matrices[1] * worldPos;
+            float iw1 = 1.0 / max(abs(t1.w), 1e-5);
+            p2 = t1.xyz * iw1 * 0.5 + 0.5;
+            vec3 dx1 = (u_shadow_projection_view_matrices[1] * dWdx).xyz * (0.5 * iw1);
+            vec3 dy1 = (u_shadow_projection_view_matrices[1] * dWdy).xyz * (0.5 * iw1);
+            float det1 = dx1.x * dy1.y - dy1.x * dx1.y;
+            j2 = (abs(det1) < 1e-10) ? vec2(0.0) : clamp(vec2(dy1.y * dx1.z - dx1.y * dy1.z, -dy1.x * dx1.z + dx1.x * dy1.z) / det1, vec2(-0.05), vec2(0.05));
+            factor = mix(factor, getShadowFactor(p2, penumbra1, j2, 1.0), (xpos.z - blend_start(split0)) / (max(split0, 1e-4) * safe_ov));
+        }
     } else if (xpos.z < split1) {
-        float factor2 = getShadowFactor(position2, penumbra1, dz_duv2, 1.0);
-        float factor3 = getShadowFactor(position3, penumbra2, dz_duv3, 2.0);
-        factor = mix(factor2, factor3, (xpos.z - blend_start(split1)) / (max(split1, 1e-4) * safe_ov));
-    } else if (xpos.z < blend_start(split2)) {
-        factor = getShadowFactor(position3, penumbra2, dz_duv3, 2.0);
+        vec4 t1 = u_shadow_projection_view_matrices[1] * worldPos;
+        float iw1 = 1.0 / max(abs(t1.w), 1e-5);
+        p2 = t1.xyz * iw1 * 0.5 + 0.5;
+        vec3 dx1 = (u_shadow_projection_view_matrices[1] * dWdx).xyz * (0.5 * iw1);
+        vec3 dy1 = (u_shadow_projection_view_matrices[1] * dWdy).xyz * (0.5 * iw1);
+        float det1 = dx1.x * dy1.y - dy1.x * dx1.y;
+        j2 = (abs(det1) < 1e-10) ? vec2(0.0) : clamp(vec2(dy1.y * dx1.z - dx1.y * dy1.z, -dy1.x * dx1.z + dx1.x * dy1.z) / det1, vec2(-0.05), vec2(0.05));
+        factor = getShadowFactor(p2, penumbra1, j2, 1.0);
+        if (xpos.z >= blend_start(split1)) {
+            vec4 t2 = u_shadow_projection_view_matrices[2] * worldPos;
+            float iw2 = 1.0 / max(abs(t2.w), 1e-5);
+            p3 = t2.xyz * iw2 * 0.5 + 0.5;
+            vec3 dx2 = (u_shadow_projection_view_matrices[2] * dWdx).xyz * (0.5 * iw2);
+            vec3 dy2 = (u_shadow_projection_view_matrices[2] * dWdy).xyz * (0.5 * iw2);
+            float det2 = dx2.x * dy2.y - dy2.x * dx2.y;
+            j3 = (abs(det2) < 1e-10) ? vec2(0.0) : clamp(vec2(dy2.y * dx2.z - dx2.y * dy2.z, -dy2.x * dx2.z + dx2.x * dy2.z) / det2, vec2(-0.05), vec2(0.05));
+            factor = mix(factor, getShadowFactor(p3, penumbra2, j3, 2.0), (xpos.z - blend_start(split1)) / (max(split1, 1e-4) * safe_ov));
+        }
     } else if (xpos.z < split2) {
-        float factor3 = getShadowFactor(position3, penumbra2, dz_duv3, 2.0);
-        float factor4 = getShadowFactor(position4, penumbra3, dz_duv4, 3.0);
-        factor = mix(factor3, factor4, (xpos.z - blend_start(split2)) / (max(split2, 1e-4) * safe_ov));
-    } else if (xpos.z < blend_start(splitmax)) {
-        factor = getShadowFactor(position4, penumbra3, dz_duv4, 3.0);
+        vec4 t2 = u_shadow_projection_view_matrices[2] * worldPos;
+        float iw2 = 1.0 / max(abs(t2.w), 1e-5);
+        p3 = t2.xyz * iw2 * 0.5 + 0.5;
+        vec3 dx2 = (u_shadow_projection_view_matrices[2] * dWdx).xyz * (0.5 * iw2);
+        vec3 dy2 = (u_shadow_projection_view_matrices[2] * dWdy).xyz * (0.5 * iw2);
+        float det2 = dx2.x * dy2.y - dy2.x * dx2.y;
+        j3 = (abs(det2) < 1e-10) ? vec2(0.0) : clamp(vec2(dy2.y * dx2.z - dx2.y * dy2.z, -dy2.x * dx2.z + dx2.x * dy2.z) / det2, vec2(-0.05), vec2(0.05));
+        factor = getShadowFactor(p3, penumbra2, j3, 2.0);
+        if (xpos.z >= blend_start(split2)) {
+            vec4 t3 = u_shadow_projection_view_matrices[3] * worldPos;
+            float iw3 = 1.0 / max(abs(t3.w), 1e-5);
+            p4 = t3.xyz * iw3 * 0.5 + 0.5;
+            vec3 dx3 = (u_shadow_projection_view_matrices[3] * dWdx).xyz * (0.5 * iw3);
+            vec3 dy3 = (u_shadow_projection_view_matrices[3] * dWdy).xyz * (0.5 * iw3);
+            float det3 = dx3.x * dy3.y - dy3.x * dx3.y;
+            j4 = (abs(det3) < 1e-10) ? vec2(0.0) : clamp(vec2(dy3.y * dx3.z - dx3.y * dy3.z, -dy3.x * dx3.z + dx3.x * dy3.z) / det3, vec2(-0.05), vec2(0.05));
+            factor = mix(factor, getShadowFactor(p4, penumbra3, j4, 3.0), (xpos.z - blend_start(split2)) / (max(split2, 1e-4) * safe_ov));
+        }
     } else if (xpos.z < splitmax) {
-        float factor4 = getShadowFactor(position4, penumbra3, dz_duv4, 3.0);
-        factor = mix(factor4, 1.0, (xpos.z - blend_start(splitmax)) / (max(splitmax, 1e-4) * safe_ov));
+        vec4 t3 = u_shadow_projection_view_matrices[3] * worldPos;
+        float iw3 = 1.0 / max(abs(t3.w), 1e-5);
+        p4 = t3.xyz * iw3 * 0.5 + 0.5;
+        vec3 dx3 = (u_shadow_projection_view_matrices[3] * dWdx).xyz * (0.5 * iw3);
+        vec3 dy3 = (u_shadow_projection_view_matrices[3] * dWdy).xyz * (0.5 * iw3);
+        float det3 = dx3.x * dy3.y - dy3.x * dx3.y;
+        j4 = (abs(det3) < 1e-10) ? vec2(0.0) : clamp(vec2(dy3.y * dx3.z - dx3.y * dy3.z, -dy3.x * dx3.z + dx3.x * dy3.z) / det3, vec2(-0.05), vec2(0.05));
+        factor = getShadowFactor(p4, penumbra3, j4, 3.0);
+        if (xpos.z >= blend_start(splitmax)) {
+            factor = mix(factor, 1.0, (xpos.z - blend_start(splitmax)) / (max(splitmax, 1e-4) * safe_ov));
+        }
     }
 
     vec3 trueSunDir = tk_pcss_safe_norm((transpose(u_inverse_view_matrix) * vec4(sundirection, 0.0)).xyz);
@@ -1831,9 +1898,18 @@ void main(void)
     highp int x = int(gl_FragCoord.x), y = int(gl_FragCoord.y);
     vec3 FragPos = getXcYcZc(x, y, lineardepth);
 
-    // Uniform 2x2 quad derivatives BEFORE any sky/horizon early-out
-    vec3 ddx = dFdx(FragPos);
-    vec3 ddy = dFdy(FragPos);
+    // 4-tap min-diff silhouette-safe normal reconstruction (avoids dark halos on depth edges)
+    vec2 invScr = 1.0 / max(u_screen, vec2(1.0));
+    float dL = textureLod(dtex, uv - vec2(invScr.x, 0.0), 0.0).x;
+    float dR = textureLod(dtex, uv + vec2(invScr.x, 0.0), 0.0).x;
+    float dD = textureLod(dtex, uv - vec2(0.0, invScr.y), 0.0).x;
+    float dU = textureLod(dtex, uv + vec2(0.0, invScr.y), 0.0).x;
+    vec3 pL = getXcYcZc(x - 1, y, dL);
+    vec3 pR = getXcYcZc(x + 1, y, dR);
+    vec3 pD = getXcYcZc(x, y - 1, dD);
+    vec3 pU = getXcYcZc(x, y + 1, dU);
+    vec3 ddx = (abs(dR - lineardepth) < abs(dL - lineardepth)) ? (pR - FragPos) : (FragPos - pL);
+    vec3 ddy = (abs(dU - lineardepth) < abs(dD - lineardepth)) ? (pU - FragPos) : (FragPos - pD);
     vec3 cr = cross(ddy, ddx);
     float cl = length(cr);
     if (lineardepth <= 0.001 || lineardepth > 450.0 || cl < 1e-6)
@@ -1846,32 +1922,38 @@ void main(void)
     float r = radius / max(abs(FragPos.z), 0.01);
     float phi = interleavedGradientNoise(gl_FragCoord.xy);
     float bl = 0.0;
-    float m = log2(max(r, 1.0)) + 6.0 + log2(invSamples);
-
     float peak = 0.1 * radius;
     float intensity = 2.0 * 3.14159265 * sigma * peak * invSamples;
     float horizon = min(100.0 / min(u_screen.x, u_screen.y), 0.30);
     float bias = min(1.0 / min(u_screen.x, u_screen.y), 0.0025);
 
-    // Golden-angle spiral (2.399963 rad) covers hemisphere cleanly with zero banding
+    // Paired +-dir dual-horizon GTAO with radius-scaled mip level
     float theta0 = phi * 6.2831853;
     float dAng = 2.39996323;
     ivec2 maxCoord = max(ivec2(u_screen) - ivec2(1), ivec2(0));
-    for (int i = 0; i < SAMPLES; ++i)
+    int halfS = max(SAMPLES / 2, 1);
+    for (int i = 0; i < halfS; ++i)
     {
-        float alpha = (float(i) + 0.5) * invSamples;
+        float alpha = (float(i) + 0.5) / float(halfS);
         float ang = theta0 + float(i) * dAng;
         vec2 localoffset = (r * alpha) * (vec2(cos(ang), sin(ang)) * u_screen);
-        ivec2 ioc = clamp(ivec2(x, y) + ivec2(localoffset), ivec2(0), maxCoord);
-        float od = textureLod(dtex, vec2(ioc) / max(u_screen, vec2(1.0)), max(m, 0.0)).x;
-        vec3 OccPos = getXcYcZc(ioc.x, ioc.y, od);
-        vec3 vi = OccPos - FragPos;
-        float vv = dot(vi, vi);
-        float vn = dot(vi, norm);
-        float w = max(0.0, 1.0 - vv / (thickness * thickness));
-        w *= w;
-        w *= step(vv * horizon * horizon, vn * vn);
-        bl += w * max(0.0, vn - FragPos.z * bias) / (vv + peak);
+        float lodStep = clamp(log2(max(length(localoffset), 1.0)) - 2.0, 0.0, 4.0);
+        ivec2 iocP = clamp(ivec2(x, y) + ivec2(localoffset), ivec2(0), maxCoord);
+        ivec2 iocN = clamp(ivec2(x, y) - ivec2(localoffset), ivec2(0), maxCoord);
+        float odP = textureLod(dtex, vec2(iocP) * invScr, lodStep).x;
+        float odN = textureLod(dtex, vec2(iocN) * invScr, lodStep).x;
+        vec3 viP = getXcYcZc(iocP.x, iocP.y, odP) - FragPos;
+        vec3 viN = getXcYcZc(iocN.x, iocN.y, odN) - FragPos;
+        float vvP = dot(viP, viP);
+        float vnP = dot(viP, norm);
+        float wP = max(0.0, 1.0 - vvP / (thickness * thickness));
+        wP *= wP * step(vvP * horizon * horizon, vnP * vnP);
+        float vvN = dot(viN, viN);
+        float vnN = dot(viN, norm);
+        float wN = max(0.0, 1.0 - vvN / (thickness * thickness));
+        wN *= wN * step(vvN * horizon * horizon, vnN * vnN);
+        bl += wP * max(0.0, vnP - FragPos.z * bias) / (vvP + peak);
+        bl += wN * max(0.0, vnN - FragPos.z * bias) / (vvN + peak);
     }
 
     AO = pow(clamp(1.0 - sqrt(max(bl * intensity, 0.0)), 0.0, 1.0), k);
@@ -1940,28 +2022,47 @@ void main()
     vec2 uv = gl_FragCoord.xy * invRes;
     vec4 center = texture(tex, uv);
 
-    // 5-tap Structure-Tensor Anisotropic EWA in reversible perceptual Reinhard space (zero HDR haloing)
-    vec3 pC = toPercep(center.rgb);
-    vec3 pN = toPercep(texture(tex, uv + vec2(0.0, -invRes.y)).rgb);
-    vec3 pS = toPercep(texture(tex, uv + vec2(0.0,  invRes.y)).rgb);
-    vec3 pE = toPercep(texture(tex, uv + vec2( invRes.x, 0.0)).rgb);
-    vec3 pW = toPercep(texture(tex, uv + vec2(-invRes.x, 0.0)).rgb);
-    vec3 gx = pE - pW;
-    vec3 gy = pS - pN;
-    float ex = dot(gx, gx);
-    float ey = dot(gy, gy);
-    float coh = abs(ex - ey) / (ex + ey + 1e-4);
-    vec3 mn = min(pC, min(min(pN, pS), min(pE, pW)));
-    vec3 mx = max(pC, max(max(pN, pS), max(pE, pW)));
-    vec3 dirAvg = (ex > ey) ? 0.5 * (pN + pS) : 0.5 * (pE + pW);
-    vec3 ewa = mix(pC, dirAvg, 0.22 * coh);
-    vec3 lap = pC - 0.25 * (pN + pS + pE + pW);
+    // Diagonal-aware 9-tap Structure-Tensor Anisotropic EWA in reversible perceptual Reinhard space
+    vec3 pC  = toPercep(center.rgb);
+    vec3 pN  = toPercep(texture(tex, uv + vec2(0.0, -invRes.y)).rgb);
+    vec3 pS  = toPercep(texture(tex, uv + vec2(0.0,  invRes.y)).rgb);
+    vec3 pE  = toPercep(texture(tex, uv + vec2( invRes.x, 0.0)).rgb);
+    vec3 pW  = toPercep(texture(tex, uv + vec2(-invRes.x, 0.0)).rgb);
+    vec3 pNE = toPercep(texture(tex, uv + vec2( invRes.x, -invRes.y)).rgb);
+    vec3 pNW = toPercep(texture(tex, uv + vec2(-invRes.x, -invRes.y)).rgb);
+    vec3 pSE = toPercep(texture(tex, uv + vec2( invRes.x,  invRes.y)).rgb);
+    vec3 pSW = toPercep(texture(tex, uv + vec2(-invRes.x,  invRes.y)).rgb);
+    vec3 gx = (pE - pW) * 2.0 + (pNE + pSE) - (pNW + pSW);
+    vec3 gy = (pS - pN) * 2.0 + (pSE + pSW) - (pNE + pNW);
+    float jxx = dot(gx, gx);
+    float jyy = dot(gy, gy);
+    float jxy = dot(gx, gy);
+    float trace = jxx + jyy;
+    float disc = sqrt(max((jxx - jyy) * (jxx - jyy) + 4.0 * jxy * jxy, 0.0));
+    float coh = disc / (trace + 1e-4);
+    vec3 mn = min(min(pC, min(min(pN, pS), min(pE, pW))), min(min(pNE, pNW), min(pSE, pSW)));
+    vec3 mx = max(max(pC, max(max(pN, pS), max(pE, pW))), max(max(pNE, pNW), max(pSE, pSW)));
+    // Choose dominant tangent pair using structure-tensor eigenvector angle (45 deg diagonals)
+    vec3 dirAvg;
+    if (abs(2.0 * jxy) > abs(jxx - jyy)) {
+        dirAvg = (jxy > 0.0) ? 0.5 * (pNW + pSE) : 0.5 * (pNE + pSW);
+    } else if (jxx >= jyy) {
+        dirAvg = 0.5 * (pN + pS);
+    } else {
+        dirAvg = 0.5 * (pE + pW);
+    }
+    vec3 ewa = mix(pC, dirAvg, 0.24 * coh);
+    vec3 avg8 = 0.125 * (pN + pS + pE + pW + pNE + pNW + pSE + pSW);
+    vec3 lap = pC - avg8;
     vec3 crispHdr = fromPercep(clamp(ewa + lap * (0.42 + 0.18 * coh), mn, mx));
 
     vec3 mapped = tk_agx_tonemap(crispHdr);
     vec2 inside = uv - 0.5;
     float vignette = clamp(pow(max(1.0 - dot(inside, inside) * vignette_weight, 0.0), 0.8), 0.0, 1.0);
-    FragColor = vec4(mapped * vignette, center.a);
+    float ign0 = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+    float ign1 = fract(52.9829189 * fract(dot(gl_FragCoord.xy + vec2(5.0, 3.0), vec2(0.06711056, 0.00583715))));
+    float dither = (ign0 + ign1 - 1.0) / 255.0;
+    FragColor = vec4(clamp(mapped * vignette + vec3(dither), 0.0, 1.0), center.a);
 }
 "#;
 
@@ -1972,6 +2073,7 @@ uniform sampler2D dtex;
 uniform vec2 center;
 uniform float mask_radius;
 uniform mat4 previous_viewproj;
+uniform float dt_scale;
 
 out vec4 FragColor;
 
@@ -1989,12 +2091,13 @@ void main()
 
     float z = texture(dtex, uv).x;
     vec4 ViewPos = getPosFromUVDepth(vec3(uv, z), u_inverse_projection_matrix);
-    vec4 OldScreenPos = previous_viewproj * u_inverse_view_matrix * ViewPos;
+    vec4 OldScreenPos = (previous_viewproj * u_inverse_view_matrix) * ViewPos;
     if (OldScreenPos.w <= 0.05) { FragColor = vec4(baseCol, 1.0); return; }
     OldScreenPos.xy /= OldScreenPos.w;
     OldScreenPos.xy = 0.5 * OldScreenPos.xy + 0.5;
 
-    vec2 vel = uv - OldScreenPos.xy;
+    float velScale = (dt_scale > 0.001) ? clamp(dt_scale, 0.25, 4.0) : 1.0;
+    vec2 vel = (uv - OldScreenPos.xy) * velScale;
     float velLen = length(vel);
     // Smooth magnitude clamp eliminates hard pop/disocclusion artifacts
     vel *= min(1.0, 0.075 / max(velLen, 1e-5));
@@ -2005,15 +2108,16 @@ void main()
     if (length(dir) < 0.0004) { FragColor = vec4(baseCol, 1.0); return; }
 
     vec2 stepV = dir * (1.0 / 6.0);
-    float centerDist = length(ViewPos.xyz);
+    float centerDist = abs(ViewPos.z);
+    float ignJ = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) - 0.5;
     vec3 acc = baseCol;
     float wSum = 1.0;
     for (int i = -3; i <= 3; i++)
     {
         if (i == 0) continue;
-        vec2 suv = clamp(uv + stepV * float(i), vec2(0.0), vec2(1.0));
+        vec2 suv = clamp(uv + stepV * (float(i) + ignJ * 0.45), vec2(0.0), vec2(1.0));
         float sz = texture(dtex, suv).x;
-        float sDist = (sz >= 0.9998) ? 500.0 : length(getPosFromUVDepth(vec3(suv, sz), u_inverse_projection_matrix).xyz);
+        float sDist = (sz >= 0.9998) ? 500.0 : abs(getPosFromUVDepth(vec3(suv, sz), u_inverse_projection_matrix).z);
         // Depth-edge gate prevents background blur from bleeding over foreground kart silhouette
         float dzGate = (sDist + 0.65 < centerDist) ? 0.15 : 1.0;
         float w = (1.0 - abs(float(i)) * 0.25) * dzGate;
@@ -2173,7 +2277,17 @@ pub fn patch_config_xml_text(raw: &str, plan: &TkRtxPlan) -> String {
 
 pub fn patch_kart_characteristics_xml(raw: &str, spec: &TkPhysicsSpec) -> String {
     if !spec.patch_xml { return raw.to_string(); }
-    let mut out = raw.to_string();
+    let (prefix, section, suffix) = if let Some(b_start) = raw.find("<characteristic name=\"base\"") {
+        if let Some(rel_end) = raw[b_start..].find("</characteristic>") {
+            let b_end = b_start + rel_end + "</characteristic>".len();
+            (&raw[..b_start], &raw[b_start..b_end], &raw[b_end..])
+        } else {
+            ("", raw, "")
+        }
+    } else {
+        ("", raw, "")
+    };
+    let mut out = section.to_string();
     out = set_xml_attr_in_tag(&out, "<suspension", "stiffness", &format!("{:.0}", spec.stiffness));
     out = set_xml_attr_in_tag(&out, "<suspension", "rest", &format!("{:.2}", spec.rest));
     out = set_xml_attr_in_tag(&out, "<suspension", "travel", &format!("{:.2}", spec.travel));
@@ -2211,7 +2325,11 @@ pub fn patch_kart_characteristics_xml(raw: &str, spec: &TkPhysicsSpec) -> String
     out = set_xml_attr_in_tag(&out, "<lean", "speed", &format!("{:.1}", spec.lean_speed));
     out = set_xml_attr_in_tag(&out, "<zipper", "speed-gain", &format!("{:.1}", spec.zipper_gain));
     out = set_xml_attr_in_tag(&out, "<zipper", "max-speed-increase", &format!("{:.1}", spec.zipper_max_inc));
-    out
+    if prefix.is_empty() && suffix.is_empty() {
+        out
+    } else {
+        format!("{prefix}{out}{suffix}")
+    }
 }
 
 pub fn patch_stk_config_xml(raw: &str, spec: &TkPhysicsSpec) -> String {
@@ -2657,8 +2775,10 @@ fn collect_warm_files(root: &Path, out: &mut Vec<(PathBuf, u64)>, depth: usize, 
     let Ok(rd) = fs::read_dir(root) else { return };
     for ent in rd.flatten() {
         if out.len() >= max_n { break; }
+        let Ok(ft) = ent.file_type() else { continue };
+        if ft.is_symlink() { continue; }
         let p = ent.path();
-        if p.is_dir() { collect_warm_files(&p, out, depth - 1, max_n); continue; }
+        if ft.is_dir() { collect_warm_files(&p, out, depth - 1, max_n); continue; }
         let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
         if matches!(ext.as_str(), "spm" | "b3d" | "png" | "jpg" | "frag" | "vert" | "bin" | "toc" | "cache" | "nvph" | "xml") {
             if let Ok(md) = ent.metadata() {
@@ -2883,8 +3003,8 @@ pub fn run_self_test() -> (bool, String) {
     let phys_ok = kc_patched.contains("<!-- <suspension stiffness=\"999\" /> -->")
         && kc_patched.contains("exp-spring-response=\"true\"")
         && kc_patched.contains("stiffness=\"360\"")
-        && kc_patched.contains("damping-relaxation=\"44\"")
-        && kc_patched.contains("damping-compression=\"22\"")
+        && kc_patched.contains("damping-relaxation=\"34\"")
+        && kc_patched.contains("damping-compression=\"20\"")
         && kc_patched.contains("time-till-max=\"0.34\"")
         && kc_patched.contains(" max=\"2.85\"")
         && kc_patched.contains("downward-impulse-factor=\"12.0\"");
@@ -3151,8 +3271,10 @@ mod tests {
         for p in [TkPhysicsPreset::ProGripDrift, TkPhysicsPreset::HyperVelocity144, TkPhysicsPreset::RealisticHeavy] {
             let s = physics_spec(p);
             assert!(s.patch_xml && s.exp_spring);
-            assert!((15.0..=35.0).contains(&s.wheel_damp_comp), "unsafe wdc={} for {:?}", s.wheel_damp_comp, p);
-            assert!((35.0..=55.0).contains(&s.wheel_damp_relax), "unsafe wdr={} for {:?}", s.wheel_damp_relax, p);
+            assert!((15.0..=30.0).contains(&s.wheel_damp_comp), "unsafe wdc={} for {:?}", s.wheel_damp_comp, p);
+            assert!((25.0..=45.0).contains(&s.wheel_damp_relax), "unsafe wdr={} for {:?}", s.wheel_damp_relax, p);
+            assert!((0.35..=0.70).contains(&s.zeta_comp), "bad zeta_comp={} for {:?}", s.zeta_comp, p);
+            assert!((0.55..=0.92).contains(&s.zeta_relax), "bad zeta_relax={} for {:?}", s.zeta_relax, p);
             assert!((0.65..=1.05).contains(&s.zeta), "bad zeta={} for {:?}", s.zeta, p);
             assert_eq!(s.solver_iterations, 8);
         }
@@ -3160,19 +3282,20 @@ mod tests {
 
     #[test]
     fn xml_patcher_skips_comments_and_respects_tag_and_attr_boundaries() {
-        let kc = "<characteristics>\n<!-- <suspension stiffness=\"999\" /> <skid max=\"99\" /> -->\n<skid-marks max-number=\"500\" />\n<suspension stiffness=\"280\" rest=\"0.3\" travel=\"0.29\" exp-spring-response=\"false\" max-force=\"32000\" />\n<skid increase=\"1.05\" time-till-max=\"0.5\" max=\"2.5\" visual-time=\"0.7\" revert-visual-time=\"0.7\" post-skid-rotate-factor=\"1\" />\n<wheels damping-relaxation=\"35\" damping-compression=\"15\" />\n</characteristics>";
+        let kc = "<characteristics>\n<characteristic name=\"base\">\n<!-- <suspension stiffness=\"999\" /> <skid max=\"99\" /> -->\n<skid-marks max-number=\"500\" />\n<suspension stiffness=\"280\" rest=\"0.3\" travel=\"0.29\" exp-spring-response=\"false\" max-force=\"32000\" />\n<skid increase=\"1.05\" time-till-max=\"0.5\" max=\"2.5\" visual-time=\"0.7\" revert-visual-time=\"0.7\" post-skid-rotate-factor=\"1\" />\n<wheels damping-relaxation=\"35\" damping-compression=\"15\" />\n</characteristic>\n<characteristic name=\"ai\"><suspension stiffness=\"250\" /></characteristic>\n</characteristics>";
         let patched = patch_kart_characteristics_xml(kc, &physics_spec(TkPhysicsPreset::ProGripDrift));
         assert!(patched.contains("<!-- <suspension stiffness=\"999\" /> <skid max=\"99\" /> -->"));
         assert!(patched.contains("<skid-marks max-number=\"500\" />"));
         assert!(patched.contains("<suspension stiffness=\"360\" rest=\"0.27\" travel=\"0.24\" exp-spring-response=\"true\" max-force=\"42000\" />"));
         assert!(patched.contains("time-till-max=\"0.34\" max=\"2.85\" visual-time=\"0.48\" revert-visual-time=\"0.45\" post-skid-rotate-factor=\"0.92\""));
-        assert!(patched.contains("damping-relaxation=\"44\" damping-compression=\"22\""));
+        assert!(patched.contains("damping-relaxation=\"34\" damping-compression=\"20\""));
+        assert!(patched.contains("<characteristic name=\"ai\"><suspension stiffness=\"250\" /></characteristic>"));
 
         let sc = "<config><!-- <physics solver-iterations=\"99\" /> --><physics solver-iterations=\"4\" /><collision impulse=\"3000\" terrain-impulse=\"160\" /><skid-marks max-number=\"500\" /></config>";
         let sc_patched = patch_stk_config_xml(sc, &physics_spec(TkPhysicsPreset::HyperVelocity144));
         assert!(sc_patched.contains("<!-- <physics solver-iterations=\"99\" /> -->"));
         assert!(sc_patched.contains("<physics solver-iterations=\"8\" />"));
-        assert!(sc_patched.contains("<collision impulse=\"2100\" terrain-impulse=\"110\" />"));
+        assert!(sc_patched.contains("<collision impulse=\"2850\" terrain-impulse=\"150\" />"));
         assert!(sc_patched.contains("<skid-marks max-number=\"1500\" />"));
     }
 

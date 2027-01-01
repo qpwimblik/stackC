@@ -261,13 +261,22 @@ impl Parser {
     }
 
     fn parse_block(&mut self) -> Result<Vec<Stmt>, ParseError> {
-        self.expect(TokenKind::LBrace, None, None)?;
-        let mut stmts = Vec::new();
-        while !self.check(TokenKind::RBrace, None, 0) && !self.check(TokenKind::Eof, None, 0) {
-            self.parse_stmt_into(&mut stmts)?;
+        if self.depth >= 64 {
+            let t = self.cur(0);
+            return Err(ParseError { message: "nesting depth limit exceeded".into(), line: t.line, col: t.col });
         }
-        self.expect(TokenKind::RBrace, None, None)?;
-        Ok(stmts)
+        self.depth += 1;
+        let res = (|| {
+            self.expect(TokenKind::LBrace, None, None)?;
+            let mut stmts = Vec::new();
+            while !self.check(TokenKind::RBrace, None, 0) && !self.check(TokenKind::Eof, None, 0) {
+                self.parse_stmt_into(&mut stmts)?;
+            }
+            self.expect(TokenKind::RBrace, None, None)?;
+            Ok(stmts)
+        })();
+        self.depth -= 1;
+        res
     }
 
     fn parse_stmt_into(&mut self, out: &mut Vec<Stmt>) -> Result<(), ParseError> {
@@ -1207,7 +1216,14 @@ impl Parser {
     // --- Expressions ---
 
     fn parse_expr(&mut self) -> Result<Expr, ParseError> {
-        self.parse_ternary()
+        if self.depth >= 64 {
+            let t = self.cur(0);
+            return Err(ParseError { message: "expression nesting depth limit exceeded".into(), line: t.line, col: t.col });
+        }
+        self.depth += 1;
+        let res = self.parse_ternary();
+        self.depth -= 1;
+        res
     }
 
     fn parse_ternary(&mut self) -> Result<Expr, ParseError> {
@@ -1361,8 +1377,14 @@ impl Parser {
     fn parse_unary(&mut self) -> Result<Expr, ParseError> {
         let tok = self.cur(0).clone();
         if matches!(tok.kind, TokenKind::Minus | TokenKind::Bang) {
+            if self.depth >= 64 {
+                return Err(ParseError { message: "unary nesting depth limit exceeded".into(), line: tok.line, col: tok.col });
+            }
             self.advance();
-            let operand = self.parse_unary()?;
+            self.depth += 1;
+            let res = self.parse_unary();
+            self.depth -= 1;
+            let operand = res?;
             return Ok(Expr::UnaryOp {
                 op: tok.value,
                 operand: Box::new(operand),
@@ -1448,9 +1470,19 @@ impl Parser {
             TokenKind::Int => {
                 self.advance();
                 let val = if let Some(hex) = tok.value.strip_prefix("0x").or_else(|| tok.value.strip_prefix("0X")) {
-                    i64::from_str_radix(hex, 16).unwrap_or(0)
+                    u64::from_str_radix(hex, 16)
+                        .map(|u| u as i64)
+                        .map_err(|_| ParseError {
+                            message: format!("invalid hex integer literal '{}'", tok.value),
+                            line: tok.line,
+                            col: tok.col,
+                        })?
                 } else {
-                    tok.value.parse::<i64>().unwrap_or(0)
+                    tok.value.parse::<i64>().map_err(|_| ParseError {
+                        message: format!("invalid integer literal '{}'", tok.value),
+                        line: tok.line,
+                        col: tok.col,
+                    })?
                 };
                 Ok(Expr::Int { val, line: tok.line })
             }
@@ -1703,4 +1735,29 @@ pub fn parse_library_or_unit_source(source: &str, fallback_mod_name: &str) -> Re
         private_fns,
         line: 1,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parser_hex_64bit_and_depth_limit_regressions() {
+        let p = parse_source("fn main() -> void { i_a = 0x8000000000000000; i_b = 0xFFFFFFFFFFFFFFFF; }")
+            .expect("parse valid 64-bit hex");
+        let body = &p.functions[0].body;
+        let get_i = |s: &Stmt| match s {
+            Stmt::VarAssign { value: Expr::Int { val, .. }, .. } => *val,
+            _ => panic!("expected int assign"),
+        };
+        assert_eq!(get_i(&body[0]), i64::MIN);
+        assert_eq!(get_i(&body[1]), -1);
+
+        assert!(parse_source("fn main() -> void { i_x = 0x1_0000_0000_0000_0000; }").is_err());
+
+        let deep_open: String = "(".repeat(300);
+        let deep_close: String = ")".repeat(300);
+        let deep_src = format!("fn main() -> void {{ i_x = {deep_open}1{deep_close}; }}");
+        assert!(parse_source(&deep_src).is_err(), "deep nesting must return ParseError");
+    }
 }

@@ -125,6 +125,9 @@ fn rd_u64<R: Read>(r: &mut R) -> Result<u64, String> {
 }
 
 fn skip_bytes<R: Read + Seek>(r: &mut R, n: u64) -> Result<(), String> {
+    if n > i64::MAX as u64 {
+        return Err(format!("seek skip overflow: {}", n));
+    }
     r.seek(SeekFrom::Current(n as i64))
         .map(|_| ())
         .map_err(|e| format!("seek skip {}: {}", n, e))
@@ -661,7 +664,11 @@ fn quantize_ternary_row_opt(row: &[f32], out_t: &mut [i8]) -> f32 {
     if n == 0 {
         return 0.0;
     }
-    let mean_abs = row.iter().map(|v| v.abs()).sum::<f32>() / (n as f32);
+    let mean_abs = row
+        .iter()
+        .map(|v| if v.is_finite() { v.abs() } else { 0.0 })
+        .sum::<f32>()
+        / (n as f32);
     let tau = (0.70 * mean_abs).max(1e-7);
     let mut num = 0.0_f64;
     let mut active = 0usize;
@@ -732,7 +739,8 @@ impl ResidualBalTrit64Matrix {
             let t2 = &mut t2_all[off..off + cols];
             let mut s1 = quantize_ternary_row_opt(wrow, t1);
             for j in 0..cols {
-                r1[j] = wrow[j] - (t1[j] as f32) * s1;
+                let wf = if wrow[j].is_finite() { wrow[j] } else { 0.0 };
+                r1[j] = wf - (t1[j] as f32) * s1;
             }
             let mut s2 = quantize_ternary_row_opt(&r1, t2);
 
@@ -741,7 +749,7 @@ impl ResidualBalTrit64Matrix {
                 let (mut a11, mut a12, mut a22, mut b1, mut b2) =
                     (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
                 for j in 0..cols {
-                    let wf = wrow[j] as f64;
+                    let wf = if wrow[j].is_finite() { wrow[j] as f64 } else { 0.0 };
                     let u = t1[j] as f64;
                     let v = t2[j] as f64;
                     a11 += u * u;
@@ -780,7 +788,7 @@ impl ResidualBalTrit64Matrix {
                     (1, 1, s1 + s2),
                 ];
                 for j in 0..cols {
-                    let w = wrow[j];
+                    let w = if wrow[j].is_finite() { wrow[j] } else { 0.0 };
                     let mut best_e = f32::INFINITY;
                     let (mut bt1, mut bt2) = (0i8, 0i8);
                     for &(lt1, lt2, lv) in &levels {
@@ -801,7 +809,8 @@ impl ResidualBalTrit64Matrix {
             row_cands.clear();
             let o_thresh = outlier_sigma * s2.max(1e-6);
             for j in 0..cols {
-                let res = wrow[j] - ((t1[j] as f32) * s1 + (t2[j] as f32) * s2);
+                let wf = if wrow[j].is_finite() { wrow[j] } else { 0.0 };
+                let res = wf - ((t1[j] as f32) * s1 + (t2[j] as f32) * s2);
                 r2[j] = res;
                 if max_row_outliers > 0 && outlier_sigma > 0.0 && res.abs() > o_thresh {
                     row_cands.push((res.abs(), j as u32, res));
@@ -817,7 +826,7 @@ impl ResidualBalTrit64Matrix {
             }
 
             for j in 0..cols {
-                let w = wrow[j] as f64;
+                let w = if wrow[j].is_finite() { wrow[j] as f64 } else { 0.0 };
                 let a1 = ((t1[j] as f32) * s1) as f64;
                 let a2 = a1 + ((t2[j] as f32) * s2) as f64;
                 let err_f = r2[j] as f64;
@@ -860,12 +869,13 @@ impl ResidualBalTrit64Matrix {
         let max_abs = x
             .iter()
             .take(self.cols)
-            .map(|v| v.abs())
+            .map(|v| if v.is_finite() { v.abs() } else { 0.0 })
             .fold(1e-6_f32, f32::max);
         let q_scale = 120.0 / max_abs;
         let mut x_i8 = vec![0i8; self.cols];
         for (i, dst) in x_i8.iter_mut().enumerate() {
-            let v = x.get(i).copied().unwrap_or(0.0);
+            let raw = x.get(i).copied().unwrap_or(0.0);
+            let v = if raw.is_finite() { raw } else { 0.0 };
             *dst = (v * q_scale).round().clamp(-127.0, 127.0) as i8;
         }
         let act = ActBitPlanes64::from_i8(&x_i8);

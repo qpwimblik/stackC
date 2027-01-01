@@ -699,6 +699,13 @@ pub fn ptz_compress_inputs_with_progress(
 
     for uid in order {
         let uf = &unique_files[uid];
+        if uf.raw.len() > PTZ_MAX_CODEC_RAW {
+            return Err(format!(
+                "file exceeds PTZ single-block limit ({} > {} bytes); split file or use ARKZ v2",
+                uf.raw.len(),
+                PTZ_MAX_CODEC_RAW
+            ));
+        }
         if matches!(uf.class, PtzContentClass::Precomp | PtzContentClass::Bmp)
             || uf.raw.len() >= block_target
         {
@@ -792,6 +799,9 @@ pub fn ptz_compress_inputs_with_progress(
     buf.extend_from_slice(c_bytes);
     buf.extend_from_slice(&(block_results.len() as u32).to_le_bytes());
     for (codec, filter, comp, raw_len, sha) in &block_results {
+        if *raw_len > PTZ_MAX_CODEC_RAW || *raw_len > u32::MAX as usize || comp.len() > u32::MAX as usize {
+            return Err("PTZ block size exceeds format limit".into());
+        }
         buf.push(*codec as u8);
         buf.push(*filter as u8);
         buf.extend_from_slice(&(*raw_len as u32).to_le_bytes());
@@ -1016,6 +1026,9 @@ fn parse_ptz_v1_body(
 }
 
 fn parse_ptz_v2_body(raw: Vec<u8>, seal_ok: bool) -> Result<ParsedPtz, String> {
+    if !seal_ok {
+        return Err("PTZ2 archive SHA-256 seal mismatch (refusing to decode untrusted header)".into());
+    }
     let body_end = raw.len() - 32;
     let payload = &raw[..body_end];
     let mut off = 8usize;
@@ -1065,9 +1078,16 @@ fn parse_ptz_v2_body(raw: Vec<u8>, seal_ok: bool) -> Result<ParsedPtz, String> {
     let tbl_mode = *payload.get(off).ok_or_else(|| "missing table mode".to_string())?;
     off += 1;
     let tbl_raw_len = ptz_rd_u32(payload, &mut off)? as usize;
+    const PTZ2_MAX_TBL_RAW: usize = 64 * 1024 * 1024;
+    if tbl_raw_len > PTZ2_MAX_TBL_RAW {
+        return Err(format!("PTZ2 entry table raw_len exceeds limit: {tbl_raw_len}"));
+    }
     let tbl_comp_len = ptz_rd_u32(payload, &mut off)? as usize;
+    let tbl_end = off
+        .checked_add(tbl_comp_len)
+        .ok_or_else(|| "PTZ2 entry table offset overflow".to_string())?;
     let tbl_slice = payload
-        .get(off..off + tbl_comp_len)
+        .get(off..tbl_end)
         .ok_or_else(|| "truncated PTZ2 entry table".to_string())?;
     let table_raw = match tbl_mode {
         0 => tbl_slice.to_vec(),

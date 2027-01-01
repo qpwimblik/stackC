@@ -269,26 +269,41 @@ fn doc_base_name(label: &str) -> &str {
 // =============================================================================
 
 /// Checks that raw RWKV-7 GPU SoA state bytes contain no NaN/Inf
-/// (`[att_prev: nl*d f32][ffn_prev: nl*d f32][wkv: nl*d*hs f16]` for 32-layer V4+).
+/// (`[att_prev + ffn_prev: prev_bytes f32][wkv: remaining f16]`).
+pub fn validate_wkv_state_finite_with_split(bytes: &[u8], prev_bytes: usize) -> bool {
+    if bytes.is_empty() || bytes.len() % 4 != 0 || prev_bytes > bytes.len() || prev_bytes % 4 != 0 {
+        return false;
+    }
+    for f in bytes[..prev_bytes].chunks_exact(4) {
+        if !f32::from_le_bytes([f[0], f[1], f[2], f[3]]).is_finite() {
+            return false;
+        }
+    }
+    for h in bytes[prev_bytes..].chunks_exact(2) {
+        let bits = u16::from_le_bytes([h[0], h[1]]);
+        if (bits & 0x7C00) == 0x7C00 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Checks that raw RWKV-7 GPU SoA state bytes contain no NaN/Inf across standard and V4+ sizes.
 pub fn validate_wkv_state_finite(bytes: &[u8]) -> bool {
     if bytes.is_empty() || bytes.len() % 4 != 0 {
         return false;
     }
-    let prev_bytes = 32usize * 2 * 2560 * 4;
-    let wkv_bytes = 32usize * 2560 * 64 * 2;
-    if bytes.len() == prev_bytes + wkv_bytes {
-        for f in bytes[..prev_bytes].chunks_exact(4) {
-            if !f32::from_le_bytes([f[0], f[1], f[2], f[3]]).is_finite() {
-                return false;
-            }
+    let prev_3b = 32usize * 2 * 2560 * 4;
+    let wkv_3b = 32usize * 2560 * 64 * 2;
+    if bytes.len() == prev_3b + wkv_3b {
+        return validate_wkv_state_finite_with_split(bytes, prev_3b);
+    }
+    // Generic V4+ layout: prev_bytes : wkv_bytes == 1 : 16 (2*d*4 vs d*64*2 = 128*d).
+    if bytes.len() % 17 == 0 {
+        let unit = bytes.len() / 17;
+        if unit % 4 == 0 {
+            return validate_wkv_state_finite_with_split(bytes, unit);
         }
-        for h in bytes[prev_bytes..].chunks_exact(2) {
-            let bits = u16::from_le_bytes([h[0], h[1]]);
-            if (bits & 0x7C00) == 0x7C00 {
-                return false;
-            }
-        }
-        return true;
     }
     for f in bytes.chunks_exact(4) {
         if !f32::from_le_bytes([f[0], f[1], f[2], f[3]]).is_finite() {

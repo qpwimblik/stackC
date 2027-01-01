@@ -9,6 +9,8 @@
 
 use std::time::Instant;
 
+#[cfg(windows)]
+pub(crate) use crate::bmp_shaders::{com_vfn, release_com};
 use crate::bmp_audio::{AudioAirPreset, HiFi96kUpsampler};
 use crate::bmp_shaders::{
     HLSL_PS_AUDIO_VIS, HLSL_PS_DOWNSAMPLE_LUMA, HLSL_PS_FLOW_INTERP, HLSL_PS_HYPERTSR_4K_HDR,
@@ -293,7 +295,7 @@ mod d3d11_win32 {
 
     #[link(name = "kernel32")]
     extern "system" {
-        fn LoadLibraryA(name: *const u8) -> isize;
+        fn LoadLibraryExA(name: *const u8, hfile: *mut c_void, flags: u32) -> isize;
         fn GetProcAddress(hmod: isize, sym: *const u8) -> *const c_void;
     }
 
@@ -340,17 +342,31 @@ mod d3d11_win32 {
     ) -> i32;
 
     unsafe fn load_d3dcompile() -> Option<FnD3dCompile> {
-        for dll in [b"d3dcompiler_47.dll\0".as_ptr(), b"d3dcompiler_43.dll\0".as_ptr()] {
-            let h = LoadLibraryA(dll);
-            if h != 0 {
-                let p = GetProcAddress(h, b"D3DCompile\0".as_ptr());
-                if !p.is_null() {
-                    // SAFETY: `p` is non-null `D3DCompile` from `d3dcompiler_*.dll` matching `FnD3dCompile`.
-                    return Some(std::mem::transmute_copy(&p));
+        static FN: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+        let addr = (*FN.get_or_init(|| {
+            for dll in [b"d3dcompiler_47.dll\0".as_slice(), b"d3dcompiler_43.dll\0".as_slice()] {
+                let h = crate::deep_hw::load_system_dll_a(dll);
+                if h != 0 {
+                    let p = GetProcAddress(h, b"D3DCompile\0".as_ptr());
+                    if !p.is_null() {
+                        return Some(p as usize);
+                    }
                 }
             }
-        }
-        None
+            for dll in [b"d3dcompiler_47.dll\0".as_ptr(), b"d3dcompiler_43.dll\0".as_ptr()] {
+                let h = LoadLibraryExA(dll, std::ptr::null_mut(), 0x0000_0A00);
+                if h != 0 {
+                    let p = GetProcAddress(h, b"D3DCompile\0".as_ptr());
+                    if !p.is_null() {
+                        return Some(p as usize);
+                    }
+                }
+            }
+            None
+        }))?;
+        let p = addr as *const c_void;
+        // SAFETY: `p` is cached non-null `D3DCompile` matching `FnD3dCompile`.
+        Some(std::mem::transmute_copy(&p))
     }
 
     unsafe fn compile_hlsl(
@@ -411,7 +427,7 @@ mod d3d11_win32 {
             num: u32,
             den: u32,
         }
-        #[repr(C)]
+        #[repr(C, packed)]
         struct DwmTiming {
             cb_size: u32,
             rate_refresh: Rational,
@@ -420,7 +436,8 @@ mod d3d11_win32 {
             rest: [u8; 264],
         }
         unsafe {
-            let h = LoadLibraryA(b"dwmapi.dll\0".as_ptr());
+            static DWM_MOD: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
+            let h = *DWM_MOD.get_or_init(|| crate::deep_hw::load_system_dll_a(b"dwmapi.dll\0"));
             if h == 0 {
                 return (60.0, 16.667);
             }
@@ -506,7 +523,7 @@ mod d3d11_win32 {
                                 audit.display_width = (d1.desktop_coords.right - d1.desktop_coords.left).max(1) as u32;
                                 audit.display_height = (d1.desktop_coords.bottom - d1.desktop_coords.top).max(1) as u32;
                                 audit.bits_per_color = d1.bits_per_color;
-                                audit.hdr10_active = d1.color_space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+                                audit.hdr10_active = matches!(d1.color_space, 1 | 12 | 13 | 14 | 16);
                                 audit.max_luminance_nits = d1.max_luminance;
                                 got_output = true;
                             }
@@ -659,11 +676,20 @@ mod d3d11_win32 {
             }
             let cs: FnSrv = vfn(dev, 7);
             let mut srv: *mut c_void = std::ptr::null_mut();
-            let _ = cs(dev, tex, std::ptr::null(), &mut srv);
+            let hr_srv = cs(dev, tex, std::ptr::null(), &mut srv);
+            if hr_srv < 0 || srv.is_null() {
+                release_com(tex);
+                return Err(format!("CreateShaderResourceView({w}x{h}, fmt={fmt}) hr=0x{:08X}", hr_srv as u32));
+            }
             let mut rtv: *mut c_void = std::ptr::null_mut();
             if with_rtv {
                 let cr: FnRtv = vfn(dev, 9);
-                let _ = cr(dev, tex, std::ptr::null(), &mut rtv);
+                let hr_rtv = cr(dev, tex, std::ptr::null(), &mut rtv);
+                if hr_rtv < 0 || rtv.is_null() {
+                    release_com(srv);
+                    release_com(tex);
+                    return Err(format!("CreateRenderTargetView({w}x{h}, fmt={fmt}) hr=0x{:08X}", hr_rtv as u32));
+                }
             }
             Ok(TexView { tex, srv, rtv, w, h })
         }
@@ -788,7 +814,8 @@ mod d3d11_win32 {
                         let ga: FnGetAd = vfn(dxgi_dev, 7);
                         let mut ad: *mut c_void = std::ptr::null_mut();
                         if ga(dxgi_dev, &mut ad) == 0 && !ad.is_null() {
-                            let gd: FnDesc1 = vfn(ad, 10);
+                            // IDXGIAdapter::GetDesc is vtable slot 8 (works on both IDXGIAdapter & IDXGIAdapter1).
+                            let gd: FnDesc1 = vfn(ad, 8);
                             let mut desc = std::mem::zeroed::<DxgiAdapterDesc1>();
                             if gd(ad, &mut desc) == 0 {
                                 is_integrated_gpu = (desc.dedicated_video_memory as u64) < (1024 * 1024 * 1024);

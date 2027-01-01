@@ -185,14 +185,21 @@ extern "system" fn lady_wnd_proc(hwnd: isize, msg: u32, w_param: usize, l_param:
     match msg {
         WM_CLOSE => {
             with_ev(|e| e.should_quit = true);
-            // SAFETY: Valid window handle owned by this process.
-            unsafe { DestroyWindow(hwnd) };
             0
         }
         WM_DESTROY => {
             with_ev(|e| e.should_quit = true);
             // SAFETY: Standard Win32 destroy path.
             unsafe { PostQuitMessage(0) };
+            0
+        }
+        0x0008 | 0x0215 => { // WM_KILLFOCUS | WM_CAPTURECHANGED
+            with_ev(|e| {
+                e.lmb_down = false;
+                e.rmb_down = false;
+                e.rmb_start = None;
+                e.drag_last = None;
+            });
             0
         }
         WM_ERASEBKGND => 1,
@@ -918,6 +925,7 @@ fn main() -> ExitCode {
         }
 
         audio.stop_playback();
+        drop(gl_assist);
         // SAFETY: Valid window handle owned by this process.
         unsafe { win_ffi::DestroyWindow(hwnd) };
     }

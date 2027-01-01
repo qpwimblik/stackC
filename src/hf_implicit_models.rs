@@ -1221,23 +1221,35 @@ impl HfImplicitPrecomp {
         let mut front_hit: Option<HfImplicitHit> = None;
         if let Some((t_lo, t_hi)) = self.hero_aabb_range(ro, rd, t_lo_clamp, march_hi) {
             near_ref_t = t_lo;
-            let mut t = t_lo;
-            let max_steps = if self.scene_kind == 1 { 30 } else { 36 };
-            let step_mul = if self.scene_kind == 1 { 0.94 } else { 0.985 };
-            for _ in 0..max_steps {
-                let p = add3(ro, mul3(rd, t));
-                let hit = self.map(p, false);
-                min_d = min_d.min(hit.dist);
-                let eps = 0.00095 * t.max(1.0);
-                if hit.dist < eps {
-                    front_hit = Some(HfImplicitHit { dist: t, ..hit });
-                    break;
-                }
-                t += (hit.dist * step_mul).max(eps * 0.68);
-                if t > t_hi {
-                    break;
-                }
+        let mut t = t_lo;
+        let max_steps = if self.scene_kind == 1 { 26 } else { 30 };
+        let omega = if self.scene_kind == 1 { 1.3_f32 } else { 1.6_f32 };
+        let mut prev_r = 0.0_f32;
+        let mut step_len = 0.0_f32;
+        for _ in 0..max_steps {
+            let p = add3(ro, mul3(rd, t));
+            let hit = self.map(p, false);
+            let d = hit.dist;
+            if step_len > 0.0 && step_len > prev_r + d.max(0.0) {
+                t -= step_len - prev_r;
+                step_len = 0.0;
+                prev_r = 0.0;
+                continue;
             }
+            min_d = min_d.min(d);
+            let eps = 0.00095 * t.max(1.0);
+            if d < eps {
+                front_hit = Some(HfImplicitHit { dist: t, ..hit });
+                break;
+            }
+            let raw_step = (d * omega).max(eps * 0.68);
+            prev_r = d.max(0.0);
+            step_len = raw_step;
+            t += raw_step;
+            if t > t_hi {
+                break;
+            }
+        }
         }
         let bal_hi = front_hit.map_or(march_hi, |fh| fh.dist);
         let (bal_hit, bal_min_d) = self.march_balustrade(ro, rd, t_lo_clamp, bal_hi);
@@ -1271,17 +1283,29 @@ impl HfImplicitPrecomp {
         let mut front_hit: Option<HfImplicitHit> = None;
         if let Some((t_lo, t_hi)) = self.hero_aabb_range(ro, rd, t_lo_clamp, march_hi) {
             let mut t = t_lo;
-            let max_steps = if self.scene_kind == 1 { 34 } else { 36 };
-            let step_mul = if self.scene_kind == 1 { 0.94 } else { 0.985 };
+            let max_steps = if self.scene_kind == 1 { 28 } else { 30 };
+            let omega = if self.scene_kind == 1 { 1.3_f32 } else { 1.6_f32 };
+            let mut prev_r = 0.0_f32;
+            let mut step_len = 0.0_f32;
             for _ in 0..max_steps {
                 let p = add3(ro, mul3(rd, t));
                 let hit = self.map(p, false);
+                let d = hit.dist;
+                if step_len > 0.0 && step_len > prev_r + d.max(0.0) {
+                    t -= step_len - prev_r;
+                    step_len = 0.0;
+                    prev_r = 0.0;
+                    continue;
+                }
                 let eps = 0.00095 * t.max(1.0);
-                if hit.dist < eps {
+                if d < eps {
                     front_hit = Some(HfImplicitHit { dist: t, ..hit });
                     break;
                 }
-                t += (hit.dist * step_mul).max(eps * 0.68);
+                let raw_step = (d * omega).max(eps * 0.68);
+                prev_r = d.max(0.0);
+                step_len = raw_step;
+                t += raw_step;
                 if t > t_hi {
                     break;
                 }
@@ -1385,12 +1409,28 @@ impl HfImplicitPrecomp {
     fn eval_component_dist(&self, p: [f32; 3], mat_tag: u16) -> f32 {
         match mat_tag {
             3 | 4 | 5 | 6 => self.eval_male_suit_dist(p),
-            7 | 8 | 9 | 10 | 11 => {
-                if p[1] < 2.02 {
+            7..=11 => {
+                if p[1] < 1.85 {
                     self.map_hand(p, &self.r_hand).0.min(self.map_hand(p, &self.l_hand).0)
+                } else if p[1] <= 2.04 {
+                    let d_hands = self.map_hand(p, &self.r_hand).0.min(self.map_hand(p, &self.l_hand).0);
+                    d_hands.min(self.eval_male_head_only(p))
                 } else {
                     self.eval_male_head_only(p)
                 }
+            }
+            32 => {
+                let ld = sub3(p, self.lid_pivot);
+                let lp = hf_mat3_mul_vec(&self.lid_inv_rot, ld);
+                let d_collar = sd_torus_xz([p[0], p[1] - 2.565, p[2]], 0.77, 0.032);
+                let d_finial = smin_hf(
+                    sd_capped_cylinder([lp[0], lp[1] - 0.23, lp[2]], 0.052, 0.068, 0.015),
+                    sd_ellipsoid([lp[0], lp[1] - 0.31, lp[2]], [0.132, 0.092, 0.132]),
+                    0.018,
+                );
+                let d_jcap = sd_capped_cylinder([p[0] + 2.12, p[1] - 2.16, p[2] + 1.12], 0.065, 0.27, 0.025);
+                let d_scoop = sd_segcap(p, &self.scoop_cap);
+                d_collar.min(d_finial).min(d_jcap).min(d_scoop)
             }
             20 => self.eval_wood_only(p),
             21 => self.eval_foliage_only(p),
@@ -1495,7 +1535,7 @@ impl HfImplicitPrecomp {
             }
             _ => {}
         }
-        let h = (0.00080 * t.max(1.0)).clamp(0.0009, 0.014);
+        let h = (0.00080 * t.max(1.0)).clamp(0.0009, 0.0045);
         let d0 = self.eval_component_dist([p[0] + h, p[1] - h, p[2] - h], mat_tag);
         let d1 = self.eval_component_dist([p[0] - h, p[1] - h, p[2] + h], mat_tag);
         let d2 = self.eval_component_dist([p[0] - h, p[1] + h, p[2] - h], mat_tag);
@@ -1512,14 +1552,18 @@ impl HfImplicitPrecomp {
         if self.scene_kind == 2 && p[2] < -2.2 {
             return 1.0;
         }
-        const AO_H: f32 = 0.085_f32;
-        const INV_AO_H: f32 = 1.0 / AO_H;
-        let q = add3(p, mul3(n, AO_H));
-        if self.hero_aabb_range(q, n, 0.0, 0.12).is_none() {
+        if self.hero_aabb_range(add3(p, mul3(n, 0.04)), n, 0.0, 0.42).is_none() {
             return 1.0;
         }
-        let d = self.map_shadow_ao(q);
-        (d * INV_AO_H).clamp(0.28, 1.0)
+        // 3 exponential AO taps (0.04, 0.14, 0.36) for richer crevice grounding.
+        let mut occ = 0.0_f32;
+        let mut sca = 1.0_f32;
+        for h in [0.04_f32, 0.14_f32, 0.36_f32] {
+            let d = self.map_shadow_ao(add3(p, mul3(n, h)));
+            occ += (h - d).max(0.0) * sca;
+            sca *= 0.62;
+        }
+        (1.0 - 2.4 * occ).clamp(0.24, 1.0)
     }
 
     #[inline]
@@ -1528,9 +1572,10 @@ impl HfImplicitPrecomp {
             return 1.0;
         };
         let mut res = 1.0_f32;
-        let mut t = t0.max(0.060_f32);
+        let mut t = t0.max(0.055_f32);
+        let mut prev_h = 1e20_f32;
         let ro = add3(p, mul3(ldir, 0.016));
-        for _ in 0..3 {
+        for _ in 0..8 {
             if t > t1 {
                 break;
             }
@@ -1539,8 +1584,12 @@ impl HfImplicitPrecomp {
             if h < 0.0022 {
                 return 0.16;
             }
-            res = res.min(k_soft * (h / t));
-            t += h.clamp(0.11, 0.65);
+            // Aaltonen improved soft-shadow penumbra estimator.
+            let y = (h * h / (2.0 * prev_h.max(1e-5))).min(h);
+            let d = (h * h - y * y).max(0.0).sqrt();
+            res = res.min(k_soft * d / (t - y).max(0.04));
+            prev_h = h;
+            t += h.clamp(0.04, 0.45);
         }
         res.clamp(0.16, 1.0)
     }
@@ -1855,7 +1904,7 @@ impl HfImplicitPrecomp {
     }
 
     #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "avx2,fma")]
+    #[target_feature(enable = "fma")]
     unsafe fn eval_shadow_ao_4wide_fma(&self, pts: [[f32; 3]; 4]) -> [f32; 4] {
         use std::arch::x86_64::*;
         let px = _mm_set_ps(pts[3][0], pts[2][0], pts[1][0], pts[0][0]);
@@ -1880,6 +1929,26 @@ impl HfImplicitPrecomp {
             let k1 = _mm_sqrt_ps(_mm_max_ps(k1_sq, _mm_set1_ps(1e-12)));
             _mm_div_ps(_mm_mul_ps(k0, _mm_sub_ps(k0, _mm_set1_ps(1.0))), k1)
         };
+        let sd_segcap4 = |s: &SegCap| -> __m128 {
+            let pax = _mm_sub_ps(px, _mm_set1_ps(s.a[0]));
+            let pay = _mm_sub_ps(py, _mm_set1_ps(s.a[1]));
+            let paz = _mm_sub_ps(pz, _mm_set1_ps(s.a[2]));
+            let dot = _mm_fmadd_ps(
+                pax,
+                _mm_set1_ps(s.ba[0]),
+                _mm_fmadd_ps(pay, _mm_set1_ps(s.ba[1]), _mm_mul_ps(paz, _mm_set1_ps(s.ba[2]))),
+            );
+            let h = _mm_min_ps(
+                _mm_set1_ps(1.0),
+                _mm_max_ps(_mm_setzero_ps(), _mm_mul_ps(dot, _mm_set1_ps(s.inv_ba2))),
+            );
+            let dx = _mm_fnmadd_ps(_mm_set1_ps(s.ba[0]), h, pax);
+            let dy = _mm_fnmadd_ps(_mm_set1_ps(s.ba[1]), h, pay);
+            let dz = _mm_fnmadd_ps(_mm_set1_ps(s.ba[2]), h, paz);
+            let dist = _mm_sqrt_ps(_mm_fmadd_ps(dz, dz, _mm_fmadd_ps(dy, dy, _mm_mul_ps(dx, dx))));
+            let rad = _mm_fmadd_ps(_mm_set1_ps(s.rb - s.ra), h, _mm_set1_ps(s.ra));
+            _mm_sub_ps(dist, rad)
+        };
         let mut out = [0.0_f32; 4];
         if self.scene_kind == 0 {
             let mut d = sd_ellipsoid4(0.0, 1.24, 0.01, 0.40, 0.56, 0.26);
@@ -1889,16 +1958,11 @@ impl HfImplicitPrecomp {
             );
             let hd = sd_ellipsoid4(self.head_pivot[0], self.head_pivot[1] + 0.34, self.head_pivot[2] - 0.01, 0.22, 0.28, 0.24);
             d = _mm_min_ps(d, hd);
+            d = _mm_min_ps(d, sd_segcap4(&self.r_arm[0]));
+            d = _mm_min_ps(d, sd_segcap4(&self.r_arm[1]));
+            d = _mm_min_ps(d, sd_segcap4(&self.l_arm[0]));
+            d = _mm_min_ps(d, sd_segcap4(&self.l_arm[1]));
             _mm_storeu_ps(out.as_mut_ptr(), d);
-            for lane in 0..4usize {
-                let p = pts[lane];
-                let mut dl = out[lane];
-                dl = dl.min(sd_segcap(p, &self.r_arm[0]));
-                dl = dl.min(sd_segcap(p, &self.r_arm[1]));
-                dl = dl.min(sd_segcap(p, &self.l_arm[0]));
-                dl = dl.min(sd_segcap(p, &self.l_arm[1]));
-                out[lane] = dl;
-            }
             return out;
         }
         if self.scene_kind == 2 {
@@ -1924,22 +1988,28 @@ impl HfImplicitPrecomp {
         ]
     }
 
-    /// 4-wide ambient occlusion evaluation reusing `eval_shadow_ao_4wide`.
+    /// 3-tap exponential 4-wide ambient occlusion evaluation reusing `eval_shadow_ao_4wide`.
     #[inline]
     pub fn calc_ao_4wide(&self, pts: [[f32; 3]; 4], norms: [[f32; 3]; 4]) -> [f32; 4] {
-        const AO_H: f32 = 0.085_f32;
-        const INV_AO_H: f32 = 1.0 / AO_H;
-        let q = [
-            add3(pts[0], mul3(norms[0], AO_H)),
-            add3(pts[1], mul3(norms[1], AO_H)),
-            add3(pts[2], mul3(norms[2], AO_H)),
-            add3(pts[3], mul3(norms[3], AO_H)),
-        ];
-        let d = self.eval_shadow_ao_4wide(q);
+        const TAPS: [(f32, f32); 3] = [(0.04, 0.50), (0.11, 0.32), (0.24, 0.18)];
+        let mut occ = [0.0_f32; 4];
+        for (h, w) in TAPS {
+            let q = [
+                add3(pts[0], mul3(norms[0], h)),
+                add3(pts[1], mul3(norms[1], h)),
+                add3(pts[2], mul3(norms[2], h)),
+                add3(pts[3], mul3(norms[3], h)),
+            ];
+            let d = self.eval_shadow_ao_4wide(q);
+            let inv_h = 1.0 / h;
+            for i in 0..4usize {
+                occ[i] += w * ((h - d[i]).max(0.0) * inv_h);
+            }
+        }
         let mut out = [1.0_f32; 4];
         for i in 0..4usize {
             if !(self.scene_kind == 2 && pts[i][2] < -2.2) {
-                out[i] = (d[i] * INV_AO_H).clamp(0.28, 1.0);
+                out[i] = (1.0 - occ[i]).clamp(0.28, 1.0);
             }
         }
         out

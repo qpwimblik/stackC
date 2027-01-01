@@ -218,9 +218,8 @@ mod ort_ffi {
 
     #[link(name = "kernel32")]
     extern "system" {
-        fn LoadLibraryW(lpLibFileName: *const u16) -> isize;
+        fn LoadLibraryExW(lpLibFileName: *const u16, hFile: isize, dwFlags: u32) -> isize;
         fn GetProcAddress(hModule: isize, lpProcName: *const u8) -> *const c_void;
-        fn FreeLibrary(hLibModule: isize) -> i32;
     }
 
     const ORT_API_VERSION_14: u32 = 14;
@@ -240,7 +239,6 @@ mod ort_ffi {
     }
 
     pub struct HvOrtSession {
-        h_lib: isize,
         api: *const *const c_void,
         env: *mut c_void,
         opts: *mut c_void,
@@ -274,7 +272,12 @@ mod ort_ffi {
                     self.fn_slot(2);
                 let rel_st: unsafe extern "system" fn(*mut c_void) =
                     self.fn_slot(93);
-                let s = CStr::from_ptr(get_msg(st)).to_string_lossy().into_owned();
+                let p = get_msg(st);
+                let s = if p.is_null() {
+                    "unknown ORT error".to_string()
+                } else {
+                    CStr::from_ptr(p).to_string_lossy().into_owned()
+                };
                 rel_st(st);
                 s
             };
@@ -282,15 +285,17 @@ mod ort_ffi {
         }
 
         pub fn hv_ls_load(dll_path: &Path, model_path: &Path, threads: i32) -> Result<Self, String> {
+            // Never FreeLibrary(onnxruntime.dll) — its threadpool may stay live across sessions.
             let dll_w = hv_ls_to_wide(&dll_path.to_string_lossy());
-            let h_lib = unsafe { LoadLibraryW(dll_w.as_ptr()) };
+            const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 0x0000_0008;
+            // SAFETY: NUL-terminated wide absolute DLL path; altered search path resolves sibling providers.
+            let h_lib = unsafe { LoadLibraryExW(dll_w.as_ptr(), 0, LOAD_WITH_ALTERED_SEARCH_PATH) };
             if h_lib == 0 {
-                return Err(format!("LoadLibraryW failed for {}", dll_path.display()));
+                return Err(format!("LoadLibraryExW failed for {}", dll_path.display()));
             }
             let sym = b"OrtGetApiBase\0";
             let proc = unsafe { GetProcAddress(h_lib, sym.as_ptr()) };
             if proc.is_null() {
-                unsafe { FreeLibrary(h_lib) };
                 return Err("OrtGetApiBase not found in onnxruntime.dll".to_string());
             }
             let api = unsafe {
@@ -299,23 +304,19 @@ mod ort_ffi {
                     std::mem::transmute_copy(&proc);
                 let base = get_base();
                 if base.is_null() {
-                    FreeLibrary(h_lib);
                     return Err("OrtGetApiBase returned null".to_string());
                 }
                 let Some(f) = (*base).get_api else {
-                    FreeLibrary(h_lib);
                     return Err("OrtApiBase::GetApi null".to_string());
                 };
                 let p = f(ORT_API_VERSION_14);
                 if p.is_null() {
-                    FreeLibrary(h_lib);
                     return Err("OrtApiBase::GetApi(14) returned null".to_string());
                 }
                 p
             };
 
             let mut s = Self {
-                h_lib,
                 api,
                 env: std::ptr::null_mut(),
                 opts: std::ptr::null_mut(),
@@ -417,6 +418,8 @@ mod ort_ffi {
                 unsafe { self.fn_slot(51) };
             let get_info: unsafe extern "system" fn(*const c_void, *mut *mut c_void) -> *mut c_void =
                 unsafe { self.fn_slot(65) };
+            let get_et: unsafe extern "system" fn(*const c_void, *mut u32) -> *mut c_void =
+                unsafe { self.fn_slot(60) };
             let get_dc: unsafe extern "system" fn(*const c_void, *mut usize) -> *mut c_void =
                 unsafe { self.fn_slot(61) };
             let get_dims: unsafe extern "system" fn(*const c_void, *mut i64, usize) -> *mut c_void =
@@ -503,17 +506,19 @@ mod ort_ffi {
                 let mut raw_ptr: *mut c_void = std::ptr::null_mut();
                 let mut dc = 0usize;
                 let mut elem_cnt = 0usize;
+                let mut et = 0u32;
                 unsafe {
                     let s1 = self.check_status(get_info(p_out, &mut info), "GetTensorTypeAndShape");
-                    let s2 = if s1.is_ok() { self.check_status(get_dc(info, &mut dc), "GetDimensionsCount") } else { Ok(()) };
+                    let s_et = if s1.is_ok() { self.check_status(get_et(info, &mut et), "GetTensorElementType") } else { Ok(()) };
+                    let s2 = if s1.is_ok() && s_et.is_ok() { self.check_status(get_dc(info, &mut dc), "GetDimensionsCount") } else { Ok(()) };
                     let mut dims = vec![0i64; dc];
-                    let s3 = if s1.is_ok() && s2.is_ok() { self.check_status(get_dims(info, dims.as_mut_ptr(), dc), "GetDimensions") } else { Ok(()) };
-                    let s4 = if s1.is_ok() && s2.is_ok() && s3.is_ok() { self.check_status(get_cnt(info, &mut elem_cnt), "GetElementCount") } else { Ok(()) };
-                    let s5 = if s1.is_ok() && s4.is_ok() { self.check_status(get_data(p_out, &mut raw_ptr), "GetTensorMutableData") } else { Ok(()) };
+                    let s3 = if s1.is_ok() && s_et.is_ok() && s2.is_ok() { self.check_status(get_dims(info, dims.as_mut_ptr(), dc), "GetDimensions") } else { Ok(()) };
+                    let s4 = if s1.is_ok() && s_et.is_ok() && s2.is_ok() && s3.is_ok() { self.check_status(get_cnt(info, &mut elem_cnt), "GetElementCount") } else { Ok(()) };
+                    let s5 = if s1.is_ok() && s_et.is_ok() && s4.is_ok() { self.check_status(get_data(p_out, &mut raw_ptr), "GetTensorMutableData") } else { Ok(()) };
                     if !info.is_null() {
                         rel_info(info);
                     }
-                    if let Err(e) = s1.and(s2).and(s3).and(s4).and(s5) {
+                    if let Err(e) = s1.and(s_et).and(s2).and(s3).and(s4).and(s5) {
                         for &rem in &out_vals[idx..] {
                             if !rem.is_null() {
                                 rel_val(rem);
@@ -521,9 +526,29 @@ mod ort_ffi {
                         }
                         return Err(e);
                     }
-                    // SAFETY: ORT returned valid non-null float32 tensor buffer of length `elem_cnt` owned until `rel_val(p_out)`.
-                    let slice = std::slice::from_raw_parts(raw_ptr as *const f32, elem_cnt);
-                    results.push((dims, slice.to_vec()));
+                    if et != ONNX_FLOAT {
+                        for &rem in &out_vals[idx..] {
+                            if !rem.is_null() {
+                                rel_val(rem);
+                            }
+                        }
+                        return Err(format!("ORT output tensor elem_type={} (expected FLOAT={})", et, ONNX_FLOAT));
+                    }
+                    if elem_cnt > 0 && raw_ptr.is_null() {
+                        for &rem in &out_vals[idx..] {
+                            if !rem.is_null() {
+                                rel_val(rem);
+                            }
+                        }
+                        return Err("ORT returned null tensor data pointer".to_string());
+                    }
+                    let vec_out = if elem_cnt == 0 {
+                        Vec::new()
+                    } else {
+                        // SAFETY: ORT returned valid non-null float32 tensor buffer of length `elem_cnt` owned until `rel_val(p_out)`.
+                        std::slice::from_raw_parts(raw_ptr as *const f32, elem_cnt).to_vec()
+                    };
+                    results.push((dims, vec_out));
                     rel_val(p_out);
                 }
             }
@@ -550,9 +575,7 @@ mod ort_ffi {
                     let f: unsafe extern "system" fn(*mut c_void) = self.fn_slot(92);
                     f(self.env);
                 }
-                if self.h_lib != 0 {
-                    FreeLibrary(self.h_lib);
-                }
+                // Keep onnxruntime.dll pinned for process lifetime to avoid ORT threadpool teardown crashes.
             }
         }
     }

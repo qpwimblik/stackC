@@ -560,6 +560,41 @@ fn dispatch_batch_op(
                 let pkt = sae::sc_sat_via_color3(inner);
                 if pkt.contains("err=") { *has_err = true; }
                 out_lines.push(format!("{}|Z|{}", idx, pkt));
+            } else if sp.starts_with("portfolio(") && sp.ends_with(')') {
+                let inner = sp[10..sp.len() - 1].trim().trim_matches('"');
+                let src_cnf = if std::path::Path::new(inner).is_file() {
+                    fs::read_to_string(inner).unwrap_or_default()
+                } else {
+                    inner.to_string()
+                };
+                let (mut nv, mut cl) = (0usize, Vec::<Vec<i32>>::new());
+                for ln in src_cnf.lines() {
+                    let t = ln.trim();
+                    if t.is_empty() || t.starts_with('c') { continue; }
+                    if let Some(rest) = t.strip_prefix("p cnf ") {
+                        if let Some(n_str) = rest.split_whitespace().next() { nv = n_str.parse().unwrap_or(0); }
+                        continue;
+                    }
+                    let mut c = Vec::new();
+                    for tok in t.split_whitespace() {
+                        if let Ok(lit) = tok.parse::<i32>() {
+                            if lit == 0 { break; }
+                            nv = nv.max(lit.unsigned_abs() as usize);
+                            c.push(lit);
+                        }
+                    }
+                    if !c.is_empty() { cl.push(c); }
+                }
+                if nv == 0 || cl.is_empty() {
+                    *has_err = true;
+                    out_lines.push(format!("{}|Z|ERR|bad_portfolio_cnf", idx));
+                } else {
+                    let po = stackc::sat_portfolio::hsat_pf_solve_portfolio(nv, &cl, true, 50_000, None, false);
+                    out_lines.push(format!(
+                        "{}|Z|PORTFOLIO|verdict={}|winner={}|workers={}|shared={}|conflicts={}|ms={:.2}",
+                        idx, po.outcome.verdict, po.winner_worker, po.workers_used, po.shared_clauses, po.outcome.conflicts, po.outcome.elapsed_ms
+                    ));
+                }
             } else if sp.starts_with("cnf(") && sp.ends_with(')') {
                 let fpath = sp[4..sp.len() - 1].trim().trim_matches('"');
                 match fs::read_to_string(fpath) {
@@ -579,7 +614,30 @@ fn dispatch_batch_op(
             }
         } else if let Some(spec) = op.strip_prefix("Y:") {
             let sp = spec.trim();
-            if sp.starts_with("file(") && sp.ends_with(')') {
+            if sp.eq_ignore_ascii_case("wukong_boost") {
+                out_lines.push(format!("{}|Y|{}", idx, stackc::wukong_boost_core::self_test_wukong_boost()));
+            } else if sp.eq_ignore_ascii_case("ark_boost") {
+                match stackc::ark_boost_runtime::run_ark_self_test() {
+                    Ok(s) => out_lines.push(format!("{}|Y|{}", idx, s)),
+                    Err(e) => { *has_err = true; out_lines.push(format!("{}|Y|ERR|{}", idx, e)); }
+                }
+            } else if sp.eq_ignore_ascii_case("ptz_rans") {
+                let pool = stackc::ecstatica_core::ParallelPool::new(Some(2));
+                let sample: Vec<u8> = (0..4096u32).map(|i| ((i * 31) ^ (i >> 3)) as u8).collect();
+                let enc = stackc::ptz_parallel_rans::encode_parallel_rans_32way(&sample, &pool);
+                let dec = stackc::ptz_parallel_rans::decode_parallel_rans_32way(&enc, &pool);
+                let ok = dec.as_ref().map(|d| d == &sample).unwrap_or(false);
+                if !ok { *has_err = true; }
+                out_lines.push(format!("{}|Y|PTZ_RANS|ok={}|raw={}|enc={}", idx, ok, sample.len(), enc.len()));
+            } else if sp.eq_ignore_ascii_case("hf_algebra") {
+                let d0 = vec![1u8, 2, 3, 4];
+                let d1 = vec![5u8, 6, 7, 8];
+                let p = stackc::hf_algebra_core::rs_encode_parity_shards(&[&d0, &d1], 1);
+                let mut shards = vec![Some(d0.clone()), Some(d1.clone()), None];
+                let ok = p.len() == 1 && stackc::hf_algebra_core::rs_recover_shards(&mut shards, 2).is_ok() && shards[2].as_ref() == Some(&p[0]);
+                if !ok { *has_err = true; }
+                out_lines.push(format!("{}|Y|HF_ALGEBRA|rs_parity_recover_ok={}", idx, ok));
+            } else if sp.starts_with("file(") && sp.ends_with(')') {
                 let fpath = sp[5..sp.len() - 1].trim().trim_matches('"');
                 let line = audit_program_hyperbolic(fpath, idx);
                 if line.contains("|ERR|") { *has_err = true; }

@@ -401,12 +401,18 @@ pub fn build_dovi_p81_rpu_nal(
     bw.write_bits(2048, 13); // ms_weight
     bw.write_bits(0, 3); // pad to byte boundary
 
-    // Ext Block L6 (length = 8 bytes, level = 6)
+    // Ext Block L6 (length = 8 bytes, level = 6):
+    // max_display_mastering_luminance (nits), min_display_mastering_luminance (0.0001 nit units),
+    // max_content_light_level (MaxCLL), max_frame_average_light_level (MaxFALL).
     bw.write_ue(8);
     bw.write_bits(6, 8);
-    bw.write_bits(max_cll_nits.clamp(100, 10_000) as u64, 16);
-    bw.write_bits(max_fall_nits.clamp(50, 10_000) as u64, 16);
-    bw.write_bits(0, 32);
+    let cll = max_cll_nits.clamp(100, 10_000) as u64;
+    let fall = max_fall_nits.clamp(50, 10_000) as u64;
+    let master_max = mastering_max_nits.clamp(100, 10_000) as u64;
+    bw.write_bits(master_max, 16); // max_display_mastering_luminance
+    bw.write_bits(50, 16);  // min_display_mastering_luminance (0.005 nit)
+    bw.write_bits(cll, 16); // max_content_light_level
+    bw.write_bits(fall, 16); // max_frame_average_light_level
     bw.byte_align_zero();
 
     // Wait: CRC32 covers everything AFTER rpu_prefix byte (0x19)
@@ -468,6 +474,25 @@ pub fn inject_dovi_p81_into_hevc_annexb(
     mastering_max_nits: u32,
     dst_hevc: &Path,
 ) -> Result<DoviInjectStats, String> {
+    inject_dovi_p81_into_hevc_annexb_with_pts(
+        src_hevc,
+        frame_stats,
+        None,
+        mastering_max_nits,
+        dst_hevc,
+    )
+}
+
+/// Injects per-frame Dolby Vision Profile 8.1 RPU NALs at exact access-unit boundaries
+/// (after the last VCL slice of each AU and at EOF), with optional decode-order -> PTS
+/// frame-index remapping (`au_pts_frames`) so B-frame streams never desync across cuts.
+pub fn inject_dovi_p81_into_hevc_annexb_with_pts(
+    src_hevc: &Path,
+    frame_stats: &[PqL1Stats],
+    au_pts_frames: Option<&[usize]>,
+    mastering_max_nits: u32,
+    dst_hevc: &Path,
+) -> Result<DoviInjectStats, String> {
     let (max_cll, max_fall) = compute_cll_fall_from_l1(frame_stats, mastering_max_nits);
 
     let default_stats = PqL1Stats {
@@ -494,6 +519,21 @@ pub fn inject_dovi_p81_into_hevc_annexb(
     let mut read_buf = vec![0u8; 4 * 1024 * 1024];
     let mut carry: Vec<u8> = Vec::with_capacity(4 * 1024 * 1024 + 64);
     let mut any_sc = false;
+    let mut in_au = false;
+    let mut pending_au_idx = 0usize;
+
+    let emit_pending_rpu = |out: &mut BufWriter<File>, stats: &mut DoviInjectStats, au_idx: usize| -> Result<(), String> {
+        let stats_idx = au_pts_frames
+            .and_then(|m| m.get(au_idx).copied())
+            .unwrap_or(au_idx);
+        let st = frame_stats.get(stats_idx).unwrap_or(&default_stats);
+        let rpu = build_dovi_p81_rpu_nal(st, mastering_max_nits, max_cll, max_fall);
+        out.write_all(&rpu)
+            .map_err(|e| format!("write rpu nal: {}", e))?;
+        stats.access_units_seen += 1;
+        stats.rpus_injected += 1;
+        Ok(())
+    };
 
     loop {
         let n = reader
@@ -514,7 +554,6 @@ pub fn inject_dovi_p81_into_hevc_annexb(
                 carry.clear();
                 break;
             }
-            // Keep trailing 4 bytes in case a start code spans chunk boundary
             if carry.len() > 4 {
                 let flush_len = carry.len() - 4;
                 out.write_all(&carry[..flush_len])
@@ -525,7 +564,6 @@ pub fn inject_dovi_p81_into_hevc_annexb(
         }
         any_sc = true;
 
-        // Flush any leading bytes before the very first start code
         if scs[0].0 > 0 {
             out.write_all(&carry[..scs[0].0])
                 .map_err(|e| format!("write hevc prefix: {}", e))?;
@@ -541,19 +579,22 @@ pub fn inject_dovi_p81_into_hevc_annexb(
             };
             let full_nal = &carry[pos..end];
             let payload = &carry[pos + sc_len..end];
+            let nal_type = payload.first().map(|b| (b >> 1) & 0x3F).unwrap_or(63);
+            let is_vcl = nal_type <= 31;
             let is_vcl_first = is_hevc_vcl_first_slice(payload);
+            let starts_new_au = matches!(nal_type, 32 | 33 | 34 | 35 | 39) || is_vcl_first;
+
+            if in_au && starts_new_au {
+                emit_pending_rpu(&mut out, &mut stats, pending_au_idx)?;
+                pending_au_idx += 1;
+                in_au = false;
+            }
 
             out.write_all(full_nal)
                 .map_err(|e| format!("write hevc nal: {}", e))?;
 
-            if is_vcl_first {
-                let fidx = stats.access_units_seen as usize;
-                let st = frame_stats.get(fidx).unwrap_or(&default_stats);
-                let rpu = build_dovi_p81_rpu_nal(st, mastering_max_nits, max_cll, max_fall);
-                out.write_all(&rpu)
-                    .map_err(|e| format!("write rpu nal: {}", e))?;
-                stats.access_units_seen += 1;
-                stats.rpus_injected += 1;
+            if is_vcl {
+                in_au = true;
             }
         }
 
@@ -563,6 +604,10 @@ pub fn inject_dovi_p81_into_hevc_annexb(
         }
         let keep_from = scs[complete_count].0;
         carry.drain(..keep_from);
+    }
+
+    if in_au {
+        emit_pending_rpu(&mut out, &mut stats, pending_au_idx)?;
     }
 
     if !any_sc {
@@ -694,7 +739,7 @@ fn find_child_box(buf: &[u8], start: usize, end: usize, target: &[u8; 4]) -> Opt
     None
 }
 
-fn shift_chunk_offsets(buf: &mut [u8], start: usize, end: usize, threshold: u64, delta: u64) {
+fn shift_chunk_offsets(buf: &mut [u8], start: usize, end: usize, threshold: u64, delta: u64) -> Result<(), String> {
     let mut p = start;
     while p + 8 <= end {
         let Some(sz) = read_be_u32(buf, p).map(|v| v as usize) else {
@@ -705,33 +750,41 @@ fn shift_chunk_offsets(buf: &mut [u8], start: usize, end: usize, threshold: u64,
         }
         let kind = &buf[p + 4..p + 8];
         if kind == b"trak" || kind == b"mdia" || kind == b"minf" || kind == b"stbl" {
-            shift_chunk_offsets(buf, p + 8, p + sz, threshold, delta);
+            shift_chunk_offsets(buf, p + 8, p + sz, threshold, delta)?;
         } else if kind == b"stco" && p + 16 <= p + sz {
-            let count = read_be_u32(buf, p + 12).unwrap_or(0) as usize;
+            let max_entries = (sz - 16) / 4;
+            let count = (read_be_u32(buf, p + 12).unwrap_or(0) as usize).min(max_entries);
             for i in 0..count {
                 let off = p + 16 + i * 4;
                 if off + 4 <= p + sz {
                     let v = read_be_u32(buf, off).unwrap_or(0) as u64;
                     if v >= threshold {
-                        write_be_u32(buf, off, (v + delta) as u32);
+                        let nv = v.checked_add(delta).ok_or_else(|| "stco chunk offset u64 overflow".to_string())?;
+                        if nv > u32::MAX as u64 {
+                            return Err(format!("stco chunk offset {} exceeds 4 GiB (co64 required)", nv));
+                        }
+                        write_be_u32(buf, off, nv as u32);
                     }
                 }
             }
         } else if kind == b"co64" && p + 16 <= p + sz {
-            let count = read_be_u32(buf, p + 12).unwrap_or(0) as usize;
+            let max_entries = (sz - 16) / 8;
+            let count = (read_be_u32(buf, p + 12).unwrap_or(0) as usize).min(max_entries);
             for i in 0..count {
                 let off = p + 16 + i * 8;
                 if off + 8 <= p + sz {
                     let b = &buf[off..off + 8];
                     let v = u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
                     if v >= threshold {
-                        buf[off..off + 8].copy_from_slice(&(v + delta).to_be_bytes());
+                        let nv = v.checked_add(delta).ok_or_else(|| "co64 chunk offset u64 overflow".to_string())?;
+                        buf[off..off + 8].copy_from_slice(&nv.to_be_bytes());
                     }
                 }
             }
         }
         p += sz;
     }
+    Ok(())
 }
 
 fn hc_e1_patch_moov_sample_entry_boxes(
@@ -740,8 +793,13 @@ fn hc_e1_patch_moov_sample_entry_boxes(
     boxes: &[(&[u8; 4], Vec<u8>)],
 ) -> Result<bool, String> {
     let moov_len = moov_buf.len();
+    let moov_hdr = if read_be_u32(moov_buf, 0) == Some(1) && moov_len >= 16 {
+        16usize
+    } else {
+        8usize
+    };
     let mut found: Option<(usize, usize, usize, usize, usize, usize, usize)> = None;
-    let mut p = 8usize;
+    let mut p = moov_hdr;
     while p + 8 <= moov_len {
         let Some(sz) = read_be_u32(moov_buf, p).map(|v| v as usize) else {
             break;
@@ -790,13 +848,21 @@ fn hc_e1_patch_moov_sample_entry_boxes(
     }
 
     let delta = payload_to_insert.len() as u32;
-    for box_off in [0usize, trak_s, mdia_s, minf_s, stbl_s, stsd_s, ve_s] {
+    if moov_hdr == 16 {
+        let b = &moov_buf[8..16];
+        let cur64 = u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+        moov_buf[8..16].copy_from_slice(&cur64.saturating_add(delta as u64).to_be_bytes());
+    } else {
+        let cur = read_be_u32(moov_buf, 0).unwrap_or(0);
+        write_be_u32(moov_buf, 0, cur.saturating_add(delta));
+    }
+    for box_off in [trak_s, mdia_s, minf_s, stbl_s, stsd_s, ve_s] {
         let cur = read_be_u32(moov_buf, box_off).unwrap_or(0);
         write_be_u32(moov_buf, box_off, cur.saturating_add(delta));
     }
     moov_buf.splice(insert_pos..insert_pos, payload_to_insert);
     let new_end = moov_buf.len();
-    shift_chunk_offsets(moov_buf, 8, new_end, moov_orig_end, delta as u64);
+    shift_chunk_offsets(moov_buf, moov_hdr, new_end, moov_orig_end, delta as u64)?;
     Ok(true)
 }
 
@@ -841,7 +907,11 @@ pub fn inject_mp4_sample_entry_boxes(
     }
 
     let (moov_s, moov_e) = moov_pos.ok_or_else(|| "MP4 missing moov box".to_string())?;
-    let moov_sz = (moov_e - moov_s) as usize;
+    let moov_sz_u64 = moov_e.saturating_sub(moov_s);
+    if moov_sz_u64 > 256 * 1024 * 1024 {
+        return Err(format!("MP4 moov box too large ({} bytes > 256 MiB cap)", moov_sz_u64));
+    }
+    let moov_sz = moov_sz_u64 as usize;
     let mut moov_buf = vec![0u8; moov_sz];
     fin.seek(SeekFrom::Start(moov_s)).map_err(|e| format!("seek moov: {}", e))?;
     fin.read_exact(&mut moov_buf).map_err(|e| format!("read moov: {}", e))?;
@@ -850,6 +920,15 @@ pub fn inject_mp4_sample_entry_boxes(
     }
 
     let tmp_path = mp4_path.with_extension("dvtmp");
+    struct DvTmpGuard(std::path::PathBuf, bool);
+    impl Drop for DvTmpGuard {
+        fn drop(&mut self) {
+            if !self.1 {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+    }
+    let mut tmp_guard = DvTmpGuard(tmp_path.clone(), false);
     {
         let mut fout = BufWriter::with_capacity(
             4 * 1024 * 1024,
@@ -881,6 +960,7 @@ pub fn inject_mp4_sample_entry_boxes(
     }
     drop(fin);
     std::fs::rename(&tmp_path, mp4_path).map_err(|e| format!("replace mp4 with dvtmp: {}", e))?;
+    tmp_guard.1 = true;
     Ok(())
 }
 
@@ -1354,6 +1434,27 @@ mod tests {
             rbsp[rbsp.len() - 2],
         ]);
         assert_eq!(crc_calc, crc_stored);
+
+        // Verify L6 extension block field order in bit-packed RBSP:
+        // [level=6, mastering_max, min_lum=50, max_cll, max_fall].
+        let cll_950 = build_dovi_p81_rpu_nal(&st, 1000, 950, 220);
+        let rbsp2 = strip_emulation_prevention(&cll_950[6..]);
+        let l6_bytes = [
+            0x06u8,
+            (1000u16 >> 8) as u8, (1000u16 & 0xFF) as u8,
+            0x00u8, 50u8,
+            (950u16 >> 8) as u8, (950u16 & 0xFF) as u8,
+            0x00u8, 220u8,
+        ];
+        let to_bits = |bs: &[u8]| -> Vec<u8> {
+            bs.iter().flat_map(|b| (0..8).rev().map(move |i| (b >> i) & 1)).collect()
+        };
+        let hay = to_bits(&rbsp2);
+        let needle = to_bits(&l6_bytes);
+        assert!(
+            hay.windows(needle.len()).any(|w| w == needle.as_slice()),
+            "expected L6 [1000, 50, 950, 220] bitstream in RPU RBSP"
+        );
     }
 
     #[test]
@@ -1498,6 +1599,41 @@ mod tests {
         let pts_out = extract_mpegts_hevc_and_pts(&ts, &out, 60, 1).expect("extract ts");
         assert_eq!(pts_out, pts_in, "B-frame PTS order mismatch");
         assert_eq!(std::fs::read(&out).expect("read out"), raw);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn dovi_inject_multislices_and_pts_remap_follow_au_boundaries() {
+        let tmp = std::env::temp_dir().join("hc_dovi_au_pts_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+        let src = tmp.join("in.hevc");
+        let dst = tmp.join("out.hevc");
+        // Two AUs: AU0 has 2 slices (first_slice=1 then first_slice=0); AU1 has 1 slice.
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0x80, 0xAA]); // IDR slice 0
+        raw.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0x00, 0xBB]); // IDR slice 1
+        raw.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x02, 0x01, 0x80, 0xCC]); // TRAIL_R AU1
+        std::fs::write(&src, &raw).expect("write raw");
+
+        let stats = vec![
+            PqL1Stats { min_pq: 100, max_pq: linear_nits_to_pq12(500.0), avg_pq: 1200, scene_refresh: true },
+            PqL1Stats { min_pq: 200, max_pq: linear_nits_to_pq12(1000.0), avg_pq: 1500, scene_refresh: false },
+        ];
+        // Remap decode AU0 -> stats[1], AU1 -> stats[0]
+        let res = inject_dovi_p81_into_hevc_annexb_with_pts(&src, &stats, Some(&[1, 0]), 1000, &dst)
+            .expect("inject dovi");
+        assert_eq!(res.access_units_seen, 2);
+        assert_eq!(res.rpus_injected, 2);
+
+        let out = std::fs::read(&dst).expect("read dst");
+        let scs = find_start_codes(&out);
+        let types: Vec<u8> = scs
+            .iter()
+            .map(|&(pos, sc)| (out[pos + sc] >> 1) & 0x3F)
+            .collect();
+        // Expect: IDR(19), IDR(19), RPU(62), TRAIL_R(1), RPU(62)
+        assert_eq!(types, vec![19, 19, 62, 1, 62]);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

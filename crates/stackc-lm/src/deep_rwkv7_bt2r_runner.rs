@@ -145,10 +145,19 @@ impl Rwkv7Bt2rEngine {
         let head_size = rd_u32(&mut r)? as usize;
         let vocab_size = rd_u32(&mut r)? as usize;
         let _ts = rd_u64(&mut r)?;
+        if head_size != 64 || n_embd == 0 || n_embd > 2560 || n_embd % 64 != 0 || ffn_len % 64 != 0 {
+            return Err(format!("invalid BT7M dims n_embd={} ffn_len={} head_size={}", n_embd, ffn_len, head_size));
+        }
+        if n_layers == 0 || n_layers > 512 || vocab_size == 0 || vocab_size > 1_000_000 || ffn_len == 0 {
+            return Err(format!("invalid BT7M shape layers={} ffn={} vocab={}", n_layers, ffn_len, vocab_size));
+        }
 
-        let mut vocab = Vec::with_capacity(vocab_size);
+        let mut vocab = Vec::with_capacity(vocab_size.min(131_072));
         for _ in 0..vocab_size {
             let tlen = rd_u32(&mut r)? as usize;
+            if tlen > 1024 * 1024 {
+                return Err(format!("BT7M vocab token too large: {}", tlen));
+            }
             let mut tb = vec![0u8; tlen];
             if tlen > 0 { r.read_exact(&mut tb).map_err(|e| format!("eof tok: {}", e))?; }
             vocab.push(tb);
@@ -156,6 +165,9 @@ impl Rwkv7Bt2rEngine {
         let tokenizer = RwkvTokenizer::from_vocab(vocab);
 
         let emb_len = rd_u32(&mut r)? as usize;
+        if emb_len > 512 * 1024 * 1024 {
+            return Err(format!("BT7M emb_len exceeds 512 MiB cap: {}", emb_len));
+        }
         let mut emb_q6k = vec![0u8; emb_len];
         r.read_exact(&mut emb_q6k).map_err(|e| format!("eof emb: {}", e))?;
         let emb_norm_w = rd_f32_vec(&mut r)?;
@@ -342,8 +354,9 @@ impl Rwkv7Bt2rEngine {
             )
         } else { false };
         if !ran_gpu {
-            let pool = ParallelPool::new(None);
-            cpu_g64_bt2r_gemv_parallel(m.rows, m.nw, &m.cpu_w1, &m.cpu_w2, &m.cpu_sc, flat_act, act_sc, out, &pool);
+            static CPU_POOL: std::sync::OnceLock<ParallelPool> = std::sync::OnceLock::new();
+            let pool = CPU_POOL.get_or_init(|| ParallelPool::new(None));
+            cpu_g64_bt2r_gemv_parallel(m.rows, m.nw, &m.cpu_w1, &m.cpu_w2, &m.cpu_sc, flat_act, act_sc, out, pool);
         }
     }
 
@@ -1435,7 +1448,7 @@ pub fn rwkv7_native_extract_hidden_and_logits(
     if !g.reset_state() { return None; }
     let _ = g.prefill_tokens_v3(&p_u32, true, true)?;
     let mut hidden = vec![0.0_f32; eng.n_embd];
-    let slot = (p_u32.len().saturating_sub(1)) % 32;
+    let slot = (p_u32.len().saturating_sub(1)) % g.max_chunk();
     if !g.copy_final_hidden_to_host(slot, &mut hidden) { return None; }
     let mut logits = vec![0.0_f32; eng.vocab_size];
     if !g.copy_logits_to_host(&mut logits) { return None; }
@@ -1463,7 +1476,7 @@ pub fn rwkv7_native_latent_ponder(
     let _ = g.prefill_tokens_v3(&p_u32[hit..], false, false)?;
     let d = eng.n_embd;
     let mut h = vec![0.0_f32; d];
-    let slot = p_u32[hit..].len().saturating_sub(1) % 32;
+    let slot = p_u32[hit..].len().saturating_sub(1) % g.max_chunk();
     if !g.copy_final_hidden_to_host(slot, &mut h) { return None; }
     let t0 = Instant::now();
     let max_p = ponder_steps.min(8);
@@ -1510,7 +1523,7 @@ pub fn rwkv7_native_latent_branch_generate(
     let _ = g.prefill_tokens_v3(&p_u32, false, false)?;
     let d = eng.n_embd;
     let mut h = vec![0.0_f32; d];
-    let slot = p_u32.len().saturating_sub(1) % 32;
+    let slot = p_u32.len().saturating_sub(1) % g.max_chunk();
     if !g.copy_final_hidden_to_host(slot, &mut h) { return None; }
     let mut h_next = vec![0.0_f32; d];
     let mut p_done = 0usize;
@@ -1924,7 +1937,7 @@ pub fn rwkv7_native_latent_chat_generate_rich(
     let prefill_tps = (p_u32.len() as f64) / (prefill_ms.max(0.1) * 1e-3);
 
     let mut h_prompt = vec![0.0_f32; d];
-    let p_slot = p_u32.len().saturating_sub(1) % 32;
+    let p_slot = p_u32.len().saturating_sub(1) % g.max_chunk();
     if !g.copy_final_hidden_to_host(p_slot, &mut h_prompt) { return None; }
     let clean_state = g.export_state_bytes()?;
     let mut clean_logits = vec![0.0_f32; v];
@@ -2033,7 +2046,7 @@ pub fn rwkv7_native_latent_chat_generate_rich(
                     let next_tok0 = g.prefill_tokens_v3(&post_close_nl, true, true);
                     let mut close_logits = vec![0.0_f32; v];
                     if let (Some(t0), true, Some(st)) = (next_tok0, g.copy_logits_to_host(&mut close_logits), g.export_state_bytes()) {
-                        let _ = g.copy_final_hidden_to_host(post_close_nl.len().saturating_sub(1) % 32, &mut thought_h);
+                        let _ = g.copy_final_hidden_to_host(post_close_nl.len().saturating_sub(1) % g.max_chunk(), &mut thought_h);
                         think_closed_state = Some((st, t0, close_logits));
                     }
                 }

@@ -117,9 +117,18 @@ pub fn sort_secondary_rays_plucker_morton(rays: &mut [RtSecondaryRay]) -> f32 {
     let before = measure_adjacent_ray_coherence(rays);
     for r in rays.iter_mut() {
         let pl = PluckerLine3D::from_ray(r.ro, r.rd);
-        // Quantize direction hemisphere + Plücker moment into 10-bit Morton lanes + roughness tier
-        let dx = ((pl.d[0] * 0.5 + 0.5).clamp(0.0, 1.0) * 1023.0) as u32;
-        let dy = ((pl.d[1] * 0.5 + 0.5).clamp(0.0, 1.0) * 1023.0) as u32;
+        // Octahedral direction encoding preserves `rd.z` sign so opposite hemispheres don't collide.
+        let inv_l1 = 1.0 / (pl.d[0].abs() + pl.d[1].abs() + pl.d[2].abs()).max(1e-6);
+        let mut ox = pl.d[0] * inv_l1;
+        let mut oy = pl.d[1] * inv_l1;
+        if pl.d[2] < 0.0 {
+            let nx = (1.0 - oy.abs()) * if ox >= 0.0 { 1.0 } else { -1.0 };
+            let ny = (1.0 - ox.abs()) * if oy >= 0.0 { 1.0 } else { -1.0 };
+            ox = nx;
+            oy = ny;
+        }
+        let dx = ((ox * 0.5 + 0.5).clamp(0.0, 1.0) * 1023.0) as u32;
+        let dy = ((oy * 0.5 + 0.5).clamp(0.0, 1.0) * 1023.0) as u32;
         let mx = ((pl.m[0] * 0.05 + 0.5).clamp(0.0, 1.0) * 63.0) as u32;
         let my = ((pl.m[1] * 0.05 + 0.5).clamp(0.0, 1.0) * 63.0) as u32;
         let tier = (r.roughness.clamp(0.0, 1.0) * 3.0).round() as u8;
@@ -369,12 +378,12 @@ pub fn superopt_hyperrt5_kernels_certified() -> Rt5EGraphSuiteReport {
 // 6. Live CUDA PTX Analytic Curved RT + Confocal Caustics + S^3 Firefly Clamp
 // ============================================================================
 
-/// Null-terminated PTX kernel (`sm_70`, `.version 7.8`, CUDA 13.5 safe — no special regs in `mad`).
+/// Null-terminated PTX kernel (`sm_70`, `.version 6.0`, CUDA 13.5 safe — no special regs in `mad`).
 /// Evaluates analytic ray-quadric hit, closed-form confocal fold-pair caustics at 1 SPP, and
 /// stereographic 4D Glome `S^3` firefly soft-clamping per pixel in a single fused launch.
 pub const HF_RT_ULTRA_PTX: &str = concat!(
-    ".version 7.8\n",
-    ".target sm_70\n",
+    ".version 6.0\n",
+    ".target sm_50\n",
     ".address_size 64\n\n",
     ".visible .entry hf_rt_vrrt_caustic_s3_kernel(\n",
     "    .param .f32 p_ro_x,\n",
@@ -786,18 +795,29 @@ pub fn build_affine_tile_masks(
     (masks, skip_pct)
 }
 
-/// Null-terminated 5-kernel HyperRT 5.0 Wavefront Path Tracer PTX (`.version 7.8`, `sm_80`).
+/// Null-terminated 5-kernel HyperRT 5.0 Wavefront Path Tracer PTX (`.version 6.0`, `sm_80`).
 pub const HF_RT5_WAVEFRONT_PTX: &str = concat!(
-    ".version 7.8\n",
-    ".target sm_80\n",
+    ".version 6.2\n",
+    ".target sm_50\n",
     ".address_size 64\n\n",
     // =========================================================================
-    // Kernel 1: Reset atomic secondary-ray counter inside CUDA Graph
+    // Kernel 1: Reset atomic secondary-ray counter + 256-bucket sort histogram
     // =========================================================================
-    ".visible .entry hf_rt5_clear_counter_kernel(.param .u64 p_counter)\n{\n",
-    "    .reg .u64 %rd1;\n",
-    "    ld.param.u64 %rd1, [p_counter];\n",
-    "    st.global.u32 [%rd1], 0;\n",
+    ".visible .entry hf_rt5_clear_counter_kernel(\n",
+    "    .param .u64 p_counter,\n",
+    "    .param .u64 p_hist\n",
+    ")\n{\n",
+    "    .reg .pred %p<2>;\n",
+    "    .reg .u32 %r<2>;\n",
+    "    .reg .u64 %rd<4>;\n",
+    "    mov.u32 %r0, %tid.x;\n",
+    "    setp.eq.u32 %p0, %r0, 0;\n",
+    "    @%p0 ld.param.u64 %rd0, [p_counter];\n",
+    "    @%p0 st.global.u32 [%rd0], 0;\n",
+    "    setp.lt.u32 %p1, %r0, 256;\n",
+    "    @%p1 ld.param.u64 %rd1, [p_hist];\n",
+    "    @%p1 cvt.u64.u32 %rd2, %r0; @%p1 shl.b64 %rd2, %rd2, 2; @%p1 add.u64 %rd1, %rd1, %rd2;\n",
+    "    @%p1 st.global.u32 [%rd1], 0;\n",
     "    ret;\n",
     "}\n\n",
     // =========================================================================
@@ -821,8 +841,9 @@ pub const HF_RT5_WAVEFRONT_PTX: &str = concat!(
     ")\n{\n",
     "    .reg .pred %p<14>;\n",
     "    .reg .u32 %r<44>;\n",
+    "    .reg .b32 %b<6>;\n",
     "    .reg .u64 %rd<26>;\n",
-    "    .reg .f32 %f<88>;\n",
+    "    .reg .f32 %f<104>;\n",
     "    mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mad.lo.u32 %r3, %r0, %r1, %r2;\n",
     "    mov.u32 %r4, %ctaid.y; mov.u32 %r5, %ntid.y; mov.u32 %r6, %tid.y; mad.lo.u32 %r7, %r4, %r5, %r6;\n",
     "    ld.param.u64 %rd0, [p_uniforms];\n",
@@ -934,12 +955,23 @@ pub const HF_RT5_WAVEFRONT_PTX: &str = concat!(
     "    fma.rn.f32 %f57, %f26, %f50, %f33;\n",
     "    fma.rn.f32 %f58, %f27, %f51, %f33;\n",
     "    fma.rn.f32 %f59, %f28, %f52, %f33;\n",
-    "    // Direct multi-light shading with Schlick Fresnel + GGX specular + confocal caustic\n",
+    // Direct multi-light energy-conserving PBR (RGB F0, height-correlated Smith-GGX V, D = a2/(PI*den^2), kD = (1-metal)*(1-F)/PI)
     "    neg.f32 %f60, %f11; neg.f32 %f61, %f14; neg.f32 %f62, %f15;\n", // V = -rd
     "    mul.f32 %f63, %f37, %f60; fma.rn.f32 %f63, %f38, %f61, %f63; fma.rn.f32 %f63, %f39, %f62, %f63;\n",
-    "    max.f32 %f63, %f63, 0.0; sub.f32 %f64, 1.0, %f63; mul.f32 %f65, %f64, %f64; mul.f32 %f65, %f65, %f65; mul.f32 %f65, %f65, %f64;\n", // (1-ndv)^5
-    "    fma.rn.f32 %f66, %f30, 0.96, 0.04; sub.f32 %f67, 1.0, %f66; fma.rn.f32 %f65, %f67, %f65, %f66;\n", // F_schlick
+    "    max.f32 %f63, %f63, 0.0; sub.f32 %f64, 1.0, %f63; mul.f32 %f65, %f64, %f64; mul.f32 %f65, %f65, %f65; mul.f32 %f65, %f65, %f64;\n", // f_pow = (1-ndv)^5
+    "    sub.f32 %f88, 1.0, %f30;\n", // dielec = 1 - metal
+    "    mul.f32 %f89, %f88, 0.04; fma.rn.f32 %f90, %f26, %f30, %f89;\n", // F0.r
+    "    fma.rn.f32 %f91, %f27, %f30, %f89;\n", // F0.g
+    "    fma.rn.f32 %f92, %f28, %f30, %f89;\n", // F0.b
+    "    sub.f32 %f93, 1.0, %f90; fma.rn.f32 %f93, %f93, %f65, %f90;\n", // F.r
+    "    sub.f32 %f94, 1.0, %f91; fma.rn.f32 %f94, %f94, %f65, %f91;\n", // F.g
+    "    sub.f32 %f95, 1.0, %f92; fma.rn.f32 %f95, %f95, %f65, %f92;\n", // F.b
+    "    sub.f32 %f96, 1.0, %f93; mul.f32 %f96, %f96, %f88; mul.f32 %f96, %f96, %f26; mul.f32 %f96, %f96, 0.318309886;\n", // kD.r * alb.r
+    "    sub.f32 %f97, 1.0, %f94; mul.f32 %f97, %f97, %f88; mul.f32 %f97, %f97, %f27; mul.f32 %f97, %f97, 0.318309886;\n", // kD.g * alb.g
+    "    sub.f32 %f98, 1.0, %f95; mul.f32 %f98, %f98, %f88; mul.f32 %f98, %f98, %f28; mul.f32 %f98, %f98, 0.318309886;\n", // kD.b * alb.b
     "    mul.f32 %f68, %f42, %f42; max.f32 %f68, %f68, 0.0025; mul.f32 %f69, %f68, %f68;\n", // a, a2
+    "    sub.f32 %f99, 1.0, %f69;\n", // 1 - a2
+    "    mul.f32 %f100, %f63, %f63; fma.rn.f32 %f100, %f100, %f99, %f69; sqrt.rn.f32 %f100, %f100;\n", // gv_v
     "    ld.param.u64 %rd22, [p_lights];\n",
     "    mov.u32 %r23, 0;\n",
     "LIGHT_L:\n",
@@ -953,7 +985,7 @@ pub const HF_RT5_WAVEFRONT_PTX: &str = concat!(
     "    mul.f32 %f70, %f70, %f79; mul.f32 %f71, %f71, %f79; mul.f32 %f72, %f72, %f79;\n", // L
     "    mul.f32 %f80, %f37, %f70; fma.rn.f32 %f80, %f38, %f71, %f80; fma.rn.f32 %f80, %f39, %f72, %f80;\n",
     "    max.f32 %f80, %f80, 0.0;\n", // ndl
-    "    // GGX specular term using half vector H\n",
+    "    // GGX D * height-correlated Smith-GGX V\n",
     "    add.f32 %f81, %f70, %f60; add.f32 %f82, %f71, %f61; add.f32 %f83, %f72, %f62;\n",
     "    mul.f32 %f84, %f81, %f81; fma.rn.f32 %f84, %f82, %f82, %f84; fma.rn.f32 %f84, %f83, %f83, %f84;\n",
     "    sqrt.rn.f32 %f84, %f84; max.f32 %f84, %f84, 1e-4; div.rn.f32 %f84, %f40, %f84;\n",
@@ -961,12 +993,15 @@ pub const HF_RT5_WAVEFRONT_PTX: &str = concat!(
     "    mul.f32 %f85, %f37, %f81; fma.rn.f32 %f85, %f38, %f82, %f85; fma.rn.f32 %f85, %f39, %f83, %f85;\n",
     "    max.f32 %f85, %f85, 0.0; mul.f32 %f85, %f85, %f85;\n", // ndh^2
     "    sub.f32 %f86, %f69, 1.0; fma.rn.f32 %f85, %f85, %f86, 1.0;\n",
-    "    mul.f32 %f85, %f85, %f85; max.f32 %f85, %f85, 1e-4; div.rn.f32 %f85, %f69, %f85; mul.f32 %f85, %f85, 0.25;\n",
-    "    mul.f32 %f85, %f85, %f65;\n", // spec weight
+    "    mul.f32 %f85, %f85, %f85; mul.f32 %f85, %f85, 3.14159265; max.f32 %f85, %f85, 1e-5; div.rn.f32 %f85, %f69, %f85;\n", // D
+    "    mul.f32 %f101, %f80, %f80; fma.rn.f32 %f101, %f101, %f99, %f69; sqrt.rn.f32 %f101, %f101;\n", // gv_l
+    "    mul.f32 %f102, %f80, %f100; fma.rn.f32 %f102, %f63, %f101, %f102; add.f32 %f102, %f102, 1e-5;\n",
+    "    mov.f32 %f103, 0.5; div.rn.f32 %f102, %f103, %f102;\n", // V
+    "    mul.f32 %f85, %f85, %f102;\n", // DV
     "    add.f32 %f78, %f78, 0.75; div.rn.f32 %f77, %f77, %f78; mul.f32 %f77, %f77, %f80;\n", // atten * ndl
-    "    fma.rn.f32 %f87, %f26, %f40, %f85; mul.f32 %f87, %f87, %f74; fma.rn.f32 %f57, %f87, %f77, %f57;\n",
-    "    fma.rn.f32 %f87, %f27, %f40, %f85; mul.f32 %f87, %f87, %f75; fma.rn.f32 %f58, %f87, %f77, %f58;\n",
-    "    fma.rn.f32 %f87, %f28, %f40, %f85; mul.f32 %f87, %f87, %f76; fma.rn.f32 %f59, %f87, %f77, %f59;\n",
+    "    fma.rn.f32 %f87, %f93, %f85, %f96; mul.f32 %f87, %f87, %f74; fma.rn.f32 %f57, %f87, %f77, %f57;\n",
+    "    fma.rn.f32 %f87, %f94, %f85, %f97; mul.f32 %f87, %f87, %f75; fma.rn.f32 %f58, %f87, %f77, %f58;\n",
+    "    fma.rn.f32 %f87, %f95, %f85, %f98; mul.f32 %f87, %f87, %f76; fma.rn.f32 %f59, %f87, %f77, %f59;\n",
     "    add.u32 %r23, %r23, 1; bra LIGHT_L;\n",
     "LIGHT_D:\n",
     "    // Closed-form confocal fold-pair caustic resonance at 1 SPP (zero firefly dimming!)\n",
@@ -986,17 +1021,42 @@ pub const HF_RT5_WAVEFRONT_PTX: &str = concat!(
     "    setp.le.f32 %p7, %f42, %f6;\n",
     "    or.b32 %r24, %r3, %r7; and.b32 %r24, %r24, 1; setp.eq.u32 %p8, %r24, 0;\n",
     "    or.pred %p7, %p7, %p8; @!%p7 bra DONE;\n",
+    "    // Warp-aggregated atomic append to p_counter (up to 32x lower contention)\n",
+    "    activemask.b32 %b0;\n",
+    "    mov.u32 %r31, %lanemask_lt;\n",
+    "    mov.b32 %b1, %r31;\n",
+    "    and.b32 %b2, %b0, %b1;\n",
+    "    popc.b32 %r33, %b2;\n",
+    "    popc.b32 %r34, %b0;\n",
+    "    setp.eq.u32 %p9, %r33, 0;\n",
     "    ld.param.u64 %rd24, [p_counter];\n",
-    "    atom.global.add.u32 %r25, [%rd24], 1;\n",
+    "    mov.u32 %r25, 0;\n",
+    "    @%p9 atom.global.add.u32 %r25, [%rd24], %r34;\n",
+    "    mov.b32 %b3, %r25;\n",
+    "    brev.b32 %b4, %b0;\n",
+    "    clz.b32 %r35, %b4;\n",
+    "    shfl.sync.idx.b32 %b3, %b3, %r35, 31, %b0;\n",
+    "    mov.b32 %r25, %b3;\n",
+    "    add.u32 %r25, %r25, %r33;\n",
     "    setp.ge.u32 %p10, %r25, %r13; @%p10 bra DONE;\n",
     "    // Reflection vector sec_rd = rd - 2 * dot(rd, n) * n\n",
     "    mul.f32 %f77, %f11, %f37; fma.rn.f32 %f77, %f14, %f38, %f77; fma.rn.f32 %f77, %f15, %f39, %f77; mul.f32 %f77, %f77, -2.0;\n",
     "    fma.rn.f32 %f78, %f37, %f77, %f11; fma.rn.f32 %f79, %f38, %f77, %f14; fma.rn.f32 %f80, %f39, %f77, %f15;\n",
-    "    // Morton-23 coherence key from quantized sec_rd.xy + roughness tier\n",
-    "    fma.rn.f32 %f81, %f78, 0.5, 0.5; max.f32 %f81, %f81, 0.0; min.f32 %f81, %f81, 1.0; mul.f32 %f81, %f81, 255.0; cvt.rni.u32.f32 %r26, %f81;\n",
-    "    fma.rn.f32 %f82, %f79, 0.5, 0.5; max.f32 %f82, %f82, 0.0; min.f32 %f82, %f82, 1.0; mul.f32 %f82, %f82, 255.0; cvt.rni.u32.f32 %r27, %f82;\n",
-    "    shl.b32 %r27, %r27, 8; or.b32 %r26, %r26, %r27;\n",
-    "    mul.f32 %f83, %f42, 3.0; cvt.rni.u32.f32 %r28, %f83; shl.b32 %r28, %r28, 16; or.b32 %r26, %r26, %r28;\n",
+    "    // Octahedral + Magic-Bits Morton2D secondary ray key (0..255 bucket in bits 0..7)\n",
+    "    abs.f32 %f81, %f78; abs.f32 %f82, %f79; abs.f32 %f83, %f80; add.f32 %f81, %f81, %f82; add.f32 %f81, %f81, %f83; max.f32 %f81, %f81, 1e-6; div.rn.f32 %f81, %f40, %f81;\n",
+    "    mul.f32 %f82, %f78, %f81; mul.f32 %f83, %f79, %f81;\n",
+    "    setp.lt.f32 %p11, %f80, 0.0;\n",
+    "    abs.f32 %f84, %f83; sub.f32 %f84, 1.0, %f84; neg.f32 %f85, %f84; setp.ge.f32 %p12, %f82, 0.0; selp.f32 %f85, %f84, %f85, %p12;\n",
+    "    abs.f32 %f84, %f82; sub.f32 %f84, 1.0, %f84; neg.f32 %f86, %f84; setp.ge.f32 %p12, %f83, 0.0; selp.f32 %f86, %f84, %f86, %p12;\n",
+    "    selp.f32 %f82, %f85, %f82, %p11; selp.f32 %f83, %f86, %f83, %p11;\n",
+    "    fma.rn.f32 %f81, %f82, 0.5, 0.5; max.f32 %f81, %f81, 0.0; min.f32 %f81, %f81, 0.999; mul.f32 %f81, %f81, 8.0; cvt.rzi.u32.f32 %r26, %f81;\n",
+    "    fma.rn.f32 %f82, %f83, 0.5, 0.5; max.f32 %f82, %f82, 0.0; min.f32 %f82, %f82, 0.999; mul.f32 %f82, %f82, 8.0; cvt.rzi.u32.f32 %r27, %f82;\n",
+    "    and.b32 %r28, %r26, 1; and.b32 %r29, %r27, 1; shl.b32 %r29, %r29, 1; or.b32 %r28, %r28, %r29;\n",
+    "    and.b32 %r29, %r26, 2; shl.b32 %r29, %r29, 1; or.b32 %r28, %r28, %r29;\n",
+    "    and.b32 %r29, %r27, 2; shl.b32 %r29, %r29, 2; or.b32 %r28, %r28, %r29;\n",
+    "    and.b32 %r29, %r26, 4; shl.b32 %r29, %r29, 2; or.b32 %r28, %r28, %r29;\n",
+    "    and.b32 %r29, %r27, 4; shl.b32 %r29, %r29, 3; or.b32 %r28, %r28, %r29;\n",
+    "    mul.f32 %f83, %f42, 3.0; cvt.rni.u32.f32 %r29, %f83; min.u32 %r29, %r29, 3; shl.b32 %r29, %r29, 6; or.b32 %r26, %r28, %r29;\n",
     "    // Offset ray origin along normal\n",
     "    fma.rn.f32 %f34, %f37, 0.02, %f34; fma.rn.f32 %f35, %f38, 0.02, %f35; fma.rn.f32 %f36, %f39, 0.02, %f36;\n",
     "    cvt.u64.u32 %rd25, %r25; shl.b64 %rd25, %rd25, 5;\n",
@@ -1008,7 +1068,8 @@ pub const HF_RT5_WAVEFRONT_PTX: &str = concat!(
     "    st.global.u32 [%rd18+28], %r26;\n",
     "    cvt.u64.u32 %rd25, %r25; shl.b64 %rd25, %rd25, 4;\n",
     "    ld.param.u64 %rd19, [p_sec_th]; add.u64 %rd19, %rd19, %rd25;\n",
-    "    mul.f32 %f84, %f65, 0.45; mul.f32 %f85, %f84, %f26; mul.f32 %f86, %f84, %f27; mul.f32 %f87, %f84, %f28;\n",
+    "    // Energy-conserving RGB Fresnel bounce throughput (metals tinted by F0, dielectrics neutral)\n",
+    "    mul.f32 %f85, %f93, 0.45; mul.f32 %f86, %f94, 0.45; mul.f32 %f87, %f95, 0.45;\n",
     "    st.global.f32 [%rd19+0], %f85; st.global.f32 [%rd19+4], %f86; st.global.f32 [%rd19+8], %f87; st.global.u32 [%rd19+12], 1;\n",
     "    bra DONE;\n",
     "SKY_OUT:\n",
@@ -1023,61 +1084,97 @@ pub const HF_RT5_WAVEFRONT_PTX: &str = concat!(
     "    ret;\n",
     "}\n\n",
     // =========================================================================
-    // Kernel 3: In-Block 256-Element Bitonic Morton-23 Ray Coherence Sort
+    // Kernel 3A/3B/3C: Global 256-Bucket GPU Counting Sort (full-frame coherence)
     // =========================================================================
-    ".visible .entry hf_rt5_sort_rays_bitonic_kernel(\n",
+    ".visible .entry hf_rt5_sort_hist_kernel(\n",
+    "    .param .u64 p_sec_rays,\n",
+    "    .param .u64 p_counter,\n",
+    "    .param .u64 p_hist,\n",
+    "    .param .u64 p_uniforms\n",
+    ")\n{\n",
+    "    .shared .align 4 .u32 sm_hist[256];\n",
+    "    .reg .pred %p<3>;\n",
+    "    .reg .u32 %r<12>;\n",
+    "    .reg .u64 %rd<6>;\n",
+    "    mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mad.lo.u32 %r3, %r0, %r1, %r2;\n",
+    "    mov.u32 %r8, sm_hist;\n",
+    "    setp.lt.u32 %p1, %r2, 256;\n",
+    "    @%p1 shl.b32 %r9, %r2, 2; @%p1 add.u32 %r9, %r8, %r9; @%p1 st.shared.u32 [%r9], 0;\n",
+    "    bar.sync 0;\n",
+    "    ld.param.u64 %rd0, [p_counter]; ld.global.nc.u32 %r4, [%rd0];\n",
+    "    ld.param.u64 %rd1, [p_uniforms]; ld.global.nc.u32 %r5, [%rd1+80];\n",
+    "    min.u32 %r4, %r4, %r5;\n",
+    "    setp.lt.u32 %p0, %r3, %r4;\n",
+    "    @!%p0 bra SH_FLUSH;\n",
+    "    ld.param.u64 %rd2, [p_sec_rays]; cvt.u64.u32 %rd3, %r3; shl.b64 %rd3, %rd3, 5; add.u64 %rd2, %rd2, %rd3;\n",
+    "    ld.global.nc.u32 %r6, [%rd2+28]; and.b32 %r6, %r6, 255;\n",
+    "    shl.b32 %r10, %r6, 2; add.u32 %r10, %r8, %r10;\n",
+    "    atom.shared.add.u32 %r7, [%r10], 1;\n",
+    "SH_FLUSH:\n",
+    "    bar.sync 0;\n",
+    "    @!%p1 bra SH_DONE;\n",
+    "    ld.shared.u32 %r11, [%r9];\n",
+    "    setp.gt.u32 %p2, %r11, 0;\n",
+    "    @!%p2 bra SH_DONE;\n",
+    "    ld.param.u64 %rd4, [p_hist]; cvt.u64.u32 %rd5, %r2; shl.b64 %rd5, %rd5, 2; add.u64 %rd4, %rd4, %rd5;\n",
+    "    atom.global.add.u32 %r7, [%rd4], %r11;\n",
+    "SH_DONE:\n",
+    "    ret;\n",
+    "}\n\n",
+    ".visible .entry hf_rt5_sort_prefix_kernel(\n",
+    "    .param .u64 p_hist,\n",
+    "    .param .u64 p_offsets\n",
+    ")\n{\n",
+    "    .shared .align 4 .u32 sm_p[256];\n",
+    "    .reg .pred %p<3>;\n",
+    "    .reg .u32 %r<10>;\n",
+    "    .reg .u64 %rd<4>;\n",
+    "    mov.u32 %r0, %tid.x;\n",
+    "    ld.param.u64 %rd0, [p_hist]; cvt.u64.u32 %rd1, %r0; shl.b64 %rd1, %rd1, 2; add.u64 %rd0, %rd0, %rd1;\n",
+    "    ld.global.u32 %r1, [%rd0];\n",
+    "    mov.u32 %r2, sm_p; shl.b32 %r3, %r0, 2; add.u32 %r4, %r2, %r3;\n",
+    "    st.shared.u32 [%r4], %r1;\n",
+    "    bar.sync 0;\n",
+    "    mov.u32 %r5, 1;\n",
+    "SP_LOOP:\n",
+    "    setp.ge.u32 %p0, %r5, 256; @%p0 bra SP_DONE;\n",
+    "    setp.ge.u32 %p1, %r0, %r5;\n",
+    "    mov.u32 %r6, 0;\n",
+    "    @%p1 sub.u32 %r7, %r0, %r5; @%p1 shl.b32 %r7, %r7, 2; @%p1 add.u32 %r7, %r2, %r7; @%p1 ld.shared.u32 %r6, [%r7];\n",
+    "    ld.shared.u32 %r8, [%r4]; add.u32 %r8, %r8, %r6;\n",
+    "    bar.sync 0;\n",
+    "    st.shared.u32 [%r4], %r8;\n",
+    "    bar.sync 0;\n",
+    "    shl.b32 %r5, %r5, 1; bra SP_LOOP;\n",
+    "SP_DONE:\n",
+    "    ld.shared.u32 %r8, [%r4]; sub.u32 %r8, %r8, %r1;\n",
+    "    ld.param.u64 %rd2, [p_offsets]; add.u64 %rd2, %rd2, %rd1;\n",
+    "    st.global.u32 [%rd2], %r8;\n",
+    "    ret;\n",
+    "}\n\n",
+    ".visible .entry hf_rt5_sort_scatter_kernel(\n",
     "    .param .u64 p_sec_rays,\n",
     "    .param .u64 p_sorted_idx,\n",
     "    .param .u64 p_counter,\n",
+    "    .param .u64 p_offsets,\n",
     "    .param .u64 p_uniforms\n",
     ")\n{\n",
-    "    .shared .align 4 .b8 sm_k[1024];\n",
-    "    .shared .align 4 .b8 sm_i[1024];\n",
-    "    .reg .pred %p<6>;\n",
-    "    .reg .u32 %r<22>;\n",
-    "    .reg .u64 %rd<6>;\n",
-    "    mov.u32 %r0, %tid.x; mov.u32 %r1, %ctaid.x; mov.u32 %r2, %ntid.x; mad.lo.u32 %r3, %r1, %r2, %r0;\n",
+    "    .reg .pred %p<2>;\n",
+    "    .reg .u32 %r<8>;\n",
+    "    .reg .u64 %rd<8>;\n",
+    "    mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mad.lo.u32 %r3, %r0, %r1, %r2;\n",
     "    ld.param.u64 %rd0, [p_counter]; ld.global.nc.u32 %r4, [%rd0];\n",
-    "    ld.param.u64 %rd1, [p_uniforms]; ld.global.nc.u32 %r5, [%rd1+80];\n", // max_sec_rays
+    "    ld.param.u64 %rd1, [p_uniforms]; ld.global.nc.u32 %r5, [%rd1+80];\n",
     "    min.u32 %r4, %r4, %r5;\n",
-    "    mov.u32 %r6, 0xFFFFFFFF;\n",
-    "    setp.lt.u32 %p0, %r3, %r4;\n",
-    "    @%p0 ld.param.u64 %rd2, [p_sec_rays];\n",
-    "    @%p0 cvt.u64.u32 %rd3, %r3; @%p0 shl.b64 %rd3, %rd3, 5; @%p0 add.u64 %rd2, %rd2, %rd3;\n",
-    "    @%p0 ld.global.nc.u32 %r6, [%rd2+28];\n",
-    "    mov.u32 %r7, sm_k; mov.u32 %r8, sm_i;\n",
-    "    shl.b32 %r9, %r0, 2; add.u32 %r10, %r7, %r9; add.u32 %r11, %r8, %r9;\n",
-    "    st.shared.u32 [%r10], %r6; st.shared.u32 [%r11], %r3;\n",
-    "    bar.sync 0;\n",
-    "    mov.u32 %r12, 2;\n", // k
-    "BK_LOOP:\n",
-    "    setp.gt.u32 %p1, %r12, 256; @%p1 bra B_DONE;\n",
-    "    shr.u32 %r13, %r12, 1;\n", // j = k >> 1
-    "BJ_LOOP:\n",
-    "    setp.eq.u32 %p2, %r13, 0; @%p2 bra BK_NEXT;\n",
-    "    xor.b32 %r14, %r0, %r13;\n", // ixj
-    "    setp.gt.u32 %p3, %r14, %r0;\n",
-    "    @!%p3 bra BJ_SYNC;\n",
-    "    shl.b32 %r15, %r14, 2; add.u32 %r16, %r7, %r15; add.u32 %r17, %r8, %r15;\n",
-    "    ld.shared.u32 %r18, [%r10]; ld.shared.u32 %r19, [%r16];\n",
-    "    and.b32 %r20, %r0, %r12; setp.eq.u32 %p4, %r20, 0;\n",
-    "    setp.gt.u32 %p5, %r18, %r19; @%p4 bra B_ASC;\n",
-    "    setp.lt.u32 %p5, %r18, %r19;\n",
-    "B_ASC:\n",
-    "    @%p5 st.shared.u32 [%r10], %r19; @%p5 st.shared.u32 [%r16], %r18;\n",
-    "    @%p5 ld.shared.u32 %r20, [%r11]; @%p5 ld.shared.u32 %r21, [%r17];\n",
-    "    @%p5 st.shared.u32 [%r11], %r21; @%p5 st.shared.u32 [%r17], %r20;\n",
-    "BJ_SYNC:\n",
-    "    bar.sync 0;\n",
-    "    shr.u32 %r13, %r13, 1; bra BJ_LOOP;\n",
-    "BK_NEXT:\n",
-    "    shl.b32 %r12, %r12, 1; bra BK_LOOP;\n",
-    "B_DONE:\n",
-    "    ld.shared.u32 %r20, [%r11];\n",
-    "    setp.lt.u32 %p0, %r3, %r5;\n",
-    "    @%p0 ld.param.u64 %rd4, [p_sorted_idx];\n",
-    "    @%p0 cvt.u64.u32 %rd5, %r3; @%p0 shl.b64 %rd5, %rd5, 2; @%p0 add.u64 %rd4, %rd4, %rd5;\n",
-    "    @%p0 st.global.u32 [%rd4], %r20;\n",
+    "    setp.ge.u32 %p0, %r3, %r4; @%p0 bra SS_DONE;\n",
+    "    ld.param.u64 %rd2, [p_sec_rays]; cvt.u64.u32 %rd3, %r3; shl.b64 %rd3, %rd3, 5; add.u64 %rd2, %rd2, %rd3;\n",
+    "    ld.global.nc.u32 %r6, [%rd2+28]; and.b32 %r6, %r6, 255;\n",
+    "    ld.param.u64 %rd4, [p_offsets]; cvt.u64.u32 %rd5, %r6; shl.b64 %rd5, %rd5, 2; add.u64 %rd4, %rd4, %rd5;\n",
+    "    atom.global.add.u32 %r7, [%rd4], 1;\n",
+    "    setp.ge.u32 %p0, %r7, %r5; @%p0 bra SS_DONE;\n",
+    "    ld.param.u64 %rd6, [p_sorted_idx]; cvt.u64.u32 %rd7, %r7; shl.b64 %rd7, %rd7, 2; add.u64 %rd6, %rd6, %rd7;\n",
+    "    st.global.u32 [%rd6], %r3;\n",
+    "SS_DONE:\n",
     "    ret;\n",
     "}\n\n",
     // =========================================================================
@@ -1106,7 +1203,7 @@ pub const HF_RT5_WAVEFRONT_PTX: &str = concat!(
     "    ld.global.nc.f32 %f0, [%rd0+44];\n", // inv_probe_cell
     "    ld.param.u64 %rd1, [p_counter]; ld.global.nc.u32 %r7, [%rd1];\n",
     "    min.u32 %r7, %r7, %r6;\n",
-    "    setp.ge.u32 %p0, %r3, %r6; @%p0 bra DONE;\n",
+    "    setp.ge.u32 %p0, %r3, %r7; @%p0 bra DONE;\n",
     "    ld.param.u64 %rd2, [p_sorted_idx]; cvt.u64.u32 %rd3, %r3; shl.b64 %rd3, %rd3, 2; add.u64 %rd2, %rd2, %rd3;\n",
     "    ld.global.nc.u32 %r8, [%rd2];\n", // ray_id
     "    setp.ge.u32 %p0, %r8, %r7; @%p0 bra DONE;\n",
@@ -1148,9 +1245,18 @@ pub const HF_RT5_WAVEFRONT_PTX: &str = concat!(
     "    cvt.u64.u32 %rd8, %r12; mul.lo.u32 %r15, %r12, 0x9E3779B9; and.b32 %r15, %r15, %r5;\n",
     "    ld.param.u64 %rd9, [p_probes];\n",
     "    mov.f32 %f34, 0.25; mov.f32 %f35, 0.27; mov.f32 %f36, 0.30;\n",
-    "    cvt.u64.u32 %rd10, %r15; shl.b64 %rd10, %rd10, 5; add.u64 %rd10, %rd9, %rd10;\n",
-    "    ld.global.nc.u64 %rd11, [%rd10+0]; setp.eq.u64 %p6, %rd11, %rd8;\n",
-    "    @%p6 ld.global.nc.v4.f32 {%f34, %f35, %f36, %f37}, [%rd10+16];\n",
+    "    mov.u32 %r16, 0;\n",
+    "BP_LOOP:\n",
+    "    setp.ge.u32 %p6, %r16, 4; @%p6 bra BP_DONE;\n",
+    "    add.u32 %r17, %r15, %r16; and.b32 %r17, %r17, %r5;\n",
+    "    cvt.u64.u32 %rd10, %r17; shl.b64 %rd10, %rd10, 5; add.u64 %rd10, %rd9, %rd10;\n",
+    "    ld.global.nc.u64 %rd11, [%rd10+0];\n",
+    "    setp.eq.u64 %p6, %rd11, %rd8; @%p6 bra BP_HIT;\n",
+    "    setp.eq.u64 %p6, %rd11, 0; @%p6 bra BP_DONE;\n",
+    "    add.u32 %r16, %r16, 1; bra BP_LOOP;\n",
+    "BP_HIT:\n",
+    "    ld.global.nc.v4.f32 {%f34, %f35, %f36, %f37}, [%rd10+16];\n",
+    "BP_DONE:\n",
     "    fma.rn.f32 %f38, %f23, %f34, %f27; fma.rn.f32 %f39, %f24, %f35, %f27; fma.rn.f32 %f40, %f25, %f36, %f27;\n",
     "    bra B_ACC;\n",
     "B_SKY:\n",
@@ -1164,7 +1270,7 @@ pub const HF_RT5_WAVEFRONT_PTX: &str = concat!(
     "    ret;\n",
     "}\n\n",
     // =========================================================================
-    // Kernel 5: Hue-Preserving AgX-asinh Preview Tonemap (Linear HDR untouched)
+    // Kernel 5: AgX 3x3 Inset/Outset + Branchless 3-Sqrt sRGB OETF + IGN Dither
     // =========================================================================
     ".visible .entry hf_rt5_tonemap_agx_preview_kernel(\n",
     "    .param .u64 p_hdr_accum,\n",
@@ -1174,7 +1280,7 @@ pub const HF_RT5_WAVEFRONT_PTX: &str = concat!(
     "    .reg .pred %p<3>;\n",
     "    .reg .u32 %r<14>;\n",
     "    .reg .u64 %rd<6>;\n",
-    "    .reg .f32 %f<20>;\n",
+    "    .reg .f32 %f<24>;\n",
     "    mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mad.lo.u32 %r3, %r0, %r1, %r2;\n",
     "    mov.u32 %r4, %ctaid.y; mov.u32 %r5, %ntid.y; mov.u32 %r6, %tid.y; mad.lo.u32 %r7, %r4, %r5, %r6;\n",
     "    ld.param.u64 %rd0, [p_uniforms];\n",
@@ -1186,14 +1292,32 @@ pub const HF_RT5_WAVEFRONT_PTX: &str = concat!(
     "    shl.b64 %rd3, %rd1, 4; ld.param.u64 %rd4, [p_hdr_accum]; add.u64 %rd4, %rd4, %rd3;\n",
     "    ld.global.nc.v4.f32 {%f1, %f2, %f3, %f4}, [%rd4];\n",
     "    max.f32 %f1, %f1, 0.0; max.f32 %f2, %f2, 0.0; max.f32 %f3, %f3, 0.0;\n",
-    "    mul.f32 %f5, %f0, 4.0; mul.f32 %f6, %f5, %f5; add.f32 %f6, %f6, 1.0; sqrt.rn.f32 %f6, %f6; add.f32 %f6, %f6, %f5;\n",
-    "    lg2.approx.f32 %f6, %f6; mov.f32 %f7, 1.0; max.f32 %f6, %f6, 1e-4; div.rn.f32 %f6, %f7, %f6;\n",
-    "    mul.f32 %f8, %f1, %f0; mul.f32 %f9, %f8, %f8; add.f32 %f9, %f9, 1.0; sqrt.rn.f32 %f9, %f9; add.f32 %f9, %f9, %f8;\n",
-    "    lg2.approx.f32 %f9, %f9; mul.f32 %f9, %f9, %f6; max.f32 %f9, %f9, 0.0; min.f32 %f9, %f9, 1.0; mul.f32 %f9, %f9, 255.0; cvt.rni.u32.f32 %r10, %f9;\n",
-    "    mul.f32 %f8, %f2, %f0; mul.f32 %f9, %f8, %f8; add.f32 %f9, %f9, 1.0; sqrt.rn.f32 %f9, %f9; add.f32 %f9, %f9, %f8;\n",
-    "    lg2.approx.f32 %f9, %f9; mul.f32 %f9, %f9, %f6; max.f32 %f9, %f9, 0.0; min.f32 %f9, %f9, 1.0; mul.f32 %f9, %f9, 255.0; cvt.rni.u32.f32 %r11, %f9;\n",
-    "    mul.f32 %f8, %f3, %f0; mul.f32 %f9, %f8, %f8; add.f32 %f9, %f9, 1.0; sqrt.rn.f32 %f9, %f9; add.f32 %f9, %f9, %f8;\n",
-    "    lg2.approx.f32 %f9, %f9; mul.f32 %f9, %f9, %f6; max.f32 %f9, %f9, 0.0; min.f32 %f9, %f9, 1.0; mul.f32 %f9, %f9, 255.0; cvt.rni.u32.f32 %r12, %f9;\n",
+    "    mul.f32 %f5, %f1, 0.842479; fma.rn.f32 %f5, %f2, 0.078433, %f5; fma.rn.f32 %f5, %f3, 0.079223, %f5;\n",
+    "    mul.f32 %f6, %f1, 0.042328; fma.rn.f32 %f6, %f2, 0.878468, %f6; fma.rn.f32 %f6, %f3, 0.079166, %f6;\n",
+    "    mul.f32 %f7, %f1, 0.042375; fma.rn.f32 %f7, %f2, 0.078433, %f7; fma.rn.f32 %f7, %f3, 0.879143, %f7;\n",
+    "    mul.f32 %f8, %f0, 4.0; fma.rn.f32 %f9, %f8, %f8, 1.0; sqrt.rn.f32 %f9, %f9; add.f32 %f9, %f9, %f8;\n",
+    "    lg2.approx.f32 %f9, %f9; mov.f32 %f10, 1.0; max.f32 %f9, %f9, 1e-4; div.rn.f32 %f9, %f10, %f9;\n",
+    "    mul.f32 %f8, %f5, %f0; fma.rn.f32 %f11, %f8, %f8, 1.0; sqrt.rn.f32 %f11, %f11; add.f32 %f11, %f11, %f8; lg2.approx.f32 %f5, %f11; mul.f32 %f5, %f5, %f9;\n",
+    "    mul.f32 %f8, %f6, %f0; fma.rn.f32 %f11, %f8, %f8, 1.0; sqrt.rn.f32 %f11, %f11; add.f32 %f11, %f11, %f8; lg2.approx.f32 %f6, %f11; mul.f32 %f6, %f6, %f9;\n",
+    "    mul.f32 %f8, %f7, %f0; fma.rn.f32 %f11, %f8, %f8, 1.0; sqrt.rn.f32 %f11, %f11; add.f32 %f11, %f11, %f8; lg2.approx.f32 %f7, %f11; mul.f32 %f7, %f7, %f9;\n",
+    "    mul.f32 %f1, %f5, 1.196879; fma.rn.f32 %f1, %f6, -0.098021, %f1; fma.rn.f32 %f1, %f7, -0.099030, %f1;\n",
+    "    mul.f32 %f2, %f5, -0.052897; fma.rn.f32 %f2, %f6, 1.151903, %f2; fma.rn.f32 %f2, %f7, -0.098961, %f2;\n",
+    "    mul.f32 %f3, %f5, -0.052972; fma.rn.f32 %f3, %f6, -0.098043, %f3; fma.rn.f32 %f3, %f7, 1.151074, %f3;\n",
+    "    max.f32 %f1, %f1, 0.0; min.f32 %f1, %f1, 1.0;\n",
+    "    max.f32 %f2, %f2, 0.0; min.f32 %f2, %f2, 1.0;\n",
+    "    max.f32 %f3, %f3, 0.0; min.f32 %f3, %f3, 1.0;\n",
+    "    sqrt.rn.f32 %f12, %f1; sqrt.rn.f32 %f13, %f12; sqrt.rn.f32 %f14, %f13;\n",
+    "    mul.f32 %f1, %f1, -0.0225411470; fma.rn.f32 %f1, %f12, 0.662002687, %f1; fma.rn.f32 %f1, %f13, 0.684122060, %f1; fma.rn.f32 %f1, %f14, -0.323583601, %f1;\n",
+    "    sqrt.rn.f32 %f12, %f2; sqrt.rn.f32 %f13, %f12; sqrt.rn.f32 %f14, %f13;\n",
+    "    mul.f32 %f2, %f2, -0.0225411470; fma.rn.f32 %f2, %f12, 0.662002687, %f2; fma.rn.f32 %f2, %f13, 0.684122060, %f2; fma.rn.f32 %f2, %f14, -0.323583601, %f2;\n",
+    "    sqrt.rn.f32 %f12, %f3; sqrt.rn.f32 %f13, %f12; sqrt.rn.f32 %f14, %f13;\n",
+    "    mul.f32 %f3, %f3, -0.0225411470; fma.rn.f32 %f3, %f12, 0.662002687, %f3; fma.rn.f32 %f3, %f13, 0.684122060, %f3; fma.rn.f32 %f3, %f14, -0.323583601, %f3;\n",
+    "    cvt.rn.f32.u32 %f15, %r3; cvt.rn.f32.u32 %f16, %r7;\n",
+    "    mul.f32 %f17, %f15, 0.06711056; fma.rn.f32 %f17, %f16, 0.00583715, %f17; cvt.rmi.f32.f32 %f18, %f17; sub.f32 %f17, %f17, %f18;\n",
+    "    mul.f32 %f17, %f17, 52.9829189; cvt.rmi.f32.f32 %f18, %f17; sub.f32 %f17, %f17, %f18; sub.f32 %f17, %f17, 0.5;\n",
+    "    fma.rn.f32 %f1, %f1, 255.0, %f17; max.f32 %f1, %f1, 0.0; min.f32 %f1, %f1, 255.0; cvt.rni.u32.f32 %r10, %f1;\n",
+    "    fma.rn.f32 %f2, %f2, 255.0, %f17; max.f32 %f2, %f2, 0.0; min.f32 %f2, %f2, 255.0; cvt.rni.u32.f32 %r11, %f2;\n",
+    "    fma.rn.f32 %f3, %f3, 255.0, %f17; max.f32 %f3, %f3, 0.0; min.f32 %f3, %f3, 255.0; cvt.rni.u32.f32 %r12, %f3;\n",
     "    shl.b32 %r11, %r11, 8; shl.b32 %r12, %r12, 16; or.b32 %r13, %r10, %r11; or.b32 %r13, %r13, %r12; or.b32 %r13, %r13, 0xFF000000;\n",
     "    shl.b64 %rd3, %rd1, 2; ld.param.u64 %rd5, [p_out_rgba8]; add.u64 %rd5, %rd5, %rd3;\n",
     "    st.global.u32 [%rd5], %r13;\n",
@@ -1283,10 +1407,29 @@ pub fn cpu_rt5_primary_pixel(
     let v = [-rd[0], -rd[1], -rd[2]];
     let ndv = dot3(n, v).max(0.0);
     let om = 1.0 - ndv;
-    let f0 = 0.04 + 0.96 * pr.metal_ecc_foc_emiss[0];
-    let fres = f0 + (1.0 - f0) * om * om * om * om * om;
+    let f_pow = om * om * om * om * om;
+    let metal = pr.metal_ecc_foc_emiss[0];
+    let dielec = 1.0 - metal;
+    let f0 = [
+        dielec * 0.04 + alb[0] * metal,
+        dielec * 0.04 + alb[1] * metal,
+        dielec * 0.04 + alb[2] * metal,
+    ];
+    let fres = [
+        f0[0] + (1.0 - f0[0]) * f_pow,
+        f0[1] + (1.0 - f0[1]) * f_pow,
+        f0[2] + (1.0 - f0[2]) * f_pow,
+    ];
+    let inv_pi = std::f32::consts::FRAC_1_PI;
+    let kd = [
+        (1.0 - fres[0]) * dielec * alb[0] * inv_pi,
+        (1.0 - fres[1]) * dielec * alb[1] * inv_pi,
+        (1.0 - fres[2]) * dielec * alb[2] * inv_pi,
+    ];
     let a = (eff_rough * eff_rough).max(0.0025);
     let a2 = a * a;
+    let one_m_a2 = 1.0 - a2;
+    let gv_v = (ndv * ndv * one_m_a2 + a2).sqrt();
     for l in lights {
         let dl = [l.pos_r[0] - p[0], l.pos_r[1] - p[1], l.pos_r[2] - p[2]];
         let d2 = dot3(dl, dl);
@@ -1294,11 +1437,14 @@ pub fn cpu_rt5_primary_pixel(
         let ndl = dot3(n, ld).max(0.0);
         let h = norm3([ld[0] + v[0], ld[1] + v[1], ld[2] + v[2]]);
         let ndh = dot3(n, h).max(0.0);
-        let den = (ndh * ndh * (a2 - 1.0) + 1.0).max(1e-4);
-        let spec = (a2 / (den * den)) * 0.25 * fres;
+        let den = ndh * ndh * (a2 - 1.0) + 1.0;
+        let d_ggx = a2 / (den * den * std::f32::consts::PI).max(1e-5);
+        let gv_l = (ndl * ndl * one_m_a2 + a2).sqrt();
+        let v_smith = 0.5 / (ndl * gv_v + ndv * gv_l + 1e-5);
+        let dv = d_ggx * v_smith;
         let atten = (l.rgb_pow[3] / (d2 + 0.75)) * ndl;
         for ch in 0..3 {
-            rgb[ch] += (alb[ch] + spec) * l.rgb_pow[ch] * atten;
+            rgb[ch] += (kd[ch] + fres[ch] * dv) * l.rgb_pow[ch] * atten;
         }
     }
     let ecc = pr.metal_ecc_foc_emiss[1];
@@ -1318,13 +1464,15 @@ pub fn cpu_rt5_primary_pixel(
     ([rgb[0], rgb[1], rgb[2], 1.0], mv)
 }
 
-/// Persistent 5-kernel CUDA Graph HyperRT 5.0 Wavefront Path Tracer.
+/// Persistent global-sort CUDA Graph HyperRT 5.0 Wavefront Path Tracer.
 pub struct HyperRt5Pipeline {
     rt: CudaMiniRuntime,
     module: usize,
     fn_clear: usize,
     fn_primary: usize,
-    fn_sort: usize,
+    fn_sort_hist: usize,
+    fn_sort_prefix: usize,
+    fn_sort_scatter: usize,
     fn_bounce: usize,
     fn_tonemap: usize,
     stream: usize,
@@ -1345,6 +1493,8 @@ pub struct HyperRt5Pipeline {
     d_sec_rays: u64,
     d_sec_th: u64,
     d_sorted_idx: u64,
+    d_hist: u64,
+    d_offsets: u64,
     d_counter: u64,
     d_rgba8: u64,
     d_uniforms: u64,
@@ -1368,14 +1518,16 @@ impl HyperRt5Pipeline {
         let rt = CudaMiniRuntime::new().ok()?;
         let module = rt.load_ptx_module(HF_RT5_WAVEFRONT_PTX.as_bytes()).ok()?;
         let get = |name: &[u8]| rt.get_fn(module, name).ok();
-        let (fn_clear, fn_primary, fn_sort, fn_bounce, fn_tonemap) = match (
+        let (fn_clear, fn_primary, fn_sort_hist, fn_sort_prefix, fn_sort_scatter, fn_bounce, fn_tonemap) = match (
             get(b"hf_rt5_clear_counter_kernel\0"),
             get(b"hf_rt5_primary_affine_vrrt_kernel\0"),
-            get(b"hf_rt5_sort_rays_bitonic_kernel\0"),
+            get(b"hf_rt5_sort_hist_kernel\0"),
+            get(b"hf_rt5_sort_prefix_kernel\0"),
+            get(b"hf_rt5_sort_scatter_kernel\0"),
             get(b"hf_rt5_trace_bounce_probe_kernel\0"),
             get(b"hf_rt5_tonemap_agx_preview_kernel\0"),
         ) {
-            (Some(a), Some(b), Some(c), Some(d), Some(e)) => (a, b, c, d, e),
+            (Some(a), Some(b), Some(c1), Some(c2), Some(c3), Some(d), Some(e)) => (a, b, c1, c2, c3, d, e),
             _ => {
                 rt.unload_module(module);
                 return None;
@@ -1399,6 +1551,8 @@ impl HyperRt5Pipeline {
         let d_sec_rays = rt.alloc_u64(max_sec_rays * 32).ok()?;
         let d_sec_th = rt.alloc_u64(max_sec_rays * 16).ok()?;
         let d_sorted_idx = rt.alloc_u64(max_sec_rays * 4).ok()?;
+        let d_hist = rt.alloc_u64(256 * 4).ok()?;
+        let d_offsets = rt.alloc_u64(256 * 4).ok()?;
         let d_counter = rt.alloc_u64(16).ok()?;
         let d_rgba8 = rt.alloc_u64(n_pix * 4).ok()?;
         let d_uniforms = rt.alloc_u64(std::mem::size_of::<Rt5Uniforms>()).ok()?;
@@ -1408,7 +1562,9 @@ impl HyperRt5Pipeline {
             module,
             fn_clear,
             fn_primary,
-            fn_sort,
+            fn_sort_hist,
+            fn_sort_prefix,
+            fn_sort_scatter,
             fn_bounce,
             fn_tonemap,
             stream,
@@ -1429,6 +1585,8 @@ impl HyperRt5Pipeline {
             d_sec_rays,
             d_sec_th,
             d_sorted_idx,
+            d_hist,
+            d_offsets,
             d_counter,
             d_rgba8,
             d_uniforms,
@@ -1448,10 +1606,14 @@ impl HyperRt5Pipeline {
         let g_sec = [(self.max_sec_rays as u32).div_ceil(256), 1, 1];
         let (mut p_tm, mut p_pr, mut p_li, mut p_pb) = (self.d_tile_masks, self.d_prims, self.d_lights, self.d_probes);
         let (mut p_hdr, mut p_alb, mut p_mv, mut p_z, mut p_re) = (self.d_hdr, self.d_albedo, self.d_mv, self.d_depth, self.d_react);
-        let (mut p_sr, mut p_st, mut p_si, mut p_cnt, mut p_out, mut p_u) = (
-            self.d_sec_rays, self.d_sec_th, self.d_sorted_idx, self.d_counter, self.d_rgba8, self.d_uniforms,
+        let (mut p_sr, mut p_st, mut p_si, mut p_hi, mut p_of, mut p_cnt, mut p_out, mut p_u) = (
+            self.d_sec_rays, self.d_sec_th, self.d_sorted_idx, self.d_hist, self.d_offsets,
+            self.d_counter, self.d_rgba8, self.d_uniforms,
         );
-        let mut prm_clr: [*mut c_void; 1] = [&mut p_cnt as *mut _ as *mut c_void];
+        let mut prm_clr: [*mut c_void; 2] = [
+            &mut p_cnt as *mut _ as *mut c_void,
+            &mut p_hi as *mut _ as *mut c_void,
+        ];
         let mut prm_pri: [*mut c_void; 13] = [
             &mut p_tm as *mut _ as *mut c_void, &mut p_pr as *mut _ as *mut c_void,
             &mut p_li as *mut _ as *mut c_void, &mut p_pb as *mut _ as *mut c_void,
@@ -1461,9 +1623,17 @@ impl HyperRt5Pipeline {
             &mut p_st as *mut _ as *mut c_void, &mut p_cnt as *mut _ as *mut c_void,
             &mut p_u as *mut _ as *mut c_void,
         ];
-        let mut prm_srt: [*mut c_void; 4] = [
+        let mut prm_hist: [*mut c_void; 4] = [
+            &mut p_sr as *mut _ as *mut c_void, &mut p_cnt as *mut _ as *mut c_void,
+            &mut p_hi as *mut _ as *mut c_void, &mut p_u as *mut _ as *mut c_void,
+        ];
+        let mut prm_pref: [*mut c_void; 2] = [
+            &mut p_hi as *mut _ as *mut c_void, &mut p_of as *mut _ as *mut c_void,
+        ];
+        let mut prm_scat: [*mut c_void; 5] = [
             &mut p_sr as *mut _ as *mut c_void, &mut p_si as *mut _ as *mut c_void,
-            &mut p_cnt as *mut _ as *mut c_void, &mut p_u as *mut _ as *mut c_void,
+            &mut p_cnt as *mut _ as *mut c_void, &mut p_of as *mut _ as *mut c_void,
+            &mut p_u as *mut _ as *mut c_void,
         ];
         let mut prm_bnc: [*mut c_void; 9] = [
             &mut p_pr as *mut _ as *mut c_void, &mut p_li as *mut _ as *mut c_void,
@@ -1480,11 +1650,13 @@ impl HyperRt5Pipeline {
         if self.rt.begin_stream_capture(self.stream).is_err() {
             return;
         }
-        // SAFETY: Persistent allocations match all 5 HyperRT 5.0 PTX kernel signatures.
+        // SAFETY: Persistent allocations match all 7 HyperRT 5.0 PTX kernel signatures.
         let ok = unsafe {
-            self.rt.launch_kernel_on_stream(self.fn_clear, [1, 1, 1], [1, 1, 1], 0, self.stream, &mut prm_clr).is_ok()
+            self.rt.launch_kernel_on_stream(self.fn_clear, [1, 1, 1], [256, 1, 1], 0, self.stream, &mut prm_clr).is_ok()
                 && self.rt.launch_kernel_on_stream(self.fn_primary, g2d, [16, 16, 1], 0, self.stream, &mut prm_pri).is_ok()
-                && self.rt.launch_kernel_on_stream(self.fn_sort, g_sec, [256, 1, 1], 0, self.stream, &mut prm_srt).is_ok()
+                && self.rt.launch_kernel_on_stream(self.fn_sort_hist, g_sec, [256, 1, 1], 0, self.stream, &mut prm_hist).is_ok()
+                && self.rt.launch_kernel_on_stream(self.fn_sort_prefix, [1, 1, 1], [256, 1, 1], 0, self.stream, &mut prm_pref).is_ok()
+                && self.rt.launch_kernel_on_stream(self.fn_sort_scatter, g_sec, [256, 1, 1], 0, self.stream, &mut prm_scat).is_ok()
                 && self.rt.launch_kernel_on_stream(self.fn_bounce, g_sec, [256, 1, 1], 0, self.stream, &mut prm_bnc).is_ok()
                 && self.rt.launch_kernel_on_stream(self.fn_tonemap, g2d, [16, 16, 1], 0, self.stream, &mut prm_tm).is_ok()
         };
@@ -1520,9 +1692,10 @@ impl HyperRt5Pipeline {
         let n_it = iters.max(1);
         let t0 = Instant::now();
         for _ in 0..n_it {
-            if self.graph_exec != 0 {
-                self.rt.launch_graph(self.graph_exec, self.stream)?;
+            if self.graph_exec == 0 {
+                return Err("HyperRT5 CUDA graph not initialized".to_string());
             }
+            self.rt.launch_graph(self.graph_exec, self.stream)?;
         }
         if self.stream != 0 {
             self.rt.await_cuda_stream(self.stream)?;
@@ -1533,6 +1706,12 @@ impl HyperRt5Pipeline {
         let mut cnt = [0u32; 1];
         self.rt.dtoh_slice(&mut cnt, self.d_counter)?;
         Ok((ms, cnt[0]))
+    }
+
+    /// Exposes persistent linear HDR, motion-vector, depth, and reactivity device pointers
+    /// for zero-copy GPU chaining directly into `HyperTsr3Pipeline::resolve_device_ptrs`.
+    pub fn output_device_ptrs(&self) -> (u64, u64, u64, u64) {
+        (self.d_hdr, self.d_mv, self.d_depth, self.d_react)
     }
 
     pub fn read_outputs(
@@ -1559,8 +1738,8 @@ impl Drop for HyperRt5Pipeline {
         for p in [
             self.d_tile_masks, self.d_prims, self.d_lights, self.d_probes,
             self.d_hdr, self.d_albedo, self.d_mv, self.d_depth, self.d_react,
-            self.d_sec_rays, self.d_sec_th, self.d_sorted_idx, self.d_counter,
-            self.d_rgba8, self.d_uniforms,
+            self.d_sec_rays, self.d_sec_th, self.d_sorted_idx, self.d_hist, self.d_offsets,
+            self.d_counter, self.d_rgba8, self.d_uniforms,
         ] {
             self.rt.free(p);
         }
@@ -1833,18 +2012,20 @@ pub fn run_rt_ultra_engine_bench() -> RtUltraEngineBenchReport {
                     }
                     rt5_parity_max = if p_ok > 0 { max_mv_err } else { 99.0 };
 
-                    // Fuse directly into HyperTsr3Pipeline (960x540 -> 1920x1080)
+                    // Zero-copy device-to-device chain directly into HyperTsr3Pipeline (960x540 -> 1920x1080)
                     if let Some(mut tsr3) = HyperTsr3Pipeline::try_init(rw, rh, rw * 2, rh * 2) {
-                        let mut hr_out = vec![[0.0_f32; 4]; (rw * 2) * (rh * 2)];
-                        let mut tsr_ms = 0.0_f64;
+                        let (d_hdr_p, d_mv_p, d_z_p, d_re_p) = rt5.output_device_ptrs();
+                        let t0_chain = Instant::now();
+                        let mut chained_ok = false;
                         for f in 0..4usize {
                             let (fx, fy) = halton_jitter_23(f as u32);
                             let tu = HyperTsr3Uniforms::new(rw, rh, rw * 2, rh * 2, fx, fy, 1.15, f > 0);
-                            if let Ok(m) = tsr3.resolve_frame_gpu(&hdr, &mv, &depth, &react, &tu, &mut hr_out) {
-                                tsr_ms = m;
+                            if tsr3.resolve_device_ptrs(d_hdr_p, d_mv_p, d_z_p, d_re_p, &tu).is_ok() {
+                                chained_ok = true;
                             }
                         }
-                        if tsr_ms > 0.0 {
+                        if chained_ok {
+                            let tsr_ms = t0_chain.elapsed().as_secs_f64() * 1000.0 / 4.0;
                             rt5_tsr3_ms = rt5_ms + tsr_ms;
                             rt5_tsr3_fps = 1000.0 / rt5_tsr3_ms;
                         }

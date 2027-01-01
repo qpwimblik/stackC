@@ -446,7 +446,10 @@ mod gl_solis {
 
     impl GlFns {
         unsafe fn load() -> Result<Self, String> {
-            let m = LoadLibraryA(b"opengl32.dll\0".as_ptr());
+            let m = stackc::deep_hw::load_system_dll_a(b"opengl32.dll\0");
+            if m == 0 {
+                return Err("opengl32.dll load failed".to_string());
+            }
             Ok(Self {
                 create_shader: load_fn!(m, FnCreateShader, "glCreateShader"),
                 shader_source: load_fn!(m, FnShaderSource, "glShaderSource"),
@@ -505,6 +508,7 @@ mod gl_solis {
     }
 
     pub struct GlSolisRenderer {
+        pub hwnd: isize,
         pub hdc: isize,
         pub hglrc: isize,
         gl: GlFns,
@@ -594,8 +598,9 @@ mod gl_solis {
                     return Err("wglMakeCurrent_failed".into());
                 }
                 let p_swap = wglGetProcAddress(b"wglSwapIntervalEXT\0".as_ptr());
-                if !p_swap.is_null() {
-                    // SAFETY: `p_swap` is verified non-null and matches `FnWglSwapIntervalEXT`.
+                let swap_addr = p_swap as usize;
+                if swap_addr > 3 && swap_addr != usize::MAX {
+                    // SAFETY: `p_swap` excludes WGL error sentinels (0..=3, -1) and matches `FnWglSwapIntervalEXT`.
                     let swap_ext: FnWglSwapIntervalEXT = std::mem::transmute(p_swap);
                     swap_ext(1);
                 }
@@ -611,6 +616,7 @@ mod gl_solis {
                 };
 
                 let mut r = Self {
+                    hwnd,
                     hdc,
                     hglrc,
                     gl,
@@ -1121,6 +1127,10 @@ mod gl_solis {
                 let final_fbo = if offscreen_target {
                     let need_new = self.read_fbo.as_ref().map_or(true, |rf| rf.w != w || rf.h != h);
                     if need_new {
+                        if let Some(old) = self.read_fbo.take() {
+                            (self.gl.delete_fbos)(1, &old.fbo);
+                            glDeleteTextures(1, &old.tex);
+                        }
                         let rf = self.make_target(w, h, false);
                         self.read_fbo = Some(rf);
                     }
@@ -1208,6 +1218,9 @@ mod gl_solis {
                 wglMakeCurrent(0, 0);
                 if self.hglrc != 0 {
                     wglDeleteContext(self.hglrc);
+                }
+                if self.hdc != 0 {
+                    ReleaseDC(self.hwnd, self.hdc);
                 }
             }
         }
@@ -1306,7 +1319,6 @@ extern "system" fn solis_wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) -
         WM_ERASEBKGND => 1,
         WM_CLOSE => {
             push_solis_ui_event(UiEvent::Close);
-            unsafe { DestroyWindow(hwnd) };
             0
         }
         WM_DESTROY => {

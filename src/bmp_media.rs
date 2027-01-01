@@ -578,31 +578,32 @@ mod mf_win32 {
 
     #[link(name = "kernel32")]
     extern "system" {
-        fn LoadLibraryA(name: *const u8) -> isize;
+        fn LoadLibraryExA(name: *const u8, hfile: *mut c_void, flags: u32) -> isize;
         fn GetProcAddress(hmod: isize, sym: *const u8) -> *const c_void;
     }
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
 
     fn mf_dll_plat() -> isize {
         static H: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
         *H.get_or_init(|| {
-            // SAFETY: Constant NUL-terminated system DLL name loaded once per process.
-            unsafe { LoadLibraryA(b"mfplat.dll\0".as_ptr()) }
+            // SAFETY: Constant NUL-terminated system DLL name loaded once per process from System32.
+            unsafe { LoadLibraryExA(b"mfplat.dll\0".as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) }
         })
     }
 
     fn mf_dll_rw() -> isize {
         static H: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
         *H.get_or_init(|| {
-            // SAFETY: Constant NUL-terminated system DLL name loaded once per process.
-            unsafe { LoadLibraryA(b"mfreadwrite.dll\0".as_ptr()) }
+            // SAFETY: Constant NUL-terminated system DLL name loaded once per process from System32.
+            unsafe { LoadLibraryExA(b"mfreadwrite.dll\0".as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) }
         })
     }
 
     fn mf_dll_ole32() -> isize {
         static H: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
         *H.get_or_init(|| {
-            // SAFETY: Constant NUL-terminated system DLL name loaded once per process.
-            unsafe { LoadLibraryA(b"ole32.dll\0".as_ptr()) }
+            // SAFETY: Constant NUL-terminated system DLL name loaded once per process from System32.
+            unsafe { LoadLibraryExA(b"ole32.dll\0".as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) }
         })
     }
 
@@ -916,16 +917,20 @@ mod mf_win32 {
                     }
                     let rc_sw = mf_sr(wp.as_ptr(), sw_attrs, &mut reader);
                     release_com(sw_attrs);
-                    if rc_sw == 0 && !reader.is_null() {
-                        info.has_video = false;
-                        info.has_audio = false;
-                        let (st2, fm2) = mf_negotiate_video(reader, mf_mt, &mut info);
-                        let (af2, ab2) = mf_negotiate_audio(reader, mf_mt, &mut info);
-                        vid_stride = st2;
-                        vid_fmt = fm2;
-                        aud_is_float = af2;
-                        aud_bits = ab2;
+                    if rc_sw != 0 || reader.is_null() {
+                        if let Some(sh) = fn_shutdown {
+                            let _ = sh();
+                        }
+                        return Err(format!("MF SW fallback failed hr=0x{:08X}", rc_sw as u32));
                     }
+                    info.has_video = false;
+                    info.has_audio = false;
+                    let (st2, fm2) = mf_negotiate_video(reader, mf_mt, &mut info);
+                    let (af2, ab2) = mf_negotiate_audio(reader, mf_mt, &mut info);
+                    vid_stride = st2;
+                    vid_fmt = fm2;
+                    aud_is_float = af2;
+                    aud_bits = ab2;
                 }
 
                 // Do NOT silently drop video to AudioOnly if FFmpeg is available to decode both streams.
@@ -1057,11 +1062,24 @@ mod mf_win32 {
         unsafe fn decode_video_nv12(&self, slice: &[u8], pitch_hint: i32) -> (Vec<u8>, Vec<u8>) {
             let w = self.info.width as usize;
             let h = self.info.height as usize;
-            let effective_stride = if self.vid_stride != 0 {
+            let bpp_num = match self.vid_fmt {
+                MfVidFmt::Nv12 | MfVidFmt::I420 => 3usize,
+                MfVidFmt::Yuy2 => 4usize,
+                MfVidFmt::Rgb32 => 8usize,
+            };
+            let stride_ok = |s: i32| -> bool {
+                let ab = s.unsigned_abs() as usize;
+                ab >= w && ab.saturating_mul(h).saturating_mul(bpp_num) / 2 <= slice.len()
+            };
+            let effective_stride = if self.vid_stride != 0 && stride_ok(self.vid_stride) {
                 self.vid_stride
-            } else if pitch_hint != 0 {
+            } else if pitch_hint != 0 && stride_ok(pitch_hint) {
                 pitch_hint
-            } else if h > 0 && slice.len() > w * h * 3 / 2 && (slice.len() * 2) % (3 * h) == 0 {
+            } else if h > 0
+                && matches!(self.vid_fmt, MfVidFmt::Nv12 | MfVidFmt::I420)
+                && slice.len() > w.saturating_mul(h).saturating_mul(3) / 2
+                && (slice.len().saturating_mul(2)) % (3 * h) == 0
+            {
                 ((slice.len() * 2) / (3 * h)) as i32
             } else {
                 w as i32
@@ -1386,7 +1404,7 @@ fn apply_hidden_flag(cmd: &mut Command) {
 
 fn probe_ffmpeg_stream_info(ffmpeg: &Path, path: &Path) -> Result<MediaInfo, String> {
     let mut cmd = Command::new(ffmpeg);
-    cmd.args(["-hide_banner", "-i"]).arg(path);
+    cmd.args(["-hide_banner", "-protocol_whitelist", "file", "-i"]).arg(path);
     apply_hidden_flag(&mut cmd);
     let out = cmd.output().map_err(|e| format!("ffmpeg probe failed: {e}"))?;
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -1455,7 +1473,7 @@ fn spawn_ffmpeg_pipe(
     if start_s > 0.01 {
         cmd.args(["-ss", &format!("{start_s:.3}")]);
     }
-    cmd.arg("-i").arg(path);
+    cmd.args(["-protocol_whitelist", "file", "-i"]).arg(path);
     if is_video {
         cmd.args([
             "-map",
@@ -1651,6 +1669,7 @@ pub fn probe_media_foundation() -> MediaFoundationAudit {
     {
         let (plat, rw) = mf_win32::probe_mf();
         let ff = discover_ffmpeg_exe();
+        let has_ff = ff.is_some();
         let detail = match (plat && rw, ff) {
             (true, Some(p)) => format!(
                 "Media Foundation DXVA/NV12+YUY2+RGB32 + PCM/F32 + FFmpeg fallback ({})",
@@ -1665,7 +1684,7 @@ pub fn probe_media_foundation() -> MediaFoundationAudit {
         MediaFoundationAudit {
             mfplat_ok: plat,
             mfreadwrite_ok: rw,
-            ffmpeg_fallback_available: discover_ffmpeg_exe().is_some(),
+            ffmpeg_fallback_available: has_ff,
             detail,
         }
     }

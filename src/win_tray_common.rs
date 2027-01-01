@@ -544,11 +544,11 @@ impl UiScrollbar {
         }
         let max_scroll = total - visible;
         let scr = cur_scroll.min(max_scroll);
-        let thumb_h = ((h * (visible as i32)) / (total as i32)).clamp(24, h);
+        let thumb_h = (((h as i64) * (visible as i64)) / (total as i64)).clamp(24, h as i64) as i32;
         let travel = (h - thumb_h).max(0);
         let frac = if inverted { max_scroll - scr } else { scr };
         let thumb_y = y + if travel > 0 {
-            (travel * (frac as i32)) / (max_scroll as i32)
+            (((travel as i64) * (frac as i64)) / (max_scroll as i64)) as i32
         } else {
             0
         };
@@ -734,9 +734,18 @@ pub fn copy_text_to_clipboard(hwnd: ffi::HWND, s: &str) {
 pub fn copy_text_to_clipboard(_hwnd: usize, _s: &str) {}
 
 pub fn poll_mpsc_slot<T>(rx_slot: &mut Option<std::sync::mpsc::Receiver<T>>) -> Option<T> {
-    let item = rx_slot.as_ref()?.try_recv().ok()?;
-    *rx_slot = None;
-    Some(item)
+    let res = rx_slot.as_ref()?.try_recv();
+    match res {
+        Ok(item) => {
+            *rx_slot = None;
+            Some(item)
+        }
+        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+            *rx_slot = None;
+            None
+        }
+        Err(std::sync::mpsc::TryRecvError::Empty) => None,
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

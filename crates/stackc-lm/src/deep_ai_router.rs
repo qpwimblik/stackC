@@ -1373,16 +1373,14 @@ fn update_ema(cur: &mut f64, sample_ms: f64) {
     }
 }
 
-/// Records cooperative router/evolve execution statistics into the bounded cache header.
-pub fn record_router_batch_telemetry(
-    ws: &Path,
+fn apply_router_batch_telemetry(
+    st: &mut AiCacheState,
     tier: AiRouteTier,
     rwkv_ms: f64,
     qwen_ms: f64,
     valid_ops: usize,
     rejected_ops: usize,
 ) {
-    let mut st = load_ai_cache(ws);
     if rwkv_ms > 0.0 {
         st.rwkv_calls += 1;
         update_ema(&mut st.avg_rwkv_ms, rwkv_ms);
@@ -1404,6 +1402,19 @@ pub fn record_router_batch_telemetry(
     }
     st.valid_ops += valid_ops;
     st.rejected_ops += rejected_ops;
+}
+
+/// Records cooperative router/evolve execution statistics into the bounded cache header.
+pub fn record_router_batch_telemetry(
+    ws: &Path,
+    tier: AiRouteTier,
+    rwkv_ms: f64,
+    qwen_ms: f64,
+    valid_ops: usize,
+    rejected_ops: usize,
+) {
+    let mut st = load_ai_cache(ws);
+    apply_router_batch_telemetry(&mut st, tier, rwkv_ms, qwen_ms, valid_ops, rejected_ops);
     let _ = save_ai_cache(ws, &mut st);
 }
 
@@ -1421,6 +1432,14 @@ fn first_matching_line(ws: &Path, rel: &str, prefix: &str, max_len: usize) -> St
 /// Builds a compact (`<= 720` chars) `BalTrit64`-ranked multi-subsystem telemetry snapshot
 /// directly from `DEEP_CALC_*` workspace artifacts for lean KV-cache Qwen & RWKV grounding.
 pub fn build_deep_calc_ai_context(ws: &Path, focus_hint: &str) -> String {
+    build_deep_calc_ai_context_with_hw(ws, focus_hint, None)
+}
+
+fn build_deep_calc_ai_context_with_hw(
+    ws: &Path,
+    focus_hint: &str,
+    hw_opt: Option<&HardwareProfile>,
+) -> String {
     let focus_low = focus_hint.to_ascii_lowercase();
     let focus_sig = baltrit64_text_signature(&focus_low);
     let intui = code_intuition_classify(&focus_low);
@@ -1462,7 +1481,13 @@ pub fn build_deep_calc_ai_context(ws: &Path, focus_hint: &str) -> String {
         || focus_low.contains("rwkv")
         || focus_low.contains("route")
     {
-        let hw = probe_hardware(75, 45);
+        let hw_owned;
+        let hw = if let Some(h) = hw_opt {
+            h
+        } else {
+            hw_owned = probe_hardware(75, 45);
+            &hw_owned
+        };
         parts.push(format!(
             "HW: gpu={} free_vram={}MB/{}MB temp={}C ram={}MB/{}MB",
             hw.gpu.nvidia_name,
@@ -1640,12 +1665,12 @@ pub fn plan_sc_top_runs_batch_mode(ws: &Path, goal: &str, interactive: bool) -> 
     }
 
     cache.misses += 1;
-    let _ = save_ai_cache(ws, &mut cache);
 
     let ai = probe_desktop_ai();
-    let route = select_ai_route_for_text(&ai, "plan", eff_goal, 8, interactive);
+    let hw = probe_hardware(75, 45);
+    let route = select_ai_route_for_text_from_hw(&ai, &hw, "plan", eff_goal, 8, interactive);
     prepare_vram_for_route(&ai, &route);
-    let ctx = build_deep_calc_ai_context(ws, eff_goal);
+    let ctx = build_deep_calc_ai_context_with_hw(ws, eff_goal, Some(&hw));
 
     let mut rwkv_brief = String::new();
     let mut rwkv_ms = 0.0_f64;
@@ -1688,10 +1713,9 @@ pub fn plan_sc_top_runs_batch_mode(ws: &Path, goal: &str, interactive: bool) -> 
             let (safe_hint, rej_hint) = sanitize_sc_batch_ops(&hint_ops, 4);
             if safe_hint.len() >= 2 && rej_hint.is_empty() {
                 let payload = safe_hint.join(";; ");
-                let mut cache_w = load_ai_cache(ws);
-                cache_upsert(&mut cache_w, &ws_fp, "plan", &key_hash, "rwkv_spec_accept", &payload, goal_sig);
-                let _ = save_ai_cache(ws, &mut cache_w);
-                record_router_batch_telemetry(ws, route.tier, rwkv_ms, 0.0, safe_hint.len(), 0);
+                cache_upsert(&mut cache, &ws_fp, "plan", &key_hash, "rwkv_spec_accept", &payload, goal_sig);
+                apply_router_batch_telemetry(&mut cache, route.tier, rwkv_ms, 0.0, safe_hint.len(), 0);
+                let _ = save_ai_cache(ws, &mut cache);
                 return AiBatchPlanResult {
                     goal: eff_goal.to_string(),
                     tier_label: "rwkv_spec_accept".to_string(),
@@ -1796,10 +1820,9 @@ pub fn plan_sc_top_runs_batch_mode(ws: &Path, goal: &str, interactive: bool) -> 
     }
 
     let payload = ops.join(";; ");
-    let mut cache_w = load_ai_cache(ws);
-    cache_upsert(&mut cache_w, &ws_fp, "plan", &key_hash, &route.tier_label, &payload, goal_sig);
-    let _ = save_ai_cache(ws, &mut cache_w);
-    record_router_batch_telemetry(ws, route.tier, rwkv_ms, qwen_ms, ops.len(), rejected_ops.len());
+    cache_upsert(&mut cache, &ws_fp, "plan", &key_hash, &route.tier_label, &payload, goal_sig);
+    apply_router_batch_telemetry(&mut cache, route.tier, rwkv_ms, qwen_ms, ops.len(), rejected_ops.len());
+    let _ = save_ai_cache(ws, &mut cache);
 
     AiBatchPlanResult {
         goal: eff_goal.to_string(),
@@ -1923,11 +1946,11 @@ pub fn ask_sc_top_runs_ai(ws: &Path, question: &str) -> AiAskResult {
     }
 
     cache.misses += 1;
-    let _ = save_ai_cache(ws, &mut cache);
     let ai = probe_desktop_ai();
-    let route = select_ai_route_for_text(&ai, "ask", q, 8, true);
+    let hw = probe_hardware(75, 45);
+    let route = select_ai_route_for_text_from_hw(&ai, &hw, "ask", q, 8, true);
     prepare_vram_for_route(&ai, &route);
-    let ctx = build_deep_calc_ai_context(ws, q);
+    let ctx = build_deep_calc_ai_context_with_hw(ws, q, Some(&hw));
 
     let mut rwkv_brief = String::new();
     let mut rwkv_ms = 0.0_f64;
@@ -2017,10 +2040,9 @@ pub fn ask_sc_top_runs_ai(ws: &Path, question: &str) -> AiAskResult {
         AiRouteTier::NeuralLocal.as_str().to_string()
     };
     let clean_ans = sanitize_field(&answer);
-    let mut cache_w = load_ai_cache(ws);
-    cache_upsert(&mut cache_w, &ws_fp, "ask", &key_hash, &eff_tier_lbl, &clean_ans, q_sig);
-    let _ = save_ai_cache(ws, &mut cache_w);
-    record_router_batch_telemetry(ws, route.tier, rwkv_ms, qwen_ms, 0, 0);
+    cache_upsert(&mut cache, &ws_fp, "ask", &key_hash, &eff_tier_lbl, &clean_ans, q_sig);
+    apply_router_batch_telemetry(&mut cache, route.tier, rwkv_ms, qwen_ms, 0, 0);
+    let _ = save_ai_cache(ws, &mut cache);
 
     AiAskResult {
         question: q.to_string(),

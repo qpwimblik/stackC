@@ -178,6 +178,12 @@ fn main() -> ExitCode {
         .unwrap_or_else(default_cargo_config_path);
 
     if args.iter().any(|a| a == "--from-installer") {
+        let is_sys = std::env::var("USERNAME").map(|u| u.eq_ignore_ascii_case("SYSTEM")).unwrap_or(false)
+            || std::env::var("USERPROFILE").map(|p| p.to_ascii_lowercase().ends_with("\\systemprofile")).unwrap_or(false);
+        if is_sys {
+            eprintln!("RUST_BOOST_SKIPPED|system_account");
+            return ExitCode::SUCCESS;
+        }
         let audit = probe_rust_boost_host(Some(&target_cfg));
         let mut summary = format_audit_report(&audit);
         if audit.rustc_present {

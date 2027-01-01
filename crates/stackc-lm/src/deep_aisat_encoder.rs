@@ -406,6 +406,45 @@ pub fn aisat_load_cluster(ws: &Path) -> AiSatEncoderCluster {
             if b_idx < 4 && has_w {
                 cl.banks[b_idx].hot_slots.insert(k_val, AiSatSlot { weights, fisher: fish, touches });
             }
+        } else if let Some(rest) = line.trim().strip_prefix("BANDIT|") {
+            for kv in rest.split('|') {
+                let Some((k, v)) = kv.split_once('=') else { continue; };
+                match k {
+                    "n" => cl.mode_bandit.updates = v.parse().unwrap_or(0),
+                    "b" => {
+                        if let Ok(fv) = v.parse::<f64>() {
+                            if fv.is_finite() { cl.mode_bandit.bias = fv.clamp(-100.0, 100.0); }
+                        }
+                    }
+                    "lam" => {
+                        if let Ok(fv) = v.parse::<f64>() {
+                            if fv.is_finite() { cl.mode_bandit.lambda = fv.clamp(0.5, 1.0); }
+                        }
+                    }
+                    "w" => {
+                        for (ji, part) in v.split(',').take(8).enumerate() {
+                            if let Ok(fv) = part.parse::<f64>() {
+                                if fv.is_finite() { cl.mode_bandit.weights[ji] = fv.clamp(-100.0, 100.0); }
+                            }
+                        }
+                    }
+                    "d" => {
+                        for (ji, part) in v.split(',').take(8).enumerate() {
+                            if let Ok(fv) = part.parse::<f64>() {
+                                if fv.is_finite() && fv > 0.0 { cl.mode_bandit.d[ji] = fv; }
+                            }
+                        }
+                    }
+                    "u" => {
+                        for (ji, part) in v.split(',').take(64).enumerate() {
+                            if let Ok(fv) = part.parse::<f64>() {
+                                if fv.is_finite() { cl.mode_bandit.u[ji / 8][ji % 8] = fv; }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
         }
     }
     cl
@@ -428,11 +467,24 @@ pub fn aisat_save_cluster(ws: &Path, cl: &mut AiSatEncoderCluster) -> Result<(),
             let sc = c.1.fisher * (1.0 + 0.05 * (c.1.touches as f32).ln_1p());
             sc.total_cmp(&sa)
         });
-        for (k, sl) in ranked.into_iter().take(8) {
+        for (k, sl) in ranked.into_iter().take(AISAT_MAX_HOT_SLOTS) {
             let ws_s: Vec<String> = sl.weights.iter().map(|v| format!("{:.3}", v)).collect();
             txt.push_str(&format!("SLOT|b={}|k={}|f={:.4}|t={}|w={}\n", i, k, sl.fisher, sl.touches, ws_s.join(",")));
         }
     }
+    let bw: Vec<String> = cl.mode_bandit.weights.iter().map(|v| format!("{:.6}", v)).collect();
+    let bd: Vec<String> = cl.mode_bandit.d.iter().map(|v| format!("{:.6}", v)).collect();
+    let mut bu = Vec::with_capacity(64);
+    for row in &cl.mode_bandit.u {
+        for v in row {
+            bu.push(format!("{:.5}", v));
+        }
+    }
+    txt.push_str(&format!(
+        "BANDIT|n={}|b={:.6}|lam={:.6}|w={}|d={}|u={}\n",
+        cl.mode_bandit.updates, cl.mode_bandit.bias, cl.mode_bandit.lambda,
+        bw.join(","), bd.join(","), bu.join(",")
+    ));
     write_durable_with_backup(&aisat_ckpt_path(ws), txt.as_bytes())?;
 
     let hot_tot: usize = cl.banks.iter().map(|b| b.hot_slots.len()).sum();

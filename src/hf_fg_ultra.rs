@@ -345,15 +345,15 @@ pub fn solve_fg_tropical_half_period_pacing(
 // 5. Stage FG-3 & FG-4D: 2-Kernel Persistent CUDA Graph PTX (`diff = 0 u8`)
 // ============================================================================
 
-/// Null-terminated PTX module (`sm_70`, `.version 7.8`, CUDA 13.5 safe — no special regs in `mad`).
+/// Null-terminated PTX module (`sm_70`, `.version 6.0`, CUDA 13.5 safe — no special regs in `mad`).
 /// - Kernel 1 (`hf_fg_flow_hint_refine_kernel`): blends prior temporal flow hint (`0.35`) with
 ///   current coarse flow (`0.65`) and outputs curved acceleration vector `(cx - px, cy - py)`.
 /// - Kernel 2 (`hf_fg_ultra_curved_hudlock_kernel`): fuses 3-frame static-HUD lock, scene-cut
 ///   bypass, curved trajectory displacement (`t = 0.5`), depth-ordered background disocclusion
 ///   fill, and linear-light blend (`c_lin = c * c`, blend, `sqrt.rn.f32`).
 pub const HF_FG_ULTRA_PTX: &str = concat!(
-    ".version 7.8\n",
-    ".target sm_70\n",
+    ".version 6.0\n",
+    ".target sm_50\n",
     ".address_size 64\n\n",
     ".visible .entry hf_fg_flow_hint_refine_kernel(\n",
     "    .param .u64 p_curr,\n",
@@ -430,8 +430,9 @@ pub const HF_FG_ULTRA_PTX: &str = concat!(
     "    ld.param.u32 %r13, [p_cut];\n",
     "    setp.ne.u32 %p1, %r13, 0;\n",
     "    @%p1 bra COPY_EXACT;\n",
-    "    shr.u32 %r14, %r4, 2; shr.u32 %r15, %r8, 2; shr.u32 %r16, %r9, 2;\n",
-    "    mad.lo.u32 %r17, %r15, %r16, %r14;\n", // bi
+    "    shr.u32 %r14, %r4, 2; shr.u32 %r15, %r8, 2; shr.u32 %r16, %r9, 2; max.u32 %r16, %r16, 1; sub.u32 %r17, %r16, 1; min.u32 %r14, %r14, %r17;\n",
+    "    shr.u32 %r17, %r10, 2; max.u32 %r17, %r17, 1; sub.u32 %r17, %r17, 1; min.u32 %r15, %r15, %r17;\n",
+    "    mad.lo.u32 %r17, %r15, %r16, %r14;\n", // bi (clamped for non-div-4 dims)
     "    cvt.u64.u32 %rd7, %r17;\n",
     "    ld.param.u64 %rd8, [p_hud]; add.u64 %rd8, %rd8, %rd7; ld.global.u8 %r18, [%rd8];\n",
     "    setp.ne.u32 %p2, %r18, 0;\n",
@@ -517,9 +518,9 @@ pub const HF_FG_ULTRA_PTX: &str = concat!(
     "    .param .u32 p_cut\n",
     ")\n{\n",
     "    .reg .pred %p<8>;\n",
-    "    .reg .b32 %r<38>;\n",
-    "    .reg .b64 %rd<14>;\n",
-    "    .reg .f32 %f<56>;\n",
+    "    .reg .b32 %r<44>;\n",
+    "    .reg .b64 %rd<16>;\n",
+    "    .reg .f32 %f<64>;\n",
     "    mov.u32 %r1, %ctaid.x; mov.u32 %r2, %ntid.x; mov.u32 %r3, %tid.x; mad.lo.u32 %r4, %r1, %r2, %r3;\n",
     "    mov.u32 %r5, %ctaid.y; mov.u32 %r6, %ntid.y; mov.u32 %r7, %tid.y; mad.lo.u32 %r8, %r5, %r6, %r7;\n",
     "    ld.param.u32 %r9, [p_w]; ld.param.u32 %r10, [p_h];\n",
@@ -530,17 +531,41 @@ pub const HF_FG_ULTRA_PTX: &str = concat!(
     "    add.u64 %rd5, %rd3, %rd1; ld.global.u32 %r12, [%rd5];\n", // u1
     "    add.u64 %rd6, %rd4, %rd1;\n",
     "    ld.param.u32 %r13, [p_cut]; setp.ne.u32 %p1, %r13, 0; @%p1 bra V5U_STORE;\n",
-    "    shr.u32 %r14, %r4, 2; shr.u32 %r15, %r8, 2; shr.u32 %r16, %r9, 2;\n",
+    "    shr.u32 %r14, %r4, 2; shr.u32 %r15, %r8, 2; shr.u32 %r16, %r9, 2; max.u32 %r16, %r16, 1; sub.u32 %r17, %r16, 1; min.u32 %r14, %r14, %r17;\n",
+    "    shr.u32 %r17, %r10, 2; max.u32 %r17, %r17, 1; sub.u32 %r17, %r17, 1; min.u32 %r15, %r15, %r17;\n",
     "    mad.lo.u32 %r17, %r15, %r16, %r14; cvt.u64.u32 %rd7, %r17;\n",
     "    ld.param.u64 %rd8, [p_hud]; add.u64 %rd8, %rd8, %rd7; ld.global.u8 %r18, [%rd8];\n",
     "    setp.ne.u32 %p2, %r18, 0; @%p2 bra V5U_STORE;\n",
-    "    shl.b64 %rd7, %rd7, 3;\n",
-    "    ld.param.u64 %rd9, [p_flow_ref]; add.u64 %rd9, %rd9, %rd7;\n",
-    "    ld.param.u64 %rd10, [p_accel]; add.u64 %rd10, %rd10, %rd7;\n",
-    "    ld.param.u64 %rd11, [p_flow_bwd]; add.u64 %rd11, %rd11, %rd7;\n",
-    "    ld.global.f32 %f1, [%rd9]; ld.global.f32 %f2, [%rd9+4];\n",
-    "    ld.global.f32 %f3, [%rd10]; ld.global.f32 %f4, [%rd10+4];\n",
-    "    ld.global.f32 %f5, [%rd11]; ld.global.f32 %f6, [%rd11+4];\n",
+    "    // Bilinear 4x4 flow lookup removes block edges in motion-compensated interpolation\n",
+    "    cvt.rn.f32.u32 %f56, %r4; mul.rn.f32 %f56, %f56, 0.25; sub.rn.f32 %f56, %f56, 0.375; max.f32 %f56, %f56, 0.0;\n",
+    "    cvt.rn.f32.u32 %f57, %r8; mul.rn.f32 %f57, %f57, 0.25; sub.rn.f32 %f57, %f57, 0.375; max.f32 %f57, %f57, 0.0;\n",
+    "    cvt.rmi.u32.f32 %r38, %f56; cvt.rmi.u32.f32 %r39, %f57;\n",
+    "    sub.rn.f32 %f58, %f56, 0.0; cvt.rn.f32.u32 %f59, %r38; sub.rn.f32 %f58, %f58, %f59;\n",
+    "    cvt.rn.f32.u32 %f59, %r39; sub.rn.f32 %f59, %f57, %f59;\n",
+    "    sub.rn.f32 %f60, 1.0, %f58; sub.rn.f32 %f61, 1.0, %f59;\n",
+    "    shr.u32 %r42, %r9, 2; max.u32 %r42, %r42, 1; sub.u32 %r42, %r42, 1;\n",
+    "    shr.u32 %r43, %r10, 2; max.u32 %r43, %r43, 1; sub.u32 %r43, %r43, 1;\n",
+    "    min.u32 %r38, %r38, %r42; add.u32 %r40, %r38, 1; min.u32 %r40, %r40, %r42;\n",
+    "    min.u32 %r39, %r39, %r43; add.u32 %r41, %r39, 1; min.u32 %r41, %r41, %r43;\n",
+    "    mul.rn.f32 %f62, %f60, %f61; mul.rn.f32 %f63, %f58, %f61;\n",
+    "    mul.rn.f32 %f56, %f60, %f59; mul.rn.f32 %f57, %f58, %f59;\n",
+    "    ld.param.u64 %rd9, [p_flow_ref]; ld.param.u64 %rd10, [p_accel]; ld.param.u64 %rd11, [p_flow_bwd];\n",
+    "    mad.lo.u32 %r17, %r39, %r16, %r38; cvt.u64.u32 %rd13, %r17; shl.b64 %rd13, %rd13, 3;\n",
+    "    add.u64 %rd14, %rd9, %rd13; ld.global.f32 %f1, [%rd14]; ld.global.f32 %f2, [%rd14+4]; mul.f32 %f1, %f1, %f62; mul.f32 %f2, %f2, %f62;\n",
+    "    add.u64 %rd14, %rd10, %rd13; ld.global.f32 %f3, [%rd14]; ld.global.f32 %f4, [%rd14+4]; mul.f32 %f3, %f3, %f62; mul.f32 %f4, %f4, %f62;\n",
+    "    add.u64 %rd14, %rd11, %rd13; ld.global.f32 %f5, [%rd14]; ld.global.f32 %f6, [%rd14+4]; mul.f32 %f5, %f5, %f62; mul.f32 %f6, %f6, %f62;\n",
+    "    mad.lo.u32 %r17, %r39, %r16, %r40; cvt.u64.u32 %rd13, %r17; shl.b64 %rd13, %rd13, 3;\n",
+    "    add.u64 %rd14, %rd9, %rd13; ld.global.f32 %f47, [%rd14]; ld.global.f32 %f48, [%rd14+4]; fma.rn.f32 %f1, %f47, %f63, %f1; fma.rn.f32 %f2, %f48, %f63, %f2;\n",
+    "    add.u64 %rd14, %rd10, %rd13; ld.global.f32 %f47, [%rd14]; ld.global.f32 %f48, [%rd14+4]; fma.rn.f32 %f3, %f47, %f63, %f3; fma.rn.f32 %f4, %f48, %f63, %f4;\n",
+    "    add.u64 %rd14, %rd11, %rd13; ld.global.f32 %f47, [%rd14]; ld.global.f32 %f48, [%rd14+4]; fma.rn.f32 %f5, %f47, %f63, %f5; fma.rn.f32 %f6, %f48, %f63, %f6;\n",
+    "    mad.lo.u32 %r17, %r41, %r16, %r38; cvt.u64.u32 %rd13, %r17; shl.b64 %rd13, %rd13, 3;\n",
+    "    add.u64 %rd14, %rd9, %rd13; ld.global.f32 %f47, [%rd14]; ld.global.f32 %f48, [%rd14+4]; fma.rn.f32 %f1, %f47, %f56, %f1; fma.rn.f32 %f2, %f48, %f56, %f2;\n",
+    "    add.u64 %rd14, %rd10, %rd13; ld.global.f32 %f47, [%rd14]; ld.global.f32 %f48, [%rd14+4]; fma.rn.f32 %f3, %f47, %f56, %f3; fma.rn.f32 %f4, %f48, %f56, %f4;\n",
+    "    add.u64 %rd14, %rd11, %rd13; ld.global.f32 %f47, [%rd14]; ld.global.f32 %f48, [%rd14+4]; fma.rn.f32 %f5, %f47, %f56, %f5; fma.rn.f32 %f6, %f48, %f56, %f6;\n",
+    "    mad.lo.u32 %r17, %r41, %r16, %r40; cvt.u64.u32 %rd13, %r17; shl.b64 %rd13, %rd13, 3;\n",
+    "    add.u64 %rd14, %rd9, %rd13; ld.global.f32 %f47, [%rd14]; ld.global.f32 %f48, [%rd14+4]; fma.rn.f32 %f1, %f47, %f57, %f1; fma.rn.f32 %f2, %f48, %f57, %f2;\n",
+    "    add.u64 %rd14, %rd10, %rd13; ld.global.f32 %f47, [%rd14]; ld.global.f32 %f48, [%rd14+4]; fma.rn.f32 %f3, %f47, %f57, %f3; fma.rn.f32 %f4, %f48, %f57, %f4;\n",
+    "    add.u64 %rd14, %rd11, %rd13; ld.global.f32 %f47, [%rd14]; ld.global.f32 %f48, [%rd14+4]; fma.rn.f32 %f5, %f47, %f57, %f5; fma.rn.f32 %f6, %f48, %f57, %f6;\n",
     "    ld.param.f32 %f40, [p_t]; ld.param.f32 %f41, [p_w_s3];\n",
     "    sub.rn.f32 %f42, 0f3F800000, %f40;\n",
     "    mul.rn.f32 %f43, %f40, %f42; mul.rn.f32 %f43, %f43, 0f3F000000;\n", // curv = 0.5*t*(1-t)

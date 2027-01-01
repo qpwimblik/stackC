@@ -1,6 +1,6 @@
-//! ArkBoost v2.8.4 — Cross-Vendor SM5.0 Pyramidal Optical Flow + `S^3` ZCBF Verifier,
-//! Multi-GPU Dual-Adapter Pre-Flight Bench, Reversible PSO/Shader Cache Repair &
-//! 1-Click ARK DevKit / UE 5.5 `HyperPath + HyperPhysics + HyperData` Mod Plugin Exporter.
+//! ArkBoost v2.12.1 — Cross-Vendor SM5.0 Bidirectional Sub-Pixel Optical Flow + `S^3` ZCBF Verifier,
+//! Multi-GPU Dual-Adapter Pre-Flight Bench, Certified E-Graph HLSL Verification,
+//! Reversible PSO/Shader Cache Repair & 1-Click ARK DevKit / UE 5.5 Mod Plugin Exporter.
 //!
 //! Zero external crates, zero `.unwrap()`/`.expect()` outside `#[cfg(test)]`, zero DLL injection.
 //! `fan_out = 4`: `crate::ark_boost_core`, `crate::ark_boost_data`,
@@ -24,15 +24,16 @@ pub use crate::ark_boost_data::{
 #[cfg(windows)]
 use crate::ark_boost_phys::{com_vfn, release_com, verify_ark_xpbd_sm5_on_device};
 use crate::ark_boost_phys::{
-    verify_morton23_broadphase_recall, verify_pga3d_motor_chain, HYPER_ARK_MORTON23_BROADPHASE_H,
-    HYPER_ARK_PGA3D_MOTOR_H, HYPER_ARK_XPBD_COLOR_CS_USF, HYPER_ARK_XPBD_PHYSICS_H,
+    verify_morton23_broadphase_recall, verify_pga3d_motor_chain, HYPER_ARK_FOLIAGE_CLIPMAP_CS_USF,
+    HYPER_ARK_MORTON23_BROADPHASE_H, HYPER_ARK_PGA3D_MOTOR_H, HYPER_ARK_SWE_FLUID_CS_USF,
+    HYPER_ARK_XPBD_COLOR_CS_USF, HYPER_ARK_XPBD_PHYSICS_H,
 };
 pub use crate::ark_boost_phys::{
     run_ark_physics_preflight, ArkPhysicsPreflightReport, ArkXpbdVerify,
 };
 use crate::hyper_unreal_path::{
-    HYPER_UNREAL_OPTIFLOW_PYRAMID_USF, HYPER_UNREAL_PATH_USH, HYPER_UNREAL_TSR6_USF,
-    HYPER_UNREAL_VIEW_EXT_CPP, HYPER_UNREAL_VIEW_EXT_H,
+    verify_hyperpath_egraph_kernels, HYPER_UNREAL_OPTIFLOW_PYRAMID_USF, HYPER_UNREAL_PATH_USH,
+    HYPER_UNREAL_TSR6_USF, HYPER_UNREAL_VIEW_EXT_CPP, HYPER_UNREAL_VIEW_EXT_H,
 };
 
 #[derive(Clone, Debug, Default)]
@@ -55,8 +56,8 @@ pub struct ArkPreflightReport {
     pub summary: String,
 }
 
-/// Cross-vendor SM5.0 HLSL: Bidirectional Optical Flow warp + 4D `S^3` stereographic color
-/// lift + ZCBF occlusion barrier + exact static-HUD preservation (runs on ANY D3D11 GPU).
+/// Cross-vendor SM5.0 HLSL: Bidirectional Sub-Pixel Optical Flow warp + forward/backward
+/// occlusion consistency + 4D `S^3` stereographic color lift + ZCBF barrier + exact static-HUD lock.
 pub const HLSL_CS_ARK_OPTIFLOW_S3_ZCBF: &str = r#"
 RWStructuredBuffer<float4> gCurr : register(u0);
 RWStructuredBuffer<float4> gPrev : register(u1);
@@ -64,8 +65,41 @@ RWStructuredBuffer<float4> gOut  : register(u2);
 cbuffer ArkOfParams : register(b0) { uint gW; uint gH; float gAlpha; float gGamma; };
 float ArkLuma(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
 float4 ArkLiftS3(float3 c) { float s = dot(c, c); float inv = rcp(s + 1.0); return float4(2.0 * c * inv, (s - 1.0) * inv); }
+float3 ArkSamplePrev(int x, int y) {
+    int sx = clamp(x, 0, (int)gW - 1);
+    int sy = clamp(y, 0, (int)gH - 1);
+    return max(gPrev[(uint)sy * gW + (uint)sx].rgb, 0.0);
+}
+float3 ArkSampleCurr(int x, int y) {
+    int sx = clamp(x, 0, (int)gW - 1);
+    int sy = clamp(y, 0, (int)gH - 1);
+    return max(gCurr[(uint)sy * gW + (uint)sx].rgb, 0.0);
+}
+float3 ArkSampleBilinearPrev(float fx, float fy) {
+    float cx = clamp(fx, 0.0, (float)gW - 1.0);
+    float cy = clamp(fy, 0.0, (float)gH - 1.0);
+    int x0 = (int)floor(cx);
+    int y0 = (int)floor(cy);
+    float tx = cx - (float)x0;
+    float ty = cy - (float)y0;
+    float3 c00 = ArkSamplePrev(x0, y0);
+    float3 c10 = ArkSamplePrev(x0 + 1, y0);
+    float3 c01 = ArkSamplePrev(x0, y0 + 1);
+    float3 c11 = ArkSamplePrev(x0 + 1, y0 + 1);
+    return lerp(lerp(c00, c10, tx), lerp(c01, c11, tx), ty);
+}
+groupshared float gsPrevLuma[10][10];
 [numthreads(8, 8, 1)]
-void main(uint3 dtid : SV_DispatchThreadID) {
+void main(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
+    // Cooperatively cache 10x10 gPrev luma halo BEFORE any early return
+    uint tid = gtid.y * 8u + gtid.x;
+    int2 tileBase = int2(gid.xy * 8u) - int2(1, 1);
+    for (uint k = tid; k < 100u; k += 64u) {
+        uint ly = k / 10u;
+        uint lx = k - ly * 10u;
+        gsPrevLuma[ly][lx] = ArkLuma(ArkSamplePrev(tileBase.x + (int)lx, tileBase.y + (int)ly));
+    }
+    GroupMemoryBarrierWithGroupSync();
     if (dtid.x >= gW || dtid.y >= gH) return;
     uint idx = dtid.y * gW + dtid.x;
     float3 c = max(gCurr[idx].rgb, 0.0);
@@ -76,21 +110,45 @@ void main(uint3 dtid : SV_DispatchThreadID) {
         gOut[idx] = float4(c, 1.0);
         return;
     }
-    // Lightweight 1-step cross-gradient flow estimate in local 3x3 window
+    float cLuma = ArkLuma(c);
+    // Forward 2D 9-tap search from groupshared 10x10 luma halo (dx, dy in {-1, 0, 1})
     float bestErr = 1e9;
-    int bestDx = 0;
-    [unroll] for (int dx = -1; dx <= 1; ++dx) {
-        int sx = clamp((int)dtid.x + dx, 0, (int)gW - 1);
-        float3 ps = max(gPrev[dtid.y * gW + (uint)sx].rgb, 0.0);
-        float err = abs(ArkLuma(c) - ArkLuma(ps));
-        if (err < bestErr) { bestErr = err; bestDx = dx; }
+    int2 bestFwd = int2(0, 0);
+    [unroll] for (int dy = -1; dy <= 1; ++dy) {
+        [unroll] for (int dx = -1; dx <= 1; ++dx) {
+            float err = abs(cLuma - gsPrevLuma[(int)gtid.y + 1 + dy][(int)gtid.x + 1 + dx]);
+            if (err < bestErr) { bestErr = err; bestFwd = int2(dx, dy); }
+        }
     }
-    uint mx = (uint)clamp((int)dtid.x + bestDx, 0, (int)gW - 1);
-    float3 pWarp = max(gPrev[dtid.y * gW + mx].rgb, 0.0);
+    int mx = (int)dtid.x + bestFwd.x;
+    int my = (int)dtid.y + bestFwd.y;
+    // Parabolic sub-pixel refinement clamped to [-0.5, 0.5]
+    float eL = abs(cLuma - ArkLuma(ArkSamplePrev(mx - 1, my)));
+    float eR = abs(cLuma - ArkLuma(ArkSamplePrev(mx + 1, my)));
+    float eU = abs(cLuma - ArkLuma(ArkSamplePrev(mx, my - 1)));
+    float eD = abs(cLuma - ArkLuma(ArkSamplePrev(mx, my + 1)));
+    float denX = eL - 2.0 * bestErr + eR;
+    float denY = eU - 2.0 * bestErr + eD;
+    float subX = (denX > 1e-4) ? clamp(0.5 * (eL - eR) / denX, -0.5, 0.5) : 0.0;
+    float subY = (denY > 1e-4) ? clamp(0.5 * (eU - eD) / denY, -0.5, 0.5) : 0.0;
+    float3 pWarp = ArkSampleBilinearPrev((float)dtid.x + (float)bestFwd.x + subX, (float)dtid.y + (float)bestFwd.y + subY);
+    // Backward consistency search from warped prev sample back into current frame
+    float pLuma = ArkLuma(ArkSamplePrev(mx, my));
+    float bestBwdErr = 1e9;
+    int2 bestBwd = int2(0, 0);
+    [unroll] for (int by = -1; by <= 1; ++by) {
+        [unroll] for (int bx = -1; bx <= 1; ++bx) {
+            float errB = abs(pLuma - ArkLuma(ArkSampleCurr(mx + bx, my + by)));
+            if (errB < bestBwdErr) { bestBwdErr = errB; bestBwd = int2(bx, by); }
+        }
+    }
+    float2 fb = float2(bestFwd + bestBwd);
+    float occConf = rcp(1.0 + dot(fb, fb));
     float sim = dot(ArkLiftS3(c), ArkLiftS3(pWarp));
-    float yDiff = ArkLuma(c) - ArkLuma(pWarp);
+    float yDiff = cLuma - ArkLuma(pWarp);
     float zcbf = rcp(1.0 + gGamma * yDiff * yDiff);
-    float w = clamp(gAlpha * zcbf * ((sim > 0.88) ? 1.0 : 0.35), 0.0, 1.0);
+    float simGate = lerp(0.35, 1.0, smoothstep(0.76, 0.94, sim));
+    float w = clamp(gAlpha * zcbf * occConf * simGate, 0.0, 1.0);
     float3 outRgb = max(lerp(c, pWarp, w), 0.0);
     gOut[idx] = float4(outRgb, 1.0);
 }
@@ -120,47 +178,12 @@ mod win_opt {
     #[derive(Clone, Copy)]
     struct OfParams { w: u32, h: u32, alpha: f32, gamma: f32 }
 
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn LoadLibraryA(name: *const u8) -> isize;
-        fn GetProcAddress(hmod: isize, sym: *const u8) -> *const c_void;
-    }
-
-    type FnCreateFactory = unsafe extern "system" fn(*const [u8; 16], *mut *mut c_void) -> i32;
-    type FnCreateDevice = unsafe extern "system" fn(
-        *mut c_void, i32, isize, u32, *const u32, u32, u32, *mut *mut c_void, *mut u32, *mut *mut c_void,
-    ) -> i32;
-    type FnD3DCompile = unsafe extern "system" fn(
-        *const u8, usize, *const i8, *const c_void, *mut c_void, *const i8, *const i8, u32, u32, *mut *mut c_void, *mut *mut c_void,
-    ) -> i32;
+    type FnCreateFactory = crate::ark_boost_core::FnCreateDxgiFactory1;
+    type FnCreateDevice = crate::ark_boost_core::FnD3d11CreateDevice;
+    type FnD3DCompile = crate::ark_boost_core::FnD3dCompile;
 
     fn load_dx_syms() -> Option<(FnCreateFactory, FnCreateDevice, FnD3DCompile)> {
-        static DXGI: OnceLock<isize> = OnceLock::new();
-        static D3D: OnceLock<isize> = OnceLock::new();
-        static D3DC: OnceLock<isize> = OnceLock::new();
-        // SAFETY: cached process-lifetime system DLL handles.
-        let h_dxgi = *DXGI.get_or_init(|| unsafe { LoadLibraryA(c"dxgi.dll".as_ptr().cast()) });
-        let h_d3d = *D3D.get_or_init(|| unsafe { LoadLibraryA(c"d3d11.dll".as_ptr().cast()) });
-        let h_c = *D3DC.get_or_init(|| unsafe {
-            for dll in [c"d3dcompiler_47.dll", c"d3dcompiler_46.dll", c"d3dcompiler_43.dll"] {
-                let m = LoadLibraryA(dll.as_ptr().cast());
-                if m != 0 { return m; }
-            }
-            0
-        });
-        if h_dxgi == 0 || h_d3d == 0 || h_c == 0 {
-            return None;
-        }
-        // SAFETY: verified non-null symbols from cached system Direct3D DLLs.
-        unsafe {
-            let p1 = GetProcAddress(h_dxgi, c"CreateDXGIFactory1".as_ptr().cast());
-            let p2 = GetProcAddress(h_d3d, c"D3D11CreateDevice".as_ptr().cast());
-            let p3 = GetProcAddress(h_c, c"D3DCompile".as_ptr().cast());
-            if p1.is_null() || p2.is_null() || p3.is_null() {
-                return None;
-            }
-            Some((std::mem::transmute_copy(&p1), std::mem::transmute_copy(&p2), std::mem::transmute_copy(&p3)))
-        }
+        crate::ark_boost_core::load_dx_syms()
     }
 
     pub fn load_dx_syms_pub() -> Option<(FnCreateFactory, FnCreateDevice, FnD3DCompile)> {
@@ -250,9 +273,23 @@ mod win_opt {
             const W: usize = 64;
             const H: usize = 64;
             const N: usize = W * H;
-            // Top half: moving region; bottom half: exact static HUD region
+            // Top-left: 2D diagonal moving gradient; top-right: sharp disocclusion step; bottom: exact static HUD
             let mut curr = vec![[0.60f32, 0.48, 0.35, 1.0]; N];
             let mut prev = vec![[0.35f32, 0.30, 0.25, 1.0]; N];
+            for y in 0..32 {
+                for x in 0..32 {
+                    let g = ((x + y) % 8) as f32 * 0.015;
+                    curr[y * W + x] = [0.60 + g, 0.48 + g * 0.5, 0.35, 1.0];
+                    let px = x.saturating_sub(1);
+                    let py = y.saturating_sub(1);
+                    let pg = ((px + py) % 8) as f32 * 0.015;
+                    prev[y * W + x] = [0.35 + pg, 0.30 + pg * 0.5, 0.25, 1.0];
+                }
+                for x in 32..W {
+                    curr[y * W + x] = [0.95, 0.12, 0.10, 1.0];
+                    prev[y * W + x] = [0.08, 0.10, 0.82, 1.0];
+                }
+            }
             for y in 32..H {
                 for x in 0..W {
                     curr[y * W + x] = [0.90, 0.85, 0.20, 1.0];
@@ -297,13 +334,20 @@ mod win_opt {
                 if (com_vfn::<MapRes>(ctx, 14))(ctx, b_st, 0, 1, 0, &mut m) >= 0 && !m.p_data.is_null() {
                     let px = std::slice::from_raw_parts(m.p_data as *const [f32; 4], N);
                     sample_m = px[8 * W + 16];
+                    let sample_occ = px[8 * W + 48];
                     let sample_hud = px[48 * W + 16];
                     (com_vfn::<UnmapRes>(ctx, 15))(ctx, b_st, 0);
+                    let occ_ok = sample_occ[0].is_finite()
+                        && sample_occ[1].is_finite()
+                        && sample_occ[2].is_finite()
+                        && sample_occ[0] >= 0.70
+                        && sample_occ[0] <= 0.96;
                     motion_ok = sample_m[0].is_finite()
                         && sample_m[1].is_finite()
                         && sample_m[2].is_finite()
                         && sample_m[0] > 0.35
-                        && sample_m[0] < 0.60;
+                        && sample_m[0] < 0.72
+                        && occ_ok;
                     hud_lock_ok = (sample_hud[0] - 0.90).abs() < 1e-4
                         && (sample_hud[1] - 0.85).abs() < 1e-4
                         && (sample_hud[2] - 0.20).abs() < 1e-4;
@@ -336,7 +380,7 @@ mod win_opt {
                 elapsed_ms: gpu_ms,
                 note: if ok {
                     format!(
-                        "SM5.0 OptiFlow + S^3 ZCBF PASS (motion_r={:.3}, hud_lock=exact)",
+                        "SM5.0 BiDir SubPx+S3+ZCBF OK (motion_r={:.3}, hud_lock=exact)",
                         sample_m[0]
                     )
                 } else {
@@ -486,9 +530,11 @@ pub fn run_ark_preflight_all(audit: &ArkHostAudit) -> ArkCombinedPreflightReport
     let (contacts, recall_exact, morton_ms) = verify_morton23_broadphase_recall();
     let (study_err, norm_err) = verify_pga3d_motor_chain();
     let pga_ok = study_err < 1e-5 && norm_err < 1e-5;
+    let eg = verify_hyperpath_egraph_cached();
+    let eg_ok = eg.kernels_certified == eg.kernels_checked;
     let data = run_ark_data_preflight(audit);
     let of_ok = if cfg!(windows) { of_v.ok } else { true };
-    let all_ok = of_ok && xp_ok && lum_ok && recall_exact && pga_ok && data.all_ok;
+    let all_ok = of_ok && xp_ok && lum_ok && recall_exact && pga_ok && eg_ok && data.all_ok;
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     let mut s = String::new();
@@ -497,7 +543,7 @@ pub fn run_ark_preflight_all(audit: &ArkHostAudit) -> ArkCombinedPreflightReport
         s.push_str(&fallback_note);
     }
     let _ = writeln!(s, "Adapter[{}] {} (1 shared ID3D11Device)", idx, name);
-    let _ = writeln!(s, "OptiFlow : ok={} | hud_lock={} | {:.1} ms", of_v.ok, of_v.hud_lock_ok, of_v.elapsed_ms);
+    let _ = writeln!(s, "OptiFlow : ok={} | 2D hud_lock={} | {:.1} ms", of_v.ok, of_v.hud_lock_ok, of_v.elapsed_ms);
     if let Some(xv) = &xp_opt {
         let _ = writeln!(
             s,
@@ -512,6 +558,11 @@ pub fn run_ark_preflight_all(audit: &ArkHostAudit) -> ArkCombinedPreflightReport
             lv.ok, lv.energy_bounded, lv.zcbf_disoccl_ok, lv.gpu_ms
         );
     }
+    let _ = writeln!(
+        s,
+        "EGraph   : kernels={}/{} | certified={eg_ok} | avg_saved={:.1}%",
+        eg.kernels_certified, eg.kernels_checked, eg.avg_saved_pct
+    );
     let _ = writeln!(s, "Morton23 : contacts={contacts} | recall_exact={recall_exact} | {morton_ms:.2} ms");
     let _ = writeln!(s, "PGA3D    : study_err={study_err:.2e} | norm_err={norm_err:.2e} | ok={pga_ok}");
     let _ = writeln!(
@@ -526,6 +577,11 @@ pub fn run_ark_preflight_all(audit: &ArkHostAudit) -> ArkCombinedPreflightReport
 
 /// Benchmarks EVERY DXGI adapter, updates `v=2` Roofline cache, and verifies live SM5.0
 /// Optical Flow + `S^3` ZCBF on the preferred offload adapter (secondary iGPU if present).
+fn verify_hyperpath_egraph_cached() -> &'static crate::hyper_unreal_path::HyperPathEgraphReport {
+    static EG: std::sync::OnceLock<crate::hyper_unreal_path::HyperPathEgraphReport> = std::sync::OnceLock::new();
+    EG.get_or_init(verify_hyperpath_egraph_kernels)
+}
+
 pub fn run_ark_multigpu_preflight(audit: &ArkHostAudit) -> ArkPreflightReport {
     let mut s = String::new();
     let _ = writeln!(s, "=== ArkBoost v{ARK_BOOST_VERSION} — Multi-GPU & Optical Flow Pre-Flight ===");
@@ -619,10 +675,15 @@ pub fn repair_ark_shader_cache(
         }
     }
     let cache_dir = saved.join("Cache");
+    let mut truncated = false;
     if let Ok(meta) = fs::symlink_metadata(&cache_dir) {
         if !meta.file_type().is_symlink() && meta.is_dir() {
             if let Ok(rd) = fs::read_dir(&cache_dir) {
-                for ent in rd.flatten().take(512) {
+                for (seen_idx, ent) in rd.flatten().enumerate() {
+                    if seen_idx >= 4096 {
+                        truncated = true;
+                        break;
+                    }
                     if let Ok(ft) = ent.file_type() {
                         if ft.is_symlink() || !ft.is_file() {
                             continue;
@@ -643,42 +704,77 @@ pub fn repair_ark_shader_cache(
     };
     if !apply || found.is_empty() {
         return Ok(format!(
-            "ARK_CACHE_REPAIR|dry_run={}|files={}|saved_cache_files={saved_cache_files}|total_mb={total_mb:.2}",
+            "ARK_CACHE_REPAIR|dry_run={}|files={}|saved_cache_files={saved_cache_files}|total_mb={total_mb:.2}{}",
             !apply,
-            found.len()
+            found.len(),
+            if truncated { "|truncated=true" } else { "" }
         ));
     }
     let ts = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let pid = std::process::id();
-    let mut bak_dir = saved.join(format!("ArkBoost_CacheBackup_{ts}_{pid}"));
-    let mut suffix = 1u32;
-    while bak_dir.exists() && suffix < 100 {
-        bak_dir = saved.join(format!("ArkBoost_CacheBackup_{ts}_{pid}_{suffix}"));
-        suffix += 1;
+    let mut bak_dir = PathBuf::new();
+    let mut created = false;
+    for suffix in 0u32..100 {
+        let cand = if suffix == 0 {
+            saved.join(format!("ArkBoost_CacheBackup_{ts}_{pid}"))
+        } else {
+            saved.join(format!("ArkBoost_CacheBackup_{ts}_{pid}_{suffix}"))
+        };
+        match fs::create_dir(&cand) {
+            Ok(()) => {
+                bak_dir = cand;
+                created = true;
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("mkdir {}: {e}", cand.display())),
+        }
     }
-    fs::create_dir_all(&bak_dir).map_err(|e| format!("mkdir {}: {e}", bak_dir.display()))?;
+    if !created {
+        return Err("could not allocate unique cache backup directory".to_string());
+    }
     let sc_bak = bak_dir.join("SavedCache");
-    let mut moved = 0usize;
+    let mut moved_pairs: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(found.len());
     for (p, _, in_saved_cache) in found {
         if let Some(name) = p.file_name() {
             let dst = if in_saved_cache {
-                fs::create_dir_all(&sc_bak).map_err(|e| format!("mkdir {}: {e}", sc_bak.display()))?;
+                if !sc_bak.is_dir() {
+                    fs::create_dir(&sc_bak).map_err(|e| {
+                        let _ = fs::remove_dir(&bak_dir);
+                        format!("mkdir {}: {e}", sc_bak.display())
+                    })?;
+                }
                 sc_bak.join(name)
             } else {
                 bak_dir.join(name)
             };
             if let Err(e) = fs::rename(&p, &dst) {
-                if moved == 0 {
-                    let _ = fs::remove_dir_all(&bak_dir);
+                let mut rolled_back = 0usize;
+                for (orig, moved_dst) in moved_pairs.iter().rev() {
+                    if fs::rename(moved_dst, orig).is_ok() {
+                        rolled_back += 1;
+                    }
                 }
-                return Err(format!("move {}: {e}", p.display()));
+                let all_rb = rolled_back == moved_pairs.len();
+                if all_rb {
+                    let _ = fs::remove_dir(&sc_bak);
+                    let _ = fs::remove_dir(&bak_dir);
+                }
+                return Err(format!(
+                    "move {}: {e} (rolled_back={rolled_back}/{}, backup={})",
+                    p.display(),
+                    moved_pairs.len(),
+                    bak_dir.display()
+                ));
             }
-            moved += 1;
+            moved_pairs.push((p, dst));
         }
     }
     Ok(format!(
-        "ARK_CACHE_REPAIR|dry_run=false|moved={moved}|saved_cache_files={saved_cache_files}|total_mb={total_mb:.2}|backup={}",
-        bak_dir.display()
+        "ARK_CACHE_REPAIR|dry_run=false|moved={}|saved_cache_files={saved_cache_files}|total_mb={total_mb:.2}|backup={}{}",
+        moved_pairs.len(),
+        bak_dir.display(),
+        if truncated { "|truncated=true" } else { "" }
     ))
 }
 
@@ -882,17 +978,41 @@ fn verify_lumen_denoiser_sm5_on_device(
             energy_bounded,
             zcbf_disoccl_ok,
             gpu_ms,
-            note: "SM5.0 HyperLumen 2.1 ZCBF disocclusion + multi-bounce verified".to_string(),
+            note: if energy_bounded && zcbf_disoccl_ok {
+                "SM5.0 HyperLumen 2.1 ZCBF disocclusion + multi-bounce verified".to_string()
+            } else {
+                format!(
+                    "SM5.0 HyperLumen 2.1 verify FAILED (energy_bounded={energy_bounded}, zcbf_disoccl_ok={zcbf_disoccl_ok})"
+                )
+            },
         }
     }
 }
 
 /// Pure SM6 HLSL: `HyperLumen 2.1` Zonal-Harmonic + Bent-Normal + `S^3` ZCBF Temporal Denoiser CS.
-pub const HYPER_LUMEN_ZONAL_DENOISER_USF: &str = r#"// ArkHyperPathMod v2.8.4 — HyperLumen 2.1 Zonal-Harmonic + S^3 ZCBF Temporal Denoiser (SM6)
+pub const HYPER_LUMEN_ZONAL_DENOISER_USF: &str = r#"// ArkHyperPathMod v2.12.1 — HyperLumen 2.1 Zonal-Harmonic + S^3 ZCBF Temporal Denoiser (SM6)
 // Combines bent-normal multi-bounce cavity boosting, 3x3 moment variance clamping,
 // S^3 normal-divergence disocclusion barrier, and Hu4dZonalBounceProbe directional reuse.
+#include "/Engine/Public/Platform.ush"
 #include "/Plugin/ArkHyperPathMod/Private/HyperUnrealPath.ush"
 
+#ifdef HU_UE_SHADER_PARAMS
+    uint2 ViewSize;
+    float TemporalWeightMax;
+    float NormalBarrierCos;
+    float MaxMultibounceAlbedo;
+    float VarianceGamma;
+    float FoliageAoStrength;
+    float Pad0;
+    Texture2D<float4> InIrradiance;
+    Texture2D<float4> InHistory;
+    Texture2D<float4> InNormalAo;         // xyz = current world normal, w = scalar AO
+    Texture2D<float4> InPrevNormalDepth;  // xyz = previous world normal, w = linear view-space prev depth
+    Texture2D<float4> InBentNormalAlbedo; // rgb = albedo, a = foliage mask [0..1]
+    Texture2D<float2> InMotionPx;         // pixel motion vector (cur -> prev)
+    Texture2D<float> InDepth;             // linear view-space depth (convert UE 5.5 Reverse-Z DeviceZ first)
+    RWTexture2D<float4> OutDenoised;
+#else
 cbuffer HyperLumenDenoiserParams : register(b0) {
     uint2 ViewSize;
     float TemporalWeightMax;
@@ -906,34 +1026,50 @@ cbuffer HyperLumenDenoiserParams : register(b0) {
 Texture2D<float4> InIrradiance : register(t0);
 Texture2D<float4> InHistory : register(t1);
 Texture2D<float4> InNormalAo : register(t2);      // xyz = current world normal, w = scalar AO
-Texture2D<float4> InPrevNormalDepth : register(t3); // xyz = previous world normal, w = prev depth
+Texture2D<float4> InPrevNormalDepth : register(t3); // xyz = previous world normal, w = linear view-space prev depth
 Texture2D<float4> InBentNormalAlbedo : register(t4); // rgb = albedo, a = foliage mask [0..1]
 Texture2D<float2> InMotionPx : register(t5);      // pixel motion vector (cur -> prev)
-Texture2D<float> InDepth : register(t6);
+Texture2D<float> InDepth : register(t6);          // linear view-space depth (convert UE 5.5 Reverse-Z DeviceZ first)
 
 RWTexture2D<float4> OutDenoised : register(u0);
+#endif
 
 float3 SafeNorm3(float3 v) {
     float len2 = dot(v, v);
     return (len2 > 1e-8) ? (v * rsqrt(len2)) : float3(0.0, 0.0, 1.0);
 }
 
+groupshared float3 gsIrr[10][10];
+groupshared float3 gsNrm[10][10];
+
 [numthreads(8, 8, 1)]
-void HyperLumenZonalDenoiserCS(uint3 dtid : SV_DispatchThreadID) {
+void HyperLumenZonalDenoiserCS(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
+    int2 maxCoord = max(int2(ViewSize) - int2(1, 1), int2(0, 0));
+    int2 tileBase = int2(gid.xy * 8u) - int2(1, 1);
+    uint tid = gtid.y * 8u + gtid.x;
+    for (uint k = tid; k < 100u; k += 64u) {
+        uint ly = k / 10u;
+        uint lx = k - ly * 10u;
+        int2 qp = clamp(tileBase + int2((int)lx, (int)ly), int2(0, 0), maxCoord);
+        gsIrr[ly][lx] = max(InIrradiance.Load(int3(qp, 0)).rgb, 0.0);
+        gsNrm[ly][lx] = SafeNorm3(InNormalAo.Load(int3(qp, 0)).xyz);
+    }
+    GroupMemoryBarrierWithGroupSync();
+
     if (dtid.x >= ViewSize.x || dtid.y >= ViewSize.y) {
         return;
     }
 
     int2 p = int2(dtid.xy);
-    int2 maxCoord = int2(ViewSize) - int2(1, 1);
+    int2 lp = int2(gtid.xy) + int2(1, 1);
 
     float4 curNrmAo = InNormalAo.Load(int3(p, 0));
-    float3 N = SafeNorm3(curNrmAo.xyz);
+    float3 N = gsNrm[lp.y][lp.x];
     float4 albFol = InBentNormalAlbedo.Load(int3(p, 0));
     float3 albedo = clamp(albFol.rgb, 0.0, MaxMultibounceAlbedo);
     float folMask = saturate(albFol.a);
 
-    // 3x3 neighborhood moments + Hu4dZonalBounceProbe directional accumulation
+    // 3x3 neighborhood moments + Hu4dZonalBounceProbe from groupshared tile (zero redundant global loads)
     float3 m1 = float3(0.0, 0.0, 0.0);
     float3 m2 = float3(0.0, 0.0, 0.0);
     Hu4dZonalBounceProbe probe;
@@ -943,56 +1079,76 @@ void HyperLumenZonalDenoiserCS(uint3 dtid : SV_DispatchThreadID) {
     probe.GlomeDir = float3(0.0, 0.0, 0.0);
     probe.GlomeW = 0.0;
 
+    float nwSum = 0.0;
     [unroll]
     for (int dy = -1; dy <= 1; ++dy) {
         [unroll]
         for (int dx = -1; dx <= 1; ++dx) {
-            int2 q = clamp(p + int2(dx, dy), int2(0, 0), maxCoord);
-            float3 c = max(InIrradiance.Load(int3(q, 0)).rgb, 0.0);
-            float3 nq = SafeNorm3(InNormalAo.Load(int3(q, 0)).xyz);
+            float3 c = gsIrr[lp.y + dy][lp.x + dx];
+            float3 nq = gsNrm[lp.y + dy][lp.x + dx];
             float nw = pow(saturate(dot(N, nq)), 4.0);
-            m1 += c;
-            m2 += c * c;
+            m1 += c * nw;
+            m2 += (c * c) * nw;
+            nwSum += nw;
             probe = HuInject4dZonalBounce(probe, nq, c, nw);
         }
     }
 
-    float invN = 1.0 / 9.0;
+    float invN = rcp(max(nwSum, 1e-4));
     float3 mu = m1 * invN;
     float3 sigma = sqrt(max(m2 * invN - mu * mu, 0.0));
     float3 cMin = max(mu - VarianceGamma * sigma, 0.0);
     float3 cMax = mu + VarianceGamma * sigma;
 
-    float3 curRad = max(InIrradiance.Load(int3(p, 0)).rgb, 0.0);
-    float3 zonalRad = HuEval4dZonalBounce(probe, N);
-    float3 blendedCur = lerp(curRad, zonalRad, 0.25);
-
-    // Motion-reprojected history + S^3 ZCBF normal-divergence disocclusion barrier
-    float2 mv = InMotionPx.Load(int3(p, 0));
-    int2 prevP = int2(round(float2(p) + mv));
-    bool inBounds = (prevP.x >= 0 && prevP.y >= 0 && prevP.x <= maxCoord.x && prevP.y <= maxCoord.y);
-    float3 hist = blendedCur;
-    float histWeight = 0.0;
-    if (inBounds) {
-        float4 prevND = InPrevNormalDepth.Load(int3(prevP, 0));
-        float3 prevN = SafeNorm3(prevND.xyz);
-        float curDepth = InDepth.Load(int3(p, 0));
-        float cosAng = dot(N, prevN);
-        float depthRel = abs(curDepth - prevND.w) / max(curDepth, 1e-4);
-        // Smooth ZCBF barrier collapses history on torch/flyer/cave disocclusions
-        float nrmGate = smoothstep(NormalBarrierCos, min(NormalBarrierCos + 0.08, 0.999), cosAng);
-        float depGate = saturate(1.0 - depthRel * 10.0);
-        hist = clamp(max(InHistory.Load(int3(prevP, 0)).rgb, 0.0), cMin, cMax);
-        histWeight = TemporalWeightMax * nrmGate * depGate;
-    }
-
-    float3 temporalOut = lerp(blendedCur, hist, histWeight);
-
-    // Bent-normal multi-bounce AO with foliage flicker damping
+    // Pre-compute bent-normal multi-bounce AO so history & current live in the same space (breaks AO^t -> 0)
     float rawAo = saturate(curNrmAo.w);
     float effAo = lerp(rawAo, lerp(1.0, rawAo, saturate(FoliageAoStrength)), folMask);
     float3 multiBounce = effAo / max(1.0 - albedo * (1.0 - effAo), 0.15);
-    float3 finalIrr = max(temporalOut * multiBounce, 0.0);
+
+    float3 curRad = gsIrr[lp.y][lp.x];
+    float3 zonalRad = HuEval4dZonalBounce(probe, N);
+    float3 blendedCur = lerp(curRad, zonalRad, 0.25) * multiBounce;
+    float3 cMinAo = cMin * multiBounce;
+    float3 cMaxAo = cMax * multiBounce;
+
+    // 2x2 geometry-weighted bilinear motion-reprojected history + S^3 ZCBF normal-divergence barrier
+    float2 mv = InMotionPx.Load(int3(p, 0));
+    float2 prevF = float2(p) + mv;
+    int2 prevBase = int2(floor(prevF));
+    float2 fFrac = prevF - float2(prevBase);
+    float3 hist = blendedCur;
+    float histWeight = 0.0;
+    if (prevF.x >= -0.5 && prevF.y >= -0.5 && prevF.x <= (float)maxCoord.x + 0.5 && prevF.y <= (float)maxCoord.y + 0.5) {
+        float curDepth = InDepth.Load(int3(p, 0));
+        float3 hAcc = float3(0.0, 0.0, 0.0);
+        float wSum = 0.0;
+        [unroll]
+        for (int ty = 0; ty <= 1; ++ty) {
+            float wy = (ty == 0) ? (1.0 - fFrac.y) : fFrac.y;
+            [unroll]
+            for (int tx = 0; tx <= 1; ++tx) {
+                float wx = (tx == 0) ? (1.0 - fFrac.x) : fFrac.x;
+                int2 qp = clamp(prevBase + int2(tx, ty), int2(0, 0), maxCoord);
+                float4 prevND = InPrevNormalDepth.Load(int3(qp, 0));
+                float3 prevN = SafeNorm3(prevND.xyz);
+                float cosAng = dot(N, prevN);
+                float depthRel = abs(curDepth - prevND.w) / max(curDepth, 1e-4);
+                // Smooth ZCBF barrier collapses history on torch/flyer/cave disocclusions
+                float nrmGate = smoothstep(NormalBarrierCos, min(NormalBarrierCos + 0.08, 0.999), cosAng);
+                float depGate = saturate(1.0 - depthRel * 10.0);
+                float gGate = nrmGate * depGate;
+                float wt = (wx * wy) * gGate;
+                hAcc += max(InHistory.Load(int3(qp, 0)).rgb, 0.0) * wt;
+                wSum += wt;
+            }
+        }
+        if (wSum > 1e-4) {
+            hist = clamp(hAcc / wSum, cMinAo, cMaxAo);
+            histWeight = TemporalWeightMax * saturate(wSum);
+        }
+    }
+
+    float3 finalIrr = max(lerp(blendedCur, hist, histWeight), 0.0);
 
     OutDenoised[p] = float4(finalIrr, effAo);
 }
@@ -1001,7 +1157,17 @@ void HyperLumenZonalDenoiserCS(uint3 dtid : SV_DispatchThreadID) {
 /// Exports a zero-dependency UE 5.5 / ARK DevKit `HyperPath` plugin (`ArkHyperPathMod/`).
 /// Intended strictly for single-player / private modded servers — zero BattlEye risk.
 pub fn export_ark_devkit_hyperpath_plugin(out_dir: &Path) -> Result<(PathBuf, usize), String> {
+    if let Ok(m) = fs::symlink_metadata(out_dir) {
+        if m.file_type().is_symlink() {
+            return Err(format!("refusing to export into symlinked directory: {}", out_dir.display()));
+        }
+    }
     let mod_root = out_dir.join("ArkHyperPathMod");
+    if let Ok(m) = fs::symlink_metadata(&mod_root) {
+        if m.file_type().is_symlink() {
+            return Err(format!("refusing to export into symlinked plugin root: {}", mod_root.display()));
+        }
+    }
     let shaders_priv = mod_root.join("Shaders").join("Private");
     let src_pub = mod_root.join("Source").join("ArkHyperPathMod").join("Public");
     let src_priv = mod_root.join("Source").join("ArkHyperPathMod").join("Private");
@@ -1043,6 +1209,7 @@ pub fn export_ark_devkit_hyperpath_plugin(out_dir: &Path) -> Result<(PathBuf, us
         .replace("/Plugin/HyperUnrealBoost/", "/Plugin/ArkHyperPathMod/")
         .replace("HyperUnrealBoost", "ArkHyperPathMod");
     let build_cs = r#"// ArkHyperPathMod — UE 5.5 / ARK DevKit ModuleRules
+using System.IO;
 using UnrealBuildTool;
 
 public class ArkHyperPathMod : ModuleRules
@@ -1050,6 +1217,8 @@ public class ArkHyperPathMod : ModuleRules
     public ArkHyperPathMod(ReadOnlyTargetRules Target) : base(Target)
     {
         PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
+
+        PrivateIncludePaths.Add(Path.Combine(GetModuleDirectory("Renderer"), "Private"));
 
         PublicDependencyModuleNames.AddRange(new string[]
         {
@@ -1059,7 +1228,11 @@ public class ArkHyperPathMod : ModuleRules
             "RenderCore",
             "Renderer",
             "RHI",
-            "Projects"
+            "Projects",
+            "Chaos",
+            "ChaosCore",
+            "PhysicsCore",
+            "ClothingSystemRuntimeCommon"
         });
     }
 }
@@ -1089,18 +1262,22 @@ public:
 IMPLEMENT_MODULE(FArkHyperPathModModule, ArkHyperPathMod)
 "#;
 
+    let eg = verify_hyperpath_egraph_cached();
     let readme = format!(
         "ArkHyperPathMod v{ARK_BOOST_VERSION} — ARK DevKit / UE 5.5 HyperPath + HyperPhysics + HyperData Plugin\r\n\
          ======================================================================================\r\n\
          STRICTLY for Single-Player / Unofficial ARK DevKit modding.\r\n\
          Do NOT copy into retail BattlEye-protected Official multiplayer installs.\r\n\r\n\
-         Contents (15 files):\r\n\
+         Certified E-Graph HLSL Kernel Verification: {}/{} passed (avg FMA/cost savings {:.1}%)\r\n\r\n\
+         Contents (17 files):\r\n\
            - ArkHyperPathMod.uplugin\r\n\
            - Shaders/Private/HyperUnrealPath.ush            (Analytic quadrics, Kulla-Conty, Glome GI, EWA + W1.58A8 SR)\r\n\
            - Shaders/Private/HyperUnrealOptiFlowPyramid.usf (3-level pyramidal + disentangled reflection flow CS)\r\n\
            - Shaders/Private/HyperUnrealTSR6.usf            (Demodulated HyperTSR 6.0 + 1-step IBP resolve CS)\r\n\
            - Shaders/Private/HyperLumenZonalDenoiser.usf    (HyperLumen 2.1 zonal + bent-normal + ZCBF denoiser CS)\r\n\
-           - Shaders/Private/HyperXpbdColorCS.usf           (Cross-vendor SM5.0+ Graph-Colored XPBD + ZCBF CS)\r\n\
+           - Shaders/Private/HyperXpbdColorCS.usf           (Cross-vendor SM5.0+ 4-pass XPBD + lambda + ZCBF CS)\r\n\
+           - Shaders/Private/HyperSweFluidCS.usf            (Player-centered 2D SWE wave + wake heightfield CS)\r\n\
+           - Shaders/Private/HyperFoliageClipmapCS.usf      (Curl-wind + dino-capsule foliage bend RG16F clipmap CS)\r\n\
            - Source/ArkHyperPathMod/ArkHyperPathMod.Build.cs\r\n\
            - Source/ArkHyperPathMod/Private/ArkHyperPathModModule.cpp\r\n\
            - Source/ArkHyperPathMod/Public/HyperUnrealViewExtension.h\r\n\
@@ -1109,16 +1286,54 @@ IMPLEMENT_MODULE(FArkHyperPathModModule, ArkHyperPathMod)
            - Source/ArkHyperPathMod/Public/HyperPga3DMotor.h\r\n\
            - Source/ArkHyperPathMod/Public/HyperMorton23Broadphase.h\r\n\
            - Source/ArkHyperPathMod/Public/HyperDataPzr1.h  (BC7/BC6H de-interleaver, entropy gate & Zen DDC)\r\n\
-           - README_DEVKIT_MOD.txt\r\n"
+           - README_DEVKIT_MOD.txt\r\n",
+        eg.kernels_certified, eg.kernels_checked, eg.avg_saved_pct
     );
+
+    let egraph_helpers = format!(
+        "// E-Graph Certified ALU Helpers ({}/{} kernels, avg_saved={:.1}%)\r\n\
+         #define ARK_EGRAPH_CERTIFIED 1\r\n\
+         float ArkEgraphFmaBlend(float a, float b, float c) {{ return mad(a, b, c); }}\r\n\
+         float ArkEgraphFactorLuma(float a, float b, float c) {{ return (a + b) * c; }}\r\n\
+         float ArkEgraphZcbfSq(float x) {{ return x * x; }}\r\n",
+        eg.kernels_certified, eg.kernels_checked, eg.avg_saved_pct
+    );
+    // Inject helpers ahead of shader entry points (immediately after #include lines).
+    let pyr_usf = pyr_usf.replace(
+        "#include \"/Plugin/ArkHyperPathMod/Private/HyperUnrealPath.ush\"",
+        &format!("{egraph_helpers}#include \"/Plugin/ArkHyperPathMod/Private/HyperUnrealPath.ush\""),
+    );
+    let tsr6_usf = tsr6_usf.replace(
+        "#include \"/Plugin/ArkHyperPathMod/Private/HyperUnrealPath.ush\"",
+        &format!("{egraph_helpers}#include \"/Plugin/ArkHyperPathMod/Private/HyperUnrealPath.ush\""),
+    );
+    let lumen_usf = HYPER_LUMEN_ZONAL_DENOISER_USF
+        .replace(
+            "float3 SafeNorm3(float3 v) {",
+            &format!("{egraph_helpers}float3 SafeNorm3(float3 v) {{"),
+        )
+        .replace(
+            "float3 cMin = max(mu - VarianceGamma * sigma, 0.0);",
+            "float3 cMin = max(float3(ArkEgraphFmaBlend(-VarianceGamma, sigma.x, mu.x), ArkEgraphFmaBlend(-VarianceGamma, sigma.y, mu.y), ArkEgraphFmaBlend(-VarianceGamma, sigma.z, mu.z)), 0.0);",
+        )
+        .replace(
+            "float3 cMax = mu + VarianceGamma * sigma;",
+            "float3 cMax = float3(ArkEgraphFmaBlend(VarianceGamma, sigma.x, mu.x), ArkEgraphFmaBlend(VarianceGamma, sigma.y, mu.y), ArkEgraphFmaBlend(VarianceGamma, sigma.z, mu.z));",
+        )
+        .replace(
+            "float depGate = saturate(1.0 - depthRel * 10.0);",
+            "float depGate = saturate(ArkEgraphFmaBlend(-10.0, depthRel, 1.0));",
+        );
 
     let files: &[(PathBuf, &str)] = &[
         (mod_root.join("ArkHyperPathMod.uplugin"), uplugin.as_str()),
         (shaders_priv.join("HyperUnrealPath.ush"), HYPER_UNREAL_PATH_USH),
         (shaders_priv.join("HyperUnrealOptiFlowPyramid.usf"), pyr_usf.as_str()),
         (shaders_priv.join("HyperUnrealTSR6.usf"), tsr6_usf.as_str()),
-        (shaders_priv.join("HyperLumenZonalDenoiser.usf"), HYPER_LUMEN_ZONAL_DENOISER_USF),
+        (shaders_priv.join("HyperLumenZonalDenoiser.usf"), lumen_usf.as_str()),
         (shaders_priv.join("HyperXpbdColorCS.usf"), HYPER_ARK_XPBD_COLOR_CS_USF),
+        (shaders_priv.join("HyperSweFluidCS.usf"), HYPER_ARK_SWE_FLUID_CS_USF),
+        (shaders_priv.join("HyperFoliageClipmapCS.usf"), HYPER_ARK_FOLIAGE_CLIPMAP_CS_USF),
         (mod_root.join("Source").join("ArkHyperPathMod").join("ArkHyperPathMod.Build.cs"), build_cs),
         (src_priv.join("ArkHyperPathModModule.cpp"), module_cpp),
         (src_pub.join("HyperUnrealViewExtension.h"), view_ext_h.as_str()),
@@ -1181,6 +1396,7 @@ mod tests {
         let rep = run_ark_preflight_all(&a);
         assert!(rep.all_ok, "preflight-all failed:\n{}", rep.summary);
         assert!(rep.summary.contains("PREFLIGHT_ALL|all_ok=true"));
+        assert!(rep.summary.contains("EGraph   : kernels=4/4 | certified=true"));
         #[cfg(windows)]
         assert!(rep.summary.contains("LumenCS") && rep.summary.contains("zcbf_disoccl=true"));
     }
@@ -1190,12 +1406,17 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ark_devkit_exp_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let (root, count) = export_ark_devkit_hyperpath_plugin(&dir).expect("export");
-        assert_eq!(count, 15);
+        assert_eq!(count, 17);
         assert!(root.join("ArkHyperPathMod.uplugin").is_file());
         assert!(root.join("Shaders/Private/HyperUnrealPath.ush").is_file());
         let pyr_p = root.join("Shaders/Private/HyperUnrealOptiFlowPyramid.usf");
         let tsr_p = root.join("Shaders/Private/HyperUnrealTSR6.usf");
         let lum_p = root.join("Shaders/Private/HyperLumenZonalDenoiser.usf");
+        for usf_p in [&pyr_p, &tsr_p, &lum_p] {
+            let utxt = fs::read_to_string(usf_p).expect("read usf");
+            assert!(utxt.contains("ArkEgraphFmaBlend"), "missing ArkEgraphFmaBlend in {}", usf_p.display());
+            assert!(utxt.contains("E-Graph Certified"), "missing E-Graph Certified in {}", usf_p.display());
+        }
         assert!(pyr_p.is_file());
         assert!(tsr_p.is_file());
         assert!(lum_p.is_file());

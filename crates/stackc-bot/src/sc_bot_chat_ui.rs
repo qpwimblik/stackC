@@ -132,7 +132,7 @@ mod chat_edit_ffi {
         let cue = to_wide("Chat with Qwen or RWKV about anything (models selectively adopt only work-useful ideas)...");
         let _ = SendMessageW(edit, EM_SETCUEBANNER, 1, cue.as_ptr() as LPARAM);
         let prev = SetWindowLongPtrW(edit, GWLP_WNDPROC, edit_subclass_proc as *const () as isize);
-        if prev != 0 {
+        if prev != 0 && (prev as usize) != (edit_subclass_proc as *const () as usize) {
             ORIG_EDIT_PROC.store(prev as usize, Ordering::Relaxed);
         }
         let _ = ShowWindow(edit, 0);

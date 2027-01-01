@@ -157,7 +157,6 @@ mod load_win32 {
 
     #[link(name = "kernel32")]
     extern "system" {
-        fn LoadLibraryA(lp_lib_file_name: *const u8) -> isize;
         fn GetProcAddress(h_module: isize, lp_proc_name: *const u8) -> *const c_void;
         fn CloseHandle(h_object: *mut c_void) -> i32;
         fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> *mut c_void;
@@ -184,7 +183,8 @@ mod load_win32 {
     }
 
     unsafe fn k32_proc<T: Copy>(name_nul: &[u8]) -> Option<T> {
-        let h = LoadLibraryA(b"kernel32.dll\0".as_ptr());
+        static H_K32: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
+        let h = *H_K32.get_or_init(|| stackc::deep_hw::load_system_dll_a(b"kernel32.dll\0"));
         if h == 0 || std::mem::size_of::<T>() != std::mem::size_of::<*const c_void>() {
             return None;
         }
@@ -383,7 +383,7 @@ fn collect_store_entries(
     st
 }
 
-/// Recursively inventories all 6 Windows/NVIDIA/UE5/HyperWin shader & JIT cache stores.
+/// Recursively inventories all Windows/NVIDIA/AMD/Intel/UE5/HyperWin shader & JIT cache stores.
 pub fn inventory_all_shader_caches() -> ShaderCacheInventory {
     let local = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
@@ -391,13 +391,17 @@ pub fn inventory_all_shader_caches() -> ShaderCacheInventory {
     let roam = std::env::var_os("APPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
-    let specs: [(&str, PathBuf, Option<&str>, usize); 6] = [
+    let specs: [(&str, PathBuf, Option<&str>, usize); 10] = [
         ("NVIDIA_DXCache", local.join("NVIDIA").join("DXCache"), None, 3),
         ("D3DSCache", local.join("D3DSCache"), None, 4),
         ("Wukong_Precache", local.join("b1").join("Saved"), Some("ushaderprecache"), 1),
         ("NVIDIA_ComputeCache", roam.join("NVIDIA").join("ComputeCache"), None, 4),
         ("NVIDIA_GLCache", local.join("NVIDIA").join("GLCache"), None, 4),
         ("HyperWin_CubinCache", local.join("HyperWinGovernor").join("cubin_cache"), Some("cubin"), 2),
+        ("AMD_DxCache", local.join("AMD").join("DxCache"), None, 3),
+        ("AMD_DxcCache", local.join("AMD").join("DxcCache"), None, 3),
+        ("AMD_GLCache", local.join("AMD").join("GLCache"), None, 3),
+        ("Intel_ShaderCache", local.join("Intel").join("ShaderCache"), None, 3),
     ];
     let mut inv = ShaderCacheInventory::default();
     for (label, path, ext, depth) in specs {
@@ -651,7 +655,7 @@ pub fn detect_loading_vs_gameplay_phase(
             io_read_mb_s,
             target_affinity_mask: p_mask,
             full_process_mask: full,
-            disable_eco_qos: false,
+            disable_eco_qos: true,
             boost_priority: true,
             reason: "active_gpu_restore_pcore_isolation".to_string(),
         }
@@ -950,7 +954,7 @@ mod tests {
         let game = detect_loading_vs_gameplay_phase(88, 2.0, 0x0FF, 0xF00);
         assert_eq!(game.phase, LoadPhase::ActiveGameplay);
         assert_eq!(game.target_affinity_mask, 0x0FF);
-        assert!(!game.disable_eco_qos);
+        assert!(game.disable_eco_qos);
 
         let trans = detect_loading_vs_gameplay_phase(35, 0.5, 0x0FF, 0xF00);
         assert_eq!(trans.phase, LoadPhase::Transition);

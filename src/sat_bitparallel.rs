@@ -32,41 +32,43 @@ fn hsat_bp_splitmix64(x: &mut u64) -> u64 {
     z ^ (z >> 31)
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn hsat_bp_eval_clause_4x_avx2(vals: &[[u64; 4]], cl: &[u32]) -> [u64; 4] {
+    use std::arch::x86_64::*;
+    let mut sat = _mm256_setzero_si256();
+    let all1 = _mm256_set1_epi64x(-1);
+    for &lit in cl {
+        let v = (lit >> 1) as usize;
+        if v >= vals.len() { continue; }
+        let vw = _mm256_loadu_si256(vals[v].as_ptr() as *const __m256i);
+        let lv = if (lit & 1) == 0 { vw } else { _mm256_xor_si256(vw, all1) };
+        sat = _mm256_or_si256(sat, lv);
+    }
+    let mut out = [0u64; 4];
+    _mm256_storeu_si256(out.as_mut_ptr() as *mut __m256i, sat);
+    out
+}
+
 #[inline(always)]
-fn hsat_bp_eval_clause_4x(vals: &[[u64; 4]], cl: &[u32]) -> [u64; 4] {
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-    {
-        // SAFETY: `avx2` is enabled at compile time and `vals` bounds are checked.
-        unsafe {
-            use std::arch::x86_64::*;
-            let mut sat = _mm256_setzero_si256();
-            let all1 = _mm256_set1_epi64x(-1);
-            for &lit in cl {
-                let v = (lit >> 1) as usize;
-                if v >= vals.len() { continue; }
-                let vw = _mm256_loadu_si256(vals[v].as_ptr() as *const __m256i);
-                let lv = if (lit & 1) == 0 { vw } else { _mm256_xor_si256(vw, all1) };
-                sat = _mm256_or_si256(sat, lv);
-            }
-            let mut out = [0u64; 4];
-            _mm256_storeu_si256(out.as_mut_ptr() as *mut __m256i, sat);
-            return out;
+fn hsat_bp_eval_clause_4x(vals: &[[u64; 4]], cl: &[u32], use_avx2: bool) -> [u64; 4] {
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2 {
+        // SAFETY: Caller only passes `use_avx2 = true` when `is_x86_feature_detected!("avx2")`.
+        return unsafe { hsat_bp_eval_clause_4x_avx2(vals, cl) };
+    }
+    let _ = use_avx2;
+    let mut sat = [0u64; 4];
+    for &lit in cl {
+        let v = (lit >> 1) as usize;
+        if v >= vals.len() { continue; }
+        let neg = (lit & 1) != 0;
+        for l in 0..4 {
+            let w = vals[v][l];
+            sat[l] |= if neg { !w } else { w };
         }
     }
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
-    {
-        let mut sat = [0u64; 4];
-        for &lit in cl {
-            let v = (lit >> 1) as usize;
-            if v >= vals.len() { continue; }
-            let neg = (lit & 1) != 0;
-            for l in 0..4 {
-                let w = vals[v][l];
-                sat[l] |= if neg { !w } else { w };
-            }
-        }
-        sat
-    }
+    sat
 }
 
 fn hsat_bp_extract_walker_model(vals: &[[u64; 4]], wid: usize) -> Vec<i8> {
@@ -88,12 +90,27 @@ pub fn hsat_bp_probsat256_solve(
     init_phase: Option<&[i8]>,
 ) -> BitParallelOutcome {
     let t0 = Instant::now();
-    let used_avx2 = cfg!(all(target_arch = "x86_64", target_feature = "avx2"));
-    if n_vars == 0 || raw_clauses.is_empty() {
+    #[cfg(target_arch = "x86_64")]
+    let used_avx2 = std::is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    let used_avx2 = false;
+    if raw_clauses.is_empty() {
         return BitParallelOutcome {
             sat_model: Some(vec![0i8; n_vars]),
             best_phase: vec![0i8; n_vars],
             best_unsat: 0,
+            walkers: 256,
+            flips_total: 0,
+            used_avx2,
+            used_cuda: false,
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        };
+    }
+    if n_vars == 0 || raw_clauses.iter().any(|c| c.is_empty()) {
+        return BitParallelOutcome {
+            sat_model: None,
+            best_phase: vec![0i8; n_vars],
+            best_unsat: raw_clauses.len(),
             walkers: 256,
             flips_total: 0,
             used_avx2,
@@ -145,13 +162,14 @@ pub fn hsat_bp_probsat256_solve(
     let mut unsat_counts = [0u32; 256];
     let mut best_unsat = nc;
     let mut best_wid = 0usize;
+    let mut best_phase = vec![0i8; n_vars];
     let mut flips_total = 0usize;
 
     for _round in 0..max_rounds.max(1) {
         unsat_counts.fill(0);
         let mut first_unsat_cl = [usize::MAX; 256];
         for (ci, cl) in clauses.iter().enumerate() {
-            let sm = hsat_bp_eval_clause_4x(&vals, cl);
+            let sm = hsat_bp_eval_clause_4x(&vals, cl, used_avx2);
             sat_masks[ci] = sm;
             for lane in 0..4usize {
                 let mut um = !sm[lane];
@@ -173,6 +191,7 @@ pub fn hsat_bp_probsat256_solve(
             if uc < best_unsat {
                 best_unsat = uc;
                 best_wid = wid;
+                best_phase = hsat_bp_extract_walker_model(&vals, wid);
             }
             if uc == 0 {
                 let model = hsat_bp_extract_walker_model(&vals, wid);
@@ -248,7 +267,7 @@ pub fn hsat_bp_probsat256_solve(
         }
     }
 
-    let best_phase = hsat_bp_extract_walker_model(&vals, best_wid);
+    let _ = best_wid;
     BitParallelOutcome {
         sat_model: None,
         best_phase,
@@ -264,8 +283,8 @@ pub fn hsat_bp_probsat256_solve(
 // Strict PTX 7.8 sm_80 kernel: mov.u32 special regs before mad.lo, explicit add.u64 before ld/st.
 // Launches 1,024 independent WalkSAT/ProbSAT walkers in parallel on RTX 4050.
 const HF_SAT_SLS_1024_PTX: &str = concat!(
-    ".version 7.8\n",
-    ".target sm_80\n",
+    ".version 6.0\n",
+    ".target sm_50\n",
     ".address_size 64\n\n",
     ".visible .entry hf_sat_sls_1024_kernel(\n",
     "    .param .u64 p_cl_off,\n",
@@ -457,14 +476,23 @@ impl SatCudaSlsEngine {
         let n_cls = raw_clauses.len() as u32;
         let walkers = 1024usize;
         let assign_bytes = walkers * n_vars;
-        let (Ok(d_off), Ok(d_lits), Ok(d_assign), Ok(d_unsat)) = (
-            rt.alloc_u64(cl_off.len() * 4),
-            rt.alloc_u64(cl_lits.len().max(1) * 4),
-            rt.alloc_u64(assign_bytes),
-            rt.alloc_u64(walkers * 4),
-        ) else {
+        let mut d_off = 0u64;
+        let mut d_lits = 0u64;
+        let mut d_assign = 0u64;
+        let mut d_unsat = 0u64;
+        let alloc_ok = (|| -> Result<(), String> {
+            d_off = rt.alloc_u64(cl_off.len() * 4)?;
+            d_lits = rt.alloc_u64(cl_lits.len().max(1) * 4)?;
+            d_assign = rt.alloc_u64(assign_bytes)?;
+            d_unsat = rt.alloc_u64(walkers * 4)?;
+            Ok(())
+        })();
+        if alloc_ok.is_err() {
+            for p in [d_off, d_lits, d_assign, d_unsat] {
+                if p != 0 { let _ = rt.free(p); }
+            }
             return hsat_bp_probsat256_solve(n_vars, raw_clauses, 64, seed as u64, None);
-        };
+        }
 
         let mut best_unsat = raw_clauses.len();
         let mut best_wid = 0usize;
@@ -592,5 +620,12 @@ mod tests {
         if let Some(m) = &gpu_out.sat_model {
             assert_eq!(verify_clauses_model(&cnf.clauses, m), cnf.clauses.len());
         }
+    }
+
+    #[test]
+    fn hsat_bp_empty_clause_with_zero_vars_is_not_sat() {
+        let out = hsat_bp_probsat256_solve(0, &[vec![]], 16, 1, None);
+        assert!(out.sat_model.is_none(), "empty clause with 0 vars must not report SAT");
+        assert!(out.best_unsat >= 1);
     }
 }

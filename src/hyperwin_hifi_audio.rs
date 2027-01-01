@@ -121,13 +121,18 @@ fn compute_halfband_odd_taps_31() -> [f32; 8] {
     taps
 }
 
+fn halfband_odd_taps_31_cached() -> &'static [f32; 8] {
+    static TAPS: std::sync::OnceLock<[f32; 8]> = std::sync::OnceLock::new();
+    TAPS.get_or_init(compute_halfband_odd_taps_31)
+}
+
 pub fn upsample_2x_halfband_scalar(input: &[f32], output: &mut [f32]) -> usize {
     let n = input.len();
     let out_len = (n * 2).min(output.len());
     if n < 24 || out_len < n * 2 {
         return 0;
     }
-    let taps = compute_halfband_odd_taps_31();
+    let taps = halfband_odd_taps_31_cached();
     for i in 0..n {
         output[2 * i] = input[i];
         let mut acc = 0.0f32;
@@ -153,7 +158,7 @@ unsafe fn upsample_2x_halfband_avx2_inner(input: &[f32], output: &mut [f32]) -> 
     if n < 24 || output.len() < n * 2 {
         return 0;
     }
-    let taps = compute_halfband_odd_taps_31();
+    let taps = halfband_odd_taps_31_cached();
     let safe_start = 8usize;
     let safe_end = n.saturating_sub(16);
 
@@ -369,7 +374,6 @@ mod win32_hifi_audio {
 
     #[link(name = "kernel32")]
     extern "system" {
-        fn LoadLibraryA(lpLibFileName: *const u8) -> isize;
         fn GetProcAddress(hModule: isize, lpProcName: *const u8) -> *const c_void;
     }
 
@@ -385,7 +389,7 @@ mod win32_hifi_audio {
                 cached
             } else {
                 // SAFETY: Caller provides NUL-terminated ASCII DLL name loaded once per process.
-                let loaded = unsafe { LoadLibraryA(dll.as_ptr()) };
+                let loaded = crate::deep_hw::load_system_dll_a(dll);
                 if loaded != 0 {
                     guard.insert(dll.to_vec(), loaded);
                 }
@@ -1033,7 +1037,21 @@ mod win32_hifi_audio {
                     pid
                 );
             }
-            let ok_aff = f_sa(hp, p_core_mask as usize) != 0;
+            let mut target_mask = p_core_mask as usize;
+            if let Some(f_ga) = hfa_sym::<unsafe extern "system" fn(isize, *mut usize, *mut usize) -> i32>(
+                b"kernel32.dll\0",
+                b"GetProcessAffinityMask\0",
+            ) {
+                let (mut p_aff, mut s_aff) = (0usize, 0usize);
+                if f_ga(hp, &mut p_aff, &mut s_aff) != 0 {
+                    target_mask &= s_aff;
+                }
+            }
+            if target_mask == 0 {
+                let _ = f_cl(hp);
+                return "No valid P-core affinity bits in active processor group".to_string();
+            }
+            let ok_aff = f_sa(hp, target_mask) != 0;
             let ok_pri = f_sp(hp, 0x0000_0080 /* HIGH_PRIORITY_CLASS */) != 0;
             let _ = f_cl(hp);
             if ok_aff && ok_pri {

@@ -50,6 +50,28 @@ mod hypermidi_cli_win {
         }
     }
 
+    static MIDI_RING: [std::sync::atomic::AtomicU64; 256] =
+        [const { std::sync::atomic::AtomicU64::new(0) }; 256];
+    static MIDI_HEAD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static MIDI_TAIL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    pub fn hypermidi_drain_rx() {
+        use std::sync::atomic::Ordering;
+        loop {
+            let tail = MIDI_TAIL.load(Ordering::Relaxed);
+            let head = MIDI_HEAD.load(Ordering::Acquire);
+            if tail == head {
+                break;
+            }
+            let packed = MIDI_RING[tail & 255].load(Ordering::Relaxed);
+            MIDI_TAIL.store(tail.wrapping_add(1), Ordering::Release);
+            let status = (packed & 0xFF) as u8;
+            let d1 = ((packed >> 8) & 0xFF) as u8;
+            let d2 = ((packed >> 16) & 0xFF) as u8;
+            println!("HYPERMIDI_LIVE_RX|st=0x{:02X}|d1={}|d2={}", status, d1, d2);
+        }
+    }
+
     pub unsafe extern "system" fn hypermidi_in_callback(
         _h_mi: usize,
         w_msg: u32,
@@ -58,11 +80,14 @@ mod hypermidi_cli_win {
         _dw_param2: usize,
     ) {
         if w_msg == 0x3C3 {
-            // MIM_DATA: compact 24-bit MIDI status/data1/data2 message
-            let status = (dw_param1 & 0xFF) as u8;
-            let d1 = ((dw_param1 >> 8) & 0xFF) as u8;
-            let d2 = ((dw_param1 >> 16) & 0xFF) as u8;
-            println!("HYPERMIDI_LIVE_RX|st=0x{:02X}|d1={}|d2={}", status, d1, d2);
+            // MIM_DATA: enqueue lock-free so driver callback never blocks on stdout or unwinds.
+            use std::sync::atomic::Ordering;
+            let head = MIDI_HEAD.load(Ordering::Relaxed);
+            let tail = MIDI_TAIL.load(Ordering::Acquire);
+            if head.wrapping_sub(tail) < 256 {
+                MIDI_RING[head & 255].store(dw_param1 as u64, Ordering::Relaxed);
+                MIDI_HEAD.store(head.wrapping_add(1), Ordering::Release);
+            }
         }
     }
 }
@@ -237,7 +262,12 @@ fn main() -> ExitCode {
                 let _ = hypermidi_cli_win::midiInStart(h_mi);
             }
             println!("HYPERMIDI_LISTEN_OK|port={}|listening=10s", port_id);
-            thread::sleep(Duration::from_secs(10));
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while std::time::Instant::now() < deadline {
+                hypermidi_cli_win::hypermidi_drain_rx();
+                thread::sleep(Duration::from_millis(20));
+            }
+            hypermidi_cli_win::hypermidi_drain_rx();
             unsafe {
                 let _ = hypermidi_cli_win::midiInStop(h_mi);
                 let _ = hypermidi_cli_win::midiInClose(h_mi);

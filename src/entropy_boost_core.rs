@@ -30,11 +30,15 @@ fn generate_its_random_bytes_local(len: usize) -> Result<Vec<u8>, String> {
         extern "system" {
             fn BCryptGenRandom(h: *mut std::ffi::c_void, buf: *mut u8, cb: u32, flags: u32) -> i32;
         }
-        let status = unsafe {
-            BCryptGenRandom(std::ptr::null_mut(), os_raw.as_mut_ptr(), raw_len as u32, 0x0000_0002)
-        };
-        if status != 0 {
-            return Err(format!("BCryptGenRandom failed: 0x{:08X}", status as u32));
+        const MAX_BCRYPT_CHUNK: usize = 16 * 1024 * 1024;
+        for chunk in os_raw.chunks_mut(MAX_BCRYPT_CHUNK) {
+            // SAFETY: null hAlgorithm with BCRYPT_USE_SYSTEM_PREFERRED_RNG (0x2); chunk len <= 16 MiB fits u32.
+            let status = unsafe {
+                BCryptGenRandom(std::ptr::null_mut(), chunk.as_mut_ptr(), chunk.len() as u32, 0x0000_0002)
+            };
+            if status != 0 {
+                return Err(format!("BCryptGenRandom failed: 0x{:08X}", status as u32));
+            }
         }
     }
     #[cfg(not(windows))]
@@ -480,13 +484,13 @@ pub fn chase_noisy_signal(raw: &[u8]) -> ChaseReport {
 /// Pure 2-universal / SHA-256 Leftover Hash Lemma extraction from chased noisy residual bytes.
 /// Guarantees every output block is conditioned from at least `zcbf_required_bits` of measured input.
 pub fn extract_pure_lhl_from_signal(chased: &[u8], out_len: usize, oversample: usize) -> Vec<u8> {
-    if out_len == 0 {
+    if out_len == 0 || chased.is_empty() {
         return Vec::new();
     }
-    let ratio = oversample.clamp(2, 8);
+    let ratio = oversample.clamp(2, 16);
     let chunks = (out_len + 31) / 32;
     let mut out = vec![0u8; out_len];
-    let src_len = chased.len().max(1);
+    let src_len = chased.len();
     let mut block_in = vec![0u8; 32 * ratio + 16];
     let mut rolling = sha256_bytes(chased);
 
@@ -676,6 +680,33 @@ fn berlekamp_massey_gf2(bits: &[u8]) -> usize {
 
 pub fn run_full_randomness_suite(source_name: &str, data: &[u8]) -> SuiteReport {
     let n_bytes = data.len();
+    if n_bytes < 128 {
+        let names = [
+            ("90B_RepetitionCount", "NIST 800-90B"),
+            ("90B_AdaptiveProportion", "NIST 800-90B"),
+            ("90B_MCV_MinEntropy", "NIST 800-90B"),
+            ("800-22_MonobitFreq", "NIST 800-22"),
+        ];
+        let tests = names
+            .iter()
+            .map(|&(name, cat)| ProofTestResult {
+                name: name.to_string(),
+                category: cat.to_string(),
+                statistic: 0.0,
+                score_or_p: 0.0,
+                passed: false,
+                detail: format!("insufficient sample ({} bytes < 128 minimum)", n_bytes),
+            })
+            .collect::<Vec<_>>();
+        return SuiteReport {
+            source_name: source_name.to_string(),
+            sample_bytes: n_bytes,
+            passed_count: 0,
+            total_count: tests.len(),
+            tests,
+            sha256_cert_prefix: "insufficient-sample".to_string(),
+        };
+    }
     let n_bits = n_bytes * 8;
     let mut tests = Vec::with_capacity(20);
     let mut push = |name: &str, cat: &str, stat: f64, score: f64, passed: bool, detail: String| {
@@ -1233,5 +1264,19 @@ mod tests {
     fn test_entropy_boost_self_test() {
         let (ok, msg) = run_self_test();
         assert!(ok, "self-test failed: {msg}");
+    }
+
+    #[test]
+    fn test_short_sample_returns_insufficient_report() {
+        let r = run_full_randomness_suite("Tiny", &[0x5Au8; 32]);
+        assert_eq!(r.passed_count, 0);
+        assert!(r.total_count > 0);
+        assert!(r.tests.iter().all(|t| !t.passed && t.detail.contains("insufficient sample")));
+    }
+
+    #[test]
+    fn test_extract_pure_lhl_empty_inputs() {
+        assert!(extract_pure_lhl_from_signal(&[], 32, 2).is_empty());
+        assert!(extract_pure_lhl_from_signal(&[1u8, 2, 3, 4], 0, 2).is_empty());
     }
 }

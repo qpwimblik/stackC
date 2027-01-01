@@ -1245,8 +1245,14 @@ pub fn score_rgb_visual_frame(fname: &str, w: usize, h: usize, rgb_flat: &[u8]) 
 }
 
 pub fn inspect_rgba_visual_score(w: usize, h: usize, rgba: &[u8]) -> usize {
-    let mut rgb = vec![0u8; w * h * 3];
-    for i in 0..(w * h) {
+    let Some(n_px) = w.checked_mul(h) else { return 0; };
+    let Some(need_rgba) = n_px.checked_mul(4) else { return 0; };
+    let Some(need_rgb) = n_px.checked_mul(3) else { return 0; };
+    if w == 0 || h == 0 || w > 16384 || h > 16384 || rgba.len() < need_rgba {
+        return 0;
+    }
+    let mut rgb = vec![0u8; need_rgb];
+    for i in 0..n_px {
         rgb[i * 3] = rgba[i * 4];
         rgb[i * 3 + 1] = rgba[i * 4 + 1];
         rgb[i * 3 + 2] = rgba[i * 4 + 2];
@@ -1269,14 +1275,24 @@ pub fn inspect_bmp_visual(path: &Path) -> Result<String, String> {
     }
     let w = width_i32 as usize;
     let h = height_i32.unsigned_abs() as usize;
+    if w > 16384 || h > 16384 {
+        return Err(format!("bmp_dims_too_large:{}({}x{})", path.display(), w, h));
+    }
     let ch = bpp / 8;
-    let row_stride = ((w * bpp + 31) / 32) * 4;
-    if data_off + row_stride * h > bytes.len() {
+    let row_bits = w.checked_mul(bpp).ok_or_else(|| format!("bmp_overflow:{}", path.display()))?;
+    let row_stride = row_bits
+        .checked_add(31)
+        .map(|v| (v / 32) * 4)
+        .ok_or_else(|| format!("bmp_overflow:{}", path.display()))?;
+    let pixel_bytes = row_stride.checked_mul(h).ok_or_else(|| format!("bmp_overflow:{}", path.display()))?;
+    let end_off = data_off.checked_add(pixel_bytes).ok_or_else(|| format!("bmp_overflow:{}", path.display()))?;
+    if end_off > bytes.len() {
         return Err(format!("truncated_bmp:{}", path.display()));
     }
 
-    let n_px = w * h;
-    let mut rgb_flat = vec![0u8; n_px * 3];
+    let n_px = w.checked_mul(h).ok_or_else(|| format!("bmp_overflow:{}", path.display()))?;
+    let rgb_len = n_px.checked_mul(3).ok_or_else(|| format!("bmp_overflow:{}", path.display()))?;
+    let mut rgb_flat = vec![0u8; rgb_len];
     let top_down = height_i32 < 0;
     for y in 0..h {
         let src_y = if top_down { y } else { h - 1 - y };
@@ -1378,6 +1394,27 @@ pub fn eval_or_audit_hfvision(spec: &str, idx: usize) -> String {
         format!("{}|Y|HFVISION|ERR|empty_report", idx)
     } else {
         format!("{}|Y|HFVISION|OK|{}", idx, rep)
+    }
+}
+
+#[cfg(test)]
+mod pass4_tests {
+    use super::*;
+
+    #[test]
+    fn bmp_and_rgba_auditors_reject_overflow_and_short_buffers() {
+        assert_eq!(inspect_rgba_visual_score(16, 16, &[0u8; 4]), 0);
+        let tmp = std::env::temp_dir().join("stackc_pass4_malformed.bmp");
+        let mut hdr = vec![0u8; 54];
+        hdr[0..2].copy_from_slice(b"BM");
+        hdr[10..14].copy_from_slice(&54u32.to_le_bytes());
+        hdr[18..22].copy_from_slice(&i32::MAX.to_le_bytes());
+        hdr[22..26].copy_from_slice(&i32::MIN.to_le_bytes());
+        hdr[28..30].copy_from_slice(&32u16.to_le_bytes());
+        let _ = fs::write(&tmp, &hdr);
+        let res = inspect_bmp_visual(&tmp);
+        let _ = fs::remove_file(&tmp);
+        assert!(res.is_err());
     }
 }
 

@@ -806,7 +806,10 @@ pub fn record_good_result_entry(
         gr.id, gr.ts, gr.mission, gr.subsystem, gr.gain_score, gr.improvement_pct, gr.target, gr.finding, gr.action, gr.oracle
     ));
     if existing.len() > 1024 * 1024 {
-        let cut = existing.len() - 512 * 1024;
+        let mut cut = existing.len() - 512 * 1024;
+        while cut < existing.len() && !existing.is_char_boundary(cut) {
+            cut += 1;
+        }
         if let Some(pos) = existing[cut..].find("GOOD1|") {
             existing = format!(
                 "================================================================================\n\

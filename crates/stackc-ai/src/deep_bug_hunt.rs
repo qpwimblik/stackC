@@ -535,16 +535,12 @@ fn scan_rust_file(workspace: &Path, abs_path: &Path) -> Vec<RawFinding> {
             continue;
         }
         if pending_cfg_test {
-            if opens > 0 {
-                test_brace_depth = (opens - closes).max(1);
+            if opens > closes {
+                test_brace_depth = opens - closes;
                 pending_cfg_test = false;
-            } else if !trimmed.is_empty() && !trimmed.starts_with('#') {
-                // Single test item without brace yet (e.g., fn/mod declaration wrapping soon)
-                if trimmed.ends_with(';') {
-                    pending_cfg_test = false;
-                }
-            }
-            if test_brace_depth > 0 {
+                continue;
+            } else if opens > 0 || trimmed.ends_with(';') {
+                pending_cfg_test = false;
                 continue;
             }
         }
@@ -581,8 +577,7 @@ fn scan_rust_file(workspace: &Path, abs_path: &Path) -> Vec<RawFinding> {
                 || code.contains("OnceLock")
                 || code.contains("Once::")
                 || code.contains("AtomicUsize")
-                || code.contains("AtomicPtr")
-                || code.contains("static "))
+                || code.contains("AtomicPtr"))
         {
             has_dll_lifecycle = true;
         }
@@ -1533,7 +1528,7 @@ pub fn bad_rename(a: &std::path::Path, b: &std::path::Path) {\n\
         let _ = fs::write(
             &good_free,
             "extern \"system\" { fn LoadLibraryA(n: *const u8) -> isize; fn FreeLibrary(h: isize) -> i32; }\n\
-             pub unsafe fn paired() { let h = LoadLibraryA(b\"foo.dll\\0\".as_ptr()); let _ = FreeLibrary(h); }\n",
+             pub unsafe fn paired() { let h = LoadLibraryA(b\"foo.dll\\0\".as_ptr()); if h != 0 { let _ = FreeLibrary(h); } }\n",
         );
 
         let f_bad = scan_rust_file(&dir, &bad);

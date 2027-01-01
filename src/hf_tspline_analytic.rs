@@ -32,7 +32,7 @@ use crate::ecstatica_core::{
     norm3, smoothstep_f32, sub3, FAR_VIEW_DIST, NEAR_CLIP,
 };
 use crate::hyperfocal::{
-    hf_asinh_fast_f32, hf_view_lod_f32, hf_z_decode_f32, hf_z_encode_f32, hf_z_smin_blend_f32,
+    hf_asinh_fast_f32, hf_view_lod_f32,
 };
 
 pub use crate::hf_tspline_core::*;
@@ -354,7 +354,17 @@ fn intersect_swept_tube_from_seed(
                                         let hx2_n = hx_r * inv_sx;
                                         let hz2_n = hz_r * inv_sz;
                                         let slope2 = (dr_ref / tan_len_ref) - twist_slp;
-                                        let nr2 = add3(mul3(u_b2, hx2_n), mul3(v_b2, hz2_n));
+                                        let mut nr2 = add3(mul3(u_b2, hx2_n), mul3(v_b2, hz2_n));
+                                        if has_harm {
+                                            let d_h = -2.0 * cs[2] * fast_sin(2.0 * th_eval)
+                                                - 3.0 * cs[3] * fast_sin(3.0 * th_eval);
+                                            let r_h_n = (1.0 + cs[2] * fast_cos(2.0 * th_eval) + cs[3] * fast_cos(3.0 * th_eval)).max(0.2);
+                                            let tang_bias = -d_h / r_h_n;
+                                            let (sth, cth) = (fast_sin(th_eval), fast_cos(th_eval));
+                                            let h_tx = -tang_bias * sth;
+                                            let h_tz = tang_bias * cth;
+                                            nr2 = add3(nr2, add3(mul3(u_b2, h_tx), mul3(v_b2, h_tz)));
+                                        }
                                         let nr2_l = dot3(nr2, nr2).sqrt().max(1e-5);
                                         let n_raw2 = norm3(sub3(mul3(nr2, 1.0 / nr2_l), mul3(tan_ref, slope2)));
                                         best_t = t_hit2;
@@ -381,7 +391,17 @@ fn intersect_swept_tube_from_seed(
                         let hx2 = hx * inv_sx;
                         let hz2 = hz * inv_sz;
                         let slope = (dr_du / tan_len.max(1e-4)) - twist_slp;
-                        let nr = add3(mul3(u_b, hx2), mul3(v_b, hz2));
+                        let mut nr = add3(mul3(u_b, hx2), mul3(v_b, hz2));
+                        if has_harm {
+                            let d_h = -2.0 * cs[2] * fast_sin(2.0 * th_eval)
+                                - 3.0 * cs[3] * fast_sin(3.0 * th_eval);
+                            let r_h_n = (1.0 + cs[2] * fast_cos(2.0 * th_eval) + cs[3] * fast_cos(3.0 * th_eval)).max(0.2);
+                            let tang_bias = -d_h / r_h_n;
+                            let (sth, cth) = (fast_sin(th_eval), fast_cos(th_eval));
+                            let h_tx = -tang_bias * sth;
+                            let h_tz = tang_bias * cth;
+                            nr = add3(nr, add3(mul3(u_b, h_tx), mul3(v_b, h_tz)));
+                        }
                         let nr_l = dot3(nr, nr).sqrt().max(1e-5);
                         let n_raw = norm3(sub3(mul3(nr, 1.0 / nr_l), mul3(tan, slope)));
                         best_t = t_hit;
@@ -1667,6 +1687,12 @@ fn accumulate_tspline_hit(
         col = mix3(col, [0.90, 0.56, 0.48], cheek * 0.14);
     }
 
+    let edge_cov = compute_analytic_subpixel_coverage(
+        (-dot3(rd, hit.normal)).clamp(0.0, 1.0) / hit.mean_curv.max(0.5),
+        hit.t,
+        0.0014,
+    )
+    .clamp(0.35, 1.0);
     let cand = TSplineResolvedPixel {
         t: hit.t,
         pos: hit.pos,
@@ -1687,6 +1713,7 @@ fn accumulate_tspline_hit(
         patch_idx: hit.patch_idx,
         blend_group: soa.blend_group[pidx],
         did_hf_z_blend: false,
+        edge_cov,
     };
 
     match best {
@@ -1700,13 +1727,11 @@ fn accumulate_tspline_hit(
                 let at_collar = prev.u < 0.14 || prev.u > 0.86 || cand.u < 0.14 || cand.u > 0.86;
                 let n_coh = if at_collar { 0.05 } else { 0.15 };
                 if d_perp < bk && dot3(prev.normal, cand.normal) > n_coh {
-                    // Unified Hyper-Focal logarithmic Z-buffer smooth-min joint blend
-                    let d_mid = ((0.5 * (prev.t + cand.t)).clamp(NEAR_CLIP, FAR_VIEW_DIST) - NEAR_CLIP) * s_foc;
-                    let dz_dt = s_foc * inv_denom / (1.0 + d_mid * d_mid).sqrt();
-                    let za = hf_z_encode_f32(prev.t, NEAR_CLIP, FAR_VIEW_DIST, foc);
-                    let zb = hf_z_encode_f32(cand.t, NEAR_CLIP, FAR_VIEW_DIST, foc);
-                    let (z_hf_m, _w_hf) = hf_z_smin_blend_f32(za, zb, bk * dz_dt, ecc, foc);
-                    let t_m = hf_z_decode_f32(z_hf_m, NEAR_CLIP, FAR_VIEW_DIST, foc).min(prev.t.min(cand.t));
+                    // Direct local C^2 cubic smooth-min in ray-t space (avoids 2x asinh + 1x sinh per blend).
+                    let h = (0.5 + 0.5 * (cand.t - prev.t) / bk).clamp(0.0, 1.0);
+                    let t_mix = cand.t + (prev.t - cand.t) * h;
+                    let t_m = (t_mix - bk * h * (1.0 - h) * (1.0 / 3.0)).min(prev.t.min(cand.t));
+                    let _ = (s_foc, inv_denom, ecc, foc);
                     let w = smoothstep_f32(-bk, bk, prev.t - cand.t);
                     let n_m = norm3(mix3(prev.normal, cand.normal, w));
                     let pick_cand = cand.t < prev.t;
@@ -1730,6 +1755,7 @@ fn accumulate_tspline_hit(
                         patch_idx: if pick_cand { cand.patch_idx } else { prev.patch_idx },
                         blend_group: prev.blend_group,
                         did_hf_z_blend: true,
+                        edge_cov: (prev.edge_cov + (cand.edge_cov - prev.edge_cov) * w).clamp(0.35, 1.0),
                     })
                 } else if cand.t < prev.t {
                     Some(cand)
@@ -1908,11 +1934,65 @@ fn record_packet_lane_hit(
     false
 }
 
+/// Analytical sub-pixel silhouette coverage from signed ray-to-surface clearance
+/// relative to the pixel cone radius `t * px_cone_rad` (MSAA-grade edges at 1 ray/px).
+#[inline]
+pub fn compute_analytic_subpixel_coverage(signed_clearance: f32, t: f32, px_cone_rad: f32) -> f32 {
+    let foot = (t.max(NEAR_CLIP) * px_cone_rad.max(1e-5)).max(1e-5);
+    smoothstep_f32(-foot, foot, signed_clearance)
+}
+
 /// 4-wide packet evaluator with per-lane subquad masks, hoisted AVX2/FMA ray registers, and O(1) early-break.
 #[inline]
 #[allow(clippy::too_many_arguments)]
-#[cfg_attr(not(all(target_arch = "x86_64", target_feature = "avx2")), allow(unused_variables, unused_assignments))]
 pub fn eval_tile_tspline_row4_lanes(
+    ro: [f32; 3],
+    rds: &[[f32; 3]; 4],
+    max_ts: &[f32; 4],
+    active_mask: u8,
+    sub_bits: [u16; 4],
+    tid: usize,
+    soa: &HfTSplineSoA,
+    grid: &TSplineTileGrid,
+    ecc: f32,
+    focus: f32,
+) -> [Option<TSplineResolvedPixel>; 4] {
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[target_feature(enable = "avx2,fma")]
+        #[allow(clippy::too_many_arguments)]
+        unsafe fn eval_inner_avx2(
+            ro: [f32; 3],
+            rds: &[[f32; 3]; 4],
+            max_ts: &[f32; 4],
+            active_mask: u8,
+            sub_bits: [u16; 4],
+            tid: usize,
+            soa: &HfTSplineSoA,
+            grid: &TSplineTileGrid,
+            ecc: f32,
+            focus: f32,
+        ) -> [Option<TSplineResolvedPixel>; 4] {
+            eval_tile_tspline_row4_lanes_impl::<true>(
+                ro, rds, max_ts, active_mask, sub_bits, tid, soa, grid, ecc, focus,
+            )
+        }
+        if crate::ecstatica_core::cpu_has_avx2_fma() {
+            return unsafe {
+                eval_inner_avx2(
+                    ro, rds, max_ts, active_mask, sub_bits, tid, soa, grid, ecc, focus,
+                )
+            };
+        }
+    }
+    eval_tile_tspline_row4_lanes_impl::<false>(
+        ro, rds, max_ts, active_mask, sub_bits, tid, soa, grid, ecc, focus,
+    )
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn eval_tile_tspline_row4_lanes_impl<const USE_AVX2: bool>(
     ro: [f32; 3],
     rds: &[[f32; 3]; 4],
     max_ts: &[f32; 4],
@@ -1949,8 +2029,8 @@ pub fn eval_tile_tspline_row4_lanes(
         && sub_bits[2] == union_sub
         && sub_bits[3] == union_sub;
 
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-    // SAFETY: `avx2` + `fma` target features enabled at compile time; `rds` and `cur_t_lims` are fixed 4-element arrays.
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: `__m128` is SSE2 (baseline x86_64); only used when `USE_AVX2 == true`.
     let (rx, ry, rz, zero, near_v, mut mt_v) = unsafe {
         use std::arch::x86_64::*;
         (
@@ -1991,13 +2071,23 @@ pub fn eval_tile_tspline_row4_lanes(
             continue;
         }
 
-        let hit_mask = {
-            #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        let hit_mask = if USE_AVX2 {
+            #[cfg(target_arch = "x86_64")]
             {
-                // SAFETY: `avx2` + `fma` enabled and all vectors are valid `__m128` registers hoisted above.
-                unsafe {
+                #[target_feature(enable = "avx2,fma")]
+                #[allow(clippy::too_many_arguments)]
+                unsafe fn cull_oc_cq_fma(
+                    oc_cq: [f32; 4],
+                    rx: std::arch::x86_64::__m128,
+                    ry: std::arch::x86_64::__m128,
+                    rz: std::arch::x86_64::__m128,
+                    zero: std::arch::x86_64::__m128,
+                    near_v: std::arch::x86_64::__m128,
+                    mt_v: std::arch::x86_64::__m128,
+                    lane_active: u8,
+                ) -> u8 {
                     use std::arch::x86_64::*;
-                    let [ocx, ocy, ocz, cq] = grid.patch_oc_cq[pidx];
+                    let [ocx, ocy, ocz, cq] = oc_cq;
                     let b = _mm_fmadd_ps(
                         _mm_set1_ps(ocx),
                         rx,
@@ -2020,11 +2110,17 @@ pub fn eval_tile_tspline_row4_lanes(
                         ((_mm_movemask_ps(valid) & 0xF) as u8) & lane_active
                     }
                 }
+                // SAFETY: caller verified runtime AVX2+FMA before instantiating `USE_AVX2 = true`.
+                unsafe {
+                    cull_oc_cq_fma(grid.patch_oc_cq[pidx], rx, ry, rz, zero, near_v, mt_v, lane_active)
+                }
             }
-            #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+            #[cfg(not(target_arch = "x86_64"))]
             {
                 cull_tspline_bounds_4wide(ro, rds, &cur_t_lims, soa, pidx) & lane_active
             }
+        } else {
+            cull_tspline_bounds_4wide(ro, rds, &cur_t_lims, soa, pidx) & lane_active
         };
         if hit_mask == 0 {
             continue;
@@ -2189,13 +2285,33 @@ pub fn eval_tile_tspline_row4_lanes(
                 }
             }
         }
-        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-        if updated_lim {
+        #[cfg(target_arch = "x86_64")]
+        if USE_AVX2 && updated_lim {
             // SAFETY: `cur_t_lims` is a valid 4-element `f32` array.
             mt_v = unsafe { std::arch::x86_64::_mm_loadu_ps(cur_t_lims.as_ptr()) };
         }
     }
 
     bests
+}
+
+#[cfg(test)]
+mod analytic_coverage_tests {
+    use super::compute_analytic_subpixel_coverage;
+
+    #[test]
+    fn analytic_subpixel_coverage_is_monotonic_unit_interval() {
+        let mut prev = compute_analytic_subpixel_coverage(-0.25, 10.0, 0.002);
+        assert!(prev >= 0.0 && prev <= 1.0);
+        assert!(prev < 0.05);
+        for step in -20..=20 {
+            let clr = (step as f32) * 0.002;
+            let cov = compute_analytic_subpixel_coverage(clr, 10.0, 0.002);
+            assert!(cov >= 0.0 && cov <= 1.0, "cov out of range: {cov}");
+            assert!(cov + 1e-6 >= prev, "non-monotonic at clr={clr}: {cov} < {prev}");
+            prev = cov;
+        }
+        assert!(prev > 0.95);
+    }
 }
 

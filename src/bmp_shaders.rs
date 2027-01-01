@@ -125,10 +125,13 @@ float4 main(PsIn i) : SV_TARGET {
     float lp1 = lumaPrev1.SampleLevel(linS, i.uv, 0);
     float lc  = lumaCurr.SampleLevel(linS, i.uv, 0);
 
-    // 3-frame static-subtitle / logo / HUD lock (BalTrit64 deadzone consensus).
+    // 3-frame contrast-gated static-subtitle / logo / HUD lock (BalTrit64 deadzone consensus).
     float d01 = abs(lp2 - lp1);
     float d12 = abs(lp1 - lc);
-    float staticMask = (d01 < 0.012 && d12 < 0.012) ? 1.0 : 0.0;
+    float cSpan = max(abs(lumaCurr.SampleLevel(linS, i.uv + float2(flowInv.x, 0.0), 0) - lc),
+                      abs(lumaCurr.SampleLevel(linS, i.uv + float2(0.0, flowInv.y), 0) - lc));
+    float stThresh = 0.010 + cSpan * 0.08;
+    float staticMask = (d01 < stThresh && d12 < stThresh) ? 1.0 : 0.0;
 
     float zeroSad = patchSad(i.uv, i.uv);
     float bestSad = zeroSad;
@@ -216,7 +219,11 @@ float4 main(PsIn i) : SV_TARGET {
     float3 lin = lerp(unwarped, warped, conf);
     float3 c0 = framePrev2.SampleLevel(linS, clamp(i.uv - mv * (1.0 + tFrac), 0.0, 1.0), 0).rgb;
     float curveWeight = saturate(conf * 0.25 * (1.0 - abs(tFrac * 2.0 - 1.0)));
-    float3 curved = -0.125 * c0 + 0.75 * w1 + 0.375 * w2;
+    // True t-dependent 3-point Lagrange quadratic blend (x0=-1, x1=0, x2=+1 evaluated at tFrac).
+    float l0 = 0.5 * tFrac * (tFrac - 1.0);
+    float l1 = 1.0 - tFrac * tFrac;
+    float l2 = 0.5 * tFrac * (tFrac + 1.0);
+    float3 curved = l0 * c0 + l1 * w1 + l2 * w2;
     float3 outRgb = saturate(lerp(lin, curved, curveWeight));
     float luma = dot(outRgb, float3(0.2126, 0.7152, 0.0722));
     return float4(outRgb, luma);
@@ -312,7 +319,7 @@ float4 main(PsIn i) : SV_TARGET {
             float4 qh = liftToS3(hist);
             float cosSim = dot(qc, qh);
             float3 histClamped = clamp(hist, minNb, maxNb);
-            float wHist = (cosSim > 0.90) ? 0.42 : 0.08;
+            float wHist = lerp(0.08, 0.42, smoothstep(0.82, 0.96, cosSim));
             outRgb = lerp(outRgb, histClamped, wHist);
         }
     }
@@ -346,13 +353,16 @@ float3 linearToPQ(float3 lNorm) {
     float c1 = 0.8359375;
     float c2 = 18.8515625;
     float c3 = 18.6875;
-    float3 xm = pow(x, m1);
-    return pow((c1 + c2 * xm) / (1.0 + c3 * xm), m2);
+    float3 xm = pow(max(x, 1e-7), m1);
+    return pow(max((c1 + c2 * xm) / (1.0 + c3 * xm), 1e-7), m2);
 }
 
 float3 sdr709ToHdr2020PQ(float3 srgb) {
-    // Rec.709 / sRGB EOTF approx.
-    float3 lin709 = pow(saturate(srgb), 2.2);
+    // Exact piecewise IEC 61966-2-1 sRGB EOTF with pure-black guard.
+    float3 s = saturate(srgb);
+    float3 lo = s * (1.0 / 12.92);
+    float3 hi = pow(max((s + 0.055) * (1.0 / 1.055), 0.0), 2.4);
+    float3 lin709 = (s <= 0.04045) ? lo : hi;
     // Exact Rec.709 -> Rec.2020 primaries matrix.
     float3 lin2020 = float3(
         0.6274 * lin709.r + 0.3293 * lin709.g + 0.0433 * lin709.b,
@@ -360,19 +370,24 @@ float3 sdr709ToHdr2020PQ(float3 srgb) {
         0.0164 * lin709.r + 0.0880 * lin709.g + 0.8956 * lin709.b
     );
     // Branchless asinh perceptual highlight expansion (203 nits paper white -> peakNits).
+    float maxC = max(lin2020.r, max(lin2020.g, lin2020.b));
+    if (maxC <= 1e-6) return float3(0.0, 0.0, 0.0);
     float luma = max(dot(lin2020, float3(0.2627, 0.6780, 0.0593)), 1e-6);
     float knee = 0.68;
     float boost = (peakNits / 203.0);
     float ex = max(luma - knee, 0.0);
     float expandedLuma = (luma <= knee) ? luma : (knee + ex * (1.0 + 0.55 * boost * (ex / (ex + 0.35))));
     float scale = (expandedLuma * 203.0) / luma;
-    float3 nits = lin2020 * scale;
+    float3 nits = min(lin2020 * scale, peakNits);
     return linearToPQ(nits / 10000.0);
 }
 
 float4 main(PsIn i) : SV_TARGET {
     float3 outRgb = saturate(srcTex.SampleLevel(linS, i.uv, 0).rgb);
-    float dither = (frac(sin(dot(i.pos.xy + frameIdx, float2(12.9898, 78.233))) * 43758.5453) - 0.5) / 1023.0;
+    float fi = fmod(frameIdx, 1024.0);
+    float n1 = frac(sin(dot(i.pos.xy + fi, float2(12.9898, 78.233))) * 43758.5453);
+    float n2 = frac(sin(dot(i.pos.xy + fi + 17.0, float2(93.9898, 67.345))) * 24634.6345);
+    float dither = (n1 + n2 - 1.0) / 1023.0;
     if (hdr10On > 0.5) {
         float3 pq = sdr709ToHdr2020PQ(outRgb);
         return float4(saturate(pq + dither), 1.0);

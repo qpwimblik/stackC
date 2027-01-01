@@ -618,7 +618,23 @@ fn synth_win_sapi_wav_bytes(spoken_text: &str) -> Result<Vec<u8>, String> {
             std::process::id(),
             seq
         ));
-        let escaped_txt = spoken_text.replace('\'', "''").replace(['\r', '\n'], " ");
+        let clean_txt = spoken_text.replace(['\r', '\n'], " ");
+        let txt_b64 = {
+            const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let bytes = clean_txt.as_bytes();
+            let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+            for chunk in bytes.chunks(3) {
+                let b0 = chunk[0] as u32;
+                let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+                let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+                let triple = (b0 << 16) | (b1 << 8) | b2;
+                out.push(TBL[((triple >> 18) & 63) as usize] as char);
+                out.push(TBL[((triple >> 12) & 63) as usize] as char);
+                out.push(if chunk.len() > 1 { TBL[((triple >> 6) & 63) as usize] as char } else { '=' });
+                out.push(if chunk.len() > 2 { TBL[(triple & 63) as usize] as char } else { '=' });
+            }
+            out
+        };
         let escaped_path = tmp_wav.to_string_lossy().replace('\'', "''");
         let ps = format!(
             "$ErrorActionPreference = 'Stop'\n\
@@ -628,9 +644,10 @@ fn synth_win_sapi_wav_bytes(spoken_text: &str) -> Result<Vec<u8>, String> {
              if ($v) {{ $s.SelectVoice($v.VoiceInfo.Name) }}\n\
              $s.Rate = 1\n\
              $s.SetOutputToWaveFile('{0}')\n\
-             $s.Speak('{1}')\n\
+             $t = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{1}'))\n\
+             $s.Speak($t)\n\
              $s.Dispose()",
-            escaped_path, escaped_txt
+            escaped_path, txt_b64
         );
         let b64 = hyperwin_encode_ps_b64(&ps);
         let out = Command::new("powershell.exe")

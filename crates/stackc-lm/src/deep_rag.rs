@@ -382,6 +382,9 @@ fn load_shard_body_cached(ws: &Path, entry: &RagIndexEntry) -> Option<Arc<String
     let raw = if entry.pack_clen > 0 {
         read_vpk_shard_raw(ws, entry)?
     } else {
+        if sha16.is_empty() || !sha16.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
         let path = vault_corpus_dir(ws).join(format!("shard_{}.txt", sha16));
         read_text_lossy(&path)?
     };
@@ -1436,5 +1439,23 @@ Goal: accelerate ecstatica_tspline_pass ray_bounding_cone_reject_4wide\n";
         let v3 = super::load_vpk_bytes_cached(&dir).unwrap();
         assert!(!std::sync::Arc::ptr_eq(&v1, &v3), "expected fresh VPK Arc after invalidation");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_shard_body_rejects_path_traversal_sha16() {
+        let dir = std::env::temp_dir().join(format!("stackc_rag_trav_{}", std::process::id()));
+        let entry = super::RagIndexEntry {
+            sha16: "../secret".to_string(),
+            simhash: 0,
+            trit_sig: stackc::altbt_swar::BalTrit64::default(),
+            domain: "test".to_string(),
+            source: "test".to_string(),
+            quality: 1.0,
+            anchor: false,
+            pack_off: 0,
+            pack_clen: 0,
+            pack_rlen: 0,
+        };
+        assert!(super::load_shard_body_cached(&dir, &entry).is_none());
     }
 }

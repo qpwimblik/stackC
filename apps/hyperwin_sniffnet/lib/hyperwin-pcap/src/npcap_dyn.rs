@@ -150,18 +150,15 @@ unsafe fn sym<T: Copy>(h: *mut c_void, name: &[u8]) -> Option<T> {
 }
 
 fn load_npcap() -> Option<NpcapApi> {
-    let candidates = [
-        r"C:\Windows\System32\Npcap\wpcap.dll",
-        "wpcap.dll",
-    ];
+    let sys_npcap = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .map(|sr| format!(r"{}\System32\Npcap\wpcap.dll", sr.to_string_lossy()))
+        .unwrap_or_else(|| r"C:\Windows\System32\Npcap\wpcap.dll".to_string());
     let mut handle: *mut c_void = std::ptr::null_mut();
-    for path in candidates {
-        let w = to_wide(path);
-        let h = unsafe { LoadLibraryW(w.as_ptr()) };
-        if !h.is_null() {
-            handle = h;
-            break;
-        }
+    let w = to_wide(&sys_npcap);
+    let h = unsafe { LoadLibraryW(w.as_ptr()) };
+    if !h.is_null() {
+        handle = h;
     }
     if handle.is_null() {
         return None;

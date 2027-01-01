@@ -1187,7 +1187,11 @@ impl<'a> Verifier<'a> {
                             *tco_saved += fa.frame_call_bytes.saturating_mul(k.saturating_sub(1));
                             return (fa.frame_mem_peak, fa.frame_cache_peak, fa.frame_call_bytes);
                         }
-                        return (fa.frame_mem_peak * k, fa.frame_cache_peak, fa.frame_call_bytes * k);
+                        return (
+                            fa.frame_mem_peak.saturating_mul(k),
+                            fa.frame_cache_peak,
+                            fa.frame_call_bytes.saturating_mul(k),
+                        );
                     }
                 }
                 if !reported_cycles.contains(fname) {
@@ -1220,22 +1224,30 @@ impl<'a> Verifier<'a> {
             let res = if let Some(f) = fn_obj {
                 if let (Some(k), true) = (f.max_depth, fa.callees.iter().any(|c| c == fname)) {
                     if tail_opt && fa.is_tail_rec {
-                        (fa.frame_mem_peak, fa.frame_cache_peak, fa.frame_call_bytes)
+                        (
+                            fa.frame_mem_peak.saturating_add(cm_max),
+                            fa.frame_cache_peak.saturating_add(cc_max),
+                            fa.frame_call_bytes.saturating_add(ccall_max),
+                        )
                     } else {
-                        (fa.frame_mem_peak * k, fa.frame_cache_peak, fa.frame_call_bytes * k)
+                        (
+                            fa.frame_mem_peak.saturating_mul(k).saturating_add(cm_max),
+                            fa.frame_cache_peak.saturating_add(cc_max),
+                            fa.frame_call_bytes.saturating_mul(k).saturating_add(ccall_max),
+                        )
                     }
                 } else {
                     (
-                        fa.frame_mem_peak + cm_max,
-                        fa.frame_cache_peak + cc_max,
-                        fa.frame_call_bytes + ccall_max,
+                        fa.frame_mem_peak.saturating_add(cm_max),
+                        fa.frame_cache_peak.saturating_add(cc_max),
+                        fa.frame_call_bytes.saturating_add(ccall_max),
                     )
                 }
             } else {
                 (
-                    fa.frame_mem_peak + cm_max,
-                    fa.frame_cache_peak + cc_max,
-                    fa.frame_call_bytes + ccall_max,
+                    fa.frame_mem_peak.saturating_add(cm_max),
+                    fa.frame_cache_peak.saturating_add(cc_max),
+                    fa.frame_call_bytes.saturating_add(ccall_max),
                 )
             };
 

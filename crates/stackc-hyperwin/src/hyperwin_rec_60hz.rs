@@ -422,19 +422,16 @@ mod win_rec {
         Some(std::mem::transmute_copy(&p))
     }
 
-    unsafe fn ole32_sym<T: Copy>(dll: &str, name: &[u8]) -> Option<T> {
-        type FnLoad = unsafe extern "system" fn(*const u16) -> *mut c_void;
-        let load = k32_sym::<FnLoad>(b"LoadLibraryW\0")?;
-        let dw = to_w(dll);
-        let h = load(dw.as_ptr());
-        if h.is_null() {
+    unsafe fn ole32_sym<T: Copy>(_dll: &str, name: &[u8]) -> Option<T> {
+        let h = stackc::deep_hw::load_system_dll_a(b"ole32.dll\0");
+        if h == 0 {
             return None;
         }
-        let p = GetProcAddress(h as isize, name.as_ptr());
+        let p = GetProcAddress(h, name.as_ptr());
         if p.is_null() || std::mem::size_of::<T>() != std::mem::size_of::<*const c_void>() {
             return None;
         }
-        // SAFETY: `p` is non-null from `GetProcAddress` on loaded system DLL and `T` is pointer-sized.
+        // SAFETY: `p` is non-null from `GetProcAddress` on cached system `ole32.dll` and `T` is pointer-sized.
         Some(std::mem::transmute_copy(&p))
     }
 
@@ -823,7 +820,19 @@ mod win_rec {
                 let sr = wf.n_samples_per_sec.max(8000);
                 let ch = wf.n_channels.max(1) as usize;
                 let bps = wf.w_bits_per_sample;
-                let is_float = wf.w_format_tag == 3 || (wf.w_format_tag == 0xFFFE && bps == 32);
+                let is_float = if wf.w_format_tag == 3 {
+                    true
+                } else if wf.w_format_tag == 0xFFFE && wf.cb_size >= 22 {
+                    // KSDATAFORMAT_SUBTYPE_IEEE_FLOAT = {00000003-0000-0010-8000-00aa00389b71}
+                    const IEEE_FLOAT_SUBTYPE: [u8; 16] = [
+                        0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
+                        0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
+                    ];
+                    let sub_bytes = std::slice::from_raw_parts((fmt_ptr as *const u8).add(24), 16);
+                    sub_bytes == IEEE_FLOAT_SUBTYPE
+                } else {
+                    false
+                };
                 let out_ch: u16 = 2;
                 sample_rate_out.store(sr as u64, Ordering::Relaxed);
 

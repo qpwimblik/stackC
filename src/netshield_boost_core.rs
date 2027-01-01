@@ -39,27 +39,9 @@ pub struct NetPostureReport {
 }
 
 #[cfg(windows)]
+#[inline]
 fn reg_read_dword(subkey: &str, value_name: &str) -> Option<u32> {
-    use std::ffi::c_void;
-    const HKEY_LOCAL_MACHINE: *mut c_void = 0x8000_0002_usize as *mut c_void;
-    const KEY_READ: u32 = 0x20019;
-    #[link(name = "advapi32")]
-    extern "system" {
-        fn RegOpenKeyExW(hkey: *mut c_void, sub: *const u16, opts: u32, sam: u32, out: *mut *mut c_void) -> i32;
-        fn RegQueryValueExW(hkey: *mut c_void, name: *const u16, res: *mut u32, ty: *mut u32, data: *mut u8, len: *mut u32) -> i32;
-        fn RegCloseKey(hkey: *mut c_void) -> i32;
-    }
-    let sub_w: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
-    let val_w: Vec<u16> = value_name.encode_utf16().chain(std::iter::once(0)).collect();
-    let mut hkey: *mut c_void = std::ptr::null_mut();
-    let rc = unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, sub_w.as_ptr(), 0, KEY_READ, &mut hkey) };
-    if rc != 0 { return None; }
-    let mut data: u32 = 0;
-    let mut len: u32 = 4;
-    let mut ty: u32 = 0;
-    let qrc = unsafe { RegQueryValueExW(hkey, val_w.as_ptr(), std::ptr::null_mut(), &mut ty, (&mut data as *mut u32).cast::<u8>(), &mut len) };
-    unsafe { RegCloseKey(hkey); }
-    if qrc == 0 && (ty == 4 || ty == 5) { Some(data) } else { None }
+    crate::deep_hw::reg_read_dword(0x8000_0002, subkey, value_name)
 }
 
 #[cfg(not(windows))]
@@ -120,28 +102,67 @@ pub fn audit_windows_net_posture() -> NetPostureReport {
 }
 
 pub fn export_hardening_script() -> String {
-    r#"# NetShieldBoost v1.0.0 — Reversible Windows Timing & Internet Security Hardening
-# Review carefully and run in an elevated PowerShell prompt ONLY if desired.
-# Pass -Revert to undo these settings.
-param([switch]$Revert)
-$ErrorActionPreference = 'Stop'
-
-if ($Revert) {
-    Write-Output 'Reverting NetShieldBoost settings...'
-    Remove-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters' -Name 'SynAttackProtect' -ErrorAction SilentlyContinue
-    Remove-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters' -Name 'EnableAutoDoh' -ErrorAction SilentlyContinue
-    netsh int tcp set global timestamps=default | Out-Null
-    Write-Output 'Reverted cleanly.'
-    exit 0
-}
-
-Write-Output 'Applying reversible timing, SYN-cookie, DoH & firewall hardening...'
-Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters' -Name 'SynAttackProtect' -Value 1 -Type DWord
-Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters' -Name 'EnableAutoDoh' -Value 2 -Type DWord
-netsh int tcp set global timestamps=disabled | Out-Null
-Set-NetFirewallProfile -Profile Domain,Public,Private -Enabled True
-Write-Output 'Done! Verify in NetShieldBoost -> Audit Windows Posture.'
-"#.to_string()
+    "\u{FEFF}# NetShieldBoost v1.0.0 — Reversible Windows Timing & Internet Security Hardening\r\n\
+# Review carefully and run in an elevated PowerShell prompt ONLY if desired.\r\n\
+# Pass -Revert to undo these settings.\r\n\
+param([switch]$Revert)\r\n\
+$ErrorActionPreference = 'Stop'\r\n\
+$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)\r\n\
+if (-not $isAdmin) { Write-Error 'Run this script in an elevated (Administrator) PowerShell window.'; exit 1 }\r\n\
+$bakDir = Join-Path $env:WINDIR 'System32\\NetShieldBoostBak'\r\n\
+function Test-NoReparse([string]$p) { $it = Get-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue; if ($null -eq $it) { return $true }; return (-not ($it.Attributes -band [IO.FileAttributes]::ReparsePoint)) }\r\n\
+if (-not (Test-NoReparse $bakDir)) { Write-Error 'Refusing reparse point backup directory.'; exit 1 }\r\n\
+$bakFile = Join-Path $bakDir 'prior_tcp_doh.txt'\r\n\
+if ($Revert) {\r\n\
+    Write-Output 'Reverting NetShieldBoost settings...'\r\n\
+    if ((Test-Path -LiteralPath $bakFile) -and (Test-NoReparse $bakFile)) {\r\n\
+        Get-Content -LiteralPath $bakFile | ForEach-Object {\r\n\
+            $sp = $_ -split '=', 2\r\n\
+            if ($sp.Count -eq 2 -and $sp[0] -eq 'SynAttackProtect') {\r\n\
+                if ($sp[1] -eq '<ABSENT>') { Remove-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters' -Name 'SynAttackProtect' -ErrorAction SilentlyContinue }\r\n\
+                elseif ($sp[1] -match '^[0-9]+$') { Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters' -Name 'SynAttackProtect' -Value ([int]$sp[1]) -Type DWord }\r\n\
+            } elseif ($sp.Count -eq 2 -and $sp[0] -eq 'EnableAutoDoh') {\r\n\
+                if ($sp[1] -eq '<ABSENT>') { Remove-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Dnscache\\Parameters' -Name 'EnableAutoDoh' -ErrorAction SilentlyContinue }\r\n\
+                elseif ($sp[1] -match '^[0-9]+$') { Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Dnscache\\Parameters' -Name 'EnableAutoDoh' -Value ([int]$sp[1]) -Type DWord }\r\n\
+            } elseif ($sp.Count -eq 2 -and $sp[0] -match '^Fw_(Domain|Public|Private)$') {\r\n\
+                $prof = $Matches[1]\r\n\
+                if (Get-Command Set-NetFirewallProfile -ErrorAction SilentlyContinue) {\r\n\
+                    try {\r\n\
+                        if ($sp[1] -eq 'True') { Set-NetFirewallProfile -Profile $prof -Enabled True }\r\n\
+                        elseif ($sp[1] -eq 'False') { Set-NetFirewallProfile -Profile $prof -Enabled False }\r\n\
+                    } catch { Write-Warning \"Firewall revert failed for $prof : $_\" }\r\n\
+                }\r\n\
+            }\r\n\
+        }\r\n\
+        Remove-Item -LiteralPath $bakFile -Force -ErrorAction SilentlyContinue\r\n\
+    } else {\r\n\
+        Remove-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters' -Name 'SynAttackProtect' -ErrorAction SilentlyContinue\r\n\
+        Remove-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Dnscache\\Parameters' -Name 'EnableAutoDoh' -ErrorAction SilentlyContinue\r\n\
+    }\r\n\
+    netsh int tcp set global timestamps=default | Out-Null\r\n\
+    Write-Output 'Reverted cleanly.'\r\n\
+    exit 0\r\n\
+}\r\n\
+if (-not (Test-Path -LiteralPath $bakDir)) { New-Item -ItemType Directory -Force -Path $bakDir | Out-Null }\r\n\
+if ((Test-NoReparse $bakFile) -and -not (Test-Path -LiteralPath $bakFile)) {\r\n\
+    $t = Get-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters' -Name 'SynAttackProtect' -ErrorAction SilentlyContinue\r\n\
+    $d = Get-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Dnscache\\Parameters' -Name 'EnableAutoDoh' -ErrorAction SilentlyContinue\r\n\
+    $sv = if ($null -ne $t) { $t.SynAttackProtect } else { '<ABSENT>' }\r\n\
+    $dv = if ($null -ne $d) { $d.EnableAutoDoh } else { '<ABSENT>' }\r\n\
+    $lines = @(\"SynAttackProtect=$sv\", \"EnableAutoDoh=$dv\")\r\n\
+    if (Get-Command Get-NetFirewallProfile -ErrorAction SilentlyContinue) {\r\n\
+        try { foreach ($fp in (Get-NetFirewallProfile)) { $lines += \"Fw_$($fp.Name)=$($fp.Enabled)\" } } catch {}\r\n\
+    }\r\n\
+    Set-Content -LiteralPath $bakFile -Value $lines -Encoding ASCII\r\n\
+}\r\n\
+Write-Output 'Applying reversible timing, SYN-cookie, DoH & firewall hardening...'\r\n\
+Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters' -Name 'SynAttackProtect' -Value 1 -Type DWord\r\n\
+Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Dnscache\\Parameters' -Name 'EnableAutoDoh' -Value 2 -Type DWord\r\n\
+netsh int tcp set global timestamps=disabled | Out-Null\r\n\
+if (Get-Command Set-NetFirewallProfile -ErrorAction SilentlyContinue) {\r\n\
+    try { Set-NetFirewallProfile -Profile Domain,Public,Private -Enabled True } catch { Write-Warning \"Set-NetFirewallProfile failed: $_\" }\r\n\
+}\r\n\
+Write-Output 'Done! Verify in NetShieldBoost -> Audit Windows Posture.'\r\n".to_string()
 }
 
 // ============================================================================
@@ -385,13 +406,12 @@ pub struct NetPolicyReport {
 }
 
 fn build_dimacs(nv: usize, rules: &[&NetRule]) -> String {
-    let mut s = format!("p cnf {} {}\n", nv, rules.len());
-    for r in rules { s.push_str(&r.clause); s.push('\n'); }
-    s
+    let cls: Vec<&str> = rules.iter().map(|r| r.clause.as_str()).collect();
+    crate::hypersat::build_dimacs_cnf(nv, &cls)
 }
 
 pub fn check_network_policies(inject_conflict: bool) -> NetPolicyReport {
-    let rules = vec![
+    let rules = [
         NetRule { id: "N1_FirewallStealthDrop".into(), desc: "Drop unsolicited inbound probes silently".into(), clause: "1 0".into(), fix: "Keep public profile stealth drop enabled.".into() },
         NetRule { id: "N2_SynCookieStateless".into(), desc: "Enable stateless SYN cookies under flood".into(), clause: "2 0".into(), fix: "Keep SynAttackProtect=1.".into() },
         NetRule { id: "N3_DohEncryptedDns".into(), desc: "Require encrypted DNS-over-HTTPS".into(), clause: "3 0".into(), fix: "Enable Auto-DoH (2).".into() },
@@ -440,7 +460,7 @@ pub fn verify_netshield_seal(content: &str) -> (bool, String) {
     let marker = format!("\n{SEAL_MARKER}\nSHA256=");
     let Some(pos) = norm.rfind(&marker) else { return (false, "TAMPER_FAIL|Missing seal".into()); };
     let exp = norm[pos + marker.len()..].lines().next().unwrap_or("").trim().to_ascii_lowercase();
-    let act = sha256_hex(norm[..pos].as_bytes()).to_ascii_lowercase();
+    let act = sha256_hex(&norm.as_bytes()[..pos]).to_ascii_lowercase();
     if exp.len() == 64 && act == exp { (true, format!("VERIFIED|SHA256={act}")) } else { (false, "TAMPER_FAIL|Digest mismatch".into()) }
 }
 

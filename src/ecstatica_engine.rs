@@ -43,8 +43,30 @@ pub struct CpuTimingStats {
 }
 
 const LUT_SIZE: usize = 4096;
-const LUT_MAX_HDR: f32 = 12.0;
-const INV_LUT_SCALE: f32 = ((LUT_SIZE - 1) as f32) / LUT_MAX_HDR;
+const LUT_MAX_F: f32 = (LUT_SIZE - 1) as f32;
+
+#[inline(always)]
+fn iec_srgb_oetf(x: f32) -> f32 {
+    let c = x.clamp(0.0, 1.0);
+    if c <= 0.003_130_8 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+#[inline(always)]
+fn ign_f32(px: f32, py: f32) -> f32 {
+    let s = (px * 0.06711056 + py * 0.00583715).fract() * 52.9829189;
+    s.fract()
+}
+
+#[inline(always)]
+fn ign_tri_i32(px: usize, py: usize) -> i32 {
+    let i1 = ign_f32(px as f32, py as f32);
+    let i2 = ign_f32(px as f32 + 1.0, py as f32 + 1.0);
+    ((i1 + i2 - 1.0) * 128.0) as i32
+}
 
 
 #[derive(Clone, Copy, Debug)]
@@ -71,13 +93,16 @@ pub struct CpuEcstaticaRenderer {
     pub h: usize,
     hdr: Vec<[f32; 4]>,
     dof: Vec<[f32; 4]>,
-    bloom_a: Vec<[f32; 3]>,
-    bloom_b: Vec<[f32; 3]>,
+    bloom_a: Vec<[f32; 4]>,
+    bloom_b: Vec<[f32; 4]>,
+    bloom_c: Vec<[f32; 4]>,
+    bloom_d: Vec<[f32; 4]>,
     bloom_h_nz: Vec<bool>,
     bloom_v_nz: Vec<bool>,
     dof_band_active: Vec<AtomicBool>,
+    dof_tile_min_neg: Vec<f32>,
     pub rgba8: Vec<u8>,
-    aces_lut: Vec<u8>,
+    aces_lut: Vec<u16>,
     vig_x: Vec<f32>,
     cloud_lut: SkyCloudLut,
     cam_horizon: CameraHorizonCache,
@@ -93,12 +118,15 @@ impl CpuEcstaticaRenderer {
     pub fn new(w: usize, h: usize) -> Self {
         let bw = (w / 4).max(32);
         let bh = (h / 4).max(32);
+        let bw2 = (bw / 2).max(16);
+        let bh2 = (bh / 2).max(16);
         let tiles_n = w.div_ceil(TILE_SIZE) * h.div_ceil(TILE_SIZE);
         let mut aces_lut = Vec::with_capacity(LUT_SIZE);
         for i in 0..LUT_SIZE {
-            let x = (i as f32) * (LUT_MAX_HDR / ((LUT_SIZE - 1) as f32));
-            let y = aces_tonemap(x).powf(1.0 / 2.2);
-            aces_lut.push((y * 255.0).clamp(0.0, 255.0) as u8);
+            let u = (i as f32) / LUT_MAX_F;
+            let x = 0.5 * u / (1.0 - u).max(1e-5);
+            let y = iec_srgb_oetf(aces_tonemap(x));
+            aces_lut.push((y * 65280.0).round().clamp(0.0, 65280.0) as u16);
         }
         let inv_w = 1.0 / (w.max(1) as f32);
         let vig_x = (0..w)
@@ -112,11 +140,14 @@ impl CpuEcstaticaRenderer {
             h,
             hdr: vec![[0.0; 4]; w * h],
             dof: vec![[0.0; 4]; w * h],
-            bloom_a: vec![[0.0; 3]; bw * bh],
-            bloom_b: vec![[0.0; 3]; bw * bh],
+            bloom_a: vec![[0.0; 4]; bw * bh],
+            bloom_b: vec![[0.0; 4]; bw * bh],
+            bloom_c: vec![[0.0; 4]; bw2 * bh2],
+            bloom_d: vec![[0.0; 4]; bw2 * bh2],
             bloom_h_nz: vec![false; bh],
             bloom_v_nz: vec![false; bh],
             dof_band_active: (0..bh).map(|_| AtomicBool::new(false)).collect(),
+            dof_tile_min_neg: vec![0.0; bw * bh],
             rgba8: vec![255; w * h * 4],
             aces_lut,
             vig_x,
@@ -145,14 +176,19 @@ impl CpuEcstaticaRenderer {
             self.h = h;
             let bw = (w / 4).max(32);
             let bh = (h / 4).max(32);
+            let bw2 = (bw / 2).max(16);
+            let bh2 = (bh / 2).max(16);
             let tiles_n = w.div_ceil(TILE_SIZE) * h.div_ceil(TILE_SIZE);
             self.hdr.resize(w * h, [0.0; 4]);
             self.dof.resize(w * h, [0.0; 4]);
-            self.bloom_a.resize(bw * bh, [0.0; 3]);
-            self.bloom_b.resize(bw * bh, [0.0; 3]);
+            self.bloom_a.resize(bw * bh, [0.0; 4]);
+            self.bloom_b.resize(bw * bh, [0.0; 4]);
+            self.bloom_c.resize(bw2 * bh2, [0.0; 4]);
+            self.bloom_d.resize(bw2 * bh2, [0.0; 4]);
             self.bloom_h_nz.resize(bh, false);
             self.bloom_v_nz.resize(bh, false);
             self.dof_band_active.resize_with(bh, || AtomicBool::new(false));
+            self.dof_tile_min_neg.resize(bw * bh, 0.0);
             self.rgba8.resize(w * h * 4, 255);
             self.hf_zbuf.resize(w * h, FAR_VIEW_DIST);
             self.mesh_st.resize(w, h, tiles_n);
@@ -188,8 +224,10 @@ impl CpuEcstaticaRenderer {
     #[inline]
     #[allow(dead_code)]
     fn lut_encode(&self, v: f32) -> u8 {
-        let idx = (v.clamp(0.0, LUT_MAX_HDR) * INV_LUT_SCALE) as usize;
-        self.aces_lut[idx]
+        let x = v.max(0.0);
+        let u = x / (x + 0.5);
+        let idx = (u * LUT_MAX_F).clamp(0.0, LUT_MAX_F) as usize;
+        (self.aces_lut[idx] >> 8) as u8
     }
     pub fn hf_engine_capabilities(&self, ecc: f32, focus: f32) -> HfEngineCapabilities {
         let q = hf_select_quant_preset(self.tspline_grid.visible_count.max(1));
@@ -1191,194 +1229,190 @@ impl CpuEcstaticaRenderer {
             let ba_ptr = SendSlicePtr::new(&mut self.bloom_a);
             pool.par_for(bh, 8, |by0, by1| {
                 for by in by0..by1 {
-                    let sy0 = (by * 4).min(h - 1);
-                    let sy1 = (sy0 + 2).min(h - 1);
-                    let r0 = sy0 * w;
-                    let r1 = sy1 * w;
+                    let sy_base = by * 4;
                     for bx in 0..bw {
-                        let sx0 = (bx * 4).min(w - 1);
-                        let sx1 = (sx0 + 2).min(w - 1);
-                        let (p0, p1, p2, p3) = unsafe {
-                            (
-                                *hdr_ro.get_unchecked(r0 + sx0),
-                                *hdr_ro.get_unchecked(r0 + sx1),
-                                *hdr_ro.get_unchecked(r1 + sx0),
-                                *hdr_ro.get_unchecked(r1 + sx1),
-                            )
-                        };
-                        let p = [
-                            0.25 * (p0[0] + p1[0] + p2[0] + p3[0]),
-                            0.25 * (p0[1] + p1[1] + p2[1] + p3[1]),
-                            0.25 * (p0[2] + p1[2] + p2[2] + p3[2]),
-                        ];
+                        let sx_base = bx * 4;
+                        let mut acc = [0.0_f32; 3];
+                        let mut w_tot = 0.0_f32;
+                        for dy in 0..4usize {
+                            let sy = (sy_base + dy).min(h - 1);
+                            let row = sy * w;
+                            for dx in 0..4usize {
+                                let sx = (sx_base + dx).min(w - 1);
+                                let c = unsafe { *hdr_ro.get_unchecked(row + sx) };
+                                let lum = (c[0] * 0.2126 + c[1] * 0.7152 + c[2] * 0.0722).max(0.0);
+                                let kw = 1.0 / (1.0 + lum);
+                                acc[0] += c[0].max(0.0) * kw;
+                                acc[1] += c[1].max(0.0) * kw;
+                                acc[2] += c[2].max(0.0) * kw;
+                                w_tot += kw;
+                            }
+                        }
+                        let inv_w = if w_tot > 1e-6 { 1.0 / w_tot } else { 0.0 };
+                        let p = [acc[0] * inv_w, acc[1] * inv_w, acc[2] * inv_w];
                         let lum = p[0] * 0.2126 + p[1] * 0.7152 + p[2] * 0.0722;
                         let ex = (lum - 0.96).max(0.0);
-                        let thr = (ex * ex / (ex + 0.32).max(1e-4)).max(0.0);
+                        let thr = (ex * ex / (ex + 0.32).max(1e-4)) / lum.max(1e-4);
                         unsafe {
-                            ba_ptr.write(by * bw + bx, [p[0] * thr, p[1] * thr, p[2] * thr]);
+                            ba_ptr.write(by * bw + bx, [p[0] * thr, p[1] * thr, p[2] * thr, 0.0]);
                         }
                     }
                 }
             });
         } else {
-            // Band-selective zero-copy Vogel DoF + L1-hot quarter-res bloom bright-pass downsample
+            // Per-4x4-tile min-negative-CoC pass for near-field foreground bleed
             let hdr_ro = &self.hdr;
             let dof_ptr = SendSlicePtr::new(&mut self.dof);
             let ba_ptr = SendSlicePtr::new(&mut self.bloom_a);
             let dof_active_ro = &self.dof_band_active;
-            let vogel: [[f32; 2]; 12] = [
-                [0.20, 0.00], [-0.26, 0.24], [0.03, -0.45], [0.42, 0.37],
-                [-0.63, -0.11], [0.38, -0.59], [0.22, 0.72], [-0.73, 0.36],
-                [0.75, -0.35], [-0.41, -0.78], [-0.14, 0.92], [0.91, 0.24],
+            let tile_min_ptr = SendSlicePtr::new(&mut self.dof_tile_min_neg);
+            pool.par_for(bh, 8, |by0, by1| {
+                for by in by0..by1 {
+                    let sy_base = by * 4;
+                    let band_has = dof_active_ro[by].load(Ordering::Relaxed);
+                    for bx in 0..bw {
+                        let mut mn = 0.0_f32;
+                        if band_has {
+                            let sx_base = bx * 4;
+                            for dy in 0..4usize {
+                                let sy = (sy_base + dy).min(h - 1);
+                                let row = sy * w;
+                                for dx in 0..4usize {
+                                    let sx = (sx_base + dx).min(w - 1);
+                                    let coc = unsafe { (*hdr_ro.get_unchecked(row + sx))[3] };
+                                    if coc < mn {
+                                        mn = coc;
+                                    }
+                                }
+                            }
+                        }
+                        unsafe { tile_min_ptr.write(by * bw + bx, mn); }
+                    }
+                }
+            });
+            let tile_min_ro = &self.dof_tile_min_neg;
+            // IGN-rotated 8-tap Vogel disk (smooth, pop-free)
+            let vogel8: [[f32; 2]; 8] = [
+                [0.250, 0.000], [-0.320, 0.295], [0.038, -0.558], [0.520, 0.458],
+                [-0.778, -0.136], [0.468, -0.730], [0.272, 0.892], [-0.902, 0.445],
             ];
+            let max_rad = (0.006 * (h as f32)).clamp(3.0, 10.0);
             pool.par_for(bh, 4, |by0, by1| {
-                let max_rad = 4.2_f32;
                 let wf = (w - 1) as f32;
                 let hf = (h - 1) as f32;
                 for by in by0..by1 {
+                    let mut band_near_bleed = false;
+                    let by_lo = by.saturating_sub(1);
+                    let by_hi = (by + 1).min(bh - 1);
                     let band_has_dof = dof_active_ro[by].load(Ordering::Relaxed);
-                    if band_has_dof {
+                    if !band_has_dof {
+                        for nby in by_lo..=by_hi {
+                            if dof_active_ro[nby].load(Ordering::Relaxed) {
+                                band_near_bleed = true;
+                                break;
+                            }
+                        }
+                    }
+                    if band_has_dof || band_near_bleed {
                         let y0 = (by * 4).min(h);
                         let y1 = (y0 + 4).min(h);
                         for py in y0..y1 {
                             let row = py * w;
                             let pyf = py as f32;
-                            let mut px = 0usize;
-                            while px + 4 <= w {
-                                let base_row = row + px;
-                                let (c0, c1, c2, c3) = unsafe {
-                                    (
-                                        *hdr_ro.get_unchecked(base_row),
-                                        *hdr_ro.get_unchecked(base_row + 1),
-                                        *hdr_ro.get_unchecked(base_row + 2),
-                                        *hdr_ro.get_unchecked(base_row + 3),
-                                    )
-                                };
-                                let ac0 = c0[3].abs();
-                                let ac1 = c1[3].abs();
-                                let ac2 = c2[3].abs();
-                                let ac3 = c3[3].abs();
-                                let max_c = ac0.max(ac1).max(ac2).max(ac3);
-                                let min_c = ac0.min(ac1).min(ac2).min(ac3);
-                                let flat_far = max_c < 0.56 && (max_c - min_c) < 0.055 && {
-                                    let mr = c0[0].max(c1[0]).max(c2[0]).max(c3[0]) - c0[0].min(c1[0]).min(c2[0]).min(c3[0]);
-                                    let mg = c0[1].max(c1[1]).max(c2[1]).max(c3[1]) - c0[1].min(c1[1]).min(c2[1]).min(c3[1]);
-                                    let mb = c0[2].max(c1[2]).max(c2[2]).max(c3[2]) - c0[2].min(c1[2]).min(c2[2]).min(c3[2]);
-                                    mr.max(mg).max(mb) < 0.009
-                                };
-                                if (ac0 < 0.08 && ac1 < 0.08 && ac2 < 0.08 && ac3 < 0.08) || flat_far {
-                                    unsafe {
-                                        dof_ptr.write(base_row, c0);
-                                        dof_ptr.write(base_row + 1, c1);
-                                        dof_ptr.write(base_row + 2, c2);
-                                        dof_ptr.write(base_row + 3, c3);
-                                    }
-                                    px += 4;
-                                    continue;
-                                }
-                                for (ox, c) in [c0, c1, c2, c3].into_iter().enumerate() {
-                                    let cur_x = px + ox;
-                                    let coc_c = c[3].abs();
-                                    if coc_c < 0.08 {
-                                        unsafe { dof_ptr.write(row + cur_x, c); }
-                                        continue;
-                                    }
-                                    let rad = coc_c * max_rad;
-                                    let pxf = cur_x as f32;
-                                    let mut acc = [c[0], c[1], c[2]];
-                                    let mut w_tot = 1.0_f32;
-                                    let step = if coc_c < 0.36 { 2 } else { 1 };
-                                    let mut ti = 0usize;
-                                    while ti < 12 {
-                                        let tap = vogel[ti];
-                                        let sx = (pxf + tap[0] * rad + 0.5).clamp(0.0, wf) as usize;
-                                        let sy = (pyf + tap[1] * rad + 0.5).clamp(0.0, hf) as usize;
-                                        let sc = unsafe { *hdr_ro.get_unchecked(sy * w + sx) };
-                                        let tap_w = 0.25 + 0.75 * sc[3].abs().min(1.0);
-                                        acc[0] += sc[0] * tap_w;
-                                        acc[1] += sc[1] * tap_w;
-                                        acc[2] += sc[2] * tap_w;
-                                        w_tot += tap_w;
-                                        ti += step;
-                                    }
-                                    let inv = 1.0 / w_tot;
-                                    unsafe {
-                                        dof_ptr.write(row + cur_x, [acc[0] * inv, acc[1] * inv, acc[2] * inv, c[3]]);
-                                    }
-                                }
-                                px += 4;
-                            }
-                            while px < w {
+                            for px in 0..w {
                                 let c = unsafe { *hdr_ro.get_unchecked(row + px) };
-                                let coc_c = c[3].abs();
-                                if coc_c < 0.08 {
-                                    unsafe { dof_ptr.write(row + px, c); }
-                                    px += 1;
+                                let bx = (px >> 2).min(bw - 1);
+                                let bx_lo = bx.saturating_sub(1);
+                                let bx_hi = (bx + 1).min(bw - 1);
+                                let mut min_neg = 0.0_f32;
+                                for nby in by_lo..=by_hi {
+                                    let nrow = nby * bw;
+                                    for nbx in bx_lo..=bx_hi {
+                                        let v = unsafe { *tile_min_ro.get_unchecked(nrow + nbx) };
+                                        if v < min_neg {
+                                            min_neg = v;
+                                        }
+                                    }
+                                }
+                                let coc_abs = c[3].abs();
+                                let near_rad = (-min_neg).min(1.0);
+                                let gather_coc = coc_abs.max(near_rad);
+                                if gather_coc < 0.08 {
+                                    if band_has_dof {
+                                        unsafe { dof_ptr.write(row + px, c); }
+                                    }
                                     continue;
                                 }
-                                let rad = coc_c * max_rad;
+                                let rad = gather_coc * max_rad;
                                 let pxf = px as f32;
+                                let ang = ign_f32(pxf, pyf) * (2.0 * std::f32::consts::PI);
+                                let (sa, ca) = ang.sin_cos();
+                                let is_bg = c[3] >= 0.0;
                                 let mut acc = [c[0], c[1], c[2]];
                                 let mut w_tot = 1.0_f32;
-                                let step = if coc_c < 0.36 { 2 } else { 1 };
-                                let mut ti = 0usize;
-                                while ti < 12 {
-                                    let tap = vogel[ti];
-                                    let sx = (pxf + tap[0] * rad + 0.5).clamp(0.0, wf) as usize;
-                                    let sy = (pyf + tap[1] * rad + 0.5).clamp(0.0, hf) as usize;
+                                for tap in vogel8 {
+                                    let rx = tap[0] * ca - tap[1] * sa;
+                                    let ry = tap[0] * sa + tap[1] * ca;
+                                    let sx = (pxf + rx * rad + 0.5).clamp(0.0, wf) as usize;
+                                    let sy = (pyf + ry * rad + 0.5).clamp(0.0, hf) as usize;
                                     let sc = unsafe { *hdr_ro.get_unchecked(sy * w + sx) };
-                                    let tap_w = 0.25 + 0.75 * sc[3].abs().min(1.0);
+                                    let tap_w = if is_bg {
+                                        if sc[3] < 0.0 {
+                                            // Foreground bleed over background
+                                            (-sc[3]).min(1.0) * 1.25
+                                        } else if sc[3] >= c[3] - 0.05 {
+                                            0.25 + 0.75 * sc[3].min(1.0)
+                                        } else {
+                                            0.0
+                                        }
+                                    } else {
+                                        // Foreground center: accept foreground strongly, softly reject sharp bg
+                                        0.20 + 0.80 * (-sc[3]).clamp(0.0, 1.0)
+                                    };
                                     acc[0] += sc[0] * tap_w;
                                     acc[1] += sc[1] * tap_w;
                                     acc[2] += sc[2] * tap_w;
                                     w_tot += tap_w;
-                                    ti += step;
                                 }
                                 let inv = 1.0 / w_tot;
                                 unsafe {
                                     dof_ptr.write(row + px, [acc[0] * inv, acc[1] * inv, acc[2] * inv, c[3]]);
                                 }
-                                px += 1;
                             }
                         }
                     }
-                    let sy0 = (by * 4).min(h - 1);
-                    let sy1 = (sy0 + 2).min(h - 1);
-                    let r0 = sy0 * w;
-                    let r1 = sy1 * w;
-                    let row_ok = band_has_dof && (by * 4 + 2 < h);
+                    let sy_base = by * 4;
+                    let use_dof_buf = band_has_dof || band_near_bleed;
                     for bx in 0..bw {
-                        let sx0 = (bx * 4).min(w - 1);
-                        let sx1 = (sx0 + 2).min(w - 1);
-                        let (p0, p1, p2, p3) = if row_ok {
-                            unsafe {
-                                (
-                                    *dof_ptr.get_mut(r0 + sx0),
-                                    *dof_ptr.get_mut(r0 + sx1),
-                                    *dof_ptr.get_mut(r1 + sx0),
-                                    *dof_ptr.get_mut(r1 + sx1),
-                                )
+                        let sx_base = bx * 4;
+                        let mut acc = [0.0_f32; 3];
+                        let mut w_tot = 0.0_f32;
+                        for dy in 0..4usize {
+                            let sy = (sy_base + dy).min(h - 1);
+                            let row = sy * w;
+                            for dx in 0..4usize {
+                                let sx = (sx_base + dx).min(w - 1);
+                                let c = if use_dof_buf && sy < h {
+                                    let d_c = unsafe { *dof_ptr.get_mut(row + sx) };
+                                    if band_has_dof || d_c[3] != 0.0 { d_c } else { unsafe { *hdr_ro.get_unchecked(row + sx) } }
+                                } else {
+                                    unsafe { *hdr_ro.get_unchecked(row + sx) }
+                                };
+                                let lum = (c[0] * 0.2126 + c[1] * 0.7152 + c[2] * 0.0722).max(0.0);
+                                let kw = 1.0 / (1.0 + lum);
+                                acc[0] += c[0].max(0.0) * kw;
+                                acc[1] += c[1].max(0.0) * kw;
+                                acc[2] += c[2].max(0.0) * kw;
+                                w_tot += kw;
                             }
-                        } else {
-                            unsafe {
-                                (
-                                    *hdr_ro.get_unchecked(r0 + sx0),
-                                    *hdr_ro.get_unchecked(r0 + sx1),
-                                    *hdr_ro.get_unchecked(r1 + sx0),
-                                    *hdr_ro.get_unchecked(r1 + sx1),
-                                )
-                            }
-                        };
-                        let p = [
-                            0.25 * (p0[0] + p1[0] + p2[0] + p3[0]),
-                            0.25 * (p0[1] + p1[1] + p2[1] + p3[1]),
-                            0.25 * (p0[2] + p1[2] + p2[2] + p3[2]),
-                        ];
+                        }
+                        let inv_w = if w_tot > 1e-6 { 1.0 / w_tot } else { 0.0 };
+                        let p = [acc[0] * inv_w, acc[1] * inv_w, acc[2] * inv_w];
                         let lum = p[0] * 0.2126 + p[1] * 0.7152 + p[2] * 0.0722;
                         let ex = (lum - 0.96).max(0.0);
-                        let thr = (ex * ex / (ex + 0.32).max(1e-4)).max(0.0);
+                        let thr = (ex * ex / (ex + 0.32).max(1e-4)) / lum.max(1e-4);
                         unsafe {
-                            ba_ptr.write(by * bw + bx, [p[0] * thr, p[1] * thr, p[2] * thr]);
+                            ba_ptr.write(by * bw + bx, [p[0] * thr, p[1] * thr, p[2] * thr, 0.0]);
                         }
                     }
                 }
@@ -1403,12 +1437,15 @@ impl CpuEcstaticaRenderer {
         let hdr_ro = &self.hdr;
         let dof_ro = &self.dof;
         let dof_active_ro = &self.dof_band_active;
+        let bw2 = (bw / 2).max(16);
+        let bh2 = (bh / 2).max(16);
 
         let ba_ro = &self.bloom_a;
         let bb_ptr = SendSlicePtr::new(&mut self.bloom_b);
         let bhnz_ptr = SendSlicePtr::new(&mut self.bloom_h_nz);
         let any_bloom_h = AtomicBool::new(false);
         let weights = [0.227027_f32, 0.1945946, 0.1216216, 0.054054, 0.016216];
+        let use_avx2 = crate::ecstatica_core::cpu_has_avx2_fma();
         pool.par_for(bh, 16, |by0, by1| {
             let mut local_any_h = false;
             for by in by0..by1 {
@@ -1424,21 +1461,30 @@ impl CpuEcstaticaRenderer {
                 unsafe { bhnz_ptr.write(by, row_nz); }
                 if !row_nz {
                     for bx in 0..bw {
-                        unsafe { bb_ptr.write(row + bx, [0.0; 3]); }
+                        unsafe { bb_ptr.write(row + bx, [0.0; 4]); }
                     }
                     continue;
                 }
                 local_any_h = true;
-                for bx in 0..bw {
-                    let mut acc = mul3(ba_ro[row + bx], weights[0]);
-                    for k in 1..5 {
-                        let x_p = (bx + k).min(bw - 1);
-                        let x_m = bx.saturating_sub(k);
-                        acc = add3(acc, mul3(add3(ba_ro[row + x_p], ba_ro[row + x_m]), weights[k]));
-                    }
+                #[cfg(target_arch = "x86_64")]
+                if use_avx2 {
                     unsafe {
-                        bb_ptr.write(row + bx, acc);
+                        bloom_blur_h_row_avx2(ba_ro, bb_ptr, row, bw, &weights);
                     }
+                    continue;
+                }
+                for bx in 0..bw {
+                    let c0 = ba_ro[row + bx];
+                    let mut acc = [c0[0] * weights[0], c0[1] * weights[0], c0[2] * weights[0], 0.0];
+                    for k in 1..5 {
+                        let cp = ba_ro[row + (bx + k).min(bw - 1)];
+                        let cm = ba_ro[row + bx.saturating_sub(k)];
+                        let wk = weights[k];
+                        acc[0] += (cp[0] + cm[0]) * wk;
+                        acc[1] += (cp[1] + cm[1]) * wk;
+                        acc[2] += (cp[2] + cm[2]) * wk;
+                    }
+                    unsafe { bb_ptr.write(row + bx, acc); }
                 }
             }
             if local_any_h {
@@ -1466,19 +1512,126 @@ impl CpuEcstaticaRenderer {
                     let row = by * bw;
                     if !any_v {
                         for bx in 0..bw {
-                            unsafe { ba_ptr2.write(row + bx, [0.0; 3]); }
+                            unsafe { ba_ptr2.write(row + bx, [0.0; 4]); }
+                        }
+                        continue;
+                    }
+                    #[cfg(target_arch = "x86_64")]
+                    if use_avx2 {
+                        unsafe {
+                            bloom_blur_v_row_avx2(bb_ro, ba_ptr2, by, bw, bh, &weights);
                         }
                         continue;
                     }
                     for bx in 0..bw {
-                        let mut acc = mul3(bb_ro[row + bx], weights[0]);
+                        let c0 = bb_ro[row + bx];
+                        let mut acc = [c0[0] * weights[0], c0[1] * weights[0], c0[2] * weights[0], 0.0];
                         for k in 1..5 {
-                            let y_p = (by + k).min(bh - 1);
-                            let y_m = by.saturating_sub(k);
-                            acc = add3(acc, mul3(add3(bb_ro[y_p * bw + bx], bb_ro[y_m * bw + bx]), weights[k]));
+                            let cp = bb_ro[(by + k).min(bh - 1) * bw + bx];
+                            let cm = bb_ro[by.saturating_sub(k) * bw + bx];
+                            let wk = weights[k];
+                            acc[0] += (cp[0] + cm[0]) * wk;
+                            acc[1] += (cp[1] + cm[1]) * wk;
+                            acc[2] += (cp[2] + cm[2]) * wk;
                         }
+                        unsafe { ba_ptr2.write(row + bx, acc); }
+                    }
+                }
+            });
+
+            // 1/8-res pyramid level for wider, smoother bloom halo
+            let ba_ro2 = &self.bloom_a;
+            let bc_ptr = SendSlicePtr::new(&mut self.bloom_c);
+            pool.par_for(bh2, 8, |y0, y1| {
+                for y in y0..y1 {
+                    let sy0 = (y * 2).min(bh - 1);
+                    let sy1 = (sy0 + 1).min(bh - 1);
+                    for x in 0..bw2 {
+                        let sx0 = (x * 2).min(bw - 1);
+                        let sx1 = (sx0 + 1).min(bw - 1);
+                        let a = ba_ro2[sy0 * bw + sx0];
+                        let b = ba_ro2[sy0 * bw + sx1];
+                        let c = ba_ro2[sy1 * bw + sx0];
+                        let d = ba_ro2[sy1 * bw + sx1];
                         unsafe {
-                            ba_ptr2.write(row + bx, acc);
+                            bc_ptr.write(y * bw2 + x, [
+                                0.25 * (a[0] + b[0] + c[0] + d[0]),
+                                0.25 * (a[1] + b[1] + c[1] + d[1]),
+                                0.25 * (a[2] + b[2] + c[2] + d[2]),
+                                0.0,
+                            ]);
+                        }
+                    }
+                }
+            });
+            let bc_ro = &self.bloom_c;
+            let bd_ptr = SendSlicePtr::new(&mut self.bloom_d);
+            pool.par_for(bh2, 8, |y0, y1| {
+                for y in y0..y1 {
+                    let row = y * bw2;
+                    for x in 0..bw2 {
+                        let c0 = bc_ro[row + x];
+                        let mut acc = [c0[0] * weights[0], c0[1] * weights[0], c0[2] * weights[0], 0.0];
+                        for k in 1..5 {
+                            let cp = bc_ro[row + (x + k).min(bw2 - 1)];
+                            let cm = bc_ro[row + x.saturating_sub(k)];
+                            let wk = weights[k];
+                            acc[0] += (cp[0] + cm[0]) * wk;
+                            acc[1] += (cp[1] + cm[1]) * wk;
+                            acc[2] += (cp[2] + cm[2]) * wk;
+                        }
+                        unsafe { bd_ptr.write(row + x, acc); }
+                    }
+                }
+            });
+            let bd_ro = &self.bloom_d;
+            let bc_ptr2 = SendSlicePtr::new(&mut self.bloom_c);
+            pool.par_for(bh2, 8, |y0, y1| {
+                for y in y0..y1 {
+                    for x in 0..bw2 {
+                        let c0 = bd_ro[y * bw2 + x];
+                        let mut acc = [c0[0] * weights[0], c0[1] * weights[0], c0[2] * weights[0], 0.0];
+                        for k in 1..5 {
+                            let cp = bd_ro[(y + k).min(bh2 - 1) * bw2 + x];
+                            let cm = bd_ro[y.saturating_sub(k) * bw2 + x];
+                            let wk = weights[k];
+                            acc[0] += (cp[0] + cm[0]) * wk;
+                            acc[1] += (cp[1] + cm[1]) * wk;
+                            acc[2] += (cp[2] + cm[2]) * wk;
+                        }
+                        unsafe { bc_ptr2.write(y * bw2 + x, acc); }
+                    }
+                }
+            });
+            // Blend 1/8-res halo into 1/4-res bloom_a
+            let bc_ro2 = &self.bloom_c;
+            let ba_ptr3 = SendSlicePtr::new(&mut self.bloom_a);
+            pool.par_for(bh, 16, |by0, by1| {
+                for by in by0..by1 {
+                    let fy = ((by as f32 + 0.5) * 0.5 - 0.5).clamp(0.0, (bh2 - 1) as f32);
+                    let iy0 = (fy as usize).min(bh2.saturating_sub(2));
+                    let ty = fy - iy0 as f32;
+                    for bx in 0..bw {
+                        let fx = ((bx as f32 + 0.5) * 0.5 - 0.5).clamp(0.0, (bw2 - 1) as f32);
+                        let ix0 = (fx as usize).min(bw2.saturating_sub(2));
+                        let tx = fx - ix0 as f32;
+                        let c00 = bc_ro2[iy0 * bw2 + ix0];
+                        let c10 = bc_ro2[iy0 * bw2 + ix0 + 1];
+                        let c01 = bc_ro2[(iy0 + 1) * bw2 + ix0];
+                        let c11 = bc_ro2[(iy0 + 1) * bw2 + ix0 + 1];
+                        let w00 = (1.0 - tx) * (1.0 - ty);
+                        let w10 = tx * (1.0 - ty);
+                        let w01 = (1.0 - tx) * ty;
+                        let w11 = tx * ty;
+                        let idx = by * bw + bx;
+                        let cur = unsafe { *ba_ptr3.get_mut(idx) };
+                        unsafe {
+                            ba_ptr3.write(idx, [
+                                cur[0] * 0.55 + (c00[0] * w00 + c10[0] * w10 + c01[0] * w01 + c11[0] * w11) * 0.45,
+                                cur[1] * 0.55 + (c00[1] * w00 + c10[1] * w10 + c01[1] * w01 + c11[1] * w11) * 0.45,
+                                cur[2] * 0.55 + (c00[2] * w00 + c10[2] * w10 + c01[2] * w01 + c11[2] * w11) * 0.45,
+                                0.0,
+                            ]);
                         }
                     }
                 }
@@ -1494,10 +1647,9 @@ impl CpuEcstaticaRenderer {
         let out_ptr = SendSlicePtr::new(&mut self.rgba8);
         let inv_h = 1.0 / (h as f32);
         let hud_opt = hud_rgba.filter(|b| b.len() == w * h * 4);
-        let bw_max_idx = bw - 2;
-        let bh_max_idx = bh - 2;
-        let lut_max_f = (LUT_SIZE - 1) as f32;
-        let exp_lut_scale = rp.exposure * INV_LUT_SCALE;
+        let bw_max_idx = bw.saturating_sub(2);
+        let bh_max_idx = bh.saturating_sub(2);
+        let exposure = rp.exposure;
         pool.par_for(h, 16, |y0, y1| {
             for py in y0..y1 {
                 let by_dof = (py >> 2).min(bh - 1);
@@ -1506,10 +1658,12 @@ impl CpuEcstaticaRenderer {
                 } else {
                     hdr_ro
                 };
-                let by0 = (py >> 2).min(bh_max_idx);
-                let ty = ((py & 3) as f32) * 0.25;
+                // Center-aligned quarter-res upsample
+                let fby = ((py as f32 + 0.5) * 0.25 - 0.5).clamp(0.0, (bh - 1) as f32);
+                let by0 = (fby as usize).min(bh_max_idx);
+                let ty = (fby - by0 as f32).clamp(0.0, 1.0);
                 let br0 = by0 * bw;
-                let br1 = br0 + bw;
+                let br1 = (by0 + 1).min(bh - 1) * bw;
                 let row_has_bloom = bvnz_ro[by0] || bvnz_ro[(by0 + 1).min(bh - 1)];
                 let uvy = (py as f32 + 0.5) * inv_h - 0.5;
                 let row_d = py * w;
@@ -1518,194 +1672,201 @@ impl CpuEcstaticaRenderer {
                 let hud_band = hud_opt.filter(|_| py < 108 || py + 108 >= h);
 
                 if !row_has_bloom && hud_band.is_none() {
-                    let mut px = 0usize;
-                    while px + 4 <= w {
-                        unsafe {
-                            let base_p = row_d + px;
-                            for ox in 0..4usize {
-                                let cur_x = px + ox;
-                                let vig = row_base_vig - *vig_x_ro.get_unchecked(cur_x);
-                                let src = *src_buf.get_unchecked(base_p + ox);
-                                let packed = tonemap_pack_hdr4_pixel(src, exp_lut_scale * vig, lut_max_f, lut);
-                                out_ptr.write_u32_unaligned((base_p + ox) * 4, packed);
-                            }
-                        }
-                        px += 4;
-                    }
-                    while px < w {
+                    for px in 0..w {
                         unsafe {
                             let vig = row_base_vig - *vig_x_ro.get_unchecked(px);
                             let src = *src_buf.get_unchecked(row_d + px);
-                            let packed = tonemap_pack_hdr4_pixel(src, exp_lut_scale * vig, lut_max_f, lut);
+                            let d = ign_tri_i32(px, py);
+                            let packed = tonemap_pack_hdr4_pixel(src, exposure * vig, LUT_MAX_F, lut, d);
                             out_ptr.write_u32_unaligned((row_d + px) * 4, packed);
                         }
-                        px += 1;
                     }
                     continue;
                 }
 
-                let mut px = 0usize;
-                while px + 4 <= w {
-                    let bx0 = (px >> 2).min(bw_max_idx);
+                for px in 0..w {
+                    let fbx = ((px as f32 + 0.5) * 0.25 - 0.5).clamp(0.0, (bw - 1) as f32);
+                    let bx0 = (fbx as usize).min(bw_max_idx);
+                    let tx = (fbx - bx0 as f32).clamp(0.0, 1.0);
+                    let vig = row_base_vig - unsafe { *vig_x_ro.get_unchecked(px) };
+                    let src = unsafe { *src_buf.get_unchecked(row_d + px) };
                     let (c00, c10, c01, c11) = unsafe {
                         (
                             *bloom_ro.get_unchecked(br0 + bx0),
-                            *bloom_ro.get_unchecked(br0 + bx0 + 1),
+                            *bloom_ro.get_unchecked(br0 + (bx0 + 1).min(bw - 1)),
                             *bloom_ro.get_unchecked(br1 + bx0),
-                            *bloom_ro.get_unchecked(br1 + bx0 + 1),
+                            *bloom_ro.get_unchecked(br1 + (bx0 + 1).min(bw - 1)),
                         )
                     };
-                    let col_l = [
-                        c00[0] + (c01[0] - c00[0]) * ty,
-                        c00[1] + (c01[1] - c00[1]) * ty,
-                        c00[2] + (c01[2] - c00[2]) * ty,
+                    let w00 = (1.0 - tx) * (1.0 - ty);
+                    let w10 = tx * (1.0 - ty);
+                    let w01 = (1.0 - tx) * ty;
+                    let w11 = tx * ty;
+                    let bl = [
+                        c00[0] * w00 + c10[0] * w10 + c01[0] * w01 + c11[0] * w11,
+                        c00[1] * w00 + c10[1] * w10 + c01[1] * w01 + c11[1] * w11,
+                        c00[2] * w00 + c10[2] * w10 + c01[2] * w01 + c11[2] * w11,
                     ];
-                    let col_r = [
-                        c10[0] + (c11[0] - c10[0]) * ty,
-                        c10[1] + (c11[1] - c10[1]) * ty,
-                        c10[2] + (c11[2] - c10[2]) * ty,
+                    let rgb = [
+                        src[0] + bl[0] * rp.bloom_strength,
+                        src[1] + bl[1] * rp.bloom_strength,
+                        src[2] + bl[2] * rp.bloom_strength,
                     ];
-                    let col_d = [
-                        (col_r[0] - col_l[0]) * 0.25 * rp.bloom_strength,
-                        (col_r[1] - col_l[1]) * 0.25 * rp.bloom_strength,
-                        (col_r[2] - col_l[2]) * 0.25 * rp.bloom_strength,
-                    ];
-                    let col_base = [
-                        col_l[0] * rp.bloom_strength,
-                        col_l[1] * rp.bloom_strength,
-                        col_l[2] * rp.bloom_strength,
-                    ];
-
-                    if let Some(hud) = hud_band {
-                        for ox in 0..4usize {
-                            let cur_x = px + ox;
-                            let (mut r, mut g, mut b) = unsafe {
-                                let vig = 1.0 - (*vig_x_ro.get_unchecked(cur_x) + vig_y);
-                                let src = *src_buf.get_unchecked(row_d + cur_x);
-                                let fox = ox as f32;
-                                let scale = exp_lut_scale * vig;
-                                let ir = ((src[0] + col_base[0] + col_d[0] * fox) * scale).clamp(0.0, lut_max_f) as usize;
-                                let ig = ((src[1] + col_base[1] + col_d[1] * fox) * scale).clamp(0.0, lut_max_f) as usize;
-                                let ib = ((src[2] + col_base[2] + col_d[2] * fox) * scale).clamp(0.0, lut_max_f) as usize;
-                                (*lut.get_unchecked(ir), *lut.get_unchecked(ig), *lut.get_unchecked(ib))
-                            };
-                            let pidx = (row_d + cur_x) * 4;
-                            let ha = hud[pidx + 3] as u32;
-                            if ha > 0 {
-                                let inv = 255 - ha;
-                                r = ((hud[pidx] as u32 * ha + r as u32 * inv) / 255) as u8;
-                                g = ((hud[pidx + 1] as u32 * ha + g as u32 * inv) / 255) as u8;
-                                b = ((hud[pidx + 2] as u32 * ha + b as u32 * inv) / 255) as u8;
-                            }
-                            let packed = (r as u32) | ((g as u32) << 8) | ((b as u32) << 16) | 0xFF00_0000;
-                            unsafe {
-                                out_ptr.write_u32_unaligned(pidx, packed);
-                            }
-                        }
-                    } else if (c00[0] + c00[1] + c00[2] + c10[0] + c10[1] + c10[2] + c01[0] + c01[1] + c01[2] + c11[0] + c11[1] + c11[2]) == 0.0 {
-                        unsafe {
-                            let base_p = row_d + px;
-                            for ox in 0..4usize {
-                                let cur_x = px + ox;
-                                let vig = row_base_vig - *vig_x_ro.get_unchecked(cur_x);
-                                let src = *src_buf.get_unchecked(base_p + ox);
-                                let packed = tonemap_pack_hdr4_pixel(src, exp_lut_scale * vig, lut_max_f, lut);
-                                out_ptr.write_u32_unaligned((base_p + ox) * 4, packed);
-                            }
-                        }
-                    } else {
-                        unsafe {
-                            let base_p = row_d + px;
-                            for ox in 0..4usize {
-                                let cur_x = px + ox;
-                                let vig = row_base_vig - *vig_x_ro.get_unchecked(cur_x);
-                                let src = *src_buf.get_unchecked(base_p + ox);
-                                let fox = ox as f32;
-                                let rgb = [
-                                    src[0] + col_base[0] + col_d[0] * fox,
-                                    src[1] + col_base[1] + col_d[1] * fox,
-                                    src[2] + col_base[2] + col_d[2] * fox,
-                                ];
-                                let packed = tonemap_pack_rgb3_pixel(rgb, exp_lut_scale * vig, lut_max_f, lut);
-                                out_ptr.write_u32_unaligned((base_p + ox) * 4, packed);
-                            }
-                        }
-                    }
-                    px += 4;
-                }
-                while px < w {
-                    let bx0 = (px >> 2).min(bw_max_idx);
-                    let tx = ((px & 3) as f32) * 0.25;
-                    let vig = 1.0 - (vig_x_ro[px] + vig_y);
-                    let src = src_buf[row_d + px];
-                    let c00 = bloom_ro[br0 + bx0];
-                    let c10 = bloom_ro[br0 + bx0 + 1];
-                    let c01 = bloom_ro[br1 + bx0];
-                    let c11 = bloom_ro[br1 + bx0 + 1];
-                    let a0 = [c00[0] + (c10[0] - c00[0]) * tx, c00[1] + (c10[1] - c00[1]) * tx, c00[2] + (c10[2] - c00[2]) * tx];
-                    let a1 = [c01[0] + (c11[0] - c01[0]) * tx, c01[1] + (c11[1] - c01[1]) * tx, c01[2] + (c11[2] - c01[2]) * tx];
-                    let bl = [a0[0] + (a1[0] - a0[0]) * ty, a0[1] + (a1[1] - a0[1]) * ty, a0[2] + (a1[2] - a0[2]) * ty];
-
-                    let scale = exp_lut_scale * vig;
-                    let mut r = lut[((src[0] + bl[0] * rp.bloom_strength) * scale).clamp(0.0, lut_max_f) as usize];
-                    let mut g = lut[((src[1] + bl[1] * rp.bloom_strength) * scale).clamp(0.0, lut_max_f) as usize];
-                    let mut b = lut[((src[2] + bl[2] * rp.bloom_strength) * scale).clamp(0.0, lut_max_f) as usize];
+                    let d = ign_tri_i32(px, py);
+                    let mut packed = tonemap_pack_rgb3_pixel(rgb, exposure * vig, LUT_MAX_F, lut, d);
                     let pidx = (row_d + px) * 4;
                     if let Some(hud) = hud_band {
                         let ha = hud[pidx + 3] as u32;
                         if ha > 0 {
                             let inv = 255 - ha;
-                            r = ((hud[pidx] as u32 * ha + r as u32 * inv) / 255) as u8;
-                            g = ((hud[pidx + 1] as u32 * ha + g as u32 * inv) / 255) as u8;
-                            b = ((hud[pidx + 2] as u32 * ha + b as u32 * inv) / 255) as u8;
+                            let r = packed & 0xFF;
+                            let g = (packed >> 8) & 0xFF;
+                            let b = (packed >> 16) & 0xFF;
+                            let rr = (hud[pidx] as u32 * ha + r * inv) / 255;
+                            let gg = (hud[pidx + 1] as u32 * ha + g * inv) / 255;
+                            let bb = (hud[pidx + 2] as u32 * ha + b * inv) / 255;
+                            packed = rr | (gg << 8) | (bb << 16) | 0xFF00_0000;
                         }
                     }
-                    let packed = (r as u32) | ((g as u32) << 8) | ((b as u32) << 16) | 0xFF00_0000;
                     unsafe {
                         out_ptr.write_u32_unaligned(pidx, packed);
                     }
-                    px += 1;
                 }
             }
         });
     }
 }
 
-#[inline(always)]
-fn tonemap_pack_hdr4_pixel(src: [f32; 4], scale: f32, lut_max_f: f32, lut: &[u8]) -> u32 {
-    if (lut_max_f as usize) >= lut.len() {
-        return 0xFF00_0000;
-    }
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-    {
-        // SAFETY: `avx2` (including SSE4.1) enabled, `src` is `[f32; 4]`, and `lut_max_f < lut.len()`.
-        unsafe {
-            use std::arch::x86_64::*;
-            let v_src = _mm_loadu_ps(src.as_ptr());
-            let v_scaled = _mm_mul_ps(v_src, _mm_set1_ps(scale));
-            let v_clamped = _mm_min_ps(_mm_max_ps(v_scaled, _mm_setzero_ps()), _mm_set1_ps(lut_max_f));
-            let v_idx = _mm_cvttps_epi32(v_clamped);
-            let ir = _mm_cvtsi128_si32(v_idx) as usize;
-            let ig = _mm_extract_epi32::<1>(v_idx) as usize;
-            let ib = _mm_extract_epi32::<2>(v_idx) as usize;
-            (*lut.get_unchecked(ir) as u32)
-                | ((*lut.get_unchecked(ig) as u32) << 8)
-                | ((*lut.get_unchecked(ib) as u32) << 16)
-                | 0xFF00_0000
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn bloom_blur_h_row_avx2(
+    src: &[[f32; 4]],
+    dst: SendSlicePtr<[f32; 4]>,
+    row: usize,
+    bw: usize,
+    weights: &[f32; 5],
+) {
+    use std::arch::x86_64::*;
+    let w0 = _mm_set1_ps(weights[0]);
+    let w1 = _mm_set1_ps(weights[1]);
+    let w2 = _mm_set1_ps(weights[2]);
+    let w3 = _mm_set1_ps(weights[3]);
+    let w4 = _mm_set1_ps(weights[4]);
+    let max_x = bw - 1;
+    let ws = [w1, w2, w3, w4];
+    for bx in 0..bw {
+        let mut acc = _mm_mul_ps(_mm_loadu_ps(src.get_unchecked(row + bx).as_ptr()), w0);
+        for (k, &wk) in ws.iter().enumerate() {
+            let step = k + 1;
+            let xp = (bx + step).min(max_x);
+            let xm = bx.saturating_sub(step);
+            let vp = _mm_loadu_ps(src.get_unchecked(row + xp).as_ptr());
+            let vm = _mm_loadu_ps(src.get_unchecked(row + xm).as_ptr());
+            acc = _mm_fmadd_ps(_mm_add_ps(vp, vm), wk, acc);
         }
-    }
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
-    {
-        let ir = (src[0] * scale).clamp(0.0, lut_max_f) as usize;
-        let ig = (src[1] * scale).clamp(0.0, lut_max_f) as usize;
-        let ib = (src[2] * scale).clamp(0.0, lut_max_f) as usize;
-        (lut[ir] as u32) | ((lut[ig] as u32) << 8) | ((lut[ib] as u32) << 16) | 0xFF00_0000
+        let mut out = [0.0_f32; 4];
+        _mm_storeu_ps(out.as_mut_ptr(), acc);
+        out[3] = 0.0;
+        dst.write(row + bx, out);
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn bloom_blur_v_row_avx2(
+    src: &[[f32; 4]],
+    dst: SendSlicePtr<[f32; 4]>,
+    by: usize,
+    bw: usize,
+    bh: usize,
+    weights: &[f32; 5],
+) {
+    use std::arch::x86_64::*;
+    let w0 = _mm_set1_ps(weights[0]);
+    let w1 = _mm_set1_ps(weights[1]);
+    let w2 = _mm_set1_ps(weights[2]);
+    let w3 = _mm_set1_ps(weights[3]);
+    let w4 = _mm_set1_ps(weights[4]);
+    let row = by * bw;
+    let max_y = bh - 1;
+    let rows_p = [
+        (by + 1).min(max_y) * bw,
+        (by + 2).min(max_y) * bw,
+        (by + 3).min(max_y) * bw,
+        (by + 4).min(max_y) * bw,
+    ];
+    let rows_m = [
+        by.saturating_sub(1) * bw,
+        by.saturating_sub(2) * bw,
+        by.saturating_sub(3) * bw,
+        by.saturating_sub(4) * bw,
+    ];
+    let ws = [w1, w2, w3, w4];
+    for bx in 0..bw {
+        let mut acc = _mm_mul_ps(_mm_loadu_ps(src.get_unchecked(row + bx).as_ptr()), w0);
+        for k in 0..4usize {
+            let vp = _mm_loadu_ps(src.get_unchecked(rows_p[k] + bx).as_ptr());
+            let vm = _mm_loadu_ps(src.get_unchecked(rows_m[k] + bx).as_ptr());
+            acc = _mm_fmadd_ps(_mm_add_ps(vp, vm), ws[k], acc);
+        }
+        let mut out = [0.0_f32; 4];
+        _mm_storeu_ps(out.as_mut_ptr(), acc);
+        out[3] = 0.0;
+        dst.write(row + bx, out);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn tonemap_pack_hdr4_avx2(src: [f32; 4], scale: f32, lut_max_f: f32, lut: &[u16], dither: i32) -> u32 {
+    use std::arch::x86_64::*;
+    let v_src = _mm_loadu_ps(src.as_ptr());
+    let v_mul = _mm_mul_ps(v_src, _mm_set1_ps(scale));
+    // Note: x86 _mm_max_ps(a, b) / _mm_min_ps(a, b) return b when a is NaN.
+    // Order operands so NaN -> 0.0 and +Inf -> 1e9 (maps cleanly to u=1.0 -> lut_max_f).
+    let v_scaled = _mm_min_ps(_mm_max_ps(v_mul, _mm_setzero_ps()), _mm_set1_ps(1.0e9));
+    // Rational curve index: u = x / (x + 0.5)
+    let v_u = _mm_div_ps(v_scaled, _mm_add_ps(v_scaled, _mm_set1_ps(0.5)));
+    let v_pos = _mm_min_ps(_mm_max_ps(_mm_mul_ps(v_u, _mm_set1_ps(lut_max_f)), _mm_setzero_ps()), _mm_set1_ps(lut_max_f));
+    let v_idx = _mm_cvttps_epi32(v_pos);
+    let ir = _mm_cvtsi128_si32(v_idx) as usize;
+    let ig = _mm_extract_epi32::<1>(v_idx) as usize;
+    let ib = _mm_extract_epi32::<2>(v_idx) as usize;
+    let r = ((*lut.get_unchecked(ir) as i32 + dither).clamp(0, 65280) >> 8) as u32;
+    let g = ((*lut.get_unchecked(ig) as i32 + dither).clamp(0, 65280) >> 8) as u32;
+    let b = ((*lut.get_unchecked(ib) as i32 + dither).clamp(0, 65280) >> 8) as u32;
+    r | (g << 8) | (b << 16) | 0xFF00_0000
+}
+
 #[inline(always)]
-fn tonemap_pack_rgb3_pixel(rgb: [f32; 3], scale: f32, lut_max_f: f32, lut: &[u8]) -> u32 {
-    tonemap_pack_hdr4_pixel([rgb[0], rgb[1], rgb[2], 0.0], scale, lut_max_f, lut)
+fn tonemap_pack_hdr4_pixel(src: [f32; 4], scale: f32, lut_max_f: f32, lut: &[u16], dither: i32) -> u32 {
+    if (lut_max_f as usize) >= lut.len() {
+        return 0xFF00_0000;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if crate::ecstatica_core::cpu_has_avx2_fma() {
+            // SAFETY: runtime check confirmed AVX2+FMA, `lut_max_f < lut.len()`.
+            return unsafe { tonemap_pack_hdr4_avx2(src, scale, lut_max_f, lut, dither) };
+        }
+    }
+    let idx_of = |v: f32| -> usize {
+        let x = (v * scale).max(0.0);
+        if !x.is_finite() {
+            return if x.is_nan() { 0 } else { lut_max_f as usize };
+        }
+        let u = x / (x + 0.5);
+        (u * lut_max_f).clamp(0.0, lut_max_f) as usize
+    };
+    let r = ((lut[idx_of(src[0])] as i32 + dither).clamp(0, 65280) >> 8) as u32;
+    let g = ((lut[idx_of(src[1])] as i32 + dither).clamp(0, 65280) >> 8) as u32;
+    let b = ((lut[idx_of(src[2])] as i32 + dither).clamp(0, 65280) >> 8) as u32;
+    r | (g << 8) | (b << 16) | 0xFF00_0000
+}
+
+#[inline(always)]
+fn tonemap_pack_rgb3_pixel(rgb: [f32; 3], scale: f32, lut_max_f: f32, lut: &[u16], dither: i32) -> u32 {
+    tonemap_pack_hdr4_pixel([rgb[0], rgb[1], rgb[2], 0.0], scale, lut_max_f, lut, dither)
 }
 
 #[cfg(test)]
@@ -1714,26 +1875,32 @@ mod tests {
 
     #[test]
     fn tonemap_pack_simd_matches_scalar_and_handles_nan() {
-        let mut lut = vec![0u8; LUT_SIZE];
+        let mut lut = vec![0u16; LUT_SIZE];
         for (i, slot) in lut.iter_mut().enumerate() {
-            *slot = ((i * 255) / (LUT_SIZE - 1)) as u8;
+            *slot = ((i * 65280) / (LUT_SIZE - 1)) as u16;
         }
         let lut_max = (LUT_SIZE - 1) as f32;
         let cases = [
             ([0.0_f32, 0.0, 0.0, 0.0], 1.0_f32),
-            ([0.35, 0.72, 1.45, -0.5], 512.0),
-            ([-2.0, 1e6, 0.001, 0.0], 680.0),
-            ([f32::NAN, -0.1, f32::INFINITY, 1.0], 400.0),
+            ([0.35, 0.72, 1.45, -0.5], 1.0),
+            ([-2.0, 1e6, 0.001, 0.0], 1.2),
+            ([f32::NAN, -0.1, f32::INFINITY, 1.0], 0.8),
         ];
         for (hdr, scale) in cases {
             let scalar = |v: f32| -> u32 {
-                let c = (v * scale).clamp(0.0, lut_max);
-                let idx = if c.is_nan() { 0 } else { c as usize };
-                lut[idx] as u32
+                let x = (v * scale).max(0.0);
+                let idx = if x.is_nan() {
+                    0
+                } else if !x.is_finite() {
+                    lut_max as usize
+                } else {
+                    ((x / (x + 0.5)) * lut_max).clamp(0.0, lut_max) as usize
+                };
+                ((lut[idx] as i32).clamp(0, 65280) >> 8) as u32
             };
             let exp = scalar(hdr[0]) | (scalar(hdr[1]) << 8) | (scalar(hdr[2]) << 16) | 0xFF00_0000;
-            assert_eq!(tonemap_pack_hdr4_pixel(hdr, scale, lut_max, &lut), exp);
-            assert_eq!(tonemap_pack_rgb3_pixel([hdr[0], hdr[1], hdr[2]], scale, lut_max, &lut), exp);
+            assert_eq!(tonemap_pack_hdr4_pixel(hdr, scale, lut_max, &lut, 0), exp);
+            assert_eq!(tonemap_pack_rgb3_pixel([hdr[0], hdr[1], hdr[2]], scale, lut_max, &lut, 0), exp);
         }
     }
 }

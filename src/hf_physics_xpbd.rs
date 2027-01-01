@@ -38,6 +38,8 @@ pub struct HfBrickField {
     pub active_cells: usize,
     phi: Vec<f32>,
     div: Vec<f32>,
+    c_rhs: Vec<f32>,
+    c_phi: Vec<f32>,
 }
 
 impl HfBrickField {
@@ -149,6 +151,8 @@ impl HfBrickField {
             active_cells,
             phi: vec![0.0_f32; nx * ny * nz],
             div: vec![0.0_f32; nx * ny * nz],
+            c_rhs: vec![0.0_f32; n_b],
+            c_phi: vec![0.0_f32; n_b],
         }
     }
 
@@ -172,6 +176,9 @@ impl HfBrickField {
 
     #[inline]
     pub fn sample_vel_rho_avx2(&self, p: [f32; 3]) -> ([f32; 3], f32) {
+        if self.nx < 2 || self.ny < 2 || self.nz < 2 {
+            return ([0.0; 3], 0.0);
+        }
         let foc = self.focus.abs().max(0.20);
         let cx = ((p[0] - self.origin[0]) * self.inv_half_ext[0]).clamp(-1.0, 1.0);
         let cy = ((p[1] - self.origin[1]) * self.inv_half_ext[1]).clamp(-1.0, 1.0);
@@ -194,43 +201,54 @@ impl HfBrickField {
         let js = [iy.saturating_sub(1), iy, (iy + 1).min(self.ny - 1), (iy + 2).min(self.ny - 1)];
         let ks = [iz.saturating_sub(1), iz, (iz + 1).min(self.nz - 1), (iz + 2).min(self.nz - 1)];
 
-        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-        // SAFETY: `avx2` + `fma` compile-time enabled; all fetched `[f32; 4]` arrays are valid.
-        unsafe {
-            use std::arch::x86_64::*;
-            let mut acc_v = _mm_setzero_ps();
-            for (dk, &zk) in ks.iter().enumerate() {
-                let w_k = wz[dk];
-                for (dj, &yj) in js.iter().enumerate() {
-                    let w_jk = w_k * wy[dj];
-                    for (di, &xi) in is.iter().enumerate() {
-                        let a = self.fetch(xi, yj, zk);
-                        let av = _mm_loadu_ps(a.as_ptr());
-                        acc_v = _mm_fmadd_ps(av, _mm_set1_ps(w_jk * wx[di]), acc_v);
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            // SAFETY: Runtime check verified AVX2+FMA.
+            return unsafe { self.sample_vel_rho_fma(&is, &js, &ks, &wx, &wy, &wz) };
+        }
+        let mut acc = [0.0_f32; 4];
+        for (dk, &zk) in ks.iter().enumerate() {
+            for (dj, &yj) in js.iter().enumerate() {
+                let w_jk = wz[dk] * wy[dj];
+                for (di, &xi) in is.iter().enumerate() {
+                    let wt = w_jk * wx[di];
+                    let a = self.fetch(xi, yj, zk);
+                    for c in 0..4 {
+                        acc[c] += a[c] * wt;
                     }
                 }
             }
-            let mut acc = [0.0_f32; 4];
-            _mm_storeu_ps(acc.as_mut_ptr(), acc_v);
-            ([acc[0], acc[1], acc[2]], acc[3])
         }
-        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
-        {
-            let mut acc = [0.0_f32; 4];
-            for (dk, &zk) in ks.iter().enumerate() {
-                for (dj, &yj) in js.iter().enumerate() {
-                    let w_jk = wz[dk] * wy[dj];
-                    for (di, &xi) in is.iter().enumerate() {
-                        let wt = w_jk * wx[di];
-                        let a = self.fetch(xi, yj, zk);
-                        for c in 0..4 {
-                            acc[c] += a[c] * wt;
-                        }
-                    }
+        ([acc[0], acc[1], acc[2]], acc[3])
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn sample_vel_rho_fma(
+        &self,
+        is: &[usize; 4],
+        js: &[usize; 4],
+        ks: &[usize; 4],
+        wx: &[f32; 4],
+        wy: &[f32; 4],
+        wz: &[f32; 4],
+    ) -> ([f32; 3], f32) {
+        use std::arch::x86_64::*;
+        let mut acc_v = _mm_setzero_ps();
+        for (dk, &zk) in ks.iter().enumerate() {
+            let w_k = wz[dk];
+            for (dj, &yj) in js.iter().enumerate() {
+                let w_jk = w_k * wy[dj];
+                for (di, &xi) in is.iter().enumerate() {
+                    let a = self.fetch(xi, yj, zk);
+                    let av = _mm_loadu_ps(a.as_ptr());
+                    acc_v = _mm_fmadd_ps(av, _mm_set1_ps(w_jk * wx[di]), acc_v);
                 }
             }
-            ([acc[0], acc[1], acc[2]], acc[3])
         }
+        let mut acc = [0.0_f32; 4];
+        _mm_storeu_ps(acc.as_mut_ptr(), acc_v);
+        ([acc[0], acc[1], acc[2]], acc[3])
     }
 
     fn rb_smooth_phi(&mut self, color: usize, sweeps: usize) {
@@ -290,13 +308,15 @@ impl HfBrickField {
             }
         }
 
-        // Pre-smooth -> 2-level coarse brick residual solve -> prolongate -> post-smooth
-        self.rb_smooth_phi(0, 2);
-        self.rb_smooth_phi(1, 2);
+        // Alternating single Red -> Black pre-smoothing (eliminates duplicate consecutive same-color sweeps)
+        self.rb_smooth_phi(0, 1);
+        self.rb_smooth_phi(1, 1);
 
         let nb = self.nx_b * self.ny_b * self.nz_b;
-        let mut c_rhs = vec![0.0_f32; nb];
-        let mut c_phi = vec![0.0_f32; nb];
+        self.c_rhs.resize(nb, 0.0);
+        self.c_phi.resize(nb, 0.0);
+        self.c_rhs.fill(0.0);
+        self.c_phi.fill(0.0);
         for bz in 0..self.nz_b {
             for by in 0..self.ny_b {
                 for bx in 0..self.nx_b {
@@ -323,7 +343,7 @@ impl HfBrickField {
                         }
                     }
                     if cnt > 0.0 {
-                        c_rhs[b_lin] = (r_sum / cnt) * 4.0;
+                        self.c_rhs[b_lin] = (r_sum / cnt) * 16.0;
                     }
                 }
             }
@@ -331,13 +351,17 @@ impl HfBrickField {
 
         let bxy = self.nx_b * self.ny_b;
         for _ in 0..6 {
-            for bz in 1..self.nz_b.saturating_sub(1) {
-                for by in 1..self.ny_b.saturating_sub(1) {
-                    for bx in 1..self.nx_b.saturating_sub(1) {
+            for bz in 0..self.nz_b {
+                for by in 0..self.ny_b {
+                    for bx in 0..self.nx_b {
                         let b = bz * bxy + by * self.nx_b + bx;
-                        let s = c_phi[b - 1] + c_phi[b + 1] + c_phi[b - self.nx_b] + c_phi[b + self.nx_b]
-                            + c_phi[b - bxy] + c_phi[b + bxy];
-                        c_phi[b] = (s - c_rhs[b]) * (1.0 / 6.0);
+                        let s = (if bx > 0 { self.c_phi[b - 1] } else { 0.0 })
+                            + (if bx + 1 < self.nx_b { self.c_phi[b + 1] } else { 0.0 })
+                            + (if by > 0 { self.c_phi[b - self.nx_b] } else { 0.0 })
+                            + (if by + 1 < self.ny_b { self.c_phi[b + self.nx_b] } else { 0.0 })
+                            + (if bz > 0 { self.c_phi[b - bxy] } else { 0.0 })
+                            + (if bz + 1 < self.nz_b { self.c_phi[b + bxy] } else { 0.0 });
+                        self.c_phi[b] = (s - self.c_rhs[b]) * (1.0 / 6.0);
                     }
                 }
             }
@@ -346,8 +370,13 @@ impl HfBrickField {
         for z in 1..self.nz.saturating_sub(1) {
             for y in 1..self.ny.saturating_sub(1) {
                 for x in 1..self.nx.saturating_sub(1) {
-                    let b_lin = ((z >> 2) * self.ny_b + (y >> 2)) * self.nx_b + (x >> 2);
-                    self.phi[z * nxy + y * self.nx + x] += c_phi[b_lin] * 0.25;
+                    let lin_b = ((z >> 2) * self.ny_b + (y >> 2)) * self.nx_b + (x >> 2);
+                    let bid = self.brick_lut[lin_b] as usize;
+                    let cid = ((z & 3) << 4) | ((y & 3) << 2) | (x & 3);
+                    if (self.occ[bid].neg & (1u64 << cid)) != 0 {
+                        continue;
+                    }
+                    self.phi[z * nxy + y * self.nx + x] += self.c_phi[lin_b] * 0.5;
                 }
             }
         }
@@ -358,10 +387,15 @@ impl HfBrickField {
             self.rb_smooth_phi(1, 1);
         }
 
-        // Subtract pressure gradient on active interior cells and measure remaining divergence
         for z in 1..self.nz.saturating_sub(1) {
             for y in 1..self.ny.saturating_sub(1) {
                 for x in 1..self.nx.saturating_sub(1) {
+                    let lin_b = ((z >> 2) * self.ny_b + (y >> 2)) * self.nx_b + (x >> 2);
+                    let bid = self.brick_lut[lin_b] as usize;
+                    let cid = ((z & 3) << 4) | ((y & 3) << 2) | (x & 3);
+                    if (self.occ[bid].neg & (1u64 << cid)) != 0 {
+                        continue;
+                    }
                     let id = z * nxy + y * self.nx + x;
                     let gx = 0.5 * (self.phi[id + 1] - self.phi[id - 1]);
                     let gy = 0.5 * (self.phi[id + self.nx] - self.phi[id - self.nx]);
@@ -402,8 +436,8 @@ impl HfBrickField {
 // ============================================================================
 
 const HF_ADVECT_PTX_SRC: &str = concat!(
-    ".version 7.8\n",
-    ".target sm_80\n",
+    ".version 6.0\n",
+    ".target sm_50\n",
     ".address_size 64\n\n",
     ".visible .entry hf_advect_particles_rk2_kernel(\n",
     "    .param .u64 p_px,\n",
@@ -492,6 +526,9 @@ pub fn advect_particles_cuda_ptx(
     if n == 0 {
         return Ok(0.0);
     }
+    if py.len() != n || pz.len() != n || vx.len() != n || vy.len() != n || vz.len() != n {
+        return Err("advect_particles_cuda_ptx: mismatched SoA slice lengths".to_string());
+    }
     let module = rt.load_ptx_module(HF_ADVECT_PTX_SRC.as_bytes())?;
     let func = match rt.get_fn(module, b"hf_advect_particles_rk2_kernel\0") {
         Ok(f) => f,
@@ -501,12 +538,22 @@ pub fn advect_particles_cuda_ptx(
         }
     };
     let bytes = n * 4;
-    let d_px = rt.alloc_u64(bytes)?;
-    let d_py = rt.alloc_u64(bytes)?;
-    let d_pz = rt.alloc_u64(bytes)?;
-    let d_vx = rt.alloc_u64(bytes)?;
-    let d_vy = rt.alloc_u64(bytes)?;
-    let d_vz = rt.alloc_u64(bytes)?;
+    let mut owned: Vec<u64> = Vec::with_capacity(6);
+    let mut alloc_p = || -> Result<u64, String> {
+        let p = rt.alloc_u64(bytes)?;
+        owned.push(p);
+        Ok(p)
+    };
+    let (d_px, d_py, d_pz, d_vx, d_vy, d_vz) = match (alloc_p(), alloc_p(), alloc_p(), alloc_p(), alloc_p(), alloc_p()) {
+        (Ok(a), Ok(b), Ok(c), Ok(d), Ok(e), Ok(f)) => (a, b, c, d, e, f),
+        _ => {
+            for p in owned {
+                rt.free(p);
+            }
+            rt.unload_module(module);
+            return Err("advect_particles_cuda_ptx: device alloc failed".to_string());
+        }
+    };
     let res = (|| -> Result<f32, String> {
         rt.htod_slice(d_px, px)?;
         rt.htod_slice(d_py, py)?;
@@ -573,8 +620,13 @@ pub struct XpbdWorld {
     pub inv_mass: Vec<f32>,
     pub radius: Vec<f32>,
     pub constraints: Vec<(usize, usize, f32, f32)>,
+    pub lambda: Vec<f32>,
+    pub sleep_timer: Vec<f32>,
     pub island_sleep: Vec<BalTrit64>,
     pub asleep_count: usize,
+    pub restitution: f32,
+    pub friction: f32,
+    pub linear_damping: f32,
 }
 
 impl XpbdWorld {
@@ -586,8 +638,13 @@ impl XpbdWorld {
             inv_mass: Vec::new(),
             radius: Vec::new(),
             constraints: Vec::new(),
+            lambda: Vec::new(),
+            sleep_timer: Vec::new(),
             island_sleep: Vec::new(),
             asleep_count: 0,
+            restitution: 0.20,
+            friction: 0.45,
+            linear_damping: 0.25,
         }
     }
 
@@ -598,6 +655,7 @@ impl XpbdWorld {
         self.vel.push([0.0; 3]);
         self.inv_mass.push(if mass > 0.0 { 1.0 / mass } else { 0.0 });
         self.radius.push(rad.max(0.005));
+        self.sleep_timer.push(0.0);
         let word = id >> 6;
         if self.island_sleep.len() <= word {
             self.island_sleep.push(BalTrit64::new(0, 0));
@@ -611,7 +669,19 @@ impl XpbdWorld {
             let d = sub3(self.pos[j], self.pos[i]);
             let rest = dot3(d, d).sqrt();
             self.constraints.push((i, j, rest, compliance.max(0.0)));
+            self.lambda.push(0.0);
         }
+    }
+
+    pub fn wake_particle(&mut self, i: usize) {
+        if i >= self.pos.len() {
+            return;
+        }
+        let w = i >> 6;
+        let b = 1u64 << (i & 63);
+        self.island_sleep[w].pos |= b;
+        self.island_sleep[w].neg &= !b;
+        self.sleep_timer[i] = 0.0;
     }
 
     #[inline]
@@ -664,11 +734,37 @@ impl XpbdWorld {
         floor_y: f32,
         tsplines: &HfTSplineSoA,
     ) {
+        if !(dt > 1e-7) {
+            return;
+        }
         let sub = substeps.max(1);
         let h = dt / (sub as f32);
-        let h2_inv = 1.0 / (h * h).max(1e-8);
+        let h2_inv = 1.0 / (h * h).max(1e-10);
+        let inv_h = 1.0 / h;
+        let damp_keep = (-self.linear_damping * h).exp();
+        let g_mag = dot3(gravity, gravity).sqrt();
         let n = self.pos.len();
+        self.lambda.resize(self.constraints.len(), 0.0);
+        self.sleep_timer.resize(n, 0.0);
+
         for _ in 0..sub {
+            let wake_v2 = 0.01_f32;
+            for c_idx in 0..self.constraints.len() {
+                let (i, j, _, _) = self.constraints[c_idx];
+                let ai = self.inv_mass[i] > 0.0 && (self.island_sleep[i >> 6].neg & (1u64 << (i & 63))) == 0;
+                let aj = self.inv_mass[j] > 0.0 && (self.island_sleep[j >> 6].neg & (1u64 << (j & 63))) == 0;
+                if ai && !aj && self.inv_mass[j] > 0.0 {
+                    let v = self.vel[i];
+                    if dot3(v, v) > wake_v2 {
+                        self.wake_particle(j);
+                    }
+                } else if aj && !ai && self.inv_mass[i] > 0.0 {
+                    let v = self.vel[j];
+                    if dot3(v, v) > wake_v2 {
+                        self.wake_particle(i);
+                    }
+                }
+            }
             for i in 0..n {
                 let w = i >> 6;
                 let b = 1u64 << (i & 63);
@@ -684,20 +780,29 @@ impl XpbdWorld {
                 self.pos[i][1] += self.vel[i][1] * h;
                 self.pos[i][2] += self.vel[i][2] * h;
             }
-            for &(i, j, rest, comp) in &self.constraints {
+            self.lambda.fill(0.0);
+            for c_idx in 0..self.constraints.len() {
+                let (i, j, rest, comp) = self.constraints[c_idx];
                 let w1 = self.inv_mass[i];
                 let w2 = self.inv_mass[j];
                 let wsum = w1 + w2;
                 if wsum <= 0.0 {
                     continue;
                 }
-                let d = sub3(self.pos[j], self.pos[i]);
-                let len = dot3(d, d).sqrt().max(1e-6);
+                let mut d = sub3(self.pos[j], self.pos[i]);
+                let mut len = dot3(d, d).sqrt();
+                if len < 1e-6 {
+                    d = [1e-4, 0.0, 0.0];
+                    len = 1e-4;
+                }
                 let c = len - rest;
-                let dl = -c / (wsum + comp * h2_inv);
-                let nx = (d[0] / len) * dl;
-                let ny = (d[1] / len) * dl;
-                let nz = (d[2] / len) * dl;
+                let alpha = comp * h2_inv;
+                let dl = (-c - alpha * self.lambda[c_idx]) / (wsum + alpha);
+                self.lambda[c_idx] += dl;
+                let sc = dl / len;
+                let nx = d[0] * sc;
+                let ny = d[1] * sc;
+                let nz = d[2] * sc;
                 self.pos[i][0] -= nx * w1;
                 self.pos[i][1] -= ny * w1;
                 self.pos[i][2] -= nz * w1;
@@ -705,7 +810,6 @@ impl XpbdWorld {
                 self.pos[j][1] += ny * w2;
                 self.pos[j][2] += nz * w2;
             }
-            let inv_h = 1.0 / h.max(1e-6);
             self.asleep_count = 0;
             for i in 0..n {
                 if self.inv_mass[i] == 0.0 {
@@ -719,24 +823,48 @@ impl XpbdWorld {
                 }
                 let r = self.radius[i];
                 let mut q = Self::collide_tspline_analytic(self.pos[i], r, tsplines);
+                let mut hit_floor = false;
+                let mut floor_pen = 0.0f32;
                 if q[1] < floor_y + r {
+                    floor_pen = (floor_y + r) - q[1];
                     q[1] = floor_y + r;
+                    hit_floor = true;
+                    let dx = q[0] - self.prev_pos[i][0];
+                    let dz = q[2] - self.prev_pos[i][2];
+                    let t_len = (dx * dx + dz * dz).sqrt();
+                    let max_slip = floor_pen * self.friction;
+                    if t_len > 1e-6 {
+                        let red = t_len.min(max_slip) / t_len;
+                        q[0] -= dx * red;
+                        q[2] -= dz * red;
+                    }
                 }
+                let prev_vy = self.vel[i][1];
                 self.pos[i] = q;
-                let vx = (q[0] - self.prev_pos[i][0]) * inv_h;
-                let vy = (q[1] - self.prev_pos[i][1]) * inv_h;
-                let vz = (q[2] - self.prev_pos[i][2]) * inv_h;
-                self.vel[i] = [vx * 0.996, vy * 0.996, vz * 0.996];
+                let mut vx = (q[0] - self.prev_pos[i][0]) * inv_h * damp_keep;
+                let mut vy = (q[1] - self.prev_pos[i][1]) * inv_h * damp_keep;
+                let mut vz = (q[2] - self.prev_pos[i][2]) * inv_h * damp_keep;
+                if hit_floor && vy < 0.0 {
+                    let vn = prev_vy.abs();
+                    vy = if vn > 2.0 * g_mag * h { vn * self.restitution } else { 0.0 };
+                    let fr = (1.0 - self.friction * (floor_pen / r.max(0.01)).clamp(0.0, 1.0)).max(0.0);
+                    vx *= fr;
+                    vz *= fr;
+                }
+                self.vel[i] = [vx, vy, vz];
                 let spd2 = vx * vx + vy * vy + vz * vz;
-                if spd2 < 0.0004 {
-                    if (self.island_sleep[w].pos & b) != 0 {
-                        self.island_sleep[w].pos &= !b; // awake (+1) -> cooling (0)
-                    } else {
-                        self.island_sleep[w].neg |= b; // cooling (0) -> asleep (-1)
+                if hit_floor && spd2 < 0.0025 {
+                    self.sleep_timer[i] += h;
+                    if self.sleep_timer[i] >= 0.50 {
+                        self.island_sleep[w].pos &= !b;
+                        self.island_sleep[w].neg |= b;
                         self.vel[i] = [0.0; 3];
                         self.asleep_count += 1;
+                    } else if self.sleep_timer[i] >= 0.25 {
+                        self.island_sleep[w].pos &= !b;
                     }
                 } else {
+                    self.sleep_timer[i] = 0.0;
                     self.island_sleep[w].pos |= b;
                     self.island_sleep[w].neg &= !b;
                 }
@@ -840,7 +968,7 @@ pub fn run_physics_aaa_bench() -> PhysicsAaaBenchReport {
             xpbd.add_distance_constraint(i - 1, i, 0.0001);
         }
     }
-    for _ in 0..8 {
+    for _ in 0..40 {
         xpbd.step_with_tsplines(0.016, 2, [0.0, -0.05, 0.0], 0.0, &tsplines);
     }
     let sleep_pct = (xpbd.asleep_count as f32) * (100.0 / (xpbd.pos.len().max(1) as f32));
@@ -894,5 +1022,14 @@ mod tests {
         world.step_with_tsplines(0.016, 4, [0.0, -9.8, 0.0], -5.0, &ts);
         let d_tube = ((world.pos[pid][1] - 0.5).powi(2) + world.pos[pid][2].powi(2)).sqrt();
         assert!(d_tube >= 0.399, "particle penetrated SweptTube: d={}", d_tube);
+
+        // Verify body dropped from rest under Earth gravity accelerates cleanly (never freezes in 4 ms)
+        let mut free_fall = XpbdWorld::new();
+        let ff = free_fall.add_particle([0.0, 10.0, 0.0], 1.0, 0.10);
+        free_fall.step_with_tsplines(0.016, 8, [0.0, -9.8, 0.0], 0.0, &HfTSplineSoA::with_capacity(0));
+        assert!(free_fall.pos[ff][1] < 9.999, "free-fall body froze mid-air: y={}", free_fall.pos[ff][1]);
+        assert_eq!(free_fall.asleep_count, 0);
+        free_fall.step_with_tsplines(0.0, 4, [0.0, -9.8, 0.0], 0.0, &HfTSplineSoA::with_capacity(0));
+        assert!(free_fall.vel[ff][1].is_finite() && free_fall.vel[ff][1].abs() < 10.0);
     }
 }

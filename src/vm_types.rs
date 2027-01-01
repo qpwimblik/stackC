@@ -65,15 +65,33 @@ pub struct StackMat {
     pub data: Vec<f64>,
 }
 
+pub const MAX_STACK_ALLOC_BYTES: usize = 256 * 1024 * 1024;
+
 impl StackMat {
     pub fn new(rows: usize, cols: usize, fill: f64) -> Self {
         let r = rows.max(1);
         let c = cols.max(1);
+        let n = r.checked_mul(c).unwrap_or(0);
         Self {
+            rows: if n == 0 { 1 } else { r },
+            cols: if n == 0 { 1 } else { c },
+            data: vec![fill; n.max(1)],
+        }
+    }
+
+    pub fn try_new(rows: usize, cols: usize, fill: f64, max_bytes: usize) -> Result<Self, String> {
+        let r = rows.max(1);
+        let c = cols.max(1);
+        let elems = r.checked_mul(c).ok_or_else(|| "Matrix dimensions overflow usize".to_string())?;
+        let bytes = elems.checked_mul(std::mem::size_of::<f64>()).ok_or_else(|| "Matrix byte size overflow".to_string())?;
+        if bytes > max_bytes {
+            return Err(format!("Matrix allocation ({bytes} bytes) exceeds limit ({max_bytes} bytes)"));
+        }
+        Ok(Self {
             rows: r,
             cols: c,
-            data: vec![fill; r * c],
-        }
+            data: vec![fill; elems],
+        })
     }
 }
 
@@ -90,13 +108,33 @@ impl StackImg {
     pub fn new(width: usize, height: usize) -> Self {
         let w = width.max(1);
         let h = height.max(1);
+        let bytes = w.checked_mul(h).and_then(|v| v.checked_mul(4)).unwrap_or(4);
         Self {
+            width: if bytes == 4 && (w != 1 || h != 1) { 1 } else { w },
+            height: if bytes == 4 && (w != 1 || h != 1) { 1 } else { h },
+            y_offset: 0,
+            band_height: if bytes == 4 && (w != 1 || h != 1) { 1 } else { h },
+            pixels: vec![0; bytes],
+        }
+    }
+
+    pub fn try_new(width: usize, height: usize, max_bytes: usize) -> Result<Self, String> {
+        let w = width.max(1);
+        let h = height.max(1);
+        let bytes = w
+            .checked_mul(h)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| "Image dimensions overflow usize".to_string())?;
+        if bytes > max_bytes {
+            return Err(format!("Image allocation ({bytes} bytes) exceeds limit ({max_bytes} bytes)"));
+        }
+        Ok(Self {
             width: w,
             height: h,
             y_offset: 0,
             band_height: h,
-            pixels: vec![0; w * h * 4],
-        }
+            pixels: vec![0; bytes],
+        })
     }
 
     pub fn new_band(width: usize, height: usize, y_offset: usize, band_height: usize) -> Self {
@@ -161,6 +199,13 @@ impl StackImg {
     pub fn save_bmp(&self, path: &str) -> Result<(), String> {
         let w = self.width;
         let h = self.height;
+        let needed = w
+            .checked_mul(h)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| "BMP dimensions overflow".to_string())?;
+        if self.pixels.len() < needed {
+            return Err(format!("Cannot save BMP: image buffer too small ({} < {needed} bytes; band image?)", self.pixels.len()));
+        }
         let row_bytes = w * 3;
         let pad = (4 - (row_bytes % 4)) % 4;
         let pixel_data_size = (row_bytes + pad) * h;

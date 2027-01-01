@@ -51,6 +51,7 @@ struct Vm {
     next_cache_slot: usize,
     last_framebuffer: Option<(usize, usize, Vec<u8>)>,
     call_ctx: u64,
+    call_depth: usize,
     env_pool: Vec<HashMap<String, RuntimeVar>>,
     t0: Instant,
 }
@@ -136,6 +137,7 @@ impl Vm {
             next_cache_slot: 0,
             last_framebuffer: None,
             call_ctx: (init_stride << 8) | (init_mode << 16),
+            call_depth: 0,
             env_pool: Vec::with_capacity(16),
             t0: Instant::now(),
         }
@@ -368,7 +370,11 @@ impl Vm {
         env: &mut HashMap<String, RuntimeVar>,
         spawns: &mut HashMap<String, SpawnedTask>,
     ) -> Result<Flow, String> {
-        let gc_plan = crate::verifier::compute_gc_last_use(stmts, &self.gc_stacks, None);
+        let gc_plan = if self.gc_stacks.is_empty() {
+            HashMap::new()
+        } else {
+            crate::verifier::compute_gc_last_use(stmts, &self.gc_stacks, None)
+        };
         for (idx, st) in stmts.iter().enumerate() {
             let fl = self.exec_stmt(st, env, spawns)?;
             if !matches!(fl, Flow::None) {
@@ -470,11 +476,25 @@ impl Vm {
                 _ => return Err(format!("Unsupported str op '{}'", op)),
             }),
             (Value::Int(a), Value::Int(b)) => Ok(match op {
-                "+" => Value::Int(a + b),
-                "-" => Value::Int(a - b),
-                "*" => Value::Int(a * b),
-                "/" => Value::Float(a as f64 / b as f64),
-                "%" => Value::Int(a % b),
+                "+" => Value::Int(a.wrapping_add(b)),
+                "-" => Value::Int(a.wrapping_sub(b)),
+                "*" => Value::Int(a.wrapping_mul(b)),
+                "/" => {
+                    if b == 0 {
+                        return Err("Division by zero".into());
+                    }
+                    Value::Float(a as f64 / b as f64)
+                }
+                "%" => {
+                    if b == 0 {
+                        return Err("Modulo by zero".into());
+                    }
+                    if a == i64::MIN && b == -1 {
+                        Value::Int(0)
+                    } else {
+                        Value::Int(a % b)
+                    }
+                }
                 "==" => Value::Bool(a == b),
                 "!=" => Value::Bool(a != b),
                 "<" => Value::Bool(a < b),
@@ -700,12 +720,17 @@ impl Vm {
         body: &[Stmt],
         env: &mut HashMap<String, RuntimeVar>,
     ) -> Result<(), String> {
-        let src_data = match &env[source].value {
+        let src_data = match &env.get(source).ok_or_else(|| format!("Undefined '{}'", source))?.value {
             Value::List(l) => l.data.clone(),
             _ => return Err("par over requires a list".into()),
         };
         let chunk = (self.eval_expr(chunk_size, env)?.as_i64().max(1)) as usize;
-        let chunks: Vec<Vec<Value>> = src_data.chunks(chunk).map(|c| c.to_vec()).collect();
+        let max_workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 32);
+        let eff_chunk = chunk.max(src_data.len().div_ceil(max_workers).max(1));
+        let chunks: Vec<Vec<Value>> = src_data.chunks(eff_chunk).map(|c| c.to_vec()).collect();
         let prog_c = &self.program;
         let rep_c = &self.report;
 
@@ -730,8 +755,8 @@ impl Vm {
                     let mut sp = HashMap::new();
                     sub_vm.exec_block(body, &mut sub_env, &mut sp)?;
                     let out_items = if let Some(ov) = out_var {
-                        match &sub_env[ov].value {
-                            Value::List(l) => l.data.clone(),
+                        match sub_env.get(ov).map(|r| &r.value) {
+                            Some(Value::List(l)) => l.data.clone(),
                             _ => Vec::new(),
                         }
                     } else {
@@ -819,19 +844,27 @@ impl Vm {
                 let rv = env.get_mut(target).ok_or_else(|| format!("Undefined '{}'", target))?;
                 match &mut rv.value {
                     Value::List(l) => {
-                        if op == "=" { l.data[idx] = val; }
+                        let slot = l.data.get_mut(idx).ok_or_else(|| "List index out of bounds".to_string())?;
+                        if op == "=" { *slot = val; }
                         else {
-                            let cur = std::mem::replace(&mut l.data[idx], Value::Void);
-                            l.data[idx] = Self::apply_binop(op.trim_end_matches('='), cur, val)?;
+                            let cur = std::mem::replace(slot, Value::Void);
+                            *slot = Self::apply_binop(op.trim_end_matches('='), cur, val)?;
                         }
                     }
                     Value::Mat(m) => {
-                        let cur = Value::Float(m.data[idx * m.cols + i2]);
-                        m.data[idx * m.cols + i2] = if op == "=" { val.as_f64() } else { Self::apply_binop(op.trim_end_matches('='), cur, val)?.as_f64() };
+                        if idx >= m.rows || i2 >= m.cols {
+                            return Err("Mat index out of bounds".into());
+                        }
+                        let flat = idx.checked_mul(m.cols).and_then(|o| o.checked_add(i2))
+                            .ok_or_else(|| "Mat index overflow".to_string())?;
+                        let slot = m.data.get_mut(flat).ok_or_else(|| "Mat index out of bounds".to_string())?;
+                        let cur = Value::Float(*slot);
+                        *slot = if op == "=" { val.as_f64() } else { Self::apply_binop(op.trim_end_matches('='), cur, val)?.as_f64() };
                     }
                     Value::Vec4(v) => {
-                        let cur = Value::Float(v[idx]);
-                        v[idx] = if op == "=" { val.as_f64() } else { Self::apply_binop(op.trim_end_matches('='), cur, val)?.as_f64() };
+                        let slot = v.get_mut(idx).ok_or_else(|| "Vec4 index out of bounds".to_string())?;
+                        let cur = Value::Float(*slot);
+                        *slot = if op == "=" { val.as_f64() } else { Self::apply_binop(op.trim_end_matches('='), cur, val)?.as_f64() };
                     }
                     _ => {}
                 }
@@ -897,7 +930,10 @@ impl Vm {
                         Flow::Return(v) => { if !had_var { self.free_runtime_var(env, var); } return Ok(Flow::Return(v)); }
                         Flow::Yield(v) => { if !had_var { self.free_runtime_var(env, var); } return Ok(Flow::Yield(v)); }
                     }
-                    cur += stp;
+                    cur = match cur.checked_add(stp) {
+                        Some(nx) => nx,
+                        None => break,
+                    };
                 }
                 if !had_var { self.free_runtime_var(env, var); }
             }
@@ -965,10 +1001,7 @@ impl Vm {
 
         let to_remove: Vec<String> = env.keys().filter(|k| !saved_keys.contains(*k)).cloned().collect();
         for k in to_remove {
-            if let Some(rv) = env.remove(&k) {
-                self.mem_used = self.mem_used.saturating_sub(rv.mem_bytes);
-                self.cache_used = self.cache_used.saturating_sub(rv.cache_bytes);
-            }
+            self.free_runtime_var(env, &k);
         }
         for (k, (ic, cb, sl)) in saved_cache {
             if let Some(rv) = env.get_mut(&k) {
@@ -1077,7 +1110,11 @@ impl Vm {
                                 let idx = self.eval_expr(index, env)?.as_i64().max(0) as usize;
                                 if let Some(rv) = env.get_mut(name) {
                                     if let Value::List(ref mut l) = rv.value {
-                                        l.data[idx] = val;
+                                        if let Some(slot) = l.data.get_mut(idx) {
+                                            *slot = val;
+                                        } else {
+                                            return Err("Worker list index out of bounds".into());
+                                        }
                                     }
                                 }
                             }
@@ -1088,8 +1125,12 @@ impl Vm {
                                 let e = self.eval_expr(end, env)?.as_i64().max(0) as usize;
                                 if let Some(rv) = env.get_mut(name) {
                                     if let (Value::List(ref mut dst), Value::List(src)) = (&mut rv.value, val) {
-                                        let len = (e.saturating_sub(s)).min(src.data.len());
-                                        dst.data[s..s + len].clone_from_slice(&src.data[..len]);
+                                        let len = e.saturating_sub(s).min(src.data.len());
+                                        let end_dst = s.checked_add(len).ok_or_else(|| "Slice overflow".to_string())?;
+                                        if end_dst > dst.data.len() {
+                                            return Err("Worker slice out of bounds".into());
+                                        }
+                                        dst.data[s..end_dst].clone_from_slice(&src.data[..len]);
                                     }
                                 }
                             }
@@ -1164,6 +1205,22 @@ impl Vm {
     }
 
     fn call_fn(
+        &mut self,
+        fn_decl: &FnDecl,
+        arg_exprs: &[Expr],
+        caller_env: &mut HashMap<String, RuntimeVar>,
+    ) -> Result<Value, String> {
+        const MAX_CALL_DEPTH: usize = if cfg!(debug_assertions) { 24 } else { 512 };
+        if self.call_depth >= MAX_CALL_DEPTH {
+            return Err(format!("Call stack depth limit ({MAX_CALL_DEPTH}) exceeded"));
+        }
+        self.call_depth += 1;
+        let res = self.call_fn_inner(fn_decl, arg_exprs, caller_env);
+        self.call_depth = self.call_depth.saturating_sub(1);
+        res
+    }
+
+    fn call_fn_inner(
         &mut self,
         fn_decl: &FnDecl,
         arg_exprs: &[Expr],
@@ -1253,11 +1310,21 @@ impl Vm {
                 Ok(Value::List(Box::new(StackList::new(vals.len().max(64), vals))))
             }
             Expr::VecLit { elements, .. } => {
-                let mut v = [0.0; 4];
-                for (i, el) in elements.iter().take(4).enumerate() {
-                    v[i] = self.eval_expr(el, env)?.as_f64();
+                let mut vals = Vec::with_capacity(elements.len().min(4));
+                for el in elements.iter().take(4) {
+                    vals.push(self.eval_expr(el, env)?.as_f64());
                 }
-                Ok(Value::Vec4(v))
+                match vals.len() {
+                    2 => Ok(Value::Vec2([vals[0], vals[1]])),
+                    3 => Ok(Value::Vec3([vals[0], vals[1], vals[2]])),
+                    _ => {
+                        let mut v = [0.0; 4];
+                        for (i, &x) in vals.iter().enumerate() {
+                            v[i] = x;
+                        }
+                        Ok(Value::Vec4(v))
+                    }
+                }
             }
             Expr::MatLit { rows, cols, fill, .. } => {
                 let r = self.eval_expr(rows, env)?.as_i64().max(1) as usize;
@@ -1267,7 +1334,7 @@ impl Vm {
                 } else {
                     0.0
                 };
-                Ok(Value::Mat(Box::new(StackMat::new(r, c, f))))
+                Ok(Value::Mat(Box::new(StackMat::try_new(r, c, f, crate::vm_types::MAX_STACK_ALLOC_BYTES)?)))
             }
             Expr::Pipe { target, .. } => {
                 if let Some(root) = Self::root_name(target) {
@@ -1283,7 +1350,7 @@ impl Vm {
                 let val = self.eval_expr(operand, env)?;
                 match op.as_str() {
                     "-" => match val {
-                        Value::Int(i) => Ok(Value::Int(-i)),
+                        Value::Int(i) => Ok(Value::Int(i.checked_neg().ok_or("Integer overflow in unary '-'")?)),
                         Value::Float(f) => Ok(Value::Float(-f)),
                         Value::Vec2(v) => Ok(Value::Vec2([-v[0], -v[1]])),
                         Value::Vec3(v) => Ok(Value::Vec3([-v[0], -v[1], -v[2]])),
@@ -1327,7 +1394,12 @@ impl Vm {
                         } else {
                             0
                         };
-                        Ok(Value::Float(m.data[i1 * m.cols + i2]))
+                        if i1 >= m.rows || i2 >= m.cols {
+                            return Err("Mat index out of bounds".into());
+                        }
+                        let flat = i1.checked_mul(m.cols).and_then(|o| o.checked_add(i2))
+                            .ok_or_else(|| "Mat index overflow".to_string())?;
+                        Ok(Value::Float(*m.data.get(flat).ok_or_else(|| "Mat index out of bounds".to_string())?))
                     }
                     _ => Err("Indexing unsupported type".into()),
                 }
@@ -1389,6 +1461,7 @@ impl Vm {
                         "width" => Ok(Value::Int(g.width as i64)),
                         "height" => Ok(Value::Int(g.height as i64)),
                         "set" => {
+                            if eval_args.len() < 3 { return Err("img.set expects 3 arguments".into()); }
                             let x = eval_args[0].as_i64();
                             let y = eval_args[1].as_i64();
                             let c = match eval_args[2] {
@@ -1400,11 +1473,13 @@ impl Vm {
                             Ok(Value::Void)
                         }
                         "get" => {
+                            if eval_args.len() < 2 { return Err("img.get expects 2 arguments".into()); }
                             let x = eval_args[0].as_i64();
                             let y = eval_args[1].as_i64();
                             Ok(Value::Rgba(g.get(x, y)))
                         }
                         "clear_img" => {
+                            if eval_args.is_empty() { return Err("img.clear_img expects 1 argument".into()); }
                             let c = match eval_args[0] {
                                 Value::Rgba(c) | Value::Vec4(c) => c,
                                 Value::Vec3(v) => [v[0], v[1], v[2], 1.0],
@@ -1414,12 +1489,14 @@ impl Vm {
                             Ok(Value::Void)
                         }
                         "save_bmp" => {
+                            if eval_args.is_empty() { return Err("img.save_bmp expects 1 argument".into()); }
                             let path = eval_args[0].to_string();
                             g.save_bmp(&path)?;
                             self.last_framebuffer = Some((g.width, g.height, g.pixels.clone()));
                             Ok(Value::Int(1))
                         }
                         "save_ppm" => {
+                            if eval_args.is_empty() { return Err("img.save_ppm expects 1 argument".into()); }
                             let path = eval_args[0].to_string();
                             g.save_ppm(&path)?;
                             self.last_framebuffer = Some((g.width, g.height, g.pixels.clone()));
@@ -1501,4 +1578,60 @@ impl VmBuiltinHost for Vm {
 
 pub fn run_program(program: &Program, report: &CompileReport) -> RunResult {
     Vm::new(program, report).exec_program()
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use super::*;
+    use crate::parser::parse_source;
+    use crate::verifier::verify_program;
+
+    fn eval_src(src: &str) -> RunResult {
+        let prog = parse_source(src).expect("parse");
+        let rep = verify_program(&prog, None);
+        assert!(rep.ok, "verify={:?}", rep.diagnostics);
+        run_program(&prog, &rep)
+    }
+
+    #[test]
+    fn vm_arithmetic_utf8_str_find_and_mat4_bounds_guards() {
+        // Modulo by zero returns Err instead of panicking.
+        let r_mod0 = eval_src("@mem(4KB);\n@cache(1KB);\n@call(1KB);\nfn main() -> void { i_x = 10 % 0; print(i_x); }");
+        assert!(!r_mod0.ok);
+
+        // i64::MIN % -1 returns 0 cleanly instead of panicking.
+        let r_min = eval_src("@mem(4KB);\n@cache(1KB);\n@call(1KB);\nfn main() -> void { i_m = (-9223372036854775807) - 1; print(i_m % (-1)); }");
+        assert!(r_min.ok && r_min.stdout.trim() == "0", "res={:?}", r_min);
+
+        // Unary minus on i64::MIN returns Err cleanly instead of panicking.
+        let r_neg = eval_src("@mem(4KB);\n@cache(1KB);\n@call(1KB);\nfn main() -> void { i_m = (-9223372036854775807) - 1; print(-i_m); }");
+        assert!(!r_neg.ok);
+
+        // str_find starting mid-UTF-8 codepoint must not panic.
+        let r_utf8 = eval_src("@mem(4KB);\n@cache(1KB);\n@call(1KB);\nfn main() -> void { print(str_find(\"éok\", \"ok\", 1)); }");
+        assert!(r_utf8.ok && r_utf8.stdout.trim() == "2", "res={:?}", r_utf8);
+
+        // mat4_mul on undersized matrix returns Err cleanly.
+        let mut m2 = StackMat::new(2, 2, 1.0);
+        m2.data[0] = 2.0;
+        let prog = parse_source("@mem(4KB);\n@cache(1KB);\n@call(1KB);\nfn main() -> void {}").expect("parse");
+        let rep = verify_program(&prog, None);
+        let mut vm = Vm::new(&prog, &rep);
+        let mut env = HashMap::new();
+        vm.alloc(&mut env, "a", Value::Mat(Box::new(m2.clone())), "mat", None, false);
+        vm.alloc(&mut env, "b", Value::Mat(Box::new(m2)), "mat", None, false);
+        let args = vec![Expr::VarRef { name: "a".into(), line: 1 }, Expr::VarRef { name: "b".into(), line: 1 }];
+        assert!(try_eval_builtin_call(&mut vm, "mat4_mul", &args, &mut env).is_err());
+    }
+
+    #[test]
+    fn vm_oob_index_assign_and_deep_recursion_return_err() {
+        let r_oob = eval_src("@mem(4KB);\n@cache(1KB);\n@call(1KB);\nfn main() -> void { l_a = [1, 2]; l_a[5] = 9; }");
+        assert!(!r_oob.ok, "OOB IndexAssign must return Err");
+
+        let rec_prog = parse_source("@mem(4KB);\n@cache(1KB);\n@call(1KB);\nfn boom(i_n: i64) -> i64 { return boom(i_n + 1); }\nfn main() -> void { print(boom(0)); }").expect("parse boom");
+        let rec_rep = verify_program(&rec_prog, None);
+        let r_rec = run_program(&rec_prog, &rec_rep);
+        assert!(!r_rec.ok, "deep recursion must return Err");
+    }
 }

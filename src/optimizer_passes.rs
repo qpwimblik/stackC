@@ -715,7 +715,7 @@ pub(crate) fn expr_is_branchless_safe(e: &Expr) -> bool {
 #[inline(never)]
 fn subst_const_expr(
     e: &mut Expr,
-    env: &HashMap<String, Expr>,
+    env: &mut HashMap<String, Expr>,
     fn_param_modes: &HashMap<String, Vec<bool>>,
     stats: &mut OptStats,
     dirty_vars: &mut Vec<String>,
@@ -784,12 +784,16 @@ fn subst_const_expr(
                     if modes.get(i).copied().unwrap_or(false) {
                         ch |= subst_const_expr(a, env, fn_param_modes, stats, dirty_vars);
                     } else if let Expr::VarRef { name: vn, .. } = a {
+                        env.remove(vn.as_str());
                         dirty_vars.push(vn.clone());
+                    } else {
+                        ch |= subst_const_expr(a, env, fn_param_modes, stats, dirty_vars);
                     }
                 }
             } else {
                 for a in args {
                     if let Expr::VarRef { name: vn, .. } = a {
+                        env.remove(vn.as_str());
                         dirty_vars.push(vn.clone());
                     } else {
                         ch |= subst_const_expr(a, env, fn_param_modes, stats, dirty_vars);
@@ -802,11 +806,13 @@ fn subst_const_expr(
             let mut ch = false;
             for a in args {
                 if let Expr::VarRef { name: vn, .. } = a {
+                    env.remove(vn.as_str());
                     dirty_vars.push(vn.clone());
                 } else {
                     ch |= subst_const_expr(a, env, fn_param_modes, stats, dirty_vars);
                 }
             }
+            env.remove(target.as_str());
             dirty_vars.push(target.clone());
             ch
         }
@@ -840,7 +846,7 @@ pub(crate) fn const_copy_prop_stmts(
                     explicit_type,
                     ..
                 } => {
-                    changed |= subst_const_expr(value, &env, fn_param_modes, stats, &mut dirty);
+                    changed |= subst_const_expr(value, &mut env, fn_param_modes, stats, &mut dirty);
                     for dv in &dirty { env.remove(dv); }
                     if op == "="
                         && capacity.is_none()
@@ -857,11 +863,11 @@ pub(crate) fn const_copy_prop_stmts(
                     }
                 }
                 Stmt::IndexAssign { target, index, index2, value, .. } => {
-                    changed |= subst_const_expr(index, &env, fn_param_modes, stats, &mut dirty);
+                    changed |= subst_const_expr(index, &mut env, fn_param_modes, stats, &mut dirty);
                     if let Some(i2) = index2 {
-                        changed |= subst_const_expr(i2, &env, fn_param_modes, stats, &mut dirty);
+                        changed |= subst_const_expr(i2, &mut env, fn_param_modes, stats, &mut dirty);
                     }
-                    changed |= subst_const_expr(value, &env, fn_param_modes, stats, &mut dirty);
+                    changed |= subst_const_expr(value, &mut env, fn_param_modes, stats, &mut dirty);
                     for dv in &dirty { env.remove(dv); }
                     env.remove(target.as_str());
                 }
@@ -870,12 +876,12 @@ pub(crate) fn const_copy_prop_stmts(
                         match t {
                             ClearTarget::Var { name, .. } => { env.remove(name.as_str()); }
                             ClearTarget::ListSlice { name, start, end, .. } => {
-                                changed |= subst_const_expr(start, &env, fn_param_modes, stats, &mut dirty);
-                                changed |= subst_const_expr(end, &env, fn_param_modes, stats, &mut dirty);
+                                changed |= subst_const_expr(start, &mut env, fn_param_modes, stats, &mut dirty);
+                                changed |= subst_const_expr(end, &mut env, fn_param_modes, stats, &mut dirty);
                                 env.remove(name.as_str());
                             }
                             ClearTarget::ListMethod { name, arg, .. } => {
-                                changed |= subst_const_expr(arg, &env, fn_param_modes, stats, &mut dirty);
+                                changed |= subst_const_expr(arg, &mut env, fn_param_modes, stats, &mut dirty);
                                 env.remove(name.as_str());
                             }
                             _ => {}
@@ -885,31 +891,31 @@ pub(crate) fn const_copy_prop_stmts(
                 }
                 Stmt::Return { value, .. } => {
                     if let Some(v) = value {
-                        changed |= subst_const_expr(v, &env, fn_param_modes, stats, &mut dirty);
+                        changed |= subst_const_expr(v, &mut env, fn_param_modes, stats, &mut dirty);
                     }
                     env.clear();
                 }
                 Stmt::Yield { value, .. } | Stmt::ExprStmt { expr: value, .. } => {
-                    changed |= subst_const_expr(value, &env, fn_param_modes, stats, &mut dirty);
+                    changed |= subst_const_expr(value, &mut env, fn_param_modes, stats, &mut dirty);
                     for dv in &dirty { env.remove(dv); }
                 }
                 Stmt::If { cond, then_body, else_body, .. } => {
-                    changed |= subst_const_expr(cond, &env, fn_param_modes, stats, &mut dirty);
+                    changed |= subst_const_expr(cond, &mut env, fn_param_modes, stats, &mut dirty);
                     env.clear();
                     work.push(then_body);
                     work.push(else_body);
                 }
                 Stmt::Switch { expr, cases, default_body, .. } => {
-                    changed |= subst_const_expr(expr, &env, fn_param_modes, stats, &mut dirty);
+                    changed |= subst_const_expr(expr, &mut env, fn_param_modes, stats, &mut dirty);
                     env.clear();
                     for c in cases { work.push(&mut c.body); }
                     work.push(default_body);
                 }
                 Stmt::For { start, end, step, body, .. } => {
-                    changed |= subst_const_expr(start, &env, fn_param_modes, stats, &mut dirty);
-                    changed |= subst_const_expr(end, &env, fn_param_modes, stats, &mut dirty);
+                    changed |= subst_const_expr(start, &mut env, fn_param_modes, stats, &mut dirty);
+                    changed |= subst_const_expr(end, &mut env, fn_param_modes, stats, &mut dirty);
                     if let Some(s) = step {
-                        changed |= subst_const_expr(s, &env, fn_param_modes, stats, &mut dirty);
+                        changed |= subst_const_expr(s, &mut env, fn_param_modes, stats, &mut dirty);
                     }
                     env.clear();
                     work.push(body);
@@ -933,6 +939,30 @@ pub(crate) fn const_copy_prop_stmts(
 // HyperSAT Boolean Path-Guard Pruning for Contradictory Nested Branches
 // ---------------------------------------------------------------------------
 
+fn expr_canon_key(e: &Expr) -> String {
+    match e {
+        Expr::Int { val, .. } => format!("i({})", val),
+        Expr::Float { val, .. } => format!("f({:x})", val.to_bits()),
+        Expr::Bool { val, .. } => format!("b({})", val),
+        Expr::Str { val, .. } => format!("s({:?})", val),
+        Expr::VarRef { name, .. } => format!("v({})", name),
+        Expr::UnaryOp { op, operand, .. } => format!("u({},{})", op, expr_canon_key(operand)),
+        Expr::BinOp { op, left, right, .. } => format!("o({},{},{})", op, expr_canon_key(left), expr_canon_key(right)),
+        Expr::Index { target, index, index2, .. } => format!(
+            "idx({},{},{})",
+            expr_canon_key(target),
+            expr_canon_key(index),
+            index2.as_ref().map(|x| expr_canon_key(x)).unwrap_or_default()
+        ),
+        Expr::FieldAccess { target, field, .. } => format!("fa({},{})", expr_canon_key(target), field),
+        other => format!("raw({:?})", other),
+    }
+}
+
+fn is_proven_int_var(name: &str) -> bool {
+    name.starts_with("i_") || name.starts_with("u_")
+}
+
 fn expr_atom_key(e: &Expr) -> Option<(String, bool, Option<String>)> {
     match e {
         Expr::VarRef { name, .. } => Some((format!("v:{}", name), false, Some(name.clone()))),
@@ -948,13 +978,19 @@ fn expr_atom_key(e: &Expr) -> Option<(String, bool, Option<String>)> {
                 return None;
             }
             let dep = vars.into_iter().next()?;
-            let (norm_op, neg) = match op.as_str() {
-                "!=" => ("==", true),
-                ">=" => ("<", true),
-                ">" => ("<=", true),
-                _ => (op.as_str(), false),
+            let is_int = is_proven_int_var(&dep);
+            let (norm_op, neg) = if is_int {
+                match op.as_str() {
+                    "!=" => ("==", true),
+                    ">=" => ("<", true),
+                    ">" => ("<=", true),
+                    _ => (op.as_str(), false),
+                }
+            } else {
+                // Float comparisons are NOT negatable under NaN.
+                (op.as_str(), false)
             };
-            let key = format!("cmp:{}:{:?}:({:?})", norm_op, left, right);
+            let key = format!("cmp:{}:{}:({})", norm_op, expr_canon_key(left), expr_canon_key(right));
             Some((key, neg, Some(dep)))
         }
         _ => None,
@@ -968,13 +1004,30 @@ fn expr_has_call_opt(e: &Expr) -> bool {
         Expr::UnaryOp { operand, .. } | Expr::Pipe { target: operand, .. } | Expr::FieldAccess { target: operand, .. } => {
             expr_has_call_opt(operand)
         }
+        Expr::Index { target, index, index2, .. } => {
+            expr_has_call_opt(target)
+                || expr_has_call_opt(index)
+                || index2.as_ref().is_some_and(|i2| expr_has_call_opt(i2))
+        }
+        Expr::Slice { target, start, end, .. } => {
+            expr_has_call_opt(target) || expr_has_call_opt(start) || expr_has_call_opt(end)
+        }
+        Expr::ListLit { elements, .. } | Expr::VecLit { elements, .. } => {
+            elements.iter().any(expr_has_call_opt)
+        }
+        Expr::MatLit { rows, cols, fill, .. } => {
+            expr_has_call_opt(rows)
+                || expr_has_call_opt(cols)
+                || fill.as_ref().is_some_and(|f| expr_has_call_opt(f))
+        }
         _ => false,
     }
 }
 
-fn cond_touches_tracked(e: &Expr, tracked: &HashMap<i32, String>) -> bool {
+fn cond_touches_tracked(e: &Expr, tracked: &HashMap<i32, HashSet<String>>) -> bool {
+    let any_has = |n: &str| tracked.values().any(|s| s.contains(n));
     match e {
-        Expr::VarRef { name, .. } => tracked.values().any(|v| v == name),
+        Expr::VarRef { name, .. } => any_has(name),
         Expr::BinOp { op, left, right, .. } => {
             matches!(op.as_str(), "&&" | "||")
                 || cond_touches_tracked(left, tracked)
@@ -984,7 +1037,7 @@ fn cond_touches_tracked(e: &Expr, tracked: &HashMap<i32, String>) -> bool {
             cond_touches_tracked(operand, tracked)
         }
         Expr::MethodCall { target, args, .. } => {
-            tracked.values().any(|v| v == target) || args.iter().any(|a| cond_touches_tracked(a, tracked))
+            any_has(target) || args.iter().any(|a| cond_touches_tracked(a, tracked))
         }
         Expr::Index { target, index, index2, .. } => {
             cond_touches_tracked(target, tracked)
@@ -1005,6 +1058,24 @@ fn collect_vars_in_expr_opt(e: &Expr, out: &mut HashSet<String>) {
         Expr::UnaryOp { operand, .. } | Expr::Pipe { target: operand, .. } | Expr::FieldAccess { target: operand, .. } => {
             collect_vars_in_expr_opt(operand, out);
         }
+        Expr::Index { target, index, index2, .. } => {
+            collect_vars_in_expr_opt(target, out);
+            collect_vars_in_expr_opt(index, out);
+            if let Some(i2) = index2 { collect_vars_in_expr_opt(i2, out); }
+        }
+        Expr::Slice { target, start, end, .. } => {
+            collect_vars_in_expr_opt(target, out);
+            collect_vars_in_expr_opt(start, out);
+            collect_vars_in_expr_opt(end, out);
+        }
+        Expr::ListLit { elements, .. } | Expr::VecLit { elements, .. } => {
+            for el in elements { collect_vars_in_expr_opt(el, out); }
+        }
+        Expr::MatLit { rows, cols, fill, .. } => {
+            collect_vars_in_expr_opt(rows, out);
+            collect_vars_in_expr_opt(cols, out);
+            if let Some(f) = fill { collect_vars_in_expr_opt(f, out); }
+        }
         _ => {}
     }
 }
@@ -1013,19 +1084,22 @@ fn encode_cond_cnf(
     e: &Expr,
     pol: bool,
     atom_ids: &mut HashMap<String, i32>,
-    atom_deps: &mut HashMap<i32, String>,
+    atom_deps: &mut HashMap<i32, HashSet<String>>,
     clauses: &mut Vec<Vec<i32>>,
 ) -> Option<i32> {
     if let Some((key, base_neg, dep)) = expr_atom_key(e) {
+        if let Some(&existing) = atom_ids.get(&key) {
+            return Some(if pol ^ base_neg { existing } else { -existing });
+        }
         let next_id = (atom_ids.len() + 1) as i32;
         if next_id > 48 {
             return None;
         }
-        let id = *atom_ids.entry(key).or_insert(next_id);
+        atom_ids.insert(key, next_id);
         if let Some(d) = dep {
-            atom_deps.insert(id, d);
+            atom_deps.entry(next_id).or_default().insert(d);
         }
-        return Some(if pol ^ base_neg { id } else { -id });
+        return Some(if pol ^ base_neg { next_id } else { -next_id });
     }
     if let Expr::BinOp { op, left, right, .. } = e {
         if op == "&&" {
@@ -1038,6 +1112,11 @@ fn encode_cond_cnf(
             let out = (atom_ids.len() + 1) as i32;
             if out > 48 { return None; }
             atom_ids.insert(key, out);
+            let mut deps = atom_deps.get(&l.abs()).cloned().unwrap_or_default();
+            if let Some(rd) = atom_deps.get(&r.abs()) {
+                deps.extend(rd.iter().cloned());
+            }
+            atom_deps.insert(out, deps);
             clauses.push(vec![-out, l]);
             clauses.push(vec![-out, r]);
             clauses.push(vec![out, -l, -r]);
@@ -1053,6 +1132,11 @@ fn encode_cond_cnf(
             let out = (atom_ids.len() + 1) as i32;
             if out > 48 { return None; }
             atom_ids.insert(key, out);
+            let mut deps = atom_deps.get(&l.abs()).cloned().unwrap_or_default();
+            if let Some(rd) = atom_deps.get(&r.abs()) {
+                deps.extend(rd.iter().cloned());
+            }
+            atom_deps.insert(out, deps);
             clauses.push(vec![-out, l, r]);
             clauses.push(vec![out, -l]);
             clauses.push(vec![out, -r]);
@@ -1096,6 +1180,9 @@ fn narrow_int_bounds(
     pol: bool,
 ) -> Option<(String, (i64, i64), bool)> {
     let (var, op, c) = parse_int_bound_cond(cond)?;
+    if !is_proven_int_var(var) {
+        return None;
+    }
     let eff = if pol {
         op
     } else {
@@ -1109,11 +1196,17 @@ fn narrow_int_bounds(
             _ => return None,
         }
     };
-    let (mut lo, mut hi) = bounds.get(var).copied().unwrap_or((i64::MIN / 2, i64::MAX / 2));
+    let (mut lo, mut hi) = bounds.get(var).copied().unwrap_or((i64::MIN, i64::MAX));
     match eff {
-        "<" => hi = hi.min(c.saturating_sub(1)),
+        "<" => {
+            let bound = c.checked_sub(1)?;
+            hi = hi.min(bound);
+        }
         "<=" => hi = hi.min(c),
-        ">" => lo = lo.max(c.saturating_add(1)),
+        ">" => {
+            let bound = c.checked_add(1)?;
+            lo = lo.max(bound);
+        }
         ">=" => lo = lo.max(c),
         "==" => {
             lo = lo.max(c);
@@ -1121,13 +1214,13 @@ fn narrow_int_bounds(
         }
         "!=" => {
             if lo == hi && lo == c {
-                return Some((var.to_string(), (c.saturating_add(1), c), false));
+                return Some((var.to_string(), (c, c), false));
             }
             if lo == c {
-                lo = c.saturating_add(1);
+                lo = c.checked_add(1)?;
             }
             if hi == c {
-                hi = c.saturating_sub(1);
+                hi = c.checked_sub(1)?;
             }
         }
         _ => return None,
@@ -1172,11 +1265,8 @@ fn narrow_float_bounds(
     let eff = if pol {
         op
     } else {
+        // Do not negate IEEE-754 float inequalities (NaN makes !(x < c) != (x >= c)).
         match op {
-            "<" => ">=",
-            "<=" => ">",
-            ">" => "<=",
-            ">=" => "<",
             "==" => "!=",
             "!=" => "==",
             _ => return None,
@@ -1185,7 +1275,7 @@ fn narrow_float_bounds(
     let (mut lo, mut lo_inc, mut hi, mut hi_inc) = bounds
         .get(var)
         .copied()
-        .unwrap_or((-1e300_f64, true, 1e300_f64, true));
+        .unwrap_or((f64::NEG_INFINITY, true, f64::INFINITY, true));
     match eff {
         "<" => {
             if c < hi || (c == hi && hi_inc) {
@@ -1240,7 +1330,7 @@ fn sat_check_branch_reachability(
     var_bounds: &HashMap<String, (i64, i64)>,
     fbounds: &HashMap<String, (f64, bool, f64, bool)>,
     atom_ids: &mut HashMap<String, i32>,
-    atom_deps: &mut HashMap<i32, String>,
+    atom_deps: &mut HashMap<i32, HashSet<String>>,
 ) -> (bool, bool) {
     let mut then_reachable = true;
     let mut else_reachable = has_more_else;
@@ -1308,7 +1398,7 @@ pub(crate) fn sat_prune_block(
     var_bounds: &mut HashMap<String, (i64, i64)>,
     fbounds: &mut HashMap<String, (f64, bool, f64, bool)>,
     atom_ids: &mut HashMap<String, i32>,
-    atom_deps: &mut HashMap<i32, String>,
+    atom_deps: &mut HashMap<i32, HashSet<String>>,
     stats: &mut OptStats,
 ) -> Vec<Stmt> {
     let mut out = Vec::with_capacity(stmts.len());
@@ -1410,7 +1500,7 @@ pub(crate) fn sat_prune_block(
                             }
                             path_clauses.retain(|cl| {
                                 cl.iter().all(|l| {
-                                    atom_deps.get(&l.abs()).map(|d| !mutated.contains(d)).unwrap_or(true)
+                                    atom_deps.get(&l.abs()).map(|ds| ds.is_disjoint(&mutated)).unwrap_or(false)
                                 })
                             });
                         }
@@ -1431,7 +1521,7 @@ pub(crate) fn sat_prune_block(
                             }
                             path_clauses.retain(|cl| {
                                 cl.iter().all(|l| {
-                                    atom_deps.get(&l.abs()).map(|d| !mutated.contains(d)).unwrap_or(true)
+                                    atom_deps.get(&l.abs()).map(|ds| ds.is_disjoint(&mutated)).unwrap_or(false)
                                 })
                             });
                         }
@@ -1455,7 +1545,7 @@ pub(crate) fn sat_prune_block(
                 }
                 if !path_clauses.is_empty() {
                     path_clauses.retain(|cl| {
-                        cl.iter().all(|l| atom_deps.get(&l.abs()).map(|d| d != &name).unwrap_or(true))
+                        cl.iter().all(|l| atom_deps.get(&l.abs()).map(|ds| !ds.contains(&name)).unwrap_or(false))
                     });
                 }
                 out.push(Stmt::VarAssign { name, value, op, capacity, cap2, in_cache, in_shared, stack_name, is_let, explicit_type, line });
@@ -1483,7 +1573,7 @@ pub(crate) fn sat_prune_block(
                         }
                         path_clauses.retain(|cl| {
                             cl.iter().all(|l| {
-                                atom_deps.get(&l.abs()).map(|d| !muts.contains(d)).unwrap_or(true)
+                                atom_deps.get(&l.abs()).map(|ds| ds.is_disjoint(&muts)).unwrap_or(false)
                             })
                         });
                     }
@@ -1517,7 +1607,35 @@ fn collect_assigned_vars_in_stmts(stmts: &[Stmt], out: &mut HashSet<String>) {
                     work.push(default_body);
                     for cs in cases { work.push(&cs.body); }
                 }
+                Stmt::Clear { targets, .. } => {
+                    for t in targets {
+                        match t {
+                            ClearTarget::Var { name, .. }
+                            | ClearTarget::ListSlice { name, .. }
+                            | ClearTarget::ListMethod { name, .. } => { out.insert(name.clone()); }
+                            _ => {}
+                        }
+                    }
+                }
+                Stmt::ParBlock { tasks, .. } => {
+                    for t in tasks {
+                        for a in &t.args {
+                            if let Expr::VarRef { name, .. } = &a.expr { out.insert(name.clone()); }
+                        }
+                    }
+                }
+                Stmt::Spawn { call, .. } => {
+                    for a in &call.args {
+                        if let Expr::VarRef { name, .. } = &a.expr { out.insert(name.clone()); }
+                    }
+                }
                 Stmt::ExprStmt { expr: Expr::Call { args, .. }, .. } => {
+                    for a in args {
+                        if let Expr::VarRef { name, .. } = a { out.insert(name.clone()); }
+                    }
+                }
+                Stmt::ExprStmt { expr: Expr::MethodCall { target, args, .. }, .. } => {
+                    out.insert(target.clone());
                     for a in args {
                         if let Expr::VarRef { name, .. } = a { out.insert(name.clone()); }
                     }
@@ -1562,6 +1680,32 @@ mod tests {
         cls.push(vec![-lit_b]); // path guard: !a && !b
         let (t2, e2) = sat_check_branch_reachability(&cond_or, true, &cls, &HashMap::new(), &HashMap::new(), &mut ids, &mut deps);
         assert!(!t2 && e2, "expected a||b dead under !a&&!b, got ({},{})", t2, e2);
+    }
+
+    #[test]
+    fn tseitin_atom_deps_and_float_narrow_bounds_regressions() {
+        let a = Expr::VarRef { name: "a".into(), line: 1 };
+        let b = Expr::VarRef { name: "b".into(), line: 1 };
+        let cond_and = Expr::BinOp {
+            op: "&&".into(),
+            left: Box::new(a),
+            right: Box::new(b),
+            line: 1,
+        };
+        let mut ids = HashMap::new();
+        let mut deps = HashMap::new();
+        let mut cls = Vec::new();
+        let out_lit = encode_cond_cnf(&cond_and, true, &mut ids, &mut deps, &mut cls).expect("and");
+        let out_deps = deps.get(&out_lit.abs()).expect("tseitin deps");
+        assert!(out_deps.contains("a") && out_deps.contains("b"), "deps={:?}", out_deps);
+
+        let f_gt = Expr::BinOp {
+            op: ">".into(),
+            left: Box::new(Expr::VarRef { name: "f_x".into(), line: 1 }),
+            right: Box::new(Expr::Int { val: 5, line: 1 }),
+            line: 1,
+        };
+        assert!(narrow_int_bounds(&HashMap::new(), &f_gt, true).is_none(), "float var must not narrow int bounds");
     }
 }
 

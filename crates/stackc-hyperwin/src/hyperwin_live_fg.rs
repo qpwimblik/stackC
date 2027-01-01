@@ -531,6 +531,7 @@ mod win32_live_fg {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
+    const DXGI_ERROR_ACCESS_LOST: i32 = 0x887A_0026u32 as i32;
     const DXGI_ERROR_WAIT_TIMEOUT: i32 = 0x887A_0027u32 as i32;
     const D3D_DRIVER_TYPE_UNKNOWN: u32 = 0;
     const D3D11_SDK_VERSION: u32 = 7;
@@ -543,6 +544,7 @@ mod win32_live_fg {
     const WS_EX_TOPMOST: u32 = 0x0000_0008;
     const WS_EX_TRANSPARENT: u32 = 0x0000_0020;
     const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
+    const WS_EX_LAYERED: u32 = 0x0008_0000;
     const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
     const MOD_ALT: u32 = 0x0001;
     const MOD_CONTROL: u32 = 0x0002;
@@ -716,7 +718,6 @@ mod win32_live_fg {
 
     #[link(name = "kernel32")]
     extern "system" {
-        fn LoadLibraryA(lpLibFileName: *const u8) -> isize;
         fn GetProcAddress(hModule: isize, lpProcName: *const u8) -> *const c_void;
     }
 
@@ -748,7 +749,21 @@ mod win32_live_fg {
     type FnDispatchMessageW = unsafe extern "system" fn(*const Msg) -> isize;
 
     unsafe fn lfg_user32_sym<T>(dll: &[u8], sym: &[u8]) -> Option<T> {
-        let h = LoadLibraryA(dll.as_ptr());
+        static DLLS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<Vec<u8>, isize>>> =
+            std::sync::OnceLock::new();
+        let h = {
+            let map = DLLS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+            let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(&cached) = g.get(dll) {
+                cached
+            } else {
+                let loaded = stackc::deep_hw::load_system_dll_a(dll);
+                if loaded != 0 {
+                    g.insert(dll.to_vec(), loaded);
+                }
+                loaded
+            }
+        };
         if h == 0 {
             return None;
         }
@@ -1071,6 +1086,9 @@ mod win32_live_fg {
                                 lfg_com_release(dev);
                             }
                         }
+                    } else {
+                        lfg_com_release(ctx);
+                        lfg_com_release(dev);
                     }
                     lfg_com_release(output1);
                 }
@@ -1309,7 +1327,7 @@ mod win32_live_fg {
         type CreateSharedHandleFn = unsafe extern "system" fn(*mut c_void, *const c_void, u32, *const u16, *mut isize) -> i32;
         type CloseHandleFn = unsafe extern "system" fn(isize) -> i32;
 
-        let combase = LoadLibraryA(b"combase.dll\0".as_ptr());
+        let combase = stackc::deep_hw::load_system_dll_a(b"combase.dll\0");
         let wgc_dll = combase != 0 && !GetProcAddress(combase, b"RoGetActivationFactory\0".as_ptr()).is_null();
         let mut dev: *mut c_void = std::ptr::null_mut();
         let mut ctx: *mut c_void = std::ptr::null_mut();
@@ -1534,6 +1552,10 @@ mod win32_live_fg {
         type MapFn = unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u32, u32, *mut D3d11MappedSubresource) -> i32;
         type UnmapFn = unsafe extern "system" fn(*mut c_void, *mut c_void, u32);
 
+        let need = sess.width.checked_mul(sess.height).and_then(|v| v.checked_mul(4)).unwrap_or(usize::MAX);
+        if dst.len() < need {
+            return -2;
+        }
         let acq: AcquireFn = lfg_vtable_fn(sess.dupl, 8);
         let rel_f: ReleaseFrameFn = lfg_vtable_fn(sess.dupl, 14);
         let mut info: DxgiOutduplFrameInfo = std::mem::zeroed();
@@ -1552,7 +1574,10 @@ mod win32_live_fg {
             let unmap_fn: UnmapFn = lfg_vtable_fn(sess.ctx, 15);
             copy_fn(sess.ctx, sess.staging, tex);
             if let Some(ref cd) = sess.cuda_direct {
+                type FlushFn = unsafe extern "system" fn(*mut c_void);
+                let flush_fn: FlushFn = lfg_vtable_fn(sess.ctx, 111);
                 copy_fn(sess.ctx, cd.interop_tex, tex);
+                flush_fn(sess.ctx);
                 let _ = cd.rt.d3d11_copy_subresource_to_dev(cd.cu_res, cd.d_bgra, sess.width * 4, sess.height);
             }
             let mut mapped: D3d11MappedSubresource = std::mem::zeroed();
@@ -1579,10 +1604,11 @@ mod win32_live_fg {
         wparam: usize,
         lparam: isize,
     ) -> isize {
-        let p_def = lfg_user32_sym::<unsafe extern "system" fn(isize, u32, usize, isize) -> isize>(
-            b"user32.dll\0",
-            b"DefWindowProcW\0",
-        );
+        type DefWndProcFn = unsafe extern "system" fn(isize, u32, usize, isize) -> isize;
+        static DEF_WND_PROC: std::sync::OnceLock<Option<DefWndProcFn>> = std::sync::OnceLock::new();
+        let p_def = *DEF_WND_PROC.get_or_init(|| {
+            lfg_user32_sym::<DefWndProcFn>(b"user32.dll\0", b"DefWindowProcW\0")
+        });
         match p_def {
             Some(f) => f(hwnd, msg, wparam, lparam),
             None => 0,
@@ -1876,7 +1902,7 @@ mod win32_live_fg {
     ) {
         // SAFETY: Allocates thread-owned DXGI/GDI session, overlay HWND with `WDA_EXCLUDEFROMCAPTURE`, and pumps messages.
         unsafe {
-            let backend = match open_dxgi_dup_session_for(target_display) {
+            let mut backend = match open_dxgi_dup_session_for(target_display) {
                 Ok(s) => CaptureBackend::Dxgi(Box::new(s)),
                 Err(_) => match GdiRoiCapturer::open() {
                     Ok(g) => CaptureBackend::Gdi(g),
@@ -1940,7 +1966,7 @@ mod win32_live_fg {
             };
             RegisterClassW(&wc);
             let hwnd = fn_create_wnd(
-                WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                 cls.as_ptr(),
                 title.as_ptr(),
                 WS_POPUP | WS_VISIBLE,
@@ -1956,6 +1982,12 @@ mod win32_live_fg {
             if hwnd == 0 {
                 counters.running.store(false, Ordering::SeqCst);
                 return;
+            }
+            if let Some(fn_slwa) = lfg_user32_sym::<unsafe extern "system" fn(isize, u32, u8, u32) -> i32>(
+                b"user32.dll\0",
+                b"SetLayeredWindowAttributes\0",
+            ) {
+                let _ = fn_slwa(hwnd, 0, 255, 2); // LWA_ALPHA = 2: enables true WS_EX_TRANSPARENT click-through
             }
             // Prevent DXGI Desktop Duplication from ever capturing our own overlay window!
             let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
@@ -2131,6 +2163,14 @@ mod win32_live_fg {
                         backbuf.present_vsync(hdc, &curr_bgra);
                         pacer.anchor_presented = true;
                         out_cnt += 1;
+                    }
+                } else if rc == DXGI_ERROR_ACCESS_LOST {
+                    std::thread::sleep(Duration::from_millis(50));
+                    if let Ok(new_sess) = open_dxgi_dup_session_for(target_display) {
+                        if new_sess.width == mon_w && new_sess.height == mon_h {
+                            backend = CaptureBackend::Dxgi(Box::new(new_sess));
+                            have_prev = false;
+                        }
                     }
                 } else if rc == DXGI_ERROR_WAIT_TIMEOUT {
                     std::thread::sleep(Duration::from_millis(1));

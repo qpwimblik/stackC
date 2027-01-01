@@ -218,8 +218,8 @@ mod win32_nvof {
 
     #[link(name = "kernel32")]
     extern "system" {
-        fn LoadLibraryA(lpLibFileName: *const u8) -> isize;
         fn GetProcAddress(hModule: isize, lpProcName: *const u8) -> *const c_void;
+        fn FreeLibrary(hLibModule: isize) -> i32;
     }
 
     type NvOfGetMaxVerFn = unsafe extern "system" fn(*mut u32) -> i32;
@@ -231,6 +231,8 @@ mod win32_nvof {
     type CuInitFn = unsafe extern "system" fn(u32) -> i32;
     type CuDeviceGetFn = unsafe extern "system" fn(*mut i32, i32) -> i32;
     type CuDevicePrimaryCtxRetainFn = unsafe extern "system" fn(*mut usize, i32) -> i32;
+    type CuDevicePrimaryCtxReleaseFn = unsafe extern "system" fn(i32) -> i32;
+    type CuCtxGetCurrentFn = unsafe extern "system" fn(*mut usize) -> i32;
     type CuCtxSetCurrentFn = unsafe extern "system" fn(usize) -> i32;
     type CuModuleLoadDataExFn =
         unsafe extern "system" fn(*mut usize, *const u8, u32, *mut u32, *mut *mut c_void) -> i32;
@@ -274,9 +276,13 @@ mod win32_nvof {
 
     pub fn probe_ada_silicon() -> AdaVideoSiliconCaps {
         let mut caps = AdaVideoSiliconCaps::default();
-        // SAFETY: Standard Win32 `LoadLibraryA` / `GetProcAddress` on NVIDIA runtime DLLs.
+        static H_OF: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
+        static H_ENC: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
+        static H_CU: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
+        static H_DEC: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
+        // SAFETY: Standard Win32 `LoadLibraryA` / `GetProcAddress` on NVIDIA runtime DLLs cached once per process.
         unsafe {
-            let h_of = LoadLibraryA(c"nvofapi64.dll".as_ptr().cast());
+            let h_of = *H_OF.get_or_init(|| stackc::deep_hw::load_system_dll_a(b"nvofapi64.dll\0"));
             if h_of != 0 {
                 caps.nvof_dll_ok = true;
                 if let Some(f_ver) = nvof_sym::<NvOfGetMaxVerFn>(h_of, b"NvOFGetMaxSupportedApiVersion\0") {
@@ -287,7 +293,7 @@ mod win32_nvof {
                 }
             }
 
-            let h_enc = LoadLibraryA(c"nvEncodeAPI64.dll".as_ptr().cast());
+            let h_enc = *H_ENC.get_or_init(|| stackc::deep_hw::load_system_dll_a(b"nvEncodeAPI64.dll\0"));
             if h_enc != 0 {
                 caps.nvenc_dll_ok = true;
                 if let Some(f_enc) = nvof_sym::<NvEncGetMaxVerFn>(h_enc, b"NvEncodeAPIGetMaxSupportedVersion\0") {
@@ -298,53 +304,63 @@ mod win32_nvof {
                 }
             }
 
-            let h_cu = LoadLibraryA(c"nvcuda.dll".as_ptr().cast());
-            let h_dec = LoadLibraryA(c"nvcuvid.dll".as_ptr().cast());
+            let h_cu = *H_CU.get_or_init(|| stackc::deep_hw::load_system_dll_a(b"nvcuda.dll\0"));
+            let h_dec = *H_DEC.get_or_init(|| stackc::deep_hw::load_system_dll_a(b"nvcuvid.dll\0"));
             if h_dec != 0 {
                 caps.nvdec_dll_ok = true;
                 if h_cu != 0 {
-                    if let (Some(c_init), Some(c_dev), Some(c_ret), Some(c_set)) = (
+                    if let (Some(c_init), Some(c_dev), Some(c_ret), Some(c_rel), Some(c_get), Some(c_set)) = (
                         nvof_sym::<CuInitFn>(h_cu, b"cuInit\0"),
                         nvof_sym::<CuDeviceGetFn>(h_cu, b"cuDeviceGet\0"),
                         nvof_sym::<CuDevicePrimaryCtxRetainFn>(h_cu, b"cuDevicePrimaryCtxRetain\0"),
+                        nvof_sym::<CuDevicePrimaryCtxReleaseFn>(h_cu, b"cuDevicePrimaryCtxRelease\0"),
+                        nvof_sym::<CuCtxGetCurrentFn>(h_cu, b"cuCtxGetCurrent\0"),
                         nvof_sym::<CuCtxSetCurrentFn>(h_cu, b"cuCtxSetCurrent\0"),
                     ) {
                         let mut dev = 0i32;
                         let mut ctx = 0usize;
-                        if c_init(0) == 0 && c_dev(&mut dev, 0) == 0 && c_ret(&mut ctx, dev) == 0 && c_set(ctx) == 0 {
-                            if let Some(f_caps) = nvof_sym::<CuvidGetDecoderCapsFn>(h_dec, b"cuvidGetDecoderCaps\0") {
-                                for &(codec, bdepth_m8) in &[
-                                    (4u32, 0u32),
-                                    (8u32, 0u32),
-                                    (8u32, 2u32),
-                                    (9u32, 0u32),
-                                    (9u32, 2u32),
-                                    (11u32, 0u32),
-                                    (11u32, 2u32),
-                                ] {
-                                    let mut dc: CuvidDecodeCaps = std::mem::zeroed();
-                                    dc.e_codec_type = codec;
-                                    dc.e_chroma_format = 1; // 4:2:0
-                                    dc.n_bit_depth_minus8 = bdepth_m8;
-                                    if f_caps(&mut dc) == 0 && dc.b_is_supported != 0 {
-                                        caps.nvdec_max_w = caps.nvdec_max_w.max(dc.n_max_width);
-                                        caps.nvdec_max_h = caps.nvdec_max_h.max(dc.n_max_height);
-                                        match (codec, bdepth_m8) {
-                                            (4, 0) => caps.nvdec_h264_ok = true,
-                                            (8, 0) => caps.nvdec_hevc_ok = true,
-                                            (8, 2) => caps.nvdec_hevc10_ok = true,
-                                            (9, 0) => caps.nvdec_vp9_ok = true,
-                                            (9, 2) => caps.nvdec_vp9_10b_ok = true,
-                                            (11, 0) => caps.nvdec_av1_ok = true,
-                                            (11, 2) => caps.nvdec_av1_10b_ok = true,
-                                            _ => {}
+                        let mut prev_ctx = 0usize;
+                        let _ = c_get(&mut prev_ctx);
+                        if c_init(0) == 0 && c_dev(&mut dev, 0) == 0 && c_ret(&mut ctx, dev) == 0 {
+                            if c_set(ctx) == 0 {
+                                if let Some(f_caps) = nvof_sym::<CuvidGetDecoderCapsFn>(h_dec, b"cuvidGetDecoderCaps\0") {
+                                    for &(codec, bdepth_m8) in &[
+                                        (4u32, 0u32),
+                                        (8u32, 0u32),
+                                        (8u32, 2u32),
+                                        (9u32, 0u32),
+                                        (9u32, 2u32),
+                                        (11u32, 0u32),
+                                        (11u32, 2u32),
+                                    ] {
+                                        let mut dc: CuvidDecodeCaps = std::mem::zeroed();
+                                        dc.e_codec_type = codec;
+                                        dc.e_chroma_format = 1; // 4:2:0
+                                        dc.n_bit_depth_minus8 = bdepth_m8;
+                                        if f_caps(&mut dc) == 0 && dc.b_is_supported != 0 {
+                                            caps.nvdec_max_w = caps.nvdec_max_w.max(dc.n_max_width);
+                                            caps.nvdec_max_h = caps.nvdec_max_h.max(dc.n_max_height);
+                                            match (codec, bdepth_m8) {
+                                                (4, 0) => caps.nvdec_h264_ok = true,
+                                                (8, 0) => caps.nvdec_hevc_ok = true,
+                                                (8, 2) => caps.nvdec_hevc10_ok = true,
+                                                (9, 0) => caps.nvdec_vp9_ok = true,
+                                                (9, 2) => caps.nvdec_vp9_10b_ok = true,
+                                                (11, 0) => caps.nvdec_av1_ok = true,
+                                                (11, 2) => caps.nvdec_av1_10b_ok = true,
+                                                _ => {}
+                                            }
                                         }
                                     }
                                 }
                             }
+                            // Always restore caller thread CUDA context and release retained primary context!
+                            let _ = c_set(prev_ctx);
+                            let _ = c_rel(dev);
                         }
                     }
                 }
+                let _ = (FreeLibrary, h_dec);
             }
         }
         caps
@@ -352,9 +368,23 @@ mod win32_nvof {
 
     use crate::hyperwin_nvof_fg_ptx::NVOF_FG_PTX;
 
+    type CuMemFreeFn = unsafe extern "system" fn(u64) -> i32;
+    type CuMemFreeHostFn = unsafe extern "system" fn(*mut c_void) -> i32;
+    type CuStreamDestroyFn = unsafe extern "system" fn(usize) -> i32;
+    type CuModuleUnloadFn = unsafe extern "system" fn(usize) -> i32;
+    type CuGraphExecDestroyFn = unsafe extern "system" fn(usize) -> i32;
+
     struct NvofAdaRuntime {
+        dev: i32,
         ctx: usize,
+        hmod_cu: usize,
         cu_ctx_set: CuCtxSetCurrentFn,
+        cu_free: Option<CuMemFreeFn>,
+        cu_host_free: Option<CuMemFreeHostFn>,
+        cu_stream_destroy: Option<CuStreamDestroyFn>,
+        cu_graph_exec_destroy: Option<CuGraphExecDestroyFn>,
+        cu_mod_unload: Option<CuModuleUnloadFn>,
+        cu_primary_ctx_release: Option<CuDevicePrimaryCtxReleaseFn>,
         of_api: NvOfCudaApiFunctionList,
         h_of: *mut c_void,
         of_in0: *mut c_void,
@@ -417,11 +447,83 @@ mod win32_nvof {
     // SAFETY: Protected behind `Mutex` inside `NVOF_ADA_RT`; CUDA context is primary GPU context.
     unsafe impl Send for NvofAdaRuntime {}
 
+    impl Drop for NvofAdaRuntime {
+        fn drop(&mut self) {
+            // SAFETY: Destroys all owned OFA GPU buffers, session, CUDA streams, graph exec, VRAM/pinned allocs, module, and primary ctx ref.
+            unsafe {
+                let _ = (self.cu_ctx_set)(self.ctx);
+                if self.stream_ofa != 0 {
+                    let _ = (self.cu_sync_stream)(self.stream_ofa);
+                }
+                if self.stream_warp != 0 {
+                    let _ = (self.cu_sync_stream)(self.stream_warp);
+                }
+                if let Some(f) = self.cu_graph_exec_destroy {
+                    if self.graph_post_ofa_exec != 0 {
+                        let _ = f(self.graph_post_ofa_exec);
+                    }
+                }
+                if let Some(destroy_buf) = self.of_api.nv_of_destroy_gpu_buffer_cuda {
+                    for b in [
+                        self.of_in0, self.of_in1, self.of_flow,
+                        self.of_cost, self.of_flow_bwd, self.of_cost_bwd,
+                    ] {
+                        if !b.is_null() {
+                            let _ = destroy_buf(b);
+                        }
+                    }
+                }
+                if let Some(destroy_of) = self.of_api.nv_of_destroy {
+                    if !self.h_of.is_null() {
+                        let _ = destroy_of(self.h_of);
+                    }
+                }
+                if let Some(f) = self.cu_free {
+                    for d in [
+                        self.d_bgra0, self.d_bgra1, self.d_bgra_out,
+                        self.d_flow_med, self.d_flow_bwd_med,
+                        self.d_flow_smooth, self.d_flow_bwd_smooth,
+                        self.d_flow_prev, self.d_cost_smooth, self.d_cost_bwd_smooth,
+                    ] {
+                        if d != 0 {
+                            let _ = f(d);
+                        }
+                    }
+                }
+                if let Some(f) = self.cu_host_free {
+                    for h in [self.h_bgra0, self.h_bgra1, self.h_bgra_out, self.h_flow, self.h_cost] {
+                        if !h.is_null() {
+                            let _ = f(h as *mut c_void);
+                        }
+                    }
+                }
+                if let Some(f) = self.cu_stream_destroy {
+                    if self.stream_ofa != 0 {
+                        let _ = f(self.stream_ofa);
+                    }
+                    if self.stream_warp != 0 {
+                        let _ = f(self.stream_warp);
+                    }
+                }
+                if let Some(f) = self.cu_mod_unload {
+                    if self.hmod_cu != 0 {
+                        let _ = f(self.hmod_cu);
+                    }
+                }
+                if let Some(f) = self.cu_primary_ctx_release {
+                    let _ = f(self.dev);
+                }
+            }
+        }
+    }
+
     static NVOF_ADA_RT: OnceLock<Mutex<Option<NvofAdaRuntime>>> = OnceLock::new();
 
     unsafe fn init_nvof_ada_runtime() -> Option<NvofAdaRuntime> {
-        let h_cu = LoadLibraryA(c"nvcuda.dll".as_ptr().cast());
-        let h_of_dll = LoadLibraryA(c"nvofapi64.dll".as_ptr().cast());
+        static H_CU_ADA: OnceLock<isize> = OnceLock::new();
+        static H_OF_ADA: OnceLock<isize> = OnceLock::new();
+        let h_cu = *H_CU_ADA.get_or_init(|| stackc::deep_hw::load_system_dll_a(b"nvcuda.dll\0"));
+        let h_of_dll = *H_OF_ADA.get_or_init(|| stackc::deep_hw::load_system_dll_a(b"nvofapi64.dll\0"));
         if h_cu == 0 || h_of_dll == 0 {
             return None;
         }
@@ -446,6 +548,14 @@ mod win32_nvof {
         let cu_graph_inst_l = nvof_sym::<CuGraphInstantiateLegacyFn>(h_cu, b"cuGraphInstantiate\0");
         let cu_graph_launch = nvof_sym::<CuGraphLaunchFn>(h_cu, b"cuGraphLaunch\0");
         let cu_graph_destroy = nvof_sym::<CuGraphDestroyFn>(h_cu, b"cuGraphDestroy\0");
+        let cu_free = nvof_sym::<CuMemFreeFn>(h_cu, b"cuMemFree_v2\0")
+            .or_else(|| nvof_sym::<CuMemFreeFn>(h_cu, b"cuMemFree\0"));
+        let cu_host_free = nvof_sym::<CuMemFreeHostFn>(h_cu, b"cuMemFreeHost\0");
+        let cu_stream_destroy = nvof_sym::<CuStreamDestroyFn>(h_cu, b"cuStreamDestroy_v2\0")
+            .or_else(|| nvof_sym::<CuStreamDestroyFn>(h_cu, b"cuStreamDestroy\0"));
+        let cu_graph_exec_destroy = nvof_sym::<CuGraphExecDestroyFn>(h_cu, b"cuGraphExecDestroy\0");
+        let cu_mod_unload = nvof_sym::<CuModuleUnloadFn>(h_cu, b"cuModuleUnload\0");
+        let cu_primary_ctx_release = nvof_sym::<CuDevicePrimaryCtxReleaseFn>(h_cu, b"cuDevicePrimaryCtxRelease\0");
         let nvof_create_inst =
             nvof_sym::<NvOfCreateInstanceCudaFn>(h_of_dll, b"NvOFAPICreateInstanceCuda\0")?;
 
@@ -715,8 +825,16 @@ mod win32_nvof {
         }
 
         Some(NvofAdaRuntime {
+            dev,
             ctx,
+            hmod_cu,
             cu_ctx_set,
+            cu_free,
+            cu_host_free,
+            cu_stream_destroy,
+            cu_graph_exec_destroy,
+            cu_mod_unload,
+            cu_primary_ctx_release,
             of_api,
             h_of,
             of_in0,
@@ -801,12 +919,12 @@ mod win32_nvof {
         let (gx, gy) = (W1080.div_ceil(16) as u32, H1080.div_ceil(16) as u32);
         // SAFETY: All pinned host buffers (`N1080_BGRA`) and Ada OFA GPU buffers are persistent & valid.
         unsafe {
-            let _ = (rt.cu_ctx_set)(rt.ctx);
+            if (rt.cu_ctx_set)(rt.ctx) != 0 { return None; }
             // SAFETY: bgra0/bgra1 verified >= N1080_BGRA; h_bgra0/h_bgra1 allocated N1080_BGRA pinned bytes.
             std::ptr::copy_nonoverlapping(bgra0.as_ptr(), rt.h_bgra0, N1080_BGRA);
             std::ptr::copy_nonoverlapping(bgra1.as_ptr(), rt.h_bgra1, N1080_BGRA);
-            let _ = (rt.cu_h2d_async)(rt.d_bgra0, rt.h_bgra0 as *const c_void, N1080_BGRA, rt.stream_ofa);
-            let _ = (rt.cu_h2d_async)(rt.d_bgra1, rt.h_bgra1 as *const c_void, N1080_BGRA, rt.stream_ofa);
+            if (rt.cu_h2d_async)(rt.d_bgra0, rt.h_bgra0 as *const c_void, N1080_BGRA, rt.stream_ofa) != 0 { return None; }
+            if (rt.cu_h2d_async)(rt.d_bgra1, rt.h_bgra1 as *const c_void, N1080_BGRA, rt.stream_ofa) != 0 { return None; }
 
             let (mut w_u, mut h_u, mut st_u) = (W1080 as u32, H1080 as u32, rt.in_stride);
             let (mut b0, mut l0) = (rt.d_bgra0, rt.d_in0);
@@ -825,9 +943,9 @@ mod win32_nvof {
                 (&mut h_u as *mut u32) as *mut c_void,
                 (&mut st_u as *mut u32) as *mut c_void,
             ];
-            let _ = (rt.cu_launch)(rt.fn_luma, gx, gy, 1, 16, 16, 1, 0, rt.stream_ofa, a_l0.as_mut_ptr(), std::ptr::null_mut());
-            let _ = (rt.cu_launch)(rt.fn_luma, gx, gy, 1, 16, 16, 1, 0, rt.stream_ofa, a_l1.as_mut_ptr(), std::ptr::null_mut());
-            let _ = (rt.cu_sync_stream)(rt.stream_ofa);
+            if (rt.cu_launch)(rt.fn_luma, gx, gy, 1, 16, 16, 1, 0, rt.stream_ofa, a_l0.as_mut_ptr(), std::ptr::null_mut()) != 0 { return None; }
+            if (rt.cu_launch)(rt.fn_luma, gx, gy, 1, 16, 16, 1, 0, rt.stream_ofa, a_l1.as_mut_ptr(), std::ptr::null_mut()) != 0 { return None; }
+            if (rt.cu_sync_stream)(rt.stream_ofa) != 0 { return None; }
 
             let mut roi_rect_opt = if rt.roi_enabled {
                 roi.and_then(|(rx, ry, rw, rh)| {
@@ -872,7 +990,7 @@ mod win32_nvof {
 
             let t0 = Instant::now();
             let of_rc = (rt.of_api.nv_of_execute?)(rt.h_of, &in_p, &mut out_p);
-            let _ = (rt.cu_sync_stream)(rt.stream_ofa);
+            if (rt.cu_sync_stream)(rt.stream_ofa) != 0 { return None; }
             let ofa_ms = ((t0.elapsed().as_secs_f64() * 1000.0) as f32).max(0.01);
             if of_rc != NV_OF_SUCCESS {
                 return None;
@@ -880,7 +998,7 @@ mod win32_nvof {
 
             let (mut df, mut dc, mut dout) = (rt.d_flow, rt.d_cost, rt.d_bgra_out);
             let (mut fs_u, mut cs_u) = (rt.flow_stride, rt.cost_stride);
-            let (mut t_v, mut cut_u) = (t_phase, if cut_fallback { 1u32 } else { 0u32 });
+            let (mut t_v, mut cut_u) = (t_phase.clamp(0.0, 1.0), if cut_fallback { 1u32 } else { 0u32 });
             let mut a_fg: [*mut c_void; 11] = [
                 (&mut b0 as *mut u64) as *mut c_void,
                 (&mut b1 as *mut u64) as *mut c_void,
@@ -895,14 +1013,14 @@ mod win32_nvof {
                 (&mut cut_u as *mut u32) as *mut c_void,
             ];
             let t1 = Instant::now();
-            let _ = (rt.cu_launch)(rt.fn_framegen, gx, gy, 1, 16, 16, 1, 0, rt.stream_warp, a_fg.as_mut_ptr(), std::ptr::null_mut());
-            let _ = (rt.cu_sync_stream)(rt.stream_warp);
+            if (rt.cu_launch)(rt.fn_framegen, gx, gy, 1, 16, 16, 1, 0, rt.stream_warp, a_fg.as_mut_ptr(), std::ptr::null_mut()) != 0 { return None; }
+            if (rt.cu_sync_stream)(rt.stream_warp) != 0 { return None; }
             let warp_ms = ((t1.elapsed().as_secs_f64() * 1000.0) as f32).max(0.005);
 
-            let _ = (rt.cu_d2h_async)(rt.h_bgra_out as *mut c_void, rt.d_bgra_out, N1080_BGRA, rt.stream_warp);
-            let _ = (rt.cu_d2h_async)(rt.h_flow as *mut c_void, rt.d_flow, rt.flow_size_bytes, rt.stream_warp);
-            let _ = (rt.cu_d2h_async)(rt.h_cost as *mut c_void, rt.d_cost, rt.cost_size_bytes, rt.stream_warp);
-            let _ = (rt.cu_sync_stream)(rt.stream_warp);
+            if (rt.cu_d2h_async)(rt.h_bgra_out as *mut c_void, rt.d_bgra_out, N1080_BGRA, rt.stream_warp) != 0 { return None; }
+            if (rt.cu_d2h_async)(rt.h_flow as *mut c_void, rt.d_flow, rt.flow_size_bytes, rt.stream_warp) != 0 { return None; }
+            if (rt.cu_d2h_async)(rt.h_cost as *mut c_void, rt.d_cost, rt.cost_size_bytes, rt.stream_warp) != 0 { return None; }
+            if (rt.cu_sync_stream)(rt.stream_warp) != 0 { return None; }
 
             // SAFETY: out_bgra verified >= N1080_BGRA; h_bgra_out holds N1080_BGRA synchronized bytes.
             std::ptr::copy_nonoverlapping(rt.h_bgra_out, out_bgra.as_mut_ptr(), N1080_BGRA);
@@ -939,7 +1057,7 @@ mod win32_nvof {
             let _ = (rt.cu_ctx_set)(rt.ctx);
             let (mut b0, mut b1, mut df, mut dc, mut dout) = (rt.d_bgra0, rt.d_bgra1, rt.d_flow, rt.d_cost, rt.d_bgra_out);
             let (mut w_u, mut h_u, mut fs_u, mut cs_u) = (W1080 as u32, H1080 as u32, rt.flow_stride, rt.cost_stride);
-            let (mut t_v, mut cut_u) = (t_phase, if cut_fallback { 1u32 } else { 0u32 });
+            let (mut t_v, mut cut_u) = (t_phase.clamp(0.0, 1.0), if cut_fallback { 1u32 } else { 0u32 });
             let mut a_fg: [*mut c_void; 11] = [
                 (&mut b0 as *mut u64) as *mut c_void,
                 (&mut b1 as *mut u64) as *mut c_void,
@@ -1114,20 +1232,20 @@ mod win32_nvof {
         rt.has_prev_flow = false;
         let (gx, gy) = (W1080.div_ceil(16) as u32, H1080.div_ceil(16) as u32);
         unsafe {
-            let _ = (rt.cu_ctx_set)(rt.ctx);
+            if (rt.cu_ctx_set)(rt.ctx) != 0 { return None; }
             // SAFETY: bgra0/bgra1 verified >= N1080_BGRA; h_bgra0/h_bgra1 allocated N1080_BGRA pinned bytes.
             std::ptr::copy_nonoverlapping(bgra0.as_ptr(), rt.h_bgra0, N1080_BGRA);
             std::ptr::copy_nonoverlapping(bgra1.as_ptr(), rt.h_bgra1, N1080_BGRA);
-            let _ = (rt.cu_h2d_async)(rt.d_bgra0, rt.h_bgra0 as *const c_void, N1080_BGRA, rt.stream_ofa);
-            let _ = (rt.cu_h2d_async)(rt.d_bgra1, rt.h_bgra1 as *const c_void, N1080_BGRA, rt.stream_ofa);
+            if (rt.cu_h2d_async)(rt.d_bgra0, rt.h_bgra0 as *const c_void, N1080_BGRA, rt.stream_ofa) != 0 { return None; }
+            if (rt.cu_h2d_async)(rt.d_bgra1, rt.h_bgra1 as *const c_void, N1080_BGRA, rt.stream_ofa) != 0 { return None; }
             let (mut w_u, mut h_u, mut st_u) = (W1080 as u32, H1080 as u32, rt.in_stride);
             let (mut b0, mut l0) = (rt.d_bgra0, rt.d_in0);
             let (mut b1, mut l1) = (rt.d_bgra1, rt.d_in1);
             let mut a0: [*mut c_void; 5] = [(&mut b0 as *mut u64) as *mut c_void, (&mut l0 as *mut u64) as *mut c_void, (&mut w_u as *mut u32) as *mut c_void, (&mut h_u as *mut u32) as *mut c_void, (&mut st_u as *mut u32) as *mut c_void];
             let mut a1: [*mut c_void; 5] = [(&mut b1 as *mut u64) as *mut c_void, (&mut l1 as *mut u64) as *mut c_void, (&mut w_u as *mut u32) as *mut c_void, (&mut h_u as *mut u32) as *mut c_void, (&mut st_u as *mut u32) as *mut c_void];
-            let _ = (rt.cu_launch)(rt.fn_luma, gx, gy, 1, 16, 16, 1, 0, rt.stream_ofa, a0.as_mut_ptr(), std::ptr::null_mut());
-            let _ = (rt.cu_launch)(rt.fn_luma, gx, gy, 1, 16, 16, 1, 0, rt.stream_ofa, a1.as_mut_ptr(), std::ptr::null_mut());
-            let _ = (rt.cu_sync_stream)(rt.stream_ofa);
+            if (rt.cu_launch)(rt.fn_luma, gx, gy, 1, 16, 16, 1, 0, rt.stream_ofa, a0.as_mut_ptr(), std::ptr::null_mut()) != 0 { return None; }
+            if (rt.cu_launch)(rt.fn_luma, gx, gy, 1, 16, 16, 1, 0, rt.stream_ofa, a1.as_mut_ptr(), std::ptr::null_mut()) != 0 { return None; }
+            if (rt.cu_sync_stream)(rt.stream_ofa) != 0 { return None; }
             run_bidir_ofa_and_median(rt, cut_fallback)
         }
     }
@@ -1140,7 +1258,7 @@ mod win32_nvof {
         let rt = guard.as_mut()?;
         let (gx, gy) = (W1080.div_ceil(16) as u32, H1080.div_ceil(16) as u32);
         unsafe {
-            let _ = (rt.cu_ctx_set)(rt.ctx);
+            if (rt.cu_ctx_set)(rt.ctx) != 0 { return None; }
             if cut_fallback {
                 rt.has_prev_flow = false;
             } else if let Some(f_d2d) = rt.cu_d2d_async {
@@ -1154,12 +1272,12 @@ mod win32_nvof {
             std::mem::swap(&mut rt.d_in0, &mut rt.d_in1);
             // SAFETY: next_bgra verified >= N1080_BGRA; h_bgra1 allocated N1080_BGRA pinned bytes.
             std::ptr::copy_nonoverlapping(next_bgra.as_ptr(), rt.h_bgra1, N1080_BGRA);
-            let _ = (rt.cu_h2d_async)(rt.d_bgra1, rt.h_bgra1 as *const c_void, N1080_BGRA, rt.stream_ofa);
+            if (rt.cu_h2d_async)(rt.d_bgra1, rt.h_bgra1 as *const c_void, N1080_BGRA, rt.stream_ofa) != 0 { return None; }
             let (mut w_u, mut h_u, mut st_u) = (W1080 as u32, H1080 as u32, rt.in_stride);
             let (mut b1, mut l1) = (rt.d_bgra1, rt.d_in1);
             let mut a1: [*mut c_void; 5] = [(&mut b1 as *mut u64) as *mut c_void, (&mut l1 as *mut u64) as *mut c_void, (&mut w_u as *mut u32) as *mut c_void, (&mut h_u as *mut u32) as *mut c_void, (&mut st_u as *mut u32) as *mut c_void];
-            let _ = (rt.cu_launch)(rt.fn_luma, gx, gy, 1, 16, 16, 1, 0, rt.stream_ofa, a1.as_mut_ptr(), std::ptr::null_mut());
-            let _ = (rt.cu_sync_stream)(rt.stream_ofa);
+            if (rt.cu_launch)(rt.fn_luma, gx, gy, 1, 16, 16, 1, 0, rt.stream_ofa, a1.as_mut_ptr(), std::ptr::null_mut()) != 0 { return None; }
+            if (rt.cu_sync_stream)(rt.stream_ofa) != 0 { return None; }
             run_bidir_ofa_and_median(rt, cut_fallback)
         }
     }
@@ -1243,7 +1361,7 @@ mod win32_nvof {
             rt.d_bgra_out,
         );
         let (mut w_u, mut h_u, mut fs_u, mut cs_u) = (W1080 as u32, H1080 as u32, rt.flow_stride, rt.cost_stride);
-        let (mut t_v, mut cut_u, mut sh_v) = (t_phase, u32::from(cut_fallback), shutter_strength.clamp(0.0, 1.0));
+        let (mut t_v, mut cut_u, mut sh_v) = (t_phase.clamp(0.0, 1.0), u32::from(cut_fallback), shutter_strength.clamp(0.0, 1.0));
         let (mut hp_u, mut shp_v, mut hl_u) = (u32::from(rt.has_prev_flow), sharp_strength.clamp(0.0, 0.5), u32::from(hud_lock));
         let t0 = Instant::now();
         let rc = if rt.fn_framegen_bidir_v5 != 0 {

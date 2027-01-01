@@ -226,7 +226,6 @@ mod win_nvenc {
 
     #[link(name = "kernel32")]
     extern "system" {
-        fn LoadLibraryA(lpLibFileName: *const u8) -> isize;
         fn GetProcAddress(hModule: isize, lpProcName: *const u8) -> *const c_void;
     }
 
@@ -281,7 +280,7 @@ mod win_nvenc {
             let h = if let Some(&cached) = NVENC_LIB.get() {
                 cached
             } else {
-                let lib = LoadLibraryA(c"nvEncodeAPI64.dll".as_ptr().cast());
+                let lib = stackc::deep_hw::load_system_dll_a(b"nvEncodeAPI64.dll\0");
                 if lib == 0 {
                     return Err("nvEncodeAPI64.dll_not_found".to_string());
                 }
@@ -303,8 +302,9 @@ mod win_nvenc {
                 return Err(format!("NvEncodeAPIGetMaxSupportedVersion_rc={}", rc_v));
             }
             let maj = max_v >> 4;
-            if maj < 13 {
-                return Err(format!("nvenc_api_too_old:v{}.{}", maj, max_v & 0xF));
+            let min = max_v & 0xF;
+            if maj < 13 || (maj == 13 && min < 1) {
+                return Err(format!("nvenc_api_too_old:v{}.{} (requires >= v13.1)", maj, min));
             }
             let mut table = RawBuf::<2552>::zeroed();
             table.set_u32(0, NV_ENCODE_API_FUNCTION_LIST_VER);
@@ -686,7 +686,7 @@ impl NvEncDirectSession {
                 }
             };
 
-            let try_init = |ec: &mut RawBuf<3584>| -> i32 {
+            let try_init = |enc: *mut c_void, ec: &mut RawBuf<3584>| -> i32 {
                 let mut init_p = RawBuf::<1800>::zeroed();
                 init_p.set_u32(0, NV_ENC_INITIALIZE_PARAMS_VER);
                 init_p.set_bytes(4, &codec_bytes);
@@ -705,7 +705,7 @@ impl NvEncDirectSession {
                 init_p.set_u32(136, chosen_tuning);
                 init_p.set_u32(140, fmt);
                 // SAFETY: Valid encoder handle & initialized config pointer alive for call duration.
-                unsafe { (api.init_enc)(encoder, init_p.as_mut_ptr()) }
+                unsafe { (api.init_enc)(enc, init_p.as_mut_ptr()) }
             };
 
             let mut la_candidates: Vec<u16> = vec![initial_la];
@@ -722,19 +722,36 @@ impl NvEncDirectSession {
             let mut d_in_ring = Vec::new();
             let mut reg_in_ring = Vec::new();
 
-            for &cand_la in &la_candidates {
+            for (attempt_i, &cand_la) in la_candidates.iter().enumerate() {
+                if attempt_i > 0 {
+                    // Destroy & reopen encoder handle so NvEncInitializeEncoder is never called twice on the same handle.
+                    unsafe { let _ = (api.destroy_enc)(encoder); }
+                    encoder = std::ptr::null_mut();
+                    let mut sess_r = RawBuf::<1552>::zeroed();
+                    sess_r.set_u32(0, NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER);
+                    sess_r.set_u32(4, NV_ENC_DEVICE_TYPE_CUDA);
+                    sess_r.set_u64(8, ctx as u64);
+                    sess_r.set_u32(24, NVENCAPI_VERSION_13_1);
+                    let rc_r = unsafe { (api.open_session_ex)(sess_r.as_mut_ptr(), &mut encoder) };
+                    if rc_r != NV_ENC_SUCCESS || encoder.is_null() {
+                        return Err(format!("NvEncOpenEncodeSessionEx_retry_rc={}", rc_r));
+                    }
+                }
                 enc_cfg.0.copy_from_slice(&preset_cfg.0[8..8 + 3584]);
                 qp_delta_active = cfg.enable_qp_delta_map;
                 configure(&mut enc_cfg, qp_delta_active, cand_la);
-                let mut rc_i = try_init(&mut enc_cfg);
+                let mut rc_i = try_init(encoder, &mut enc_cfg);
                 if rc_i != NV_ENC_SUCCESS && qp_delta_active {
                     enc_cfg.0.copy_from_slice(&preset_cfg.0[8..8 + 3584]);
                     qp_delta_active = false;
                     configure(&mut enc_cfg, false, cand_la);
-                    rc_i = try_init(&mut enc_cfg);
+                    rc_i = try_init(encoder, &mut enc_cfg);
                 }
                 last_rc = rc_i;
                 if rc_i != NV_ENC_SUCCESS {
+                    if cand_la > 0 {
+                        continue;
+                    }
                     break;
                 }
                 let need_ring = max_ring_slots
@@ -793,11 +810,31 @@ impl NvEncDirectSession {
             let free_in_slots: VecDeque<usize> = (0..ring_len).collect();
             let qp_ring = (0..ring_len).map(|_| Vec::new()).collect();
 
-            let file = File::create(out_path).map_err(|e| format!("create nvenc out: {}", e))?;
-            let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, file);
-            if cfg.codec == NvEncCodec::Av1 {
-                write_ivf_header(&mut writer, cfg.width, cfg.height, fps_num, fps_den)?;
-            }
+            let file_res = File::create(out_path).map_err(|e| format!("create nvenc out: {}", e));
+            let writer_res = file_res.and_then(|file| {
+                let mut w = BufWriter::with_capacity(4 * 1024 * 1024, file);
+                if cfg.codec == NvEncCodec::Av1 {
+                    write_ivf_header(&mut w, cfg.width, cfg.height, fps_num, fps_den)?;
+                }
+                Ok(w)
+            });
+            let writer = match writer_res {
+                Ok(w) => w,
+                Err(e) => {
+                    for &old in &bs_pool {
+                        unsafe { let _ = (api.destroy_bs)(encoder, old); }
+                    }
+                    for old_reg in reg_in_ring.drain(..) {
+                        unsafe { let _ = (api.unreg_res)(encoder, old_reg); }
+                    }
+                    for old_d in d_in_ring.drain(..) {
+                        rt.free(old_d);
+                    }
+                    unsafe { let _ = (api.destroy_enc)(encoder); }
+                    let _ = std::fs::remove_file(out_path);
+                    return Err(e);
+                }
+            };
 
             Ok(Self {
                 api,
@@ -957,23 +994,28 @@ impl NvEncDirectSession {
         unsafe {
             let _ = (self.api.unmap_in)(self.encoder, mapped);
         }
-        self.slot_by_frame_idx.insert(fidx, slot);
-        self.pending_bs.push_back(bs_ptr);
-        self.frame_idx = self.frame_idx.wrapping_add(1);
-        self.stats.frames_submitted += 1;
-        if used_qp {
-            self.stats.qp_roi_frames += 1;
-        }
-        if force_idr {
-            self.stats.idr_forced_frames += 1;
-        }
         match rc_e {
-            NV_ENC_SUCCESS => {
-                self.drain_one_pending()?;
+            NV_ENC_SUCCESS | NV_ENC_ERR_NEED_MORE_INPUT => {
+                self.slot_by_frame_idx.insert(fidx, slot);
+                self.pending_bs.push_back(bs_ptr);
+                self.frame_idx = self.frame_idx.wrapping_add(1);
+                self.stats.frames_submitted += 1;
+                if used_qp {
+                    self.stats.qp_roi_frames += 1;
+                }
+                if force_idr {
+                    self.stats.idr_forced_frames += 1;
+                }
+                if rc_e == NV_ENC_SUCCESS {
+                    self.drain_one_pending()?;
+                }
                 Ok(())
             }
-            NV_ENC_ERR_NEED_MORE_INPUT => Ok(()),
-            other => Err(format!("NvEncEncodePicture_rc={}", other)),
+            other => {
+                self.free_in_slots.push_back(slot);
+                self.free_bs.push(bs_ptr);
+                Err(format!("NvEncEncodePicture_rc={}", other))
+            }
         }
     }
 
@@ -1050,8 +1092,13 @@ impl NvEncDirectSession {
             pic.set_u32(0, NV_ENC_PIC_PARAMS_VER);
             pic.set_u32(16, NV_ENC_PIC_FLAG_EOS);
             let _ = unsafe { (self.api.encode_pic)(self.encoder, pic.as_mut_ptr()) };
+            let mut first_err: Option<String> = None;
             while !self.pending_bs.is_empty() {
-                let _ = self.drain_one_pending();
+                if let Err(e) = self.drain_one_pending() {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
             }
             if self.cfg.codec == NvEncCodec::Av1 {
                 let _ = self.writer.flush();
@@ -1060,9 +1107,13 @@ impl NvEncDirectSession {
                     let _ = f.write_all(&self.ivf_frames.to_le_bytes());
                 }
             }
-            self.writer.flush().map_err(|e| format!("flush nvenc out: {}", e))?;
+            let flush_res = self.writer.flush().map_err(|e| format!("flush nvenc out: {}", e));
             self.stats.hevc_au_pts = self.hevc_au_pts.clone();
             self.cleanup_handles();
+            if let Some(e) = first_err {
+                return Err(e);
+            }
+            flush_res?;
         }
         Ok(self.stats.clone())
     }
@@ -1101,8 +1152,7 @@ impl Drop for NvEncDirectSession {
         #[cfg(windows)]
         {
             if !self.finished {
-                let _ = self.writer.flush();
-                self.cleanup_handles();
+                let _ = self.finish_nvenc_session();
             }
         }
     }

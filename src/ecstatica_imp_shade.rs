@@ -263,7 +263,7 @@ pub(crate) fn shade_implicit_hit_pixel(
         let a = r_aa * r_aa;
         let a2 = a * a;
         let den = (ndh * ndh) * (a2 - 1.0) + 1.0;
-        let d_ggx = a2 / (PI * den * den).max(1e-5);
+        let d_ggx = a2 / (PI * den * den).max(1e-12);
         let om = 1.0 - vdh;
         let om5 = om * om * om * om * om;
         let fres = [f0[0] + (1.0 - f0[0]) * om5, f0[1] + (1.0 - f0[1]) * om5, f0[2] + (1.0 - f0[2]) * om5];
@@ -278,7 +278,7 @@ pub(crate) fn shade_implicit_hit_pixel(
         if clearcoat > 0.02 {
             const CC_A2: f32 = 0.042 * 0.042 * 0.042 * 0.042;
             let cc_den = (ndh * ndh) * (CC_A2 - 1.0) + 1.0;
-            let cc_d = CC_A2 / (PI * cc_den * cc_den).max(1e-5);
+            let cc_d = CC_A2 / (PI * cc_den * cc_den).max(1e-12);
             let cc_val = (cc_d * (0.04 + 0.96 * om5) * 0.28 * clearcoat).min(3.5);
             spec[0] += cc_val;
             spec[1] += cc_val;
@@ -292,7 +292,7 @@ pub(crate) fn shade_implicit_hit_pixel(
             spec[1] += r_spec * 0.04 + malb[1] * trt_sheen * 0.16;
             spec[2] += r_spec * 0.03 + malb[2] * trt_sheen * 0.10;
         }
-        let direct_w = ao * sh;
+        let direct_w = sh;
         [
             (((1.0 - fres[0]) * (1.0 - mmetal) * malb[0] * inv_pi + spec[0]) * rp.sun_col[0] * ndl) * direct_w,
             (((1.0 - fres[1]) * (1.0 - mmetal) * malb[1] * inv_pi + spec[1]) * rp.sun_col[1] * ndl) * direct_w,
@@ -305,7 +305,7 @@ pub(crate) fn shade_implicit_hit_pixel(
     let h_warp = (0.5 + 0.5 * hf_asinh_fast_f32(mn[1] * foc) * rp.inv_asinh_focus).clamp(0.0, 1.0);
     let sky_amb = mix3(rp.sky_horizon, rp.sky_zenith, (h_warp * 0.82).clamp(0.0, 1.0));
     let amb = mul3(mix3(gnd_col, sky_amb, smoothstep_f32(-0.15, 0.85, h_warp)), 0.48);
-    let m_diff = 1.0 - 0.62 * mmetal;
+    let m_diff = 1.0 - mmetal;
     col[0] += malb[0] * amb[0] * m_diff * ao;
     col[1] += malb[1] * amb[1] * m_diff * ao;
     col[2] += malb[2] * amb[2] * m_diff * ao;
@@ -314,13 +314,18 @@ pub(crate) fn shade_implicit_hit_pixel(
     if env_gloss > 0.06 {
         let refl_dir = sub3(mul3(mn, 2.0 * ndv_raw), v);
         let env_refl = sample_studio_env_refl(refl_dir, rp);
+        let ibl_spec_col = mix3(env_refl, amb, r_aa * r_aa);
         let om_v = 1.0 - ndv;
+        let om_v2 = om_v * om_v;
+        let om_v5 = om_v2 * om_v2 * om_v;
         let hair_damp = if mat.hair_aniso { 0.14 } else { 1.0 };
-        let f_env = om_v * om_v * om_v * om_v * hair_damp * env_gloss;
         let cc_boost = 1.0 + clearcoat * 0.72;
-        col[0] += (f0[0] + env_refl[0] * 0.42 * cc_boost) * f_env * ao;
-        col[1] += (f0[1] + env_refl[1] * 0.42 * cc_boost) * f_env * ao;
-        col[2] += (f0[2] + env_refl[2] * 0.42 * cc_boost) * f_env * ao;
+        let f_env_r = f0[0] + ((1.0 - r_aa).max(f0[0]) - f0[0]) * om_v5;
+        let f_env_g = f0[1] + ((1.0 - r_aa).max(f0[1]) - f0[1]) * om_v5;
+        let f_env_b = f0[2] + ((1.0 - r_aa).max(f0[2]) - f0[2]) * om_v5;
+        col[0] += f_env_r * ibl_spec_col[0] * cc_boost * hair_damp * ao;
+        col[1] += f_env_g * ibl_spec_col[1] * cc_boost * hair_damp * ao;
+        col[2] += f_env_b * ibl_spec_col[2] * cc_boost * hair_damp * ao;
     }
 
     if mat.sss > 0.01 {
@@ -371,9 +376,10 @@ pub(crate) fn shade_implicit_hit_pixel(
                 } else {
                     0.0
                 };
-                col[0] += (malb[0] * l_ndl * l_diff_w + lt.col[0] * l_spec) * lt.col[0] * att * ao;
-                col[1] += (malb[1] * l_ndl * l_diff_w + lt.col[1] * l_spec) * lt.col[1] * att * ao;
-                col[2] += (malb[2] * l_ndl * l_diff_w + lt.col[2] * l_spec) * lt.col[2] * att * ao;
+                let sp_tint = mix3([1.0, 1.0, 1.0], f0, mmetal);
+                col[0] += (malb[0] * l_ndl * l_diff_w + sp_tint[0] * l_spec) * lt.col[0] * att * ao;
+                col[1] += (malb[1] * l_ndl * l_diff_w + sp_tint[1] * l_spec) * lt.col[1] * att * ao;
+                col[2] += (malb[2] * l_ndl * l_diff_w + sp_tint[2] * l_spec) * lt.col[2] * att * ao;
             }
         }
     }

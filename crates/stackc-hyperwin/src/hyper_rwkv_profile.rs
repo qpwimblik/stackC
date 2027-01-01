@@ -688,27 +688,35 @@ fn curl_fetch_compressed(url: &str, timeout_secs: u32, cancel: &AtomicBool) -> R
         .spawn()
         .map_err(|e| format!("curl spawn failed: {}", e))?;
 
-    let mut stdout = child.stdout.take();
+    let stdout = child.stdout.take();
+    let reader_handle = stdout.map(|mut so| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let mut limited = so.by_ref().take(PROFILE_MAX_FETCH_BYTES as u64);
+            let _ = limited.read_to_end(&mut buf);
+            buf
+        })
+    });
     loop {
         if cancel.load(Ordering::Relaxed) {
             let _ = child.kill();
             let _ = child.wait();
+            if let Some(jh) = reader_handle { let _ = jh.join(); }
             return Ok(None);
         }
         match child.try_wait() {
             Ok(Some(st)) => {
+                let buf = reader_handle
+                    .and_then(|jh| jh.join().ok())
+                    .unwrap_or_default();
                 if !st.success() { return Ok(None); }
-                let mut buf = Vec::new();
-                if let Some(mut so) = stdout.take() {
-                    let mut limited = so.by_ref().take(PROFILE_MAX_FETCH_BYTES as u64);
-                    let _ = limited.read_to_end(&mut buf);
-                }
                 return Ok(Some(buf));
             }
             Ok(None) => thread::sleep(Duration::from_millis(35)),
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                if let Some(jh) = reader_handle { let _ = jh.join(); }
                 return Err(format!("curl wait error: {}", e));
             }
         }

@@ -206,19 +206,27 @@ pub fn run_deep_cycle(cfg: &DeepCalcConfig, check_yield: bool) -> Result<DeepCal
         return Ok(rep);
     }
 
+    static CWD_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    let _cwd_mutex = CWD_LOCK
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    struct CwdRestoreGuard(Option<std::path::PathBuf>);
+    impl Drop for CwdRestoreGuard {
+        fn drop(&mut self) {
+            if let Some(ref oc) = self.0 {
+                let _ = std::env::set_current_dir(oc);
+            }
+        }
+    }
     let orig_cwd = std::env::current_dir().ok();
     let switched_cwd = orig_cwd.as_deref() != Some(cfg.workspace.as_path())
         && cfg.workspace.join("Cargo.toml").is_file();
+    let _restore = CwdRestoreGuard(if switched_cwd { orig_cwd } else { None });
     if switched_cwd {
         let _ = std::env::set_current_dir(&cfg.workspace);
     }
-    let res = run_deep_cycle_inner(cfg, cycle_id, hw, check_yield, t0);
-    if switched_cwd {
-        if let Some(oc) = orig_cwd {
-            let _ = std::env::set_current_dir(oc);
-        }
-    }
-    res
+    run_deep_cycle_inner(cfg, cycle_id, hw, check_yield, t0)
 }
 
 fn parse_grid_dims(param: Option<&str>, def_e: usize, def_f: usize) -> (usize, usize) {

@@ -1550,6 +1550,7 @@ pub fn try_verified_partial_merge(
         ranked.push((k, ((td.fisher * diff_sq.sqrt()) / (1.0 + 0.65 * main_f)) * ties_factor));
     }
     ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+    slot_cmasks_sorted.sort_unstable_by_key(|e| e.0);
     let ranked_keys: Vec<u32> = ranked.into_iter().map(|(k, _)| k).collect();
 
     if ranked_keys.is_empty() {
@@ -1954,6 +1955,11 @@ pub fn save_lm4_checkpoint(ws: &Path, st: &Lm4ClusterState, harness_summary: &st
 
     let bin_p = checkpoint_bin_path(ws);
     write_durable_with_backup(&bin_p, &full)?;
+    if let Some(mu) = lm4_hot_cache_slot().get() {
+        if let Ok(mut g) = mu.lock() {
+            g.clear();
+        }
+    }
     let bytes = full.len() as u64;
 
     let report_txt = format!(
@@ -2130,10 +2136,49 @@ pub fn run_lm4_train_and_merge_step(
     Ok((st, outcomes))
 }
 
+fn lm4_hot_cache_slot() -> &'static std::sync::OnceLock<std::sync::Mutex<Vec<(String, u128, u64, Lm4ClusterState)>>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<(String, u128, u64, Lm4ClusterState)>>> =
+        std::sync::OnceLock::new();
+    &CACHE
+}
+
+fn load_or_seed_lm4_cached(ws: &Path) -> Lm4ClusterState {
+    let p = checkpoint_bin_path(ws);
+    let key = p.to_string_lossy().into_owned();
+    let (mtime_ns, file_len) = fs::metadata(&p)
+        .ok()
+        .map(|m| {
+            let ns = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0);
+            (ns, m.len())
+        })
+        .unwrap_or((0, 0));
+    let mu = lm4_hot_cache_slot().get_or_init(|| std::sync::Mutex::new(Vec::new()));
+    if mtime_ns != 0 {
+        if let Ok(g) = mu.lock() {
+            if let Some((_, m, l, st)) = g.iter().find(|(k, _, _, _)| k == &key) {
+                if *m == mtime_ns && *l == file_len {
+                    return st.clone();
+                }
+            }
+        }
+    }
+    let st = load_or_seed_lm4(ws);
+    if mtime_ns != 0 {
+        if let Ok(mut g) = mu.lock() {
+            g.retain(|(k, _, _, _)| k != &key);
+            if g.len() >= 4 {
+                g.remove(0);
+            }
+            g.push((key, mtime_ns, file_len, st.clone()));
+        }
+    }
+    st
+}
+
 /// Evaluates all 4 Main `256 MiB` LMs in `O(1)` time to enhance an on-demand user prompt.
 pub fn infer_all_4_mains_o1(ws: &Path, prompt: &str) -> ([LmInferOut; 4], Lm4ClusterState) {
     crate::deep_lm_tps::set_tps_workspace(ws);
-    let st = load_or_seed_lm4(ws);
+    let st = load_or_seed_lm4_cached(ws);
     let outs = [
         st.mains[0].predict_lm256_o1(prompt),
         st.mains[1].predict_lm256_o1(prompt),
@@ -2936,5 +2981,22 @@ mod tests {
         assert!(v1 < v0 && a1 < a0, "expected Pareto drop: val {v0}->{v1}, anc {a0}->{a1}");
         let out = try_verified_partial_merge(&mut main_m, &train_m, &primary, &anchors, 0.4, 0.6);
         assert!(out.accepted, "expected strict merge gate accept: {:?}", out);
+    }
+
+    #[test]
+    fn pass4_lm4_cache_save_and_reload() {
+        let dir = std::env::temp_dir().join(format!("stackc_pass4_lm4_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::create_dir_all(&dir);
+        let mut st = super::default_cluster();
+        st.train_steps = 42;
+        let _ = save_lm4_checkpoint(&dir, &st, "pass4");
+        let (_, r1) = super::infer_all_4_mains_o1(&dir, "test prompt");
+        assert_eq!(r1.train_steps, 42);
+        st.train_steps = 99;
+        let _ = save_lm4_checkpoint(&dir, &st, "pass4_upd");
+        let (_, r2) = super::infer_all_4_mains_o1(&dir, "test prompt");
+        assert_eq!(r2.train_steps, 99);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

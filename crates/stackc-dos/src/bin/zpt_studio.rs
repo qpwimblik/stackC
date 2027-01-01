@@ -86,7 +86,25 @@ mod win32_zpt {
 
     #[link(name = "ole32")]
     extern "system" {
+        fn CoInitializeEx(pv_reserved: *mut std::ffi::c_void, dw_co_init: u32) -> i32;
+        fn CoUninitialize();
         fn CoTaskMemFree(pv: *mut std::ffi::c_void);
+    }
+
+    struct StaComGuard(bool);
+    impl StaComGuard {
+        fn init() -> Self {
+            // COINIT_APARTMENTTHREADED = 0x2 (required by SHBrowseForFolderW BIF_NEWDIALOGSTYLE).
+            let hr = unsafe { CoInitializeEx(std::ptr::null_mut(), 0x2) };
+            Self(hr >= 0)
+        }
+    }
+    impl Drop for StaComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
     }
 
     #[link(name = "user32")]
@@ -103,16 +121,16 @@ mod win32_zpt {
 
     #[link(name = "kernel32")]
     extern "system" {
-        fn LoadLibraryA(lp_lib_file_name: *const u8) -> isize;
+        fn GetModuleHandleA(lp_module_name: *const u8) -> isize;
         fn GetProcAddress(h_module: isize, lp_proc_name: *const u8) -> *const std::ffi::c_void;
         fn FreeConsole() -> i32;
     }
 
     fn zpt_enable_dpi_awareness() {
         type SetDpiCtxFn = unsafe extern "system" fn(isize) -> i32;
-        // SAFETY: Dynamically resolves SetProcessDpiAwarenessContext in user32.dll with safe fallback.
+        // SAFETY: Dynamically resolves SetProcessDpiAwarenessContext in already-linked user32.dll with safe fallback.
         unsafe {
-            let u32_mod = LoadLibraryA(b"user32.dll\0".as_ptr());
+            let u32_mod = GetModuleHandleA(b"user32.dll\0".as_ptr());
             if u32_mod != 0 {
                 let p = GetProcAddress(u32_mod, b"SetProcessDpiAwarenessContext\0".as_ptr());
                 if !p.is_null() {
@@ -229,29 +247,35 @@ mod win32_zpt {
     const VK_RETURN: u32 = 0x0D;
     const VK_F11: u32 = 0x7A;
 
-    fn toggle_zpt_fullscreen(hwnd: HWND, st: &mut ZptWinState, enable: bool) {
-        if enable == st.is_fullscreen {
-            st.app.fullscreen_active = enable;
+    fn toggle_zpt_fullscreen(hwnd: HWND, enable: bool) {
+        let Some((cur_fs, saved_style, saved_placement)) = ZPT_WIN.with(|cell| {
+            let Ok(mut b) = cell.try_borrow_mut() else { return None; };
+            let st = b.as_mut()?;
+            if enable == st.is_fullscreen {
+                st.app.fullscreen_active = enable;
+                return None;
+            }
+            Some((st.is_fullscreen, st.saved_style, st.saved_placement))
+        }) else {
             return;
-        }
-        // SAFETY: Valid HWND on UI thread with initialized WINDOWPLACEMENT and MONITORINFO.
+        };
+        let _ = cur_fs;
+        // Drop RefMut before Win32 calls that synchronously re-enter zpt_wnd_proc.
         unsafe {
             if enable {
                 let mut wp = WINDOWPLACEMENT {
                     length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
                     ..WINDOWPLACEMENT::default()
                 };
-                if GetWindowPlacement(hwnd, &mut wp) != 0 {
-                    st.saved_placement = wp;
-                }
-                st.saved_style = GetWindowLongW(hwnd, GWL_STYLE);
+                let got_wp = GetWindowPlacement(hwnd, &mut wp) != 0;
+                let style = GetWindowLongW(hwnd, GWL_STYLE);
                 let hmon = MonitorFromWindow(hwnd, 2);
                 let mut mi = MONITORINFO {
                     cb_size: std::mem::size_of::<MONITORINFO>() as u32,
                     ..MONITORINFO::default()
                 };
                 if !hmon.is_null() && GetMonitorInfoW(hmon, &mut mi) != 0 {
-                    let borderless = (st.saved_style & !(WS_OVERLAPPEDWINDOW as i32)) | (WS_POPUP as i32) | (WS_VISIBLE as i32);
+                    let borderless = (style & !(WS_OVERLAPPEDWINDOW as i32)) | (WS_POPUP as i32) | (WS_VISIBLE as i32);
                     SetWindowLongW(hwnd, GWL_STYLE, borderless);
                     SetWindowPos(
                         hwnd,
@@ -262,19 +286,36 @@ mod win32_zpt {
                         mi.rc_monitor.bottom - mi.rc_monitor.top,
                         0x0224,
                     );
-                    st.is_fullscreen = true;
+                    ZPT_WIN.with(|cell| {
+                        if let Ok(mut b) = cell.try_borrow_mut() {
+                            if let Some(st) = b.as_mut() {
+                                if got_wp {
+                                    st.saved_placement = wp;
+                                }
+                                st.saved_style = style;
+                                st.is_fullscreen = true;
+                                st.app.fullscreen_active = true;
+                            }
+                        }
+                    });
                 }
             } else {
-                let restore = if st.saved_style != 0 { st.saved_style } else { (WS_OVERLAPPEDWINDOW | WS_VISIBLE) as i32 };
+                let restore = if saved_style != 0 { saved_style } else { (WS_OVERLAPPEDWINDOW | WS_VISIBLE) as i32 };
                 SetWindowLongW(hwnd, GWL_STYLE, restore);
-                if st.saved_placement.length != 0 {
-                    SetWindowPlacement(hwnd, &st.saved_placement);
+                if saved_placement.length != 0 {
+                    SetWindowPlacement(hwnd, &saved_placement);
                 }
                 SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, 0, 0, 0x0227);
-                st.is_fullscreen = false;
+                ZPT_WIN.with(|cell| {
+                    if let Ok(mut b) = cell.try_borrow_mut() {
+                        if let Some(st) = b.as_mut() {
+                            st.is_fullscreen = false;
+                            st.app.fullscreen_active = false;
+                        }
+                    }
+                });
             }
         }
-        st.app.fullscreen_active = st.is_fullscreen;
     }
 
     unsafe extern "system" fn zpt_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -296,13 +337,15 @@ mod win32_zpt {
                 let is_repeat = (lparam & (1 << 30)) != 0;
                 let is_alt = (lparam & (1 << 29)) != 0;
                 if (vk == VK_F11 && !is_repeat) || (msg == WM_SYSKEYDOWN && vk == VK_RETURN && is_alt && !is_repeat) {
-                    ZPT_WIN.with(|cell| {
-                        if let Some(ref mut st) = *cell.borrow_mut() {
-                            let next = !st.is_fullscreen;
-                            toggle_zpt_fullscreen(hwnd, st, next);
-                            st.suppress_next_char = true;
-                        }
+                    let next = ZPT_WIN.with(|cell| {
+                        cell.try_borrow_mut().ok().and_then(|mut b| {
+                            let st = b.as_mut()?;
+                            Some(!st.is_fullscreen)
+                        })
                     });
+                    if let Some(n) = next {
+                        toggle_zpt_fullscreen(hwnd, n);
+                    }
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                     return 0;
                 }
@@ -437,12 +480,12 @@ mod win32_zpt {
                             });
                         }
                         ZptHostAction::ToggleFullscreen => {
-                            ZPT_WIN.with(|cell| {
-                                if let Some(ref mut st) = *cell.borrow_mut() {
-                                    let next = !st.is_fullscreen;
-                                    toggle_zpt_fullscreen(hwnd, st, next);
-                                }
+                            let next = ZPT_WIN.with(|cell| {
+                                cell.try_borrow().ok().and_then(|b| b.as_ref().map(|st| !st.is_fullscreen))
                             });
+                            if let Some(n) = next {
+                                toggle_zpt_fullscreen(hwnd, n);
+                            }
                         }
                     }
                 }
@@ -459,6 +502,7 @@ mod win32_zpt {
 
     pub fn run_zpt_window(app: ZptStudioApp, start_fs: bool, keep_console: bool) -> i32 {
         zpt_enable_dpi_awareness();
+        let _com_guard = StaComGuard::init();
         if !keep_console {
             // SAFETY: Detaches auto-created console when launched interactively from Start Menu/Desktop.
             unsafe { let _ = FreeConsole(); }
@@ -512,11 +556,7 @@ mod win32_zpt {
             ShowWindow(hwnd, SW_SHOW);
             DragAcceptFiles(hwnd, 1);
             if start_fs {
-                ZPT_WIN.with(|cell| {
-                    if let Some(ref mut st) = *cell.borrow_mut() {
-                        toggle_zpt_fullscreen(hwnd, st, true);
-                    }
-                });
+                toggle_zpt_fullscreen(hwnd, true);
             }
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {

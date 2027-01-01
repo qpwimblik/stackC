@@ -207,6 +207,42 @@ impl EllipsoidSoA {
         self.cast_shadow.clear();
     }
 
+    pub fn truncate(&mut self, len: usize) {
+        let n = len.min(self.count);
+        self.count = n;
+        self.cx.truncate(n);
+        self.cy.truncate(n);
+        self.cz.truncate(n);
+        self.rx.truncate(n);
+        self.ry.truncate(n);
+        self.rz.truncate(n);
+        self.bound_r.truncate(n);
+        self.bx.truncate(n);
+        self.by.truncate(n);
+        self.bz.truncate(n);
+        self.q00.truncate(n);
+        self.q01.truncate(n);
+        self.q02.truncate(n);
+        self.q10.truncate(n);
+        self.q11.truncate(n);
+        self.q12.truncate(n);
+        self.q20.truncate(n);
+        self.q21.truncate(n);
+        self.q22.truncate(n);
+        self.min_inv_r.truncate(n);
+        self.col_r.truncate(n);
+        self.col_g.truncate(n);
+        self.col_b.truncate(n);
+        self.rough.truncate(n);
+        self.metal.truncate(n);
+        self.sss.truncate(n);
+        self.emissive.truncate(n);
+        self.blend_k.truncate(n);
+        self.blend_group.truncate(n);
+        self.mat_id.truncate(n);
+        self.cast_shadow.truncate(n);
+    }
+
     pub fn push(&mut self, d: EllipsoidDesc) {
         if self.count >= MAX_ELLIPSOIDS {
             return;
@@ -1405,6 +1441,23 @@ impl TileGrid {
         self.ellip_cam_c.clear();
         self.ellip_sun_d.clear();
         self.ellip_sun_inv_a.clear();
+        if soa.count == 0 && track.segs.is_empty() {
+            self.swar_bt_culled = 0;
+            self.swar_bt_inside = 0;
+            self.track_cam_pre.clear();
+            self.track_cam_tmin.clear();
+            self.track_boxes.clear();
+            self.ellip_counts.fill(0);
+            self.track_counts.fill(0);
+            self.ellip_submask.fill(0);
+            self.track_submask.fill(0);
+            self.shadow_counts.fill(0);
+            self.plume_mask.fill(0);
+            self.mote_mask.fill(0);
+            self.vol_submask.fill(0);
+            self.build_priority_tile_jobs(cam, self.tiles_x, self.tiles_x * self.tiles_y);
+            return;
+        }
         let mut tight_area = 0usize;
         let mut sphere_area = 0usize;
         // v12.0 64-way SWAR Balanced-Ternary Frustum Culling (`BalTrit64`: {-1=out, 0=straddle, +1=in})
@@ -1508,7 +1561,7 @@ impl TileGrid {
             }
         }
         self.ellip_boxes
-            .sort_by(|a, b| a.depth.partial_cmp(&b.depth).unwrap_or(std::cmp::Ordering::Equal));
+            .sort_unstable_by_key(|a| a.depth.to_bits());
 
         self.track_boxes.clear();
         self.track_cam_pre.clear();
@@ -1558,7 +1611,7 @@ impl TileGrid {
             }
         }
         self.track_boxes
-            .sort_by(|a, b| a.depth.partial_cmp(&b.depth).unwrap_or(std::cmp::Ordering::Equal));
+            .sort_unstable_by_key(|a| a.depth.to_bits());
 
         let tx_n = self.tiles_x;
         let ec_ptr = SendSlicePtr::new(&mut self.ellip_counts);

@@ -573,6 +573,7 @@ fn check_js_lexer_syntax(blocks: &[String]) -> (bool, String) {
         let mut stack: Vec<u8> = Vec::new();
         let mut tpl_brace_stack: Vec<usize> = Vec::new();
         let mut in_str: u8 = 0; // '\'' | '"' | '`'
+        let mut prev_can_start_regex = true;
         let mut i = 0usize;
         while i < bytes.len() {
             let b = bytes[i];
@@ -585,11 +586,13 @@ fn check_js_lexer_syntax(blocks: &[String]) -> (bool, String) {
                     tpl_brace_stack.push(stack.len());
                     stack.push(b'{');
                     in_str = 0;
+                    prev_can_start_regex = true;
                     i += 2;
                     continue;
                 }
                 if b == in_str {
                     in_str = 0;
+                    prev_can_start_regex = false;
                 }
                 i += 1;
                 continue;
@@ -607,9 +610,46 @@ fn check_js_lexer_syntax(blocks: &[String]) -> (bool, String) {
                 i += 2 + end + 2;
                 continue;
             }
+            // Recognize JS regex literals `/pattern/` in expression-start positions.
+            if b == b'/' && prev_can_start_regex && i + 1 < bytes.len() {
+                let mut j = i + 1;
+                let mut in_cls = false;
+                let mut closed = false;
+                while j < bytes.len() && bytes[j] != b'\n' && bytes[j] != b'\r' {
+                    let rb = bytes[j];
+                    if rb == b'\\' {
+                        j += 2;
+                        continue;
+                    }
+                    if rb == b'[' {
+                        in_cls = true;
+                    } else if rb == b']' {
+                        in_cls = false;
+                    } else if rb == b'/' && !in_cls {
+                        closed = true;
+                        j += 1;
+                        while j < bytes.len() && bytes[j].is_ascii_alphabetic() {
+                            j += 1;
+                        }
+                        break;
+                    }
+                    j += 1;
+                }
+                if closed {
+                    i = j;
+                    prev_can_start_regex = false;
+                    continue;
+                }
+            }
             match b {
-                b'\'' | b'"' | b'`' => in_str = b,
-                b'{' | b'(' | b'[' => stack.push(b),
+                b'\'' | b'"' | b'`' => {
+                    in_str = b;
+                    prev_can_start_regex = false;
+                }
+                b'{' | b'(' | b'[' => {
+                    stack.push(b);
+                    prev_can_start_regex = true;
+                }
                 b'}' => {
                     if stack.pop() != Some(b'{') {
                         return (false, "js_mismatch_brace".to_string());
@@ -618,18 +658,36 @@ fn check_js_lexer_syntax(blocks: &[String]) -> (bool, String) {
                         tpl_brace_stack.pop();
                         in_str = b'`';
                     }
+                    prev_can_start_regex = true;
                 }
                 b')' => {
                     if stack.pop() != Some(b'(') {
                         return (false, "js_mismatch_paren".to_string());
                     }
+                    prev_can_start_regex = false;
                 }
                 b']' => {
                     if stack.pop() != Some(b'[') {
                         return (false, "js_mismatch_bracket".to_string());
                     }
+                    prev_can_start_regex = false;
                 }
-                _ => {}
+                b'=' | b',' | b'!' | b'&' | b'|' | b'?' | b':' | b';' => {
+                    prev_can_start_regex = true;
+                }
+                b' ' | b'\t' | b'\r' | b'\n' => {}
+                c if c.is_ascii_alphabetic() || c == b'_' => {
+                    let start = i;
+                    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$') {
+                        i += 1;
+                    }
+                    let word = &blk[start..i];
+                    prev_can_start_regex = matches!(word, "return" | "case" | "typeof" | "in" | "of" | "throw" | "yield" | "await");
+                    continue;
+                }
+                _ => {
+                    prev_can_start_regex = false;
+                }
             }
             i += 1;
         }
@@ -2052,5 +2110,12 @@ mod tests {
         assert_eq!(reloaded.proofed_html_count, 1);
         assert!(!reloaded.recent_verified.is_empty());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pass4_js_lexer_handles_regex_literals() {
+        let js = r#"function clean(s) { return s.replace(/["'()\[\]]/g, '').trim(); } const x = clean("a'b"); console.log(x);"#.to_string();
+        let (ok, msg) = check_js_lexer_syntax(&[js]);
+        assert!(ok, "expected valid JS with regex literal: {}", msg);
     }
 }

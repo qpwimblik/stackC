@@ -145,23 +145,25 @@ pub fn classify_audio_transport(endpoint_name: &str) -> (AudioTransportKind, f32
     if low.contains("wh-ch520") {
         return (AudioTransportKind::BluetoothA2dp, 185.0);
     }
+    if low.contains("hdmi")
+        || low.contains("display audio")
+        || low.contains("nvidia high definition")
+    {
+        return (AudioTransportKind::HdmiDisplayAudio, 20.0);
+    }
     if low.contains("q61")
         || low.contains("at-t2")
+        || low.contains("ear")
         || low.contains("ee7413")
         || low.contains("bluetooth")
         || low.contains("hands-free")
         || low.contains("headphone")
         || low.contains("earbud")
         || low.contains("airpod")
-        || low.contains("qled")
     {
         return (AudioTransportKind::BluetoothA2dp, 180.0);
     }
-    if low.contains("hdmi")
-        || low.contains("display audio")
-        || low.contains("samsung")
-        || low.contains("nvidia high definition")
-    {
+    if low.contains("samsung") || low.contains("qled") {
         return (AudioTransportKind::HdmiDisplayAudio, 20.0);
     }
     if low.contains("realtek") || low.contains("speaker") {
@@ -314,7 +316,7 @@ pub fn av_sync_kit_dir() -> PathBuf {
 }
 
 pub fn serialize_av_sync_profiles(profiles: &[AvSyncProfile]) -> String {
-    let mut out = String::from("# HyperWin Governor v4.6 A/V Sync Calibration Profiles\n");
+    let mut out = String::from("# HyperWin Governor v4.9.0 A/V Sync Calibration Profiles\n");
     for p in profiles {
         let clean = |s: &str| s.replace(['|', '\r', '\n'], " ").trim().to_string();
         let _ = writeln!(
@@ -698,7 +700,11 @@ pub fn push_av_sync_to_mpv(net_offset_ms: f32, target_hz: u32) -> Result<String,
 
 pub fn run_av_sync_suite_audit() -> AvSyncSuiteReport {
     let displays = enumerate_all_displays();
-    let audio_suite = run_hifi_audio_audit_and_bench(0xFF);
+    let n_cpus = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(1, 64))
+        .unwrap_or(4);
+    let safe_mask = if n_cpus >= 64 { u64::MAX } else { (1u64 << n_cpus) - 1 } & 0xFF;
+    let audio_suite = run_hifi_audio_audit_and_bench(safe_mask.max(1));
     let ep_opt = audio_suite
         .default_endpoint_idx
         .and_then(|i| audio_suite.endpoints.get(i))
@@ -778,7 +784,7 @@ pub fn run_av_sync_suite_audit() -> AvSyncSuiteReport {
 
 pub fn format_av_sync_cli_report(r: &AvSyncSuiteReport) -> String {
     let mut out = String::with_capacity(1024);
-    let _ = writeln!(out, "=== HYPERWIN GOVERNOR v4.6 — DUAL-DISPLAY & BLUETOOTH A/V SYNC ===");
+    let _ = writeln!(out, "=== HYPERWIN GOVERNOR v4.9.0 — DUAL-DISPLAY & BLUETOOTH A/V SYNC ===");
     for d in &r.displays {
         let _ = writeln!(
             out,
@@ -839,7 +845,7 @@ pub fn export_av_sync_calibrator_kit(rep: &AvSyncSuiteReport) -> Result<String, 
 
     let bt_delay_s = -(rep.audio.net_av_offset_ms / 1000.0);
     let mpv_laptop = format!(
-        "# HyperWin v4.6 — Laptop 144Hz + Bluetooth A/V Sync\n\
+        "# HyperWin v4.9.0 — Laptop 144Hz + Bluetooth A/V Sync\n\
          hwdec=d3d11va-copy\n\
          vo=gpu-next\n\
          gpu-api=d3d11\n\
@@ -851,7 +857,7 @@ pub fn export_av_sync_calibrator_kit(rep: &AvSyncSuiteReport) -> Result<String, 
         bt_delay_s
     );
     let mpv_tv60 = format!(
-        "# HyperWin v4.6 — Samsung QLED TV 4K60 + Bluetooth/HDMI A/V Sync\n\
+        "# HyperWin v4.9.0 — Samsung QLED TV 4K60 + Bluetooth/HDMI A/V Sync\n\
          hwdec=d3d11va-copy\n\
          vo=gpu-next\n\
          gpu-api=d3d11\n\
@@ -865,7 +871,7 @@ pub fn export_av_sync_calibrator_kit(rep: &AvSyncSuiteReport) -> Result<String, 
     );
     let (_vid_30, net_30_ms) = compute_net_av_offset_ms(rep.audio.estimated_audio_ms, 30, false, 30.0);
     let mpv_tv30_hdr = format!(
-        "# HyperWin v4.6 — Samsung QLED TV 4K30 HDR10 + Bluetooth/HDMI A/V Sync\n\
+        "# HyperWin v4.9.0 — Samsung QLED TV 4K30 HDR10 + Bluetooth/HDMI A/V Sync\n\
          hwdec=d3d11va-copy\n\
          vo=gpu-next\n\
          gpu-api=d3d11\n\
@@ -877,7 +883,7 @@ pub fn export_av_sync_calibrator_kit(rep: &AvSyncSuiteReport) -> Result<String, 
          input-ipc-server=\\\\.\\pipe\\hyperwin_mpv\n",
         -(net_30_ms / 1000.0)
     );
-    let mpv_tv24 = "# HyperWin v4.6 — Samsung QLED TV 4K24 Native Cinema (Zero Pulldown)\n\
+    let mpv_tv24 = "# HyperWin v4.9.0 — Samsung QLED TV 4K24 Native Cinema (Zero Pulldown)\n\
                     hwdec=d3d11va-copy\n\
                     vo=gpu-next\n\
                     gpu-api=d3d11\n\
@@ -889,13 +895,13 @@ pub fn export_av_sync_calibrator_kit(rep: &AvSyncSuiteReport) -> Result<String, 
 
     let html = format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
-         <title>HyperWin v4.6 VBlank A/V Lip-Sync Calibrator</title>\
+         <title>HyperWin v4.9.0 VBlank A/V Lip-Sync Calibrator</title>\
          <style>body{{background:#0b101b;color:#e2e8f0;font-family:monospace;padding:24px;}}\
          .card{{background:#111827;border:1px solid #334155;border-radius:12px;padding:20px;max-width:760px;}}\
          canvas{{background:#020617;border:1px solid #38bdf8;border-radius:8px;width:100%;height:140px;}}\
          button{{background:#0284c7;color:#fff;border:none;border-radius:8px;padding:10px 16px;margin:6px 6px 6px 0;cursor:pointer;font-family:monospace;font-weight:bold;}}\
          input[type=range]{{width:100%;}}</style></head><body><div class=\"card\">\
-         <h2>HyperWin Governor v4.6 — Flash-Beep A/V Sync Calibrator</h2>\
+         <h2>HyperWin Governor v4.9.0 — Flash-Beep A/V Sync Calibrator</h2>\
          <p>Active Endpoint: <b>{}</b> ({:.1} ms est. delay)</p>\
          <canvas id=\"c\" width=\"720\" height=\"140\"></canvas>\
          <p>Audio Shift: <b id=\"lbl\">{:.0} ms</b></p>\
@@ -1024,6 +1030,14 @@ mod tests {
         let (t_hdmi, ms_hdmi) = classify_audio_transport("SAMSUNG (HD Audio Driver for Display Audio)");
         assert_eq!(t_hdmi, AudioTransportKind::HdmiDisplayAudio);
         assert!(ms_hdmi <= 30.0);
+
+        let (t_qled_nv, ms_qled_nv) = classify_audio_transport("SAMSUNG QLED (NVIDIA High Definition Audio)");
+        assert_eq!(t_qled_nv, AudioTransportKind::HdmiDisplayAudio);
+        assert!((ms_qled_nv - 20.0).abs() < 1e-6);
+
+        let (t_qled_hdmi, ms_qled_hdmi) = classify_audio_transport("Samsung QLED HDMI");
+        assert_eq!(t_qled_hdmi, AudioTransportKind::HdmiDisplayAudio);
+        assert!((ms_qled_hdmi - 20.0).abs() < 1e-6);
 
         let (t_spk, ms_spk) = classify_audio_transport("Speakers (Realtek(R) Audio)");
         assert_eq!(t_spk, AudioTransportKind::BuiltInSpeakers);

@@ -563,7 +563,6 @@ fn add_pilot_ellipsoids(st: &mut GameState) {
             });
         }
         st.player_ellip_end = soa.count;
-    st.player_ellip_end = soa.count;
 }
 
 fn add_rivals_ellipsoids(st: &mut GameState) {
@@ -743,15 +742,12 @@ fn add_rivals_ellipsoids(st: &mut GameState) {
 
 }
 
-fn add_gates_ellipsoids(st: &mut GameState, mood_idx: usize) {
+fn add_static_gates_ellipsoids(st: &mut GameState, mood_idx: usize) {
     let mood = &MOODS[mood_idx % MOODS.len()];
-    let kp = st.kart_pos;
     let soa = &mut st.soa;
-    let mut local_lanterns: Vec<LanternLight> = Vec::new();
         // -------------------------------------------------------------------
         // C. 18 Architectural Sanctuary Torii Gates & Lagoon Bridge Piers
         // -------------------------------------------------------------------
-        let mut gate_candidates: Vec<(f32, LanternLight)> = Vec::with_capacity(HARMONY_GATES);
         for g in 0..HARMONY_GATES {
             let gs = ((g as f32) + 0.55) / (HARMONY_GATES as f32);
             let (gn, _) = st.track.sample(gs);
@@ -812,40 +808,6 @@ fn add_gates_ellipsoids(st: &mut GameState, mood_idx: usize) {
                 cast_shadow: true,
                 ..Default::default()
             });
-            // Sculpted golden sanctuary crystal + horizontal orbiting halo ring
-            if (st.ring_collected_mask & (1u32 << (g as u32))) == 0 {
-                let ring_p = add3(gn.pos, mul3(gn.up, 1.42));
-                let bob = (st.time * 2.4 + (g as f32) * 0.7).sin() * 0.12;
-                let spin = st.time * 1.6 + (g as f32) * 0.8;
-                let center_p = add3(ring_p, mul3(gn.up, bob));
-                let r_col = if st.mood_idx == 3 { [0.36, 1.08, 1.22] } else { [1.22, 0.96, 0.42] };
-                soa.push(EllipsoidDesc {
-                    center: center_p,
-                    radii: [0.22, 0.44, 0.22],
-                    basis: euler_basis(spin, 0.0, 0.0),
-                    color: r_col,
-                    rough: 0.10,
-                    emissive: 1.95,
-                    blend_k: 0.08,
-                    blend_group: 0,
-                    mat: MaterialKind::PlasmaRing,
-                    cast_shadow: false,
-                    ..Default::default()
-                });
-                soa.push(EllipsoidDesc {
-                    center: center_p,
-                    radii: [0.56, 0.075, 0.56],
-                    basis: euler_basis(spin * 0.5, 0.18, 0.12),
-                    color: if st.mood_idx == 3 { [0.58, 1.18, 1.28] } else { [0.46, 0.96, 1.14] },
-                    rough: 0.10,
-                    emissive: 1.65,
-                    blend_k: 0.06,
-                    blend_group: 0,
-                    mat: MaterialKind::PlasmaRing,
-                    cast_shadow: false,
-                    ..Default::default()
-                });
-            }
             let orb_p = add3(gn.pos, mul3(gn.up, 4.22));
             soa.push(EllipsoidDesc {
                 center: orb_p,
@@ -875,26 +837,54 @@ fn add_gates_ellipsoids(st: &mut GameState, mood_idx: usize) {
                     ..Default::default()
                 });
             }
-            let d2 = {
-                let dv = sub3(orb_p, kp);
-                dv[0] * dv[0] + dv[1] * dv[1] + dv[2] * dv[2]
-            };
-            gate_candidates.push((
-                d2,
-                LanternLight {
-                    pos: orb_p,
-                    radius: 26.0,
-                    col: mood.lantern_col,
-                    intensity: 1.85,
-                },
-            ));
+            st.static_lanterns.push(LanternLight {
+                pos: orb_p,
+                radius: 26.0,
+                col: mood.lantern_col,
+                intensity: 1.85,
+            });
         }
-        gate_candidates.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-        for (_, lt) in gate_candidates.into_iter().take(5) {
-            local_lanterns.push(lt);
-        }
+}
 
-    st.lanterns.extend(local_lanterns);
+fn add_dynamic_gate_crystals(st: &mut GameState) {
+    let soa = &mut st.soa;
+    for g in 0..HARMONY_GATES {
+        if (st.ring_collected_mask & (1u32 << (g as u32))) == 0 {
+            let gs = ((g as f32) + 0.55) / (HARMONY_GATES as f32);
+            let (gn, _) = st.track.sample(gs);
+            let ring_p = add3(gn.pos, mul3(gn.up, 1.42));
+            let bob = (st.time * 2.4 + (g as f32) * 0.7).sin() * 0.12;
+            let spin = st.time * 1.6 + (g as f32) * 0.8;
+            let center_p = add3(ring_p, mul3(gn.up, bob));
+            let r_col = if st.mood_idx == 3 { [0.36, 1.08, 1.22] } else { [1.22, 0.96, 0.42] };
+            soa.push(EllipsoidDesc {
+                center: center_p,
+                radii: [0.22, 0.44, 0.22],
+                basis: euler_basis(spin, 0.0, 0.0),
+                color: r_col,
+                rough: 0.10,
+                emissive: 1.95,
+                blend_k: 0.08,
+                blend_group: 0,
+                mat: MaterialKind::PlasmaRing,
+                cast_shadow: false,
+                ..Default::default()
+            });
+            soa.push(EllipsoidDesc {
+                center: center_p,
+                radii: [0.56, 0.075, 0.56],
+                basis: euler_basis(spin * 0.5, 0.18, 0.12),
+                color: if st.mood_idx == 3 { [0.58, 1.18, 1.28] } else { [0.46, 0.96, 1.14] },
+                rough: 0.10,
+                emissive: 1.65,
+                blend_k: 0.06,
+                blend_group: 0,
+                mat: MaterialKind::PlasmaRing,
+                cast_shadow: false,
+                ..Default::default()
+            });
+        }
+    }
 }
 
 fn add_islands_and_stanchions_ellipsoids(st: &mut GameState) {
@@ -1093,7 +1083,7 @@ fn add_islands_and_stanchions_ellipsoids(st: &mut GameState) {
         }
 }
 
-fn add_lighthouse_boats_gulls_ellipsoids(st: &mut GameState, mood_idx: usize) {
+fn add_static_lighthouse_ellipsoids(st: &mut GameState, mood_idx: usize) {
     let mood = &MOODS[mood_idx % MOODS.len()];
     let soa = &mut st.soa;
         // Striped Coastal Sanctuary Lighthouse on island #2 ([146, 4.4, 12]) visible across lagoon
@@ -1149,6 +1139,14 @@ fn add_lighthouse_boats_gulls_ellipsoids(st: &mut GameState, mood_idx: usize) {
             cast_shadow: false,
             ..Default::default()
         });
+}
+
+fn add_dynamic_lighthouse_beacon_boats_gulls(st: &mut GameState, mood_idx: usize) {
+    let mood = &MOODS[mood_idx % MOODS.len()];
+    let soa = &mut st.soa;
+        let lx = 146.0_f32;
+        let lz = 12.0_f32;
+        let ly = 4.4_f32;
         // Rotating Lighthouse Beacon Beam (3 aligned glow ellipsoids sweeping lagoon)
         let b_ang = st.time * 0.65;
         let b_dir = [b_ang.cos(), -0.05, b_ang.sin()];
@@ -1255,7 +1253,7 @@ fn add_lighthouse_boats_gulls_ellipsoids(st: &mut GameState, mood_idx: usize) {
 
 }
 
-fn add_sanctuary_landmarks_1_to_4(st: &mut GameState, mood_idx: usize) {
+fn add_static_landmarks_1_to_4(st: &mut GameState, mood_idx: usize) {
     let mood = &MOODS[mood_idx % MOODS.len()];
     let soa = &mut st.soa;
         // E. Scenic Riviera Sanctuary Landmarks (Pagoda, Waterfall, Windmill, Sea-Arch, Buoys)
@@ -1356,41 +1354,8 @@ fn add_sanctuary_landmarks_1_to_4(st: &mut GameState, mood_idx: usize) {
             cast_shadow: true,
             ..Default::default()
         });
-        for fi in 0..3 {
-            let ff = fi as f32;
-            let shimmer = 1.4 + 0.35 * (st.time * 4.2 + ff * 1.4).sin();
-            soa.push(EllipsoidDesc {
-                center: [wx0 - 2.2 - ff * 0.45, 9.2 - ff * 3.1, wz0 + 1.8 + ff * 0.45],
-                radii: [1.35 + ff * 0.18, 2.55, 0.42],
-                basis: euler_basis(-0.65, 0.12, 0.0),
-                color: [0.68, 0.96, 1.08],
-                rough: 0.14,
-                emissive: shimmer,
-                blend_k: 0.18,
-                blend_group: 0,
-                mat: MaterialKind::PlasmaRing,
-                cast_shadow: false,
-                ..Default::default()
-            });
-        }
-        for si in 0..2 {
-            let fs = si as f32;
-            soa.push(EllipsoidDesc {
-                center: [wx0 - 3.6 + fs * 1.4, 0.85, wz0 + 3.0 - fs * 0.9],
-                radii: [2.2, 0.85, 1.9],
-                basis: euler_basis(st.time * 0.4 + fs, 0.0, 0.0),
-                color: [0.90, 0.97, 1.04],
-                rough: 0.45,
-                sss: 0.95,
-                blend_k: 0.0,
-                blend_group: 0,
-                mat: MaterialKind::CloudMist,
-                cast_shadow: false,
-                ..Default::default()
-            });
-        }
 
-        // 3. Rotating Coastal Sanctuary Windmill on Island #1 ([12.0, 4.2, 86.0])
+        // 3. Coastal Sanctuary Windmill tower on Island #1 ([12.0, 4.2, 86.0])
         let (mx0, my0, mz0) = (12.0_f32, 4.2_f32, 86.0_f32);
         soa.push(EllipsoidDesc {
             center: [mx0, my0 + 3.2, mz0],
@@ -1430,26 +1395,6 @@ fn add_sanctuary_landmarks_1_to_4(st: &mut GameState, mood_idx: usize) {
             cast_shadow: false,
             ..Default::default()
         });
-        let w_spin = st.time * 0.75;
-        for bi in 0..4 {
-            let theta = w_spin + (bi as f32) * (PI * 0.5);
-            let (st, ct) = theta.sin_cos();
-            let b_ctr = [mx0 + ct * 2.5, my0 + 6.6 + st * 2.5, mz0 + 2.6];
-            let b_dir = norm3([ct, st, 0.0]);
-            soa.push(EllipsoidDesc {
-                center: b_ctr,
-                radii: [0.52, 0.10, 2.35],
-                basis: dir_basis(b_dir, [0.0, 0.0, 1.0]),
-                color: [0.95, 0.91, 0.82],
-                rough: 0.48,
-                sss: 0.85,
-                blend_k: 0.08,
-                blend_group: 0,
-                mat: MaterialKind::SilkCloth,
-                cast_shadow: true,
-                ..Default::default()
-            });
-        }
 
         // 4. Sculpted Basalt Sea-Arch & Sea-Stack ([168.0, 0.5, 134.0])
         for &side in &[-1.0_f32, 1.0_f32] {
@@ -1490,10 +1435,68 @@ fn add_sanctuary_landmarks_1_to_4(st: &mut GameState, mood_idx: usize) {
             cast_shadow: true,
             ..Default::default()
         });
-
 }
 
-fn add_sanctuary_landmarks_5_to_8(st: &mut GameState, mood_idx: usize) {
+fn add_dynamic_waterfall_and_windmill(st: &mut GameState) {
+    let soa = &mut st.soa;
+        let (wx0, wz0) = (106.0_f32, 82.0_f32);
+        for fi in 0..3 {
+            let ff = fi as f32;
+            let shimmer = 1.4 + 0.35 * (st.time * 4.2 + ff * 1.4).sin();
+            soa.push(EllipsoidDesc {
+                center: [wx0 - 2.2 - ff * 0.45, 9.2 - ff * 3.1, wz0 + 1.8 + ff * 0.45],
+                radii: [1.35 + ff * 0.18, 2.55, 0.42],
+                basis: euler_basis(-0.65, 0.12, 0.0),
+                color: [0.68, 0.96, 1.08],
+                rough: 0.14,
+                emissive: shimmer,
+                blend_k: 0.18,
+                blend_group: 0,
+                mat: MaterialKind::PlasmaRing,
+                cast_shadow: false,
+                ..Default::default()
+            });
+        }
+        for si in 0..2 {
+            let fs = si as f32;
+            soa.push(EllipsoidDesc {
+                center: [wx0 - 3.6 + fs * 1.4, 0.85, wz0 + 3.0 - fs * 0.9],
+                radii: [2.2, 0.85, 1.9],
+                basis: euler_basis(st.time * 0.4 + fs, 0.0, 0.0),
+                color: [0.90, 0.97, 1.04],
+                rough: 0.45,
+                sss: 0.95,
+                blend_k: 0.0,
+                blend_group: 0,
+                mat: MaterialKind::CloudMist,
+                cast_shadow: false,
+                ..Default::default()
+            });
+        }
+        let (mx0, my0, mz0) = (12.0_f32, 4.2_f32, 86.0_f32);
+        let w_spin = st.time * 0.75;
+        for bi in 0..4 {
+            let theta = w_spin + (bi as f32) * (PI * 0.5);
+            let (st_v, ct) = theta.sin_cos();
+            let b_ctr = [mx0 + ct * 2.5, my0 + 6.6 + st_v * 2.5, mz0 + 2.6];
+            let b_dir = norm3([ct, st_v, 0.0]);
+            soa.push(EllipsoidDesc {
+                center: b_ctr,
+                radii: [0.52, 0.10, 2.35],
+                basis: dir_basis(b_dir, [0.0, 0.0, 1.0]),
+                color: [0.95, 0.91, 0.82],
+                rough: 0.48,
+                sss: 0.85,
+                blend_k: 0.08,
+                blend_group: 0,
+                mat: MaterialKind::SilkCloth,
+                cast_shadow: true,
+                ..Default::default()
+            });
+        }
+}
+
+fn add_dynamic_buoys(st: &mut GameState, mood_idx: usize) {
     let mood = &MOODS[mood_idx % MOODS.len()];
     let soa = &mut st.soa;
         // 5. 6 Shimmering Harbor Lantern Buoys across bay waters
@@ -1533,6 +1536,11 @@ fn add_sanctuary_landmarks_5_to_8(st: &mut GameState, mood_idx: usize) {
                 ..Default::default()
             });
         }
+}
+
+fn add_static_landmarks_5_to_8(st: &mut GameState, mood_idx: usize) {
+    let mood = &MOODS[mood_idx % MOODS.len()];
+    let soa = &mut st.soa;
 
         // 6. Cliffside Terraced Shrine Village & Weeping Sakura Overlook ([138.0, 2.2, 118.0])
         let (vx0, vz0) = (138.0_f32, 118.0_f32);
@@ -1685,14 +1693,36 @@ fn add_sanctuary_landmarks_5_to_8(st: &mut GameState, mood_idx: usize) {
 
 pub(crate) fn rebuild_scene_ellipsoids_impl(st: &mut GameState) {
     let mood_idx = st.mood_idx;
-    st.soa.clear();
+    if st.static_ellip_count == 0 || st.static_mood_idx != mood_idx {
+        st.soa.clear();
+        st.static_lanterns.clear();
+        add_static_gates_ellipsoids(st, mood_idx);
+        add_islands_and_stanchions_ellipsoids(st);
+        add_static_lighthouse_ellipsoids(st, mood_idx);
+        add_static_landmarks_1_to_4(st, mood_idx);
+        add_static_landmarks_5_to_8(st, mood_idx);
+        st.static_ellip_count = st.soa.count;
+        st.static_mood_idx = mood_idx;
+    } else {
+        st.soa.truncate(st.static_ellip_count);
+    }
     st.lanterns.clear();
     add_hero_kart_ellipsoids(st);
     add_pilot_ellipsoids(st);
     add_rivals_ellipsoids(st);
-    add_gates_ellipsoids(st, mood_idx);
-    add_islands_and_stanchions_ellipsoids(st);
-    add_lighthouse_boats_gulls_ellipsoids(st, mood_idx);
-    add_sanctuary_landmarks_1_to_4(st, mood_idx);
-    add_sanctuary_landmarks_5_to_8(st, mood_idx);
+    add_dynamic_gate_crystals(st);
+    add_dynamic_lighthouse_beacon_boats_gulls(st, mood_idx);
+    add_dynamic_waterfall_and_windmill(st);
+    add_dynamic_buoys(st, mood_idx);
+    let kp = st.kart_pos;
+    let mut best: [(f32, usize); HARMONY_GATES] = [(f32::INFINITY, 0); HARMONY_GATES];
+    let n_lt = st.static_lanterns.len().min(HARMONY_GATES);
+    for (i, slot) in best[..n_lt].iter_mut().enumerate() {
+        let dv = sub3(st.static_lanterns[i].pos, kp);
+        *slot = (dv[0] * dv[0] + dv[1] * dv[1] + dv[2] * dv[2], i);
+    }
+    best[..n_lt].sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    for &(_, idx) in best[..n_lt].iter().take(5) {
+        st.lanterns.push(st.static_lanterns[idx]);
+    }
 }

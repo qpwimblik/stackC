@@ -1,6 +1,6 @@
 ============================================================================
-DEEP CALC LEARNING MATERIALS & INTERNET RESEARCH HANDBOOK | Updated: 2026-12-27 20:54 UTC
-CuratedAnchorPacks: 35 | LiveVaultShards: 1512 | NetCap: <= 2.00 MB/s (16 Mbit/s) | WebRX_KB: 496920
+DEEP CALC LEARNING MATERIALS & INTERNET RESEARCH HANDBOOK | Updated: 2026-12-30 13:00 UTC
+CuratedAnchorPacks: 35 | LiveVaultShards: 1512 | NetCap: <= 2.00 MB/s (16 Mbit/s) | WebRX_KB: 497050
 ============================================================================
 
 [0] OPTIMAL DEEP-CALC INTERNET ENDPOINTS (FREE / POLITE POOL)

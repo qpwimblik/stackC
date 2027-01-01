@@ -476,7 +476,11 @@ fn read_log_tail(log_path: &Path, max_chars: usize) -> String {
     if clean.len() <= max_chars {
         clean
     } else {
-        clean[clean.len() - max_chars..].to_string()
+        let mut cut = clean.len() - max_chars;
+        while cut < clean.len() && !clean.is_char_boundary(cut) {
+            cut += 1;
+        }
+        clean[cut..].to_string()
     }
 }
 
@@ -892,7 +896,7 @@ pub fn stop_managed_sidecar(ws: &Path) -> bool {
     {
         let mut cmd = Command::new("taskkill");
         configure_hidden_command(&mut cmd, false);
-        cmd.args(["/PID", &pid.to_string(), "/F"]);
+        cmd.args(["/PID", &pid.to_string(), "/FI", "IMAGENAME eq llama-server.exe", "/F"]);
         return cmd.status().map(|s| s.success()).unwrap_or(false);
     }
     #[cfg(not(windows))]

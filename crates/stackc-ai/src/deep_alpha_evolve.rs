@@ -301,7 +301,7 @@ fn default_tracks() -> Vec<AlphaEvolveTrack> {
             total_runs: 0,
             best_score: 0.0,
             baseline_score: 0.0,
-            best_genome: [8.0444, 0.8273, 0.1948, 0.6147, 0.4500, 0.7123],
+            best_genome: [8.0444, 0.7773, 0.1948, 0.5982, 0.4500, 0.5611],
             best_summary: "pending_first_step".to_string(),
             target_files: "src/hf_vision.rs,crates/stackc-ai/src/deep_alpha_evolve.rs,src/hyperfocal.rs".to_string(),
             last_proposal_path: String::new(),

@@ -1024,6 +1024,31 @@ pub mod sc_sae_rt {
         Ok(())
     }
 
+    pub fn check_rel_path_safe(path: &str) -> Result<(), String> {
+        check_path_safe(path)?;
+        if path.starts_with('/') || path.starts_with('\\') || path.contains(':') {
+            return Err("blocked_abs_or_colon_rel_path".into());
+        }
+        for comp in Path::new(path).components() {
+            match comp {
+                Component::Normal(os) => {
+                    let s = os.to_string_lossy();
+                    let prefix = s.split('.').next().unwrap_or("").to_ascii_uppercase();
+                    if matches!(
+                        prefix.as_str(),
+                        "CON" | "PRN" | "AUX" | "NUL"
+                            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+                            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+                    ) {
+                        return Err("blocked_device_name".into());
+                    }
+                }
+                _ => return Err("blocked_non_normal_rel_path".into()),
+            }
+        }
+        Ok(())
+    }
+
     pub fn extract_ext_lower(path: &str) -> String {
         Path::new(path)
             .extension()
@@ -2198,24 +2223,32 @@ pub mod sc_sae_rt {
                 Ok(v)
             };
             let read_str = |o: &mut usize, len: usize| -> Result<String, String> {
-                if *o + len > body.len() { return Err("db_eof".into()); }
-                let s = std::str::from_utf8(&body[*o..*o + len]).map_err(|_| "db_utf8".to_string())?.to_string();
-                *o += len;
+                let end = o.checked_add(len).ok_or_else(|| "db_eof".to_string())?;
+                if end > body.len() { return Err("db_eof".into()); }
+                let s = std::str::from_utf8(&body[*o..end]).map_err(|_| "db_utf8".to_string())?.to_string();
+                *o = end;
                 Ok(s)
             };
             let n_tbl = read_u32(&mut off)?;
-            let mut tables = Vec::with_capacity(n_tbl);
+            let rem_tbl = body.len().saturating_sub(off) / 8;
+            if n_tbl > rem_tbl { return Err("db_corrupt_tables".into()); }
+            let mut tables = Vec::with_capacity(n_tbl.min(4096));
             for _ in 0..n_tbl {
                 let nlen = read_u16(&mut off)?;
                 let name = read_str(&mut off, nlen)?;
                 let ncols = read_u16(&mut off)?;
-                let mut cols = Vec::with_capacity(ncols);
+                let rem_col = body.len().saturating_sub(off) / 2;
+                if ncols > rem_col { return Err("db_corrupt_cols".into()); }
+                let mut cols = Vec::with_capacity(ncols.min(1024));
                 for _ in 0..ncols {
                     let clen = read_u16(&mut off)?;
                     cols.push(read_str(&mut off, clen)?);
                 }
                 let nrows = read_u32(&mut off)?;
-                let mut rows = Vec::with_capacity(nrows);
+                let min_row_b = ncols.saturating_mul(4).max(1);
+                let rem_row = body.len().saturating_sub(off) / min_row_b;
+                if nrows > rem_row { return Err("db_corrupt_rows".into()); }
+                let mut rows = Vec::with_capacity(nrows.min(65536));
                 for _ in 0..nrows {
                     let mut row = Vec::with_capacity(ncols);
                     for _ in 0..ncols {
@@ -2427,7 +2460,7 @@ pub mod sc_sae_rt {
                 };
             }
         }
-        true
+        false
     }
 
     fn eval_where(tbl: &SqlTable, row: &[String], where_clause: Option<&str>) -> bool {
@@ -2457,6 +2490,7 @@ pub mod sc_sae_rt {
         let affected: i64 = if up.starts_with("CREATE TABLE") {
             let Some(lp) = clean.find('(') else { return -1; };
             let Some(rp) = clean.rfind(')') else { return -1; };
+            if lp >= rp { return -1; }
             let mut hdr = clean["CREATE TABLE".len()..lp].trim();
             let mut if_not = false;
             if hdr.to_ascii_uppercase().starts_with("IF NOT EXISTS") {
@@ -2494,7 +2528,8 @@ pub mod sc_sae_rt {
             let head = rest[..vp].trim();
             let vals_part = rest[vp + 6..].trim();
             let (tname, explicit_cols): (String, Option<Vec<String>>) = if let Some(lp) = head.find('(') {
-                let rp = head.rfind(')').unwrap_or(head.len());
+                let Some(rp) = head.rfind(')') else { return -1; };
+                if lp >= rp { return -1; }
                 let cs = split_sql_csv(&head[lp + 1..rp]).into_iter().map(|s| s.trim_matches('"').to_string()).collect();
                 (head[..lp].trim().to_string(), Some(cs))
             } else {
@@ -2503,6 +2538,7 @@ pub mod sc_sae_rt {
             let Some(ti) = db.find_table(&tname) else { return -1; };
             let Some(lp) = vals_part.find('(') else { return -1; };
             let Some(rp) = vals_part.rfind(')') else { return -1; };
+            if lp >= rp { return -1; }
             let vals: Vec<String> = split_sql_csv(&vals_part[lp + 1..rp]).into_iter().map(|v| unquote_sql_val(&v)).collect();
             let ncols = db.tables[ti].cols.len();
             let mut row = vec![String::new(); ncols];
@@ -2838,7 +2874,7 @@ pub mod sc_sae_rt {
                     .map_err(|_| "sae_media_path_utf8".to_string())?
                     .to_string();
                 cur += plen;
-                check_path_safe(&rel_path)?;
+                check_rel_path_safe(&rel_path)?;
                 let ext = extract_ext_lower(&rel_path);
                 if !is_allowed_ext(&ext) {
                     return Err(format!("sae_media_disallowed_ext:{}", ext));
@@ -3055,10 +3091,18 @@ pub mod sc_sae_rt {
             return 0;
         }
         if fs::rename(&tmp_sae, sae_path).is_err() {
-            let _ = fs::remove_file(sae_path);
+            let bak_sae = format!("{}.bak.{}", sae_path, std::process::id());
+            let _ = fs::remove_file(&bak_sae);
+            let moved_bak = Path::new(sae_path).exists() && fs::rename(sae_path, &bak_sae).is_ok();
             if fs::rename(&tmp_sae, sae_path).is_err() {
+                if moved_bak {
+                    let _ = fs::rename(&bak_sae, sae_path);
+                }
                 let _ = fs::remove_file(&tmp_sae);
                 return 0;
+            }
+            if moved_bak {
+                let _ = fs::remove_file(&bak_sae);
             }
         }
 
@@ -3642,7 +3686,7 @@ pub mod sc_sae_rt {
                     .map_err(|_| "sai_media_path_utf8".to_string())?
                     .to_string();
                 cur += plen;
-                check_path_safe(&rel_path)?;
+                check_rel_path_safe(&rel_path)?;
                 let ext = extract_ext_lower(&rel_path);
                 if !is_allowed_ext(&ext) {
                     return Err(format!("sai_media_disallowed_ext:{}", ext));
@@ -4577,6 +4621,7 @@ mod sc_top_rt {
             Ok(lhs)
         }
         fn parse_pow(&mut self, depth: usize) -> Result<f64, String> {
+            if depth > 48 { return Err("expr_too_deep".into()); }
             let base = self.parse_unary(depth + 1)?;
             self.skip_ws();
             if self.pos + 1 < self.src.len() && self.src[self.pos] == b'*' && self.src[self.pos + 1] == b'*' {
@@ -4586,6 +4631,7 @@ mod sc_top_rt {
             } else { Ok(base) }
         }
         fn parse_unary(&mut self, depth: usize) -> Result<f64, String> {
+            if depth > 48 { return Err("expr_too_deep".into()); }
             match self.peek() {
                 Some(b'-') => { self.pos += 1; Ok(-self.parse_unary(depth + 1)?) }
                 Some(b'+') => { self.pos += 1; self.parse_unary(depth + 1) }

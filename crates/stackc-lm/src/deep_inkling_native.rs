@@ -144,16 +144,23 @@ fn gguf_scalar_size(vt: u32) -> Option<u64> {
     }
 }
 
-fn skip_gguf_value(r: &mut (impl Read + Seek), vt: u32) -> Result<(), String> {
+const MAX_GGUF_SKIP_DEPTH: usize = 16;
+
+fn skip_gguf_value_depth(r: &mut (impl Read + Seek), vt: u32, depth: usize) -> Result<(), String> {
+    if depth > MAX_GGUF_SKIP_DEPTH {
+        return Err("gguf nesting depth exceeded".to_string());
+    }
     if let Some(sz) = gguf_scalar_size(vt) {
-        r.seek(SeekFrom::Current(sz as i64))
+        let off = i64::try_from(sz).map_err(|_| "gguf scalar offset overflow".to_string())?;
+        r.seek(SeekFrom::Current(off))
             .map_err(|e| format!("gguf skip scalar: {}", e))?;
         return Ok(());
     }
     match vt {
         8 => {
             let len = rd_u64_le(r)?;
-            r.seek(SeekFrom::Current(len as i64))
+            let off = i64::try_from(len).map_err(|_| "gguf string skip overflow".to_string())?;
+            r.seek(SeekFrom::Current(off))
                 .map_err(|e| format!("gguf skip str: {}", e))?;
             Ok(())
         }
@@ -164,17 +171,22 @@ fn skip_gguf_value(r: &mut (impl Read + Seek), vt: u32) -> Result<(), String> {
                 let bytes = sz
                     .checked_mul(cnt)
                     .ok_or_else(|| "gguf array size overflow".to_string())?;
-                r.seek(SeekFrom::Current(bytes as i64))
+                let off = i64::try_from(bytes).map_err(|_| "gguf array skip overflow".to_string())?;
+                r.seek(SeekFrom::Current(off))
                     .map_err(|e| format!("gguf skip arr: {}", e))?;
             } else {
                 for _ in 0..cnt {
-                    skip_gguf_value(r, et)?;
+                    skip_gguf_value_depth(r, et, depth + 1)?;
                 }
             }
             Ok(())
         }
         other => Err(format!("unknown gguf value type {}", other)),
     }
+}
+
+fn skip_gguf_value(r: &mut (impl Read + Seek), vt: u32) -> Result<(), String> {
+    skip_gguf_value_depth(r, vt, 0)
 }
 
 fn read_kv_u32_opt(r: &mut (impl Read + Seek), vt: u32) -> Result<Option<u32>, String> {
@@ -253,17 +265,27 @@ impl InklingGgufFile {
         if version != 3 {
             return Err(format!("unsupported GGUF version {} (expected 3)", version));
         }
-        let n_tensors = rd_u64_le(&mut r)? as usize;
+        let n_tensors_u64 = rd_u64_le(&mut r)?;
         let n_kv = rd_u64_le(&mut r)?;
+        if n_tensors_u64 > 1_000_000 || n_tensors_u64.saturating_mul(24) > file_size {
+            return Err(format!("invalid GGUF tensor count {} for file size {}", n_tensors_u64, file_size));
+        }
+        if n_kv > 1_000_000 {
+            return Err(format!("invalid GGUF kv count {}", n_kv));
+        }
+        let n_tensors = n_tensors_u64 as usize;
         let mut arch = InklingLoopArchConfig::default();
         for _ in 0..n_kv {
             parse_gguf_kv_entry(&mut r, &mut arch)?;
         }
 
-        let mut raw_list = Vec::with_capacity(n_tensors);
+        let mut raw_list = Vec::with_capacity(n_tensors.min(4096));
         for _ in 0..n_tensors {
             let name = rd_gguf_str(&mut r)?;
             let n_dims = rd_u32_le(&mut r)? as usize;
+            if n_dims > 8 {
+                return Err(format!("invalid GGUF tensor n_dims {}", n_dims));
+            }
             let mut dims = Vec::with_capacity(n_dims);
             for _ in 0..n_dims {
                 dims.push(rd_u64_le(&mut r)?);
@@ -946,23 +968,32 @@ pub fn load_inkbt2r1_slab(path: &Path) -> Result<InkBt2rSlab, String> {
         let n_out = take_u32(body, &mut off)? as usize;
         let s1 = take_f32(body, &mut off)?;
         let s2 = take_f32(body, &mut off)?;
+        if cols == 0 || bpr != cols.div_ceil(128) || rows.checked_mul(bpr) != Some(n_blks) {
+            return Err("slab invalid bt2r geometry".into());
+        }
         let blk_bytes = n_blks.checked_mul(32).ok_or_else(|| "blk overflow".to_string())?;
-        if off + blk_bytes * 2 > body.len() { return Err("slab truncated planes".into()); }
-        let mut p1_blks = Vec::with_capacity(n_blks);
+        let planes_end = blk_bytes
+            .checked_mul(2)
+            .and_then(|b| off.checked_add(b))
+            .ok_or_else(|| "planes overflow".to_string())?;
+        if planes_end > body.len() { return Err("slab truncated planes".into()); }
+        let mut p1_blks = Vec::with_capacity(n_blks.min(4_000_000));
         for _ in 0..n_blks {
             let mut blk = [0u8; 32];
             blk.copy_from_slice(&body[off..off + 32]);
             p1_blks.push(blk);
             off += 32;
         }
-        let mut p2_blks = Vec::with_capacity(n_blks);
+        let mut p2_blks = Vec::with_capacity(n_blks.min(4_000_000));
         for _ in 0..n_blks {
             let mut blk = [0u8; 32];
             blk.copy_from_slice(&body[off..off + 32]);
             p2_blks.push(blk);
             off += 32;
         }
-        let mut outliers = Vec::with_capacity(n_out);
+        let out_rem = body.len().saturating_sub(off) / 12;
+        if n_out > out_rem { return Err("slab truncated outliers".into()); }
+        let mut outliers = Vec::with_capacity(n_out.min(1_000_000));
         for _ in 0..n_out {
             let r = take_u32(body, &mut off)?;
             let c = take_u32(body, &mut off)?;
@@ -1569,6 +1600,19 @@ mod tests {
         raw[20] ^= 0xFF;
         fs::write(&path, raw).expect("write tampered");
         assert!(load_inkbt2r1_slab(&path).is_err());
+
+        // Mismatched bpr/n_blks with VALID FNV-64 checksum must be rejected.
+        // Rewrite clean slab first so body is valid except bpr.
+        save_inkbt2r1_slab(&path, &slab).expect("resave ok");
+        let mut bad = fs::read(&path).expect("read clean");
+        // Header: magic(8) + ver(4) + count(4) + ts(8) + 6*f32(24) = 48;
+        // Entry: hdr(8) + rows(4) + cols(4) + bpr(4) -> offset 64..68.
+        bad[64..68].copy_from_slice(&999u32.to_le_bytes());
+        let body_len = bad.len() - 8;
+        let ck = fnv1a_64(&bad[..body_len]);
+        bad[body_len..].copy_from_slice(&ck.to_le_bytes());
+        fs::write(&path, bad).expect("write bad geom");
+        assert!(load_inkbt2r1_slab(&path).is_err(), "mismatched bpr must be rejected");
         let _ = fs::remove_dir_all(&tmp);
     }
 

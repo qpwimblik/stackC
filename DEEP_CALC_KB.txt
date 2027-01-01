@@ -1,28 +1,28 @@
-DCKB1|cycle=142669|ts=1798404880|status=OK|elapsed_ms=110468.3|ws_fp=files=453_bytes=29583000_mt=1798351869|deep_sha=8fd1128a219fe5e7628073b60b87181339213ede7681219691b79997f729af73|runs_sha=057990ddebe56f99ccd6e02dab20999e60ca8fddc97867a774de9fbda6150783
-HW|cpus=12|PE=8+4|simd=avx2+fma+bmi2+f16c+avxvnni+gfni+sse4.2|gpu=RTX(CUDA_ACTIVE)|power=AC|batt_pct=100|busy_pct=5.7|idle_s=58|turbo=false|ram_pct=47|ram_avail_mb=8411|target_threads=8|duty=70%|tier=AC_ACTIVE
+DCKB1|cycle=142716|ts=1798635647|status=OK|elapsed_ms=150954.6|ws_fp=files=492_bytes=31521354_mt=1798635489|deep_sha=79d6ba66cd4c6e94f5b6b4bfdaaa309bef4952e7d4889024e1e51bc7e4e5a142|runs_sha=2fafc1856707176b90f1b5f94ff189af8ef62121fa256ef14aa667a212bca4d4
+HW|cpus=12|PE=8+4|simd=avx2+fma+bmi2+f16c+avxvnni+gfni+sse4.2|gpu=RTX(CUDA_ACTIVE)|power=AC|batt_pct=100|busy_pct=16.7|idle_s=149|turbo=true|ram_pct=93|ram_avail_mb=1063|target_threads=11|duty=90%|tier=AC_IDLE_TURBO
 FIBER|pts=80|min=9.84x@(1.45,2.20)|mean=12.04x|max=20.22x@(0.70,2.20)
 HYPERFOCAL|pts=120|best_gain=4.54x@(2.29,0.65)|best_ratio=3.56x|max_rt_err=8.69e-5|bridge_dims=7/7
-HF_CONIC|runs=116379|evals=2792920|best=106.29|e=2.296(HYPERBOLIC)|cull=51.9%|err=0.0000|tile=13.4us|1018B
-MSOP|overall_health=96|subsystems=8|scan_ms=1358.8|plan_items=1
-ENGINE|res=640x360|1T=97.6ms|8T=37.9ms|speedup=2.57x|s_eff=0.301|max_tile=0.75ms|models_avg=35.0ms
+HF_CONIC|runs=116432|evals=2794192|best=106.29|e=2.296(HYPERBOLIC)|cull=51.9%|err=0.0000|tile=13.4us|1018B
+MSOP|overall_health=96|subsystems=8|scan_ms=2037.4|plan_items=1
+ENGINE|res=640x360|1T=84.5ms|11T=31.9ms|speedup=2.65x|s_eff=0.315|max_tile=5.58ms|models_avg=58.5ms
 SAE|sae=25/25|sai=25/25|avg_ratio=1.86|rans=25/25|dup_grp=0|dup_reclaim=0B|stored=10292329B
 SOLVER|ok=true|d2c=k4+k5|sat=rand150+xor120|altbt64=ok|poly_sides=16/16
-ECCENTRICITY|entries=699|mean_ecc=35.30|phil_align=97.7|trend=steady|trig=rolling_3d_creative_gen_13
-CAMPAIGN|day=1/4|stage=2/12(d1_monolith_cohesion_decomp)|units=4298/28800|pct=14.92%|rem_h=81.7h|disc=2096|best=file=crates/stackc-hyperwin/src/hyperwin_nvof_fg.rs;loc=2092;fns=51;seam=pub fn sample_bgra_bilinear_cpu@2|gen=13|roll=3d
-OPTMISSIONS|missions=2/9|pruned=6|units=81526/135000|pct=60.39%|rem_d=8.3d|good_total=72|gen=4|roll=3w
-BUGHUNT|open=0(C=0/H=0/M=0/L=0)|fixed=16|files=449|scans=23862|top=none
-ARCH|health=100/100|open=0(P0=0/P1=0/P2=0)|upgraded=16|monoliths=0|dups=0|cycles=0|files=347|top=none
-BRAINS|brains=8x16.0MiB(129.1MiB)|cycles=135279|infer_o1=100.4us|train=5185sps|work_play=96+64|evolved=357944|gens=357944|elo=2044.8|conv_loss=1.289|now=[brain_bug_hunter]
-COWORKERS32|cw=2+2x32MiB(128.0MiB)|cycles=125950|regime=CHAT_DIRECTED|drift=0.213|plast=1.68|glicko=2381.6|gens=200194|infer_o1=132.1us|train=10091sps|trit=0x02220048|evolved=2
-NEURAL_PIPE|file=DEEP_CALC_NEURAL_PIPE_QUEUE.txt|tasks=48|admit=2|hold=36|defer=10|promoted=2|updates=514|top=[alpha_brain_coordinator=0.64(ADMIT),alpha_brain_eccentricity=0.53(ADMIT),breq_msop_468ce4=0.60(HOLD)]
-LOG_PRUNE|log_prune(dry=true,pruned=1/12,before=148.0KB,after=147.0KB,reclaimed=1.0KB,dropped=3,bursts=1)
-ROLLING_WORK|rev=1|gen=4|enabled=20/20|custom=0|rolls=3|cycles=132330|rem_h=164.6
-ALPHA_EVOLVE|week=2011|rolls=2010|load=60/560(10.7%)|rem_h=167.9|ai=ONLINE|models=rwkv7:3b-bt6+inkling-2-mini-cpu:latest|rwkv=rwkv7:3b-bt6|rwkv_n=16|gfx_phys_best=97.58|proposals=145|gains=69|sc_runs=115284|sc_pruned=354124|pipe_q=33|active=3/6|d_skips=2065|d_wakes=14106
-SOTA_RESEARCH|day=2026-12-27|net=UNIFIED_2MB/s(q=115)|topic=hyperfocal_conic_geometry|papers=6|runs=6012|online=5772|status=OK_ONLINE|bytes=9499
-CODEBASE_GUIDE|week=2011|rs_files=347|loc=374662|bytes=31616|utc=2026-12-27 20:47 UTC
-LM4_256M|lm=4main+4train(256.0MiB/ea=2048MiB)|steps=3220531|merges=29332/447292|recent_acc=0%|coding=120332|val=0.8524|anc=0.8681|o1_us=54.60|recov=1|harness(gen=13364|prom=13363/111497|fit=100.00|alpha=0.53|sparsity=0.40|pcalls=10|prompt_only=true)|vault=166.39MB/4096MB|shards=1512|added=5|evict=5|net=ON|net_kb=0|qwen_dir=7878|rwkv_syn=9214|takeover=NOT_READY(5/7,90%,s=0/3,tr=600,solo=false,blk=G6:val=0.882;racc=1%(113);cs=55628)
-CHECKPOINT|cycle=142669|phase=17/17|state=CLEAN|recoveries=220|note=resumed_cycle_140362_from_phase_8_primary
-WORK_BREW|mode=BREWING|focus=auto|brewed_since_prompt=111055(+111011g)|total_brew=111055|yields=3403|lease_rem=0s|build=none|last=c142669:arch=health=100/100;open=0(P0=0/P;ae=week=2011;rolls=2010;load=60/560(10.
+ECCENTRICITY|entries=703|creations=483|notes=90|mean_ecc=35.08|phil_align=97.8|trend=steady
+CAMPAIGN|day=1/4|stage=1/12(d1_thread_eccentricity_atlas)|units=52/28800|pct=0.18%|rem_h=95.8h|disc=2099|best=bridge=PolyNum/SWARxParticulate/Lineiness;notes=90;synergy=98.80|gen=14|roll=3d
+OPTMISSIONS|missions=8/9|pruned=0|units=81581/135000|pct=60.43%|rem_d=8.3d|good_total=72|gen=4|roll=3w
+BUGHUNT|open=22(C=0/H=0/M=20/L=2)|fixed=16|files=488|scans=23930|top=bug_rust_unsafe__f9533604(crates/stackc-hyperwin/src/hyper_cutout_comp_gpu.rs:1573)
+ARCH|health=89/100|open=10(P0=0/P1=4/P2=6)|upgraded=16|monoliths=0|dups=8|cycles=0|files=386|top=arch_dup_boilerpl_5c72a317(crates/stackc-hyperwin/src/bin/hyper_converter.rs)
+BRAINS|brains=8x16.0MiB(129.1MiB)|cycles=135326|infer_o1=296.7us|train=4389sps|work_play=96+64|evolved=358077|gens=358077|elo=1978.0|conv_loss=1.207|now=[brain_optimization,brain_bug_hunter,brain_coordinator]
+COWORKERS32|cw=2+2x32MiB(128.0MiB)|cycles=125999|regime=CHAT_DIRECTED|drift=0.182|plast=1.58|glicko=2117.4|gens=200288|infer_o1=529.8us|train=7318sps|trit=0x02320048|evolved=2
+NEURAL_PIPE|file=DEEP_CALC_NEURAL_PIPE_QUEUE.txt|tasks=48|admit=2|hold=46|defer=0|promoted=2|updates=516|top=[alpha_brain_coordinator=0.64(ADMIT),alpha_brain_eccentricity=0.63(ADMIT),breq_engine_5859d1=0.62(HOLD)]
+LOG_PRUNE|log_prune(dry=false,pruned=1/12,before=162.8KB,after=161.8KB,reclaimed=1.0KB,dropped=4,bursts=0)
+ROLLING_WORK|rev=1|gen=4|enabled=20/20|custom=0|rolls=3|cycles=132379|rem_h=100.5
+ALPHA_EVOLVE|week=2011|rolls=2010|load=170/560(30.4%)|rem_h=103.8|ai=ONLINE|models=rwkv7:3b-bt6+inkling-2-mini-cpu:latest|rwkv=rwkv7:3b-bt6|rwkv_n=16|gfx_phys_best=97.58|proposals=145|gains=69|sc_runs=115331|sc_pruned=354132|pipe_q=33|active=6/6|d_skips=2065|d_wakes=14132
+SOTA_RESEARCH|day=2026-12-30|net=UNIFIED_2MB/s(q=16)|topic=ecstatica_analytic_conic_sdf|papers=6|runs=6033|online=5790|status=OK_ONLINE|bytes=9284
+CODEBASE_GUIDE|week=2011|rs_files=363|loc=388883|bytes=34048|utc=2026-12-29 17:32 UTC
+LM4_256M|lm=4main+4train(256.0MiB/ea=2048MiB)|steps=3223903|merges=29334/447480|recent_acc=1%|coding=120708|val=0.9054|anc=0.8680|o1_us=35.80|recov=1|harness(gen=13399|prom=13398/111544|fit=100.00|alpha=0.35|sparsity=0.33|pcalls=10|prompt_only=true)|vault=166.67MB/4096MB|shards=1512|added=5|evict=5|net=ON|net_kb=2|qwen_dir=7879|rwkv_syn=9234|takeover=NOT_READY(5/7,90%,s=0/3,tr=600,solo=false,blk=G6:val=0.882;racc=1%(113);cs=55628)
+CHECKPOINT|cycle=142716|phase=17/17|state=CLEAN|recoveries=227|note=resumed_cycle_142687_from_phase_3_primary
+WORK_BREW|mode=BREWING|focus=auto|brewed_since_prompt=111102(+111058g)|total_brew=111102|yields=3424|lease_rem=0s|build=none|last=c142716:arch=health=89/100;open=10(P0=0/P;ae=week=2011;rolls=2010;load=170/560(30
 PROOF|passed=12|total=12|score=100.0|cert=60ac9ad6edd52b5e|ts=1798315333|ws_fp=files=442_bytes=29054214_mt=1798314826
 FOUNDRY_MEM|elites=16/16|eg_rules=72|eg_save=41.0%|mem_ep=48|mem_lem=32|mem_ng=7|mem_sat=true
-PLAN|rank=1|w=2|sub=engine|id=engine_avx2_sdf_4wide|roi=2.28|gain=4-wide SIMD ray packet eval to drop models_avg 27.8ms -> <=20ms & tile_tail 3.52ms -> <1.5ms|oracle=Y:ecstatica(models_profile); Y:ecstatica(deep)|test=ecstatica_hf_models
+PLAN|rank=1|w=2|sub=engine|id=engine_avx2_sdf_4wide|roi=2.28|gain=4-wide SIMD ray packet eval to drop models_avg 55.1ms -> <=20ms & tile_tail 5.74ms -> <1.5ms|oracle=Y:ecstatica(models_profile); Y:ecstatica(deep)|test=ecstatica_hf_models

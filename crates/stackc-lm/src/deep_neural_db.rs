@@ -892,7 +892,12 @@ fn ndb_rewrite_packs_atomic(
         let rec_len = 21u64 + payload.len() as u64;
         if cur_file.is_none() || (cur_off > 0 && cur_off + rec_len > NEURAL_DB_PACK_MAX_BYTES) {
             if cur_file.is_some() {
-                cur_pack = cur_pack.saturating_add(1);
+                if cur_pack == u16::MAX {
+                    drop(cur_file);
+                    let _ = fs::remove_dir_all(&tmp_dir);
+                    return Err("ndb_pack_id_overflow".into());
+                }
+                cur_pack += 1;
             }
             cur_off = 0;
             let f = OpenOptions::new()
@@ -902,6 +907,11 @@ fn ndb_rewrite_packs_atomic(
                 .open(tmp_dir.join(format!("ndb_pack_{:04}.bin", cur_pack)))
                 .map_err(|err| format!("ndb_tmp_open: {}", err))?;
             cur_file = Some(f);
+        }
+        if cur_off > u32::MAX as u64 {
+            drop(cur_file);
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return Err("ndb_pack_offset_overflow".into());
         }
         if let Some(ref mut f) = cur_file {
             let mut hdr = [0u8; 21];
@@ -919,10 +929,27 @@ fn ndb_rewrite_packs_atomic(
         }
     }
     drop(cur_file);
-    if packs_dir.exists() {
-        fs::remove_dir_all(&packs_dir).map_err(|e| format!("ndb_compact_remove_err: {}", e))?;
+    let old_dir = packs_dir.with_extension("old");
+    if old_dir.exists() {
+        let _ = fs::remove_dir_all(&old_dir);
     }
-    fs::rename(&tmp_dir, &packs_dir).map_err(|e| format!("ndb_compact_rename_err: {}", e))?;
+    let moved_old = if packs_dir.exists() {
+        fs::rename(&packs_dir, &old_dir).map_err(|e| format!("ndb_compact_backup_err: {}", e))?;
+        true
+    } else {
+        false
+    };
+    if let Err(e) = fs::rename(&tmp_dir, &packs_dir) {
+        if moved_old {
+            let _ = fs::rename(&old_dir, &packs_dir);
+        }
+        return Err(format!("ndb_compact_rename_err: {}", e));
+    }
+    if moved_old {
+        if let Err(e) = fs::remove_dir_all(&old_dir) {
+            eprintln!("ndb_compact_old_rm: {}", e);
+        }
+    }
     st.entries = new_entries;
     st.active_pack_id = cur_pack;
     ndb_invalidate_cache();

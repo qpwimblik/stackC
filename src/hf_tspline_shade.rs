@@ -124,6 +124,236 @@ fn accumulate_caster_shadow_ao_bounce(
     );
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn eval_casters_avx2(
+    p: [f32; 3],
+    n: [f32; 3],
+    sun_dir: [f32; 3],
+    skip_patch: u16,
+    skip_group: u16,
+    grid: &TSplineTileGrid,
+    max_c: usize,
+    sh: &mut f32,
+    ao: &mut f32,
+    bounce_rgb: &mut [f32; 3],
+    bounce_weight_sum: &mut f32,
+) -> usize {
+    use std::arch::x86_64::*;
+    let mut ci = 0usize;
+    let px8 = _mm256_set1_ps(p[0]);
+    let py8 = _mm256_set1_ps(p[1]);
+    let pz8 = _mm256_set1_ps(p[2]);
+    let nx8 = _mm256_set1_ps(n[0]);
+    let ny8 = _mm256_set1_ps(n[1]);
+    let nz8 = _mm256_set1_ps(n[2]);
+    let sx8 = _mm256_set1_ps(sun_dir[0]);
+    let sy8 = _mm256_set1_ps(sun_dir[1]);
+    let sz8 = _mm256_set1_ps(sun_dir[2]);
+    let z8 = _mm256_setzero_ps();
+    let eps8 = _mm256_set1_ps(1e-4);
+    let k35_8 = _mm256_set1_ps(3.5);
+    let k16_8 = _mm256_set1_ps(16.0);
+    let k1_8 = _mm256_set1_ps(1.0);
+    let half8 = _mm256_set1_ps(0.5);
+    let one_half8 = _mm256_set1_ps(1.5);
+    let k0004_8 = _mm256_set1_ps(0.0004);
+    let k04_8 = _mm256_set1_ps(0.04);
+    let k072_8 = _mm256_set1_ps(0.72);
+    let k026_8 = _mm256_set1_ps(0.026);
+    let k20_8 = _mm256_set1_ps(0.20);
+
+    while ci + 8 <= max_c {
+        let rel_x = _mm256_sub_ps(_mm256_loadu_ps(grid.sh_cx.as_ptr().add(ci)), px8);
+        let rel_y = _mm256_sub_ps(_mm256_loadu_ps(grid.sh_cy.as_ptr().add(ci)), py8);
+        let rel_z = _mm256_sub_ps(_mm256_loadu_ps(grid.sh_cz.as_ptr().add(ci)), pz8);
+        let rocc = _mm256_loadu_ps(grid.sh_rocc.as_ptr().add(ci));
+        let rocc2 = _mm256_loadu_ps(grid.sh_rocc2.as_ptr().add(ci));
+
+        let d2_raw = _mm256_fmadd_ps(rel_x, rel_x, _mm256_fmadd_ps(rel_y, rel_y, _mm256_mul_ps(rel_z, rel_z)));
+        let d2 = _mm256_max_ps(d2_raw, eps8);
+        let ndr = _mm256_fmadd_ps(nx8, rel_x, _mm256_fmadd_ps(ny8, rel_y, _mm256_mul_ps(nz8, rel_z)));
+        let along = _mm256_fmadd_ps(sx8, rel_x, _mm256_fmadd_ps(sy8, rel_y, _mm256_mul_ps(sz8, rel_z)));
+
+        let prox_m = if *bounce_weight_sum < 0.99 {
+            _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_LT_OQ>(d2, _mm256_mul_ps(k35_8, rocc2)))
+        } else {
+            0
+        };
+        let ao_m = if *ao > 0.245 {
+            let ao_ok = _mm256_and_ps(
+                _mm256_cmp_ps::<_CMP_GT_OQ>(ndr, z8),
+                _mm256_and_ps(
+                    _mm256_cmp_ps::<_CMP_LT_OQ>(d2, _mm256_fmadd_ps(k16_8, rocc2, k1_8)),
+                    _mm256_cmp_ps::<_CMP_GT_OQ>(_mm256_mul_ps(ndr, ndr), _mm256_mul_ps(k0004_8, d2)),
+                ),
+            );
+            _mm256_movemask_ps(ao_ok)
+        } else {
+            0
+        };
+
+        let (sh_m, d_perp_sq) = if *sh > 0.05 {
+            let dp2 = _mm256_max_ps(_mm256_sub_ps(d2, _mm256_mul_ps(along, along)), z8);
+            let pen_hi = _mm256_fmadd_ps(k20_8, along, k026_8);
+            let edge_hi = _mm256_fmadd_ps(k072_8, rocc, pen_hi);
+            let sh_ok = _mm256_and_ps(
+                _mm256_cmp_ps::<_CMP_GT_OQ>(along, k04_8),
+                _mm256_cmp_ps::<_CMP_LT_OQ>(dp2, _mm256_mul_ps(edge_hi, edge_hi)),
+            );
+            (_mm256_movemask_ps(sh_ok), dp2)
+        } else {
+            (0, z8)
+        };
+
+        let mut active = (prox_m | ao_m | sh_m) & 0xFF;
+        if active != 0 {
+            let mut d2_arr = [0.0_f32; 8];
+            let mut inv_d_arr = [0.0_f32; 8];
+            let mut ndr_arr = [0.0_f32; 8];
+            let mut along_arr = [0.0_f32; 8];
+            let mut dperp_arr = [0.0_f32; 8];
+            _mm256_storeu_ps(d2_arr.as_mut_ptr(), d2);
+            if (prox_m | ao_m) != 0 {
+                let r = _mm256_rsqrt_ps(d2);
+                let inv_d8 = _mm256_mul_ps(
+                    r,
+                    _mm256_fnmadd_ps(_mm256_mul_ps(half8, d2), _mm256_mul_ps(r, r), one_half8),
+                );
+                _mm256_storeu_ps(inv_d_arr.as_mut_ptr(), inv_d8);
+                _mm256_storeu_ps(ndr_arr.as_mut_ptr(), ndr);
+            }
+            if sh_m != 0 {
+                _mm256_storeu_ps(along_arr.as_mut_ptr(), along);
+                _mm256_storeu_ps(dperp_arr.as_mut_ptr(), d_perp_sq);
+            }
+            while active != 0 {
+                let lane = active.trailing_zeros() as usize;
+                active &= active - 1;
+                let bit = 1 << lane;
+                accumulate_caster_precomp(
+                    ci + lane, d2_arr[lane], inv_d_arr[lane], ndr_arr[lane], along_arr[lane], dperp_arr[lane],
+                    skip_patch, skip_group, grid,
+                    (prox_m & bit) != 0, (ao_m & bit) != 0, (sh_m & bit) != 0,
+                    sh, ao, bounce_rgb, bounce_weight_sum,
+                );
+            }
+        }
+        if *sh <= 0.12 && *ao <= 0.245 && *bounce_weight_sum >= 0.99 {
+            return max_c;
+        }
+        ci += 8;
+    }
+
+    if ci + 4 <= max_c {
+        let px = _mm_set1_ps(p[0]);
+        let py = _mm_set1_ps(p[1]);
+        let pz = _mm_set1_ps(p[2]);
+        let nx = _mm_set1_ps(n[0]);
+        let ny = _mm_set1_ps(n[1]);
+        let nz = _mm_set1_ps(n[2]);
+        let sx = _mm_set1_ps(sun_dir[0]);
+        let sy = _mm_set1_ps(sun_dir[1]);
+        let sz = _mm_set1_ps(sun_dir[2]);
+        let zero = _mm_setzero_ps();
+        let eps_d2 = _mm_set1_ps(1e-4);
+        let k35 = _mm_set1_ps(3.5);
+        let k16 = _mm_set1_ps(16.0);
+        let k1 = _mm_set1_ps(1.0);
+        let half4 = _mm_set1_ps(0.5);
+        let one_half4 = _mm_set1_ps(1.5);
+        let k0004 = _mm_set1_ps(0.0004);
+        let k04 = _mm_set1_ps(0.04);
+        let k072 = _mm_set1_ps(0.72);
+        let k026 = _mm_set1_ps(0.026);
+        let k20 = _mm_set1_ps(0.20);
+
+        while ci + 4 <= max_c {
+            let rel_x = _mm_sub_ps(_mm_loadu_ps(grid.sh_cx.as_ptr().add(ci)), px);
+            let rel_y = _mm_sub_ps(_mm_loadu_ps(grid.sh_cy.as_ptr().add(ci)), py);
+            let rel_z = _mm_sub_ps(_mm_loadu_ps(grid.sh_cz.as_ptr().add(ci)), pz);
+            let rocc = _mm_loadu_ps(grid.sh_rocc.as_ptr().add(ci));
+            let rocc2 = _mm_loadu_ps(grid.sh_rocc2.as_ptr().add(ci));
+
+            let d2_raw = _mm_fmadd_ps(rel_x, rel_x, _mm_fmadd_ps(rel_y, rel_y, _mm_mul_ps(rel_z, rel_z)));
+            let d2 = _mm_max_ps(d2_raw, eps_d2);
+            let ndr = _mm_fmadd_ps(nx, rel_x, _mm_fmadd_ps(ny, rel_y, _mm_mul_ps(nz, rel_z)));
+            let along = _mm_fmadd_ps(sx, rel_x, _mm_fmadd_ps(sy, rel_y, _mm_mul_ps(sz, rel_z)));
+
+            let prox_m = if *bounce_weight_sum < 0.99 {
+                _mm_movemask_ps(_mm_cmplt_ps(d2, _mm_mul_ps(k35, rocc2)))
+            } else {
+                0
+            };
+            let ao_m = if *ao > 0.245 {
+                let ao_ok = _mm_and_ps(
+                    _mm_cmpgt_ps(ndr, zero),
+                    _mm_and_ps(
+                        _mm_cmplt_ps(d2, _mm_fmadd_ps(k16, rocc2, k1)),
+                        _mm_cmpgt_ps(_mm_mul_ps(ndr, ndr), _mm_mul_ps(k0004, d2)),
+                    ),
+                );
+                _mm_movemask_ps(ao_ok)
+            } else {
+                0
+            };
+
+            let (sh_m, d_perp_sq) = if *sh > 0.05 {
+                let dp2 = _mm_max_ps(_mm_sub_ps(d2, _mm_mul_ps(along, along)), zero);
+                let pen_hi = _mm_fmadd_ps(k20, along, k026);
+                let edge_hi = _mm_fmadd_ps(k072, rocc, pen_hi);
+                let sh_ok = _mm_and_ps(
+                    _mm_cmpgt_ps(along, k04),
+                    _mm_cmplt_ps(dp2, _mm_mul_ps(edge_hi, edge_hi)),
+                );
+                (_mm_movemask_ps(sh_ok), dp2)
+            } else {
+                (0, zero)
+            };
+
+            let mut active = (prox_m | ao_m | sh_m) & 0xF;
+            if active != 0 {
+                let mut d2_arr = [0.0_f32; 4];
+                let mut inv_d_arr = [0.0_f32; 4];
+                let mut ndr_arr = [0.0_f32; 4];
+                let mut along_arr = [0.0_f32; 4];
+                let mut dperp_arr = [0.0_f32; 4];
+                _mm_storeu_ps(d2_arr.as_mut_ptr(), d2);
+                if (prox_m | ao_m) != 0 {
+                    let r = _mm_rsqrt_ps(d2);
+                    let inv_d4 = _mm_mul_ps(
+                        r,
+                        _mm_fnmadd_ps(_mm_mul_ps(half4, d2), _mm_mul_ps(r, r), one_half4),
+                    );
+                    _mm_storeu_ps(inv_d_arr.as_mut_ptr(), inv_d4);
+                    _mm_storeu_ps(ndr_arr.as_mut_ptr(), ndr);
+                }
+                if sh_m != 0 {
+                    _mm_storeu_ps(along_arr.as_mut_ptr(), along);
+                    _mm_storeu_ps(dperp_arr.as_mut_ptr(), d_perp_sq);
+                }
+                while active != 0 {
+                    let lane = active.trailing_zeros() as usize;
+                    active &= active - 1;
+                    let bit = 1 << lane;
+                    accumulate_caster_precomp(
+                        ci + lane, d2_arr[lane], inv_d_arr[lane], ndr_arr[lane], along_arr[lane], dperp_arr[lane],
+                        skip_patch, skip_group, grid,
+                        (prox_m & bit) != 0, (ao_m & bit) != 0, (sh_m & bit) != 0,
+                        sh, ao, bounce_rgb, bounce_weight_sum,
+                    );
+                }
+            }
+            if *sh <= 0.12 && *ao <= 0.245 && *bounce_weight_sum >= 0.99 {
+                return max_c;
+            }
+            ci += 4;
+        }
+    }
+    ci
+}
+
 #[inline(always)]
 fn eval_tspline_shadow_ao_bounce(
     p: [f32; 3],
@@ -139,225 +369,18 @@ fn eval_tspline_shadow_ao_bounce(
     let mut bounce_rgb = [0.0_f32; 3];
     let mut bounce_weight_sum = 0.0_f32;
     let max_c = grid.sh_count.min(max_casters);
-    #[cfg_attr(not(all(target_arch = "x86_64", target_feature = "avx2")), allow(unused_mut))]
+    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
     let mut ci = 0usize;
-
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    #[cfg(target_arch = "x86_64")]
     {
-        // SAFETY: `sh_*` are fixed 32-element arrays and `ci + 8 <= max_c <= 32` / `ci + 4 <= max_c <= 32` is checked on every iteration.
-        unsafe {
-            use std::arch::x86_64::*;
-            let px8 = _mm256_set1_ps(p[0]);
-            let py8 = _mm256_set1_ps(p[1]);
-            let pz8 = _mm256_set1_ps(p[2]);
-            let nx8 = _mm256_set1_ps(n[0]);
-            let ny8 = _mm256_set1_ps(n[1]);
-            let nz8 = _mm256_set1_ps(n[2]);
-            let sx8 = _mm256_set1_ps(sun_dir[0]);
-            let sy8 = _mm256_set1_ps(sun_dir[1]);
-            let sz8 = _mm256_set1_ps(sun_dir[2]);
-            let z8 = _mm256_setzero_ps();
-            let eps8 = _mm256_set1_ps(1e-4);
-            let k35_8 = _mm256_set1_ps(3.5);
-            let k16_8 = _mm256_set1_ps(16.0);
-            let k1_8 = _mm256_set1_ps(1.0);
-            let half8 = _mm256_set1_ps(0.5);
-            let one_half8 = _mm256_set1_ps(1.5);
-            let k0004_8 = _mm256_set1_ps(0.0004);
-            let k04_8 = _mm256_set1_ps(0.04);
-            let k072_8 = _mm256_set1_ps(0.72);
-            let k026_8 = _mm256_set1_ps(0.026);
-            let k20_8 = _mm256_set1_ps(0.20);
-
-            while ci + 8 <= max_c {
-                let rel_x = _mm256_sub_ps(_mm256_loadu_ps(grid.sh_cx.as_ptr().add(ci)), px8);
-                let rel_y = _mm256_sub_ps(_mm256_loadu_ps(grid.sh_cy.as_ptr().add(ci)), py8);
-                let rel_z = _mm256_sub_ps(_mm256_loadu_ps(grid.sh_cz.as_ptr().add(ci)), pz8);
-                let rocc = _mm256_loadu_ps(grid.sh_rocc.as_ptr().add(ci));
-                let rocc2 = _mm256_loadu_ps(grid.sh_rocc2.as_ptr().add(ci));
-
-                let d2_raw = _mm256_fmadd_ps(rel_x, rel_x, _mm256_fmadd_ps(rel_y, rel_y, _mm256_mul_ps(rel_z, rel_z)));
-                let d2 = _mm256_max_ps(d2_raw, eps8);
-                let ndr = _mm256_fmadd_ps(nx8, rel_x, _mm256_fmadd_ps(ny8, rel_y, _mm256_mul_ps(nz8, rel_z)));
-                let along = _mm256_fmadd_ps(sx8, rel_x, _mm256_fmadd_ps(sy8, rel_y, _mm256_mul_ps(sz8, rel_z)));
-
-                let prox_m = if bounce_weight_sum < 0.99 {
-                    _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_LT_OQ>(d2, _mm256_mul_ps(k35_8, rocc2)))
-                } else {
-                    0
-                };
-                let ao_m = if ao > 0.245 {
-                    let ao_ok = _mm256_and_ps(
-                        _mm256_cmp_ps::<_CMP_GT_OQ>(ndr, z8),
-                        _mm256_and_ps(
-                            _mm256_cmp_ps::<_CMP_LT_OQ>(d2, _mm256_fmadd_ps(k16_8, rocc2, k1_8)),
-                            _mm256_cmp_ps::<_CMP_GT_OQ>(_mm256_mul_ps(ndr, ndr), _mm256_mul_ps(k0004_8, d2)),
-                        ),
-                    );
-                    _mm256_movemask_ps(ao_ok)
-                } else {
-                    0
-                };
-
-                let (sh_m, d_perp_sq) = if sh > 0.05 {
-                    let dp2 = _mm256_max_ps(_mm256_sub_ps(d2, _mm256_mul_ps(along, along)), z8);
-                    let pen_hi = _mm256_fmadd_ps(k20_8, along, k026_8);
-                    let edge_hi = _mm256_fmadd_ps(k072_8, rocc, pen_hi);
-                    let sh_ok = _mm256_and_ps(
-                        _mm256_cmp_ps::<_CMP_GT_OQ>(along, k04_8),
-                        _mm256_cmp_ps::<_CMP_LT_OQ>(dp2, _mm256_mul_ps(edge_hi, edge_hi)),
-                    );
-                    (_mm256_movemask_ps(sh_ok), dp2)
-                } else {
-                    (0, z8)
-                };
-
-                let mut active = (prox_m | ao_m | sh_m) & 0xFF;
-                if active != 0 {
-                    let mut d2_arr = [0.0_f32; 8];
-                    let mut inv_d_arr = [0.0_f32; 8];
-                    let mut ndr_arr = [0.0_f32; 8];
-                    let mut along_arr = [0.0_f32; 8];
-                    let mut dperp_arr = [0.0_f32; 8];
-                    _mm256_storeu_ps(d2_arr.as_mut_ptr(), d2);
-                    if (prox_m | ao_m) != 0 {
-                        let r = _mm256_rsqrt_ps(d2);
-                        let inv_d8 = _mm256_mul_ps(
-                            r,
-                            _mm256_fnmadd_ps(_mm256_mul_ps(half8, d2), _mm256_mul_ps(r, r), one_half8),
-                        );
-                        _mm256_storeu_ps(inv_d_arr.as_mut_ptr(), inv_d8);
-                        _mm256_storeu_ps(ndr_arr.as_mut_ptr(), ndr);
-                    }
-                    if sh_m != 0 {
-                        _mm256_storeu_ps(along_arr.as_mut_ptr(), along);
-                        _mm256_storeu_ps(dperp_arr.as_mut_ptr(), d_perp_sq);
-                    }
-                    while active != 0 {
-                        let lane = active.trailing_zeros() as usize;
-                        active &= active - 1;
-                        let bit = 1 << lane;
-                        accumulate_caster_precomp(
-                            ci + lane, d2_arr[lane], inv_d_arr[lane], ndr_arr[lane], along_arr[lane], dperp_arr[lane],
-                            skip_patch, skip_group, grid,
-                            (prox_m & bit) != 0, (ao_m & bit) != 0, (sh_m & bit) != 0,
-                            &mut sh, &mut ao, &mut bounce_rgb, &mut bounce_weight_sum,
-                        );
-                    }
-                }
-                if sh <= 0.12 && ao <= 0.245 && bounce_weight_sum >= 0.99 {
-                    ci = max_c;
-                    break;
-                }
-                ci += 8;
-            }
-
-            if ci + 4 <= max_c {
-                let px = _mm_set1_ps(p[0]);
-                let py = _mm_set1_ps(p[1]);
-                let pz = _mm_set1_ps(p[2]);
-                let nx = _mm_set1_ps(n[0]);
-                let ny = _mm_set1_ps(n[1]);
-                let nz = _mm_set1_ps(n[2]);
-                let sx = _mm_set1_ps(sun_dir[0]);
-                let sy = _mm_set1_ps(sun_dir[1]);
-                let sz = _mm_set1_ps(sun_dir[2]);
-                let zero = _mm_setzero_ps();
-                let eps_d2 = _mm_set1_ps(1e-4);
-                let k35 = _mm_set1_ps(3.5);
-                let k16 = _mm_set1_ps(16.0);
-                let k1 = _mm_set1_ps(1.0);
-                let half4 = _mm_set1_ps(0.5);
-                let one_half4 = _mm_set1_ps(1.5);
-                let k0004 = _mm_set1_ps(0.0004);
-                let k04 = _mm_set1_ps(0.04);
-                let k072 = _mm_set1_ps(0.72);
-                let k026 = _mm_set1_ps(0.026);
-                let k20 = _mm_set1_ps(0.20);
-
-                while ci + 4 <= max_c {
-                    let rel_x = _mm_sub_ps(_mm_loadu_ps(grid.sh_cx.as_ptr().add(ci)), px);
-                    let rel_y = _mm_sub_ps(_mm_loadu_ps(grid.sh_cy.as_ptr().add(ci)), py);
-                    let rel_z = _mm_sub_ps(_mm_loadu_ps(grid.sh_cz.as_ptr().add(ci)), pz);
-                    let rocc = _mm_loadu_ps(grid.sh_rocc.as_ptr().add(ci));
-                    let rocc2 = _mm_loadu_ps(grid.sh_rocc2.as_ptr().add(ci));
-
-                    let d2_raw = _mm_fmadd_ps(rel_x, rel_x, _mm_fmadd_ps(rel_y, rel_y, _mm_mul_ps(rel_z, rel_z)));
-                    let d2 = _mm_max_ps(d2_raw, eps_d2);
-                    let ndr = _mm_fmadd_ps(nx, rel_x, _mm_fmadd_ps(ny, rel_y, _mm_mul_ps(nz, rel_z)));
-                    let along = _mm_fmadd_ps(sx, rel_x, _mm_fmadd_ps(sy, rel_y, _mm_mul_ps(sz, rel_z)));
-
-                    let prox_m = if bounce_weight_sum < 0.99 {
-                        _mm_movemask_ps(_mm_cmplt_ps(d2, _mm_mul_ps(k35, rocc2)))
-                    } else {
-                        0
-                    };
-                    let ao_m = if ao > 0.245 {
-                        let ao_ok = _mm_and_ps(
-                            _mm_cmpgt_ps(ndr, zero),
-                            _mm_and_ps(
-                                _mm_cmplt_ps(d2, _mm_fmadd_ps(k16, rocc2, k1)),
-                                _mm_cmpgt_ps(_mm_mul_ps(ndr, ndr), _mm_mul_ps(k0004, d2)),
-                            ),
-                        );
-                        _mm_movemask_ps(ao_ok)
-                    } else {
-                        0
-                    };
-
-                    let (sh_m, d_perp_sq) = if sh > 0.05 {
-                        let dp2 = _mm_max_ps(_mm_sub_ps(d2, _mm_mul_ps(along, along)), zero);
-                        let pen_hi = _mm_fmadd_ps(k20, along, k026);
-                        let edge_hi = _mm_fmadd_ps(k072, rocc, pen_hi);
-                        let sh_ok = _mm_and_ps(
-                            _mm_cmpgt_ps(along, k04),
-                            _mm_cmplt_ps(dp2, _mm_mul_ps(edge_hi, edge_hi)),
-                        );
-                        (_mm_movemask_ps(sh_ok), dp2)
-                    } else {
-                        (0, zero)
-                    };
-
-                    let mut active = (prox_m | ao_m | sh_m) & 0xF;
-                    if active != 0 {
-                        let mut d2_arr = [0.0_f32; 4];
-                        let mut inv_d_arr = [0.0_f32; 4];
-                        let mut ndr_arr = [0.0_f32; 4];
-                        let mut along_arr = [0.0_f32; 4];
-                        let mut dperp_arr = [0.0_f32; 4];
-                        _mm_storeu_ps(d2_arr.as_mut_ptr(), d2);
-                        if (prox_m | ao_m) != 0 {
-                            let r = _mm_rsqrt_ps(d2);
-                            let inv_d4 = _mm_mul_ps(
-                                r,
-                                _mm_fnmadd_ps(_mm_mul_ps(half4, d2), _mm_mul_ps(r, r), one_half4),
-                            );
-                            _mm_storeu_ps(inv_d_arr.as_mut_ptr(), inv_d4);
-                            _mm_storeu_ps(ndr_arr.as_mut_ptr(), ndr);
-                        }
-                        if sh_m != 0 {
-                            _mm_storeu_ps(along_arr.as_mut_ptr(), along);
-                            _mm_storeu_ps(dperp_arr.as_mut_ptr(), d_perp_sq);
-                        }
-                        while active != 0 {
-                            let lane = active.trailing_zeros() as usize;
-                            active &= active - 1;
-                            let bit = 1 << lane;
-                            accumulate_caster_precomp(
-                                ci + lane, d2_arr[lane], inv_d_arr[lane], ndr_arr[lane], along_arr[lane], dperp_arr[lane],
-                                skip_patch, skip_group, grid,
-                                (prox_m & bit) != 0, (ao_m & bit) != 0, (sh_m & bit) != 0,
-                                &mut sh, &mut ao, &mut bounce_rgb, &mut bounce_weight_sum,
-                            );
-                        }
-                    }
-                    if sh <= 0.12 && ao <= 0.245 && bounce_weight_sum >= 0.99 {
-                        ci = max_c;
-                        break;
-                    }
-                    ci += 4;
-                }
-            }
+        if crate::ecstatica_core::cpu_has_avx2_fma() {
+            // SAFETY: runtime check confirmed AVX2 + FMA support.
+            ci = unsafe {
+                eval_casters_avx2(
+                    p, n, sun_dir, skip_patch, skip_group, grid, max_c,
+                    &mut sh, &mut ao, &mut bounce_rgb, &mut bounce_weight_sum,
+                )
+            };
         }
     }
 
@@ -446,8 +469,57 @@ pub fn eval_4d_zonal_bounce_irradiance(
     ]
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn noise3_grad_avx2(
+    x0: u32, x1: u32, y0: u32, y1: u32, z0: u32, z1: u32,
+    ux: f32, uy: f32, uz: f32, dux: f32, duy: f32, duz: f32,
+) -> (f32, f32, f32, f32) {
+    use std::arch::x86_64::*;
+    let h_v = _mm256_setr_epi32(
+        (x0 ^ y0 ^ z0) as i32,
+        (x1 ^ y0 ^ z0) as i32,
+        (x0 ^ y1 ^ z0) as i32,
+        (x1 ^ y1 ^ z0) as i32,
+        (x0 ^ y0 ^ z1) as i32,
+        (x1 ^ y0 ^ z1) as i32,
+        (x0 ^ y1 ^ z1) as i32,
+        (x1 ^ y1 ^ z1) as i32,
+    );
+    let s13 = _mm256_xor_si256(h_v, _mm256_srli_epi32::<13>(h_v));
+    let mul = _mm256_mullo_epi32(s13, _mm256_set1_epi32(1274126177u32 as i32));
+    let masked = _mm256_and_si256(
+        _mm256_xor_si256(mul, _mm256_srli_epi32::<16>(mul)),
+        _mm256_set1_epi32(0x00ff_ffff),
+    );
+    let vals = _mm256_mul_ps(
+        _mm256_cvtepi32_ps(masked),
+        _mm256_set1_ps(1.0 / 16777216.0),
+    );
+    let lo = _mm256_castps256_ps128(vals);
+    let hi = _mm256_extractf128_ps::<1>(vals);
+    let evens = _mm_shuffle_ps::<0x88>(lo, hi);
+    let odds = _mm_shuffle_ps::<0xDD>(lo, hi);
+    let diffs = _mm_sub_ps(odds, evens);
+    let rx = _mm_fmadd_ps(diffs, _mm_set1_ps(ux), evens);
+    let mut r = [0.0_f32; 4];
+    let mut d = [0.0_f32; 4];
+    _mm_storeu_ps(r.as_mut_ptr(), rx);
+    _mm_storeu_ps(d.as_mut_ptr(), diffs);
+    let ry0 = r[0] + (r[1] - r[0]) * uy;
+    let ry1 = r[2] + (r[3] - r[2]) * uy;
+    let val = ry0 + (ry1 - ry0) * uz;
+    let dx0 = d[0] + (d[1] - d[0]) * uy;
+    let dx1 = d[2] + (d[3] - d[2]) * uy;
+    let gx = (dx0 + (dx1 - dx0) * uz) * dux;
+    let gy = ((r[1] - r[0]) * (1.0 - uz) + (r[3] - r[2]) * uz) * duy;
+    let gz = (ry1 - ry0) * duz;
+    (val, gx, gy, gz)
+}
+
 #[inline(always)]
-fn noise3_val_grad_xy(p: [f32; 3]) -> (f32, f32, f32) {
+fn noise3_val_grad_xyz(p: [f32; 3]) -> (f32, f32, f32, f32) {
     let fx0 = p[0].floor();
     let fy0 = p[1].floor();
     let fz0 = p[2].floor();
@@ -462,6 +534,7 @@ fn noise3_val_grad_xy(p: [f32; 3]) -> (f32, f32, f32) {
     let uz = fz * fz * (3.0 - 2.0 * fz);
     let dux = 6.0 * fx * (1.0 - fx);
     let duy = 6.0 * fy * (1.0 - fy);
+    let duz = 6.0 * fz * (1.0 - fz);
 
     let x0 = (ix as u32).wrapping_mul(374761393);
     let x1 = (ix.wrapping_add(1) as u32).wrapping_mul(374761393);
@@ -470,53 +543,15 @@ fn noise3_val_grad_xy(p: [f32; 3]) -> (f32, f32, f32) {
     let z0 = (iz as u32).wrapping_mul(2147483647);
     let z1 = (iz.wrapping_add(1) as u32).wrapping_mul(2147483647);
 
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    #[cfg(target_arch = "x86_64")]
     {
-        // SAFETY: `x86-64-v3` (`avx2` + `fma`) is enabled globally; stack arrays hold 4 `f32` values.
-        unsafe {
-            use std::arch::x86_64::*;
-            let h_v = _mm256_setr_epi32(
-                (x0 ^ y0 ^ z0) as i32,
-                (x1 ^ y0 ^ z0) as i32,
-                (x0 ^ y1 ^ z0) as i32,
-                (x1 ^ y1 ^ z0) as i32,
-                (x0 ^ y0 ^ z1) as i32,
-                (x1 ^ y0 ^ z1) as i32,
-                (x0 ^ y1 ^ z1) as i32,
-                (x1 ^ y1 ^ z1) as i32,
-            );
-            let s13 = _mm256_xor_si256(h_v, _mm256_srli_epi32::<13>(h_v));
-            let mul = _mm256_mullo_epi32(s13, _mm256_set1_epi32(1274126177u32 as i32));
-            let masked = _mm256_and_si256(
-                _mm256_xor_si256(mul, _mm256_srli_epi32::<16>(mul)),
-                _mm256_set1_epi32(0x00ff_ffff),
-            );
-            let vals = _mm256_mul_ps(
-                _mm256_cvtepi32_ps(masked),
-                _mm256_set1_ps(1.0 / 16777216.0),
-            );
-            let lo = _mm256_castps256_ps128(vals);
-            let hi = _mm256_extractf128_ps::<1>(vals);
-            let evens = _mm_shuffle_ps::<0x88>(lo, hi);
-            let odds = _mm_shuffle_ps::<0xDD>(lo, hi);
-            let diffs = _mm_sub_ps(odds, evens);
-            let rx = _mm_fmadd_ps(diffs, _mm_set1_ps(ux), evens);
-            let mut r = [0.0_f32; 4];
-            let mut d = [0.0_f32; 4];
-            _mm_storeu_ps(r.as_mut_ptr(), rx);
-            _mm_storeu_ps(d.as_mut_ptr(), diffs);
-            let ry0 = r[0] + (r[1] - r[0]) * uy;
-            let ry1 = r[2] + (r[3] - r[2]) * uy;
-            let val = ry0 + (ry1 - ry0) * uz;
-            let dx0 = d[0] + (d[1] - d[0]) * uy;
-            let dx1 = d[2] + (d[3] - d[2]) * uy;
-            let gx = (dx0 + (dx1 - dx0) * uz) * dux;
-            let gy = ((r[1] - r[0]) * (1.0 - uz) + (r[3] - r[2]) * uz) * duy;
-            return (val, gx, gy);
+        if crate::ecstatica_core::cpu_has_avx2_fma() {
+            // SAFETY: runtime check confirmed AVX2 + FMA support.
+            return unsafe {
+                noise3_grad_avx2(x0, x1, y0, y1, z0, z1, ux, uy, uz, dux, duy, duz)
+            };
         }
     }
-
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
     {
         let h_v = |hx: u32, hy: u32, hz: u32| -> f32 {
             let mut h = hx ^ hy ^ hz;
@@ -546,7 +581,8 @@ fn noise3_val_grad_xy(p: [f32; 3]) -> (f32, f32, f32) {
         let dx1 = d2 + (d3 - d2) * uy;
         let gx = (dx0 + (dx1 - dx0) * uz) * dux;
         let gy = ((r1 - r0) * (1.0 - uz) + (r3 - r2) * uz) * duy;
-        (val, gx, gy)
+        let gz = (ry1 - ry0) * duz;
+        (val, gx, gy, gz)
     }
 }
 
@@ -579,10 +615,11 @@ fn crackle_glaze_f32(p: [f32; 3]) -> f32 {
             d2 = d;
         }
     };
-    cell_dist(0, 0);
-    cell_dist(1, 0);
-    cell_dist(0, 1);
-    cell_dist(1, 1);
+    for dy in -1..=1 {
+        for dx in -1..=1 {
+            cell_dist(dx, dy);
+        }
+    }
     let diff = d2 - d1;
     if diff * diff >= 0.005184 * d2 {
         return 0.0;
@@ -626,8 +663,10 @@ fn eval_material_micro_surface(
     match pix.mat {
         TSplineMatTag::SkinSss => {
             curvature_sss = ((0.14 / soa.bound_r[pi].max(0.035)) + pix.mean_curv * 0.08).clamp(0.25, 1.85);
-            let (pore, gx, gy) = noise3_val_grad_xy([p[0] * 48.0, p[1] * 48.0, p[2] * 48.0]);
-            mn = norm3(add3(mn, [-gx * 0.032, -gy * 0.032, 0.0]));
+            let (pore, gx, gy, gz) = noise3_val_grad_xyz([p[0] * 48.0, p[1] * 48.0, p[2] * 48.0]);
+            let g_dot_n = gx * mn[0] + gy * mn[1] + gz * mn[2];
+            let g_tan = [gx - mn[0] * g_dot_n, gy - mn[1] * g_dot_n, gz - mn[2] * g_dot_n];
+            mn = norm3(add3(mn, mul3(g_tan, -0.032)));
             if pix.detail_amp > 0.25 {
                 let abs_x = dot3(sub3(p, soa.cp0[pi]), soa.ax_z[pi]).abs();
                 let flush_mal = smoothstep_f32(0.025, 0.095, abs_x) * smoothstep_f32(0.30, 0.56, pix.u) * (1.0 - smoothstep_f32(0.56, 0.72, pix.u));
@@ -854,6 +893,220 @@ fn eval_material_micro_surface(
     (mn, malb, r_aa, mat_ao, curvature_sss)
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn eval_analytic_mist_shaft_vis_avx2(
+    eye: [f32; 3],
+    rd: [f32; 3],
+    sun_dir: [f32; 3],
+    max_d: f32,
+    sh_cx: &[f32],
+    sh_cy: &[f32],
+    sh_cz: &[f32],
+    sh_rocc: &[f32],
+    sc_n: usize,
+) -> f32 {
+    use std::arch::x86_64::*;
+    let rd_s = dot3(rd, sun_dir);
+    let rdx_p = rd[0] - sun_dir[0] * rd_s;
+    let rdy_p = rd[1] - sun_dir[1] * rd_s;
+    let rdz_p = rd[2] - sun_dir[2] * rd_s;
+    let a = rdx_p * rdx_p + rdy_p * rdy_p + rdz_p * rdz_p;
+    if a < 1e-6 {
+        let mut lit = 1.0_f32;
+        for ci in 0..sc_n {
+            let ex = eye[0] - sh_cx[ci];
+            let ey = eye[1] - sh_cy[ci];
+            let ez = eye[2] - sh_cz[ci];
+            let es = ex * sun_dir[0] + ey * sun_dir[1] + ez * sun_dir[2];
+            if -es > 0.05 {
+                let px = ex - sun_dir[0] * es;
+                let py = ey - sun_dir[1] * es;
+                let pz = ez - sun_dir[2] * es;
+                let r_eff = sh_rocc[ci] * 0.72;
+                if px * px + py * py + pz * pz < r_eff * r_eff {
+                    lit = 0.15;
+                    break;
+                }
+            }
+        }
+        return lit;
+    }
+    let inv_a = 1.0 / a;
+    let v_eyex = _mm256_set1_ps(eye[0]);
+    let v_eyey = _mm256_set1_ps(eye[1]);
+    let v_eyez = _mm256_set1_ps(eye[2]);
+    let v_sx = _mm256_set1_ps(sun_dir[0]);
+    let v_sy = _mm256_set1_ps(sun_dir[1]);
+    let v_sz = _mm256_set1_ps(sun_dir[2]);
+    let v_rdx = _mm256_set1_ps(rdx_p);
+    let v_rdy = _mm256_set1_ps(rdy_p);
+    let v_rdz = _mm256_set1_ps(rdz_p);
+    let v_inva = _mm256_set1_ps(inv_a);
+    let v_rscale = _mm256_set1_ps(0.72);
+    let v_zero = _mm256_setzero_ps();
+    let v_maxd = _mm256_set1_ps(max_d);
+    let v_rds = _mm256_set1_ps(rd_s);
+    let v_eps = _mm256_set1_ps(0.05);
+    let v_occ = _mm256_setzero_ps();
+    let mut occ_v = v_occ;
+    let mut ci = 0usize;
+    while ci + 8 <= sc_n {
+        let cx = _mm256_loadu_ps(sh_cx.as_ptr().add(ci));
+        let cy = _mm256_loadu_ps(sh_cy.as_ptr().add(ci));
+        let cz = _mm256_loadu_ps(sh_cz.as_ptr().add(ci));
+        let ro = _mm256_mul_ps(_mm256_loadu_ps(sh_rocc.as_ptr().add(ci)), v_rscale);
+        let ex = _mm256_sub_ps(v_eyex, cx);
+        let ey = _mm256_sub_ps(v_eyey, cy);
+        let ez = _mm256_sub_ps(v_eyez, cz);
+        let es = _mm256_fmadd_ps(ez, v_sz, _mm256_fmadd_ps(ey, v_sy, _mm256_mul_ps(ex, v_sx)));
+        let ux = _mm256_fnmadd_ps(v_sx, es, ex);
+        let uy = _mm256_fnmadd_ps(v_sy, es, ey);
+        let uz = _mm256_fnmadd_ps(v_sz, es, ez);
+        let b = _mm256_fmadd_ps(uz, v_rdz, _mm256_fmadd_ps(uy, v_rdy, _mm256_mul_ps(ux, v_rdx)));
+        let u2 = _mm256_fmadd_ps(uz, uz, _mm256_fmadd_ps(uy, uy, _mm256_mul_ps(ux, ux)));
+        let c = _mm256_fnmadd_ps(ro, ro, u2);
+        let disc = _mm256_fnmadd_ps(_mm256_set1_ps(a), c, _mm256_mul_ps(b, b));
+        let pos_mask = _mm256_cmp_ps::<_CMP_GT_OQ>(disc, v_zero);
+        let sq = _mm256_sqrt_ps(_mm256_max_ps(disc, v_zero));
+        let mut t0 = _mm256_mul_ps(_mm256_sub_ps(_mm256_sub_ps(v_zero, b), sq), v_inva);
+        let mut t1 = _mm256_mul_ps(_mm256_sub_ps(sq, b), v_inva);
+        t0 = _mm256_max_ps(t0, v_zero);
+        t1 = _mm256_min_ps(t1, v_maxd);
+        // Sun-side constraint: -es - t * rd_s > 0.05
+        let num = _mm256_sub_ps(_mm256_sub_ps(v_zero, es), v_eps);
+        let mut hi = t1;
+        let mut lo = t0;
+        let gt_rds = _mm256_cmp_ps::<_CMP_GT_OQ>(v_rds, _mm256_set1_ps(1e-5));
+        let lt_rds = _mm256_cmp_ps::<_CMP_LT_OQ>(v_rds, _mm256_set1_ps(-1e-5));
+        let inv_rds = _mm256_div_ps(_mm256_set1_ps(1.0), v_rds);
+        let t_lim = _mm256_mul_ps(num, inv_rds);
+        hi = _mm256_blendv_ps(hi, _mm256_min_ps(hi, t_lim), gt_rds);
+        lo = _mm256_blendv_ps(lo, _mm256_max_ps(lo, t_lim), lt_rds);
+        let flat_ok = _mm256_cmp_ps::<_CMP_GT_OQ>(num, v_zero);
+        let flat_mask = _mm256_or_ps(gt_rds, lt_rds);
+        let ok = _mm256_and_ps(pos_mask, _mm256_or_ps(flat_mask, flat_ok));
+        let len = _mm256_max_ps(_mm256_sub_ps(hi, lo), v_zero);
+        occ_v = _mm256_add_ps(occ_v, _mm256_and_ps(len, ok));
+        ci += 8;
+    }
+    let mut lanes = [0.0_f32; 8];
+    _mm256_storeu_ps(lanes.as_mut_ptr(), occ_v);
+    let mut occ_total = lanes[0] + lanes[1] + lanes[2] + lanes[3] + lanes[4] + lanes[5] + lanes[6] + lanes[7];
+    while ci < sc_n {
+        let ex = eye[0] - sh_cx[ci];
+        let ey = eye[1] - sh_cy[ci];
+        let ez = eye[2] - sh_cz[ci];
+        let es = ex * sun_dir[0] + ey * sun_dir[1] + ez * sun_dir[2];
+        let ux = ex - sun_dir[0] * es;
+        let uy = ey - sun_dir[1] * es;
+        let uz = ez - sun_dir[2] * es;
+        let b = ux * rdx_p + uy * rdy_p + uz * rdz_p;
+        let r_eff = sh_rocc[ci] * 0.72;
+        let c = ux * ux + uy * uy + uz * uz - r_eff * r_eff;
+        let disc = b * b - a * c;
+        if disc > 0.0 {
+            let sq = disc.sqrt();
+            let mut lo = ((-b - sq) * inv_a).max(0.0);
+            let mut hi = ((-b + sq) * inv_a).min(max_d);
+            let num = -es - 0.05;
+            if rd_s > 1e-5 {
+                hi = hi.min(num / rd_s);
+            } else if rd_s < -1e-5 {
+                lo = lo.max(num / rd_s);
+            } else if num <= 0.0 {
+                hi = lo;
+            }
+            if hi > lo {
+                occ_total += hi - lo;
+            }
+        }
+        ci += 1;
+    }
+    1.0 - (occ_total / max_d).clamp(0.0, 1.0) * 0.85
+}
+
+#[inline]
+fn eval_analytic_mist_shaft_vis(
+    eye: [f32; 3],
+    rd: [f32; 3],
+    sun_dir: [f32; 3],
+    max_d: f32,
+    grid: &TSplineTileGrid,
+    sc_n: usize,
+) -> f32 {
+    if sc_n == 0 {
+        return 1.0;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if sc_n >= 8 && crate::ecstatica_core::cpu_has_avx2_fma() {
+            // SAFETY: runtime check confirmed AVX2 + FMA and `sc_n <= sh_*.len()`.
+            return unsafe {
+                eval_analytic_mist_shaft_vis_avx2(
+                    eye, rd, sun_dir, max_d,
+                    &grid.sh_cx, &grid.sh_cy, &grid.sh_cz, &grid.sh_rocc, sc_n,
+                )
+            };
+        }
+    }
+    let rd_s = dot3(rd, sun_dir);
+    let rdx_p = rd[0] - sun_dir[0] * rd_s;
+    let rdy_p = rd[1] - sun_dir[1] * rd_s;
+    let rdz_p = rd[2] - sun_dir[2] * rd_s;
+    let a = rdx_p * rdx_p + rdy_p * rdy_p + rdz_p * rdz_p;
+    if a < 1e-6 {
+        for ci in 0..sc_n {
+            let ex = eye[0] - grid.sh_cx[ci];
+            let ey = eye[1] - grid.sh_cy[ci];
+            let ez = eye[2] - grid.sh_cz[ci];
+            let es = ex * sun_dir[0] + ey * sun_dir[1] + ez * sun_dir[2];
+            if -es > 0.05 {
+                let ux = ex - sun_dir[0] * es;
+                let uy = ey - sun_dir[1] * es;
+                let uz = ez - sun_dir[2] * es;
+                let r_eff = grid.sh_rocc[ci] * 0.72;
+                if ux * ux + uy * uy + uz * uz < r_eff * r_eff {
+                    return 0.15;
+                }
+            }
+        }
+        return 1.0;
+    }
+    let inv_a = 1.0 / a;
+    let mut occ_total = 0.0_f32;
+    for ci in 0..sc_n {
+        let ex = eye[0] - grid.sh_cx[ci];
+        let ey = eye[1] - grid.sh_cy[ci];
+        let ez = eye[2] - grid.sh_cz[ci];
+        let es = ex * sun_dir[0] + ey * sun_dir[1] + ez * sun_dir[2];
+        let ux = ex - sun_dir[0] * es;
+        let uy = ey - sun_dir[1] * es;
+        let uz = ez - sun_dir[2] * es;
+        let b = ux * rdx_p + uy * rdy_p + uz * rdz_p;
+        let r_eff = grid.sh_rocc[ci] * 0.72;
+        let c = ux * ux + uy * uy + uz * uz - r_eff * r_eff;
+        let disc = b * b - a * c;
+        if disc > 0.0 {
+            let sq = disc.sqrt();
+            let mut lo = ((-b - sq) * inv_a).max(0.0);
+            let mut hi = ((-b + sq) * inv_a).min(max_d);
+            let num = -es - 0.05;
+            if rd_s > 1e-5 {
+                hi = hi.min(num / rd_s);
+            } else if rd_s < -1e-5 {
+                lo = lo.max(num / rd_s);
+            } else if num <= 0.0 {
+                hi = lo;
+            }
+            if hi > lo {
+                occ_total += hi - lo;
+            }
+        }
+    }
+    1.0 - (occ_total / max_d).clamp(0.0, 1.0) * 0.85
+}
+
 /// Full Hyper-Focal Lighting evaluator for Analytic T-Spline Pixels.
 /// Combines GGX + Kulla-Conty + Clearcoat + Marschner Hair/Fur (35.15x LUT) +
 /// Confocal Dual-Pole Caustics + `S^3` Hopf Iridescence + Week-2 4D Zonal Bounce GI +
@@ -926,7 +1179,7 @@ pub fn shade_tspline_hyperfocal(
             let r_spec_aa = a.sqrt();
             let a2 = a * a;
             let den = (ndh * ndh) * (a2 - 1.0) + 1.0;
-            let d_ggx = a2 * inv_pi / (den * den).max(1e-5);
+            let d_ggx = a2 * inv_pi / (den * den).max(1e-12);
             let om = 1.0 - vdh;
             let om5 = om * om * om * om * om;
             let fres = [f0[0] + (1.0 - f0[0]) * om5, f0[1] + (1.0 - f0[1]) * om5, f0[2] + (1.0 - f0[2]) * om5];
@@ -946,7 +1199,7 @@ pub fn shade_tspline_hyperfocal(
         if clearcoat > 0.02 {
             const CC_A2: f32 = 0.040 * 0.040 * 0.040 * 0.040;
             let cc_den = (ndh * ndh) * (CC_A2 - 1.0) + 1.0;
-            let cc_d = CC_A2 * inv_pi / (cc_den * cc_den).max(1e-5);
+            let cc_d = CC_A2 * inv_pi / (cc_den * cc_den).max(1e-12);
             let cc_val = (cc_d * (0.04 + 0.96 * om5) * 0.30 * clearcoat).min(3.8);
             spec[0] += cc_val;
             spec[1] += cc_val;
@@ -984,7 +1237,7 @@ pub fn shade_tspline_hyperfocal(
             spec[2] += r_spec * 0.05 * lin_w + malb[2] * trt_sheen * 0.12 * lin_w;
         }
 
-        let direct_w = ao * sh;
+        let direct_w = sh;
         [
             (((1.0 - fres[0]) * (1.0 - mmetal) * malb[0] * inv_pi + spec[0]) * rp.sun_col[0] * ndl) * direct_w,
             (((1.0 - fres[1]) * (1.0 - mmetal) * malb[1] * inv_pi + spec[1]) * rp.sun_col[1] * ndl) * direct_w,
@@ -1000,7 +1253,7 @@ pub fn shade_tspline_hyperfocal(
     let gnd_col = mix3([0.14, 0.11, 0.08], mul3(rp.water_shallow, 0.26), 0.45);
     let sky_amb = mul3(mix3(rp.sky_horizon, rp.sky_zenith, (h_warp * 0.82).clamp(0.0, 1.0)), sky_gain);
     let amb = mul3(mix3(gnd_col, sky_amb, smoothstep_f32(-0.18, 0.85, h_warp)), 0.50);
-    let m_diff = 1.0 - 0.62 * mmetal;
+    let m_diff = 1.0 - mmetal;
     let bounce_irr = eval_4d_zonal_bounce_irradiance(mn, bounce_rgb, hf4.conjugate_caustic, sh, ao, grid, rp);
     let bounce4 = mix3(gnd_col, rp.sun_glow_col, 0.35);
     let g4_w = hf4.geodesic_wrap * 0.10 * m_diff * ao;
@@ -1044,9 +1297,15 @@ pub fn shade_tspline_hyperfocal(
         };
         let hair_damp = if pix.mat == TSplineMatTag::HairMarschner { 0.14 } else { 1.0 };
         let cc_boost = 1.0 + clearcoat * 0.65;
-        col[0] += (f0[0] + env_refl[0] * 0.36 * cc_boost) * f_env * hair_damp * env_gloss * ao;
-        col[1] += (f0[1] + env_refl[1] * 0.36 * cc_boost) * f_env * hair_damp * env_gloss * ao;
-        col[2] += (f0[2] + env_refl[2] * 0.36 * cc_boost) * f_env * hair_damp * env_gloss * ao;
+        let om_v2 = om_v * om_v;
+        let om_v5 = om_v2 * om_v2 * om_v;
+        let f_env_r = f0[0] + ((1.0 - r_aa).max(f0[0]) - f0[0]) * om_v5;
+        let f_env_g = f0[1] + ((1.0 - r_aa).max(f0[1]) - f0[1]) * om_v5;
+        let f_env_b = f0[2] + ((1.0 - r_aa).max(f0[2]) - f0[2]) * om_v5;
+        let ibl_spec_col = mix3(env_refl, amb, r_aa * r_aa);
+        col[0] += f_env_r * ibl_spec_col[0] * cc_boost * hair_damp * ao;
+        col[1] += f_env_g * ibl_spec_col[1] * cc_boost * hair_damp * ao;
+        col[2] += f_env_b * ibl_spec_col[2] * cc_boost * hair_damp * ao;
     }
     if need_hopf {
         let w_h = f_env * 0.12 * (0.4 + 0.6 * clearcoat);
@@ -1125,7 +1384,8 @@ pub fn shade_tspline_hyperfocal(
             } else {
                 0.0
             };
-            let sp_c = if is_soft_fabric { mix3(lt.col, malb, 0.45) } else { lt.col };
+            let sp_tint = mix3([1.0, 1.0, 1.0], f0, mmetal);
+            let sp_c = if is_soft_fabric { mix3([1.0, 1.0, 1.0], malb, 0.45) } else { sp_tint };
             col[0] += (malb[0] * l_ndl * (1.0 - 0.5 * mmetal) * 0.42 + sp_c[0] * l_spec) * lt.col[0] * att * ao;
             col[1] += (malb[1] * l_ndl * (1.0 - 0.5 * mmetal) * 0.42 + sp_c[1] * l_spec) * lt.col[1] * att * ao;
             col[2] += (malb[2] * l_ndl * (1.0 - 0.5 * mmetal) * 0.42 + sp_c[2] * l_spec) * lt.col[2] * att * ao;
@@ -1141,13 +1401,18 @@ pub fn shade_tspline_hyperfocal(
     let part_w = grid.mist_part_gain * (0.35 + 0.65 * rp.mist_shafts);
     mist_t = (mist_t * (1.0 + 0.10 * part_w)).clamp(0.0, 0.85);
     let mut fog_col_mie = rp.fog_col;
-    if rp.mist_shafts > 0.02 {
+    if rp.mist_shafts > 0.02 && mist_t > 1e-4 {
         let g_mie = 0.68_f32;
         let cos_th = dot3(rd, rp.sun_dir).clamp(-1.0, 1.0);
         let denom_m = (1.0 + g_mie * g_mie - 2.0 * g_mie * cos_th).max(0.08);
         let mie_hg = ((1.0 - g_mie * g_mie) / (4.0 * PI * denom_m * denom_m.sqrt())).clamp(0.0, 1.2);
-        let mie_gain = mie_hg * rp.mist_shafts * 0.22;
-        fog_col_mie = add3(fog_col_mie, mul3(rp.sun_glow_col, mie_gain));
+        if mist_t * mie_hg * rp.mist_shafts > 0.004 {
+            let max_d = pix.t.min(28.0).max(0.5);
+            let sc_n = grid.sh_count.min(grid.sh_cx.len());
+            let shaft_vis = eval_analytic_mist_shaft_vis(cam.eye, rd, rp.sun_dir, max_d, grid, sc_n);
+            let mie_gain = mie_hg * rp.mist_shafts * 0.22 * shaft_vis;
+            fog_col_mie = add3(fog_col_mie, mul3(rp.sun_glow_col, mie_gain));
+        }
     }
     let fogged = mix3(mix3(col, aerial_col, aerial_t), fog_col_mie, mist_t);
 
@@ -1187,6 +1452,24 @@ pub fn shade_tspline_8x8_bilinear_fill(
     inv_asinh_far: f32,
     tile_dof: &mut bool,
 ) -> bool {
+    // Tighten 8x8 skip gate to prevent specular glint / normal-curvature / patch-seam popping.
+    if a.patch_idx != b.patch_idx
+        || a.patch_idx != c.patch_idx
+        || a.patch_idx != d.patch_idx
+        || a.edge_cov < 0.995
+        || b.edge_cov < 0.995
+        || c.edge_cov < 0.995
+        || d.edge_cov < 0.995
+        || a.rough <= 0.25
+        || b.rough <= 0.25
+        || c.rough <= 0.25
+        || d.rough <= 0.25
+        || dot3(a.normal, b.normal) < 0.96
+        || dot3(a.normal, c.normal) < 0.96
+        || dot3(a.normal, d.normal) < 0.96
+    {
+        return false;
+    }
     let mut get_sc = |ci: usize, hit: &TSplineResolvedPixel| -> [f32; 4] {
         if let Some(sv) = c_shade[ci] {
             sv

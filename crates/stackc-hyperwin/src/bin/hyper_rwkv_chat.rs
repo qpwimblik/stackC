@@ -747,10 +747,32 @@ mod win32_chat {
 
     fn refresh_tps_2s(sh: &mut ChatShell) {
         sh.assist = load_assist_bot_status(&sh.root);
+        let mem_path = sh.root.join("memory.bin");
+        let sig = std::fs::metadata(&mem_path).ok().map(|m| {
+            let mt = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0);
+            (m.len(), mt)
+        });
+        static MEM_STATS_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(std::path::PathBuf, Option<(u64, u128)>, f64, usize, usize)>>> = std::sync::OnceLock::new();
+        let cache = MEM_STATS_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+        if let Ok(g) = cache.lock() {
+            if let Some((ref p, s, mb, eng, doc)) = *g {
+                if p == &sh.root && s == sig {
+                    sh.mem_mb = mb;
+                    sh.engrams = eng;
+                    sh.doc_engrams = doc;
+                    sh.tps_ticks = sh.tps_ticks.saturating_add(1);
+                    return;
+                }
+            }
+        }
         let st = compute_memory_stats(&sh.root);
-        sh.mem_mb = st.vault_bytes as f64 / 1_048_576.0;
+        let mb = st.vault_bytes as f64 / 1_048_576.0;
+        sh.mem_mb = mb;
         sh.engrams = st.engram_count;
         sh.doc_engrams = st.doc_engram_count;
+        if let Ok(mut g) = cache.lock() {
+            *g = Some((sh.root.clone(), sig, mb, st.engram_count, st.doc_engram_count));
+        }
         sh.tps_ticks = sh.tps_ticks.saturating_add(1);
     }
 
@@ -972,8 +994,8 @@ mod win32_chat {
 
     fn start_cont_learn(sh: &mut ChatShell) {
         if sh.cont_learn_on { return; }
-        sh.cont_learn_stop.store(false, Ordering::SeqCst);
-        let stop = sh.cont_learn_stop.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        sh.cont_learn_stop = stop.clone();
         let busy = sh.user_chatting.clone();
         let root = sh.root.clone();
         let (tx, rx) = mpsc::channel();
@@ -1117,7 +1139,7 @@ mod win32_chat {
 
     fn pick_docs_powershell_fallback() -> Result<Vec<PathBuf>, String> {
         use std::os::windows::process::CommandExt;
-        let ps = "Add-Type -AssemblyName System.Windows.Forms; $d=New-Object System.Windows.Forms.OpenFileDialog; $d.Title='Attach Document(s) to Conversation'; $d.Multiselect=$true; $d.Filter='All Supported Documents|*.txt;*.md;*.pdf;*.docx;*.rtf;*.pptx;*.xlsx;*.odt;*.csv;*.json;*.html;*.xml;*.rs;*.py;*.c;*.h;*.cpp;*.js;*.ts;*.toml;*.yaml;*.yml;*.log;*.doc|All Files (*.*)|*.*'; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { $d.FileNames | ForEach-Object { [Console]::Out.WriteLine($_) } }";
+        let ps = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; $d=New-Object System.Windows.Forms.OpenFileDialog; $d.Title='Attach Document(s) to Conversation'; $d.Multiselect=$true; $d.Filter='All Supported Documents|*.txt;*.md;*.pdf;*.docx;*.rtf;*.pptx;*.xlsx;*.odt;*.csv;*.json;*.html;*.xml;*.rs;*.py;*.c;*.h;*.cpp;*.js;*.ts;*.toml;*.yaml;*.yml;*.log;*.doc|All Files (*.*)|*.*'; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { $d.FileNames | ForEach-Object { [Console]::Out.WriteLine($_) } }";
         let out = std::process::Command::new("powershell.exe")
             .creation_flags(CREATE_NO_WINDOW)
             .args(["-NoProfile", "-STA", "-Command", ps])
@@ -1493,6 +1515,9 @@ mod win32_chat {
                                                 sh.status = format!("Ready | {}", meta);
                                             }
                                             Err(e) => {
+                                                if sh.active.messages.last().map(|m| m.role == "user").unwrap_or(false) {
+                                                    sh.active.messages.pop();
+                                                }
                                                 sync_transcript(sh);
                                                 sh.status = format!("Error: {}", e);
                                             }
@@ -1583,6 +1608,8 @@ mod win32_chat {
                         if let Some(mut sh) = opt.take() {
                             stop_cont_learn(&mut sh);
                             unsafe {
+                                if !sh.hwnd_transcript.is_null() { SendMessageW(sh.hwnd_transcript, WM_SETFONT, 0, 0); }
+                                if !sh.hwnd_input.is_null() { SendMessageW(sh.hwnd_input, WM_SETFONT, 0, 0); }
                                 if !sh.hbrush_transcript.is_null() { DeleteObject(sh.hbrush_transcript); }
                                 if !sh.hbrush_input.is_null() { DeleteObject(sh.hbrush_input); }
                                 if !sh.hfont_ui.is_null() { DeleteObject(sh.hfont_ui); }
@@ -1713,6 +1740,18 @@ mod win32_chat {
                 std::ptr::null_mut(),
             )
         };
+        if h_tx.is_null() || h_in.is_null() {
+            #[link(name = "user32")]
+            extern "system" {
+                fn DestroyWindow(hwnd: HWND) -> i32;
+            }
+            unsafe {
+                if !h_tx.is_null() { DestroyWindow(h_tx); }
+                if !h_in.is_null() { DestroyWindow(h_in); }
+                DestroyWindow(hwnd);
+            }
+            return ExitCode::from(1);
+        }
         let hfont = unsafe { create_font("Segoe UI", 16, false) };
         if !hfont.is_null() {
             unsafe {

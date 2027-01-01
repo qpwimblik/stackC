@@ -174,6 +174,12 @@ fn main() -> ExitCode {
     }
 
     if args.iter().any(|a| a == "--from-installer") {
+        let is_sys = std::env::var("USERNAME").map(|u| u.eq_ignore_ascii_case("SYSTEM")).unwrap_or(false)
+            || std::env::var("USERPROFILE").map(|p| p.to_ascii_lowercase().ends_with("\\systemprofile")).unwrap_or(false);
+        if is_sys {
+            eprintln!("BLOOD_BOOSTER_SKIPPED|system_account");
+            return ExitCode::SUCCESS;
+        }
         let a = probe_blood_host();
         let mut summary = format_blood_audit(&a);
         match apply_blood_boost(&BloodApplyOpts { quiet: true, ..Default::default() }, None, true) {

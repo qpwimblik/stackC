@@ -6,7 +6,7 @@
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
@@ -687,7 +687,7 @@ pub fn convert_audio_to_flac2496(
     }
 
     on_progress(0.02, "Spawning 32-bit float decoder & FLAC 24/96 encoder...");
-    let mut dec = Command::new(&tools.ffmpeg)
+    let mut dec = hc_cmd_no_window(&tools.ffmpeg)
         .args(["-v", "error", "-copyts", "-start_at_zero", "-i"])
         .arg(input)
         .args([
@@ -707,7 +707,7 @@ pub fn convert_audio_to_flac2496(
         .spawn()
         .map_err(|e| format!("ffmpeg decode spawn failed: {}", e))?;
 
-    let mut enc_cmd = Command::new(&tools.ffmpeg);
+    let mut enc_cmd = hc_cmd_no_window(&tools.ffmpeg);
     enc_cmd.args([
         "-v",
         "error",
@@ -852,7 +852,7 @@ pub fn render_mastered_pcm2496_flac(
     // then run our native Rust 24-bit / 96 kHz DSP pipeline to produce the final lossless master.
     let tools = discover_media_tools()?;
     let tmp_wav = out_flac.with_extension("merge_tmp.wav");
-    let mut cmd = Command::new(&tools.ffmpeg);
+    let mut cmd = hc_cmd_no_window(&tools.ffmpeg);
     cmd.args(["-v", "error", "-y"]);
     let mut filter = String::new();
     let mut concat_refs = String::new();
@@ -907,7 +907,7 @@ pub fn render_mastered_pcm2496_flac(
 
 fn synthesize_silent_flac2496(out_flac: &Path, duration_s: f64, rate_hz: u32) -> Result<AudioConvertReport, String> {
     let tools = discover_media_tools()?;
-    let st = Command::new(&tools.ffmpeg)
+    let st = hc_cmd_no_window(&tools.ffmpeg)
         .args([
             "-v",
             "error",
@@ -1002,3 +1002,5 @@ mod tests {
         assert!((air.silence_skip_pct() - 100.0).abs() < 0.1);
     }
 }
+
+use crate::hyper_conv_media::hc_cmd_no_window;

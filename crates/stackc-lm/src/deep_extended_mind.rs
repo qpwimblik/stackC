@@ -308,17 +308,18 @@ fn em_load_cached_snapshot(ws: &Path) -> Arc<EmHotSnapshot> {
     let key = p.to_string_lossy().into_owned();
     let (mod_ns, file_len) = em_file_stamp(&p);
     let mu = EM_HOT_CACHE.get_or_init(|| Mutex::new(EmHotCache::default()));
-    let mut g = match mu.lock() {
-        Ok(guard) => guard,
-        Err(p_err) => p_err.into_inner(),
-    };
     if mod_ns != 0 {
+        let g = match mu.lock() {
+            Ok(guard) => guard,
+            Err(p_err) => p_err.into_inner(),
+        };
         if let Some((_, m, l, snap)) = g.slots.iter().find(|(k, _, _, _)| k == &key) {
             if *m == mod_ns && *l == file_len {
                 return Arc::clone(snap);
             }
         }
     }
+    // Load outside the global mutex so concurrent readers are never stalled on disk I/O.
     let st = em_load_or_init(ws);
     let snap = Arc::new(EmHotSnapshot {
         version: st.version,
@@ -327,6 +328,11 @@ fn em_load_cached_snapshot(ws: &Path) -> Arc<EmHotSnapshot> {
         updated_ts: st.updated_ts,
         engrams: st.engrams,
     });
+    let mut g = match mu.lock() {
+        Ok(guard) => guard,
+        Err(p_err) => p_err.into_inner(),
+    };
+    g.decoded_lru.clear();
     g.slots.retain(|(k, _, _, _)| k != &key);
     if g.slots.len() >= 8 {
         g.slots.remove(0);
@@ -574,17 +580,27 @@ fn em_consolidate_into_state(
     }
 
     let (codec, raw_len, payload) = em_encode_payload(&clipped);
-    let total_payload: u64 = st.engrams.iter().map(|e| 116 + e.payload.len() as u64).sum();
-    if st.engrams.len() >= EM_MAX_ENGRAMS || total_payload + payload.len() as u64 > EM_SOFT_CAP_BYTES {
-        if let Some((ev_i, _)) = st
+    let mut total_payload: u64 = st.engrams.iter().map(|e| 116 + e.payload.len() as u64).sum();
+    while !st.engrams.is_empty()
+        && (st.engrams.len() >= EM_MAX_ENGRAMS || total_payload + payload.len() as u64 > EM_SOFT_CAP_BYTES)
+    {
+        let ev_idx = st
             .engrams
             .iter()
             .enumerate()
             .filter(|(_, e)| (e.flags & EM_FLAG_ANCHOR) == 0)
             .min_by(|a, b| a.1.salience.total_cmp(&b.1.salience).then_with(|| a.1.ts.cmp(&b.1.ts)))
-        {
-            st.engrams.remove(ev_i);
-        }
+            .map(|(i, _)| i)
+            .or_else(|| {
+                st.engrams
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, e)| e.ts)
+                    .map(|(i, _)| i)
+            });
+        let Some(ev_i) = ev_idx else { break; };
+        let removed = st.engrams.remove(ev_i);
+        total_payload = total_payload.saturating_sub(116 + removed.payload.len() as u64);
     }
     let id = em_fnv64(clipped.as_bytes()) ^ (ts_now.rotate_left(17));
     st.engrams.push(ExtendedMindEngram {
@@ -899,7 +915,6 @@ pub fn em_sync_from_neural_db_and_codebase(ws: &Path, max_promote: usize) -> Ext
         }
     }
 
-    let _ = em_recompress_state(&mut st);
     let _ = em_save(ws, &mut st);
     let summary = em_summarize_from_state(ws, &st.engrams, st.consolidations);
     ExtendedMindSyncReport {

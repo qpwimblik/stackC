@@ -54,6 +54,10 @@ fn msi_insert_app_icon(db: msi_ffi::MsiHandle, ico_stage: &Path) -> Result<(), S
         return Err(format!("open Icon view failed rc={}", rc));
     }
     let rec = unsafe { msi_ffi::MsiCreateRecord(2) };
+    if rec == 0 {
+        unsafe { let _ = msi_ffi::MsiCloseHandle(view); }
+        return Err("MsiCreateRecord failed for Icon".into());
+    }
     let wname = msi_ffi::to_wide("AppIcon.ico");
     let wpath = msi_ffi::to_wide(&ico_stage.to_string_lossy());
     let r1 = unsafe { msi_ffi::MsiRecordSetStringW(rec, 1, wname.as_ptr()) };
@@ -237,7 +241,7 @@ fn msi_populate_sequences(db: msi_ffi::MsiHandle, upgrade_code: &str) -> Result<
     )?;
     msi_exec_sql(
         db,
-        "INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES ('StopDeepCalcDaemon', 146, 'File_Exe', '--stop-daemon')",
+        "INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES ('StopDeepCalcDaemon', 82, 'File_Exe', '--stop-daemon')",
     )?;
     msi_exec_sql(
         db,
@@ -251,10 +255,10 @@ fn msi_populate_sequences(db: msi_ffi::MsiHandle, upgrade_code: &str) -> Result<
         ("CostInitialize", "NULL", 800),
         ("FileCost", "NULL", 900),
         ("CostFinalize", "NULL", 1000),
+        ("StopDeepCalcDaemon", "'Installed'", 1350),
         ("InstallValidate", "NULL", 1400),
         ("InstallInitialize", "NULL", 1500),
         ("RemoveExistingProducts", "NULL", 1525),
-        ("StopDeepCalcDaemon", "'Installed'", 1550),
         ("ProcessComponents", "NULL", 1600),
         ("UnpublishFeatures", "NULL", 1800),
         ("RemoveRegistryValues", "NULL", 2600),
@@ -395,7 +399,7 @@ fn build_msi_package(ws: &Path, exe_src: &Path, out_msi: &Path) -> Result<String
     let cfg_size = fs::metadata(&cfg_stage).map(|m| m.len()).unwrap_or(0) as i32;
 
     let readme_txt = format!(
-        "sc_top_runs_deep_calc v1.4.0 — Hardware-Aware Deep-Calc Companion & AlphaEvolve\r\n\
+        "sc_top_runs_deep_calc v1.5.0 — Hardware-Aware Deep-Calc Companion & AlphaEvolve\r\n\
 ==============================================================================\r\n\
 \r\n\
 1. Linked Workspace: {}\r\n\
@@ -435,28 +439,22 @@ Commands:\r\n\
     let ddf_content = format!(
         ".OPTION EXPLICIT\r\n\
 .Set CabinetNameTemplate=deepcalc.cab\r\n\
-.Set DiskDirectoryTemplate={}\r\n\
+.Set DiskDirectoryTemplate=.\r\n\
 .Set CompressionType=LZX\r\n\
 .Set CompressionMemory=21\r\n\
 .Set Cabinet=ON\r\n\
 .Set Compress=ON\r\n\
 .Set MaxDiskSize=0\r\n\
-\"{}\" File_Exe\r\n\
-\"{}\" File_Cfg\r\n\
-\"{}\" File_Readme\r\n\
-\"{}\" File_StatusCmd\r\n",
-        stage.display(),
-        exe_stage.display(),
-        cfg_stage.display(),
-        readme_stage.display(),
-        cmd_stage.display()
+\"sc_top_runs_deep_calc.exe\" File_Exe\r\n\
+\"deep_calc_config.txt\" File_Cfg\r\n\
+\"README_DEEP_CALC_INSTALLER.txt\" File_Readme\r\n\
+\"deep_calc_status.cmd\" File_StatusCmd\r\n"
     );
     fs::write(&ddf_path, ddf_content).map_err(|e| format!("write_ddf_err:{}", e))?;
 
-    let ddf_arg = ddf_path.to_string_lossy().into_owned();
     let mc_out = Command::new("makecab.exe")
         .current_dir(&stage)
-        .args(["/F", ddf_arg.as_str()])
+        .args(["/F", "deepcalc.ddf"])
         .output()
         .map_err(|e| format!("makecab_spawn_err:{}", e))?;
     if !mc_out.status.success() || !cab_path.is_file() {

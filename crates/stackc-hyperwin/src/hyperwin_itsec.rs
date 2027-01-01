@@ -706,21 +706,43 @@ impl OtpPadLedger {
     }
 
     pub fn snapshot_pad_slice(&self, offset: usize, len: usize) -> Option<Vec<u8>> {
-        self.pad.as_slice().get(offset..offset + len).map(|s| s.to_vec())
+        let end = offset.checked_add(len)?;
+        self.pad.as_slice().get(offset..end).map(|s| s.to_vec())
     }
 
     /// Compresses with PTZ-LZ2, pads to power-of-2 bucket, OTP-encrypts, seals with CW-GF(2^128), and shreds used pad.
     pub fn seal(&mut self, aad: &[u8], plaintext: &[u8]) -> Result<ItsOtpEnvelope, String> {
+        if plaintext.len() > u32::MAX as usize {
+            return Err("OTP plaintext exceeds u32 frame limit".to_string());
+        }
         let comp = ptz_lz2_encode(plaintext, 1);
         let (compressed, mut payload) = if comp.len() < plaintext.len() {
             (true, comp)
         } else {
             (false, plaintext.to_vec())
         };
-        let frame_min = 9 + payload.len();
-        let bucket_len = frame_min.next_power_of_two().max(256);
-        let need = bucket_len + 32;
-        if self.cursor + need > self.total_bytes {
+        let frame_min = match 9usize.checked_add(payload.len()) {
+            Some(v) => v,
+            None => {
+                secure_zeroize(&mut payload);
+                return Err("OTP frame size overflow".to_string());
+            }
+        };
+        let bucket_len = match frame_min.checked_next_power_of_two() {
+            Some(v) => v.max(256),
+            None => {
+                secure_zeroize(&mut payload);
+                return Err("OTP bucket size overflow".to_string());
+            }
+        };
+        let need = match bucket_len.checked_add(32) {
+            Some(v) => v,
+            None => {
+                secure_zeroize(&mut payload);
+                return Err("OTP pad requirement overflow".to_string());
+            }
+        };
+        if self.cursor.checked_add(need).is_none_or(|end| end > self.total_bytes) {
             secure_zeroize(&mut payload);
             return Err("OTP pad exhausted (zero-reuse invariant prevents reuse)".to_string());
         }

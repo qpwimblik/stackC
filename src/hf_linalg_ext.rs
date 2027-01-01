@@ -177,14 +177,32 @@ pub fn run_mixed_precision_ir_lu(n: usize, pool: Option<&ParallelPool>) -> IrLuR
                 }
             }
             let a_ptr = lu32.as_mut_ptr();
-            let u_ptr = lu32.as_ptr();
+            let u_ptr = a_ptr as *const f32;
             #[cfg(target_arch = "x86_64")]
             let use_avx2 = std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma");
             #[cfg(not(target_arch = "x86_64"))]
             let use_avx2 = false;
+            #[cfg(target_arch = "x86_64")]
             if use_avx2 {
-                unsafe { sgemm_sub_avx2(a_ptr, u_ptr, dim, k1, dim, k0, kb, k1); }
-            } else {
+                if let Some(p) = pool {
+                    let rows = dim - k1;
+                    if rows >= 64 && p.thread_count() > 1 {
+                        // SAFETY: disjoint row stripes `r0..r1` in `[k1, dim)`; `u_ptr` rows `k0..k1` are read-only.
+                        let a_addr = a_ptr as usize;
+                        let u_addr = u_ptr as usize;
+                        p.par_for(rows, 16, |rs, re| {
+                            unsafe {
+                                sgemm_sub_avx2(a_addr as *mut f32, u_addr as *const f32, dim, k1 + rs, k1 + re, k0, kb, k1);
+                            }
+                        });
+                    } else {
+                        unsafe { sgemm_sub_avx2(a_ptr, u_ptr, dim, k1, dim, k0, kb, k1); }
+                    }
+                } else {
+                    unsafe { sgemm_sub_avx2(a_ptr, u_ptr, dim, k1, dim, k0, kb, k1); }
+                }
+            }
+            if !use_avx2 {
                 for i in k1..dim {
                     let ri = i * dim;
                     for p in 0..kb {
@@ -266,6 +284,9 @@ pub fn cholesky_decompose_f64(a: &[f64], n: usize) -> Result<Vec<f64>, String> {
 }
 
 pub fn cholesky_solve_f64(l: &[f64], b: &[f64], n: usize) -> Vec<f64> {
+    if n == 0 || l.len() < n * n || b.len() < n {
+        return Vec::new();
+    }
     let mut y = vec![0.0_f64; n];
     for i in 0..n {
         let mut s = b[i];
@@ -283,6 +304,9 @@ pub fn cholesky_solve_f64(l: &[f64], b: &[f64], n: usize) -> Vec<f64> {
 
 /// Thin Householder QR decomposition (`Q: m x n`, `R: n x n`, `m >= n`).
 pub fn qr_householder_f64(a: &[f64], m: usize, n: usize) -> (Vec<f64>, Vec<f64>) {
+    if m == 0 || n == 0 || a.len() < m * n {
+        return (Vec::new(), Vec::new());
+    }
     let mut r_mat = a[..m * n].to_vec();
     let mut q_mat = vec![0.0_f64; m * m];
     for i in 0..m { q_mat[i * m + i] = 1.0; }
@@ -327,7 +351,13 @@ pub fn qr_householder_f64(a: &[f64], m: usize, n: usize) -> (Vec<f64>, Vec<f64>)
 }
 
 pub fn qr_solve_lstsq_f64(a: &[f64], b: &[f64], m: usize, n: usize) -> Vec<f64> {
+    if m == 0 || n == 0 || m < n || a.len() < m.saturating_mul(n) || b.len() < m {
+        return Vec::new();
+    }
     let (q, r) = qr_householder_f64(a, m, n);
+    if q.len() < m * n || r.len() < n * n {
+        return Vec::new();
+    }
     let mut qtb = vec![0.0_f64; n];
     for j in 0..n {
         let mut s = 0.0_f64;
@@ -350,6 +380,9 @@ pub fn qr_solve_lstsq_f64(a: &[f64], b: &[f64], m: usize, n: usize) -> Vec<f64> 
 
 /// One-sided Jacobi thin SVD: `A (m x n) = U (m x n) * diag(S) * Vt (n x n)` (`m >= n`).
 pub fn jacobi_svd_f64(a: &[f64], m: usize, n: usize, max_sweeps: usize) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    if m == 0 || n == 0 || a.len() < m * n {
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
     let mut u = a[..m * n].to_vec();
     let mut v = vec![0.0_f64; n * n];
     for i in 0..n { v[i * n + i] = 1.0; }
@@ -566,9 +599,10 @@ pub struct CmaEsOptimizer {
 impl CmaEsOptimizer {
     pub fn new(init_mean: Vec<f64>, init_sigma: f64, seed: u64) -> Self {
         let dim = init_mean.len().max(1);
+        let mean = if init_mean.is_empty() { vec![0.0_f64; dim] } else { init_mean };
         let mut chol_a = vec![0.0_f64; dim * dim];
         for i in 0..dim { chol_a[i * dim + i] = 1.0; }
-        Self { dim, mean: init_mean, sigma: init_sigma.max(1e-4), chol_a, p_sigma: vec![0.0; dim], p_c: vec![0.0; dim], rng_state: seed ^ 0x9E37_79B9_7F4A_7C15 }
+        Self { dim, mean, sigma: init_sigma.max(1e-4), chol_a, p_sigma: vec![0.0; dim], p_c: vec![0.0; dim], rng_state: seed ^ 0x9E37_79B9_7F4A_7C15 }
     }
 
     fn next_normal(&mut self) -> f64 {
@@ -598,8 +632,11 @@ impl CmaEsOptimizer {
     }
 
     pub fn update(&mut self, ranked: &[(Vec<f64>, Vec<f64>)]) {
+        if ranked.is_empty() {
+            return;
+        }
         let d = self.dim;
-        let mu = (ranked.len() / 2).max(1);
+        let mu = (ranked.len() / 2).max(1).min(ranked.len());
         let mut weights = Vec::with_capacity(mu);
         let mut wsum = 0.0_f64;
         for i in 0..mu {

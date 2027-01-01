@@ -908,7 +908,7 @@ pub fn baltrit64_gemv_w158a8_rows(
     act: &ActBitPlanes64,
     out: &mut [i32],
 ) {
-    let r_end = row_end.min(w.rows);
+    let r_end = row_end.min(w.rows).min(row_start.saturating_add(out.len()));
     let r_start = row_start.min(r_end);
     let nw = w.words_per_row.min(act.words_per_row);
     let planes = &act.planes[..nw];
@@ -1006,7 +1006,7 @@ pub fn i2s_gemv_w158a8_rows_scalar(
     x_sum: i32,
     out: &mut [i32],
 ) {
-    let r_end = row_end.min(w.rows);
+    let r_end = row_end.min(w.rows).min(row_start.saturating_add(out.len()));
     let r_start = row_start.min(r_end);
     let nb = w.blocks_per_row.min(x_padded.len() / 128);
     for r in r_start..r_end {
@@ -1056,7 +1056,7 @@ unsafe fn i2s_gemv_w158a8_rows_avx2(
         _mm_cvtsi128_si32(s32)
     }
 
-    let r_end = row_end.min(w.rows);
+    let r_end = row_end.min(w.rows).min(row_start.saturating_add(out.len()));
     let r_start = row_start.min(r_end);
     let nb = w.blocks_per_row.min(x_padded.len() / 128);
     if out.len() < r_end - r_start {

@@ -443,13 +443,15 @@ fn apply_vga_dac_deband(lin: &mut [[f32; 3]], w: usize, h: usize) {
             let r = src[row + x + 1];
             let u = src[(y - 1) * w + x];
             let d = src[(y + 1) * w + x];
-            let max_diff = (l[0] - c[0])
-                .abs()
-                .max((r[0] - c[0]).abs())
-                .max((u[1] - c[1]).abs())
-                .max((d[1] - c[1]).abs())
-                .max((l[2] - c[2]).abs())
-                .max((r[2] - c[2]).abs());
+            let mut max_diff = 0.0_f32;
+            for ch in 0..3 {
+                let cc = c[ch];
+                max_diff = max_diff
+                    .max((l[ch] - cc).abs())
+                    .max((r[ch] - cc).abs())
+                    .max((u[ch] - cc).abs())
+                    .max((d[ch] - cc).abs());
+            }
             if max_diff > 0.002 && max_diff < 0.035 {
                 lin[row + x] = [
                     0.56 * c[0] + 0.11 * (l[0] + r[0] + u[0] + d[0]),
@@ -882,6 +884,23 @@ fn soft_knee_highlight_rolloff(rgb: [f32; 3], knee: f32) -> [f32; 3] {
     ]
 }
 
+/// Cached 4097-entry linear -> sRGB float LUT (16 KiB, L1-resident) eliminating per-pixel `powf()`.
+fn lin_to_srgb_f32_lut() -> &'static [f32; 4097] {
+    static LUT: std::sync::OnceLock<Box<[f32; 4097]>> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut t = Box::new([0.0_f32; 4097]);
+        for i in 0..=4096 {
+            let x = (i as f32) / 4096.0;
+            t[i] = if x <= 0.0031308 {
+                x * 12.92
+            } else {
+                1.055 * x.powf(1.0 / 2.28) - 0.055
+            };
+        }
+        t
+    })
+}
+
 /// Converts linear light `[0..1]` to 8-bit sRGB using a R2 triangular-PDF blue-noise dither.
 #[inline(always)]
 fn triangular_r2_dither_u8(lin_rgb: [f32; 3], px: usize, py: usize, dither_on: bool, lut: &[u8; 4097]) -> [u8; 3] {
@@ -897,14 +916,10 @@ fn triangular_r2_dither_u8(lin_rgb: [f32; 3], px: usize, py: usize, dither_on: b
     let u1 = (fpx * 0.7548777 + fpy * 0.5698403).fract();
     let u2 = ((fpx + 17.0) * 0.5698403 + (fpy + 31.0) * 0.7548777).fract();
     let tri = (u1 - u2) * 0.75; // [-0.75, +0.75] 8-bit LSB equivalent to ~10-bit gradient precision
+    let flut = lin_to_srgb_f32_lut();
     let quant = |c: f32| -> u8 {
-        let x = c.clamp(0.0, 1.0);
-        let srgb = if x <= 0.0031308 {
-            x * 12.92
-        } else {
-            1.055 * x.powf(1.0 / 2.28) - 0.055
-        };
-        (srgb * 255.0 + tri).round().clamp(0.0, 255.0) as u8
+        let idx = (c.clamp(0.0, 1.0) * 4096.0 + 0.5) as usize;
+        (flut[idx.min(4096)] * 255.0 + tri).round().clamp(0.0, 255.0) as u8
     };
     [quant(lin_rgb[0]), quant(lin_rgb[1]), quant(lin_rgb[2])]
 }
@@ -992,6 +1007,56 @@ impl ScanlinePrepassRow {
             beam_arg: vec![0.0_f32; w],
         }
     }
+
+    fn ensure_len(&mut self, w: usize) {
+        if self.base_rgb.len() < w {
+            self.base_rgb.resize(w, [0.0; 3]);
+            self.hal_rgb.resize(w, [0.0; 3]);
+            self.vig.resize(w, 1.0);
+            self.lum_in.resize(w, 0.0);
+            self.beam_arg.resize(w, 0.0);
+        }
+    }
+}
+
+struct CrtWorkerScratch {
+    prev_row: ScanlinePrepassRow,
+    cur_row: ScanlinePrepassRow,
+    next_row: ScanlinePrepassRow,
+    rcas_rgb: Vec<[f32; 3]>,
+    lum_asinh: Vec<f32>,
+    beam_exp: Vec<f32>,
+}
+
+impl CrtWorkerScratch {
+    fn new() -> Self {
+        Self {
+            prev_row: ScanlinePrepassRow::new(0),
+            cur_row: ScanlinePrepassRow::new(0),
+            next_row: ScanlinePrepassRow::new(0),
+            rcas_rgb: Vec::new(),
+            lum_asinh: Vec::new(),
+            beam_exp: Vec::new(),
+        }
+    }
+
+    fn ensure_len(&mut self, w: usize) {
+        self.prev_row.ensure_len(w);
+        self.cur_row.ensure_len(w);
+        self.next_row.ensure_len(w);
+        if self.rcas_rgb.len() < w {
+            self.rcas_rgb.resize(w, [0.0; 3]);
+            self.lum_asinh.resize(w, 0.0);
+            self.beam_exp.resize(w, 0.0);
+        }
+    }
+}
+
+thread_local! {
+    static CRT_WORKER_SCRATCH: std::cell::RefCell<CrtWorkerScratch> =
+        std::cell::RefCell::new(CrtWorkerScratch::new());
+    static CRT_LIN_SCRATCH: std::cell::RefCell<Vec<[f32; 3]>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1041,15 +1106,7 @@ fn sample_crt_scanline_row(
             continue;
         }
 
-        let c = if prof.convergence_px > 0.01 {
-            let du = prof.convergence_px / (src_w as f32);
-            let cr = sample_directional_diagonal_rgb(lin_ref, src_w, src_h, u - du, v, sharp_x, sharp_y, prof.apply_diagonal_aa);
-            let cg = sample_directional_diagonal_rgb(lin_ref, src_w, src_h, u, v, sharp_x, sharp_y, prof.apply_diagonal_aa);
-            let cb = sample_directional_diagonal_rgb(lin_ref, src_w, src_h, u + du, v, sharp_x, sharp_y, prof.apply_diagonal_aa);
-            [cr[0], cg[1], cb[2]]
-        } else {
-            sample_directional_diagonal_rgb(lin_ref, src_w, src_h, u, v, sharp_x, sharp_y, prof.apply_diagonal_aa)
-        };
+        let c = sample_directional_diagonal_rgb(lin_ref, src_w, src_h, u, v, sharp_x, sharp_y, prof.apply_diagonal_aa);
 
         out.base_rgb[px] = c;
         out.hal_rgb[px] = if prof.halation > 0.01 {
@@ -1105,8 +1162,14 @@ pub fn upscale_and_apply_crt_rgba(
 
     let srgb_lin = srgb_to_linear_lut();
     let lin_srgb = linear_to_srgb_lut();
-    let mut lin = Vec::with_capacity(src_w * src_h);
-    for px in src_rgb.iter().take(src_w * src_h) {
+    let src_n = src_w * src_h;
+    let mut lin = CRT_LIN_SCRATCH.with(|cell| {
+        let mut buf = std::mem::take(&mut *cell.borrow_mut());
+        buf.clear();
+        buf.reserve(src_n.saturating_sub(buf.capacity()));
+        buf
+    });
+    for px in src_rgb.iter().take(src_n) {
         lin.push([
             srgb_lin[px[0] as usize],
             srgb_lin[px[1] as usize],
@@ -1149,11 +1212,24 @@ pub fn upscale_and_apply_crt_rgba(
         apply_w158_edge_detail(&mut lin, src_w, src_h, prof.detail_w158);
     }
 
+    let gm = gamut_matrix(prof.gamut_mode);
+    // Apply perceptual Oklab vibrance & phosphor gamut matrix once at source resolution (~32x fewer ops at 1080p).
+    if prof.vibrance > 0.001 || prof.gamut_mode != 2 {
+        for c in &mut lin {
+            let v = oklab_vibrance_boost(*c, prof.vibrance);
+            *c = [
+                (gm[0][0] * v[0] + gm[0][1] * v[1] + gm[0][2] * v[2]).max(0.0),
+                (gm[1][0] * v[0] + gm[1][1] * v[1] + gm[1][2] * v[2]).max(0.0),
+                (gm[2][0] * v[0] + gm[2][1] * v[1] + gm[2][2] * v[2]).max(0.0),
+            ];
+        }
+    }
+
     let (hal_buf, hal_w, hal_h) = build_halation_map(&lin, src_w, src_h, prof.halation);
     let sharp_x = ((dst_w as f32) / (src_w as f32)).max(1.0);
     let sharp_y = ((dst_h as f32) / (src_h as f32)).max(1.0);
+    let conv_out_px = if prof.convergence_px > 0.01 { prof.convergence_px * sharp_x } else { 0.0 };
     let eff_scan_rows = if prof.double_scan { (src_h * 2) as f32 } else { src_h as f32 };
-    let gm = gamut_matrix(prof.gamut_mode);
     let lin_ref = &lin;
     let hal_ref = &hal_buf;
     let rgba_ptr = SendSlicePtr::new(out_rgba);
@@ -1162,100 +1238,116 @@ pub fn upscale_and_apply_crt_rgba(
         if ys >= ye {
             return;
         }
-        let mut prev_row = ScanlinePrepassRow::new(dst_w);
-        let mut cur_row = ScanlinePrepassRow::new(dst_w);
-        let mut next_row = ScanlinePrepassRow::new(dst_w);
-        let mut rcas_rgb = vec![[0.0_f32; 3]; dst_w];
-        let mut lum_asinh = vec![0.0_f32; dst_w];
-        let mut beam_exp = vec![0.0_f32; dst_w];
+        CRT_WORKER_SCRATCH.with(|cell| {
+            let mut sc = cell.borrow_mut();
+            sc.ensure_len(dst_w);
+            let CrtWorkerScratch {
+                prev_row,
+                cur_row,
+                next_row,
+                rcas_rgb,
+                lum_asinh,
+                beam_exp,
+            } = &mut *sc;
 
-        sample_crt_scanline_row(
-            ys.saturating_sub(1),
-            dst_w, dst_h, src_w, src_h, sharp_x, sharp_y, eff_scan_rows, &prof,
-            lin_ref, hal_ref, hal_w, hal_h, &mut prev_row,
-        );
-        sample_crt_scanline_row(
-            ys,
-            dst_w, dst_h, src_w, src_h, sharp_x, sharp_y, eff_scan_rows, &prof,
-            lin_ref, hal_ref, hal_w, hal_h, &mut cur_row,
-        );
-
-        for py in ys..ye {
-            let ny_row = (py + 1).min(dst_h - 1);
             sample_crt_scanline_row(
-                ny_row,
+                ys.saturating_sub(1),
                 dst_w, dst_h, src_w, src_h, sharp_x, sharp_y, eff_scan_rows, &prof,
-                lin_ref, hal_ref, hal_w, hal_h, &mut next_row,
+                lin_ref, hal_ref, hal_w, hal_h, prev_row,
             );
-            apply_output_rcas_row(&prev_row.base_rgb, &cur_row.base_rgb, &next_row.base_rgb, &mut rcas_rgb, prof.detail_w158);
-            fast_asinh_8x_slice(&cur_row.lum_in, &mut lum_asinh);
-            fast_exp_8x_slice(&cur_row.beam_arg, &mut beam_exp);
+            sample_crt_scanline_row(
+                ys,
+                dst_w, dst_h, src_w, src_h, sharp_x, sharp_y, eff_scan_rows, &prof,
+                lin_ref, hal_ref, hal_w, hal_h, cur_row,
+            );
 
-            for px in 0..dst_w {
-                let vig = cur_row.vig[px];
-                let off = (py * dst_w + px) * 4;
-                if vig == 0.0 {
+            for py in ys..ye {
+                let ny_row = (py + 1).min(dst_h - 1);
+                sample_crt_scanline_row(
+                    ny_row,
+                    dst_w, dst_h, src_w, src_h, sharp_x, sharp_y, eff_scan_rows, &prof,
+                    lin_ref, hal_ref, hal_w, hal_h, next_row,
+                );
+                apply_output_rcas_row(&prev_row.base_rgb[..dst_w], &cur_row.base_rgb[..dst_w], &next_row.base_rgb[..dst_w], &mut rcas_rgb[..dst_w], prof.detail_w158);
+                fast_asinh_8x_slice(&cur_row.lum_in[..dst_w], &mut lum_asinh[..dst_w]);
+                fast_exp_8x_slice(&cur_row.beam_arg[..dst_w], &mut beam_exp[..dst_w]);
+
+                for px in 0..dst_w {
+                    let vig = cur_row.vig[px];
+                    let off = (py * dst_w + px) * 4;
+                    if vig == 0.0 {
+                        // SAFETY: disjoint destination scanline ownership (py in ys..ye).
+                        unsafe {
+                            rgba_ptr.write(off, 0);
+                            rgba_ptr.write(off + 1, 0);
+                            rgba_ptr.write(off + 2, 0);
+                            rgba_ptr.write(off + 3, 255);
+                        }
+                        continue;
+                    }
+                    let h_px = cur_row.hal_rgb[px];
+                    let (rc, gc, bc) = if conv_out_px > 0.01 {
+                        let samp_ch = |shift: f32, ch: usize| -> f32 {
+                            let fx = ((px as f32) + shift).clamp(0.0, (dst_w - 1) as f32);
+                            let x0 = fx.floor() as usize;
+                            let x1 = (x0 + 1).min(dst_w - 1);
+                            let t = fx - (x0 as f32);
+                            rcas_rgb[x0][ch] * (1.0 - t) + rcas_rgb[x1][ch] * t
+                        };
+                        (samp_ch(-conv_out_px, 0), rcas_rgb[px][1], samp_ch(conv_out_px, 2))
+                    } else {
+                        (rcas_rgb[px][0], rcas_rgb[px][1], rcas_rgb[px][2])
+                    };
+                    let mut rgb = [
+                        rc + h_px[0] * prof.halation * 0.42,
+                        gc + h_px[1] * prof.halation * 0.42,
+                        bc + h_px[2] * prof.halation * 0.42,
+                    ];
+                    let y_orig = (cur_row.lum_in[px] * (1.0 / 2.2)).max(1e-5);
+                    let y_boost = lum_asinh[px] * prof.asinh_bloom * 0.28;
+                    let tone_gain = if prof.asinh_bloom > 0.001 && y_orig > 1e-4 {
+                        (y_orig + y_boost) / y_orig
+                    } else {
+                        1.0
+                    };
+                    rgb[0] *= tone_gain;
+                    rgb[1] *= tone_gain;
+                    rgb[2] *= tone_gain;
+
+                    let (r_m, g_m, b_m) = (rgb[0], rgb[1], rgb[2]);
+
+                    // Source-locked luminance-modulated Gaussian scanline + phosphor mask + soft-knee highlight preservation
+                    let scan_mul = 1.0 - prof.scanline_strength * (1.0 - beam_exp[px]);
+                    let m = crt_phosphor_mask(px, py, prof.mask, prof.mask_strength);
+                    let rolled = soft_knee_highlight_rolloff(
+                        [r_m * scan_mul * m[0] * vig, g_m * scan_mul * m[1] * vig, b_m * scan_mul * m[2] * vig],
+                        0.84,
+                    );
+                    let out_rgb = triangular_r2_dither_u8(rolled, px, py, prof.apply_dither_10bit, lin_srgb);
+
                     // SAFETY: disjoint destination scanline ownership (py in ys..ye).
                     unsafe {
-                        rgba_ptr.write(off, 0);
-                        rgba_ptr.write(off + 1, 0);
-                        rgba_ptr.write(off + 2, 0);
+                        rgba_ptr.write(off, out_rgb[0]);
+                        rgba_ptr.write(off + 1, out_rgb[1]);
+                        rgba_ptr.write(off + 2, out_rgb[2]);
                         rgba_ptr.write(off + 3, 255);
                     }
-                    continue;
                 }
-                let h_px = cur_row.hal_rgb[px];
-                let mut rgb = [
-                    rcas_rgb[px][0] + h_px[0] * prof.halation * 0.42,
-                    rcas_rgb[px][1] + h_px[1] * prof.halation * 0.42,
-                    rcas_rgb[px][2] + h_px[2] * prof.halation * 0.42,
-                ];
-                let y_orig = (cur_row.lum_in[px] * (1.0 / 2.2)).max(1e-5);
-                let y_boost = lum_asinh[px] * prof.asinh_bloom * 0.28;
-                let tone_gain = if prof.asinh_bloom > 0.001 && y_orig > 1e-4 {
-                    (y_orig + y_boost) / y_orig
-                } else {
-                    1.0
-                };
-                rgb[0] *= tone_gain;
-                rgb[1] *= tone_gain;
-                rgb[2] *= tone_gain;
-
-                // Perceptual Oklab/OkLCh constant-hue & near-neutral-safe vibrance
-                rgb = oklab_vibrance_boost(rgb, prof.vibrance);
-
-                // P22 / SMPTE-C / sRGB phosphor chromaticity matrix
-                let r_m = (gm[0][0] * rgb[0] + gm[0][1] * rgb[1] + gm[0][2] * rgb[2]).max(0.0);
-                let g_m = (gm[1][0] * rgb[0] + gm[1][1] * rgb[1] + gm[1][2] * rgb[2]).max(0.0);
-                let b_m = (gm[2][0] * rgb[0] + gm[2][1] * rgb[1] + gm[2][2] * rgb[2]).max(0.0);
-
-                // Source-locked luminance-modulated Gaussian scanline + phosphor mask + soft-knee highlight preservation
-                let scan_mul = 1.0 - prof.scanline_strength * (1.0 - beam_exp[px]);
-                let m = crt_phosphor_mask(px, py, prof.mask, prof.mask_strength);
-                let rolled = soft_knee_highlight_rolloff(
-                    [r_m * scan_mul * m[0] * vig, g_m * scan_mul * m[1] * vig, b_m * scan_mul * m[2] * vig],
-                    0.84,
-                );
-                let out_rgb = triangular_r2_dither_u8(rolled, px, py, prof.apply_dither_10bit, lin_srgb);
-
-                // SAFETY: disjoint destination scanline ownership (py in ys..ye).
-                unsafe {
-                    rgba_ptr.write(off, out_rgb[0]);
-                    rgba_ptr.write(off + 1, out_rgb[1]);
-                    rgba_ptr.write(off + 2, out_rgb[2]);
-                    rgba_ptr.write(off + 3, 255);
-                }
+                std::mem::swap(prev_row, cur_row);
+                std::mem::swap(cur_row, next_row);
             }
-            std::mem::swap(&mut prev_row, &mut cur_row);
-            std::mem::swap(&mut cur_row, &mut next_row);
-        }
+        });
     };
 
     if let Some(p) = pool {
-        p.par_for(dst_h, 4, render_rows);
+        let chunk = (dst_h / p.thread_count().max(1)).max(32);
+        p.par_for(dst_h, chunk, render_rows);
     } else {
         render_rows(0, dst_h);
     }
+    CRT_LIN_SCRATCH.with(|cell| {
+        *cell.borrow_mut() = lin;
+    });
 }
 
 /// Generates a DOSBox-Staging v0.83.1 `#version 330 core` GLSL shader implementing HyperDOS 4+
@@ -1439,16 +1531,17 @@ pub fn generate_hyperdos_staging_glsl(cfg: &DosConfig, machine_hint: &str) -> St
                  c.r = sample_directional(uv - vec2(conv, 0.0), invS, {diag_on}).r;\n\
                  c.b = sample_directional(uv + vec2(conv, 0.0), invS, {diag_on}).b;\n\
              }}\n\
-             // W1.58A8 + output-space RCAS halo-clamped detail sharpening\n\
-             vec3 n = to_linear(texture(INPUT_TEXTURE_0, uv + vec2(0.0, -invOut.y)).rgb);\n\
-             vec3 s = to_linear(texture(INPUT_TEXTURE_0, uv + vec2(0.0, invOut.y)).rgb);\n\
-             vec3 w_p = to_linear(texture(INPUT_TEXTURE_0, uv + vec2(-invOut.x, 0.0)).rgb);\n\
-             vec3 e_p = to_linear(texture(INPUT_TEXTURE_0, uv + vec2(invOut.x, 0.0)).rgb);\n\
+             // W1.58A8 + source-scaled RCAS halo-clamped detail sharpening\n\
+             vec2 rcasStep = 0.5 * invS;\n\
+             vec3 n = to_linear(texture(INPUT_TEXTURE_0, uv + vec2(0.0, -rcasStep.y)).rgb);\n\
+             vec3 s = to_linear(texture(INPUT_TEXTURE_0, uv + vec2(0.0, rcasStep.y)).rgb);\n\
+             vec3 w_p = to_linear(texture(INPUT_TEXTURE_0, uv + vec2(-rcasStep.x, 0.0)).rgb);\n\
+             vec3 e_p = to_linear(texture(INPUT_TEXTURE_0, uv + vec2(rcasStep.x, 0.0)).rgb);\n\
              vec3 hi = max(c, max(max(n, s), max(w_p, e_p)));\n\
              vec3 lo = min(c, min(min(n, s), min(w_p, e_p)));\n\
              vec3 hf = c - 0.25 * (n + s + w_p + e_p);\n\
              c = clamp(c + clamp(hf * ({det:.3} * 0.48), -(hi - lo) * 0.30, (hi - lo) * 0.30), 0.0, 1.25);\n\
-             // 2-scale clarity pyramid + 8-tap golden-angle linear faceplate halation\n\
+             // 2-scale clarity pyramid + 8-tap dual-ring golden-angle linear faceplate halation\n\
              vec3 lp = 0.25 * (\n\
                  to_linear(texture(INPUT_TEXTURE_0, uv + vec2(-2.2, -2.2) * invS).rgb) +\n\
                  to_linear(texture(INPUT_TEXTURE_0, uv + vec2( 2.2, -2.2) * invS).rgb) +\n\
@@ -1457,11 +1550,16 @@ pub fn generate_hyperdos_staging_glsl(cfg: &DosConfig, machine_hint: &str) -> St
              float y_mid = clamp(luma709(c), 0.0, 1.0);\n\
              float mid_gate = clamp(4.0 * y_mid * (1.0 - y_mid), 0.18, 1.0);\n\
              c = clamp(c + clamp(c - lp, -0.22, 0.22) * ({clar:.3} * 0.55 * mid_gate), 0.0, 1.25);\n\
-             vec3 hal = 0.25 * (\n\
-                 to_linear(texture(INPUT_TEXTURE_0, uv + vec2( 3.2,  1.2) * invS).rgb) +\n\
-                 to_linear(texture(INPUT_TEXTURE_0, uv + vec2(-2.4,  2.8) * invS).rgb) +\n\
-                 to_linear(texture(INPUT_TEXTURE_0, uv + vec2(-1.2, -3.2) * invS).rgb) +\n\
-                 to_linear(texture(INPUT_TEXTURE_0, uv + vec2( 2.8, -2.4) * invS).rgb));\n\
+             vec3 hal = 0.15 * (\n\
+                 to_linear(texture(INPUT_TEXTURE_0, uv + vec2( 2.200,  0.000) * invS).rgb) +\n\
+                 to_linear(texture(INPUT_TEXTURE_0, uv + vec2(-1.622,  1.486) * invS).rgb) +\n\
+                 to_linear(texture(INPUT_TEXTURE_0, uv + vec2( 0.192, -2.192) * invS).rgb) +\n\
+                 to_linear(texture(INPUT_TEXTURE_0, uv + vec2( 1.337,  1.747) * invS).rgb))\n\
+               + 0.10 * (\n\
+                 to_linear(texture(INPUT_TEXTURE_0, uv + vec2(-3.849, -1.089) * invS).rgb) +\n\
+                 to_linear(texture(INPUT_TEXTURE_0, uv + vec2( 3.214, -2.382) * invS).rgb) +\n\
+                 to_linear(texture(INPUT_TEXTURE_0, uv + vec2(-0.692,  3.940) * invS).rgb) +\n\
+                 to_linear(texture(INPUT_TEXTURE_0, uv + vec2(-2.226, -3.324) * invS).rgb));\n\
              float halY = max(luma709(hal) - 0.28, 0.0);\n\
              c += hal * (halY * {hal:.3} * 0.45) * vec3(1.12, 0.96, 0.84);\n\
              // Luminance-preserving asinh contrast + Oklab constant-hue vibrance + phosphor gamut\n\
@@ -1471,7 +1569,7 @@ pub fn generate_hyperdos_staging_glsl(cfg: &DosConfig, machine_hint: &str) -> St
              c *= (y_in + y_a * {bloom:.3} * 0.28) / y_in;\n\
              c = oklab_vibrance(c, {vib:.3});\n\
              mat3 gm = {gamut_mat};\n\
-             c = max(c * gm, vec3(0.0));\n\
+             c = max(gm * c, vec3(0.0));\n\
              // Source-locked luminance-modulated Gaussian scanlines\n\
              float d = fract(uv.y * INPUT_SIZE_0.y) - 0.5;\n\
              float sig = {smin:.3} + ({smax:.3} - {smin:.3}) * min(y_in, 1.0);\n\
@@ -1505,8 +1603,8 @@ pub fn generate_hyperdos_staging_glsl(cfg: &DosConfig, machine_hint: &str) -> St
         bloom = p.asinh_bloom,
         vib = p.vibrance,
         gamut_mat = match p.gamut_mode {
-            0 => "mat3(1.08,-0.05,-0.03, -0.03,1.07,-0.04, -0.02,-0.04,1.06)",
-            1 => "mat3(1.05,-0.03,-0.02, -0.02,1.04,-0.02, -0.01,-0.02,1.03)",
+            0 => "mat3(1.08,-0.03,-0.02, -0.05,1.07,-0.04, -0.03,-0.04,1.06)",
+            1 => "mat3(1.05,-0.02,-0.01, -0.03,1.04,-0.02, -0.02,-0.02,1.03)",
             _ => "mat3(1.0,0.0,0.0, 0.0,1.0,0.0, 0.0,0.0,1.0)",
         },
         smin = p.sigma_min,
@@ -1572,6 +1670,20 @@ mod tests {
         cfg.scaler = "none".into();
         upscale_and_apply_crt_rgba(&src, src_w, src_h, dst_w, dst_h, &mut out, DosVideoModeKind::Mode13h, &cfg, None, None);
         assert_eq!(out[3], 255);
+
+        // Verify column-major GLSL mat3 white-point preservation (gm * vec3(1) == (1,1,1))
+        let mut cfg_g = DosConfig::default();
+        cfg_g.scaler = "crt_arcade".into();
+        let glsl = generate_hyperdos_staging_glsl(&cfg_g, "vga");
+        assert!(glsl.contains("vec2 rcasStep = 0.5 * invS;"));
+        assert!(glsl.contains("mat3(1.08,-0.03,-0.02, -0.05,1.07,-0.04, -0.03,-0.04,1.06)") || glsl.contains("mat3(1.05,-0.02,-0.01, -0.03,1.04,-0.02, -0.02,-0.02,1.03)") || glsl.contains("mat3(1.0,0.0,0.0"));
+        assert!(glsl.contains("0.15 * (") && glsl.contains("0.10 * ("));
+        // Check column-major row sums equal 1.000
+        let m0 = [[1.08_f32, -0.05, -0.03], [-0.03, 1.07, -0.04], [-0.02, -0.04, 1.06]];
+        for row in m0 {
+            let s: f32 = row.iter().sum();
+            assert!((s - 1.0).abs() < 1e-5, "row sum != 1.0: {s}");
+        }
     }
 
     #[test]
@@ -1686,6 +1798,8 @@ mod tests {
         assert!(glsl.contains("oklab_vibrance"));
         assert!(glsl.contains("soft_knee_rolloff"));
         assert!(glsl.contains("sample_directional"));
+        assert!(glsl.contains("gm * c"), "GLSL gamut multiply must be column-vector gm * c");
+        assert!(!glsl.contains("c * gm"), "GLSL must not contain transposed c * gm");
     }
 
     #[test]

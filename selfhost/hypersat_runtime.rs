@@ -57,7 +57,9 @@ pub mod hypersat_rt {
 
     #[inline(always)]
     pub fn enc_lit(raw: i32) -> u32 {
-        let v = (raw.unsigned_abs() - 1) << 1;
+        debug_assert!(raw != 0 && raw != i32::MIN);
+        let mag = raw.unsigned_abs();
+        let v = mag.saturating_sub(1) << 1;
         if raw < 0 { v | 1 } else { v }
     }
 
@@ -89,9 +91,9 @@ pub mod hypersat_rt {
                 let _p = parts.next();
                 let fmt = parts.next().unwrap_or("");
                 if fmt == "cnf" {
-                    p_vars = parts.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
+                    p_vars = parts.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0).min(16_000_000);
                     let est_c = parts.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
-                    clauses.reserve(est_c);
+                    clauses.reserve(est_c.min(1_000_000));
                     is_dimacs = true;
                 }
                 break;
@@ -148,7 +150,7 @@ pub mod hypersat_rt {
                         has_zero = true;
                         clauses.push(std::mem::take(&mut cur));
                     } else {
-                        let uv = val as usize;
+                        let uv = (val as usize).min(16_000_000);
                         if uv > max_var {
                             max_var = uv;
                         }
@@ -563,10 +565,10 @@ pub mod hypersat_rt {
                 rows.push((w, rhs));
             };
             if even_m.count_ones() == need {
-                push_row(false);
+                push_row(true);
             }
             if odd_m.count_ones() == need {
-                push_row(true);
+                push_row(false);
             }
         }
         if rows.is_empty() {
@@ -711,6 +713,7 @@ pub mod hypersat_rt {
     }
 
     pub fn preprocess_d2c(n_vars: usize, raw_clauses: &[Vec<i32>], enabled: bool) -> PreprocResult {
+        let n_vars = n_vars.min(16_000_000);
         let mut active_var = vec![true; n_vars];
         let mut assign = vec![-1i8; n_vars];
         let mut undo_stack: Vec<UndoEntry> = Vec::new();
@@ -742,6 +745,9 @@ pub mod hypersat_rt {
             let mut taut = false;
             let mut tmp = Vec::with_capacity(cl.len());
             for &raw in cl {
+                if raw == 0 || raw == i32::MIN {
+                    continue;
+                }
                 let lit = enc_lit(raw);
                 let li = lit as usize;
                 if li >= seen_lit.len() {
@@ -757,6 +763,21 @@ pub mod hypersat_rt {
                 }
             }
             if !taut {
+                if tmp.is_empty() {
+                    return PreprocResult {
+                        clauses: Vec::new(),
+                        xor_rows: Vec::new(),
+                        undo_stack,
+                        assign,
+                        active_var,
+                        peeled,
+                        sccs_merged,
+                        bve_eliminated,
+                        unsat_early: true,
+                        reduced_vars: 0,
+                        reduced_clauses: 0,
+                    };
+                }
                 clauses.push(tmp);
             }
         }
@@ -1717,6 +1738,7 @@ pub mod hypersat_rt {
             if self.unsat {
                 return false;
             }
+            self.sat = false;
             if !self.trail_lim.is_empty() {
                 self.cancel_until(0);
             }
@@ -1943,8 +1965,24 @@ pub mod hypersat_rt {
                         cl.push(lit);
                     }
                     if cl.len() == 1 {
-                        return 0;
+                        self.unsat = true;
+                        return -2;
                     }
+                    // Place the two highest-level literals at cl[0], cl[1] for valid 2WL invariants.
+                    let mut bi0 = 0usize;
+                    for i in 1..cl.len() {
+                        if self.level[(cl[i] >> 1) as usize] > self.level[(cl[bi0] >> 1) as usize] {
+                            bi0 = i;
+                        }
+                    }
+                    cl.swap(0, bi0);
+                    let mut bi1 = 1usize;
+                    for i in 2..cl.len() {
+                        if self.level[(cl[i] >> 1) as usize] > self.level[(cl[bi1] >> 1) as usize] {
+                            bi1 = i;
+                        }
+                    }
+                    cl.swap(1, bi1);
                     let cid = self.add_clause(&cl, true, cl.len().min(u16::MAX as usize) as u16) as i32;
                     return cid;
                 } else if unass_cnt == 1 {
@@ -1960,9 +1998,18 @@ pub mod hypersat_rt {
                     }
                     if cl.len() == 1 {
                         if !self.enqueue(ulit, -1) {
-                            return 0;
+                            self.unsat = true;
+                            return -2;
                         }
                     } else {
+                        // Place highest-level falsified literal at cl[1] for valid 2WL invariants.
+                        let mut bi1 = 1usize;
+                        for i in 2..cl.len() {
+                            if self.level[(cl[i] >> 1) as usize] > self.level[(cl[bi1] >> 1) as usize] {
+                                bi1 = i;
+                            }
+                        }
+                        cl.swap(1, bi1);
                         let cid = self.add_clause(&cl, true, cl.len().min(u16::MAX as usize) as u16) as i32;
                         self.enqueue(ulit, cid);
                     }
@@ -2086,7 +2133,7 @@ pub mod hypersat_rt {
                 let confl = self.propagate();
                 if confl != -1 {
                     self.conflicts += 1;
-                    if self.trail_lim.is_empty() {
+                    if confl == -2 || self.trail_lim.is_empty() {
                         self.unsat = true;
                         return AssumptionOutcome {
                             verdict: "UNSAT".into(),
@@ -2793,7 +2840,7 @@ pub mod hypersat_rt {
                     self.conflicts += 1;
                     slice_confl += 1;
                     self.confl_since_restart += 1;
-                    if self.trail_lim.is_empty() {
+                    if confl == -2 || self.trail_lim.is_empty() {
                         if self.drat_enabled {
                             self.drat_steps.push((true, Vec::new()));
                         }
@@ -2807,11 +2854,7 @@ pub mod hypersat_rt {
                             self.best_phase[v] = self.val[v];
                         }
                     }
-                    let cur_lvl_now = self.trail_lim.len();
-                    let (mut bt_level, lbd) = self.analyze(confl);
-                    if cur_lvl_now > bt_level + 100 {
-                        bt_level = cur_lvl_now - 1;
-                    }
+                    let (bt_level, lbd) = self.analyze(confl);
                     let lbdf = lbd as f64;
                     let inv_c = 1.0 / (self.conflicts as f64);
                     let a_fast = inv_c.max(0.03125);
@@ -3798,7 +3841,10 @@ pub mod hypersat_rt {
             clauses.push(at_least);
         }
         for &(u, v) in edges {
-            if u == v || u >= n || v >= n {
+            if u < n && u == v {
+                return None;
+            }
+            if u >= n || v >= n {
                 continue;
             }
             for c in 0..k {

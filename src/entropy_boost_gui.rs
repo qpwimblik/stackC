@@ -238,7 +238,7 @@ mod win_gui {
             ID_PROOF_LHL => {
                 let txt = with_state(|s| {
                     let ch = chase_noisy_signal(&s.signal);
-                    let out = extract_pure_lhl_from_signal(&ch.chased_bytes, 32_768, ch.oversample_ratio.min(2));
+                    let out = extract_pure_lhl_from_signal(&ch.chased_bytes, 32_768, ch.oversample_ratio);
                     format_suite_report(&run_full_randomness_suite("EntropyBoost_Chased_Pure_LHL", &out))
                 }).unwrap_or_default();
                 set_log(&txt);
@@ -253,11 +253,16 @@ mod win_gui {
             }
             ID_OPEN_NOISY => {
                 if let Some(path) = open_file(hwnd) {
-                    match fs::read(&path) {
+                    use std::io::Read;
+                    let read_res = fs::File::open(&path).and_then(|f| {
+                        let mut buf = Vec::new();
+                        f.take(262_144).read_to_end(&mut buf)?;
+                        Ok(buf)
+                    });
+                    match read_res {
                         Ok(bytes) if bytes.len() >= 1024 => {
-                            let cap = bytes.len().min(262_144);
                             let name = std::path::Path::new(&path).file_name().and_then(|n| n.to_str()).unwrap_or(&path).to_string();
-                            with_state(|s| { s.signal = bytes[..cap].to_vec(); s.label = name; });
+                            with_state(|s| { s.signal = bytes; s.label = name; });
                             update_status();
                             let txt = with_state(|s| format_chase_report(&chase_noisy_signal(&s.signal))).unwrap_or_default();
                             set_log(&txt);

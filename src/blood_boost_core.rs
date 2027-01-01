@@ -13,7 +13,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::deep_hw::{
     detect_cpu_topology, dir_size_bytes_bounded, query_total_ram_gb, query_total_ram_mb,
-    read_defender_exclusions_lower, run_quiet_stdout, CpuTopologyInfo,
+    read_defender_exclusions_status, run_quiet_stdout, CpuTopologyInfo,
 };
 use crate::hyper_unreal_compat::{probe_vs_and_sdk, VsToolchainInfo};
 use crate::hyperwin_math_compiler_opt::{detect_host_cpu_isa_caps, HostCpuIsaCaps};
@@ -352,9 +352,15 @@ pub fn probe_blood_host() -> BloodBoostAudit {
 
     let cache_dir = default_blood_cache_dir();
     let cache_exists = cache_dir.is_dir();
-    let def_list = read_defender_exclusions_lower();
-    let cache_low = cache_dir.to_string_lossy().to_ascii_lowercase();
-    let defender_excluded = !def_list.is_empty() && !cache_low.is_empty() && def_list.contains(&cache_low);
+    let cache_low = cache_dir.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase();
+    let defender_excluded = !cache_low.is_empty()
+        && read_defender_exclusions_status().is_ok_and(|excls| {
+            excls.iter().any(|e| {
+                let ex = e.trim().strip_prefix(r"\\?\").unwrap_or(e.trim())
+                    .replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase();
+                !ex.is_empty() && cache_low.strip_prefix(&ex).is_some_and(|r| r.is_empty() || r.starts_with('\\'))
+            })
+        });
     let data_dir = default_blood_booster_data_dir();
     let blood_booster_active = data_dir.join("blood_env.toml").is_file();
 
@@ -1147,9 +1153,13 @@ pub fn export_blood_defender_script(project_dir: &Path) -> Result<String, String
     fs::create_dir_all(project_dir).map_err(|e| format!("create dir {}: {e}", project_dir.display()))?;
     let out = project_dir.join("add_blood_defender_exclusions.ps1");
     let script = format!(
-        "# BloodBooster v{BLOOD_BOOSTER_VERSION} Auditable Windows Defender Exclusion Script\n\
+        "\u{FEFF}# BloodBooster v{BLOOD_BOOSTER_VERSION} Auditable Windows Defender Exclusion Script\n\
          # Run elevated ONLY if you trust these Blood/LLVM build directories.\n\
+         param([switch]$Revert)\n\
          $ErrorActionPreference = 'Stop'\n\
+         $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)\n\
+         if (-not $isAdmin) {{ throw 'Run this script in an elevated (Administrator) PowerShell prompt.' }}\n\
+         if (-not (Get-Command Add-MpPreference -ErrorAction SilentlyContinue)) {{ throw 'Windows Defender cmdlets unavailable.' }}\n\
          $paths = @(\n\
              (Join-Path $env:USERPROFILE '.blood'),\n\
              (Join-Path $env:LOCALAPPDATA 'blood\\cache'),\n\
@@ -1157,7 +1167,13 @@ pub fn export_blood_defender_script(project_dir: &Path) -> Result<String, String
              (Join-Path (Get-Location) 'build'),\n\
              (Join-Path (Get-Location) 'target')\n\
          )\n\
-         foreach ($p in $paths) {{ if (Test-Path $p) {{ Add-MpPreference -ExclusionPath $p }} }}\n\
+         foreach ($p in $paths) {{\n\
+             if ($p -and (Test-Path -LiteralPath $p)) {{\n\
+                 try {{\n\
+                     if ($Revert) {{ Remove-MpPreference -ExclusionPath $p }} else {{ Add-MpPreference -ExclusionPath $p }}\n\
+                 }} catch {{ Write-Warning \"Defender update failed for $p : $_\" }}\n\
+             }}\n\
+         }}\n\
          Write-Host 'Done. Verify with: (Get-MpPreference).ExclusionPath' -ForegroundColor Green\n"
     );
     fs::write(&out, script).map_err(|e| format!("write {}: {e}", out.display()))?;

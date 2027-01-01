@@ -136,13 +136,15 @@ pub fn solve_hybrid_core_coloring() -> HybridCoreColorPlan {
             }
         }
     }
+    let n_cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 64);
+    let all_mask = if n_cpus >= 64 { u64::MAX } else { (1u64 << n_cpus) - 1 };
     #[cfg(windows)]
     let (p_core_mask, e_core_mask, live_probed) = match probe_live_hybrid_core_masks() {
         Some((pm, em)) => (pm, em, true),
-        None => (0x00FF, 0x0F00, false),
+        None => (all_mask, all_mask, false),
     };
     #[cfg(not(windows))]
-    let (p_core_mask, e_core_mask, live_probed) = (0x00FF_u64, 0x0F00_u64, false);
+    let (p_core_mask, e_core_mask, live_probed) = (all_mask, all_mask, false);
     HybridCoreColorPlan {
         thread_groups: names.len(),
         conflicts,
@@ -274,6 +276,35 @@ pub fn apply_nvapi_shader_cache_unlimited() -> (bool, String) {
     } else {
         (false, format!("save_rc={rs}(en={r1},sz={r2})"))
     }
+}
+
+/// Generates an anti-cheat-safe UE5 zero-stutter & visual-clarity cleanup `Engine.ini` snippet
+/// tuned from a measured `FramePacingCmaReport`.
+pub fn generate_ue5_aaa_rendering_cleanup_ini_with_cma(cma: &FramePacingCmaReport) -> String {
+    let max_px_edge = if cma.p99_after_ms > 20.0 {
+        "2.0"
+    } else if cma.p99_after_ms > 12.0 {
+        "1.5"
+    } else {
+        "1.0"
+    };
+    let one_frame_lag = if cma.p99_after_ms > 22.0 { "1" } else { "0" };
+    format!(
+        "[SystemSettings]\r\n\
+         r.D3D12.AllowAsyncCompute=1\r\n\
+         r.Shadow.Virtual.Cache.StaticSeparate=1\r\n\
+         r.Nanite.MaxPixelsPerEdge={}\r\n\
+         r.PSO.Precompile=1\r\n\
+         r.CreateShadersOnLoad=1\r\n\
+         r.OneFrameThreadLag={}\r\n\
+         r.SceneColorFringeQuality=0\r\n\
+         r.Tonemapper.GrainQuantization=0\r\n\
+         r.MotionBlurQuality=0\r\n\
+         r.Tonemapper.Sharpen=0\r\n\
+         r.Streaming.LimitPoolSizeToVRAM=1\r\n\
+         r.Streaming.UseFixedPoolSize=1\r\n",
+        max_px_edge, one_frame_lag,
+    )
 }
 
 /// Generates an anti-cheat-safe UE5 zero-stutter & visual-clarity cleanup `Engine.ini` snippet.
@@ -416,5 +447,16 @@ mod tests {
         assert!(ini.contains("r.D3D12.AllowAsyncCompute=1"));
         assert!(ini.contains("r.Shadow.Virtual.Cache.StaticSeparate=1"));
         assert!(ini.contains("r.MotionBlurQuality=0"));
+
+        let mut cma_hi = cma.clone();
+        cma_hi.p99_after_ms = 25.0;
+        let ini_hi = generate_ue5_aaa_rendering_cleanup_ini_with_cma(&cma_hi);
+        assert!(ini_hi.contains("r.Nanite.MaxPixelsPerEdge=2.0"));
+        assert!(ini_hi.contains("r.OneFrameThreadLag=1"));
+        let mut cma_lo = cma;
+        cma_lo.p99_after_ms = 9.0;
+        let ini_lo = generate_ue5_aaa_rendering_cleanup_ini_with_cma(&cma_lo);
+        assert!(ini_lo.contains("r.Nanite.MaxPixelsPerEdge=1.0"));
+        assert!(ini_lo.contains("r.OneFrameThreadLag=0"));
     }
 }

@@ -575,7 +575,6 @@ mod win32_uni_opt {
 
     #[link(name = "kernel32")]
     extern "system" {
-        fn LoadLibraryA(lpLibFileName: *const u8) -> isize;
         fn FreeLibrary(hLibModule: isize) -> i32;
         fn GetProcAddress(hModule: isize, lpProcName: *const u8) -> *const c_void;
         fn GetDiskFreeSpaceExW(
@@ -752,8 +751,8 @@ mod win32_uni_opt {
     const G_VC1: Guid = Guid { data1: 0x1b81_bea3, data2: 0xa0c7, data3: 0x11d3, data4: [0xb9, 0x84, 0x00, 0xc0, 0x4f, 0x2e, 0x73, 0xc5] };
 
     const P010_HDR_ASINH_PTX: &str = concat!(
-        ".version 7.8\n",
-        ".target sm_80\n",
+        ".version 6.0\n",
+        ".target sm_50\n",
         ".address_size 64\n\n",
         ".visible .entry hf_p010_hdr_asinh_tonemap_bgra(\n",
         "    .param .u64 p_y,\n",
@@ -1137,7 +1136,7 @@ mod win32_uni_opt {
         };
         // SAFETY: Dynamic Lookup of nvcuda.dll entrypoints; every allocated resource is freed on return.
         unsafe {
-            let h_cu = LoadLibraryA(b"nvcuda.dll\0".as_ptr());
+            let h_cu = stackc::deep_hw::load_system_dll_a(b"nvcuda.dll\0");
             if h_cu == 0 {
                 return rep;
             }
@@ -1160,13 +1159,16 @@ mod win32_uni_opt {
                 uni_load_fn::<CuDevicePrimaryCtxReleaseFn>(h_cu, b"cuDevicePrimaryCtxRelease\0"),
                 uni_load_fn::<CuCtxSetCurrentFn>(h_cu, b"cuCtxSetCurrent\0"),
             ) else {
-                FreeLibrary(h_cu);
+                // Never FreeLibrary(nvcuda.dll) after loading driver module.
                 return rep;
             };
             let mut dev = 0i32;
             let mut ctx = 0usize;
-            if c_init(0) != 0 || c_dev(&mut dev, 0) != 0 || c_ret(&mut ctx, dev) != 0 || c_set(ctx) != 0 {
-                FreeLibrary(h_cu);
+            if c_init(0) != 0 || c_dev(&mut dev, 0) != 0 || c_ret(&mut ctx, dev) != 0 {
+                return rep;
+            }
+            if c_set(ctx) != 0 {
+                let _ = c_rel(dev);
                 return rep;
             }
             let mut l2_bytes = 0i32;
@@ -1201,7 +1203,6 @@ mod win32_uni_opt {
                 }
             }
             let _ = c_rel(dev);
-            FreeLibrary(h_cu);
         }
         rep
     }
@@ -1340,7 +1341,7 @@ mod win32_uni_opt {
     pub fn query_timer_res_ms() -> (f32, f32, f32) {
         // SAFETY: NtQueryTimerResolution writes three u32 values in 100ns units.
         unsafe {
-            let h = LoadLibraryA(b"ntdll.dll\0".as_ptr());
+            let h = stackc::deep_hw::load_system_dll_a(b"ntdll.dll\0");
             if h != 0 {
                 let res = if let Some(qfn) = uni_load_fn::<NtQueryTimerResolutionFn>(h, b"NtQueryTimerResolution\0") {
                     let (mut min_100, mut max_100, mut cur_100) = (0u32, 0u32, 0u32);
@@ -1428,7 +1429,7 @@ mod win32_uni_opt {
         let mut fg_pid = 0u32;
         // SAFETY: Dynamic GetProcAddress lookup of kernel32/user32/psapi Toolhelp + WorkingSet APIs.
         unsafe {
-            let h_u32 = LoadLibraryA(b"user32.dll\0".as_ptr());
+            let h_u32 = stackc::deep_hw::load_system_dll_a(b"user32.dll\0");
             if h_u32 != 0 {
                 if let (Some(get_fg), Some(get_pid)) = (
                     uni_load_fn::<FgWndFn>(h_u32, b"GetForegroundWindow\0"),
@@ -1441,8 +1442,8 @@ mod win32_uni_opt {
                 }
                 FreeLibrary(h_u32);
             }
-            let h_k32 = LoadLibraryA(b"kernel32.dll\0".as_ptr());
-            let h_psapi = LoadLibraryA(b"psapi.dll\0".as_ptr());
+            let h_k32 = stackc::deep_hw::load_system_dll_a(b"kernel32.dll\0");
+            let h_psapi = stackc::deep_hw::load_system_dll_a(b"psapi.dll\0");
             if h_k32 == 0 || h_psapi == 0 {
                 if h_k32 != 0 { FreeLibrary(h_k32); }
                 if h_psapi != 0 { FreeLibrary(h_psapi); }

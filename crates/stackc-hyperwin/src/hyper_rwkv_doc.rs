@@ -716,7 +716,7 @@ where
 }
 
 fn ps_zip_entry_fallback(path: &Path, entry_name: &str) -> Option<String> {
-    let ps = "Add-Type -AssemblyName System.IO.Compression.FileSystem; $z=[System.IO.Compression.ZipFile]::OpenRead($env:HYPER_DOC_PATH); try { $e=$z.GetEntry($env:HYPER_DOC_ENTRY); if (-not $e) { exit 2 }; $sr=New-Object System.IO.StreamReader($e.Open()); [Console]::Out.Write($sr.ReadToEnd()); $sr.Close() } finally { $z.Dispose() }";
+    let ps = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Add-Type -AssemblyName System.IO.Compression.FileSystem; $z=[System.IO.Compression.ZipFile]::OpenRead($env:HYPER_DOC_PATH); try { $e=$z.GetEntry($env:HYPER_DOC_ENTRY); if (-not $e) { exit 2 }; $sr=New-Object System.IO.StreamReader($e.Open()); [Console]::Out.Write($sr.ReadToEnd()); $sr.Close() } finally { $z.Dispose() }";
     let mut cmd = Command::new("powershell.exe");
     run_hidden(&mut cmd)
         .args(["-NoProfile", "-Command", ps])
@@ -807,11 +807,17 @@ fn extract_xml_tag_values(xml: &str, tag: &str) -> Vec<String> {
     let close = format!("</{}>", tag);
     let mut out = Vec::new();
     let mut cur = 0usize;
+    let xb = xml.as_bytes();
     while let Some(pos) = xml[cur..].find(&open) {
         let p = cur + pos;
+        let after = p + open.len();
+        if after < xb.len() && !matches!(xb[after], b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n') {
+            cur = after;
+            continue;
+        }
         let Some(gt_rel) = xml[p..].find('>') else { break; };
         let body_start = p + gt_rel + 1;
-        if body_start > p + 1 && xml.as_bytes()[body_start - 2] == b'/' {
+        if body_start > p + 1 && xb[body_start - 2] == b'/' {
             cur = body_start;
             continue;
         }
@@ -848,6 +854,12 @@ fn extract_xlsx_text(path: &Path, raw: &[u8]) -> Result<String, String> {
             let mut cur = 0usize;
             while let Some(cp) = row[cur..].find("<c") {
                 let abs = cur + cp;
+                let after = abs + 2;
+                let rb = row.as_bytes();
+                if after < rb.len() && !matches!(rb[after], b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n') {
+                    cur = after;
+                    continue;
+                }
                 let Some(gt_rel) = row[abs..].find('>') else { break; };
                 let head = &row[abs..abs + gt_rel + 1];
                 let is_str = head.contains("t=\"s\"");
@@ -1011,7 +1023,7 @@ fn parse_tounicode_cmap(data: &[u8], cmap: &mut HashMap<Vec<u8>, String>) {
                 cmap.insert(hexes[p].clone(), decode_cmap_target(&hexes[p + 1]));
                 p += 2;
             }
-        } else if in_range && hexes.len() >= 3 && hexes[0].len() == hexes[1].len() && hexes[0].len() <= 2 {
+        } else if in_range && hexes.len() >= 3 && hexes[0].len() == hexes[1].len() && (1..=2).contains(&hexes[0].len()) {
             let start_k = if hexes[0].len() == 2 { u16::from_be_bytes([hexes[0][0], hexes[0][1]]) } else { hexes[0][0] as u16 };
             let end_k = if hexes[1].len() == 2 { u16::from_be_bytes([hexes[1][0], hexes[1][1]]) } else { hexes[1][0] as u16 };
             let span = end_k.saturating_sub(start_k).min(512);
@@ -1019,18 +1031,32 @@ fn parse_tounicode_cmap(data: &[u8], cmap: &mut HashMap<Vec<u8>, String>) {
                 // Array form: <start> <end> [<dst0> <dst1> ...]
                 for off in 0..=span {
                     if let Some(dst) = hexes.get(2 + off as usize) {
+                        if dst.is_empty() { continue; }
                         let k = start_k + off;
                         let key = if hexes[0].len() == 2 { k.to_be_bytes().to_vec() } else { vec![k as u8] };
                         cmap.insert(key, decode_cmap_target(dst));
                     }
                 }
-            } else {
-                let dst0 = if hexes[2].len() == 2 { u16::from_be_bytes([hexes[2][0], hexes[2][1]]) } else { hexes[2][0] as u16 };
-                for off in 0..=span {
-                    let k = start_k + off;
-                    let key = if hexes[0].len() == 2 { k.to_be_bytes().to_vec() } else { vec![k as u8] };
-                    if let Some(ch) = char::from_u32((dst0 as u32).saturating_add(off as u32)) {
-                        cmap.insert(key, ch.to_string());
+            } else if !hexes[2].is_empty() {
+                if hexes[2].len() > 2 && hexes[2].len() % 2 == 0 {
+                    let base = hexes[2].clone();
+                    for off in 0..=span {
+                        let k = start_k + off;
+                        let key = if hexes[0].len() == 2 { k.to_be_bytes().to_vec() } else { vec![k as u8] };
+                        let mut cur_b = base.clone();
+                        let last = cur_b.len() - 2;
+                        let last_u = u16::from_be_bytes([cur_b[last], cur_b[last + 1]]).wrapping_add(off);
+                        cur_b[last..].copy_from_slice(&last_u.to_be_bytes());
+                        cmap.insert(key, decode_cmap_target(&cur_b));
+                    }
+                } else {
+                    let dst0 = if hexes[2].len() == 2 { u16::from_be_bytes([hexes[2][0], hexes[2][1]]) } else { hexes[2][0] as u16 };
+                    for off in 0..=span {
+                        let k = start_k + off;
+                        let key = if hexes[0].len() == 2 { k.to_be_bytes().to_vec() } else { vec![k as u8] };
+                        if let Some(ch) = char::from_u32((dst0 as u32).saturating_add(off as u32)) {
+                            cmap.insert(key, ch.to_string());
+                        }
                     }
                 }
             }
@@ -1177,6 +1203,24 @@ fn extract_pdf_text_from_content(data: &[u8], cmap: &HashMap<Vec<u8>, String>, o
             let (s, next_i) = parse_pdf_literal_string(data, i + 1);
             pending_str.push_str(&s);
             i = next_i;
+            continue;
+        }
+        if b == b'<' && i + 1 < data.len() && data[i + 1] == b'<' {
+            // Skip tagged-PDF dictionary delimiters `<< ... >>` instead of decoding `/MCID` as hex.
+            let mut j = i + 2;
+            let mut depth = 1usize;
+            while j + 1 < data.len() && depth > 0 {
+                if data[j] == b'<' && data[j + 1] == b'<' {
+                    depth += 1;
+                    j += 2;
+                } else if data[j] == b'>' && data[j + 1] == b'>' {
+                    depth -= 1;
+                    j += 2;
+                } else {
+                    j += 1;
+                }
+            }
+            i = j;
             continue;
         }
         if b == b'<' && i + 1 < data.len() && data[i + 1] != b'<' {
@@ -1486,6 +1530,11 @@ pub fn extract_document_text(path: &Path) -> Result<String, String> {
     if !path.is_file() {
         return Err(format!("Document not found: {}", path.display()));
     }
+    const MAX_DOC_BYTES: u64 = 64 * 1024 * 1024;
+    let fsize = fs::metadata(path).map_err(|e| format!("stat doc {}: {}", path.display(), e))?.len();
+    if fsize > MAX_DOC_BYTES {
+        return Err(format!("Document too large ({} MB > 64 MB cap): {}", fsize / (1024 * 1024), path.display()));
+    }
     let raw = fs::read(path).map_err(|e| format!("read doc {}: {}", path.display(), e))?;
     if raw.is_empty() {
         return Err(format!("Document is empty: {}", path.display()));
@@ -1752,5 +1801,21 @@ mod tests {
             assert!(txt.len() >= 200, "too short: {}", txt.len());
             assert!(txt.to_ascii_lowercase().contains("hyperdos"), "unexpected text: {}", &txt[..txt.len().min(200)]);
         }
+    }
+
+    #[test]
+    fn pass4_pdf_cmap_dict_and_xml_boundaries() {
+        let mut cmap = HashMap::new();
+        parse_tounicode_cmap(b"beginbfrange\n<> <> <>\n<00> <01> <0041>\nendbfrange\n", &mut cmap);
+        assert_eq!(cmap.get(&vec![0x00]), Some(&"A".to_string()));
+        assert_eq!(cmap.get(&vec![0x01]), Some(&"B".to_string()));
+
+        let mut out = String::new();
+        extract_pdf_text_from_content(b"BT /P <</MCID 12>> BDC (Hello) Tj EMC ET", &cmap, &mut out);
+        assert!(out.contains("Hello") && !out.contains('\u{00CD}'), "got: {:?}", out);
+
+        let xml = "<rowBreaks><brk/></rowBreaks><row>Real</row>";
+        let vals = extract_xml_tag_values(xml, "row");
+        assert_eq!(vals, vec!["Real".to_string()]);
     }
 }

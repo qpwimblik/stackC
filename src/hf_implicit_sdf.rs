@@ -478,21 +478,18 @@ pub fn build_hand_rig(wrist: [f32; 3], fwd: [f32; 3], side_sign: f32, curl_amt: 
 
 #[inline]
 pub fn smin_hf_8x(a: [f32; 8], b: [f32; 8], k: f32) -> [f32; 8] {
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    #[cfg(target_arch = "x86_64")]
     {
-        if k <= 1e-5 {
-            unsafe {
-                use std::arch::x86_64::*;
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn inner(a: [f32; 8], b: [f32; 8], k: f32) -> [f32; 8] {
+            use std::arch::x86_64::*;
+            if k <= 1e-5 {
                 let mut out = [0.0_f32; 8];
                 let va = _mm256_loadu_ps(a.as_ptr());
                 let vb = _mm256_loadu_ps(b.as_ptr());
                 _mm256_storeu_ps(out.as_mut_ptr(), _mm256_min_ps(va, vb));
                 return out;
             }
-        }
-        // SAFETY: `avx2` + `fma` compile-time enabled; all loads/stores operate on fixed 8-f32 arrays.
-        unsafe {
-            use std::arch::x86_64::*;
             let va = _mm256_loadu_ps(a.as_ptr());
             let vb = _mm256_loadu_ps(b.as_ptr());
             let vk = _mm256_set1_ps(k);
@@ -508,26 +505,28 @@ pub fn smin_hf_8x(a: [f32; 8], b: [f32; 8], k: f32) -> [f32; 8] {
             let res = _mm256_sub_ps(base, corr);
             let mut out = [0.0_f32; 8];
             _mm256_storeu_ps(out.as_mut_ptr(), res);
-            return out;
+            out
+        }
+        if crate::ecstatica_core::cpu_has_avx2_fma() {
+            // SAFETY: runtime check confirmed AVX2+FMA support.
+            return unsafe { inner(a, b, k) };
         }
     }
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
-    {
-        let mut out = [0.0_f32; 8];
-        for i in 0..8 {
-            out[i] = smin_hf(a[i], b[i], k);
-        }
-        out
+    let mut out = [0.0_f32; 8];
+    for i in 0..8 {
+        out[i] = smin_hf(a[i], b[i], k);
     }
+    out
 }
 
 #[inline]
 pub fn smax_hf_8x(cut: [f32; 8], base: [f32; 8], k: f32) -> [f32; 8] {
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    #[cfg(target_arch = "x86_64")]
     {
-        if k <= 1e-5 {
-            unsafe {
-                use std::arch::x86_64::*;
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn inner(cut: [f32; 8], base: [f32; 8], k: f32) -> [f32; 8] {
+            use std::arch::x86_64::*;
+            if k <= 1e-5 {
                 let mut out = [0.0_f32; 8];
                 let vc = _mm256_loadu_ps(cut.as_ptr());
                 let vb = _mm256_loadu_ps(base.as_ptr());
@@ -535,10 +534,6 @@ pub fn smax_hf_8x(cut: [f32; 8], base: [f32; 8], k: f32) -> [f32; 8] {
                 _mm256_storeu_ps(out.as_mut_ptr(), _mm256_max_ps(vb, neg_c));
                 return out;
             }
-        }
-        // SAFETY: `avx2` + `fma` compile-time enabled; all loads/stores operate on fixed 8-f32 arrays.
-        unsafe {
-            use std::arch::x86_64::*;
             let vc = _mm256_loadu_ps(cut.as_ptr());
             let vb = _mm256_loadu_ps(base.as_ptr());
             let vk = _mm256_set1_ps(k);
@@ -555,25 +550,26 @@ pub fn smax_hf_8x(cut: [f32; 8], base: [f32; 8], k: f32) -> [f32; 8] {
             let res = _mm256_add_ps(lin, corr);
             let mut out = [0.0_f32; 8];
             _mm256_storeu_ps(out.as_mut_ptr(), res);
-            return out;
+            out
+        }
+        if crate::ecstatica_core::cpu_has_avx2_fma() {
+            // SAFETY: runtime check confirmed AVX2+FMA support.
+            return unsafe { inner(cut, base, k) };
         }
     }
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
-    {
-        let mut out = [0.0_f32; 8];
-        for i in 0..8 {
-            out[i] = smax_hf(cut[i], base[i], k);
-        }
-        out
+    let mut out = [0.0_f32; 8];
+    for i in 0..8 {
+        out[i] = smax_hf(cut[i], base[i], k);
     }
+    out
 }
 
 #[inline]
 pub fn sd_sphere_8x(px: [f32; 8], py: [f32; 8], pz: [f32; 8], c: [f32; 3], r: f32) -> [f32; 8] {
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    #[cfg(target_arch = "x86_64")]
     {
-        // SAFETY: `avx2` + `fma` compile-time enabled; all loads/stores operate on fixed 8-f32 arrays.
-        unsafe {
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn inner(px: [f32; 8], py: [f32; 8], pz: [f32; 8], c: [f32; 3], r: f32) -> [f32; 8] {
             use std::arch::x86_64::*;
             let dx = _mm256_sub_ps(_mm256_loadu_ps(px.as_ptr()), _mm256_set1_ps(c[0]));
             let dy = _mm256_sub_ps(_mm256_loadu_ps(py.as_ptr()), _mm256_set1_ps(c[1]));
@@ -582,17 +578,18 @@ pub fn sd_sphere_8x(px: [f32; 8], py: [f32; 8], pz: [f32; 8], c: [f32; 3], r: f3
             let res = _mm256_sub_ps(_mm256_sqrt_ps(d2), _mm256_set1_ps(r));
             let mut out = [0.0_f32; 8];
             _mm256_storeu_ps(out.as_mut_ptr(), res);
-            return out;
+            out
+        }
+        if crate::ecstatica_core::cpu_has_avx2_fma() {
+            // SAFETY: runtime check confirmed AVX2+FMA support.
+            return unsafe { inner(px, py, pz, c, r) };
         }
     }
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
-    {
-        let mut out = [0.0_f32; 8];
-        for i in 0..8 {
-            out[i] = sd_sphere([px[i], py[i], pz[i]], c, r);
-        }
-        out
+    let mut out = [0.0_f32; 8];
+    for i in 0..8 {
+        out[i] = sd_sphere([px[i], py[i], pz[i]], c, r);
     }
+    out
 }
 
 #[inline]
@@ -604,10 +601,17 @@ pub fn sd_ellipsoid_pre_8x(
     inv_r2: [f32; 3],
     min_r: f32,
 ) -> [f32; 8] {
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    #[cfg(target_arch = "x86_64")]
     {
-        // SAFETY: `avx2` + `fma` compile-time enabled; all loads/stores operate on fixed 8-f32 arrays.
-        unsafe {
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn inner(
+            px: [f32; 8],
+            py: [f32; 8],
+            pz: [f32; 8],
+            inv_r: [f32; 3],
+            inv_r2: [f32; 3],
+            min_r: f32,
+        ) -> [f32; 8] {
             use std::arch::x86_64::*;
             let x = _mm256_loadu_ps(px.as_ptr());
             let y = _mm256_loadu_ps(py.as_ptr());
@@ -632,17 +636,18 @@ pub fn sd_ellipsoid_pre_8x(
             let res = _mm256_blendv_ps(dist, _mm256_set1_ps(-min_r), small_mask);
             let mut out = [0.0_f32; 8];
             _mm256_storeu_ps(out.as_mut_ptr(), res);
-            return out;
+            out
+        }
+        if crate::ecstatica_core::cpu_has_avx2_fma() {
+            // SAFETY: runtime check confirmed AVX2+FMA support.
+            return unsafe { inner(px, py, pz, inv_r, inv_r2, min_r) };
         }
     }
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
-    {
-        let mut out = [0.0_f32; 8];
-        for i in 0..8 {
-            out[i] = sd_ellipsoid_pre([px[i], py[i], pz[i]], inv_r, inv_r2, min_r);
-        }
-        out
+    let mut out = [0.0_f32; 8];
+    for i in 0..8 {
+        out[i] = sd_ellipsoid_pre([px[i], py[i], pz[i]], inv_r, inv_r2, min_r);
     }
+    out
 }
 
 #[inline]
@@ -656,10 +661,18 @@ pub fn sd_tapered_capsule_8x(
     ra: f32,
     rb: f32,
 ) -> [f32; 8] {
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    #[cfg(target_arch = "x86_64")]
     {
-        // SAFETY: `avx2` + `fma` compile-time enabled; all loads/stores operate on fixed 8-f32 arrays.
-        unsafe {
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn inner(
+            px: [f32; 8],
+            py: [f32; 8],
+            pz: [f32; 8],
+            a: [f32; 3],
+            b: [f32; 3],
+            ra: f32,
+            rb: f32,
+        ) -> [f32; 8] {
             use std::arch::x86_64::*;
             let bax = b[0] - a[0];
             let bay = b[1] - a[1];
@@ -683,17 +696,18 @@ pub fn sd_tapered_capsule_8x(
             let res = _mm256_sub_ps(d, r);
             let mut out = [0.0_f32; 8];
             _mm256_storeu_ps(out.as_mut_ptr(), res);
-            return out;
+            out
+        }
+        if crate::ecstatica_core::cpu_has_avx2_fma() {
+            // SAFETY: runtime check confirmed AVX2+FMA support.
+            return unsafe { inner(px, py, pz, a, b, ra, rb) };
         }
     }
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
-    {
-        let mut out = [0.0_f32; 8];
-        for i in 0..8 {
-            out[i] = sd_tapered_capsule([px[i], py[i], pz[i]], a, b, ra, rb);
-        }
-        out
+    let mut out = [0.0_f32; 8];
+    for i in 0..8 {
+        out[i] = sd_tapered_capsule([px[i], py[i], pz[i]], a, b, ra, rb);
     }
+    out
 }
 
 /// 64-sphere Kleene 3-valued conic ray/cone culler (`+1` guaranteed hit-bound, `-1` culled, `0` refine).

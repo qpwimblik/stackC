@@ -425,7 +425,6 @@ mod win32_net_gpu {
 
     #[link(name = "kernel32")]
     extern "system" {
-        fn LoadLibraryA(lp_lib_file_name: *const u8) -> isize;
         fn FreeLibrary(h_lib_module: isize) -> i32;
         fn GetProcAddress(h_module: isize, lp_proc_name: *const u8) -> *const c_void;
         fn GetDiskFreeSpaceExW(
@@ -703,45 +702,43 @@ mod win32_net_gpu {
     }
 
     impl WlanApi {
-        fn load() -> Option<Self> {
-            // SAFETY: Dynamically loads standard Windows WLAN DLL; resolves exact Win32 function pointers with null checks.
-            unsafe {
-                let hmod = LoadLibraryA(b"wlanapi.dll\0".as_ptr());
-                if hmod == 0 {
-                    return None;
+        fn load() -> Option<&'static Self> {
+            static API: std::sync::OnceLock<Option<WlanApi>> = std::sync::OnceLock::new();
+            API.get_or_init(|| {
+                // SAFETY: Dynamically loads standard Windows WLAN DLL once per process; resolves exact Win32 function pointers.
+                unsafe {
+                    let hmod = stackc::deep_hw::load_system_dll_a(b"wlanapi.dll\0");
+                    if hmod == 0 {
+                        return None;
+                    }
+                    let p_open = GetProcAddress(hmod, b"WlanOpenHandle\0".as_ptr());
+                    let p_close = GetProcAddress(hmod, b"WlanCloseHandle\0".as_ptr());
+                    let p_enum = GetProcAddress(hmod, b"WlanEnumInterfaces\0".as_ptr());
+                    let p_free = GetProcAddress(hmod, b"WlanFreeMemory\0".as_ptr());
+                    let p_query = GetProcAddress(hmod, b"WlanQueryInterface\0".as_ptr());
+                    let p_set = GetProcAddress(hmod, b"WlanSetInterface\0".as_ptr());
+                    if p_open.is_null()
+                        || p_close.is_null()
+                        || p_enum.is_null()
+                        || p_free.is_null()
+                        || p_query.is_null()
+                        || p_set.is_null()
+                    {
+                        FreeLibrary(hmod);
+                        return None;
+                    }
+                    Some(Self {
+                        hmod,
+                        open_handle: std::mem::transmute::<*const c_void, WlanOpenHandleFn>(p_open),
+                        close_handle: std::mem::transmute::<*const c_void, WlanCloseHandleFn>(p_close),
+                        enum_ifaces: std::mem::transmute::<*const c_void, WlanEnumInterfacesFn>(p_enum),
+                        free_mem: std::mem::transmute::<*const c_void, WlanFreeMemoryFn>(p_free),
+                        query_iface: std::mem::transmute::<*const c_void, WlanQueryInterfaceFn>(p_query),
+                        set_iface: std::mem::transmute::<*const c_void, WlanSetInterfaceFn>(p_set),
+                    })
                 }
-                let p_open = GetProcAddress(hmod, b"WlanOpenHandle\0".as_ptr());
-                let p_close = GetProcAddress(hmod, b"WlanCloseHandle\0".as_ptr());
-                let p_enum = GetProcAddress(hmod, b"WlanEnumInterfaces\0".as_ptr());
-                let p_free = GetProcAddress(hmod, b"WlanFreeMemory\0".as_ptr());
-                let p_query = GetProcAddress(hmod, b"WlanQueryInterface\0".as_ptr());
-                let p_set = GetProcAddress(hmod, b"WlanSetInterface\0".as_ptr());
-                if p_open.is_null()
-                    || p_close.is_null()
-                    || p_enum.is_null()
-                    || p_free.is_null()
-                    || p_query.is_null()
-                    || p_set.is_null()
-                {
-                    FreeLibrary(hmod);
-                    return None;
-                }
-                Some(Self {
-                    hmod,
-                    // SAFETY: Non-null `GetProcAddress` pointers for documented `wlanapi.dll` ABI entrypoints.
-                    open_handle: std::mem::transmute::<*const c_void, WlanOpenHandleFn>(p_open),
-                    // SAFETY: Non-null `GetProcAddress` pointer for `WlanCloseHandle`.
-                    close_handle: std::mem::transmute::<*const c_void, WlanCloseHandleFn>(p_close),
-                    // SAFETY: Non-null `GetProcAddress` pointer for `WlanEnumInterfaces`.
-                    enum_ifaces: std::mem::transmute::<*const c_void, WlanEnumInterfacesFn>(p_enum),
-                    // SAFETY: Non-null `GetProcAddress` pointer for `WlanFreeMemory`.
-                    free_mem: std::mem::transmute::<*const c_void, WlanFreeMemoryFn>(p_free),
-                    // SAFETY: Non-null `GetProcAddress` pointer for `WlanQueryInterface`.
-                    query_iface: std::mem::transmute::<*const c_void, WlanQueryInterfaceFn>(p_query),
-                    // SAFETY: Non-null `GetProcAddress` pointer for `WlanSetInterface`.
-                    set_iface: std::mem::transmute::<*const c_void, WlanSetInterfaceFn>(p_set),
-                })
-            }
+            })
+            .as_ref()
         }
     }
 

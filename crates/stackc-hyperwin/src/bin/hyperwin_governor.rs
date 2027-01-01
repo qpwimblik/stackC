@@ -138,6 +138,7 @@ mod win32_hyperwin {
     #[link(name = "user32")]
     extern "system" {
         fn FindWindowW(cls: *const u16, name: *const u16) -> HWND;
+        fn DestroyWindow(hwnd: HWND) -> i32;
     }
 
     #[link(name = "shell32")]
@@ -149,6 +150,8 @@ mod win32_hyperwin {
     #[link(name = "ole32")]
     extern "system" {
         fn CoTaskMemFree(pv: *mut std::ffi::c_void);
+        fn CoInitializeEx(pv_reserved: *mut std::ffi::c_void, dw_co_init: u32) -> i32;
+        fn CoUninitialize();
     }
 
     struct BgTelemetrySample {
@@ -175,6 +178,7 @@ mod win32_hyperwin {
         None,
         ShowWindow,
         HideWindow,
+        DestroyWindow,
         PickColdFolder,
         ShellPath(String, bool),
         LaunchSniffnet,
@@ -218,6 +222,9 @@ mod win32_hyperwin {
             }
             PostWin32Op::HideWindow => {
                 ShowWindow(hwnd, SW_HIDE);
+            }
+            PostWin32Op::DestroyWindow => {
+                DestroyWindow(hwnd);
             }
             PostWin32Op::PickColdFolder => {
                 if let Some(dir) = pick_folder(hwnd) {
@@ -1413,7 +1420,7 @@ mod win32_hyperwin {
 
     fn launch_or_focus_rwkv_chat(hwnd: HWND) -> String {
         let Some(exe) = find_rwkv_chat_exe() else {
-            return "hyper_rwkv_chat.exe not found (build or reinstall HyperWin v4.5)".to_string();
+            return "hyper_rwkv_chat.exe not found (build or reinstall HyperWin v4.9.0)".to_string();
         };
         let (op, f) = (to_wide("open"), to_wide(&exe.to_string_lossy()));
         let dir = exe.parent().map(|p| to_wide(&p.to_string_lossy())).unwrap_or_else(|| vec![0]);
@@ -1435,7 +1442,7 @@ mod win32_hyperwin {
             }
         }
         let Some(exe) = find_rwkv_chat_exe() else {
-            return "hyper_rwkv_chat.exe not found (build or reinstall HyperWin v4.5)".to_string();
+            return "hyper_rwkv_chat.exe not found (build or reinstall HyperWin v4.9.0)".to_string();
         };
         let (op, f, arg) = (to_wide("open"), to_wide(&exe.to_string_lossy()), to_wide("--start-learning"));
         let dir = exe.parent().map(|p| to_wide(&p.to_string_lossy())).unwrap_or_else(|| vec![0]);
@@ -1639,11 +1646,6 @@ mod win32_hyperwin {
                         dispatch_hyperwin_action(hwnd, sh, HyperWinAction::MinimizeToTray)
                     } else if sh.gui.tab == HyperWinTab::Search && wparam == VK_RETURN {
                         dispatch_hyperwin_action(hwnd, sh, HyperWinAction::RunSearch)
-                    } else if sh.gui.tab == HyperWinTab::Search && wparam == VK_BACK {
-                        sh.gui.search_query.pop();
-                        sh.gui.run_search_now();
-                        sh.gui.render();
-                        PostWin32Op::None
                     } else {
                         PostWin32Op::None
                     }
@@ -1721,8 +1723,7 @@ mod win32_hyperwin {
                         CMD_EXIT => {
                             sh.allow_exit = true;
                             sh.bg_stop.store(true, Ordering::Relaxed);
-                            PostQuitMessage(0);
-                            PostWin32Op::None
+                            PostWin32Op::DestroyWindow
                         }
                         _ => PostWin32Op::None,
                     }
@@ -1807,6 +1808,16 @@ pub fn launch_gui(start_in_tray: bool, from_installer: bool) -> i32 {
     let mtx = to_wide("Local\\HyperWinGovernorSingleInstance");
     // SAFETY: Standard Win32 single-instance mutex & window creation; null checks handled cleanly.
     unsafe {
+        let co_hr = CoInitializeEx(std::ptr::null_mut(), 0x2); // COINIT_APARTMENTTHREADED for SHBrowseForFolderW
+        struct StaComGuard(bool);
+        impl Drop for StaComGuard {
+            fn drop(&mut self) {
+                if self.0 {
+                    unsafe { CoUninitialize(); }
+                }
+            }
+        }
+        let _sta_com = StaComGuard(co_hr >= 0);
         let _h_mtx = CreateMutexW(std::ptr::null_mut(), 0, mtx.as_ptr());
         if GetLastError() == 183 {
             let prev = FindWindowW(cls.as_ptr(), std::ptr::null());
@@ -2144,7 +2155,7 @@ if args.iter().any(|a| a == "--help" || a == "-h") {
            hyperwin_governor.exe --tray               Start silently minimized in tray\n\
            hyperwin_governor.exe --from-installer     Launch after MSI install & promote Win11 tray icon\n\
            hyperwin_governor.exe --stop-daemon        Cleanly stop running tray daemon\n\
-           hyperwin_governor.exe --status             Print live v4.3 telemetry line\n\
+           hyperwin_governor.exe --status             Print live v4.9.0 telemetry line\n\
            hyperwin_governor.exe --full-stats         Print complete multi-section stats\n\
            hyperwin_governor.exe --rtx-vsr            Print RTX Video / VSR Optimizer report\n\
            hyperwin_governor.exe --video-fps-bench    Print Cadence, BalTrit64 & seam_trit64 FPS Lab\n\

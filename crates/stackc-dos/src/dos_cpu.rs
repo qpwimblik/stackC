@@ -499,9 +499,9 @@ impl DosVfs {
         }
     }
 
-    pub fn open_handle(&mut self, dos_path: &str, create_or_write: bool) -> Result<u16, String> {
+    pub fn open_handle(&mut self, dos_path: &str, create_trunc: bool, writable: bool) -> Result<u16, String> {
         let (drive, rel) = self.resolve_dos_path(dos_path)?;
-        let data = if create_or_write {
+        let data = if create_trunc {
             Vec::new()
         } else {
             self.read_file(dos_path)?
@@ -515,8 +515,8 @@ impl DosVfs {
                 rel,
                 data,
                 pos: 0,
-                dirty: create_or_write,
-                writable: create_or_write,
+                dirty: create_trunc,
+                writable,
             },
         );
         Ok(id)
@@ -527,7 +527,7 @@ impl DosVfs {
             return Err("invalid handle".into());
         };
         if h.writable && h.dirty {
-            let full = format!("{}:{}", h.drive, h.rel);
+            let full = format!("{}:\\{}", h.drive, h.rel.replace('/', "\\"));
             self.write_file(&full, &h.data)?;
         }
         Ok(())
@@ -1048,7 +1048,8 @@ impl DosCpu {
         self.exit_code = None;
         self.fault_msg = None;
         self.stdout_capture.clear();
-        self.next_free_para = load_seg + ((payload.len() as u16 + 15) >> 4) + 0x200;
+        let paras = payload.len().div_ceil(16).min(u16::MAX as usize) as u16;
+        self.next_free_para = load_seg.saturating_add(paras).saturating_add(0x200);
         Ok(())
     }
 
@@ -1671,8 +1672,9 @@ impl DosCpu {
             }
             0x3C | 0x3D => {
                 let path = self.read_asciiz(self.segs[3], self.r16(2) as u32);
-                let writable = ah == 0x3C || (self.r8(0) & 3) != 0;
-                match vfs.open_handle(&path, writable) {
+                let create_trunc = ah == 0x3C;
+                let writable = create_trunc || (self.r8(0) & 3) != 0;
+                match vfs.open_handle(&path, create_trunc, writable) {
                     Ok(h) => {
                         self.w16(0, h);
                         self.eflags &= !CF;
@@ -1702,6 +1704,10 @@ impl DosCpu {
                     let avail = fh.data.len().saturating_sub(fh.pos).min(cnt);
                     tmp.extend_from_slice(&fh.data[fh.pos..fh.pos + avail]);
                     fh.pos += avail;
+                } else {
+                    self.w16(0, 6);
+                    self.eflags |= CF;
+                    return;
                 }
                 for (i, &b) in tmp.iter().enumerate() {
                     let p = self.phys(ds, dx + i as u32);
@@ -1986,7 +1992,7 @@ impl DosCpu {
                     }
                     dir_p
                 };
-                match vfs.open_handle(&target, true) {
+                match vfs.open_handle(&target, true, true) {
                     Ok(h) => { self.w16(0, h); self.eflags &= !CF; }
                     Err(_) => { self.w16(0, 5); self.eflags |= CF; }
                 }
@@ -2099,6 +2105,50 @@ mod tests {
         cpu.w8(4, 0x36);
         cpu.dispatch_interrupt(0x21, &mut rw, &mut vid, &cfg, &plan, &pool);
         assert_eq!(cpu.r16(0), 8);
+
+        // INT 21h AH=3Dh (AL=2 RW) must preserve existing bytes instead of truncating.
+        rw.write_file("C:\\SUB\\KEEP.TXT", b"abcdef").expect("seed keep");
+        let name = b"C:\\SUB\\KEEP.TXT\0";
+        let ds = cpu.segs[3];
+        let base_off = 0x0500u32;
+        for (i, &b) in name.iter().enumerate() {
+            let p = cpu.phys(ds, base_off + i as u32);
+            cpu.mem[p] = b;
+        }
+        cpu.w16(2, base_off as u16); // DX
+        cpu.w16(0, 0x3D02); // AH=3Dh, AL=2 (read/write)
+        cpu.dispatch_interrupt(0x21, &mut rw, &mut vid, &cfg, &plan, &pool);
+        assert_eq!(cpu.eflags & CF, 0, "AH=3Dh RW open failed");
+        let h = cpu.r16(0);
+        assert_eq!(rw.read_file("C:\\SUB\\KEEP.TXT").expect("after open"), b"abcdef");
+        cpu.w16(3, h); // BX = handle
+        cpu.w16(0, 0x3E00); // AH=3Eh close
+        cpu.dispatch_interrupt(0x21, &mut rw, &mut vid, &cfg, &plan, &pool);
+
+        // INT 21h AH=3Fh on invalid handle must return AX=6 and CF=1.
+        cpu.w16(3, 99);
+        cpu.w16(1, 4);
+        cpu.w16(2, 0x0600);
+        cpu.w16(0, 0x3F00);
+        cpu.dispatch_interrupt(0x21, &mut rw, &mut vid, &cfg, &plan, &pool);
+        assert_ne!(cpu.eflags & CF, 0, "expected CF=1 on invalid handle read");
+        assert_eq!(cpu.r16(0), 6, "expected AX=6 on invalid handle read");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn close_handle_preserves_subdir_separator() {
+        let tmp = std::env::temp_dir().join(format!("stackc_dos_hclose_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("SUB")).expect("mkdir");
+        let mut vfs = DosVfs::default();
+        vfs.mount_host_dir('C', tmp.clone()).expect("mount");
+        let hid = vfs.open_handle("C:\\SUB\\FILE.TXT", true, true).expect("open");
+        vfs.handles.get_mut(&hid).expect("handle").data = b"SUBDIR_OK".to_vec();
+        vfs.handles.get_mut(&hid).expect("handle").dirty = true;
+        vfs.close_handle(hid).expect("close");
+        assert_eq!(std::fs::read(tmp.join("SUB").join("FILE.TXT")).expect("read"), b"SUBDIR_OK");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

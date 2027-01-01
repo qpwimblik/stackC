@@ -70,12 +70,11 @@ mod ort_face {
 
     #[link(name = "kernel32")]
     extern "system" {
-        fn LoadLibraryExW(lp_lib_file_name: *const u16, h_file: isize, dw_flags: u32) -> isize;
         fn GetProcAddress(h_module: isize, lp_proc_name: *const u8) -> *const c_void;
-        fn FreeLibrary(h_lib_module: isize) -> i32;
     }
 
-    const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 0x0000_0008;
+    use crate::hyper_conv_esrgan::load_ort_dll_cached;
+
     const ORT_API_VERSION_14: u32 = 14;
     const ORT_LOGGING_ERROR: i32 = 3;
     const ORT_SEQUENTIAL: i32 = 0;
@@ -99,6 +98,7 @@ mod ort_face {
     const SLOT_SESSION_GET_OUTPUT_NAME: usize = 37;
     const SLOT_CREATE_TENSOR_WITH_DATA: usize = 49;
     const SLOT_GET_TENSOR_MUTABLE_DATA: usize = 51;
+    const SLOT_GET_TENSOR_ELEMENT_TYPE: usize = 60;
     const SLOT_GET_DIMENSIONS_COUNT: usize = 61;
     const SLOT_GET_DIMENSIONS: usize = 62;
     const SLOT_GET_ELEMENT_COUNT: usize = 64;
@@ -125,7 +125,6 @@ mod ort_face {
     }
 
     pub struct FaceOrtSession {
-        h_lib: isize,
         api: *const *const c_void,
         env: *mut c_void,
         opts: *mut c_void,
@@ -165,14 +164,9 @@ mod ort_face {
         }
 
         fn open_with_ep(dll_path: &Path, model_path: &Path, try_dml: bool, adapter_id: i32) -> Result<Self, String> {
-            let dll_w = to_wide(&dll_path.to_string_lossy());
-            let h_lib = unsafe { LoadLibraryExW(dll_w.as_ptr(), 0, LOAD_WITH_ALTERED_SEARCH_PATH) };
-            if h_lib == 0 {
-                return Err(format!("LoadLibraryExW failed for {}", dll_path.display()));
-            }
+            let h_lib = load_ort_dll_cached(dll_path)?;
             let proc_base = unsafe { GetProcAddress(h_lib, b"OrtGetApiBase\0".as_ptr()) };
             if proc_base.is_null() {
-                unsafe { FreeLibrary(h_lib) };
                 return Err("OrtGetApiBase missing".to_string());
             }
             let proc_dml = if try_dml {
@@ -241,7 +235,10 @@ mod ort_face {
                     if !using_dml {
                         let set_thr: unsafe extern "system" fn(*mut c_void, i32) -> *mut c_void =
                             Self::fn_at(api, SLOT_SET_INTRA_OP_THREADS);
-                        let _ = Self::check_status(api, set_thr(opts, 6), "SetIntraOpNumThreads");
+                        let thr = std::thread::available_parallelism()
+                            .map(|n| (n.get() / 2).clamp(2, 8) as i32)
+                            .unwrap_or(4);
+                        let _ = Self::check_status(api, set_thr(opts, thr), "SetIntraOpNumThreads");
                     }
 
                     let model_w = to_wide(&model_path.to_string_lossy());
@@ -259,8 +256,28 @@ mod ort_face {
                         Self::fn_at(api, SLOT_CREATE_CPU_MEMORY_INFO);
                     let get_alloc: unsafe extern "system" fn(*mut *mut c_void) -> *mut c_void =
                         Self::fn_at(api, SLOT_GET_ALLOCATOR_DEFAULT);
-                    let _ = Self::check_status(api, create_mi(ORT_ARENA_ALLOC, ORT_MEM_DEFAULT, &mut mem_info), "CreateMemInfo");
-                    let _ = Self::check_status(api, get_alloc(&mut allocator), "GetAllocator");
+                    if let Err(e) = Self::check_status(api, create_mi(ORT_ARENA_ALLOC, ORT_MEM_DEFAULT, &mut mem_info), "CreateMemInfo")
+                        .and_then(|()| Self::check_status(api, get_alloc(&mut allocator), "GetAllocator"))
+                    {
+                        let rel_sess: unsafe extern "system" fn(*mut c_void) = Self::fn_at(api, SLOT_RELEASE_SESSION);
+                        let rel_opts: unsafe extern "system" fn(*mut c_void) = Self::fn_at(api, SLOT_RELEASE_SESSION_OPTIONS);
+                        let rel_env: unsafe extern "system" fn(*mut c_void) = Self::fn_at(api, SLOT_RELEASE_ENV);
+                        rel_sess(session);
+                        rel_opts(opts);
+                        rel_env(env);
+                        return Err(e);
+                    }
+                    if mem_info.is_null() || allocator.is_null() {
+                        let rel_mi: unsafe extern "system" fn(*mut c_void) = Self::fn_at(api, SLOT_RELEASE_MEMORY_INFO);
+                        let rel_sess: unsafe extern "system" fn(*mut c_void) = Self::fn_at(api, SLOT_RELEASE_SESSION);
+                        let rel_opts: unsafe extern "system" fn(*mut c_void) = Self::fn_at(api, SLOT_RELEASE_SESSION_OPTIONS);
+                        let rel_env: unsafe extern "system" fn(*mut c_void) = Self::fn_at(api, SLOT_RELEASE_ENV);
+                        if !mem_info.is_null() { rel_mi(mem_info); }
+                        rel_sess(session);
+                        rel_opts(opts);
+                        rel_env(env);
+                        return Err("ORT returned null mem_info or allocator".to_string());
+                    }
 
                     let get_ic: unsafe extern "system" fn(*const c_void, *mut usize) -> *mut c_void = Self::fn_at(api, SLOT_SESSION_GET_INPUT_COUNT);
                     let get_oc: unsafe extern "system" fn(*const c_void, *mut usize) -> *mut c_void = Self::fn_at(api, SLOT_SESSION_GET_OUTPUT_COUNT);
@@ -268,34 +285,55 @@ mod ort_face {
                     let get_on: unsafe extern "system" fn(*const c_void, usize, *mut c_void, *mut *mut c_char) -> *mut c_void = Self::fn_at(api, SLOT_SESSION_GET_OUTPUT_NAME);
                     let free_fn: unsafe extern "system" fn(*mut c_void, *mut c_void) -> *mut c_void = Self::fn_at(api, SLOT_ALLOCATOR_FREE);
 
+                    let mut init_err: Option<String> = None;
                     let (mut ic, mut oc) = (0usize, 0usize);
-                    Self::check_status(api, get_ic(session, &mut ic), "GetInputCount")?;
-                    Self::check_status(api, get_oc(session, &mut oc), "GetOutputCount")?;
+                    if let Err(e) = Self::check_status(api, get_ic(session, &mut ic), "GetInputCount") {
+                        init_err = Some(e);
+                    } else if let Err(e) = Self::check_status(api, get_oc(session, &mut oc), "GetOutputCount") {
+                        init_err = Some(e);
+                    }
                     let mut input_names = Vec::with_capacity(ic);
                     let mut output_names = Vec::with_capacity(oc);
-                    for i in 0..ic {
-                        let mut p: *mut c_char = std::ptr::null_mut();
-                        Self::check_status(api, get_in(session, i, allocator, &mut p), "GetInputName")?;
-                        if !p.is_null() {
-                            input_names.push(CStr::from_ptr(p).to_string_lossy().into_owned());
-                            let _ = free_fn(allocator, p as *mut c_void);
+                    if init_err.is_none() {
+                        for i in 0..ic {
+                            let mut p: *mut c_char = std::ptr::null_mut();
+                            if let Err(e) = Self::check_status(api, get_in(session, i, allocator, &mut p), "GetInputName") {
+                                init_err = Some(e);
+                                break;
+                            }
+                            if !p.is_null() {
+                                input_names.push(CStr::from_ptr(p).to_string_lossy().into_owned());
+                                let _ = free_fn(allocator, p as *mut c_void);
+                            }
                         }
                     }
-                    for i in 0..oc {
-                        let mut p: *mut c_char = std::ptr::null_mut();
-                        Self::check_status(api, get_on(session, i, allocator, &mut p), "GetOutputName")?;
-                        if !p.is_null() {
-                            output_names.push(CStr::from_ptr(p).to_string_lossy().into_owned());
-                            let _ = free_fn(allocator, p as *mut c_void);
+                    if init_err.is_none() {
+                        for i in 0..oc {
+                            let mut p: *mut c_char = std::ptr::null_mut();
+                            if let Err(e) = Self::check_status(api, get_on(session, i, allocator, &mut p), "GetOutputName") {
+                                init_err = Some(e);
+                                break;
+                            }
+                            if !p.is_null() {
+                                output_names.push(CStr::from_ptr(p).to_string_lossy().into_owned());
+                                let _ = free_fn(allocator, p as *mut c_void);
+                            }
                         }
                     }
-                    Ok(Self { h_lib, api, env, opts, session, mem_info, allocator, input_names, output_names, using_dml })
+                    if let Some(e) = init_err {
+                        if !mem_info.is_null() { let f: unsafe extern "system" fn(*mut c_void) = Self::fn_at(api, SLOT_RELEASE_MEMORY_INFO); f(mem_info); }
+                        let rel_sess: unsafe extern "system" fn(*mut c_void) = Self::fn_at(api, SLOT_RELEASE_SESSION);
+                        let rel_opts: unsafe extern "system" fn(*mut c_void) = Self::fn_at(api, SLOT_RELEASE_SESSION_OPTIONS);
+                        let rel_env: unsafe extern "system" fn(*mut c_void) = Self::fn_at(api, SLOT_RELEASE_ENV);
+                        rel_sess(session);
+                        rel_opts(opts);
+                        rel_env(env);
+                        return Err(e);
+                    }
+                    Ok(Self { api, env, opts, session, mem_info, allocator, input_names, output_names, using_dml })
                 }
             })();
 
-            if res.is_err() {
-                unsafe { FreeLibrary(h_lib) };
-            }
             res
         }
 
@@ -321,6 +359,7 @@ mod ort_face {
                 let rel_val: unsafe extern "system" fn(*mut c_void) = Self::fn_at(self.api, SLOT_RELEASE_VALUE);
                 let get_data: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> *mut c_void = Self::fn_at(self.api, SLOT_GET_TENSOR_MUTABLE_DATA);
                 let get_info: unsafe extern "system" fn(*const c_void, *mut *mut c_void) -> *mut c_void = Self::fn_at(self.api, SLOT_GET_TENSOR_TYPE_AND_SHAPE);
+                let get_et: unsafe extern "system" fn(*const c_void, *mut u32) -> *mut c_void = Self::fn_at(self.api, SLOT_GET_TENSOR_ELEMENT_TYPE);
                 let get_dc: unsafe extern "system" fn(*const c_void, *mut usize) -> *mut c_void = Self::fn_at(self.api, SLOT_GET_DIMENSIONS_COUNT);
                 let get_dims: unsafe extern "system" fn(*const c_void, *mut i64, usize) -> *mut c_void = Self::fn_at(self.api, SLOT_GET_DIMENSIONS);
                 let get_cnt: unsafe extern "system" fn(*const c_void, *mut usize) -> *mut c_void = Self::fn_at(self.api, SLOT_GET_ELEMENT_COUNT);
@@ -361,17 +400,26 @@ mod ort_face {
                         return Err("ORT null output tensor".to_string());
                     }
                     let (mut info, mut raw) = (std::ptr::null_mut(), std::ptr::null_mut());
-                    let (mut dc, mut cnt) = (0usize, 0usize);
+                    let (mut dc, mut cnt, mut et) = (0usize, 0usize, 0u32);
                     let s1 = Self::check_status(self.api, get_info(po, &mut info), "GetTypeAndShape");
-                    let s2 = if s1.is_ok() { Self::check_status(self.api, get_dc(info, &mut dc), "GetDimCount") } else { Ok(()) };
+                    let s_et = if s1.is_ok() { Self::check_status(self.api, get_et(info, &mut et), "GetElemType") } else { Ok(()) };
+                    let s2 = if s1.is_ok() && s_et.is_ok() { Self::check_status(self.api, get_dc(info, &mut dc), "GetDimCount") } else { Ok(()) };
                     let mut dims = vec![0i64; dc];
-                    let s3 = if s1.is_ok() && s2.is_ok() { Self::check_status(self.api, get_dims(info, dims.as_mut_ptr(), dc), "GetDims") } else { Ok(()) };
-                    let s4 = if s1.is_ok() && s2.is_ok() && s3.is_ok() { Self::check_status(self.api, get_cnt(info, &mut cnt), "GetElemCount") } else { Ok(()) };
-                    let s5 = if s1.is_ok() && s4.is_ok() { Self::check_status(self.api, get_data(po, &mut raw), "GetData") } else { Ok(()) };
+                    let s3 = if s1.is_ok() && s_et.is_ok() && s2.is_ok() { Self::check_status(self.api, get_dims(info, dims.as_mut_ptr(), dc), "GetDims") } else { Ok(()) };
+                    let s4 = if s1.is_ok() && s_et.is_ok() && s2.is_ok() && s3.is_ok() { Self::check_status(self.api, get_cnt(info, &mut cnt), "GetElemCount") } else { Ok(()) };
+                    let s5 = if s1.is_ok() && s_et.is_ok() && s4.is_ok() { Self::check_status(self.api, get_data(po, &mut raw), "GetData") } else { Ok(()) };
                     if !info.is_null() { rel_info(info); }
-                    if let Err(e) = s1.and(s2).and(s3).and(s4).and(s5) {
+                    if let Err(e) = s1.and(s_et).and(s2).and(s3).and(s4).and(s5) {
                         for &rem in &out_vals[idx..] { if !rem.is_null() { rel_val(rem); } }
                         return Err(e);
+                    }
+                    if et != ONNX_TENSOR_FLOAT {
+                        for &rem in &out_vals[idx..] {
+                            if !rem.is_null() {
+                                rel_val(rem);
+                            }
+                        }
+                        return Err(format!("ORT output tensor elem_type={} (expected FLOAT={})", et, ONNX_TENSOR_FLOAT));
                     }
                     if cnt > 0 && raw.is_null() {
                         for &rem in &out_vals[idx..] {
@@ -404,7 +452,6 @@ mod ort_face {
                 if !self.opts.is_null() { let f: unsafe extern "system" fn(*mut c_void) = Self::fn_at(self.api, SLOT_RELEASE_SESSION_OPTIONS); f(self.opts); }
                 if !self.env.is_null() { let f: unsafe extern "system" fn(*mut c_void) = Self::fn_at(self.api, SLOT_RELEASE_ENV); f(self.env); }
                 let _ = self.allocator;
-                FreeLibrary(self.h_lib);
             }
         }
     }
@@ -594,7 +641,7 @@ impl FaceRestoreEngine {
     }
 
     #[cfg(windows)]
-    fn parse_ultraface_outputs(&self) -> Vec<[f32; 4]> {
+    fn parse_ultraface_outputs(&self, w: usize, h: usize) -> Vec<[f32; 4]> {
         let in_name = self.uf.input_names.first().map(String::as_str).unwrap_or("input");
         let out_names: Vec<&str> = self.uf.output_names.iter().map(String::as_str).collect();
         if out_names.len() < 2 {
@@ -608,6 +655,9 @@ impl FaceRestoreEngine {
         } else {
             (&outs[1].1, &outs[0].1)
         };
+        let wf = (w.max(1)) as f32;
+        let hf = (h.max(1)) as f32;
+        let max_side_px = wf.min(hf) * 0.95;
         let n = (scores.len() / 2).min(boxes.len() / 4);
         let mut cands: Vec<(f32, [f32; 4])> = Vec::new();
         for i in 0..n {
@@ -620,13 +670,16 @@ impl FaceRestoreEngine {
             let bw = x1 - x0;
             let bh = y1 - y0;
             if bw < 0.020 || bh < 0.025 { continue; }
-            let side = (bw.max(bh) * 1.22).min(0.95);
+            // Pixel-square crop so aspect-ratio frames do not stretch faces into ellipses.
+            let side_px = ((bw * wf).max(bh * hf) * 1.22).min(max_side_px);
+            let sw = (side_px / wf).min(1.0);
+            let sh = (side_px / hf).min(1.0);
             let cx = (x0 + x1) * 0.5;
             let cy = (y0 + y1) * 0.5 + bh * 0.04;
-            let bx0 = (cx - side * 0.5).clamp(0.0, 1.0 - side);
-            let by0 = (cy - side * 0.5).clamp(0.0, 1.0 - side);
+            let bx0 = (cx - sw * 0.5).clamp(0.0, 1.0 - sw);
+            let by0 = (cy - sh * 0.5).clamp(0.0, 1.0 - sh);
             let rank = sc * (bw * bh).sqrt();
-            cands.push((rank, [bx0, by0, (bx0 + side).min(1.0), (by0 + side).min(1.0)]));
+            cands.push((rank, [bx0, by0, (bx0 + sw).min(1.0), (by0 + sh).min(1.0)]));
         }
         cands.sort_by(|a, b| b.0.total_cmp(&a.0));
         let mut picked: Vec<[f32; 4]> = Vec::with_capacity(MAX_FACES);
@@ -663,7 +716,7 @@ impl FaceRestoreEngine {
                 }
             }
         }
-        self.parse_ultraface_outputs()
+        self.parse_ultraface_outputs(w, h)
     }
 
     #[cfg(windows)]
@@ -689,7 +742,7 @@ impl FaceRestoreEngine {
                 self.uf_inp[2 * pl + idx] = b;
             }
         }
-        self.parse_ultraface_outputs()
+        self.parse_ultraface_outputs(w, h)
     }
 
     fn update_tracks(&mut self, dets: Vec<[f32; 4]>, scene_cut: bool) -> Vec<(usize, [f32; 4], (f32, f32))> {
@@ -697,8 +750,9 @@ impl FaceRestoreEngine {
             self.slots.clear();
         }
         let mut matched = vec![false; dets.len()];
-        let mut active = Vec::new();
-        for (si, sl) in self.slots.iter_mut().enumerate() {
+        let mut active_updates: Vec<(usize, [f32; 4], (f32, f32))> = Vec::new();
+        let mut surviving = Vec::with_capacity(self.slots.len());
+        for mut sl in self.slots.drain(..) {
             let pred = [
                 (sl.box_f[0] + sl.vel_c[0]).clamp(0.0, 1.0),
                 (sl.box_f[1] + sl.vel_c[1]).clamp(0.0, 1.0),
@@ -732,20 +786,25 @@ impl FaceRestoreEngine {
                 sl.vel_c = [(ncx - old_cx) * 0.5, (ncy - old_cy) * 0.5];
                 sl.box_f = nb;
                 sl.missed = 0;
-                active.push((si, nb, shift));
+                let new_si = surviving.len();
+                surviving.push(sl);
+                active_updates.push((new_si, nb, shift));
             } else {
                 sl.missed += 1;
+                if sl.missed <= 3 {
+                    surviving.push(sl);
+                }
             }
         }
-        self.slots.retain(|s| s.missed <= 3);
+        self.slots = surviving;
         for (di, &db) in dets.iter().enumerate() {
             if !matched[di] && self.slots.len() < MAX_FACES {
                 let si = self.slots.len();
                 self.slots.push(TrackedFaceSlot { box_f: db, vel_c: [0.0, 0.0], prev_crop_512: None, missed: 0 });
-                active.push((si, db, (0.0, 0.0)));
+                active_updates.push((si, db, (0.0, 0.0)));
             }
         }
-        active
+        active_updates
     }
 
     #[cfg(windows)]

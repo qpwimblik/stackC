@@ -324,7 +324,6 @@ mod win32_creator_web {
 
     #[link(name = "kernel32")]
     extern "system" {
-        fn LoadLibraryA(lpLibFileName: *const u8) -> isize;
         fn FreeLibrary(hLibModule: isize) -> i32;
         fn GetProcAddress(hModule: isize, lpProcName: *const u8) -> *const c_void;
     }
@@ -419,7 +418,7 @@ mod win32_creator_web {
 
         // SAFETY: Valid kernel32.dll dynamic lookup and initialized C structs.
         unsafe {
-            let h_k32 = LoadLibraryA(b"kernel32.dll\0".as_ptr());
+            let h_k32 = stackc::deep_hw::load_system_dll_a(b"kernel32.dll\0");
             if h_k32 != 0 {
                 if let Some(gm) = cw_load_fn::<GlobalMemFn>(h_k32, b"GlobalMemoryStatusEx\0") {
                     let mut st: MemoryStatusEx = std::mem::zeroed();
@@ -610,10 +609,39 @@ mod win32_creator_web {
         )
     }
 
+    fn ps_b64_utf16le(script: &str) -> String {
+        const LUT: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut bytes = Vec::with_capacity(script.len() * 2);
+        for u in script.encode_utf16() {
+            bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+        for chunk in bytes.chunks(3) {
+            let b0 = chunk[0] as usize;
+            let b1 = chunk.get(1).copied().unwrap_or(0) as usize;
+            let b2 = chunk.get(2).copied().unwrap_or(0) as usize;
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(LUT[(n >> 18) & 63] as char);
+            out.push(LUT[(n >> 12) & 63] as char);
+            if chunk.len() > 1 {
+                out.push(LUT[(n >> 6) & 63] as char);
+            } else {
+                out.push('=');
+            }
+            if chunk.len() > 2 {
+                out.push(LUT[n & 63] as char);
+            } else {
+                out.push('=');
+            }
+        }
+        out
+    }
+
     fn launch_uac_ps(script: &str, ok_msg: &str) -> String {
         let op = cw_wide("runas");
         let file = cw_wide("powershell.exe");
-        let args = format!("-NoProfile -ExecutionPolicy Bypass -Command \"{}\"", script);
+        let enc = ps_b64_utf16le(script);
+        let args = format!("-NoProfile -ExecutionPolicy Bypass -EncodedCommand {}", enc);
         let params = cw_wide(&args);
         // SAFETY: Valid null-terminated UTF-16 strings passed to Win32 ShellExecuteW("runas").
         let rc = unsafe { ShellExecuteW(0, op.as_ptr(), file.as_ptr(), params.as_ptr(), std::ptr::null(), 0) };
@@ -639,8 +667,19 @@ mod win32_creator_web {
     }
 
     pub fn trigger_creator_tdr_pagefile_uac() -> String {
-        let ps = "Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers' -Name TdrDelay -Type DWord -Value 20 -Force; Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers' -Name TdrDdiDelay -Type DWord -Value 20 -Force; Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management' -Name PagingFiles -Type MultiString -Value @('C:\\pagefile.sys 8192 8192') -Force; Add-MpPreference -ExclusionPath \"$env:LOCALAPPDATA\\Blender Foundation\",\"$env:LOCALAPPDATA\\UnrealEngine\\Common\\DerivedDataCache\" -ErrorAction SilentlyContinue";
-        launch_uac_ps(ps, "UAC launched: TdrDelay=20s + Fixed 8GB Pagefile + Creator Cache Defender Exclusions")
+        let local_app = std::env::var("LOCALAPPDATA").unwrap_or_default();
+        let mut ps = String::from(
+            "Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers' -Name TdrDelay -Type DWord -Value 20 -Force; Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers' -Name TdrDdiDelay -Type DWord -Value 20 -Force; Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management' -Name PagingFiles -Type MultiString -Value @('C:\\pagefile.sys 8192 8192') -Force"
+        );
+        if !local_app.is_empty() {
+            let bl = format!("{}\\Blender Foundation", local_app).replace('\'', "''");
+            let ue = format!("{}\\UnrealEngine\\Common\\DerivedDataCache", local_app).replace('\'', "''");
+            ps.push_str(&format!(
+                "; if (Get-Command Add-MpPreference -ErrorAction SilentlyContinue) {{ Add-MpPreference -ExclusionPath '{}','{}' -ErrorAction SilentlyContinue }}",
+                bl, ue
+            ));
+        }
+        launch_uac_ps(&ps, "UAC launched: TdrDelay=20s + Fixed 8GB Pagefile + Creator Cache Defender Exclusions")
     }
 }
 

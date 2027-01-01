@@ -5,7 +5,7 @@
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::thread;
 use std::time::Instant;
 
@@ -635,7 +635,7 @@ pub fn hc_audit_video_file_gpu(
     };
 
     if video_dur_s < 0.6 {
-        let mut child = Command::new(&tools.ffmpeg)
+        let mut child = hc_cmd_no_window(&tools.ffmpeg)
             .args(["-v", "error", "-i"])
             .arg(video_path)
             .args([
@@ -666,7 +666,7 @@ pub fn hc_audit_video_file_gpu(
         for i in 0..n {
             let ts = video_dur_s * ((i + 1) as f64) / ((n + 1) as f64);
             let ts_s = format!("{:.3}", ts.max(0.0));
-            let mut child = Command::new(&tools.ffmpeg)
+            let mut child = hc_cmd_no_window(&tools.ffmpeg)
                 .args(["-v", "error", "-ss", &ts_s, "-i"])
                 .arg(video_path)
                 .args([
@@ -694,7 +694,7 @@ pub fn hc_audit_video_file_gpu(
     }
 
     if decoded_cnt == 0 {
-        let mut child = Command::new(&tools.ffmpeg)
+        let mut child = hc_cmd_no_window(&tools.ffmpeg)
             .args(["-v", "error", "-i"])
             .arg(video_path)
             .args(["-an", "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "p010le", "pipe:1"])
@@ -1091,7 +1091,7 @@ pub(crate) fn hc_e1_process_esrgan_clip(
     let (src_fps_num, src_fps_den) = vp.effective_fps_ratio();
     let src_fps_s = format!("{}/{}", src_fps_num, src_fps_den);
     let src_bytes = sw * sh * 3;
-    let mut dec_cmd = Command::new(ffmpeg);
+    let mut dec_cmd = hc_cmd_no_window(ffmpeg);
     dec_cmd.args(["-v", "error", "-threads", "0", "-copyts", "-start_at_zero", "-i"]).arg(inp).arg("-an");
     if let Some(ref vf) = cond.ffmpeg_vf_prefix {
         dec_cmd.args(["-vf", vf]);
@@ -1365,7 +1365,7 @@ pub(crate) fn hc_e1_process_vsr_clip(
 
     let (vsr_fps_num, vsr_fps_den) = vp.effective_fps_ratio();
     let vsr_fps_s = format!("{}/{}", vsr_fps_num, vsr_fps_den);
-    let mut dec_cmd = Command::new(ffmpeg);
+    let mut dec_cmd = hc_cmd_no_window(ffmpeg);
     dec_cmd.args(["-v", "error", "-threads", "0", "-copyts", "-start_at_zero", "-i"]).arg(inp).arg("-an");
     if let Some(ref vf) = cond.ffmpeg_vf_prefix {
         dec_cmd.args(["-vf", vf]);
@@ -1864,7 +1864,7 @@ pub(crate) fn hc_e1_process_analytic_ultra_clip(
 
     let (src_fps_num, src_fps_den) = vp.effective_fps_ratio();
     let fps_s = format!("{}/{}", src_fps_num, src_fps_den);
-    let mut dec_cmd = Command::new(ffmpeg);
+    let mut dec_cmd = hc_cmd_no_window(ffmpeg);
     dec_cmd.args(["-v", "error", "-threads", "0", "-copyts", "-start_at_zero", "-i"]).arg(inp).arg("-an");
     let vf_prefix = match (cond.ffmpeg_vf_prefix.as_deref(), src_is_hdr && !hdr_en) {
         (Some(pre), true) => Some(format!(
@@ -2073,3 +2073,5 @@ pub(crate) fn hc_e1_process_analytic_ultra_clip(
     })
 }
 
+
+use crate::hyper_conv_media::hc_cmd_no_window;

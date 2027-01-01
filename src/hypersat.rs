@@ -2,6 +2,21 @@
 
 pub use crate::sae::hypersat_rt::*;
 
+/// Builds a canonical DIMACS CNF string from `num_vars` and space-separated clause bodies.
+pub fn build_dimacs_cnf(num_vars: usize, clauses: &[&str]) -> String {
+    let mut out = String::with_capacity(32 + clauses.len() * 16);
+    out.push_str("p cnf ");
+    out.push_str(&num_vars.to_string());
+    out.push(' ');
+    out.push_str(&clauses.len().to_string());
+    out.push('\n');
+    for cl in clauses {
+        out.push_str(cl.trim());
+        out.push('\n');
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -160,5 +175,22 @@ mod tests {
         let steps = ps.take_drat_steps();
         assert!(!steps.is_empty(), "expected non-empty DRAT trace on php6");
         assert!(verify_drat_rup(&php6.clauses, &steps), "DRAT/RUP check failed on php6");
+    }
+
+    #[test]
+    fn test_xor_parity_3var_sat_and_add_runtime_clause_invalidates_sat() {
+        // a ^ b ^ c = 1 encoded as 4 3-clauses (forbids even parity: 000, 011, 101, 110)
+        let xor_cnf = "p cnf 3 4\n1 2 3 0\n1 -2 -3 0\n-1 2 -3 0\n-1 -2 3 0\n";
+        let res = solve_text(xor_cnf, "cdcl", true);
+        assert_eq!(res.verdict, "SAT", "expected SAT on a^b^c=1, got {:?}", res);
+        assert!(res.ok && res.verified == 4);
+
+        // add_runtime_clause must invalidate cached self.sat flag
+        let base = parse_formula("p cnf 1 1\n1 0\n");
+        let enc: Vec<Vec<u32>> = base.clauses.iter().map(|cl| cl.iter().map(|&l| enc_lit(l)).collect()).collect();
+        let mut solver = CdclSolver::new(1, &enc, &[true]);
+        assert_eq!(solver.step_conflicts(100, 100), "SAT");
+        assert!(!solver.add_runtime_clause(&[-1]), "conflicting unit clause should make solver UNSAT");
+        assert!(!solver.sat, "add_runtime_clause must clear cached sat flag");
     }
 }

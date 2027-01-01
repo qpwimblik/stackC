@@ -526,6 +526,13 @@ pub struct SoftwareRenderer {
     pub color_buf: Vec<u8>,
     pub w: usize,
     pub h: usize,
+    sx: Vec<f32>,
+    sy: Vec<f32>,
+    sz: Vec<f32>,
+    sc_r: Vec<f32>,
+    sc_g: Vec<f32>,
+    sc_b: Vec<f32>,
+    sv_valid: Vec<bool>,
 }
 
 impl SoftwareRenderer {
@@ -536,6 +543,13 @@ impl SoftwareRenderer {
             color_buf: Vec::new(),
             w: 0,
             h: 0,
+            sx: Vec::new(),
+            sy: Vec::new(),
+            sz: Vec::new(),
+            sc_r: Vec::new(),
+            sc_g: Vec::new(),
+            sc_b: Vec::new(),
+            sv_valid: Vec::new(),
         }
     }
 
@@ -712,12 +726,13 @@ impl SoftwareRenderer {
         let preset = if st.model == ModelKind::Head { st.head_mat } else { st.pot_mat };
 
         let v_count = mesh.verts.len() / 16;
-        let mut sx = vec![0.0_f32; v_count];
-        let mut sy = vec![0.0_f32; v_count];
-        let mut sz = vec![0.0_f32; v_count];
-        let mut sc_r = vec![0.0_f32; v_count];
-        let mut sc_g = vec![0.0_f32; v_count];
-        let mut sc_b = vec![0.0_f32; v_count];
+        self.sx.resize(v_count, 0.0);
+        self.sy.resize(v_count, 0.0);
+        self.sz.resize(v_count, 0.0);
+        self.sc_r.resize(v_count, 0.0);
+        self.sc_g.resize(v_count, 0.0);
+        self.sc_b.resize(v_count, 0.0);
+        self.sv_valid.resize(v_count, false);
 
         let wf = w as f32;
         let hf = h as f32;
@@ -730,14 +745,19 @@ impl SoftwareRenderer {
             let cy = vp[1] * px + vp[5] * py + vp[9] * pz + vp[13];
             let _cz = vp[2] * px + vp[6] * py + vp[10] * pz + vp[14];
             let cw = vp[3] * px + vp[7] * py + vp[11] * pz + vp[15];
-            let iw = if cw.abs() > 1e-5 { 1.0 / cw } else { 1.0 };
-            sx[vi] = (cx * iw * 0.5 + 0.5) * wf;
-            sy[vi] = (0.5 - cy * iw * 0.5) * hf;
+            if cw <= 0.05 {
+                self.sv_valid[vi] = false;
+                continue;
+            }
+            self.sv_valid[vi] = true;
+            let iw = 1.0 / cw;
+            self.sx[vi] = (cx * iw * 0.5 + 0.5) * wf;
+            self.sy[vi] = (0.5 - cy * iw * 0.5) * hf;
             let dx_cam = px - eye[0];
             let dy_cam = py - eye[1];
             let dz_cam = pz - eye[2];
             let dist_v = (dx_cam * dx_cam + dy_cam * dy_cam + dz_cam * dz_cam).sqrt();
-            sz[vi] = hf_z_encode_f32(dist_v, 0.05, 4800.0, 1.35);
+            self.sz[vi] = hf_z_encode_f32(dist_v, 0.05, 4800.0, 1.35);
             let col = Self::shade_vertex_fallback(
                 mesh.verts[b + 11],
                 [mesh.verts[b + 12], mesh.verts[b + 13], mesh.verts[b + 14], mesh.verts[b + 15]],
@@ -749,9 +769,9 @@ impl SoftwareRenderer {
                 rig,
                 preset,
             );
-            sc_r[vi] = col[0];
-            sc_g[vi] = col[1];
-            sc_b[vi] = col[2];
+            self.sc_r[vi] = col[0];
+            self.sc_g[vi] = col[1];
+            self.sc_b[vi] = col[2];
         }
 
         let num_threads = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(1, 8));
@@ -759,6 +779,13 @@ impl SoftwareRenderer {
         let buf_ptr = &mut self.color_buf[..];
         let idx_slice = &mesh.idx[..];
         let tris = mesh.tris;
+        let sx_all = &self.sx[..];
+        let sy_all = &self.sy[..];
+        let sz_all = &self.sz[..];
+        let cr_all = &self.sc_r[..];
+        let cg_all = &self.sc_g[..];
+        let cb_all = &self.sc_b[..];
+        let sv_all = &self.sv_valid[..];
 
         std::thread::scope(|scope| {
             let mut rest = buf_ptr;
@@ -771,12 +798,13 @@ impl SoftwareRenderer {
                 let bh = y1 - y0;
                 let (band_px, tail) = rest.split_at_mut(bh * w * 4);
                 rest = tail;
-                let sx_r = &sx[..];
-                let sy_r = &sy[..];
-                let sz_r = &sz[..];
-                let cr_r = &sc_r[..];
-                let cg_r = &sc_g[..];
-                let cb_r = &sc_b[..];
+                let sx_r = sx_all;
+                let sy_r = sy_all;
+                let sz_r = sz_all;
+                let cr_r = cr_all;
+                let cg_r = cg_all;
+                let cb_r = cb_all;
+                let sv_r = sv_all;
                 scope.spawn(move || {
                     for y in y0..y1 {
                         let gy = (y as f32) / (h.max(1) as f32);
@@ -797,6 +825,9 @@ impl SoftwareRenderer {
                         let i0 = idx_slice[t * 3] as usize;
                         let i1 = idx_slice[t * 3 + 1] as usize;
                         let i2 = idx_slice[t * 3 + 2] as usize;
+                        if !sv_r[i0] || !sv_r[i1] || !sv_r[i2] {
+                            continue;
+                        }
                         let (x0, y0f, z0) = (sx_r[i0], sy_r[i0], sz_r[i0]);
                         let (x1, y1f, z1) = (sx_r[i1], sy_r[i1], sz_r[i1]);
                         let (x2, y2f, z2) = (sx_r[i2], sy_r[i2], sz_r[i2]);
@@ -1411,20 +1442,29 @@ pub mod win_ffi {
 
 
 #[cfg(windows)]
+static ACTIVE_WAV_BUF: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(windows)]
 pub fn win_play_wav_memory(wav: &[u8]) {
     if wav.len() >= 44 {
+        let mut guard = ACTIVE_WAV_BUF.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
+            let _ = win_ffi::PlaySoundW(std::ptr::null(), 0, 0);
+            guard.clear();
+            guard.extend_from_slice(wav);
             let flags = win_ffi::SND_MEMORY | win_ffi::SND_ASYNC | win_ffi::SND_NODEFAULT;
-            let _ = win_ffi::PlaySoundW(wav.as_ptr() as *const u16, 0, flags);
+            let _ = win_ffi::PlaySoundW(guard.as_ptr() as *const u16, 0, flags);
         }
     }
 }
 
 #[cfg(windows)]
 pub fn win_stop_audio() {
+    let mut guard = ACTIVE_WAV_BUF.lock().unwrap_or_else(|e| e.into_inner());
     unsafe {
         let _ = win_ffi::PlaySoundW(std::ptr::null(), 0, 0);
     }
+    guard.clear();
 }
 
 #[cfg(not(windows))]

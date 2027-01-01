@@ -151,8 +151,9 @@ fn hsat_pf_run_cdcl_worker(
                 }
             }
             if seen_glue < sg.len() && (rounds & 1) == 0 {
-                let to_imp: Vec<Vec<i32>> = sg[seen_glue..sg.len().min(seen_glue + 16)].to_vec();
-                seen_glue = sg.len();
+                let next_seen = sg.len().min(seen_glue + 16);
+                let to_imp: Vec<Vec<i32>> = sg[seen_glue..next_seen].to_vec();
+                seen_glue = next_seen;
                 drop(sg);
                 for cl in to_imp {
                     if !solver.add_runtime_clause(&cl) {
@@ -294,6 +295,33 @@ pub fn hsat_pf_solve_portfolio(
                 model: vec![0i8; n_vars],
             },
             winner_worker: "trivial".into(),
+            workers_used: 1,
+            shared_clauses: 0,
+            used_cuda_sls: false,
+        };
+    }
+
+    if n_cl >= 32 && crate::sat_maxsat_ext::hsat_mx_try_php_cardinality_unsat(n_vars, clauses) {
+        return PortfolioOutcome {
+            outcome: SatOutcome {
+                ok: false,
+                verdict: "UNSAT".into(),
+                num_vars: n_vars,
+                num_clauses: n_cl,
+                reduced_vars: 0,
+                reduced_clauses: 0,
+                peeled: 0,
+                sccs_merged: 0,
+                bve_eliminated: 0,
+                conflicts: 0,
+                propagations: 0,
+                flips: 0,
+                verified: 0,
+                mem_bytes: n_vars,
+                elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                model: Vec::new(),
+            },
+            winner_worker: "php_cardinality".into(),
             workers_used: 1,
             shared_clauses: 0,
             used_cuda_sls: false,

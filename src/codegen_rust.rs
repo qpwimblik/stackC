@@ -567,8 +567,16 @@ impl RsGenCtx {
         match e {
             Expr::Int { val, .. } => format!("{}_i64", val),
             Expr::Float { val, .. } => {
-                let s = format!("{:?}", val);
-                if s.contains('.') || s.contains('e') { s } else { format!("{}.0", s) }
+                if val.is_nan() {
+                    "f64::NAN".to_string()
+                } else if *val == f64::INFINITY {
+                    "f64::INFINITY".to_string()
+                } else if *val == f64::NEG_INFINITY {
+                    "f64::NEG_INFINITY".to_string()
+                } else {
+                    let s = format!("{:?}", val);
+                    if s.contains('.') || s.contains('e') { s } else { format!("{}.0", s) }
+                }
             }
             Expr::Bool { val, .. } => val.to_string(),
             Expr::Str { val, .. } => format!("{:?}.to_string()", val),
@@ -647,19 +655,21 @@ impl RsGenCtx {
                 let ts = self.emit_expr(target, indent, out);
                 let is = self.emit_expr(index, indent, out);
                 if matches!(tt.as_str(), "vec2" | "vec3" | "vec4" | "quat" | "rgba") {
-                    format!("{}.0[({}) as usize]", ts, is)
+                    format!("{}.0[(({}) as isize).max(0) as usize]", ts, is)
                 } else if tt == "mat" {
                     let i2 = index2.as_ref().map(|x| self.emit_expr(x, indent, out)).unwrap_or_else(|| "0".into());
-                    format!("{}.data[({}) as usize * {}.cols + ({}) as usize]", ts, is, ts, i2)
+                    format!("{}.data[(({}) as isize).max(0) as usize * {}.cols + (({}) as isize).max(0) as usize]", ts, is, ts, i2)
                 } else {
-                    format!("{}.data[({}) as usize]", ts, is)
+                    format!("{}.data[(({}) as isize).max(0) as usize]", ts, is)
                 }
             }
             Expr::Slice { target, start, end, .. } => {
                 let ts = self.emit_expr(target, indent, out);
                 let ss = self.emit_expr(start, indent, out);
                 let es = self.emit_expr(end, indent, out);
-                format!("ScList::new(64, {}.data[({}) as usize..({}) as usize].to_vec())", ts, ss, es)
+                format!(
+                    "{{ let _sl_v = &{ts}; let _sl_n = _sl_v.data.len(); let _sl_s = ((({ss}) as isize).max(0) as usize).min(_sl_n); let _sl_e = ((({es}) as isize).max(0) as usize).clamp(_sl_s, _sl_n); ScList::new(64, _sl_v.data[_sl_s.._sl_e].to_vec()) }}"
+                )
             }
             Expr::Call { name, args, .. } => {
                 if let Some(s) = emit_builtin_call_expr(self, name, args, indent, out) {
@@ -786,7 +796,12 @@ impl RsGenCtx {
                     "reduce" => {
                         let op = param_opt.and_then(|p| p.reduce_op.as_deref()).or(arg.reduce_op.as_deref()).unwrap_or("+");
                         let _ = write!(tmp, "__red_{}_{}", idx, a_idx);
-                        let init = if op == "*" { "1.0" } else { "0.0" };
+                        let init = match op {
+                            "*" => "1.0",
+                            "min" => "f64::INFINITY",
+                            "max" => "f64::NEG_INFINITY",
+                            _ => "0.0",
+                        };
                         let mut pl = String::with_capacity(48);
                         let _ = write!(pl, "let mut {} = {};", tmp, init);
                         prep_lines.push(pl);
@@ -794,9 +809,15 @@ impl RsGenCtx {
                         let _ = write!(ca, "&mut {}", tmp);
                         call_args.push(ca);
                         ret_exprs.push(tmp.clone());
-                        out_assigns.push((arg_s, tmp.clone(), if op == "*" { "reduce:*" } else { "reduce:+" }));
+                        let tag = match op {
+                            "*" => "reduce:*",
+                            "min" => "reduce:min",
+                            "max" => "reduce:max",
+                            _ => "reduce:+",
+                        };
+                        out_assigns.push((arg_s, tmp.clone(), tag));
                     }
-                    "in" if matches!(pt, "list" | "mat" | "str") => {
+                    "in" if matches!(pt, "list" | "mat" | "str" | "img") => {
                         let _ = write!(tmp, "__in_{}_{}", idx, a_idx);
                         let mut pl = String::with_capacity(48);
                         let _ = write!(pl, "let {} = {}.clone();", tmp, arg_s);
@@ -851,6 +872,10 @@ impl RsGenCtx {
                         let _ = write!(aln, "{}  {} += __r_{};", indent, dst, t);
                     } else if kind == "reduce:*" {
                         let _ = write!(aln, "{}  {} *= __r_{};", indent, dst, t);
+                    } else if kind == "reduce:min" {
+                        let _ = write!(aln, "{}  {} = ({}).min(__r_{});", indent, dst, dst, t);
+                    } else if kind == "reduce:max" {
+                        let _ = write!(aln, "{}  {} = ({}).max(__r_{});", indent, dst, dst, t);
                     }
                     if !aln.is_empty() {
                         out.push(aln);
@@ -950,6 +975,8 @@ impl RsGenCtx {
             let mut vs = self.emit_expr(value, indent, out);
             if ptype == "f64" && vt == "i64" {
                 vs = format!("({} as f64)", vs);
+            } else if ptype == "i64" && vt == "f64" {
+                vs = format!("({} as i64)", vs);
             }
             let lhs = if self.mut_scalar_params.contains(name) || self.mut_ref_params.contains(name) {
                 format!("*{}", name)
@@ -1056,13 +1083,13 @@ impl RsGenCtx {
                 let vt = self.expr_type(value);
                 let mut vs = self.emit_expr(value, indent, out);
                 if vt == "i64" { vs = format!("({} as f64)", vs); }
-                if tt == "vec4" {
-                    out.push(format!("{}{}.0[({}) as usize] {} {};", indent, target, is, op, vs));
+                if matches!(tt.as_str(), "vec2" | "vec3" | "vec4" | "quat" | "rgba") {
+                    out.push(format!("{}{}.0[(({}) as i64).max(0) as usize] {} {};", indent, target, is, op, vs));
                 } else if tt == "mat" {
                     let i2 = index2.as_ref().map(|x| self.emit_expr(x, indent, out)).unwrap_or_else(|| "0".into());
-                    out.push(format!("{}{}.data[({}) as usize * {}.cols + ({}) as usize] {} {};", indent, target, is, target, i2, op, vs));
+                    out.push(format!("{}{}.data[(({}) as i64).max(0) as usize * {}.cols + (({}) as i64).max(0) as usize] {} {};", indent, target, is, target, i2, op, vs));
                 } else {
-                    out.push(format!("{}{}.data[({}) as usize] {} {};", indent, target, is, op, vs));
+                    out.push(format!("{}{}.data[(({}) as i64).max(0) as usize] {} {};", indent, target, is, op, vs));
                 }
             }
             Stmt::Clear { targets, .. } => {
@@ -1122,7 +1149,7 @@ impl RsGenCtx {
                     let pt = param_opt.and_then(|p| p.type_name.as_deref().or_else(|| infer_preset_type(&p.name))).unwrap_or("f64");
                     let arg_s = self.emit_expr(&arg.expr, indent, out);
                     if matches!(mode, "out" | "inout" | "reduce") { call_args.push(format!("&mut {}", arg_s)); }
-                    else if mode == "in" && matches!(pt, "list" | "mat" | "str") { call_args.push(format!("&{}", arg_s)); }
+                    else if mode == "in" && matches!(pt, "list" | "mat" | "str" | "img") { call_args.push(format!("&{}", arg_s)); }
                     else { call_args.push(arg_s); }
                 }
                 out.push(format!("{}// spawn {} (lock-free verified)", indent, handle_var));
@@ -1157,10 +1184,12 @@ impl RsGenCtx {
                     out.push(format!("{}let mut {} = {} as i64;", indent, var, ss));
                     out.push(format!("{}let __end_{} = {} as i64;", indent, lid, es));
                     out.push(format!("{}let __step_{} = {} as i64;", indent, lid, st));
-                    out.push(format!("{}while {} < __end_{} {{", indent, var, lid));
+                    out.push(format!("{}let mut __first_{} = true;", indent, lid));
+                    out.push(format!("{}loop {{", indent));
+                    out.push(format!("{}if __first_{} {{ __first_{} = false; }} else {{ match {}.checked_add(__step_{}) {{ Some(__nx) => {} = __nx, None => break }} }}", sub_ind, lid, lid, var, lid, var));
+                    out.push(format!("{}if !((__step_{} > 0 && {} < __end_{}) || (__step_{} < 0 && {} > __end_{})) {{ break; }}", sub_ind, lid, var, lid, lid, var, lid));
                     self.emit_block(body, &sub_ind, out, reg_lbl);
                     self.var_types = saved_vars;
-                    out.push(format!("{}{} += __step_{};", sub_ind, var, lid));
                     out.push(format!("{}}}", indent));
                 }
                 if !had { self.var_types.remove(var); }
@@ -1235,7 +1264,22 @@ impl RsGenCtx {
                 let es = self.emit_expr(expr, indent, out);
                 out.push(format!("{}{};", indent, es));
             }
-            Stmt::ParOver { .. } => {}
+            Stmt::ParOver { source, chunk_size, slice_var, out_var, body, .. } => {
+                let cs = self.emit_expr(chunk_size, indent, out);
+                out.push(format!("{indent}{{ let _po_cs = (({cs}) as isize).max(1) as usize;"));
+                out.push(format!("{indent}  for _po_c in {source}.data.chunks(_po_cs) {{"));
+                out.push(format!("{indent}    let mut {slice_var} = ScList::new(_po_c.len().max(1), _po_c.to_vec());"));
+                let body_ind = format!("{indent}    ");
+                let saved_vars = self.var_types.clone();
+                self.var_types.insert(slice_var.clone(), "list".to_string());
+                self.emit_block(body, &body_ind, out, reg_lbl);
+                self.var_types = saved_vars;
+                if let Some(ov) = out_var {
+                    out.push(format!("{indent}    {ov}.data.extend_from_slice(&{slice_var}.data);"));
+                }
+                out.push(format!("{indent}  }}"));
+                out.push(format!("{indent}}}"));
+            }
             Stmt::Dispatch { kernel, width, height, args, .. } => {
                 self.emit_dispatch_stmt(kernel, width, height, args, indent, out);
             }

@@ -266,45 +266,17 @@ pub fn demo_portfolio_assets() -> Vec<AssetRecord> {
 // CSV Import / Export (RFC-4180 safe)
 // ============================================================================
 
+#[inline]
 fn parse_csv_line(line: &str) -> Vec<String> {
-    let mut fields = Vec::new();
-    let mut cur = String::new();
-    let mut in_quotes = false;
-    let bytes = line.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let ch = bytes[i];
-        if in_quotes {
-            if ch == b'"' {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
-                    cur.push('"');
-                    i += 2;
-                    continue;
-                }
-                in_quotes = false;
-            } else {
-                cur.push(ch as char);
-            }
-        } else if ch == b'"' {
-            in_quotes = true;
-        } else if ch == b',' {
-            fields.push(cur.trim().to_string());
-            cur.clear();
-        } else {
-            cur.push(ch as char);
-        }
-        i += 1;
-    }
-    fields.push(cur.trim().to_string());
-    fields
+    crate::deep_io::parse_csv_line(line)
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .collect()
 }
 
+#[inline]
 fn csv_escape(s: &str) -> String {
-    if s.contains(',') || s.contains('"') || s.contains('\n') || s.contains('\r') {
-        format!("\"{}\"", s.replace('"', "\"\""))
-    } else {
-        s.to_string()
-    }
+    crate::deep_io::csv_escape(s)
 }
 
 pub fn export_sample_portfolio_csv(assets: &[AssetRecord]) -> String {
@@ -378,7 +350,7 @@ pub fn parse_portfolio_csv(csv_text: &str) -> Result<Vec<AssetRecord>, String> {
     };
     let get_f = |r: &[String], idx: Option<usize>, def: f64| -> f64 {
         idx.and_then(|i| r.get(i))
-            .and_then(|v| v.replace('$', "").replace('%', "").parse::<f64>().ok())
+            .and_then(|v| v.replace(['$', '%'], "").parse::<f64>().ok())
             .filter(|v| v.is_finite())
             .unwrap_or(def)
     };
@@ -1157,12 +1129,8 @@ pub struct MandateReport {
 }
 
 fn build_dimacs(num_vars: usize, rules: &[&MandateRule]) -> String {
-    let mut s = format!("p cnf {} {}\n", num_vars, rules.len());
-    for r in rules {
-        s.push_str(&r.clause);
-        s.push('\n');
-    }
-    s
+    let cls: Vec<&str> = rules.iter().map(|r| r.clause.as_str()).collect();
+    crate::hypersat::build_dimacs_cnf(num_vars, &cls)
 }
 
 pub fn check_portfolio_mandates(

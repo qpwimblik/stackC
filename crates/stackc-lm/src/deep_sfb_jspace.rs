@@ -876,8 +876,8 @@ pub fn sfb_load_or_init_base(ws: &Path) -> SfbSimplicialBase {
 /// CUDA 13.5-safe PTX 7.5 (`sm_75`): 1 block per agent (64 threads, 1 thread per fiber dim),
 /// executing fused rank-8 `LoHA` transport + Symplectic `ZCBF` Darboux deflection on GPU.
 pub const HF_SFB_JSPACE_PTX: &str = concat!(
-    ".version 7.5\n",
-    ".target sm_75\n",
+    ".version 6.0\n",
+    ".target sm_50\n",
     ".address_size 64\n\n",
     ".visible .entry hf_sfb_jspace_zcbf_loha_kernel(\n",
     "    .param .u64 p_fibers,\n",
@@ -1181,6 +1181,10 @@ impl SfbJspaceCudaGraph {
         alpha: f32,
         iters: u32,
     ) -> Result<(Vec<[f32; SFB_FIBER_DIM]>, f64), String> {
+        if fibers.is_empty() || vels.is_empty() {
+            return Err("sfb_step_empty_fibers_or_vels".to_string());
+        }
+        let eff_nb = barriers.len().min(self.n_barriers);
         let mut fb = Vec::with_capacity(self.n_agents * SFB_FIBER_DIM);
         let mut vb = Vec::with_capacity(self.n_agents * SFB_FIBER_DIM);
         for i in 0..self.n_agents {
@@ -1195,10 +1199,10 @@ impl SfbJspaceCudaGraph {
         }
         let mut bb = Vec::with_capacity(self.n_barriers * SFB_FIBER_DIM);
         for i in 0..self.n_barriers {
-            if barriers.is_empty() {
+            if eff_nb == 0 {
                 bb.extend_from_slice(&[0.0; SFB_FIBER_DIM]);
             } else {
-                bb.extend_from_slice(&barriers[i % barriers.len()]);
+                bb.extend_from_slice(&barriers[i % eff_nb]);
             }
         }
         self.rt.htod_slice(self.d_fibers, &fb)?;
@@ -1209,7 +1213,7 @@ impl SfbJspaceCudaGraph {
 
         let (mut df, mut dv, mut du, mut dlv, mut db, mut do_) =
             (self.d_fibers, self.d_vel, self.d_u, self.d_v, self.d_barriers, self.d_out);
-        let (mut na_u, mut nb_u) = (self.n_agents as u32, barriers.len() as u32);
+        let (mut na_u, mut nb_u) = (self.n_agents as u32, eff_nb as u32);
         let (mut dt_v, mut cl_v, mut al_v) = (dt, cos_lim, alpha);
         let mut params: [*mut c_void; 11] = [
             (&mut df as *mut u64).cast(),

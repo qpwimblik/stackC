@@ -282,13 +282,13 @@ pub struct CurvedTuneMetrics {
 pub fn extract_bound_nums_in_context(src: &str, context_keywords: &[&str]) -> Vec<usize> {
     let lines: Vec<&str> = src.lines().collect();
     let mut vals = Vec::new();
-    let mut active_until = 0usize;
+    let mut active_until: Option<usize> = None;
     for (i, line) in lines.iter().enumerate() {
         let low = line.to_ascii_lowercase();
         if context_keywords.iter().any(|k| low.contains(k)) {
-            active_until = i + 45;
+            active_until = Some(i + 45);
         }
-        if i <= active_until {
+        if active_until.is_some_and(|u| i <= u) {
             if let Some(pos) = line.find("@bound(") {
                 let rest = &line[pos + 7..];
                 if let Some(end) = rest.find(')') {
@@ -1455,5 +1455,18 @@ fn eval_hftspline_curved_dynamics(idx: usize) -> String {
         gpu_parity,
         us_per_step
     )
+}
+
+#[cfg(test)]
+mod pass4_tests {
+    use super::*;
+
+    #[test]
+    fn extract_bound_nums_skips_line0_without_keyword() {
+        let src = "// @bound(32)\nfn other() {}\n";
+        assert!(extract_bound_nums_in_context(src, &["unmatched_kw"]).is_empty());
+        let matched = "// unmatched_kw @bound(32)\n";
+        assert_eq!(extract_bound_nums_in_context(matched, &["unmatched_kw"]), vec![32]);
+    }
 }
 

@@ -158,6 +158,7 @@ trait ScNum: Copy {
     fn sc_dist(self, o: Self) -> f64;
 }
 
+#[inline(always)] fn sc_clamp_safe(x: f64, lo: f64, hi: f64) -> f64 { let (l, h) = if lo <= hi { (lo, hi) } else if hi < lo { (hi, lo) } else { (f64::NEG_INFINITY, f64::INFINITY) }; x.max(l).min(h) }
 impl ScNum for f64 {
     #[inline(always)] fn sc_abs(self) -> Self { self.abs() }
     #[inline(always)] fn sc_floor(self) -> Self { self.floor() }
@@ -187,8 +188,8 @@ impl ScNum for f64 {
     #[inline(always)] fn sc_modf(self, o: Self) -> Self { if o == 0.0 { 0.0 } else { self - o * (self / o).floor() } }
     #[inline(always)] fn sc_modf_s(self, s: f64) -> Self { self.sc_modf(s) }
     #[inline(always)] fn sc_fma(self, b: Self, c: Self) -> Self { self.mul_add(b, c) }
-    #[inline(always)] fn sc_clamp_s(self, lo: f64, hi: f64) -> Self { self.clamp(lo, hi) }
-    #[inline(always)] fn sc_clamp_v(self, lo: Self, hi: Self) -> Self { self.clamp(lo, hi) }
+    #[inline(always)] fn sc_clamp_s(self, lo: f64, hi: f64) -> Self { sc_clamp_safe(self, lo, hi) }
+    #[inline(always)] fn sc_clamp_v(self, lo: Self, hi: Self) -> Self { sc_clamp_safe(self, lo, hi) }
     #[inline(always)] fn sc_mix_s(self, b: Self, t: f64) -> Self { (b - self).mul_add(t, self) }
     #[inline(always)] fn sc_mix_v(self, b: Self, t: Self) -> Self { (b - self).mul_add(t, self) }
     #[inline(always)] fn sc_dot(self, o: Self) -> f64 { self * o }
@@ -225,8 +226,8 @@ impl ScNum for ScVec2 {
     #[inline(always)] fn sc_modf(self, o: Self) -> Self { Self([self.0[0].sc_modf(o.0[0]), self.0[1].sc_modf(o.0[1])]) }
     #[inline(always)] fn sc_modf_s(self, s: f64) -> Self { Self([self.0[0].sc_modf(s), self.0[1].sc_modf(s)]) }
     #[inline(always)] fn sc_fma(self, b: Self, c: Self) -> Self { Self([self.0[0].mul_add(b.0[0], c.0[0]), self.0[1].mul_add(b.0[1], c.0[1])]) }
-    #[inline(always)] fn sc_clamp_s(self, lo: f64, hi: f64) -> Self { Self([self.0[0].clamp(lo, hi), self.0[1].clamp(lo, hi)]) }
-    #[inline(always)] fn sc_clamp_v(self, lo: Self, hi: Self) -> Self { Self([self.0[0].clamp(lo.0[0], hi.0[0]), self.0[1].clamp(lo.0[1], hi.0[1])]) }
+    #[inline(always)] fn sc_clamp_s(self, lo: f64, hi: f64) -> Self { Self([sc_clamp_safe(self.0[0], lo, hi), sc_clamp_safe(self.0[1], lo, hi)]) }
+    #[inline(always)] fn sc_clamp_v(self, lo: Self, hi: Self) -> Self { Self([sc_clamp_safe(self.0[0], lo.0[0], hi.0[0]), sc_clamp_safe(self.0[1], lo.0[1], hi.0[1])]) }
     #[inline(always)] fn sc_mix_s(self, b: Self, t: f64) -> Self { Self([self.0[0].sc_mix_s(b.0[0], t), self.0[1].sc_mix_s(b.0[1], t)]) }
     #[inline(always)] fn sc_mix_v(self, b: Self, t: Self) -> Self { Self([self.0[0].sc_mix_s(b.0[0], t.0[0]), self.0[1].sc_mix_s(b.0[1], t.0[1])]) }
     #[inline(always)] fn sc_dot(self, o: Self) -> f64 { self.0[0].mul_add(o.0[0], self.0[1]*o.0[1]) }
@@ -263,8 +264,8 @@ impl ScNum for ScVec3 {
     #[inline(always)] fn sc_modf(self, o: Self) -> Self { Self([self.0[0].sc_modf(o.0[0]), self.0[1].sc_modf(o.0[1]), self.0[2].sc_modf(o.0[2])]) }
     #[inline(always)] fn sc_modf_s(self, s: f64) -> Self { Self([self.0[0].sc_modf(s), self.0[1].sc_modf(s), self.0[2].sc_modf(s)]) }
     #[inline(always)] fn sc_fma(self, b: Self, c: Self) -> Self { Self([self.0[0].mul_add(b.0[0], c.0[0]), self.0[1].mul_add(b.0[1], c.0[1]), self.0[2].mul_add(b.0[2], c.0[2])]) }
-    #[inline(always)] fn sc_clamp_s(self, lo: f64, hi: f64) -> Self { Self([self.0[0].clamp(lo, hi), self.0[1].clamp(lo, hi), self.0[2].clamp(lo, hi)]) }
-    #[inline(always)] fn sc_clamp_v(self, lo: Self, hi: Self) -> Self { Self([self.0[0].clamp(lo.0[0], hi.0[0]), self.0[1].clamp(lo.0[1], hi.0[1]), self.0[2].clamp(lo.0[2], hi.0[2])]) }
+    #[inline(always)] fn sc_clamp_s(self, lo: f64, hi: f64) -> Self { Self([sc_clamp_safe(self.0[0], lo, hi), sc_clamp_safe(self.0[1], lo, hi), sc_clamp_safe(self.0[2], lo, hi)]) }
+    #[inline(always)] fn sc_clamp_v(self, lo: Self, hi: Self) -> Self { Self([sc_clamp_safe(self.0[0], lo.0[0], hi.0[0]), sc_clamp_safe(self.0[1], lo.0[1], hi.0[1]), sc_clamp_safe(self.0[2], lo.0[2], hi.0[2])]) }
     #[inline(always)] fn sc_mix_s(self, b: Self, t: f64) -> Self { Self([self.0[0].sc_mix_s(b.0[0], t), self.0[1].sc_mix_s(b.0[1], t), self.0[2].sc_mix_s(b.0[2], t)]) }
     #[inline(always)] fn sc_mix_v(self, b: Self, t: Self) -> Self { Self([self.0[0].sc_mix_s(b.0[0], t.0[0]), self.0[1].sc_mix_s(b.0[1], t.0[1]), self.0[2].sc_mix_s(b.0[2], t.0[2])]) }
     #[inline(always)] fn sc_dot(self, o: Self) -> f64 { self.0[0].mul_add(o.0[0], self.0[1].mul_add(o.0[1], self.0[2]*o.0[2])) }
@@ -301,8 +302,8 @@ impl ScNum for ScVec4 {
     #[inline(always)] fn sc_modf(self, o: Self) -> Self { Self([self.0[0].sc_modf(o.0[0]), self.0[1].sc_modf(o.0[1]), self.0[2].sc_modf(o.0[2]), self.0[3].sc_modf(o.0[3])]) }
     #[inline(always)] fn sc_modf_s(self, s: f64) -> Self { Self([self.0[0].sc_modf(s), self.0[1].sc_modf(s), self.0[2].sc_modf(s), self.0[3].sc_modf(s)]) }
     #[inline(always)] fn sc_fma(self, b: Self, c: Self) -> Self { Self([self.0[0].mul_add(b.0[0], c.0[0]), self.0[1].mul_add(b.0[1], c.0[1]), self.0[2].mul_add(b.0[2], c.0[2]), self.0[3].mul_add(b.0[3], c.0[3])]) }
-    #[inline(always)] fn sc_clamp_s(self, lo: f64, hi: f64) -> Self { Self([self.0[0].clamp(lo, hi), self.0[1].clamp(lo, hi), self.0[2].clamp(lo, hi), self.0[3].clamp(lo, hi)]) }
-    #[inline(always)] fn sc_clamp_v(self, lo: Self, hi: Self) -> Self { Self([self.0[0].clamp(lo.0[0], hi.0[0]), self.0[1].clamp(lo.0[1], hi.0[1]), self.0[2].clamp(lo.0[2], hi.0[2]), self.0[3].clamp(lo.0[3], hi.0[3])]) }
+    #[inline(always)] fn sc_clamp_s(self, lo: f64, hi: f64) -> Self { Self([sc_clamp_safe(self.0[0], lo, hi), sc_clamp_safe(self.0[1], lo, hi), sc_clamp_safe(self.0[2], lo, hi), sc_clamp_safe(self.0[3], lo, hi)]) }
+    #[inline(always)] fn sc_clamp_v(self, lo: Self, hi: Self) -> Self { Self([sc_clamp_safe(self.0[0], lo.0[0], hi.0[0]), sc_clamp_safe(self.0[1], lo.0[1], hi.0[1]), sc_clamp_safe(self.0[2], lo.0[2], hi.0[2]), sc_clamp_safe(self.0[3], lo.0[3], hi.0[3])]) }
     #[inline(always)] fn sc_mix_s(self, b: Self, t: f64) -> Self { Self([self.0[0].sc_mix_s(b.0[0], t), self.0[1].sc_mix_s(b.0[1], t), self.0[2].sc_mix_s(b.0[2], t), self.0[3].sc_mix_s(b.0[3], t)]) }
     #[inline(always)] fn sc_mix_v(self, b: Self, t: Self) -> Self { Self([self.0[0].sc_mix_s(b.0[0], t.0[0]), self.0[1].sc_mix_s(b.0[1], t.0[1]), self.0[2].sc_mix_s(b.0[2], t.0[2]), self.0[3].sc_mix_s(b.0[3], t.0[3])]) }
     #[inline(always)] fn sc_dot(self, o: Self) -> f64 { self.0[0].mul_add(o.0[0], self.0[1].mul_add(o.0[1], self.0[2].mul_add(o.0[2], self.0[3]*o.0[3]))) }
@@ -694,11 +695,20 @@ mod sc_pool_rt {
                             *g
                         };
                         if tid < task.workers {
-                            run_tiles(task.fun, task.ctx, task.ptr, task.w, task.h, &sh.next_row);
-                            if sh.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
-                                let _dg = sh.done_lock.lock().unwrap();
-                                sh.done_cv.notify_all();
+                            struct WorkerDoneGuard<'a> {
+                                sh: &'a Shared,
                             }
+                            impl Drop for WorkerDoneGuard<'_> {
+                                fn drop(&mut self) {
+                                    if self.sh.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+                                        if let Ok(_dg) = self.sh.done_lock.lock() {
+                                            self.sh.done_cv.notify_all();
+                                        }
+                                    }
+                                }
+                            }
+                            let _wg = WorkerDoneGuard { sh: &sh };
+                            run_tiles(task.fun, task.ctx, task.ptr, task.w, task.h, &sh.next_row);
                         }
                     }
                 });
@@ -736,15 +746,27 @@ mod sc_pool_rt {
             pool.shared.epoch_atomic.store(next_epoch, Ordering::Release);
             pool.shared.wake.notify_all();
         }
+        struct WaitWorkersGuard<'a>(&'a Shared);
+        impl Drop for WaitWorkersGuard<'_> {
+            fn drop(&mut self) {
+                for _ in 0..4096 {
+                    if self.0.remaining.load(Ordering::Acquire) == 0 { return; }
+                    std::hint::spin_loop();
+                }
+                let mut dg = match self.0.done_lock.lock() {
+                    Ok(g) => g,
+                    Err(e) => e.into_inner(),
+                };
+                while self.0.remaining.load(Ordering::Acquire) != 0 {
+                    dg = match self.0.done_cv.wait(dg) {
+                        Ok(g) => g,
+                        Err(e) => e.into_inner(),
+                    };
+                }
+            }
+        }
+        let _wait = WaitWorkersGuard(&pool.shared);
         run_tiles(trampoline::<F>, (f as *const F) as *const (), ptr, w, h, &pool.shared.next_row);
-        for _ in 0..4096 {
-            if pool.shared.remaining.load(Ordering::Acquire) == 0 { return; }
-            std::hint::spin_loop();
-        }
-        let mut dg = pool.shared.done_lock.lock().unwrap();
-        while pool.shared.remaining.load(Ordering::Acquire) != 0 {
-            dg = pool.shared.done_cv.wait(dg).unwrap();
-        }
     }
 }
 

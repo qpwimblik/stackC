@@ -48,11 +48,15 @@ pub(crate) fn is_io_mode(s: &str) -> bool {
 pub struct Parser {
     pub(crate) tokens: Vec<Token>,
     pub(crate) pos: usize,
+    pub(crate) depth: usize,
 }
 
 impl Parser {
-    pub fn new(tokens: Vec<Token>) -> Self {
-        Self { tokens, pos: 0 }
+    pub fn new(mut tokens: Vec<Token>) -> Self {
+        if tokens.is_empty() {
+            tokens.push(Token { kind: TokenKind::Eof, value: String::new(), line: 1, col: 1 });
+        }
+        Self { tokens, pos: 0, depth: 0 }
     }
 
     pub(crate) fn cur(&self, offset: usize) -> &Token {

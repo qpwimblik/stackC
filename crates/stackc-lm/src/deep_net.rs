@@ -636,16 +636,16 @@ mod winhttp_ffi {
                     Err(format!("winhttp_http_{}", status_code))
                 } else {
                     let mut body = Vec::with_capacity(16 * 1024);
+                    let mut chunk = [0u8; 16384];
                     while body.len() < max_bytes {
                         let mut avail: u32 = 0;
                         if WinHttpQueryDataAvailable(req, &mut avail) == 0 || avail == 0 {
                             break;
                         }
-                        let to_read = (avail as usize).min(max_bytes - body.len()).min(16384);
+                        let to_read = (avail as usize).min(max_bytes - body.len()).min(chunk.len());
                         if to_read == 0 {
                             break;
                         }
-                        let mut chunk = vec![0u8; to_read];
                         let mut read_n: u32 = 0;
                         if WinHttpReadData(req, chunk.as_mut_ptr().cast(), to_read as u32, &mut read_n)
                             == 0

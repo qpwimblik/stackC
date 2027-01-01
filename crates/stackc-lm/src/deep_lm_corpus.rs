@@ -232,9 +232,20 @@ pub fn compact_vault_corpus_to_vpk(ws: &Path) -> Result<(usize, u64, u64), Strin
         return Ok((0, 0, 0));
     }
     if vpk.is_file() {
-        let _ = fs::remove_file(&vpk);
+        let bak = corp.join("vault_corpus.vpk.bak");
+        let _ = fs::remove_file(&bak);
+        if fs::rename(&vpk, &bak).is_err() {
+            let _ = fs::remove_file(&tmp);
+            return Err("vpk_backup_rename failed".into());
+        }
+        if let Err(e) = fs::rename(&tmp, &vpk) {
+            let _ = fs::rename(&bak, &vpk);
+            return Err(format!("vpk_rename: {}", e));
+        }
+        let _ = fs::remove_file(&bak);
+    } else {
+        fs::rename(&tmp, &vpk).map_err(|e| format!("vpk_rename: {}", e))?;
     }
-    fs::rename(&tmp, &vpk).map_err(|e| format!("vpk_rename: {}", e))?;
     save_vault_state(ws, &mut st)?;
     for id in migrated_ids {
         let _ = fs::remove_file(corp.join(format!("shard_{}.txt", id)));
@@ -512,7 +523,8 @@ pub fn enforce_vault_budget(ws: &Path, st: &mut CorpusVaultState, max_bytes: u64
         evicted += 1;
     }
     if !remove_ids.is_empty() {
-        st.shards.retain(|s| !remove_ids.iter().any(|r| r == &s.sha16));
+        let remove_set: HashSet<String> = remove_ids.into_iter().collect();
+        st.shards.retain(|s| !remove_set.contains(&s.sha16));
         st.evictions_total += evicted;
         if vpk_dirty {
             let vpk = vault_vpk_path(ws);
@@ -531,6 +543,7 @@ pub fn enforce_vault_budget(ws: &Path, st: &mut CorpusVaultState, max_bytes: u64
                 if let Ok(mut out) = OpenOptions::new().create(true).truncate(true).write(true).open(&tmp) {
                     let mut off = 0u64;
                     let mut updates = Vec::with_capacity(surviving_vpk.len());
+                    let mut drop_indices = Vec::new();
                     for si in surviving_vpk {
                         if let Some(txt) = read_shard_text_any(ws, &st.shards[si]) {
                             let raw = txt.as_bytes();
@@ -541,17 +554,31 @@ pub fn enforce_vault_budget(ws: &Path, st: &mut CorpusVaultState, max_bytes: u64
                             }
                             updates.push((si, off, body.len() as u32, raw.len() as u32));
                             off += 4u64 + body.len() as u64;
+                        } else {
+                            drop_indices.push(si);
                         }
                     }
                     drop(out);
                     if rebuilt_ok {
-                        let _ = fs::remove_file(&vpk);
-                        if fs::rename(&tmp, &vpk).is_ok() {
+                        let bak = corp.join("vault_corpus.vpk.bak");
+                        let _ = fs::remove_file(&bak);
+                        let moved_old = !vpk.is_file() || fs::rename(&vpk, &bak).is_ok();
+                        if moved_old && fs::rename(&tmp, &vpk).is_ok() {
+                            let _ = fs::remove_file(&bak);
                             for (si, po, pc, pr) in updates {
                                 st.shards[si].pack_off = po;
                                 st.shards[si].pack_clen = pc;
                                 st.shards[si].pack_rlen = pr;
                                 st.shards[si].bytes = 4u64 + pc as u64;
+                            }
+                            for di in drop_indices.into_iter().rev() {
+                                st.shards.remove(di);
+                            }
+                        } else {
+                            if vpk.is_file() {
+                                let _ = fs::remove_file(&tmp);
+                            } else if bak.is_file() {
+                                let _ = fs::rename(&bak, &vpk);
                             }
                         }
                     } else {
@@ -862,6 +889,7 @@ fn add_shard_if_new(
         pack_clen,
         pack_rlen,
     });
+    st.total_bytes = st.total_bytes.saturating_add(bytes);
     if st.shards.len() > LM_VAULT_MAX_SHARDS {
         let excess = enforce_vault_budget(ws, st, st.total_bytes.saturating_sub(8192));
         let _ = excess;

@@ -22,3 +22,7 @@ path = "src/bin/hyper_converter.rs"
 [[bin]]
 name = "hyper_rwkv_chat"
 path = "src/bin/hyper_rwkv_chat.rs"
+
+[[bin]]
+name = "hyper_cutout"
+path = "src/bin/hyper_cutout.rs"

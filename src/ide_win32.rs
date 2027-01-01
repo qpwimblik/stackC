@@ -4,6 +4,10 @@
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
 
+pub use crate::deep_hw::enable_per_monitor_dpi_v2;
+#[cfg(windows)]
+pub use crate::deep_hw::load_system_dll_w;
+
 pub type HWND = *mut c_void;
 pub type HINSTANCE = *mut c_void;
 pub type HMODULE = *mut c_void;
@@ -91,6 +95,7 @@ pub struct CHARFORMAT2W {
     pub bCharSet: u8,
     pub bPitchAndFamily: u8,
     pub szFaceName: [u16; 32],
+    pub _wPad2: u16, // Matches C++ CHARFORMAT2W : _charformatw pshpack4 tail padding (offset 90..92).
     pub wWeight: u16,
     pub sSpacing: i16,
     pub crBackColor: COLORREF,
@@ -282,6 +287,8 @@ extern "system" {
     ) -> HWND;
     pub fn ShowWindow(hWnd: HWND, nCmdShow: i32) -> BOOL;
     pub fn UpdateWindow(hWnd: HWND) -> BOOL;
+    pub fn FindWindowW(lpClassName: *const u16, lpWindowName: *const u16) -> HWND;
+    pub fn PostMessageW(hWnd: HWND, Msg: u32, wParam: WPARAM, lParam: LPARAM) -> BOOL;
     pub fn DestroyWindow(hWnd: HWND) -> BOOL;
     pub fn GetMessageW(lpMsg: *mut MSG, hWnd: HWND, wMsgFilterMin: u32, wMsgFilterMax: u32) -> BOOL;
     pub fn TranslateMessage(lpMsg: *const MSG) -> BOOL;
@@ -383,13 +390,18 @@ pub fn to_wide(s: &str) -> Vec<u16> {
 }
 
 pub unsafe fn get_window_text(hwnd: HWND) -> String {
-    let len = SendMessageW(hwnd, WM_GETTEXTLENGTH, 0, 0) as usize;
-    if len == 0 {
+    let raw_len = SendMessageW(hwnd, WM_GETTEXTLENGTH, 0, 0);
+    if raw_len <= 0 {
         return String::new();
     }
+    let len = (raw_len as usize).min(64 * 1024 * 1024);
     let mut buf = vec![0u16; len + 2];
-    let copied = SendMessageW(hwnd, WM_GETTEXT, buf.len(), buf.as_mut_ptr() as LPARAM) as usize;
-    String::from_utf16_lossy(&buf[..copied.min(buf.len())]).replace("\r\n", "\n")
+    let raw_copied = SendMessageW(hwnd, WM_GETTEXT, buf.len(), buf.as_mut_ptr() as LPARAM);
+    if raw_copied <= 0 {
+        return String::new();
+    }
+    let copied = (raw_copied as usize).min(buf.len());
+    String::from_utf16_lossy(&buf[..copied]).replace("\r\n", "\n")
 }
 
 pub unsafe fn set_window_text(hwnd: HWND, text: &str) {
@@ -443,7 +455,10 @@ pub unsafe fn draw_rgba_framebuffer(
     img_h: usize,
     rgba_pixels: &[u8],
 ) {
-    if img_w == 0 || img_h == 0 || rgba_pixels.len() < img_w * img_h * 4 {
+    let Some(need) = img_w.checked_mul(img_h).and_then(|p| p.checked_mul(4)) else {
+        return;
+    };
+    if img_w == 0 || img_h == 0 || rgba_pixels.len() < need {
         return;
     }
     let dw = (dest.right - dest.left).max(1);
@@ -527,6 +542,21 @@ pub unsafe fn open_file_dialog(hwnd: HWND, initial_dir: Option<&str>) -> Option<
         Some(String::from_utf16_lossy(&file_buf[..end]))
     } else {
         None
+    }
+}
+
+/// Sends `WM_CLOSE` to an existing top-level window matching `class_name` (if found).
+pub fn close_window_by_class(class_name: &str) -> bool {
+    let cls = to_wide(class_name);
+    // SAFETY: NUL-terminated UTF-16 class name; posts asynchronous WM_CLOSE to matching HWND.
+    unsafe {
+        let hwnd = FindWindowW(cls.as_ptr(), null());
+        if !hwnd.is_null() {
+            let _ = PostMessageW(hwnd, 0x0010, 0, 0);
+            true
+        } else {
+            false
+        }
     }
 }
 

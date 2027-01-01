@@ -36,6 +36,7 @@ fn msi_create_tables_and_props(
         "CREATE TABLE `Shortcut` (`Shortcut` CHAR(72) NOT NULL, `Directory_` CHAR(72) NOT NULL, `Name` CHAR(128) NOT NULL LOCALIZABLE, `Component_` CHAR(72) NOT NULL, `Target` CHAR(72) NOT NULL, `Arguments` CHAR(255), `Description` CHAR(255) LOCALIZABLE, `Hotkey` SHORT, `Icon_` CHAR(72), `IconIndex` SHORT, `ShowCmd` SHORT, `WkDir` CHAR(72) PRIMARY KEY `Shortcut`)",
         "CREATE TABLE `RemoveFile` (`FileKey` CHAR(72) NOT NULL, `Component_` CHAR(72) NOT NULL, `FileName` CHAR(255) LOCALIZABLE, `DirProperty` CHAR(72) NOT NULL, `InstallMode` SHORT NOT NULL PRIMARY KEY `FileKey`)",
         "CREATE TABLE `Icon` (`Name` CHAR(72) NOT NULL, `Data` OBJECT PRIMARY KEY `Name`)",
+        "CREATE TABLE `LaunchCondition` (`Condition` CHAR(255) NOT NULL, `Description` CHAR(255) NOT NULL LOCALIZABLE PRIMARY KEY `Condition`)",
         "CREATE TABLE `Upgrade` (`UpgradeCode` CHAR(38) NOT NULL, `VersionMin` CHAR(20), `VersionMax` CHAR(20), `Language` CHAR(255), `Attributes` LONG NOT NULL, `Remove` CHAR(255), `ActionProperty` CHAR(72) NOT NULL PRIMARY KEY `UpgradeCode`, `VersionMin`, `VersionMax`, `Language`, `Attributes`)",
         "CREATE TABLE `CustomAction` (`Action` CHAR(72) NOT NULL, `Type` SHORT NOT NULL, `Source` CHAR(72), `Target` CHAR(255) PRIMARY KEY `Action`)",
         "CREATE TABLE `InstallExecuteSequence` (`Action` CHAR(72) NOT NULL, `Condition` CHAR(255), `Sequence` SHORT PRIMARY KEY `Action`)",
@@ -57,7 +58,7 @@ fn msi_create_tables_and_props(
         ("ARPNOREPAIR", "1"),
         ("ARPPRODUCTICON", "AppIcon.ico"),
         ("ARPCOMMENTS", "Consolidated SAE Library UI, offline SAE/SAI runner, file associations, and automatic updater"),
-        ("SecureCustomProperties", "OLD_VERSION_FOUND"),
+        ("SecureCustomProperties", "OLD_VERSION_FOUND;NEWER_VERSION_FOUND"),
     ];
     for (k, v) in props {
         msi_exec_sql(db, &format!("INSERT INTO `Property` (`Property`, `Value`) VALUES ('{}', '{}')", sql_quote(k), sql_quote(v)))?;
@@ -79,11 +80,15 @@ fn msi_create_tables_and_props(
 
 fn msi_write_sequences_and_summary(
     db: msi_ffi::MsiHandle,
+    version: &str,
     upgrade_code: &str,
     package_code: &str,
     cab_path: &Path,
 ) -> Result<(), String> {
-    msi_exec_sql(db, &format!("INSERT INTO `Upgrade` (`UpgradeCode`, `VersionMin`, `VersionMax`, `Language`, `Attributes`, `Remove`, `ActionProperty`) VALUES ('{}', '0.0.0', '2.0.0', NULL, 256, NULL, 'OLD_VERSION_FOUND')", upgrade_code))?;
+    msi_exec_sql(db, &format!("INSERT INTO `Upgrade` (`UpgradeCode`, `VersionMin`, `VersionMax`, `Language`, `Attributes`, `Remove`, `ActionProperty`) VALUES ('{}', '0.0.0', '{}', NULL, 768, NULL, 'OLD_VERSION_FOUND')", upgrade_code, version))?;
+    msi_exec_sql(db, &format!("INSERT INTO `Upgrade` (`UpgradeCode`, `VersionMin`, `VersionMax`, `Language`, `Attributes`, `Remove`, `ActionProperty`) VALUES ('{}', '{}', NULL, NULL, 2, NULL, 'NEWER_VERSION_FOUND')", upgrade_code, version))?;
+    msi_exec_sql(db, "INSERT INTO `LaunchCondition` (`Condition`, `Description`) VALUES ('VersionNT64 >= 603', 'SAE Runner requires 64-bit Windows 8.1 / 10 / 11 or newer.')")?;
+    msi_exec_sql(db, "INSERT INTO `LaunchCondition` (`Condition`, `Description`) VALUES ('NOT NEWER_VERSION_FOUND', 'A newer version of SAE Runner is already installed.')")?;
     // Type 82 = sync EXE from File table + ignore rc; Type 210 = async EXE from File table + no wait
     msi_exec_sql(db, "INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES ('StopSaeUpdaterDaemon', 82, 'File_Updater', '--stop-daemon')")?;
     msi_exec_sql(db, "INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES ('InitialSaeSync', 82, 'File_Updater', '--sync-now --no-self-update')")?;
@@ -94,7 +99,7 @@ fn msi_write_sequences_and_summary(
         ("ValidateProductID", "NULL", 700), ("CostInitialize", "NULL", 800),
         ("FileCost", "NULL", 900), ("CostFinalize", "NULL", 1000),
         ("InstallValidate", "NULL", 1400), ("InstallInitialize", "NULL", 1500),
-        ("RemoveExistingProducts", "NULL", 1525), ("StopSaeUpdaterDaemon", "'Installed'", 1550),
+        ("RemoveExistingProducts", "NULL", 1525), ("StopSaeUpdaterDaemon", "'Installed'", 1350),
         ("ProcessComponents", "NULL", 1600), ("UnpublishFeatures", "NULL", 1800),
         ("RemoveRegistryValues", "NULL", 2600), ("RemoveShortcuts", "NULL", 3200),
         ("RemoveFiles", "NULL", 3500), ("RemoveFolders", "NULL", 3600),
@@ -163,6 +168,13 @@ fn build_sae_msi_package(ws: &Path, out_msi: &Path, version: &str) -> Result<Str
         .join(format!("sae_msi_stage_{}", std::process::id()));
     let _ = fs::remove_dir_all(&stage);
     fs::create_dir_all(&stage).map_err(|e| format!("stage_mkdir_err:{}", e))?;
+    struct StageGuard(PathBuf);
+    impl Drop for StageGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _stage_guard = StageGuard(stage.clone());
     if let Some(par) = out_msi.parent() {
         fs::create_dir_all(par).map_err(|e| format!("out_mkdir_err:{}", e))?;
     }
@@ -235,36 +247,34 @@ Commands:\r\n\
 
     let cab_path = stage.join("saerun.cab");
     let ddf_path = stage.join("saerun.ddf");
-    let ddf_content = format!(
-        ".OPTION EXPLICIT\r\n\
+    let ddf_content = "\
+.OPTION EXPLICIT\r\n\
 .Set CabinetNameTemplate=saerun.cab\r\n\
-.Set DiskDirectoryTemplate={}\r\n\
+.Set DiskDirectoryTemplate=.\r\n\
+.Set DiskDirectory1=.\r\n\
 .Set CompressionType=LZX\r\n\
 .Set CompressionMemory=21\r\n\
 .Set Cabinet=ON\r\n\
 .Set Compress=ON\r\n\
 .Set MaxDiskSize=0\r\n\
-\"{}\" File_Updater\r\n\
-\"{}\" File_Runner\r\n\
-\"{}\" File_TopRuns\r\n\
-\"{}\" File_Cfg\r\n\
-\"{}\" File_Readme\r\n\
-\"{}\" File_StatusCmd\r\n\
-\"{}\" File_SyncCmd\r\n",
-        stage.display(),
-        updater_stage.display(),
-        runner_stage.display(),
-        topruns_stage.display(),
-        cfg_stage.display(),
-        readme_stage.display(),
-        status_cmd_stage.display(),
-        sync_cmd_stage.display()
-    );
+\"sae_updater.exe\" File_Updater\r\n\
+\"sae_runner.exe\" File_Runner\r\n\
+\"sc_top_runs.exe\" File_TopRuns\r\n\
+\"sae_updater_config.txt\" File_Cfg\r\n\
+\"README_SAE_INSTALLER.txt\" File_Readme\r\n\
+\"sae_updater_status.cmd\" File_StatusCmd\r\n\
+\"sae_sync_now.cmd\" File_SyncCmd\r\n";
     fs::write(&ddf_path, ddf_content).map_err(|e| format!("write_ddf_err:{}", e))?;
 
-    let mc_out = Command::new("makecab.exe")
+    let mut mc_cmd = Command::new("makecab.exe");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        mc_cmd.creation_flags(0x0800_0000);
+    }
+    let mc_out = mc_cmd
         .current_dir(&stage)
-        .args(["/F", &ddf_path.to_string_lossy()])
+        .args(["/F", "saerun.ddf"])
         .output()
         .map_err(|e| format!("makecab_spawn_err:{}", e))?;
     if !mc_out.status.success() || !cab_path.is_file() {
@@ -351,14 +361,11 @@ Commands:\r\n\
             "INSERT INTO `Media` (`DiskId`, `LastSequence`, `DiskPrompt`, `Cabinet`, `VolumeLabel`, `Source`) VALUES (1, 7, NULL, '#saerun.cab', NULL, NULL)",
         )?;
 
-        let ws_s = ws.to_string_lossy().to_string();
-        let lib_s = cfg.sae_lib_dir.to_string_lossy().to_string();
-        let regs: [(&str, i32, &str, Option<&str>, &str, &str); 14] = [
+        let regs: [(&str, i32, &str, Option<&str>, &str, &str); 13] = [
             ("RegCompUpdater", 1, "Software\\stackC\\SAERunner", Some("InstallDir"), "[INSTALLDIR]", "CompUpdater"),
             ("RegCompRunner", 1, "Software\\stackC\\SAERunner", Some("RunnerInstalled"), "1", "CompRunner"),
             ("RegCompTopRuns", 1, "Software\\stackC\\SAERunner", Some("TopRunsInstalled"), "1", "CompTopRuns"),
-            ("RegCompConfig", 1, "Software\\stackC\\SAERunner", Some("Workspace"), &ws_s, "CompConfig"),
-            ("RegCompConfigLib", 1, "Software\\stackC\\SAERunner", Some("SaeLibDir"), &lib_s, "CompConfig"),
+            ("RegCompConfig", 1, "Software\\stackC\\SAERunner", Some("ConfigInstalled"), "1", "CompConfig"),
             ("RegCompAssoc", 1, "Software\\stackC\\SAERunner", Some("AssocRegistered"), "1", "CompAssoc"),
             ("RegExtSae", 1, "Software\\Classes\\.sae", None, "StackC.SAEFile", "CompAssoc"),
             ("RegExtSai", 1, "Software\\Classes\\.sai", None, "StackC.SAIFile", "CompAssoc"),
@@ -433,6 +440,13 @@ Commands:\r\n\
                 return Err(format!("open Icon view failed rc={}", rc));
             }
             let rec = unsafe { msi_ffi::MsiCreateRecord(2) };
+            if rec == 0 {
+                unsafe {
+                    let _ = msi_ffi::MsiViewClose(view);
+                    let _ = msi_ffi::MsiCloseHandle(view);
+                }
+                return Err("MsiCreateRecord(2) failed".into());
+            }
             let wname = msi_ffi::to_wide("AppIcon.ico");
             let wpath = msi_ffi::to_wide(&ico_stage.to_string_lossy());
             let r1 = unsafe { msi_ffi::MsiRecordSetStringW(rec, 1, wname.as_ptr()) };
@@ -448,7 +462,7 @@ Commands:\r\n\
             }
         }
 
-        msi_write_sequences_and_summary(db, upgrade_code, &package_code, &cab_path)?;
+        msi_write_sequences_and_summary(db, version, upgrade_code, &package_code, &cab_path)?;
 
         let rc_c = unsafe { msi_ffi::MsiDatabaseCommit(db) };
         if rc_c != 0 {

@@ -247,7 +247,6 @@ mod rwkv_ptx_rt {
 
     #[link(name = "kernel32")]
     extern "system" {
-        fn LoadLibraryA(lpLibFileName: *const u8) -> isize;
         fn GetProcAddress(hModule: isize, lpProcName: *const u8) -> *const c_void;
     }
 
@@ -269,8 +268,8 @@ mod rwkv_ptx_rt {
     ) -> i32;
 
     const RWKV_PTX_SRC: &str = concat!(
-        ".version 7.8\n",
-        ".target sm_80\n",
+        ".version 6.0\n",
+        ".target sm_50\n",
         ".address_size 64\n",
         // 1. h[b, r] = sum_d x[b, d] * A[r, d]   grid=(R, B, 1), block=(1, 1, 1) -> simple fast loop
         ".visible .entry rwkv_ptx_lora_h(\n",
@@ -487,7 +486,7 @@ mod rwkv_ptx_rt {
         fn init() -> Result<Self, String> {
             // SAFETY: Loads NVIDIA CUDA Driver API DLL and compiles embedded PTX 7.8 module.
             unsafe {
-                let lib = LoadLibraryA(b"nvcuda.dll\0".as_ptr());
+                let lib = stackc::deep_hw::load_system_dll_a(b"nvcuda.dll\0");
                 if lib == 0 { return Err("nvcuda.dll missing".into()); }
                 let cu_init: CuInitFn = rwkv_ptx_sym(lib, b"cuInit\0").ok_or("cuInit")?;
                 let cu_dev_get: CuDeviceGetFn = rwkv_ptx_sym(lib, b"cuDeviceGet\0").ok_or("cuDeviceGet")?;
@@ -556,6 +555,27 @@ mod rwkv_ptx_rt {
         kl_beta: f32,
         kd_alpha: f32,
     ) -> Option<RwkvPtxLoraStepReport> {
+        if batch == 0 || d == 0 || r == 0 || k == 0 {
+            return None;
+        }
+        let bd = batch.checked_mul(d)?;
+        let rd = r.checked_mul(d)?;
+        let kr = k.checked_mul(r)?;
+        let bk = batch.checked_mul(k)?;
+        if x.len() < bd
+            || a.len() < rd
+            || m_a.len() < rd
+            || v_a.len() < rd
+            || b_mat.len() < kr
+            || m_b.len() < kr
+            || v_b.len() < kr
+            || base_y.len() < bk
+            || anchor_probs.len() < bk
+            || targets.len() < batch
+            || teacher_probs.map_or(false, |t| t.len() < bk)
+        {
+            return None;
+        }
         let guard_mu = RWKV_TRAIN_API.get_or_init(|| Mutex::new(RwkvTrainApi::init()));
         let guard = guard_mu.lock().ok()?;
         let api = guard.as_ref().ok()?;
@@ -653,15 +673,25 @@ mod rwkv_ptx_rt {
                             let rb = if ra == 0 {
                                 (api.cu_launch)(api.fn_adamw, (nb + 255) / 256, 1, 1, 256, 1, 1, 0, 0, pb.as_mut_ptr(), std::ptr::null_mut())
                             } else { -1 };
+                            let (mut ta, mut tma, mut tva) = (vec![0.0_f32; a.len()], vec![0.0_f32; m_a.len()], vec![0.0_f32; v_a.len()]);
+                            let (mut tb, mut tmb, mut tvb) = (vec![0.0_f32; b_mat.len()], vec![0.0_f32; m_b.len()], vec![0.0_f32; v_b.len()]);
                             if rb == 0
                                 && (api.cu_ctx_sync)() == 0
-                                && (api.cu_dtoh)(a.as_mut_ptr() as *mut c_void, d_a, a_b) == 0
-                                && (api.cu_dtoh)(m_a.as_mut_ptr() as *mut c_void, d_ma, a_b) == 0
-                                && (api.cu_dtoh)(v_a.as_mut_ptr() as *mut c_void, d_va, a_b) == 0
-                                && (api.cu_dtoh)(b_mat.as_mut_ptr() as *mut c_void, d_bm, bm_b) == 0
-                                && (api.cu_dtoh)(m_b.as_mut_ptr() as *mut c_void, d_mb, bm_b) == 0
-                                && (api.cu_dtoh)(v_b.as_mut_ptr() as *mut c_void, d_vb, bm_b) == 0
+                                && (api.cu_dtoh)(ta.as_mut_ptr() as *mut c_void, d_a, a_b) == 0
+                                && (api.cu_dtoh)(tma.as_mut_ptr() as *mut c_void, d_ma, a_b) == 0
+                                && (api.cu_dtoh)(tva.as_mut_ptr() as *mut c_void, d_va, a_b) == 0
+                                && (api.cu_dtoh)(tb.as_mut_ptr() as *mut c_void, d_bm, bm_b) == 0
+                                && (api.cu_dtoh)(tmb.as_mut_ptr() as *mut c_void, d_mb, bm_b) == 0
+                                && (api.cu_dtoh)(tvb.as_mut_ptr() as *mut c_void, d_vb, bm_b) == 0
                             {
+                                let na_e = na as usize;
+                                let nb_e = nb as usize;
+                                a[..na_e].copy_from_slice(&ta[..na_e]);
+                                m_a[..na_e].copy_from_slice(&tma[..na_e]);
+                                v_a[..na_e].copy_from_slice(&tva[..na_e]);
+                                b_mat[..nb_e].copy_from_slice(&tb[..nb_e]);
+                                m_b[..nb_e].copy_from_slice(&tmb[..nb_e]);
+                                v_b[..nb_e].copy_from_slice(&tvb[..nb_e]);
                                 out_rep = Some(RwkvPtxLoraStepReport {
                                     used_gpu: true,
                                     ce_loss,
@@ -737,13 +767,21 @@ mod rwkv_ptx_rt {
                     let r2 = if r1 == 0 {
                         (api.cu_launch)(api.fn_sf16, (n_u + 255) / 256, 1, 1, 256, 1, 1, 0, 0, pf.as_mut_ptr(), std::ptr::null_mut())
                     } else { -1 };
+                    let mut tw = vec![0.0_f32; n];
+                    let mut tm = vec![0.0_f32; n];
+                    let mut tv = vec![0.0_f32; n];
+                    let mut to = vec![0u16; n];
                     if r2 == 0
                         && (api.cu_ctx_sync)() == 0
-                        && (api.cu_dtoh)(master_f32.as_mut_ptr() as *mut c_void, d_w, fb) == 0
-                        && (api.cu_dtoh)(m.as_mut_ptr() as *mut c_void, d_m, fb) == 0
-                        && (api.cu_dtoh)(v.as_mut_ptr() as *mut c_void, d_v, fb) == 0
-                        && (api.cu_dtoh)(out_f16.as_mut_ptr() as *mut c_void, d_o, hb) == 0
+                        && (api.cu_dtoh)(tw.as_mut_ptr() as *mut c_void, d_w, fb) == 0
+                        && (api.cu_dtoh)(tm.as_mut_ptr() as *mut c_void, d_m, fb) == 0
+                        && (api.cu_dtoh)(tv.as_mut_ptr() as *mut c_void, d_v, fb) == 0
+                        && (api.cu_dtoh)(to.as_mut_ptr() as *mut c_void, d_o, hb) == 0
                     {
+                        master_f32[..n].copy_from_slice(&tw);
+                        m[..n].copy_from_slice(&tm);
+                        v[..n].copy_from_slice(&tv);
+                        out_f16[..n].copy_from_slice(&to);
                         let gnorm = grad[..n].iter().map(|x| x * x).sum::<f32>().sqrt();
                         rep = Some(RwkvPtxStateStepReport {
                             used_gpu: true,

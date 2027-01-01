@@ -27,8 +27,8 @@ pub use crate::hyper_pic_clarity_vsr::*;
 
 /// Shared-memory fused 4K60 Super-Clarity PTX (`hc_clarity_4k_y` + `hc_clarity_4k_uv`).
 pub const HC_CLARITY_4K_PTX: &str = concat!(
-    ".version 7.8\n",
-    ".target sm_70\n",
+    ".version 6.0\n",
+    ".target sm_50\n",
     ".address_size 64\n\n",
     ".visible .entry hc_clarity_4k_y(\n",
     "    .param .u64 p_y0,\n",
@@ -1143,8 +1143,8 @@ pub const HC_CLARITY_4K_PTX: &str = concat!(
     "    mov.u32 %r8, %ctaid.x; mad.lo.u32 %r8, %r8, 16, %r0;\n",
     "    mov.u32 %r9, %ctaid.y; mad.lo.u32 %r9, %r9, 16, %r1;\n",
     "    shl.b32 %r10, %r7, 1; add.u32 %r11, %r10, 2;\n",
-    "    setp.gt.u32 %p0, %r5, %r11; setp.gt.u32 %p1, %r6, %r11; and.pred %p0, %p0, %p1;\n",
-    "    @!%p0 bra AS_REDUCE;\n",
+    "    setp.gt.u32 %p1, %r5, %r11; setp.gt.u32 %p2, %r6, %r11; and.pred %p1, %p1, %p2;\n",
+    "    @!%p1 bra AS_REDUCE;\n",
     "    sub.u32 %r12, %r5, %r7; add.u32 %r12, %r12, 0xffffffff;\n",
     "    sub.u32 %r13, %r6, %r7; add.u32 %r13, %r13, 0xffffffff;\n",
     "    setp.ge.u32 %p1, %r8, %r7; setp.lt.u32 %p2, %r8, %r12; and.pred %p1, %p1, %p2;\n",

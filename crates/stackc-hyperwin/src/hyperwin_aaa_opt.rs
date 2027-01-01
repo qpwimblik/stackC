@@ -182,8 +182,8 @@ pub fn compute_baltrit64_static_hud_mask(
 }
 
 const HF_HUDLOCK_FG_PTX_SRC: &str = concat!(
-    ".version 7.8\n",
-    ".target sm_80\n",
+    ".version 6.0\n",
+    ".target sm_50\n",
     ".address_size 64\n\n",
     ".visible .entry hf_nvof_aaa_hudlock_bgra_kernel(\n",
     "    .param .u64 p_b0,\n",
@@ -296,8 +296,8 @@ pub fn warp_aaa_game_frame_hud_locked_cpu(
 
 /// Persistent CUDA Graph subpixel linear-light `S^3` Glome + pixel-exact `BalTrit64` HUD-lock FG.
 const HF_HUDLOCK_SUBPIX_GRAPH_PTX: &str = concat!(
-    ".version 7.8\n",
-    ".target sm_80\n",
+    ".version 6.0\n",
+    ".target sm_50\n",
     ".address_size 64\n\n",
     ".visible .entry hf_nvof_aaa_hudlock_bidir_subpix_kernel(\n",
     "    .param .u64 p_b0,\n",

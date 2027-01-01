@@ -46,8 +46,8 @@ fn hv_fg_no_window(cmd: &mut Command) {
 
 /// Fused GPU Pre-OFA Clarity + Color-Lock + BGRA->YUV420P PTX module.
 const HV_FG_PRE_OFA_PTX: &str = concat!(
-    ".version 7.8\n",
-    ".target sm_70\n",
+    ".version 6.0\n",
+    ".target sm_50\n",
     ".address_size 64\n\n",
     ".visible .entry hv_fg_pre_ofa_clarity_bgra(\n",
     "    .param .u64 p_y,\n",
@@ -92,9 +92,11 @@ const HV_FG_PRE_OFA_PTX: &str = concat!(
     "    mad.lo.u32 %r14, %r11, %r4, %r10; cvt.u64.u32 %rd4, %r14; add.u64 %rd4, %rd0, %rd4; ld.global.nc.u8 %r15, [%rd4]; cvt.rn.f32.u32 %f13, %r15;\n",
     "    mad.lo.u32 %r14, %r9, %r4, %r12; cvt.u64.u32 %rd4, %r14; add.u64 %rd4, %rd0, %rd4; ld.global.nc.u8 %r15, [%rd4]; cvt.rn.f32.u32 %f14, %r15;\n",
     "    mad.lo.u32 %r14, %r13, %r4, %r8; cvt.u64.u32 %rd4, %r14; add.u64 %rd4, %rd0, %rd4; ld.global.nc.u8 %r15, [%rd4]; cvt.rn.f32.u32 %f15, %r15;\n",
-    "    // 8x8 deblock on seam\n",
+    "    // 8x8 deblock on horizontal and vertical seams\n",
     "    and.b32 %r16, %r8, 7; setp.eq.u32 %p3, %r16, 7; sub.f32 %f16, %f11, %f10; abs.f32 %f17, %f16; setp.lt.f32 %p4, %f17, 0f41400000; and.pred %p3, %p3, %p4;\n",
     "    fma.rn.f32 %f18, %f16, 0f3E800000, %f10; selp.f32 %f10, %f18, %f10, %p3; fma.rn.f32 %f18, %f16, 0fBE800000, %f11; selp.f32 %f11, %f18, %f11, %p3;\n",
+    "    and.b32 %r16, %r9, 7; setp.eq.u32 %p3, %r16, 7; sub.f32 %f16, %f12, %f10; abs.f32 %f17, %f16; setp.lt.f32 %p4, %f17, 0f41400000; and.pred %p3, %p3, %p4;\n",
+    "    fma.rn.f32 %f18, %f16, 0f3E800000, %f10; selp.f32 %f10, %f18, %f10, %p3; fma.rn.f32 %f18, %f16, 0fBE800000, %f12; selp.f32 %f12, %f18, %f12, %p3;\n",
     "    // Bilinear + diagonal edge-directed AA + W1.58A8 zero-halo micro-SR\n",
     "    sub.f32 %f16, %f11, %f10; fma.rn.f32 %f16, %f16, %f8, %f10; sub.f32 %f17, %f13, %f12; fma.rn.f32 %f17, %f17, %f8, %f12; sub.f32 %f18, %f17, %f16; fma.rn.f32 %f18, %f18, %f9, %f16;\n",
     "    sub.f32 %f19, %f10, %f13; abs.f32 %f19, %f19; sub.f32 %f20, %f11, %f12; abs.f32 %f20, %f20;\n",
@@ -273,10 +275,10 @@ impl PreOfaCudaBridge {
         lock: &GpuColorLockParams,
         slot: usize,
     ) -> Result<u64, String> {
-        let sy_sz = sw * sh;
-        let suv_sz = (sw / 2) * (sh / 2);
-        if yuv.len() < sy_sz + suv_sz * 2 {
-            return Err("pre_ofa dev buffer too small".to_string());
+        let sy_sz = sw.checked_mul(sh).ok_or_else(|| "pre_ofa dim overflow".to_string())?;
+        let suv_sz = (sw / 2).checked_mul(sh / 2).ok_or_else(|| "pre_ofa uv overflow".to_string())?;
+        if sw != self.alloc_sw || sh != self.alloc_sh || yuv.len() < sy_sz + suv_sz * 2 {
+            return Err(format!("pre_ofa frame {}x{} mismatches alloc {}x{} or buffer too small", sw, sh, self.alloc_sw, self.alloc_sh));
         }
         self.rt.htod_slice(self.d_sy, &yuv[..sy_sz])?;
         self.rt.htod_slice(self.d_su, &yuv[sy_sz..sy_sz + suv_sz])?;

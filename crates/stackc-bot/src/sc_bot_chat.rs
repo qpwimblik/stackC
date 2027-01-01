@@ -896,6 +896,13 @@ pub fn process_bot_chat_turn(
     process_bot_chat_turn_mode(ws, store, conv_idx, user_text, false)
 }
 
+struct CodebaseSymEntry {
+    rel: String,
+    nm_low: String,
+    doc_line: String,
+    syms: Vec<(String, String)>, // (original_trimmed, lowercased)
+}
+
 fn search_live_codebase_context(ws: &Path, query: &str, max_hits: usize) -> String {
     let low = query.to_ascii_lowercase();
     let toks: Vec<&str> = low
@@ -913,72 +920,116 @@ fn search_live_codebase_context(ws: &Path, query: &str, max_hits: usize) -> Stri
     if toks.is_empty() {
         return String::new();
     }
-    let mut scored: Vec<(usize, String)> = Vec::new();
-    for rel_dir in [
+    const CODE_DIRS: [&str; 14] = [
         "src",
+        "src/bin",
         "crates/stackc-lm/src",
+        "crates/stackc-lm/src/bin",
         "crates/stackc-ai/src",
+        "crates/stackc-ai/src/bin",
         "crates/stackc-bot/src",
+        "crates/stackc-bot/src/bin",
         "crates/stackc-hyperwin/src",
+        "crates/stackc-hyperwin/src/bin",
         "crates/stackc-dos/src",
+        "crates/stackc-dos/src/bin",
         "crates/stackc-games/src",
-    ] {
-        let Ok(rd) = fs::read_dir(ws.join(rel_dir)) else {
-            continue;
-        };
+        "crates/stackc-games/src/bin",
+    ];
+    let mut file_cnt = 0usize;
+    let mut max_mtime = 0u128;
+    for rel_dir in CODE_DIRS {
+        let Ok(rd) = fs::read_dir(ws.join(rel_dir)) else { continue; };
         for ent in rd.flatten() {
             let p = ent.path();
-            if p.extension().and_then(|s| s.to_str()) != Some("rs") {
-                continue;
+            if p.extension().and_then(|s| s.to_str()) != Some("rs") { continue; }
+            file_cnt += 1;
+            if let Ok(m) = p.metadata() {
+                let ns = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0);
+                if ns > max_mtime { max_mtime = ns; }
             }
-            let nm = p
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            let mut sc = toks.iter().filter(|t| nm.contains(**t)).count() * 4;
-            let Some(txt) = read_text_lossy(&p) else {
-                continue;
-            };
-            let mut doc_line = String::new();
+        }
+    }
+    static CODE_CACHE: std::sync::OnceLock<std::sync::Mutex<(String, usize, u128, Vec<CodebaseSymEntry>)>> =
+        std::sync::OnceLock::new();
+    let ws_key = ws.to_string_lossy().into_owned();
+    let mu = CODE_CACHE.get_or_init(|| std::sync::Mutex::new((String::new(), 0, 0, Vec::new())));
+    let score_entries = |entries: &[CodebaseSymEntry]| -> String {
+        let mut scored: Vec<(usize, String)> = Vec::new();
+        for e in entries {
+            let mut sc = toks.iter().filter(|t| e.nm_low.contains(**t)).count() * 4;
             let mut matched_syms = Vec::new();
+            for (orig, tl) in &e.syms {
+                let h = toks.iter().filter(|t| tl.contains(**t)).count();
+                if h > 0 {
+                    sc += h * 2;
+                    if matched_syms.len() < 3 {
+                        matched_syms.push(orig.as_str());
+                    }
+                }
+            }
+            if sc >= 3 {
+                let sym_str = if matched_syms.is_empty() {
+                    e.doc_line.clone()
+                } else {
+                    format!("{} | {}", e.doc_line, matched_syms.join("; "))
+                };
+                scored.push((sc, format!("- {}: {}", e.rel, sym_str)));
+            }
+        }
+        scored.sort_by(|a, b| b.0.cmp(&a.0));
+        let mut out = String::new();
+        for (_, line) in scored.into_iter().take(max_hits) {
+            if out.len() + line.len() + 1 > 1200 {
+                break;
+            }
+            out.push_str(&line);
+            out.push('\n');
+        }
+        out.trim().to_string()
+    };
+    {
+        let g = mu.lock().unwrap_or_else(|e| e.into_inner());
+        if g.0 == ws_key && g.1 == file_cnt && g.2 == max_mtime {
+            return score_entries(&g.3);
+        }
+    }
+    let mut built = Vec::new();
+    for rel_dir in CODE_DIRS {
+        let Ok(rd) = fs::read_dir(ws.join(rel_dir)) else { continue; };
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.extension().and_then(|s| s.to_str()) != Some("rs") { continue; }
+            let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            let nm_low = fname.to_ascii_lowercase();
+            let Some(txt) = read_text_lossy(&p) else { continue; };
+            let mut doc_line = String::new();
+            let mut syms = Vec::new();
             for ln in txt.lines() {
                 let tr = ln.trim();
                 if doc_line.is_empty() && tr.starts_with("//!") {
                     doc_line = tr.trim_start_matches("//!").trim().chars().take(90).collect();
                 }
                 if tr.starts_with("pub fn ") || tr.starts_with("pub struct ") || tr.starts_with("pub enum ") {
-                    let tl = tr.to_ascii_lowercase();
-                    let h = toks.iter().filter(|t| tl.contains(**t)).count();
-                    if h > 0 {
-                        sc += h * 2;
-                        if matched_syms.len() < 3 {
-                            matched_syms.push(tr.chars().take(72).collect::<String>());
-                        }
-                    }
+                    let orig: String = tr.chars().take(72).collect();
+                    let tl = orig.to_ascii_lowercase();
+                    syms.push((orig, tl));
                 }
             }
-            if sc >= 3 {
-                let rel = format!("{}/{}", rel_dir, p.file_name().and_then(|s| s.to_str()).unwrap_or(""));
-                let sym_str = if matched_syms.is_empty() {
-                    doc_line
-                } else {
-                    format!("{} | {}", doc_line, matched_syms.join("; "))
-                };
-                scored.push((sc, format!("- {}: {}", rel, sym_str)));
-            }
+            built.push(CodebaseSymEntry {
+                rel: format!("{}/{}", rel_dir, fname),
+                nm_low,
+                doc_line,
+                syms,
+            });
         }
     }
-    scored.sort_by(|a, b| b.0.cmp(&a.0));
-    let mut out = String::new();
-    for (_, line) in scored.into_iter().take(max_hits) {
-        if out.len() + line.len() + 1 > 1200 {
-            break;
-        }
-        out.push_str(&line);
-        out.push('\n');
+    let result = score_entries(&built);
+    {
+        let mut g = mu.lock().unwrap_or_else(|e| e.into_inner());
+        *g = (ws_key, file_cnt, max_mtime, built);
     }
-    out.trim().to_string()
+    result
 }
 
 /// Converts a local HTML file path into a clickable `file:///` URI with forward slashes.
@@ -1397,7 +1448,7 @@ fn prepare_bot_chat_context(
     let mind_rec = em_retrieve_associative(ws, clean_in, None, 4);
     let ndb_block = stackc_lm::deep_extended_mind::deep_neural_db::ndb_collect_reasoning_bundle(ws, clean_in, false).prompt_block;
     let codebase_block = search_live_codebase_context(ws, clean_in, 4);
-    let lm4_st = stackc_ai::deep_lm_facade::load_or_seed_lm4(ws);
+    let lm4_st = stackc_lm::deep_lm4_256m::infer_all_4_mains_o1(ws, clean_in).1;
     let lt_br = lt_load_or_init_bridge(ws);
     let thought_pkt = lm4_shared_latent_think(ws, &lm4_st, &lt_br, clean_in, 3);
     let html_evo_hint = format_html_evo_prompt_hint(ws);

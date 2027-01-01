@@ -1457,6 +1457,7 @@ int bb_shamir_split_gf256(const uint8_t* secret, size_t len, uint8_t k, uint8_t 
             const uint8_t* cs = coeffs + (d - 1u) * len;
             bb_xor_bytes(tmp, cs, len);
             uint8_t* sw = acc; acc = tmp; tmp = sw;
+            int ls = la; la = lt; lt = ls;
         }
         uint8_t* dst = out_shares + (size_t)s * len;
         memcpy(dst, secret, len);

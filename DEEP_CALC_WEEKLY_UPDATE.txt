@@ -1,54 +1,50 @@
 ============================================================================
-WEEKLY UPDATE — WEEK 2011  |  Generated: 2026-12-27 20:47 UTC  |  Cycle #142651
+WEEKLY UPDATE — WEEK 2011  |  Generated: 2026-12-30 12:49 UTC  |  Cycle #142707
 ============================================================================
-HEADLINE: Shared Helper Consolidation reached 99.43 (+22.3%); Engine 3.87x
-          (4.73ms max tile); 0 bugs open (16 fixed)
+HEADLINE: Shared Helper Consolidation reached 99.43 (+22.3%); Engine 3.56x
+          (0.90ms max tile); 12 bugs open (16 fixed)
 
 [1] THIS WEEK'S KEY ADVANCES
 ----------------------------------------------------------------------------
-  * EcstaticaHF Real Graphics & Physics: score 91.17 -> 97.58 (+7.0%), 0/160
-    weekly units (8 verified gains).
+  * EcstaticaHF Real Graphics & Physics: score 91.17 -> 97.58 (+7.0%),
+    56/160 weekly units (8 verified gains).
     score=96.09;div_before=0.3018->div_after=0.0077;vort=1.878;spd=4.13;aniso=10.78x;aa_r=0.396;kulla=0.36;mie_g=0.74;probe_160x90=...
   * Architecture Monolith Decomposition: score 84.28 -> 98.19 (+16.5%),
-    0/100 weekly units (15 verified gains).
+    8/100 weekly units (15 verified gains).
     open_monoliths=0;cycles=0;arch=100/100
-  * Shared Helper Consolidation: score 81.32 -> 99.43 (+22.3%), 0/80 weekly
+  * Shared Helper Consolidation: score 81.32 -> 99.43 (+22.3%), 18/80 weekly
     units (15 verified gains). open_dups=0;cycles=0;arch=100/100
-  * SIMD Tile & Quadrant Scheduling: score 76.30 -> 87.20 (+14.3%), 0/60
+  * SIMD Tile & Quadrant Scheduling: score 76.30 -> 87.20 (+14.3%), 14/60
     weekly units (14 verified gains).
     score=86.55;probe_320x180=14.53ms;max_tile=4.31ms;quad_thresh=16;smooth=18.1%;swar_in=95;seam_ok=0.96;fov_ssim=0.879;probe=k2/p...
-  * Codebase Evolution Track: score 91.37 -> 93.41 (+2.2%), 0/80 weekly
+  * Codebase Evolution Track: score 91.37 -> 93.41 (+2.2%), 22/80 weekly
     units (3 verified gains).
     score=92.20;simd_gf=54.42;scalar_gf=5.65;speedup=9.63x;diff=0.00e0;arch=100/100;conic_best=100.00;ecc=1.68;probe=k4/p0/e0(+1.21)
-  * Codebase Evolution Track: score 68.85 -> 76.97 (+11.8%), 0/80 weekly
+  * Codebase Evolution Track: score 68.85 -> 76.97 (+11.8%), 28/80 weekly
     units (14 verified gains).
     score=76.32;fov_gain=+1.84dB;seam_clean=0.860;seam_det=+0.94x;trit_conf=0.86;xsep=1.00;pole_sep=0.69;snake=1.05x;tp_ms=1.85;mb_...
 
   Top Verified Breakthroughs Recorded This Week:
-  - [compiler] whisker_isle.sc (+14.8% | score 166.8): Inline leaf helpers
-    or @cache pin hotspot `render_island_frame` in whisker_isle.sc —
-    whisker_isle.sc fold=368 fma=267 inl=18 icache=61.8%
-    hotspot=render_island_frame(269v/12067e)
   - [hf_vision_optics] src/hf_vision.rs (+11.7% | score 76.9): Tune
     Hyper-Focal asinh retinotopy, S^3 glome conformal vision, and BalTrit64
     visual oracle — [rwkv7:3b-bt6]
     score=76.26;fov_gain=+1.84dB;seam_clean=0.860;seam_det=+0.94x;trit_conf=0.85;xsep=1.00;pole_sep=0.69;snake=1.05x...
-  - [compiler] tracer_2036.sc (+7.8% | score 156.7): Inline leaf helpers or
-    @cache pin hotspot `render_tracer2036_frame` in tracer_2036.sc —
-    tracer_2036.sc fold=260 fma=217 inl=19 icache=70.1%
-    hotspot=render_tracer2036_frame(213v/7295e)
 
-  * Codebase Quality & Architecture: 0 open bugs (16 fixed across 449 files
-    scanned); architecture health 100/100 (16 upgraded, 0 dependency cycles,
-    top next target: none).
-  * 8-Brain Co-Evolution & Creative Discovery: 357927 gens at Elo 2042.3
-    (85.6 us O(1) inference, 6027 train samples/sec); 4-Day Creative
-    Campaign Stage d1_monolith_cohesion_decomp (ACTIVE, 2096 discoveries).
+  * Codebase Quality & Architecture: 12 open bugs (16 fixed across 487 files
+    scanned); architecture health 91/100 (16 upgraded, 0 dependency cycles,
+    top next target: [P1] crates/stackc-hyperwin/src/bin/hyper_converter.rs
+    -> Consolidate `run_self_test` (2 copies, ~366 LOC) across
+    [crates/stackc-hyperwin/src/bin/hyper_converter.rs,
+    crates/stackc-hyperwin/src/bin/hyper_cutout.rs] into a shared helper
+    module).
+  * 8-Brain Co-Evolution & Creative Discovery: 358053 gens at Elo 2020.8
+    (209.4 us O(1) inference, 5881 train samples/sec); 4-Day Creative
+    Campaign Stage d1_thread_eccentricity_atlas (ACTIVE, 2099 discoveries).
 
 [2] ENGINE, GRAPHICS & SYSTEM SNAPSHOT
 ----------------------------------------------------------------------------
-  * EcstaticaHF Engine (640x360): 1-thread 96.5ms -> 8-thread (3.87x
-    speedup), max tile 4.73ms, models avg 41.4ms.
+  * EcstaticaHF Engine (640x360): 1-thread 110.4ms -> 8-thread (3.56x
+    speedup), max tile 0.90ms, models avg 52.0ms.
   * Hyper-Focal Quantization (120 pts): peak gain 4.54x@(2.29,0.65), ratio
     3.56x, max round-trip error 8.69e-5.
   * Particulate Anisotropy Envelope: mean 12.04x (peak 20.22x@(0.70,2.20)).
@@ -59,11 +55,11 @@ HEADLINE: Shared Helper Consolidation reached 99.43 (+22.3%); Engine 3.87x
 [3] NEXT WEEK'S PRIORITY FOCUS
 ----------------------------------------------------------------------------
   1. [engine | ROI 2.28] 4-wide SIMD ray packet eval to drop models_avg
-                         42.4ms -> <=20ms & tile_tail 7.24ms -> <1.5ms
+                         30.7ms -> <=20ms & tile_tail 4.60ms -> <1.5ms
                          (Verify: Y:ecstatica(models_profile);
                          Y:ecstatica(deep))
 
 ----------------------------------------------------------------------------
-META: epoch=1798404435|week=2011|cycle=142651|advances=11|source=DEEP_CALC_ALPHA_EVOLVE.txt
+META: epoch=1798634973|week=2011|cycle=142707|advances=9|source=DEEP_CALC_ALPHA_EVOLVE.txt
 NOTE: Single-message digest generated by sc_top_runs_deep_calc; each weekly
       update atomically replaces the prior message for clean reading.

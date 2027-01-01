@@ -492,11 +492,13 @@ impl HiFi96kUpsampler {
         for b in 0..32usize {
             let frac = (b as f32) / 31.0;
             let freq = 55.0 * (512.0_f32).powf(frac); // ~55 Hz .. 28.1 kHz
-            let w = 2.0 * std::f32::consts::PI * freq / sr;
+            let step = if b < 10 { 1 } else { 2 };
+            let eff_sr = sr / (step as f32);
+            let safe_freq = freq.min(eff_sr * 0.48);
+            let w = 2.0 * std::f32::consts::PI * safe_freq / eff_sr;
             let coeff = 2.0 * w.cos();
             let mut s1 = 0.0f32;
             let mut s2 = 0.0f32;
-            let step = if b < 10 { 1 } else { 2 };
             let mut cnt = 0usize;
             let mut i = 0usize;
             while i < n {
@@ -558,9 +560,24 @@ impl WavFileReader {
                 channels = u16::from_le_bytes([fb[2], fb[3]]);
                 sample_rate = u32::from_le_bytes([fb[4], fb[5], fb[6], fb[7]]);
                 bits = u16::from_le_bytes([fb[14], fb[15]]);
-                if fmt_tag == 0xFFFE && fb.len() >= 26 {
-                    // SubFormat GUID first two bytes indicate PCM (1) vs IEEE Float (3).
-                    fmt_tag = u16::from_le_bytes([fb[24], fb[25]]);
+                if fmt_tag == 0xFFFE {
+                    if fb.len() < 40 || u16::from_le_bytes([fb[16], fb[17]]) < 22 {
+                        return Err("Truncated WAVEFORMATEXTENSIBLE chunk".to_string());
+                    }
+                    const WAV_SUBTYPE_PCM: [u8; 16] = [
+                        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
+                    ];
+                    const WAV_SUBTYPE_FLOAT: [u8; 16] = [
+                        0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
+                    ];
+                    let guid = &fb[24..40];
+                    if guid == WAV_SUBTYPE_PCM {
+                        fmt_tag = 1;
+                    } else if guid == WAV_SUBTYPE_FLOAT {
+                        fmt_tag = 3;
+                    } else {
+                        return Err("Unsupported WAVEFORMATEXTENSIBLE SubFormat GUID".to_string());
+                    }
                 }
             } else if id == b"data" {
                 data_start = payload_pos;
@@ -575,6 +592,9 @@ impl WavFileReader {
         }
         if fmt_tag != 1 && fmt_tag != 3 {
             return Err(format!("Unsupported compressed WAV format tag: 0x{fmt_tag:04X}"));
+        }
+        if fmt_tag == 3 && bits != 32 {
+            return Err(format!("Unsupported IEEE float WAV bit depth: {bits}"));
         }
         if !matches!(bits, 8 | 16 | 24 | 32) {
             return Err(format!("Unsupported WAV bit depth: {bits}"));
@@ -715,7 +735,6 @@ mod wasapi_win32 {
 
     #[link(name = "kernel32")]
     extern "system" {
-        fn LoadLibraryA(name: *const u8) -> isize;
         fn GetProcAddress(hmod: isize, sym: *const u8) -> *const c_void;
     }
 
@@ -756,7 +775,7 @@ mod wasapi_win32 {
     }
 
     unsafe fn open_default_audio_client() -> Result<(*mut c_void, Option<unsafe extern "system" fn(*mut c_void)>), String> {
-        let h_ole = LoadLibraryA(b"ole32.dll\0".as_ptr());
+        let h_ole = crate::deep_hw::load_system_dll_a(b"ole32.dll\0");
         if h_ole == 0 {
             return Err("LoadLibrary ole32.dll failed".to_string());
         }
@@ -980,9 +999,10 @@ mod wasapi_win32 {
                         let mb = (*mix_p).w_bits_per_sample;
                         let mtag = (*mix_p).w_format_tag;
                         let mut m_is_float = mtag == 3;
-                        if mtag == 0xFFFE {
-                            let ext = &*(mix_p as *const WaveFormatExtensible);
-                            m_is_float = ext.sub_format == SUBTYPE_FLOAT;
+                        if mtag == 0xFFFE && (*mix_p).cb_size >= 22 {
+                            let sub = std::ptr::addr_of!((*(mix_p as *const WaveFormatExtensible)).sub_format)
+                                .read_unaligned();
+                            m_is_float = sub == SUBTYPE_FLOAT;
                         }
                         if let Some(f) = co_free {
                             f(mix_p as *mut c_void);
@@ -1136,14 +1156,43 @@ mod wasapi_win32 {
                             }
                         }
                     }
-                } else {
-                    // Fallback: copy stereo f32 safely for 2ch layouts.
-                    // SAFETY: `GetBuffer` returned non-null `dst` for `write_n * 2` f32 samples.
-                    let out = std::slice::from_raw_parts_mut(dst as *mut f32, write_n * 2);
+                } else if !self.output_is_float && self.output_bits == 32 {
+                    // SAFETY: `GetBuffer` returned non-null `dst` for `write_n * ch` i32 samples.
+                    let out = std::slice::from_raw_parts_mut(dst as *mut i32, write_n * ch);
                     for i in 0..write_n {
-                        out[i * 2] = left_f32[i];
-                        out[i * 2 + 1] = right_f32[i];
+                        let base = i * ch;
+                        let li = (left_f32[i].clamp(-1.0, 1.0) * 2_147_483_647.0) as i32;
+                        let ri = (right_f32[i].clamp(-1.0, 1.0) * 2_147_483_647.0) as i32;
+                        if ch == 1 {
+                            out[base] = (((li as i64) + (ri as i64)) / 2) as i32;
+                        } else {
+                            out[base] = li;
+                            out[base + 1] = ri;
+                            for c in 2..ch {
+                                out[base + c] = 0;
+                            }
+                        }
                     }
+                } else if !self.output_is_float && self.output_bits == 24 {
+                    // SAFETY: `GetBuffer` returned non-null `dst` for `write_n * ch * 3` bytes (24-bit packed LE PCM).
+                    let out = std::slice::from_raw_parts_mut(dst, write_n * ch * 3);
+                    for i in 0..write_n {
+                        let li = (left_f32[i].clamp(-1.0, 1.0) * 8_388_607.0) as i32;
+                        let ri = (right_f32[i].clamp(-1.0, 1.0) * 8_388_607.0) as i32;
+                        let mono = (li + ri) / 2;
+                        for c in 0..ch {
+                            let s = if ch == 1 { mono } else if c == 0 { li } else if c == 1 { ri } else { 0 };
+                            let b = s.to_le_bytes();
+                            let off = (i * ch + c) * 3;
+                            out[off] = b[0];
+                            out[off + 1] = b[1];
+                            out[off + 2] = b[2];
+                        }
+                    }
+                } else {
+                    // Unsupported mix format: release 0 frames instead of overflowing buffer with stereo f32.
+                    let _ = fr(self.render, 0, 0);
+                    return 0;
                 }
                 let _ = fr(self.render, write_n as u32, 0);
                 write_n

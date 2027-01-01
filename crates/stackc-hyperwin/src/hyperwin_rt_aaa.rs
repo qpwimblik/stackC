@@ -95,13 +95,29 @@ struct RtTierOpt {
 
 type RtGroupSpec = (&'static str, [Option<RtTierOpt>; 3], [i32; 3]);
 
-/// Solves globally optimal RT VRAM allocation under strict hard budget `total_vram_mb - os_reserve_mb`
-/// using `HyperSAT` RC2 MaxSAT with iterative budget-violating nogood cuts.
 pub fn solve_rt_vram_partition_maxsat(
     total_vram_mb: u64,
     os_reserve_mb: u64,
     dlss4_fg_avail: bool,
     dlss4_rr_avail: bool,
+) -> RtVramPartitionPlan {
+    solve_rt_vram_partition_maxsat_with_rt_budget(
+        total_vram_mb,
+        os_reserve_mb,
+        dlss4_fg_avail,
+        dlss4_rr_avail,
+        None,
+    )
+}
+
+/// Solves globally optimal RT VRAM allocation under strict hard budget `total_vram_mb - os_reserve_mb`
+/// and optional Tropical RT critical-path frame-time ceiling `max_rt_ms` using `HyperSAT` RC2 MaxSAT.
+pub fn solve_rt_vram_partition_maxsat_with_rt_budget(
+    total_vram_mb: u64,
+    os_reserve_mb: u64,
+    dlss4_fg_avail: bool,
+    dlss4_rr_avail: bool,
+    max_rt_ms: Option<f32>,
 ) -> RtVramPartitionPlan {
     let usable_mb = total_vram_mb.saturating_sub(os_reserve_mb).max(2048);
     // Stage 4A: ChromaSAT 3-colored transient VRAM aliasing credit (G-Buf/ReSTIR/SVGF/VSM scratch)
@@ -238,6 +254,18 @@ pub fn solve_rt_vram_partition_maxsat(
             }
         }
         if alloc <= effective_budget_mb {
+            if let Some(rt_lim_ms) = max_rt_ms {
+                let (trop_ms, _) = eval_rt_tropical_crit_ms(sel[0], sel[1], sel[3], sel[5]);
+                if trop_ms > rt_lim_ms {
+                    hard.push(vec![
+                        -groups[0].2[sel[0]],
+                        -groups[1].2[sel[1]],
+                        -groups[3].2[sel[3]],
+                        -groups[5].2[sel[5]],
+                    ]);
+                    continue;
+                }
+            }
             chosen_idx = sel;
             solved_ok = true;
             break;
@@ -437,8 +465,8 @@ pub fn generate_dx12_pt_profile_json(plan: &RtVramPartitionPlan) -> String {
 /// - Suppresses isolated Monte Carlo RT fireflies using 4D Glome `S^3` envelope clamping.
 /// - Applies motion-gated temporal stabilization + zero-halo `W1.58A8` micro-clarity.
 pub const HF_RT_POST_S3_CLARITY_PTX: &str = concat!(
-    ".version 7.8\n",
-    ".target sm_70\n",
+    ".version 6.0\n",
+    ".target sm_50\n",
     ".address_size 64\n\n",
     ".visible .entry hf_rt_s3_firefly_clarity_hud_kernel(\n",
     "    .param .u64 p_curr,\n",
@@ -641,8 +669,8 @@ pub fn cpu_rt_s3_firefly_clarity_hud_pixel(
 ///   A-Trous wavelet pass (`step = 1, 2, 4`), albedo remodulation, `AgX-asinh` display transform,
 ///   and pixel-exact `BalTrit64` 4x4 static-HUD lock on the final pass.
 pub const HF_RT5_SVGF_ATROUS_PTX: &str = concat!(
-    ".version 7.8\n",
-    ".target sm_70\n",
+    ".version 6.0\n",
+    ".target sm_50\n",
     ".address_size 64\n\n",
     ".visible .entry hf_rt5_svgf_temporal_demod_kernel(\n",
     "    .param .u64 p_curr_hdr,\n",
@@ -650,6 +678,7 @@ pub const HF_RT5_SVGF_ATROUS_PTX: &str = concat!(
     "    .param .u64 p_mv,\n",
     "    .param .u64 p_gbuf,\n",
     "    .param .u64 p_prev_gbuf,\n",
+    "    .param .u64 p_gbuf_out,\n",
     "    .param .u64 p_prev_irrad,\n",
     "    .param .u64 p_prev_mom,\n",
     "    .param .u64 p_out_irrad,\n",
@@ -662,10 +691,10 @@ pub const HF_RT5_SVGF_ATROUS_PTX: &str = concat!(
     "    .shared .align 4 .b8 sm_y[1296];\n",
     "    .shared .align 4 .b8 sm_co[1296];\n",
     "    .shared .align 4 .b8 sm_cg[1296];\n",
-    "    .reg .pred %p<8>;\n",
-    "    .reg .u32 %r<28>;\n",
-    "    .reg .u64 %rd<18>;\n",
-    "    .reg .f32 %f<48>;\n",
+    "    .reg .pred %p<10>;\n",
+    "    .reg .u32 %r<36>;\n",
+    "    .reg .u64 %rd<20>;\n",
+    "    .reg .f32 %f<76>;\n",
     "    mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x;\n",
     "    mov.u32 %r3, %ctaid.y; mov.u32 %r4, %ntid.y; mov.u32 %r5, %tid.y;\n",
     "    ld.param.u32 %r6, [p_w]; ld.param.u32 %r7, [p_h];\n",
@@ -728,15 +757,20 @@ pub const HF_RT5_SVGF_ATROUS_PTX: &str = concat!(
     "SY_D:\n",
     "    mul.f32 %f15, %f15, 0f3DE38E39; mul.f32 %f16, %f16, 0f3DE38E39;\n", // / 9
     "    neg.f32 %f18, %f15; fma.rn.f32 %f16, %f15, %f18, %f16; max.f32 %f16, %f16, 0.0; sqrt.rn.f32 %f16, %f16;\n",
-    "    // Firefly clamp in asinh-YCoCg: [max(0, mu - 2.5*sigma), mu + 2.5*sigma]\n",
+    "    // Firefly clamp in asinh-YCoCg with proportional Co/Cg scaling to preserve chromaticity\n",
     "    fma.rn.f32 %f19, %f16, 2.5, %f15;\n",
     "    fma.rn.f32 %f20, %f16, -2.5, %f15; max.f32 %f20, %f20, 0.0;\n",
+    "    mov.f32 %f21, %f12;\n",
     "    max.f32 %f12, %f12, %f20; min.f32 %f12, %f12, %f19;\n",
+    "    max.f32 %f21, %f21, 1e-5; div.rn.f32 %f22, %f12, %f21;\n",
+    "    mul.f32 %f13, %f13, %f22; mul.f32 %f14, %f14, %f22;\n",
     "    // Motion-warped temporal accumulation with depth/normal check\n",
     "    mad.lo.u32 %r21, %r20, %r6, %r19; cvt.u64.u32 %rd5, %r21;\n",
     "    shl.b64 %rd6, %rd5, 3; shl.b64 %rd7, %rd5, 4; shl.b64 %rd8, %rd5, 2;\n",
-    "    mov.f32 %f21, %f12; mov.f32 %f22, %f13; mov.f32 %f23, %f14; mov.f32 %f24, 1.0;\n", // age=1
-    "    mov.f32 %f25, %f12; mul.f32 %f26, %f12, %f12;\n", // mu1, mu2
+    "    ld.param.u64 %rd13, [p_gbuf]; add.u64 %rd13, %rd13, %rd7; ld.global.nc.v4.f32 {%f33, %f34, %f35, %f36}, [%rd13];\n",
+    "    ld.param.u64 %rd18, [p_gbuf_out]; add.u64 %rd18, %rd18, %rd7; st.global.v4.f32 [%rd18], {%f33, %f34, %f35, %f36};\n",
+    "    mov.f32 %f21, %f12; mov.f32 %f22, %f13; mov.f32 %f23, %f14; mov.f32 %f24, 1.0;\n",
+    "    mov.f32 %f25, %f12; mul.f32 %f26, %f12, %f12;\n",
     "    ld.param.u32 %r27, [p_has_prev]; setp.eq.u32 %p5, %r27, 0; @%p5 bra SAVE_TMP;\n",
     "    ld.param.u64 %rd9, [p_mv]; add.u64 %rd9, %rd9, %rd6; ld.global.nc.v2.f32 {%f27, %f28}, [%rd9];\n",
     "    cvt.rn.f32.u32 %f29, %r6; cvt.rn.f32.u32 %f30, %r7;\n",
@@ -747,20 +781,44 @@ pub const HF_RT5_SVGF_ATROUS_PTX: &str = concat!(
     "    cvt.rn.f32.u32 %f29, %r8; cvt.rn.f32.u32 %f30, %r9;\n",
     "    setp.gt.f32 %p6, %f31, %f29; setp.gt.f32 %p7, %f32, %f30; or.pred %p6, %p6, %p7; or.pred %p5, %p5, %p6;\n",
     "    @%p5 bra SAVE_TMP;\n",
-    "    max.f32 %f31, %f31, 0.0; max.f32 %f32, %f32, 0.0;\n",
-    "    cvt.rni.u32.f32 %r22, %f31; cvt.rni.u32.f32 %r23, %f32;\n",
-    "    min.u32 %r22, %r22, %r8; min.u32 %r23, %r23, %r9;\n",
-    "    mad.lo.u32 %r24, %r23, %r6, %r22; cvt.u64.u32 %rd10, %r24;\n",
+    "    max.f32 %f31, %f31, 0.0; min.f32 %f31, %f31, %f29;\n",
+    "    max.f32 %f32, %f32, 0.0; min.f32 %f32, %f32, %f30;\n",
+    "    cvt.rmi.f32.f32 %f48, %f31; sub.f32 %f49, %f31, %f48; cvt.rzi.u32.f32 %r22, %f48;\n",
+    "    cvt.rmi.f32.f32 %f50, %f32; sub.f32 %f51, %f32, %f50; cvt.rzi.u32.f32 %r23, %f50;\n",
+    "    add.u32 %r28, %r22, 1; min.u32 %r28, %r28, %r8;\n",
+    "    add.u32 %r29, %r23, 1; min.u32 %r29, %r29, %r9;\n",
+    "    sub.f32 %f52, 1.0, %f49; sub.f32 %f53, 1.0, %f51;\n",
+    "    mov.f32 %f54, 0.0; mov.f32 %f55, 0.0; mov.f32 %f56, 0.0; mov.f32 %f57, 0.0;\n",
+    "    mov.f32 %f58, 0.0; mov.f32 %f59, 0.0; mov.f32 %f60, 0.0;\n",
+    "    max.f32 %f42, %f36, 0.05; mov.f32 %f44, 1.0; div.rn.f32 %f61, %f44, %f42;\n",
+    "    ld.param.u64 %rd14, [p_prev_gbuf]; ld.param.u64 %rd15, [p_prev_irrad]; ld.param.u64 %rd16, [p_prev_mom];\n",
+    "    mov.u32 %r30, 0;\n",
+    "BIL_L:\n",
+    "    setp.ge.u32 %p5, %r30, 4; @%p5 bra BIL_D;\n",
+    "    and.b32 %r31, %r30, 1; shr.u32 %r32, %r30, 1;\n",
+    "    setp.eq.u32 %p6, %r31, 0; selp.u32 %r33, %r22, %r28, %p6; selp.f32 %f62, %f52, %f49, %p6;\n",
+    "    setp.eq.u32 %p7, %r32, 0; selp.u32 %r34, %r23, %r29, %p7; selp.f32 %f63, %f53, %f51, %p7;\n",
+    "    mul.f32 %f62, %f62, %f63;\n",
+    "    mad.lo.u32 %r24, %r34, %r6, %r33; cvt.u64.u32 %rd10, %r24;\n",
     "    shl.b64 %rd11, %rd10, 4; shl.b64 %rd12, %rd10, 3;\n",
-    "    ld.param.u64 %rd13, [p_gbuf]; add.u64 %rd13, %rd13, %rd7; ld.global.nc.v4.f32 {%f33, %f34, %f35, %f36}, [%rd13];\n",
-    "    ld.param.u64 %rd14, [p_prev_gbuf]; add.u64 %rd14, %rd14, %rd11; ld.global.nc.v4.f32 {%f37, %f38, %f39, %f40}, [%rd14];\n",
-    "    sub.f32 %f41, %f40, %f36; abs.f32 %f41, %f41; max.f32 %f42, %f36, 0.05; div.rn.f32 %f41, %f41, %f42;\n",
+    "    add.u64 %rd19, %rd14, %rd11; ld.global.nc.v4.f32 {%f37, %f38, %f39, %f40}, [%rd19];\n",
+    "    sub.f32 %f41, %f40, %f36; abs.f32 %f41, %f41; mul.f32 %f41, %f41, %f61;\n",
     "    mul.f32 %f43, %f33, %f37; fma.rn.f32 %f43, %f34, %f38, %f43; fma.rn.f32 %f43, %f35, %f39, %f43;\n",
-    "    setp.gt.f32 %p5, %f41, 0.12; setp.lt.f32 %p6, %f43, 0.82; or.pred %p5, %p5, %p6; @%p5 bra SAVE_TMP;\n",
-    "    ld.param.u64 %rd15, [p_prev_irrad]; add.u64 %rd15, %rd15, %rd11; ld.global.nc.v4.f32 {%f33, %f34, %f35, %f36}, [%rd15];\n",
-    "    ld.param.u64 %rd16, [p_prev_mom];   add.u64 %rd16, %rd16, %rd12; ld.global.nc.v2.f32 {%f37, %f38}, [%rd16];\n",
+    "    setp.gt.f32 %p8, %f41, 0.12; setp.lt.f32 %p9, %f43, 0.82; or.pred %p8, %p8, %p9; @%p8 bra BIL_N;\n",
+    "    add.u64 %rd19, %rd15, %rd11; ld.global.nc.v4.f32 {%f64, %f65, %f66, %f67}, [%rd19];\n",
+    "    add.u64 %rd19, %rd16, %rd12; ld.global.nc.v2.f32 {%f68, %f69}, [%rd19];\n",
+    "    fma.rn.f32 %f54, %f64, %f62, %f54; fma.rn.f32 %f55, %f65, %f62, %f55; fma.rn.f32 %f56, %f66, %f62, %f56; fma.rn.f32 %f57, %f67, %f62, %f57;\n",
+    "    fma.rn.f32 %f58, %f68, %f62, %f58; fma.rn.f32 %f59, %f69, %f62, %f59;\n",
+    "    add.f32 %f60, %f60, %f62;\n",
+    "BIL_N:\n",
+    "    add.u32 %r30, %r30, 1; bra BIL_L;\n",
+    "BIL_D:\n",
+    "    setp.lt.f32 %p5, %f60, 1e-4; @%p5 bra SAVE_TMP;\n",
+    "    div.rn.f32 %f61, %f44, %f60;\n",
+    "    mul.f32 %f33, %f54, %f61; mul.f32 %f34, %f55, %f61; mul.f32 %f35, %f56, %f61; mul.f32 %f36, %f57, %f61;\n",
+    "    mul.f32 %f37, %f58, %f61; mul.f32 %f38, %f59, %f61;\n",
     "    add.f32 %f24, %f36, 1.0; min.f32 %f24, %f24, 16.0;\n",
-    "    mov.f32 %f44, 1.0; div.rn.f32 %f45, %f44, %f24; max.f32 %f45, %f45, 0.08;\n",
+    "    div.rn.f32 %f45, %f44, %f24; max.f32 %f45, %f45, 0.08;\n",
     "    sub.f32 %f46, 1.0, %f45;\n",
     "    mul.f32 %f21, %f12, %f45; fma.rn.f32 %f21, %f33, %f46, %f21;\n",
     "    mul.f32 %f22, %f13, %f45; fma.rn.f32 %f22, %f34, %f46, %f22;\n",
@@ -798,14 +856,40 @@ pub const HF_RT5_SVGF_ATROUS_PTX: &str = concat!(
     "    .param .f32 p_sigma_l,\n",
     "    .param .f32 p_focus\n",
     ")\n{\n",
-    "    .reg .pred %p<6>;\n",
+    "    .shared .align 4 .b8 sm_ai[5184];\n",
+    "    .shared .align 4 .b8 sm_ag[5184];\n",
+    "    .reg .pred %p<8>;\n",
     "    .reg .u16 %rs<2>;\n",
-    "    .reg .u32 %r<24>;\n",
+    "    .reg .u32 %r<32>;\n",
     "    .reg .u64 %rd<16>;\n",
-    "    .reg .f32 %f<46>;\n",
+    "    .reg .f32 %f<64>;\n",
     "    mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mad.lo.u32 %r3, %r0, %r1, %r2;\n",
     "    mov.u32 %r4, %ctaid.y; mov.u32 %r5, %ntid.y; mov.u32 %r6, %tid.y; mad.lo.u32 %r7, %r4, %r5, %r6;\n",
     "    ld.param.u32 %r8, [p_w]; ld.param.u32 %r9, [p_h];\n",
+    "    ld.param.u32 %r16, [p_step];\n",
+    "    ld.param.u64 %rd7, [p_irrad_in]; ld.param.u64 %rd8, [p_var_in]; ld.param.u64 %rd9, [p_gbuf];\n",
+    "    setp.eq.u32 %p6, %r16, 1; @!%p6 bra NO_SH_LOAD;\n",
+    "    sub.u32 %r17, %r8, 1; sub.u32 %r18, %r9, 1;\n",
+    "    mul.lo.u32 %r24, %r0, %r1; mul.lo.u32 %r25, %r4, %r5;\n",
+    "    mad.lo.u32 %r26, %r6, %r1, %r2;\n",
+    "    mov.u32 %r27, sm_ai; mov.u32 %r28, sm_ag;\n",
+    "ASH_L:\n",
+    "    setp.ge.u32 %p7, %r26, 324; @%p7 bra ASH_D;\n",
+    "    div.u32 %r29, %r26, 18; mul.lo.u32 %r30, %r29, 18; sub.u32 %r30, %r26, %r30;\n",
+    "    add.s32 %r21, %r24, %r30; sub.s32 %r21, %r21, 1; max.s32 %r21, %r21, 0; min.s32 %r21, %r21, %r17;\n",
+    "    add.s32 %r22, %r25, %r29; sub.s32 %r22, %r22, 1; max.s32 %r22, %r22, 0; min.s32 %r22, %r22, %r18;\n",
+    "    mad.lo.u32 %r23, %r22, %r8, %r21; cvt.u64.u32 %rd3, %r23;\n",
+    "    shl.b64 %rd13, %rd3, 4; shl.b64 %rd14, %rd3, 2;\n",
+    "    add.u64 %rd10, %rd7, %rd13; ld.global.nc.v4.f32 {%f17, %f18, %f19, %f20}, [%rd10];\n",
+    "    add.u64 %rd11, %rd8, %rd14; ld.global.nc.f32 %f21, [%rd11];\n",
+    "    add.u64 %rd12, %rd9, %rd13; ld.global.nc.v4.f32 {%f22, %f23, %f24, %f25}, [%rd12];\n",
+    "    shl.b32 %r31, %r26, 4;\n",
+    "    add.u32 %r21, %r27, %r31; st.shared.v4.f32 [%r21], {%f17, %f18, %f19, %f21};\n",
+    "    add.u32 %r21, %r28, %r31; st.shared.v4.f32 [%r21], {%f22, %f23, %f24, %f25};\n",
+    "    add.u32 %r26, %r26, 256; bra ASH_L;\n",
+    "ASH_D:\n",
+    "    bar.sync 0;\n",
+    "NO_SH_LOAD:\n",
     "    setp.ge.u32 %p0, %r3, %r8; setp.ge.u32 %p1, %r7, %r9; or.pred %p0, %p0, %p1;\n",
     "    @%p0 bra DONE;\n",
     "    mad.lo.u32 %r10, %r7, %r8, %r3; cvt.u64.u32 %rd0, %r10;\n",
@@ -820,21 +904,25 @@ pub const HF_RT5_SVGF_ATROUS_PTX: &str = concat!(
     "    ld.param.u64 %rd6, [p_out_bgra]; add.u64 %rd6, %rd6, %rd2; st.global.u32 [%rd6], %r16;\n",
     "    bra DONE;\n",
     "RUN_ATROUS:\n",
-    "    ld.param.u64 %rd7, [p_irrad_in]; ld.param.u64 %rd8, [p_var_in]; ld.param.u64 %rd9, [p_gbuf];\n",
     "    add.u64 %rd10, %rd7, %rd1; ld.global.nc.v4.f32 {%f0, %f1, %f2, %f3}, [%rd10];\n",
     "    add.u64 %rd11, %rd8, %rd2; ld.global.nc.f32 %f4, [%rd11];\n",
-    "    add.u64 %rd12, %rd9, %rd1; ld.global.nc.v4.f32 {%f5, %f6, %f7, %f8}, [%rd12];\n", // n_c, z_c
+    "    add.u64 %rd12, %rd9, %rd1; ld.global.nc.v4.f32 {%f5, %f6, %f7, %f8}, [%rd12];\n",
     "    ld.param.f32 %f9, [p_sigma_l];\n",
-    "    add.f32 %f10, %f4, 0.0001; sqrt.rn.f32 %f10, %f10; fma.rn.f32 %f10, %f9, %f10, 0.001;\n", // phi_l
-    "    mul.f32 %f11, %f8, 0.12; add.f32 %f11, %f11, 0.001;\n", // phi_z
+    "    add.f32 %f10, %f4, 0.0001; sqrt.rn.f32 %f10, %f10; fma.rn.f32 %f10, %f9, %f10, 0.001;\n",
+    "    mul.f32 %f11, %f8, 0.12; add.f32 %f11, %f11, 0.001;\n",
+    "    mov.f32 %f31, 0fBFB8AA3B;\n",
+    "    div.rn.f32 %f46, %f31, %f10;\n",
+    "    div.rn.f32 %f47, %f31, %f11;\n",
     "    mov.f32 %f12, 0.0; mov.f32 %f13, 0.0; mov.f32 %f14, 0.0; mov.f32 %f15, 0.0; mov.f32 %f16, 0.0;\n",
-    "    ld.param.u32 %r16, [p_step]; sub.u32 %r17, %r8, 1; sub.u32 %r18, %r9, 1;\n",
+    "    sub.u32 %r17, %r8, 1; sub.u32 %r18, %r9, 1;\n",
+    "    mov.u32 %r27, sm_ai; mov.u32 %r28, sm_ag;\n",
     "    mov.s32 %r19, -1;\n",
     "AY_L:\n",
     "    setp.gt.s32 %p4, %r19, 1; @%p4 bra AY_D;\n",
     "    mov.s32 %r20, -1;\n",
     "AX_L:\n",
     "    setp.gt.s32 %p5, %r20, 1; @%p5 bra AX_D;\n",
+    "    @%p6 bra TAP_SHARED;\n",
     "    mad.lo.s32 %r21, %r20, %r16, %r3; max.s32 %r21, %r21, 0; min.s32 %r21, %r21, %r17;\n",
     "    mad.lo.s32 %r22, %r19, %r16, %r7; max.s32 %r22, %r22, 0; min.s32 %r22, %r22, %r18;\n",
     "    mad.lo.u32 %r23, %r22, %r8, %r21; cvt.u64.u32 %rd3, %r23;\n",
@@ -842,14 +930,20 @@ pub const HF_RT5_SVGF_ATROUS_PTX: &str = concat!(
     "    add.u64 %rd10, %rd7, %rd13; ld.global.nc.v4.f32 {%f17, %f18, %f19, %f20}, [%rd10];\n",
     "    add.u64 %rd11, %rd8, %rd14; ld.global.nc.f32 %f21, [%rd11];\n",
     "    add.u64 %rd12, %rd9, %rd13; ld.global.nc.v4.f32 {%f22, %f23, %f24, %f25}, [%rd12];\n",
-    "    // B3-spline kernel weight: (2 - |dx|) * (2 - |dy|)\n",
+    "    bra TAP_EVAL;\n",
+    "TAP_SHARED:\n",
+    "    add.s32 %r21, %r2, %r20; add.s32 %r21, %r21, 1;\n",
+    "    add.s32 %r22, %r6, %r19; add.s32 %r22, %r22, 1;\n",
+    "    mad.lo.u32 %r23, %r22, 18, %r21; shl.b32 %r31, %r23, 4;\n",
+    "    add.u32 %r21, %r27, %r31; ld.shared.v4.f32 {%f17, %f18, %f19, %f21}, [%r21];\n",
+    "    add.u32 %r21, %r28, %r31; ld.shared.v4.f32 {%f22, %f23, %f24, %f25}, [%r21];\n",
+    "TAP_EVAL:\n",
     "    abs.s32 %r21, %r20; sub.s32 %r21, 2, %r21; abs.s32 %r22, %r19; sub.s32 %r22, 2, %r22;\n",
     "    mul.lo.s32 %r21, %r21, %r22; cvt.rn.f32.s32 %f26, %r21;\n",
-    "    // Edge-stopping: depth * normal^8 * variance-luma\n",
-    "    sub.f32 %f27, %f25, %f8; abs.f32 %f27, %f27; div.rn.f32 %f27, %f27, %f11; mul.f32 %f27, %f27, 0fBFB8AA3B; ex2.approx.f32 %f27, %f27;\n",
+    "    sub.f32 %f27, %f25, %f8; abs.f32 %f27, %f27; mul.f32 %f27, %f27, %f47; ex2.approx.f32 %f27, %f27;\n",
     "    mul.f32 %f28, %f5, %f22; fma.rn.f32 %f28, %f6, %f23, %f28; fma.rn.f32 %f28, %f7, %f24, %f28;\n",
     "    max.f32 %f28, %f28, 0.0; mul.f32 %f28, %f28, %f28; mul.f32 %f28, %f28, %f28; mul.f32 %f28, %f28, %f28;\n",
-    "    sub.f32 %f29, %f17, %f0; abs.f32 %f29, %f29; div.rn.f32 %f29, %f29, %f10; mul.f32 %f29, %f29, 0fBFB8AA3B; ex2.approx.f32 %f29, %f29;\n",
+    "    sub.f32 %f29, %f17, %f0; abs.f32 %f29, %f29; mul.f32 %f29, %f29, %f46; ex2.approx.f32 %f29, %f29;\n",
     "    mul.f32 %f26, %f26, %f27; mul.f32 %f26, %f26, %f28; mul.f32 %f26, %f26, %f29;\n",
     "    fma.rn.f32 %f12, %f17, %f26, %f12;\n",
     "    fma.rn.f32 %f13, %f18, %f26, %f13;\n",
@@ -868,27 +962,43 @@ pub const HF_RT5_SVGF_ATROUS_PTX: &str = concat!(
     "    ld.param.u64 %rd14, [p_var_out]; add.u64 %rd14, %rd14, %rd2;\n",
     "    st.global.f32 [%rd14], %f15;\n",
     "    setp.eq.u32 %p2, %r11, 0; @%p2 bra DONE;\n",
-    "    // Final pass: YCoCg -> asinh-RGB -> sinh -> albedo remodulate -> AgX-asinh BGRA8\n",
-    "    add.f32 %f33, %f12, %f13; sub.f32 %f33, %f33, %f14;\n", // R_a
-    "    add.f32 %f34, %f12, %f14;\n",                           // G_a
-    "    sub.f32 %f35, %f12, %f13; sub.f32 %f35, %f35, %f14;\n", // B_a
+    "    add.f32 %f33, %f12, %f13; sub.f32 %f33, %f33, %f14;\n",
+    "    add.f32 %f34, %f12, %f14;\n",
+    "    sub.f32 %f35, %f12, %f13; sub.f32 %f35, %f35, %f14;\n",
     "    max.f32 %f33, %f33, 0.0; max.f32 %f34, %f34, 0.0; max.f32 %f35, %f35, 0.0;\n",
-    "    // sinh(x) = 0.5 * (exp(x) - exp(-x))\n",
     "    mul.f32 %f36, %f33, 0f3FB8AA3B; ex2.approx.f32 %f37, %f36; neg.f32 %f36, %f36; ex2.approx.f32 %f36, %f36; sub.f32 %f33, %f37, %f36; mul.f32 %f33, %f33, 0.5;\n",
     "    mul.f32 %f36, %f34, 0f3FB8AA3B; ex2.approx.f32 %f37, %f36; neg.f32 %f36, %f36; ex2.approx.f32 %f36, %f36; sub.f32 %f34, %f37, %f36; mul.f32 %f34, %f34, 0.5;\n",
     "    mul.f32 %f36, %f35, 0f3FB8AA3B; ex2.approx.f32 %f37, %f36; neg.f32 %f36, %f36; ex2.approx.f32 %f36, %f36; sub.f32 %f35, %f37, %f36; mul.f32 %f35, %f35, 0.5;\n",
     "    ld.param.u64 %rd15, [p_albedo]; add.u64 %rd15, %rd15, %rd1; ld.global.nc.v4.f32 {%f38, %f39, %f40, %f41}, [%rd15];\n",
     "    max.f32 %f38, %f38, 0.03; max.f32 %f39, %f39, 0.03; max.f32 %f40, %f40, 0.03;\n",
     "    mul.f32 %f33, %f33, %f38; mul.f32 %f34, %f34, %f39; mul.f32 %f35, %f35, %f40;\n",
-    "    // AgX-asinh display shoulder\n",
+    "    mul.f32 %f48, %f33, 0.842479; fma.rn.f32 %f48, %f34, 0.078433, %f48; fma.rn.f32 %f48, %f35, 0.079223, %f48;\n",
+    "    mul.f32 %f49, %f33, 0.042328; fma.rn.f32 %f49, %f34, 0.878468, %f49; fma.rn.f32 %f49, %f35, 0.079166, %f49;\n",
+    "    mul.f32 %f50, %f33, 0.042375; fma.rn.f32 %f50, %f34, 0.078433, %f50; fma.rn.f32 %f50, %f35, 0.879143, %f50;\n",
+    "    max.f32 %f48, %f48, 0.0; max.f32 %f49, %f49, 0.0; max.f32 %f50, %f50, 0.0;\n",
     "    ld.param.f32 %f42, [p_focus]; mul.f32 %f43, %f42, 4.0;\n",
     "    fma.rn.f32 %f44, %f43, %f43, 1.0; sqrt.rn.f32 %f44, %f44; add.f32 %f44, %f44, %f43; lg2.approx.f32 %f44, %f44; div.rn.f32 %f44, %f31, %f44;\n",
-    "    mul.f32 %f33, %f33, %f42; fma.rn.f32 %f45, %f33, %f33, 1.0; sqrt.rn.f32 %f45, %f45; add.f32 %f45, %f45, %f33; lg2.approx.f32 %f33, %f45; mul.f32 %f33, %f33, %f44;\n",
-    "    mul.f32 %f34, %f34, %f42; fma.rn.f32 %f45, %f34, %f34, 1.0; sqrt.rn.f32 %f45, %f45; add.f32 %f45, %f45, %f34; lg2.approx.f32 %f34, %f45; mul.f32 %f34, %f34, %f44;\n",
-    "    mul.f32 %f35, %f35, %f42; fma.rn.f32 %f45, %f35, %f35, 1.0; sqrt.rn.f32 %f45, %f45; add.f32 %f45, %f45, %f35; lg2.approx.f32 %f35, %f45; mul.f32 %f35, %f35, %f44;\n",
-    "    max.f32 %f33, %f33, 0.0; min.f32 %f33, %f33, 1.0; mul.f32 %f33, %f33, 255.0; cvt.rni.u32.f32 %r21, %f33;\n",
-    "    max.f32 %f34, %f34, 0.0; min.f32 %f34, %f34, 1.0; mul.f32 %f34, %f34, 255.0; cvt.rni.u32.f32 %r22, %f34;\n",
-    "    max.f32 %f35, %f35, 0.0; min.f32 %f35, %f35, 1.0; mul.f32 %f35, %f35, 255.0; cvt.rni.u32.f32 %r23, %f35;\n",
+    "    mul.f32 %f48, %f48, %f42; fma.rn.f32 %f45, %f48, %f48, 1.0; sqrt.rn.f32 %f45, %f45; add.f32 %f45, %f45, %f48; lg2.approx.f32 %f48, %f45; mul.f32 %f48, %f48, %f44;\n",
+    "    mul.f32 %f49, %f49, %f42; fma.rn.f32 %f45, %f49, %f49, 1.0; sqrt.rn.f32 %f45, %f45; add.f32 %f45, %f45, %f49; lg2.approx.f32 %f49, %f45; mul.f32 %f49, %f49, %f44;\n",
+    "    mul.f32 %f50, %f50, %f42; fma.rn.f32 %f45, %f50, %f50, 1.0; sqrt.rn.f32 %f45, %f45; add.f32 %f45, %f45, %f50; lg2.approx.f32 %f50, %f45; mul.f32 %f50, %f50, %f44;\n",
+    "    mul.f32 %f33, %f48, 1.196879; fma.rn.f32 %f33, %f49, -0.098021, %f33; fma.rn.f32 %f33, %f50, -0.099030, %f33;\n",
+    "    mul.f32 %f34, %f48, -0.052897; fma.rn.f32 %f34, %f49, 1.151903, %f34; fma.rn.f32 %f34, %f50, -0.098961, %f34;\n",
+    "    mul.f32 %f35, %f48, -0.052972; fma.rn.f32 %f35, %f49, -0.098043, %f35; fma.rn.f32 %f35, %f50, 1.151074, %f35;\n",
+    "    max.f32 %f33, %f33, 0.0; min.f32 %f33, %f33, 1.0;\n",
+    "    max.f32 %f34, %f34, 0.0; min.f32 %f34, %f34, 1.0;\n",
+    "    max.f32 %f35, %f35, 0.0; min.f32 %f35, %f35, 1.0;\n",
+    "    sqrt.rn.f32 %f51, %f33; sqrt.rn.f32 %f52, %f51; sqrt.rn.f32 %f53, %f52;\n",
+    "    mul.f32 %f33, %f33, -0.0225411470; fma.rn.f32 %f33, %f51, 0.662002687, %f33; fma.rn.f32 %f33, %f52, 0.684122060, %f33; fma.rn.f32 %f33, %f53, -0.323583601, %f33;\n",
+    "    sqrt.rn.f32 %f51, %f34; sqrt.rn.f32 %f52, %f51; sqrt.rn.f32 %f53, %f52;\n",
+    "    mul.f32 %f34, %f34, -0.0225411470; fma.rn.f32 %f34, %f51, 0.662002687, %f34; fma.rn.f32 %f34, %f52, 0.684122060, %f34; fma.rn.f32 %f34, %f53, -0.323583601, %f34;\n",
+    "    sqrt.rn.f32 %f51, %f35; sqrt.rn.f32 %f52, %f51; sqrt.rn.f32 %f53, %f52;\n",
+    "    mul.f32 %f35, %f35, -0.0225411470; fma.rn.f32 %f35, %f51, 0.662002687, %f35; fma.rn.f32 %f35, %f52, 0.684122060, %f35; fma.rn.f32 %f35, %f53, -0.323583601, %f35;\n",
+    "    cvt.rn.f32.u32 %f54, %r3; cvt.rn.f32.u32 %f55, %r7;\n",
+    "    mul.f32 %f56, %f54, 0.06711056; fma.rn.f32 %f56, %f55, 0.00583715, %f56; cvt.rmi.f32.f32 %f57, %f56; sub.f32 %f56, %f56, %f57;\n",
+    "    mul.f32 %f56, %f56, 52.9829189; cvt.rmi.f32.f32 %f57, %f56; sub.f32 %f56, %f56, %f57; sub.f32 %f56, %f56, 0.5;\n",
+    "    fma.rn.f32 %f33, %f33, 255.0, %f56; max.f32 %f33, %f33, 0.0; min.f32 %f33, %f33, 255.0; cvt.rni.u32.f32 %r21, %f33;\n",
+    "    fma.rn.f32 %f34, %f34, 255.0, %f56; max.f32 %f34, %f34, 0.0; min.f32 %f34, %f34, 255.0; cvt.rni.u32.f32 %r22, %f34;\n",
+    "    fma.rn.f32 %f35, %f35, 255.0, %f56; max.f32 %f35, %f35, 0.0; min.f32 %f35, %f35, 255.0; cvt.rni.u32.f32 %r23, %f35;\n",
     "    shl.b32 %r22, %r22, 8; shl.b32 %r21, %r21, 16; or.b32 %r23, %r23, %r22; or.b32 %r23, %r23, %r21; or.b32 %r23, %r23, 0xFF000000;\n",
     "    ld.param.u64 %rd6, [p_out_bgra]; add.u64 %rd6, %rd6, %rd2; st.global.u32 [%rd6], %r23;\n",
     "DONE:\n",
@@ -896,7 +1006,7 @@ pub const HF_RT5_SVGF_ATROUS_PTX: &str = concat!(
     "}\n\0"
 );
 
-/// Persistent 4-node CUDA Graph SVGF A-Trous Denoiser (`temporal_demod` -> `step=1` -> `step=2` -> `step=4 + remod`).
+/// Persistent 4-node 3-slot ping-pong CUDA Graph SVGF A-Trous Denoiser.
 pub struct Rt5SvgfDenoiserCuda {
     rt: CudaMiniRuntime,
     module: usize,
@@ -910,19 +1020,20 @@ pub struct Rt5SvgfDenoiserCuda {
     d_albedo: u64,
     d_mv: u64,
     d_gbuf: u64,
-    d_prev_gbuf: u64,
+    d_gbuf_hist: [u64; 2],
     d_hud_rgba: u64,
     d_hud_mask: u64,
-    d_irrad_hist: u64,
+    d_irrad_hist: [u64; 2],
     d_irrad_tmp0: u64,
     d_irrad_tmp1: u64,
-    d_mom_hist: u64,
-    d_mom_out: u64,
+    d_mom: [u64; 2],
     d_var0: u64,
     d_var1: u64,
     d_out_bgra: u64,
-    graph: usize,
-    graph_exec: usize,
+    graph: [usize; 3],
+    graph_exec: [usize; 3],
+    has_prev: bool,
+    ping: usize,
     pub graph_used: bool,
 }
 
@@ -952,19 +1063,32 @@ impl Rt5SvgfDenoiserCuda {
         let n = w.max(1) * h.max(1);
         let bw = w.div_ceil(4);
         let bh = h.div_ceil(4);
+        let d_gbuf_hist0 = rt.alloc_u64(n * 16).ok()?;
+        let d_gbuf_hist1 = rt.alloc_u64(n * 16).ok()?;
+        let d_irrad_hist0 = rt.alloc_u64(n * 16).ok()?;
+        let d_irrad_hist1 = rt.alloc_u64(n * 16).ok()?;
+        let d_mom0 = rt.alloc_u64(n * 8).ok()?;
+        let d_mom1 = rt.alloc_u64(n * 8).ok()?;
+        let z4 = vec![[0.0_f32; 4]; n];
+        let z2 = vec![[0.0_f32; 2]; n];
+        let _ = rt.htod_slice(d_gbuf_hist0, &z4);
+        let _ = rt.htod_slice(d_gbuf_hist1, &z4);
+        let _ = rt.htod_slice(d_irrad_hist0, &z4);
+        let _ = rt.htod_slice(d_irrad_hist1, &z4);
+        let _ = rt.htod_slice(d_mom0, &z2);
+        let _ = rt.htod_slice(d_mom1, &z2);
         let mut s = Self {
             d_curr_hdr: rt.alloc_u64(n * 16).ok()?,
             d_albedo: rt.alloc_u64(n * 16).ok()?,
             d_mv: rt.alloc_u64(n * 8).ok()?,
             d_gbuf: rt.alloc_u64(n * 16).ok()?,
-            d_prev_gbuf: rt.alloc_u64(n * 16).ok()?,
+            d_gbuf_hist: [d_gbuf_hist0, d_gbuf_hist1],
             d_hud_rgba: rt.alloc_u64(n * 4).ok()?,
             d_hud_mask: rt.alloc_u64(bw * bh).ok()?,
-            d_irrad_hist: rt.alloc_u64(n * 16).ok()?,
+            d_irrad_hist: [d_irrad_hist0, d_irrad_hist1],
             d_irrad_tmp0: rt.alloc_u64(n * 16).ok()?,
             d_irrad_tmp1: rt.alloc_u64(n * 16).ok()?,
-            d_mom_hist: rt.alloc_u64(n * 8).ok()?,
-            d_mom_out: rt.alloc_u64(n * 8).ok()?,
+            d_mom: [d_mom0, d_mom1],
             d_var0: rt.alloc_u64(n * 4).ok()?,
             d_var1: rt.alloc_u64(n * 4).ok()?,
             d_out_bgra: rt.alloc_u64(n * 4).ok()?,
@@ -976,51 +1100,65 @@ impl Rt5SvgfDenoiserCuda {
             w,
             h,
             bw,
-            graph: 0,
-            graph_exec: 0,
+            graph: [0; 3],
+            graph_exec: [0; 3],
+            has_prev: false,
+            ping: 0,
             graph_used: false,
         };
-        s.capture_rt_aaa_graph(4.0, 1.15, 0);
+        s.capture_rt_aaa_graph(0, 4.0, 1.15, 0, 0, 0);
+        s.capture_rt_aaa_graph(1, 4.0, 1.15, 1, 0, 1);
+        s.capture_rt_aaa_graph(2, 4.0, 1.15, 1, 1, 0);
         Some(s)
     }
 
-    fn capture_rt_aaa_graph(&mut self, sigma_l: f32, focus: f32, has_prev: u32) {
+    fn capture_rt_aaa_graph(
+        &mut self,
+        slot: usize,
+        sigma_l: f32,
+        focus: f32,
+        has_prev: u32,
+        prev_idx: usize,
+        curr_idx: usize,
+    ) {
         if self.stream == 0 || !self.rt.supports_cuda_graphs() {
             return;
         }
         let g = [(self.w as u32).div_ceil(16), (self.h as u32).div_ceil(16), 1];
         let b = [16, 16, 1];
-        let (mut p_ch, mut p_alb, mut p_mv, mut p_gb, mut p_pgb) =
-            (self.d_curr_hdr, self.d_albedo, self.d_mv, self.d_gbuf, self.d_prev_gbuf);
-        let (mut p_pi, mut p_pm, mut p_oi, mut p_om, mut p_v0, mut p_v1) =
-            (self.d_irrad_hist, self.d_mom_hist, self.d_irrad_tmp0, self.d_mom_out, self.d_var0, self.d_var1);
-        let (mut p_t1, mut p_hr, mut p_hm, mut p_out) =
-            (self.d_irrad_tmp1, self.d_hud_rgba, self.d_hud_mask, self.d_out_bgra);
+        let (mut p_ch, mut p_alb, mut p_mv, mut p_gb) =
+            (self.d_curr_hdr, self.d_albedo, self.d_mv, self.d_gbuf);
+        let (mut p_pgb, mut p_ogb) = (self.d_gbuf_hist[prev_idx], self.d_gbuf_hist[curr_idx]);
+        let (mut p_pi, mut p_ci) = (self.d_irrad_hist[prev_idx], self.d_irrad_hist[curr_idx]);
+        let (mut p_pm, mut p_om) = (self.d_mom[prev_idx], self.d_mom[curr_idx]);
+        let (mut p_oi, mut p_t1, mut p_v0, mut p_v1) =
+            (self.d_irrad_tmp0, self.d_irrad_tmp1, self.d_var0, self.d_var1);
+        let (mut p_hr, mut p_hm, mut p_out) = (self.d_hud_rgba, self.d_hud_mask, self.d_out_bgra);
         let (mut w, mut h, mut bw, mut hp) = (self.w as u32, self.h as u32, self.bw as u32, has_prev);
         let (mut s1, mut s2, mut s4, mut f0, mut f1) = (1u32, 2u32, 4u32, 0u32, 1u32);
         let (mut sig, mut foc) = (sigma_l, focus);
 
-        let mut prm_t: [*mut c_void; 13] = [
+        let mut prm_t: [*mut c_void; 14] = [
             &mut p_ch as *mut _ as *mut c_void, &mut p_alb as *mut _ as *mut c_void,
             &mut p_mv as *mut _ as *mut c_void, &mut p_gb as *mut _ as *mut c_void,
-            &mut p_pgb as *mut _ as *mut c_void, &mut p_pi as *mut _ as *mut c_void,
-            &mut p_pm as *mut _ as *mut c_void, &mut p_oi as *mut _ as *mut c_void,
-            &mut p_om as *mut _ as *mut c_void, &mut p_v0 as *mut _ as *mut c_void,
-            &mut w as *mut _ as *mut c_void, &mut h as *mut _ as *mut c_void,
-            &mut hp as *mut _ as *mut c_void,
+            &mut p_pgb as *mut _ as *mut c_void, &mut p_ogb as *mut _ as *mut c_void,
+            &mut p_pi as *mut _ as *mut c_void, &mut p_pm as *mut _ as *mut c_void,
+            &mut p_oi as *mut _ as *mut c_void, &mut p_om as *mut _ as *mut c_void,
+            &mut p_v0 as *mut _ as *mut c_void, &mut w as *mut _ as *mut c_void,
+            &mut h as *mut _ as *mut c_void, &mut hp as *mut _ as *mut c_void,
         ];
         let mut prm_a1: [*mut c_void; 16] = [
             &mut p_oi as *mut _ as *mut c_void, &mut p_v0 as *mut _ as *mut c_void,
             &mut p_gb as *mut _ as *mut c_void, &mut p_alb as *mut _ as *mut c_void,
             &mut p_hr as *mut _ as *mut c_void, &mut p_hm as *mut _ as *mut c_void,
-            &mut p_t1 as *mut _ as *mut c_void, &mut p_v1 as *mut _ as *mut c_void,
+            &mut p_ci as *mut _ as *mut c_void, &mut p_v1 as *mut _ as *mut c_void,
             &mut p_out as *mut _ as *mut c_void, &mut w as *mut _ as *mut c_void,
             &mut h as *mut _ as *mut c_void, &mut bw as *mut _ as *mut c_void,
             &mut s1 as *mut _ as *mut c_void, &mut f0 as *mut _ as *mut c_void,
             &mut sig as *mut _ as *mut c_void, &mut foc as *mut _ as *mut c_void,
         ];
         let mut prm_a2: [*mut c_void; 16] = [
-            &mut p_t1 as *mut _ as *mut c_void, &mut p_v1 as *mut _ as *mut c_void,
+            &mut p_ci as *mut _ as *mut c_void, &mut p_v1 as *mut _ as *mut c_void,
             &mut p_gb as *mut _ as *mut c_void, &mut p_alb as *mut _ as *mut c_void,
             &mut p_hr as *mut _ as *mut c_void, &mut p_hm as *mut _ as *mut c_void,
             &mut p_oi as *mut _ as *mut c_void, &mut p_v0 as *mut _ as *mut c_void,
@@ -1033,33 +1171,31 @@ impl Rt5SvgfDenoiserCuda {
             &mut p_oi as *mut _ as *mut c_void, &mut p_v0 as *mut _ as *mut c_void,
             &mut p_gb as *mut _ as *mut c_void, &mut p_alb as *mut _ as *mut c_void,
             &mut p_hr as *mut _ as *mut c_void, &mut p_hm as *mut _ as *mut c_void,
-            &mut p_pi as *mut _ as *mut c_void, &mut p_v1 as *mut _ as *mut c_void,
+            &mut p_t1 as *mut _ as *mut c_void, &mut p_v1 as *mut _ as *mut c_void,
             &mut p_out as *mut _ as *mut c_void, &mut w as *mut _ as *mut c_void,
             &mut h as *mut _ as *mut c_void, &mut bw as *mut _ as *mut c_void,
             &mut s4 as *mut _ as *mut c_void, &mut f1 as *mut _ as *mut c_void,
             &mut sig as *mut _ as *mut c_void, &mut foc as *mut _ as *mut c_void,
         ];
-        if self.rt.begin_stream_capture(self.stream).is_err() {
-            return;
+        // SAFETY: Persistent buffers match 14-param and 16-param SVGF PTX kernel signatures;
+        // capture_graph_pair serializes concurrent thread-local stream captures via CUDA_CAPTURE_LOCK.
+        let pair = self.rt.capture_graph_pair(self.stream, || unsafe {
+            self.rt.launch_kernel_on_stream(self.fn_temp, g, b, 0, self.stream, &mut prm_t)?;
+            self.rt.launch_kernel_on_stream(self.fn_atrous, g, b, 0, self.stream, &mut prm_a1)?;
+            self.rt.launch_kernel_on_stream(self.fn_atrous, g, b, 0, self.stream, &mut prm_a2)?;
+            self.rt.launch_kernel_on_stream(self.fn_atrous, g, b, 0, self.stream, &mut prm_a3)?;
+            Ok(())
+        });
+        if let Ok((gr, ex)) = pair {
+            self.graph[slot] = gr;
+            self.graph_exec[slot] = ex;
+            self.graph_used = self.graph_exec[0] != 0 && self.graph_exec[1] != 0 && self.graph_exec[2] != 0;
         }
-        // SAFETY: Persistent buffers match 13-param and 16-param SVGF PTX kernel signatures.
-        let ok = unsafe {
-            self.rt.launch_kernel_on_stream(self.fn_temp, g, b, 0, self.stream, &mut prm_t).is_ok()
-                && self.rt.launch_kernel_on_stream(self.fn_atrous, g, b, 0, self.stream, &mut prm_a1).is_ok()
-                && self.rt.launch_kernel_on_stream(self.fn_atrous, g, b, 0, self.stream, &mut prm_a2).is_ok()
-                && self.rt.launch_kernel_on_stream(self.fn_atrous, g, b, 0, self.stream, &mut prm_a3).is_ok()
-        };
-        if let Ok(gr) = self.rt.end_stream_capture(self.stream) {
-            if ok {
-                if let Ok(ex) = self.rt.instantiate_graph(gr) {
-                    self.graph = gr;
-                    self.graph_exec = ex;
-                    self.graph_used = true;
-                    return;
-                }
-            }
-            self.rt.destroy_graph(gr);
-        }
+    }
+
+    pub fn reset_history(&mut self) {
+        self.has_prev = false;
+        self.ping = 0;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1081,12 +1217,24 @@ impl Rt5SvgfDenoiserCuda {
         Ok(())
     }
 
-    pub fn denoise_bench(&self, iters: u32, out_bgra: &mut [u32]) -> Result<f64, String> {
+    pub fn denoise_bench(&mut self, iters: u32, out_bgra: &mut [u32]) -> Result<f64, String> {
         let n_it = iters.max(1);
         let t0 = Instant::now();
         for _ in 0..n_it {
-            if self.graph_exec != 0 {
-                self.rt.launch_graph(self.graph_exec, self.stream)?;
+            let slot = if !self.has_prev {
+                self.has_prev = true;
+                self.ping = 1;
+                0
+            } else if self.ping == 1 {
+                self.ping = 0;
+                1
+            } else {
+                self.ping = 1;
+                2
+            };
+            let gx = if self.graph_exec[slot] != 0 { self.graph_exec[slot] } else { self.graph_exec[0] };
+            if gx != 0 {
+                self.rt.launch_graph(gx, self.stream)?;
             }
         }
         if self.stream != 0 {
@@ -1105,13 +1253,19 @@ impl Rt5SvgfDenoiserCuda {
 
 impl Drop for Rt5SvgfDenoiserCuda {
     fn drop(&mut self) {
-        if self.graph_exec != 0 { self.rt.destroy_graph_exec(self.graph_exec); }
-        if self.graph != 0 { self.rt.destroy_graph(self.graph); }
+        for slot in 0..3 {
+            if self.graph_exec[slot] != 0 { self.rt.destroy_graph_exec(self.graph_exec[slot]); }
+            if self.graph[slot] != 0 { self.rt.destroy_graph(self.graph[slot]); }
+        }
         if self.stream != 0 { self.rt.destroy_stream(self.stream); }
         for p in [
-            self.d_curr_hdr, self.d_albedo, self.d_mv, self.d_gbuf, self.d_prev_gbuf,
-            self.d_hud_rgba, self.d_hud_mask, self.d_irrad_hist, self.d_irrad_tmp0,
-            self.d_irrad_tmp1, self.d_mom_hist, self.d_mom_out, self.d_var0, self.d_var1,
+            self.d_curr_hdr, self.d_albedo, self.d_mv, self.d_gbuf,
+            self.d_gbuf_hist[0], self.d_gbuf_hist[1],
+            self.d_hud_rgba, self.d_hud_mask,
+            self.d_irrad_hist[0], self.d_irrad_hist[1],
+            self.d_irrad_tmp0, self.d_irrad_tmp1,
+            self.d_mom[0], self.d_mom[1],
+            self.d_var0, self.d_var1,
             self.d_out_bgra,
         ] {
             self.rt.free(p);
@@ -1222,12 +1376,28 @@ pub fn cpu_rt5_svgf_atrous_ref(
                 out[idx] = hud_rgba[idx];
             } else {
                 let c = i3[idx];
-                let r = (c[0] + c[1] - c[2]).max(0.0).sinh() * albedo[idx][0].max(0.03);
-                let g = (c[0] + c[2]).max(0.0).sinh() * albedo[idx][1].max(0.03);
-                let b = (c[0] - c[1] - c[2]).max(0.0).sinh() * albedo[idx][2].max(0.03);
-                let r8 = (((r * focus).asinh() * inv_norm).clamp(0.0, 1.0) * 255.0).round_ties_even() as u32;
-                let g8 = (((g * focus).asinh() * inv_norm).clamp(0.0, 1.0) * 255.0).round_ties_even() as u32;
-                let b8 = (((b * focus).asinh() * inv_norm).clamp(0.0, 1.0) * 255.0).round_ties_even() as u32;
+                let lr = (c[0] + c[1] - c[2]).max(0.0).sinh() * albedo[idx][0].max(0.03);
+                let lg = (c[0] + c[2]).max(0.0).sinh() * albedo[idx][1].max(0.03);
+                let lb = (c[0] - c[1] - c[2]).max(0.0).sinh() * albedo[idx][2].max(0.03);
+                let ir = (0.842479 * lr + 0.078433 * lg + 0.079223 * lb).max(0.0);
+                let ig = (0.042328 * lr + 0.878468 * lg + 0.079166 * lb).max(0.0);
+                let ib = (0.042375 * lr + 0.078433 * lg + 0.879143 * lb).max(0.0);
+                let sr = (ir * focus).asinh() * inv_norm;
+                let sg = (ig * focus).asinh() * inv_norm;
+                let sb = (ib * focus).asinh() * inv_norm;
+                let or = (1.196879 * sr - 0.098021 * sg - 0.099030 * sb).clamp(0.0, 1.0);
+                let og = (-0.052897 * sr + 1.151903 * sg - 0.098961 * sb).clamp(0.0, 1.0);
+                let ob = (-0.052972 * sr - 0.098043 * sg + 1.151074 * sb).clamp(0.0, 1.0);
+                let srgb = |v: f32| -> f32 {
+                    let s1 = v.sqrt();
+                    let s2 = s1.sqrt();
+                    let s3 = s2.sqrt();
+                    0.662_002_7 * s1 + 0.684_122_06 * s2 - 0.323_583_6 * s3 - 0.022_541_147 * v
+                };
+                let ign = (52.982_918 * ((x as f32) * 0.067_110_56 + (y as f32) * 0.005_837_15).fract()).fract() - 0.5;
+                let r8 = (srgb(or) * 255.0 + ign).clamp(0.0, 255.0).round_ties_even() as u32;
+                let g8 = (srgb(og) * 255.0 + ign).clamp(0.0, 255.0).round_ties_even() as u32;
+                let b8 = (srgb(ob) * 255.0 + ign).clamp(0.0, 255.0).round_ties_even() as u32;
                 out[idx] = 0xFF00_0000 | (r8 << 16) | (g8 << 8) | b8;
             }
         }
@@ -1444,7 +1614,7 @@ pub fn run_rt_s3_post_clarity_bench() -> RtS3PostClarityBenchReport {
                 }
             }
         }
-        if let Some(svgf_sm) = Rt5SvgfDenoiserCuda::try_init(sw, sh) {
+        if let Some(mut svgf_sm) = Rt5SvgfDenoiserCuda::try_init(sw, sh) {
             let mut gpu_sm = vec![0u32; sn];
             if svgf_sm.upload_inputs(&s_hdr, &s_alb, &s_mv, &s_gb, &s_hud_rgba, &s_hud_mask).is_ok()
                 && svgf_sm.denoise_bench(1, &mut gpu_sm).is_ok()
@@ -1481,7 +1651,7 @@ pub fn run_rt_s3_post_clarity_bench() -> RtS3PostClarityBenchReport {
             }
         }
         // Full 1080p CUDA Graph speed benchmark
-        if let Some(svgf_hd) = Rt5SvgfDenoiserCuda::try_init(w, h) {
+        if let Some(mut svgf_hd) = Rt5SvgfDenoiserCuda::try_init(w, h) {
             svgf_graph = svgf_hd.graph_used;
             let mut hd_out = vec![0u32; 1];
             let hd_hdr = vec![[0.6_f32, 0.55, 0.5, 1.0]; total];
@@ -1821,6 +1991,16 @@ mod tests {
         let js = generate_dx12_pt_profile_json(&p6);
         assert!(js.contains("HyperWin_DX12_RT_6GB_MaxSAT"));
         assert!(js.contains("chromasat_saved_mb"));
+
+        let p_tight = solve_rt_vram_partition_maxsat_with_rt_budget(16384, 640, true, true, Some(4.5));
+        assert!(p_tight.allocated_mb <= p_tight.usable_budget_mb);
+        if p_tight.maxsat_ok {
+            assert!(
+                p_tight.tropical_crit_ms <= 4.5,
+                "expected tropical_crit_ms <= 4.5, got {}",
+                p_tight.tropical_crit_ms
+            );
+        }
     }
 
     #[test]

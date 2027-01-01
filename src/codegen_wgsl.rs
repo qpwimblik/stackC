@@ -208,15 +208,18 @@ fn wgsl_stmt(st: &Stmt, declared: &mut HashSet<String>, indent: &str, out: &mut 
     }
 }
 
-fn emit_wgsl_shared_vars(body: &[Stmt], out: &mut Vec<String>) {
+fn emit_wgsl_shared_vars(fn_name: &str, body: &[Stmt], emitted: &mut HashSet<String>, out: &mut Vec<String>) {
     let mut decl_buf = String::with_capacity(64);
     for st in body {
         if let Stmt::VarAssign { name, in_shared, in_cache, explicit_type, .. } = st {
             if *in_shared || *in_cache {
-                let pt = explicit_type.as_deref().or_else(|| infer_preset_type(name)).unwrap_or("f64");
-                decl_buf.clear();
-                let _ = write!(decl_buf, "var<workgroup> {}: {};", name, wgsl_ty(pt));
-                out.push(decl_buf.clone());
+                let mname = format!("wg_{}_{}", fn_name, name);
+                if emitted.insert(mname.clone()) {
+                    let pt = explicit_type.as_deref().or_else(|| infer_preset_type(name)).unwrap_or("f64");
+                    decl_buf.clear();
+                    let _ = write!(decl_buf, "var<workgroup> {}: {};", mname, wgsl_ty(pt));
+                    out.push(decl_buf.clone());
+                }
             }
         }
     }
@@ -246,9 +249,10 @@ pub fn emit_wgsl(program: &Program, report: &CompileReport) -> String {
         String::new(),
     ];
 
+    let mut emitted_wg = HashSet::new();
     for f in &program.functions {
         if f.gpu_workgroup.is_some() {
-            emit_wgsl_shared_vars(&f.body, &mut out);
+            emit_wgsl_shared_vars(&f.name, &f.body, &mut emitted_wg, &mut out);
         }
     }
 

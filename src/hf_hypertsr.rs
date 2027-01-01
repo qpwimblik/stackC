@@ -229,8 +229,8 @@ pub fn resolve_hypertsr_asinh_frame(
 // ============================================================================
 
 const HF_W158_RR_PTX_SRC: &str = concat!(
-    ".version 7.8\n",
-    ".target sm_80\n",
+    ".version 6.0\n",
+    ".target sm_50\n",
     ".address_size 64\n\n",
     "// Shared-memory 10x10 LR halo tiled, 8-neighbor steerable W1.58A8 ray-reconstruction (zero div.s32).\n",
     ".visible .entry hf_w158_neural_rr_2x_kernel(\n",

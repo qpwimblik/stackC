@@ -1,5 +1,13 @@
-HyperUnreal v4.0.1 (HyperPath) — UE 5.0-5.7+ Compatibility Edition (AMD & NVIDIA, x64)
+HyperUnreal v4.1.0 (HyperPath) — UE 5.0-5.7+ Compatibility Edition (AMD & NVIDIA, x64)
 ======================================================================================
+
+New in v4.1.0 (Full Cross-Codebase Audit & MSI Hardening)
+---------------------------------------------------------
+- Tightened `async_compute` gating across NVIDIA, AMD, Intel, and portable profiles
+- Added `SYSTEM` / `\systemprofile` safety guard on `--from-installer`
+- Hardened MSI: `FindRelatedProducts@100 < LaunchConditions@200`, `VersionNT64 >= 603`,
+  `NOT NEWER_VERSION_FOUND`, `FilesInUse` dialog, ICE64 `RemoveFile NULL`, `NOT Installed`
+  post-install CA guard, and `-BuildProfile release-max` static-CRT default
 
 New in v4.0.1 (Deep Compatibility & Bug-Fix Audit)
 --------------------------------------------------

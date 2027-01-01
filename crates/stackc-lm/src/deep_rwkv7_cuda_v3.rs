@@ -18,7 +18,7 @@ pub(crate) mod cuda_rt {
     pub struct V3Bufs {
         pub is_v4: bool, pub is_v5: bool, pub is_v6: bool, pub is_v7: bool, pub l2_pinned: bool,
         pub d_w: u64, pub d_s: u64, pub d_lq: u64, pub d_ls: u64, pub d_vecs: u64,
-        pub d_emb: u64, pub d_lm1b: u64, pub d_lm1s: u64,
+        pub d_emb: u64, pub d_lm1b: u64, pub d_lm1s: u64, pub lm1b_cap: usize, pub lm1s_cap: usize,
         pub d_svd_bq: u64, pub d_svd_bs: u64, pub d_svd_qq: u64, pub d_svd_qs: u64, pub svd_rank: usize,
         pub d_ckp_w1b: u64, pub d_ckp_thr: u64, pub ckp_layer_slot: Vec<u8>, pub last_ck_pcnt: Mutex<u32>,
         pub medusa4: Mutex<Option<Medusa4Runtime>>,
@@ -953,8 +953,11 @@ pub(crate) mod cuda_rt {
                 if !self.pinned_out_h.is_null() {
                     if let Some(dtoh_a) = api.cu_dtoh_async {
                         if dtoh_a(self.pinned_out_h as *mut c_void, ly.p_best, 4, self.stream) != 0 { return None; }
-                    } else if (api.cu_dtoh)(self.pinned_out_h as *mut c_void, ly.p_best, 4) != 0 { return None; }
-                    if !sync_stream(api, self.stream) { return None; }
+                        if !sync_stream(api, self.stream) { return None; }
+                    } else {
+                        if !sync_stream(api, self.stream) { return None; }
+                        if (api.cu_dtoh)(self.pinned_out_h as *mut c_void, ly.p_best, 4) != 0 { return None; }
+                    }
                     best = *self.pinned_out_h;
                 } else {
                     if !sync_stream(api, self.stream) { return None; }
@@ -1026,8 +1029,11 @@ pub(crate) mod cuda_rt {
                 if !self.pinned_out_h.is_null() {
                     if let Some(dtoh_a) = api.cu_dtoh_async {
                         if dtoh_a(self.pinned_out_h as *mut c_void, ly.p_chain_out, nbytes, self.stream) != 0 { return None; }
-                    } else if (api.cu_dtoh)(self.pinned_out_h as *mut c_void, ly.p_chain_out, nbytes) != 0 { return None; }
-                    if !sync_stream(api, self.stream) { return None; }
+                        if !sync_stream(api, self.stream) { return None; }
+                    } else {
+                        if !sync_stream(api, self.stream) { return None; }
+                        if (api.cu_dtoh)(self.pinned_out_h as *mut c_void, ly.p_chain_out, nbytes) != 0 { return None; }
+                    }
                     // SAFETY: n_steps <= out.len() and n_steps <= 16 (64B pinned_out_h); stream synchronized above.
                     std::ptr::copy_nonoverlapping(self.pinned_out_h, out.as_mut_ptr(), n_steps);
                 } else {
@@ -1056,8 +1062,9 @@ pub(crate) mod cuda_rt {
             if let Ok(mut sg) = self.spec_execs.lock() { for s in sg.iter_mut() { if *s != 0 { exs.push(*s); *s = 0; } } }
             if !exs.is_empty() {
                 let _ = with_api(|api| {
+                    let _ = sync_stream(api, self.stream);
                     if let Some(f) = api.cu_graph_exec_destroy {
-                        // SAFETY: destroying old graph execs bound to old scalar/flag state.
+                        // SAFETY: stream synchronized; destroying old graph execs bound to old scalar/flag state.
                         for ex in exs { unsafe { let _ = f(ex); } }
                     }
                     Some(())
@@ -1073,20 +1080,23 @@ pub(crate) mod cuda_rt {
             let res = with_api(|api| unsafe {
                 if let Some(ha) = api.cu_htod_async {
                     if ha(ly.p_json_mask, mask_words.as_ptr() as *const c_void, need_words * 4, self.stream) != 0 { return None; }
-                } else if (api.cu_htod)(ly.p_json_mask, mask_words.as_ptr() as *const c_void, need_words * 4) != 0 { return None; }
+                } else if (api.cu_htod)(ly.p_json_mask, mask_words.as_ptr() as *const c_void, need_words * 4) != 0 || (api.cu_ctx_sync)() != 0 { return None; }
                 if !self.pinned_tok_h.is_null() {
                     *self.pinned_tok_h = tok_id;
                     if let Some(ha) = api.cu_htod_async {
                         if ha(ly.p_tok_ids, self.pinned_tok_h as *const c_void, 4, self.stream) != 0 { return None; }
-                    } else if (api.cu_htod)(ly.p_tok_ids, self.pinned_tok_h as *const c_void, 4) != 0 { return None; }
-                } else if (api.cu_htod)(ly.p_tok_ids, &tok_id as *const u32 as *const c_void, 4) != 0 { return None; }
+                    } else if (api.cu_htod)(ly.p_tok_ids, self.pinned_tok_h as *const c_void, 4) != 0 || (api.cu_ctx_sync)() != 0 { return None; }
+                } else if (api.cu_htod)(ly.p_tok_ids, &tok_id as *const u32 as *const c_void, 4) != 0 || (api.cu_ctx_sync)() != 0 { return None; }
                 if !self.enqueue_forward(api, self.stream, 1, true, false, false, self.d_state) { return None; }
                 let mut best = 0u32;
                 if !self.pinned_out_h.is_null() {
                     if let Some(da) = api.cu_dtoh_async {
                         if da(self.pinned_out_h as *mut c_void, ly.p_best, 4, self.stream) != 0 { return None; }
-                    } else if (api.cu_dtoh)(self.pinned_out_h as *mut c_void, ly.p_best, 4) != 0 { return None; }
-                    if !sync_stream(api, self.stream) { return None; }
+                        if !sync_stream(api, self.stream) { return None; }
+                    } else {
+                        if !sync_stream(api, self.stream) { return None; }
+                        if (api.cu_dtoh)(self.pinned_out_h as *mut c_void, ly.p_best, 4) != 0 { return None; }
+                    }
                     best = *self.pinned_out_h;
                 } else {
                     if !sync_stream(api, self.stream) { return None; }
@@ -1425,20 +1435,24 @@ pub(crate) mod cuda_rt {
         /// Runs `batch_n` (`1..=max_chunk`) independent decode streams concurrently with optional
         /// per-stream deterministic Gumbel temperature sampling (`temp==0.0` -> exact greedy).
         pub fn decode_batch_streams_v3_diverse(&self, toks: &[u32], batch_state_ptr: u64, temps: Option<&[f32]>, seed: u32) -> Option<Vec<u32>> {
-            let bn = toks.len().clamp(1, self.max_chunk);
+            if toks.is_empty() {
+                return Some(Vec::new());
+            }
+            let bn = toks.len().min(self.max_chunk);
             let ly = V3Layout::build(self.d_scratch, self.glob.d, self.glob.ffn, self.glob.n_layers, self.glob.vocab, self.max_chunk);
             let mut out = vec![0u32; bn];
+            let mut pad_keep: Vec<f32> = Vec::new();
             with_api(|api| unsafe {
                 if let Some(ha) = api.cu_htod_async {
                     if ha(ly.p_tok_ids, toks.as_ptr() as *const c_void, bn * 4, self.stream) != 0 { return None; }
                 } else if (api.cu_htod)(ly.p_tok_ids, toks.as_ptr() as *const c_void, bn * 4) != 0 || (api.cu_ctx_sync)() != 0 { return None; }
                 let pt = if let Some(tv) = temps {
                     let tn = tv.len().min(bn);
-                    let mut pad = vec![0.0_f32; bn];
-                    pad[..tn].copy_from_slice(&tv[..tn]);
+                    pad_keep.resize(bn, 0.0_f32);
+                    pad_keep[..tn].copy_from_slice(&tv[..tn]);
                     if let Some(ha) = api.cu_htod_async {
-                        if ha(ly.p_batch_temps, pad.as_ptr() as *const c_void, bn * 4, self.stream) != 0 { return None; }
-                    } else if (api.cu_htod)(ly.p_batch_temps, pad.as_ptr() as *const c_void, bn * 4) != 0 || (api.cu_ctx_sync)() != 0 { return None; }
+                        if ha(ly.p_batch_temps, pad_keep.as_ptr() as *const c_void, bn * 4, self.stream) != 0 { return None; }
+                    } else if (api.cu_htod)(ly.p_batch_temps, pad_keep.as_ptr() as *const c_void, bn * 4) != 0 || (api.cu_ctx_sync)() != 0 { return None; }
                     ly.p_batch_temps
                 } else { 0u64 };
                 if !self.enqueue_batch_streams_v3_ex(api, self.stream, bn, batch_state_ptr, pt, seed) { return None; }
@@ -1486,14 +1500,18 @@ pub(crate) mod cuda_rt {
                     } else if !self.enqueue_batch_streams_v3(api, self.stream, bn, batch_state_ptr) { return None; }
                     if let Some(da) = api.cu_dtoh_async {
                         if da(next.as_mut_ptr() as *mut c_void, ly.p_best, bn * 4, self.stream) != 0 { return None; }
-                    } else if (api.cu_dtoh)(next.as_mut_ptr() as *mut c_void, ly.p_best, bn * 4) != 0 { return None; }
-                    if !sync_stream(api, self.stream) { return None; }
+                        if !sync_stream(api, self.stream) { return None; }
+                    } else {
+                        if !sync_stream(api, self.stream) { return None; }
+                        if (api.cu_dtoh)(next.as_mut_ptr() as *mut c_void, ly.p_best, bn * 4) != 0 { return None; }
+                    }
                     std::mem::swap(&mut cur, &mut next);
                 }
                 Some(())
             }).is_some();
             if exec != 0 {
                 let _ = with_api(|api| {
+                    let _ = sync_stream(api, self.stream);
                     if let Some(f) = api.cu_graph_exec_destroy {
                         // SAFETY: exec was created on same context.
                         unsafe { let _ = f(exec); }
@@ -2235,7 +2253,7 @@ pub(crate) mod cuda_rt {
             type CuModUnloadFn = unsafe extern "system" fn(usize) -> i32;
             // SAFETY: queries nvcuda.dll JIT info log for RWKV7_V5_PTX_SRC and unloads temp module.
             unsafe {
-                let lib = LoadLibraryA(b"nvcuda.dll\0".as_ptr());
+                let lib = stackc::deep_hw::load_system_dll_a(b"nvcuda.dll\0");
                 if lib != 0 {
                     if let (Some(mload), Some(munload)) = (
                         load_fn::<CuModLoadFn>(lib, b"cuModuleLoadDataEx\0"),

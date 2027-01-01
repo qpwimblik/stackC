@@ -38,20 +38,9 @@ use crate::deep_sfb_jspace::{
 // 1. JSON Escaping & Utility Helpers
 // ============================================================================
 
+#[inline]
 fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 4);
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out
+    stackc::deep_io::json_escape(s)
 }
 
 fn ggml_dtype_name(t: u32) -> &'static str {
@@ -255,6 +244,9 @@ pub fn audit_weight_matrix(
     let mut rn_s2 = 0.0_f64;
     for r in 0..rows {
         let base = r * cols;
+        if base >= n {
+            break;
+        }
         let end = (base + cols).min(n);
         let mut rsq = 0.0_f64;
         for &w in &weights[base..end] {
@@ -840,9 +832,9 @@ fn clauses_to_dimacs(num_vars: usize, clauses: &[NamedClause], active: &[usize])
 pub fn audit_belief_consistency(num_vars: usize, clauses: &[NamedClause]) -> ConsistencyAuditReport {
     let mut active: Vec<usize> = (0..clauses.len()).collect();
     let full = solve_text(&clauses_to_dimacs(num_vars, clauses, &active), "cdcl", false);
-    if full.verdict == "SAT" {
+    if full.verdict != "UNSAT" {
         return ConsistencyAuditReport {
-            verdict: "SAT".to_string(),
+            verdict: full.verdict,
             num_vars,
             total_clauses: clauses.len(),
             conflicts: full.conflicts,
@@ -899,6 +891,15 @@ pub fn sample_belief_clauses(inject_contradiction: bool) -> (usize, Vec<NamedCla
 // 6. Self-Contained JSON Export & Built-In Self-Test
 // ============================================================================
 
+#[inline]
+fn jf32(v: f32, prec: usize) -> String {
+    if v.is_finite() {
+        format!("{:.*}", prec, v)
+    } else {
+        "null".to_string()
+    }
+}
+
 pub fn report_to_json(
     model: &ModelAuditReport,
     trace: Option<&ActivationTraceReport>,
@@ -906,7 +907,7 @@ pub fn report_to_json(
 ) -> String {
     let mut out = String::from("{\n");
     out.push_str(&format!(
-        "  \"source\": \"{}\",\n  \"arch\": \"{}\",\n  \"model_name\": \"{}\",\n  \"gguf_version\": {},\n  \"tensors_total\": {},\n  \"tensors_audited\": {},\n  \"pass\": {},\n  \"warn\": {},\n  \"collapsed\": {},\n  \"mean_full_sqnr_db\": {:.4},\n  \"mean_full_cos\": {:.6},\n  \"total_outliers\": {},\n  \"tensors\": [\n",
+        "  \"source\": \"{}\",\n  \"arch\": \"{}\",\n  \"model_name\": \"{}\",\n  \"gguf_version\": {},\n  \"tensors_total\": {},\n  \"tensors_audited\": {},\n  \"pass\": {},\n  \"warn\": {},\n  \"collapsed\": {},\n  \"mean_full_sqnr_db\": {},\n  \"mean_full_cos\": {},\n  \"total_outliers\": {},\n  \"tensors\": [\n",
         json_escape(&model.source),
         json_escape(&model.arch),
         json_escape(&model.model_name),
@@ -916,34 +917,34 @@ pub fn report_to_json(
         model.pass_count,
         model.warn_count,
         model.collapsed_count,
-        model.mean_full_sqnr_db,
-        model.mean_full_cos,
+        jf32(model.mean_full_sqnr_db, 4),
+        jf32(model.mean_full_cos, 6),
         model.total_outliers
     ));
     for (i, t) in model.tensors.iter().enumerate() {
         let outliers_json: Vec<String> = t
             .top_outliers
             .iter()
-            .map(|o| format!("{{\"row\":{},\"col\":{},\"value\":{:.5}}}", o.row, o.col, o.value))
+            .map(|o| format!("{{\"row\":{},\"col\":{},\"value\":{}}}", o.row, o.col, jf32(o.value, 5)))
             .collect();
         let comma = if i + 1 < model.tensors.len() { "," } else { "" };
         out.push_str(&format!(
-            "    {{\"name\":\"{}\",\"dtype\":\"{}\",\"rows_total\":{},\"rows_sampled\":{},\"cols\":{},\"plane1_cos\":{:.5},\"full_cos\":{:.5},\"plane1_sqnr_db\":{:.3},\"full_sqnr_db\":{:.3},\"dead_pct\":{:.3},\"outlier_count\":{},\"outlier_pct\":{:.4},\"row_eff_rank_ratio\":{:.4},\"excess_kurtosis\":{:.3},\"l2_norm\":{:.4},\"grade\":\"{}\",\"notes\":\"{}\",\"top_outliers\":[{}]}}{}\n",
+            "    {{\"name\":\"{}\",\"dtype\":\"{}\",\"rows_total\":{},\"rows_sampled\":{},\"cols\":{},\"plane1_cos\":{},\"full_cos\":{},\"plane1_sqnr_db\":{},\"full_sqnr_db\":{},\"dead_pct\":{},\"outlier_count\":{},\"outlier_pct\":{},\"row_eff_rank_ratio\":{},\"excess_kurtosis\":{},\"l2_norm\":{},\"grade\":\"{}\",\"notes\":\"{}\",\"top_outliers\":[{}]}}{}\n",
             json_escape(&t.name),
             json_escape(&t.dtype),
             t.rows_total,
             t.rows_sampled,
             t.cols,
-            t.plane1_cos,
-            t.full_cos,
-            t.plane1_sqnr_db,
-            t.full_sqnr_db,
-            t.dead_pct,
+            jf32(t.plane1_cos, 5),
+            jf32(t.full_cos, 5),
+            jf32(t.plane1_sqnr_db, 3),
+            jf32(t.full_sqnr_db, 3),
+            jf32(t.dead_pct, 3),
             t.outlier_count,
-            t.outlier_pct,
-            t.row_eff_rank_ratio,
-            t.excess_kurtosis,
-            t.l2_norm,
+            jf32(t.outlier_pct, 4),
+            jf32(t.row_eff_rank_ratio, 4),
+            jf32(t.excess_kurtosis, 3),
+            jf32(t.l2_norm, 4),
             json_escape(&t.grade),
             json_escape(&t.notes),
             outliers_json.join(","),
@@ -954,14 +955,14 @@ pub fn report_to_json(
     if let Some(tr) = trace {
         let steps_str: Vec<String> = tr.interrupt_steps.iter().map(|s| s.to_string()).collect();
         out.push_str(&format!(
-            ",\n  \"activation_trace\": {{\"steps\":{},\"max_iwhp_recon_err\":{:.8},\"min_zcbf_h\":{:.5},\"total_zcbf_deflections\":{},\"interrupt_steps\":[{}],\"possm_max_crosstalk\":{:.6},\"possm_coherence\":{:.5}}}",
+            ",\n  \"activation_trace\": {{\"steps\":{},\"max_iwhp_recon_err\":{},\"min_zcbf_h\":{},\"total_zcbf_deflections\":{},\"interrupt_steps\":[{}],\"possm_max_crosstalk\":{},\"possm_coherence\":{}}}",
             tr.steps,
-            tr.max_iwhp_recon_err,
-            tr.min_zcbf_h,
+            jf32(tr.max_iwhp_recon_err, 8),
+            jf32(tr.min_zcbf_h, 5),
             tr.total_zcbf_deflections,
             steps_str.join(","),
-            tr.possm_max_crosstalk,
-            tr.possm_coherence
+            jf32(tr.possm_max_crosstalk, 6),
+            jf32(tr.possm_coherence, 5)
         ));
     }
     if let Some(cs) = consistency {
@@ -1163,5 +1164,23 @@ mod tests {
         assert!(j.contains("\"activation_trace\":"));
         assert!(j.contains("\"consistency\":"));
         assert!(j.contains("\"verdict\":\"UNSAT\""));
+    }
+
+    #[test]
+    fn test_audit_weight_matrix_truncated_buffer_no_panic() {
+        let short = vec![0.25_f32; 7];
+        let aud = audit_weight_matrix("trunc", "F32", 16, 16, 8, &short);
+        assert_eq!(aud.name, "trunc");
+        assert!(aud.l2_norm.is_finite());
+    }
+
+    #[test]
+    fn nan_weight_matrix_json_contains_no_nan_literal() {
+        let bad = vec![f32::NAN, f32::INFINITY, -f32::INFINITY, 0.5];
+        let aud = audit_weight_matrix("nan_mat", "F32", 2, 2, 2, &bad);
+        assert_eq!(aud.grade, "COLLAPSED");
+        let rep = summarize_model_audit("mem", "test", "m", 3, 1, vec![aud]);
+        let j = report_to_json(&rep, None, None);
+        assert!(!j.contains(":NaN") && !j.contains(":inf") && !j.contains(":-inf"), "{j}");
     }
 }

@@ -185,8 +185,9 @@ mod sc_win32 {
     #[link(name = "kernel32")]
     extern "system" {
         fn GetModuleHandleW(name: *const u16) -> HMODULE;
-        fn LoadLibraryW(name: *const u16) -> HMODULE;
+        fn LoadLibraryExW(name: *const u16, hfile: *mut c_void, flags: u32) -> HMODULE;
         fn GlobalAlloc(flags: u32, bytes: usize) -> HGLOBAL;
+        fn GlobalFree(hmem: HGLOBAL) -> HGLOBAL;
         fn GlobalLock(hm: HGLOBAL) -> *mut c_void;
         fn GlobalUnlock(hm: HGLOBAL) -> BOOL;
         fn GetStdHandle(nStdHandle: u32) -> *mut c_void;
@@ -338,21 +339,37 @@ mod sc_win32 {
             }
             0x0002 => { // WM_DESTROY
                 KillTimer(hwnd, 1);
-                PostQuitMessage(0);
                 if !ptr.is_null() {
+                    if !(*ptr).mem_dc.is_null() {
+                        if !(*ptr).old_bmp.is_null() { SelectObject((*ptr).mem_dc, (*ptr).old_bmp); }
+                        if !(*ptr).mem_bmp.is_null() { DeleteObject((*ptr).mem_bmp); }
+                        DeleteDC((*ptr).mem_dc);
+                        (*ptr).mem_dc = null_mut();
+                        (*ptr).mem_bmp = null_mut();
+                        (*ptr).old_bmp = null_mut();
+                    }
+                    if !(*ptr).real_hdc.is_null() {
+                        ReleaseDC(hwnd, (*ptr).real_hdc);
+                        (*ptr).real_hdc = null_mut();
+                    }
                     if !(*ptr).cur_hicon.is_null() {
                         DestroyIcon((*ptr).cur_hicon);
                         (*ptr).cur_hicon = null_mut();
                     }
-                    for hf in [(*ptr).font_ui_bold, (*ptr).font_mono, (*ptr).font_small, (*ptr).font_mono_out] {
-                        if !hf.is_null() { DeleteObject(hf as HGDIOBJ); }
-                    }
-                    (*ptr).font_ui_bold = null_mut();
-                    (*ptr).font_mono = null_mut();
-                    (*ptr).font_small = null_mut();
-                    (*ptr).font_mono_out = null_mut();
                     (*ptr).bmp_cache.clear();
                     (*ptr).ev_queue.push_back(0);
+                }
+                PostQuitMessage(0);
+                0
+            }
+            0x0082 => { // WM_NCDESTROY
+                SetWindowLongPtrW(hwnd, -21, 0);
+                if WIN_PTR == ptr { WIN_PTR = null_mut(); }
+                if !ptr.is_null() {
+                    let boxed = Box::from_raw(ptr);
+                    for hf in [boxed.font_ui_bold, boxed.font_mono, boxed.font_small, boxed.font_mono_out] {
+                        if !hf.is_null() { DeleteObject(hf as HGDIOBJ); }
+                    }
                 }
                 0
             }
@@ -375,11 +392,14 @@ mod sc_win32 {
     }
 
     unsafe fn get_text(hwnd: HWND) -> String {
-        let len = SendMessageW(hwnd, 0x000E, 0, 0) as usize;
-        if len == 0 { return String::new(); }
+        let len_s = SendMessageW(hwnd, 0x000E, 0, 0);
+        if len_s <= 0 { return String::new(); }
+        let len = (len_s as usize).min(16 * 1024 * 1024);
         let mut buf = vec![0u16; len + 2];
-        let copied = SendMessageW(hwnd, 0x000D, buf.len(), buf.as_mut_ptr() as LPARAM) as usize;
-        String::from_utf16_lossy(&buf[..copied.min(buf.len())]).replace("\r\n", "\n")
+        let copied_s = SendMessageW(hwnd, 0x000D, buf.len(), buf.as_mut_ptr() as LPARAM);
+        if copied_s <= 0 { return String::new(); }
+        let copied = (copied_s as usize).min(buf.len());
+        String::from_utf16_lossy(&buf[..copied]).replace("\r\n", "\n")
     }
 
     pub fn win_create(title: &str, w: i64, h: i64, hidden: bool) -> i64 {
@@ -387,7 +407,7 @@ mod sc_win32 {
             SetProcessDPIAware();
             if hidden { win_attach_console(); }
             let hinst = GetModuleHandleW(null());
-            let rich = LoadLibraryW(to_wide("msftedit.dll").as_ptr());
+            let rich = LoadLibraryExW(to_wide("msftedit.dll").as_ptr(), null_mut(), 0x0000_0800);
             let is_richedit = !rich.is_null();
             let edit_cls = to_wide(if is_richedit { "RICHEDIT50W" } else { "EDIT" });
             let combo_cls = to_wide("COMBOBOX");
@@ -402,6 +422,7 @@ mod sc_win32 {
             let tw = to_wide(title);
             let main_style = 0x00CF_0000 | 0x0200_0000 | 0x0400_0000; // WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_CLIPSIBLINGS
             let hwnd = CreateWindowExW(0, cls.as_ptr(), tw.as_ptr(), main_style, -2147483648, -2147483648, w as i32, h as i32, null_mut(), null_mut(), hinst, null_mut());
+            if hwnd.is_null() { return 0; }
             let hwnd_combo_ex = CreateWindowExW(0, combo_cls.as_ptr(), null(), 0x4000_0000 | 0x0400_0000 | 0x1000_0000 | 0x0003 | 0x0020_0000, 112, 9, 210, 260, hwnd, ID_COMBO_EX as HMENU, hinst, null_mut());
             let hwnd_combo_fmt = CreateWindowExW(0, combo_cls.as_ptr(), null(), 0x4000_0000 | 0x0400_0000 | 0x1000_0000 | 0x0003, (w as i32) - 96, 9, 84, 150, hwnd, ID_COMBO_FMT as HMENU, hinst, null_mut());
             let ed_base = 0x4000_0000 | 0x0400_0000 | 0x0020_0000 | 0x0010_0000 | 0x0004 | 0x0040 | 0x0080 | 0x1000 | 0x0001_0000;
@@ -466,8 +487,7 @@ mod sc_win32 {
     pub fn win_poll_event(_id: i64) -> i64 {
         unsafe {
             if WIN_PTR.is_null() { return 0; }
-            let st = &mut *WIN_PTR;
-            if let Some(ev) = st.ev_queue.pop_front() { return ev; }
+            if let Some(ev) = (*WIN_PTR).ev_queue.pop_front() { return ev; }
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
                 if msg.message == 0x0100 { // WM_KEYDOWN
@@ -479,7 +499,7 @@ mod sc_win32 {
                     if ctrl && msg.wParam == ('S' as usize) { return 7; } // Ctrl+S Save
                     if ctrl && msg.wParam == ('O' as usize) { return 11; } // Ctrl+O Open
                     if ctrl && msg.wParam == ('N' as usize) { return 12; } // Ctrl+N New
-                    if st.canvas_mode {
+                    if !WIN_PTR.is_null() && (*WIN_PTR).canvas_mode {
                         match msg.wParam {
                             0x26 => return 23, // Up
                             0x28 => return 24, // Down
@@ -493,7 +513,8 @@ mod sc_win32 {
                 }
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
-                if let Some(ev) = st.ev_queue.pop_front() { return ev; }
+                if WIN_PTR.is_null() { return 0; }
+                if let Some(ev) = (*WIN_PTR).ev_queue.pop_front() { return ev; }
             }
             0
         }
@@ -548,19 +569,22 @@ mod sc_win32 {
     pub fn win_layout(_id: i64, split: i64, toolbar_h: i64, tab_y: i64) {
         unsafe {
             if WIN_PTR.is_null() { return; }
-            let st = &mut *WIN_PTR;
-            let w = st.width; let h = st.height;
-            st.gutter_top = (toolbar_h as i32) + 26;
-            MoveWindow(st.hwnd_combo_ex, 112, 9, 206, 260, 1);
-            MoveWindow(st.hwnd_combo_fmt, w - 94, 9, 84, 150, 1);
-            MoveWindow(st.hwnd_editor, 44, st.gutter_top, (split as i32) - 48, h - st.gutter_top - 6, 1);
+            let (hwnd, h_ce, h_cf, h_ed, h_out, h_cg, w, h, gtop) = {
+                let p = WIN_PTR;
+                let gtop = (toolbar_h as i32) + 26;
+                (*p).gutter_top = gtop;
+                ((*p).hwnd, (*p).hwnd_combo_ex, (*p).hwnd_combo_fmt, (*p).hwnd_editor, (*p).hwnd_output, (*p).hwnd_codegen, (*p).width, (*p).height, gtop)
+            };
+            MoveWindow(h_ce, 112, 9, 206, 260, 1);
+            MoveWindow(h_cf, w - 94, 9, 84, 150, 1);
+            MoveWindow(h_ed, 44, gtop, (split as i32) - 48, h - gtop - 6, 1);
             let rx = (split as i32) + 6; let rw = w - rx - 10;
             let mut ty = tab_y as i32;
             if ty + 180 > h { ty = h - 180; }
             let by = ty + 30; let bh = (h - by - 10).max(120);
-            MoveWindow(st.hwnd_output, rx + 2, by, rw - 4, bh, 1);
-            MoveWindow(st.hwnd_codegen, rx + 2, by, rw - 4, bh, 1);
-            InvalidateRect(st.hwnd, null(), 0);
+            MoveWindow(h_out, rx + 2, by, rw - 4, bh, 1);
+            MoveWindow(h_cg, rx + 2, by, rw - 4, bh, 1);
+            InvalidateRect(hwnd, null(), 0);
         }
     }
     pub fn win_combo_add_ex(_id: i64, s: &str) {
@@ -579,42 +603,65 @@ mod sc_win32 {
     pub fn win_begin_paint(_id: i64) {
         unsafe {
             if WIN_PTR.is_null() { return; }
-            let hwnd = (*WIN_PTR).hwnd;
-            let w = (*WIN_PTR).width.max(1);
-            let h = (*WIN_PTR).height.max(1);
+            let p = WIN_PTR;
+            if !(*p).mem_dc.is_null() {
+                if !(*p).old_bmp.is_null() { SelectObject((*p).mem_dc, (*p).old_bmp); }
+                if !(*p).mem_bmp.is_null() { DeleteObject((*p).mem_bmp); }
+                DeleteDC((*p).mem_dc);
+                (*p).mem_dc = null_mut();
+                (*p).mem_bmp = null_mut();
+                (*p).old_bmp = null_mut();
+            }
+            if !(*p).real_hdc.is_null() {
+                ReleaseDC((*p).hwnd, (*p).real_hdc);
+                (*p).real_hdc = null_mut();
+            }
+            let hwnd = (*p).hwnd;
+            let w = (*p).width.max(1);
+            let h = (*p).height.max(1);
             let dc = GetDC(hwnd);
+            if dc.is_null() { return; }
             let mem_dc = CreateCompatibleDC(dc);
+            if mem_dc.is_null() { ReleaseDC(hwnd, dc); return; }
             let mem_bmp = CreateCompatibleBitmap(dc, w, h);
+            if mem_bmp.is_null() { DeleteDC(mem_dc); ReleaseDC(hwnd, dc); return; }
             let old_bmp = SelectObject(mem_dc, mem_bmp);
-            let st = &mut *WIN_PTR;
-            st.real_hdc = dc;
-            st.mem_dc = mem_dc;
-            st.mem_bmp = mem_bmp;
-            st.old_bmp = old_bmp;
+            if WIN_PTR.is_null() {
+                SelectObject(mem_dc, old_bmp);
+                DeleteObject(mem_bmp);
+                DeleteDC(mem_dc);
+                ReleaseDC(hwnd, dc);
+                return;
+            }
+            (*WIN_PTR).real_hdc = dc;
+            (*WIN_PTR).mem_dc = mem_dc;
+            (*WIN_PTR).mem_bmp = mem_bmp;
+            (*WIN_PTR).old_bmp = old_bmp;
         }
     }
     pub fn win_end_paint(_id: i64) {
         unsafe {
             if WIN_PTR.is_null() { return; }
-            let st = &mut *WIN_PTR;
-            if !st.mem_dc.is_null() && !st.real_hdc.is_null() {
-                // Draw pixel-accurate editor line numbers directly over the gutter (IDE mode only)
-                if !st.canvas_mode {
-                    let gtop = st.gutter_top;
-                    let gbot = st.height - 8;
+            let (hwnd, real_hdc, mem_dc, mem_bmp, old_bmp, canvas_mode, gtop, width, height, h_ed, font_mono, is_re) = {
+                let p = WIN_PTR;
+                ((*p).hwnd, (*p).real_hdc, (*p).mem_dc, (*p).mem_bmp, (*p).old_bmp, (*p).canvas_mode, (*p).gutter_top, (*p).width, (*p).height, (*p).hwnd_editor, (*p).font_mono, (*p).is_richedit)
+            };
+            if !mem_dc.is_null() && !real_hdc.is_null() {
+                if !canvas_mode {
+                    let gbot = height - 8;
                     if gbot > gtop + 16 {
-                        let first_vis = (SendMessageW(st.hwnd_editor, 0x00CE, 0, 0) as i64).max(0);
-                        let total_lines = (SendMessageW(st.hwnd_editor, 0x00BA, 0, 0) as i64).max(1);
-                        let caret_line = SendMessageW(st.hwnd_editor, 0x00C9, (-1isize) as WPARAM, 0) as i64;
-                        SelectObject(st.mem_dc, st.font_mono);
-                        SetBkMode(st.mem_dc, 1);
+                        let first_vis = (SendMessageW(h_ed, 0x00CE, 0, 0) as i64).max(0);
+                        let total_lines = (SendMessageW(h_ed, 0x00BA, 0, 0) as i64).max(1);
+                        let caret_line = SendMessageW(h_ed, 0x00C9, (-1isize) as WPARAM, 0) as i64;
+                        let prev_font = SelectObject(mem_dc, font_mono);
+                        SetBkMode(mem_dc, 1);
                         let mut ln = first_vis;
                         while ln < total_lines {
-                            let gy = if st.is_richedit {
-                                let cidx = SendMessageW(st.hwnd_editor, 0x00BB, ln as WPARAM, 0);
+                            let gy = if is_re {
+                                let cidx = SendMessageW(h_ed, 0x00BB, ln as WPARAM, 0);
                                 if cidx < 0 { break; }
                                 let mut pt = POINT::default();
-                                SendMessageW(st.hwnd_editor, 0x00D6, &mut pt as *mut POINT as WPARAM, cidx as LPARAM);
+                                SendMessageW(h_ed, 0x00D6, &mut pt as *mut POINT as WPARAM, cidx as LPARAM);
                                 gtop + pt.y
                             } else {
                                 gtop + 2 + ((ln - first_vis) as i32) * 16
@@ -622,23 +669,28 @@ mod sc_win32 {
                             if gy + 16 > gbot { break; }
                             if gy >= gtop - 2 {
                                 let active = ln == caret_line;
-                                SetTextColor(st.mem_dc, if active { rgb(56, 189, 248) } else { rgb(100, 116, 139) });
+                                SetTextColor(mem_dc, if active { rgb(56, 189, 248) } else { rgb(100, 116, 139) });
                                 let s = (ln + 1).to_string();
                                 let w = to_wide(&s);
                                 let mut rc = RECT { left: 6, top: gy.max(gtop), right: 41, bottom: (gy + 16).min(gbot) };
-                                DrawTextW(st.mem_dc, w.as_ptr(), (w.len() - 1) as i32, &mut rc, 0x0020 | 0x0002);
+                                DrawTextW(mem_dc, w.as_ptr(), (w.len() - 1) as i32, &mut rc, 0x0020 | 0x0002);
                             }
                             ln += 1;
                         }
+                        if !prev_font.is_null() { SelectObject(mem_dc, prev_font); }
                     }
                 }
-                BitBlt(st.real_hdc, 0, 0, st.width, st.height, st.mem_dc, 0, 0, 0x00CC_0020);
-                SelectObject(st.mem_dc, st.old_bmp);
-                DeleteObject(st.mem_bmp);
-                DeleteDC(st.mem_dc);
-                ReleaseDC(st.hwnd, st.real_hdc);
-                st.mem_dc = null_mut();
-                st.real_hdc = null_mut();
+                BitBlt(real_hdc, 0, 0, width, height, mem_dc, 0, 0, 0x00CC_0020);
+                if !old_bmp.is_null() { SelectObject(mem_dc, old_bmp); }
+                if !mem_bmp.is_null() { DeleteObject(mem_bmp); }
+                DeleteDC(mem_dc);
+                ReleaseDC(hwnd, real_hdc);
+                if !WIN_PTR.is_null() {
+                    (*WIN_PTR).mem_dc = null_mut();
+                    (*WIN_PTR).mem_bmp = null_mut();
+                    (*WIN_PTR).old_bmp = null_mut();
+                    (*WIN_PTR).real_hdc = null_mut();
+                }
             }
         }
     }
@@ -667,7 +719,7 @@ mod sc_win32 {
                 3 => st.font_mono_out,
                 _ => st.font_small,
             };
-            SelectObject(st.mem_dc, f);
+            let prev_font = SelectObject(st.mem_dc, f);
             SetTextColor(st.mem_dc, rgb(r, g, b));
             SetBkMode(st.mem_dc, 1);
             let flags = match align {
@@ -681,6 +733,7 @@ mod sc_win32 {
             let wide = to_wide(s);
             let mut rc = RECT { left: x as i32, top: y as i32, right: (x + w) as i32, bottom: (y + h) as i32 };
             DrawTextW(st.mem_dc, wide.as_ptr(), wide.len().saturating_sub(1) as i32, &mut rc, flags);
+            if !prev_font.is_null() { SelectObject(st.mem_dc, prev_font); }
         }
     }
     pub fn win_draw_bmp(_id: i64, path: &str, x: i64, y: i64, w: i64, h: i64) -> i64 {
@@ -702,14 +755,18 @@ mod sc_win32 {
                 let Ok(bytes) = fs::read(path) else { return 0; };
                 if bytes.len() < 54 || &bytes[0..2] != b"BM" { return 0; }
                 let off = u32::from_le_bytes([bytes[10], bytes[11], bytes[12], bytes[13]]) as usize;
-                let iw = i32::from_le_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]).unsigned_abs() as usize;
+                let iw_raw = i32::from_le_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]);
                 let ih_raw = i32::from_le_bytes([bytes[22], bytes[23], bytes[24], bytes[25]]);
+                if iw_raw == i32::MIN || ih_raw == i32::MIN { return 0; }
+                let iw = iw_raw.unsigned_abs() as usize;
                 let ih = ih_raw.unsigned_abs() as usize;
                 let bpp = u16::from_le_bytes([bytes[28], bytes[29]]) as usize;
-                if iw == 0 || ih == 0 || (bpp != 24 && bpp != 32) { return 0; }
+                if iw == 0 || ih == 0 || iw > 8192 || ih > 8192 || (bpp != 24 && bpp != 32) { return 0; }
                 let ch = bpp / 8;
-                let row_bytes = (iw * ch + 3) & !3;
-                let mut bgra = vec![255u8; iw * ih * 4];
+                let Some(row_raw) = iw.checked_mul(ch).and_then(|v| v.checked_add(3)) else { return 0; };
+                let row_bytes = row_raw & !3;
+                let Some(buf_bytes) = iw.checked_mul(ih).and_then(|v| v.checked_mul(4)) else { return 0; };
+                let mut bgra = vec![255u8; buf_bytes];
                 for ry in 0..ih {
                     let src_y = if ih_raw > 0 { ih - 1 - ry } else { ry };
                     let src_row = off + src_y * row_bytes;
@@ -748,14 +805,25 @@ mod sc_win32 {
     pub fn win_hl_begin(_id: i64) {
         unsafe {
             if WIN_PTR.is_null() { return; }
-            let st = &mut *WIN_PTR;
-            if !st.is_richedit { return; }
-            st.suppress_change = true;
-            SendMessageW(st.hwnd_editor, 0x0445, 0, 0); // disable ENM notifications during formatting
-            SendMessageW(st.hwnd_editor, 0x000B, 0, 0); // WM_SETREDRAW = FALSE (zero flicker)
-            SendMessageW(st.hwnd_editor, 0x00B0, &mut st.hl_sel_start as *mut u32 as WPARAM, &mut st.hl_sel_end as *mut u32 as LPARAM);
-            SendMessageW(st.hwnd_editor, 0x04DD, 0, &mut st.hl_scroll as *mut POINT as LPARAM); // EM_GETSCROLLPOS
-            apply_default_charformat(st.hwnd_editor);
+            let h_ed = {
+                let p = WIN_PTR;
+                if !(*p).is_richedit { return; }
+                (*p).suppress_change = true;
+                (*p).hwnd_editor
+            };
+            SendMessageW(h_ed, 0x0445, 0, 0);
+            SendMessageW(h_ed, 0x000B, 0, 0);
+            let mut sel_s = 0u32;
+            let mut sel_e = 0u32;
+            let mut scr = POINT::default();
+            SendMessageW(h_ed, 0x00B0, &mut sel_s as *mut u32 as WPARAM, &mut sel_e as *mut u32 as LPARAM);
+            SendMessageW(h_ed, 0x04DD, 0, &mut scr as *mut POINT as LPARAM);
+            if !WIN_PTR.is_null() {
+                (*WIN_PTR).hl_sel_start = sel_s;
+                (*WIN_PTR).hl_sel_end = sel_e;
+                (*WIN_PTR).hl_scroll = scr;
+            }
+            apply_default_charformat(h_ed);
         }
     }
     pub fn win_hl_span(_id: i64, s: i64, e: i64, r: i64, g: i64, b: i64, bold: bool) {
@@ -775,15 +843,18 @@ mod sc_win32 {
     pub fn win_hl_end(_id: i64) {
         unsafe {
             if WIN_PTR.is_null() { return; }
-            let st = &mut *WIN_PTR;
-            if st.is_richedit {
-                SendMessageW(st.hwnd_editor, 0x00B1, st.hl_sel_start as WPARAM, st.hl_sel_end as LPARAM);
-                SendMessageW(st.hwnd_editor, 0x04DE, 0, &st.hl_scroll as *const POINT as LPARAM); // EM_SETSCROLLPOS
-                SendMessageW(st.hwnd_editor, 0x0445, 0, 0x0001 | 0x0002 | 0x0004);
-                SendMessageW(st.hwnd_editor, 0x000B, 1, 0); // WM_SETREDRAW = TRUE
-                InvalidateRect(st.hwnd_editor, null(), 0);
+            let (is_re, h_ed, sel_s, sel_e, scr) = {
+                let p = WIN_PTR;
+                ((*p).is_richedit, (*p).hwnd_editor, (*p).hl_sel_start, (*p).hl_sel_end, (*p).hl_scroll)
+            };
+            if is_re {
+                SendMessageW(h_ed, 0x00B1, sel_s as WPARAM, sel_e as LPARAM);
+                SendMessageW(h_ed, 0x04DE, 0, &scr as *const POINT as LPARAM);
+                SendMessageW(h_ed, 0x0445, 0, 0x0001 | 0x0002 | 0x0004);
+                SendMessageW(h_ed, 0x000B, 1, 0);
+                InvalidateRect(h_ed, null(), 0);
             }
-            st.suppress_change = false;
+            if !WIN_PTR.is_null() { (*WIN_PTR).suppress_change = false; }
         }
     }
     pub fn win_copy_clip(_id: i64, s: &str) {
@@ -798,7 +869,11 @@ mod sc_win32 {
                 if !p.is_null() {
                     std::ptr::copy_nonoverlapping(w.as_ptr(), p, w.len());
                     GlobalUnlock(hm);
-                    SetClipboardData(13, hm);
+                    if SetClipboardData(13, hm).is_null() {
+                        GlobalFree(hm);
+                    }
+                } else {
+                    GlobalFree(hm);
                 }
             }
             CloseClipboard();
@@ -858,12 +933,15 @@ mod sc_win32 {
     pub fn win_set_canvas_mode(_id: i64) {
         unsafe {
             if WIN_PTR.is_null() { return; }
-            let st = &mut *WIN_PTR;
-            st.canvas_mode = true;
-            for h in [st.hwnd_combo_ex, st.hwnd_combo_fmt, st.hwnd_editor, st.hwnd_output, st.hwnd_codegen] {
+            let (hwnd, hs) = {
+                let p = WIN_PTR;
+                (*p).canvas_mode = true;
+                ((*p).hwnd, [(*p).hwnd_combo_ex, (*p).hwnd_combo_fmt, (*p).hwnd_editor, (*p).hwnd_output, (*p).hwnd_codegen])
+            };
+            for h in hs {
                 if !h.is_null() { ShowWindow(h, 0); }
             }
-            InvalidateRect(st.hwnd, null(), 0);
+            InvalidateRect(hwnd, null(), 0);
         }
     }
     pub fn win_open_sae_dlg(_id: i64, dir: &str) -> String {

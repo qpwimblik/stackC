@@ -384,7 +384,7 @@ mod win_joy {
 
     #[link(name = "kernel32")]
     extern "system" {
-        fn LoadLibraryA(lp_lib_file_name: *const u8) -> isize;
+        fn FreeLibrary(h_lib_module: isize) -> i32;
         fn GetProcAddress(h_module: isize, lp_proc_name: *const u8) -> *const c_void;
     }
 
@@ -401,26 +401,34 @@ mod win_joy {
 
     impl JoyHardwarePoller {
         pub fn new() -> Self {
-            const DLLS: [&[u8]; 3] = [
-                b"xinput1_4.dll\0",
-                b"xinput1_3.dll\0",
-                b"xinput9_1_0.dll\0",
-            ];
-            let mut fn_ptr: Option<XInputGetStateFn> = None;
-            // SAFETY: Constant nul-terminated ANSI DLL and export names; transmute is gated on non-null GetProcAddress.
-            unsafe {
-                for dll in DLLS {
-                    let hmod = LoadLibraryA(dll.as_ptr());
-                    if hmod != 0 {
-                        let proc = GetProcAddress(hmod, b"XInputGetState\0".as_ptr());
-                        if !proc.is_null() {
-                            // SAFETY: `proc` is verified non-null from `GetProcAddress("XInputGetState")` matching stdcall ABI.
-                            fn_ptr = Some(std::mem::transmute::<*const c_void, XInputGetStateFn>(proc));
-                            break;
+            static XINPUT_CACHE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+            let raw = *XINPUT_CACHE.get_or_init(|| {
+                const DLLS: [&[u8]; 3] = [
+                    b"xinput1_4.dll\0",
+                    b"xinput1_3.dll\0",
+                    b"xinput9_1_0.dll\0",
+                ];
+                // SAFETY: Constant nul-terminated ANSI DLL and export names; frees handle if export missing.
+                unsafe {
+                    for dll in DLLS {
+                        let hmod = stackc::deep_hw::load_system_dll_a(dll);
+                        if hmod != 0 {
+                            let proc = GetProcAddress(hmod, b"XInputGetState\0".as_ptr());
+                            if !proc.is_null() {
+                                return proc as usize;
+                            }
+                            let _ = FreeLibrary(hmod);
                         }
                     }
                 }
-            }
+                0
+            });
+            let fn_ptr = if raw != 0 {
+                // SAFETY: Cached non-null stdcall function pointer from GetProcAddress("XInputGetState").
+                Some(unsafe { std::mem::transmute::<usize, XInputGetStateFn>(raw) })
+            } else {
+                None
+            };
             Self { xinput_get_state: fn_ptr }
         }
 

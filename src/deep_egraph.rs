@@ -9,7 +9,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use crate::altbt_swar::{baltrit64_text_signature, BalTrit64};
 use crate::deep_io::{now_secs, read_text_with_backup, sanitize_field, write_durable_with_backup};
 use crate::hyperfocal::hf_asinh_fast_f32;
 use crate::poly_swar::poly4_cheb_enc16;
@@ -198,21 +197,39 @@ struct EgClass {
     const_val: Option<i64>,
     known_bits: KnownBits64,
     interval: IntervalF64,
-    trit_sig: BalTrit64,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct EGraph {
     parent: Vec<EClassId>,
     classes: Vec<EgClass>,
     hashcons: HashMap<EgNode, EClassId>,
     total_nodes: usize,
     pending_unions: Vec<(EClassId, EClassId)>,
+    allow_int_shifts: bool,
+}
+
+impl Default for EGraph {
+    fn default() -> Self {
+        Self {
+            parent: Vec::new(),
+            classes: Vec::new(),
+            hashcons: HashMap::new(),
+            total_nodes: 0,
+            pending_unions: Vec::new(),
+            allow_int_shifts: true,
+        }
+    }
 }
 
 impl EGraph {
     pub fn eg_new() -> Self {
         Self::default()
+    }
+
+    /// Controls whether integer-only shift rewrites (`a+a -> shl(a,1)`, `x*2^k -> shl(x,k)`) run.
+    pub fn eg_set_allow_int_shifts(&mut self, allow: bool) {
+        self.allow_int_shifts = allow;
     }
 
     pub fn eg_find(&self, mut id: EClassId) -> EClassId {
@@ -272,14 +289,12 @@ impl EGraph {
         let id = self.parent.len() as EClassId;
         let cv = self.eg_eval_const(&canon);
         let (kb, iv) = self.eg_eval_lattice(&canon, cv);
-        let sig = baltrit64_text_signature(&format!("{:?}", canon));
         self.parent.push(id);
         self.classes.push(EgClass {
             nodes: vec![canon.clone()],
             const_val: cv,
             known_bits: kb,
             interval: iv,
-            trit_sig: sig,
         });
         self.hashcons.insert(canon, id);
         self.total_nodes = self.total_nodes.saturating_add(1);
@@ -378,9 +393,6 @@ impl EGraph {
         self.classes[keep as usize].known_bits = self.classes[keep as usize].known_bits.join_info(dkb);
         let div = self.classes[drop_id as usize].interval;
         self.classes[keep as usize].interval = self.classes[keep as usize].interval.intersect(div);
-        let dp = self.classes[drop_id as usize].trit_sig;
-        self.classes[keep as usize].trit_sig.pos |= dp.pos;
-        self.classes[keep as usize].trit_sig.neg |= dp.neg;
         self.pending_unions.push((keep, drop_id));
         true
     }
@@ -467,7 +479,7 @@ impl EGraph {
                     EgNode::Add(a, b) => {
                         if self.eg_class_has_num(b, 0) { unions.push((cid, a)); }
                         if self.eg_class_has_num(a, 0) { unions.push((cid, b)); }
-                        if self.eg_find(a) == self.eg_find(b) {
+                        if self.allow_int_shifts && self.eg_find(a) == self.eg_find(b) {
                             let one = self.eg_add(EgNode::Num(1));
                             additions.push((cid, EgNode::Shl(a, one)));
                         }
@@ -512,12 +524,14 @@ impl EGraph {
                         if self.eg_class_has_num(b, 0) || self.eg_class_has_num(a, 0) {
                             additions.push((cid, EgNode::Num(0)));
                         }
-                        for &(x, k_id) in &[(a, b), (b, a)] {
-                            if let Some(kv) = self.classes[self.eg_find(k_id) as usize].const_val {
-                                let shift = match kv { 2 => Some(1), 4 => Some(2), 8 => Some(3), 16 => Some(4), _ => None };
-                                if let Some(sh) = shift {
-                                    let sh_id = self.eg_add(EgNode::Num(sh));
-                                    additions.push((cid, EgNode::Shl(x, sh_id)));
+                        if self.allow_int_shifts {
+                            for &(x, k_id) in &[(a, b), (b, a)] {
+                                if let Some(kv) = self.classes[self.eg_find(k_id) as usize].const_val {
+                                    let shift = match kv { 2 => Some(1), 4 => Some(2), 8 => Some(3), 16 => Some(4), _ => None };
+                                    if let Some(sh) = shift {
+                                        let sh_id = self.eg_add(EgNode::Num(sh));
+                                        additions.push((cid, EgNode::Shl(x, sh_id)));
+                                    }
                                 }
                             }
                         }
@@ -532,14 +546,16 @@ impl EGraph {
                                 }
                             }
                         }
-                        if let Some(d) = self.classes[self.eg_find(b) as usize].const_val {
-                            if d > 1 && (d as u64).is_power_of_two() && d <= (1i64 << 30) {
-                                // Lattice-guarded: exact division -> shift ONLY when numerator is provably non-negative
-                                let a_iv = self.eg_class_interval(a);
-                                let a_kb = self.eg_class_known_bits(a);
-                                if a_iv.lo >= 0.0 || a_kb.is_nonneg() {
-                                    let sh = self.eg_add(EgNode::Num(d.trailing_zeros() as i64));
-                                    additions.push((cid, EgNode::Shr(a, sh)));
+                        if self.allow_int_shifts {
+                            if let Some(d) = self.classes[self.eg_find(b) as usize].const_val {
+                                if d > 1 && (d as u64).is_power_of_two() && d <= (1i64 << 30) {
+                                    // Lattice-guarded: exact division -> shift ONLY when numerator is provably non-negative
+                                    let a_iv = self.eg_class_interval(a);
+                                    let a_kb = self.eg_class_known_bits(a);
+                                    if a_iv.lo >= 0.0 || a_kb.is_nonneg() {
+                                        let sh = self.eg_add(EgNode::Num(d.trailing_zeros() as i64));
+                                        additions.push((cid, EgNode::Shr(a, sh)));
+                                    }
                                 }
                             }
                         }
@@ -787,7 +803,7 @@ impl EGraph {
                     if self.eg_class_interval(a).lo >= 0.0 { unions.push((cid, a)); }
                     let anodes = self.classes[self.eg_find(a) as usize].nodes.clone();
                     for an in anodes {
-                        if let EgNode::Abs(x) = an { unions.push((cid, x)); }
+                        if let EgNode::Abs(_) = an { unions.push((cid, a)); }
                         if let EgNode::Pow2(_) = an { unions.push((cid, a)); }
                     }
                 }
@@ -966,7 +982,7 @@ impl EgExpr {
             EgExpr::Num(_) | EgExpr::Sym(_) => false,
             EgExpr::Un("sqrt" | "rsqrt" | "asinh" | "sinh" | "cosh" | "pow2" | "abs", _) => true,
             EgExpr::Un(_, a) => a.eg_uses_float_ops(),
-            EgExpr::Bin("/" | "*", a, b) => a.eg_uses_float_ops() || b.eg_uses_float_ops(),
+            EgExpr::Bin("/", _, _) => true,
             EgExpr::Bin(_, a, b) => a.eg_uses_float_ops() || b.eg_uses_float_ops(),
             EgExpr::Tri("fma", _, _, _) => true,
             EgExpr::Tri(_, a, b, c) => a.eg_uses_float_ops() || b.eg_uses_float_ops() || c.eg_uses_float_ops(),
@@ -991,7 +1007,11 @@ impl EgExpr {
             EgExpr::Bin("+", a, b) => a.eg_eval_f64(env) + b.eg_eval_f64(env),
             EgExpr::Bin("-", a, b) => a.eg_eval_f64(env) - b.eg_eval_f64(env),
             EgExpr::Bin("*", a, b) => a.eg_eval_f64(env) * b.eg_eval_f64(env),
-            EgExpr::Bin("/", a, b) => a.eg_eval_f64(env) / b.eg_eval_f64(env).max(1e-6),
+            EgExpr::Bin("/", a, b) => {
+                let d = b.eg_eval_f64(env);
+                let safe_d = if d.abs() < 1e-6 { if d < 0.0 { -1e-6 } else { 1e-6 } } else { d };
+                a.eg_eval_f64(env) / safe_d
+            }
             EgExpr::Bin("&", a, b) => ((a.eg_eval_f64(env) as i64) & (b.eg_eval_f64(env) as i64)) as f64,
             EgExpr::Bin("|", a, b) => ((a.eg_eval_f64(env) as i64) | (b.eg_eval_f64(env) as i64)) as f64,
             EgExpr::Bin("^", a, b) => ((a.eg_eval_f64(env) as i64) ^ (b.eg_eval_f64(env) as i64)) as f64,
@@ -1017,6 +1037,10 @@ impl EgExpr {
             EgExpr::Bin("+", a, b) => a.eg_eval_i64(env).wrapping_add(b.eg_eval_i64(env)),
             EgExpr::Bin("-", a, b) => a.eg_eval_i64(env).wrapping_sub(b.eg_eval_i64(env)),
             EgExpr::Bin("*", a, b) => a.eg_eval_i64(env).wrapping_mul(b.eg_eval_i64(env)),
+            EgExpr::Bin("/", a, b) => {
+                let d = b.eg_eval_i64(env);
+                if d == 0 { 0 } else { a.eg_eval_i64(env).wrapping_div(d) }
+            }
             EgExpr::Bin("&", a, b) => a.eg_eval_i64(env) & b.eg_eval_i64(env),
             EgExpr::Bin("|", a, b) => a.eg_eval_i64(env) | b.eg_eval_i64(env),
             EgExpr::Bin("^", a, b) => a.eg_eval_i64(env) ^ b.eg_eval_i64(env),
@@ -1042,17 +1066,29 @@ impl EgExpr {
     }
 }
 
+fn eg_has_trit_op(e: &EgExpr) -> bool {
+    match e {
+        EgExpr::Un("tnot", a) => { let _ = a; true }
+        EgExpr::Bin("tand" | "tor", _, _) => true,
+        EgExpr::Un(_, a) => eg_has_trit_op(a),
+        EgExpr::Bin(_, a, b) => eg_has_trit_op(a) || eg_has_trit_op(b),
+        _ => false,
+    }
+}
+
 pub fn eg_verify_equiv(orig: &EgExpr, opt: &EgExpr) -> bool {
     let mut syms = Vec::new();
     orig.eg_collect_syms(&mut syms);
     opt.eg_collect_syms(&mut syms);
     let use_fp = orig.eg_uses_float_ops() || opt.eg_uses_float_ops();
-    let is_trit = format!("{:?}{:?}", orig, opt).contains("\"t");
+    let is_trit = eg_has_trit_op(orig) || eg_has_trit_op(opt);
+    let test_i: [i64; 6] = [0, 1, -1, 7, -13, 29];
+    let test_f: [f64; 6] = [0.0, 0.75, -1.25, 2.5, -3.75, 5.2];
     for env_i in 0..6usize {
         if use_fp {
             let mut env = HashMap::new();
             for (si, s) in syms.iter().enumerate() {
-                env.insert(s.clone(), 0.75 + ((env_i * 7 + si * 5) % 11) as f64 * 0.45);
+                env.insert(s.clone(), test_f[(env_i + si) % test_f.len()]);
             }
             let va = orig.eg_eval_f64(&env);
             let vb = opt.eg_eval_f64(&env);
@@ -1065,7 +1101,7 @@ pub fn eg_verify_equiv(orig: &EgExpr, opt: &EgExpr) -> bool {
                 let val = if is_trit {
                     (((env_i + si) % 3) as i64) - 1
                 } else {
-                    1 + ((env_i * 13 + si * 19 + 3) % 29) as i64
+                    test_i[(env_i + si) % test_i.len()]
                 };
                 env.insert(s.clone(), val);
             }
@@ -1432,9 +1468,19 @@ pub fn egraph_saturate_and_extract(
     model: EgCostModel,
     max_iters: usize,
 ) -> Result<EgOptReport, String> {
+    egraph_saturate_and_extract_ex(expr_str, model, max_iters, true)
+}
+
+pub fn egraph_saturate_and_extract_ex(
+    expr_str: &str,
+    model: EgCostModel,
+    max_iters: usize,
+    allow_int_shifts: bool,
+) -> Result<EgOptReport, String> {
     let orig = eg_parse_expr(expr_str)?;
     let cost_before = orig.eg_cost(model);
     let mut g = EGraph::eg_new();
+    g.eg_set_allow_int_shifts(allow_int_shifts);
     let root = orig.eg_insert_into(&mut g);
     let iters = g.eg_saturate(max_iters);
     let (mut cost_ext, mut opt_ext) = eg_extract_best(&g, root, model).unwrap_or((cost_before, orig.clone()));

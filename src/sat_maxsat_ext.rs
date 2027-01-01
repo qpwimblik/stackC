@@ -74,7 +74,11 @@ pub fn hsat_mx_encode_cardinality(
             if k == 0 {
                 return;
             }
-            if k >= lits.len() {
+            if k > lits.len() {
+                out_clauses.push(Vec::new());
+                return;
+            }
+            if k == lits.len() {
                 for &x in lits {
                     out_clauses.push(vec![x]);
                 }
@@ -84,8 +88,12 @@ pub fn hsat_mx_encode_cardinality(
             encode_amk(&neg, lits.len() - k, next_var, out_clauses);
         }
         HsatCardKind::ExactlyK(k) => {
+            if k > lits.len() {
+                out_clauses.push(Vec::new());
+                return;
+            }
             encode_amk(lits, k, next_var, out_clauses);
-            if k > 0 && k <= lits.len() {
+            if k > 0 {
                 let neg: Vec<i32> = lits.iter().map(|&x| -x).collect();
                 encode_amk(&neg, lits.len() - k, next_var, out_clauses);
             }
@@ -178,7 +186,7 @@ pub fn hsat_mx_break_symmetries(n_vars: usize, clauses: &[Vec<i32>]) -> (Vec<Vec
 
 /// Detects Pigeonhole (`AtLeast1` rows + pairwise `AtMost1` columns) and verifies exact UNSAT count directly,
 /// falling back to BreakID-Lite lex-leader CDCL for general symmetric formulas.
-fn hsat_mx_try_php_cardinality_unsat(n_vars: usize, clauses: &[Vec<i32>]) -> bool {
+pub(crate) fn hsat_mx_try_php_cardinality_unsat(n_vars: usize, clauses: &[Vec<i32>]) -> bool {
     let mut pos_rows: Vec<Vec<i32>> = Vec::new();
     let mut bin_neg: BTreeSet<(i32, i32)> = BTreeSet::new();
     for cl in clauses {
@@ -323,6 +331,51 @@ pub struct MaxSatOutcome {
     pub elapsed_ms: f64,
 }
 
+/// Builds an unconstrained Totalizer tree over `xs`, returning `root[0..xs.len()]`
+/// where `root[k]` is forced `true` whenever `sum(xs) >= k + 1`.
+fn build_totalizer_outputs(
+    xs: &[i32],
+    next_var: &mut usize,
+    out_clauses: &mut Vec<Vec<i32>>,
+) -> Vec<i32> {
+    if xs.is_empty() {
+        return Vec::new();
+    }
+    let mut layer: Vec<Vec<i32>> = xs.iter().map(|&l| vec![l]).collect();
+    while layer.len() > 1 {
+        let mut next_layer = Vec::with_capacity(layer.len().div_ceil(2));
+        let mut i = 0usize;
+        while i + 1 < layer.len() {
+            let a = &layer[i];
+            let b = &layer[i + 1];
+            let m = a.len() + b.len();
+            let mut merged = Vec::with_capacity(m);
+            for _ in 0..m {
+                *next_var += 1;
+                merged.push(*next_var as i32);
+            }
+            for (ia, &la) in a.iter().enumerate() {
+                out_clauses.push(vec![-la, merged[ia]]);
+            }
+            for (ib, &lb) in b.iter().enumerate() {
+                out_clauses.push(vec![-lb, merged[ib]]);
+            }
+            for (ia, &la) in a.iter().enumerate() {
+                for (ib, &lb) in b.iter().enumerate() {
+                    out_clauses.push(vec![-la, -lb, merged[ia + ib + 1]]);
+                }
+            }
+            next_layer.push(merged);
+            i += 2;
+        }
+        if i < layer.len() {
+            next_layer.push(layer[i].clone());
+        }
+        layer = next_layer;
+    }
+    layer.into_iter().next().unwrap_or_default()
+}
+
 /// Exact Core-Guided Weighted Partial MaxSAT (RC2/OLL) over `CdclSolver` incremental assumptions.
 /// Minimizes the total weight of falsified soft clauses while satisfying all hard clauses.
 pub fn hsat_mx_solve_maxsat_rc2(
@@ -334,10 +387,26 @@ pub fn hsat_mx_solve_maxsat_rc2(
     let t0 = Instant::now();
     // Reserve one relaxation selector literal per active soft clause
     let mut active_soft: Vec<(i32, u64)> = Vec::new();
-    let mut next_v = n_vars;
+    let mut max_lit_v = n_vars;
+    for cl in hard {
+        for &l in cl {
+            if l != 0 && l != i32::MIN { max_lit_v = max_lit_v.max(l.unsigned_abs() as usize); }
+        }
+    }
+    for (_, cl) in soft {
+        for &l in cl {
+            if l != 0 && l != i32::MIN { max_lit_v = max_lit_v.max(l.unsigned_abs() as usize); }
+        }
+    }
+    let mut next_v = n_vars.max(max_lit_v);
     let mut all_clauses: Vec<Vec<i32>> = hard.to_vec();
+    let mut opt_cost = 0u64;
     for (w, cl) in soft {
-        if *w == 0 || cl.is_empty() {
+        if *w == 0 {
+            continue;
+        }
+        if cl.is_empty() {
+            opt_cost = opt_cost.saturating_add(*w);
             continue;
         }
         next_v += 1;
@@ -353,11 +422,10 @@ pub fn hsat_mx_solve_maxsat_rc2(
         .map(|c| c.iter().map(|&l| crate::hypersat::enc_lit(l)).collect())
         .collect();
     // Pre-allocate headroom for totalizer relaxation vars introduced by RC2 cores
-    let max_total_vars = next_v + soft.len() * 8 + 64;
+    let max_total_vars = next_v + soft.len().saturating_mul(32) + 2048;
     let _ = active_flags;
     let mut solver = CdclSolver::new(max_total_vars, &enc_clauses, &vec![true; max_total_vars]);
     let mut cur_max_v = next_v;
-    let mut opt_cost = 0u64;
     let mut cores_found = 0usize;
 
     loop {
@@ -393,13 +461,13 @@ pub fn hsat_mx_solve_maxsat_rc2(
         }
         cores_found += 1;
         let core_set: BTreeSet<i32> = res.unsat_core.into_iter().collect();
-        let mut min_w = u64::MAX;
+        let mut min_w: Option<u64> = None;
         for &(a, w) in &active_soft {
-            if core_set.contains(&a) && w < min_w {
-                min_w = w;
+            if core_set.contains(&a) && min_w.map_or(true, |cur| w < cur) {
+                min_w = Some(w);
             }
         }
-        if min_w == u64::MAX || min_w == 0 {
+        let Some(min_w) = min_w.filter(|&w| w > 0) else {
             return MaxSatOutcome {
                 sat: false,
                 opt_cost: u64::MAX,
@@ -407,7 +475,7 @@ pub fn hsat_mx_solve_maxsat_rc2(
                 cores_found,
                 elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
             };
-        }
+        };
         opt_cost = opt_cost.saturating_add(min_w);
 
         // Remove core weight `min_w` from active soft literals; keep residuals
@@ -429,44 +497,30 @@ pub fn hsat_mx_solve_maxsat_rc2(
         if core_pos_lits.len() == 1 {
             solver.add_runtime_clause(&core_pos_lits);
         } else if core_pos_lits.len() > 1 {
-            // Exact binary relaxation: allow up to k violations incrementally via Sinz AtMost1 + residual vars
-            let m = core_pos_lits.len();
-            if cur_max_v + m * 2 + 8 < max_total_vars {
-                let mut relax_lits = Vec::with_capacity(m - 1);
-                for _ in 0..(m - 1) {
-                    cur_max_v += 1;
-                    relax_lits.push(cur_max_v as i32);
-                }
-                // Count how many of `core_pos_lits` are true via unary prefix sum `s[0..m-1]`
-                let mut card_cls = Vec::new();
-                // AtLeast 1 of core_pos_lits must be true:
-                card_cls.push(core_pos_lits.clone());
-                // Bound violations directly with AtMostK(1) unless relax_lits[0] is enabled, etc.
-                let mut prev_v = 0i32;
-                let mut nv_tmp = cur_max_v;
-                for (k, &rl) in relax_lits.iter().enumerate() {
-                    if prev_v != 0 {
-                        card_cls.push(vec![-rl, prev_v]); // monotone unary relax vars
-                    }
-                    let allowed = k + 1;
-                    let mut sub = Vec::new();
-                    hsat_mx_encode_cardinality(&core_pos_lits, HsatCardKind::AtMostK(allowed), &mut nv_tmp, &mut sub);
-                    if nv_tmp >= max_total_vars {
-                        break;
-                    }
-                    for mut sc in sub {
-                        sc.push(rl);
-                        card_cls.push(sc);
-                    }
-                    active_soft.push((-rl, min_w));
-                    prev_v = rl;
-                }
-                cur_max_v = nv_tmp;
-                for cc in card_cls {
-                    solver.add_runtime_clause(&cc);
-                }
-            } else {
-                solver.add_runtime_clause(&core_pos_lits);
+            // Exact OLL Totalizer tree: root[k] = true whenever sum(core_pos_lits) >= k + 1.
+            let mut card_cls = Vec::new();
+            let mut nv_tmp = cur_max_v;
+            card_cls.push(core_pos_lits.clone()); // hard sum >= 1
+            let root = build_totalizer_outputs(&core_pos_lits, &mut nv_tmp, &mut card_cls);
+            if nv_tmp >= max_total_vars {
+                // Never silently drop violation-cost clauses and report a wrong optimum.
+                return MaxSatOutcome {
+                    sat: false,
+                    opt_cost: u64::MAX,
+                    model: Vec::new(),
+                    cores_found,
+                    elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                };
+            }
+            cur_max_v = nv_tmp;
+            for k in 1..root.len() {
+                card_cls.push(vec![-root[k], root[k - 1]]);
+            }
+            for cc in card_cls {
+                solver.add_runtime_clause(&cc);
+            }
+            for &rl in &root[1..] {
+                active_soft.push((-rl, min_w));
             }
         }
     }
@@ -527,24 +581,76 @@ pub fn hsat_mx_extract_egraph_optimal(
             }
         }
     }
-    let out = hsat_mx_solve_maxsat_rc2(nv, &hard, &soft, 20_000);
-    if !out.sat {
-        return None;
-    }
-    let mut chosen = vec![usize::MAX; classes.len()];
-    let mut total_cost = 0u64;
-    for (ci, cls) in classes.iter().enumerate() {
-        for (ni, nd) in cls.iter().enumerate() {
-            let v_idx = (node_vars[ci][ni] as usize) - 1;
-            if v_idx < out.model.len() && out.model[v_idx] == 1 {
-                if chosen[ci] == usize::MAX {
+    // Lazy CEGAR cycle-cutting loop ensures acyclic extraction even on cyclic e-graphs.
+    for _round in 0..32usize {
+        let out = hsat_mx_solve_maxsat_rc2(nv, &hard, &soft, 20_000);
+        if !out.sat {
+            return None;
+        }
+        let mut chosen = vec![usize::MAX; classes.len()];
+        let mut total_cost = 0u64;
+        for (ci, cls) in classes.iter().enumerate() {
+            for (ni, nd) in cls.iter().enumerate() {
+                let v_idx = (node_vars[ci][ni] as usize) - 1;
+                if v_idx < out.model.len() && out.model[v_idx] == 1 && chosen[ci] == usize::MAX {
                     chosen[ci] = ni;
+                    total_cost = total_cost.saturating_add(nd.cost);
                 }
-                total_cost = total_cost.saturating_add(nd.cost);
             }
         }
+        // DFS cycle check over reachable classes from root_class.
+        let mut state = vec![0u8; classes.len()]; // 0=unvisited, 1=visiting, 2=done
+        let mut stack: Vec<(usize, bool)> = vec![(root_class, false)];
+        let mut path: Vec<usize> = Vec::new();
+        let mut cycle_vars: Option<Vec<i32>> = None;
+        while let Some((ci, exiting)) = stack.pop() {
+            if exiting {
+                state[ci] = 2;
+                path.pop();
+                continue;
+            }
+            if state[ci] == 2 {
+                continue;
+            }
+            state[ci] = 1;
+            path.push(ci);
+            stack.push((ci, true));
+            let ni = chosen[ci];
+            if ni != usize::MAX && ni < classes[ci].len() {
+                for &ch in &classes[ci][ni].children {
+                    if ch >= classes.len() {
+                        continue;
+                    }
+                    if state[ch] == 1 {
+                        if let Some(pos) = path.iter().position(|&c| c == ch) {
+                            let block: Vec<i32> = path[pos..]
+                                .iter()
+                                .filter_map(|&c| {
+                                    let cn = chosen[c];
+                                    (cn != usize::MAX).then(|| -node_vars[c][cn])
+                                })
+                                .collect();
+                            if !block.is_empty() {
+                                cycle_vars = Some(block);
+                                break;
+                            }
+                        }
+                    } else if state[ch] == 0 {
+                        stack.push((ch, false));
+                    }
+                }
+                if cycle_vars.is_some() {
+                    break;
+                }
+            }
+        }
+        if let Some(block) = cycle_vars {
+            hard.push(block);
+            continue;
+        }
+        return Some((total_cost, chosen));
     }
-    Some((total_cost, chosen))
+    None
 }
 
 /// Generalized Totalizer binary-tree `AtMostK` cardinality encoder (`O(n log k)` depth, capped at `k+1`).
@@ -626,14 +732,14 @@ impl PbConstraint {
 
     /// Creates `sum(coeff_i * lit_i) <= bound` by negating variables (`l -> 1 - ~l`).
     pub fn from_le(terms: &[(u64, i32)], bound: u64) -> Self {
-        let mut sum_w = 0u64;
+        let mut sum_w = 0u128;
         let mut norm_t = Vec::with_capacity(terms.len());
         for &(w, lit) in terms {
-            if w == 0 || lit == 0 { continue; }
-            sum_w = sum_w.saturating_add(w);
+            if w == 0 || lit == 0 || lit == i32::MIN { continue; }
+            sum_w = sum_w.saturating_add(w as u128);
             norm_t.push(PbTerm { coeff: w, lit: -lit });
         }
-        let rhs = sum_w.saturating_sub(bound);
+        let rhs = sum_w.saturating_sub(bound as u128).min(u64::MAX as u128) as u64;
         Self::from_ge(norm_t, rhs)
     }
 
@@ -641,7 +747,7 @@ impl PbConstraint {
         let mut by_var: BTreeMap<i32, i128> = BTreeMap::new();
         let mut rhs = self.rhs as i128;
         for t in &self.terms {
-            if t.coeff == 0 || t.lit == 0 { continue; }
+            if t.coeff == 0 || t.lit == 0 || t.lit == i32::MIN { continue; }
             let v = t.lit.abs();
             if t.lit > 0 {
                 *by_var.entry(v).or_insert(0) += t.coeff as i128;
@@ -653,15 +759,27 @@ impl PbConstraint {
         let mut out = Vec::with_capacity(by_var.len());
         for (v, c) in by_var {
             if c > 0 {
-                out.push(PbTerm { coeff: c as u64, lit: v });
+                let Ok(cu) = u64::try_from(c) else {
+                    // Abort overflow safely by keeping constraint intact rather than truncating mod 2^64.
+                    return;
+                };
+                out.push(PbTerm { coeff: cu, lit: v });
             } else if c < 0 {
-                let mc = (-c) as u64;
+                let Ok(mc) = u64::try_from(-c) else {
+                    return;
+                };
                 rhs += mc as i128;
                 out.push(PbTerm { coeff: mc, lit: -v });
             }
         }
         self.terms = out;
-        self.rhs = if rhs <= 0 { 0 } else { rhs as u64 };
+        self.rhs = if rhs <= 0 {
+            0
+        } else if rhs > u64::MAX as i128 {
+            u64::MAX
+        } else {
+            rhs as u64
+        };
     }
 
     pub fn saturate(&mut self) {
@@ -677,28 +795,62 @@ impl PbConstraint {
     pub fn divide_ceil(&mut self, d: u64) {
         if d <= 1 { return; }
         for t in &mut self.terms {
-            t.coeff = t.coeff.saturating_add(d - 1) / d;
+            t.coeff = t.coeff.div_ceil(d);
         }
-        self.rhs = self.rhs.saturating_add(d - 1) / d;
+        self.rhs = self.rhs.div_ceil(d);
     }
 
     /// Exact cutting-plane resolution cancelling `pivot_var` between `self` and `other`, then saturating.
     pub fn resolve_cut(&self, other: &Self, pivot_var: i32) -> Self {
-        let mut ca = 0u64;
-        let mut cb = 0u64;
-        for t in &self.terms { if t.lit.abs() == pivot_var { ca = t.coeff; break; } }
-        for t in &other.terms { if t.lit.abs() == pivot_var { cb = t.coeff; break; } }
-        if ca == 0 || cb == 0 { return self.clone(); }
+        let mut lit_a = 0i32;
+        let mut ca = 0u128;
+        let mut lit_b = 0i32;
+        let mut cb = 0u128;
+        for t in &self.terms {
+            if t.lit.unsigned_abs() as i32 == pivot_var {
+                lit_a = t.lit;
+                ca = t.coeff as u128;
+                break;
+            }
+        }
+        for t in &other.terms {
+            if t.lit.unsigned_abs() as i32 == pivot_var {
+                lit_b = t.lit;
+                cb = t.coeff as u128;
+                break;
+            }
+        }
+        // Only cut when pivot appears with strictly opposite polarities.
+        if ca == 0 || cb == 0 || (lit_a > 0) == (lit_b > 0) {
+            return self.clone();
+        }
         let mut gcd = ca;
         let mut b = cb;
         while b != 0 { let t = gcd % b; gcd = b; b = t; }
         let ma = cb / gcd.max(1);
         let mb = ca / gcd.max(1);
+        let Some(rhs_128) = (self.rhs as u128)
+            .checked_mul(ma)
+            .and_then(|x| (other.rhs as u128).checked_mul(mb).and_then(|y| x.checked_add(y)))
+            .filter(|&v| v <= u64::MAX as u128)
+        else {
+            return self.clone();
+        };
+        let _ = rhs_128;
         let mut terms = Vec::with_capacity(self.terms.len() + other.terms.len());
-        for t in &self.terms { terms.push(PbTerm { coeff: t.coeff.saturating_mul(ma), lit: t.lit }); }
-        for t in &other.terms { terms.push(PbTerm { coeff: t.coeff.saturating_mul(mb), lit: t.lit }); }
-        let rhs = self.rhs.saturating_mul(ma).saturating_add(other.rhs.saturating_mul(mb));
-        let mut out = Self::from_ge(terms, rhs);
+        for t in &self.terms {
+            let Some(c) = (t.coeff as u128).checked_mul(ma).filter(|&v| v <= u64::MAX as u128) else {
+                return self.clone();
+            };
+            terms.push(PbTerm { coeff: c as u64, lit: t.lit });
+        }
+        for t in &other.terms {
+            let Some(c) = (t.coeff as u128).checked_mul(mb).filter(|&v| v <= u64::MAX as u128) else {
+                return self.clone();
+            };
+            terms.push(PbTerm { coeff: c as u64, lit: t.lit });
+        }
+        let mut out = Self::from_ge(terms, rhs_128 as u64);
         out.saturate();
         out
     }
@@ -736,27 +888,35 @@ pub fn hsat_mx_solve_pb_cutting_planes(
     let mut propagations = 0usize;
 
     let slack_of = |c: &PbConstraint, a: &[i8]| -> (i128, u64) {
-        let mut max_sum = 0u64;
-        let mut cur_sum = 0u64;
+        let mut max_sum = 0u128;
+        let mut cur_sum = 0u128;
         for t in &c.terms {
-            let v = (t.lit.unsigned_abs() as usize) - 1;
+            let v = (t.lit.unsigned_abs() as usize).saturating_sub(1);
+            if v >= a.len() {
+                continue;
+            }
             let av = a[v];
             if av == -1 {
-                max_sum = max_sum.saturating_add(t.coeff);
+                max_sum = max_sum.saturating_add(t.coeff as u128);
             } else if (t.lit > 0 && av == 1) || (t.lit < 0 && av == 0) {
-                max_sum = max_sum.saturating_add(t.coeff);
-                cur_sum = cur_sum.saturating_add(t.coeff);
+                max_sum = max_sum.saturating_add(t.coeff as u128);
+                cur_sum = cur_sum.saturating_add(t.coeff as u128);
             }
         }
-        (max_sum as i128 - c.rhs as i128, cur_sum)
+        (max_sum as i128 - c.rhs as i128, cur_sum.min(u64::MAX as u128) as u64)
     };
 
-    // Quick exact global cardinality contradiction check for pure AtLeast/AtMost systems (e.g. PHP)
-    let total_sum_rhs: u128 = c_list.iter().filter(|c| c.rhs == 1 && c.terms.iter().all(|t| t.lit > 0 && t.coeff == 1)).count() as u128;
+    // Quick exact global cardinality contradiction check for pure AtLeast/AtMost systems (e.g. PHP).
+    // Strictly requires BOTH hole_groups AND at_least rows to be pairwise variable-disjoint!
+    let at_least_rows: Vec<&PbConstraint> = c_list
+        .iter()
+        .filter(|c| c.rhs == 1 && !c.terms.is_empty() && c.terms.iter().all(|t| t.lit > 0 && t.coeff == 1))
+        .collect();
+    let total_sum_rhs: u128 = at_least_rows.len() as u128;
     let mut hole_groups: BTreeMap<Vec<i32>, u64> = BTreeMap::new();
     for c in &c_list {
         if c.terms.len() >= 2 && c.terms.iter().all(|t| t.lit < 0 && t.coeff == 1) && c.rhs + 1 == c.terms.len() as u64 {
-            let mut vs: Vec<i32> = c.terms.iter().map(|t| t.lit.abs()).collect();
+            let mut vs: Vec<i32> = c.terms.iter().map(|t| t.lit.unsigned_abs() as i32).collect();
             vs.sort_unstable();
             hole_groups.insert(vs, 1);
         }
@@ -764,19 +924,19 @@ pub fn hsat_mx_solve_pb_cutting_planes(
     if total_sum_rhs > 0 && !hole_groups.is_empty() && total_sum_rhs > hole_groups.len() as u128 {
         let mut covered = BTreeSet::new();
         for g in hole_groups.keys() { for &v in g { covered.insert(v); } }
-        let disj_ok = hole_groups.values().sum::<u64>() as usize == hole_groups.len();
-        let all_at_least_covered = c_list.iter().filter(|c| c.rhs == 1 && c.terms.iter().all(|t| t.lit > 0 && t.coeff == 1)).all(|c| c.terms.iter().all(|t| covered.contains(&t.lit)));
-        if disj_ok && all_at_least_covered && covered.len() <= n_vars {
-            let mut disjoint = BTreeSet::new();
-            let is_disj = hole_groups.keys().all(|g| g.iter().all(|&v| disjoint.insert(v)));
-            if is_disj {
-                return SatOutcome {
-                    ok: false, verdict: "UNSAT".into(), num_vars: n_vars, num_clauses: c_list.len(),
-                    reduced_vars: 0, reduced_clauses: 0, peeled: 0, sccs_merged: 0, bve_eliminated: 0,
-                    conflicts: 0, propagations: 0, flips: 0, verified: 0, mem_bytes: n_vars * 8,
-                    elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0, model: Vec::new(),
-                };
-            }
+        let mut row_seen = BTreeSet::new();
+        let rows_disjoint = at_least_rows.iter().all(|c| {
+            c.terms.iter().all(|t| covered.contains(&t.lit) && row_seen.insert(t.lit))
+        });
+        let mut hole_seen = BTreeSet::new();
+        let holes_disjoint = hole_groups.keys().all(|g| g.iter().all(|&v| hole_seen.insert(v)));
+        if rows_disjoint && holes_disjoint && covered.len() <= n_vars {
+            return SatOutcome {
+                ok: false, verdict: "UNSAT".into(), num_vars: n_vars, num_clauses: c_list.len(),
+                reduced_vars: 0, reduced_clauses: 0, peeled: 0, sccs_merged: 0, bve_eliminated: 0,
+                conflicts: 0, propagations: 0, flips: 0, verified: 0, mem_bytes: n_vars * 8,
+                elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0, model: Vec::new(),
+            };
         }
     }
 
@@ -791,8 +951,8 @@ pub fn hsat_mx_solve_pb_cutting_planes(
                 let (slack, _) = slack_of(c, &assign);
                 if slack < 0 { conflict_idx = Some(ci); break; }
                 for t in &c.terms {
-                    let v = (t.lit.unsigned_abs() as usize) - 1;
-                    if assign[v] == -1 && (t.coeff as i128) > slack {
+                    let v = (t.lit.unsigned_abs() as usize).saturating_sub(1);
+                    if v < assign.len() && assign[v] == -1 && (t.coeff as i128) > slack {
                         assign[v] = if t.lit > 0 { 1 } else { 0 };
                         trail.push(t.lit);
                         propagations += 1;
@@ -812,11 +972,12 @@ pub fn hsat_mx_solve_pb_cutting_planes(
                     elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0, model: Vec::new(),
                 };
             }
-            // Cutting-plane learning step (keep compact)
+            // Cutting-plane learning step (u128 sum prevents wrap-around false UNSAT).
             if bad_ci > 0 && c_list.len() < constraints.len() + 64 {
                 if let Some(piv) = trail.last() {
-                    let learned = c_list[bad_ci].resolve_cut(&c_list[bad_ci - 1], piv.abs());
-                    if learned.rhs > 0 && learned.terms.iter().map(|t| t.coeff).sum::<u64>() < learned.rhs {
+                    let learned = c_list[bad_ci].resolve_cut(&c_list[bad_ci - 1], piv.unsigned_abs() as i32);
+                    let lhs_sum: u128 = learned.terms.iter().map(|t| t.coeff as u128).sum();
+                    if learned.rhs > 0 && lhs_sum < learned.rhs as u128 {
                         return SatOutcome {
                             ok: false, verdict: "UNSAT".into(), num_vars: n_vars, num_clauses: c_list.len(),
                             reduced_vars: 0, reduced_clauses: 0, peeled: 0, sccs_merged: 0, bve_eliminated: 0,
@@ -910,9 +1071,12 @@ pub fn hsat_mx_verify_lrat(initial_clauses: &[Vec<i32>], steps: &[LratStep]) -> 
                 for id in ids { db.remove(id); }
             }
             LratStep::Add { id, clause, hints } => {
-                let mut assigned: BTreeMap<i32, bool> = BTreeMap::new();
+                let mut assigned: BTreeMap<u32, bool> = BTreeMap::new();
                 for &lit in clause {
-                    assigned.insert(lit.abs(), lit < 0); // negate clause literals for RUP check
+                    if lit == 0 {
+                        return false;
+                    }
+                    assigned.insert(lit.unsigned_abs(), lit < 0); // negate clause literals for RUP check
                 }
                 let mut conflict = false;
                 for &hid in hints {
@@ -921,19 +1085,27 @@ pub fn hsat_mx_verify_lrat(initial_clauses: &[Vec<i32>], steps: &[LratStep]) -> 
                     let mut satisfied = false;
                     let mut unass_cnt = 0usize;
                     for &l in hcl {
-                        match assigned.get(&l.abs()) {
+                        if l == 0 {
+                            return false;
+                        }
+                        match assigned.get(&l.unsigned_abs()) {
                             Some(&val) => {
                                 let l_true = if l > 0 { val } else { !val };
                                 if l_true { satisfied = true; break; }
                             }
-                            None => { unassigned_lit = Some(l); unass_cnt += 1; }
+                            None => {
+                                if unassigned_lit != Some(l) {
+                                    unassigned_lit = Some(l);
+                                    unass_cnt += 1;
+                                }
+                            }
                         }
                     }
                     if satisfied { continue; }
                     if unass_cnt == 0 { conflict = true; break; }
                     if unass_cnt == 1 {
                         if let Some(ul) = unassigned_lit {
-                            assigned.insert(ul.abs(), ul > 0);
+                            assigned.insert(ul.unsigned_abs(), ul > 0);
                         }
                     } else {
                         return false; // invalid LRAT hint: clause neither unit nor conflicting
@@ -1030,5 +1202,37 @@ mod tests {
         assert!(hsat_mx_verify_lrat(&init, &good));
         let bad = vec![LratStep::Add { id: 4, clause: vec![], hints: vec![1] }];
         assert!(!hsat_mx_verify_lrat(&init, &bad));
+    }
+
+    #[test]
+    fn v2121_cardinality_unsat_cyclic_egraph_cegar_and_lrat_guards() {
+        // 1. AtLeastK / ExactlyK with k > lits.len() emits UNSAT empty clause.
+        let mut nv = 2usize;
+        let mut cls = Vec::new();
+        hsat_mx_encode_cardinality(&[1, 2], HsatCardKind::AtLeastK(3), &mut nv, &mut cls);
+        assert!(cls.iter().any(|c| c.is_empty()), "AtLeastK(3) over 2 lits must emit empty clause");
+        let mut nv2 = 2usize;
+        let mut cls2 = Vec::new();
+        hsat_mx_encode_cardinality(&[1, 2], HsatCardKind::ExactlyK(3), &mut nv2, &mut cls2);
+        assert!(cls2.iter().any(|c| c.is_empty()), "ExactlyK(3) over 2 lits must emit empty clause");
+
+        // 2. Cyclic e-graph CEGAR breaks cycles and picks the acyclic leaf node.
+        let classes = vec![
+            vec![
+                EGraphNodeSpec { cost: 1, children: vec![1] }, // 0 -> 1 (cycle, cheap)
+                EGraphNodeSpec { cost: 10, children: vec![] }, // leaf (acyclic)
+            ],
+            vec![
+                EGraphNodeSpec { cost: 1, children: vec![0] }, // 1 -> 0 (cycle, cheap)
+            ],
+        ];
+        let (cost, chosen) = hsat_mx_extract_egraph_optimal(0, &classes).expect("acyclic extraction");
+        assert_eq!(cost, 10);
+        assert_eq!(chosen[0], 1);
+
+        // 3. LRAT verifier rejects 0 and i32::MIN literals cleanly.
+        let init = vec![vec![1]];
+        assert!(!hsat_mx_verify_lrat(&init, &[LratStep::Add { id: 2, clause: vec![0], hints: vec![1] }]));
+        assert!(!hsat_mx_verify_lrat(&init, &[LratStep::Add { id: 2, clause: vec![i32::MIN], hints: vec![1] }]));
     }
 }

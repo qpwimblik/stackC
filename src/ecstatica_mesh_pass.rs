@@ -107,11 +107,11 @@ pub(crate) fn ceramic_crackle_f32(p: [f32; 3]) -> f32 {
     let iiz = iz as i32;
     let mut d1 = 8.0_f32;
     let mut d2 = 8.0_f32;
-    for dz in 0..=1 {
+    for dz in -1..=1 {
         let cz = (iiz + dz).wrapping_mul(1619);
-        for dy in 0..=1 {
+        for dy in -1..=1 {
             let cy = (iiy + dy).wrapping_mul(31337) ^ cz;
-            for dx in 0..=1 {
+            for dx in -1..=1 {
                 let h = ((iix + dx).wrapping_mul(6971) ^ cy) as u32;
                 let h2 = h.wrapping_mul(h.wrapping_mul(60493).wrapping_add(19990303)).wrapping_add(1376312589);
                 let jx = (h2 & 255) as f32 * (1.0 / 255.0);

@@ -301,13 +301,11 @@ mod nvapi_ffi {
 
     #[link(name = "kernel32")]
     extern "system" {
-        pub fn LoadLibraryA(name: *const u8) -> isize;
         pub fn GetProcAddress(module: isize, name: *const u8) -> *const c_void;
     }
 
     pub type QueryInterfaceFn = unsafe extern "C" fn(u32) -> *const c_void;
     pub type InitializeFn = unsafe extern "C" fn() -> i32;
-    pub type UnloadFn = unsafe extern "C" fn() -> i32;
     pub type DrsCreateSessionFn = unsafe extern "C" fn(*mut usize) -> i32;
     pub type DrsDestroySessionFn = unsafe extern "C" fn(usize) -> i32;
     pub type DrsLoadSettingsFn = unsafe extern "C" fn(usize) -> i32;
@@ -353,8 +351,6 @@ pub struct NvApiDrsSession {
     #[cfg(windows)]
     base_profile: usize,
     #[cfg(windows)]
-    unload: nvapi_ffi::UnloadFn,
-    #[cfg(windows)]
     destroy: nvapi_ffi::DrsDestroySessionFn,
     #[cfg(windows)]
     save: nvapi_ffi::DrsSaveSettingsFn,
@@ -382,25 +378,33 @@ impl NvApiDrsSession {
         }
         #[cfg(windows)]
         {
-            // SAFETY: Dynamically loads official NVIDIA driver library `nvapi64.dll` and validates
-            // all function pointers and return codes before exposing safe wrapper methods.
+            // SAFETY: Dynamically loads official NVIDIA driver library `nvapi64.dll` ONCE per process
+            // (never calls `NvAPI_Unload()` so cached driver state stays valid for all threads).
             unsafe {
-                let lib = nvapi_ffi::LoadLibraryA(c"nvapi64.dll".as_ptr().cast());
-                if lib == 0 {
-                    return Err("nvapi64_not_found".to_string());
-                }
-                let qi_raw = nvapi_ffi::GetProcAddress(lib, c"nvapi_QueryInterface".as_ptr().cast());
-                if qi_raw.is_null() {
-                    return Err("nvapi_QueryInterface_missing".to_string());
-                }
-                // SAFETY: `qi_raw` is non-null exported `nvapi_QueryInterface` with C ABI signature.
-                let qi: nvapi_ffi::QueryInterfaceFn = std::mem::transmute_copy(&qi_raw);
-                let init: nvapi_ffi::InitializeFn = nvapi_ffi::resolve(qi, NVAPI_INITIALIZE, "Initialize")?;
-                let unload: nvapi_ffi::UnloadFn = nvapi_ffi::resolve(qi, NVAPI_UNLOAD, "Unload")?;
-                let rc_init = init();
-                if rc_init != NVAPI_OK {
-                    return Err(format!("NvAPI_Initialize_rc={rc_init}"));
-                }
+                static NVAPI_QI: std::sync::OnceLock<Result<nvapi_ffi::QueryInterfaceFn, String>> =
+                    std::sync::OnceLock::new();
+                let qi = match NVAPI_QI.get_or_init(|| {
+                    let lib = stackc::deep_hw::load_system_dll_a(b"nvapi64.dll\0");
+                    if lib == 0 {
+                        return Err("nvapi64_not_found".to_string());
+                    }
+                    let qi_raw = nvapi_ffi::GetProcAddress(lib, c"nvapi_QueryInterface".as_ptr().cast());
+                    if qi_raw.is_null() {
+                        return Err("nvapi_QueryInterface_missing".to_string());
+                    }
+                    // SAFETY: `qi_raw` is non-null exported `nvapi_QueryInterface` with C ABI signature.
+                    let qi: nvapi_ffi::QueryInterfaceFn = std::mem::transmute_copy(&qi_raw);
+                    let init: nvapi_ffi::InitializeFn =
+                        nvapi_ffi::resolve(qi, NVAPI_INITIALIZE, "Initialize")?;
+                    let rc_init = init();
+                    if rc_init != NVAPI_OK {
+                        return Err(format!("NvAPI_Initialize_rc={rc_init}"));
+                    }
+                    Ok(qi)
+                }) {
+                    Ok(q) => *q,
+                    Err(e) => return Err(e.clone()),
+                };
                 let create: nvapi_ffi::DrsCreateSessionFn =
                     nvapi_ffi::resolve(qi, NVAPI_DRS_CREATE_SESSION, "DRS_CreateSession")?;
                 let destroy: nvapi_ffi::DrsDestroySessionFn =
@@ -424,26 +428,22 @@ impl NvApiDrsSession {
                 let mut session: usize = 0;
                 let rc_s = create(&mut session);
                 if rc_s != NVAPI_OK {
-                    let _ = unload();
                     return Err(format!("DRS_CreateSession_rc={rc_s}"));
                 }
                 let rc_l = load(session);
                 if rc_l != NVAPI_OK {
                     let _ = destroy(session);
-                    let _ = unload();
                     return Err(format!("DRS_LoadSettings_rc={rc_l}"));
                 }
                 let mut base_profile: usize = 0;
                 let rc_b = get_base(session, &mut base_profile);
                 if rc_b != NVAPI_OK {
                     let _ = destroy(session);
-                    let _ = unload();
                     return Err(format!("DRS_GetBaseProfile_rc={rc_b}"));
                 }
                 Ok(Self {
                     session,
                     base_profile,
-                    unload,
                     destroy,
                     save,
                     find_profile,
@@ -641,10 +641,9 @@ impl NvApiDrsSession {
 impl Drop for NvApiDrsSession {
     fn drop(&mut self) {
         #[cfg(windows)]
-        // SAFETY: Session handle is owned uniquely and released once on drop.
+        // SAFETY: Session handle is owned uniquely and released once on drop; process-global NVAPI stays initialized.
         unsafe {
             let _ = (self.destroy)(self.session);
-            let _ = (self.unload)();
         }
     }
 }
@@ -1284,7 +1283,7 @@ pub fn build_dlss_fg_master_nip_xml(spec: &NvApiDlssFgProfileSpec) -> String {
         }
     }
     format!(
-        "<?xml version=\"1.0\" encoding=\"utf-16\"?>\r\n\
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n\
          <ArrayOfProfile xmlns:xsd=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\r\n\
            <Profile>\r\n\
              <ProfileName>{}</ProfileName>\r\n\
@@ -1435,7 +1434,7 @@ pub fn build_dlss_optimal_nip_xml(
         String::new()
     };
     format!(
-        "<?xml version=\"1.0\" encoding=\"utf-16\"?>\r\n\
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n\
          <ArrayOfProfile xmlns:xsd=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\r\n\
            <Profile>\r\n\
              <ProfileName>{profile_name}</ProfileName>\r\n\
@@ -1570,7 +1569,7 @@ pub fn build_dlss4_rt_nip_xml(profile_name: &str, include_rbar: bool) -> String 
         String::new()
     };
     format!(
-        "<?xml version=\"1.0\" encoding=\"utf-16\"?>\r\n\
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n\
          <ArrayOfProfile xmlns:xsd=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\r\n\
            <Profile>\r\n\
              <ProfileName>{profile_name}</ProfileName>\r\n\
@@ -1723,9 +1722,10 @@ pub fn read_pe_file_version(path: &Path) -> Option<(u16, u16, u16, u16)> {
 
         let mut wide: Vec<u16> = path.to_string_lossy().encode_utf16().collect();
         wide.push(0);
-        // SAFETY: Dynamically loads standard Win32 `version.dll` read-only version query APIs.
+        static VERSION_DLL: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
+        // SAFETY: Dynamically loads standard Win32 `version.dll` once for process lifetime.
         unsafe {
-            let h = nvapi_ffi::LoadLibraryA(c"version.dll".as_ptr().cast());
+            let h = *VERSION_DLL.get_or_init(|| stackc::deep_hw::load_system_dll_a(b"version.dll\0"));
             if h == 0 {
                 return None;
             }
@@ -1980,7 +1980,7 @@ pub fn build_fg_ultra_nip_xml(
     };
     let fg_ovr_val = if cap_val == 0 { 0 } else { 1 };
     format!(
-        "<?xml version=\"1.0\" encoding=\"utf-16\"?>\r\n\
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n\
          <ArrayOfProfile xmlns:xsd=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\r\n\
            <Profile>\r\n\
              <ProfileName>{profile_name}</ProfileName>\r\n\

@@ -109,22 +109,9 @@ pub struct RustBoostDoctorReport {
 }
 
 /// Escapes a string for safe embedding inside a JSON double-quoted literal.
+#[inline]
 pub fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 8);
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out
+    crate::deep_io::json_escape(s)
 }
 
 pub fn exe_name(stem: &str) -> String {
@@ -216,7 +203,7 @@ pub fn default_rust_boost_data_dir() -> PathBuf {
 }
 
 pub(crate) use crate::deep_hw::run_quiet_stdout;
-use crate::deep_hw::read_defender_exclusions_lower;
+use crate::deep_hw::read_defender_exclusions_status;
 
 fn find_in_cargo_bin(stem: &str) -> Option<PathBuf> {
     let bin_name = exe_name(stem);
@@ -557,13 +544,19 @@ fn probe_total_ram_gb() -> usize {
 }
 
 
+fn path_in_defender_exclusions(path: &Path, excls: &[String]) -> bool {
+    let target = path.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase();
+    if target.is_empty() { return false; }
+    excls.iter().any(|e| {
+        let ex = e.trim().strip_prefix(r"\\?\").unwrap_or(e.trim())
+            .replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase();
+        !ex.is_empty() && target.strip_prefix(&ex).is_some_and(|r| r.is_empty() || r.starts_with('\\'))
+    })
+}
+
 fn probe_defender_excluded(cargo_cfg: &Path) -> bool {
-    let out = read_defender_exclusions_lower();
-    let needle = cargo_cfg
-        .parent()
-        .map(|p| p.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
-    !needle.is_empty() && out.contains(&needle)
+    cargo_cfg.parent()
+        .is_some_and(|par| read_defender_exclusions_status().is_ok_and(|excls| path_in_defender_exclusions(par, &excls)))
 }
 
 pub fn detect_avx512_v4() -> bool {
@@ -1547,7 +1540,7 @@ pub fn inspect_rust_boost_doctor(project_dir: &Path, config_path: Option<&Path>)
         }
     }
     if cfg!(windows) {
-        let def_list = read_defender_exclusions_lower();
+        let def_excls = read_defender_exclusions_status().unwrap_or_default();
         if audit.defender_excluded {
             push_check(&mut checks, "OK", "defender_cargo", "Windows Defender excludes .cargo directory".to_string());
         } else {
@@ -1556,8 +1549,7 @@ pub fn inspect_rust_boost_doctor(project_dir: &Path, config_path: Option<&Path>)
         let tgt = project_dir.join("target");
         if tgt.is_dir() {
             let tgt_resolved = fs::canonicalize(&tgt).unwrap_or(tgt);
-            let tgt_low = strip_verbatim_prefix(&tgt_resolved).to_ascii_lowercase();
-            if !def_list.is_empty() && def_list.contains(&tgt_low) {
+            if path_in_defender_exclusions(&tgt_resolved, &def_excls) {
                 push_check(&mut checks, "OK", "defender_target", "Windows Defender excludes project target\\".to_string());
             } else {
                 push_check(&mut checks, "TIP", "defender_target", "Project target\\ not excluded from Defender scans".to_string());
@@ -1919,9 +1911,13 @@ pub fn export_defender_script(project_dir: &Path) -> Result<String, String> {
         .map_err(|e| format!("create dir {}: {e}", project_dir.display()))?;
     let out = project_dir.join("add_rust_defender_exclusions.ps1");
     let script = format!(
-        "# RustBoost v{ver} Auditable Windows Defender Exclusion Script\n\
+        "\u{FEFF}# RustBoost v{ver} Auditable Windows Defender Exclusion Script\n\
          # Run in an elevated PowerShell prompt ONLY if you trust the excluded Rust directories.\n\
+         param([switch]$Revert)\n\
          $ErrorActionPreference = 'Stop'\n\
+         $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)\n\
+         if (-not $isAdmin) {{ throw 'Run this script in an elevated (Administrator) PowerShell prompt.' }}\n\
+         if (-not (Get-Command Add-MpPreference -ErrorAction SilentlyContinue)) {{ throw 'Windows Defender cmdlets unavailable.' }}\n\
          $cargoHome = if ($env:CARGO_HOME) {{ $env:CARGO_HOME }} else {{ Join-Path $env:USERPROFILE '.cargo' }}\n\
          $rustupHome = if ($env:RUSTUP_HOME) {{ $env:RUSTUP_HOME }} else {{ Join-Path $env:USERPROFILE '.rustup' }}\n\
          $paths = @(\n\
@@ -1930,9 +1926,16 @@ pub fn export_defender_script(project_dir: &Path) -> Result<String, String> {
              (Join-Path (Get-Location) 'target')\n\
          )\n\
          foreach ($p in $paths) {{\n\
-             if (Test-Path $p) {{\n\
-                 Write-Host \"Adding Defender exclusion: $p\" -ForegroundColor Cyan\n\
-                 Add-MpPreference -ExclusionPath $p\n\
+             if ($p -and (Test-Path -LiteralPath $p)) {{\n\
+                 try {{\n\
+                     if ($Revert) {{\n\
+                         Write-Host \"Removing Defender exclusion: $p\" -ForegroundColor Yellow\n\
+                         Remove-MpPreference -ExclusionPath $p\n\
+                     }} else {{\n\
+                         Write-Host \"Adding Defender exclusion: $p\" -ForegroundColor Cyan\n\
+                         Add-MpPreference -ExclusionPath $p\n\
+                     }}\n\
+                 }} catch {{ Write-Warning \"Defender update failed for $p : $_\" }}\n\
              }}\n\
          }}\n\
          Write-Host \"Done. Verify with: (Get-MpPreference).ExclusionPath\" -ForegroundColor Green\n",

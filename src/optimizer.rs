@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::ast::*;
-use crate::deep_egraph::{eg_parse_expr, egraph_saturate_and_extract, EgCostModel, EgExpr};
+use crate::deep_egraph_opt::{eg_parse_expr, eg_verify_certified, egraph_saturate_and_extract_ex, EgCostModel, EgExpr};
 use crate::graph_opt::collect_calls_in_stmts;
 use crate::tokens::infer_preset_type;
 
@@ -346,7 +346,8 @@ fn opt_call_identities(name: &str, opt_args: &[Expr], fn_ret: &HashMap<String, S
             _ => None,
         };
         if let Some(ev) = exp_f {
-            if (ev - 2.0).abs() < 1e-12 && matches!(opt_args[0], Expr::VarRef { .. } | Expr::Float { .. } | Expr::Int { .. }) {
+            let arg0_is_f64 = infer_kind(&opt_args[0], fn_ret) == NumKind::F64;
+            if arg0_is_f64 && (ev - 2.0).abs() < 1e-12 && matches!(opt_args[0], Expr::VarRef { .. } | Expr::Float { .. }) {
                 stats.strength_reduced += 1;
                 return Some(Expr::BinOp {
                     op: "*".into(),
@@ -363,7 +364,7 @@ fn opt_call_identities(name: &str, opt_args: &[Expr], fn_ret: &HashMap<String, S
                 stats.strength_reduced += 1;
                 return Some(Expr::Call { name: "rsqrt".into(), args: vec![opt_args[0].clone()], line });
             }
-            if (ev - 1.0).abs() < 1e-12 {
+            if arg0_is_f64 && (ev - 1.0).abs() < 1e-12 {
                 stats.folded_exprs += 1;
                 return Some(opt_args[0].clone());
             }
@@ -799,7 +800,7 @@ fn opt_binop_const_fold(op: &str, l: &Expr, r: &Expr, line: usize, stats: &mut O
             "-" => Some(Expr::Int { val: a.wrapping_sub(*b), line }),
             "*" => Some(Expr::Int { val: a.wrapping_mul(*b), line }),
             "/" if *b != 0 => Some(Expr::Float { val: (*a as f64) / (*b as f64), line }),
-            "%" if *b != 0 => Some(Expr::Int { val: a % b, line }),
+            "%" if *b != 0 => Some(Expr::Int { val: if *a == i64::MIN && *b == -1 { 0 } else { a % b }, line }),
             "==" => Some(Expr::Bool { val: a == b, line }),
             "!=" => Some(Expr::Bool { val: a != b, line }),
             "<" => Some(Expr::Bool { val: a < b, line }),
@@ -828,8 +829,8 @@ fn opt_binop_const_fold(op: &str, l: &Expr, r: &Expr, line: usize, stats: &mut O
                 "*" => Some(Expr::Float { val: a * b, line }),
                 "/" if b != 0.0 => Some(Expr::Float { val: a / b, line }),
                 "%" if b != 0.0 => Some(Expr::Float { val: a % b, line }),
-                "==" => Some(Expr::Bool { val: (a - b).abs() < 1e-12, line }),
-                "!=" => Some(Expr::Bool { val: (a - b).abs() >= 1e-12, line }),
+                "==" => Some(Expr::Bool { val: a == b, line }),
+                "!=" => Some(Expr::Bool { val: a != b, line }),
                 "<" => Some(Expr::Bool { val: a < b, line }),
                 "<=" => Some(Expr::Bool { val: a <= b, line }),
                 ">" => Some(Expr::Bool { val: a > b, line }),
@@ -868,7 +869,7 @@ fn opt_fma_add_fold(
         match k {
             NumKind::Vec2 => Expr::Call { name: "vec2".into(), args: vec![scalar], line: ln },
             NumKind::Vec3 => Expr::Call { name: "vec3".into(), args: vec![scalar], line: ln },
-            NumKind::Vec4 => Expr::Call { name: "vec4".into(), args: vec![scalar.clone(), scalar.clone(), scalar.clone(), scalar], line: ln },
+            NumKind::Vec4 => Expr::Call { name: "vec4".into(), args: vec![scalar], line: ln },
             _ => scalar,
         }
     };
@@ -1141,13 +1142,28 @@ fn opt_expr_egraph_pass(expr: &Expr, kind: NumKind, line: usize, stats: &mut Opt
     if !(5..=18).contains(&nodes) {
         return None;
     }
-    let is_float = kind == NumKind::F64;
+    let has_div = {
+        fn hd(e: &Expr) -> bool {
+            match e {
+                Expr::BinOp { op, left, right, .. } => op == "/" || hd(left) || hd(right),
+                Expr::UnaryOp { operand, .. } | Expr::Pipe { target: operand, .. } => hd(operand),
+                Expr::Call { args, .. } => args.iter().any(hd),
+                _ => false,
+            }
+        }
+        hd(expr)
+    };
+    let is_float = kind == NumKind::F64 || has_div;
     let s = opt_eg_from_ast(expr, 0, is_float)?;
-    let rep = egraph_saturate_and_extract(&s, EgCostModel::Latency, 4).ok()?;
+    let rep = egraph_saturate_and_extract_ex(&s, EgCostModel::Latency, 4, !is_float).ok()?;
     if !rep.verified_equiv || rep.cost_after >= rep.cost_before {
         return None;
     }
+    let orig_eg = eg_parse_expr(&s).ok()?;
     let parsed = eg_parse_expr(&rep.opt_expr).ok()?;
+    if !eg_verify_certified(&orig_eg, &parsed).1 {
+        return None;
+    }
     let opt_ast = opt_eg_to_ast(&parsed, line, is_float)?;
     if expr_node_count(&opt_ast) <= nodes {
         stats.folded_exprs += 1;
@@ -1165,8 +1181,12 @@ fn opt_expr(expr: Expr, fn_ret: &HashMap<String, String>, stats: &mut OptStats) 
             let sub = opt_expr(*operand, fn_ret, stats);
             match (op.as_str(), &sub) {
                 ("-", Expr::Int { val, .. }) => {
-                    stats.folded_exprs += 1;
-                    Expr::Int { val: -val, line }
+                    if let Some(nv) = val.checked_neg() {
+                        stats.folded_exprs += 1;
+                        Expr::Int { val: nv, line }
+                    } else {
+                        Expr::UnaryOp { op, operand: Box::new(sub), line }
+                    }
                 }
                 ("-", Expr::Float { val, .. }) => {
                     stats.folded_exprs += 1;
@@ -1220,11 +1240,11 @@ fn opt_expr(expr: Expr, fn_ret: &HashMap<String, String>, stats: &mut OptStats) 
                     stats.folded_exprs += 1;
                     return l;
                 }
-                if op == "*" && is_one(&r) && (matches!(r, Expr::Float { .. }) || lk != NumKind::F64) {
+                if op == "*" && is_one(&r) && matches!(r, Expr::Float { .. }) && lk == NumKind::F64 {
                     stats.folded_exprs += 1;
                     return l;
                 }
-                if op == "*" && is_one(&l) && (matches!(l, Expr::Float { .. }) || rk != NumKind::F64) {
+                if op == "*" && is_one(&l) && matches!(l, Expr::Float { .. }) && rk == NumKind::F64 {
                     stats.folded_exprs += 1;
                     return r;
                 }
@@ -1269,10 +1289,10 @@ fn opt_expr(expr: Expr, fn_ret: &HashMap<String, String>, stats: &mut OptStats) 
                     }
                 }
 
-                // Strength reduction: arbitrary float/vec division by non-zero constant -> multiply reciprocal
+                // Strength reduction: exact power-of-2 float/vec division -> multiply reciprocal (zero ULP drift)
                 if op == "/" {
                     if let Expr::Float { val: d, .. } = r {
-                        if d.is_finite() && d.abs() > 1e-12 && (d - 1.0).abs() > 1e-12 && (d + 1.0).abs() > 1e-12 {
+                        if d.is_normal() && (d.to_bits() & ((1u64 << 52) - 1)) == 0 && d.abs() != 1.0 && (1.0 / d).is_normal() {
                             stats.strength_reduced += 1;
                             return Expr::BinOp {
                                 op: "*".into(),
@@ -1721,7 +1741,8 @@ pub fn optimize_program(program: &Program) -> (Program, OptStats) {
                     if let Stmt::VarAssign { name, value, op, capacity, cap2, in_cache, in_shared, stack_name, .. } = st {
                         if op == "=" && capacity.is_none() && cap2.is_none() && !*in_cache && !*in_shared && stack_name.is_none() && !param_names.contains(name.as_str()) {
                             let sub_val = subst_expr_params(value.clone(), &local_env);
-                            if !expr_contains_call_to_self(&f.name, &sub_val) && !expr_uses_call_ctx(&sub_val) && expr_node_count(&sub_val) <= 40 {
+                            let pure_ok = crate::optimizer_loop_opt::is_pure_expr(&sub_val);
+                            if pure_ok && !expr_contains_call_to_self(&f.name, &sub_val) && !expr_uses_call_ctx(&sub_val) && expr_node_count(&sub_val) <= 40 {
                                 local_env.insert(name.clone(), sub_val);
                                 continue;
                             }
@@ -1829,7 +1850,7 @@ pub fn optimize_program(program: &Program) -> (Program, OptStats) {
     let mut pbounds = HashMap::new();
     let mut pfbounds = HashMap::new();
     let mut pids = HashMap::new();
-    let mut pdeps = HashMap::new();
+    let mut pdeps: HashMap<i32, HashSet<String>> = HashMap::new();
     for f in &mut p.functions {
         f.body = opt_block(std::mem::take(&mut f.body), &fn_ret, &mut stats);
         if const_copy_prop_stmts(&mut f.body, &fn_param_modes, &mut stats) {
@@ -1920,9 +1941,12 @@ mod tests {
     fn pow_strength_reduction_folds_to_mul_sqrt_rsqrt() {
         let fn_ret = HashMap::new();
         let mut st = OptStats::default();
-        let x = Expr::VarRef { name: "x_f".into(), line: 1 };
+        let x = Expr::VarRef { name: "f_x".into(), line: 1 };
         let sq = opt_call_identities("pow", &[x.clone(), Expr::Float { val: 2.0, line: 1 }], &fn_ret, 1, &mut st);
         assert!(matches!(sq, Some(Expr::BinOp { ref op, .. }) if op == "*"));
+        let ix = Expr::VarRef { name: "i_x".into(), line: 1 };
+        let sq_i = opt_call_identities("pow", &[ix, Expr::Float { val: 2.0, line: 1 }], &fn_ret, 1, &mut st);
+        assert!(sq_i.is_none(), "pow(i_x, 2.0) must not fold i64 into integer multiply");
         let sr = opt_call_identities("pow", &[x.clone(), Expr::Float { val: 0.5, line: 1 }], &fn_ret, 1, &mut st);
         assert!(matches!(sr, Some(Expr::Call { ref name, .. }) if name == "sqrt"));
         let rsr = opt_call_identities("pow", &[x, Expr::Float { val: -0.5, line: 1 }], &fn_ret, 1, &mut st);
@@ -1975,5 +1999,68 @@ fn main() -> void {
         assert!(!has_nested_for, "inner 0..4 loop should be unrolled and eliminated");
         let rs = crate::codegen::emit_rust(&opt_p, &rep);
         assert!(rs.len() < 200_000, "sae_runtime should be elided on pure compute, len={}", rs.len());
+    }
+
+    #[test]
+    fn float_equality_const_fold_is_exact_ieee() {
+        let src = r#"@mem(4KB);
+@cache(1KB);
+@call(1KB);
+fn main() -> void {
+  b_eq = 0.0000000000001 == 0.0;
+  b_ne = 0.0000000000001 != 0.0;
+  print(b_eq);
+  print(b_ne);
+}
+"#;
+        let prog = parse_source(src).expect("parse");
+        let (opt_p, _st) = optimize_program(&prog);
+        let rep = crate::verifier::verify_program(&opt_p, None);
+        assert!(rep.ok, "verify={:?}", rep.diagnostics);
+        let res = crate::vm::run_program(&opt_p, &rep);
+        assert!(res.ok, "err={:?}", res.error);
+        let lines: Vec<&str> = res.stdout.lines().map(str::trim).collect();
+        assert_eq!(lines, vec!["false", "true"]);
+    }
+
+    #[test]
+    fn pass2_optimizer_preserves_div_precision_and_float_promotion() {
+        let src = r#"@mem(4KB);
+@cache(1KB);
+@call(1KB);
+fn k(in i_x: i64, in f_y: f64) -> f64 {
+  f_a = i_x / 2;
+  f_b = i_x * 1.0;
+  f_c = f_y / 3.0;
+  return f_a + f_b + f_c;
+}
+fn main() -> void {
+  print(k(3, 9.0));
+}
+"#;
+        let prog = parse_source(src).expect("parse");
+        let (opt_p, _st) = optimize_program(&prog);
+        let rep = crate::verifier::verify_program(&opt_p, None);
+        assert!(rep.ok, "verify={:?}", rep.diagnostics);
+        let res = crate::vm::run_program(&opt_p, &rep);
+        assert!(res.ok, "err={:?}", res.error);
+        let val: f64 = res.stdout.trim().parse().expect("float stdout");
+        assert!((val - 7.5).abs() < 1e-12, "got {val}, expected 7.5");
+
+        // Verify directly on the const-fold helper that x / 3.0 is NOT rewritten to x * (1.0 / 3.0)
+        // and that integer * 1.0 is NOT stripped of its float promotion.
+        let mut st = OptStats::default();
+        let x = Expr::VarRef { name: "f_y".into(), line: 1 };
+        let folded_div3 = opt_binop_const_fold("/", &x, &Expr::Float { val: 3.0, line: 1 }, 1, &mut st);
+        assert!(
+            folded_div3.is_none(),
+            "expected non-pow2 / 3.0 preserved (None), got {folded_div3:?}"
+        );
+        let ix = Expr::VarRef { name: "i_x".into(), line: 1 };
+        let folded_mul1 = opt_binop_const_fold("*", &ix, &Expr::Float { val: 1.0, line: 1 }, 1, &mut st);
+        assert!(
+            folded_mul1.is_none(),
+            "expected int * 1.0 float promotion preserved (None), got {folded_mul1:?}"
+        );
     }
 }

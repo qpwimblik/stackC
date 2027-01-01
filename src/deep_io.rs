@@ -76,11 +76,15 @@ pub fn write_atomic_bytes(path: &Path, data: &[u8]) -> Result<(), String> {
     static IO_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = IO_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = PathBuf::from(format!("{}.tmp.{}.{}", path.display(), std::process::id(), seq));
-    {
+    let write_res = (|| -> Result<(), String> {
         let mut f = fs::File::create(&tmp).map_err(|e| format!("tmp_create_err:{}", e))?;
         f.write_all(data)
             .map_err(|e| format!("tmp_write_err:{}", e))?;
-        f.sync_all().map_err(|e| format!("tmp_sync_err:{}", e))?;
+        f.sync_all().map_err(|e| format!("tmp_sync_err:{}", e))
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
     }
     #[cfg(windows)]
     if let Ok(meta) = fs::symlink_metadata(path) {
@@ -93,19 +97,17 @@ pub fn write_atomic_bytes(path: &Path, data: &[u8]) -> Result<(), String> {
             }
         }
     }
-    for attempt in 0..4 {
+    const BACKOFF_MS: [u64; 5] = [10, 25, 50, 100, 200];
+    for attempt in 0..=BACKOFF_MS.len() {
         #[cfg(windows)]
         let res = move_file_replace_writethrough(&tmp, path);
         #[cfg(not(windows))]
-        let res = {
-            if path.exists() {
-                let _ = fs::remove_file(path);
-            }
-            fs::rename(&tmp, path).map_err(|e| format!("{}", e))
-        };
+        let res = fs::rename(&tmp, path).map_err(|e| format!("{}", e));
         match res {
             Ok(()) => return Ok(()),
-            Err(_) if attempt < 3 => thread::sleep(Duration::from_millis(16)),
+            Err(_) if attempt < BACKOFF_MS.len() => {
+                thread::sleep(Duration::from_millis(BACKOFF_MS[attempt]));
+            }
             Err(e) => {
                 let _ = fs::remove_file(&tmp);
                 return Err(format!("rename_err:{}", e));
@@ -724,6 +726,10 @@ pub fn fill_wide_buf(dst: &mut [u16], s: &str) {
         if n >= cap {
             break;
         }
+        // Never leave a lone UTF-16 high surrogate at the truncation boundary.
+        if (0xD800..=0xDBFF).contains(&ch) && n + 1 >= cap {
+            break;
+        }
         dst[n] = ch;
         n += 1;
     }
@@ -778,9 +784,12 @@ pub const COMPRESSED_BIN_MAGIC: &[u8; 8] = b"SCCZ1\0\0\0";
 
 /// Compresses a binary payload with SLZ1 + rANS (`SCCZ1`) when smaller, and writes atomically.
 pub fn write_compressed_bin(path: &Path, raw: &[u8]) -> Result<(), String> {
+    if raw.len() > u32::MAX as usize {
+        return Err(format!("raw_len_exceeds_u32:{}", raw.len()));
+    }
     let slz = crate::sae::sc_sae_rt::lzss_compress(raw);
     let comp = crate::sae::sc_sae_rt::rans_compress(&slz);
-    if comp.len() + 12 < raw.len() {
+    if comp.len() + 12 < raw.len() || raw.starts_with(COMPRESSED_BIN_MAGIC) {
         let mut out = Vec::with_capacity(12 + comp.len());
         out.extend_from_slice(COMPRESSED_BIN_MAGIC);
         out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
@@ -799,9 +808,16 @@ pub fn read_compressed_bin(path: &Path, max_raw_bytes: usize) -> Result<Vec<u8>,
         if expected_len > max_raw_bytes {
             return Err(format!("compressed_len_exceeded:{}", expected_len));
         }
-        let slz = crate::sae::sc_sae_rt::rans_decompress(&raw[12..], max_raw_bytes)?;
+        let slz_cap = max_raw_bytes.saturating_add(max_raw_bytes / 8 + 64);
+        let slz = crate::sae::sc_sae_rt::rans_decompress(&raw[12..], slz_cap)?;
         let out = crate::sae::sc_sae_rt::lzss_decompress(&slz, max_raw_bytes)?;
+        if out.len() != expected_len {
+            return Err(format!("compressed_len_mismatch:{}:{}", out.len(), expected_len));
+        }
         return Ok(out);
+    }
+    if raw.len() > max_raw_bytes {
+        return Err(format!("raw_len_exceeded:{}", raw.len()));
     }
     Ok(raw)
 }
@@ -826,15 +842,23 @@ pub fn push_quantized_f32_i8(out: &mut Vec<u8>, vals: &[f32]) {
 
 /// Decodes a block-scaled symmetric `i8` vector back into `dst`.
 pub fn read_quantized_f32_i8(raw: &[u8], off: &mut usize, dst: &mut [f32]) -> bool {
-    let Some(sc_bytes) = raw.get(*off..*off + 4) else {
+    let Some(sc_end) = off.checked_add(4) else {
         return false;
     };
-    *off += 4;
+    let Some(sc_bytes) = raw.get(*off..sc_end) else {
+        return false;
+    };
     let scale = f32::from_le_bytes([sc_bytes[0], sc_bytes[1], sc_bytes[2], sc_bytes[3]]);
-    let Some(q_bytes) = raw.get(*off..*off + dst.len()) else {
+    if !scale.is_finite() {
+        return false;
+    }
+    let Some(q_end) = sc_end.checked_add(dst.len()) else {
         return false;
     };
-    *off += dst.len();
+    let Some(q_bytes) = raw.get(sc_end..q_end) else {
+        return false;
+    };
+    *off = q_end;
     for (d, &qb) in dst.iter_mut().zip(q_bytes.iter()) {
         *d = (qb as i8 as f32) * scale;
     }
@@ -846,11 +870,16 @@ pub fn read_f32_slice_compat(raw: &[u8], off: &mut usize, dst: &mut [f32], quant
     if quantized {
         return read_quantized_f32_i8(raw, off, dst);
     }
-    let need = dst.len() * 4;
-    let Some(bytes) = raw.get(*off..*off + need) else {
+    let Some(need) = dst.len().checked_mul(4) else {
         return false;
     };
-    *off += need;
+    let Some(end) = off.checked_add(need) else {
+        return false;
+    };
+    let Some(bytes) = raw.get(*off..end) else {
+        return false;
+    };
+    *off = end;
     for (d, ch) in dst.iter_mut().zip(bytes.chunks_exact(4)) {
         *d = f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
     }
@@ -905,17 +934,18 @@ pub fn hex_nibble(b: u8) -> Option<u8> {
 
 /// Reads a `u16` little-endian length-prefixed UTF-8 (lossy) string bounded by `limit`.
 pub fn read_u16_len_str(raw: &[u8], off: &mut usize, limit: usize) -> Option<String> {
-    if *off + 2 > limit {
+    let bound = limit.min(raw.len());
+    let len_end = off.checked_add(2)?;
+    if len_end > bound {
         return None;
     }
     let n = u16::from_le_bytes([raw[*off], raw[*off + 1]]) as usize;
-    *off += 2;
-    if *off + n > limit {
+    let str_end = len_end.checked_add(n)?;
+    if str_end > bound {
         return None;
     }
-    let s = String::from_utf8_lossy(&raw[*off..*off + n]).into_owned();
-    *off += n;
-    Some(s)
+    *off = str_end;
+    Some(String::from_utf8_lossy(&raw[len_end..str_end]).into_owned())
 }
 
 /// Pure-Rust JSON string field extractor (supports `\"`, `\\`, `\/`, `\n`, `\r`, `\t`, and `\uHHHH`).
@@ -943,38 +973,60 @@ pub fn extract_json_string_field(json: &str, key: &str) -> Option<String> {
         }
         idx += 1;
         let mut out = String::new();
-        while idx < bytes.len() {
-            let b = bytes[idx];
-            if b == b'\\' && idx + 1 < bytes.len() {
-                idx += 1;
-                match bytes[idx] {
-                    b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
-                    b'/' => out.push('/'),
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
-                    b'u' if idx + 4 < bytes.len() => {
-                        if let Ok(hex) = std::str::from_utf8(&bytes[idx + 1..idx + 5]) {
-                            if let Ok(code) = u32::from_str_radix(hex, 16) {
-                                if let Some(ch) = char::from_u32(code) {
-                                    out.push(ch);
+        let mut chars = json[idx..].chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                let Some(esc) = chars.next() else {
+                    return None;
+                };
+                match esc {
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    '/' => out.push('/'),
+                    'b' => out.push('\u{0008}'),
+                    'f' => out.push('\u{000C}'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    'u' => {
+                        let read_h4 = |it: &mut std::str::Chars<'_>| -> Option<u32> {
+                            let mut val = 0u32;
+                            for _ in 0..4 {
+                                let d = it.next()?;
+                                val = (val << 4) | d.to_digit(16)?;
+                            }
+                            Some(val)
+                        };
+                        if let Some(code) = read_h4(&mut chars) {
+                            if (0xD800..=0xDBFF).contains(&code) {
+                                // UTF-16 surrogate pair: expect \uDC00..\uDFFF
+                                let mut peek = chars.clone();
+                                if peek.next() == Some('\\') && peek.next() == Some('u') {
+                                    if let Some(low) = read_h4(&mut peek) {
+                                        if (0xDC00..=0xDFFF).contains(&low) {
+                                            chars = peek;
+                                            let cp = 0x10000
+                                                + ((code - 0xD800) << 10)
+                                                + (low - 0xDC00);
+                                            if let Some(decoded) = char::from_u32(cp) {
+                                                out.push(decoded);
+                                            }
+                                        }
+                                    }
                                 }
+                            } else if let Some(decoded) = char::from_u32(code) {
+                                out.push(decoded);
                             }
                         }
-                        idx += 4;
                     }
-                    other => out.push(other as char),
+                    other => out.push(other),
                 }
-                idx += 1;
                 continue;
             }
-            if b == b'"' {
+            if ch == '"' {
                 return Some(out);
             }
-            let ch = json[idx..].chars().next()?;
             out.push(ch);
-            idx += ch.len_utf8();
         }
         return None;
     }
@@ -1005,6 +1057,80 @@ pub fn rust_raw_str_prefix(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
     } else {
         None
     }
+}
+
+/// Clears the read-only attribute on `path` if set (refuses symlinks); returns `true` when it was cleared.
+pub fn clear_readonly_if_needed(path: &Path) -> bool {
+    let Ok(md) = fs::symlink_metadata(path) else { return false };
+    if md.file_type().is_symlink() {
+        return false;
+    }
+    let mut perms = md.permissions();
+    if perms.readonly() {
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        return fs::set_permissions(path, perms).is_ok();
+    }
+    false
+}
+
+/// Parses a single RFC-4180 CSV line (handling quoted commas and `""` escapes).
+pub fn parse_csv_line(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_quotes {
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    let _ = chars.next();
+                    cur.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                cur.push(c);
+            }
+        } else if c == '"' {
+            in_quotes = true;
+        } else if c == ',' {
+            out.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(c);
+        }
+    }
+    out.push(cur);
+    out
+}
+
+/// Escapes a CSV field according to RFC 4180.
+pub fn csv_escape(s: &str) -> String {
+    if s.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
+
+/// Escapes a UTF-8 string as a JSON string body (without surrounding quotes).
+pub fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1067,5 +1193,29 @@ mod tests {
         assert_eq!(read_u16_len_str(&buf, &mut off, buf.len()).as_deref(), Some("stack"));
         assert_eq!(off, 7);
         assert_eq!(read_u16_len_str(&buf, &mut off, buf.len()), None);
+    }
+
+    #[test]
+    fn json_utf8_surrogate_and_no_off_mutation_on_err() {
+        let j = r#"{"msg": "Caf\u00e9 \uD83D\uDE00 ok", "b": "x\by\fz"}"#;
+        assert_eq!(extract_json_string_field(j, "msg").as_deref(), Some("Café 😀 ok"));
+        assert_eq!(extract_json_string_field(j, "b").as_deref(), Some("x\x08y\x0cz"));
+
+        // Truncated u16 length-prefixed string must not mutate offset.
+        let mut bad_str = Vec::new();
+        bad_str.extend_from_slice(&10u16.to_le_bytes());
+        bad_str.extend_from_slice(b"abc");
+        let mut off = 0usize;
+        assert_eq!(read_u16_len_str(&bad_str, &mut off, bad_str.len()), None);
+        assert_eq!(off, 0);
+
+        // NaN scale in quantized f32 must return false without mutating offset.
+        let mut bad_q = Vec::new();
+        bad_q.extend_from_slice(&f32::NAN.to_le_bytes());
+        bad_q.extend_from_slice(&[1, 2, 3, 4]);
+        let mut qdst = [0.0f32; 4];
+        let mut qoff = 0usize;
+        assert!(!read_quantized_f32_i8(&bad_q, &mut qoff, &mut qdst));
+        assert_eq!(qoff, 0);
     }
 }

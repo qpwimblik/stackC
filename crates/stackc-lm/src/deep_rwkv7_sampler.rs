@@ -123,6 +123,7 @@ pub struct Rwkv7CoherentSampler {
     ends_with_colon: Vec<bool>,
     ends_with_newline: Vec<bool>,
     occ: Vec<f32>,
+    active_occ: Vec<usize>,
     history: Vec<u32>,
     prompt_echo_history: Vec<u32>,
     logprob_sum: f64,
@@ -150,6 +151,7 @@ impl Rwkv7CoherentSampler {
             ends_with_colon,
             ends_with_newline,
             occ: vec![0.0_f32; n],
+            active_occ: Vec::with_capacity(256),
             history: Vec::with_capacity(256),
             prompt_echo_history: Vec::new(),
             logprob_sum: 0.0,
@@ -172,13 +174,21 @@ impl Rwkv7CoherentSampler {
         let vlim = self.occ.len();
         let dec = self.cfg.penalty_decay.clamp(0.90, 0.9999);
         for &tok in prior {
-            for c in &mut self.occ {
-                if *c > 0.001 {
-                    *c *= dec;
+            let occ = &mut self.occ;
+            self.active_occ.retain(|&idx| {
+                occ[idx] *= dec;
+                if occ[idx] <= 0.001 {
+                    occ[idx] = 0.0;
+                    false
+                } else {
+                    true
                 }
-            }
+            });
             let ti = tok as usize;
             if ti > 0 && ti < vlim {
+                if self.occ[ti] == 0.0 {
+                    self.active_occ.push(ti);
+                }
                 self.occ[ti] = (self.occ[ti] + 1.0).min(12.0);
             }
             self.history.push(tok);
@@ -314,6 +324,10 @@ impl Rwkv7CoherentSampler {
         let mut raw_best_lv = f32::NEG_INFINITY;
         let mut top: Vec<(f32, usize)> = Vec::with_capacity(TOP_CAND_K);
         let mut floor_v = f32::NEG_INFINITY;
+        let mut floor_i = 0usize;
+        let can_prunes_nonneg = self.cfg.alpha_presence >= 0.0
+            && self.cfg.alpha_frequency >= 0.0
+            && self.cfg.dry_multiplier >= 0.0;
 
         for tid in 1..lim {
             let raw = raw_logits[tid];
@@ -323,6 +337,10 @@ impl Rwkv7CoherentSampler {
             if raw > raw_best_lv {
                 raw_best_lv = raw;
                 raw_best_id = tid;
+            }
+            // All penalties are non-negative subtractions (`adj <= raw`), so skip 99%+ of vocab.
+            if can_prunes_nonneg && top.len() == TOP_CAND_K && raw <= floor_v {
+                continue;
             }
             if banned.contains(&(tid as u32)) {
                 continue;
@@ -348,19 +366,24 @@ impl Rwkv7CoherentSampler {
                 }
             }
             if top.len() < TOP_CAND_K {
+                let idx = top.len();
                 top.push((adj, tid));
-                if adj < floor_v || top.len() == 1 {
+                if adj < floor_v || idx == 0 {
                     floor_v = adj;
+                    floor_i = idx;
                 }
             } else if adj > floor_v {
-                if let Some((min_i, _)) = top
-                    .iter()
-                    .enumerate()
-                    .min_by(|a, b| a.1 .0.total_cmp(&b.1 .0))
-                {
-                    top[min_i] = (adj, tid);
-                    floor_v = top.iter().map(|x| x.0).fold(f32::INFINITY, f32::min);
+                top[floor_i] = (adj, tid);
+                let mut nv = f32::INFINITY;
+                let mut ni = 0usize;
+                for (i, &(v, _)) in top.iter().enumerate() {
+                    if v < nv {
+                        nv = v;
+                        ni = i;
+                    }
                 }
+                floor_v = nv;
+                floor_i = ni;
             }
         }
         if dry_pens.iter().any(|(t, _)| *t == raw_best_id) {
@@ -390,7 +413,9 @@ impl Rwkv7CoherentSampler {
         }
 
         // Smooth entropy-adaptive temperature, Min-P, and Top-P nucleus thresholds.
-        let (eff_temp, eff_min_p, eff_top_p) = if entropy < 0.70 {
+        let (eff_temp, eff_min_p, eff_top_p) = if self.cfg.base_temp <= 0.05 {
+            (0.0, self.cfg.min_p, self.cfg.top_p)
+        } else if entropy < 0.70 {
             ((self.cfg.base_temp * 0.70).max(0.30), self.cfg.min_p, self.cfg.top_p)
         } else if entropy > 2.20 {
             (
@@ -460,14 +485,24 @@ impl Rwkv7CoherentSampler {
         }
         self.tokens_sampled = self.tokens_sampled.saturating_add(1);
 
-        // Exponentially decay full-history occurrence table & record chosen token.
+        // Exponentially decay sparse active occurrence table & record chosen token.
         let dec = self.cfg.penalty_decay.clamp(0.90, 0.9999);
-        for c in &mut self.occ {
-            if *c > 0.001 {
-                *c *= dec;
-            }
+        {
+            let occ = &mut self.occ;
+            self.active_occ.retain(|&idx| {
+                occ[idx] *= dec;
+                if occ[idx] <= 0.001 {
+                    occ[idx] = 0.0;
+                    false
+                } else {
+                    true
+                }
+            });
         }
         if chosen > 0 && chosen < self.occ.len() {
+            if self.occ[chosen] == 0.0 {
+                self.active_occ.push(chosen);
+            }
             self.occ[chosen] = (self.occ[chosen] + 1.0).min(12.0);
         }
         self.history.push(chosen as u32);
@@ -635,5 +670,26 @@ mod tests {
         logits[7] = 1.5; // fresh opener
         let pick = s.sample_next(&logits, &[], true, 55);
         assert_eq!(pick, 7, "line-start guard must suppress repeated line opener token 4");
+    }
+
+    #[test]
+    fn zero_temp_is_strictly_greedy() {
+        let vocab = mk_vocab();
+        let mut s = Rwkv7CoherentSampler::new(
+            &vocab,
+            CoherentSamplerConfig {
+                base_temp: 0.0,
+                alpha_presence: 0.0,
+                alpha_frequency: 0.0,
+                dry_multiplier: 0.0,
+                ..Default::default()
+            },
+        );
+        let mut logits = vec![-2.0_f32; vocab.len()];
+        logits[7] = 5.0;
+        logits[6] = 4.9;
+        for seed in 0..8 {
+            assert_eq!(s.sample_next(&logits, &[], true, seed), 7);
+        }
     }
 }

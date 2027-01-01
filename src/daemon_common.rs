@@ -146,6 +146,14 @@ pub fn is_named_mutex_held(mutex_name: &str) -> bool {
                 win_daemon_ffi::CloseHandle(h);
                 return true;
             }
+            // ERROR_ACCESS_DENIED (5) means the mutex exists under an elevated owner.
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn GetLastError() -> u32;
+            }
+            if GetLastError() == 5 {
+                return true;
+            }
         }
     }
     #[cfg(not(windows))]

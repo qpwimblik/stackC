@@ -210,10 +210,10 @@ pub fn hf_4d_glome_lift_4x_f32(
     focal_origin: [f32; 3],
     focus: f32,
 ) -> [[f32; 4]; 4] {
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    #[cfg(target_arch = "x86_64")]
     {
-        // SAFETY: `avx2` + `fma` are enabled at compile time and `pts`/output arrays are fixed 4-element buffers.
-        unsafe {
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn inner(pts: &[[f32; 3]; 4], focal_origin: [f32; 3], focus: f32) -> [[f32; 4]; 4] {
             use std::arch::x86_64::*;
             let f = focus.abs().max(0.25);
             let f2 = f * f;
@@ -241,17 +241,18 @@ pub fn hf_4d_glome_lift_4x_f32(
             _mm_storeu_ps(out[3].as_mut_ptr(), _mm_movehl_ps(t3, t1));
             out
         }
+        if crate::ecstatica_core::cpu_has_avx2_fma() {
+            // SAFETY: runtime check confirmed AVX2+FMA support.
+            return unsafe { inner(pts, focal_origin, focus) };
+        }
     }
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
-    {
-        use crate::hyperfocal::hf_4d_glome_lift_f32;
-        [
-            hf_4d_glome_lift_f32(pts[0], focal_origin, focus),
-            hf_4d_glome_lift_f32(pts[1], focal_origin, focus),
-            hf_4d_glome_lift_f32(pts[2], focal_origin, focus),
-            hf_4d_glome_lift_f32(pts[3], focal_origin, focus),
-        ]
-    }
+    use crate::hyperfocal::hf_4d_glome_lift_f32;
+    [
+        hf_4d_glome_lift_f32(pts[0], focal_origin, focus),
+        hf_4d_glome_lift_f32(pts[1], focal_origin, focus),
+        hf_4d_glome_lift_f32(pts[2], focal_origin, focus),
+        hf_4d_glome_lift_f32(pts[3], focal_origin, focus),
+    ]
 }
 
 /// 8-wide AVX2/FMA Hyper-Focal 4D Glome `S^3` stereographic lift with in-register 4x4 lane transpose.
@@ -261,10 +262,10 @@ pub fn hf_4d_glome_lift_8x_f32(
     focal_origin: [f32; 3],
     focus: f32,
 ) -> [[f32; 4]; 8] {
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    #[cfg(target_arch = "x86_64")]
     {
-        // SAFETY: `avx2` + `fma` are enabled at compile time and `pts`/output arrays are fixed 8-element buffers.
-        unsafe {
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn inner(pts: &[[f32; 3]; 8], focal_origin: [f32; 3], focus: f32) -> [[f32; 4]; 8] {
             use std::arch::x86_64::*;
             let f = focus.abs().max(0.25);
             let f2 = f * f;
@@ -320,13 +321,14 @@ pub fn hf_4d_glome_lift_8x_f32(
             _mm_storeu_ps(out[7].as_mut_ptr(), _mm_movehl_ps(t3h, t1h));
             out
         }
+        if crate::ecstatica_core::cpu_has_avx2_fma() {
+            // SAFETY: runtime check confirmed AVX2+FMA support.
+            return unsafe { inner(pts, focal_origin, focus) };
+        }
     }
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
-    {
-        let lo = hf_4d_glome_lift_4x_f32(&[pts[0], pts[1], pts[2], pts[3]], focal_origin, focus);
-        let hi = hf_4d_glome_lift_4x_f32(&[pts[4], pts[5], pts[6], pts[7]], focal_origin, focus);
-        [lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]]
-    }
+    let lo = hf_4d_glome_lift_4x_f32(&[pts[0], pts[1], pts[2], pts[3]], focal_origin, focus);
+    let hi = hf_4d_glome_lift_4x_f32(&[pts[4], pts[5], pts[6], pts[7]], focal_origin, focus);
+    [lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]]
 }
 
 /// Zero-transpose SoA 8-wide AVX2/FMA Hyper-Focal 4D Glome `S^3` stereographic lift.
@@ -338,10 +340,16 @@ pub fn hf_4d_glome_lift_8x_soa_f32(
     focal_origin: [f32; 3],
     focus: f32,
 ) -> ([f32; 8], [f32; 8], [f32; 8], [f32; 8]) {
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    #[cfg(target_arch = "x86_64")]
     {
-        // SAFETY: `avx2` + `fma` are enabled at compile time and all input/output arrays are fixed 8-element buffers.
-        unsafe {
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn inner(
+            xs: &[f32; 8],
+            ys: &[f32; 8],
+            zs: &[f32; 8],
+            focal_origin: [f32; 3],
+            focus: f32,
+        ) -> ([f32; 8], [f32; 8], [f32; 8], [f32; 8]) {
             use std::arch::x86_64::*;
             let f = focus.abs().max(0.25);
             let f2 = f * f;
@@ -364,19 +372,20 @@ pub fn hf_4d_glome_lift_8x_soa_f32(
             _mm256_storeu_ps(qw.as_mut_ptr(), _mm256_mul_ps(_mm256_sub_ps(f2v, r2), inv_d));
             (qx, qy, qz, qw)
         }
-    }
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
-    {
-        let (mut qx, mut qy, mut qz, mut qw) = ([0.0_f32; 8], [0.0_f32; 8], [0.0_f32; 8], [0.0_f32; 8]);
-        for i in 0..8 {
-            let q = crate::hyperfocal::hf_4d_glome_lift_f32([xs[i], ys[i], zs[i]], focal_origin, focus);
-            qx[i] = q[0];
-            qy[i] = q[1];
-            qz[i] = q[2];
-            qw[i] = q[3];
+        if crate::ecstatica_core::cpu_has_avx2_fma() {
+            // SAFETY: runtime check confirmed AVX2+FMA support.
+            return unsafe { inner(xs, ys, zs, focal_origin, focus) };
         }
-        (qx, qy, qz, qw)
     }
+    let (mut qx, mut qy, mut qz, mut qw) = ([0.0_f32; 8], [0.0_f32; 8], [0.0_f32; 8], [0.0_f32; 8]);
+    for i in 0..8 {
+        let q = crate::hyperfocal::hf_4d_glome_lift_f32([xs[i], ys[i], zs[i]], focal_origin, focus);
+        qx[i] = q[0];
+        qy[i] = q[1];
+        qz[i] = q[2];
+        qw[i] = q[3];
+    }
+    (qx, qy, qz, qw)
 }
 
 /// 4-wide SIMD conservative ray-vs-bounding-conic-frustum reject (`bit i == 1` means lane `i` safely rejected).
@@ -392,10 +401,20 @@ pub fn ray_bounding_cone_reject_4wide(
     max_len: f32,
     pad_r: f32,
 ) -> u8 {
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    #[cfg(target_arch = "x86_64")]
     {
-        // SAFETY: `avx2` + `fma` are enabled at compile time; all inputs are fixed-size arrays.
-        unsafe {
+        #[target_feature(enable = "avx2,fma")]
+        #[allow(clippy::too_many_arguments)]
+        unsafe fn inner(
+            ro: [f32; 3],
+            rds: &[[f32; 3]; 4],
+            t_maxs: &[f32; 4],
+            apex: [f32; 3],
+            axis: [f32; 3],
+            sin_half: f32,
+            max_len: f32,
+            pad_r: f32,
+        ) -> u8 {
             use std::arch::x86_64::*;
             let len = max_len.max(1e-4);
             let slope = sin_half.max(0.0);
@@ -471,17 +490,18 @@ pub fn ray_bounding_cone_reject_4wide(
 
             (_mm_movemask_ps(_mm_or_ps(slab_miss, cone_miss)) & 0xF) as u8
         }
-    }
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
-    {
-        let mut mask = 0u8;
-        for lane in 0..4usize {
-            if ray_bounding_cone_reject(ro, rds[lane], t_maxs[lane], apex, axis, sin_half, max_len, pad_r) {
-                mask |= 1u8 << lane;
-            }
+        if crate::ecstatica_core::cpu_has_avx2_fma() {
+            // SAFETY: runtime check confirmed AVX2+FMA support.
+            return unsafe { inner(ro, rds, t_maxs, apex, axis, sin_half, max_len, pad_r) };
         }
-        mask
     }
+    let mut mask = 0u8;
+    for lane in 0..4usize {
+        if ray_bounding_cone_reject(ro, rds[lane], t_maxs[lane], apex, axis, sin_half, max_len, pad_r) {
+            mask |= 1u8 << lane;
+        }
+    }
+    mask
 }
 
 struct CranioLobeSoA {
@@ -532,7 +552,6 @@ fn gauss_sym(
     (g, -2.0 * dv * inv_sv * g, -2.0 * dt * inv_st * sgn_th * g)
 }
 
-#[cfg(any(test, not(all(target_arch = "x86_64", target_feature = "avx2"))))]
 #[inline(always)]
 fn eval_craniofacial_relief_scalar(v: f32, theta: f32, amp: f32, feminine: bool) -> (f32, f32, f32) {
     if v > 0.98 {
@@ -571,20 +590,10 @@ fn eval_craniofacial_relief_scalar(v: f32, theta: f32, amp: f32, feminine: bool)
 /// Uses an 8-wide AVX2 pre-filter on `e2 <= 6.5` so only overlapping Gaussian lobes evaluate `exp`.
 #[inline(always)]
 pub fn eval_craniofacial_relief(v: f32, theta: f32, amp: f32, feminine: bool) -> (f32, f32, f32) {
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    #[cfg(target_arch = "x86_64")]
     {
-        if v > 0.98 {
-            return (0.0, 0.0, 0.0);
-        }
-        let abs_th = theta.abs();
-        let sgn_th = if theta >= 0.0 { 1.0_f32 } else { -1.0_f32 };
-        let dom_mask = (if abs_th < 1.90 { 0x7Fu32 } else { 0 }) | (if abs_th > 1.25 { 0x80u32 } else { 0 });
-        if dom_mask == 0 {
-            return (0.0, 0.0, 0.0);
-        }
-        let lobes = if feminine { &FEM_LOBE_SOA } else { &MALE_LOBE_SOA };
-        // SAFETY: `x86-64-v3` (`avx2` + `fma`) enabled globally; all `CranioLobeSoA` fields are 8x `f32`.
-        let mut mask = unsafe {
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn mask8_avx2(v: f32, abs_th: f32, lobes: &CranioLobeSoA, dom_mask: u32) -> u32 {
             use std::arch::x86_64::*;
             let dv8 = _mm256_mul_ps(
                 _mm256_sub_ps(_mm256_set1_ps(v), _mm256_loadu_ps(lobes.v0.as_ptr())),
@@ -596,27 +605,38 @@ pub fn eval_craniofacial_relief(v: f32, theta: f32, amp: f32, feminine: bool) ->
             );
             let e2 = _mm256_fmadd_ps(dv8, dv8, _mm256_mul_ps(dt8, dt8));
             (_mm256_movemask_ps(_mm256_cmp_ps::<_CMP_LE_OQ>(e2, _mm256_set1_ps(6.5))) as u32) & dom_mask
-        };
-        let mut val = 0.0_f32;
-        let mut dv = 0.0_f32;
-        let mut dth = 0.0_f32;
-        while mask != 0 {
-            let li = mask.trailing_zeros() as usize;
-            mask &= mask - 1;
-            let (g, gv, gt) = gauss_sym(
-                v, abs_th, sgn_th, lobes.v0[li], lobes.inv_sv[li], lobes.t0[li], lobes.inv_st[li],
-                lobes.w[li] * amp,
-            );
-            val += g;
-            dv += gv;
-            dth += gt;
         }
-        (val, dv, dth)
+        if crate::ecstatica_core::cpu_has_avx2_fma() {
+            if v > 0.98 {
+                return (0.0, 0.0, 0.0);
+            }
+            let abs_th = theta.abs();
+            let sgn_th = if theta >= 0.0 { 1.0_f32 } else { -1.0_f32 };
+            let dom_mask = (if abs_th < 1.90 { 0x7Fu32 } else { 0 }) | (if abs_th > 1.25 { 0x80u32 } else { 0 });
+            if dom_mask == 0 {
+                return (0.0, 0.0, 0.0);
+            }
+            let lobes = if feminine { &FEM_LOBE_SOA } else { &MALE_LOBE_SOA };
+            // SAFETY: runtime check confirmed AVX2+FMA support.
+            let mut mask = unsafe { mask8_avx2(v, abs_th, lobes, dom_mask) };
+            let mut val = 0.0_f32;
+            let mut dv = 0.0_f32;
+            let mut dth = 0.0_f32;
+            while mask != 0 {
+                let li = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let (g, gv, gt) = gauss_sym(
+                    v, abs_th, sgn_th, lobes.v0[li], lobes.inv_sv[li], lobes.t0[li], lobes.inv_st[li],
+                    lobes.w[li] * amp,
+                );
+                val += g;
+                dv += gv;
+                dth += gt;
+            }
+            return (val, dv, dth);
+        }
     }
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
-    {
-        eval_craniofacial_relief_scalar(v, theta, amp, feminine)
-    }
+    eval_craniofacial_relief_scalar(v, theta, amp, feminine)
 }
 
 /// Closed-form harmonic rocky faceting for `RevolutionLathe` `MossStone` boulders.

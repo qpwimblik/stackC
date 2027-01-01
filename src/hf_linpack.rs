@@ -151,7 +151,7 @@ fn dgemm_sub_scalar(
     }
 }
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2", enable = "fma")]
 unsafe fn dgemm_sub_avx2_fma(
     a_ptr: *mut f64,
@@ -416,7 +416,7 @@ pub fn run_classic_linpack_f64(n: usize, pool: Option<&ParallelPool>) -> Linpack
                     pl.par_for(rem_cols, col_chunk, |cs, ce| {
                         // SAFETY: Column range [k1+cs..k1+ce] is disjoint per task while reading L(k0..k1).
                         unsafe {
-                            dtrsm_u12_cols(ptr.get_mut(0) as *mut f64, dim, k0, k1, k1 + cs, k1 + ce);
+                            dtrsm_u12_cols(ptr.as_mut_ptr(), dim, k0, k1, k1 + cs, k1 + ce);
                         }
                     });
                 } else {
@@ -442,7 +442,7 @@ pub fn run_classic_linpack_f64(n: usize, pool: Option<&ParallelPool>) -> Linpack
                     let row_chunk = (((rem_rows / (pl.thread_count() * 2)).max(16) + 3) & !3).max(4);
                     pl.par_for(rem_rows, row_chunk, |rs, re| {
                         // SAFETY: Each task gets disjoint rows `k1 + rs .. k1 + re` while reading `u_pack`.
-                        let base_ptr = unsafe { ptr.get_mut(0) as *mut f64 };
+                        let base_ptr = ptr.as_mut_ptr();
                         dgemm_sub_block(
                             base_ptr,
                             u_addr as *const f64,
@@ -601,7 +601,7 @@ pub fn bench_ternary_w158_mt(quick: bool, pool: &ParallelPool) -> KernelBenchCar
     let t0 = Instant::now();
     pool.par_for(blocks, blk_chunk, |bs, be| {
         // SAFETY: Disjoint block range [bs*32..be*32] inside `out_tl3` never aliases across threads.
-        let dst = unsafe { std::slice::from_raw_parts_mut(out_ptr.get_mut(bs * 32), (be - bs) * 32) };
+        let dst = unsafe { std::slice::from_raw_parts_mut(out_ptr.add_ptr(bs * 32), (be - bs) * 32) };
         for _ in 0..reps {
             tl3_gemv_w158a8_blocks(&tm, bs, be, &lut, dst);
         }
@@ -613,7 +613,7 @@ pub fn bench_ternary_w158_mt(quick: bool, pool: &ParallelPool) -> KernelBenchCar
     let t1 = Instant::now();
     pool.par_for(rows, row_chunk, |rs, re| {
         // SAFETY: Disjoint row range [rs..re] inside `out_i2s` never aliases across threads.
-        let dst = unsafe { std::slice::from_raw_parts_mut(i2s_ptr.get_mut(rs), re - rs) };
+        let dst = unsafe { std::slice::from_raw_parts_mut(i2s_ptr.add_ptr(rs), re - rs) };
         for _ in 0..reps {
             i2s_gemv_w158a8_rows(&im, rs, re, &xp, x_sum, dst);
         }

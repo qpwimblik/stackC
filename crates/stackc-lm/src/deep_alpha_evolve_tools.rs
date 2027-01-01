@@ -184,30 +184,32 @@ pub fn probe_ollama_ps_vram() -> Vec<(String, u64)> {
     }
 }
 
-fn decode_chunked_body(raw: &str) -> String {
-    let mut out = String::new();
+fn decode_chunked_body_bytes(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
     let mut rem = raw;
-    loop {
-        let Some((size_line, after)) = rem.split_once("\r\n") else {
+    while !rem.is_empty() {
+        let Some(pos) = rem.windows(2).position(|w| w == b"\r\n") else {
             break;
         };
+        let size_line = String::from_utf8_lossy(&rem[..pos]);
         let hex_part = size_line.split(';').next().unwrap_or("").trim();
         let Ok(chunk_len) = usize::from_str_radix(hex_part, 16) else {
-            return raw.to_string();
+            return raw.to_vec();
         };
         if chunk_len == 0 {
             break;
         }
+        let after = &rem[pos + 2..];
         if after.len() < chunk_len {
-            out.push_str(after);
+            out.extend_from_slice(after);
             break;
         }
-        out.push_str(&after[..chunk_len]);
-        let next_pos = (chunk_len + 2).min(after.len());
+        out.extend_from_slice(&after[..chunk_len]);
+        let next_pos = chunk_len.checked_add(2).unwrap_or(after.len()).min(after.len());
         rem = &after[next_pos..];
     }
     if out.is_empty() {
-        raw.to_string()
+        raw.to_vec()
     } else {
         out
     }
@@ -258,10 +260,11 @@ fn http_loopback_request(
             Err(e) => return Err(format!("ai_read_err:{}", e)),
         }
     }
-    let text = String::from_utf8_lossy(&raw).into_owned();
-    let Some((hdrs, body)) = text.split_once("\r\n\r\n") else {
+    let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
         return Err("ai_malformed_http".to_string());
     };
+    let hdrs = String::from_utf8_lossy(&raw[..hdr_end]);
+    let body_bytes = &raw[hdr_end + 4..];
     let status_ok = hdrs
         .lines()
         .next()
@@ -274,9 +277,10 @@ fn http_loopback_request(
         ));
     }
     if hdrs.to_ascii_lowercase().contains("transfer-encoding: chunked") {
-        Ok(decode_chunked_body(body))
+        let decoded = decode_chunked_body_bytes(body_bytes);
+        Ok(String::from_utf8_lossy(&decoded).into_owned())
     } else {
-        Ok(body.to_string())
+        Ok(String::from_utf8_lossy(body_bytes).into_owned())
     }
 }
 
@@ -1825,5 +1829,13 @@ mod tests {
         assert_eq!(rat.as_deref(), Some("verify invariants"));
         assert!((effort_label_to_float("high") - 0.8).abs() < 1e-5);
         assert!((effort_label_to_float("low") - 0.1).abs() < 1e-5);
+    }
+
+    #[test]
+    fn decode_chunked_body_bytes_handles_split_utf8() {
+        // "é" is [0xC3, 0xA9] split across two 1-byte chunks
+        let raw = b"1\r\n\xC3\r\n1\r\n\xA9\r\n0\r\n\r\n";
+        let decoded = super::decode_chunked_body_bytes(raw);
+        assert_eq!(String::from_utf8(decoded).expect("utf8"), "é");
     }
 }

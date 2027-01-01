@@ -1253,8 +1253,12 @@ fn eval_default_physics_track_clip(
         if cf.eye[1] < 0.72 {
             cam_clip_ok = false;
         }
-        let start_i = cg.player_ellip_end.min(cg.soa.count);
-        for i in start_i..cg.soa.count {
+        let skip_lo = cg.static_ellip_count.min(cg.soa.count);
+        let skip_hi = cg.player_ellip_end.min(cg.soa.count);
+        for i in 0..cg.soa.count {
+            if i >= skip_lo && i < skip_hi {
+                continue;
+            }
             let mat = cg.soa.mat_id[i];
             if cg.soa.emissive[i] >= 0.8 || mat == MaterialKind::CloudMist as u8 || mat == MaterialKind::PlasmaRing as u8 {
                 continue;

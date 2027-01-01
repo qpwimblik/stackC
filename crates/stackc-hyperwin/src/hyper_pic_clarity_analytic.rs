@@ -26,10 +26,10 @@ use std::ffi::c_void;
 
 use stackc::hf_tspline_cuda::CudaMiniRuntime;
 
-/// Pure-PTX Analytic Ultra 2.0 kernel bundle (`.version 7.8`, `.target sm_70`, `.address_size 64`).
+/// Pure-PTX Analytic Ultra 2.0 kernel bundle (`.version 6.0`, `.target sm_50`, `.address_size 64`).
 pub const HC_ANALYTIC_ULTRA2_PTX: &str = concat!(
-    ".version 7.8\n",
-    ".target sm_70\n",
+    ".version 6.0\n",
+    ".target sm_50\n",
     ".address_size 64\n\n",
 
     // =========================================================================

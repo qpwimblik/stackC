@@ -22,8 +22,8 @@ pub use crate::hf_cuda_runtime::*;
 // ============================================================================
 
 const HF_TRACE_PTX_SRC: &str = concat!(
-    ".version 7.8\n",
-    ".target sm_80\n",
+    ".version 6.0\n",
+    ".target sm_50\n",
     ".address_size 64\n\n",
     ".visible .entry hf_tspline_trace_compact64_kernel(\n",
     "    .param .u64 p_patches,\n",
@@ -204,9 +204,18 @@ pub fn trace_compact64_cuda(
         }
     };
     let n_pix = w * h;
-    let d_patches = rt.alloc_u64(patches.len().max(1) * 64)?;
-    let d_rgba = rt.alloc_u64(n_pix * 4)?;
-    let d_z = rt.alloc_u64(n_pix * 4)?;
+    let d_patches = match rt.alloc_u64(patches.len().max(1) * 64) {
+        Ok(p) => p,
+        Err(e) => { rt.unload_module(module); return Err(e); }
+    };
+    let d_rgba = match rt.alloc_u64(n_pix * 4) {
+        Ok(p) => p,
+        Err(e) => { rt.free(d_patches); rt.unload_module(module); return Err(e); }
+    };
+    let d_z = match rt.alloc_u64(n_pix * 4) {
+        Ok(p) => p,
+        Err(e) => { rt.free(d_rgba); rt.free(d_patches); rt.unload_module(module); return Err(e); }
+    };
     let res = (|| -> Result<(Vec<u32>, Vec<f32>, f32), String> {
         rt.htod_slice(d_patches, patches)?;
         let mut p_patches = d_patches;
@@ -328,36 +337,6 @@ struct PatchBuildItem {
     bmax: [f32; 3],
 }
 
-fn split_longest_axis(items: &mut [PatchBuildItem]) -> usize {
-    if items.len() <= 1 {
-        return items.len();
-    }
-    let mut cmin = items[0].centroid;
-    let mut cmax = items[0].centroid;
-    for it in items.iter() {
-        for a in 0..3 {
-            cmin[a] = cmin[a].min(it.centroid[a]);
-            cmax[a] = cmax[a].max(it.centroid[a]);
-        }
-    }
-    let ex = cmax[0] - cmin[0];
-    let ey = cmax[1] - cmin[1];
-    let ez = cmax[2] - cmin[2];
-    let axis = if ex >= ey && ex >= ez {
-        0
-    } else if ey >= ez {
-        1
-    } else {
-        2
-    };
-    items.sort_unstable_by(|a, b| {
-        a.centroid[axis]
-            .partial_cmp(&b.centroid[axis])
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    items.len() / 2
-}
-
 fn items_bounds(items: &[PatchBuildItem]) -> ([f32; 3], [f32; 3]) {
     let mut bmin = [1.0e30_f32; 3];
     let mut bmax = [-1.0e30_f32; 3];
@@ -368,6 +347,112 @@ fn items_bounds(items: &[PatchBuildItem]) -> ([f32; 3], [f32; 3]) {
         }
     }
     (bmin, bmax)
+}
+
+#[inline]
+fn box_half_area(bmin: [f32; 3], bmax: [f32; 3]) -> f32 {
+    let ex = (bmax[0] - bmin[0]).max(0.0);
+    let ey = (bmax[1] - bmin[1]).max(0.0);
+    let ez = (bmax[2] - bmin[2]).max(0.0);
+    ex * (ey + ez) + ey * ez
+}
+
+/// 8-bin Surface Area Heuristic (SAH) linear-time `O(N)` partitioner over all 3 axes.
+/// Falls back cleanly to longest-axis midpoint when centroids are degenerate.
+fn split_sah_8bin(items: &mut [PatchBuildItem]) -> usize {
+    const BINS: usize = 8;
+    let n = items.len();
+    if n <= 1 {
+        return n;
+    }
+    let mut cmin = items[0].centroid;
+    let mut cmax = items[0].centroid;
+    for it in items.iter() {
+        for a in 0..3 {
+            cmin[a] = cmin[a].min(it.centroid[a]);
+            cmax[a] = cmax[a].max(it.centroid[a]);
+        }
+    }
+
+    let mut best_cost = f32::INFINITY;
+    let mut best_axis = 0usize;
+    let mut best_split_bin = BINS / 2;
+
+    for axis in 0..3usize {
+        let extent = cmax[axis] - cmin[axis];
+        if extent <= 1e-5 {
+            continue;
+        }
+        let inv_ext = (BINS as f32) / extent;
+        let mut b_cnt = [0usize; BINS];
+        let mut b_min = [[1.0e30_f32; 3]; BINS];
+        let mut b_max = [[-1.0e30_f32; 3]; BINS];
+        for it in items.iter() {
+            let bin = (((it.centroid[axis] - cmin[axis]) * inv_ext) as usize).min(BINS - 1);
+            b_cnt[bin] += 1;
+            for a in 0..3 {
+                b_min[bin][a] = b_min[bin][a].min(it.bmin[a]);
+                b_max[bin][a] = b_max[bin][a].max(it.bmax[a]);
+            }
+        }
+        let mut l_cnt = [0usize; BINS - 1];
+        let mut l_area = [0.0_f32; BINS - 1];
+        let mut cur_min = [1.0e30_f32; 3];
+        let mut cur_max = [-1.0e30_f32; 3];
+        let mut acc_n = 0usize;
+        for b in 0..(BINS - 1) {
+            if b_cnt[b] > 0 {
+                for a in 0..3 {
+                    cur_min[a] = cur_min[a].min(b_min[b][a]);
+                    cur_max[a] = cur_max[a].max(b_max[b][a]);
+                }
+                acc_n += b_cnt[b];
+            }
+            l_cnt[b] = acc_n;
+            l_area[b] = if acc_n > 0 { box_half_area(cur_min, cur_max) } else { 0.0 };
+        }
+        cur_min = [1.0e30_f32; 3];
+        cur_max = [-1.0e30_f32; 3];
+        acc_n = 0;
+        for b in (1..BINS).rev() {
+            if b_cnt[b] > 0 {
+                for a in 0..3 {
+                    cur_min[a] = cur_min[a].min(b_min[b][a]);
+                    cur_max[a] = cur_max[a].max(b_max[b][a]);
+                }
+                acc_n += b_cnt[b];
+            }
+            let ln = l_cnt[b - 1];
+            if ln > 0 && acc_n > 0 {
+                let r_area = box_half_area(cur_min, cur_max);
+                let cost = l_area[b - 1] * (ln as f32) + r_area * (acc_n as f32);
+                if cost < best_cost {
+                    best_cost = cost;
+                    best_axis = axis;
+                    best_split_bin = b;
+                }
+            }
+        }
+    }
+
+    if best_cost.is_finite() {
+        let extent = (cmax[best_axis] - cmin[best_axis]).max(1e-6);
+        let split_pos = cmin[best_axis] + extent * ((best_split_bin as f32) / (BINS as f32));
+        let mut l = 0usize;
+        let mut r = n;
+        while l < r {
+            if items[l].centroid[best_axis] < split_pos {
+                l += 1;
+            } else {
+                r -= 1;
+                items.swap(l, r);
+            }
+        }
+        if l > 0 && l < n {
+            return l;
+        }
+    }
+    n / 2
 }
 
 fn build_bvh4_recursive(
@@ -399,7 +484,7 @@ fn build_bvh4_recursive(
             s = e;
         }
     } else {
-        let mid = split_longest_axis(items);
+        let mid = split_sah_8bin(items);
         let (left, right) = items.split_at_mut(mid);
         let mut push_half = |slice: &mut [PatchBuildItem], base: usize| {
             if slice.is_empty() {
@@ -409,7 +494,7 @@ fn build_bvh4_recursive(
                 ranges[n_children] = (base, base + slice.len());
                 n_children += 1;
             } else {
-                let q = split_longest_axis(slice);
+                let q = split_sah_8bin(slice);
                 if q > 0 && q < slice.len() {
                     ranges[n_children] = (base, base + q);
                     n_children += 1;
@@ -544,8 +629,8 @@ pub struct Compact64RtUniforms {
 /// Exact PTX Wide-BVH4 tracer + GPU ReSTIR DI (initial RIS + BVH4 first-hit shadow ray +
 /// temporal merge + unbiased pairwise MIS spatial reuse) + `CompactGBuffer64` emission.
 pub const HF_TRACE_BVH4_RESTIR_PTX: &str = concat!(
-    ".version 7.8\n",
-    ".target sm_80\n",
+    ".version 6.0\n",
+    ".target sm_50\n",
     ".address_size 64\n\n",
     // =========================================================================
     // Kernel 1: Wide-BVH4 Front-to-Back Tracer + CompactGBuffer64
@@ -558,11 +643,12 @@ pub const HF_TRACE_BVH4_RESTIR_PTX: &str = concat!(
     "    .param .u64 p_out_gbuf,\n",
     "    .param .u64 p_uniforms\n",
     ")\n{\n",
-    "    .local .align 4 .b8 stk[128];\n",
-    "    .reg .pred %p<14>;\n",
-    "    .reg .u32 %r<44>;\n",
-    "    .reg .u64 %rd<22>;\n",
-    "    .reg .f32 %f<64>;\n",
+    "    .local .align 4 .b8 stk[256];\n",
+    "    .local .align 4 .b8 stkt[128];\n",
+    "    .reg .pred %p<16>;\n",
+    "    .reg .u32 %r<48>;\n",
+    "    .reg .u64 %rd<24>;\n",
+    "    .reg .f32 %f<96>;\n",
     "    mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mad.lo.u32 %r3, %r0, %r1, %r2;\n",
     "    mov.u32 %r4, %ctaid.y; mov.u32 %r5, %ntid.y; mov.u32 %r6, %tid.y; mad.lo.u32 %r7, %r4, %r5, %r6;\n",
     "    ld.param.u64 %rd0, [p_uniforms];\n",
@@ -585,52 +671,73 @@ pub const HF_TRACE_BVH4_RESTIR_PTX: &str = concat!(
     "    mul.f32 %f19, %f16, %f16; fma.rn.f32 %f19, %f17, %f17, %f19; fma.rn.f32 %f19, %f18, %f18, %f19;\n",
     "    sqrt.rn.f32 %f19, %f19; max.f32 %f19, %f19, 1e-6; mov.f32 %f44, 1.0; div.rn.f32 %f19, %f44, %f19;\n",
     "    mul.f32 %f16, %f16, %f19; mul.f32 %f17, %f17, %f19; mul.f32 %f18, %f18, %f19;\n",
-    "    // Zero-guarded inverse ray direction\n",
-    "    abs.f32 %f20, %f16; setp.lt.f32 %p2, %f20, 1e-6; selp.f32 %f20, 1e6, %f16, %p2; div.rn.f32 %f20, %f44, %f20;\n",
-    "    abs.f32 %f21, %f17; setp.lt.f32 %p2, %f21, 1e-6; selp.f32 %f21, 1e6, %f17, %p2; div.rn.f32 %f21, %f44, %f21;\n",
-    "    abs.f32 %f22, %f18; setp.lt.f32 %p2, %f22, 1e-6; selp.f32 %f22, 1e6, %f18, %p2; div.rn.f32 %f22, %f44, %f22;\n",
+    "    // Sign-preserving zero-guarded inverse ray direction (exact copysign(1e6, rd) when |rd| < 1e-6)\n",
+    "    abs.f32 %f30, %f16; setp.lt.f32 %p2, %f30, 1e-6; selp.f32 %f31, 1.0, %f16, %p2; div.rn.f32 %f20, %f44, %f31;\n",
+    "    setp.lt.f32 %p3, %f16, 0.0; selp.f32 %f32, -1e6, 1e6, %p3; selp.f32 %f20, %f32, %f20, %p2;\n",
+    "    abs.f32 %f30, %f17; setp.lt.f32 %p2, %f30, 1e-6; selp.f32 %f31, 1.0, %f17, %p2; div.rn.f32 %f21, %f44, %f31;\n",
+    "    setp.lt.f32 %p3, %f17, 0.0; selp.f32 %f32, -1e6, 1e6, %p3; selp.f32 %f21, %f32, %f21, %p2;\n",
+    "    abs.f32 %f30, %f18; setp.lt.f32 %p2, %f30, 1e-6; selp.f32 %f31, 1.0, %f18, %p2; div.rn.f32 %f22, %f44, %f31;\n",
+    "    setp.lt.f32 %p3, %f18, 0.0; selp.f32 %f32, -1e6, 1e6, %p3; selp.f32 %f22, %f32, %f22, %p2;\n",
     "    ld.global.nc.v4.f32 {%f23, %f24, %f25, %f26}, [%rd0+32];\n", // eye
+    "    neg.f32 %f64, %f23; mul.f32 %f64, %f64, %f20;\n",
+    "    neg.f32 %f65, %f24; mul.f32 %f65, %f65, %f21;\n",
+    "    neg.f32 %f66, %f25; mul.f32 %f66, %f66, %f22;\n",
     "    ld.param.u64 %rd1, [p_nodes];\n",
     "    ld.param.u64 %rd2, [p_patches];\n",
     "    mov.f32 %f27, 120.0; mov.s32 %r11, -1;\n", // best_t, best_patch
     "    setp.eq.u32 %p2, %r10, 0; @%p2 bra BVH_DONE;\n",
-    "    mov.u64 %rd3, stk;\n",
-    "    mov.u32 %r12, 0;\n",
-    "    st.local.u32 [%rd3], %r12;\n",
+    "    mov.u64 %rd3, stk; mov.u64 %rd22, stkt;\n",
+    "    mov.u32 %r12, 0; mov.f32 %f30, 0.0;\n",
+    "    st.local.u32 [%rd3], %r12; st.local.f32 [%rd22], %f30;\n",
     "    mov.u32 %r13, 1;\n", // sp = 1
     "BVH_LOOP:\n",
     "    setp.eq.u32 %p2, %r13, 0; @%p2 bra BVH_DONE;\n",
     "    sub.u32 %r13, %r13, 1;\n",
-    "    cvt.u64.u32 %rd4, %r13; shl.b64 %rd4, %rd4, 2; add.u64 %rd4, %rd3, %rd4;\n",
-    "    ld.local.u32 %r14, [%rd4];\n", // node_idx
+    "    cvt.u64.u32 %rd4, %r13; shl.b64 %rd4, %rd4, 2;\n",
+    "    add.u64 %rd23, %rd22, %rd4; ld.local.f32 %f30, [%rd23];\n",
+    "    setp.ge.f32 %p2, %f30, %f27; @%p2 bra BVH_LOOP;\n",
+    "    add.u64 %rd4, %rd3, %rd4; ld.local.u32 %r14, [%rd4];\n", // node_idx
     "    cvt.u64.u32 %rd5, %r14; shl.b64 %rd5, %rd5, 7; add.u64 %rd5, %rd1, %rd5;\n", // 128B stride
-    "    mov.u32 %r15, 0;\n", // slot = 0..4
+    "    // Coalesced 8 x v4 loads for entire 128B WideBvh4Node\n",
+    "    ld.global.nc.v4.f32 {%f68, %f69, %f70, %f71}, [%rd5+0];\n",
+    "    ld.global.nc.v4.f32 {%f72, %f73, %f74, %f75}, [%rd5+16];\n",
+    "    ld.global.nc.v4.f32 {%f76, %f77, %f78, %f79}, [%rd5+32];\n",
+    "    ld.global.nc.v4.f32 {%f80, %f81, %f82, %f83}, [%rd5+48];\n",
+    "    ld.global.nc.v4.f32 {%f84, %f85, %f86, %f87}, [%rd5+64];\n",
+    "    ld.global.nc.v4.f32 {%f88, %f89, %f90, %f91}, [%rd5+80];\n",
+    "    ld.global.nc.v4.s32 {%r36, %r37, %r38, %r39}, [%rd5+96];\n",
+    "    ld.global.nc.v4.u32 {%r40, %r41, %r42, %r43}, [%rd5+112];\n",
+    "    mov.s32 %r44, -1; mov.s32 %r45, -1; mov.s32 %r46, -1; mov.s32 %r47, -1;\n",
+    "    mov.f32 %f92, 1e30; mov.f32 %f93, 1e30; mov.f32 %f94, 1e30; mov.f32 %f95, 1e30;\n",
+    "    mov.u32 %r15, 0;\n",
     "SLOT_LOOP:\n",
-    "    setp.ge.u32 %p2, %r15, 4; @%p2 bra BVH_LOOP;\n",
-    "    cvt.u64.u32 %rd6, %r15; shl.b64 %rd6, %rd6, 2; add.u64 %rd7, %rd5, %rd6;\n",
-    "    ld.global.nc.s32 %r16, [%rd7+96];\n", // child_meta[slot]
+    "    setp.ge.u32 %p2, %r15, 4; @%p2 bra SORT_PUSH;\n",
+    "    setp.eq.u32 %p2, %r15, 0; selp.s32 %r16, %r36, %r37, %p2; selp.u32 %r18, %r40, %r41, %p2;\n",
+    "    selp.f32 %f28, %f68, %f69, %p2; selp.f32 %f29, %f80, %f81, %p2;\n",
+    "    selp.f32 %f30, %f72, %f73, %p2; selp.f32 %f31, %f84, %f85, %p2;\n",
+    "    selp.f32 %f32, %f76, %f77, %p2; selp.f32 %f33, %f88, %f89, %p2;\n",
+    "    setp.eq.u32 %p2, %r15, 2; selp.s32 %r16, %r38, %r16, %p2; selp.u32 %r18, %r42, %r18, %p2;\n",
+    "    selp.f32 %f28, %f70, %f28, %p2; selp.f32 %f29, %f82, %f29, %p2;\n",
+    "    selp.f32 %f30, %f74, %f30, %p2; selp.f32 %f31, %f86, %f31, %p2;\n",
+    "    selp.f32 %f32, %f78, %f32, %p2; selp.f32 %f33, %f90, %f33, %p2;\n",
+    "    setp.eq.u32 %p2, %r15, 3; selp.s32 %r16, %r39, %r16, %p2; selp.u32 %r18, %r43, %r18, %p2;\n",
+    "    selp.f32 %f28, %f71, %f28, %p2; selp.f32 %f29, %f83, %f29, %p2;\n",
+    "    selp.f32 %f30, %f75, %f30, %p2; selp.f32 %f31, %f87, %f31, %p2;\n",
+    "    selp.f32 %f32, %f79, %f32, %p2; selp.f32 %f33, %f91, %f33, %p2;\n",
     "    setp.eq.s32 %p2, %r16, 0; @%p2 bra NEXT_SLOT;\n",
-    "    ld.global.nc.f32 %f28, [%rd7+0];  ld.global.nc.f32 %f29, [%rd7+48];\n", // min_x, max_x
-    "    ld.global.nc.f32 %f30, [%rd7+16]; ld.global.nc.f32 %f31, [%rd7+64];\n", // min_y, max_y
-    "    ld.global.nc.f32 %f32, [%rd7+32]; ld.global.nc.f32 %f33, [%rd7+80];\n", // min_z, max_z
-    "    sub.f32 %f34, %f28, %f23; mul.f32 %f34, %f34, %f20;\n",
-    "    sub.f32 %f35, %f29, %f23; mul.f32 %f35, %f35, %f20;\n",
+    "    fma.rn.f32 %f34, %f28, %f20, %f64; fma.rn.f32 %f35, %f29, %f20, %f64;\n",
     "    min.f32 %f36, %f34, %f35; max.f32 %f37, %f34, %f35;\n",
-    "    sub.f32 %f34, %f30, %f24; mul.f32 %f34, %f34, %f21;\n",
-    "    sub.f32 %f35, %f31, %f24; mul.f32 %f35, %f35, %f21;\n",
+    "    fma.rn.f32 %f34, %f30, %f21, %f65; fma.rn.f32 %f35, %f31, %f21, %f65;\n",
     "    min.f32 %f38, %f34, %f35; max.f32 %f39, %f34, %f35;\n",
     "    max.f32 %f36, %f36, %f38; min.f32 %f37, %f37, %f39;\n",
-    "    sub.f32 %f34, %f32, %f25; mul.f32 %f34, %f34, %f22;\n",
-    "    sub.f32 %f35, %f33, %f25; mul.f32 %f35, %f35, %f22;\n",
+    "    fma.rn.f32 %f34, %f32, %f22, %f66; fma.rn.f32 %f35, %f33, %f22, %f66;\n",
     "    min.f32 %f38, %f34, %f35; max.f32 %f39, %f34, %f35;\n",
     "    max.f32 %f36, %f36, %f38; min.f32 %f37, %f37, %f39;\n",
     "    max.f32 %f36, %f36, 0.0;\n",
     "    setp.gt.f32 %p2, %f36, %f37; setp.ge.f32 %p3, %f36, %f27; or.pred %p2, %p2, %p3;\n",
     "    @%p2 bra NEXT_SLOT;\n",
-    "    setp.gt.s32 %p4, %r16, 0; @%p4 bra PUSH_NODE;\n",
-    "    // Leaf: test leaf_count contiguous CompactTSplinePatch64 bounding spheres\n",
-    "    neg.s32 %r17, %r16; sub.s32 %r17, %r17, 1;\n", // first_patch
-    "    ld.global.nc.u32 %r18, [%rd7+112];\n",        // leaf_count
+    "    setp.gt.s32 %p4, %r16, 0; @%p4 bra REC_NODE;\n",
+    "    neg.s32 %r17, %r16; sub.s32 %r17, %r17, 1;\n",
     "    add.u32 %r19, %r17, %r18;\n",
     "LEAF_LOOP:\n",
     "    setp.ge.u32 %p2, %r17, %r19; @%p2 bra NEXT_SLOT;\n",
@@ -647,16 +754,34 @@ pub const HF_TRACE_BVH4_RESTIR_PTX: &str = concat!(
     "    @%p4 mov.f32 %f27, %f52; @%p4 mov.s32 %r11, %r17;\n",
     "LEAF_NEXT:\n",
     "    add.u32 %r17, %r17, 1; bra LEAF_LOOP;\n",
-    "PUSH_NODE:\n",
+    "REC_NODE:\n",
     "    sub.s32 %r20, %r16, 1;\n",
-    "    setp.lt.u32 %p3, %r13, 31;\n",
-    "    @%p3 cvt.u64.u32 %rd8, %r13;\n",
-    "    @%p3 shl.b64 %rd8, %rd8, 2;\n",
-    "    @%p3 add.u64 %rd8, %rd3, %rd8;\n",
-    "    @%p3 st.local.u32 [%rd8], %r20;\n",
-    "    @%p3 add.u32 %r13, %r13, 1;\n",
+    "    setp.eq.u32 %p2, %r15, 0; @%p2 mov.s32 %r44, %r20; @%p2 mov.f32 %f92, %f36;\n",
+    "    setp.eq.u32 %p2, %r15, 1; @%p2 mov.s32 %r45, %r20; @%p2 mov.f32 %f93, %f36;\n",
+    "    setp.eq.u32 %p2, %r15, 2; @%p2 mov.s32 %r46, %r20; @%p2 mov.f32 %f94, %f36;\n",
+    "    setp.eq.u32 %p2, %r15, 3; @%p2 mov.s32 %r47, %r20; @%p2 mov.f32 %f95, %f36;\n",
     "NEXT_SLOT:\n",
     "    add.u32 %r15, %r15, 1; bra SLOT_LOOP;\n",
+    "SORT_PUSH:\n",
+    "    setp.lt.f32 %p2, %f92, %f93; @%p2 mov.f32 %f34, %f92; @%p2 mov.f32 %f92, %f93; @%p2 mov.f32 %f93, %f34;\n",
+    "    @%p2 mov.s32 %r20, %r44; @%p2 mov.s32 %r44, %r45; @%p2 mov.s32 %r45, %r20;\n",
+    "    setp.lt.f32 %p2, %f94, %f95; @%p2 mov.f32 %f34, %f94; @%p2 mov.f32 %f94, %f95; @%p2 mov.f32 %f95, %f34;\n",
+    "    @%p2 mov.s32 %r20, %r46; @%p2 mov.s32 %r46, %r47; @%p2 mov.s32 %r47, %r20;\n",
+    "    setp.lt.f32 %p2, %f92, %f94; @%p2 mov.f32 %f34, %f92; @%p2 mov.f32 %f92, %f94; @%p2 mov.f32 %f94, %f34;\n",
+    "    @%p2 mov.s32 %r20, %r44; @%p2 mov.s32 %r44, %r46; @%p2 mov.s32 %r46, %r20;\n",
+    "    setp.lt.f32 %p2, %f93, %f95; @%p2 mov.f32 %f34, %f93; @%p2 mov.f32 %f93, %f95; @%p2 mov.f32 %f95, %f34;\n",
+    "    @%p2 mov.s32 %r20, %r45; @%p2 mov.s32 %r45, %r47; @%p2 mov.s32 %r47, %r20;\n",
+    "    setp.lt.f32 %p2, %f93, %f94; @%p2 mov.f32 %f34, %f93; @%p2 mov.f32 %f93, %f94; @%p2 mov.f32 %f94, %f34;\n",
+    "    @%p2 mov.s32 %r20, %r45; @%p2 mov.s32 %r45, %r46; @%p2 mov.s32 %r46, %r20;\n",
+    "    setp.ge.s32 %p2, %r44, 0; setp.lt.f32 %p3, %f92, %f27; and.pred %p2, %p2, %p3; setp.lt.u32 %p3, %r13, 63; and.pred %p2, %p2, %p3;\n",
+    "    @%p2 cvt.u64.u32 %rd8, %r13; @%p2 shl.b64 %rd8, %rd8, 2; @%p2 add.u64 %rd23, %rd3, %rd8; @%p2 st.local.u32 [%rd23], %r44; @%p2 add.u64 %rd23, %rd22, %rd8; @%p2 st.local.f32 [%rd23], %f92; @%p2 add.u32 %r13, %r13, 1;\n",
+    "    setp.ge.s32 %p2, %r45, 0; setp.lt.f32 %p3, %f93, %f27; and.pred %p2, %p2, %p3; setp.lt.u32 %p3, %r13, 63; and.pred %p2, %p2, %p3;\n",
+    "    @%p2 cvt.u64.u32 %rd8, %r13; @%p2 shl.b64 %rd8, %rd8, 2; @%p2 add.u64 %rd23, %rd3, %rd8; @%p2 st.local.u32 [%rd23], %r45; @%p2 add.u64 %rd23, %rd22, %rd8; @%p2 st.local.f32 [%rd23], %f93; @%p2 add.u32 %r13, %r13, 1;\n",
+    "    setp.ge.s32 %p2, %r46, 0; setp.lt.f32 %p3, %f94, %f27; and.pred %p2, %p2, %p3; setp.lt.u32 %p3, %r13, 63; and.pred %p2, %p2, %p3;\n",
+    "    @%p2 cvt.u64.u32 %rd8, %r13; @%p2 shl.b64 %rd8, %rd8, 2; @%p2 add.u64 %rd23, %rd3, %rd8; @%p2 st.local.u32 [%rd23], %r46; @%p2 add.u64 %rd23, %rd22, %rd8; @%p2 st.local.f32 [%rd23], %f94; @%p2 add.u32 %r13, %r13, 1;\n",
+    "    setp.ge.s32 %p2, %r47, 0; setp.lt.f32 %p3, %f95, %f27; and.pred %p2, %p2, %p3; setp.lt.u32 %p3, %r13, 63; and.pred %p2, %p2, %p3;\n",
+    "    @%p2 cvt.u64.u32 %rd8, %r13; @%p2 shl.b64 %rd8, %rd8, 2; @%p2 add.u64 %rd23, %rd3, %rd8; @%p2 st.local.u32 [%rd23], %r47; @%p2 add.u64 %rd23, %rd22, %rd8; @%p2 st.local.f32 [%rd23], %f95; @%p2 add.u32 %r13, %r13, 1;\n",
+    "    bra BVH_LOOP;\n",
     "BVH_DONE:\n",
     "    mul.wide.u32 %rd9, %r7, %r8; cvt.u64.u32 %rd10, %r3; add.u64 %rd9, %rd9, %rd10;\n",
     "    shl.b64 %rd11, %rd9, 2; shl.b64 %rd12, %rd9, 3;\n",
@@ -727,7 +852,7 @@ pub const HF_TRACE_BVH4_RESTIR_PTX: &str = concat!(
     "    .param .u64 p_out_z,\n",
     "    .param .u64 p_uniforms\n",
     ")\n{\n",
-    "    .local .align 4 .b8 stk[128];\n",
+    "    .local .align 4 .b8 stk[256];\n",
     "    .reg .pred %p<14>;\n",
     "    .reg .u32 %r<48>;\n",
     "    .reg .u64 %rd<24>;\n",
@@ -758,9 +883,12 @@ pub const HF_TRACE_BVH4_RESTIR_PTX: &str = concat!(
     "    mul.f32 %f19, %f16, %f16; fma.rn.f32 %f19, %f17, %f17, %f19; fma.rn.f32 %f19, %f18, %f18, %f19;\n",
     "    sqrt.rn.f32 %f19, %f19; max.f32 %f19, %f19, 1e-6; mov.f32 %f44, 1.0; div.rn.f32 %f19, %f44, %f19;\n",
     "    mul.f32 %f16, %f16, %f19; mul.f32 %f17, %f17, %f19; mul.f32 %f18, %f18, %f19;\n",
-    "    abs.f32 %f20, %f16; setp.lt.f32 %p2, %f20, 1e-6; selp.f32 %f20, 1e6, %f16, %p2; div.rn.f32 %f20, %f44, %f20;\n",
-    "    abs.f32 %f21, %f17; setp.lt.f32 %p2, %f21, 1e-6; selp.f32 %f21, 1e6, %f17, %p2; div.rn.f32 %f21, %f44, %f21;\n",
-    "    abs.f32 %f22, %f18; setp.lt.f32 %p2, %f22, 1e-6; selp.f32 %f22, 1e6, %f18, %p2; div.rn.f32 %f22, %f44, %f22;\n",
+    "    abs.f32 %f30, %f16; setp.lt.f32 %p2, %f30, 1e-6; selp.f32 %f31, 1.0, %f16, %p2; div.rn.f32 %f20, %f44, %f31;\n",
+    "    setp.lt.f32 %p3, %f16, 0.0; selp.f32 %f32, -1e6, 1e6, %p3; selp.f32 %f20, %f32, %f20, %p2;\n",
+    "    abs.f32 %f30, %f17; setp.lt.f32 %p2, %f30, 1e-6; selp.f32 %f31, 1.0, %f17, %p2; div.rn.f32 %f21, %f44, %f31;\n",
+    "    setp.lt.f32 %p3, %f17, 0.0; selp.f32 %f32, -1e6, 1e6, %p3; selp.f32 %f21, %f32, %f21, %p2;\n",
+    "    abs.f32 %f30, %f18; setp.lt.f32 %p2, %f30, 1e-6; selp.f32 %f31, 1.0, %f18, %p2; div.rn.f32 %f22, %f44, %f31;\n",
+    "    setp.lt.f32 %p3, %f18, 0.0; selp.f32 %f32, -1e6, 1e6, %p3; selp.f32 %f22, %f32, %f22, %p2;\n",
     "    ld.global.nc.v4.f32 {%f23, %f24, %f25, %f26}, [%rd0+32];\n",
     "    ld.param.u64 %rd1, [p_nodes];\n",
     "    ld.param.u64 %rd2, [p_patches];\n",
@@ -807,7 +935,7 @@ pub const HF_TRACE_BVH4_RESTIR_PTX: &str = concat!(
     "PLEAFN:\n",
     "    add.u32 %r17, %r17, 1; bra PLEAF;\n",
     "PPUSH:\n",
-    "    sub.s32 %r20, %r16, 1; setp.lt.u32 %p3, %r13, 31;\n",
+    "    sub.s32 %r20, %r16, 1; setp.lt.u32 %p3, %r13, 63;\n",
     "    @%p3 cvt.u64.u32 %rd8, %r13; @%p3 shl.b64 %rd8, %rd8, 2; @%p3 add.u64 %rd8, %rd3, %rd8;\n",
     "    @%p3 st.local.u32 [%rd8], %r20; @%p3 add.u32 %r13, %r13, 1;\n",
     "PNEXT:\n",
@@ -839,7 +967,7 @@ pub const HF_TRACE_BVH4_RESTIR_PTX: &str = concat!(
     "    selp.f32 %f61, %f52, %f61, %p7; selp.f32 %f62, %f54, %f62, %p7;\n",
     "    mul.f32 %f61, %f61, 127.0; cvt.rni.s32.f32 %r30, %f61; and.b32 %r30, %r30, 255;\n",
     "    mul.f32 %f62, %f62, 127.0; cvt.rni.s32.f32 %r31, %f62; and.b32 %r31, %r31, 255; shl.b32 %r31, %r31, 8;\n",
-    "    shl.b32 %r32, %r11, 16; and.b32 %r32, %r32, 0x00FF0000;\n",
+    "    shl.b32 %r32, %r11, 16; and.b32 %r32, %r32, 0xFFFF0000;\n",
     "    or.b32 %r34, %r30, %r31; or.b32 %r34, %r34, %r32;\n",
     "    mul.f32 %f63, %f27, %f27; add.f32 %f63, %f63, 1.0; sqrt.rn.f32 %f63, %f63; add.f32 %f63, %f63, %f27;\n",
     "    lg2.approx.f32 %f63, %f63; mul.f32 %f63, %f63, 0f3DF6A8F6;\n",
@@ -871,7 +999,7 @@ pub const HF_TRACE_BVH4_RESTIR_PTX: &str = concat!(
     "    cvt.rn.f32.u32 %f54, %r36; mul.f32 %f54, %f54, %f53;\n", // w = target_p * n_lights (uniform proposal)
     "    add.f32 %f56, %f56, %f54; add.u32 %r22, %r22, 1;\n",
     "    mul.lo.u32 %r23, %r23, 1664525; add.u32 %r23, %r23, 1013904223;\n",
-    "    and.b32 %r26, %r23, 65535; cvt.rn.f32.u32 %f55, %r26; mul.f32 %f55, %f55, 0f37800000;\n",
+    "    shr.u32 %r26, %r23, 16; cvt.rn.f32.u32 %f55, %r26; mul.f32 %f55, %f55, 0f37800000;\n",
     "    mul.f32 %f55, %f55, %f56; setp.lt.f32 %p7, %f55, %f54; setp.gt.f32 %p8, %f56, 0.0; and.pred %p7, %p7, %p8;\n",
     "    @%p7 mov.u32 %r21, %r25; @%p7 mov.f32 %f57, %f53;\n",
     "    add.u32 %r24, %r24, 1; bra RIS_LOOP;\n",
@@ -886,9 +1014,12 @@ pub const HF_TRACE_BVH4_RESTIR_PTX: &str = concat!(
     "    sqrt.rn.f32 %f66, %f66; sub.f32 %f67, %f66, 0.06;\n", // tmax
     "    max.f32 %f66, %f66, 1e-4; div.rn.f32 %f66, %f44, %f66;\n",
     "    mul.f32 %f58, %f58, %f66; mul.f32 %f59, %f59, %f66; mul.f32 %f60, %f60, %f66;\n",
-    "    abs.f32 %f20, %f58; setp.lt.f32 %p2, %f20, 1e-6; selp.f32 %f20, 1e6, %f58, %p2; div.rn.f32 %f20, %f44, %f20;\n",
-    "    abs.f32 %f21, %f59; setp.lt.f32 %p2, %f21, 1e-6; selp.f32 %f21, 1e6, %f59, %p2; div.rn.f32 %f21, %f44, %f21;\n",
-    "    abs.f32 %f22, %f60; setp.lt.f32 %p2, %f22, 1e-6; selp.f32 %f22, 1e6, %f60, %p2; div.rn.f32 %f22, %f44, %f22;\n",
+    "    abs.f32 %f30, %f58; setp.lt.f32 %p2, %f30, 1e-6; selp.f32 %f31, 1.0, %f58, %p2; div.rn.f32 %f20, %f44, %f31;\n",
+    "    setp.lt.f32 %p3, %f58, 0.0; selp.f32 %f32, -1e6, 1e6, %p3; selp.f32 %f20, %f32, %f20, %p2;\n",
+    "    abs.f32 %f30, %f59; setp.lt.f32 %p2, %f30, 1e-6; selp.f32 %f31, 1.0, %f59, %p2; div.rn.f32 %f21, %f44, %f31;\n",
+    "    setp.lt.f32 %p3, %f59, 0.0; selp.f32 %f32, -1e6, 1e6, %p3; selp.f32 %f21, %f32, %f21, %p2;\n",
+    "    abs.f32 %f30, %f60; setp.lt.f32 %p2, %f30, 1e-6; selp.f32 %f31, 1.0, %f60, %p2; div.rn.f32 %f22, %f44, %f31;\n",
+    "    setp.lt.f32 %p3, %f60, 0.0; selp.f32 %f32, -1e6, 1e6, %p3; selp.f32 %f22, %f32, %f22, %p2;\n",
     "    mov.u32 %r12, 0; st.local.u32 [%rd3], %r12; mov.u32 %r13, 1;\n",
     "S_LOOP:\n",
     "    setp.eq.u32 %p2, %r13, 0; @%p2 bra TEMPORAL;\n",
@@ -929,7 +1060,7 @@ pub const HF_TRACE_BVH4_RESTIR_PTX: &str = concat!(
     "SLEAFN:\n",
     "    add.u32 %r17, %r17, 1; bra SLEAF;\n",
     "SPUSH:\n",
-    "    sub.s32 %r20, %r16, 1; setp.lt.u32 %p3, %r13, 31;\n",
+    "    sub.s32 %r20, %r16, 1; setp.lt.u32 %p3, %r13, 63;\n",
     "    @%p3 cvt.u64.u32 %rd8, %r13; @%p3 shl.b64 %rd8, %rd8, 2; @%p3 add.u64 %rd8, %rd3, %rd8;\n",
     "    @%p3 st.local.u32 [%rd8], %r20; @%p3 add.u32 %r13, %r13, 1;\n",
     "SNEXT:\n",
@@ -941,12 +1072,15 @@ pub const HF_TRACE_BVH4_RESTIR_PTX: &str = concat!(
     "    ld.global.nc.f32 %f53, [%rd17+8];\n",
     "    ld.global.nc.u32 %r41, [%rd17+12];\n",
     "    setp.eq.u32 %p7, %r41, 0; setp.le.f32 %p8, %f53, 1e-6; or.pred %p7, %p7, %p8; @%p7 bra RES_SAVE;\n",
-    "    min.u32 %r41, %r41, 20;\n",
     "    cvt.rn.f32.u32 %f54, %r41;\n",
-    "    div.rn.f32 %f55, %f52, %f53; mul.f32 %f55, %f55, %f53;\n", // preserved effective weight * m_clamped / m_orig
+    "    min.u32 %r42, %r41, 20;\n",
+    "    cvt.rn.f32.u32 %f55, %r42;\n",
+    "    div.rn.f32 %f55, %f55, %f54;\n",
+    "    mul.f32 %f52, %f52, %f55;\n",
+    "    mov.u32 %r41, %r42;\n",
     "    add.f32 %f56, %f56, %f52; add.u32 %r22, %r22, %r41;\n",
     "    mul.lo.u32 %r23, %r23, 1664525; add.u32 %r23, %r23, 1013904223;\n",
-    "    and.b32 %r26, %r23, 65535; cvt.rn.f32.u32 %f60, %r26; mul.f32 %f60, %f60, 0f37800000;\n",
+    "    shr.u32 %r26, %r23, 16; cvt.rn.f32.u32 %f60, %r26; mul.f32 %f60, %f60, 0f37800000;\n",
     "    mul.f32 %f60, %f60, %f56; setp.lt.f32 %p7, %f60, %f52; setp.gt.f32 %p8, %f56, 0.0; and.pred %p7, %p7, %p8;\n",
     "    @%p7 mov.u32 %r21, %r40; @%p7 mov.f32 %f57, %f53;\n",
     "RES_SAVE:\n",
@@ -972,10 +1106,10 @@ pub const HF_TRACE_BVH4_RESTIR_PTX: &str = concat!(
     "    .param .u64 p_out_rgba,\n",
     "    .param .u64 p_uniforms\n",
     ")\n{\n",
-    "    .reg .pred %p<12>;\n",
-    "    .reg .u32 %r<36>;\n",
-    "    .reg .u64 %rd<18>;\n",
-    "    .reg .f32 %f<52>;\n",
+    "    .reg .pred %p<14>;\n",
+    "    .reg .u32 %r<40>;\n",
+    "    .reg .u64 %rd<22>;\n",
+    "    .reg .f32 %f<76>;\n",
     "    mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mad.lo.u32 %r3, %r0, %r1, %r2;\n",
     "    mov.u32 %r4, %ctaid.y; mov.u32 %r5, %ntid.y; mov.u32 %r6, %tid.y; mad.lo.u32 %r7, %r4, %r5, %r6;\n",
     "    ld.param.u64 %rd0, [p_uniforms];\n",
@@ -998,7 +1132,31 @@ pub const HF_TRACE_BVH4_RESTIR_PTX: &str = concat!(
     "    ld.global.nc.f32 %f2, [%rd16+8];\n",   // target_p
     "    ld.global.nc.u32 %r13, [%rd16+12];\n", // m
     "    setp.eq.u64 %p2, %rd15, 0; @%p2 bra SKY_SHADE;\n",
-    "    // Spatial neighbor offsets: (-3,0), (+3,0), (0,-3), (0,+3)\n",
+    "    // Reconstruct receiver world position P_c & unpack center oct-normal n_c\n",
+    "    cvt.rn.f32.u32 %f26, %r3; add.f32 %f26, %f26, 0.5; cvt.rn.f32.u32 %f27, %r8; div.rn.f32 %f26, %f26, %f27; fma.rn.f32 %f26, %f26, 2.0, -1.0;\n",
+    "    cvt.rn.f32.u32 %f28, %r7; add.f32 %f28, %f28, 0.5; cvt.rn.f32.u32 %f29, %r9; div.rn.f32 %f28, %f28, %f29; fma.rn.f32 %f28, %f28, -2.0, 1.0;\n",
+    "    ld.global.nc.v4.f32 {%f30, %f31, %f32, %f33}, [%rd0+32];\n",
+    "    ld.global.nc.v4.f32 {%f34, %f35, %f36, %f37}, [%rd0+48];\n",
+    "    ld.global.nc.v4.f32 {%f38, %f39, %f40, %f41}, [%rd0+64];\n",
+    "    ld.global.nc.v4.f32 {%f42, %f43, %f44, %f45}, [%rd0+80];\n",
+    "    fma.rn.f32 %f46, %f38, %f26, %f34; fma.rn.f32 %f46, %f42, %f28, %f46;\n",
+    "    fma.rn.f32 %f47, %f39, %f26, %f35; fma.rn.f32 %f47, %f43, %f28, %f47;\n",
+    "    fma.rn.f32 %f48, %f40, %f26, %f36; fma.rn.f32 %f48, %f44, %f28, %f48;\n",
+    "    mul.f32 %f49, %f46, %f46; fma.rn.f32 %f49, %f47, %f47, %f49; fma.rn.f32 %f49, %f48, %f48, %f49;\n",
+    "    sqrt.rn.f32 %f49, %f49; max.f32 %f49, %f49, 1e-6; mov.f32 %f50, 1.0; div.rn.f32 %f49, %f50, %f49;\n",
+    "    mul.f32 %f46, %f46, %f49; mul.f32 %f47, %f47, %f49; mul.f32 %f48, %f48, %f49;\n",
+    "    fma.rn.f32 %f30, %f46, %f0, %f30; fma.rn.f32 %f31, %f47, %f0, %f31; fma.rn.f32 %f32, %f48, %f0, %f32;\n",
+    "    cvt.u32.u64 %r35, %rd15; shl.b32 %r36, %r35, 24; shr.s32 %r36, %r36, 24; shl.b32 %r37, %r35, 16; shr.s32 %r37, %r37, 24;\n",
+    "    cvt.rn.f32.s32 %f34, %r36; mul.f32 %f34, %f34, 0f3C010204;\n",
+    "    cvt.rn.f32.s32 %f35, %r37; mul.f32 %f35, %f35, 0f3C010204;\n",
+    "    abs.f32 %f36, %f34; abs.f32 %f37, %f35; add.f32 %f36, %f36, %f37; sub.f32 %f36, 1.0, %f36;\n",
+    "    setp.lt.f32 %p9, %f36, 0.0;\n",
+    "    abs.f32 %f38, %f35; sub.f32 %f38, 1.0, %f38; setp.ge.f32 %p10, %f34, 0.0; neg.f32 %f39, %f38; selp.f32 %f38, %f38, %f39, %p10;\n",
+    "    abs.f32 %f40, %f34; sub.f32 %f40, 1.0, %f40; setp.ge.f32 %p10, %f35, 0.0; neg.f32 %f41, %f40; selp.f32 %f40, %f40, %f41, %p10;\n",
+    "    selp.f32 %f34, %f38, %f34, %p9; selp.f32 %f35, %f40, %f35, %p9;\n",
+    "    mul.f32 %f38, %f34, %f34; fma.rn.f32 %f38, %f35, %f35, %f38; fma.rn.f32 %f38, %f36, %f36, %f38;\n",
+    "    sqrt.rn.f32 %f38, %f38; max.f32 %f38, %f38, 1e-6; div.rn.f32 %f38, %f50, %f38;\n",
+    "    mul.f32 %f34, %f34, %f38; mul.f32 %f35, %f35, %f38; mul.f32 %f36, %f36, %f38;\n",
     "    mad.lo.u32 %r14, %r7, 2651, %r3; mad.lo.u32 %r14, %r11, 7919, %r14;\n",
     "    mov.u32 %r15, 0;\n",
     "SP_LOOP:\n",
@@ -1010,35 +1168,58 @@ pub const HF_TRACE_BVH4_RESTIR_PTX: &str = concat!(
     "    add.s32 %r19, %r3, %r16; max.s32 %r19, %r19, 0; sub.s32 %r20, %r8, 1; min.s32 %r19, %r19, %r20;\n",
     "    add.s32 %r21, %r7, %r18; max.s32 %r21, %r21, 0; sub.s32 %r20, %r9, 1; min.s32 %r21, %r21, %r20;\n",
     "    mad.lo.u32 %r22, %r21, %r8, %r19; cvt.u64.u32 %rd17, %r22;\n",
-    "    shl.b64 %rd13, %rd17, 2; add.u64 %rd13, %rd9, %rd13; ld.global.nc.f32 %f3, [%rd13];\n", // z_n
+    "    shl.b64 %rd13, %rd17, 2; add.u64 %rd13, %rd9, %rd13; ld.global.nc.f32 %f3, [%rd13];\n",
     "    sub.f32 %f4, %f3, %f0; abs.f32 %f4, %f4; max.f32 %f5, %f0, 0.05; div.rn.f32 %f4, %f4, %f5;\n",
     "    setp.gt.f32 %p4, %f4, 0.12; @%p4 bra SP_NEXT;\n",
+    "    shl.b64 %rd18, %rd17, 3; add.u64 %rd18, %rd8, %rd18; ld.global.nc.u64 %rd19, [%rd18];\n",
+    "    setp.eq.u64 %p4, %rd19, 0; @%p4 bra SP_NEXT;\n",
+    "    cvt.u32.u64 %r35, %rd19; shl.b32 %r36, %r35, 24; shr.s32 %r36, %r36, 24; shl.b32 %r37, %r35, 16; shr.s32 %r37, %r37, 24;\n",
+    "    cvt.rn.f32.s32 %f38, %r36; mul.f32 %f38, %f38, 0f3C010204;\n",
+    "    cvt.rn.f32.s32 %f39, %r37; mul.f32 %f39, %f39, 0f3C010204;\n",
+    "    abs.f32 %f40, %f38; abs.f32 %f41, %f39; add.f32 %f40, %f40, %f41; sub.f32 %f40, 1.0, %f40;\n",
+    "    setp.lt.f32 %p9, %f40, 0.0;\n",
+    "    abs.f32 %f42, %f39; sub.f32 %f42, 1.0, %f42; setp.ge.f32 %p10, %f38, 0.0; neg.f32 %f43, %f42; selp.f32 %f42, %f42, %f43, %p10;\n",
+    "    abs.f32 %f44, %f38; sub.f32 %f44, 1.0, %f44; setp.ge.f32 %p10, %f39, 0.0; neg.f32 %f45, %f44; selp.f32 %f44, %f44, %f45, %p10;\n",
+    "    selp.f32 %f38, %f42, %f38, %p9; selp.f32 %f39, %f44, %f39, %p9;\n",
+    "    mul.f32 %f42, %f38, %f38; fma.rn.f32 %f42, %f39, %f39, %f42; fma.rn.f32 %f42, %f40, %f40, %f42;\n",
+    "    sqrt.rn.f32 %f42, %f42; max.f32 %f42, %f42, 1e-6; div.rn.f32 %f42, %f50, %f42;\n",
+    "    mul.f32 %f38, %f38, %f42; mul.f32 %f39, %f39, %f42; mul.f32 %f40, %f40, %f42;\n",
+    "    mul.f32 %f42, %f34, %f38; fma.rn.f32 %f42, %f35, %f39, %f42; fma.rn.f32 %f42, %f36, %f40, %f42;\n",
+    "    setp.lt.f32 %p4, %f42, 0.90; @%p4 bra SP_NEXT;\n",
     "    shl.b64 %rd14, %rd17, 4; add.u64 %rd14, %rd6, %rd14;\n",
     "    ld.global.nc.u32 %r23, [%rd14+0];\n",
     "    ld.global.nc.f32 %f6, [%rd14+4];\n",
     "    ld.global.nc.f32 %f7, [%rd14+8];\n",
     "    ld.global.nc.u32 %r24, [%rd14+12];\n",
-    "    setp.eq.u32 %p4, %r24, 0; setp.le.f32 %p5, %f7, 1e-6; or.pred %p4, %p4, %p5; @%p4 bra SP_NEXT;\n",
-    "    // Pairwise MIS factor clamping neighbor m <= 12\n",
+    "    setp.eq.u32 %p4, %r24, 0; setp.le.f32 %p5, %f7, 1e-6; setp.ge.u32 %p11, %r23, %r10; or.pred %p4, %p4, %p5; or.pred %p4, %p4, %p11; @%p4 bra SP_NEXT;\n",
+    "    cvt.rn.f32.u32 %f43, %r24; mul.f32 %f43, %f43, %f7; max.f32 %f43, %f43, 1e-6; div.rn.f32 %f44, %f6, %f43;\n",
+    "    cvt.u64.u32 %rd20, %r23; shl.b64 %rd20, %rd20, 5; add.u64 %rd20, %rd11, %rd20;\n",
+    "    ld.global.nc.v4.f32 {%f52, %f53, %f54, %f55}, [%rd20+0];\n",
+    "    ld.global.nc.v4.f32 {%f56, %f57, %f58, %f59}, [%rd20+16];\n",
+    "    sub.f32 %f52, %f52, %f30; sub.f32 %f53, %f53, %f31; sub.f32 %f54, %f54, %f32;\n",
+    "    mul.f32 %f60, %f52, %f52; fma.rn.f32 %f60, %f53, %f53, %f60; fma.rn.f32 %f60, %f54, %f54, %f60;\n",
+    "    sqrt.rn.f32 %f61, %f60; max.f32 %f61, %f61, 1e-4; div.rn.f32 %f61, %f50, %f61;\n",
+    "    mul.f32 %f52, %f52, %f61; mul.f32 %f53, %f53, %f61; mul.f32 %f54, %f54, %f61;\n",
+    "    mul.f32 %f62, %f52, %f34; fma.rn.f32 %f62, %f53, %f35, %f62; fma.rn.f32 %f62, %f54, %f36, %f62;\n",
+    "    max.f32 %f62, %f62, 0.0;\n",
+    "    add.f32 %f63, %f56, %f57; add.f32 %f63, %f63, %f58; mul.f32 %f63, %f63, %f59;\n",
+    "    add.f32 %f60, %f60, 0.35; div.rn.f32 %f63, %f63, %f60; mul.f32 %f63, %f63, %f62;\n",
     "    min.u32 %r24, %r24, 12;\n",
-    "    add.u32 %r25, %r13, %r24; cvt.rn.f32.u32 %f8, %r25; cvt.rn.f32.u32 %f9, %r24; div.rn.f32 %f10, %f9, %f8;\n",
-    "    mul.f32 %f11, %f6, %f10;\n",
+    "    cvt.rn.f32.u32 %f9, %r24; mul.f32 %f11, %f63, %f44; mul.f32 %f11, %f11, %f9;\n",
     "    add.f32 %f1, %f1, %f11; add.u32 %r13, %r13, %r24;\n",
     "    mul.lo.u32 %r14, %r14, 1664525; add.u32 %r14, %r14, 1013904223;\n",
-    "    and.b32 %r26, %r14, 65535; cvt.rn.f32.u32 %f12, %r26; mul.f32 %f12, %f12, 0f37800000;\n",
+    "    shr.u32 %r26, %r14, 16; cvt.rn.f32.u32 %f12, %r26; mul.f32 %f12, %f12, 0f37800000;\n",
     "    mul.f32 %f12, %f12, %f1; setp.lt.f32 %p6, %f12, %f11; setp.gt.f32 %p7, %f1, 0.0; and.pred %p6, %p6, %p7;\n",
-    "    @%p6 mov.u32 %r12, %r23; @%p6 mov.f32 %f2, %f7;\n",
+    "    @%p6 mov.u32 %r12, %r23; @%p6 mov.f32 %f2, %f63;\n",
     "SP_NEXT:\n",
     "    add.u32 %r15, %r15, 1; bra SP_LOOP;\n",
     "SP_DONE:\n",
     "    add.u64 %rd16, %rd7, %rd5;\n",
     "    st.global.u32 [%rd16+0], %r12; st.global.f32 [%rd16+4], %f1; st.global.f32 [%rd16+8], %f2; st.global.u32 [%rd16+12], %r13;\n",
-    "    // Compute final unbiased weight W = w_sum / max(target_p * m, 1e-6)\n",
     "    cvt.rn.f32.u32 %f13, %r13; mul.f32 %f13, %f13, %f2; max.f32 %f13, %f13, 1e-6;\n",
     "    setp.gt.f32 %p6, %f2, 1e-6; setp.gt.u32 %p7, %r13, 0; and.pred %p6, %p6, %p7;\n",
     "    div.rn.f32 %f14, %f1, %f13; selp.f32 %f14, %f14, 0.0, %p6;\n",
-    "    // Decode patch albedo & light RGB\n",
-    "    shr.b64 %rd17, %rd15, 16; and.b64 %rd17, %rd17, 255;\n",
+    "    shr.b64 %rd17, %rd15, 16; and.b64 %rd17, %rd17, 65535;\n",
     "    shl.b64 %rd17, %rd17, 6; add.u64 %rd17, %rd10, %rd17;\n",
     "    ld.global.nc.u32 %r27, [%rd17+48];\n",
     "    shr.u32 %r28, %r27, 27; add.u32 %r28, %r28, 103; shl.b32 %r28, %r28, 23; mov.b32 %f15, %r28;\n",
@@ -1049,13 +1230,37 @@ pub const HF_TRACE_BVH4_RESTIR_PTX: &str = concat!(
     "    selp.u32 %r30, %r12, 0, %p8;\n",
     "    cvt.u64.u32 %rd17, %r30; shl.b64 %rd17, %rd17, 5; add.u64 %rd17, %rd11, %rd17;\n",
     "    ld.global.nc.v4.f32 {%f19, %f20, %f21, %f22}, [%rd17+16];\n",
-    "    mul.f32 %f14, %f14, %f2; mul.f32 %f14, %f14, 0.35; min.f32 %f14, %f14, 2.5;\n",
+    // target_p (%f2) already includes lpow (%f22); avoid squaring lpow and drop 2.5 pre-AgX clamp
+    "    mul.f32 %f14, %f14, %f2; mul.f32 %f14, %f14, 0.35;\n",
     "    fma.rn.f32 %f19, %f19, %f14, 0.22; fma.rn.f32 %f20, %f20, %f14, 0.22; fma.rn.f32 %f21, %f21, %f14, 0.22;\n",
     "    mul.f32 %f16, %f16, %f19; mul.f32 %f17, %f17, %f20; mul.f32 %f18, %f18, %f21;\n",
-    "    // Reinhard soft highlight shoulder -> RGBA8\n",
-    "    add.f32 %f23, %f16, 1.0; div.rn.f32 %f16, %f16, %f23; mul.f32 %f16, %f16, 255.0; cvt.rni.u32.f32 %r31, %f16;\n",
-    "    add.f32 %f24, %f17, 1.0; div.rn.f32 %f17, %f17, %f24; mul.f32 %f17, %f17, 255.0; cvt.rni.u32.f32 %r32, %f17;\n",
-    "    add.f32 %f25, %f18, 1.0; div.rn.f32 %f18, %f18, %f25; mul.f32 %f18, %f18, 255.0; cvt.rni.u32.f32 %r33, %f18;\n",
+    "    max.f32 %f16, %f16, 0.0; max.f32 %f17, %f17, 0.0; max.f32 %f18, %f18, 0.0;\n",
+    "    mul.f32 %f64, %f16, 0.842479; fma.rn.f32 %f64, %f17, 0.078433, %f64; fma.rn.f32 %f64, %f18, 0.079223, %f64;\n",
+    "    mul.f32 %f65, %f16, 0.042328; fma.rn.f32 %f65, %f17, 0.878468, %f65; fma.rn.f32 %f65, %f18, 0.079166, %f65;\n",
+    "    mul.f32 %f66, %f16, 0.042375; fma.rn.f32 %f66, %f17, 0.078433, %f66; fma.rn.f32 %f66, %f18, 0.879143, %f66;\n",
+    "    mov.f32 %f67, 0f3EED41B5;\n",
+    "    fma.rn.f32 %f68, %f64, %f64, 1.0; sqrt.rn.f32 %f68, %f68; add.f32 %f68, %f68, %f64; lg2.approx.f32 %f64, %f68; mul.f32 %f64, %f64, 0f3F317218; mul.f32 %f64, %f64, %f67;\n",
+    "    fma.rn.f32 %f68, %f65, %f65, 1.0; sqrt.rn.f32 %f68, %f68; add.f32 %f68, %f68, %f65; lg2.approx.f32 %f65, %f68; mul.f32 %f65, %f65, 0f3F317218; mul.f32 %f65, %f65, %f67;\n",
+    "    fma.rn.f32 %f68, %f66, %f66, 1.0; sqrt.rn.f32 %f68, %f68; add.f32 %f68, %f68, %f66; lg2.approx.f32 %f66, %f68; mul.f32 %f66, %f66, 0f3F317218; mul.f32 %f66, %f66, %f67;\n",
+    "    mul.f32 %f16, %f64, 1.196879; fma.rn.f32 %f16, %f65, -0.098021, %f16; fma.rn.f32 %f16, %f66, -0.099030, %f16;\n",
+    "    mul.f32 %f17, %f64, -0.052897; fma.rn.f32 %f17, %f65, 1.151903, %f17; fma.rn.f32 %f17, %f66, -0.098961, %f17;\n",
+    "    mul.f32 %f18, %f64, -0.052972; fma.rn.f32 %f18, %f65, -0.098043, %f18; fma.rn.f32 %f18, %f66, 1.151074, %f18;\n",
+    "    max.f32 %f16, %f16, 0.0; min.f32 %f16, %f16, 1.0;\n",
+    "    max.f32 %f17, %f17, 0.0; min.f32 %f17, %f17, 1.0;\n",
+    "    max.f32 %f18, %f18, 0.0; min.f32 %f18, %f18, 1.0;\n",
+    "    sqrt.rn.f32 %f69, %f16; sqrt.rn.f32 %f70, %f69; sqrt.rn.f32 %f71, %f70;\n",
+    "    mul.f32 %f16, %f16, -0.0225411470; fma.rn.f32 %f16, %f69, 0.662002687, %f16; fma.rn.f32 %f16, %f70, 0.684122060, %f16; fma.rn.f32 %f16, %f71, -0.323583601, %f16;\n",
+    "    sqrt.rn.f32 %f69, %f17; sqrt.rn.f32 %f70, %f69; sqrt.rn.f32 %f71, %f70;\n",
+    "    mul.f32 %f17, %f17, -0.0225411470; fma.rn.f32 %f17, %f69, 0.662002687, %f17; fma.rn.f32 %f17, %f70, 0.684122060, %f17; fma.rn.f32 %f17, %f71, -0.323583601, %f17;\n",
+    "    sqrt.rn.f32 %f69, %f18; sqrt.rn.f32 %f70, %f69; sqrt.rn.f32 %f71, %f70;\n",
+    "    mul.f32 %f18, %f18, -0.0225411470; fma.rn.f32 %f18, %f69, 0.662002687, %f18; fma.rn.f32 %f18, %f70, 0.684122060, %f18; fma.rn.f32 %f18, %f71, -0.323583601, %f18;\n",
+    "    cvt.rn.f32.u32 %f72, %r3; cvt.rn.f32.u32 %f73, %r7;\n",
+    "    mul.f32 %f74, %f72, 0.06711056; fma.rn.f32 %f74, %f73, 0.00583715, %f74; cvt.rmi.f32.f32 %f75, %f74; sub.f32 %f74, %f74, %f75;\n",
+    "    mul.f32 %f74, %f74, 52.9829189; cvt.rmi.f32.f32 %f75, %f74; sub.f32 %f74, %f74, %f75;\n",
+    "    sub.f32 %f74, %f74, 0.5;\n",
+    "    fma.rn.f32 %f16, %f16, 255.0, %f74; max.f32 %f16, %f16, 0.0; min.f32 %f16, %f16, 255.0; cvt.rni.u32.f32 %r31, %f16;\n",
+    "    fma.rn.f32 %f17, %f17, 255.0, %f74; max.f32 %f17, %f17, 0.0; min.f32 %f17, %f17, 255.0; cvt.rni.u32.f32 %r32, %f17;\n",
+    "    fma.rn.f32 %f18, %f18, 255.0, %f74; max.f32 %f18, %f18, 0.0; min.f32 %f18, %f18, 255.0; cvt.rni.u32.f32 %r33, %f18;\n",
     "    shl.b32 %r32, %r32, 8; shl.b32 %r33, %r33, 16;\n",
     "    or.b32 %r34, %r31, %r32; or.b32 %r34, %r34, %r33; or.b32 %r34, %r34, 0xFF000000;\n",
     "    add.u64 %rd13, %rd12, %rd3; st.global.u32 [%rd13], %r34;\n",
@@ -1085,7 +1290,7 @@ pub fn trace_bvh4_compact64_cpu_ref(
     let rx_v = [cam.right[0] * sx, cam.right[1] * sx, cam.right[2] * sx];
     let uy_v = [cam.up[0] * sy, cam.up[1] * sy, cam.up[2] * sy];
     let sun = norm3(sun_dir);
-    let mut stk = [0u32; 32];
+    let mut stk = [0u32; 64];
 
     for py in 0..h {
         let ny = 1.0 - (((py as f32) + 0.5) / (h as f32)) * 2.0;
@@ -1097,9 +1302,9 @@ pub fn trace_bvh4_compact64_cpu_ref(
                 cam.fwd[2] + rx_v[2] * nx + uy_v[2] * ny,
             ]);
             let inv_rd = [
-                1.0 / if rd[0].abs() < 1e-6 { 1.0e6 } else { rd[0] },
-                1.0 / if rd[1].abs() < 1e-6 { 1.0e6 } else { rd[1] },
-                1.0 / if rd[2].abs() < 1e-6 { 1.0e6 } else { rd[2] },
+                if rd[0].abs() < 1e-6 { 1.0e6_f32.copysign(rd[0]) } else { 1.0 / rd[0] },
+                if rd[1].abs() < 1e-6 { 1.0e6_f32.copysign(rd[1]) } else { 1.0 / rd[1] },
+                if rd[2].abs() < 1e-6 { 1.0e6_f32.copysign(rd[2]) } else { 1.0 / rd[2] },
             ];
             let mut best_t = 120.0_f32;
             let mut best_i: i32 = -1;
@@ -1126,7 +1331,7 @@ pub fn trace_bvh4_compact64_cpu_ref(
                             continue;
                         }
                         if meta > 0 {
-                            if sp < 31 {
+                            if sp < 63 {
                                 stk[sp] = (meta - 1) as u32;
                                 sp += 1;
                             }
@@ -1241,20 +1446,52 @@ impl PersistentCompact64RtPipeline {
         };
         let stream = rt.create_stream().unwrap_or(0);
         let n_pix = w.max(1) * h.max(1);
-        let d_nodes = rt.alloc_u64(bvh.nodes.len().max(1) * std::mem::size_of::<WideBvh4Node>()).ok()?;
-        let d_patches = rt.alloc_u64(bvh.ordered_patches.len().max(1) * 64).ok()?;
-        let d_lights = rt.alloc_u64(lights.len().max(1) * 32).ok()?;
-        let d_r0 = rt.alloc_u64(n_pix * 16).ok()?;
-        let d_r1 = rt.alloc_u64(n_pix * 16).ok()?;
-        let d_gbuf = rt.alloc_u64(n_pix * 8).ok()?;
-        let d_z = rt.alloc_u64(n_pix * 4).ok()?;
-        let d_rgba = rt.alloc_u64(n_pix * 4).ok()?;
-        let d_uniforms = rt.alloc_u64(std::mem::size_of::<Compact64RtUniforms>()).ok()?;
+        let mut owned: Vec<u64> = Vec::with_capacity(9);
+        let cleanup = |ptrs: Vec<u64>| {
+            for p in ptrs { rt.free(p); }
+            if stream != 0 { rt.destroy_stream(stream); }
+            rt.unload_module(module);
+        };
+        let mut alloc_tracked = |bytes: usize| -> Option<u64> {
+            let p = rt.alloc_u64(bytes).ok()?;
+            owned.push(p);
+            Some(p)
+        };
+        let (d_nodes, d_patches, d_lights, d_r0, d_r1, d_gbuf, d_z, d_rgba, d_uniforms) = match (
+            alloc_tracked(bvh.nodes.len().max(1) * std::mem::size_of::<WideBvh4Node>()),
+            alloc_tracked(bvh.ordered_patches.len().max(1) * 64),
+            alloc_tracked(lights.len().max(1) * 32),
+            alloc_tracked(n_pix * 16),
+            alloc_tracked(n_pix * 16),
+            alloc_tracked(n_pix * 8),
+            alloc_tracked(n_pix * 4),
+            alloc_tracked(n_pix * 4),
+            alloc_tracked(std::mem::size_of::<Compact64RtUniforms>()),
+        ) {
+            (Some(a), Some(b), Some(c), Some(d), Some(e), Some(f), Some(g), Some(h), Some(i)) => (a, b, c, d, e, f, g, h, i),
+            _ => {
+                cleanup(owned);
+                return None;
+            }
+        };
 
-        let _ = rt.htod_slice(d_nodes, &bvh.nodes);
-        let _ = rt.htod_slice(d_patches, &bvh.ordered_patches);
+        if rt.htod_slice(d_nodes, &bvh.nodes).is_err()
+            || rt.htod_slice(d_patches, &bvh.ordered_patches).is_err()
+        {
+            cleanup(owned);
+            return None;
+        }
         if !lights.is_empty() {
-            let _ = rt.htod_slice(d_lights, lights);
+            if rt.htod_slice(d_lights, lights).is_err() {
+                cleanup(owned);
+                return None;
+            }
+        } else {
+            let zero_light = [0u8; 32];
+            if rt.htod_slice(d_lights, &zero_light).is_err() {
+                cleanup(owned);
+                return None;
+            }
         }
 
         let mut pipe = Self {
@@ -1488,7 +1725,8 @@ impl PersistentCompact64RtPipeline {
         if out_rgba.len() >= n_pix {
             self.rt.dtoh_slice(&mut out_rgba[..n_pix], self.d_rgba)?;
         }
-        self.ping ^= 1;
+        // Note: 2-pass round-trip reads `d_res[slot]`, writes temp `d_res[slot^1]`,
+        // then writes final spatialized reservoir back into `d_res[slot]`, so keep `self.ping` unchanged.
         Ok(ms)
     }
 }
@@ -1908,5 +2146,26 @@ mod tests {
                 rep.restir_gpu_variance_drop_pct
             );
         }
+    }
+
+    #[test]
+    fn bvh4_axis_aligned_ray_hits_correctly() {
+        let p = CompactTSplinePatch64 {
+            bound_c: [0.0, 0.0, 5.0],
+            bound_r: 1.0,
+            cp0: [0.0, 0.0, 5.0],
+            cp3_len: 0.0,
+            oct_ax_x: [0, 0],
+            oct_ax_y: [0, 0],
+            radii_q16: [0; 4],
+            color_a_rgb9e5: encode_rgb9e5([0.8, 0.4, 0.2]),
+            color_b_rgb9e5: 0,
+            pbr_u8x4: 0,
+            kind_mat_ecc_foc: 0,
+        };
+        let bvh = build_wide_bvh4_compact64(&[p]);
+        let cam = CameraFrame::build([0.0, 0.0, 0.0], [0.0, 0.0, 5.0], 53.130104, 1, 1);
+        let (_rgba, z) = trace_bvh4_compact64_cpu_ref(&bvh, 1, 1, &cam, [0.0, 0.0, -1.0]);
+        assert!((z[0] - 4.0).abs() < 1e-3, "axis-aligned ray missed BVH4 box: z={}", z[0]);
     }
 }

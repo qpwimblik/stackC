@@ -2,65 +2,9 @@
 HYPER-FOCAL & CONICAL ECSTATICA RESEARCH LOG (20m/7h WINDOWED INTERNET)
 Free No-Key Feeds: export.arxiv.org + api.openalex.org (rolling <= 12 KB)
 ============================================================================
-SOTA1|day=2026-12-27|ts=1798404772|win_start=1798382286|win_q=115|net=UNIFIED_2MB/s|runs=6012|online=5772|topic=hyperfocal_conic_geometry|papers=6|status=OK_ONLINE
-GUIDANCE|[2026-12-27;hyperfocal_conic_geometry;UNIFIED_2MB/s] Add a minimal HyperFocalConic classifier + synthetic-data eval harness in AlphaEvolve, then compare against the arXiv/DB baselines and log precision/recall
+SOTA1|day=2026-12-30|ts=1798635340|win_start=1798631452|win_q=16|net=UNIFIED_2MB/s|runs=6033|online=5790|topic=ecstatica_analytic_conic_sdf|papers=6|status=OK_ONLINE
+GUIDANCE|[2026-12-30;ecstatica_analytic_conic_sdf;UNIFIED_2MB/s] Tighten 4-span frustum quadratics & conical cap bounds inside `src/hf_tspline_analytic.rs` for zero-march Ecstatica rendering.
 
-=== DAILY SOTA RESEARCH: 2026-12-24 UNIFIED_2MB/s | Ecstatica Analytic Implicit / T-Spline & Conic Ray-Surface Intersection ===
-SourceStatus: OK_ONLINE (arXiv:OK, 8GB-DB:FAST_HIT) | Papers: 6 | WinQ=54/4
-OUR WORK:   Week #1953 | Conic=HYPERBOLIC best=106.29 (cull=51.9%, e=2.296)
-            | Arch=100/100 | Bugs=0 | Elo=2019.2
-SOTA PAPERS:
-  1. [arXiv 2026-12-22 stat.ME] Unbiased Direct Transmittance Estimation for
-                                Gaussian Process Implicit Surfaces
-                                (http://arxiv.org/abs/2612.37980v1)
-  2. [arXiv 2026-12-21 cs.AR] CoPaCT: Recursive BVH Prefetching for Hardware
-                              Ray Tracing
-                              (http://arxiv.org/abs/2612.34975v1)
-  3. [arXiv 2026-12-21 eess.SP] Ray-Tracing-Aware NCR Deployment
-                                Optimization
-                                (http://arxiv.org/abs/2612.34747v1)
-  4. [8GB-DB:codebase_research 2026 Module: src/hf_tspline_analytic.rs //! Closed-Form Analytic Tile] src/hf_tspline_analytic.rs
-                                                                                                      (ndb://b06a21f2437e1225)
-COMPARISON: stackC (top=evo_arch_boilerplate_dedup 99.43, arch=100/100,
-            bugs=0, elo=2019.2) benchmarked vs "Unbiased Direct
-            Transmittance Estimation for Gaussian Process Implicit Surfaces"
-            (arXiv 2026-12-22): Benchmark zero-tessellation RevolutionLathe
-            & BicubicPatch O(1) conic solvers against SOTA analytic SDF &
-            T-spline papers.
-ACTION HINT:Tighten 4-span frustum quadratics & conical cap bounds inside
-            `src/hf_tspline_analytic.rs` for zero-march Ecstatica rendering.
-----------------------------------------------------------------------------
-----------------------------------------------------------------------------
-=== DAILY SOTA RESEARCH: 2026-12-25 UNIFIED_2MB/s | Hyper-Focal & Conical Section Geometry (Elliptic / Parabolic / Hyperbolic) ===
-SourceStatus: OK_ONLINE (arXiv:OK, 8GB-DB:FAST_HIT) | Papers: 6 | WinQ=4/4
-OUR WORK:   Week #1969 | Conic=HYPERBOLIC best=106.29 (cull=51.9%, e=2.296)
-            | Arch=100/100 | Bugs=3 | Elo=1992.4
-SOTA PAPERS:
-  1. [arXiv 2026-12-24 cs.RO] Minimum-Time Escape from the Conic Field of
-                              View of a Differential-Drive Pursuer
-                              (http://arxiv.org/abs/2612.40310v1)
-  2. [arXiv 2026-12-23 math.AG] On flatness of conic fibrations over
-                                singular bases
-                                (http://arxiv.org/abs/2612.38841v1)
-  3. [arXiv 2026-12-23 math.OC] Joint First--Order Sensitivity Analysis of
-                                Two--Stage Wasserstein Distributionally
-                                Robust Optimization with Conic Recourse
-                                (http://arxiv.org/abs/2612.38542v1)
-  4. [8GB-DB:codebase_research 2026 Source: Crossref | URL: https://doi.org/10.12677/pm.2012.22016 |] Metrical Geometry
-                                                                                                      Classification of
-                                                                                                      Conic Section in
-                                                                                                      Hyperbolic Space
-                                                                                                      Form
-                                                                                                      (ndb://9639d5a2dc8eeb28)
-COMPARISON: Papers cover escape timing, flatness of fibrations, and
-            Wasserstein sensitivity; we add hyperfocal fold-pair emission +
-            caustics PBR smoke vs baseline. Gap: no shared metric linking
-            conic geometry to pursuit/robust optim
-ACTION HINT:Add unit tests for elliptic/parabolic fold-pair emission plus a
-            conical_caustics_pbr_shading smoke pass against baseline and
-            record delta in AlphaEvolve metrics.
-----------------------------------------------------------------------------
-----------------------------------------------------------------------------
 === DAILY SOTA RESEARCH: 2026-12-26 UNIFIED_2MB/s | Hyper-Focal Foveal Retinotopy, S^3 Conformal Vision & AlphaEvolve Visual Oracles ===
 SourceStatus: OK_ONLINE (arXiv:OK, 8GB-DB:FAST_HIT) | Papers: 6 | WinQ=46/4
 OUR WORK:   Week #1972 | Conic=HYPERBOLIC best=106.29 (cull=51.9%, e=2.296)
@@ -88,7 +32,6 @@ COMPARISON: Closest to FOVI-Dex/FOVIS but lacks formal E-graph equivalence +
 ACTION HINT:Add a tiny .sc middle-end pass that lowers foveal gain into
             AlphaEvolve score with an explicit equivalence check and one
             baseline comparison against ecst.
-----------------------------------------------------------------------------
 ----------------------------------------------------------------------------
 === DAILY SOTA RESEARCH: 2026-12-27 UNIFIED_2MB/s | Hyper-Focal & Conical Section Geometry (Elliptic / Parabolic / Hyperbolic) ===
 SourceStatus: OK_ONLINE (arXiv:OK, 8GB-DB:FAST_HIT) | Papers: 6 | WinQ=115/4
@@ -118,3 +61,60 @@ COMPARISON: Papers cover pursuit timing, flatness of conic fibrations and
 ACTION HINT:Add a minimal HyperFocalConic classifier + synthetic-data eval
             harness in AlphaEvolve, then compare against the arXiv/DB
             baselines and log precision/recall per conic type.
+----------------------------------------------------------------------------
+=== DAILY SOTA RESEARCH: 2026-12-29 UNIFIED_2MB/s | Confocal Caustics, Iridescence & Hyper-Focal Physically Based Shading ===
+SourceStatus: OK_ONLINE (arXiv:OK, 8GB-DB:FAST_HIT) | Papers: 6 | WinQ=2/4
+OUR WORK:   Week #2011 | Conic=HYPERBOLIC best=106.29 (cull=51.9%, e=2.296)
+            | Arch=100/100 | Bugs=0 | Elo=2050.0
+SOTA PAPERS:
+  1. [arXiv 2026-12-26 math.AP] Stability of the inverse medium problem at a
+                                single high frequency in the presence of
+                                caustics (http://arxiv.org/abs/2612.42540v1)
+  2. [arXiv 2026-12-19 cs.AI] $π_0$ Does Not Lie: Caustic and Kernel-Checked
+                              Hallucination Certificates from the Topology
+                              of Answer Collapse
+                              (http://arxiv.org/abs/2612.32432v1)
+  3. [arXiv 2026-12-15 cs.CV] ScatterFoam: Relightable 3D Shape
+                              Reconstruction of Translucent Objects with
+                              Subsurface Scattering on Voronoi Tessellations
+                              (http://arxiv.org/abs/2612.24039v1)
+  4. [8GB-DB:codebase_research 2026 Source: Crossref | URL: https://doi.org/10.1201/b21261-18 | Quer] Physically Based
+                                                                                                      Deferred Shading
+                                                                                                      on Mobile
+                                                                                                      (ndb://0e609cd9a1a976a9)
+COMPARISON: stackC (top=evo_arch_boilerplate_dedup 99.43, arch=100/100,
+            bugs=0, elo=2050.0) benchmarked vs "Stability of the inverse
+            medium problem at a single high frequency in the presence of
+            caustics" (arXiv 2026-12-26): Benchmark confocal dual-pole
+            caustics, Marschner fiber sheen, and 3-zone SSS inside
+            `src/ecstatica_tspline_pass.rs` against recent PBR SOTA.
+ACTION HINT:Couple confocal dual-pole caustic convergence with
+            `hf_conic_polar_radius` normal modulation inside
+            `src/ecstatica_ray_shade.rs`.
+----------------------------------------------------------------------------
+=== DAILY SOTA RESEARCH: 2026-12-30 UNIFIED_2MB/s | Ecstatica Analytic Implicit / T-Spline & Conic Ray-Surface Intersection ===
+SourceStatus: OK_ONLINE (arXiv:OK, 8GB-DB:FAST_HIT) | Papers: 6 | WinQ=16/4
+OUR WORK:   Week #2011 | Conic=HYPERBOLIC best=106.29 (cull=51.9%, e=2.296)
+            | Arch=91/100 | Bugs=12 | Elo=1982.9
+SOTA PAPERS:
+  1. [arXiv 2026-12-29 physics.optics] SurfaceGen: Surface-by-Surface Lens
+                                       Design and Continuation with
+                                       Ray-Tracing Feedback
+                                       (http://arxiv.org/abs/2612.46196v1)
+  2. [arXiv 2026-12-24 cs.NI] FPGA-Accelerated Channel Emulation for
+                              End-to-End Wireless Digital Twins: From
+                              Ray-Traced CIRs to Live 5G KPIs
+                              (http://arxiv.org/abs/2612.41162v1)
+  3. [arXiv 2026-12-24 cs.AR] SpectraSim: Characterizing and Modeling Modern
+                              GPU Ray-Tracing Architectures
+                              (http://arxiv.org/abs/2612.40742v1)
+  4. [8GB-DB:codebase_research 2026 Module: src/hf_tspline_analytic.rs //! Closed-Form Analytic Tile] src/hf_tspline_analytic.rs
+                                                                                                      (ndb://b06a21f2437e1225)
+COMPARISON: stackC (top=evo_arch_boilerplate_dedup 99.43, arch=91/100,
+            bugs=12, elo=1982.9) benchmarked vs "SurfaceGen:
+            Surface-by-Surface Lens Design and Continuation with Ray-Tracing
+            Feedback" (arXiv 2026-12-29): Benchmark zero-tessellation
+            RevolutionLathe & BicubicPatch O(1) conic solvers against SOTA
+            analytic SDF & T-spline papers.
+ACTION HINT:Tighten 4-span frustum quadratics & conical cap bounds inside
+            `src/hf_tspline_analytic.rs` for zero-march Ecstatica rendering.

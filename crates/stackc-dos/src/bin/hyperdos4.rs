@@ -57,7 +57,25 @@ mod win32_gui {
     }
     #[link(name = "ole32")]
     extern "system" {
+        fn CoInitializeEx(pv_reserved: *mut std::ffi::c_void, dw_co_init: u32) -> i32;
+        fn CoUninitialize();
         fn CoTaskMemFree(pv: *mut std::ffi::c_void);
+    }
+
+    struct StaComGuard(bool);
+    impl StaComGuard {
+        fn init() -> Self {
+            // COINIT_APARTMENTTHREADED = 0x2 (required by SHBrowseForFolderW BIF_NEWDIALOGSTYLE).
+            let hr = unsafe { CoInitializeEx(std::ptr::null_mut(), 0x2) };
+            Self(hr >= 0)
+        }
+    }
+    impl Drop for StaComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
     }
     #[link(name = "dwmapi")]
     extern "system" {
@@ -170,7 +188,7 @@ mod win32_gui {
 
     #[link(name = "kernel32")]
     extern "system" {
-        fn LoadLibraryA(lp_lib_file_name: *const u8) -> isize;
+        fn GetModuleHandleA(lp_module_name: *const u8) -> isize;
         fn GetProcAddress(h_module: isize, lp_proc_name: *const u8) -> *const std::ffi::c_void;
         fn FreeConsole() -> i32;
     }
@@ -184,9 +202,9 @@ mod win32_gui {
 
     fn enable_high_dpi_awareness() {
         type SetDpiCtxFn = unsafe extern "system" fn(isize) -> i32;
-        // SAFETY: Dynamically resolves SetProcessDpiAwarenessContext in user32.dll with safe fallback.
+        // SAFETY: Dynamically resolves SetProcessDpiAwarenessContext in already-linked user32.dll with safe fallback.
         unsafe {
-            let u32_mod = LoadLibraryA(b"user32.dll\0".as_ptr());
+            let u32_mod = GetModuleHandleA(b"user32.dll\0".as_ptr());
             if u32_mod != 0 {
                 let p = GetProcAddress(u32_mod, b"SetProcessDpiAwarenessContext\0".as_ptr());
                 if !p.is_null() {
@@ -209,6 +227,7 @@ mod win32_gui {
         saved_placement: WINDOWPLACEMENT,
         suppress_next_char: bool,
         fs_rgba: Vec<u8>,
+        has_rendered_desktop: bool,
     }
 
     #[inline]
@@ -243,23 +262,28 @@ mod win32_gui {
     const VK_RETURN: u32 = 0x0D;
     const VK_F11: u32 = 0x7A;
 
-    fn set_window_fullscreen(hwnd: HWND, st: &mut AppState, enable: bool) {
-        if enable == st.is_fullscreen {
-            st.mach.fullscreen_active = enable;
+    fn set_window_fullscreen(hwnd: HWND, enable: bool) {
+        let Some((saved_style, saved_placement)) = APP.with(|cell| {
+            let Ok(mut b) = cell.try_borrow_mut() else { return None; };
+            let st = b.as_mut()?;
+            if enable == st.is_fullscreen {
+                st.mach.fullscreen_active = enable;
+                st.mach.pending_fullscreen_set = None;
+                return None;
+            }
+            Some((st.saved_style, st.saved_placement))
+        }) else {
             return;
-        }
-        // SAFETY: Valid Win32 HWND on UI thread with properly initialized WINDOWPLACEMENT & MONITORINFO.
+        };
+        // Drop RefMut before Win32 calls that synchronously re-enter wnd_proc.
         unsafe {
             if enable {
                 let mut wp = WINDOWPLACEMENT {
                     length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
                     ..WINDOWPLACEMENT::default()
                 };
-                if GetWindowPlacement(hwnd, &mut wp) != 0 {
-                    st.saved_placement = wp;
-                }
+                let got_wp = GetWindowPlacement(hwnd, &mut wp) != 0;
                 let style = GetWindowLongW(hwnd, GWL_STYLE);
-                st.saved_style = style;
                 let hmon = MonitorFromWindow(hwnd, 2); // MONITOR_DEFAULTTONEAREST
                 let mut mi = MONITORINFO {
                     cb_size: std::mem::size_of::<MONITORINFO>() as u32,
@@ -277,17 +301,29 @@ mod win32_gui {
                         mi.rc_monitor.bottom - mi.rc_monitor.top,
                         0x0024 | 0x0200, // SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOOWNERZORDER
                     );
-                    st.is_fullscreen = true;
+                    APP.with(|cell| {
+                        if let Ok(mut b) = cell.try_borrow_mut() {
+                            if let Some(st) = b.as_mut() {
+                                if got_wp {
+                                    st.saved_placement = wp;
+                                }
+                                st.saved_style = style;
+                                st.is_fullscreen = true;
+                                st.mach.fullscreen_active = true;
+                                st.mach.pending_fullscreen_set = None;
+                            }
+                        }
+                    });
                 }
             } else {
-                let restore_style = if st.saved_style != 0 {
-                    st.saved_style
+                let restore_style = if saved_style != 0 {
+                    saved_style
                 } else {
                     (WS_OVERLAPPEDWINDOW | WS_VISIBLE) as i32
                 };
                 SetWindowLongW(hwnd, GWL_STYLE, restore_style);
-                if st.saved_placement.length != 0 {
-                    SetWindowPlacement(hwnd, &st.saved_placement);
+                if saved_placement.length != 0 {
+                    SetWindowPlacement(hwnd, &saved_placement);
                 }
                 SetWindowPos(
                     hwnd,
@@ -298,11 +334,17 @@ mod win32_gui {
                     0,
                     0x0027 | 0x0200, // SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOOWNERZORDER|SWP_FRAMECHANGED
                 );
-                st.is_fullscreen = false;
+                APP.with(|cell| {
+                    if let Ok(mut b) = cell.try_borrow_mut() {
+                        if let Some(st) = b.as_mut() {
+                            st.is_fullscreen = false;
+                            st.mach.fullscreen_active = false;
+                            st.mach.pending_fullscreen_set = None;
+                        }
+                    }
+                });
             }
         }
-        st.mach.fullscreen_active = st.is_fullscreen;
-        st.mach.pending_fullscreen_set = None;
     }
 
     unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -333,16 +375,13 @@ mod win32_gui {
                             }
                         } else {
                             let _ = st.mach.render_dos_desktop(&st.pool, 0.016);
+                            st.has_rendered_desktop = true;
                         }
                         exit_now = st.mach.should_exit;
                     }
                 });
                 if let Some(fs) = req_fs {
-                    APP.with(|cell| {
-                        if let Some(ref mut st) = *cell.borrow_mut() {
-                            set_window_fullscreen(hwnd, st, fs);
-                        }
-                    });
+                    set_window_fullscreen(hwnd, fs);
                 }
                 if exit_now {
                     PostQuitMessage(0);
@@ -358,28 +397,38 @@ mod win32_gui {
                 GetClientRect(hwnd, &mut rect);
                 let win_w = (rect.right - rect.left).max(1) as usize;
                 let win_h = (rect.bottom - rect.top).max(1) as usize;
+                let mut need_dwm_flush = false;
                 APP.with(|cell| {
-                    if let Some(ref mut st) = *cell.borrow_mut() {
-                        let scale = st.mach.cfg.fullscreen_scale.clone();
-                        if is_fullscreen_graphics(st) {
-                            let (fs_w, fs_h) = st.mach.vid.render_fullscreen_aspect_fit(
-                                win_w,
-                                win_h,
-                                &mut st.fs_rgba,
-                                &st.mach.cfg,
-                                &st.pool,
-                            );
-                            if st.mach.cfg.vsync {
-                                let _ = DwmFlush();
+                    if let Ok(mut b) = cell.try_borrow_mut() {
+                        if let Some(ref mut st) = *b {
+                            let scale = st.mach.cfg.fullscreen_scale.clone();
+                            if is_fullscreen_graphics(st) {
+                                let (fs_w, fs_h) = st.mach.vid.render_fullscreen_aspect_fit(
+                                    win_w,
+                                    win_h,
+                                    &mut st.fs_rgba,
+                                    &st.mach.cfg,
+                                    &st.pool,
+                                );
+                                need_dwm_flush = st.mach.cfg.vsync;
+                                blit_rgba_gdi_scaled(hwnd as isize, fs_w, fs_h, &st.fs_rgba, &scale);
+                            } else {
+                                let px = if st.has_rendered_desktop {
+                                    st.mach.rgba.as_slice()
+                                } else {
+                                    st.has_rendered_desktop = true;
+                                    st.mach.render_dos_desktop(&st.pool, 0.0)
+                                };
+                                blit_rgba_gdi_scaled(hwnd as isize, GUI_W, GUI_H, px, &scale);
                             }
-                            blit_rgba_gdi_scaled(hwnd as isize, fs_w, fs_h, &st.fs_rgba, &scale);
-                        } else {
-                            let px = st.mach.render_dos_desktop(&st.pool, 0.0);
-                            blit_rgba_gdi_scaled(hwnd as isize, GUI_W, GUI_H, px, &scale);
                         }
                     }
                 });
                 EndPaint(hwnd, &ps);
+                // Perform DwmFlush outside BeginPaint/EndPaint so the paint DC is never stalled.
+                if need_dwm_flush {
+                    let _ = DwmFlush();
+                }
                 0
             }
             WM_KEYDOWN | WM_SYSKEYDOWN => {
@@ -387,13 +436,15 @@ mod win32_gui {
                 let is_repeat = (lparam & (1 << 30)) != 0;
                 let is_alt = (lparam & (1 << 29)) != 0;
                 if (vk == VK_F11 && !is_repeat) || (msg == WM_SYSKEYDOWN && vk == VK_RETURN && is_alt && !is_repeat) {
-                    APP.with(|cell| {
-                        if let Some(ref mut st) = *cell.borrow_mut() {
-                            let next = !st.is_fullscreen;
-                            set_window_fullscreen(hwnd, st, next);
-                            st.suppress_next_char = true;
-                        }
+                    let next = APP.with(|cell| {
+                        cell.try_borrow_mut().ok().and_then(|mut b| {
+                            let st = b.as_mut()?;
+                            Some(!st.is_fullscreen)
+                        })
                     });
+                    if let Some(n) = next {
+                        set_window_fullscreen(hwnd, n);
+                    }
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                     return 0;
                 }
@@ -525,29 +576,35 @@ mod win32_gui {
                             });
                         }
                     } else if a == ACT_FULLSCREEN {
-                        APP.with(|cell| {
-                            if let Some(ref mut st) = *cell.borrow_mut() {
-                                let next = !st.is_fullscreen;
-                                set_window_fullscreen(hwnd, st, next);
-                            }
+                        let next = APP.with(|cell| {
+                            cell.try_borrow().ok().and_then(|b| b.as_ref().map(|st| !st.is_fullscreen))
                         });
+                        if let Some(n) = next {
+                            set_window_fullscreen(hwnd, n);
+                        }
                     } else {
                         APP.with(|cell| {
-                            if let Some(ref mut st) = *cell.borrow_mut() {
-                                st.mach.handle_toolbar_action(a, &st.pool);
+                            if let Ok(mut b) = cell.try_borrow_mut() {
+                                if let Some(ref mut st) = *b {
+                                    st.mach.handle_toolbar_action(a, &st.pool);
+                                    st.has_rendered_desktop = false;
+                                }
                             }
                         });
                     }
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 } else if let Some((sx, sy)) = map_client_to_canvas(cx, cy, win_w, win_h, &scale_mode) {
-                    APP.with(|cell| {
-                        if let Some(ref mut st) = *cell.borrow_mut() {
+                    let pending_fs = APP.with(|cell| {
+                        cell.try_borrow_mut().ok().and_then(|mut b| {
+                            let st = b.as_mut()?;
                             st.mach.on_canvas_click(sx, sy, &st.pool);
-                            if let Some(fs) = st.mach.pending_fullscreen_set.take() {
-                                set_window_fullscreen(hwnd, st, fs);
-                            }
-                        }
+                            st.has_rendered_desktop = false;
+                            st.mach.pending_fullscreen_set.take()
+                        })
                     });
+                    if let Some(fs) = pending_fs {
+                        set_window_fullscreen(hwnd, fs);
+                    }
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
                 0
@@ -563,6 +620,7 @@ mod win32_gui {
 
     pub fn run_window(mut mach: HyperDosMachine, pool: ParallelPool, keep_console: bool) -> i32 {
         enable_high_dpi_awareness();
+        let _com_guard = StaComGuard::init();
         if !keep_console {
             // SAFETY: Detaches auto-allocated console when running GUI directly from Start Menu/Desktop.
             unsafe { let _ = FreeConsole(); }
@@ -578,6 +636,7 @@ mod win32_gui {
                 saved_placement: WINDOWPLACEMENT::default(),
                 suppress_next_char: false,
                 fs_rgba: Vec::new(),
+                has_rendered_desktop: false,
             });
         });
         let class_name = to_wide("HyperDos4MainWnd");
@@ -620,11 +679,7 @@ mod win32_gui {
             ShowWindow(hwnd, SW_SHOW);
             DragAcceptFiles(hwnd, 1);
             if start_fs {
-                APP.with(|cell| {
-                    if let Some(ref mut st) = *cell.borrow_mut() {
-                        set_window_fullscreen(hwnd, st, true);
-                    }
-                });
+                set_window_fullscreen(hwnd, true);
             }
             SetTimer(hwnd, 1, 16, std::ptr::null());
             let mut msg = MSG::default();

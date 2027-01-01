@@ -655,15 +655,28 @@ fn compact1by1_scalar(mut x: u64) -> u64 {
     (x | (x >> 16)) & 0x0000_0000_FFFF_FFFF
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "bmi2")]
+unsafe fn morton_encode_64_bmi2(x: u32, y: u32) -> u64 {
+    core::arch::x86_64::_pdep_u64(x as u64, 0x5555_5555_5555_5555)
+        | core::arch::x86_64::_pdep_u64(y as u64, 0xAAAA_AAAA_AAAA_AAAA)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "bmi2")]
+unsafe fn morton_decode_64_bmi2(z: u64) -> (u32, u32) {
+    (
+        core::arch::x86_64::_pext_u64(z, 0x5555_5555_5555_5555) as u32,
+        core::arch::x86_64::_pext_u64(z, 0xAAAA_AAAA_AAAA_AAAA) as u32,
+    )
+}
+
 /// 2D Morton Z-order encode (`BMI2 _pdep_u64` when supported, portable scalar fallback).
 pub fn morton_encode_64(x: u32, y: u32) -> u64 {
     #[cfg(target_arch = "x86_64")]
     if std::is_x86_feature_detected!("bmi2") {
         // SAFETY: guarded by runtime BMI2 feature check.
-        unsafe {
-            return core::arch::x86_64::_pdep_u64(x as u64, 0x5555_5555_5555_5555)
-                | core::arch::x86_64::_pdep_u64(y as u64, 0xAAAA_AAAA_AAAA_AAAA);
-        }
+        return unsafe { morton_encode_64_bmi2(x, y) };
     }
     part1by1_scalar(x as u64) | (part1by1_scalar(y as u64) << 1)
 }
@@ -673,12 +686,7 @@ pub fn morton_decode_64(z: u64) -> (u32, u32) {
     #[cfg(target_arch = "x86_64")]
     if std::is_x86_feature_detected!("bmi2") {
         // SAFETY: guarded by runtime BMI2 feature check.
-        unsafe {
-            return (
-                core::arch::x86_64::_pext_u64(z, 0x5555_5555_5555_5555) as u32,
-                core::arch::x86_64::_pext_u64(z, 0xAAAA_AAAA_AAAA_AAAA) as u32,
-            );
-        }
+        return unsafe { morton_decode_64_bmi2(z) };
     }
     (compact1by1_scalar(z) as u32, compact1by1_scalar(z >> 1) as u32)
 }

@@ -105,6 +105,38 @@ pub fn f16_bits_to_f32(h: u16) -> f32 {
     f32::from_bits(sign | fe | (mant << 13))
 }
 
+#[inline]
+fn esr_u8_to_f16_lut() -> &'static [u16; 256] {
+    static LUT: std::sync::OnceLock<[u16; 256]> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut t = [0u16; 256];
+        for i in 0..256 {
+            t[i] = f32_to_f16_bits(i as f32 / 255.0);
+        }
+        t
+    })
+}
+
+#[inline]
+fn esr_f16_to_u8_lut() -> &'static [u8; 65536] {
+    static LUT: std::sync::OnceLock<Box<[u8; 65536]>> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut t = Box::new([0u8; 65536]);
+        for bits in 0..65536u32 {
+            let v = f16_bits_to_f32(bits as u16);
+            t[bits as usize] = if v.is_finite() {
+                (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+            } else if v > 0.0 {
+                255
+            } else {
+                0
+            };
+        }
+        t
+    })
+    .as_ref()
+}
+
 // ============================================================================
 // DXGI discrete NVIDIA GPU adapter selector (vendor_id == 0x10DE)
 // ============================================================================
@@ -154,13 +186,13 @@ mod dxgi_sel {
         if hr < 0 || factory.is_null() {
             return (0, "Default Adapter".to_string());
         }
-        let mut best: Option<(i32, usize, String)> = None;
+        let mut best: Option<(i32, usize, u32, String)> = None;
         unsafe {
             let f_vtbl = *(factory as *const *const *const c_void);
             // IDXGIFactory1::EnumAdapters1 = vtable slot 12
             let enum_adapters1: extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32 =
                 ort_fn_ptr(*f_vtbl.add(12));
-            for idx in 0..8u32 {
+            for idx in 0..16u32 {
                 let mut adapter: *mut c_void = std::ptr::null_mut();
                 if enum_adapters1(factory, idx, &mut adapter) < 0 || adapter.is_null() {
                     break;
@@ -170,18 +202,22 @@ mod dxgi_sel {
                 let get_desc1: extern "system" fn(*mut c_void, *mut DxgiAdapterDesc1) -> i32 =
                     ort_fn_ptr(*a_vtbl.add(10));
                 let mut desc = std::mem::zeroed::<DxgiAdapterDesc1>();
-                if get_desc1(adapter, &mut desc) >= 0 {
+                if get_desc1(adapter, &mut desc) >= 0 && (desc.flags & 2) == 0 {
                     let end = desc.description.iter().position(|&c| c == 0).unwrap_or(128);
                     let name = String::from_utf16_lossy(&desc.description[..end]);
-                    // Prefer discrete NVIDIA (0x10DE), tie-break by largest dedicated VRAM
-                    if desc.vendor_id == 0x10DE {
-                        let take = best
-                            .as_ref()
-                            .map(|b| desc.dedicated_video_memory > b.1)
-                            .unwrap_or(true);
-                        if take {
-                            best = Some((idx as i32, desc.dedicated_video_memory, name));
+                    // Pick highest dedicated VRAM across NVIDIA, AMD, and Intel discrete GPUs;
+                    // tie-break in favor of NVIDIA (0x10DE).
+                    let take = match best.as_ref() {
+                        None => true,
+                        Some(b) => {
+                            desc.dedicated_video_memory > b.1
+                                || (desc.dedicated_video_memory == b.1
+                                    && desc.vendor_id == 0x10DE
+                                    && b.2 != 0x10DE)
                         }
+                    };
+                    if take {
+                        best = Some((idx as i32, desc.dedicated_video_memory, desc.vendor_id, name));
                     }
                 }
                 com_release(adapter);
@@ -189,7 +225,7 @@ mod dxgi_sel {
             com_release(factory);
         }
         match best {
-            Some((idx, _, name)) => (idx, name),
+            Some((idx, _, _, name)) => (idx, name),
             None => (0, "Default Adapter".to_string()),
         }
     }
@@ -211,6 +247,9 @@ pub fn hc_esr_select_dxgi_adapter() -> (i32, String) {
 // ============================================================================
 
 #[cfg(windows)]
+pub(crate) use ort_dml::load_ort_dll_cached;
+
+#[cfg(windows)]
 mod ort_dml {
     use super::*;
 
@@ -218,7 +257,26 @@ mod ort_dml {
     extern "system" {
         fn LoadLibraryExW(lp_lib_file_name: *const u16, h_file: isize, dw_flags: u32) -> isize;
         fn GetProcAddress(h_module: isize, lp_proc_name: *const u8) -> *const c_void;
-        fn FreeLibrary(h_lib_module: isize) -> i32;
+    }
+
+    pub(crate) fn load_ort_dll_cached(dll_path: &Path) -> Result<isize, String> {
+        use std::collections::HashMap;
+        use std::sync::{Mutex, OnceLock};
+        static CACHE: OnceLock<Mutex<HashMap<PathBuf, isize>>> = OnceLock::new();
+        let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&h) = guard.get(dll_path) {
+            return Ok(h);
+        }
+        let dll_str = dll_path.to_string_lossy();
+        let dll_w = to_wide(&dll_str);
+        // SAFETY: Valid null-terminated wide DLL path with LOAD_WITH_ALTERED_SEARCH_PATH.
+        let h_lib = unsafe { LoadLibraryExW(dll_w.as_ptr(), 0, LOAD_WITH_ALTERED_SEARCH_PATH) };
+        if h_lib == 0 {
+            return Err(format!("LoadLibraryExW failed for {}", dll_str));
+        }
+        guard.insert(dll_path.to_path_buf(), h_lib);
+        Ok(h_lib)
     }
 
     const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 0x0000_0008;
@@ -250,6 +308,8 @@ mod ort_dml {
     const SLOT_GET_TENSOR_ELEMENT_TYPE: usize = 60;
     const SLOT_GET_DIMENSIONS_COUNT: usize = 61;
     const SLOT_GET_DIMENSIONS: usize = 62;
+    const SLOT_GET_ELEMENT_COUNT: usize = 64;
+    const SLOT_GET_TENSOR_TYPE_AND_SHAPE: usize = 65;
     const SLOT_CREATE_CPU_MEMORY_INFO: usize = 69;
     const SLOT_ALLOCATOR_FREE: usize = 76;
     const SLOT_GET_ALLOCATOR_DEFAULT: usize = 78;
@@ -259,6 +319,7 @@ mod ort_dml {
     const SLOT_RELEASE_SESSION: usize = 95;
     const SLOT_RELEASE_VALUE: usize = 96;
     const SLOT_RELEASE_TYPE_INFO: usize = 98;
+    const SLOT_RELEASE_TENSOR_TYPE_AND_SHAPE_INFO: usize = 99;
     const SLOT_RELEASE_SESSION_OPTIONS: usize = 100;
 
     #[repr(C)]
@@ -272,7 +333,6 @@ mod ort_dml {
     }
 
     pub struct EsrganOrtSession {
-        h_lib: isize,
         api: *const *const c_void,
         env: *mut c_void,
         opts: *mut c_void,
@@ -380,23 +440,16 @@ mod ort_dml {
             } else {
                 &paths.preferred_model
             };
-            let dll_str = paths.ort_dml_dll.to_string_lossy();
-            let dll_w = to_wide(&dll_str);
             let model_str = model_path.to_string_lossy();
             let model_w = to_wide(&model_str);
             let (adapter_id, adapter_name) = dxgi_sel::select_nvidia_adapter();
 
-            // SAFETY: Valid null-terminated wide DLL path with LOAD_WITH_ALTERED_SEARCH_PATH.
-            let h_lib = unsafe { LoadLibraryExW(dll_w.as_ptr(), 0, LOAD_WITH_ALTERED_SEARCH_PATH) };
-            if h_lib == 0 {
-                return Err(format!("LoadLibraryExW failed for {}", dll_str));
-            }
+            let h_lib = load_ort_dll_cached(&paths.ort_dml_dll)?;
             let proc_base = unsafe { GetProcAddress(h_lib, b"OrtGetApiBase\0".as_ptr()) };
             let proc_dml = unsafe {
                 GetProcAddress(h_lib, b"OrtSessionOptionsAppendExecutionProvider_DML\0".as_ptr())
             };
             if proc_base.is_null() || proc_dml.is_null() {
-                unsafe { FreeLibrary(h_lib) };
                 return Err("onnxruntime.dll missing OrtGetApiBase or DML provider export".to_string());
             }
 
@@ -471,8 +524,29 @@ mod ort_dml {
                         Self::ort_slot_fn(*api.add(SLOT_CREATE_CPU_MEMORY_INFO));
                     let get_alloc: unsafe extern "system" fn(*mut *mut c_void) -> *mut c_void =
                         Self::ort_slot_fn(*api.add(SLOT_GET_ALLOCATOR_DEFAULT));
-                    let _ = Self::take_status_err(api, create_mi(ORT_ARENA_ALLOC, ORT_MEM_DEFAULT, &mut mem_info), "CreateCpuMemoryInfo");
-                    let _ = Self::take_status_err(api, get_alloc(&mut allocator), "GetAllocatorWithDefaultOptions");
+                    let mut init_pre_err: Option<String> = None;
+                    if let Err(e) = Self::take_status_err(api, create_mi(ORT_ARENA_ALLOC, ORT_MEM_DEFAULT, &mut mem_info), "CreateCpuMemoryInfo") {
+                        init_pre_err = Some(e);
+                    } else if mem_info.is_null() {
+                        init_pre_err = Some("CreateCpuMemoryInfo returned null".to_string());
+                    } else if let Err(e) = Self::take_status_err(api, get_alloc(&mut allocator), "GetAllocatorWithDefaultOptions") {
+                        init_pre_err = Some(e);
+                    } else if allocator.is_null() {
+                        init_pre_err = Some("GetAllocatorWithDefaultOptions returned null".to_string());
+                    }
+                    if let Some(e) = init_pre_err {
+                        if !mem_info.is_null() {
+                            let rel_mi: unsafe extern "system" fn(*mut c_void) = Self::ort_slot_fn(*api.add(SLOT_RELEASE_MEMORY_INFO));
+                            rel_mi(mem_info);
+                        }
+                        let rel_sess: unsafe extern "system" fn(*mut c_void) = Self::ort_slot_fn(*api.add(SLOT_RELEASE_SESSION));
+                        let rel_opts: unsafe extern "system" fn(*mut c_void) = Self::ort_slot_fn(*api.add(SLOT_RELEASE_SESSION_OPTIONS));
+                        let rel_env: unsafe extern "system" fn(*mut c_void) = Self::ort_slot_fn(*api.add(SLOT_RELEASE_ENV));
+                        rel_sess(session);
+                        rel_opts(opts);
+                        rel_env(env);
+                        return Err(e);
+                    }
 
                     let get_in_name: unsafe extern "system" fn(*const c_void, usize, *mut c_void, *mut *mut c_char) -> *mut c_void =
                         Self::ort_slot_fn(*api.add(SLOT_SESSION_GET_INPUT_NAME));
@@ -483,17 +557,39 @@ mod ort_dml {
 
                     let mut in_ptr: *mut c_char = std::ptr::null_mut();
                     let mut out_ptr: *mut c_char = std::ptr::null_mut();
-                    Self::take_status_err(api, get_in_name(session, 0, allocator, &mut in_ptr), "GetInputName")?;
-                    Self::take_status_err(api, get_out_name(session, 0, allocator, &mut out_ptr), "GetOutputName")?;
-                    let mut input_name_c = CStr::from_ptr(in_ptr).to_bytes().to_vec();
-                    input_name_c.push(0);
-                    let mut output_name_c = CStr::from_ptr(out_ptr).to_bytes().to_vec();
-                    output_name_c.push(0);
-                    let _ = alloc_free(allocator, in_ptr as *mut c_void);
-                    let _ = alloc_free(allocator, out_ptr as *mut c_void);
-
-                    let (in_et, in_dims) = Self::inspect_tensor_type_info(api, session, SLOT_SESSION_GET_INPUT_TYPE_INFO)?;
-                    let (out_et, _) = Self::inspect_tensor_type_info(api, session, SLOT_SESSION_GET_OUTPUT_TYPE_INFO)?;
+                    let post_res = (|| -> Result<(Vec<u8>, Vec<u8>, (u32, Vec<i64>), (u32, Vec<i64>)), String> {
+                        Self::take_status_err(api, get_in_name(session, 0, allocator, &mut in_ptr), "GetInputName")?;
+                        Self::take_status_err(api, get_out_name(session, 0, allocator, &mut out_ptr), "GetOutputName")?;
+                        if in_ptr.is_null() || out_ptr.is_null() {
+                            return Err("ORT returned null input/output tensor name".to_string());
+                        }
+                        let mut input_name_c = CStr::from_ptr(in_ptr).to_bytes().to_vec();
+                        input_name_c.push(0);
+                        let mut output_name_c = CStr::from_ptr(out_ptr).to_bytes().to_vec();
+                        output_name_c.push(0);
+                        let _ = alloc_free(allocator, in_ptr as *mut c_void);
+                        in_ptr = std::ptr::null_mut();
+                        let _ = alloc_free(allocator, out_ptr as *mut c_void);
+                        out_ptr = std::ptr::null_mut();
+                        let in_info = Self::inspect_tensor_type_info(api, session, SLOT_SESSION_GET_INPUT_TYPE_INFO)?;
+                        let out_info = Self::inspect_tensor_type_info(api, session, SLOT_SESSION_GET_OUTPUT_TYPE_INFO)?;
+                        Ok((input_name_c, output_name_c, in_info, out_info))
+                    })();
+                    let (input_name_c, output_name_c, (in_et, in_dims), (out_et, _)) = match post_res {
+                        Ok(v) => v,
+                        Err(e) => {
+                            if !in_ptr.is_null() { let _ = alloc_free(allocator, in_ptr as *mut c_void); }
+                            if !out_ptr.is_null() { let _ = alloc_free(allocator, out_ptr as *mut c_void); }
+                            if !mem_info.is_null() { let f: unsafe extern "system" fn(*mut c_void) = Self::ort_slot_fn(*api.add(SLOT_RELEASE_MEMORY_INFO)); f(mem_info); }
+                            let rel_sess: unsafe extern "system" fn(*mut c_void) = Self::ort_slot_fn(*api.add(SLOT_RELEASE_SESSION));
+                            let rel_opts: unsafe extern "system" fn(*mut c_void) = Self::ort_slot_fn(*api.add(SLOT_RELEASE_SESSION_OPTIONS));
+                            let rel_env: unsafe extern "system" fn(*mut c_void) = Self::ort_slot_fn(*api.add(SLOT_RELEASE_ENV));
+                            rel_sess(session);
+                            rel_opts(opts);
+                            rel_env(env);
+                            return Err(e);
+                        }
+                    };
                     let static_in_hw = if in_dims.len() == 4 && in_dims[2] > 0 && in_dims[3] > 0 {
                         Some((in_dims[3] as usize, in_dims[2] as usize))
                     } else {
@@ -501,7 +597,6 @@ mod ort_dml {
                     };
 
                     Ok(Self {
-                        h_lib,
                         api,
                         env,
                         opts,
@@ -521,9 +616,6 @@ mod ort_dml {
                 }
             })();
 
-            if init_res.is_err() {
-                unsafe { FreeLibrary(h_lib) };
-            }
             init_res
         }
 
@@ -541,14 +633,15 @@ mod ort_dml {
             }
             let shape: [i64; 4] = [1, 3, th as i64, tw as i64];
             let (in_ptr, in_bytes, elem_type) = if self.input_elem_type == ONNX_TENSOR_FLOAT16 {
+                let u8_f16 = esr_u8_to_f16_lut();
                 self.scratch_f16.resize(hw * 3, 0);
                 for y in 0..th {
                     for x in 0..tw {
                         let p = y * tw + x;
                         let o = p * 3;
-                        self.scratch_f16[p] = f32_to_f16_bits(src_rgb[o] as f32 / 255.0);
-                        self.scratch_f16[hw + p] = f32_to_f16_bits(src_rgb[o + 1] as f32 / 255.0);
-                        self.scratch_f16[hw * 2 + p] = f32_to_f16_bits(src_rgb[o + 2] as f32 / 255.0);
+                        self.scratch_f16[p] = u8_f16[src_rgb[o] as usize];
+                        self.scratch_f16[hw + p] = u8_f16[src_rgb[o + 1] as usize];
+                        self.scratch_f16[hw * 2 + p] = u8_f16[src_rgb[o + 2] as usize];
                     }
                 }
                 (
@@ -647,21 +740,69 @@ mod ort_dml {
                     return Err("GetTensorMutableData returned null".to_string());
                 }
 
-                if self.output_elem_type == ONNX_TENSOR_FLOAT16 {
-                    // SAFETY: `raw_ptr` is non-null from ORT `GetTensorMutableData` for a `[1,3,oh,ow]` f16 tensor.
-                    let s = std::slice::from_raw_parts(raw_ptr as *const u16, ohw * 3);
+                let get_ti_fn: unsafe extern "system" fn(*const c_void, *mut *mut c_void) -> *mut c_void =
+                    Self::ort_slot_fn(self.slot(SLOT_GET_TENSOR_TYPE_AND_SHAPE));
+                let get_et_fn: unsafe extern "system" fn(*const c_void, *mut u32) -> *mut c_void =
+                    Self::ort_slot_fn(self.slot(SLOT_GET_TENSOR_ELEMENT_TYPE));
+                let get_cnt_fn: unsafe extern "system" fn(*const c_void, *mut usize) -> *mut c_void =
+                    Self::ort_slot_fn(self.slot(SLOT_GET_ELEMENT_COUNT));
+                let rel_ti_fn: unsafe extern "system" fn(*mut c_void) =
+                    Self::ort_slot_fn(self.slot(SLOT_RELEASE_TENSOR_TYPE_AND_SHAPE_INFO));
+
+                let mut ti_info: *mut c_void = std::ptr::null_mut();
+                let mut out_et: u32 = 0;
+                let mut out_elems: usize = 0;
+                let s1 = Self::take_status_err(self.api, get_ti_fn(out_tensor, &mut ti_info), "GetTensorTypeAndShape");
+                let s2 = if s1.is_ok() && !ti_info.is_null() {
+                    Self::take_status_err(self.api, get_et_fn(ti_info, &mut out_et), "GetTensorElementType")
+                } else {
+                    Ok(())
+                };
+                let s3 = if s1.is_ok() && s2.is_ok() && !ti_info.is_null() {
+                    Self::take_status_err(self.api, get_cnt_fn(ti_info, &mut out_elems), "GetTensorShapeElementCount")
+                } else {
+                    Ok(())
+                };
+                if !ti_info.is_null() {
+                    rel_ti_fn(ti_info);
+                }
+                if let Err(e) = s1.and(s2).and(s3) {
+                    rel_val(out_tensor);
+                    return Err(e);
+                }
+                let expected_elems = match ohw.checked_mul(3) {
+                    Some(v) => v,
+                    None => {
+                        rel_val(out_tensor);
+                        return Err("output tensor element count overflow".to_string());
+                    }
+                };
+                let expected_et = if self.output_elem_type == ONNX_TENSOR_FLOAT16 {
+                    ONNX_TENSOR_FLOAT16
+                } else {
+                    ONNX_TENSOR_FLOAT
+                };
+                if out_et != expected_et || out_elems < expected_elems {
+                    rel_val(out_tensor);
+                    return Err(format!(
+                        "ORT output tensor mismatch: elem_type={} (expected {}), elems={} (expected >= {})",
+                        out_et, expected_et, out_elems, expected_elems
+                    ));
+                }
+
+                if out_et == ONNX_TENSOR_FLOAT16 {
+                    let f16_u8 = esr_f16_to_u8_lut();
+                    // SAFETY: `raw_ptr` is non-null from ORT `GetTensorMutableData` and validated as f16 with >= `ohw * 3` elems.
+                    let s = std::slice::from_raw_parts(raw_ptr as *const u16, expected_elems);
                     for p in 0..ohw {
                         let o = p * 3;
-                        let r = (f16_bits_to_f32(s[p]).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                        let g = (f16_bits_to_f32(s[ohw + p]).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                        let b = (f16_bits_to_f32(s[ohw * 2 + p]).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                        dst_rgb[o] = r;
-                        dst_rgb[o + 1] = g;
-                        dst_rgb[o + 2] = b;
+                        dst_rgb[o] = f16_u8[s[p] as usize];
+                        dst_rgb[o + 1] = f16_u8[s[ohw + p] as usize];
+                        dst_rgb[o + 2] = f16_u8[s[ohw * 2 + p] as usize];
                     }
                 } else {
-                    // SAFETY: `raw_ptr` is non-null from ORT `GetTensorMutableData` for a `[1,3,oh,ow]` f32 tensor.
-                    let s = std::slice::from_raw_parts(raw_ptr as *const f32, ohw * 3);
+                    // SAFETY: `raw_ptr` is non-null from ORT `GetTensorMutableData` and validated as f32 with >= `ohw * 3` elems.
+                    let s = std::slice::from_raw_parts(raw_ptr as *const f32, expected_elems);
                     for p in 0..ohw {
                         let o = p * 3;
                         let r = (s[p].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
@@ -698,7 +839,6 @@ mod ort_dml {
                     f(self.env);
                 }
                 let _ = self.allocator;
-                FreeLibrary(self.h_lib);
             }
         }
     }

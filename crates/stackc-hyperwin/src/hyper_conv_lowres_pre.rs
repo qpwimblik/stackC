@@ -510,11 +510,22 @@ pub fn hc_rgb24_to_nv12_bt709(rgb: &[u8], w: usize, h: usize, out_nv12: &mut Vec
         let r1 = (cy * 2 + 1) * w * 3;
         let drow = y_sz + cy * ew;
         for cx in 0..(ew / 2) {
-            let x0 = cx * 2 * 3;
-            let x1 = x0 + 3;
-            let r = (rgb[r0 + x0] as f32 + rgb[r0 + x1] as f32 + rgb[r1 + x0] as f32 + rgb[r1 + x1] as f32) * 0.25;
-            let g = (rgb[r0 + x0 + 1] as f32 + rgb[r0 + x1 + 1] as f32 + rgb[r1 + x0 + 1] as f32 + rgb[r1 + x1 + 1] as f32) * 0.25;
-            let b = (rgb[r0 + x0 + 2] as f32 + rgb[r0 + x1 + 2] as f32 + rgb[r1 + x0 + 2] as f32 + rgb[r1 + x1 + 2] as f32) * 0.25;
+            let x_c = cx * 2;
+            let x_l = x_c.saturating_sub(1);
+            let x_r = (x_c + 1).min(ew - 1);
+            let ol = x_l * 3;
+            let oc = x_c * 3;
+            let or_ = x_r * 3;
+            // Left-cosited BT.709 4:2:0 chroma filter: [1, 2, 1]/4 horizontally x [1, 1]/2 vertically.
+            let r = ((rgb[r0 + ol] as f32 + 2.0 * rgb[r0 + oc] as f32 + rgb[r0 + or_] as f32)
+                + (rgb[r1 + ol] as f32 + 2.0 * rgb[r1 + oc] as f32 + rgb[r1 + or_] as f32))
+                * 0.125;
+            let g = ((rgb[r0 + ol + 1] as f32 + 2.0 * rgb[r0 + oc + 1] as f32 + rgb[r0 + or_ + 1] as f32)
+                + (rgb[r1 + ol + 1] as f32 + 2.0 * rgb[r1 + oc + 1] as f32 + rgb[r1 + or_ + 1] as f32))
+                * 0.125;
+            let b = ((rgb[r0 + ol + 2] as f32 + 2.0 * rgb[r0 + oc + 2] as f32 + rgb[r0 + or_ + 2] as f32)
+                + (rgb[r1 + ol + 2] as f32 + 2.0 * rgb[r1 + oc + 2] as f32 + rgb[r1 + or_ + 2] as f32))
+                * 0.125;
             let u = (-0.1006437 * r - 0.3385719 * g + 0.4392157 * b + 128.0).round().clamp(16.0, 240.0) as u8;
             let v = (0.4392157 * r - 0.3989422 * g - 0.0402735 * b + 128.0).round().clamp(16.0, 240.0) as u8;
             out_nv12[drow + cx * 2] = u;
@@ -528,8 +539,8 @@ pub fn hc_rgb24_to_nv12_bt709(rgb: &[u8], w: usize, h: usize, out_nv12: &mut Vec
 // ============================================================================
 
 pub const HC_LOWRES_PRE_PTX: &str = concat!(
-    ".version 7.8\n",
-    ".target sm_70\n",
+    ".version 6.0\n",
+    ".target sm_50\n",
     ".address_size 64\n\n",
     // Pass 1 (Y): 8x8 & 0.5x 4x4 adaptive block-boundary deblock
     ".visible .entry hc_presr_deblock_y(\n",
@@ -733,6 +744,23 @@ pub const HC_LOWRES_PRE_PTX: &str = concat!(
     "    mov.u32 %r12, 0;\n",
     "CUV_CH:\n",
     "    cvt.u64.u32 %rd5, %r12; add.u64 %rd5, %rd4, %rd5; add.u64 %rd6, %rd1, %rd5; ld.global.nc.u8 %r13, [%rd6]; cvt.rn.f32.u32 %f2, %r13;\n",
+    // Gentle 4x4 UV block-seam deblock driven by p_db (%f0) on (%r4 & 3)==3 or (%r8 & 3)==3
+    "    setp.gt.f32 %p1, %f0, 0f3B83126F; @!%p1 bra CUV_DB_DONE;\n",
+    "    and.b32 %r16, %r4, 3; setp.eq.u32 %p2, %r16, 3;\n",
+    "    sub.u32 %r17, %r9, 1; setp.lt.u32 %p3, %r4, %r17; and.pred %p2, %p2, %p3; @!%p2 bra CUV_DB_Y;\n",
+    "    ld.global.nc.u8 %r14, [%rd6+2]; cvt.rn.f32.u32 %f5, %r14;\n",
+    "    sub.f32 %f6, %f5, %f2; abs.f32 %f7, %f6; fma.rn.f32 %f8, %f0, 0f41200000, 0f40800000;\n",
+    "    setp.lt.f32 %p3, %f7, %f8; mul.f32 %f9, %f0, 0f3E800000; mul.f32 %f9, %f9, %f6;\n",
+    "    @%p3 add.f32 %f2, %f2, %f9;\n",
+    "CUV_DB_Y:\n",
+    "    and.b32 %r16, %r8, 3; setp.eq.u32 %p2, %r16, 3;\n",
+    "    sub.u32 %r17, %r10, 1; setp.lt.u32 %p3, %r8, %r17; and.pred %p2, %p2, %p3; @!%p2 bra CUV_DB_DONE;\n",
+    "    shl.b32 %r16, %r9, 1; cvt.u64.u32 %rd7, %r16; add.u64 %rd7, %rd6, %rd7;\n",
+    "    ld.global.nc.u8 %r14, [%rd7]; cvt.rn.f32.u32 %f5, %r14;\n",
+    "    sub.f32 %f6, %f5, %f2; abs.f32 %f7, %f6; fma.rn.f32 %f8, %f0, 0f41200000, 0f40800000;\n",
+    "    setp.lt.f32 %p3, %f7, %f8; mul.f32 %f9, %f0, 0f3E800000; mul.f32 %f9, %f9, %f6;\n",
+    "    @%p3 add.f32 %f2, %f2, %f9;\n",
+    "CUV_DB_DONE:\n",
     "    mov.f32 %f3, %f2; mov.f32 %f4, 0f3F800000;\n",
     "    setp.gt.f32 %p1, %f1, 0f3B83126F; @!%p1 bra CUV_ST;\n",
     "    setp.ne.u64 %p2, %rd0, 0; @!%p2 bra CUV_NXT;\n",

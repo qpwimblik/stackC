@@ -1004,7 +1004,10 @@ pub fn append_journal_entry(
 
     existing.push_str(&blk);
     if existing.len() > 2 * 1024 * 1024 {
-        let cut = existing.len() - 1024 * 1024;
+        let mut cut = existing.len() - 1024 * 1024;
+        while cut < existing.len() && !existing.is_char_boundary(cut) {
+            cut += 1;
+        }
         if let Some(pos) = existing[cut..].find("CEJ1|") {
             existing = format!(
                 "================================================================================\n\
@@ -1595,7 +1598,10 @@ fn append_campaign_finding(
     );
     existing.push_str(&line);
     if existing.len() > 1024 * 1024 {
-        let cut = existing.len() - 512 * 1024;
+        let mut cut = existing.len() - 512 * 1024;
+        while cut < existing.len() && !existing.is_char_boundary(cut) {
+            cut += 1;
+        }
         if let Some(pos) = existing[cut..].find("FIND1|") {
             existing = format!(
                 "================================================================================\n\

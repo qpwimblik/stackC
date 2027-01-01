@@ -1,10 +1,146 @@
-ArkBoost v2.8.4 — Universal ARK: Survival Ascended (UE 5.5) Optimizer
-====================================================================
+ArkBoost v2.13.0 — Universal ARK: Survival Ascended (UE 5.5) Optimizer
+=====================================================================
 
-Designed to deliver "Perceived-Epic" visuals and crash-free stability on
-1-2 TFLOP no-dGPU / iGPU systems (Intel UHD / Iris Xe, AMD Vega / 660M / 680M)
-while scaling seamlessly to strong APUs, handhelds, and 35+ TFLOP flagship
-RTX 4070S+/4080/4090/5080/5090 & RX 7800 XT/7900 XTX/9070 XT systems.
+New in v2.13.0 (Acyclic Modular Split + Full WukongBoost v3.6.0 Parity Audit)
+- Modularized core & INI engine into strictly acyclic modules (`ark_boost_types`,
+  `ark_boost_probe`, `ark_boost_solver`, `ark_boost_report`, `ark_boost_ini`,
+  `ark_boost_runtime`, `ark_boost_winrt`), all `fan_out <= 4`, `cycles = 0`.
+- Ported WukongBoost v3.6.0 fixes: single-pass DXGI adapter+display probe & `!rebar_likely`,
+  UMA `((shared*3)/4).max(vram)`, expanded GPU TFLOPs/async-compute/DLSS guards,
+  `r.OneFrameThreadLag=1`, VRR/FG-decoupled `DynamicRes`, post-clamp OOM `stream_pool` trim,
+  `NV_INIT_LOCK` + full exe DRS lookup + runtime battery + skip `SaveSettings` on `ok_n==0`,
+  `SetConsoleCtrlHandler` clean watch exit, `System32\ArkBoostBak` + `Test-NoReparse` +
+  runtime battery hygiene script, 4 GiB archive cap + `.ark_prev` atomic rollback, FastCDC 64B
+  warmup, WOF `-Revert` `$skipMask` guard, HLSL `max(gDamp*, 0.0)`, `ide_win32` DPI v2,
+  GUI `IS_CLOSING` + `WORKER_HANDLE` join, and CLI `--` flag rejection.
+
+New in v2.12.1 (64-Bit Cross-PC Deep Audit + Physics Suite + Static MSI Default)
+- Physics CLI & controls: `--physics=auto|compact|balanced|high|ultra`, `--async-physics=auto|on|off`,
+  and zero-restart live console strip `--preset=physics_combat` (alias `physics`).
+- 17-file ARK DevKit `HyperPhysics` export: UE 5.5 Z-up `HyperXpbdColorCS.usf` (with `ResetLambdaCS`
+  and `StructuredBuffer<FXpbdEdge>`), Lax-Friedrichs `HyperSweFluidCS.usf`, Z-up `XY`
+  `HyperFoliageClipmapCS.usf`, `HyperXpbdPhysics.h`, `HyperPga3DMotor.h` (Catto 3x3 implicit Euler
+  gyroscopic stability), and `HyperMorton23Broadphase.h`.
+- Cross-PC deep audit fixes: 3-iteration persistent `gLambda` D3D11 SM5.0 XPBD+ZCBF verification,
+  `LOAD_LIBRARY_SEARCH_SYSTEM32` loader hardening, multi-group (`>64T`) L3 V-Cache detection with
+  8-byte aligned `ERROR_INSUFFICIENT_BUFFER` retry, Win11 non-admin Defender ACL `[INFO]` handling,
+  D3D11 microbench OOM fallback, and MSI default `BuildProfile = 'release-max'` with static CRT check.
+- Live telemetry fixes: DWM_TIMING_INFO now reads live cFrame@56 (resets on Alt-Tab)
+  instead of always-zero hwnd=NULL cFrameDisplayed@124; PDH GPU 3D checks CStatus<=1,
+  buffer bounds, prime-then-collect, retries PDH_MORE_DATA once, and closes leaked queries.
+- Fixed UE 5.5 CVar names: removed bogus `r.` prefix on `D3D12.ResidencyManagement`,
+  `D3D12.AdjustTexturePoolSizeBasedOnBudget`, `D3D12.TexturePoolOnlyAccountStreamableTexture`;
+  fixed `cave` live console preset to `r.LumenScene.Radiosity.UpdateFactor`.
+- Solver & parity fixes: moved FG/HW-RT VRAM & FPS overhead ahead of MaxSAT/dyn_ceil,
+  gated HW RT off under PvP/Perf/GPU-hang-heal, modeled Hit Lighting (`0.68x`) vs Surface
+  Cache (`0.82x`), fixed CPU-bound reinvestment `dyn_res_max_pct` & 4K TSR 200% VRAM budget,
+  fixed `cpu_bound_likely`, filtered Eco states under Keep-All-ON, added GUI `Profile:` button
+  & background task generation guard.
+- Storage/Archive/DevKit fixes: ARKZ v2 stages all files before atomic commit with
+  deterministic LRU order, cursor-based FastCDC windowing, uncompressed `.ucas` entropy scan,
+  exact `depGate` FMA & pre-entry E-Graph helpers, Morton origin clamp, and per-user MSI
+  `SetPerUserInstallDir` + `SetTargetPath` + 9 standard MSI `Error` rows.
+
+New in v2.12.0 (Per-PID Telemetry, Anti-Stutter CVars, INI Diff, Profiles & 3-Pass E-Graph)
+- Fixed live telemetry & cost accounting: per-PID PDH GPU 3D engine filtering
+  (`PdhGetFormattedCounterArrayW` matching `pid_<ark_pid>`), foreground-window-gated DWM
+  timing (`user32.dll` loaded dynamically), plus real Ultrawide horizontal-FOV (`aspect > 1.95`),
+  HW RT BVH (+520 MB / 0.82x FPS, auto-clamped if over VRAM), and Frame-Gen surface VRAM/ms.
+- Free GPU-quality reinvestment when CPU-bound (`cpu_bound_reinvested` in `Auto` mode lifts
+  `scale_pct` / TSR 200% whenever GPU time stays under CPU frame time).
+- 24 newly wired safe UE 5.5 anti-stutter & quality CVars (`r.SkyLight.RealTimeReflectionCapture.TimeSlice`,
+  `wp.Runtime.BlockOnSlowStreaming=0`, `r.Streaming.OverlapAssetAndLevelStreaming`,
+  `r.D3D12.ResidencyManagement`, `AdjustTexturePoolSizeBasedOnBudget`,
+  `TexturePoolOnlyAccountStreamableTexture`, moving-shadow VSM LOD bias & coarse pages,
+  conditional HW RT `LightingMode`/`MaxIterations`/`PullbackBias`, `r.SSS.Checkerboard`,
+  `r.GTAO.ThicknessBlend`, `r.TSR.Velocity.HoleFilling`, `r.OcclusionCullParallelPrimFetch`,
+  `r.MeshDrawCommands.UseCachedMeshDrawCommands`, `r.Bloom.AsyncCompute`,
+  `r.SkyAtmosphere.TransmittanceLUT.UseSmallFormat`, `r.VolumetricCloud.SkyAO.Filtering`,
+  `fx.Niagara.ForceAutoPooling`, `TotalConcurrentEmitterBudget`, `r.Decal.FadeScreenSizeMult`),
+  mirrored across all 10 `Scalability.ini` groups (`@0..@Cine`).
+- Real discrete 4-state 3D Pareto frontier (`Eco`, `Mid`, `Solved`, `Ultra`) + true `Keep-All-ON`
+  visual parity elevation (waste-free cloud shadow + sky AO + water reflection, UMA-safe).
+- Read-only `ark_boost diff-ini` dry-run preview (also Row-7 GUI `INI Dry-Run Diff`), named
+  gameplay profiles (`--profile=standard|pvp|pve-scenic|boss-raid|modded-heavy`), and certified
+  E-Graph ALU helpers emitted into ALL 3 DevKit `.usf` shaders (`HyperUnrealOptiFlowPyramid.usf`,
+  `HyperUnrealTSR6.usf`, `HyperLumenZonalDenoiser.usf`, still 15 files).
+
+New in v2.11.0 (Coupled Cost/VRAM MaxSAT, RDG/D3D12/HW-RT, Cost X-Ray & Live Console)
+- Truly coupled `(Δms, ΔMB, ΔJND)` pricing across all 7 MaxSAT subsystem groups + pairwise
+  high-scale budget guards + dynamic `Auto` headroom unlock (`max_s` scales up on spare
+  Roofline FPS/VRAM; `Performance` bias buys 1% low frametime margin), recomputing
+  `est_base_fps`, `est_vram_mb`, and 3D Pareto frontier directly from the solved 9-group vector.
+- 25 newly emitted safe UE 5.5 CVars: Render-Graph (`r.RDG.CullPasses`, `MergeRenderPasses`,
+  `ParallelSetup`, `ParallelExecute`), D3D12 (`GCommandListBatching`, `AllowDiscardResources`,
+  `r.RHITransientResourceAllocator`, `r.AllowMultiThreadedShaderCreation`),
+  `r.Nanite.Streaming.AsyncCompute`, explicit `r.Lumen.HardwareRayTracing` (flagship 16GB+ only),
+  `ScreenSpaceReconstruction`, `CardCaptureFactor`, biome-sized `ClipmapWorldExtent`,
+  `r.Water.SingleLayer.TiledComposite`, Cloud spatial filtering/HQ aerial, VSM ray angle &
+  page eviction, Landscape/Foliage/Grass/Niagara spike guards, `r.TSR.History.SeparateTranslucency`,
+  and `r.Upscale.Quality`.
+- CurseForge mod-list & active `.ark` save complexity awareness (`mod_vram_reserved_mb` shown
+  in Doctor `12_PSO_CACHE`, boosting `pso_keep_graphics_max` +25% and `io_disp_cache_mb` +64MB).
+- Closed-loop session calibration `v=2` (`session_calib_cache.txt`, backward-compatible with `v=1`)
+  using runtime-loaded `dwmapi.dll` + `pdh.dll` (`DwmGetCompositionTimingInfo` & GPU 3D engine
+  utilization) to track `avg_fps`, `p01_low_fps`, `gpu_util_pct`, and `fps_calib_factor`.
+- Per-setting Cost X-Ray (`ark_boost explain` / Row-7 GUI), zero-restart BattlEye-safe live
+  console strips (`ark_boost live-cvars [--preset=combat|balanced|cave|scenic|all]`),
+  cross-vendor driver/upscaler parity (`ark_boost vendor-parity`), and certified E-Graph ALU
+  helpers injected directly into exported `HyperLumenZonalDenoiser.usf` (still 15 files).
+
+New in v2.10.0 (Joint 37-Var MaxSAT, Monotonic 10-Group Scalability & What-If Matrix)
+- 37-variable coupled Weighted MaxSAT solver (`scales=[35,40,45,50,58,62,67,72,77,85,92,100]`):
+  eliminates the Tier 2 scale dead-zone, wires back ALL 9 solved subsystem groups (Lumen,
+  Clouds, Fog, VSM, Nanite/VRS, Interaction, Post/Water), adds vendor upscaler sweet-spot
+  snapping (`DLSS`/`FSR 3`/`XeSS` -> `50/58/67/77/100%`), and computes a true multi-subsystem
+  3D Pareto frontier (`PerfSub` / `SolvedSub` / `QualSub`).
+- Monotonically graded all-10-group `Scalability.ini` (`@0 < @1 < @2 < @3 <= @Cine`) strictly
+  VRAM-capped at plan ceilings, plus `; Upscaler=...` annotation in `[AntiAliasingQuality@*]`.
+- 19 newly wired safe UE 5.5 runtime CVars (`r.RenderTargetPool.AllowMultipleAliasing`,
+  `r.Nanite.VSMInvalidateOnLODDelta`, `r.ParallelPrePass`, `r.ParallelPostProcessing`,
+  `r.ShaderPipelineCache.LazyLoadShadersWhenPSOCacheIsPresent`,
+  `r.Lumen.ScreenProbeGather.ScreenTraces.HZBTraversal.FullResDepth`,
+  `r.Lumen.ScreenProbeGather.Temporal.MaxFastUpdateModeAmount`, `r.LumenScene.FarField`,
+  `r.LumenScene.SurfaceCache.CardTexelDensityScale`, `r.Water.SingleLayer.RefractionDownsampleFactor`,
+  `r.Water.SingleLayer.ShadersSupportVSMFiltering`, `r.SkyAtmosphere.SampleCountMax`,
+  `r.SkyAtmosphere.AerialPerspectiveLUT.Width`, `r.VolumetricCloud.SampleMinCount`,
+  `r.VolumetricCloud.DistanceToSampleMaxCount`, `r.Shadow.Virtual.Cache.MaxLightAge`,
+  `r.Shadow.RadiusThreshold`, `r.LightMaxDrawDistanceScale`, `r.TSR.ShadingRejection.ExposureOffset`).
+- Map-aware biome weighting (`AberrationCave`, `OceanForest`, `DesertExpanse`, `Generic`) via
+  `--map` or auto-detected active `*.ark` save file in `Saved/SavedArksLocal`.
+- Pre-launch desktop VRAM accounting (`desktop_vram_reserved_mb` shown in Doctor `02_VRAM_HEADROOM`),
+  self-healing `ShooterGame.log` calibration (disables `async_compute` & tightens VRAM on hangs),
+  and sustained cold+warm thermal Roofline (`ark_boost roofline --sustained`).
+- Bidirectional sub-pixel SM5.0 OptiFlow + forward/backward occlusion consistency + `S^3` ZCBF
+  shader verifier (with exact static-HUD lock and disocclusion test).
+- New 9-cell What-If Pareto Matrix via `ark_boost simulate` and Row-3 GUI `What-If Matrix` button.
+
+New in v2.9.0 (Any-Setting-ON Optimality, Quality & Performance Upgrade)
+- All 10 UE 5.5 Scalability.ini groups (`@0..@Cine`): adds `ViewDistanceQuality`,
+  `EffectsQuality`, `PostProcessQuality`, `ShadingQuality`, and `TextureQuality`
+  hard-capped to VRAM-safe ceilings so any in-game slider position stays optimal and OOM-safe.
+- Coupled 35-variable Weighted MaxSAT + Cardinality solver (`hsat_mx_encode_cardinality`)
+  over Resolution Scale, TSR History (`R11G11B10`/`FP16 100%`/`FP16 200%`), Lumen,
+  Volumetric Clouds, Volumetric Fog, VSM/SMRT, Nanite/VRS, Foliage/Fluid Interaction,
+  and Post/AO/SSS/Water — plus exact multi-point 3D Pareto frontier evaluation.
+- New Any-Setting-ON controls (CLI + Row-6 GUI): `--keep-all-on`, `--respect-ingame`
+  (parses `GameUserSettings.ini`), `--clouds=auto|on|off`, `--fog=auto|on|off`,
+  `--interactions=auto|on|off`, `--bias=balanced|quality|perf`, and `dx-prefs [--set|--clear]`
+  (cross-vendor `SwapEffectUpgradeEnable=1` + `VRROptimizeEnable=1` for AMD/Intel/NVIDIA).
+- Waste-free UE 5.5 CVars when settings are ON: quarter-res temporal Volumetric Clouds
+  (`RenderTarget.Mode=0`, `EmptySpaceSkipping=1`), Conservative-Depth Volumetric Fog
+  (`ConservativeDepth=1`, `InjectShadowedLightsSeparately=0`, `Jitter=1`), VSM Receiver Mask,
+  One-Pass Projection, Adaptive SMRT, HZB Invalidation, `r.Water.SingleLayer.DepthPrepass=1`,
+  and CPU parallel draw/init/shadow passes (`r.MeshDrawCommands.ParallelPassSetup=1`).
+- Cross-setting invariant matrix: `0.0` mip bias at 100% native, gentle DLSS/FSR/XeSS bias +
+  `DynamicRes.OperationMode=1`, TSR 200% history unlocked on 12 GB 1440p TSR, HDR10 sharpen
+  cap (`<= 0.25`), and `OneFrameThreadLag=0` whenever 2x Frame Gen is active.
+- Continuous Roofline + CPU-ceiling model, persisted `load-bench` physical disk cache
+  (`storage_bench_cache.txt`), closed-loop session calibration (`session_calib_cache.txt`),
+  `ShooterGame.log` GPU-hang detection, soft `SetProcessDefaultCpuSets` biasing (works on
+  4-6 P-core hybrids & >64-thread X3D CPUs), and live battery/RAM polling in `watch`.
+- True 2D 9-tap cross-gradient SM5.0 OptiFlow + `S^3` ZCBF verifier and certified
+  `deep_egraph`/`deep_egraph_opt` HLSL kernel verification (`4/4`) in `preflight-all`.
 
 New in v2.8.4 (Round-4 Deep Cross-64-Bit Audit, Hardening & Optimizations)
 - Desktop/VM no-battery guard (`classify_battery_power_state`): ignores `BATTERY_FLAG_NO_BATTERY`

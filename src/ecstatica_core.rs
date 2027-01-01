@@ -66,6 +66,18 @@ impl<T> SendSlicePtr<T> {
         *self.0.add(idx) = val;
     }
 
+    #[inline]
+    pub fn as_mut_ptr(&self) -> *mut T {
+        self.0
+    }
+
+    /// # Safety
+    /// Caller must ensure `idx` is within the backing slice allocation.
+    #[inline]
+    pub unsafe fn add_ptr(&self, idx: usize) -> *mut T {
+        self.0.add(idx)
+    }
+
     /// # Safety
     /// Caller must guarantee disjoint `idx` access across parallel threads.
     #[inline]
@@ -171,6 +183,18 @@ impl ParallelPool {
                     let (fn_ptr, fn_call) = unsafe { (*sh.job_ptr.get(), *sh.job_fn.get()) };
 
                     if let Some(call) = fn_call {
+                        struct WorkerActiveGuard<'a> {
+                            sh: &'a PoolShared,
+                        }
+                        impl Drop for WorkerActiveGuard<'_> {
+                            fn drop(&mut self) {
+                                if self.sh.active_workers.fetch_sub(1, Ordering::AcqRel) == 1 {
+                                    let _st = self.sh.lock.lock().unwrap_or_else(|e| e.into_inner());
+                                    self.sh.cv_done.notify_all();
+                                }
+                            }
+                        }
+                        let _wg = WorkerActiveGuard { sh: &sh };
                         let total = sh.total_items.load(Ordering::Acquire);
                         let chunk = sh.chunk_size.load(Ordering::Acquire);
                         let nchunks = sh.num_chunks.load(Ordering::Acquire);
@@ -182,14 +206,14 @@ impl ParallelPool {
                             let s = c * chunk;
                             let e = (s + chunk).min(total);
                             if s < e {
-                                call(fn_ptr, s, e);
+                                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    call(fn_ptr, s, e);
+                                }));
                             }
                         }
-                    }
-
-                    if sh.active_workers.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    } else if sh.active_workers.fetch_sub(1, Ordering::AcqRel) == 1 {
                         let _st = sh.lock.lock().unwrap_or_else(|e| e.into_inner());
-                        sh.cv_done.notify_one();
+                        sh.cv_done.notify_all();
                     }
                 }
             }));
@@ -222,8 +246,32 @@ impl ParallelPool {
             return;
         }
 
-        let nchunks = (total + ch - 1) / ch;
+        let nchunks = total.div_ceil(ch);
         let sh = &self.shared;
+        struct ParForGuard<'a> {
+            sh: &'a PoolShared,
+        }
+        impl Drop for ParForGuard<'_> {
+            fn drop(&mut self) {
+                for _ in 0..200 {
+                    if self.sh.active_workers.load(Ordering::Acquire) == 0 {
+                        break;
+                    }
+                    std::hint::spin_loop();
+                }
+                let mut st = self.sh.lock.lock().unwrap_or_else(|e| e.into_inner());
+                while self.sh.active_workers.load(Ordering::Acquire) > 0 {
+                    st = self.sh.cv_done.wait(st).unwrap_or_else(|e| e.into_inner());
+                }
+                // SAFETY: `active_workers == 0`, so no worker can dereference `job_ptr` again.
+                unsafe {
+                    *self.sh.job_ptr.get() = std::ptr::null();
+                    *self.sh.job_fn.get() = None;
+                }
+                st.in_flight = false;
+                self.sh.cv_done.notify_all();
+            }
+        }
         {
             let mut st = sh.lock.lock().unwrap_or_else(|e| e.into_inner());
             while st.in_flight {
@@ -246,6 +294,7 @@ impl ParallelPool {
                 sh.cv_work.notify_all();
             }
         }
+        let _guard = ParForGuard { sh };
 
         loop {
             let c = sh.next_chunk.fetch_add(1, Ordering::Relaxed);
@@ -258,24 +307,6 @@ impl ParallelPool {
                 f(s, e);
             }
         }
-
-        for _ in 0..200 {
-            if sh.active_workers.load(Ordering::Acquire) == 0 {
-                break;
-            }
-            std::hint::spin_loop();
-        }
-        let mut st = sh.lock.lock().unwrap_or_else(|e| e.into_inner());
-        while sh.active_workers.load(Ordering::Acquire) > 0 {
-            st = sh.cv_done.wait(st).unwrap_or_else(|e| e.into_inner());
-        }
-        // SAFETY: `active_workers == 0`, so no worker can dereference `job_ptr` again.
-        unsafe {
-            *sh.job_ptr.get() = std::ptr::null();
-            *sh.job_fn.get() = None;
-        }
-        st.in_flight = false;
-        sh.cv_done.notify_all();
     }
 }
 
@@ -347,7 +378,11 @@ pub fn mix3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
 
 #[inline]
 pub fn smoothstep_f32(e0: f32, e1: f32, x: f32) -> f32 {
-    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+    let denom = e1 - e0;
+    if denom.abs() < 1e-12 {
+        return if x >= e1 { 1.0 } else { 0.0 };
+    }
+    let t = ((x - e0) / denom).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
 }
 
@@ -390,8 +425,12 @@ pub fn fast_atan2(y: f32, x: f32) -> f32 {
 
 #[inline(always)]
 fn fast_floor_i32(x: f32) -> i32 {
-    let i = x as i32;
-    i - ((x < (i as f32)) as i32)
+    if !x.is_finite() {
+        return 0;
+    }
+    let xc = x.clamp((i32::MIN + 1) as f32, (i32::MAX - 128) as f32);
+    let i = xc as i32;
+    i - ((xc < (i as f32)) as i32)
 }
 
 #[inline]
@@ -445,6 +484,100 @@ pub fn hash31(x: f32, y: f32, z: f32) -> f32 {
 }
 
 #[inline]
+pub fn cpu_has_avx2_fma() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *HAS.get_or_init(|| {
+            std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")
+        })
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// Evaluates 8 independent 3D value-noise samples using true 8-lane AVX2+FMA when available.
+pub fn noise3_8x(xs: &[f32; 8], ys: &[f32; 8], zs: &[f32; 8]) -> [f32; 8] {
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn noise3_8x_avx2(xs: &[f32; 8], ys: &[f32; 8], zs: &[f32; 8]) -> [f32; 8] {
+            use std::arch::x86_64::*;
+            let vx = _mm256_loadu_ps(xs.as_ptr());
+            let vy = _mm256_loadu_ps(ys.as_ptr());
+            let vz = _mm256_loadu_ps(zs.as_ptr());
+            let fx0 = _mm256_floor_ps(vx);
+            let fy0 = _mm256_floor_ps(vy);
+            let fz0 = _mm256_floor_ps(vz);
+            let ix = _mm256_cvttps_epi32(fx0);
+            let iy = _mm256_cvttps_epi32(fy0);
+            let iz = _mm256_cvttps_epi32(fz0);
+            let fx = _mm256_sub_ps(vx, fx0);
+            let fy = _mm256_sub_ps(vy, fy0);
+            let fz = _mm256_sub_ps(vz, fz0);
+            let three = _mm256_set1_ps(3.0);
+            let neg_two = _mm256_set1_ps(-2.0);
+            let ux = _mm256_mul_ps(_mm256_mul_ps(fx, fx), _mm256_fmadd_ps(neg_two, fx, three));
+            let uy = _mm256_mul_ps(_mm256_mul_ps(fy, fy), _mm256_fmadd_ps(neg_two, fy, three));
+            let uz = _mm256_mul_ps(_mm256_mul_ps(fz, fz), _mm256_fmadd_ps(neg_two, fz, three));
+
+            let px_c = _mm256_set1_epi32(374761393u32 as i32);
+            let py_c = _mm256_set1_epi32(668265263u32 as i32);
+            let pz_c = _mm256_set1_epi32(2147483647u32 as i32);
+            let one_i = _mm256_set1_epi32(1);
+            let x0 = _mm256_mullo_epi32(ix, px_c);
+            let x1 = _mm256_mullo_epi32(_mm256_add_epi32(ix, one_i), px_c);
+            let y0 = _mm256_mullo_epi32(iy, py_c);
+            let y1 = _mm256_mullo_epi32(_mm256_add_epi32(iy, one_i), py_c);
+            let z0 = _mm256_mullo_epi32(iz, pz_c);
+            let z1 = _mm256_mullo_epi32(_mm256_add_epi32(iz, one_i), pz_c);
+
+            let hash_c = _mm256_set1_epi32(1274126177u32 as i32);
+            let mask_c = _mm256_set1_epi32(0x00ff_ffff);
+            let scale_f = _mm256_set1_ps(1.0 / 16777216.0);
+            let hash8 = |hx: __m256i, hy: __m256i, hz: __m256i| -> __m256 {
+                let h = _mm256_xor_si256(_mm256_xor_si256(hx, hy), hz);
+                let s13 = _mm256_xor_si256(h, _mm256_srli_epi32::<13>(h));
+                let mul = _mm256_mullo_epi32(s13, hash_c);
+                let m = _mm256_and_si256(_mm256_xor_si256(mul, _mm256_srli_epi32::<16>(mul)), mask_c);
+                _mm256_mul_ps(_mm256_cvtepi32_ps(m), scale_f)
+            };
+            let lerp = |a: __m256, b: __m256, t: __m256| -> __m256 {
+                _mm256_fmadd_ps(_mm256_sub_ps(b, a), t, a)
+            };
+            let c000 = hash8(x0, y0, z0);
+            let c100 = hash8(x1, y0, z0);
+            let c010 = hash8(x0, y1, z0);
+            let c110 = hash8(x1, y1, z0);
+            let c001 = hash8(x0, y0, z1);
+            let c101 = hash8(x1, y0, z1);
+            let c011 = hash8(x0, y1, z1);
+            let c111 = hash8(x1, y1, z1);
+            let r0 = lerp(c000, c100, ux);
+            let r1 = lerp(c010, c110, ux);
+            let r2 = lerp(c001, c101, ux);
+            let r3 = lerp(c011, c111, ux);
+            let ry0 = lerp(r0, r1, uy);
+            let ry1 = lerp(r2, r3, uy);
+            let res = lerp(ry0, ry1, uz);
+            let mut out = [0.0_f32; 8];
+            _mm256_storeu_ps(out.as_mut_ptr(), res);
+            out
+        }
+        if cpu_has_avx2_fma() {
+            return unsafe { noise3_8x_avx2(xs, ys, zs) };
+        }
+    }
+    let mut out = [0.0_f32; 8];
+    for i in 0..8 {
+        out[i] = noise3([xs[i], ys[i], zs[i]]);
+    }
+    out
+}
+
+#[inline]
 pub fn noise2(x: f32, y: f32) -> f32 {
     let ix = fast_floor_i32(x);
     let iy = fast_floor_i32(y);
@@ -456,10 +589,10 @@ pub fn noise2(x: f32, y: f32) -> f32 {
     let x1 = (ix.wrapping_add(1) as u32).wrapping_mul(374761393);
     let y0 = (iy as u32).wrapping_mul(668265263);
     let y1 = (iy.wrapping_add(1) as u32).wrapping_mul(668265263);
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    #[cfg(target_arch = "x86_64")]
     {
-        // SAFETY: `x86-64-v3` (`avx2` + `sse4.1`) is enabled globally; stack array holds 4 `f32` values.
-        unsafe {
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn noise2_avx2(x0: u32, x1: u32, y0: u32, y1: u32, ux: f32, uy: f32) -> f32 {
             use std::arch::x86_64::*;
             let h_v = _mm_setr_epi32(
                 (x0 ^ y0) as i32,
@@ -478,17 +611,17 @@ pub fn noise2(x: f32, y: f32) -> f32 {
             _mm_storeu_ps(arr.as_mut_ptr(), vals);
             let top = arr[0] + (arr[1] - arr[0]) * ux;
             let bot = arr[2] + (arr[3] - arr[2]) * ux;
-            return top + (bot - top) * uy;
+            top + (bot - top) * uy
+        }
+        if cpu_has_avx2_fma() {
+            return unsafe { noise2_avx2(x0, x1, y0, y1, ux, uy) };
         }
     }
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
-    {
-        let a = hash21_u32(x0, y0);
-        let b = hash21_u32(x1, y0);
-        let c = hash21_u32(x0, y1);
-        let d = hash21_u32(x1, y1);
-        (a + (b - a) * ux) + ((c + (d - c) * ux) - (a + (b - a) * ux)) * uy
-    }
+    let a = hash21_u32(x0, y0);
+    let b = hash21_u32(x1, y0);
+    let c = hash21_u32(x0, y1);
+    let d = hash21_u32(x1, y1);
+    (a + (b - a) * ux) + ((c + (d - c) * ux) - (a + (b - a) * ux)) * uy
 }
 
 #[inline]
@@ -510,10 +643,12 @@ pub fn noise3(p: [f32; 3]) -> f32 {
     let z0 = (iz as u32).wrapping_mul(2147483647);
     let z1 = (iz.wrapping_add(1) as u32).wrapping_mul(2147483647);
 
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    #[cfg(target_arch = "x86_64")]
     {
-        // SAFETY: `x86-64-v3` (`avx2` + `fma`) is enabled globally; stack array holds 4 `f32` values.
-        unsafe {
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn noise3_avx2(
+            x0: u32, x1: u32, y0: u32, y1: u32, z0: u32, z1: u32, ux: f32, uy: f32, uz: f32,
+        ) -> f32 {
             use std::arch::x86_64::*;
             let h_v = _mm256_setr_epi32(
                 (x0 ^ y0 ^ z0) as i32,
@@ -544,29 +679,29 @@ pub fn noise3(p: [f32; 3]) -> f32 {
             _mm_storeu_ps(r.as_mut_ptr(), rx);
             let ry0 = r[0] + (r[1] - r[0]) * uy;
             let ry1 = r[2] + (r[3] - r[2]) * uy;
-            return ry0 + (ry1 - ry0) * uz;
+            ry0 + (ry1 - ry0) * uz
+        }
+        if cpu_has_avx2_fma() {
+            return unsafe { noise3_avx2(x0, x1, y0, y1, z0, z1, ux, uy, uz) };
         }
     }
 
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
-    {
-        let n000 = hash31_u32(x0, y0, z0);
-        let n100 = hash31_u32(x1, y0, z0);
-        let n010 = hash31_u32(x0, y1, z0);
-        let n110 = hash31_u32(x1, y1, z0);
-        let n001 = hash31_u32(x0, y0, z1);
-        let n101 = hash31_u32(x1, y0, z1);
-        let n011 = hash31_u32(x0, y1, z1);
-        let n111 = hash31_u32(x1, y1, z1);
+    let n000 = hash31_u32(x0, y0, z0);
+    let n100 = hash31_u32(x1, y0, z0);
+    let n010 = hash31_u32(x0, y1, z0);
+    let n110 = hash31_u32(x1, y1, z0);
+    let n001 = hash31_u32(x0, y0, z1);
+    let n101 = hash31_u32(x1, y0, z1);
+    let n011 = hash31_u32(x0, y1, z1);
+    let n111 = hash31_u32(x1, y1, z1);
 
-        let rx0 = n000 + (n100 - n000) * ux;
-        let rx1 = n010 + (n110 - n010) * ux;
-        let rx2 = n001 + (n101 - n001) * ux;
-        let rx3 = n011 + (n111 - n011) * ux;
-        let ry0 = rx0 + (rx1 - rx0) * uy;
-        let ry1 = rx2 + (rx3 - rx2) * uy;
-        ry0 + (ry1 - ry0) * uz
-    }
+    let rx0 = n000 + (n100 - n000) * ux;
+    let rx1 = n010 + (n110 - n010) * ux;
+    let rx2 = n001 + (n101 - n001) * ux;
+    let rx3 = n011 + (n111 - n011) * ux;
+    let ry0 = rx0 + (rx1 - rx0) * uy;
+    let ry1 = rx2 + (rx3 - rx2) * uy;
+    ry0 + (ry1 - ry0) * uz
 }
 
 #[inline]
@@ -603,7 +738,8 @@ impl CameraFrame {
     pub fn build(eye: [f32; 3], target: [f32; 3], fov_deg: f32, w: usize, h: usize) -> Self {
         let eye_r_xz = (eye[0] * eye[0] + eye[2] * eye[2]).sqrt();
         let fwd = norm3(sub3(target, eye));
-        let right = norm3(cross3(fwd, [0.0, 1.0, 0.0]));
+        let world_up = if fwd[1].abs() > 0.999 { [0.0, 0.0, 1.0] } else { [0.0, 1.0, 0.0] };
+        let right = norm3(cross3(fwd, world_up));
         let up = cross3(right, fwd);
         let tan_half_fov = (fov_deg.to_radians() * 0.5).tan();
         let aspect = (w as f32) / (h.max(1) as f32);
@@ -652,6 +788,53 @@ impl CameraFrame {
             self.ray_origin[1] + self.ray_dx[1] * fx + self.ray_dy[1] * fy,
             self.ray_origin[2] + self.ray_dx[2] * fx + self.ray_dy[2] * fy,
         ])
+    }
+
+    #[inline]
+    pub fn ray_dir_px_8x_soa(&self, pxs: &[f32; 8], pys: &[f32; 8]) -> ([f32; 8], [f32; 8], [f32; 8]) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            #[target_feature(enable = "avx2,fma")]
+            unsafe fn ray_8x_avx2(
+                ro: [f32; 3],
+                dx: [f32; 3],
+                dy: [f32; 3],
+                pxs: &[f32; 8],
+                pys: &[f32; 8],
+            ) -> ([f32; 8], [f32; 8], [f32; 8]) {
+                use std::arch::x86_64::*;
+                let fx = _mm256_loadu_ps(pxs.as_ptr());
+                let fy = _mm256_loadu_ps(pys.as_ptr());
+                let vx = _mm256_fmadd_ps(_mm256_set1_ps(dy[0]), fy, _mm256_fmadd_ps(_mm256_set1_ps(dx[0]), fx, _mm256_set1_ps(ro[0])));
+                let vy = _mm256_fmadd_ps(_mm256_set1_ps(dy[1]), fy, _mm256_fmadd_ps(_mm256_set1_ps(dx[1]), fx, _mm256_set1_ps(ro[1])));
+                let vz = _mm256_fmadd_ps(_mm256_set1_ps(dy[2]), fy, _mm256_fmadd_ps(_mm256_set1_ps(dx[2]), fx, _mm256_set1_ps(ro[2])));
+                let len2 = _mm256_fmadd_ps(vz, vz, _mm256_fmadd_ps(vy, vy, _mm256_mul_ps(vx, vx)));
+                let inv_l = _mm256_div_ps(_mm256_set1_ps(1.0), _mm256_sqrt_ps(_mm256_max_ps(len2, _mm256_set1_ps(1e-12))));
+                let mut ox = [0.0_f32; 8];
+                let mut oy = [0.0_f32; 8];
+                let mut oz = [0.0_f32; 8];
+                _mm256_storeu_ps(ox.as_mut_ptr(), _mm256_mul_ps(vx, inv_l));
+                _mm256_storeu_ps(oy.as_mut_ptr(), _mm256_mul_ps(vy, inv_l));
+                _mm256_storeu_ps(oz.as_mut_ptr(), _mm256_mul_ps(vz, inv_l));
+                (ox, oy, oz)
+            }
+            if cpu_has_avx2_fma() {
+                // SAFETY: runtime check confirmed AVX2+FMA.
+                return unsafe { ray_8x_avx2(self.ray_origin, self.ray_dx, self.ray_dy, pxs, pys) };
+            }
+        }
+        let (mut ox, mut oy, mut oz) = ([0.0_f32; 8], [0.0_f32; 8], [0.0_f32; 8]);
+        for i in 0..8 {
+            let d = norm3([
+                self.ray_origin[0] + self.ray_dx[0] * pxs[i] + self.ray_dy[0] * pys[i],
+                self.ray_origin[1] + self.ray_dx[1] * pxs[i] + self.ray_dy[1] * pys[i],
+                self.ray_origin[2] + self.ray_dx[2] * pxs[i] + self.ray_dy[2] * pys[i],
+            ]);
+            ox[i] = d[0];
+            oy[i] = d[1];
+            oz[i] = d[2];
+        }
+        (ox, oy, oz)
     }
 
     #[inline]
@@ -734,137 +917,146 @@ pub struct RenderParams {
 #[inline]
 pub fn simd_dot_f32(a: &[f32], b: &[f32]) -> f32 {
     let n = a.len().min(b.len());
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
-    unsafe {
-        use std::arch::x86_64::*;
-        let mut acc0 = _mm256_setzero_ps();
-        let mut acc1 = _mm256_setzero_ps();
-        let mut i = 0usize;
-        let ap = a.as_ptr();
-        let bp = b.as_ptr();
-        while i + 16 <= n {
-            let va0 = _mm256_loadu_ps(ap.add(i));
-            let vb0 = _mm256_loadu_ps(bp.add(i));
-            acc0 = _mm256_fmadd_ps(va0, vb0, acc0);
-            let va1 = _mm256_loadu_ps(ap.add(i + 8));
-            let vb1 = _mm256_loadu_ps(bp.add(i + 8));
-            acc1 = _mm256_fmadd_ps(va1, vb1, acc1);
-            i += 16;
-        }
-        if i + 8 <= n {
-            let va0 = _mm256_loadu_ps(ap.add(i));
-            let vb0 = _mm256_loadu_ps(bp.add(i));
-            acc0 = _mm256_fmadd_ps(va0, vb0, acc0);
-            i += 8;
-        }
-        let sum256 = _mm256_add_ps(acc0, acc1);
-        let hi128 = _mm256_extractf128_ps::<1>(sum256);
-        let lo128 = _mm256_castps256_ps128(sum256);
-        let s128 = _mm_add_ps(lo128, hi128);
-        let shuf = _mm_movehdup_ps(s128);
-        let s64 = _mm_add_ps(s128, shuf);
-        let s32 = _mm_add_ss(s64, _mm_movehl_ps(s64, s64));
-        let mut tot = _mm_cvtss_f32(s32);
-        while i < n {
-            tot += a[i] * b[i];
-            i += 1;
-        }
-        return tot;
-    }
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma")))]
+    #[cfg(target_arch = "x86_64")]
     {
-        let mut s0 = 0.0_f32;
-        let mut s1 = 0.0_f32;
-        let mut s2 = 0.0_f32;
-        let mut s3 = 0.0_f32;
-        let mut i = 0usize;
-        while i + 4 <= n {
-            s0 += a[i] * b[i];
-            s1 += a[i + 1] * b[i + 1];
-            s2 += a[i + 2] * b[i + 2];
-            s3 += a[i + 3] * b[i + 3];
-            i += 4;
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn dot_avx2(a: &[f32], b: &[f32], n: usize) -> f32 {
+            use std::arch::x86_64::*;
+            let mut acc0 = _mm256_setzero_ps();
+            let mut acc1 = _mm256_setzero_ps();
+            let mut i = 0usize;
+            let ap = a.as_ptr();
+            let bp = b.as_ptr();
+            while i + 16 <= n {
+                let va0 = _mm256_loadu_ps(ap.add(i));
+                let vb0 = _mm256_loadu_ps(bp.add(i));
+                acc0 = _mm256_fmadd_ps(va0, vb0, acc0);
+                let va1 = _mm256_loadu_ps(ap.add(i + 8));
+                let vb1 = _mm256_loadu_ps(bp.add(i + 8));
+                acc1 = _mm256_fmadd_ps(va1, vb1, acc1);
+                i += 16;
+            }
+            if i + 8 <= n {
+                let va0 = _mm256_loadu_ps(ap.add(i));
+                let vb0 = _mm256_loadu_ps(bp.add(i));
+                acc0 = _mm256_fmadd_ps(va0, vb0, acc0);
+                i += 8;
+            }
+            let sum256 = _mm256_add_ps(acc0, acc1);
+            let hi128 = _mm256_extractf128_ps::<1>(sum256);
+            let lo128 = _mm256_castps256_ps128(sum256);
+            let s128 = _mm_add_ps(lo128, hi128);
+            let shuf = _mm_movehdup_ps(s128);
+            let s64 = _mm_add_ps(s128, shuf);
+            let s32 = _mm_add_ss(s64, _mm_movehl_ps(s64, s64));
+            let mut tot = _mm_cvtss_f32(s32);
+            while i < n {
+                tot += a[i] * b[i];
+                i += 1;
+            }
+            tot
         }
-        let mut tot = (s0 + s1) + (s2 + s3);
-        while i < n {
-            tot += a[i] * b[i];
-            i += 1;
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            return unsafe { dot_avx2(a, b, n) };
         }
-        tot
     }
+    let mut s0 = 0.0_f32;
+    let mut s1 = 0.0_f32;
+    let mut s2 = 0.0_f32;
+    let mut s3 = 0.0_f32;
+    let mut i = 0usize;
+    while i + 4 <= n {
+        s0 += a[i] * b[i];
+        s1 += a[i + 1] * b[i + 1];
+        s2 += a[i + 2] * b[i + 2];
+        s3 += a[i + 3] * b[i + 3];
+        i += 4;
+    }
+    let mut tot = (s0 + s1) + (s2 + s3);
+    while i < n {
+        tot += a[i] * b[i];
+        i += 1;
+    }
+    tot
 }
 
-/// Computes `dst[i] += alpha * src[i]` using 8-wide AVX2+FMA.
+/// Computes `dst[i] += alpha * src[i]` using 8-wide AVX2+FMA with runtime dispatch.
 #[inline]
 pub fn simd_axpy_f32(dst: &mut [f32], src: &[f32], alpha: f32) {
     let n = dst.len().min(src.len());
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
-    unsafe {
-        use std::arch::x86_64::*;
-        let va = _mm256_set1_ps(alpha);
-        let mut i = 0usize;
-        let dp = dst.as_mut_ptr();
-        let sp = src.as_ptr();
-        while i + 16 <= n {
-            let vd0 = _mm256_loadu_ps(dp.add(i));
-            let vs0 = _mm256_loadu_ps(sp.add(i));
-            _mm256_storeu_ps(dp.add(i), _mm256_fmadd_ps(va, vs0, vd0));
-            let vd1 = _mm256_loadu_ps(dp.add(i + 8));
-            let vs1 = _mm256_loadu_ps(sp.add(i + 8));
-            _mm256_storeu_ps(dp.add(i + 8), _mm256_fmadd_ps(va, vs1, vd1));
-            i += 16;
-        }
-        if i + 8 <= n {
-            let vd0 = _mm256_loadu_ps(dp.add(i));
-            let vs0 = _mm256_loadu_ps(sp.add(i));
-            _mm256_storeu_ps(dp.add(i), _mm256_fmadd_ps(va, vs0, vd0));
-            i += 8;
-        }
-        while i < n {
-            dst[i] += alpha * src[i];
-            i += 1;
-        }
-        return;
-    }
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma")))]
+    #[cfg(target_arch = "x86_64")]
     {
-        for i in 0..n {
-            dst[i] += alpha * src[i];
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn axpy_avx2(dst: &mut [f32], src: &[f32], alpha: f32, n: usize) {
+            use std::arch::x86_64::*;
+            let va = _mm256_set1_ps(alpha);
+            let mut i = 0usize;
+            let dp = dst.as_mut_ptr();
+            let sp = src.as_ptr();
+            while i + 16 <= n {
+                let vd0 = _mm256_loadu_ps(dp.add(i));
+                let vs0 = _mm256_loadu_ps(sp.add(i));
+                _mm256_storeu_ps(dp.add(i), _mm256_fmadd_ps(va, vs0, vd0));
+                let vd1 = _mm256_loadu_ps(dp.add(i + 8));
+                let vs1 = _mm256_loadu_ps(sp.add(i + 8));
+                _mm256_storeu_ps(dp.add(i + 8), _mm256_fmadd_ps(va, vs1, vd1));
+                i += 16;
+            }
+            if i + 8 <= n {
+                let vd0 = _mm256_loadu_ps(dp.add(i));
+                let vs0 = _mm256_loadu_ps(sp.add(i));
+                _mm256_storeu_ps(dp.add(i), _mm256_fmadd_ps(va, vs0, vd0));
+                i += 8;
+            }
+            while i < n {
+                dst[i] += alpha * src[i];
+                i += 1;
+            }
         }
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            unsafe { axpy_avx2(dst, src, alpha, n) };
+            return;
+        }
+    }
+    for i in 0..n {
+        dst[i] += alpha * src[i];
     }
 }
 
-/// Computes `dst[i] = (1.0 - tau) * dst[i] + tau * src[i]` using 8-wide AVX2+FMA.
+/// Computes `dst[i] = (1.0 - tau) * dst[i] + tau * src[i]` using 8-wide AVX2+FMA with runtime dispatch.
 #[inline]
 pub fn simd_lerp_inplace_f32(dst: &mut [f32], src: &[f32], tau: f32) {
     let n = dst.len().min(src.len());
     let omt = 1.0_f32 - tau;
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
-    unsafe {
-        use std::arch::x86_64::*;
-        let vt = _mm256_set1_ps(tau);
-        let vomt = _mm256_set1_ps(omt);
-        let mut i = 0usize;
-        let dp = dst.as_mut_ptr();
-        let sp = src.as_ptr();
-        while i + 8 <= n {
-            let vd = _mm256_loadu_ps(dp.add(i));
-            let vs = _mm256_loadu_ps(sp.add(i));
-            let out = _mm256_fmadd_ps(vt, vs, _mm256_mul_ps(vomt, vd));
-            _mm256_storeu_ps(dp.add(i), out);
-            i += 8;
-        }
-        while i < n {
-            dst[i] = omt * dst[i] + tau * src[i];
-            i += 1;
-        }
-        return;
-    }
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma")))]
+    #[cfg(target_arch = "x86_64")]
     {
-        for i in 0..n {
-            dst[i] = omt * dst[i] + tau * src[i];
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn lerp_avx2(dst: &mut [f32], src: &[f32], tau: f32, omt: f32, n: usize) {
+            use std::arch::x86_64::*;
+            let vt = _mm256_set1_ps(tau);
+            let vomt = _mm256_set1_ps(omt);
+            let mut i = 0usize;
+            let dp = dst.as_mut_ptr();
+            let sp = src.as_ptr();
+            while i + 8 <= n {
+                let vd = _mm256_loadu_ps(dp.add(i));
+                let vs = _mm256_loadu_ps(sp.add(i));
+                let out = _mm256_fmadd_ps(vt, vs, _mm256_mul_ps(vomt, vd));
+                _mm256_storeu_ps(dp.add(i), out);
+                i += 8;
+            }
+            while i < n {
+                dst[i] = omt * dst[i] + tau * src[i];
+                i += 1;
+            }
         }
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            unsafe { lerp_avx2(dst, src, tau, omt, n) };
+            return;
+        }
+    }
+    for i in 0..n {
+        dst[i] = omt * dst[i] + tau * src[i];
     }
 }
 
@@ -993,5 +1185,40 @@ mod simd_tests {
             let exp3 = (rx0 + (rx1 - rx0) * uy) + ((rx2 + (rx3 - rx2) * uy) - (rx0 + (rx1 - rx0) * uy)) * uz;
             assert!((noise3([x, y, z]) - exp3).abs() < 1e-6);
         }
+    }
+
+    #[test]
+    fn runtime_avx2_fma_and_noise3_8x_parity() {
+        use super::{cpu_has_avx2_fma, noise3, noise3_8x};
+        let _has_avx2 = cpu_has_avx2_fma();
+        let xs = [-3.2_f32, -1.1, 0.0, 0.45, 2.7, 8.15, 13.3, 27.9];
+        let ys = [1.5_f32, -4.8, 0.0, 3.25, -2.1, 5.5, 9.75, -11.4];
+        let zs = [0.2_f32, 2.9, 0.0, -6.3, 4.4, -1.75, 12.1, 18.6];
+        let got = noise3_8x(&xs, &ys, &zs);
+        for i in 0..8 {
+            let exp = noise3([xs[i], ys[i], zs[i]]);
+            assert!((got[i] - exp).abs() < 1e-5, "lane {i}: {} vs {}", got[i], exp);
+        }
+    }
+
+    #[test]
+    fn par_for_survives_worker_panic_without_deadlock() {
+        let pool = super::ParallelPool::new(Some(2));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pool.par_for(4, 1, |start, end| {
+                for i in start..end {
+                    if i == 1 {
+                        panic!("simulated worker panic");
+                    }
+                }
+            });
+        }));
+        let ok = std::sync::atomic::AtomicUsize::new(0);
+        pool.par_for(16, 1, |start, end| {
+            for _ in start..end {
+                ok.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+        assert_eq!(ok.load(std::sync::atomic::Ordering::Relaxed), 16);
     }
 }

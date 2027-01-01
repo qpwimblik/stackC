@@ -255,12 +255,8 @@ pub fn save_hyperwin_config(cfg: &HyperWinConfig) -> Result<(), String> {
         cfg.parked_ecore_names.join(";"),
         cfg.search_roots.join(";")
     );
-    let tmp = path.with_extension("cfg.tmp");
-    fs::write(&tmp, body.as_bytes()).map_err(|e| format!("write cfg tmp: {}", e))?;
-    if path.exists() {
-        fs::remove_file(&path).map_err(|e| format!("replace cfg: {}", e))?;
-    }
-    fs::rename(&tmp, &path).map_err(|e| format!("rename cfg: {}", e))?;
+    stackc::deep_io::write_durable_with_backup(&path, body.as_bytes())
+        .map_err(|e| format!("save hyperwin cfg: {e}"))?;
     Ok(())
 }
 
@@ -427,6 +423,10 @@ pub fn classify_process(name: &str, is_fg: bool, cfg: &HyperWinConfig) -> Proces
                 | "lady_dancing"
                 | "hyperfocal_head_teapot_studio"
                 | "glome_hyperfocal_3d"
+                | "arkascended"
+                | "shootergame"
+                | "wukong_boost"
+                | "ark_boost"
                 | "real_garden"
                 | "cyberpunk2077"
                 | "eldenring"
@@ -1056,7 +1056,9 @@ pub fn apply_governor_plan(report: &mut GovernorTickReport, apply_live: bool) {
         let mut applied = 0usize;
         let mut mem_applied = 0usize;
         for proc_item in &mut report.processes {
-            if proc_item.class == ProcessClass::ProtectedOs || proc_item.class == ProcessClass::Standard {
+            if proc_item.class == ProcessClass::ProtectedOs
+                || (proc_item.class == ProcessClass::Standard && !proc_item.recommended_eco)
+            {
                 continue;
             }
             let mp = if report.apply_mem_prio { proc_item.recommended_mem_prio } else { 0 };

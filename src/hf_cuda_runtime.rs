@@ -21,15 +21,20 @@ mod cuda_ffi {
 
     #[link(name = "kernel32")]
     extern "system" {
-        pub fn LoadLibraryA(lpLibFileName: *const u8) -> isize;
+        pub fn LoadLibraryExA(lpLibFileName: *const u8, hFile: *mut c_void, dwFlags: u32) -> isize;
         pub fn GetProcAddress(hModule: isize, lpProcName: *const u8) -> *const c_void;
     }
+    pub const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
 
     pub static NVCUDA_LIB: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
     pub static CUDA_CTX_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub static CUDA_CAPTURE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     pub type CuInitFn = unsafe extern "system" fn(u32) -> i32;
+    pub type CuDriverGetVersionFn = unsafe extern "system" fn(*mut i32) -> i32;
+    pub type CuDeviceGetCountFn = unsafe extern "system" fn(*mut i32) -> i32;
     pub type CuDeviceGetFn = unsafe extern "system" fn(*mut i32, i32) -> i32;
+    pub type CuDeviceTotalMemFn = unsafe extern "system" fn(*mut usize, i32) -> i32;
     pub type CuDevicePrimaryCtxRetainFn = unsafe extern "system" fn(*mut usize, i32) -> i32;
     pub type CuDevicePrimaryCtxReleaseFn = unsafe extern "system" fn(i32) -> i32;
     pub type CuCtxSetCurrentFn = unsafe extern "system" fn(usize) -> i32;
@@ -89,12 +94,20 @@ mod cuda_ffi {
 
     pub type CuGraphicsD3d11RegisterResourceFn =
         unsafe extern "system" fn(*mut usize, *mut c_void, u32) -> i32;
+    pub type CuGraphicsGlRegisterImageFn =
+        unsafe extern "system" fn(*mut usize, u32, u32, u32) -> i32;
+    pub type CuGraphicsGlRegisterBufferFn =
+        unsafe extern "system" fn(*mut usize, u32, u32) -> i32;
+    pub type CuTexObjectCreateFn =
+        unsafe extern "system" fn(*mut u64, *const c_void, *const c_void, *const c_void) -> i32;
+    pub type CuTexObjectDestroyFn = unsafe extern "system" fn(u64) -> i32;
     pub type CuGraphicsUnregisterResourceFn = unsafe extern "system" fn(usize) -> i32;
     pub type CuGraphicsMapResourcesFn = unsafe extern "system" fn(u32, *mut usize, usize) -> i32;
     pub type CuGraphicsUnmapResourcesFn = unsafe extern "system" fn(u32, *mut usize, usize) -> i32;
     pub type CuGraphicsSubResourceGetMappedArrayFn =
         unsafe extern "system" fn(*mut usize, usize, u32, u32) -> i32;
     pub type CuMemcpy2dV2Fn = unsafe extern "system" fn(*const CuMemcpy2d) -> i32;
+    pub type CuMemcpy2dAsyncV2Fn = unsafe extern "system" fn(*const CuMemcpy2d, usize) -> i32;
     pub type CuMemcpyDtoDFn = unsafe extern "system" fn(u64, u64, usize) -> i32;
     pub type CuMemcpyDtoHAsyncFn = unsafe extern "system" fn(*mut c_void, u64, usize, usize) -> i32;
     pub type CuMemcpyHtoDAsyncFn =
@@ -106,6 +119,10 @@ mod cuda_ffi {
     pub type CuLinkAddDataV2Fn = unsafe extern "system" fn(usize, u32, *const c_void, usize, *const u8, u32, *mut u32, *mut *mut c_void) -> i32;
     pub type CuLinkCompleteFn = unsafe extern "system" fn(usize, *mut *mut c_void, *mut usize) -> i32;
     pub type CuLinkDestroyFn = unsafe extern "system" fn(usize) -> i32;
+    pub type CuEventCreateFn = unsafe extern "system" fn(*mut usize, u32) -> i32;
+    pub type CuEventDestroyFn = unsafe extern "system" fn(usize) -> i32;
+    pub type CuEventRecordFn = unsafe extern "system" fn(usize, usize) -> i32;
+    pub type CuStreamWaitEventFn = unsafe extern "system" fn(usize, usize, u32) -> i32;
 
     #[inline]
     pub unsafe fn load_sym<T: Copy>(lib: isize, name: &[u8]) -> Result<T, String> {
@@ -174,6 +191,14 @@ pub struct CudaMiniRuntime {
     #[cfg(windows)]
     cu_d3d11_reg: Option<cuda_ffi::CuGraphicsD3d11RegisterResourceFn>,
     #[cfg(windows)]
+    cu_gl_reg_image: Option<cuda_ffi::CuGraphicsGlRegisterImageFn>,
+    #[cfg(windows)]
+    cu_gl_reg_buf: Option<cuda_ffi::CuGraphicsGlRegisterBufferFn>,
+    #[cfg(windows)]
+    cu_tex_create: Option<cuda_ffi::CuTexObjectCreateFn>,
+    #[cfg(windows)]
+    cu_tex_destroy: Option<cuda_ffi::CuTexObjectDestroyFn>,
+    #[cfg(windows)]
     cu_d3d11_unreg: Option<cuda_ffi::CuGraphicsUnregisterResourceFn>,
     #[cfg(windows)]
     cu_gfx_map: Option<cuda_ffi::CuGraphicsMapResourcesFn>,
@@ -183,6 +208,8 @@ pub struct CudaMiniRuntime {
     cu_gfx_get_arr: Option<cuda_ffi::CuGraphicsSubResourceGetMappedArrayFn>,
     #[cfg(windows)]
     cu_memcpy2d: Option<cuda_ffi::CuMemcpy2dV2Fn>,
+    #[cfg(windows)]
+    cu_memcpy2d_async: Option<cuda_ffi::CuMemcpy2dAsyncV2Fn>,
     #[cfg(windows)]
     cu_dtod: Option<cuda_ffi::CuMemcpyDtoDFn>,
     #[cfg(windows)]
@@ -196,6 +223,8 @@ pub struct CudaMiniRuntime {
     #[cfg(windows)]
     sm_arch: u32,
     #[cfg(windows)]
+    driver_ver: i32,
+    #[cfg(windows)]
     cu_link_create: Option<cuda_ffi::CuLinkCreateV2Fn>,
     #[cfg(windows)]
     cu_link_add: Option<cuda_ffi::CuLinkAddDataV2Fn>,
@@ -203,6 +232,14 @@ pub struct CudaMiniRuntime {
     cu_link_complete: Option<cuda_ffi::CuLinkCompleteFn>,
     #[cfg(windows)]
     cu_link_destroy: Option<cuda_ffi::CuLinkDestroyFn>,
+    #[cfg(windows)]
+    cu_event_create: Option<cuda_ffi::CuEventCreateFn>,
+    #[cfg(windows)]
+    cu_event_destroy: Option<cuda_ffi::CuEventDestroyFn>,
+    #[cfg(windows)]
+    cu_event_record: Option<cuda_ffi::CuEventRecordFn>,
+    #[cfg(windows)]
+    cu_stream_wait_event: Option<cuda_ffi::CuStreamWaitEventFn>,
 }
 
 impl CudaMiniRuntime {
@@ -219,7 +256,11 @@ impl CudaMiniRuntime {
                 let lib = if let Some(&cached) = cuda_ffi::NVCUDA_LIB.get() {
                     cached
                 } else {
-                    let h = cuda_ffi::LoadLibraryA(c"nvcuda.dll".as_ptr().cast());
+                    let h = cuda_ffi::LoadLibraryExA(
+                        c"nvcuda.dll".as_ptr().cast(),
+                        std::ptr::null_mut(),
+                        cuda_ffi::LOAD_LIBRARY_SEARCH_SYSTEM32,
+                    );
                     if h == 0 {
                         return Err("nvcuda.dll_not_found".to_string());
                     }
@@ -282,6 +323,26 @@ impl CudaMiniRuntime {
                         b"cuGraphicsD3D11RegisterResource\0",
                     )
                     .ok();
+                    let cu_gl_reg_image = cuda_ffi::load_sym::<cuda_ffi::CuGraphicsGlRegisterImageFn>(
+                        lib,
+                        b"cuGraphicsGLRegisterImage\0",
+                    )
+                    .ok();
+                    let cu_gl_reg_buf = cuda_ffi::load_sym::<cuda_ffi::CuGraphicsGlRegisterBufferFn>(
+                        lib,
+                        b"cuGraphicsGLRegisterBuffer\0",
+                    )
+                    .ok();
+                    let cu_tex_create = cuda_ffi::load_sym::<cuda_ffi::CuTexObjectCreateFn>(
+                        lib,
+                        b"cuTexObjectCreate\0",
+                    )
+                    .ok();
+                    let cu_tex_destroy = cuda_ffi::load_sym::<cuda_ffi::CuTexObjectDestroyFn>(
+                        lib,
+                        b"cuTexObjectDestroy\0",
+                    )
+                    .ok();
                     let cu_d3d11_unreg = cuda_ffi::load_sym::<cuda_ffi::CuGraphicsUnregisterResourceFn>(
                         lib,
                         b"cuGraphicsUnregisterResource\0",
@@ -305,6 +366,8 @@ impl CudaMiniRuntime {
                         .ok();
                     let cu_memcpy2d =
                         cuda_ffi::load_sym::<cuda_ffi::CuMemcpy2dV2Fn>(lib, b"cuMemcpy2D_v2\0").ok();
+                    let cu_memcpy2d_async =
+                        cuda_ffi::load_sym::<cuda_ffi::CuMemcpy2dAsyncV2Fn>(lib, b"cuMemcpy2DAsync_v2\0").ok();
                     let cu_dtod =
                         cuda_ffi::load_sym::<cuda_ffi::CuMemcpyDtoDFn>(lib, b"cuMemcpyDtoD_v2\0").ok();
                     let cu_dtoh_async = cuda_ffi::load_sym::<cuda_ffi::CuMemcpyDtoHAsyncFn>(
@@ -352,24 +415,94 @@ impl CudaMiniRuntime {
                         b"cuLinkDestroy\0",
                     )
                     .ok();
+                    let cu_event_create = cuda_ffi::load_sym::<cuda_ffi::CuEventCreateFn>(
+                        lib,
+                        b"cuEventCreate\0",
+                    )
+                    .ok();
+                    let cu_event_destroy = cuda_ffi::load_sym::<cuda_ffi::CuEventDestroyFn>(
+                        lib,
+                        b"cuEventDestroy_v2\0",
+                    )
+                    .ok();
+                    let cu_event_record = cuda_ffi::load_sym::<cuda_ffi::CuEventRecordFn>(
+                        lib,
+                        b"cuEventRecord\0",
+                    )
+                    .ok();
+                    let cu_stream_wait_event = cuda_ffi::load_sym::<cuda_ffi::CuStreamWaitEventFn>(
+                        lib,
+                        b"cuStreamWaitEvent\0",
+                    )
+                    .ok();
 
                     if cu_init(0) != 0 {
                         return Err("cuInit_failed".to_string());
                     }
-                    let mut dev = 0i32;
-                    if cu_dev_get(&mut dev, 0) != 0 {
-                        return Err("cuDeviceGet_failed".to_string());
-                    }
-                    let sm_arch = if let Some(f) = cu_dev_attr {
-                        let (mut maj, mut min) = (0i32, 0i32);
-                        if f(&mut maj, 75, dev) == 0 && f(&mut min, 76, dev) == 0 && maj > 0 {
-                            (maj * 10 + min) as u32
+                    let cu_drv_ver = cuda_ffi::load_sym::<cuda_ffi::CuDriverGetVersionFn>(
+                        lib,
+                        b"cuDriverGetVersion\0",
+                    )
+                    .ok();
+                    let driver_ver = if let Some(f) = cu_drv_ver {
+                        let mut dv = 0i32;
+                        if f(&mut dv) == 0 { dv } else { 0 }
+                    } else {
+                        0
+                    };
+                    let cu_dev_cnt = cuda_ffi::load_sym::<cuda_ffi::CuDeviceGetCountFn>(
+                        lib,
+                        b"cuDeviceGetCount\0",
+                    )
+                    .ok();
+                    let cu_dev_mem = cuda_ffi::load_sym::<cuda_ffi::CuDeviceTotalMemFn>(
+                        lib,
+                        b"cuDeviceTotalMem_v2\0",
+                    )
+                    .ok();
+                    let dev_count = if let Some(f) = cu_dev_cnt {
+                        let mut c = 0i32;
+                        if f(&mut c) == 0 && c > 0 { c.min(16) } else { 1 }
+                    } else {
+                        1
+                    };
+                    let mut best_dev = 0i32;
+                    let mut best_sm = 0u32;
+                    let mut best_mem = 0usize;
+                    let mut got_dev = false;
+                    for di in 0..dev_count {
+                        let mut d = 0i32;
+                        if cu_dev_get(&mut d, di) != 0 {
+                            continue;
+                        }
+                        let sm = if let Some(f) = cu_dev_attr {
+                            let (mut maj, mut min) = (0i32, 0i32);
+                            if f(&mut maj, 75, d) == 0 && f(&mut min, 76, d) == 0 && maj > 0 {
+                                (maj * 10 + min) as u32
+                            } else {
+                                80
+                            }
                         } else {
                             80
+                        };
+                        let mem = if let Some(fm) = cu_dev_mem {
+                            let mut m = 0usize;
+                            if fm(&mut m, d) == 0 { m } else { 0 }
+                        } else {
+                            0
+                        };
+                        if !got_dev || sm > best_sm || (sm == best_sm && mem > best_mem) {
+                            best_dev = d;
+                            best_sm = sm;
+                            best_mem = mem;
+                            got_dev = true;
                         }
-                    } else {
-                        80
-                    };
+                    }
+                    if !got_dev {
+                        return Err("cuDeviceGet_failed".to_string());
+                    }
+                    let dev = best_dev;
+                    let sm_arch = best_sm;
                     let mut ctx = 0usize;
                     if cu_ctx_retain(&mut ctx, dev) != 0 || ctx == 0 {
                         return Err("cuDevicePrimaryCtxRetain_failed".to_string());
@@ -404,21 +537,31 @@ impl CudaMiniRuntime {
                         cu_graph_exec_destroy,
                         cu_graph_destroy,
                         cu_d3d11_reg,
+                        cu_gl_reg_image,
+                        cu_gl_reg_buf,
+                        cu_tex_create,
+                        cu_tex_destroy,
                         cu_d3d11_unreg,
                         cu_gfx_map,
                         cu_gfx_unmap,
                         cu_gfx_get_arr,
                         cu_memcpy2d,
+                        cu_memcpy2d_async,
                         cu_dtod,
                         cu_dtoh_async,
                         cu_htod_async,
                         cu_host_alloc,
                         cu_host_free,
                         sm_arch,
+                        driver_ver,
                         cu_link_create,
                         cu_link_add,
                         cu_link_complete,
                         cu_link_destroy,
+                        cu_event_create,
+                        cu_event_destroy,
+                        cu_event_record,
+                        cu_stream_wait_event,
                     })
                 })()
             }
@@ -453,7 +596,7 @@ impl CudaMiniRuntime {
                 if (self.cu_ctx_set)(self.ctx) != 0 {
                     return Err("cuCtxSetCurrent_failed".to_string());
                 }
-                let cache_path = cubin_cache_path(self.sm_arch, fnv1a64_ptx_bytes(ptx_nul));
+                let cache_path = cubin_cache_path(self.sm_arch, self.driver_ver, fnv1a64_ptx_bytes(ptx_nul));
                 if let Some(ref cp) = cache_path {
                     if let Ok(cubin) = std::fs::read(cp) {
                         if !cubin.is_empty() {
@@ -566,6 +709,18 @@ impl CudaMiniRuntime {
         {
             let _ = (module, fn_name_nul);
             Err("nvcuda_windows_only".to_string())
+        }
+    }
+
+    #[inline]
+    pub fn sm_arch(&self) -> u32 {
+        #[cfg(windows)]
+        {
+            self.sm_arch
+        }
+        #[cfg(not(windows))]
+        {
+            0
         }
     }
 
@@ -726,7 +881,11 @@ impl CudaMiniRuntime {
     }
 
     /// Asynchronous host-to-device copy on `stream` (falls back cleanly to `htod_slice` if unavailable).
-    pub fn htod_async<T: Copy>(&self, dst: u64, src: &[T], stream: usize) -> Result<(), String> {
+    ///
+    /// # Safety
+    /// Caller must ensure `src` remains valid and unmutated until `stream` completes (via `await_cuda_stream`/`sync`),
+    /// and `dst` has at least `size_of_val(src)` bytes allocated.
+    pub unsafe fn htod_async<T: Copy>(&self, dst: u64, src: &[T], stream: usize) -> Result<(), String> {
         #[cfg(windows)]
         {
             if src.is_empty() {
@@ -758,7 +917,11 @@ impl CudaMiniRuntime {
     }
 
     /// Asynchronous device-to-host copy on `stream` (falls back cleanly to `dtoh_slice` if unavailable).
-    pub fn dtoh_async<T: Copy>(&self, dst: &mut [T], src: u64, stream: usize) -> Result<(), String> {
+    ///
+    /// # Safety
+    /// Caller must ensure `dst` remains valid and unaccessed until `stream` completes (via `await_cuda_stream`/`sync`),
+    /// and `src` has at least `size_of_val(dst)` bytes allocated.
+    pub unsafe fn dtoh_async<T: Copy>(&self, dst: &mut [T], src: u64, stream: usize) -> Result<(), String> {
         #[cfg(windows)]
         {
             if dst.is_empty() {
@@ -910,7 +1073,7 @@ impl CudaMiniRuntime {
                 if (self.cu_ctx_set)(self.ctx) != 0 {
                     return Err("cuCtxSetCurrent_failed".to_string());
                 }
-                let rc = f(&mut s, 1); // CU_STREAM_NON_BLOCKING
+                let rc = f(&mut s, 0); // Default blocking stream (implicit sync with stream 0 HtoD)
                 if rc != 0 || s == 0 {
                     return Err(format!("cuStreamCreate_rc={}", rc));
                 }
@@ -948,16 +1111,19 @@ impl CudaMiniRuntime {
             let f = self
                 .cu_stream_sync
                 .ok_or_else(|| "missing_cuStreamSynchronize".to_string())?;
-            let _ctx_guard = cuda_ffi::CUDA_CTX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            // SAFETY: Active CUDA context and valid stream handle.
-            unsafe {
-                if (self.cu_ctx_set)(self.ctx) != 0 {
-                    return Err("cuCtxSetCurrent_failed".to_string());
+            {
+                let _ctx_guard = cuda_ffi::CUDA_CTX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                // SAFETY: Active CUDA context set on this thread before releasing lock.
+                unsafe {
+                    if (self.cu_ctx_set)(self.ctx) != 0 {
+                        return Err("cuCtxSetCurrent_failed".to_string());
+                    }
                 }
-                let rc = f(stream);
-                if rc != 0 {
-                    return Err(format!("cuStreamSynchronize_rc={}", rc));
-                }
+            }
+            // SAFETY: Valid stream handle synchronized without holding global CUDA_CTX_LOCK.
+            let rc = unsafe { f(stream) };
+            if rc != 0 {
+                return Err(format!("cuStreamSynchronize_rc={}", rc));
             }
             Ok(())
         }
@@ -1111,6 +1277,94 @@ impl CudaMiniRuntime {
         }
     }
 
+    pub fn create_event(&self, flags: u32) -> Result<usize, String> {
+        #[cfg(windows)]
+        {
+            let f = self.cu_event_create.ok_or_else(|| "missing_cuEventCreate".to_string())?;
+            let _ctx_guard = cuda_ffi::CUDA_CTX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            unsafe {
+                if (self.cu_ctx_set)(self.ctx) != 0 {
+                    return Err("cuCtxSetCurrent_failed".to_string());
+                }
+                let mut ev = 0usize;
+                let rc = f(&mut ev, flags);
+                if rc != 0 || ev == 0 {
+                    return Err(format!("cuEventCreate_rc={}", rc));
+                }
+                Ok(ev)
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = flags;
+            Err("nvcuda_windows_only".to_string())
+        }
+    }
+
+    pub fn destroy_event(&self, ev: usize) {
+        #[cfg(windows)]
+        if ev != 0 {
+            if let Some(f) = self.cu_event_destroy {
+                let _ctx_guard = cuda_ffi::CUDA_CTX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                unsafe {
+                    if (self.cu_ctx_set)(self.ctx) == 0 {
+                        let _ = f(ev);
+                    }
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = ev;
+        }
+    }
+
+    pub fn record_event(&self, ev: usize, stream: usize) -> Result<(), String> {
+        #[cfg(windows)]
+        {
+            let f = self.cu_event_record.ok_or_else(|| "missing_cuEventRecord".to_string())?;
+            let _ctx_guard = cuda_ffi::CUDA_CTX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            unsafe {
+                if (self.cu_ctx_set)(self.ctx) != 0 {
+                    return Err("cuCtxSetCurrent_failed".to_string());
+                }
+                let rc = f(ev, stream);
+                if rc != 0 {
+                    return Err(format!("cuEventRecord_rc={}", rc));
+                }
+                Ok(())
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (ev, stream);
+            Err("nvcuda_windows_only".to_string())
+        }
+    }
+
+    pub fn stream_wait_event(&self, stream: usize, ev: usize, flags: u32) -> Result<(), String> {
+        #[cfg(windows)]
+        {
+            let f = self.cu_stream_wait_event.ok_or_else(|| "missing_cuStreamWaitEvent".to_string())?;
+            let _ctx_guard = cuda_ffi::CUDA_CTX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            unsafe {
+                if (self.cu_ctx_set)(self.ctx) != 0 {
+                    return Err("cuCtxSetCurrent_failed".to_string());
+                }
+                let rc = f(stream, ev, flags);
+                if rc != 0 {
+                    return Err(format!("cuStreamWaitEvent_rc={}", rc));
+                }
+                Ok(())
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (stream, ev, flags);
+            Err("nvcuda_windows_only".to_string())
+        }
+    }
+
     pub fn destroy_graph(&self, graph: usize) {
         #[cfg(windows)]
         if graph != 0 {
@@ -1159,6 +1413,75 @@ impl CudaMiniRuntime {
         {
             let _ = d3d11_res;
             Err("nvcuda_windows_only".to_string())
+        }
+    }
+
+    /// Unregisters a previously registered D3D11/GL CUDA graphics resource handle.
+    pub fn unregister_graphics_resource(&self, cu_res: usize) {
+        self.d3d11_unregister_resource(cu_res);
+    }
+
+    /// Registers an OpenGL texture/image with CUDA (`cuGraphicsGLRegisterImage`).
+    pub fn register_gl_image(&self, gl_image: u32, target: u32, flags: u32) -> Result<usize, String> {
+        #[cfg(windows)]
+        {
+            let f = self.cu_gl_reg_image.ok_or_else(|| "missing_cuGraphicsGLRegisterImage".to_string())?;
+            let _ctx_guard = cuda_ffi::CUDA_CTX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            // SAFETY: Valid CUDA context and GL object ID owned by caller on the current GL context.
+            unsafe {
+                if (self.cu_ctx_set)(self.ctx) != 0 {
+                    return Err("cuCtxSetCurrent_failed".to_string());
+                }
+                let mut res = 0usize;
+                let rc = f(&mut res, gl_image, target, flags);
+                if rc != 0 || res == 0 {
+                    return Err(format!("cuGraphicsGLRegisterImage_failed:{}", rc));
+                }
+                Ok(res)
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (gl_image, target, flags);
+            Err("nvcuda_windows_only".to_string())
+        }
+    }
+
+    /// Registers an OpenGL buffer object with CUDA (`cuGraphicsGLRegisterBuffer`).
+    pub fn register_gl_buffer(&self, gl_buffer: u32, flags: u32) -> Result<usize, String> {
+        #[cfg(windows)]
+        {
+            let f = self.cu_gl_reg_buf.ok_or_else(|| "missing_cuGraphicsGLRegisterBuffer".to_string())?;
+            let _ctx_guard = cuda_ffi::CUDA_CTX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            // SAFETY: Valid CUDA context and GL buffer ID owned by caller on the current GL context.
+            unsafe {
+                if (self.cu_ctx_set)(self.ctx) != 0 {
+                    return Err("cuCtxSetCurrent_failed".to_string());
+                }
+                let mut res = 0usize;
+                let rc = f(&mut res, gl_buffer, flags);
+                if rc != 0 || res == 0 {
+                    return Err(format!("cuGraphicsGLRegisterBuffer_failed:{}", rc));
+                }
+                Ok(res)
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (gl_buffer, flags);
+            Err("nvcuda_windows_only".to_string())
+        }
+    }
+
+    /// Returns whether `cuTexObjectCreate`/`cuTexObjectDestroy` are available on the driver.
+    pub fn has_tex_object_api(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.cu_tex_create.is_some() && self.cu_tex_destroy.is_some()
+        }
+        #[cfg(not(windows))]
+        {
+            false
         }
     }
 
@@ -1316,9 +1639,17 @@ impl CudaMiniRuntime {
                         width_in_bytes: row_bytes,
                         height,
                     };
-                    let rc_c = f_cp(&cp);
+                    let rc_c = if stream != 0 {
+                        if let Some(f_async) = self.cu_memcpy2d_async {
+                            f_async(&cp, stream)
+                        } else {
+                            f_cp(&cp)
+                        }
+                    } else {
+                        f_cp(&cp)
+                    };
                     if rc_c != 0 {
-                        Err(format!("cuMemcpy2D_v2_rc={}", rc_c))
+                        Err(format!("cuMemcpy2D_rc={}", rc_c))
                     } else {
                         Ok(())
                     }
@@ -1345,6 +1676,14 @@ impl CudaMiniRuntime {
         self.d3d11_copy_subresource_to_dev_on_stream(cu_res, dst_dev, row_bytes, height, 0)
     }
 
+    /// Serializes stream-capture transactions across threads sharing the process primary context.
+    pub fn with_capture_lock<T>(&self, f: impl FnOnce() -> T) -> T {
+        let _cap_guard = cuda_ffi::CUDA_CAPTURE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        f()
+    }
+
     /// Captures and benchmarks a single kernel inside a persistent CUDA Graph on a non-default
     /// stream, returning per-iteration GPU time in milliseconds (`None` if unsupported/failed).
     ///
@@ -1362,6 +1701,9 @@ impl CudaMiniRuntime {
         if !self.supports_cuda_graphs() {
             return None;
         }
+        let _cap_guard = cuda_ffi::CUDA_CAPTURE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let stream = self.create_stream().ok()?;
         let mut out_ms = None;
         if self.begin_stream_capture(stream).is_ok() {
@@ -1400,18 +1742,21 @@ impl CudaMiniRuntime {
     pub fn sync(&self) -> Result<(), String> {
         #[cfg(windows)]
         {
-            let _ctx_guard = cuda_ffi::CUDA_CTX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            // SAFETY: Active CUDA context.
-            unsafe {
-                if (self.cu_ctx_set)(self.ctx) != 0 {
-                    return Err("cuCtxSetCurrent_failed".to_string());
+            {
+                let _ctx_guard = cuda_ffi::CUDA_CTX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                // SAFETY: Active CUDA context set on this thread before releasing lock.
+                unsafe {
+                    if (self.cu_ctx_set)(self.ctx) != 0 {
+                        return Err("cuCtxSetCurrent_failed".to_string());
+                    }
                 }
-                let rc = (self.cu_ctx_sync)();
-                if rc != 0 {
-                    return Err(format!("cuCtxSynchronize_rc={}", rc));
-                }
-                Ok(())
             }
+            // SAFETY: Active thread-local CUDA context synced without blocking other threads on CUDA_CTX_LOCK.
+            let rc = unsafe { (self.cu_ctx_sync)() };
+            if rc != 0 {
+                return Err(format!("cuCtxSynchronize_rc={}", rc));
+            }
+            Ok(())
         }
         #[cfg(not(windows))]
         {
@@ -1740,6 +2085,10 @@ impl CudaMiniRuntime {
         if stream == 0 || !self.supports_cuda_graphs() {
             return Err("CUDA Graphs unavailable".to_string());
         }
+        #[cfg(windows)]
+        let _cap_guard = cuda_ffi::CUDA_CAPTURE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         self.begin_stream_capture(stream)?;
         let rec_res = record();
         let g = self.end_stream_capture(stream)?;
@@ -1777,11 +2126,13 @@ mod tests {
                     let dev = rt.alloc_u64(len)?;
                     let pin = rt.alloc_pinned_host(len).ok();
                     if let Some(p) = pin {
-                        // SAFETY: `p` was allocated with `len` bytes by `alloc_pinned_host`.
+                        // SAFETY: `p` was allocated with `len` bytes by `alloc_pinned_host`; stream is awaited before reuse.
                         let pslice = unsafe { std::slice::from_raw_parts_mut(p, len) };
                         pslice.copy_from_slice(&src);
-                        rt.htod_async(dev, pslice, stream)?;
-                        rt.dtoh_async(pslice, dev, stream)?;
+                        unsafe {
+                            rt.htod_async(dev, pslice, stream)?;
+                            rt.dtoh_async(pslice, dev, stream)?;
+                        }
                         if stream != 0 {
                             rt.await_cuda_stream(stream)?;
                         } else {
@@ -1791,8 +2142,11 @@ mod tests {
                         // SAFETY: `p` came from `alloc_pinned_host` on `rt`.
                         unsafe { rt.free_pinned_host(p) };
                     } else {
-                        rt.htod_async(dev, &src, stream)?;
-                        rt.dtoh_async(&mut dst, dev, stream)?;
+                        // SAFETY: `src` and `dst` stay live until `await_cuda_stream`/`sync` completes below.
+                        unsafe {
+                            rt.htod_async(dev, &src, stream)?;
+                            rt.dtoh_async(&mut dst, dev, stream)?;
+                        }
                         if stream != 0 {
                             rt.await_cuda_stream(stream)?;
                         } else {
@@ -1824,7 +2178,7 @@ mod tests {
         let ptx = b".version 7.8\n.target sm_80\n.address_size 64\n.visible .entry hf_cubin_noop_test(.param .u64 p) { ret; }\n\0";
         let hash = fnv1a64_ptx_bytes(ptx);
         #[cfg(windows)]
-        let cache = cubin_cache_path(rt.sm_arch, hash);
+        let cache = cubin_cache_path(rt.sm_arch, rt.driver_ver, hash);
         #[cfg(windows)]
         if let Some(ref p) = cache {
             let _ = std::fs::remove_file(p);
@@ -1863,13 +2217,13 @@ fn fnv1a64_ptx_bytes(bytes: &[u8]) -> u64 {
 }
 
 #[cfg(windows)]
-fn cubin_cache_path(sm_arch: u32, hash: u64) -> Option<std::path::PathBuf> {
+fn cubin_cache_path(sm_arch: u32, driver_ver: i32, hash: u64) -> Option<std::path::PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA")?;
     Some(
         std::path::PathBuf::from(base)
             .join("HyperWinGovernor")
             .join("cubin_cache")
-            .join(format!("sm{}_{:016x}.cubin", sm_arch, hash)),
+            .join(format!("sm{}_d{}_{:016x}.cubin", sm_arch, driver_ver.max(0), hash)),
     )
 }
 

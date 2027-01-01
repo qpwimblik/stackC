@@ -154,19 +154,19 @@ pub fn align_up(n: usize, alignment: usize) -> usize {
     if alignment <= 1 {
         return n;
     }
-    ((n + alignment - 1) / alignment) * alignment
+    (n.saturating_add(alignment - 1) / alignment).saturating_mul(alignment)
 }
 
 pub fn default_type_size(ptype: &str, cap: Option<usize>, cap2: Option<usize>) -> usize {
     match ptype {
         "list" => {
             let c = cap.unwrap_or(64);
-            16 + c * 8
+            16usize.saturating_add(c.saturating_mul(8))
         }
         "mat" => {
             let r = cap.unwrap_or(8);
             let cols = cap2.unwrap_or(r);
-            16 + r * cols * 8
+            16usize.saturating_add(r.saturating_mul(cols).saturating_mul(8))
         }
         "str" => align_up(cap.unwrap_or(64).max(8), 8),
         "vec2" => 16,
@@ -174,7 +174,7 @@ pub fn default_type_size(ptype: &str, cap: Option<usize>, cap2: Option<usize>) -
         "img" => {
             let w = cap.unwrap_or(64);
             let h = cap2.unwrap_or(64);
-            16 + w * h * 4
+            16usize.saturating_add(w.saturating_mul(h).saturating_mul(4))
         }
         "i64" | "u64" | "f64" | "bool" => 8,
         "thread" => 16,

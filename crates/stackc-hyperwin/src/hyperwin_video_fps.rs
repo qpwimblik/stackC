@@ -323,7 +323,7 @@ mod win32_vfps {
     }
 
     pub fn probe_mpv_named_pipe_json() -> MpvLiveIpcStats {
-        let pipe_name = vfps_to_wide(r"\\.\pipe\mpv-hyperwin");
+        let pipe_name = vfps_to_wide(r"\\.\pipe\hyperwin_mpv");
         // SAFETY: Non-blocking 5ms named-pipe check on null-terminated UTF-16 pipe path.
         let ready = unsafe { WaitNamedPipeW(pipe_name.as_ptr(), 5) };
         if ready == 0 {
@@ -732,7 +732,7 @@ pub fn export_hyperwin_v24_render_suite_to_dir(
     let dwm_hz = if exact_dwm_hz > 20.0 { exact_dwm_hz } else { cadence.current_hz.max(60) as f64 };
     let mpv_conf = format!(
         "# HyperWin Governor 2.8 — Ultra-FPS Fractional 25->60/144Hz Ada NVOF + DirectFlip/MPO + 4-Shader RTX VSR\n\
-         input-ipc-server=\\\\.\\pipe\\mpv-hyperwin\n\
+         input-ipc-server=\\\\.\\pipe\\hyperwin_mpv\n\
          vo=gpu-next\n\
          gpu-api=d3d11\n\
          d3d11-flip=yes\n\
@@ -849,7 +849,7 @@ vec4 hook() {
 "#;
     let pal_purist_conf = format!(
         "# HyperWin Governor 2.8 — PAL 25fps -> 24fps (-4% Purist Speed=0.96) Exact 6:1 Lock on 144Hz\n\
-         input-ipc-server=\\\\.\\pipe\\mpv-hyperwin\n\
+         input-ipc-server=\\\\.\\pipe\\hyperwin_mpv\n\
          vo=gpu-next\n\
          gpu-api=d3d11\n\
          d3d11-flip=yes\n\
@@ -871,7 +871,7 @@ vec4 hook() {
     );
     let portrait_mpv_conf = format!(
         "# HyperWin Governor 2.9 — TikTok / Portrait (9:16) Bitrate-Recovery + Vertical Dual-Pole Fovea\n\
-         input-ipc-server=\\\\.\\pipe\\mpv-hyperwin\n\
+         input-ipc-server=\\\\.\\pipe\\hyperwin_mpv\n\
          vo=gpu-next\n\
          gpu-api=d3d11\n\
          d3d11-flip=yes\n\

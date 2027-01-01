@@ -7,7 +7,7 @@
 use std::ffi::c_void;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
@@ -67,10 +67,27 @@ impl HyperConvCudaState {
         let uv_sz = (sw / 2) * (sh / 2);
         let out_y_bytes = dw * dh * 2;
         let out_uv_bytes = dw * (dh / 2) * 2;
-        let d_y = [rt.alloc_u64(y_sz).ok()?, rt.alloc_u64(y_sz).ok()?, rt.alloc_u64(y_sz).ok()?];
-        let d_u = [rt.alloc_u64(uv_sz).ok()?, rt.alloc_u64(uv_sz).ok()?, rt.alloc_u64(uv_sz).ok()?];
-        let d_v = [rt.alloc_u64(uv_sz).ok()?, rt.alloc_u64(uv_sz).ok()?, rt.alloc_u64(uv_sz).ok()?];
-        let d_p010 = rt.alloc_u64(out_y_bytes + out_uv_bytes).ok()?;
+        let mut allocs: Vec<u64> = Vec::with_capacity(10);
+        let mut try_a = |bytes: usize| -> Option<u64> {
+            let p = rt.alloc_u64(bytes).ok()?;
+            allocs.push(p);
+            Some(p)
+        };
+        let (Some(y0), Some(y1), Some(y2), Some(u0), Some(u1), Some(u2), Some(v0), Some(v1), Some(v2), Some(d_p010)) = (
+            try_a(y_sz), try_a(y_sz), try_a(y_sz),
+            try_a(uv_sz), try_a(uv_sz), try_a(uv_sz),
+            try_a(uv_sz), try_a(uv_sz), try_a(uv_sz),
+            try_a(out_y_bytes + out_uv_bytes),
+        ) else {
+            for p in allocs {
+                rt.free(p);
+            }
+            rt.unload_module(module);
+            return None;
+        };
+        let d_y = [y0, y1, y2];
+        let d_u = [u0, u1, u2];
+        let d_v = [v0, v1, v2];
         Some(Self {
             rt, module, fn_y, fn_uv, fn_hdr10, d_y, d_u, d_v, d_p010,
             alloc_sw: sw, alloc_sh: sh, alloc_dw: dw, alloc_dh: dh,
@@ -404,7 +421,7 @@ fn hc_e4_probe_clip_aq(
     hdr_en: bool,
 ) -> u8 {
     let fallback = if hdr_en { 10u8 } else { 9u8 };
-    let Ok(out) = Command::new(ffmpeg)
+    let Ok(out) = hc_cmd_no_window(ffmpeg)
         .args(["-v", "error", "-i"])
         .arg(inp)
         .args(["-frames:v", "1", "-an", "-f", "rawvideo", "-pix_fmt", "gray", "pipe:1"])
@@ -587,7 +604,7 @@ fn spawn_hevc_encoder(
     let gop = ((fps_num as f64 / fps_den.max(1) as f64).round() as u32).clamp(12, 120);
     let gop_s = gop.to_string();
     let (dw, dh) = cfg.resolution.dims();
-    let mut cmd = Command::new(ffmpeg);
+    let mut cmd = hc_cmd_no_window(ffmpeg);
     cmd.args([
         "-v",
         "error",
@@ -782,7 +799,7 @@ fn mux_final_mp4(
         .unwrap_or("")
         .to_ascii_lowercase();
     let fps_s = format!("{}/{}", fps_num.max(1), fps_den.max(1));
-    let mut cmd = Command::new(ffmpeg);
+    let mut cmd = hc_cmd_no_window(ffmpeg);
     cmd.args(["-v", "error", "-y"]);
     // Preserve exact container timestamps for .ts (MPEG-TS) and .ivf (AV1) streams.
     if ext != "ts" && ext != "ivf" {
@@ -1109,11 +1126,31 @@ impl Hdr10P010CudaScaler {
     fn try_init_hdr10_scaler(sw: usize, sh: usize, dw: usize, dh: usize) -> Option<Self> {
         let rt = CudaMiniRuntime::new().ok()?;
         let module = rt.load_ptx_module(HC_CLARITY_4K_PTX.as_bytes()).ok()?;
-        let fn_y = rt.get_fn(module, b"hc_clarity_p010_hdr_y\0").ok()?;
-        let fn_uv = rt.get_fn(module, b"hc_clarity_p010_hdr_uv\0").ok()?;
-        let d_in_y = rt.alloc_u64(sw * sh * 2).ok()?;
-        let d_in_uv = rt.alloc_u64(sw * (sh / 2) * 2).ok()?;
-        let d_p010 = rt.alloc_u64(dw * dh * 3).ok()?;
+        let (Ok(fn_y), Ok(fn_uv)) = (
+            rt.get_fn(module, b"hc_clarity_p010_hdr_y\0"),
+            rt.get_fn(module, b"hc_clarity_p010_hdr_uv\0"),
+        ) else {
+            rt.unload_module(module);
+            return None;
+        };
+        let _ = (fn_y, fn_uv);
+        let mut allocs: Vec<u64> = Vec::with_capacity(3);
+        let mut try_a = |bytes: usize| -> Option<u64> {
+            let p = rt.alloc_u64(bytes).ok()?;
+            allocs.push(p);
+            Some(p)
+        };
+        let (Some(d_in_y), Some(d_in_uv), Some(d_p010)) = (
+            try_a(sw * sh * 2),
+            try_a(sw * (sh / 2) * 2),
+            try_a(dw * dh * 3),
+        ) else {
+            for p in allocs {
+                rt.free(p);
+            }
+            rt.unload_module(module);
+            return None;
+        };
         Some(Self { rt, module, fn_y, fn_uv, d_in_y, d_in_uv, d_p010, sw, sh, dw, dh })
     }
 
@@ -1202,7 +1239,7 @@ fn hc_e1_process_hdr_passthrough_clip(
         )
     };
     let fps_s = format!("{}/{}", fps_num.max(1), fps_den.max(1));
-    let mut dec = Command::new(ffmpeg)
+    let mut dec = hc_cmd_no_window(ffmpeg)
         .args(["-v", "error", "-threads", "0", "-copyts", "-start_at_zero", "-i"])
         .arg(inp)
         .args(["-an", "-vf", &vf, "-fps_mode", "cfr", "-r", &fps_s, "-f", "rawvideo", "-pix_fmt", "p010le", "pipe:1"])
@@ -1337,7 +1374,7 @@ fn hc_e1_process_single_clip(
     let frame_bytes = sw * sh * 3 / 2;
     let y_sz = sw * sh;
     let fps_s = format!("{}/{}", fps_num.max(1), fps_den.max(1));
-    let mut dec_cmd = Command::new(ffmpeg);
+    let mut dec_cmd = hc_cmd_no_window(ffmpeg);
     dec_cmd.args(["-v", "error", "-threads", "0", "-copyts", "-start_at_zero", "-i"]).arg(inp).arg("-an");
     if src_is_hdr && !hdr_en {
         dec_cmd.args([
@@ -1837,8 +1874,17 @@ pub fn convert_videos_to_4k60_mp4(
             std::fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {}", e))?;
         }
     }
-    let work_dir = std::env::temp_dir().join(format!("hyper_conv_work_{}", std::process::id()));
+    static WORK_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let work_id = WORK_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let work_dir = std::env::temp_dir().join(format!("hyper_conv_work_{}_{}", std::process::id(), work_id));
     let _ = std::fs::create_dir_all(&work_dir);
+    struct WorkDirGuard(PathBuf);
+    impl Drop for WorkDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _work_guard = WorkDirGuard(work_dir.clone());
     let is_av1 = cfg.encoder_mode == VideoEncoderMode::AdaNvencAv1_10;
     let raw_hevc = work_dir.join(format!("video_base.{}", if is_av1 { "ivf" } else { "hevc" }));
     let dovi_hevc = work_dir.join("video_dovi.hevc");
@@ -1873,6 +1919,12 @@ pub fn convert_videos_to_4k60_mp4(
         hc_e4_probe_clip_aq(&tools.ffmpeg, &inputs[0], (v0.width as usize).max(2) & !1, (v0.height as usize).max(2) & !1, dw, dh, hdr_en)
     } else if hdr_en { 10 } else { 9 };
 
+    let mut cuda_cache: Option<HyperConvCudaState> = None;
+    let mut pre_ofa_bridge: Option<PreOfaCudaBridge> = None;
+    let (mut kept_vsr_engines, mut kept_vsr_convs) = (Vec::new(), Vec::new());
+    let (mut kept_hdr_scalers, mut kept_cuda_caches) = (Vec::new(), Vec::new());
+
+    // Declared AFTER CUDA caches so Rust's reverse drop order finishes/unregisters DirectNvenc FIRST on `?` errors.
     let mut handles = hc_vid_open_sink(&tools.ffmpeg, &raw_hevc, cfg, dw, dh, out_fps_num, out_fps_den, aq_strength, hdr_en)?;
     let direct_nvenc_zero_copy = handles.sink.is_direct_nvenc();
     let out_fps_f64 = out_fps_num as f64 / out_fps_den.max(1) as f64;
@@ -1885,10 +1937,6 @@ pub fn convert_videos_to_4k60_mp4(
     let (mut faces_restored, mut presr_frames_cleaned) = (0u64, 0u64);
     let (mut cascaded_vsr_used, mut strobe_flashes_guarded, mut deinterlaced) = (false, 0u64, false);
     let (mut ada_nvenc_ready, mut est_roi_gain_pct, mut carry_phase) = (false, 0.0f32, 0.0f64);
-    let mut cuda_cache: Option<HyperConvCudaState> = None;
-    let mut pre_ofa_bridge: Option<PreOfaCudaBridge> = None;
-    let (mut kept_vsr_engines, mut kept_vsr_convs) = (Vec::new(), Vec::new());
-    let (mut kept_hdr_scalers, mut kept_cuda_caches) = (Vec::new(), Vec::new());
 
     for (clip_idx, (inp, pr)) in inputs.iter().zip(probes.iter()).enumerate() {
         let vp = pr.video.as_ref().ok_or_else(|| "missing video probe".to_string())?;
@@ -2313,7 +2361,7 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
         let inp = dir.join("src_480p.mp4");
         let out = dir.join("out_4k60_au2.mp4");
-        let ok_gen = Command::new(&tools.ffmpeg)
+        let ok_gen = hc_cmd_no_window(&tools.ffmpeg)
             .args([
                 "-v", "error", "-y",
                 "-f", "lavfi", "-i", "testsrc2=size=854x480:rate=30:duration=0.6",
@@ -2350,3 +2398,5 @@ mod tests {
         assert!(rep.verify.all_passed, "verify failed: {}", rep.verify.summary);
     }
 }
+
+use crate::hyper_conv_media::hc_cmd_no_window;

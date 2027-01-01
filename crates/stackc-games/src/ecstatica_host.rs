@@ -589,7 +589,18 @@ fn run_smoke_for(id: WorldId) {
 }
 
 fn draw_host_hud(hud: &mut [u8], w: usize, h: usize, rt: &WorldRuntime, ms: f64) {
-    hud.fill(0);
+    // Clear only the dirty HUD bounding box (14..534 x 14..62) instead of the entire framebuffer.
+    let y0 = 14usize.min(h);
+    let y1 = 62usize.min(h);
+    let x0 = 14usize.min(w);
+    let x1 = 534usize.min(w);
+    for y in y0..y1 {
+        let start = (y * w + x0) * 4;
+        let end = (y * w + x1) * 4;
+        if end <= hud.len() {
+            hud[start..end].fill(0);
+        }
+    }
     fill_rect_rgba(hud, w, h, 14, 14, 520, 48, [12, 16, 26, 204], true);
     stroke_rect_rgba(hud, w, h, 14, 14, 520, 48, 1, [196, 172, 118, 220], true);
     let title = format!("{} | S{}/{} | {:.1}MS", rt.id.title(), rt.ctx.scene_idx + 1, rt.id.scene_count(), ms);
@@ -669,57 +680,89 @@ mod win_host {
     }
 
     fn toggle_fullscreen(hwnd: HWND) {
-        STATE.with(|cell| {
+        let Some((was_fs, saved_style, saved_rect)) = STATE.with(|cell| {
             let mut b = cell.borrow_mut();
-            let Some(st) = b.as_mut() else {
-                return;
-            };
-            unsafe {
-                if !st.fullscreen {
+            let st = b.as_mut()?;
+            if !st.fullscreen {
+                unsafe {
                     st.saved_style = GetWindowLongPtrW(hwnd, GWL_STYLE);
                     GetWindowRect(hwnd, &mut st.saved_rect);
-                    let hm = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-                    let mut mi: MonitorInfo = std::mem::zeroed();
-                    mi.cb_size = std::mem::size_of::<MonitorInfo>() as u32;
-                    if GetMonitorInfoW(hm, &mut mi) != 0 {
-                        SetWindowLongPtrW(hwnd, GWL_STYLE, (WS_POPUP | WS_VISIBLE) as isize);
-                        SetWindowPos(
-                            hwnd,
-                            std::ptr::null_mut(),
-                            mi.rc_monitor.left,
-                            mi.rc_monitor.top,
-                            mi.rc_monitor.right - mi.rc_monitor.left,
-                            mi.rc_monitor.bottom - mi.rc_monitor.top,
-                            SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOOWNERZORDER,
-                        );
-                        st.fullscreen = true;
-                    }
-                } else {
-                    SetWindowLongPtrW(hwnd, GWL_STYLE, st.saved_style);
+                }
+            }
+            Some((st.fullscreen, st.saved_style, st.saved_rect))
+        }) else {
+            return;
+        };
+        // Drop RefMut before Win32 calls that synchronously re-enter wnd_proc.
+        unsafe {
+            if !was_fs {
+                let hm = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                let mut mi: MonitorInfo = std::mem::zeroed();
+                mi.cb_size = std::mem::size_of::<MonitorInfo>() as u32;
+                if GetMonitorInfoW(hm, &mut mi) != 0 {
+                    SetWindowLongPtrW(hwnd, GWL_STYLE, (WS_POPUP | WS_VISIBLE) as isize);
                     SetWindowPos(
                         hwnd,
                         std::ptr::null_mut(),
-                        st.saved_rect.left,
-                        st.saved_rect.top,
-                        st.saved_rect.right - st.saved_rect.left,
-                        st.saved_rect.bottom - st.saved_rect.top,
+                        mi.rc_monitor.left,
+                        mi.rc_monitor.top,
+                        mi.rc_monitor.right - mi.rc_monitor.left,
+                        mi.rc_monitor.bottom - mi.rc_monitor.top,
                         SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOOWNERZORDER,
                     );
-                    st.fullscreen = false;
+                    STATE.with(|cell| {
+                        if let Ok(mut b) = cell.try_borrow_mut() {
+                            if let Some(st) = b.as_mut() {
+                                st.fullscreen = true;
+                            }
+                        }
+                    });
                 }
+            } else {
+                SetWindowLongPtrW(hwnd, GWL_STYLE, saved_style);
+                SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    saved_rect.left,
+                    saved_rect.top,
+                    saved_rect.right - saved_rect.left,
+                    saved_rect.bottom - saved_rect.top,
+                    SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOOWNERZORDER,
+                );
+                STATE.with(|cell| {
+                    if let Ok(mut b) = cell.try_borrow_mut() {
+                        if let Some(st) = b.as_mut() {
+                            st.fullscreen = false;
+                        }
+                    }
+                });
             }
-        });
+        }
     }
 
     extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         match msg {
             0x0010 | 0x0002 => {
                 STATE.with(|c| {
-                    if let Some(st) = c.borrow_mut().as_mut() {
-                        st.quit = true;
+                    if let Ok(mut b) = c.try_borrow_mut() {
+                        if let Some(st) = b.as_mut() {
+                            st.quit = true;
+                        }
                     }
                 });
-                unsafe { PostQuitMessage(0) };
+                if msg == 0x0002 {
+                    unsafe { PostQuitMessage(0) };
+                }
+                0
+            }
+            0x0008 | 0x0215 => { // WM_KILLFOCUS | WM_CAPTURECHANGED
+                STATE.with(|c| {
+                    if let Ok(mut b) = c.try_borrow_mut() {
+                        if let Some(st) = b.as_mut() {
+                            st.dragging = false;
+                        }
+                    }
+                });
                 0
             }
             0x0014 => 1,
@@ -730,24 +773,26 @@ mod win_host {
                     return 0;
                 }
                 STATE.with(|c| {
-                    if let Some(st) = c.borrow_mut().as_mut() {
-                        st.keys[k] = true;
-                        if k == 0x1B {
-                            st.quit = true;
-                        } else if k == b'H' as usize {
-                            st.show_hud = !st.show_hud;
-                        } else if k == b'M' as usize {
-                            st.rt.ctx.mood_idx = (st.rt.ctx.mood_idx + 1) % 3;
-                        } else if k == b'G' as usize {
-                            st.toggle_gpu = true;
-                        } else if k == 0x20 {
-                            st.rt.ctx.action_timer = 1.6;
-                            st.rt.ctx.door_open = 1.0 - st.rt.ctx.door_open;
-                        } else if (b'1' as usize..=b'6' as usize).contains(&k) {
-                            st.rt.ctx.scene_idx = (k - b'1' as usize) % st.rt.id.scene_count();
-                            st.rt.ctx.cam_yaw_off = 0.0;
-                            st.rt.ctx.cam_pitch_off = 0.0;
-                            st.rt.ctx.cam_dist_scale = 1.0;
+                    if let Ok(mut b) = c.try_borrow_mut() {
+                        if let Some(st) = b.as_mut() {
+                            st.keys[k] = true;
+                            if k == 0x1B {
+                                st.quit = true;
+                            } else if k == b'H' as usize {
+                                st.show_hud = !st.show_hud;
+                            } else if k == b'M' as usize {
+                                st.rt.ctx.mood_idx = (st.rt.ctx.mood_idx + 1) % 3;
+                            } else if k == b'G' as usize {
+                                st.toggle_gpu = true;
+                            } else if k == 0x20 {
+                                st.rt.ctx.action_timer = 1.6;
+                                st.rt.ctx.door_open = 1.0 - st.rt.ctx.door_open;
+                            } else if (b'1' as usize..=b'6' as usize).contains(&k) {
+                                st.rt.ctx.scene_idx = (k - b'1' as usize) % st.rt.id.scene_count();
+                                st.rt.ctx.cam_yaw_off = 0.0;
+                                st.rt.ctx.cam_pitch_off = 0.0;
+                                st.rt.ctx.cam_dist_scale = 1.0;
+                            }
                         }
                     }
                 });
@@ -756,26 +801,32 @@ mod win_host {
             0x0101 => {
                 let k = wp & 255;
                 STATE.with(|c| {
-                    if let Some(st) = c.borrow_mut().as_mut() {
-                        st.keys[k] = false;
+                    if let Ok(mut b) = c.try_borrow_mut() {
+                        if let Some(st) = b.as_mut() {
+                            st.keys[k] = false;
+                        }
                     }
                 });
                 0
             }
             0x0201 => {
                 STATE.with(|c| {
-                    if let Some(st) = c.borrow_mut().as_mut() {
-                        st.dragging = true;
-                        st.last_mx = (lp & 0xFFFF) as i16 as i32;
-                        st.last_my = ((lp >> 16) & 0xFFFF) as i16 as i32;
+                    if let Ok(mut b) = c.try_borrow_mut() {
+                        if let Some(st) = b.as_mut() {
+                            st.dragging = true;
+                            st.last_mx = (lp & 0xFFFF) as i16 as i32;
+                            st.last_my = ((lp >> 16) & 0xFFFF) as i16 as i32;
+                        }
                     }
                 });
                 0
             }
             0x0202 => {
                 STATE.with(|c| {
-                    if let Some(st) = c.borrow_mut().as_mut() {
-                        st.dragging = false;
+                    if let Ok(mut b) = c.try_borrow_mut() {
+                        if let Some(st) = b.as_mut() {
+                            st.dragging = false;
+                        }
                     }
                 });
                 0
@@ -784,12 +835,14 @@ mod win_host {
                 let mx = (lp & 0xFFFF) as i16 as i32;
                 let my = ((lp >> 16) & 0xFFFF) as i16 as i32;
                 STATE.with(|c| {
-                    if let Some(st) = c.borrow_mut().as_mut() {
-                        if st.dragging {
-                            st.rt.ctx.cam_yaw_off -= ((mx - st.last_mx) as f32) * 0.008;
-                            st.rt.ctx.cam_pitch_off = (st.rt.ctx.cam_pitch_off + ((my - st.last_my) as f32) * 0.006).clamp(-0.6, 0.8);
-                            st.last_mx = mx;
-                            st.last_my = my;
+                    if let Ok(mut b) = c.try_borrow_mut() {
+                        if let Some(st) = b.as_mut() {
+                            if st.dragging {
+                                st.rt.ctx.cam_yaw_off -= ((mx - st.last_mx) as f32) * 0.008;
+                                st.rt.ctx.cam_pitch_off = (st.rt.ctx.cam_pitch_off + ((my - st.last_my) as f32) * 0.006).clamp(-0.6, 0.8);
+                                st.last_mx = mx;
+                                st.last_my = my;
+                            }
                         }
                     }
                 });
@@ -798,8 +851,10 @@ mod win_host {
             0x020A => {
                 let delta = ((wp >> 16) & 0xFFFF) as i16 as f32;
                 STATE.with(|c| {
-                    if let Some(st) = c.borrow_mut().as_mut() {
-                        st.rt.ctx.cam_dist_scale = (st.rt.ctx.cam_dist_scale - delta * 0.0008).clamp(0.5, 2.0);
+                    if let Ok(mut b) = c.try_borrow_mut() {
+                        if let Some(st) = b.as_mut() {
+                            st.rt.ctx.cam_dist_scale = (st.rt.ctx.cam_dist_scale - delta * 0.0008).clamp(0.5, 2.0);
+                        }
                     }
                 });
                 0
@@ -828,6 +883,18 @@ mod win_host {
         let class_name: Vec<u16> = "StackCEcstaticaHost\0".encode_utf16().collect();
         let title_w: Vec<u16> = format!("{}\0", id.title()).encode_utf16().collect();
         unsafe {
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn GetProcAddress(h: isize, n: *const u8) -> *const std::ffi::c_void;
+            }
+            let h_u32 = stackc::deep_hw::load_system_dll_a(b"user32.dll\0");
+            if h_u32 != 0 {
+                let p_dpi = GetProcAddress(h_u32, b"SetProcessDpiAwarenessContext\0".as_ptr());
+                if !p_dpi.is_null() {
+                    let f_dpi: unsafe extern "system" fn(isize) -> i32 = std::mem::transmute(p_dpi);
+                    let _ = f_dpi(-4isize); // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+                }
+            }
             let hinst = GetModuleHandleW(std::ptr::null());
             let wc = WNDCLASSEXW {
                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -860,6 +927,9 @@ mod win_host {
                 hinst,
                 std::ptr::null_mut(),
             );
+            if hwnd.is_null() {
+                return ExitCode::from(1);
+            }
             ShowWindow(hwnd, SW_SHOW);
             let mut gl_assist = GlTSplineHybridAssist::try_new(hwnd as isize).ok();
             let mut gpu_mode = if gl_assist.is_some() {
@@ -872,13 +942,18 @@ mod win_host {
             let mut hud_rgba = vec![0u8; w * h * 4];
             let mut last = Instant::now();
             let mut last_ms = 14.0_f64;
+            let mut quit_msg = false;
             loop {
                 while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
                     if msg.message == 0x0012 {
+                        quit_msg = true;
                         break;
                     }
                     TranslateMessage(&msg);
                     DispatchMessageW(&msg);
+                }
+                if quit_msg {
+                    break;
                 }
                 let dt = last.elapsed().as_secs_f32().clamp(0.004, 0.05);
                 last = Instant::now();
@@ -966,6 +1041,8 @@ mod win_host {
                     break;
                 }
             }
+            // Drop WGL context and release HDC before destroying the owning HWND.
+            drop(gl_assist);
             DestroyWindow(hwnd);
         }
         ExitCode::SUCCESS
@@ -1039,12 +1116,24 @@ pub fn run_world_cli(id: WorldId) -> ExitCode {
         for (idx, default_path) in paths.iter().enumerate() {
             rt.ctx.scene_idx = idx;
             rt.ctx.time = (idx as f32) * 0.45;
-            let hud_opt = if no_hud { None } else { Some(hud_buf.as_slice()) };
-            let (ms, _, _) = rt.build_and_render(1280, 720, hud_opt);
+            let mut last_ms = 14.0_f64;
+            let (ms, _, _) = rt.build_and_render(1280, 720, None);
             if !no_hud {
                 draw_host_hud(&mut hud_buf, 1280, 720, &rt, ms);
-                let _ = rt.build_and_render(1280, 720, Some(hud_buf.as_slice()));
+                // Composite HUD over the already-rendered frame (avoid double 3D render).
+                let dst = &mut rt.cpu.rgba8;
+                for (px_d, px_s) in dst.chunks_exact_mut(4).zip(hud_buf.chunks_exact(4)) {
+                    let a = px_s[3] as u32;
+                    if a == 0 {
+                        continue;
+                    }
+                    let inv = 255 - a;
+                    px_d[0] = ((px_s[0] as u32 * a + px_d[0] as u32 * inv + 127) / 255) as u8;
+                    px_d[1] = ((px_s[1] as u32 * a + px_d[1] as u32 * inv + 127) / 255) as u8;
+                    px_d[2] = ((px_s[2] as u32 * a + px_d[2] as u32 * inv + 127) / 255) as u8;
+                }
             }
+            let _ = &mut last_ms;
             let out_p = if let Some(ref pref) = render_bmp {
                 format!("{}_{}.bmp", pref, idx)
             } else {

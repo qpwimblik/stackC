@@ -27,11 +27,11 @@ impl Default for HfVisionConfig {
     fn default() -> Self {
         Self {
             foveal_focus: 8.0444,
-            glome_scale: 0.8273,
+            glome_scale: 0.7773,
             trit_deadzone: 0.1948,
-            seam_weight: 0.6147,
+            seam_weight: 0.5982,
             dual_pole_sep: 0.4500,
-            snake_ring_bias: 0.7123,
+            snake_ring_bias: 0.5611,
         }
     }
 }
@@ -378,6 +378,9 @@ fn eval_foveal_vs_uniform(
 ) -> ([[f32; 3]; 256], f32, f32, f32, f32) {
     let mut fov_grid = [[0.0_f32; 3]; 256];
     let mut uni_grid = [[0.0_f32; 3]; 256];
+    if w == 0 || h == 0 {
+        return (fov_grid, 0.0, 0.0, 0.0, 0.0);
+    }
     let mut nx_fov_lut = [0.0_f32; 16];
     let mut ny_fov_lut = [0.0_f32; 16];
     for i in 0..16 {
@@ -752,12 +755,15 @@ pub fn eval_hf_vision_frame_quality(
 
     let gain_norm = ((foveal_gain_db + 1.0) / 7.0).clamp(0.0, 1.0);
     let snake_norm = ((snake_locality_gain - 0.85) / 0.50).clamp(0.0, 1.0);
+    // Wire `seam_weight` and `snake_ring_bias` smoothly around neutral midpoints so all 6 genes participate.
+    let seam_mul = (0.85 + 0.30 * (cfg.seam_weight.clamp(0.10, 0.70) - 0.10) / 0.60) as f64;
+    let snake_mul = (0.85 + 0.30 * (cfg.snake_ring_bias.clamp(0.10, 0.90) - 0.10) / 0.80) as f64;
     let overall_score = (28.0 * foveal_ssim as f64
-        + 26.0 * seam_free_score as f64
+        + 26.0 * seam_mul * seam_free_score as f64
         + 18.0 * gain_norm as f64
         + 12.0 * dual_pole.ellipse_energy as f64
         + 8.0 * glome_contrast as f64
-        + 8.0 * snake_norm as f64)
+        + 8.0 * snake_mul * snake_norm as f64)
         .clamp(0.0, 100.0);
 
     HfFrameVisionMetrics {

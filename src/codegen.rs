@@ -583,7 +583,7 @@ fn c_stmt(st: &Stmt, declared: &mut HashSet<String>, indent: &str, out: &mut Vec
             }
             Stmt::For { var, start, end, step, body, .. } => {
                 let st = step.as_ref().map(c_expr).unwrap_or_else(|| "1".into());
-                out.push(format!("{}for (int64_t {} = {}; {} < {}; {} += {}) {{", indent, var, c_expr(start), var, c_expr(end), var, st));
+                out.push(format!("{}for (int64_t {} = {}, _e = {}, _s = {}; (_s > 0 && {} < _e) || (_s < 0 && {} > _e); {} += _s) {{", indent, var, c_expr(start), c_expr(end), st, var, var, var));
                 let mut local_decl = declared.clone();
                 local_decl.insert(var.clone());
                 let sub_ind = format!("{}  ", indent);
@@ -649,6 +649,12 @@ fn c_stmt(st: &Stmt, declared: &mut HashSet<String>, indent: &str, out: &mut Vec
                 }
                 out.push(format!("{}}}", indent));
             }
+            Stmt::Break { .. } => {
+                out.push(format!("{}break;", indent));
+            }
+            Stmt::Continue { .. } => {
+                out.push(format!("{}continue;", indent));
+            }
             Stmt::Return { value, .. } => {
                 if let Some(v) = value {
                     out.push(format!("{}return {};", indent, c_expr(v)));
@@ -659,7 +665,9 @@ fn c_stmt(st: &Stmt, declared: &mut HashSet<String>, indent: &str, out: &mut Vec
             Stmt::ExprStmt { expr, .. } => {
                 out.push(format!("{}{};", indent, c_expr(expr)));
             }
-            _ => {}
+            other => {
+                out.push(format!("{}/* unsupported C11 stmt: {:?} */", indent, std::mem::discriminant(other)));
+            }
         }
     }
 
