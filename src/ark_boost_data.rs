@@ -1,5 +1,5 @@
-//! ArkBoost v2.4.4 — FastCDC Parallel `PTZ-LZ2` Dedup Save Archiver, Zero-Alloc SHA-256,
-//! Entropy-Guided Storage Scanner (Parallel WOF), LRU Restore Cache & BC7/BC6H Suite.
+//! ArkBoost v2.4.5 — FastCDC Parallel `PTZ-LZ2` Dedup Save Archiver, Hardware SHA-NI SHA-256,
+//! Entropy-Guided Storage Scanner (Parallel WOF), 64-Slot LRU Restore Cache & BC7/BC6H Suite.
 //!
 //! Zero external crates, zero `.unwrap()`/`.expect()` outside `#[cfg(test)]`, zero DLL injection.
 //! `fan_out = 4`: `crate::ark_boost_core`, `crate::deep_io`,
@@ -30,8 +30,7 @@ const CDC_NORMAL: usize = 128 * 1024;
 const CDC_MAX: usize = ARKZ2_CHUNK_BYTES;
 const CDC_MASK_S: u64 = 0xFFFF_C000_0000_0000;
 const CDC_MASK_L: u64 = 0xFFFF_0000_0000_0000;
-const ARKZ2_BATCH_CAP: usize = 16;
-const ARKZ2_LRU_CAP: usize = 16;
+const ARKZ2_LRU_CAP: usize = 64;
 const MAX_ARKZ_FILES: usize = 65_536;
 const MAX_ARKZ_UNIQUE_CHUNKS: usize = 4_194_304;
 
@@ -166,8 +165,137 @@ fn sha256_compress(h: &mut [u32; 8], chunk: &[u8; 64]) {
     h[7] = h[7].wrapping_add(hh);
 }
 
-/// Zero-allocation FIPS 180-4 SHA-256 (hashes `as_chunks::<64>()` in place + stack tail buffer).
-pub fn ark_sha256(data: &[u8]) -> [u8; 32] {
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "sha", enable = "sse4.1", enable = "ssse3")]
+unsafe fn sha256_compress_shani(h: &mut [u32; 8], chunk: &[u8; 64]) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let shuf_mask = _mm_set_epi64x(
+        0x0c0d_0e0f_0809_0a0b_u64 as i64,
+        0x0405_0607_0001_0203_u64 as i64,
+    );
+    let tmp0 = _mm_loadu_si128(h.as_ptr().cast());
+    let mut state1 = _mm_loadu_si128(h.as_ptr().add(4).cast());
+    let tmp0 = _mm_shuffle_epi32(tmp0, 0xB1);
+    state1 = _mm_shuffle_epi32(state1, 0x1B);
+    let mut state0 = _mm_alignr_epi8(tmp0, state1, 8);
+    state1 = _mm_blend_epi16(state1, tmp0, 0xF0);
+    let abef_save = state0;
+    let cdgh_save = state1;
+
+    let kp = SHA256_K.as_ptr();
+    let cp = chunk.as_ptr();
+
+    // Rounds 0..3
+    let mut msg0 = _mm_shuffle_epi8(_mm_loadu_si128(cp.cast()), shuf_mask);
+    let mut msg = _mm_add_epi32(msg0, _mm_loadu_si128(kp.cast()));
+    state1 = _mm_sha256rnds2_epu32(state1, state0, msg);
+    msg = _mm_shuffle_epi32(msg, 0x0E);
+    state0 = _mm_sha256rnds2_epu32(state0, state1, msg);
+
+    // Rounds 4..7
+    let mut msg1 = _mm_shuffle_epi8(_mm_loadu_si128(cp.add(16).cast()), shuf_mask);
+    msg = _mm_add_epi32(msg1, _mm_loadu_si128(kp.add(4).cast()));
+    state1 = _mm_sha256rnds2_epu32(state1, state0, msg);
+    msg = _mm_shuffle_epi32(msg, 0x0E);
+    state0 = _mm_sha256rnds2_epu32(state0, state1, msg);
+    msg0 = _mm_sha256msg1_epu32(msg0, msg1);
+
+    // Rounds 8..11
+    let mut msg2 = _mm_shuffle_epi8(_mm_loadu_si128(cp.add(32).cast()), shuf_mask);
+    msg = _mm_add_epi32(msg2, _mm_loadu_si128(kp.add(8).cast()));
+    state1 = _mm_sha256rnds2_epu32(state1, state0, msg);
+    msg = _mm_shuffle_epi32(msg, 0x0E);
+    state0 = _mm_sha256rnds2_epu32(state0, state1, msg);
+    msg1 = _mm_sha256msg1_epu32(msg1, msg2);
+
+    // Rounds 12..15
+    let mut msg3 = _mm_shuffle_epi8(_mm_loadu_si128(cp.add(48).cast()), shuf_mask);
+    msg = _mm_add_epi32(msg3, _mm_loadu_si128(kp.add(12).cast()));
+    state1 = _mm_sha256rnds2_epu32(state1, state0, msg);
+    let mut tmp = _mm_alignr_epi8(msg3, msg2, 4);
+    msg0 = _mm_add_epi32(msg0, tmp);
+    msg0 = _mm_sha256msg2_epu32(msg0, msg3);
+    msg = _mm_shuffle_epi32(msg, 0x0E);
+    state0 = _mm_sha256rnds2_epu32(state0, state1, msg);
+    msg2 = _mm_sha256msg1_epu32(msg2, msg3);
+
+    // Rounds 16..63 in 16-round unrolled schedule
+    let mut r = 16usize;
+    while r < 64 {
+        msg = _mm_add_epi32(msg0, _mm_loadu_si128(kp.add(r).cast()));
+        state1 = _mm_sha256rnds2_epu32(state1, state0, msg);
+        tmp = _mm_alignr_epi8(msg0, msg3, 4);
+        msg1 = _mm_add_epi32(msg1, tmp);
+        msg1 = _mm_sha256msg2_epu32(msg1, msg0);
+        msg = _mm_shuffle_epi32(msg, 0x0E);
+        state0 = _mm_sha256rnds2_epu32(state0, state1, msg);
+        msg3 = _mm_sha256msg1_epu32(msg3, msg0);
+
+        msg = _mm_add_epi32(msg1, _mm_loadu_si128(kp.add(r + 4).cast()));
+        state1 = _mm_sha256rnds2_epu32(state1, state0, msg);
+        tmp = _mm_alignr_epi8(msg1, msg0, 4);
+        msg2 = _mm_add_epi32(msg2, tmp);
+        msg2 = _mm_sha256msg2_epu32(msg2, msg1);
+        msg = _mm_shuffle_epi32(msg, 0x0E);
+        state0 = _mm_sha256rnds2_epu32(state0, state1, msg);
+        msg0 = _mm_sha256msg1_epu32(msg0, msg1);
+
+        msg = _mm_add_epi32(msg2, _mm_loadu_si128(kp.add(r + 8).cast()));
+        state1 = _mm_sha256rnds2_epu32(state1, state0, msg);
+        tmp = _mm_alignr_epi8(msg2, msg1, 4);
+        msg3 = _mm_add_epi32(msg3, tmp);
+        msg3 = _mm_sha256msg2_epu32(msg3, msg2);
+        msg = _mm_shuffle_epi32(msg, 0x0E);
+        state0 = _mm_sha256rnds2_epu32(state0, state1, msg);
+        msg1 = _mm_sha256msg1_epu32(msg1, msg2);
+
+        msg = _mm_add_epi32(msg3, _mm_loadu_si128(kp.add(r + 12).cast()));
+        state1 = _mm_sha256rnds2_epu32(state1, state0, msg);
+        if r + 16 < 64 {
+            tmp = _mm_alignr_epi8(msg3, msg2, 4);
+            msg0 = _mm_add_epi32(msg0, tmp);
+            msg0 = _mm_sha256msg2_epu32(msg0, msg3);
+        }
+        msg = _mm_shuffle_epi32(msg, 0x0E);
+        state0 = _mm_sha256rnds2_epu32(state0, state1, msg);
+        if r + 16 < 64 {
+            msg2 = _mm_sha256msg1_epu32(msg2, msg3);
+        }
+        r += 16;
+    }
+
+    state0 = _mm_add_epi32(state0, abef_save);
+    state1 = _mm_add_epi32(state1, cdgh_save);
+    let t_out = _mm_shuffle_epi32(state0, 0x1B);
+    let s1_out = _mm_shuffle_epi32(state1, 0xB1);
+    let out_hi = _mm_blend_epi16(t_out, s1_out, 0xF0);
+    let out_lo = _mm_alignr_epi8(s1_out, t_out, 8);
+    _mm_storeu_si128(h.as_mut_ptr().cast(), out_hi);
+    _mm_storeu_si128(h.as_mut_ptr().add(4).cast(), out_lo);
+}
+
+fn has_sha_ni() -> bool {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        static HAS_SHANI: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *HAS_SHANI.get_or_init(|| {
+            std::arch::is_x86_feature_detected!("sha")
+                && std::arch::is_x86_feature_detected!("sse4.1")
+                && std::arch::is_x86_feature_detected!("ssse3")
+        })
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    {
+        false
+    }
+}
+
+/// Pure-Rust scalar FIPS 180-4 SHA-256 reference (used on non-SHA-NI CPUs & parity tests).
+pub fn ark_sha256_scalar(data: &[u8]) -> [u8; 32] {
     let mut h: [u32; 8] = [
         0x6a09_e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a,
         0x510e_527f, 0x9b05_688c, 0x1f83_d9ab, 0x5be0_cd19,
@@ -191,6 +319,43 @@ pub fn ark_sha256(data: &[u8]) -> [u8; 32] {
         out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
     }
     out
+}
+
+/// Zero-allocation FIPS 180-4 SHA-256 with runtime Intel/AMD SHA-NI hardware acceleration.
+pub fn ark_sha256(data: &[u8]) -> [u8; 32] {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if has_sha_ni() {
+        let mut h: [u32; 8] = [
+            0x6a09_e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a,
+            0x510e_527f, 0x9b05_688c, 0x1f83_d9ab, 0x5be0_cd19,
+        ];
+        let (blocks, rem) = data.as_chunks::<64>();
+        // SAFETY: `has_sha_ni()` verified `sha`, `sse4.1`, and `ssse3` CPU features at runtime.
+        unsafe {
+            for blk in blocks {
+                sha256_compress_shani(&mut h, blk);
+            }
+        }
+        let mut tail = [0u8; 128];
+        tail[..rem.len()].copy_from_slice(rem);
+        tail[rem.len()] = 0x80;
+        let tail_len = if rem.len() + 9 <= 64 { 64 } else { 128 };
+        let bit_len = (data.len() as u64).wrapping_mul(8);
+        tail[tail_len - 8..tail_len].copy_from_slice(&bit_len.to_be_bytes());
+        let (tail_blocks, _) = tail[..tail_len].as_chunks::<64>();
+        // SAFETY: `has_sha_ni()` verified `sha`, `sse4.1`, and `ssse3` CPU features at runtime.
+        unsafe {
+            for blk in tail_blocks {
+                sha256_compress_shani(&mut h, blk);
+            }
+        }
+        let mut out = [0u8; 32];
+        for (i, word) in h.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        return out;
+    }
+    ark_sha256_scalar(data)
 }
 
 pub fn ark_sha256_hex(data: &[u8]) -> String {
@@ -527,39 +692,38 @@ fn flush_cdc_batch(
         return Ok(());
     }
     let m = pending.len();
-    let encoded: Vec<std::sync::Mutex<(u8, Vec<u8>)>> =
-        (0..m).map(|_| std::sync::Mutex::new((0u8, Vec::new()))).collect();
+    // `None` = store `raw` directly with codec 0 (zero clone on incompressible/unshrunk chunks).
+    let encoded: Vec<std::sync::Mutex<Option<Vec<u8>>>> =
+        (0..m).map(|_| std::sync::Mutex::new(None)).collect();
     pool.par_for(m, 1, |start, end| {
         for i in start..end {
             let raw = &pending[i].2;
             let skip = scan_bytes_entropy_class(&raw[..raw.len().min(4_096)]).class
                 == EntropyClass::SkipAlreadyCompressed;
-            let pair = if skip {
-                (0u8, raw.clone())
-            } else {
+            if !skip {
                 let comp = ptz_lz2_encode(raw, 2);
                 if comp.len() < raw.len() {
-                    (1u8, comp)
-                } else {
-                    (0u8, raw.clone())
+                    if let Ok(mut g) = encoded[i].lock() {
+                        *g = Some(comp);
+                    }
                 }
-            };
-            if let Ok(mut g) = encoded[i].lock() {
-                *g = pair;
             }
         }
     });
-    for (i, (cid, c_sha, raw)) in pending.drain(..).enumerate() {
-        let (codec, payload) = encoded[i]
-            .lock()
-            .map(|g| (g.0, g.1.clone()))
+    for ((cid, c_sha, raw), slot) in pending.drain(..).zip(encoded) {
+        let comp_opt = slot
+            .into_inner()
             .map_err(|_| "encoder lock poisoned".to_string())?;
+        let (codec, payload): (u8, &[u8]) = match &comp_opt {
+            Some(c) => (1u8, c.as_slice()),
+            None => (0u8, raw.as_slice()),
+        };
         chunk_offsets[cid as usize] = *cur_off;
         f_out.write_all(&[codec]).map_err(|e| e.to_string())?;
         f_out.write_all(&(raw.len() as u32).to_le_bytes()).map_err(|e| e.to_string())?;
         f_out.write_all(&(payload.len() as u32).to_le_bytes()).map_err(|e| e.to_string())?;
         f_out.write_all(&c_sha).map_err(|e| e.to_string())?;
-        f_out.write_all(&payload).map_err(|e| e.to_string())?;
+        f_out.write_all(payload).map_err(|e| e.to_string())?;
         *cur_off += 41 + payload.len() as u64;
     }
     Ok(())
@@ -567,7 +731,7 @@ fn flush_cdc_batch(
 
 /// Streams `.ark`/`.arkprofile`/`.arktribe`/`.ini`/`.bak` files under `src_dir` into a
 /// power-loss-atomic **`ARKZ v2`** archive using **FastCDC Gear chunking** (`32-256 KiB`),
-/// zero-alloc SHA-256 dedup, entropy skip gate, and multi-core batched `PTZ-LZ2`.
+/// hardware SHA-NI dedup, entropy skip gate, and multi-core zero-clone batched `PTZ-LZ2`.
 pub fn backup_ark_saves_pzr1(src_dir: &Path, out_archive: &Path) -> Result<ArkSaveBackupReport, String> {
     if !src_dir.is_dir() {
         return Err(format!("Save source directory not found: {}", src_dir.display()));
@@ -580,15 +744,19 @@ pub fn backup_ark_saves_pzr1(src_dir: &Path, out_archive: &Path) -> Result<ArkSa
             ));
         }
     }
-    if let Some(par) = out_archive.parent() {
+    if let Some(par) = out_archive.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(par).map_err(|e| format!("mkdir {}: {e}", par.display()))?;
     }
     let t0 = Instant::now();
-    let exclude_canon = out_archive.parent().and_then(|par| {
-        let pc = fs::canonicalize(par).ok()?;
-        let fname = out_archive.file_name()?;
-        Some(pc.join(fname))
-    });
+    let exclude_canon = {
+        let par = match out_archive.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let pc = fs::canonicalize(par).ok();
+        let fname = out_archive.file_name();
+        pc.zip(fname).map(|(d, f)| d.join(f))
+    };
     let mut files: Vec<(String, PathBuf, u64)> = Vec::new();
     collect_save_files(src_dir, src_dir, 0, exclude_canon.as_deref(), &mut files);
     if files.is_empty() {
@@ -606,15 +774,17 @@ pub fn backup_ark_saves_pzr1(src_dir: &Path, out_archive: &Path) -> Result<ArkSa
     f_out.write_all(&header).map_err(|e| format!("write header: {e}"))?;
 
     let pool = ParallelPool::new(None);
+    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    let batch_cap = (cores * 2).clamp(16, 64);
     let mut cur_off = 16u64;
     let mut chunk_map: HashMap<[u8; 32], u32> = HashMap::new();
     let mut chunk_offsets: Vec<u64> = Vec::new();
-    let mut pending: Vec<(u32, [u8; 32], Vec<u8>)> = Vec::with_capacity(ARKZ2_BATCH_CAP);
+    let mut pending: Vec<(u32, [u8; 32], Vec<u8>)> = Vec::with_capacity(batch_cap);
     let mut dedup_chunks = 0usize;
     let mut dedup_saved_bytes = 0u64;
     let mut total_raw = 0u64;
     let mut file_entries: Vec<(String, u64, Vec<u32>)> = Vec::with_capacity(files.len());
-    let mut win = vec![0u8; CDC_MAX * 2];
+    let mut win = vec![0u8; CDC_MAX * 4];
 
     for (rel, path, _) in &files {
         let mut fin = BufReader::new(fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?);
@@ -651,7 +821,7 @@ pub fn backup_ark_saves_pzr1(src_dir: &Path, out_archive: &Path) -> Result<ArkSa
                 chunk_map.insert(c_sha, cid);
                 pending.push((cid, c_sha, slice.to_vec()));
                 chunk_ids.push(cid);
-                if pending.len() >= ARKZ2_BATCH_CAP {
+                if pending.len() >= batch_cap {
                     flush_cdc_batch(&pool, &mut pending, &mut f_out, &mut cur_off, &mut chunk_offsets)?;
                 }
             }
@@ -1207,7 +1377,7 @@ pub fn export_ark_sys_hygiene_script(
 // 5. DevKit / UE 5.5 Data Efficiency Header (`HyperDataPzr1.h`)
 // ============================================================================
 
-pub const HYPER_ARK_DATA_PZR1_H: &str = r#"// ArkHyperPathMod v2.4.4 — BC7/BC6H Plane De-Interleaver, 3-Probe Entropy Gate & Zen DDC Guide
+pub const HYPER_ARK_DATA_PZR1_H: &str = r#"// ArkHyperPathMod v2.4.5 — BC7/BC6H Plane De-Interleaver, 3-Probe Entropy Gate & Zen DDC Guide
 // Single-Player / Unofficial ARK DevKit (UE 5.5) only — zero external dependencies.
 #pragma once
 #include <cmath>
@@ -1515,5 +1685,40 @@ mod tests {
             assert!(!ent.file_name().to_string_lossy().contains(".tmp."));
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sha256_hardware_shani_matches_scalar_across_all_block_boundaries() {
+        let mut seed: u64 = 0xC0FF_EE12_3456_789B;
+        for &len in &[0usize, 1, 55, 56, 63, 64, 65, 127, 128, 1024, 262_144] {
+            let mut buf = vec![0u8; len];
+            for b in &mut buf {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                *b = (seed & 0xFF) as u8;
+            }
+            assert_eq!(ark_sha256(&buf), ark_sha256_scalar(&buf), "SHA-256 mismatch at len={len}");
+        }
+    }
+
+    #[test]
+    fn backup_bare_relative_filename_excludes_itself_on_second_run() {
+        let dir = std::env::temp_dir().join(format!("ark_bare_excl_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        fs::write(dir.join("real.ini"), b"[SystemSettings]\r\nKeep=1\r\n").expect("write real");
+
+        static CWD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = CWD_LOCK.lock().expect("cwd lock");
+        let prev = std::env::current_dir().expect("cur dir");
+        std::env::set_current_dir(&dir).expect("chdir");
+        let r1 = backup_ark_saves_pzr1(Path::new("."), Path::new("bare_self.bak"));
+        let r2 = backup_ark_saves_pzr1(Path::new("."), Path::new("bare_self.bak"));
+        let _ = std::env::set_current_dir(&prev);
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(r1.expect("first backup").files_packed, 1);
+        assert_eq!(r2.expect("second backup").files_packed, 1);
     }
 }

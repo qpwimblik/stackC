@@ -1,10 +1,33 @@
-ArkBoost v2.4.4 — Universal ARK: Survival Ascended (UE 5.5) Optimizer
+ArkBoost v2.4.5 — Universal ARK: Survival Ascended (UE 5.5) Optimizer
 ====================================================================
 
 Designed to deliver "Perceived-Epic" visuals and crash-free stability on
 1-2 TFLOP no-dGPU / iGPU systems (Intel UHD / Iris Xe, AMD Vega / 660M / 680M)
 while scaling seamlessly to strong APUs, handhelds, and 35+ TFLOP flagship
 RTX 4070S+/4080/4090/5080/5090 & RX 7800 XT/7900 XTX/9070 XT systems.
+
+New in v2.4.5 (Fifth-Pass Forensic Audit & Deep Performance Optimization)
+- Replaced PowerShell `Get-MpPreference` (~545 ms) in `read_defender_exclusions_lower`
+  with direct `advapi32` `RegOpenKeyExW` + `RegEnumValueW` enumeration across both
+  Defender policy & local exclusion registry keys (<0.2 ms), slashing `doctor`
+  latency by >10x.
+- Added runtime-dispatched Intel/AMD hardware SHA-NI SHA-256 (`_mm_sha256rnds2_epu32`,
+  `_mm_sha256msg1_epu32`, `_mm_sha256msg2_epu32`) with scalar parity fallback and
+  full block-boundary test coverage.
+- Optimized `ARKZ v2` save archiver: zero-clone `flush_cdc_batch` (`Option<Vec<u8>>`),
+  core-scaled batch cap (`clamp(16, 64)`), 4x FastCDC sliding window (`CDC_MAX * 4`),
+  64-slot LRU restore cache, and fixed bare-relative filename self-exclusion (`""` -> `"."`).
+- Added UE 5.5 `r.Nanite.Tessellation` gating (off on Tier 0-1 / MaxFPS / clamped UMA)
+  and hardware-gated DX12 Tier 2 Variable Rate Shading CAS (`supports_vrs_tier2`:
+  RTX/GTX 16, RDNA2-4, Iris Xe/Arc/Lunar Lake; off on Tier 4-5 & unsupported GPUs),
+  stripped cook-time `r.Nanite.AllowTessellation`, skipped redundant byte-identical
+  INI rewrites + fixed exact `settings_written` count, and upgraded `prewarm_ark_caches`
+  Tier 0b to scan 512 `Paks/` entries prioritized by `(ext != "utoc", Reverse(sz), path)`.
+- Reused a single D3D11 constant buffer via `ID3D11DeviceContext::UpdateSubresource`
+  (slot 48) in `verify_xpbd_sm5_on_device` instead of allocating per color batch.
+- Moved slow GUI actions (`Live Roofline`, `Pre-Flight All`, `Multi-GPU Bench`,
+  `Data / WOF Scan`, `Apply Boost`, `Self-Test`, `Doctor`) onto a non-blocking
+  background worker thread posting `WM_ARK_TASK_DONE` (`WM_APP + 1`).
 
 New in v2.4.4 (Fourth-Pass Dependency, Codec & Hardware Audit)
 - Fixed Intel Core Ultra (`Intel(R) Arc(TM) Graphics`) and non-`(TM)` AMD Ryzen

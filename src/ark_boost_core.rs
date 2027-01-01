@@ -1,4 +1,4 @@
-//! ArkBoost v2.4.4 — BattlEye-Safe Universal ARK: Survival Ascended (UE 5.5) Optimizer Core.
+//! ArkBoost v2.4.5 — BattlEye-Safe Universal ARK: Survival Ascended (UE 5.5) Optimizer Core.
 //!
 //! Designed for 1–2 TFLOP no-dGPU / iGPU systems ("Perceived-Epic" visuals & stable frame pacing)
 //! while scaling across all modern 64-bit Intel, AMD, NVIDIA, handheld, and ARM64 Windows PCs
@@ -25,7 +25,7 @@ pub use crate::wukong_boost_hw::{
     WbStorefrontInstall, WbSystemEnvInfo,
 };
 
-pub const ARK_BOOST_VERSION: &str = "2.4.4";
+pub const ARK_BOOST_VERSION: &str = "2.4.5";
 pub const ASA_STEAM_APP_ID: &str = "2399830";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -699,6 +699,8 @@ pub struct ArkBoostPlan {
     // Nanite & streaming pools
     pub nanite_max_px_per_edge: f32,
     pub nanite_pool_mb: u32,
+    pub nanite_tessellation: bool,
+    pub vrs_contrast_adaptive: bool,
     pub streaming_pool_mb: u32,
     pub streaming_temp_mb: u32,
     pub streaming_frames_update: u32,
@@ -1019,6 +1021,93 @@ pub fn supports_safe_async_compute(name: &str, vendor: GpuVendor, tier: ArkGpuTi
         return false;
     }
     matches!(vendor, GpuVendor::Nvidia | GpuVendor::Amd | GpuVendor::Intel)
+}
+
+/// Returns `true` for GPUs with hardware DirectX 12 Variable Rate Shading Tier 2 support:
+/// NVIDIA RTX / GTX 16, AMD RDNA2–4 discrete & APU, and Intel Iris Xe / Arc / Lunar Lake.
+/// Rejects Intel UHD / HD / Iris Plus, GTX 9/10 / MX, AMD Vega / RX 500–5700, and WARP.
+pub fn supports_vrs_tier2(name: &str, vendor: GpuVendor) -> bool {
+    let n = name.to_ascii_lowercase();
+    if n.contains("warp")
+        || n.contains("basic render")
+        || n.contains("uhd")
+        || n.contains("hd graphics")
+        || n.contains("iris plus")
+        || n.contains("gtx 9")
+        || n.contains("gtx 10")
+        || n.contains("mx")
+        || n.contains("vega")
+        || n.contains("rx 550")
+        || n.contains("rx 560")
+        || n.contains("rx 570")
+        || n.contains("rx 580")
+        || n.contains("rx 590")
+        || n.contains("5500")
+        || n.contains("5600")
+        || n.contains("5700")
+        || n.contains("radeon(tm) graphics")
+        || n.contains("amd radeon graphics")
+    {
+        return false;
+    }
+    match vendor {
+        GpuVendor::Nvidia => {
+            n.contains("rtx") || n.contains("gtx 16") || n.contains("1660") || n.contains("1650")
+        }
+        GpuVendor::Amd => {
+            n.contains("rx 6")
+                || n.contains("rx 7")
+                || n.contains("rx 9")
+                || n.contains("6400")
+                || n.contains("6500")
+                || n.contains("6600")
+                || n.contains("6650")
+                || n.contains("6700")
+                || n.contains("6750")
+                || n.contains("6800")
+                || n.contains("6900")
+                || n.contains("6950")
+                || n.contains("7600")
+                || n.contains("7700")
+                || n.contains("7800")
+                || n.contains("7900")
+                || n.contains("9060")
+                || n.contains("9070")
+                || n.contains("660m")
+                || n.contains("680m")
+                || n.contains("740m")
+                || n.contains("760m")
+                || n.contains("780m")
+                || n.contains("880m")
+                || n.contains("890m")
+                || n.contains("8050s")
+                || n.contains("8060s")
+                || n.contains("van gogh")
+                || n.contains("custom gpu 0405")
+                || n.contains("z1")
+                || n.contains("z2")
+        }
+        GpuVendor::Intel => {
+            n.contains("iris xe")
+                || n.contains("iris(r) xe")
+                || n.contains("arc")
+                || n.contains("b570")
+                || n.contains("b580")
+                || n.contains("a310")
+                || n.contains("a370")
+                || n.contains("a380")
+                || n.contains("a550")
+                || n.contains("a580")
+                || n.contains("a730")
+                || n.contains("a750")
+                || n.contains("a770")
+                || n.contains("130v")
+                || n.contains("140v")
+                || n.contains("130t")
+                || n.contains("140t")
+        }
+        GpuVendor::Other => false,
+    }
 }
 
 /// Returns `Dlss` only on NVIDIA RTX adapters; safely falls back to `Tsr` elsewhere.
@@ -2153,6 +2242,10 @@ pub fn solve_ark_boost_plan_full(
         4
     };
     let lumen_diffuse_ssao = tier <= ArkGpuTier::Tier2ApuMid6Gb;
+    let nanite_tessellation =
+        !(tier <= ArkGpuTier::Tier1Budget2Tflop || is_max_fps_1tf || flagship_vram_clamped);
+    let vrs_contrast_adaptive = supports_vrs_tier2(&audit.gpu_name, audit.gpu_vendor)
+        && (tier <= ArkGpuTier::Tier3UpperMid10Gb || flagship_vram_clamped);
 
     let use_reflex = audit.gpu_vendor == GpuVendor::Nvidia && !zero_gpu;
     let mut note = if audit.rebar_warning {
@@ -2318,6 +2411,8 @@ pub fn solve_ark_boost_plan_full(
         sp_grass_size_scale: sp_grass_size,
         nanite_max_px_per_edge: nanite_edge,
         nanite_pool_mb: nanite_pool,
+        nanite_tessellation,
+        vrs_contrast_adaptive,
         streaming_pool_mb: stream_pool,
         streaming_temp_mb: stream_temp,
         streaming_frames_update,
@@ -2723,10 +2818,10 @@ pub fn format_ark_plan(p: &ArkBoostPlan) -> String {
     );
     let _ = writeln!(
         s,
-        "Pools/VSM  : Stream={} MB | Nanite={} MB (edge={:.2}) | VSM={} (bias={:.2}, SMRT={}) | GTAO_DS={} SSS_Half={}",
-        p.streaming_pool_mb, p.nanite_pool_mb, p.nanite_max_px_per_edge,
+        "Pools/VSM  : Stream={} MB | Nanite={} MB (edge={:.2}, tess={}) | VSM={} (bias={:.2}, SMRT={}) | GTAO_DS={} SSS_Half={} VRS_CAS={}",
+        p.streaming_pool_mb, p.nanite_pool_mb, p.nanite_max_px_per_edge, p.nanite_tessellation,
         p.vsm_physical_pages, p.vsm_lod_bias_local, p.vsm_smrt_rays,
-        p.gtao_downsample, p.sss_half_res
+        p.gtao_downsample, p.sss_half_res, p.vrs_contrast_adaptive
     );
     let _ = writeln!(
         s,
@@ -2780,7 +2875,7 @@ pub fn format_ark_profile_diff(p: &ArkBoostPlan) -> String {
     let _ = writeln!(s, "{:<26} | {:<20} | method={} ds={} b={} atlas={}", "Lumen GI", "Full (ds=16, 4096)", p.lumen_gi_method, p.lumen_probe_ds, p.lumen_trace_budget, p.lumen_atlas_px);
     let _ = writeln!(s, "{:<26} | {:<20} | {}% {} ({:.3} bias)", "TSR History Format", "FP16 100%", p.tsr_history_pct, if p.tsr_r11g11b10 { "R11G11B10 (1/2 BW)" } else { "FP16 HDR" }, p.mip_lod_bias);
     let _ = writeln!(s, "{:<26} | {:<20} | {} pages (bias={:.2}, SMRT={})", "Virtual Shadow Maps", "4096 pages", p.vsm_physical_pages, p.vsm_lod_bias_local, p.vsm_smrt_rays);
-    let _ = writeln!(s, "{:<26} | {:<20} | edge={:.2} WPO={} View={:.2}x", "Nanite / Foliage / View", "edge=1.00 / Full", p.nanite_max_px_per_edge, p.foliage_wpo_disable_dist, p.view_distance_scale);
+    let _ = writeln!(s, "{:<26} | {:<20} | edge={:.2} Tess={} VRS_CAS={} WPO={} View={:.2}x", "Nanite / VRS / Foliage", "edge=1.00 / Full", p.nanite_max_px_per_edge, p.nanite_tessellation, p.vrs_contrast_adaptive, p.foliage_wpo_disable_dist, p.view_distance_scale);
     let _ = writeln!(s, "{:<26} | {:<20} | GTAO_DS={} SSS_Half={}", "AO / Subsurface", "Downsampled / Half", p.gtao_downsample, p.sss_half_res);
     let _ = writeln!(s, "{:<26} | {:<20} | {} MB (usable {})", "Est. VRAM / UMA", format!("{} MB", p.est_stock_vram_mb), p.est_vram_mb, p.usable_vram_mb);
     let _ = writeln!(s, "{:<26} | {:<20} | {:.1} FPS (cap {})", "Est. Frame Rate", format!("{:.1} FPS", p.est_stock_fps), p.est_base_fps, p.fps_cap);
@@ -3297,5 +3392,41 @@ mod tests {
         assert!(is_path_covered_by_defender_exclusions(Path::new("C:\\Games\\ARK"), defs));
         assert!(!is_path_covered_by_defender_exclusions(Path::new("D:\\Games\\ARK2"), defs));
         assert!(!is_path_covered_by_defender_exclusions(Path::new("E:\\Games\\ARK"), defs));
+    }
+
+    #[test]
+    fn vrs_tier2_and_nanite_tessellation_gate_accurately_across_vendors() {
+        assert!(supports_vrs_tier2("NVIDIA GeForce RTX 4050 Laptop GPU", GpuVendor::Nvidia));
+        assert!(supports_vrs_tier2("NVIDIA GeForce GTX 1660 Ti", GpuVendor::Nvidia));
+        assert!(supports_vrs_tier2("AMD Radeon RX 6700 XT", GpuVendor::Amd));
+        assert!(supports_vrs_tier2("AMD Radeon 680M", GpuVendor::Amd));
+        assert!(supports_vrs_tier2("Intel(R) Iris(R) Xe Graphics", GpuVendor::Intel));
+        assert!(supports_vrs_tier2("Intel(R) Arc(TM) Graphics", GpuVendor::Intel));
+        assert!(!supports_vrs_tier2("Intel(R) UHD Graphics 770", GpuVendor::Intel));
+        assert!(!supports_vrs_tier2("Intel(R) Iris(R) Plus Graphics", GpuVendor::Intel));
+        assert!(!supports_vrs_tier2("NVIDIA GeForce GTX 1060", GpuVendor::Nvidia));
+        assert!(!supports_vrs_tier2("AMD Radeon RX Vega 64", GpuVendor::Amd));
+        assert!(!supports_vrs_tier2("AMD Radeon RX 5700 XT", GpuVendor::Amd));
+        assert!(!supports_vrs_tier2("Microsoft Basic Render Driver", GpuVendor::Other));
+
+        let uhd = synthetic_audit("Intel(R) UHD Graphics 770", GpuVendor::Intel, 128, 8192, 16384, true, 1920, 1080, 60.0);
+        let p_uhd = solve_ark_boost_plan_full(&uhd, ArkBoostMode::PerceivedEpic1Tflop, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Tsr, ArkFrameGenMode::Auto);
+        assert!(!p_uhd.nanite_tessellation);
+        assert!(!p_uhd.vrs_contrast_adaptive);
+
+        let r680 = synthetic_audit("AMD Radeon 680M", GpuVendor::Amd, 4096, 8192, 16384, true, 1920, 1080, 120.0);
+        let p_r680 = solve_ark_boost_plan_full(&r680, ArkBoostMode::Auto, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Fsr, ArkFrameGenMode::Auto);
+        assert!(!p_r680.nanite_tessellation);
+        assert!(p_r680.vrs_contrast_adaptive);
+
+        let r4050 = synthetic_audit("NVIDIA GeForce RTX 4050 Laptop GPU", GpuVendor::Nvidia, 5920, 8052, 16104, false, 1920, 1080, 144.0);
+        let p_r4050 = solve_ark_boost_plan_full(&r4050, ArkBoostMode::Auto, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Tsr, ArkFrameGenMode::Auto);
+        assert!(p_r4050.nanite_tessellation);
+        assert!(p_r4050.vrs_contrast_adaptive);
+
+        let r5090 = synthetic_audit("NVIDIA GeForce RTX 5090", GpuVendor::Nvidia, 32768, 32768, 65536, false, 3840, 2160, 144.0);
+        let p_r5090 = solve_ark_boost_plan_full(&r5090, ArkBoostMode::BeyondEpic35Tf, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Dlss, ArkFrameGenMode::Auto);
+        assert!(p_r5090.nanite_tessellation);
+        assert!(!p_r5090.vrs_contrast_adaptive);
     }
 }

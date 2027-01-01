@@ -1,4 +1,4 @@
-//! ArkBoost v2.4.4 — Console-Free Per-Monitor DPI v2 Win32 Dashboard.
+//! ArkBoost v2.4.5 — Console-Free Per-Monitor DPI v2 Win32 Dashboard.
 //!
 //! Zero external crates, `WM_COMMAND` `BN_CLICKED` filtered, full `WM_DPICHANGED` child re-layout,
 //! CRLF-normalized 512 KiB Consolas log, clean `CoUninitialize`, `--stop-gui` support.
@@ -21,7 +21,7 @@ mod win_gui {
     use std::ffi::c_void;
     use std::path::PathBuf;
     use std::ptr::{null, null_mut};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Mutex;
 
     use crate::ark_boost_core::{
@@ -59,6 +59,7 @@ mod win_gui {
     const WM_DPICHANGED: u32 = 0x02E0;
     const WM_COMMAND: u32 = 0x0111;
     const WM_SETFONT: u32 = 0x0030;
+    const WM_ARK_TASK_DONE: u32 = 0x8001; // WM_APP + 1
     const EM_SETLIMITTEXT: u32 = 0x00C5;
     const SPI_GETWORKAREA: u32 = 0x0030;
     const SW_RESTORE: i32 = 9;
@@ -226,6 +227,8 @@ mod win_gui {
     static GAME_DIR_OV: Mutex<Option<PathBuf>> = Mutex::new(None);
     static CFG_DIR_OV: Mutex<Option<PathBuf>> = Mutex::new(None);
     static CACHED_AUDIT: Mutex<Option<ArkHostAudit>> = Mutex::new(None);
+    static TASK_BUSY: AtomicBool = AtomicBool::new(false);
+    static TASK_RESULT: Mutex<Option<(Option<ArkHostAudit>, String)>> = Mutex::new(None);
     static H_ICON: AtomicUsize = AtomicUsize::new(0);
     static H_MAIN: AtomicUsize = AtomicUsize::new(0);
     static H_FONT_UI: AtomicUsize = AtomicUsize::new(0);
@@ -387,6 +390,38 @@ mod win_gui {
         }
     }
 
+    fn spawn_bg_task(
+        hwnd: HWND,
+        label: &str,
+        work: impl FnOnce() -> (Option<ArkHostAudit>, String) + Send + 'static,
+    ) {
+        if TASK_BUSY
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            set_log(hwnd, "A background task is already running — please wait for it to finish.");
+            return;
+        }
+        set_log(hwnd, label);
+        // SAFETY: ensures the running indicator paints immediately before returning to the message loop.
+        unsafe { let _ = UpdateWindow(hwnd); }
+        std::thread::spawn(move || {
+            let result = work();
+            if let Ok(mut g) = TASK_RESULT.lock() {
+                *g = Some(result);
+            }
+            let target = H_MAIN.load(Ordering::Relaxed) as HWND;
+            if !target.is_null() {
+                // SAFETY: `target` is our live main window handle (cleared on WM_DESTROY).
+                unsafe {
+                    let _ = PostMessageW(target, WM_ARK_TASK_DONE, 0, 0);
+                }
+            } else {
+                TASK_BUSY.store(false, Ordering::Release);
+            }
+        });
+    }
+
     fn handle_button(hwnd: HWND, id: usize) {
         match id {
             ID_MODE_AUTO => { if let Ok(mut g) = SEL_MODE.lock() { *g = ArkBoostMode::Auto; } }
@@ -454,50 +489,49 @@ mod win_gui {
                 set_log(hwnd, &format!("{}\n{}", format_ark_audit(&a), format_ark_plan(&plan)));
             }
             ID_ROOFLINE => {
-                set_log(hwnd, "Running live D3D11 Roofline benchmark...");
-                // SAFETY: forces immediate repaint before synchronous GPU bench.
-                unsafe { let _ = UpdateWindow(hwnd); }
-                let br = run_ark_roofline_bench(a.selected_gpu_idx);
-                let a2 = current_audit(true, false);
-                let p2 = solve_ark_boost_plan_full(&a2, mode, policy, up, fg);
-                refresh_status(hwnd, &a2);
-                set_log(
-                    hwnd,
-                    &format!(
+                let g_idx = a.selected_gpu_idx;
+                spawn_bg_task(hwnd, "Running live D3D11 Roofline benchmark (background)...", move || {
+                    let br = run_ark_roofline_bench(g_idx);
+                    let a2 = current_audit(true, false);
+                    let p2 = solve_ark_boost_plan_full(&a2, mode, policy, up, fg);
+                    let text = format!(
                         "=== Live D3D11 Roofline Benchmark ===\nOK={} | Adapter={} | {:.2} TF | {:.1} GB/s | {} ({:.0} ms)\nCache: {}\nNote : {}\n\n{}",
                         br.ok, br.adapter_name, br.tflops_median, br.bw_gbs_median,
                         br.roofline_class.label(), br.elapsed_ms, br.cache_path, br.note,
                         format_ark_plan(&p2)
-                    ),
-                );
+                    );
+                    (Some(a2), text)
+                });
             }
             ID_DOCTOR => {
-                set_log(hwnd, &format_ark_diagnostic_report(&a, &plan));
+                let a_bg = a.clone();
+                let p_bg = plan.clone();
+                spawn_bg_task(hwnd, "Running 16-signal Doctor check (background)...", move || {
+                    (None, format_ark_diagnostic_report(&a_bg, &p_bg))
+                });
             }
             ID_DIFF => {
                 set_log(hwnd, &format_ark_profile_diff(&plan));
             }
             ID_APPLY => {
-                set_log(hwnd, "Applying ArkBoost & pre-warming caches...");
-                // SAFETY: forces immediate repaint before synchronous apply + cache pre-warm.
-                unsafe { let _ = UpdateWindow(hwnd); }
-                match apply_ark_boost_to_dir(&a.config_dir, &plan, false) {
-                    Ok(rep) => {
-                        let a2 = current_audit(true, false);
-                        refresh_status(hwnd, &a2);
-                        let pw = prewarm_ark_caches(&a2, None);
-                        set_log(
-                            hwnd,
-                            &format!(
+                let cfg_dir = a.config_dir.clone();
+                let p_bg = plan.clone();
+                spawn_bg_task(hwnd, "Applying ArkBoost & pre-warming caches (background)...", move || {
+                    match apply_ark_boost_to_dir(&cfg_dir, &p_bg, false) {
+                        Ok(rep) => {
+                            let a2 = current_audit(true, false);
+                            let pw = prewarm_ark_caches(&a2, None);
+                            let text = format!(
                                 "APPLY_OK | {} settings written | backups=(E:{},G:{},S:{}) | ro_cleared={}\nConfig Dir: {}\nPrewarm   : {:.1} MB / {} files in {:.0} ms ({:.0} MB/s)\n\n{}",
                                 rep.settings_written, rep.engine_backup, rep.gus_backup, rep.scalability_backup,
                                 rep.readonly_cleared, rep.config_dir, pw.warmed_mb, pw.files_warmed,
-                                pw.elapsed_ms, pw.throughput_mb_s, format_ark_plan(&plan)
-                            ),
-                        );
+                                pw.elapsed_ms, pw.throughput_mb_s, format_ark_plan(&p_bg)
+                            );
+                            (Some(a2), text)
+                        }
+                        Err(e) => (None, format!("APPLY_ERROR: {e}")),
                     }
-                    Err(e) => set_log(hwnd, &format!("APPLY_ERROR: {e}")),
-                }
+                });
             }
             ID_LAUNCH => {
                 if is_ark_running() {
@@ -555,31 +589,41 @@ mod win_gui {
                 }
             }
             ID_PREFLIGHT_ALL => {
-                set_log(hwnd, "Running shared-device Pre-Flight All (OptiFlow + XPBD + Morton-23 + PGA3D + Data)...");
-                // SAFETY: forces immediate repaint before synchronous GPU/CPU suite.
-                unsafe { let _ = UpdateWindow(hwnd); }
-                let pf = run_ark_preflight_all(&a);
-                set_log(hwnd, &pf.summary);
+                let a_bg = a.clone();
+                spawn_bg_task(
+                    hwnd,
+                    "Running shared-device Pre-Flight All (OptiFlow + XPBD + Morton-23 + PGA3D + Data)...",
+                    move || (None, run_ark_preflight_all(&a_bg).summary),
+                );
             }
             ID_PREFLIGHT => {
-                set_log(hwnd, "Running Multi-GPU & Optical Flow pre-flight benchmark...");
-                // SAFETY: forces immediate repaint before synchronous GPU suite.
-                unsafe { let _ = UpdateWindow(hwnd); }
-                let pf = run_ark_multigpu_preflight(&a);
-                set_log(hwnd, &pf.summary);
+                let a_bg = a.clone();
+                spawn_bg_task(
+                    hwnd,
+                    "Running Multi-GPU & Optical Flow pre-flight benchmark (background)...",
+                    move || (None, run_ark_multigpu_preflight(&a_bg).summary),
+                );
             }
             ID_DATA_BENCH => {
-                set_log(hwnd, "Running Data Efficiency / WOF entropy scan...");
-                // SAFETY: forces immediate repaint before synchronous scan.
-                unsafe { let _ = UpdateWindow(hwnd); }
-                let pf = run_ark_data_preflight(&a);
-                let mut msg = pf.summary;
-                if let Some(root) = a.game_root.as_deref().or(a.config_dir_exists.then_some(a.config_dir.as_path())) {
-                    let scan = scan_ark_storage_entropy(root, 512);
-                    msg.push('\n');
-                    msg.push_str(&scan.summary);
-                }
-                set_log(hwnd, &msg);
+                let a_bg = a.clone();
+                spawn_bg_task(
+                    hwnd,
+                    "Running Data Efficiency / WOF entropy scan (background)...",
+                    move || {
+                        let pf = run_ark_data_preflight(&a_bg);
+                        let mut msg = pf.summary;
+                        if let Some(root) = a_bg
+                            .game_root
+                            .as_deref()
+                            .or(a_bg.config_dir_exists.then_some(a_bg.config_dir.as_path()))
+                        {
+                            let scan = scan_ark_storage_entropy(root, 512);
+                            msg.push('\n');
+                            msg.push_str(&scan.summary);
+                        }
+                        (None, msg)
+                    },
+                );
             }
             ID_CACHE_REP => {
                 match repair_ark_shader_cache(&a, false, is_ark_running()) {
@@ -598,13 +642,13 @@ mod win_gui {
                 }
             }
             ID_SELFTEST => {
-                set_log(hwnd, "Running 14/14 self-test...");
-                // SAFETY: forces immediate repaint before synchronous self-test.
-                unsafe { let _ = UpdateWindow(hwnd); }
-                match run_ark_self_test() {
-                    Ok(msg) => set_log(hwnd, &msg),
-                    Err(e) => set_log(hwnd, &format!("SELF_TEST_FAIL: {e}")),
-                }
+                spawn_bg_task(hwnd, "Running 14/14 self-test (background)...", || {
+                    let msg = match run_ark_self_test() {
+                        Ok(m) => m,
+                        Err(e) => format!("SELF_TEST_FAIL: {e}"),
+                    };
+                    (None, msg)
+                });
             }
             _ => {}
         }
@@ -612,6 +656,17 @@ mod win_gui {
 
     unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         match msg {
+            WM_ARK_TASK_DONE => {
+                let res = TASK_RESULT.lock().ok().and_then(|mut g| g.take());
+                TASK_BUSY.store(false, Ordering::Release);
+                if let Some((audit_opt, text)) = res {
+                    if let Some(a2) = audit_opt {
+                        refresh_status(hwnd, &a2);
+                    }
+                    set_log(hwnd, &text);
+                }
+                return 0;
+            }
             WM_COMMAND => {
                 let code = (wp >> 16) & 0xFFFF;
                 let id = wp & 0xFFFF;

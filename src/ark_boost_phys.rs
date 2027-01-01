@@ -1,4 +1,4 @@
-//! ArkBoost v2.4.4 — Cross-Vendor 64-Bit Physics Suite:
+//! ArkBoost v2.4.5 — Cross-Vendor 64-Bit Physics Suite:
 //! 1. Live D3D11 SM5.0 Graph-Colored Conflict-Free XPBD + ZCBF Barrier Verifier
 //!    (runs on Intel UHD/Iris/Arc, AMD Vega/RDNA, NVIDIA RTX, and secondary iGPU offload)
 //! 2. `O(N)` Morton-23 Spatial-Hash Broadphase & Exact Recall Verifier
@@ -335,6 +335,7 @@ mod win_phys {
             type SetCs = unsafe extern "system" fn(*mut c_void, *mut c_void, *const *mut c_void, u32);
             type Dispatch = unsafe extern "system" fn(*mut c_void, u32, u32, u32);
             type CopyRes = unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void);
+            type UpdateSubres = unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *const c_void, *const c_void, u32, u32);
             type MapRes = unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u32, u32, *mut MappedSubres) -> i32;
             type UnmapRes = unsafe extern "system" fn(*mut c_void, *mut c_void, u32);
 
@@ -411,29 +412,30 @@ mod win_phys {
             let mut all_finite = false;
             let mut dispatch_ok = true;
 
-            if ok_res {
+            let mut b_cb: *mut c_void = null_mut();
+            let ok_cb = (com_vfn::<CrBuf>(dev, 3))(dev, &bd_cb, null(), &mut b_cb) >= 0 && !b_cb.is_null();
+
+            if ok_res && ok_cb {
                 let uavs = [u_pos, u_edges];
                 let cnts = [0u32; 2];
                 (com_vfn::<SetCs>(ctx, 69))(ctx, cs, null(), 0);
                 (com_vfn::<SetUav>(ctx, 68))(ctx, 0, 2, uavs.as_ptr(), cnts.as_ptr());
+                (com_vfn::<SetCb>(ctx, 71))(ctx, 0, 1, &b_cb);
 
                 let tg0 = Instant::now();
                 for &(off, cnt) in &slices {
                     let params = XpbdParams { edge_off: off, edge_count: cnt, inv_h2, zcbf_gamma: 0.0 };
-                    let sd_cb = SubresData {
-                        p_sys_mem: (&params as *const XpbdParams).cast(),
-                        sys_mem_pitch: 0,
-                        sys_mem_slice_pitch: 0,
-                    };
-                    let mut b_cb: *mut c_void = null_mut();
-                    if (com_vfn::<CrBuf>(dev, 3))(dev, &bd_cb, &sd_cb, &mut b_cb) >= 0 && !b_cb.is_null() {
-                        (com_vfn::<SetCb>(ctx, 71))(ctx, 0, 1, &b_cb);
-                        (com_vfn::<Dispatch>(ctx, 41))(ctx, cnt.div_ceil(64).max(1), 1, 1);
-                        release_com(b_cb);
-                    } else {
-                        dispatch_ok = false;
-                        break;
-                    }
+                    // Reuse single constant buffer via ID3D11DeviceContext::UpdateSubresource (slot 48).
+                    (com_vfn::<UpdateSubres>(ctx, 48))(
+                        ctx,
+                        b_cb,
+                        0,
+                        null(),
+                        (&params as *const XpbdParams).cast(),
+                        0,
+                        0,
+                    );
+                    (com_vfn::<Dispatch>(ctx, 41))(ctx, cnt.div_ceil(64).max(1), 1, 1);
                 }
                 (com_vfn::<CopyRes>(ctx, 47))(ctx, b_st, b_pos);
                 let mut m = MappedSubres { p_data: null_mut(), row_pitch: 0, depth_pitch: 0 };
@@ -454,7 +456,10 @@ mod win_phys {
                     }
                     (com_vfn::<UnmapRes>(ctx, 15))(ctx, b_st, 0);
                 }
+            } else {
+                dispatch_ok = false;
             }
+            release_com(b_cb);
 
             // Second live dispatch: 50x extreme stretch verifying ZCBF bounds displacement strictly.
             let mut zcbf_bounded = false;
@@ -750,7 +755,7 @@ pub fn run_ark_physics_preflight(audit: &ArkHostAudit) -> ArkPhysicsPreflightRep
 // 4. ARK DevKit / UE 5.5 `HyperPhysics` Plugin Headers & Compute Shader
 // ============================================================================
 
-pub const HYPER_ARK_XPBD_PHYSICS_H: &str = r#"// ArkHyperPathMod v2.4.4 — Graph-Colored Conflict-Free SoA XPBD + ZCBF Energy Barrier
+pub const HYPER_ARK_XPBD_PHYSICS_H: &str = r#"// ArkHyperPathMod v2.4.5 — Graph-Colored Conflict-Free SoA XPBD + ZCBF Energy Barrier
 // Single-Player / Unofficial ARK DevKit (UE 5.5) only — zero external dependencies.
 #pragma once
 #include <cmath>
@@ -823,7 +828,7 @@ inline void SolveEdgeZcbf(FXpbdSoa& S, const FXpbdEdge& E, float InvH2, float Zc
 } // namespace HyperPhysics
 "#;
 
-pub const HYPER_ARK_PGA3D_MOTOR_H: &str = r#"// ArkHyperPathMod v2.4.4 — 32-Byte Aligned PGA3D (Cl+(3,0,1)) Rigid-Body / Bone Motor
+pub const HYPER_ARK_PGA3D_MOTOR_H: &str = r#"// ArkHyperPathMod v2.4.5 — 32-Byte Aligned PGA3D (Cl+(3,0,1)) Rigid-Body / Bone Motor
 // Exactly 1 AVX2 __m256 register: halves transform bandwidth vs 4x4 matrices, zero gimbal lock.
 #pragma once
 #include <cmath>
@@ -886,7 +891,7 @@ struct alignas(32) FPgaMotor3D {
 } // namespace HyperPhysics
 "#;
 
-pub const HYPER_ARK_MORTON23_BROADPHASE_H: &str = r#"// ArkHyperPathMod v2.4.4 — O(N) Morton-23 Spatial-Hash Broadphase + BalTrit64 Island Sleeping
+pub const HYPER_ARK_MORTON23_BROADPHASE_H: &str = r#"// ArkHyperPathMod v2.4.5 — O(N) Morton-23 Spatial-Hash Broadphase + BalTrit64 Island Sleeping
 #pragma once
 #include <algorithm>
 #include <cstdint>
@@ -925,7 +930,7 @@ inline uint64_t MortonCellKey(int32_t Ix, int32_t Iy, int32_t Iz) noexcept {
 } // namespace HyperPhysics
 "#;
 
-pub const HYPER_ARK_XPBD_COLOR_CS_USF: &str = r#"// ArkHyperPathMod v2.4.4 — Cross-Vendor UE 5.5 RDG / SM5.0+ Graph-Colored XPBD + ZCBF CS
+pub const HYPER_ARK_XPBD_COLOR_CS_USF: &str = r#"// ArkHyperPathMod v2.4.5 — Cross-Vendor UE 5.5 RDG / SM5.0+ Graph-Colored XPBD + ZCBF CS
 #include "/Engine/Public/Platform.ush"
 
 struct FXpbdEdge {

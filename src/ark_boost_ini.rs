@@ -1,4 +1,4 @@
-//! ArkBoost v2.4.4 — Crash-Safe UE 5.5 INI Patcher, BattlEye-Safe Policy Isolation,
+//! ArkBoost v2.4.5 — Crash-Safe UE 5.5 INI Patcher, BattlEye-Safe Policy Isolation,
 //! Chaos Physics & Harmonic Substeps, Data-Efficiency Streaming + Net/Audio/GC Hygiene,
 //! Drift Guard, Byte-Exact Restore, Storage-QD Priority Pre-Warmer & 2-Phase Runtime Governor.
 //!
@@ -48,6 +48,7 @@ pub const FORBIDDEN_ASA_UE55_KEYS: &[&str] = &[
     "r.ShaderPipelineCache.BackgroundBatchTime",
     "r.ShaderPipelineCache.SaveUserCache",
     "r.ShaderPipelineCache.AutoSaveTime",
+    "r.Nanite.AllowTessellation",
     "D3D12.PSO.DiskCache",
 ];
 
@@ -182,6 +183,10 @@ pub fn build_ark_engine_cvars(p: &ArkBoostPlan) -> Vec<(&'static str, String)> {
         ("r.Nanite.Streaming.NumInitialRootPages", "256".to_string()),
         ("r.Nanite.AllowAsyncCompute", async_val.to_string()),
         ("r.Nanite.MaxPixelsPerEdge", format!("{:.2}", p.nanite_max_px_per_edge)),
+        ("r.Nanite.Tessellation", if p.nanite_tessellation { "1" } else { "0" }.to_string()),
+        ("r.VRS.Enable", if p.vrs_contrast_adaptive { "1" } else { "0" }.to_string()),
+        ("r.VRS.EnableImage", if p.vrs_contrast_adaptive { "1" } else { "0" }.to_string()),
+        ("r.VRS.ContrastAdaptiveShading", if p.vrs_contrast_adaptive { "1" } else { "0" }.to_string()),
         ("r.VT.PoolSizeScale", format!("{:.2}", p.vt_pool_scale)),
         ("r.VT.MaxUploadsPerFrame", p.vt_max_uploads.to_string()),
         ("r.VT.MaxTilesProducedPerFrame", p.vt_max_tiles_per_frame.to_string()),
@@ -961,20 +966,40 @@ pub fn apply_ark_boost_to_dir(
     }
 
     let eng_path = cfg_dir.join("Engine.ini");
+    let eng_raw_bytes = fs::read(&eng_path).ok();
     let eng_src = ark_read_ini_lossy(&eng_path)?;
     let eng_new = patch_ark_engine_ini(&eng_src, plan);
-    write_atomic_str(&eng_path, &eng_new)?;
+    let eng_count = build_ark_engine_cvars(plan).len()
+        + 2
+        + usize::from(plan.policy == ArkPolicyMode::SinglePlayerMax) * 3;
+    if eng_raw_bytes.as_deref() != Some(eng_new.as_bytes()) {
+        write_atomic_str(&eng_path, &eng_new)?;
+        rep.settings_written += eng_count;
+    }
 
     let gus_path = cfg_dir.join("GameUserSettings.ini");
+    let gus_raw_bytes = fs::read(&gus_path).ok();
     let gus_src = ark_read_ini_lossy(&gus_path)?;
     let gus_new = patch_ark_game_user_settings(&gus_src, plan);
-    write_atomic_str(&gus_path, &gus_new)?;
+    if gus_raw_bytes.as_deref() != Some(gus_new.as_bytes()) {
+        write_atomic_str(&gus_path, &gus_new)?;
+        rep.settings_written += 26; // 15 ShooterGameUserSettings + 11 ScalabilityGroups
+    }
 
     let sca_path = cfg_dir.join("Scalability.ini");
+    let sca_raw_bytes = fs::read(&sca_path).ok();
     let sca_new = build_ark_scalability_ini(plan);
-    write_atomic_str(&sca_path, &sca_new)?;
+    if sca_raw_bytes.as_deref() != Some(sca_new.as_bytes()) {
+        write_atomic_str(&sca_path, &sca_new)?;
+        rep.settings_written += sca_new
+            .lines()
+            .filter(|l| {
+                let t = l.trim();
+                !t.is_empty() && !t.starts_with(';') && !t.starts_with('[') && t.contains('=')
+            })
+            .count();
+    }
 
-    rep.settings_written = build_ark_engine_cvars(plan).len() + 22;
     Ok(rep)
 }
 
@@ -1424,14 +1449,11 @@ pub fn prewarm_ark_caches(audit: &ArkHostAudit, budget_mb_opt: Option<u64>) -> A
             push_file(exe.clone(), m.len(), 32 * 1024 * 1024);
         }
     }
-    // Tier 0b: .utoc / .pak IoStore index headers (first 8 MB each, up to 32 files)
+    // Tier 0b: .utoc / .pak IoStore index headers (scan up to 512, prioritize .utoc & largest, take 48)
     if let Some(paks) = &audit.paks_dir {
         let mut idx_files: Vec<(PathBuf, u64)> = Vec::new();
         if let Ok(rd) = fs::read_dir(paks) {
-            for ent in rd.flatten() {
-                if idx_files.len() >= 32 {
-                    break;
-                }
+            for ent in rd.flatten().take(512) {
                 let p = ent.path();
                 let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
                 if ext == "utoc" || ext == "pak" {
@@ -1443,11 +1465,11 @@ pub fn prewarm_ark_caches(audit: &ArkHostAudit, budget_mb_opt: Option<u64>) -> A
                 }
             }
         }
-        idx_files.sort_by_key(|(p, _)| {
+        idx_files.sort_by_key(|(p, sz)| {
             let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-            (ext != "utoc", p.clone())
+            (ext != "utoc", std::cmp::Reverse(*sz), p.clone())
         });
-        for (p, sz) in idx_files {
+        for (p, sz) in idx_files.into_iter().take(48) {
             files_found += 1;
             push_file(p, sz, 8 * 1024 * 1024);
         }
@@ -2079,5 +2101,24 @@ mod tests {
         let sca = build_ark_scalability_ini(&p_amd);
         assert!(sca.contains("r.TSR.ThinGeometryDetection=1"));
         assert!(!sca.contains("ShadingRate"));
+    }
+
+    #[test]
+    fn apply_skips_unchanged_rewrites_and_strips_allow_tessellation() {
+        let a = probe_ark_host_with_options(None, None, false);
+        let p = solve_ark_boost_plan_for(&a, ArkBoostMode::BalancedApuMid, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Tsr);
+        let eng = patch_ark_engine_ini("[SystemSettings]\r\nr.Nanite.AllowTessellation=1\r\n", &p);
+        assert!(!eng.contains("r.Nanite.AllowTessellation="));
+        assert!(eng.contains("r.Nanite.Tessellation="));
+        assert!(eng.contains("r.VRS.ContrastAdaptiveShading="));
+
+        let dir = std::env::temp_dir().join(format!("ark_skip_write_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let r1 = apply_ark_boost_to_dir(&dir, &p, true).expect("first apply");
+        assert!(r1.settings_written > 0);
+        let r2 = apply_ark_boost_to_dir(&dir, &p, true).expect("second apply");
+        assert_eq!(r2.settings_written, 0, "expected zero rewrites on byte-identical re-apply");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
