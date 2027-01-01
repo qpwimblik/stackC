@@ -1,4 +1,4 @@
-//! `ark_boost.exe` v2.8.1 — BattlEye-Safe Universal ARK: Survival Ascended (UE 5.5) Optimizer.
+//! `ark_boost.exe` v2.8.2 — BattlEye-Safe Universal ARK: Survival Ascended (UE 5.5) Optimizer.
 
 use std::path::PathBuf;
 use std::process::ExitCode;

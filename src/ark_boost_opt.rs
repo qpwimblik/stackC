@@ -1,4 +1,4 @@
-//! ArkBoost v2.8.1 — Cross-Vendor SM5.0 Pyramidal Optical Flow + `S^3` ZCBF Verifier,
+//! ArkBoost v2.8.2 — Cross-Vendor SM5.0 Pyramidal Optical Flow + `S^3` ZCBF Verifier,
 //! Multi-GPU Dual-Adapter Pre-Flight Bench, Reversible PSO/Shader Cache Repair &
 //! 1-Click ARK DevKit / UE 5.5 `HyperPath + HyperPhysics + HyperData` Mod Plugin Exporter.
 //!
@@ -283,7 +283,9 @@ mod win_opt {
             let mut motion_ok = false;
             let mut hud_lock_ok = false;
             let mut sample_m = [0.0f32; 4];
+            let mut gpu_ms = t0.elapsed().as_secs_f64() * 1000.0;
             if ok_r {
+                let tg0 = Instant::now();
                 let uavs = [u_c, u_p, u_o];
                 let cnts = [0u32; 3];
                 (com_vfn::<SetCs>(ctx, 69))(ctx, cs, null(), 0);
@@ -306,6 +308,7 @@ mod win_opt {
                         && (sample_hud[1] - 0.85).abs() < 1e-4
                         && (sample_hud[2] - 0.20).abs() < 1e-4;
                 }
+                gpu_ms = tg0.elapsed().as_secs_f64() * 1000.0;
             }
             // Unbind UAV, constant buffer, and compute shader slots before returning borrowed device/context.
             let null_uavs: [*mut c_void; 3] = [null_mut(), null_mut(), null_mut()];
@@ -330,7 +333,7 @@ mod win_opt {
                 ok,
                 hud_lock_ok,
                 motion_ok,
-                elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                elapsed_ms: gpu_ms,
                 note: if ok {
                     format!(
                         "SM5.0 OptiFlow + S^3 ZCBF PASS (motion_r={:.3}, hud_lock=exact)",
@@ -885,7 +888,7 @@ fn verify_lumen_denoiser_sm5_on_device(
 }
 
 /// Pure SM6 HLSL: `HyperLumen 2.1` Zonal-Harmonic + Bent-Normal + `S^3` ZCBF Temporal Denoiser CS.
-pub const HYPER_LUMEN_ZONAL_DENOISER_USF: &str = r#"// ArkHyperPathMod v2.8.1 — HyperLumen 2.1 Zonal-Harmonic + S^3 ZCBF Temporal Denoiser (SM6)
+pub const HYPER_LUMEN_ZONAL_DENOISER_USF: &str = r#"// ArkHyperPathMod v2.8.2 — HyperLumen 2.1 Zonal-Harmonic + S^3 ZCBF Temporal Denoiser (SM6)
 // Combines bent-normal multi-bounce cavity boosting, 3x3 moment variance clamping,
 // S^3 normal-divergence disocclusion barrier, and Hu4dZonalBounceProbe directional reuse.
 #include "/Plugin/ArkHyperPathMod/Private/HyperUnrealPath.ush"

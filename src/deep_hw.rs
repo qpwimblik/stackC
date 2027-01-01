@@ -315,7 +315,10 @@ pub fn detect_simd_isa() -> String {
         }
         #[cfg(target_arch = "x86_64")]
         {
-            if (std::arch::x86_64::__cpuid_count(7, 1).eax & (1 << 4)) != 0 {
+            let has_avxvnni = std::arch::x86_64::__cpuid(0).eax >= 7
+                && std::arch::x86_64::__cpuid_count(7, 0).eax >= 1
+                && (std::arch::x86_64::__cpuid_count(7, 1).eax & (1 << 4)) != 0;
+            if has_avxvnni {
                 feats.push("avxvnni");
             }
             if std::arch::is_x86_feature_detected!("gfni") {

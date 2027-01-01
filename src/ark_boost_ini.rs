@@ -1,4 +1,4 @@
-//! ArkBoost v2.8.1 — Crash-Safe UE 5.5 INI Patcher, BattlEye-Safe Policy Isolation,
+//! ArkBoost v2.8.2 — Crash-Safe UE 5.5 INI Patcher, BattlEye-Safe Policy Isolation,
 //! Chaos Physics & Harmonic Substeps, Data-Efficiency Streaming + Net/Audio/GC Hygiene,
 //! Fast-Loading IoDispatcher + Async PSO Precaching + Level-Unload GC, Batched + LCN
 //! Active-Map/CurseForge Pre-Warmer, Two-Stage Overlapped Launch & Load-Burst Profiler.
@@ -1206,6 +1206,33 @@ fn has_active_ini_prefix(txt: &str, prefix_lc: &str) -> bool {
     })
 }
 
+fn has_active_ini_key_ci(txt: &str, key_lc: &str) -> bool {
+    txt.lines().any(|l| {
+        let t = l.trim();
+        if t.is_empty() || t.starts_with(';') || t.starts_with('[') {
+            return false;
+        }
+        t.split_once('=')
+            .map(|(k, _)| k.trim().eq_ignore_ascii_case(key_lc))
+            .unwrap_or(false)
+    })
+}
+
+fn has_active_ini_kv_ci(txt: &str, key_lc: &str, val_lc: &str) -> bool {
+    txt.lines().any(|l| {
+        let t = l.trim();
+        if t.is_empty() || t.starts_with(';') || t.starts_with('[') {
+            return false;
+        }
+        t.split_once('=')
+            .map(|(k, v)| {
+                k.trim().eq_ignore_ascii_case(key_lc)
+                    && v.trim().eq_ignore_ascii_case(val_lc)
+            })
+            .unwrap_or(false)
+    })
+}
+
 pub fn audit_ark_boost_drift(cfg_dir: &Path, plan: &ArkBoostPlan) -> ArkDriftReport {
     let mut rep = ArkDriftReport::default();
     let eng_path = cfg_dir.join("Engine.ini");
@@ -1249,20 +1276,22 @@ pub fn audit_ark_boost_drift(cfg_dir: &Path, plan: &ArkBoostPlan) -> ArkDriftRep
                         rep.reasons.push(format!("Engine.ini drift: expected {expect}"));
                     }
                 }
-                if has_active_ini_prefix(&txt, "r.lumenscene.lighting.updatefactor=") {
+                if has_active_ini_key_ci(&txt, "r.lumenscene.lighting.updatefactor")
+                    || has_active_ini_prefix(&txt, "r.lumenscene.lighting.updatefactor=")
+                {
                     rep.drifted = true;
                     rep.reasons.push("Engine.ini contains legacy inverted r.LumenScene.Lighting.UpdateFactor".into());
                 }
                 if plan.policy == ArkPolicyMode::MultiplayerSafe
-                    && (has_exact_ini_line(&txt, "r.fog=0")
-                        || has_active_ini_prefix(&txt, "grass.densityscale=")
+                    && (has_active_ini_kv_ci(&txt, "r.fog", "0")
+                        || has_active_ini_key_ci(&txt, "grass.densityscale")
                         || (has_exact_ini_line(&txt, ARK_PHYS_BEGIN)
-                            && has_exact_ini_line(&txt, "bSubstepping=True")))
+                            && has_active_ini_kv_ci(&txt, "bsubstepping", "true")))
                 {
                     rep.drifted = true;
                     rep.reasons.push("Engine.ini contains SP-only CVars under MultiplayerSafe policy".into());
                 } else if plan.policy == ArkPolicyMode::SinglePlayerMax
-                    && !has_exact_ini_line(&txt, "bSubstepping=True")
+                    && !has_active_ini_kv_ci(&txt, "bsubstepping", "true")
                 {
                     rep.drifted = true;
                     rep.reasons.push("Engine.ini missing SP bSubstepping=True".into());
@@ -1302,6 +1331,17 @@ pub fn audit_ark_boost_drift(cfg_dir: &Path, plan: &ArkBoostPlan) -> ArkDriftRep
             if !has_exact_ini_line(&txt, ARK_MANAGED_BEGIN) {
                 rep.drifted = true;
                 rep.reasons.push("Scalability.ini missing ark_boost managed block".into());
+            } else {
+                for expect in [
+                    format!("r.LumenScene.DirectLighting.UpdateFactor={}", plan.lumen_direct_lighting_update),
+                    format!("r.Lumen.ScreenProbeGather.TracingOctahedronResolution={}", plan.lumen_trace_oct_res),
+                    format!("r.Shadow.Virtual.MaxPhysicalPages={}", plan.vsm_physical_pages),
+                ] {
+                    if !has_exact_ini_line(&txt, &expect) {
+                        rep.drifted = true;
+                        rep.reasons.push(format!("Scalability.ini drift: expected {expect}"));
+                    }
+                }
             }
         }
     } else {
@@ -1891,12 +1931,22 @@ pub fn prewarm_ark_caches_for_map(
     }
 
     if audit.storage_kind == ArkStorageKind::Hdd && queued.len() > 1 {
-        let mut keyed: Vec<(u64, PathBuf, u64)> = queued
+        let mut keyed: Vec<(u8, u64, PathBuf, u64)> = queued
             .into_iter()
-            .map(|(p, cap)| (query_file_first_lcn_win32(&p).unwrap_or(u64::MAX), p, cap))
+            .map(|(p, cap)| {
+                let ps = p.to_string_lossy();
+                let s = ps.strip_prefix("\\\\?\\").unwrap_or(ps.as_ref());
+                let sb = s.as_bytes();
+                let drv = if sb.len() >= 2 && sb[1] == b':' && sb[0].is_ascii_alphabetic() {
+                    sb[0].to_ascii_uppercase()
+                } else {
+                    0u8
+                };
+                (drv, query_file_first_lcn_win32(&p).unwrap_or(u64::MAX), p, cap)
+            })
             .collect();
-        keyed.sort_by_key(|(lcn, p, _)| (*lcn, p.clone()));
-        queued = keyed.into_iter().map(|(_, p, cap)| (p, cap)).collect();
+        keyed.sort_by_key(|(drv, lcn, p, _)| (*drv, *lcn, p.clone()));
+        queued = keyed.into_iter().map(|(_, _, p, cap)| (p, cap)).collect();
     }
 
     let warmed_bytes = AtomicU64::new(0);
@@ -2328,6 +2378,27 @@ fn is_safe_steam_launch_uri(uri: &str) -> bool {
     !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
 }
 
+fn resolve_ark_launch_exe_and_cwd(audit: &ArkHostAudit) -> Option<(PathBuf, PathBuf)> {
+    let exe = audit.game_exe.as_ref()?;
+    let is_wingdk = audit.storefront.to_ascii_lowercase().contains("wingdk")
+        || audit.storefront.to_ascii_lowercase().contains("xbox")
+        || exe.to_string_lossy().to_ascii_lowercase().contains("\\wingdk\\");
+    if is_wingdk {
+        if let Some(gr) = &audit.game_root {
+            let helper = gr.join("gamelaunchhelper.exe");
+            if helper.is_file() {
+                return Some((helper, gr.clone()));
+            }
+        }
+    }
+    let cwd = exe
+        .parent()
+        .map(Path::to_path_buf)
+        .or_else(|| audit.game_root.clone())
+        .unwrap_or_else(|| PathBuf::from("."));
+    Some((exe.clone(), cwd))
+}
+
 /// Two-stage overlapped "Warm-While-Booting" launcher:
 /// Stage 1 blocks briefly (`<= 128 MiB`) to warm critical boot files; Stage 2 streams
 /// remaining caches in small waves while ASA boots, pausing if ASA crosses `20 MB/s` read I/O.
@@ -2348,8 +2419,11 @@ pub fn launch_ark_boosted_parallel(
         }
         #[cfg(windows)]
         {
+            use std::os::windows::process::CommandExt as _;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             let _ = std::process::Command::new("cmd")
                 .args(["/C", "start", "", &audit.launch_uri])
+                .creation_flags(CREATE_NO_WINDOW)
                 .spawn()
                 .map_err(|e| format!("launch {}: {e}", audit.launch_uri))?;
             format!(
@@ -2361,8 +2435,9 @@ pub fn launch_ark_boosted_parallel(
         {
             String::new()
         }
-    } else if let Some(exe) = &audit.game_exe {
-        let mut cmd = std::process::Command::new(exe);
+    } else if let Some((exe, cwd)) = resolve_ark_launch_exe_and_cwd(audit) {
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.current_dir(&cwd);
         if no_splash {
             cmd.arg("-NoSplash");
         }
@@ -2520,8 +2595,11 @@ pub fn launch_ark_boosted_opts(
         }
         #[cfg(windows)]
         {
+            use std::os::windows::process::CommandExt as _;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             let _ = std::process::Command::new("cmd")
                 .args(["/C", "start", "", &audit.launch_uri])
+                .creation_flags(CREATE_NO_WINDOW)
                 .spawn()
                 .map_err(|e| format!("launch {}: {e}", audit.launch_uri))?;
             return Ok(format!(
@@ -2530,8 +2608,9 @@ pub fn launch_ark_boosted_opts(
             ));
         }
     }
-    if let Some(exe) = &audit.game_exe {
-        let mut cmd = std::process::Command::new(exe);
+    if let Some((exe, cwd)) = resolve_ark_launch_exe_and_cwd(audit) {
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.current_dir(&cwd);
         if no_splash {
             cmd.arg("-NoSplash");
         }
@@ -3261,5 +3340,49 @@ mod tests {
         let prefix: String = dir.to_string_lossy().chars().take(2).collect();
         assert!(lb.note.contains(&prefix), "expected drive prefix {prefix} in {}", lb.note);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v282_wingdk_gamelaunchhelper_and_scalability_value_drift_work() {
+        let root = std::env::temp_dir().join(format!("ark_v282_gdk_drift_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let cfg = root.join("ShooterGame\\Saved\\Config\\WinGDK");
+        let bin = root.join("ShooterGame\\Binaries\\WinGDK");
+        fs::create_dir_all(&cfg).expect("cfg");
+        fs::create_dir_all(&bin).expect("bin");
+        let helper = root.join("gamelaunchhelper.exe");
+        let exe = bin.join("ArkAscended.exe");
+        fs::write(&helper, b"MZ").expect("helper");
+        fs::write(&exe, b"MZ").expect("exe");
+
+        let mut a = probe_ark_host_with_options(None, None, false);
+        a.storefront = "Xbox / WinGDK";
+        a.game_root = Some(root.clone());
+        a.game_exe = Some(exe.clone());
+        a.config_dir = cfg.clone();
+        let (picked_exe, picked_cwd) = resolve_ark_launch_exe_and_cwd(&a).expect("launch pair");
+        assert_eq!(picked_exe, helper);
+        assert_eq!(picked_cwd, root);
+
+        let p = solve_ark_boost_plan_for(&a, ArkBoostMode::BalancedApuMid, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Tsr);
+        apply_ark_boost_to_dir(&cfg, &p, true).expect("apply");
+        assert!(!audit_ark_boost_drift(&cfg, &p).drifted);
+
+        // Whitespace around '=' on SP CVar must still trigger drift under MultiplayerSafe.
+        let eng_p = cfg.join("Engine.ini");
+        let eng_orig = ark_read_ini_lossy(&eng_p).expect("read eng");
+        fs::write(&eng_p, format!("{eng_orig}\r\nr.fog = 0\r\n")).expect("write eng");
+        assert!(audit_ark_boost_drift(&cfg, &p).drifted);
+        fs::write(&eng_p, &eng_orig).expect("restore eng");
+
+        // Scalability.ini value drift (with managed marker intact) must trigger drift.
+        let sca_p = cfg.join("Scalability.ini");
+        let sca_orig = ark_read_ini_lossy(&sca_p).expect("read sca");
+        let oct_cur = format!("r.Lumen.ScreenProbeGather.TracingOctahedronResolution={}", p.lumen_trace_oct_res);
+        fs::write(&sca_p, sca_orig.replace(&oct_cur, "r.Lumen.ScreenProbeGather.TracingOctahedronResolution=99")).expect("write sca");
+        let dr_sca = audit_ark_boost_drift(&cfg, &p);
+        assert!(dr_sca.drifted);
+        assert!(dr_sca.reasons.iter().any(|r| r.contains("Scalability.ini drift")));
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -1,4 +1,4 @@
-//! ArkBoost v2.8.1 — Console-Free Per-Monitor DPI v2 Win32 Dashboard.
+//! ArkBoost v2.8.2 — Console-Free Per-Monitor DPI v2 Win32 Dashboard.
 //!
 //! Zero external crates, `WM_COMMAND` `BN_CLICKED` filtered, full `WM_DPICHANGED` child re-layout,
 //! CRLF-normalized 512 KiB Consolas log, clean `CoUninitialize`, `--stop-gui` support.
@@ -129,7 +129,7 @@ mod win_gui {
     const ID_LOG: usize = 502;
 
     const WIN_CLS_NAME: &str = "ArkBoostDashboard";
-    const BASE_W: i32 = 960;
+    const BASE_W: i32 = 964;
     const BASE_H: i32 = 716;
     const LAYOUT: &[(usize, i32, i32, i32, i32)] = &[
         (ID_STATUS_LBL, 14, 12, 920, 20),
@@ -203,6 +203,15 @@ mod win_gui {
         fn GetConsoleProcessList(l: *mut u32, c: u32) -> u32;
         fn FreeConsole() -> i32;
     }
+    #[repr(C)]
+    #[derive(Default)]
+    struct ArkMonitorInfo {
+        cb_size: u32,
+        rc_monitor: ArkRect,
+        rc_work: ArkRect,
+        dw_flags: u32,
+    }
+
     #[link(name = "user32")]
     extern "system" {
         fn RegisterClassExW(wc: *const WNDCLASSEXW) -> u16;
@@ -230,6 +239,8 @@ mod win_gui {
         fn DestroyIcon(h: *mut c_void) -> i32;
         fn GetSystemMetrics(i: i32) -> i32;
         fn SystemParametersInfoW(a: u32, p: u32, pv: *mut c_void, wi: u32) -> i32;
+        fn MonitorFromWindow(h: HWND, dw_flags: u32) -> *mut c_void;
+        fn GetMonitorInfoW(hmon: *mut c_void, lpmi: *mut ArkMonitorInfo) -> i32;
     }
     #[link(name = "gdi32")]
     extern "system" {
@@ -262,6 +273,7 @@ mod win_gui {
     static H_FONT_UI: AtomicUsize = AtomicUsize::new(0);
     static H_FONT_MONO: AtomicUsize = AtomicUsize::new(0);
     static CUR_DPI: AtomicUsize = AtomicUsize::new(96);
+    static CUR_UI_FONT_DPI: AtomicUsize = AtomicUsize::new(96);
 
     fn scaled(px: i32, dpi: i32) -> i32 {
         ((px as i64 * dpi as i64) / 96).max(1) as i32
@@ -361,6 +373,52 @@ mod win_gui {
         96
     }
 
+    fn active_monitor_work_area(hwnd: HWND) -> ArkRect {
+        const MONITOR_DEFAULTTONEAREST: u32 = 2;
+        let mut wa = ArkRect::default();
+        // SAFETY: queries monitor work area for hwnd or falls back to primary SPI_GETWORKAREA.
+        unsafe {
+            if !hwnd.is_null() {
+                let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                if !hmon.is_null() {
+                    let mut mi = ArkMonitorInfo {
+                        cb_size: std::mem::size_of::<ArkMonitorInfo>() as u32,
+                        ..ArkMonitorInfo::default()
+                    };
+                    if GetMonitorInfoW(hmon, &mut mi) != 0
+                        && mi.rc_work.right > mi.rc_work.left
+                        && mi.rc_work.bottom > mi.rc_work.top
+                    {
+                        return mi.rc_work;
+                    }
+                }
+            }
+            let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut wa as *mut ArkRect).cast(), 0);
+        }
+        wa
+    }
+
+    fn recreate_ui_font_only(hwnd: HWND, font_dpi: i32) {
+        if CUR_UI_FONT_DPI.load(Ordering::Relaxed) as i32 == font_dpi {
+            return;
+        }
+        // SAFETY: replaces owned UI GDI font when eff_dpi_x changes and deletes previous handle.
+        unsafe {
+            let ui_font = CreateFontW(-scaled(12, font_dpi), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, to_wide("Segoe UI").as_ptr());
+            if !ui_font.is_null() {
+                let old_ui = H_FONT_UI.swap(ui_font as usize, Ordering::Relaxed) as *mut c_void;
+                CUR_UI_FONT_DPI.store(font_dpi as usize, Ordering::Relaxed);
+                for &(id, _, _, _, _) in LAYOUT {
+                    let c = GetDlgItem(hwnd, id as i32);
+                    if !c.is_null() {
+                        let _ = SendMessageW(c, WM_SETFONT, ui_font as usize, 1);
+                    }
+                }
+                if !old_ui.is_null() { let _ = DeleteObject(old_ui); }
+            }
+        }
+    }
+
     fn recreate_fonts_for_dpi(hwnd: HWND, dpi: i32) {
         // SAFETY: replaces owned GDI fonts on DPI change and deletes old handles cleanly.
         unsafe {
@@ -368,6 +426,7 @@ mod win_gui {
             let mono_font = CreateFontW(-scaled(13, dpi), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, to_wide("Consolas").as_ptr());
             if !ui_font.is_null() {
                 let old_ui = H_FONT_UI.swap(ui_font as usize, Ordering::Relaxed) as *mut c_void;
+                CUR_UI_FONT_DPI.store(dpi as usize, Ordering::Relaxed);
                 for &(id, _, _, _, _) in LAYOUT {
                     let c = GetDlgItem(hwnd, id as i32);
                     if !c.is_null() {
@@ -403,6 +462,7 @@ mod win_gui {
 
     fn apply_layout(hwnd: HWND, cw: i32, ch: i32, dpi: i32) {
         let eff_dpi_x = super::compute_eff_dpi_x(cw, dpi);
+        recreate_ui_font_only(hwnd, eff_dpi_x);
         // SAFETY: valid child controls owned by hwnd.
         unsafe {
             for &(id, x, y, w, h) in LAYOUT {
@@ -727,10 +787,13 @@ mod win_gui {
                 );
             }
             ID_CACHE_REP => {
-                match repair_ark_shader_cache(&a, false, is_ark_running()) {
-                    Ok(msg) => set_log(hwnd, &format!("{msg}\n\nTo archive & reset safely, run:\n  ark_boost repair-cache --apply")),
-                    Err(e) => set_log(hwnd, &format!("CACHE_REPAIR_ERROR: {e}")),
-                }
+                spawn_bg_task(hwnd, "Scanning PSO / shader cache (background)...", move || {
+                    let text = match repair_ark_shader_cache(&a, false, is_ark_running()) {
+                        Ok(msg) => format!("{msg}\n\nTo archive & reset safely, run:\n  ark_boost repair-cache --apply"),
+                        Err(e) => format!("CACHE_REPAIR_ERROR: {e}"),
+                    };
+                    (None, text)
+                });
             }
             ID_DEVKIT => {
                 let out_dir = default_ark_boost_data_dir();
@@ -790,8 +853,7 @@ mod win_gui {
                 unsafe {
                     if lp != 0 {
                         let dpi = CUR_DPI.load(Ordering::Relaxed) as i32;
-                        let mut wa = ArkRect::default();
-                        let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut wa as *mut ArkRect).cast(), 0);
+                        let wa = active_monitor_work_area(hwnd);
                         let wa_w = (wa.right - wa.left).saturating_sub(20);
                         let wa_h = (wa.bottom - wa.top).saturating_sub(20);
                         let mmi = &mut *(lp as *mut ArkMinMaxInfo);
@@ -991,6 +1053,7 @@ mod win_gui {
             let mono_font = CreateFontW(-scaled(13, dpi), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, to_wide("Consolas").as_ptr());
             H_FONT_UI.store(ui_font as usize, Ordering::Relaxed);
             H_FONT_MONO.store(mono_font as usize, Ordering::Relaxed);
+            CUR_UI_FONT_DPI.store(dpi as usize, Ordering::Relaxed);
 
             let _ = create_child(hwnd, "STATIC", "Probing hardware...", 0, ID_STATUS_LBL, inst, ui_font);
             let buttons: &[(usize, &str)] = &[

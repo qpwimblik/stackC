@@ -1,4 +1,4 @@
-//! ArkBoost v2.8.1 — BattlEye-Safe Universal ARK: Survival Ascended (UE 5.5) Optimizer Core.
+//! ArkBoost v2.8.2 — BattlEye-Safe Universal ARK: Survival Ascended (UE 5.5) Optimizer Core.
 //!
 //! Designed for 1–2 TFLOP no-dGPU / iGPU systems ("Perceived-Epic" visuals & stable frame pacing)
 //! while scaling across all modern 64-bit Intel, AMD, NVIDIA, handheld, and ARM64 Windows PCs
@@ -25,7 +25,7 @@ pub use crate::wukong_boost_hw::{
     WbStorefrontInstall, WbSystemEnvInfo,
 };
 
-pub const ARK_BOOST_VERSION: &str = "2.8.1";
+pub const ARK_BOOST_VERSION: &str = "2.8.2";
 
 /// Optional user override for UE 5.5 Lumen quality/performance tradeoff.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -733,14 +733,38 @@ pub fn probe_ark_storage_info(target_path: &Path) -> (ArkStorageKind, f64) {
             return (ArkStorageKind::Unknown, 0.0);
         };
         let root_str = format!("{drive_letter}:\\");
-        let root_w = to_w(&root_str);
+        let query_dir = {
+            let mut cur = target_path.to_path_buf();
+            if cur.is_relative() {
+                if let Ok(cwd) = std::env::current_dir() {
+                    cur = cwd.join(cur);
+                }
+            }
+            let mut found = None;
+            loop {
+                if cur.is_dir() {
+                    found = Some(cur.to_string_lossy().into_owned());
+                    break;
+                }
+                if !cur.pop() {
+                    break;
+                }
+            }
+            found.unwrap_or_else(|| root_str.clone())
+        };
+        let query_w = to_w(&query_dir);
         let (mut free_avail, mut total_b, mut total_free) = (0u64, 0u64, 0u64);
-        // SAFETY: valid null-terminated UTF-16 root path and output u64 pointers.
+        // SAFETY: valid null-terminated UTF-16 directory path (or drive root fallback) and output u64 pointers.
         let free_gb = unsafe {
-            if GetDiskFreeSpaceExW(root_w.as_ptr(), &mut free_avail, &mut total_b, &mut total_free) != 0 {
+            if GetDiskFreeSpaceExW(query_w.as_ptr(), &mut free_avail, &mut total_b, &mut total_free) != 0 {
                 free_avail as f64 / (1024.0 * 1024.0 * 1024.0)
             } else {
-                0.0
+                let root_w = to_w(&root_str);
+                if GetDiskFreeSpaceExW(root_w.as_ptr(), &mut free_avail, &mut total_b, &mut total_free) != 0 {
+                    free_avail as f64 / (1024.0 * 1024.0 * 1024.0)
+                } else {
+                    0.0
+                }
             }
         };
 
@@ -1768,26 +1792,40 @@ pub fn discover_ark_shader_cache_dirs(vendor: GpuVendor, game_root: Option<&Path
         }
     }
     if let Some(l) = known_local_app_data_dir() {
+        let local_low = l.parent().map(|p| p.join("LocalLow"));
         out.push(l.join("ShooterGame\\Saved"));
         match vendor {
             GpuVendor::Nvidia => {
                 out.push(l.join("NVIDIA\\DXCache"));
                 out.push(l.join("NVIDIA\\GLCache"));
                 out.push(l.join("NVIDIA Corporation\\NV_Cache"));
+                if let Some(ll) = &local_low {
+                    out.push(ll.join("NVIDIA\\PerDriverVersion\\DXCache"));
+                }
             }
             GpuVendor::Amd => {
                 out.push(l.join("AMD\\DxCache"));
                 out.push(l.join("AMD\\DxcCache"));
+                out.push(l.join("AMD\\VkCache"));
+                if let Some(ll) = &local_low {
+                    out.push(ll.join("AMD\\DxCache"));
+                }
             }
             GpuVendor::Intel => {
                 out.push(l.join("Intel\\ShaderCache"));
                 out.push(l.join("Intel\\D3DSCache"));
+                if let Some(ll) = &local_low {
+                    out.push(ll.join("Intel\\ShaderCache"));
+                }
             }
             GpuVendor::Other => {}
         }
         out.push(l.join("D3DSCache"));
     }
-    out.into_iter().filter(|p| p.is_dir()).collect()
+    let mut seen = std::collections::HashSet::new();
+    out.into_iter()
+        .filter(|p| p.is_dir() && seen.insert(p.to_string_lossy().to_ascii_lowercase()))
+        .collect()
 }
 
 fn normalize_ark_game_root(raw: &Path) -> PathBuf {
@@ -1912,6 +1950,27 @@ pub fn probe_ark_host() -> ArkHostAudit {
     probe_ark_host_with_options(None, None, false)
 }
 
+pub(crate) fn select_preferred_gpu_index(gpus: &[WbGpuAdapterInfo]) -> Option<usize> {
+    gpus.iter()
+        .enumerate()
+        .max_by_key(|(_, g)| {
+            let tf = estimate_ark_gpu_tflops(
+                &g.name,
+                g.vendor,
+                g.dedicated_vram_mb,
+                g.shared_ram_mb,
+                g.is_integrated,
+            );
+            (
+                !g.is_integrated as u8,
+                (tf.max(0.0) * 10.0) as u32,
+                g.dedicated_vram_mb,
+                g.live_budget_mb,
+            )
+        })
+        .map(|(i, _)| i)
+}
+
 pub fn probe_ark_host_with_options(
     gpu_idx: Option<u32>,
     disp_idx: Option<u32>,
@@ -1928,11 +1987,7 @@ pub fn probe_ark_host_with_options(
     let (sel_gpu, gpu_name, vendor, vram_mb, shared_mb, is_uma, live_budget, live_usage, rebar_warn) =
         if let Some(ad) = gpu_idx
             .and_then(|ix| all_gpus.iter().find(|g| g.index == ix))
-            .or_else(|| {
-                all_gpus
-                    .iter()
-                    .max_by_key(|g| (!g.is_integrated as u8, g.dedicated_vram_mb, g.live_budget_mb))
-            })
+            .or_else(|| select_preferred_gpu_index(&all_gpus).and_then(|i| all_gpus.get(i)))
         {
             (
                 ad.index,
@@ -1967,13 +2022,13 @@ pub fn probe_ark_host_with_options(
         .or_else(|| all_displays.iter().find(|o| o.is_primary))
         .or_else(|| all_displays.first())
     {
-        (d.index, d.width.max(800), d.height.max(600), d.exact_hz.clamp(24.0, 480.0), d.hdr10_active)
+        (d.index, d.width.max(800), d.height.max(600), d.exact_hz.clamp(24.0, 540.0), d.hdr10_active)
     } else if let Some(fb) = &disp_fb {
         (
             0,
             fb.display_width.max(800),
             fb.display_height.max(600),
-            fb.exact_hz.clamp(24.0, 480.0),
+            fb.exact_hz.clamp(24.0, 540.0),
             fb.hdr10_active,
         )
     } else {
@@ -2008,8 +2063,11 @@ pub fn probe_ark_host_with_options(
     let async_compute_safe = supports_safe_async_compute(&gpu_name, vendor, tier);
     let ram_mb = query_total_ram_mb();
     let sys_env = probe_wb_system_env();
-    // ASA uses heavy Nanite + asset streaming commit; warn below 20 GB commit on 16 GB or less RAM
-    let pagefile_risk = ram_mb > 0 && ram_mb <= 16_500 && sys_env.pagefile_mb < 16_384;
+    // ASA uses heavy Nanite + asset streaming commit; warn on <=16 GB RAM only when pagefile or free commit is tight.
+    let pagefile_risk = ram_mb > 0
+        && ram_mb <= 16_500
+        && (sys_env.pagefile_mb < 12_288
+            || (sys_env.commit_free_mb > 0 && sys_env.commit_free_mb < 10_240));
 
     let (sf_name, uri, game_root, game_exe, paks_dir, cfg_dir) = match discover_ark_storefront() {
         Some((f, c)) => (f.storefront, f.launch_uri, Some(f.root), f.exe, f.paks_dir, c),
@@ -2141,7 +2199,7 @@ fn ark_estimate_vram_mb(
     lumen_gi_method: u32,
 ) -> u64 {
     let base_engine = if tier <= ArkGpuTier::Tier1Budget2Tflop { 720u64 } else { 1_050u64 };
-    let out_mp = ((disp_w as f64 * disp_h as f64) / (1920.0 * 1080.0)).clamp(0.45, 4.5);
+    let out_mp = ((disp_w as f64 * disp_h as f64) / (1920.0 * 1080.0)).clamp(0.45, 8.5);
     let out_rt_mb = out_mp * if fp16_history { 160.0 } else { 96.0 };
     let int_rt_mb = out_mp * (scale_pct as f64 / 100.0).powi(2) * 380.0;
     let vol_mb = if vol_clouds { 140.0 } else { 0.0 } + if vol_fog { 85.0 } else { 0.0 };
@@ -2189,7 +2247,11 @@ fn ark_compute_usable_vram_mb(audit: &ArkHostAudit) -> (bool, u64, u64) {
         };
         audit.vram_mb.max(ram_mb / 3).min(cap)
     } else if audit.live_vram_budget_mb >= 1_536 {
-        audit.live_vram_budget_mb.min(audit.vram_mb.max(audit.live_vram_budget_mb))
+        if audit.vram_mb >= 1_536 {
+            audit.live_vram_budget_mb.min(audit.vram_mb)
+        } else {
+            audit.live_vram_budget_mb
+        }
     } else {
         audit.vram_mb.max(2_048)
     };
@@ -2253,7 +2315,7 @@ pub fn solve_ark_boost_plan_with_lumen(
     };
 
     let clean_hz = if audit.display_hz.is_finite() && audit.display_hz >= 23.0 {
-        audit.display_hz.clamp(23.0, 480.0)
+        audit.display_hz.clamp(23.0, 540.0)
     } else {
         60.0
     };
@@ -3660,7 +3722,7 @@ pub fn run_ark_doctor(audit: &ArkHostAudit, plan: &ArkBoostPlan) -> Vec<ArkDocto
         ),
     });
     // 16. GC Clustering, Occluded-Mip VRAM, Audio, Network & Pagefile Hygiene
-    let pf_warn = audit.ram_mb > 0 && audit.ram_mb <= 16_500 && audit.sys_env.pagefile_mb < 24_576;
+    let pf_warn = audit.pagefile_risk;
     checks.push(ArkDoctorCheck {
         id: "16_NET_MEM_HYGIENE",
         status: if pf_warn { "WARN" } else { "PASS" },
@@ -3671,7 +3733,7 @@ pub fn run_ark_doctor(audit: &ArkHostAudit, plan: &ArkBoostPlan) -> Vec<ArkDocto
             plan.rt_pool_min_mb,
             plan.audio_max_channels,
             plan.net_max_client_rate,
-            if audit.ram_mb > 0 && audit.ram_mb <= 16_500 { ">=24GB" } else { "ok" }
+            if pf_warn { ">=24GB" } else { "ok" }
         ),
     });
     checks
@@ -4041,19 +4103,44 @@ fn scrub_windows_username_ci(input: &str, user: &str) -> String {
     if user.is_empty() {
         return input.to_string();
     }
-    let needle = format!("\\users\\{}", user.to_ascii_lowercase());
-    let needle_len = needle.len();
+    let user_lc = user.to_ascii_lowercase();
+    let needles = [
+        (format!("\\users\\{user_lc}"), "\\Users\\<USER>"),
+        (format!("/users/{user_lc}"), "/Users/<USER>"),
+    ];
     let mut out = String::with_capacity(input.len());
     let mut cur = 0usize;
     let bytes = input.as_bytes();
     while cur < input.len() {
-        if cur + needle_len < input.len()
-            && bytes[cur..cur + needle_len].eq_ignore_ascii_case(needle.as_bytes())
-            && bytes[cur + needle_len] == b'\\'
-        {
-            out.push_str("\\Users\\<USER>\\");
-            cur += needle_len + 1;
-        } else if let Some(ch) = input[cur..].chars().next() {
+        let mut matched = false;
+        for (needle, repl) in &needles {
+            let nlen = needle.len();
+            if cur + nlen <= input.len()
+                && bytes[cur..cur + nlen].eq_ignore_ascii_case(needle.as_bytes())
+            {
+                let next_ok = if cur + nlen == input.len() {
+                    true
+                } else {
+                    let nb = bytes[cur + nlen];
+                    nb == b'\\'
+                        || nb == b'/'
+                        || nb.is_ascii_whitespace()
+                        || nb == b'"'
+                        || nb == b'\''
+                        || nb == b'|'
+                };
+                if next_ok {
+                    out.push_str(repl);
+                    cur += nlen;
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        if matched {
+            continue;
+        }
+        if let Some(ch) = input[cur..].chars().next() {
             out.push(ch);
             cur += ch.len_utf8();
         } else {
@@ -4077,6 +4164,13 @@ pub fn format_ark_diagnostic_report(audit: &ArkHostAudit, plan: &ArkBoostPlan) -
     if let Ok(user) = std::env::var("USERNAME") {
         if !user.is_empty() {
             raw = scrub_windows_username_ci(&raw, &user);
+        }
+    }
+    if let Ok(prof) = std::env::var("USERPROFILE") {
+        if let Some(leaf) = Path::new(&prof).file_name().and_then(|s| s.to_str()) {
+            if !leaf.is_empty() {
+                raw = scrub_windows_username_ci(&raw, leaf);
+            }
         }
     }
     raw
@@ -4881,5 +4975,64 @@ mod tests {
         assert!(a.launch_uri.is_empty(), "Standalone Win64 must clear stale Steam launch_uri");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v282_dual_dgpu_select_dual4k_vram_budget_cap_and_profile_scrub() {
+        // Dual equal-VRAM dGPU selection prefers higher TFLOPS (RTX 4090 over RTX 3090).
+        let gpus = vec![
+            WbGpuAdapterInfo {
+                index: 0,
+                name: "NVIDIA GeForce RTX 3090".to_string(),
+                vendor: GpuVendor::Nvidia,
+                vendor_id: 0x10DE,
+                device_id: 0x2204,
+                dedicated_vram_mb: 24_576,
+                shared_ram_mb: 16_384,
+                is_integrated: false,
+                live_budget_mb: 23_500,
+                live_usage_mb: 512,
+                rebar_likely: true,
+            },
+            WbGpuAdapterInfo {
+                index: 1,
+                name: "NVIDIA GeForce RTX 4090".to_string(),
+                vendor: GpuVendor::Nvidia,
+                vendor_id: 0x10DE,
+                device_id: 0x2684,
+                dedicated_vram_mb: 24_576,
+                shared_ram_mb: 16_384,
+                is_integrated: false,
+                live_budget_mb: 23_500,
+                live_usage_mb: 512,
+                rebar_likely: true,
+            },
+        ];
+        assert_eq!(select_preferred_gpu_index(&gpus), Some(1));
+
+        // Dual-4K (7680x2160) VRAM estimate exceeds 4K (3840x2160) after raising out_mp clamp to 8.5.
+        let v4k = ark_estimate_vram_mb(ArkGpuTier::Tier5Flagship35Tf, 3840, 2160, 100, 3072, 1024, 4096, 2048, true, true, true, 256, 256, 1);
+        let v_d4k = ark_estimate_vram_mb(ArkGpuTier::Tier5Flagship35Tf, 7680, 2160, 100, 3072, 1024, 4096, 2048, true, true, true, 256, 256, 1);
+        assert!(v_d4k > v4k + 500, "dual-4k ({v_d4k}) should exceed 4k ({v4k})");
+
+        // live_vram_budget_mb must actually clamp to vram_mb on discrete GPUs.
+        let mut a = synthetic_audit("NVIDIA GeForce RTX 4060", GpuVendor::Nvidia, 8_192, 16_384, 32_768, false, 1920, 1080, 540.0);
+        a.live_vram_budget_mb = 12_288;
+        let (_, base_mb, _) = ark_compute_usable_vram_mb(&a);
+        assert_eq!(base_mb, 8_192);
+
+        // 540 Hz clamp is preserved in solver.
+        let p540 = solve_ark_boost_plan_for(&a, ArkBoostMode::Auto, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Dlss);
+        assert!(p540.fps_cap <= 540);
+
+        // Profile scrub handles backslashes, forward slashes, and trailing delimiters/EOF.
+        assert_eq!(
+            scrub_windows_username_ci("C:\\Users\\AliceSmith\\AppData and C:/users/alicesmith/cfg and C:\\Users\\AliceSmith", "alicesmith"),
+            "C:\\Users\\<USER>\\AppData and C:/Users/<USER>/cfg and C:\\Users\\<USER>"
+        );
+        assert_eq!(
+            scrub_windows_username_ci("path=\"C:\\Users\\Bob\"", "bob"),
+            "path=\"C:\\Users\\<USER>\""
+        );
     }
 }

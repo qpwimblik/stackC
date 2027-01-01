@@ -1,10 +1,30 @@
-ArkBoost v2.8.1 — Universal ARK: Survival Ascended (UE 5.5) Optimizer
+ArkBoost v2.8.2 — Universal ARK: Survival Ascended (UE 5.5) Optimizer
 ====================================================================
 
 Designed to deliver "Perceived-Epic" visuals and crash-free stability on
 1-2 TFLOP no-dGPU / iGPU systems (Intel UHD / Iris Xe, AMD Vega / 660M / 680M)
 while scaling seamlessly to strong APUs, handhelds, and 35+ TFLOP flagship
 RTX 4070S+/4080/4090/5080/5090 & RX 7800 XT/7900 XTX/9070 XT systems.
+
+New in v2.8.2 (Round-2 Deep Cross-64-Bit Audit, Hardening & Optimizations)
+- Guarded CPUID leaf 7 subleaf 1 (`AVX-VNNI`) behind `cpuid(0).eax >= 7 && cpuid(7,0).eax >= 1`
+  for pre-2013 x86_64 CPUs.
+- Fixed NTFS mount-point free space probing (`GetDiskFreeSpaceExW` walks closest existing ancestor
+  directory with drive-root fallback) and discovered modern `LocalLow` GPU shader caches
+  (`LocalLow\Intel\ShaderCache`, `LocalLow\NVIDIA\PerDriverVersion\DXCache`, `Local\AMD\VkCache`,
+  `LocalLow\AMD\DxCache`) with case-insensitive deduplication.
+- Extracted `select_preferred_gpu_index` to break equal-VRAM dual-dGPU ties by estimated TFLOPS,
+  raised display Hz clamp (`480 -> 540`) and `out_mp` VRAM clamp (`4.5 -> 8.5` for dual-4K),
+  fixed no-op `live_vram_budget_mb` cap on discrete GPUs, unified `pagefile_risk` across Doctor
+  checks 03 & 16, and upgraded report scrubbing for forward slashes and Microsoft Account
+  `%USERPROFILE%` folder names.
+- WinGDK launching now prefers `gamelaunchhelper.exe` with explicit `.current_dir(...)` and
+  `CREATE_NO_WINDOW` on `cmd /C start`; mixed-drive HDD pre-warm sorts by `(drive, lcn, path)`;
+  drift audit now trims whitespace around `=` and checks `Scalability.ini` values.
+- `OptiFlow` SM5.0 verifier now times GPU dispatch/readback only (excluding first-call compile);
+  Win32 GUI sets `BASE_W = 964`, rescales UI font when `eff_dpi_x` shrinks, uses
+  `MonitorFromWindow`+`GetMonitorInfoW` for `WM_GETMINMAXINFO`, and moves `ID_CACHE_REP` off
+  the UI thread.
 
 New in v2.8.1 (Deep Cross-64-Bit PC Audit, Bug Fixes & Optimizations)
 - Fixed Win32 `prefetch_files_standby_batched_win32` 64 KiB `MapViewOfFile` wave-boundary alignment
