@@ -73,12 +73,25 @@ pub fn write_atomic_bytes(path: &Path, data: &[u8]) -> Result<(), String> {
     if let Some(par) = path.parent() {
         fs::create_dir_all(par).map_err(|e| format!("mkdir_err:{}", e))?;
     }
-    let tmp = PathBuf::from(format!("{}.tmp.{}", path.display(), std::process::id()));
+    static IO_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = IO_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = PathBuf::from(format!("{}.tmp.{}.{}", path.display(), std::process::id(), seq));
     {
         let mut f = fs::File::create(&tmp).map_err(|e| format!("tmp_create_err:{}", e))?;
         f.write_all(data)
             .map_err(|e| format!("tmp_write_err:{}", e))?;
         f.sync_all().map_err(|e| format!("tmp_sync_err:{}", e))?;
+    }
+    #[cfg(windows)]
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_file() {
+            let mut perms = meta.permissions();
+            if perms.readonly() {
+                #[allow(clippy::permissions_set_readonly_false)]
+                perms.set_readonly(false);
+                let _ = fs::set_permissions(path, perms);
+            }
+        }
     }
     for attempt in 0..4 {
         #[cfg(windows)]

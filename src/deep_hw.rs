@@ -639,7 +639,7 @@ pub fn detect_cpu_topology() -> CpuTopologyInfo {
         };
     }
 
-    let mut cores: Vec<(u8, u64)> = Vec::new();
+    let mut cores: Vec<(u8, u16, u64)> = Vec::new();
     let mut off = 0usize;
     let total = (len as usize).min(buf.len());
     while off + 48 <= total {
@@ -660,17 +660,21 @@ pub fn detect_cpu_topology() -> CpuTopologyInfo {
                 buf[off + 38],
                 buf[off + 39],
             ]);
-            cores.push((eff, mask));
+            let group = u16::from_le_bytes([buf[off + 40], buf[off + 41]]);
+            cores.push((eff, group, mask));
         }
         off += sz;
     }
 
-    let max_eff = cores.iter().map(|(e, _)| *e).max().unwrap_or(0);
-    let min_eff = cores.iter().map(|(e, _)| *e).min().unwrap_or(0);
+    let max_eff = cores.iter().map(|(e, _, _)| *e).max().unwrap_or(0);
+    let min_eff = cores.iter().map(|(e, _, _)| *e).min().unwrap_or(0);
     let is_hybrid = max_eff > min_eff;
     let mut p_mask = 0u64;
     let mut e_mask = 0u64;
-    for (eff, mask) in &cores {
+    for (eff, group, mask) in &cores {
+        if *group != 0 {
+            continue;
+        }
         if !is_hybrid || *eff == max_eff {
             p_mask |= *mask;
         } else {

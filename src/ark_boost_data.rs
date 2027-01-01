@@ -1,4 +1,4 @@
-//! ArkBoost v2.4.1 — FastCDC Parallel `PTZ-LZ2` Dedup Save Archiver, Zero-Alloc SHA-256,
+//! ArkBoost v2.4.2 — FastCDC Parallel `PTZ-LZ2` Dedup Save Archiver, Zero-Alloc SHA-256,
 //! Entropy-Guided Storage Scanner (Parallel WOF), LRU Restore Cache & BC7/BC6H Suite.
 //!
 //! Zero external crates, zero `.unwrap()`/`.expect()` outside `#[cfg(test)]`, zero DLL injection.
@@ -390,7 +390,7 @@ fn collect_save_files(
     exclude_archive: Option<&Path>,
     out: &mut Vec<(String, PathBuf, u64)>,
 ) {
-    if depth > 4 || out.len() >= 1_024 {
+    if depth > 6 || out.len() >= 16_384 {
         return;
     }
     let Ok(rd) = fs::read_dir(cur) else { return };
@@ -462,12 +462,18 @@ fn atomic_commit_file(tmp_path: &Path, dst_path: &Path) -> Result<(), String> {
     if let Some(par) = dst_path.parent() {
         fs::create_dir_all(par).map_err(|e| format!("mkdir {}: {e}", par.display()))?;
     }
-    if let Ok(meta) = fs::metadata(dst_path) {
-        let mut perms = meta.permissions();
-        if perms.readonly() {
-            #[allow(clippy::permissions_set_readonly_false)]
-            perms.set_readonly(false);
-            let _ = fs::set_permissions(dst_path, perms);
+    if let Ok(meta) = fs::symlink_metadata(dst_path) {
+        if meta.file_type().is_symlink() {
+            let _ = fs::remove_file(tmp_path);
+            return Err(format!("Refusing to overwrite symlink: {}", dst_path.display()));
+        }
+        if meta.file_type().is_file() {
+            let mut perms = meta.permissions();
+            if perms.readonly() {
+                #[allow(clippy::permissions_set_readonly_false)]
+                perms.set_readonly(false);
+                let _ = fs::set_permissions(dst_path, perms);
+            }
         }
     }
     #[cfg(windows)]
@@ -999,6 +1005,11 @@ pub fn restore_ark_saves_pzr1(archive_path: &Path, dest_dir: &Path) -> Result<(u
         for seg in rel.split('/') {
             target.push(seg);
         }
+        if let Ok(meta) = fs::symlink_metadata(&target) {
+            if meta.file_type().is_symlink() {
+                return Err(format!("Refusing to overwrite symlink: {}", target.display()));
+            }
+        }
         write_atomic_bytes(&target, data)?;
     }
 
@@ -1177,7 +1188,7 @@ pub fn export_ark_sys_hygiene_script(
 // 5. DevKit / UE 5.5 Data Efficiency Header (`HyperDataPzr1.h`)
 // ============================================================================
 
-pub const HYPER_ARK_DATA_PZR1_H: &str = r#"// ArkHyperPathMod v2.4.1 — BC7/BC6H Plane De-Interleaver, 3-Probe Entropy Gate & Zen DDC Guide
+pub const HYPER_ARK_DATA_PZR1_H: &str = r#"// ArkHyperPathMod v2.4.2 — BC7/BC6H Plane De-Interleaver, 3-Probe Entropy Gate & Zen DDC Guide
 // Single-Player / Unofficial ARK DevKit (UE 5.5) only — zero external dependencies.
 #pragma once
 #include <cmath>
@@ -1438,6 +1449,27 @@ mod tests {
         ov[8..16].copy_from_slice(&(u64::MAX - 4).to_le_bytes());
         fs::write(&arc, &ov).expect("write ov");
         assert!(restore_ark_saves_pzr1(&arc, &dir.join("out2")).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn arkz_v2_roundtrips_unicode_filenames_losslessly() {
+        let dir = std::env::temp_dir().join(format!("ark_unicode_v2_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let src = dir.join("src");
+        let dst = dir.join("dst");
+        fs::create_dir_all(src.join("Cluster")).expect("mkdir src");
+        let fname = "Über_Save_日本語.ark";
+        let payload = b"UNICODE_SAVE_PAYLOAD_ARK_V2_OK_1234567890";
+        fs::write(src.join("Cluster").join(fname), payload).expect("write unicode");
+        let arc = dir.join("uni.arkz");
+        let rep = backup_ark_saves_pzr1(&src, &arc).expect("backup");
+        assert_eq!(rep.files_packed, 1);
+        let (cnt, bytes, sha_r) = restore_ark_saves_pzr1(&arc, &dst).expect("restore");
+        assert_eq!(cnt, 1);
+        assert_eq!(bytes, payload.len() as u64);
+        assert_eq!(sha_r, rep.sha256_hex);
+        assert_eq!(fs::read(dst.join("Cluster").join(fname)).expect("read uni"), payload);
         let _ = fs::remove_dir_all(&dir);
     }
 }

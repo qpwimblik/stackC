@@ -1,4 +1,4 @@
-//! `ark_boost.exe` v2.4.1 — BattlEye-Safe Universal ARK: Survival Ascended (UE 5.5) Optimizer.
+//! `ark_boost.exe` v2.4.2 — BattlEye-Safe Universal ARK: Survival Ascended (UE 5.5) Optimizer.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -210,6 +210,14 @@ fn print_help() {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        print_help();
+        return ExitCode::SUCCESS;
+    }
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("ArkBoost {ARK_BOOST_VERSION}");
+        return ExitCode::SUCCESS;
+    }
     if let Err(e) = validate_cli_args(&args) {
         eprintln!("ARK_BOOST_ARG_ERR|{e}");
         return ExitCode::FAILURE;

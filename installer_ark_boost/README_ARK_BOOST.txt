@@ -1,4 +1,4 @@
-ArkBoost v2.4.1 — Universal ARK: Survival Ascended (UE 5.5) Optimizer
+ArkBoost v2.4.2 — Universal ARK: Survival Ascended (UE 5.5) Optimizer
 ====================================================================
 
 Designed to deliver "Perceived-Epic" visuals and crash-free stability on
@@ -6,7 +6,19 @@ Designed to deliver "Perceived-Epic" visuals and crash-free stability on
 while scaling seamlessly to strong APUs, handhelds, and 35+ TFLOP flagship
 RTX 4070S+/4080/4090/5080/5090 & RX 7800 XT/7900 XTX/9070 XT systems.
 
-New in v2.4.1 (Forensic Audit & Cross-PC Hardening)
+New in v2.4.2 (Second-Pass Forensic Audit & Hardening)
+- Fixed >64-core multi-group CPU affinity masking (`group == 0` filter) and
+  concurrent `write_atomic_bytes` unique temp sequencing + symlink-safe RO clear.
+- Eliminated SMB hang on offline UNC shares, sanitized NaN/Inf audit floats,
+  fixed 30 Hz + 2x FG physics harmonic cadence (`base_fps >= 12`), added legacy
+  Steam VDF `baseinstallfolder_*` & `Program Files\Steam` discovery, and
+  case-insensitive username scrubbing in diagnostic reports.
+- Guarded unclosed managed blocks in `Engine.ini` patch/restore so following
+  sections can never be deleted; blocked symlink overwrites in INI & save tools.
+- Added BattlEye `ERROR_ACCESS_DENIED` telemetry to `govern_ark_once`, accurate
+  `NV_DRS_WARN` when save fails, raised save cluster caps (depth 6 / 16,384 files),
+  GUI repaint feedback + minimized `WM_SIZE` & negative-coord monitor fixes,
+  and global `--help` / `--version` handling (`ark_boost solve --help`).
 - Fixed discrete AMD Radeon RX Vega 56/64/Frontier UMA misclassification and
   added workstation RTX Ada / A-series, RX 5600M-7900M & RTX 20x0 SUPER specs.
 - Hardened ARKZ v1/v2 save archiver: checked arithmetic & pre-allocation caps

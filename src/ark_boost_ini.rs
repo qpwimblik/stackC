@@ -1,4 +1,4 @@
-//! ArkBoost v2.4.1 — Crash-Safe UE 5.5 INI Patcher, BattlEye-Safe Policy Isolation,
+//! ArkBoost v2.4.2 — Crash-Safe UE 5.5 INI Patcher, BattlEye-Safe Policy Isolation,
 //! Chaos Physics & Harmonic Substeps, Data-Efficiency Streaming + Net/Audio/GC Hygiene,
 //! Drift Guard, Byte-Exact Restore, Storage-QD Priority Pre-Warmer & 2-Phase Runtime Governor.
 //!
@@ -123,8 +123,17 @@ pub fn ark_read_ini_lossy(path: &Path) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+fn is_symlink_path(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
 fn clear_readonly_if_needed(path: &Path) -> bool {
-    if let Ok(meta) = fs::metadata(path) {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return false;
+        }
         let mut perms = meta.permissions();
         if perms.readonly() {
             #[allow(clippy::permissions_set_readonly_false)]
@@ -423,7 +432,16 @@ pub fn patch_ark_engine_ini(src: &str, plan: &ArkBoostPlan) -> String {
             continue;
         }
         if in_managed || in_phys_managed || in_net_managed {
-            continue;
+            if tr.starts_with('[') && tr.ends_with(']') {
+                // Guard against user-deleted end markers so subsequent sections are never swallowed.
+                in_managed = false;
+                in_net_managed = false;
+                if in_phys_managed && !tr.eq_ignore_ascii_case("[/Script/Engine.PhysicsSettings]") {
+                    in_phys_managed = false;
+                }
+            } else {
+                continue;
+            }
         }
         if tr.starts_with('[') && tr.ends_with(']') {
             if in_sys && !written {
@@ -527,12 +545,8 @@ pub fn patch_ark_engine_ini(src: &str, plan: &ArkBoostPlan) -> String {
             if !out.is_empty() && !out.last().map(|l| l.is_empty()).unwrap_or(true) {
                 out.push(String::new());
             }
-            out.push(ARK_PHYS_BEGIN.to_string());
             out.push("[/Script/Engine.PhysicsSettings]".to_string());
-            out.push("bSubstepping=True".to_string());
-            out.push(format!("MaxSubstepDeltaTime={:.6}", plan.phys_max_substep_dt));
-            out.push(format!("MaxSubsteps={}", plan.phys_substeps));
-            out.push(ARK_PHYS_END.to_string());
+            push_phys_managed(&mut out);
         }
     }
     let mut s = out.join("\r\n");
@@ -771,6 +785,7 @@ mod win_rt {
             user: *mut FileTime,
         ) -> i32;
         fn GetSystemTimeAsFileTime(ft: *mut FileTime);
+        fn GetLastError() -> u32;
         fn CloseHandle(h: *mut c_void) -> i32;
     }
 
@@ -826,14 +841,15 @@ mod win_rt {
         pids
     }
 
-    /// Returns `(applied_ok, is_loading_burst)`. Processes younger than 35s stay on all cores
-    /// for parallel shader/PSO compilation (`loading_burst`); older processes pin gameplay affinity.
-    pub fn apply_ark_process_policy(pid: u32, boost_mode: u8, gameplay_affinity: Option<usize>) -> (bool, bool) {
+    /// Returns `(applied_ok, is_loading_burst, access_denied)`. Processes younger than 35s stay
+    /// on all cores for parallel shader/PSO compilation (`loading_burst`); older processes pin gameplay affinity.
+    pub fn apply_ark_process_policy(pid: u32, boost_mode: u8, gameplay_affinity: Option<usize>) -> (bool, bool, bool) {
         // SAFETY: opens target process with limited query + set-info only; closes handle cleanly.
         unsafe {
             let h = OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
             if h.is_null() {
-                return (false, false);
+                let access_denied = GetLastError() == 5;
+                return (false, false, access_denied);
             }
             let mut c_ft = FileTime { dw_low: 0, dw_high: 0 };
             let mut e_ft = FileTime { dw_low: 0, dw_high: 0 };
@@ -873,7 +889,7 @@ mod win_rt {
                 }
             }
             let _ = CloseHandle(h);
-            (ok_prio, loading_burst)
+            (ok_prio, loading_burst, false)
         }
     }
 }
@@ -889,8 +905,8 @@ mod win_rt {
     pub fn find_ark_pids() -> Vec<u32> {
         Vec::new()
     }
-    pub fn apply_ark_process_policy(_pid: u32, _boost_mode: u8, _affinity: Option<usize>) -> (bool, bool) {
-        (false, false)
+    pub fn apply_ark_process_policy(_pid: u32, _boost_mode: u8, _affinity: Option<usize>) -> (bool, bool, bool) {
+        (false, false, false)
     }
 }
 
@@ -920,6 +936,9 @@ pub fn apply_ark_boost_to_dir(
     for (name, bak_name) in files {
         let target = cfg_dir.join(name);
         let bak = cfg_dir.join(bak_name);
+        if is_symlink_path(&target) || is_symlink_path(&bak) {
+            return Err(format!("Refusing to modify symlinked config file: {}", target.display()));
+        }
         if clear_readonly_if_needed(&target) {
             rep.readonly_cleared += 1;
         }
@@ -1072,6 +1091,9 @@ pub fn restore_ark_configs(cfg_dir: &Path, force: bool) -> Result<String, String
     ] {
         let target = cfg_dir.join(name);
         let bak = cfg_dir.join(bak_name);
+        if is_symlink_path(&target) || is_symlink_path(&bak) {
+            return Err(format!("Refusing to modify symlinked config file: {}", target.display()));
+        }
         clear_readonly_if_needed(&target);
         if bak.is_file() {
             let bytes = fs::read(&bak).map_err(|e| format!("read {}: {e}", bak.display()))?;
@@ -1104,6 +1126,13 @@ pub fn restore_ark_configs(cfg_dir: &Path, force: bool) -> Result<String, String
                         if tr == ARK_PHYS_END { in_phys_managed = false; continue; }
                         if tr == ARK_NET_BEGIN { in_net_managed = true; continue; }
                         if tr == ARK_NET_END { in_net_managed = false; continue; }
+                        if tr.starts_with('[') && tr.ends_with(']') {
+                            in_managed = false;
+                            in_net_managed = false;
+                            if in_phys_managed && !tr.eq_ignore_ascii_case("[/Script/Engine.PhysicsSettings]") {
+                                in_phys_managed = false;
+                            }
+                        }
                         if !in_managed && !in_phys_managed && !in_net_managed { kept.push(raw); }
                     }
                     let only_headers = kept.iter().all(|l| {
@@ -1288,7 +1317,11 @@ pub fn apply_ark_nvapi_drs_isolated(audit: &ArkHostAudit, plan: &ArkBoostPlan) -
                     }
                 }
                 let sv = f_sv(sess);
-                format!("NV_DRS_OK|profile={matched}|applied={ok_n}/{total}|saved={}|rc={sv}", sv == 0)
+                if sv == 0 {
+                    format!("NV_DRS_OK|profile={matched}|applied={ok_n}/{total}|saved=true|rc=0")
+                } else {
+                    format!("NV_DRS_WARN|profile={matched}|applied={ok_n}/{total}|saved=false|rc={sv}")
+                }
             } else {
                 "NV_DRS_SKIPPED|ark_profile_not_found".to_string()
             }
@@ -1530,20 +1563,27 @@ pub fn govern_ark_once(audit: &ArkHostAudit) -> String {
     let vram_spill_risk = budget_mb > 0 && (vram_pct >= 92.0 || (vram_pct >= 88.0 && vram_delta_mb > 64));
     let power_state = if audit.sys_env.on_battery { "battery" } else { "ac" };
     let mut applied = 0usize;
+    let mut denied = 0usize;
     let mut phase = "gameplay";
     for pid in &pids {
-        let (ok, is_burst) = win_rt::apply_ark_process_policy(*pid, 1, aff);
+        let (ok, is_burst, is_denied) = win_rt::apply_ark_process_policy(*pid, 1, aff);
         if ok {
             applied += 1;
+        }
+        if is_denied {
+            denied += 1;
         }
         if is_burst {
             phase = "loading_burst";
         }
     }
+    if applied == 0 && denied > 0 {
+        phase = "battleye_protected";
+    }
     format!(
-        "GOVERN|state={phase}|pids={}|applied={applied}|affinity={:?}|vram={usage_mb}/{budget_mb}MB|vram_pct={vram_pct:.1}%|vram_warn={vram_warn}|vram_delta={vram_delta_mb:+}MB|spill_risk={vram_spill_risk}|power={power_state}",
+        "GOVERN|state={phase}|pids={}|applied={applied}|access_denied={denied}|affinity={:?}|vram={usage_mb}/{budget_mb}MB|vram_pct={vram_pct:.1}%|vram_warn={vram_warn}|vram_delta={vram_delta_mb:+}MB|spill_risk={vram_spill_risk}|power={power_state}",
         pids.len(),
-        if phase == "loading_burst" { None } else { aff }
+        if phase == "loading_burst" || phase == "battleye_protected" { None } else { aff }
     )
 }
 
@@ -1974,5 +2014,25 @@ mod tests {
         let g1 = patch_ark_game_user_settings("[ServerSettings]\r\nFoo=Bar\r\n", &p);
         let g2 = patch_ark_game_user_settings(&g1, &p);
         assert_eq!(g1, g2, "GameUserSettings.ini patch must be byte-idempotent");
+    }
+
+    #[test]
+    fn unclosed_managed_block_never_deletes_following_sections() {
+        let a = probe_ark_host_with_options(None, None, false);
+        let p = solve_ark_boost_plan_for(&a, ArkBoostMode::PerceivedEpic1Tflop, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Tsr);
+        let broken = format!(
+            "[SystemSettings]\r\n{ARK_MANAGED_BEGIN}\r\nr.VolumetricCloud=1\r\n[CustomSection]\r\nKeepMe=99\r\n"
+        );
+        let patched = patch_ark_engine_ini(&broken, &p);
+        assert!(patched.contains("[CustomSection]") && patched.contains("KeepMe=99"));
+
+        let dir = std::env::temp_dir().join(format!("ark_unclosed_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        fs::write(dir.join("Engine.ini"), &broken).expect("write broken");
+        restore_ark_configs(&dir, true).expect("restore");
+        let after = ark_read_ini_lossy(&dir.join("Engine.ini")).expect("read after");
+        assert!(after.contains("[CustomSection]") && after.contains("KeepMe=99"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

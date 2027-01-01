@@ -1,4 +1,4 @@
-//! ArkBoost v2.4.1 — Console-Free Per-Monitor DPI v2 Win32 Dashboard.
+//! ArkBoost v2.4.2 — Console-Free Per-Monitor DPI v2 Win32 Dashboard.
 //!
 //! Zero external crates, `WM_COMMAND` `BN_CLICKED` filtered, full `WM_DPICHANGED` child re-layout,
 //! CRLF-normalized 512 KiB Consolas log, clean `CoUninitialize`, `--stop-gui` support.
@@ -450,6 +450,9 @@ mod win_gui {
                 set_log(hwnd, &format!("{}\n{}", format_ark_audit(&a), format_ark_plan(&plan)));
             }
             ID_ROOFLINE => {
+                set_log(hwnd, "Running live D3D11 Roofline benchmark...");
+                // SAFETY: forces immediate repaint before synchronous GPU bench.
+                unsafe { let _ = UpdateWindow(hwnd); }
                 let br = run_ark_roofline_bench(a.selected_gpu_idx);
                 let a2 = current_audit(true, false);
                 let p2 = solve_ark_boost_plan_full(&a2, mode, policy, up, fg);
@@ -545,14 +548,23 @@ mod win_gui {
                 }
             }
             ID_PREFLIGHT_ALL => {
+                set_log(hwnd, "Running shared-device Pre-Flight All (OptiFlow + XPBD + Morton-23 + PGA3D + Data)...");
+                // SAFETY: forces immediate repaint before synchronous GPU/CPU suite.
+                unsafe { let _ = UpdateWindow(hwnd); }
                 let pf = run_ark_preflight_all(&a);
                 set_log(hwnd, &pf.summary);
             }
             ID_PREFLIGHT => {
+                set_log(hwnd, "Running Multi-GPU & Optical Flow pre-flight benchmark...");
+                // SAFETY: forces immediate repaint before synchronous GPU suite.
+                unsafe { let _ = UpdateWindow(hwnd); }
                 let pf = run_ark_multigpu_preflight(&a);
                 set_log(hwnd, &pf.summary);
             }
             ID_DATA_BENCH => {
+                set_log(hwnd, "Running Data Efficiency / WOF entropy scan...");
+                // SAFETY: forces immediate repaint before synchronous scan.
+                unsafe { let _ = UpdateWindow(hwnd); }
                 let pf = run_ark_data_preflight(&a);
                 let mut msg = pf.summary;
                 if let Some(root) = a.game_root.as_deref().or(a.config_dir_exists.then_some(a.config_dir.as_path())) {
@@ -601,8 +613,10 @@ mod win_gui {
             WM_SIZE => {
                 let cw = (lp & 0xFFFF) as i32;
                 let ch = ((lp >> 16) & 0xFFFF) as i32;
-                let dpi = CUR_DPI.load(Ordering::Relaxed) as i32;
-                apply_layout(hwnd, cw, ch, dpi);
+                if wp != 1 && cw > 0 && ch > 0 {
+                    let dpi = CUR_DPI.load(Ordering::Relaxed) as i32;
+                    apply_layout(hwnd, cw, ch, dpi);
+                }
                 return 0;
             }
             WM_GETMINMAXINFO => {
@@ -765,8 +779,8 @@ mod win_gui {
             let hwnd = CreateWindowExW(
                 0, cls_w.as_ptr(), to_wide(&title).as_ptr(),
                 WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-                if wx > 0 { wx } else { CW_USEDEFAULT },
-                if wy > 0 { wy } else { CW_USEDEFAULT },
+                if wa_w > 0 && wa_h > 0 { wx } else { CW_USEDEFAULT },
+                if wa_w > 0 && wa_h > 0 { wy } else { CW_USEDEFAULT },
                 ww, wh, null_mut(), null_mut(), inst, null_mut(),
             );
             if hwnd.is_null() {

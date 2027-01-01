@@ -1,4 +1,4 @@
-//! ArkBoost v2.4.1 — BattlEye-Safe Universal ARK: Survival Ascended (UE 5.5) Optimizer Core.
+//! ArkBoost v2.4.2 — BattlEye-Safe Universal ARK: Survival Ascended (UE 5.5) Optimizer Core.
 //!
 //! Designed for 1–2 TFLOP no-dGPU / iGPU systems ("Perceived-Epic" visuals & stable frame pacing)
 //! while scaling across all modern 64-bit Intel, AMD, NVIDIA, handheld, and ARM64 Windows PCs
@@ -25,7 +25,7 @@ pub use crate::wukong_boost_hw::{
     WbStorefrontInstall, WbSystemEnvInfo,
 };
 
-pub const ARK_BOOST_VERSION: &str = "2.4.1";
+pub const ARK_BOOST_VERSION: &str = "2.4.2";
 pub const ASA_STEAM_APP_ID: &str = "2399830";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -370,21 +370,8 @@ pub fn probe_ark_storage_info(target_path: &Path) -> (ArkStorageKind, f64) {
         let is_unc_ext = norm_s.len() >= 8 && norm_s[..8].eq_ignore_ascii_case("\\\\?\\UNC\\");
         let is_unc = is_unc_ext || (norm_s.starts_with("\\\\") && !norm_s.starts_with("\\\\?\\"));
         if is_unc {
-            let mut unc_root = norm_s.to_string();
-            if !unc_root.ends_with('\\') {
-                unc_root.push('\\');
-            }
-            let root_w = to_w(&unc_root);
-            let (mut free_avail, mut total_b, mut total_free) = (0u64, 0u64, 0u64);
-            // SAFETY: valid null-terminated UTF-16 UNC path and output u64 pointers.
-            let free_gb = unsafe {
-                if GetDiskFreeSpaceExW(root_w.as_ptr(), &mut free_avail, &mut total_b, &mut total_free) != 0 {
-                    free_avail as f64 / (1024.0 * 1024.0 * 1024.0)
-                } else {
-                    0.0
-                }
-            };
-            return (ArkStorageKind::Unknown, free_gb);
+            // Avoid 15–21s SMB timeouts on offline NAS/VPN shares.
+            return (ArkStorageKind::Unknown, 0.0);
         }
         let stripped = norm_s.strip_prefix("\\\\?\\").unwrap_or(norm_s);
         let bytes = stripped.as_bytes();
@@ -1105,7 +1092,7 @@ fn parse_steam_library_folders(vdf: &str) -> Vec<PathBuf> {
     for line in vdf.lines() {
         let tr = line.trim();
         let tl = tr.to_ascii_lowercase();
-        if tl.starts_with("\"path\"") {
+        if tl.starts_with("\"path\"") || tl.starts_with("\"baseinstallfolder_") {
             let parts: Vec<&str> = tr.split('"').collect();
             // Expected layout: ["", "path", "\t\t", "D:\\SteamLibrary", ""]
             if let Some(raw) = parts.get(3) {
@@ -1166,7 +1153,11 @@ pub fn discover_ark_storefront() -> Option<(WbStorefrontInstall, PathBuf)> {
     }
     // 2. Fixed-drive Steam / Standalone / XboxGames scan
     for drv in fixed_drive_roots() {
-        for lib in [drv.join("SteamLibrary"), drv.join("Program Files (x86)\\Steam")] {
+        for lib in [
+            drv.join("SteamLibrary"),
+            drv.join("Program Files (x86)\\Steam"),
+            drv.join("Program Files\\Steam"),
+        ] {
             if let Some(f) = check_steam_lib_ark(&lib) {
                 let cfg = f.root.join("ShooterGame\\Saved\\Config\\Windows");
                 return Some((f, cfg));
@@ -1610,10 +1601,24 @@ pub fn solve_ark_boost_plan_full(
         audit.async_compute_safe
     };
 
+    let clean_hz = if audit.display_hz.is_finite() && audit.display_hz >= 23.0 {
+        audit.display_hz.clamp(23.0, 480.0)
+    } else {
+        60.0
+    };
+    let clean_est_tf = if audit.est_tflops.is_finite() && audit.est_tflops > 0.1 {
+        audit.est_tflops
+    } else {
+        1.0
+    };
     let disp_w = if hdr4k30 { 3840 } else { audit.display_w.max(800) };
     let disp_h = if hdr4k30 { 2160 } else { audit.display_h.max(600) };
     let out_mp = (disp_w as f32 * disp_h as f32) / (1920.0 * 1080.0);
-    let eff_tf = audit.measured_tflops.unwrap_or(audit.est_tflops).max(0.75);
+    let eff_tf = audit
+        .measured_tflops
+        .filter(|v| v.is_finite() && *v > 0.05)
+        .unwrap_or(clean_est_tf)
+        .clamp(0.4, 250.0);
 
     // Base ASA preset parameters per tier
     let (mut min_s, mut max_s, mut fps_cap, mut probe_ds, mut trace_b, mut atlas_px, refl_ds, mut refl_rough,
@@ -1650,7 +1655,7 @@ pub fn solve_ark_boost_plan_full(
             true, true,
         ),
         ArkGpuTier::Tier4Enthusiast16Gb => (
-            62, 75, (audit.display_hz.round() as u32).clamp(60, 240), 16, 320, 4096, 1, 0.60,
+            62, 75, (clean_hz.round() as u32).clamp(60, 240), 16, 320, 4096, 1, 0.60,
             14, 18, 4096, 4, true, 64, true,
             true, 8, 128, 1.00, 768, 128,
             1.25, 8, 16, false, true, 8500, 1.00,
@@ -1670,7 +1675,7 @@ pub fn solve_ark_boost_plan_full(
             let f_fog_px = if eff_tf >= 50.0 { 4u32 } else { 8u32 };
             let f_fog_z = if eff_tf >= 50.0 { 192u32 } else { 128u32 };
             (
-                75u32, 100u32, (audit.display_hz.round() as u32).clamp(60, 240), f_probe, f_trace, f_atlas, 1u32, 0.75f32,
+                75u32, 100u32, (clean_hz.round() as u32).clamp(60, 240), f_probe, f_trace, f_atlas, 1u32, 0.75f32,
                 16u32, 18u32, f_vsm, 8u32, true, f_clouds, true,
                 true, f_fog_px, f_fog_z, f_nanite_edge, f_nanite_pool, f_temp,
                 f_vt, 16u32, 16u32, false, true, 16000u32, 1.35f32,
@@ -1708,7 +1713,7 @@ pub fn solve_ark_boost_plan_full(
         fol_interact = false;
         fluid_interact = false;
         smrt_rays = 1;
-        fps_cap = if audit.display_hz >= 115.0 { 40 } else { 45 };
+        fps_cap = if clean_hz >= 115.0 { 40 } else { 45 };
         if policy == ArkPolicyMode::SinglePlayerMax {
             lumen_gi_method = 0; // Disable Lumen GI completely for maximum SP FPS
             sp_disable_base_fog = true;
@@ -1735,15 +1740,19 @@ pub fn solve_ark_boost_plan_full(
     }
 
     // Continuous Roofline scaling
-    let bw_gbs = audit.measured_bw_gbs.unwrap_or_else(|| {
-        if is_uma {
-            45.0
-        } else if eff_tf >= 35.0 {
-            (base_vram_mb as f32 / 1024.0 * 44.0).clamp(480.0, 1_800.0)
-        } else {
-            (base_vram_mb as f32 / 1024.0 * 32.0).clamp(48.0, 960.0)
-        }
-    });
+    let bw_gbs = audit
+        .measured_bw_gbs
+        .filter(|v| v.is_finite() && *v > 5.0)
+        .unwrap_or_else(|| {
+            if is_uma {
+                45.0
+            } else if eff_tf >= 35.0 {
+                (base_vram_mb as f32 / 1024.0 * 44.0).clamp(480.0, 1_800.0)
+            } else {
+                (base_vram_mb as f32 / 1024.0 * 32.0).clamp(48.0, 960.0)
+            }
+        })
+        .clamp(10.0, 4_000.0);
     let rf_class = classify_ark_roofline(eff_tf, bw_gbs);
     let tf_norm = ((eff_tf - 1.0) / 30.0).clamp(0.0, 1.0);
     if !is_flagship_35tf {
@@ -1770,25 +1779,25 @@ pub fn solve_ark_boost_plan_full(
     }
 
     // VRR / G-Sync & handheld cadence intelligence + battery guard
-    if tier == ArkGpuTier::Tier1Budget2Tflop && audit.display_hz >= 115.0 {
+    if tier == ArkGpuTier::Tier1Budget2Tflop && clean_hz >= 115.0 {
         fps_cap = 40; // Exact 3:1 cadence on 120 Hz handhelds / laptops
     } else if matches!(tier, ArkGpuTier::Tier3UpperMid10Gb | ArkGpuTier::Tier4Enthusiast16Gb | ArkGpuTier::Tier5Flagship35Tf)
-        && audit.display_hz >= 100.0
+        && clean_hz >= 100.0
     {
-        fps_cap = ((audit.display_hz.round() as u32).saturating_sub(3)).clamp(60, 237);
+        fps_cap = ((clean_hz.round() as u32).saturating_sub(3)).clamp(60, 237);
     }
     if mode == ArkBoostMode::Auto {
         if audit.sys_env.on_battery {
             fps_cap = if tier == ArkGpuTier::Tier0Ultra1Tflop { 30 } else { fps_cap.min(40) };
         }
-        fps_cap = fps_cap.min((audit.display_hz.round() as u32).max(30));
+        fps_cap = fps_cap.min((clean_hz.round() as u32).max(30));
     }
     if audit.hdr10_active && matches!(tier, ArkGpuTier::Tier3UpperMid10Gb | ArkGpuTier::Tier4Enthusiast16Gb | ArkGpuTier::Tier5Flagship35Tf) {
         allow_fp16 = true;
     }
 
     let mut final_cap = if hdr4k30 { 30 } else { fps_cap };
-    let disp_hz = if hdr4k30 && audit.display_w < 3840 { 30.0 } else { audit.display_hz };
+    let disp_hz = if hdr4k30 && audit.display_w < 3840 { 30.0 } else { clean_hz };
 
     // Optimal Optical Flow / Frame-Gen backend selection (100% BattlEye-safe external paths + optional engine FG)
     let suppress_auto_fg = (mode == ArkBoostMode::Auto && audit.sys_env.on_battery) || disp_hz < 55.0;
@@ -1861,7 +1870,7 @@ pub fn solve_ark_boost_plan_full(
         ArkPhysicsTier::BalancedParallel => 120,
         ArkPhysicsTier::FlagshipHighRate => 180,
     };
-    let base_fps = final_cap.max(24);
+    let base_fps = final_cap.max(12);
     let mut phys_substeps = target_phys_hz.div_ceil(base_fps).clamp(1, 4);
     while phys_substeps > 1 && base_fps.saturating_mul(phys_substeps) > 240 {
         phys_substeps -= 1;
@@ -2735,6 +2744,32 @@ pub fn format_ark_profile_diff(p: &ArkBoostPlan) -> String {
     s
 }
 
+fn scrub_windows_username_ci(input: &str, user: &str) -> String {
+    if user.is_empty() {
+        return input.to_string();
+    }
+    let needle = format!("\\users\\{}", user.to_ascii_lowercase());
+    let needle_len = needle.len();
+    let mut out = String::with_capacity(input.len());
+    let mut cur = 0usize;
+    let bytes = input.as_bytes();
+    while cur < input.len() {
+        if cur + needle_len < input.len()
+            && bytes[cur..cur + needle_len].eq_ignore_ascii_case(needle.as_bytes())
+            && bytes[cur + needle_len] == b'\\'
+        {
+            out.push_str("\\Users\\<USER>\\");
+            cur += needle_len + 1;
+        } else if let Some(ch) = input[cur..].chars().next() {
+            out.push(ch);
+            cur += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
 /// Scrubs Windows username paths before saving a shareable diagnostic report.
 pub fn format_ark_diagnostic_report(audit: &ArkHostAudit, plan: &ArkBoostPlan) -> String {
     let mut raw = String::new();
@@ -2748,8 +2783,7 @@ pub fn format_ark_diagnostic_report(audit: &ArkHostAudit, plan: &ArkBoostPlan) -
     }
     if let Ok(user) = std::env::var("USERNAME") {
         if !user.is_empty() {
-            raw = raw.replace(&format!("\\Users\\{user}\\"), "\\Users\\<USER>\\");
-            raw = raw.replace(&format!("\\users\\{user}\\"), "\\Users\\<USER>\\");
+            raw = scrub_windows_username_ci(&raw, &user);
         }
     }
     raw
@@ -3104,6 +3138,7 @@ mod tests {
         let pt_forced = solve_ark_boost_plan_full(&tv30, ArkBoostMode::Auto, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Tsr, ArkFrameGenMode::External2x);
         assert_eq!(pt_forced.optiflow_multiplier, 2);
         assert!(pt_forced.presented_fps_target <= 30, "got {}", pt_forced.presented_fps_target);
+        assert!(pt_forced.phys_harmonic_hz.is_multiple_of(pt_forced.fps_cap));
     }
 
     #[test]
@@ -3126,5 +3161,38 @@ mod tests {
             assert!(free_ext > 0.0, "expected extended-length path to query drive free space");
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_and_nan_audit_produce_finite_harmonic_plan() {
+        let def = ArkHostAudit::default();
+        let pd = solve_ark_boost_plan_full(&def, ArkBoostMode::Auto, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Tsr, ArkFrameGenMode::Auto);
+        assert!(pd.est_base_fps.is_finite());
+        assert!(pd.display_hz.is_finite() && pd.display_hz >= 23.0);
+        assert!(pd.phys_harmonic_hz.is_multiple_of(pd.fps_cap));
+
+        let mut bad = def;
+        bad.display_hz = f64::NAN;
+        bad.est_tflops = f32::INFINITY;
+        bad.measured_tflops = Some(f32::NAN);
+        bad.measured_bw_gbs = Some(f32::NEG_INFINITY);
+        let pb = solve_ark_boost_plan_full(&bad, ArkBoostMode::Auto, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Tsr, ArkFrameGenMode::Auto);
+        assert!(pb.est_base_fps.is_finite());
+        assert!(pb.dyn_res_budget_ms.is_finite());
+        assert!(pb.hv_boost.is_finite());
+        assert!(pb.phys_harmonic_hz.is_multiple_of(pb.fps_cap));
+    }
+
+    #[test]
+    fn diagnostic_report_scrubs_username_case_insensitively() {
+        let s = "Path=C:\\USERS\\AliceSmith\\AppData\\Local\\ArkBoost\\log.txt\n";
+        assert_eq!(
+            scrub_windows_username_ci(s, "alicesmith"),
+            "Path=C:\\Users\\<USER>\\AppData\\Local\\ArkBoost\\log.txt\n"
+        );
+        assert_eq!(
+            scrub_windows_username_ci("C:\\users\\AliceSmith\\x", "ALICESMITH"),
+            "C:\\Users\\<USER>\\x"
+        );
     }
 }
