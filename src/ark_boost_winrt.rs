@@ -319,31 +319,6 @@ mod win_rt {
         super::select_preferred_cpu_set_ids(&entries, has_asym_l3, vcache_mask, is_hybrid)
     }
 
-    #[link(name = "winmm")]
-    extern "system" {
-        fn timeBeginPeriod(ms: u32) -> u32;
-        fn timeEndPeriod(ms: u32) -> u32;
-    }
-
-    pub(crate) struct RaiiTimer1ms(bool);
-    impl RaiiTimer1ms {
-        pub fn acquire() -> Self {
-            // SAFETY: balanced winmm period request released on Drop.
-            let ok = unsafe { timeBeginPeriod(1) == 0 };
-            Self(ok)
-        }
-    }
-    impl Drop for RaiiTimer1ms {
-        fn drop(&mut self) {
-            if self.0 {
-                // SAFETY: matches successful timeBeginPeriod(1).
-                unsafe {
-                    let _ = timeEndPeriod(1);
-                }
-            }
-        }
-    }
-
     pub(crate) fn find_ark_pids() -> Vec<u32> {
         let mut pids = Vec::new();
         // SAFETY: valid Toolhelp32 snapshot handle closed before return.
@@ -440,6 +415,22 @@ mod win_rt {
                 io_mb_s = record_and_compute_io_mb_s(pid, io.read_bytes);
             }
             let loading_burst = uptime_secs < 45 || io_mb_s >= 20.0;
+            // Best-effort ProcessIoPriority (33): IoPriorityHigh (3) during LoadingBurst, Normal (2) in gameplay.
+            {
+                use std::sync::OnceLock;
+                type FnNtSetInfoProc = unsafe extern "system" fn(*mut c_void, u32, *const c_void, u32) -> i32;
+                static NT_SET_IO_FN: OnceLock<Option<FnNtSetInfoProc>> = OnceLock::new();
+                let set_io = NT_SET_IO_FN.get_or_init(|| {
+                    let m = LoadLibraryExA(c"ntdll.dll".as_ptr().cast(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+                    if m == 0 { return None; }
+                    let p = GetProcAddress(m, c"NtSetInformationProcess".as_ptr().cast());
+                    if p.is_null() { None } else { Some(std::mem::transmute_copy(&p)) }
+                });
+                if let Some(f) = *set_io {
+                    let io_prio: u32 = if loading_burst { 3 } else { 2 };
+                    let _ = f(h, 33, (&io_prio as *const u32).cast(), std::mem::size_of::<u32>() as u32);
+                }
+            }
             let prio = if loading_burst {
                 HIGH_PRIORITY_CLASS
             } else {
@@ -450,6 +441,7 @@ mod win_rt {
                 }
             };
             let ok_prio = SetPriorityClass(h, prio) != 0;
+            let access_denied = !ok_prio && GetLastError() == 5;
             let pts = ProcessPowerThrottlingState {
                 version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
                 control_mask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
@@ -494,7 +486,7 @@ mod win_rt {
                 }
             }
             let _ = CloseHandle(h);
-            (ok_prio, loading_burst, false, io_mb_s, sched_tag)
+            (ok_prio, loading_burst, access_denied, io_mb_s, sched_tag)
         }
     }
 
@@ -516,6 +508,75 @@ mod win_rt {
             let _ = CloseHandle(h);
             io_mb_s
         }
+    }
+
+    /// High-frequency foreground-gated DWM composition frame delta `(delta_frames, dt_secs)`
+    /// for 100 ms micro-burst 1%-low / 0.1%-low frametime ring sampling.
+    pub(crate) fn sample_live_dwm_burst(ark_pids: &[u32]) -> Option<(u64, f64)> {
+        use std::ptr::null_mut;
+        use std::sync::{Mutex, OnceLock};
+        use std::time::Instant;
+
+        type FnGetFg = unsafe extern "system" fn() -> *mut c_void;
+        type FnGetWndPid = unsafe extern "system" fn(*mut c_void, *mut u32) -> u32;
+        type FnDwmTiming = unsafe extern "system" fn(*mut c_void, *mut u8) -> i32;
+
+        static FG_FNS: OnceLock<Option<(FnGetFg, FnGetWndPid)>> = OnceLock::new();
+        static DWM_FN: OnceLock<Option<FnDwmTiming>> = OnceLock::new();
+        static DWM_BURST_STATE: Mutex<Option<(u64, Instant)>> = Mutex::new(None);
+
+        let fg_opt = *FG_FNS.get_or_init(|| unsafe {
+            let m = LoadLibraryExA(c"user32.dll".as_ptr().cast(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+            if m == 0 { return None; }
+            let p1 = GetProcAddress(m, c"GetForegroundWindow".as_ptr().cast());
+            let p2 = GetProcAddress(m, c"GetWindowThreadProcessId".as_ptr().cast());
+            if p1.is_null() || p2.is_null() { None } else { Some((std::mem::transmute_copy(&p1), std::mem::transmute_copy(&p2))) }
+        });
+        let ark_fg = if let Some((f_fg, f_pid)) = fg_opt {
+            unsafe {
+                let hw = f_fg();
+                let mut fpid = 0u32;
+                if !hw.is_null() { let _ = f_pid(hw, &mut fpid); }
+                fpid != 0 && ark_pids.contains(&fpid)
+            }
+        } else {
+            false
+        };
+        if !ark_fg {
+            if let Ok(mut st) = DWM_BURST_STATE.lock() { *st = None; }
+            return None;
+        }
+        let dwm_opt = *DWM_FN.get_or_init(|| unsafe {
+            let m = LoadLibraryExA(c"dwmapi.dll".as_ptr().cast(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+            if m == 0 { return None; }
+            let p = GetProcAddress(m, c"DwmGetCompositionTimingInfo".as_ptr().cast());
+            if p.is_null() { None } else { Some(std::mem::transmute_copy(&p)) }
+        });
+        let f_dwm = dwm_opt?;
+        let mut buf = [0u8; 292];
+        buf[0..4].copy_from_slice(&292u32.to_le_bytes());
+        if unsafe { f_dwm(null_mut(), buf.as_mut_ptr()) } != 0 {
+            return None;
+        }
+        let mut fb = [0u8; 8];
+        fb.copy_from_slice(&buf[56..64]);
+        let c_frame = u64::from_le_bytes(fb);
+        let now = Instant::now();
+        let mut out = None;
+        if let Ok(mut st) = DWM_BURST_STATE.lock() {
+            if let Some((prev_c, prev_t)) = *st {
+                let dt = now.duration_since(prev_t).as_secs_f64();
+                if c_frame == prev_c && dt <= 5.0 {
+                    // Preserve baseline across 0-frame slices so stalls >= 100 ms are recorded intact.
+                    return None;
+                }
+                if c_frame > prev_c && (0.04..=5.0).contains(&dt) {
+                    out = Some((c_frame - prev_c, dt));
+                }
+            }
+            *st = Some((c_frame, now));
+        }
+        out
     }
 
     /// Zero-injection foreground-gated DWM present cadence (`fps_est`) and per-PID PDH GPU 3D
@@ -618,9 +679,19 @@ mod win_rt {
         struct PdhState {
             query: isize,
             counter: isize,
+            close: FnPdhClose,
             collect: FnPdhCollect,
             get_arr: FnPdhGetArr,
             primed: bool,
+        }
+        impl Drop for PdhState {
+            fn drop(&mut self) {
+                if self.query != 0 {
+                    // SAFETY: closes owned PDH query handle once when dropped/reset.
+                    unsafe { let _ = (self.close)(self.query); }
+                    self.query = 0;
+                }
+            }
         }
         static PDH_STATE: Mutex<(Option<PdhState>, Option<Instant>)> = Mutex::new((None, None));
         let mut gpu3d = 0.0f32;
@@ -668,6 +739,7 @@ mod win_rt {
                                         Some(PdhState {
                                             query: q,
                                             counter: c,
+                                            close: f_close,
                                             collect: f_col,
                                             get_arr: f_arr,
                                             primed: false,
@@ -678,10 +750,13 @@ mod win_rt {
                         }
                     };
                 }
+                let mut pdh_reset = false;
                 if let Some(ps) = g.0.as_mut() {
                     // SAFETY: valid process-lifetime PDH query/counter handles; takes max per-LUID sum across ark_pids.
                     unsafe {
-                        if (ps.collect)(ps.query) == 0 {
+                        if (ps.collect)(ps.query) != 0 {
+                            pdh_reset = true;
+                        } else {
                             if !ps.primed {
                                 // First sample primes rate counters; format on subsequent ticks.
                                 ps.primed = true;
@@ -690,6 +765,9 @@ mod win_rt {
                                 let mut count = 0u32;
                                 // PDH_FMT_DOUBLE = 0x200, PDH_MORE_DATA = 0x8000_07D2
                                 let mut rc1 = (ps.get_arr)(ps.counter, 0x200, &mut buf_sz, &mut count, null_mut());
+                                if rc1 != 0 && rc1 != 0x8000_07D2 {
+                                    pdh_reset = true;
+                                }
                                 let mut raw: Vec<u64> = Vec::new();
                                 let mut rc2 = 1u32;
                                 for _attempt in 0..2 {
@@ -741,9 +819,10 @@ mod win_rt {
                                         let name = String::from_utf16_lossy(std::slice::from_raw_parts(it.sz_name, len));
                                         if let Some(pid) = super::parse_pdh_gpu_engine_pid(&name) {
                                             if ark_pids.contains(&pid) {
-                                                let luid = name
+                                                let name_lo = name.to_ascii_lowercase();
+                                                let luid = name_lo
                                                     .find("luid_")
-                                                    .and_then(|s| name[s..].split("_phys_").next())
+                                                    .and_then(|s| name_lo[s..].split("_phys_").next())
                                                     .unwrap_or("default");
                                                 if let Some(slot) = per_luid.iter_mut().find(|(l, _)| l == luid) {
                                                     slot.1 += it.fmt_val.double_val.max(0.0);
@@ -760,6 +839,9 @@ mod win_rt {
                         }
                     }
                 }
+                if pdh_reset {
+                    g.0 = None;
+                }
             }
         }
         (fps_est, gpu3d)
@@ -768,12 +850,6 @@ mod win_rt {
 
 #[cfg(not(windows))]
 mod win_rt {
-    pub(crate) struct RaiiTimer1ms;
-    impl RaiiTimer1ms {
-        pub fn acquire() -> Self {
-            Self
-        }
-    }
     pub(crate) fn find_ark_pids() -> Vec<u32> {
         Vec::new()
     }
@@ -790,6 +866,9 @@ mod win_rt {
     }
     pub(crate) fn sample_ark_io_mb_s(_pid: u32) -> f64 {
         0.0
+    }
+    pub(crate) fn sample_live_dwm_burst(_ark_pids: &[u32]) -> Option<(u64, f64)> {
+        None
     }
     pub(crate) fn sample_live_dwm_fps_and_gpu3d(_ark_pids: &[u32]) -> (f32, f32) {
         (0.0, 0.0)

@@ -5,7 +5,8 @@
 //! Graceful `--stop-gui` Helper, Multi-Storefront Launcher & Bounded Storage/Defender Tools.
 //!
 //! Zero external crates, zero `LoadLibrary` leaks, zero `.unwrap()`/`.expect()` outside `#[cfg(test)]`.
-//! `fan_out = 4`: `crate::deep_hw`, `crate::deep_io`, `crate::wukong_boost_core`, `crate::wukong_boost_data`.
+//! `fan_out = 6`: `crate::deep_entropy_stream`, `crate::deep_hw`, `crate::deep_io`,
+//! `crate::ue5_boost_stoch`, `crate::wukong_boost_core`, `crate::wukong_boost_data`.
 
 use std::collections::HashSet;
 use std::fmt::Write as _;
@@ -154,6 +155,16 @@ fn rank_and_dedup_wb_prewarm_files(files: Vec<(PathBuf, u64)>) -> Vec<(PathBuf, 
         let pb = is_wb_priority_shader_cache(&b.0);
         pb.cmp(&pa).then_with(|| b.1.cmp(&a.1))
     });
+    let prio_len = out.iter().take_while(|(p, _)| is_wb_priority_shader_cache(p)).count();
+    if out.len().saturating_sub(prio_len) > 1 {
+        let mut pw_rng = crate::deep_entropy_stream::DeepEntropyStream::from_hw_lhl("wb_prewarm_ares");
+        // Strictly preserve shader-cache-first invariant; A-Res diversify only non-critical tail.
+        crate::ue5_boost_stoch::PrewarmPriorityBandit::boost_same_tier_order(
+            &mut out[prio_len..],
+            |(_, sz)| ((*sz as f64) / (1024.0 * 1024.0)).clamp(0.1, 32.0),
+            &mut pw_rng,
+        );
+    }
     out
 }
 
@@ -249,7 +260,7 @@ fn is_wukong_io_bursting() -> bool {
             *g = Some((None, 0, sample_time, false));
             return false;
         };
-        let mut bursting = false;
+        let mut bursting = true;
         if let Some((Some(prev_pid), prev_b, prev_t, prev_burst)) = *g {
             if prev_pid == pid {
                 let dt = sample_time.duration_since(prev_t).as_secs_f32();
@@ -259,6 +270,8 @@ fn is_wukong_io_bursting() -> bool {
                 if dt <= 5.0 {
                     let rate = (cur.saturating_sub(prev_b) as f32 / (1024.0 * 1024.0)) / dt;
                     bursting = rate >= 20.0;
+                } else {
+                    bursting = false;
                 }
             }
         }
@@ -331,7 +344,6 @@ mod win_proc {
     use super::{select_wb_gameplay_affinity, WukongPhase};
     use crate::wukong_boost_core::WukongHostAudit;
     use std::ffi::c_void;
-    use std::sync::OnceLock;
     use std::time::Instant;
 
     const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
@@ -516,62 +528,6 @@ mod win_proc {
         }
     }
 
-    fn wb_winmm_handle() -> isize {
-        static MOD: OnceLock<isize> = OnceLock::new();
-        *MOD.get_or_init(|| load_sys32_rt(c"winmm.dll"))
-    }
-
-    pub struct WbTimerResGuard { active: bool }
-    impl WbTimerResGuard {
-        unsafe fn set_win11_timer_ignore(disable_ignore: bool) {
-            #[repr(C)]
-            struct ProcPowerThrottling { version: u32, control_mask: u32, state_mask: u32 }
-            const IGNORE_TIMER_RES: u32 = 0x4;
-            let k32 = GetModuleHandleA(c"kernel32.dll".as_ptr().cast());
-            if k32 == 0 { return; }
-            let p_spi = GetProcAddress(k32, c"SetProcessInformation".as_ptr().cast());
-            let p_gcp = GetProcAddress(k32, c"GetCurrentProcess".as_ptr().cast());
-            if p_spi.is_null() || p_gcp.is_null() { return; }
-            let f_spi: unsafe extern "system" fn(*mut c_void, u32, *const ProcPowerThrottling, u32) -> i32 = std::mem::transmute_copy(&p_spi);
-            let f_gcp: unsafe extern "system" fn() -> *mut c_void = std::mem::transmute_copy(&p_gcp);
-            let st = ProcPowerThrottling {
-                version: 1,
-                control_mask: if disable_ignore { IGNORE_TIMER_RES } else { 0 },
-                state_mask: 0,
-            };
-            let _ = f_spi(f_gcp(), 4, &st, std::mem::size_of::<ProcPowerThrottling>() as u32);
-        }
-        pub fn acquire() -> Self {
-            unsafe { Self::set_win11_timer_ignore(true); }
-            let h = wb_winmm_handle();
-            if h == 0 { return Self { active: false }; }
-            unsafe {
-                let p = GetProcAddress(h, c"timeBeginPeriod".as_ptr().cast());
-                if p.is_null() { return Self { active: false }; }
-                // SAFETY: `p` is a verified non-null `timeBeginPeriod` symbol from `winmm.dll`.
-                let f: unsafe extern "system" fn(u32) -> u32 = std::mem::transmute_copy(&p);
-                Self { active: f(1) == 0 }
-            }
-        }
-    }
-    impl Drop for WbTimerResGuard {
-        fn drop(&mut self) {
-            unsafe { Self::set_win11_timer_ignore(false); }
-            if !self.active { return; }
-            let h = wb_winmm_handle();
-            if h != 0 {
-                unsafe {
-                    let p = GetProcAddress(h, c"timeEndPeriod".as_ptr().cast());
-                    if !p.is_null() {
-                        // SAFETY: `p` is a verified non-null `timeEndPeriod` symbol from `winmm.dll`.
-                        let f: unsafe extern "system" fn(u32) -> u32 = std::mem::transmute_copy(&p);
-                        let _ = f(1);
-                    }
-                }
-            }
-        }
-    }
-
     static LAST_WB_THREAD_PIN: std::sync::Mutex<Vec<(u32, bool, std::time::Instant)>> = std::sync::Mutex::new(Vec::new());
 
     fn set_critical_wb_threads(pid: u32, ids: &[u32], is_clear: bool) {
@@ -588,6 +544,7 @@ mod win_proc {
         const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
         const THREAD_QUERY_LIMITED_INFORMATION: u32 = 0x0800;
         const THREAD_SET_LIMITED_INFORMATION: u32 = 0x0400;
+        let mut pinned_any = false;
         unsafe {
             let h_k32 = GetModuleHandleA(c"kernel32.dll".as_ptr().cast());
             let h_kb = GetModuleHandleA(c"kernelbase.dll".as_ptr().cast());
@@ -613,6 +570,7 @@ mod win_proc {
                                 let lo = String::from_utf16_lossy(std::slice::from_raw_parts(wptr, len));
                                 let _ = LocalFree(wptr.cast());
                                 if (is_clear || !ids.is_empty()) && crate::wukong_boost_runtime::is_wb_critical_thread_name(&lo) {
+                                    pinned_any = true;
                                     if is_clear { let _ = set_cpu(ht, std::ptr::null(), 0); }
                                     else { let _ = set_cpu(ht, ids.as_ptr(), ids.len() as u32); }
                                 }
@@ -628,6 +586,11 @@ mod win_proc {
                 }
             }
             let _ = CloseHandle(snap);
+        }
+        if !pinned_any {
+            if let Ok(mut cache) = LAST_WB_THREAD_PIN.lock() {
+                cache.retain(|x| !(x.0 == pid && x.1 == is_clear));
+            }
         }
     }
 
@@ -677,8 +640,15 @@ mod win_proc {
                 off += sz;
             }
             let max_eff = entries.iter().map(|e| e.3).max().unwrap_or(0);
-            let ids: Vec<u32> = if audit.sys_env.has_asymmetric_l3 && audit.sys_env.vcache_ccd_mask != 0 {
-                entries.iter().filter(|e| e.1 == 0 && e.2 < 64 && ((audit.sys_env.vcache_ccd_mask >> e.2) & 1) != 0).map(|e| e.0).collect()
+            let ids: Vec<u32> = if audit.sys_env.has_asymmetric_l3 && (!audit.sys_env.vcache_ccd_groups.is_empty() || audit.sys_env.vcache_ccd_mask != 0) {
+                entries.iter().filter(|e| {
+                    if e.2 >= 64 { return false; }
+                    if !audit.sys_env.vcache_ccd_groups.is_empty() {
+                        audit.sys_env.vcache_ccd_groups.iter().any(|&(g, m)| g == e.1 && ((m >> e.2) & 1) != 0)
+                    } else {
+                        e.1 == 0 && ((audit.sys_env.vcache_ccd_mask >> e.2) & 1) != 0
+                    }
+                }).map(|e| e.0).collect()
             } else if audit.topology.is_hybrid && max_eff > 0 {
                 let p_ids: Vec<u32> = entries.iter().filter(|e| e.3 == max_eff).map(|e| e.0).collect();
                 if p_ids.len() >= 8 { p_ids } else { Vec::new() }
@@ -702,6 +672,71 @@ mod win_proc {
             CloseHandle(h);
             if ok { Some(io.read_transfer.saturating_add(io.write_transfer)) } else { None }
         }
+    }
+
+    /// High-frequency foreground-gated DWM composition frame delta `(delta_frames, dt_secs)`
+    /// for 100 ms micro-burst 1%-low / 0.1%-low frametime ring sampling.
+    pub fn sample_live_wb_dwm_burst(wb_pid: u32) -> Option<(u64, f64)> {
+        use std::ptr::null_mut;
+        use std::sync::{Mutex, OnceLock};
+        type FnGetFg = unsafe extern "system" fn() -> *mut c_void;
+        type FnGetWndPid = unsafe extern "system" fn(*mut c_void, *mut u32) -> u32;
+        type FnDwmTiming = unsafe extern "system" fn(*mut c_void, *mut u8) -> i32;
+
+        static FG_FNS: OnceLock<Option<(FnGetFg, FnGetWndPid)>> = OnceLock::new();
+        static DWM_FN: OnceLock<Option<FnDwmTiming>> = OnceLock::new();
+        static DWM_BURST_STATE: Mutex<Option<(u32, u64, Instant)>> = Mutex::new(None);
+
+        let wb_fg = if let Some((f_fg, f_pid)) = *FG_FNS.get_or_init(|| unsafe {
+            let m = load_sys32_rt(c"user32.dll");
+            if m == 0 { return None; }
+            let p1 = GetProcAddress(m, c"GetForegroundWindow".as_ptr().cast());
+            let p2 = GetProcAddress(m, c"GetWindowThreadProcessId".as_ptr().cast());
+            if p1.is_null() || p2.is_null() { None } else { Some((std::mem::transmute_copy(&p1), std::mem::transmute_copy(&p2))) }
+        }) {
+            unsafe {
+                let hw = f_fg();
+                let mut fpid = 0u32;
+                if !hw.is_null() { let _ = f_pid(hw, &mut fpid); }
+                fpid != 0 && fpid == wb_pid
+            }
+        } else {
+            false
+        };
+        if !wb_fg {
+            if let Ok(mut st) = DWM_BURST_STATE.lock() { *st = None; }
+            return None;
+        }
+        let f_dwm = (*DWM_FN.get_or_init(|| unsafe {
+            let m = load_sys32_rt(c"dwmapi.dll");
+            if m == 0 { return None; }
+            let p = GetProcAddress(m, c"DwmGetCompositionTimingInfo".as_ptr().cast());
+            if p.is_null() { None } else { Some(std::mem::transmute_copy(&p)) }
+        }))?;
+        let mut buf = [0u8; 292];
+        buf[0..4].copy_from_slice(&292u32.to_le_bytes());
+        if unsafe { f_dwm(null_mut(), buf.as_mut_ptr()) } != 0 {
+            return None;
+        }
+        let c_frame = u64::from_le_bytes([buf[56], buf[57], buf[58], buf[59], buf[60], buf[61], buf[62], buf[63]]);
+        let now = Instant::now();
+        let mut out = None;
+        if let Ok(mut st) = DWM_BURST_STATE.lock() {
+            if let Some((prev_pid, prev_c, prev_t)) = *st {
+                if prev_pid == wb_pid {
+                    let dt = now.duration_since(prev_t).as_secs_f64();
+                    if c_frame == prev_c && dt <= 5.0 {
+                        // Preserve baseline across 0-frame slices so stalls >= 100 ms are recorded intact.
+                        return None;
+                    }
+                    if c_frame > prev_c && (0.04..=5.0).contains(&dt) {
+                        out = Some((c_frame - prev_c, dt));
+                    }
+                }
+            }
+            *st = Some((wb_pid, c_frame, now));
+        }
+        out
     }
 
     /// Foreground-gated DWM `cFrame@56` cadence + per-PID PDH GPU 3D engine utilization (%).
@@ -767,7 +802,15 @@ mod win_proc {
             *st = None;
         }
 
-        struct PdhState { query: isize, counter: isize, collect: FnPdhCollect, get_arr: FnPdhGetArr, primed: bool }
+        struct PdhState { query: isize, counter: isize, close: FnPdhClose, collect: FnPdhCollect, get_arr: FnPdhGetArr, primed: bool }
+        impl Drop for PdhState {
+            fn drop(&mut self) {
+                if self.query != 0 {
+                    unsafe { let _ = (self.close)(self.query); }
+                    self.query = 0;
+                }
+            }
+        }
         static PDH_MOD: OnceLock<isize> = OnceLock::new();
         static PDH_STATE: Mutex<(Option<PdhState>, Option<Instant>)> = Mutex::new((None, None));
         let mut gpu3d = 0.0f32;
@@ -792,7 +835,7 @@ mod win_proc {
                                     let ctr_w: Vec<u16> = "\\GPU Engine(*engtype_3D)\\Utilization Percentage".encode_utf16().chain(std::iter::once(0)).collect();
                                     let mut c: isize = 0;
                                     if f_add(q, ctr_w.as_ptr(), 0, &mut c) != 0 || c == 0 { let _ = f_close(q); None } else {
-                                        Some(PdhState { query: q, counter: c, collect: std::mem::transmute_copy(&p_col), get_arr: std::mem::transmute_copy(&p_arr), primed: false })
+                                        Some(PdhState { query: q, counter: c, close: f_close, collect: std::mem::transmute_copy(&p_col), get_arr: std::mem::transmute_copy(&p_arr), primed: false })
                                     }
                                 }
                             }
@@ -808,6 +851,9 @@ mod win_proc {
                             if !ps.primed { ps.primed = true; } else {
                                 let (mut buf_sz, mut count) = (0u32, 0u32);
                                 let mut rc1 = (ps.get_arr)(ps.counter, 0x200, &mut buf_sz, &mut count, null_mut());
+                                if rc1 != 0 && rc1 != 0x8000_07D2 {
+                                    pdh_reset = true;
+                                }
                                 let mut raw: Vec<u64> = Vec::new();
                                 let mut rc2 = 1u32;
                                 for _ in 0..2 {
@@ -835,7 +881,8 @@ mod win_proc {
                                         while len < cap && *it.sz_name.add(len) != 0 { len += 1; }
                                         let name = String::from_utf16_lossy(std::slice::from_raw_parts(it.sz_name, len));
                                         if super::parse_wb_pdh_gpu_engine_pid(&name) == Some(wb_pid) {
-                                            let luid = name.find("luid_").and_then(|s| name[s..].split("_phys_").next()).unwrap_or("default");
+                                            let name_lo = name.to_ascii_lowercase();
+                                            let luid = name_lo.find("luid_").and_then(|s| name_lo[s..].split("_phys_").next()).unwrap_or("default");
                                             if let Some(slot) = per_luid.iter_mut().find(|(l, _)| l == luid) {
                                                 slot.1 += it.fmt_val.double_val.max(0.0);
                                             } else {
@@ -872,11 +919,31 @@ mod win_proc {
             let mut io = IoCounters::default();
             let io_ok = GetProcessIoCounters(h, &mut io) != 0;
             let cur_bytes = io.read_transfer.saturating_add(io.write_transfer);
-            let rate_mb_s = if io_ok {
-                let prev = prev_io_bytes.replace(cur_bytes).unwrap_or(cur_bytes);
-                (cur_bytes.saturating_sub(prev) as f32 / (1024.0 * 1024.0)) / dt_secs.max(0.25)
-            } else { 0.0 };
-            let phase = if rate_mb_s >= 45.0 { WukongPhase::LoadingBurst } else { WukongPhase::Gameplay };
+            let (is_initial_sample, rate_mb_s) = if io_ok {
+                match prev_io_bytes.replace(cur_bytes) {
+                    None => (true, 0.0),
+                    Some(prev) => (false, (cur_bytes.saturating_sub(prev) as f32 / (1024.0 * 1024.0)) / dt_secs.max(0.25)),
+                }
+            } else {
+                (false, 0.0)
+            };
+            let phase = if is_initial_sample || rate_mb_s >= 45.0 { WukongPhase::LoadingBurst } else { WukongPhase::Gameplay };
+            // Best-effort ProcessIoPriority (33): IoPriorityHigh (3) during LoadingBurst, Normal (2) in gameplay.
+            {
+                use std::sync::OnceLock;
+                type FnNtSetInfoProc = unsafe extern "system" fn(*mut c_void, u32, *const c_void, u32) -> i32;
+                static NT_SET_IO_FN: OnceLock<Option<FnNtSetInfoProc>> = OnceLock::new();
+                let set_io = NT_SET_IO_FN.get_or_init(|| {
+                    let m = crate::wukong_boost_core::load_system_dll_a(b"ntdll.dll\0");
+                    if m == 0 { return None; }
+                    let p = GetProcAddress(m, c"NtSetInformationProcess".as_ptr().cast());
+                    if p.is_null() { None } else { Some(std::mem::transmute_copy(&p)) }
+                });
+                if let Some(f) = *set_io {
+                    let io_prio: u32 = if phase == WukongPhase::LoadingBurst { 3 } else { 2 };
+                    let _ = f(h, 33, (&io_prio as *const u32).cast(), std::mem::size_of::<u32>() as u32);
+                }
+            }
             let logical = audit.logical_cores.max(std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4));
             let all_mask: usize = if logical >= 64 { usize::MAX } else { (1usize << logical.max(1)) - 1 };
             let prio = match phase {
@@ -943,8 +1010,15 @@ pub fn govern_wukong_once(
     #[cfg(not(windows))] { let _ = (audit, prev_io_bytes, dt_secs); (None, WukongPhase::NotRunning, false) }
 }
 
-/// Live session governor with foreground-gated DWM cadence, real PDH GPU 3D%, and relative FPS calibration.
-pub fn watch_wukong_session_for_plan(audit: &WukongHostAudit, plan: &WukongBoostPlan, ticks: usize, interval_ms: u64) -> String {
+/// Live session governor with foreground-gated DWM cadence, real PDH GPU 3D%, optional ETW
+/// DirectFlip telemetry, mid-session thermal drift detection, and relative FPS calibration.
+pub fn watch_wukong_session_with_etw(
+    audit: &WukongHostAudit,
+    plan: &WukongBoostPlan,
+    ticks: usize,
+    interval_ms: u64,
+    use_etw: bool,
+) -> String {
     static WATCH_STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     WATCH_STOP.store(false, Ordering::SeqCst);
     #[cfg(windows)]
@@ -977,13 +1051,22 @@ pub fn watch_wukong_session_for_plan(audit: &WukongHostAudit, plan: &WukongBoost
     let mut out = String::new();
     let iv = interval_ms.clamp(250, 10_000);
     #[cfg(windows)]
-    let mut timer_guard: Option<win_proc::WbTimerResGuard> = None;
+    let mut timer_guard: Option<crate::ue5_boost_stoch::RaiiPrecisionPacer> = None;
+    let etw_probe = crate::ue5_boost_stoch::EtwPresentProbe::start("wukong", use_etw);
+    let mut ft_pacer = crate::ue5_boost_stoch::Ue5FrametimePacer::new();
+    let mut early_fps_sum = 0.0f32;
+    let mut early_fps_n = 0u32;
+    let mut late_fps_window: std::collections::VecDeque<f32> = std::collections::VecDeque::with_capacity(4);
+    let mut thermal_drift_warned = false;
+    let watch_started = Instant::now();
     let mut helpers_lowered = false;
     let mut last_burst_warm: Option<Instant> = None;
     let mut last_tick: Option<Instant> = None;
     let mut fps_samples: Vec<f32> = Vec::new();
     let mut gpu_samples: Vec<f32> = Vec::new();
     let mut max_vram_pct: u64 = 0;
+    let mut vram_pf: Option<crate::ue5_boost_stoch::Ue5ThermalVramParticleFilter> = None;
+    let mut pf_stream = crate::deep_entropy_stream::DeepEntropyStream::from_hw_lhl("wb_vram_pf");
     for t in 0..ticks.max(1) {
         if WATCH_STOP.load(Ordering::SeqCst) {
             let _ = writeln!(out, "WUKONG_GOV|interrupted=true");
@@ -1010,12 +1093,46 @@ pub fn watch_wukong_session_for_plan(audit: &WukongHostAudit, plan: &WukongBoost
                 }
                 let _ = write!(tel_note, "|gpu3d={gpu3d:.1}%");
             }
+            if phase == WukongPhase::Gameplay && gpu3d >= 80.0 && fps >= 10.0 && fps <= 540.0 {
+                if early_fps_n < 3 {
+                    early_fps_sum += fps;
+                    early_fps_n += 1;
+                } else {
+                    if late_fps_window.len() == 4 {
+                        late_fps_window.pop_front();
+                    }
+                    late_fps_window.push_back(fps);
+                    let early_avg = early_fps_sum / early_fps_n as f32;
+                    if !thermal_drift_warned
+                        && watch_started.elapsed() >= Duration::from_secs(45)
+                        && late_fps_window.len() >= 4
+                    {
+                        let late_avg = late_fps_window.iter().sum::<f32>() / late_fps_window.len() as f32;
+                        if late_avg < early_avg * 0.90 {
+                            thermal_drift_warned = true;
+                            let _ = write!(tel_note, "|THERMAL_DRIFT_WARN({early_avg:.1}->{late_avg:.1})");
+                        }
+                    }
+                }
+            }
         }
         #[cfg(windows)]
         if pid.is_some() && timer_guard.is_none() {
-            timer_guard = Some(win_proc::WbTimerResGuard::acquire());
+            timer_guard = Some(crate::ue5_boost_stoch::RaiiPrecisionPacer::acquire());
         } else if pid.is_none() && timer_guard.is_some() {
             timer_guard = None;
+        }
+        #[cfg(windows)]
+        if let Some(ref pg) = timer_guard {
+            let _ = write!(tel_note, "|timer_us={}|mmcss={}", pg.resolution_us(), pg.mmcss_active());
+        }
+        let st_now = ft_pacer.stats();
+        if st_now.samples >= 5 {
+            let _ = write!(
+                tel_note,
+                "|p01={:.1}|p001={:.1}|max_ms={:.1}|stutter={:.1}%",
+                st_now.p01_low_fps, st_now.p001_low_fps, st_now.max_ms, st_now.stutter_pct
+            );
         }
         if phase == WukongPhase::LoadingBurst {
             // Skip active pre-warming during LoadingBurst to avoid contending with Wukong's own disk I/O.
@@ -1032,25 +1149,65 @@ pub fn watch_wukong_session_for_plan(audit: &WukongHostAudit, plan: &WukongBoost
         let (budget, used) = query_live_vram_pressure(audit.selected_gpu_idx);
         let pct = if !audit.is_integrated && audit.vram_mb > 0 && budget > 0 {
             let est_used = audit.vram_mb.saturating_sub(budget).max(used);
-            (est_used * 100) / audit.vram_mb
+            ((est_used * 100) / audit.vram_mb).min(100)
+        } else if audit.is_integrated && used == 0 {
+            let (mem_load_pct, avail_ram, tot_ram) = sample_memory_stats();
+            if tot_ram > 0 && avail_ram > 0 {
+                ((tot_ram.saturating_sub(avail_ram) * 100) / tot_ram).min(100)
+            } else if mem_load_pct > 0 {
+                (mem_load_pct as u64).min(100)
+            } else if budget > 0 {
+                ((used * 100) / budget).min(100)
+            } else {
+                0
+            }
         } else if budget > 0 {
-            (used * 100) / budget
+            ((used * 100) / budget).min(100)
         } else {
             0
         };
         max_vram_pct = max_vram_pct.max(pct);
-        let warn = if pct >= 90 { "|VRAM_PRESSURE_WARN" } else { "" };
+        let (_, pred_p95, spill_pred) = if budget > 0 {
+            let pf = vram_pf.get_or_insert_with(|| crate::ue5_boost_stoch::Ue5ThermalVramParticleFilter::new(pct as f64));
+            pf.update(pct as f64, &mut pf_stream)
+        } else {
+            (pct as f64, pct as f64, false)
+        };
+        let warn = if pct >= 90 {
+            "|VRAM_PRESSURE_WARN".to_string()
+        } else if spill_pred {
+            format!("|VRAM_SPILL_PREDICTED(p95={pred_p95:.0}%)")
+        } else {
+            String::new()
+        };
         let _ = writeln!(
             out,
-            "WUKONG_GOV|tick={t}|pid={}|phase={}|ok={ok}|vram_avail={budget}MB|vram_est={pct}%{tel_note}{warn}|cpu_sets={ok}",
-            pid.map(|p| p.to_string()).unwrap_or_else(|| "none".to_string()), phase.label()
+            "WUKONG_GOV|tick={t}|pid={}|phase={}|ok={ok}|vram_avail={budget}MB|vram_est={pct}%|etw={}{tel_note}{warn}|cpu_sets={ok}",
+            pid.map(|p| p.to_string()).unwrap_or_else(|| "none".to_string()), phase.label(), etw_probe.status()
         );
-        if t + 1 < ticks { std::thread::sleep(Duration::from_millis(iv)); }
+        if t + 1 < ticks {
+            let mut rem = Duration::from_millis(iv);
+            let step = Duration::from_millis(100);
+            while !rem.is_zero() && !WATCH_STOP.load(Ordering::SeqCst) {
+                let sl = rem.min(step);
+                std::thread::sleep(sl);
+                rem = rem.saturating_sub(sl);
+                #[cfg(windows)]
+                if let Some(p) = pid {
+                    if phase == WukongPhase::Gameplay {
+                        if let Some((df, dt)) = win_proc::sample_live_wb_dwm_burst(p) {
+                            ft_pacer.push_dwm_burst(df, dt);
+                        }
+                    }
+                }
+            }
+        }
     }
     if fps_samples.len() >= 3 {
         fps_samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         let avg: f32 = fps_samples.iter().sum::<f32>() / fps_samples.len() as f32;
-        let p01 = fps_samples[0];
+        let p01_ring = ft_pacer.stats();
+        let p01 = if p01_ring.samples >= 5 { p01_ring.p01_low_fps } else { fps_samples[0] };
         let avg_gpu = if gpu_samples.is_empty() { 0.0 } else { gpu_samples.iter().sum::<f32>() / gpu_samples.len() as f32 };
         if let Some(rec) = evaluate_wb_physics_jitter_hint(avg, p01, avg_gpu, audit.logical_cores, plan.chaos_async_physics) {
             let _ = writeln!(
@@ -1064,28 +1221,50 @@ pub fn watch_wukong_session_for_plan(audit: &WukongHostAudit, plan: &WukongBoost
                 "WUKONG_RENDER_HINT|gpu_or_vram_bound|p01={p01:.1}|avg={avg:.1}|gpu3d={avg_gpu:.1}%|vram_peak={max_vram_pct}%|recommend={rec}"
             );
         }
-        let dwm_independent_flip_suspect = avg < 20.0
-            || (avg - plan.display_hz as f32).abs() < 1.5
-            || (plan.fps_cap > 0 && avg >= plan.fps_cap as f32 * 0.95);
+        let dwm_bypass_suspect = avg < 20.0
+            || (avg - plan.display_hz as f32).abs() < 1.5;
+        let fps_capped = plan.fps_cap > 0 && avg >= plan.fps_cap as f32 * 0.95;
         let gpu_bound = !gpu_samples.is_empty() && avg_gpu >= 70.0;
-        if gpu_bound && !dwm_independent_flip_suspect {
-            let prior_mul = audit.session_calib.as_ref().map(|c| c.fps_calib_factor.clamp(0.55, 1.75)).unwrap_or(1.0);
-            let uncalib_ref = (plan.est_base_fps / prior_mul).max(15.0);
-            let raw_factor = (avg / uncalib_ref).clamp(0.55, 1.75);
-            let new_factor = if audit.session_calib.is_some() {
-                (prior_mul * 0.75 + raw_factor * 0.25).clamp(0.55, 1.75)
+        if gpu_bound && !dwm_bypass_suspect {
+            if !fps_capped {
+                let prior_mul = audit.session_calib.as_ref().map(|c| c.fps_calib_factor.clamp(0.55, 1.75)).unwrap_or(1.0);
+                let uncalib_ref = (plan.est_base_fps / prior_mul).max(15.0);
+                let raw_factor = (avg / uncalib_ref).clamp(0.55, 1.75);
+                let new_factor = if audit.session_calib.is_some() {
+                    (prior_mul * 0.75 + raw_factor * 0.25).clamp(0.55, 1.75)
+                } else {
+                    raw_factor
+                };
+                let _ = save_wb_session_calib(&WbSessionCalib {
+                    gpu_name: audit.gpu_name.clone(),
+                    avg_fps: avg,
+                    p01_low_fps: p01,
+                    gpu_util_pct: avg_gpu,
+                    fps_calib_factor: new_factor,
+                    samples: fps_samples.len() as u32,
+                });
+            }
+            let hz_ref = plan.display_hz.clamp(30.0, 360.0);
+            let feat8 = crate::ue5_boost_stoch::ue5_bandit_feat8(
+                max_vram_pct as f64,
+                avg_gpu as f64,
+                avg as f64,
+                p01 as f64,
+                hz_ref,
+                u32::from(max_vram_pct >= 92),
+                audit.is_integrated,
+                (audit.ram_mb as f64) / 1024.0,
+            );
+            let reward = if p01_ring.samples >= 5 {
+                p01_ring.smoothness_reward(hz_ref, max_vram_pct >= 92)
             } else {
-                raw_factor
+                0.50 * (p01 as f64 / hz_ref).clamp(0.0, 1.0)
+                    + 0.35 * (avg as f64 / hz_ref).clamp(0.0, 1.0)
+                    + 0.15 * if max_vram_pct >= 92 { 0.0 } else { 1.0 }
             };
-            let _ = save_wb_session_calib(&WbSessionCalib {
-                gpu_name: audit.gpu_name.clone(),
-                avg_fps: avg,
-                p01_low_fps: p01,
-                gpu_util_pct: avg_gpu,
-                fps_calib_factor: new_factor,
-                samples: fps_samples.len() as u32,
-            });
-        } else if dwm_independent_flip_suspect {
+            let rollback = max_vram_pct >= 92 || reward < 0.38;
+            crate::ue5_boost_stoch::record_ue5_session_bandit_active_arm("wukong", &feat8, reward, rollback);
+        } else if dwm_bypass_suspect {
             let _ = writeln!(out, "WUKONG_CALIB|skipped=dwm_bypass_or_vsync|avg_fps={avg:.1}|hz={:.1}", plan.display_hz);
         } else {
             let _ = writeln!(out, "WUKONG_CALIB|skipped=cpu_bound|avg_gpu3d={avg_gpu:.1}%|avg_fps={avg:.1}");
@@ -1095,8 +1274,13 @@ pub fn watch_wukong_session_for_plan(audit: &WukongHostAudit, plan: &WukongBoost
     if helpers_lowered { win_proc::yield_background_helpers(false); }
     #[cfg(windows)]
     drop(timer_guard);
-    let _ = helpers_lowered;
+    drop(etw_probe);
+    let _ = (helpers_lowered, early_fps_sum, early_fps_n, late_fps_window, thermal_drift_warned);
     out
+}
+
+pub fn watch_wukong_session_for_plan(audit: &WukongHostAudit, plan: &WukongBoostPlan, ticks: usize, interval_ms: u64) -> String {
+    watch_wukong_session_with_etw(audit, plan, ticks, interval_ms, false)
 }
 
 pub fn watch_wukong_session(audit: &WukongHostAudit, ticks: usize, interval_ms: u64) -> String {
@@ -1300,8 +1484,13 @@ pub fn launch_wukong_boosted(audit: &WukongHostAudit, mode: WukongBoostMode) -> 
 }
 
 fn wb_ps_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 8);
-    for ch in s.chars() {
+    let stripped = s
+        .strip_prefix(r"\\?\UNC\")
+        .map(|r| format!(r"\\{r}"))
+        .or_else(|| s.strip_prefix(r"\\?\").map(|r| r.to_string()))
+        .unwrap_or_else(|| s.to_string());
+    let mut out = String::with_capacity(stripped.len() + 8);
+    for ch in stripped.chars() {
         if matches!(ch, '\r' | '\n') { continue; }
         if matches!(ch, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
             out.push(ch);

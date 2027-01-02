@@ -16,7 +16,9 @@ use stackc::compiler_facade::optimizer::optimize_program;
 use stackc::compiler_facade::parser::parse_source;
 use crate::deep_arch_audit;
 use crate::deep_bug_hunt;
+use stackc::deep_entropy_stream::DeepEntropyStream;
 use stackc::deep_io::{now_secs, read_text_lossy, sanitize_field, write_atomic_str as write_atomic};
+use crate::deep_work_stoch::MissionBanditState;
 use stackc::engine_facade::ecstatica_engine::{CpuEcstaticaRenderer, ParallelPool, TileGrid};
 use stackc::engine_facade::ecstatica_models::{ModelKind, ModelSceneState};
 use stackc::engine_facade::hyperfocal::{halton, pn_pack_2to1, pn_unpack_2to1};
@@ -1142,8 +1144,10 @@ pub fn advance_opt_missions(
     let steps = max_units.clamp(1, 40);
     let t0 = Instant::now();
     let mut best_new_gr: Option<GoodResult> = None;
+    let mut bandit = MissionBanditState::load_or_default(workspace);
+    let mut mb_stream = DeepEntropyStream::from_hw_lhl("opt_mission_bandit");
 
-    for _ in 0..steps {
+    for step_i in 0..steps {
         let mut chosen: Option<usize> = None;
         let mut boosted_pipe_task_id: Option<String> = None;
         if st.total_units_run % 2 == 0 {
@@ -1168,14 +1172,26 @@ pub fn advance_opt_missions(
             }
         }
         if chosen.is_none() {
+            let mut rr_pick: Option<usize> = None;
             for off in 0..n_miss {
                 let idx = (st.rr_cursor + off) % n_miss;
                 let m = &st.missions[idx];
                 if m.status != "PRUNED" && m.status != "DONE" && m.units_done < m.units_total {
-                    chosen = Some(idx);
-                    st.rr_cursor = (idx + 1) % n_miss;
+                    rr_pick = Some(idx);
                     break;
                 }
+            }
+            if let Some(rr_idx) = rr_pick {
+                let eligible: Vec<(usize, &str)> = st
+                    .missions
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, m)| m.status != "PRUNED" && m.status != "DONE" && m.units_done < m.units_total)
+                    .map(|(i, m)| (i, m.id.as_str()))
+                    .collect();
+                let pick = bandit.select_mission_thompson(&eligible, rr_idx, step_i + 1, &mut mb_stream);
+                chosen = Some(pick);
+                st.rr_cursor = (pick + 1) % n_miss;
             }
         }
         if chosen.is_none() && st.rolling {
@@ -1198,7 +1214,9 @@ pub fn advance_opt_missions(
 
         let unit_idx = st.missions[mi].units_done;
         let eval_idx = unit_idx + st.epoch_gen.saturating_sub(1).saturating_mul(OPT_GEN_SEED_STRIDE);
+        let unit_t0 = Instant::now();
         let ev = eval_mission_unit(&st.missions[mi], eval_idx, workspace, pool);
+        let unit_ms = unit_t0.elapsed().as_secs_f64() * 1000.0;
         let m = &mut st.missions[mi];
         m.units_done += 1;
         if m.baseline_score == 0.0 && ev.score > 0.0 {
@@ -1223,6 +1241,7 @@ pub fn advance_opt_missions(
         st.total_units_run += 1;
 
         let yielded_good = is_first_valid || is_breakthrough;
+        bandit.record_outcome(&m.id, yielded_good, unit_ms);
         let eval_finding = ev.finding.clone();
         if yielded_good {
             let next_id = st.total_good_results + 1;
@@ -1250,6 +1269,7 @@ pub fn advance_opt_missions(
 
     st.updated_ts = now_secs();
     st.total_compute_ms += t0.elapsed().as_secs_f64() * 1000.0;
+    let _ = bandit.save(workspace);
     save_opt_missions(workspace, &st)?;
     let compact = format_missions_compact(&st);
     Ok((st, best_new_gr, compact))

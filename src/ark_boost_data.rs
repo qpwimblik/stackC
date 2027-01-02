@@ -2,8 +2,8 @@
 //! Entropy-Guided Storage Scanner (Parallel WOF), Parallel 64-Slot LRU Restore & BC7/BC6H Suite.
 //!
 //! Zero external crates, zero `.unwrap()`/`.expect()` outside `#[cfg(test)]`, zero DLL injection.
-//! `fan_out = 4`: `crate::ark_boost_core`, `crate::deep_io`,
-//! `crate::ecstatica_core`, `crate::ptz_parallel_rans`.
+//! `fan_out = 6`: `crate::ark_boost_core`, `crate::deep_entropy_stream`, `crate::deep_io`,
+//! `crate::ecstatica_core`, `crate::ptz_parallel_rans`, `crate::ue5_boost_stoch`.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -33,6 +33,7 @@ const CDC_MASK_L: u64 = 0xFFFF_0000_0000_0000;
 const ARKZ2_LRU_CAP: usize = 64;
 const MAX_ARKZ_FILES: usize = 65_536;
 const MAX_ARKZ_UNIQUE_CHUNKS: usize = 4_194_304;
+const MAX_ARKZ_RESTORE_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB zip-bomb guard
 
 type EntropyScanItem = (usize, Option<(EntropyClass, f32)>);
 
@@ -448,49 +449,34 @@ pub fn scan_ark_storage_entropy(root: &Path, max_files: usize) -> ArkStorageEntr
     if n > 0 {
         let pool = shared_data_pool();
         pool.par_for(n, 4, |start, end| {
+            let mut stream = crate::deep_entropy_stream::DeepEntropyStream::from_hw_lhl("ark_entropy_scan");
             let mut local = Vec::with_capacity(end - start);
-            for (idx, (p, _)) in files[start..end].iter().enumerate() {
-                let is_ucas = p
+            for (idx, (p, sz)) in files[start..end].iter().enumerate() {
+                let ext = p
                     .extension()
                     .and_then(|e| e.to_str())
-                    .map(|e| e.eq_ignore_ascii_case("ucas"))
-                    == Some(true);
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let path_lc = p.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+                let is_blocked_wof = path_lc.contains("\\battleye\\")
+                    || path_lc.ends_with("\\battleye")
+                    || matches!(
+                        ext.as_str(),
+                        "exe" | "dll" | "sys" | "ark" | "arkprofile" | "arktribe" | "bak" | "sav"
+                            | "mp4" | "mkv" | "bik" | "bk2" | "webm" | "zst" | "ptz" | "7z"
+                            | "zip" | "rar" | "pak" | "utoc" | "upipelinecache" | "ushaderprecache"
+                    );
+                let is_ucas = ext == "ucas";
                 let is_oodle_ucas = is_ucas
                     && inspect_ue5_utoc_file(&p.with_extension("utoc"))
                         .map(|h| h.is_compressed)
                         .unwrap_or(false);
-                let s = if is_oodle_ucas {
+                let s = if is_blocked_wof || is_oodle_ucas {
                     None
-                } else if is_ucas {
-                    // Uncompressed .ucas: 3-probe sampling (start, middle, end) to avoid header skew.
-                    fs::File::open(p).ok().and_then(|mut f| {
-                        let len = f.metadata().ok()?.len();
-                        if len < 4096 {
-                            return None;
-                        }
-                        let mut sample = [0u8; 12 * 1024];
-                        let offsets = [0u64, len / 2, len.saturating_sub(4096)];
-                        let mut filled = 0usize;
-                        for off in offsets {
-                            if f.seek(SeekFrom::Start(off)).is_ok() {
-                                let mut got = 0usize;
-                                while got < 4096 {
-                                    match f.read(&mut sample[filled + got..filled + 4096]) {
-                                        Ok(0) => break,
-                                        Ok(k) => got += k,
-                                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                                        Err(_) => break,
-                                    }
-                                }
-                                filled += got;
-                            }
-                        }
-                        if filled < 256 {
-                            return None;
-                        }
-                        let r = scan_bytes_entropy_class(&sample[..filled]);
-                        Some((r.class, r.est_savings_pct))
-                    })
+                } else if is_ucas || *sz >= 256 * 1024 {
+                    // LHL-stratified 12-block probe + Hoeffding early stopping (no nested par_for).
+                    crate::ue5_boost_stoch::stratified_ue5_file_entropy_scan(p, &mut stream)
+                        .map(|x| (x.class, x.est_savings_pct))
                 } else {
                     scan_file_entropy_class(p).map(|x| (x.class, x.est_savings_pct))
                 };
@@ -566,7 +552,12 @@ pub fn export_ark_wof_compression_script(
         "if (Get-Process ArkAscended -ErrorAction SilentlyContinue) { Write-Error 'Close ARK: Survival Ascended before running WOF compression.'; exit 1 }".to_string(),
     ];
     let ps_quote = |p: &Path| -> String {
-        let raw = p.display().to_string();
+        let raw_s = p.display().to_string();
+        let raw = raw_s
+            .strip_prefix(r"\\?\UNC\")
+            .map(|r| format!(r"\\{r}"))
+            .or_else(|| raw_s.strip_prefix(r"\\?\").map(|r| r.to_string()))
+            .unwrap_or(raw_s);
         let mut out = String::with_capacity(raw.len() + 2);
         out.push('\'');
         for ch in raw.chars() {
@@ -597,16 +588,20 @@ pub fn export_ark_wof_compression_script(
         }
         lines.push(")".to_string());
         lines.push("$skipMask = [IO.FileAttributes]::System -bor [IO.FileAttributes]::Encrypted -bor [IO.FileAttributes]::Offline -bor [IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::ReadOnly".to_string());
+        lines.push("function Test-IsNtfs([string]$Path) { try { $root = [IO.Path]::GetPathRoot($Path); if (-not $root) { return $false }; $drv = [IO.DriveInfo]::new($root); return ($drv.DriveFormat -eq 'NTFS') } catch { return $false } }".to_string());
         lines.push("if ($Revert) {".to_string());
-        lines.push("  $ok = 0; $skip = 0".to_string());
-        lines.push("  foreach ($f in ($lzx + $xp8)) { if (Test-Path -LiteralPath $f -PathType Leaf) { $it = Get-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue; if ($it -and (($it.Attributes -band $skipMask) -eq 0)) { compact.exe /u /exe $f | Out-Null; if ($LASTEXITCODE -eq 0) { $ok++ } else { $skip++ } } else { $skip++ } } }".to_string());
-        lines.push("  Write-Output \"WOF_REVERT_DONE|ok=$ok|skip=$skip\"".to_string());
+        lines.push("  $ok = 0; $fail = 0; $skip = 0".to_string());
+        lines.push("  $revSkip = [IO.FileAttributes]::System -bor [IO.FileAttributes]::Encrypted -bor [IO.FileAttributes]::Offline -bor [IO.FileAttributes]::ReparsePoint".to_string());
+        lines.push("  foreach ($f in ($lzx + $xp8)) { if ((Test-Path -LiteralPath $f -PathType Leaf) -and (Test-IsNtfs $f)) { $it = Get-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue; if ($it -and (($it.Attributes -band $revSkip) -eq 0)) { $wasRo = ($it.Attributes -band [IO.FileAttributes]::ReadOnly) -ne 0; if ($wasRo) { $it.IsReadOnly = $false }; compact.exe /u /exe $f | Out-Null; if ($LASTEXITCODE -eq 0) { $ok++ } else { $fail++ }; if ($wasRo) { try { $it.IsReadOnly = $true } catch {} } } else { $skip++ } } else { $skip++ } }".to_string());
+        lines.push("  Write-Output \"WOF_REVERT_DONE|ok=$ok|fail=$fail|skip=$skip\"".to_string());
+        lines.push("  if ($fail -gt 0 -and $ok -eq 0) { Write-Error 'All WOF revert operations failed.'; exit 1 }".to_string());
         lines.push("} else {".to_string());
-        lines.push("  $ok = 0; $skip = 0".to_string());
+        lines.push("  $ok = 0; $fail = 0; $skip = 0".to_string());
         lines.push("  $applyMask = $skipMask -bor [IO.FileAttributes]::Compressed".to_string());
-        lines.push("  foreach ($f in $lzx) { if (Test-Path -LiteralPath $f -PathType Leaf) { $it = Get-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue; if ($it -and (($it.Attributes -band $applyMask) -eq 0)) { compact.exe /c /exe:lzx $f | Out-Null; if ($LASTEXITCODE -eq 0) { $ok++ } else { $skip++ } } else { $skip++ } } }".to_string());
-        lines.push("  foreach ($f in $xp8) { if (Test-Path -LiteralPath $f -PathType Leaf) { $it = Get-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue; if ($it -and (($it.Attributes -band $applyMask) -eq 0)) { compact.exe /c /exe:xpress8k $f | Out-Null; if ($LASTEXITCODE -eq 0) { $ok++ } else { $skip++ } } else { $skip++ } } }".to_string());
-        lines.push("  Write-Output \"WOF_APPLY_DONE|ok=$ok|skip=$skip\"".to_string());
+        lines.push("  foreach ($f in $lzx) { if ((Test-Path -LiteralPath $f -PathType Leaf) -and (Test-IsNtfs $f)) { $it = Get-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue; if ($it -and (($it.Attributes -band $applyMask) -eq 0)) { compact.exe /c /exe:lzx $f | Out-Null; if ($LASTEXITCODE -eq 0) { $ok++ } else { $fail++ } } else { $skip++ } } else { $skip++ } }".to_string());
+        lines.push("  foreach ($f in $xp8) { if ((Test-Path -LiteralPath $f -PathType Leaf) -and (Test-IsNtfs $f)) { $it = Get-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue; if ($it -and (($it.Attributes -band $applyMask) -eq 0)) { compact.exe /c /exe:xpress8k $f | Out-Null; if ($LASTEXITCODE -eq 0) { $ok++ } else { $fail++ } } else { $skip++ } } else { $skip++ } }".to_string());
+        lines.push("  Write-Output \"WOF_APPLY_DONE|ok=$ok|fail=$fail|skip=$skip\"".to_string());
+        lines.push("  if ($fail -gt 0 -and $ok -eq 0) { Write-Error 'All WOF apply operations failed.'; exit 1 }".to_string());
         lines.push("}".to_string());
     }
     let body = lines.join("\r\n") + "\r\n";
@@ -650,7 +645,7 @@ fn check_archive_path_collisions(rels: &[&str], label: &str) -> Result<(), Strin
     let mut seen_files: std::collections::HashSet<String> = std::collections::HashSet::with_capacity(rels.len());
     let mut seen_dirs: std::collections::HashSet<String> = std::collections::HashSet::new();
     for &rel in rels {
-        let lc = rel.to_ascii_lowercase();
+        let lc = rel.to_lowercase();
         if !seen_files.insert(lc.clone()) {
             return Err(format!("{label} duplicate case-insensitive path: {rel}"));
         }
@@ -755,6 +750,9 @@ fn is_safe_archive_rel_path(rel: &str) -> bool {
 }
 
 fn ensure_no_symlink_components(base: &Path, rel: &str) -> Result<PathBuf, String> {
+    if rel.len() > 240 {
+        return Err(format!("Refusing archive path longer than 240 chars: {rel}"));
+    }
     let mut target = base.to_path_buf();
     for seg in rel.split('/') {
         target.push(seg);
@@ -770,12 +768,78 @@ fn ensure_no_symlink_components(base: &Path, rel: &str) -> Result<PathBuf, Strin
     Ok(target)
 }
 
+#[cfg(windows)]
+fn to_win_long_path_wide(p: &Path) -> Vec<u16> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFullPathNameW(
+            lp_file_name: *const u16,
+            n_buffer_length: u32,
+            lp_buffer: *mut u16,
+            lp_file_part: *mut *mut u16,
+        ) -> u32;
+    }
+    let raw = p.to_string_lossy().replace('/', "\\");
+    let raw_w: Vec<u16> = raw.encode_utf16().chain(std::iter::once(0)).collect();
+    let abs = if raw.starts_with(r"\\?\") {
+        raw
+    } else {
+        let mut buf = vec![0u16; 1024];
+        // SAFETY: null-terminated UTF-16 input path and valid output buffer.
+        let need = unsafe { GetFullPathNameW(raw_w.as_ptr(), buf.len() as u32, buf.as_mut_ptr(), std::ptr::null_mut()) } as usize;
+        if need > 0 && need < buf.len() {
+            String::from_utf16_lossy(&buf[..need])
+        } else if need >= buf.len() && need <= 32_768 {
+            buf.resize(need + 2, 0);
+            let got = unsafe { GetFullPathNameW(raw_w.as_ptr(), buf.len() as u32, buf.as_mut_ptr(), std::ptr::null_mut()) } as usize;
+            if got > 0 && got < buf.len() {
+                String::from_utf16_lossy(&buf[..got])
+            } else {
+                raw
+            }
+        } else {
+            raw
+        }
+    };
+    let abs_u16_len = abs.encode_utf16().count();
+    let is_unc = abs.starts_with(r"\\") && !abs.starts_with(r"\\?\");
+    let is_drive_abs = {
+        let b = abs.as_bytes();
+        b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\'
+    };
+    if abs_u16_len >= 248 && !abs.starts_with(r"\\?\") && (is_unc || is_drive_abs) {
+        let prefixed = if let Some(rest) = abs.strip_prefix(r"\\") {
+            format!(r"\\?\UNC\{rest}")
+        } else {
+            format!(r"\\?\{abs}")
+        };
+        prefixed.encode_utf16().chain(std::iter::once(0)).collect()
+    } else {
+        abs.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+}
+
+fn remove_file_clear_ro(p: &Path) {
+    if let Ok(meta) = fs::symlink_metadata(p) {
+        if meta.file_type().is_file() {
+            let mut perms = meta.permissions();
+            if perms.readonly() {
+                #[allow(clippy::permissions_set_readonly_false)]
+                perms.set_readonly(false);
+                let _ = fs::set_permissions(p, perms);
+            }
+        }
+    }
+    let _ = fs::remove_file(p);
+}
+
 /// Power-loss-atomic file replace via Win32 `MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)`.
 /// Clears read-only attributes on `dst_path` first so restores over protected files succeed.
 fn atomic_commit_file(tmp_path: &Path, dst_path: &Path) -> Result<(), String> {
     if let Some(par) = dst_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(par).map_err(|e| format!("mkdir {}: {e}", par.display()))?;
     }
+    let mut cleared_ro = false;
     if let Ok(meta) = fs::symlink_metadata(dst_path) {
         if meta.file_type().is_symlink() {
             let _ = fs::remove_file(tmp_path);
@@ -786,21 +850,20 @@ fn atomic_commit_file(tmp_path: &Path, dst_path: &Path) -> Result<(), String> {
             if perms.readonly() {
                 #[allow(clippy::permissions_set_readonly_false)]
                 perms.set_readonly(false);
-                let _ = fs::set_permissions(dst_path, perms);
+                cleared_ro = fs::set_permissions(dst_path, perms).is_ok();
             }
         }
     }
     #[cfg(windows)]
     {
-        use std::os::windows::ffi::OsStrExt;
         #[link(name = "kernel32")]
         extern "system" {
             fn MoveFileExW(src: *const u16, dst: *const u16, flags: u32) -> i32;
         }
         const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
         const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
-        let wsrc: Vec<u16> = tmp_path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-        let wdst: Vec<u16> = dst_path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let wsrc = to_win_long_path_wide(tmp_path);
+        let wdst = to_win_long_path_wide(dst_path);
         for attempt in 0..4 {
             // SAFETY: null-terminated UTF-16 staging & destination paths; atomic replace.
             let ok = unsafe {
@@ -814,7 +877,14 @@ fn atomic_commit_file(tmp_path: &Path, dst_path: &Path) -> Result<(), String> {
                 return Ok(());
             }
             if attempt < 3 {
-                std::thread::sleep(std::time::Duration::from_millis(16));
+                std::thread::sleep(std::time::Duration::from_millis(16u64 << attempt));
+            }
+        }
+        if cleared_ro {
+            if let Ok(meta) = fs::symlink_metadata(dst_path) {
+                let mut perms = meta.permissions();
+                perms.set_readonly(true);
+                let _ = fs::set_permissions(dst_path, perms);
             }
         }
         let err = std::io::Error::last_os_error();
@@ -823,6 +893,7 @@ fn atomic_commit_file(tmp_path: &Path, dst_path: &Path) -> Result<(), String> {
     }
     #[cfg(not(windows))]
     {
+        let _ = cleared_ro;
         fs::rename(tmp_path, dst_path).map_err(|e| {
             let _ = fs::remove_file(tmp_path);
             format!("rename {}: {e}", dst_path.display())
@@ -929,6 +1000,7 @@ pub fn backup_ark_saves_pzr1(src_dir: &Path, out_archive: &Path) -> Result<ArkSa
     let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
     let batch_cap = (cores * 2).clamp(16, 64);
     let mut cur_off = 16u64;
+    let mut chunk_bloom = crate::ue5_boost_stoch::ChunkBloomFilter::new(20);
     let mut chunk_map: HashMap<[u8; 32], u32> = HashMap::new();
     let mut chunk_offsets: Vec<u64> = Vec::new();
     let mut pending: Vec<(u32, [u8; 32], Vec<u8>)> = Vec::with_capacity(batch_cap);
@@ -972,7 +1044,12 @@ pub fn backup_ark_saves_pzr1(src_dir: &Path, out_archive: &Path) -> Result<ArkSa
             file_len += cut as u64;
             total_raw += cut as u64;
             let c_sha = ark_sha256(slice);
-            if let Some(&cid) = chunk_map.get(&c_sha) {
+            let existing_cid = if chunk_bloom.may_contain(&c_sha) {
+                chunk_map.get(&c_sha).copied()
+            } else {
+                None
+            };
+            if let Some(cid) = existing_cid {
                 chunk_ids.push(cid);
                 dedup_chunks += 1;
                 dedup_saved_bytes += cut as u64;
@@ -983,6 +1060,7 @@ pub fn backup_ark_saves_pzr1(src_dir: &Path, out_archive: &Path) -> Result<ArkSa
                 let cid = u32::try_from(chunk_offsets.len())
                     .map_err(|_| "ARKZ v2 chunk ID overflow".to_string())?;
                 chunk_offsets.push(0);
+                chunk_bloom.insert(&c_sha);
                 chunk_map.insert(c_sha, cid);
                 pending.push((cid, c_sha, slice.to_vec()));
                 chunk_ids.push(cid);
@@ -1165,6 +1243,7 @@ fn restore_arkz_v2(archive_path: &Path, dest_dir: &Path) -> Result<(usize, u64, 
         return Err("ARKZ v2 truncated or oversized file table".into());
     }
     let mut files: Vec<(String, u64, Vec<u32>)> = Vec::with_capacity(file_count);
+    let mut planned_total_bytes = 0u64;
     for _ in 0..file_count {
         let rlen_end = pos
             .checked_add(4)
@@ -1192,6 +1271,12 @@ fn restore_arkz_v2(archive_path: &Path, dest_dir: &Path) -> Result<(usize, u64, 
             manifest[pos], manifest[pos + 1], manifest[pos + 2], manifest[pos + 3],
             manifest[pos + 4], manifest[pos + 5], manifest[pos + 6], manifest[pos + 7],
         ]);
+        planned_total_bytes = planned_total_bytes
+            .checked_add(flen)
+            .ok_or_else(|| "ARKZ v2 total restore size overflow".to_string())?;
+        if planned_total_bytes > MAX_ARKZ_RESTORE_BYTES {
+            return Err(format!("ARKZ v2 restore exceeds {MAX_ARKZ_RESTORE_BYTES} byte safety cap"));
+        }
         pos += 8;
         let n_chunks = u32::from_le_bytes([manifest[pos], manifest[pos + 1], manifest[pos + 2], manifest[pos + 3]]) as usize;
         pos += 4;
@@ -1259,7 +1344,7 @@ fn restore_arkz_v2(archive_path: &Path, dest_dir: &Path) -> Result<(usize, u64, 
                     .and_then(|v| v.checked_add(comp_len as u64))
                     .ok_or_else(|| "ARKZ v2 chunk bounds overflow".to_string())?;
                 if chunk_end > manifest_off
-                    || raw_len > ARKZ2_CHUNK_BYTES * 2
+                    || raw_len > ARKZ2_CHUNK_BYTES
                     || comp_len > ARKZ2_CHUNK_BYTES * 2
                     || (codec == 0 && comp_len != raw_len)
                     || (codec == 1 && comp_len > raw_len.max(64))
@@ -1309,12 +1394,24 @@ fn restore_arkz_v2(archive_path: &Path, dest_dir: &Path) -> Result<(usize, u64, 
             for &cid in win {
                 if let Some(hit_pos) = lru.iter().position(|(id, _)| *id == cid) {
                     let entry = lru.remove(hit_pos);
+                    let chunk_len = entry.1.len() as u64;
+                    if wrote.saturating_add(chunk_len) > expected_flen
+                        || total_bytes.saturating_add(wrote).saturating_add(chunk_len) > MAX_ARKZ_RESTORE_BYTES
+                    {
+                        return Err("ARKZ v2 restore exceeds expected length or safety cap".into());
+                    }
                     fout.write_all(&entry.1).map_err(|e| e.to_string())?;
-                    wrote += entry.1.len() as u64;
+                    wrote += chunk_len;
                     lru.push(entry);
                 } else if let Some(buf) = win_decoded.get(&cid) {
+                    let chunk_len = buf.len() as u64;
+                    if wrote.saturating_add(chunk_len) > expected_flen
+                        || total_bytes.saturating_add(wrote).saturating_add(chunk_len) > MAX_ARKZ_RESTORE_BYTES
+                    {
+                        return Err("ARKZ v2 restore exceeds expected length or safety cap".into());
+                    }
                     fout.write_all(buf).map_err(|e| e.to_string())?;
-                    wrote += buf.len() as u64;
+                    wrote += chunk_len;
                 } else {
                     return Err("ARKZ v2 decoded chunk lookup missing".into());
                 }
@@ -1332,15 +1429,58 @@ fn restore_arkz_v2(archive_path: &Path, dest_dir: &Path) -> Result<(usize, u64, 
         if wrote != expected_flen {
             return Err("ARKZ v2 restored file length mismatch".into());
         }
+        if total_bytes.saturating_add(wrote) > MAX_ARKZ_RESTORE_BYTES {
+            return Err("ARKZ v2 restored bytes exceed safety cap".into());
+        }
         let inner = fout.into_inner().map_err(|e| e.to_string())?;
         inner.sync_all().map_err(|e| e.to_string())?;
         drop(inner);
         staged.push((tmp_guard, target));
         total_bytes += wrote;
     }
+    // Two-phase backup/rollback commit so a mid-restore failure never leaves mixed old/new files.
+    let mut backups: Vec<(PathBuf, Option<PathBuf>)> = Vec::with_capacity(staged.len());
+    let mut commit_err: Option<String> = None;
     for (mut tmp_guard, target) in staged {
-        atomic_commit_file(tmp_guard.path(), &target)?;
+        let bak_opt = if target.is_file() {
+            let bak_p = unique_tmp_path(&target);
+            match fs::copy(&target, &bak_p) {
+                Ok(_) => Some(bak_p),
+                Err(e) => {
+                    commit_err = Some(format!("backup {}: {e}", target.display()));
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if commit_err.is_some() {
+            break;
+        }
+        if let Err(e) = atomic_commit_file(tmp_guard.path(), &target) {
+            if let Some(bak_p) = &bak_opt {
+                remove_file_clear_ro(bak_p);
+            }
+            commit_err = Some(e);
+            break;
+        }
         tmp_guard.disarm();
+        backups.push((target, bak_opt));
+    }
+    if let Some(err) = commit_err {
+        for (target, bak_opt) in backups.into_iter().rev() {
+            if let Some(bak_p) = bak_opt {
+                let _ = atomic_commit_file(&bak_p, &target);
+            } else {
+                remove_file_clear_ro(&target);
+            }
+        }
+        return Err(err);
+    }
+    for (_, bak_opt) in backups {
+        if let Some(bak_p) = bak_opt {
+            remove_file_clear_ro(&bak_p);
+        }
     }
 
     let mut sha_hex = String::with_capacity(64);
@@ -1476,26 +1616,40 @@ pub fn restore_ark_saves_pzr1(archive_path: &Path, dest_dir: &Path) -> Result<(u
         staged.push((tg, target));
     }
     let mut committed: Vec<(PathBuf, Option<PathBuf>)> = Vec::with_capacity(staged.len());
+    let mut commit_err: Option<String> = None;
     for (mut tg, target) in staged {
-        let prev_bak = if target.is_file() {
+        let prev_bak = if fs::symlink_metadata(&target).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file()) {
             let bp = unique_tmp_path(&target);
-            if fs::rename(&target, &bp).is_ok() { Some(bp) } else { None }
+            match fs::copy(&target, &bp) {
+                Ok(_) => Some(bp),
+                Err(e) => {
+                    commit_err = Some(format!("backup {}: {e}", target.display()));
+                    None
+                }
+            }
         } else {
             None
         };
+        if commit_err.is_some() {
+            break;
+        }
         if let Err(e) = atomic_commit_file(tg.path(), &target) {
-            if let Some(ref bp) = prev_bak { let _ = fs::rename(bp, &target); }
-            for (done_t, done_p) in committed.into_iter().rev() {
-                if let Some(bp) = done_p { let _ = fs::rename(&bp, &done_t); }
-                else { let _ = fs::remove_file(&done_t); }
-            }
-            return Err(e);
+            if let Some(ref bp) = prev_bak { remove_file_clear_ro(bp); }
+            commit_err = Some(e);
+            break;
         }
         tg.disarm();
         committed.push((target, prev_bak));
     }
+    if let Some(err) = commit_err {
+        for (done_t, done_p) in committed.into_iter().rev() {
+            if let Some(bp) = done_p { let _ = atomic_commit_file(&bp, &done_t); }
+            else { remove_file_clear_ro(&done_t); }
+        }
+        return Err(err);
+    }
     for (_, prev_bak) in committed {
-        if let Some(bp) = prev_bak { let _ = fs::remove_file(bp); }
+        if let Some(bp) = prev_bak { remove_file_clear_ro(&bp); }
     }
 
     let mut sha_hex = String::with_capacity(64);
@@ -1653,11 +1807,12 @@ pub fn export_ark_sys_hygiene_script(
          } else {\r\n\
            $schemeLine = (powercfg /getactivescheme 2>$null | Select-Object -First 1)\r\n\
            $schemeGuid = if ($schemeLine -match '([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})') { $matches[1] } else { '' }\r\n\
-           if ($schemeGuid -and (Test-NoReparse $aspmBak) -and -not (Test-Path $aspmBak)) {\r\n\
-             $hexMatches = @(powercfg /query $schemeGuid 501a4d13-42af-4429-9fd1-a8218c268e20 ee12f906-d277-404b-b6da-e5fa1a576df5 2>$null | Where-Object { $_ -match ':\\s*0x([0-9a-fA-F]{8})\\s*$' } | ForEach-Object { if ($_ -match '0x([0-9a-fA-F]{8})\\s*$') { [Convert]::ToInt32($matches[1], 16) } })\r\n\
+           $aspmBak = if ($schemeGuid) { Join-Path $bakDir \"prior_ac_aspm_$schemeGuid.txt\" } else { '' }\r\n\
+           if ($schemeGuid -and $aspmBak -and (Test-NoReparse $aspmBak) -and -not (Test-Path $aspmBak)) {\r\n\
+             $hexMatches = @(powercfg /query $schemeGuid 501a4d13-42af-4429-9fd1-a8218c268e20 ee12f906-d277-404b-b6da-e5fa1a576df5 2>$null | Where-Object { $_ -match '[:\\uFF1A]\\s*0x([0-9a-fA-F]{8})\\s*$' } | ForEach-Object { if ($_ -match '0x([0-9a-fA-F]{8})\\s*$') { [Convert]::ToInt32($matches[1], 16) } })\r\n\
              if ($hexMatches.Count -ge 2) { Set-Content -Path $aspmBak -Value \"$schemeGuid=$($hexMatches[$hexMatches.Count - 2])\" -Encoding ASCII }\r\n\
            }\r\n\
-           if ($schemeGuid) {\r\n\
+           if ($schemeGuid -and $aspmBak -and (Test-Path $aspmBak)) {\r\n\
              powercfg /setacvalueindex $schemeGuid 501a4d13-42af-4429-9fd1-a8218c268e20 ee12f906-d277-404b-b6da-e5fa1a576df5 0 | Out-Null\r\n\
              if ($LASTEXITCODE -ne 0) { Write-Output 'Note: PCIe ASPM setting unavailable (Modern Standby / S0ix system)' } else { powercfg /setactive $schemeGuid | Out-Null }\r\n\
            }\r\n\
@@ -1667,30 +1822,39 @@ pub fn export_ark_sys_hygiene_script(
          # ArkBoost v{ARK_BOOST_VERSION} - Reversible OS Memory/PCIe/MMCSS/Pagefile Hygiene Helper\r\n\
          # Review carefully before running in an elevated PowerShell window.\r\n\
          $ErrorActionPreference = 'Continue'\r\n\
+         if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {{ Write-Error 'Run from 64-bit PowerShell.'; exit 1 }}\r\n\
          $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)\r\n\
          if (-not $isAdmin) {{ Write-Error 'Run this script in an elevated (Administrator) PowerShell window.'; exit 1 }}\r\n\
          $bakDir = Join-Path $env:SystemRoot 'System32\\ArkBoostBak'\r\n\
          function Test-NoReparse([string]$p) {{ if (-not (Test-Path $p)) {{ return $true }}; $it = Get-Item -Force $p -ErrorAction SilentlyContinue; return ($null -ne $it -and -not ($it.Attributes -band [IO.FileAttributes]::ReparsePoint)) }}\r\n\
          if (-not (Test-NoReparse $bakDir)) {{ Write-Error 'Refusing reparse point backup directory.'; exit 1 }}\r\n\
-         $aspmBak = Join-Path $bakDir 'prior_ac_aspm.txt'\r\n\
          $mmcssBak = Join-Path $bakDir 'prior_mmcss_games.txt'\r\n\
          $mmBak = Join-Path $bakDir 'prior_mmagent_mc.txt'\r\n\
          $mmcssKey = 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile\\Tasks\\Games'\r\n\
+         $allowedMmcss = @('GPU Priority', 'Priority', 'Scheduling Category', 'SFIO Priority')\r\n\
          if ($Revert) {{\r\n\
-           if ((Test-Path $aspmBak) -and (Test-NoReparse $aspmBak)) {{\r\n\
-             $rawAspm = (Get-Content $aspmBak -Raw).Trim()\r\n\
+           $activeLine = (powercfg /getactivescheme 2>$null | Select-Object -First 1)\r\n\
+           $activeGuid = if ($activeLine -match '([0-9a-fA-F]{{8}}-[0-9a-fA-F]{{4}}-[0-9a-fA-F]{{4}}-[0-9a-fA-F]{{4}}-[0-9a-fA-F]{{12}})') {{ $matches[1] }} else {{ '' }}\r\n\
+           $aspmBaks = @(Get-ChildItem -Path $bakDir -Filter 'prior_ac_aspm_*.txt' -File -ErrorAction SilentlyContinue)\r\n\
+           if ($aspmBaks.Count -eq 0) {{ Write-Output 'No saved ASPM baseline found - skipping ASPM revert' }}\r\n\
+           foreach ($bf in $aspmBaks) {{\r\n\
+             if (-not (Test-NoReparse $bf.FullName)) {{ continue }}\r\n\
+             $rawAspm = Get-Content $bf.FullName -Raw\r\n\
+             $rawAspm = if ($null -eq $rawAspm) {{ '' }} else {{ $rawAspm.Trim() }}\r\n\
              $sp = $rawAspm -split '=', 2\r\n\
              $aspmOk = $false\r\n\
              if ($sp.Count -eq 2 -and $sp[0] -match '^[0-9a-fA-F-]{{36}}$' -and $sp[1] -match '^[0-2]$') {{\r\n\
                powercfg /setacvalueindex $sp[0] 501a4d13-42af-4429-9fd1-a8218c268e20 ee12f906-d277-404b-b6da-e5fa1a576df5 $sp[1] | Out-Null\r\n\
-               if ($LASTEXITCODE -eq 0) {{ powercfg /setactive $sp[0] | Out-Null; $aspmOk = ($LASTEXITCODE -eq 0) }}\r\n\
+               if ($LASTEXITCODE -eq 0) {{\r\n\
+                 $aspmOk = $true\r\n\
+                 if ($activeGuid -and $sp[0].Equals($activeGuid, [StringComparison]::OrdinalIgnoreCase)) {{ powercfg /setactive $sp[0] | Out-Null; $aspmOk = ($LASTEXITCODE -eq 0) }}\r\n\
+               }}\r\n\
              }}\r\n\
-             if ($aspmOk) {{ Remove-Item -Force $aspmBak -ErrorAction SilentlyContinue }}\r\n\
-           }} else {{\r\n\
-             Write-Output 'No saved ASPM baseline found - skipping ASPM revert'\r\n\
+             if ($aspmOk) {{ Remove-Item -Force $bf.FullName -ErrorAction SilentlyContinue }}\r\n\
            }}\r\n\
            if ((Test-Path $mmBak) -and (Test-NoReparse $mmBak)) {{\r\n\
-             $prevMc = (Get-Content $mmBak -Raw).Trim()\r\n\
+             $rawMc = Get-Content $mmBak -Raw\r\n\
+             $prevMc = if ($null -eq $rawMc) {{ '' }} else {{ $rawMc.Trim() }}\r\n\
              try {{\r\n\
                if ($prevMc -eq 'False') {{ Disable-MMAgent -MemoryCompression -ErrorAction Stop | Out-Null }}\r\n\
                elseif ($prevMc -eq 'True') {{ Enable-MMAgent -MemoryCompression -ErrorAction Stop | Out-Null }}\r\n\
@@ -1698,22 +1862,24 @@ pub fn export_ark_sys_hygiene_script(
              }} catch {{}}\r\n\
            }}\r\n\
            if ((Test-Path $mmcssBak) -and (Test-NoReparse $mmcssBak)) {{\r\n\
-             $allOk = $true\r\n\
-             Get-Content $mmcssBak | ForEach-Object {{\r\n\
-               $parts = $_ -split '=', 2\r\n\
-               if ($parts.Count -eq 2 -and (Test-Path $mmcssKey)) {{\r\n\
-                 try {{\r\n\
-                   if ($parts[1] -eq '<ABSENT>') {{\r\n\
-                     Remove-ItemProperty -Path $mmcssKey -Name $parts[0] -ErrorAction SilentlyContinue\r\n\
-                   }} elseif ($parts[0] -in @('GPU Priority', 'Priority')) {{\r\n\
-                     Set-ItemProperty -Path $mmcssKey -Name $parts[0] -Value ([int]$parts[1]) -Type DWord -ErrorAction Stop\r\n\
-                   }} else {{\r\n\
-                     Set-ItemProperty -Path $mmcssKey -Name $parts[0] -Value $parts[1] -Type String -ErrorAction Stop\r\n\
-                   }}\r\n\
-                 }} catch {{ $allOk = $false }}\r\n\
+             if (-not (Test-Path $mmcssKey)) {{ Write-Warning 'MMCSS Games key missing; keeping backup.' }} else {{\r\n\
+               $allOk = $true\r\n\
+               Get-Content $mmcssBak | ForEach-Object {{\r\n\
+                 $parts = $_ -split '=', 2\r\n\
+                 if ($parts.Count -eq 2 -and ($allowedMmcss -contains $parts[0])) {{\r\n\
+                   try {{\r\n\
+                     if ($parts[1] -eq '<ABSENT>') {{\r\n\
+                       Remove-ItemProperty -Path $mmcssKey -Name $parts[0] -ErrorAction SilentlyContinue\r\n\
+                     }} elseif ($parts[0] -in @('GPU Priority', 'Priority')) {{\r\n\
+                       Set-ItemProperty -Path $mmcssKey -Name $parts[0] -Value ([int]$parts[1]) -Type DWord -ErrorAction Stop\r\n\
+                     }} else {{\r\n\
+                       Set-ItemProperty -Path $mmcssKey -Name $parts[0] -Value $parts[1] -Type String -ErrorAction Stop\r\n\
+                     }}\r\n\
+                   }} catch {{ $allOk = $false }}\r\n\
+                 }}\r\n\
                }}\r\n\
+               if ($allOk) {{ Remove-Item -Force $mmcssBak -ErrorAction SilentlyContinue }}\r\n\
              }}\r\n\
-             if ($allOk) {{ Remove-Item -Force $mmcssBak -ErrorAction SilentlyContinue }}\r\n\
            }}\r\n\
            Write-Output 'SYS_HYGIENE_REVERT_DONE'\r\n\
          }} else {{\r\n\
@@ -1724,21 +1890,23 @@ pub fn export_ark_sys_hygiene_script(
            }}\r\n\
            try {{ Enable-MMAgent -MemoryCompression -ErrorAction Stop | Out-Null }} catch {{}}\r\n\
 {aspm_block}\
-           if (Test-Path $mmcssKey) {{\r\n\
-             if ((Test-NoReparse $mmcssBak) -and -not (Test-Path $mmcssBak)) {{\r\n\
+           if ((Test-Path $mmcssKey) -and (Test-NoReparse $mmcssBak)) {{\r\n\
+             if (-not (Test-Path $mmcssBak)) {{\r\n\
                $cur = Get-ItemProperty -Path $mmcssKey -ErrorAction SilentlyContinue\r\n\
                if ($cur) {{\r\n\
                  $propNames = $cur.PSObject.Properties.Name\r\n\
-                 $lines = foreach ($nm in @('GPU Priority', 'Priority', 'Scheduling Category', 'SFIO Priority')) {{\r\n\
+                 $lines = foreach ($nm in $allowedMmcss) {{\r\n\
                    if ($propNames -contains $nm) {{ \"$nm=$($cur.$nm)\" }} else {{ \"$nm=<ABSENT>\" }}\r\n\
                  }}\r\n\
                  $lines | Set-Content -Path $mmcssBak -Encoding ASCII\r\n\
                }}\r\n\
              }}\r\n\
-             Set-ItemProperty -Path $mmcssKey -Name 'GPU Priority' -Value 8 -Type DWord -ErrorAction SilentlyContinue\r\n\
-             Set-ItemProperty -Path $mmcssKey -Name 'Priority' -Value 6 -Type DWord -ErrorAction SilentlyContinue\r\n\
-             Set-ItemProperty -Path $mmcssKey -Name 'Scheduling Category' -Value 'High' -Type String -ErrorAction SilentlyContinue\r\n\
-             Set-ItemProperty -Path $mmcssKey -Name 'SFIO Priority' -Value 'High' -Type String -ErrorAction SilentlyContinue\r\n\
+             if (Test-Path $mmcssBak) {{\r\n\
+               Set-ItemProperty -Path $mmcssKey -Name 'GPU Priority' -Value 8 -Type DWord -ErrorAction SilentlyContinue\r\n\
+               Set-ItemProperty -Path $mmcssKey -Name 'Priority' -Value 6 -Type DWord -ErrorAction SilentlyContinue\r\n\
+               Set-ItemProperty -Path $mmcssKey -Name 'Scheduling Category' -Value 'High' -Type String -ErrorAction SilentlyContinue\r\n\
+               Set-ItemProperty -Path $mmcssKey -Name 'SFIO Priority' -Value 'High' -Type String -ErrorAction SilentlyContinue\r\n\
+             }}\r\n\
            }}\r\n\
            Write-Output 'Recommended fixed pagefile size: {rec_pf_gb} GB (host RAM={} MB, current pagefile={} MB)'\r\n\
            Write-Output 'Recommended IpNetDriver MaxClientRate: {} B/s'\r\n\
@@ -2190,6 +2358,118 @@ mod tests {
         let hyg_p = export_ark_sys_hygiene_script(&dir, &audit, &plan).expect("hygiene script");
         let hyg_txt = fs::read_to_string(&hyg_p).expect("read hyg");
         assert!(hyg_txt.contains("-in @('GPU Priority', 'Priority')"), "SFIO Priority guard missing:\n{hyg_txt}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn arkz_unicode_collision_zipbomb_cap_and_rollback() {
+        // 1. Unicode case collision must be caught.
+        let err = check_archive_path_collisions(&["Årk/save.ark", "årk/save.ark"], "ARKZ v2");
+        assert!(err.is_err(), "expected Unicode case collision error");
+
+        // 2. Zip-bomb cap (> 4 GiB) must reject before creating any output file.
+        let dir = std::env::temp_dir().join(format!("ark_zipbomb_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let arc = dir.join("bomb.arkz");
+        let dst = dir.join("out");
+        let mut manifest = Vec::new();
+        manifest.extend_from_slice(&1u32.to_le_bytes()); // file_count = 1
+        manifest.extend_from_slice(&0u32.to_le_bytes()); // unique_count = 0
+        let rel = b"save.ark";
+        manifest.extend_from_slice(&(rel.len() as u32).to_le_bytes());
+        manifest.extend_from_slice(rel);
+        manifest.extend_from_slice(&(MAX_ARKZ_RESTORE_BYTES + 1).to_le_bytes()); // oversized flen
+        manifest.extend_from_slice(&0u32.to_le_bytes()); // 0 chunks
+        let m_sha = ark_sha256(&manifest);
+        let mut blob = Vec::new();
+        blob.extend_from_slice(&ARKZ_MAGIC);
+        blob.extend_from_slice(&ARKZ_VERSION_V2.to_le_bytes());
+        blob.extend_from_slice(&16u64.to_le_bytes()); // manifest_off = 16
+        blob.extend_from_slice(&(manifest.len() as u32).to_le_bytes());
+        blob.extend_from_slice(&m_sha);
+        blob.extend_from_slice(&manifest);
+        fs::write(&arc, &blob).expect("write bomb archive");
+        let r = restore_arkz_v2(&arc, &dst);
+        assert!(r.is_err(), "zip-bomb manifest must fail");
+        assert!(!dst.join("save.ark").exists(), "must not create output file on rejected zip-bomb");
+
+        // 3. Two-phase rollback leaves existing first file intact when second target is a directory.
+        let src_dir = dir.join("src");
+        let dst2 = dir.join("dst2");
+        fs::create_dir_all(&src_dir).expect("mkdir src");
+        fs::create_dir_all(&dst2).expect("mkdir dst2");
+        fs::write(src_dir.join("a.ark"), b"NEW_DATA_A").expect("write a");
+        fs::write(src_dir.join("b.ark"), b"NEW_DATA_B").expect("write b");
+        let good_arc = dir.join("good.arkz");
+        backup_ark_saves_pzr1(&src_dir, &good_arc).expect("backup");
+        fs::write(dst2.join("a.ark"), b"ORIG_DATA_A").expect("write orig a");
+        fs::create_dir_all(dst2.join("b.ark")).expect("block b with dir");
+        let rb = restore_ark_saves_pzr1(&good_arc, &dst2);
+        assert!(rb.is_err(), "expected failure when target b.ark is a directory");
+        assert_eq!(
+            fs::read(dst2.join("a.ark")).expect("read a after rollback"),
+            b"ORIG_DATA_A",
+            "two-phase rollback must preserve original a.ark"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pass2_arkz_v2_in_loop_zipbomb_and_wof_large_blocklist() {
+        let dir = std::env::temp_dir().join(format!("ark_pass2_data_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        // 1. ARKZ v2 with expected_flen = 0 referencing a valid 16-byte chunk must fail in-loop before writing.
+        let chunk_raw = vec![0x42u8; 16];
+        let c_sha = ark_sha256(&chunk_raw);
+        let mut blob = Vec::new();
+        blob.extend_from_slice(&ARKZ_MAGIC);
+        blob.extend_from_slice(&ARKZ_VERSION_V2.to_le_bytes());
+        let hdr_placeholder_pos = blob.len();
+        blob.extend_from_slice(&0u64.to_le_bytes()); // manifest_off placeholder
+        blob.extend_from_slice(&0u32.to_le_bytes()); // manifest_len placeholder
+        blob.extend_from_slice(&[0u8; 32]); // manifest_sha placeholder
+        let chunk_off = blob.len() as u64;
+        blob.push(0); // codec = raw
+        blob.extend_from_slice(&(chunk_raw.len() as u32).to_le_bytes());
+        blob.extend_from_slice(&(chunk_raw.len() as u32).to_le_bytes());
+        blob.extend_from_slice(&c_sha);
+        blob.extend_from_slice(&chunk_raw);
+        let manifest_off = blob.len() as u64;
+        let mut manifest = Vec::new();
+        manifest.extend_from_slice(&1u32.to_le_bytes()); // file_count
+        manifest.extend_from_slice(&1u32.to_le_bytes()); // unique_count
+        manifest.extend_from_slice(&chunk_off.to_le_bytes());
+        let rel = b"tiny.ark";
+        manifest.extend_from_slice(&(rel.len() as u32).to_le_bytes());
+        manifest.extend_from_slice(rel);
+        manifest.extend_from_slice(&0u64.to_le_bytes()); // lied flen = 0
+        manifest.extend_from_slice(&1u32.to_le_bytes()); // 1 chunk of 16 bytes
+        manifest.extend_from_slice(&0u32.to_le_bytes());
+        let m_sha = ark_sha256(&manifest);
+        blob.extend_from_slice(&manifest);
+        blob[hdr_placeholder_pos..hdr_placeholder_pos + 8].copy_from_slice(&manifest_off.to_le_bytes());
+        blob[hdr_placeholder_pos + 8..hdr_placeholder_pos + 12].copy_from_slice(&(manifest.len() as u32).to_le_bytes());
+        blob[hdr_placeholder_pos + 12..hdr_placeholder_pos + 44].copy_from_slice(&m_sha);
+        let arc = dir.join("lied_flen.arkz");
+        let out = dir.join("out");
+        fs::write(&arc, &blob).expect("write");
+        assert!(restore_arkz_v2(&arc, &out).is_err(), "in-loop flen overflow must fail");
+        assert!(!out.join("tiny.ark").exists());
+
+        // 2. WOF scanner skips >= 256 KiB .exe and .ark files before stratified entropy scan.
+        let scan_dir = dir.join("wof_scan");
+        fs::create_dir_all(&scan_dir).expect("mkdir scan");
+        let zeros = vec![0u8; 300 * 1024];
+        fs::write(scan_dir.join("game.exe"), &zeros).expect("write exe");
+        fs::write(scan_dir.join("world.ark"), &zeros).expect("write ark");
+        let rep = scan_ark_storage_entropy(&scan_dir, 64);
+        assert_eq!(rep.lzx_files, 0, "blocked .exe/.ark must never be LZX candidates");
+        assert_eq!(rep.xpress_files, 0, "blocked .exe/.ark must never be XPRESS candidates");
+        assert_eq!(rep.skipped_files, 2);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

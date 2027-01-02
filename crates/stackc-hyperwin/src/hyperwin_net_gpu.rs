@@ -10,8 +10,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use stackc::deep_entropy_stream::DeepEntropyStream;
 use stackc::deep_hw::{dir_size_bytes_bounded, HardwareProfile};
 use stackc::deep_neuro_math::{swar21_pack_objectives, swar21_pareto_nondominated};
+use crate::hyperwin_gov_opt::ThermalParticleFilter;
+use crate::hyperwin_sec_lhl::{
+    build_hardened_dns_query, dns_probe_jitter_ms, validate_dns_reply,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GpuPrefMode {
@@ -112,6 +117,7 @@ pub struct ThermalVramForecast {
 
 pub struct ThermalSlopeTracker {
     samples: VecDeque<(Instant, u32, u32)>,
+    pf: ThermalParticleFilter,
 }
 
 impl Default for ThermalSlopeTracker {
@@ -124,6 +130,7 @@ impl ThermalSlopeTracker {
     pub fn new() -> Self {
         Self {
             samples: VecDeque::with_capacity(16),
+            pf: ThermalParticleFilter::new(),
         }
     }
 
@@ -153,6 +160,19 @@ impl ThermalSlopeTracker {
             if dt >= 0.5 && hw.gpu.nvidia_temp_c > 0 && temp0 > 0 {
                 slope_10s = ((hw.gpu.nvidia_temp_c as f32 - temp0 as f32) / dt) * 10.0;
             }
+        }
+        let dt_step = if self.samples.len() >= 2 {
+            let prev = self.samples[self.samples.len() - 2].0;
+            now.saturating_duration_since(prev).as_secs_f32().max(0.5)
+        } else {
+            1.0
+        };
+        let mut pf_stream = DeepEntropyStream::from_hw_lhl("hw_therm_pf");
+        let (_pf_t, pf_slope, _pf_proj) =
+            self.pf
+                .update(dt_step, hw.gpu.nvidia_temp_c as f32, vram_pct as f32, &mut pf_stream);
+        if self.samples.len() >= 3 && hw.gpu.nvidia_temp_c > 0 {
+            slope_10s = 0.60 * slope_10s + 0.40 * pf_slope;
         }
         let proj_15s = (hw.gpu.nvidia_temp_c as f32) + slope_10s * 1.5;
         let throttle_imminent =
@@ -1212,24 +1232,6 @@ pub fn rank_dns_results_pareto(mut entries: Vec<DnsResolverBench>) -> Vec<DnsRes
     entries
 }
 
-fn build_dns_query_packet(id: u16) -> [u8; 29] {
-    // Minimal RFC 1035 DNS A query for `a.root-servers.net`? No: `example.com` (IN A)
-    let mut pkt = [0u8; 29];
-    pkt[0] = (id >> 8) as u8;
-    pkt[1] = id as u8;
-    pkt[2] = 0x01; // RD=1
-    pkt[5] = 0x01; // QDCOUNT=1
-    // 7 `example` 3 `com` 0
-    pkt[12] = 7;
-    pkt[13..20].copy_from_slice(b"example");
-    pkt[20] = 3;
-    pkt[21..24].copy_from_slice(b"com");
-    pkt[24] = 0;
-    pkt[26] = 1; // QTYPE = A
-    pkt[28] = 1; // QCLASS = IN
-    pkt
-}
-
 pub fn default_dns_resolvers_placeholder() -> Vec<DnsResolverBench> {
     [
         ("Cloudflare", "1.1.1.1"),
@@ -1282,18 +1284,32 @@ pub fn benchmark_dns_resolvers_pareto() -> Vec<DnsResolverBench> {
                     .parse()
                     .unwrap_or_else(|_| SocketAddr::from((Ipv4Addr::new(1, 1, 1, 1), 53)));
                 let mut rx = [0u8; 256];
+                let mut dns_stream =
+                    DeepEntropyStream::from_hw_lhl(&format!("hw_dns_r{}", idx));
                 for probe in 0..3u16 {
-                    let pkt = build_dns_query_packet(0x4100 + ((idx as u16) << 4) + probe);
+                    if probe > 0 {
+                        std::thread::sleep(Duration::from_millis(dns_probe_jitter_ms(&mut dns_stream)));
+                    }
+                    let (txid, pkt) = build_hardened_dns_query(&mut dns_stream);
                     let t0 = Instant::now();
                     if sock.send_to(&pkt, target).is_ok() {
                         match sock.recv_from(&mut rx) {
-                            Ok((n, _)) if n >= 12 => {
-                                rtts.push(t0.elapsed().as_secs_f64() * 1000.0);
+                            Ok((n, from_addr)) => {
+                                let (valid, _spoof) =
+                                    validate_dns_reply(&rx[..n], txid, target.ip(), from_addr);
+                                if valid {
+                                    rtts.push(t0.elapsed().as_secs_f64() * 1000.0);
+                                } else {
+                                    lost += 1;
+                                }
                             }
                             _ => lost += 1,
                         }
                     } else {
                         lost += 1;
+                    }
+                    if lost >= 2 && rtts.is_empty() {
+                        break;
                     }
                 }
                 let loss_pct = (lost as f64) * 100.0 / 3.0;

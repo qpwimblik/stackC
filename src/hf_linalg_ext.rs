@@ -514,6 +514,90 @@ pub fn randomized_svd_f64(
     (u_out, s_all[..r].to_vec(), vt_out)
 }
 
+/// Randomized Halko-Martinsson-Tropp SVD using Gaussian sketching from `DeepEntropyStream`.
+pub fn randomized_svd_f64_stream(
+    a: &[f64],
+    m: usize,
+    n: usize,
+    rank: usize,
+    oversample: usize,
+    power_iters: usize,
+    stream: &mut crate::deep_entropy_stream::DeepEntropyStream,
+) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    if m == 0 || n == 0 || rank == 0 || a.len() < m.saturating_mul(n) {
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
+    let k = (rank + oversample).min(m).min(n).max(1);
+    let mut omega = vec![0.0_f64; n * k];
+    for o in &mut omega {
+        *o = stream.next_normal_f64();
+    }
+    let mut y = vec![0.0_f64; m * k];
+    for i in 0..m {
+        for c in 0..k {
+            let mut s = 0.0_f64;
+            for j in 0..n {
+                s += a[i * n + j] * omega[j * k + c];
+            }
+            y[i * k + c] = s;
+        }
+    }
+    let (mut q, _) = qr_householder_f64(&y, m, k);
+    for _ in 0..power_iters {
+        let mut z = vec![0.0_f64; n * k];
+        for j in 0..n {
+            for c in 0..k {
+                let mut s = 0.0_f64;
+                for i in 0..m {
+                    s += a[i * n + j] * q[i * k + c];
+                }
+                z[j * k + c] = s;
+            }
+        }
+        let (qz, _) = qr_householder_f64(&z, n, k);
+        let mut y2 = vec![0.0_f64; m * k];
+        for i in 0..m {
+            for c in 0..k {
+                let mut s = 0.0_f64;
+                for j in 0..n {
+                    s += a[i * n + j] * qz[j * k + c];
+                }
+                y2[i * k + c] = s;
+            }
+        }
+        q = qr_householder_f64(&y2, m, k).0;
+    }
+    let mut bt = vec![0.0_f64; n * k];
+    for j in 0..n {
+        for c in 0..k {
+            let mut s = 0.0_f64;
+            for i in 0..m {
+                s += q[i * k + c] * a[i * n + j];
+            }
+            bt[j * k + c] = s;
+        }
+    }
+    let (v_mat, s_all, ut_mat) = jacobi_svd_f64(&bt, n, k, 24);
+    let r = rank.min(k);
+    let mut u_out = vec![0.0_f64; m * r];
+    for i in 0..m {
+        for j in 0..r {
+            let mut s = 0.0_f64;
+            for c in 0..k {
+                s += q[i * k + c] * ut_mat[j * k + c];
+            }
+            u_out[i * r + j] = s;
+        }
+    }
+    let mut vt_out = vec![0.0_f64; r * n];
+    for j in 0..r {
+        for i in 0..n {
+            vt_out[j * n + i] = v_mat[i * k + j];
+        }
+    }
+    (u_out, s_all[..r].to_vec(), vt_out)
+}
+
 // ============================================================================
 // 4. Sparse CSR Jacobi-PCG Krylov Solver (Fluid Poisson / Elliptic PDEs)
 // ============================================================================
@@ -629,6 +713,88 @@ impl CmaEsOptimizer {
             pop.push((x, z));
         }
         pop
+    }
+
+    /// Samples `lambda` points using caller-supplied standard normals, optionally in
+    /// antithetic mirrored pairs `(z, -z)` to halve gradient/rank variance at small budgets.
+    pub fn sample_population_with_normals<F: FnMut() -> f64>(
+        &mut self,
+        lambda: usize,
+        mirrored: bool,
+        mut next_normal: F,
+    ) -> Vec<(Vec<f64>, Vec<f64>)> {
+        let d = self.dim;
+        let n = lambda.max(1);
+        let mut pop = Vec::with_capacity(n);
+        let transform = |mean: &[f64], chol_a: &[f64], sigma: f64, z: &[f64]| -> Vec<f64> {
+            let mut x = mean.to_vec();
+            for (i, xi) in x.iter_mut().enumerate() {
+                let mut s = 0.0_f64;
+                for (j, &zj) in z.iter().enumerate().take(i + 1) {
+                    s += chol_a[i * d + j] * zj;
+                }
+                *xi += sigma * s;
+            }
+            x
+        };
+        if mirrored && n >= 2 {
+            let pairs = n / 2;
+            for _ in 0..pairs {
+                let z: Vec<f64> = (0..d).map(|_| next_normal()).collect();
+                let zn: Vec<f64> = z.iter().map(|&v| -v).collect();
+                let xp = transform(&self.mean, &self.chol_a, self.sigma, &z);
+                let xn = transform(&self.mean, &self.chol_a, self.sigma, &zn);
+                pop.push((xp, z));
+                pop.push((xn, zn));
+            }
+            if n % 2 == 1 {
+                let z: Vec<f64> = (0..d).map(|_| next_normal()).collect();
+                let x = transform(&self.mean, &self.chol_a, self.sigma, &z);
+                pop.push((x, z));
+            }
+        } else {
+            for _ in 0..n {
+                let z: Vec<f64> = (0..d).map(|_| next_normal()).collect();
+                let x = transform(&self.mean, &self.chol_a, self.sigma, &z);
+                pop.push((x, z));
+            }
+        }
+        pop
+    }
+
+    /// Samples `lambda` points directly from an LHL-seeded replayable `DeepEntropyStream`.
+    pub fn sample_population_stream(
+        &mut self,
+        lambda: usize,
+        mirrored: bool,
+        stream: &mut crate::deep_entropy_stream::DeepEntropyStream,
+    ) -> Vec<(Vec<f64>, Vec<f64>)> {
+        self.sample_population_with_normals(lambda, mirrored, || stream.next_normal_f64())
+    }
+
+    /// Performs an IPOP restart: relocates mean, resets step-size and Cholesky factor to identity.
+    pub fn restart_ipop(&mut self, mut new_mean: Vec<f64>, new_sigma: f64) {
+        new_mean.resize(self.dim, 0.0);
+        self.mean = new_mean;
+        self.sigma = if new_sigma.is_finite() { new_sigma.clamp(1e-4, 2.0) } else { 0.40 };
+        self.chol_a.fill(0.0);
+        for i in 0..self.dim {
+            self.chol_a[i * self.dim + i] = 1.0;
+        }
+        self.p_sigma.fill(0.0);
+        self.p_c.fill(0.0);
+    }
+
+    /// Returns a fast diagonal condition-number proxy (`max |A_ii| / min |A_ii|`).
+    pub fn condition_proxy(&self) -> f64 {
+        let mut min_d = f64::INFINITY;
+        let mut max_d = 0.0_f64;
+        for i in 0..self.dim {
+            let v = self.chol_a[i * self.dim + i].abs();
+            if v < min_d { min_d = v; }
+            if v > max_d { max_d = v; }
+        }
+        max_d / min_d.max(1e-9)
     }
 
     pub fn update(&mut self, ranked: &[(Vec<f64>, Vec<f64>)]) {
@@ -827,5 +993,100 @@ mod tests {
         // (1,1,1) vol=1; (0.5,2,0.5) adds 0.5*(2-1)*0.5 = 0.25 -> total exact HV = 1.25!
         let hv = exact_hypervolume_3d(&[[1.0, 1.0, 1.0], [0.5, 2.0, 0.5]], [0.0, 0.0, 0.0]);
         assert!((hv - 1.25).abs() < 1e-12, "hv={}", hv);
+    }
+
+    #[test]
+    fn cma_es_stream_mirrored_and_ipop_restart() {
+        let mut stream = crate::deep_entropy_stream::DeepEntropyStream::from_seed_bytes(
+            [0x5Au8; 32],
+            "cma_stream_test",
+            false,
+        );
+        let init = vec![1.2, -1.1, 0.9, -0.8, 0.7, -0.6];
+        let mut opt = CmaEsOptimizer::new(init, 0.6, 13);
+
+        // Verify antithetic mirrored pairs (z[2k] == -z[2k+1])
+        let check_pop = opt.sample_population_stream(6, true, &mut stream);
+        assert_eq!(check_pop.len(), 6);
+        for k in 0..3 {
+            for j in 0..6 {
+                assert!((check_pop[2 * k].1[j] + check_pop[2 * k + 1].1[j]).abs() < 1e-12);
+            }
+        }
+
+        // Verify convergence on a rotated coupled 6D quadratic
+        let loss_fn = |x: &[f64]| -> f64 {
+            let mut s = 0.0_f64;
+            for i in 0..6 {
+                let d = x[i] - 0.1 * x[(i + 1) % 6];
+                s += (1.0 + 0.3 * (i as f64)) * d * d;
+            }
+            s
+        };
+        let init_loss = loss_fn(&opt.mean);
+        for _ in 0..35 {
+            let mut pop = opt.sample_population_stream(12, true, &mut stream);
+            pop.sort_by(|a, b| loss_fn(&a.0).total_cmp(&loss_fn(&b.0)));
+            opt.update(&pop);
+        }
+        let end_loss = loss_fn(&opt.mean);
+        assert!(end_loss < init_loss * 0.15, "init={} end={}", init_loss, end_loss);
+        assert!(opt.condition_proxy().is_finite() && opt.condition_proxy() >= 1.0);
+
+        // Verify clean IPOP restart
+        opt.restart_ipop(vec![0.2; 6], 0.42);
+        assert!((opt.sigma - 0.42).abs() < 1e-12);
+        assert!((opt.condition_proxy() - 1.0).abs() < 1e-12);
+        assert!(opt.p_sigma.iter().all(|&v| v == 0.0));
+        assert!(opt.p_c.iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn randomized_svd_stream_recovers_low_rank_matrix_accurately() {
+        let mut stream = crate::deep_entropy_stream::DeepEntropyStream::from_seed_bytes(
+            [0x73u8; 32],
+            "rsvd_stream_test",
+            false,
+        );
+        let (m, n, r) = (16usize, 64usize, 3usize);
+        let sig = [5.0_f64, 2.5, 1.2];
+        // Build orthonormal U0 (16x3) and V0 (64x3) via Householder QR on Gaussian matrices
+        let mut raw_u = vec![0.0_f64; m * r];
+        for v in &mut raw_u {
+            *v = stream.next_normal_f64();
+        }
+        let (u0, _) = qr_householder_f64(&raw_u, m, r);
+        let mut raw_v = vec![0.0_f64; n * r];
+        for v in &mut raw_v {
+            *v = stream.next_normal_f64();
+        }
+        let (v0, _) = qr_householder_f64(&raw_v, n, r);
+        let mut a = vec![0.0_f64; m * n];
+        for i in 0..m {
+            for j in 0..n {
+                let mut acc = 0.0_f64;
+                for k in 0..r {
+                    acc += u0[i * r + k] * sig[k] * v0[j * r + k];
+                }
+                a[i * n + j] = acc;
+            }
+        }
+        let (u, s, vt) = randomized_svd_f64_stream(&a, m, n, r, 4, 2, &mut stream);
+        assert_eq!(s.len(), r);
+        for k in 0..r {
+            assert!((s[k] - sig[k]).abs() < 1e-6, "s[{k}]={} expected {}", s[k], sig[k]);
+        }
+        let mut err2 = 0.0_f64;
+        for i in 0..m {
+            for j in 0..n {
+                let mut rec = 0.0_f64;
+                for k in 0..r {
+                    rec += u[i * r + k] * s[k] * vt[k * n + j];
+                }
+                let d = a[i * n + j] - rec;
+                err2 += d * d;
+            }
+        }
+        assert!(err2.sqrt() < 1e-6, "frob err={}", err2.sqrt());
     }
 }

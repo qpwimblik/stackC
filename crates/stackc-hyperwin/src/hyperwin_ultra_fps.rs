@@ -7,7 +7,11 @@
 use std::time::Instant;
 
 use stackc::altbt_swar::BalTrit64;
-use stackc::deep_neuro_math::{hf_glome_geodesic_sim, hf_glome_s3_lift_4x, hf_smooth_route_score};
+use stackc::deep_entropy_stream::DeepEntropyStream;
+use stackc::deep_neuro_math::{
+    hf_glome_geodesic_sim, hf_glome_s3_lift_4x, hf_smooth_route_score,
+};
+use crate::hyperwin_gov_opt::MpvTierBandit;
 use stackc::hf_tspline_gpu::{run_tspline_ultra_fps_3d_bench, TsplineUltraFps3dReport};
 use stackc::hf_vision::{detect_dual_pole_saliency, hf_foveal_inv_warp_1d, hf_foveal_warp_1d};
 pub use crate::hyperwin_live_fg::{
@@ -90,6 +94,7 @@ pub struct UltraFpsSuiteReport {
 pub struct LiveMpvTierGovernor {
     current_tier: String,
     hold_ticks: u8,
+    bandit: MpvTierBandit,
 }
 
 impl Default for LiveMpvTierGovernor {
@@ -103,6 +108,7 @@ impl LiveMpvTierGovernor {
         Self {
             current_tier: "ULTRA_FOVEA".to_string(),
             hold_ticks: 0,
+            bandit: MpvTierBandit::new(),
         }
     }
 
@@ -151,7 +157,20 @@ impl LiveMpvTierGovernor {
             _ => 0.72,
         };
         let stability = hf_smooth_route_score(q_tier, therm_slack, late_slack, 1.0);
-        (&self.current_tier, stability)
+        let feat: [f64; 8] = [
+            q_tier as f64,
+            therm_slack as f64,
+            (dwm_delta_late as f64).min(4.0) / 4.0,
+            (dwm_delta_drop as f64).min(4.0) / 4.0,
+            if saccade_active { 1.0 } else { 0.0 },
+            late_slack as f64,
+            (temp_slope.max(0.0) / 4.0).clamp(0.0, 1.0) as f64,
+            1.0,
+        ];
+        let mut b_stream = DeepEntropyStream::from_hw_lhl("hw_mpv_tier");
+        let learned = self.bandit.evaluate_and_update(&feat, stability as f64, &mut b_stream);
+        let blended = (0.85 * stability + 0.15 * learned).clamp(0.0, 1.0);
+        (&self.current_tier, blended)
     }
 }
 

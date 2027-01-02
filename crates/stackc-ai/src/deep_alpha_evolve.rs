@@ -14,12 +14,17 @@ pub use stackc_lm::deep_alpha_evolve_tools::*;
 
 use stackc_lm::deep_ai_router::{
     build_deep_calc_ai_context, format_neural_notes_block, format_rag_context_block,
-    global_opt_propose_track_candidates, global_opt_record_track_outcome, map_focus_to_rag_domain,
+    global_opt_record_track_outcome, map_focus_to_rag_domain,
     pack_context_for_inkling_baltrit64, prepare_vram_for_route, record_neural_note,
     record_router_batch_telemetry, select_ai_route, AiRouteTier,
 };
 use crate::deep_arch_audit::load_arch_audit_state;
 use crate::deep_brains::read_brains_summary;
+use crate::deep_evolve_opt::{
+    eval_wasserstein_dro_6d, load_or_init_evolve_opt, save_evolve_opt, EvolveOptP1State,
+    ProposedTrackCand, TrackBanditP1, TrackFeatureInput,
+};
+use stackc::deep_entropy_stream::DeepEntropyStream;
 use stackc::deep_io::{
     append_progress_log_entry, append_rolling_ledger, compute_workspace_fingerprint, now_secs,
     read_text_lossy, sanitize_field, write_atomic_str,
@@ -64,6 +69,10 @@ pub struct AlphaEvolveTrack {
     pub no_gain_streak: usize,
     pub demand_score: f64,
     pub prune_reason: String,
+    pub best_hv3d: f64,
+    pub last_dro_score: f64,
+    pub ipop_restarts: usize,
+    pub last_seed_hex: String,
 }
 
 #[derive(Clone, Debug)]
@@ -141,6 +150,12 @@ pub struct AlphaEvolveStepReport {
     pub active_tracks: usize,
     pub pruned_tracks: usize,
     pub proposals_pruned: usize,
+    pub dro_score: f64,
+    pub hv3d: f64,
+    pub hv3d_delta: f64,
+    pub ipop_restarted: bool,
+    pub seed_hex: String,
+    pub receipt_sha256: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -157,6 +172,7 @@ pub struct AlphaEvolveDemandReport {
 #[derive(Clone, Debug)]
 struct OracleEval {
     score: f64,
+    objectives: [f64; 3],
     genome: [f64; 6],
     finding: String,
     action_title: String,
@@ -190,6 +206,10 @@ fn default_tracks() -> Vec<AlphaEvolveTrack> {
             no_gain_streak: 0,
             demand_score: 0.90,
             prune_reason: String::new(),
+            best_hv3d: 0.0,
+            last_dro_score: 0.0,
+            ipop_restarts: 0,
+            last_seed_hex: String::new(),
         },
         AlphaEvolveTrack {
             id: "evo_arch_monolith_decomp".to_string(),
@@ -215,6 +235,10 @@ fn default_tracks() -> Vec<AlphaEvolveTrack> {
             no_gain_streak: 0,
             demand_score: 0.82,
             prune_reason: String::new(),
+            best_hv3d: 0.0,
+            last_dro_score: 0.0,
+            ipop_restarts: 0,
+            last_seed_hex: String::new(),
         },
         AlphaEvolveTrack {
             id: "evo_arch_boilerplate_dedup".to_string(),
@@ -240,6 +264,10 @@ fn default_tracks() -> Vec<AlphaEvolveTrack> {
             no_gain_streak: 0,
             demand_score: 0.78,
             prune_reason: String::new(),
+            best_hv3d: 0.0,
+            last_dro_score: 0.0,
+            ipop_restarts: 0,
+            last_seed_hex: String::new(),
         },
         AlphaEvolveTrack {
             id: "evo_ecstatica_simd_tile_sched".to_string(),
@@ -265,6 +293,10 @@ fn default_tracks() -> Vec<AlphaEvolveTrack> {
             no_gain_streak: 0,
             demand_score: 0.80,
             prune_reason: String::new(),
+            best_hv3d: 0.0,
+            last_dro_score: 0.0,
+            ipop_restarts: 0,
+            last_seed_hex: String::new(),
         },
         AlphaEvolveTrack {
             id: "evo_codebase_hw_conic_opt".to_string(),
@@ -290,6 +322,10 @@ fn default_tracks() -> Vec<AlphaEvolveTrack> {
             no_gain_streak: 0,
             demand_score: 0.86,
             prune_reason: String::new(),
+            best_hv3d: 0.0,
+            last_dro_score: 0.0,
+            ipop_restarts: 0,
+            last_seed_hex: String::new(),
         },
         AlphaEvolveTrack {
             id: "evo_hf_vision_optics".to_string(),
@@ -315,6 +351,10 @@ fn default_tracks() -> Vec<AlphaEvolveTrack> {
             no_gain_streak: 0,
             demand_score: 0.88,
             prune_reason: String::new(),
+            best_hv3d: 0.0,
+            last_dro_score: 0.0,
+            ipop_restarts: 0,
+            last_seed_hex: String::new(),
         },
     ]
 }
@@ -394,6 +434,10 @@ fn parse_track_line(line: &str) -> Option<AlphaEvolveTrack> {
                 "streak" => t.no_gain_streak = v.parse().unwrap_or(0),
                 "demand" => t.demand_score = v.parse::<f64>().unwrap_or(0.8).clamp(0.0, 1.0),
                 "prune_why" => t.prune_reason = v.trim().to_string(),
+                "hv3d" => t.best_hv3d = v.parse::<f64>().unwrap_or(0.0).clamp(0.0, 1.0),
+                "dro" => t.last_dro_score = v.parse::<f64>().unwrap_or(0.0).clamp(0.0, 100.0),
+                "ipop" => t.ipop_restarts = v.parse().unwrap_or(0),
+                "seed" => t.last_seed_hex = v.trim().to_string(),
                 _ => {}
             }
         }
@@ -442,7 +486,7 @@ pub fn save_alpha_evolve(ws: &Path, st: &mut AlphaEvolveState) -> Result<(), Str
     ));
     for t in &st.tracks {
         lines.push(format!(
-            "TRACK|id={}|domain={}|prio={}|share_pct={}|week_target={}|runs_week={}|total_runs={}|best={:.4}|base={:.4}|genome={}|proposals={}|gains={}|sc_ops={}|last_ts={}|pace={}|status={}|streak={}|demand={:.3}|prune_why={}|ai_model={}|targets={}|proposal={}|summary={}",
+            "TRACK|id={}|domain={}|prio={}|share_pct={}|week_target={}|runs_week={}|total_runs={}|best={:.4}|base={:.4}|genome={}|proposals={}|gains={}|sc_ops={}|last_ts={}|pace={}|status={}|streak={}|demand={:.3}|prune_why={}|hv3d={:.4}|dro={:.2}|ipop={}|seed={}|ai_model={}|targets={}|proposal={}|summary={}",
             t.id,
             t.domain,
             t.priority,
@@ -462,6 +506,10 @@ pub fn save_alpha_evolve(ws: &Path, st: &mut AlphaEvolveState) -> Result<(), Str
             t.no_gain_streak,
             t.demand_score,
             sanitize_field(&t.prune_reason),
+            t.best_hv3d,
+            t.last_dro_score,
+            t.ipop_restarts,
+            sanitize_field(&t.last_seed_hex),
             sanitize_field(&t.last_ai_model),
             sanitize_field(&t.target_files),
             sanitize_field(&t.last_proposal_path),
@@ -606,17 +654,6 @@ pub fn force_roll_alpha_evolve_week(ws: &Path) -> Result<(usize, String), String
     Ok((st.week_gen, format_alpha_evolve_compact(&st)))
 }
 
-fn track_key_for_ranges(ranges: &[(f64, f64); 6]) -> &'static str {
-    match (ranges[0].0 * 100.0).round() as i64 {
-        15 => "evo_ecstatica_real_gfx_phys",
-        200 => "evo_arch_monolith_decomp",
-        50 => "evo_arch_boilerplate_dedup",
-        1200 => "evo_ecstatica_simd_tile_sched",
-        400 => "evo_codebase_hw_conic_opt",
-        _ => "evo_hf_vision_optics",
-    }
-}
-
 fn track_ranges_for_domain(domain: &str) -> [(f64, f64); 6] {
     match domain {
         "ecstatica_real_gfx_phys" => [(0.15, 0.55), (0.45, 0.88), (0.85, 1.85), (0.60, 1.15), (0.08, 0.45), (1.15, 1.90)],
@@ -628,30 +665,9 @@ fn track_ranges_for_domain(domain: &str) -> [(f64, f64); 6] {
     }
 }
 
-fn mutate_genome(seed: &[f64; 6], step_idx: usize, ranges: [(f64, f64); 6]) -> [f64; 6] {
-    let key = track_key_for_ranges(&ranges);
-    let proposed = global_opt_propose_track_candidates(key, seed, &ranges, &[], step_idx, 32, 1);
-    proposed.into_iter().next().unwrap_or(*seed)
-}
-
-fn eval_ecstatica_real_gfx_phys(
-    pool: &ParallelPool,
-    cand_idx: usize,
-    seed: &[f64; 6],
-) -> OracleEval {
+fn eval_ecstatica_real_gfx_phys(pool: &ParallelPool, g: &[f64; 6]) -> OracleEval {
     // [kulla_gain, rayleigh_mie_g, curv_aa_slope, helmholtz_relax, vort_eps, fiber_c1_knee]
-    let g = mutate_genome(
-        seed,
-        cand_idx,
-        [
-            (0.15, 0.55),
-            (0.45, 0.88),
-            (0.85, 1.85),
-            (0.60, 1.15),
-            (0.08, 0.45),
-            (1.15, 1.90),
-        ],
-    );
+    let g = *g;
 
     let ctrls = [
         FieldController {
@@ -760,8 +776,11 @@ fn eval_ecstatica_real_gfx_phys(
         vis.seam_free_score,
         vis.foveal_gain_db
     );
+    let qual = (0.40 * div_score + 0.30 * vis.seam_free_score as f64 + 0.30 * vis.foveal_ssim as f64).clamp(0.0, 1.0);
+    let eff = (15.0 / (stats.total_ms as f64).max(0.5)).clamp(0.0, 1.0);
     OracleEval {
         score,
+        objectives: [qual, eff, 1.0],
         genome: g,
         finding,
         action_title: "Tune EcstaticaHF real PBR Kulla-Conty + Mie atmosphere + Helmholtz fluid parameters".to_string(),
@@ -770,20 +789,9 @@ fn eval_ecstatica_real_gfx_phys(
     }
 }
 
-fn eval_arch_monolith(ws: &Path, cand_idx: usize, seed: &[f64; 6]) -> OracleEval {
+fn eval_arch_monolith(ws: &Path, g: &[f64; 6]) -> OracleEval {
     // [submodules, cohesion, max_coupling, max_fn_loc_target, zero_cycle_bias, api_narrowing]
-    let g = mutate_genome(
-        seed,
-        cand_idx,
-        [
-            (2.0, 5.0),
-            (0.65, 0.96),
-            (0.05, 0.35),
-            (250.0, 600.0),
-            (0.0, 0.10),
-            (0.70, 0.98),
-        ],
-    );
+    let g = *g;
     let arch = load_arch_audit_state(ws);
     let open_mono = arch
         .findings
@@ -806,8 +814,11 @@ fn eval_arch_monolith(ws: &Path, cand_idx: usize, seed: &[f64; 6]) -> OracleEval
         "score={:.2}|open_monoliths={}|cycles={}|top={}|split_parts={:.1}|cohesion={:.2}|fn_cap={:.0}",
         score, open_mono, arch.cycles_detected, top_mono, g[0], g[1], g[3]
     );
+    let qual = (0.50 * coh_score + 0.50 * cyc_bonus).clamp(0.0, 1.0);
+    let eff = (0.50 * cpl_score + 0.50 * fn_score).clamp(0.0, 1.0);
     OracleEval {
         score,
+        objectives: [qual, eff, 1.0],
         genome: g,
         finding,
         action_title: format!("Split monolith {} cleanly into focused cycle-free submodules", top_mono),
@@ -816,20 +827,9 @@ fn eval_arch_monolith(ws: &Path, cand_idx: usize, seed: &[f64; 6]) -> OracleEval
     }
 }
 
-fn eval_arch_boilerplate(ws: &Path, cand_idx: usize, seed: &[f64; 6]) -> OracleEval {
+fn eval_arch_boilerplate(ws: &Path, g: &[f64; 6]) -> OracleEval {
     // [shared_ratio, param_clarity, min_copies, target_loc_reclaim, helper_cohesion, safety_weight]
-    let g = mutate_genome(
-        seed,
-        cand_idx,
-        [
-            (0.50, 0.95),
-            (0.65, 0.98),
-            (2.0, 4.0),
-            (60.0, 260.0),
-            (0.65, 0.98),
-            (0.80, 1.0),
-        ],
-    );
+    let g = *g;
     let arch = load_arch_audit_state(ws);
     let open_dups = arch
         .findings
@@ -849,8 +849,11 @@ fn eval_arch_boilerplate(ws: &Path, cand_idx: usize, seed: &[f64; 6]) -> OracleE
         "score={:.2}|open_dups={}|dup_groups={}|top={}|reclaim_loc={:.0}|param_clarity={:.2}",
         score, open_dups, arch.dup_fn_groups, top_dup, g[3], g[1]
     );
+    let qual = (0.50 * g[0] + 0.50 * cyc_bonus).clamp(0.0, 1.0);
+    let eff = (0.50 * reclaim_score + 0.50 * g[1]).clamp(0.0, 1.0);
     OracleEval {
         score,
+        objectives: [qual, eff, 1.0],
         genome: g,
         finding,
         action_title: format!("Consolidate duplicated helpers in {} into shared leaf module", top_dup),
@@ -859,20 +862,9 @@ fn eval_arch_boilerplate(ws: &Path, cand_idx: usize, seed: &[f64; 6]) -> OracleE
     }
 }
 
-fn eval_ecstatica_tile_sched(pool: &ParallelPool, cand_idx: usize, seed: &[f64; 6]) -> OracleEval {
+fn eval_ecstatica_tile_sched(pool: &ParallelPool, g: &[f64; 6]) -> OracleEval {
     // [quad_split_thresh, grain_size, cache_bias, dof_skip_eps, quant_bits_pref, smooth_tol]
-    let g = mutate_genome(
-        seed,
-        cand_idx,
-        [
-            (12.0, 24.0),
-            (1.0, 6.0),
-            (0.75, 1.0),
-            (0.15, 0.55),
-            (10.0, 14.0),
-            (0.65, 0.95),
-        ],
-    );
+    let g = *g;
     let w = 320usize;
     let h = 180usize;
     let mut st = ModelSceneState::new(0, 0);
@@ -924,6 +916,7 @@ fn eval_ecstatica_tile_sched(pool: &ParallelPool, cand_idx: usize, seed: &[f64; 
     );
     OracleEval {
         score,
+        objectives: [vis_qual, speed_score, 1.0],
         genome: g,
         finding,
         action_title: "Optimize EcstaticaHF SIMD tile scheduling and quadrant tail balance".to_string(),
@@ -932,20 +925,9 @@ fn eval_ecstatica_tile_sched(pool: &ParallelPool, cand_idx: usize, seed: &[f64; 
     }
 }
 
-fn eval_codebase_hw_conic_opt(ws: &Path, cand_idx: usize, seed: &[f64; 6]) -> OracleEval {
+fn eval_codebase_hw_conic_opt(ws: &Path, g: &[f64; 6]) -> OracleEval {
     // [simd_lanes, conic_ecc, conic_focus, pcore_ratio, batch_kb, health_target]
-    let g = mutate_genome(
-        seed,
-        cand_idx,
-        [
-            (4.0, 16.0),
-            (0.95, 1.85),
-            (1.10, 2.25),
-            (0.65, 1.00),
-            (32.0, 128.0),
-            (0.90, 1.00),
-        ],
-    );
+    let g = *g;
     let (simd_gf, scalar_gf, speedup, diff) = benchmark_simd_dot_vs_scalar(256, 40_000);
     let arch = load_arch_audit_state(ws);
     let hf_line = read_hf_conic_one_liner(ws);
@@ -971,8 +953,10 @@ fn eval_codebase_hw_conic_opt(ws: &Path, cand_idx: usize, seed: &[f64; 6]) -> Or
         "score={:.2}|simd_gf={:.2}|scalar_gf={:.2}|speedup={:.2}x|diff={:.2e}|arch={}/100|conic_best={:.2}|cull={:.1}%|tile={:.1}us|ecc={:.2}",
         score, simd_gf, scalar_gf, speedup, diff, arch.arch_health, hf_best, hf_cull, hf_tile_us, g[1]
     );
+    let qual = (0.50 * conic_norm + 0.50 * aniso_norm).clamp(0.0, 1.0);
     OracleEval {
         score,
+        objectives: [qual, speed_norm, 1.0],
         genome: g,
         finding,
         action_title: "Optimize AVX2+FMA SIMD kernels, P-core affinity, and hyper-focal conic evaluation".to_string(),
@@ -981,23 +965,17 @@ fn eval_codebase_hw_conic_opt(ws: &Path, cand_idx: usize, seed: &[f64; 6]) -> Or
     }
 }
 
-fn eval_hf_vision_optics(pool: &ParallelPool, cand_idx: usize, seed: &[f64; 6]) -> OracleEval {
+fn eval_hf_vision_optics(pool: &ParallelPool, g: &[f64; 6]) -> OracleEval {
     // [foveal_focus, glome_scale, trit_deadzone, seam_weight, dual_pole_sep, snake_ring_bias]
-    let g = mutate_genome(
-        seed,
-        cand_idx,
-        [
-            (3.00, 24.00),
-            (0.25, 1.25),
-            (0.03, 0.22),
-            (0.15, 0.65),
-            (0.15, 0.45),
-            (0.15, 0.85),
-        ],
-    );
+    let g = *g;
     let rep = hf_vision::eval_hf_vision_alpha_oracle(pool, &g);
+    let qual = (0.50 * rep.clean_seam_free as f64 + 0.50 * rep.injected_seam_detect as f64).clamp(0.0, 1.0);
+    let eff = (0.50 * (rep.snake_locality_gain as f64 / 2.0).clamp(0.0, 1.0)
+        + 0.50 * (10.0 / rep.elapsed_ms.max(0.5)).clamp(0.0, 1.0))
+        .clamp(0.0, 1.0);
     OracleEval {
         score: rep.score,
+        objectives: [qual, eff, 1.0],
         genome: g,
         finding: rep.summary,
         action_title: "Tune Hyper-Focal asinh retinotopy, S^3 glome conformal vision, and BalTrit64 visual oracle".to_string(),
@@ -1006,19 +984,19 @@ fn eval_hf_vision_optics(pool: &ParallelPool, cand_idx: usize, seed: &[f64; 6]) 
     }
 }
 
-fn evaluate_track_candidate(
+fn evaluate_track_genome(
     ws: &Path,
     pool: &ParallelPool,
     track: &AlphaEvolveTrack,
-    cand_idx: usize,
+    g: &[f64; 6],
 ) -> OracleEval {
     match track.domain.as_str() {
-        "ecstatica_real_gfx_phys" => eval_ecstatica_real_gfx_phys(pool, cand_idx, &track.best_genome),
-        "arch_monolith_split" => eval_arch_monolith(ws, cand_idx, &track.best_genome),
-        "arch_dup_boilerplate" => eval_arch_boilerplate(ws, cand_idx, &track.best_genome),
-        "codebase_hw_conic_opt" => eval_codebase_hw_conic_opt(ws, cand_idx, &track.best_genome),
-        "hf_vision_optics" => eval_hf_vision_optics(pool, cand_idx, &track.best_genome),
-        _ => eval_ecstatica_tile_sched(pool, cand_idx, &track.best_genome),
+        "ecstatica_real_gfx_phys" => eval_ecstatica_real_gfx_phys(pool, g),
+        "arch_monolith_split" => eval_arch_monolith(ws, g),
+        "arch_dup_boilerplate" => eval_arch_boilerplate(ws, g),
+        "codebase_hw_conic_opt" => eval_codebase_hw_conic_opt(ws, g),
+        "hf_vision_optics" => eval_hf_vision_optics(pool, g),
+        _ => eval_ecstatica_tile_sched(pool, g),
     }
 }
 
@@ -1339,10 +1317,12 @@ pub fn unprune_alpha_evolve_tracks(ws: &Path, target: &str) -> Result<Vec<String
 
 fn select_next_track_idx(
     st: &AlphaEvolveState,
+    opt_st: &EvolveOptP1State,
     forced_track: Option<&str>,
     now_s: u64,
     brain_action: &str,
     brain_dsl: &str,
+    stream: &mut DeepEntropyStream,
 ) -> Option<usize> {
     if let Some(fid) = forced_track {
         if let Some(pos) = st
@@ -1369,9 +1349,20 @@ fn select_next_track_idx(
         let tgt = t.weekly_target_units.max(1) as f64;
         let done_frac = (t.runs_this_week as f64) / tgt;
         let lag = elapsed_frac - done_frac;
-        let weight = (t.priority as f64) * 0.12 + (t.load_share_pct as f64) * 0.01;
         let boost = brain_track_boost(t, brain_action, brain_dsl);
-        let urgency = t.demand_score + lag + weight + boost - (t.runs_this_week as f64) * 0.002;
+        let trk_opt = opt_st.track_ref(&t.id);
+        let inp = TrackFeatureInput {
+            gain_rate: (t.verified_gains as f64) / (t.total_runs.max(1) as f64),
+            headroom: ((100.0 - t.best_score) / 100.0).clamp(0.02, 1.0),
+            no_gain_streak: t.no_gain_streak,
+            lag,
+            ema_eval_ms: trk_opt.map_or(12.0, |o| o.ema_eval_ms),
+            best_hv3d: trk_opt.map_or(t.best_hv3d, |o| o.best_hv3d),
+            priority: t.priority,
+            brain_boost: boost,
+        };
+        let (eig_per_ms, _, _) = opt_st.bandit.score_track_eig(&inp, stream);
+        let urgency = 0.65 * eig_per_ms + 0.35 * (t.demand_score + lag * 0.5 + boost);
         if urgency > best_score {
             best_score = urgency;
             best_idx = Some(idx);
@@ -1759,6 +1750,7 @@ fn record_promotion_and_pipe(
     ev: &OracleEval,
     prev_best: f64,
     delta_score: f64,
+    hv_delta: f64,
     ai_model: &str,
     ai_used: bool,
     targeted: bool,
@@ -1766,7 +1758,7 @@ fn record_promotion_and_pipe(
     proposal_path: &str,
     verify_batch_ops: &[String],
 ) -> (bool, bool) {
-    let should_promote = safety_ok && (prev_best == 0.0 || delta_score >= 0.25);
+    let should_promote = safety_ok && (prev_best == 0.0 || delta_score >= 0.25 || hv_delta >= 0.005);
     let mut promoted = false;
     if should_promote {
         let gr_sum = read_good_results_summary(ws);
@@ -1902,8 +1894,10 @@ pub fn run_alpha_evolve_step(
         })
         .unwrap_or_else(|| (String::new(), String::new(), "brains=unseeded".to_string()));
 
+    let mut opt_st = load_or_init_evolve_opt(ws);
+    let mut select_stream = DeepEntropyStream::from_hw_lhl("alpha_evolve_select");
     let targeted = forced_track.is_some();
-    let Some(idx) = select_next_track_idx(&st, forced_track, now_s, &brain_action, &brain_dsl) else {
+    let Some(idx) = select_next_track_idx(&st, &opt_st, forced_track, now_s, &brain_action, &brain_dsl, &mut select_stream) else {
         st.demand_pruned_skips += 1;
         let prop_stat = prune_alpha_evolve_proposals(ws, false);
         save_alpha_evolve(ws, &mut st)?;
@@ -1938,6 +1932,12 @@ pub fn run_alpha_evolve_step(
                 active_tracks,
                 pruned_tracks,
                 proposals_pruned: prop_stat.dropped_records,
+                dro_score: 0.0,
+                hv3d: 0.0,
+                hv3d_delta: 0.0,
+                ipop_restarted: false,
+                seed_hex: String::new(),
+                receipt_sha256: String::new(),
             },
         ));
     };
@@ -1964,33 +1964,102 @@ pub fn run_alpha_evolve_step(
         format!("probe=k{}/p{}/e{}({:+.2})", probe_res.kept_ops, probe_res.pruned_ops, probe_res.err_count, sc_bonus)
     };
 
-    let steps = max_candidates.clamp(1, 6);
-    let mut best_eval: Option<OracleEval> = None;
-    for c in 0..steps {
-        let ev = evaluate_track_candidate(ws, pool, &st.tracks[idx], st.tracks[idx].total_runs + c);
-        if best_eval.as_ref().map_or(true, |cur| ev.score > cur.score) {
-            best_eval = Some(ev);
+    let win_s = st.week_window_secs.max(60) as f64;
+    let el_frac = ((now_s.saturating_sub(st.week_started_ts) as f64) / win_s).clamp(0.02, 1.0);
+    let done_frac = (st.tracks[idx].runs_this_week as f64) / (st.tracks[idx].weekly_target_units.max(1) as f64);
+    let track_inp = TrackFeatureInput {
+        gain_rate: (st.tracks[idx].verified_gains as f64) / (st.tracks[idx].total_runs.max(1) as f64),
+        headroom: ((100.0 - st.tracks[idx].best_score) / 100.0).clamp(0.02, 1.0),
+        no_gain_streak: st.tracks[idx].no_gain_streak,
+        lag: el_frac - done_frac,
+        ema_eval_ms: opt_st.track_ref(&st.tracks[idx].id).map_or(12.0, |o| o.ema_eval_ms),
+        best_hv3d: opt_st.track_ref(&st.tracks[idx].id).map_or(st.tracks[idx].best_hv3d, |o| o.best_hv3d),
+        priority: st.tracks[idx].priority,
+        brain_boost: brain_track_boost(&st.tracks[idx], &brain_action, &brain_dsl),
+    };
+    let (track_eig, _, _) = opt_st.bandit.score_track_eig(&track_inp, &mut select_stream);
+    let will_restart = opt_st.track_ref(&st.tracks[idx].id).is_some_and(|o| {
+        st.tracks[idx].no_gain_streak >= 5 || o.cma.sigma < 0.025 || o.cma.condition_proxy() > 40.0
+    });
+    let max_c = max_candidates.clamp(1, 6);
+    let eff_steps = if targeted {
+        max_c
+    } else {
+        TrackBanditP1::allocate_candidate_budget(&track_inp, track_eig, max_c, will_restart)
+    };
+    let g_ranges = track_ranges_for_domain(&st.tracks[idx].domain);
+    let mut track_stream = DeepEntropyStream::from_hw_lhl(&format!("alpha_evolve:{}", st.tracks[idx].id));
+    let (proposed_cands, ipop_restarted) = {
+        let trk_opt = opt_st.track_mut(&st.tracks[idx].id);
+        trk_opt.propose_track_candidates(
+            &st.tracks[idx].best_genome,
+            &g_ranges,
+            st.tracks[idx].total_runs,
+            eff_steps,
+            st.tracks[idx].no_gain_streak,
+            &mut track_stream,
+        )
+    };
+    let steps = proposed_cands.len().max(1);
+    let t_eval = Instant::now();
+    let mut eval_items: Vec<(ProposedTrackCand, OracleEval)> = Vec::with_capacity(steps);
+    let mut best_pos = 0usize;
+    for cand in proposed_cands {
+        let ev_c = evaluate_track_genome(ws, pool, &st.tracks[idx], &cand.genome);
+        if eval_items.is_empty() || ev_c.score > eval_items[best_pos].1.score {
+            best_pos = eval_items.len();
         }
+        eval_items.push((cand, ev_c));
     }
-    let mut ev = best_eval.ok_or_else(|| "alpha_evolve_no_eval".to_string())?;
-    ev.score = (ev.score + sc_bonus).clamp(0.0, 100.0);
-    ev.finding = format!("{}|{}|{}", ev.finding, probe_tag, brain_directive);
+    let eval_ms = t_eval.elapsed().as_secs_f64() * 1000.0;
+    if eval_items.is_empty() {
+        return Err("alpha_evolve_no_eval".to_string());
+    }
+    let k_pert = if st.tracks[idx].domain.starts_with("arch_") { 4 } else { 2 };
+    let top_genome = eval_items[best_pos].1.genome;
+    let top_nominal = eval_items[best_pos].1.score;
+    let dro = eval_wasserstein_dro_6d(
+        &top_genome,
+        &g_ranges,
+        top_nominal,
+        0.025,
+        k_pert,
+        &mut track_stream,
+        |gp| evaluate_track_genome(ws, pool, &st.tracks[idx], gp).score,
+    );
+    let rcpt = track_stream.receipt();
+    let mut evaluated_batch: Vec<(ProposedTrackCand, f64, [f64; 3])> = Vec::with_capacity(eval_items.len());
+    for (pos, (cand, ev_c)) in eval_items.iter().enumerate() {
+        let rob = if pos == best_pos { dro.robustness_norm } else { (0.85 * dro.robustness_norm).clamp(0.0, 1.0) };
+        let sc = if pos == best_pos { dro.dro_score } else { ev_c.score };
+        let obj3 = [ev_c.objectives[0], ev_c.objectives[1], rob];
+        global_opt_record_track_outcome(&st.tracks[idx].id, &cand.genome, &g_ranges, sc, obj3);
+        evaluated_batch.push((cand.clone(), sc, obj3));
+    }
+    let (hv_after, hv_delta, ipop_count) = {
+        let trk_opt = opt_st.track_mut(&st.tracks[idx].id);
+        let (hva, hvd) = trk_opt.update_track_from_batch(&evaluated_batch, eval_ms, &rcpt);
+        trk_opt.last_dro_score = dro.dro_score;
+        (hva, hvd, trk_opt.ipop_restarts)
+    };
+
+    let mut ev = eval_items.swap_remove(best_pos).1;
+    ev.objectives[2] = dro.robustness_norm;
+    ev.score = (dro.dro_score + sc_bonus).clamp(0.0, 100.0);
+    let rcpt_short = rcpt.receipt_sha256.get(..10).unwrap_or(rcpt.receipt_sha256.as_str());
+    ev.finding = format!(
+        "{}|dro={:.2}(nom={:.2})|hv3d={:.4}|ipop={}|rcpt={}|{}|{}",
+        ev.finding, dro.dro_score, top_nominal, hv_after, ipop_count, rcpt_short, probe_tag, brain_directive
+    );
 
     let prev_best = st.tracks[idx].best_score;
     if st.tracks[idx].baseline_score == 0.0 {
         st.tracks[idx].baseline_score = ev.score;
     }
     let delta_score = if prev_best > 0.0 { ev.score - prev_best } else { ev.score };
-    let imp_norm = if delta_score > 0.0 { (delta_score / 5.0).clamp(0.0, 1.0) } else { 0.0 };
-    let g_ranges = track_ranges_for_domain(&st.tracks[idx].domain);
-    global_opt_record_track_outcome(
-        &st.tracks[idx].id,
-        &ev.genome,
-        &g_ranges,
-        ev.score,
-        [(ev.score / 100.0).clamp(0.0, 1.0), imp_norm, if sc_bonus > 0.0 { 1.0 } else { 0.5 }],
-    );
-    let improved = prev_best == 0.0 || ev.score > prev_best + 0.02;
+    opt_st.bandit.record_track_reward(&track_inp, delta_score, hv_delta);
+    let _ = save_evolve_opt(ws, &mut opt_st);
+    let improved = prev_best == 0.0 || ev.score > prev_best + 0.02 || hv_delta > 0.002;
 
     let synth = run_ai_react_synthesis(
         ws, &st.tracks[idx], &ev, &probe_ops, &probe_res, &brain_directive,
@@ -2019,6 +2088,10 @@ pub fn run_alpha_evolve_step(
     st.tracks[idx].total_runs += steps;
     st.tracks[idx].last_run_ts = now_s;
     st.tracks[idx].last_ai_model = synth.ai_model.clone();
+    st.tracks[idx].best_hv3d = hv_after;
+    st.tracks[idx].last_dro_score = dro.dro_score;
+    st.tracks[idx].ipop_restarts = ipop_count;
+    st.tracks[idx].last_seed_hex = rcpt.seed_hex.clone();
     if ev.score >= st.tracks[idx].best_score {
         st.tracks[idx].best_score = ev.score;
         st.tracks[idx].best_genome = ev.genome;
@@ -2059,7 +2132,7 @@ pub fn run_alpha_evolve_step(
     };
 
     let (promoted, pipe_enqueued) = record_promotion_and_pipe(
-        ws, &mut st, idx, &ev, prev_best, delta_score, &synth.ai_model,
+        ws, &mut st, idx, &ev, prev_best, delta_score, hv_delta, &synth.ai_model,
         synth.ai_used, targeted, synth.safety_ok, &proposal_path, &synth.verify_batch_ops,
     );
 
@@ -2100,6 +2173,12 @@ pub fn run_alpha_evolve_step(
         active_tracks,
         pruned_tracks,
         proposals_pruned: prop_stat.dropped_records,
+        dro_score: dro.dro_score,
+        hv3d: hv_after,
+        hv3d_delta: hv_delta,
+        ipop_restarted,
+        seed_hex: rcpt.seed_hex,
+        receipt_sha256: rcpt.receipt_sha256,
     };
     Ok((st, rep))
 }
@@ -2123,8 +2202,10 @@ pub fn format_alpha_evolve_compact(st: &AlphaEvolveState) -> String {
     let first_best = st.tracks.first().map(|t| t.best_score).unwrap_or(0.0);
     let active_cnt = st.tracks.iter().filter(|t| t.status == "ACTIVE").count();
     let total_cnt = st.tracks.len();
+    let max_hv3d = st.tracks.iter().map(|t| t.best_hv3d).fold(0.0_f64, f64::max);
+    let tot_ipop: usize = st.tracks.iter().map(|t| t.ipop_restarts).sum();
     format!(
-        "week={}|rolls={}|load={}/{}({:.1}%)|rem_h={:.1}|ai={}|models={}+{}|rwkv={}|rwkv_n={}|gfx_phys_best={:.2}|proposals={}|gains={}|sc_runs={}|sc_pruned={}|pipe_q={}|active={}/{}|d_skips={}|d_wakes={}",
+        "week={}|rolls={}|load={}/{}({:.1}%)|rem_h={:.1}|ai={}|models={}+{}|rwkv={}|rwkv_n={}|gfx_phys_best={:.2}|hv3d={:.3}|ipop={}|proposals={}|gains={}|sc_runs={}|sc_pruned={}|pipe_q={}|active={}/{}|d_skips={}|d_wakes={}",
         st.week_gen,
         st.total_week_rolls,
         done,
@@ -2137,6 +2218,8 @@ pub fn format_alpha_evolve_compact(st: &AlphaEvolveState) -> String {
         st.rwkv_model,
         st.rwkv_assists_total,
         first_best,
+        max_hv3d,
+        tot_ipop,
         proposals,
         gains,
         st.sc_batches_run,
@@ -2230,6 +2313,31 @@ mod tests {
             }
         }
         assert_eq!(week_should_roll(&st, st.week_started_ts + 3600), None);
+    }
+
+    #[test]
+    fn phase1_alpha_evolve_step_persists_cma_dro_hv3d_and_lhl_receipt() {
+        let dir = std::env::temp_dir().join(format!("stackc_ae_p1_t_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let pool = stackc::ecstatica_engine::ParallelPool::new(Some(2));
+        let (_, rep1) = super::run_alpha_evolve_step(&dir, &pool, Some("arch_monolith_split"), 3, false)
+            .expect("step 1 ok");
+        assert_eq!(rep1.seed_hex.len(), 64);
+        assert_eq!(rep1.receipt_sha256.len(), 64);
+        assert!(rep1.hv3d > 0.0, "expected hv3d > 0, got {}", rep1.hv3d);
+        assert!(rep1.dro_score > 0.0, "expected dro_score > 0, got {}", rep1.dro_score);
+        assert!(crate::deep_evolve_opt::evolve_opt_state_path(&dir).is_file());
+
+        let (_, rep2) = super::run_alpha_evolve_step(&dir, &pool, Some("arch_monolith_split"), 3, false)
+            .expect("step 2 ok");
+        assert_eq!(rep2.seed_hex.len(), 64);
+        assert!(rep2.hv3d >= rep1.hv3d - 1e-6);
+
+        let reloaded = super::load_or_seed_alpha_evolve(&dir);
+        let tr = reloaded.tracks.iter().find(|t| t.domain == "arch_monolith_split").expect("track");
+        assert!(tr.best_hv3d > 0.0);
+        assert_eq!(tr.last_seed_hex, rep2.seed_hex);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

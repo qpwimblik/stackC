@@ -6,9 +6,12 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use stackc::deep_entropy_stream::DeepEntropyStream;
 use stackc::deep_neuro_math::{
-    swar21_pack_objectives, swar21_pareto_nondominated, SqrtRlsLinUcb,
+    swar21_pack_objectives, swar21_pareto_nondominated,
 };
+use crate::hyperwin_data_stoch::stratified_file_entropy_scan;
+use crate::hyperwin_gov_opt::persistent_watt_pacer_step;
 use stackc::hf_game_ultra_engine::{
     format_game_ultra_cli_report, run_game_ultra_engine_bench, GameUltraEngineBenchReport,
 };
@@ -92,14 +95,8 @@ pub fn compute_watt_optimal_pacer(
         ("MaxBoost_75W", limit_w),
     ];
 
-    let mut rls = SqrtRlsLinUcb::<8>::new(
-        [0.85, 0.70, 0.45, -0.55, 0.30, 0.25, -0.20, 0.15],
-        0.15,
-        0.40,
-        0.96,
-    );
-    let mut best_idx = 1usize;
-    let mut best_score = -1.0_f64;
+    let mut arm_feats = [[0.0_f64; 8]; 4];
+    let mut arm_targets = [0.0_f64; 4];
     let mut pareto_objs: [u64; 4] = [0; 4];
 
     for (idx, &(_, arm_w)) in arms.iter().enumerate() {
@@ -110,7 +107,7 @@ pub fn compute_watt_optimal_pacer(
         let vram_headroom = (1.0 - vram_pct).clamp(0.0, 1.0);
         let knee_penalty = if ratio > 0.88 { 0.85 } else { 0.15 };
         pareto_objs[idx] = swar21_pack_objectives(fps_per_w, thermal_headroom, 1.0 - knee_penalty);
-        let x = [
+        arm_feats[idx] = [
             fps_per_w,
             thermal_headroom,
             vram_headroom,
@@ -120,17 +117,18 @@ pub fn compute_watt_optimal_pacer(
             ratio,
             0.90,
         ];
-        let (_prob, _sigma, ucb) = rls.predict_with_ucb(&x, 0.20);
-        if ucb > best_score {
-            best_score = ucb;
-            best_idx = idx;
-        }
-        let target = (fps_per_w * 0.65 + thermal_headroom * 0.35 - 0.25 * knee_penalty).clamp(0.0, 1.0);
-        let _ = rls.update_bierman(&x, target);
+        arm_targets[idx] =
+            (fps_per_w * 0.65 + thermal_headroom * 0.35 - 0.25 * knee_penalty).clamp(0.0, 1.0);
     }
     let nondom = swar21_pareto_nondominated(&pareto_objs);
-    let swar21_ok = nondom.get(best_idx).copied().unwrap_or(false);
-    let bierman_ok = rls.d.iter().all(|&v| v > 0.0);
+    let mut eligible = [false; 4];
+    for i in 0..4 {
+        eligible[i] = nondom.get(i).copied().unwrap_or(false);
+    }
+    let mut wp_stream = DeepEntropyStream::from_hw_lhl("hw_watt_pacer");
+    let (best_idx, bierman_ok) =
+        persistent_watt_pacer_step(&arm_feats, &arm_targets, &eligible, &mut wp_stream);
+    let swar21_ok = eligible[best_idx];
 
     let (arm_name, knee_w) = arms[best_idx];
     let vrr_fps_cap = disp.max_hz.max(60).saturating_sub(3);
@@ -208,6 +206,7 @@ pub fn audit_installed_games_wof_entropy(
         let mut sampled_bytes = 0u64;
         let mut est_saved_bytes = 0.0f64;
 
+        let mut ent_stream = DeepEntropyStream::from_hw_lhl("hw_wof_ent");
         while let Some(dir) = stack.pop() {
             if files_sampled >= 24 {
                 break;
@@ -239,17 +238,23 @@ pub fn audit_installed_games_wof_entropy(
                 if flen < 16_384 {
                     continue;
                 }
-                if let Some(scan) = scan_file_entropy_class(&p) {
+                let scan_opt = if flen >= 262_144 {
+                    stratified_file_entropy_scan(&p, flen, &mut ent_stream)
+                        .map(|s| (s.class, s.est_savings_pct))
+                } else {
+                    scan_file_entropy_class(&p).map(|s| (s.class, s.est_savings_pct))
+                };
+                if let Some((class, sav_pct)) = scan_opt {
                     files_sampled += 1;
                     sampled_bytes += flen;
-                    match scan.class {
+                    match class {
                         EntropyClass::CompressibleLzx => {
                             lzx += 1;
-                            est_saved_bytes += (flen as f64) * ((scan.est_savings_pct as f64) / 100.0);
+                            est_saved_bytes += (flen as f64) * ((sav_pct as f64) / 100.0);
                         }
                         EntropyClass::HotAssetXpress8k => {
                             xpress8k += 1;
-                            est_saved_bytes += (flen as f64) * ((scan.est_savings_pct as f64) / 100.0);
+                            est_saved_bytes += (flen as f64) * ((sav_pct as f64) / 100.0);
                         }
                         EntropyClass::SkipAlreadyCompressed => {
                             skipped += 1;

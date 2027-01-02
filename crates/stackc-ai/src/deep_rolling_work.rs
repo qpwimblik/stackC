@@ -563,6 +563,53 @@ pub fn is_work_due(
     cyc_due || sec_due
 }
 
+/// Jittered variant of `is_work_due` applying deterministic `±15%` LHL cadence jitter
+/// to break harmonic thundering-herd spikes while preserving immediate runs for initial,
+/// empty, or code-sensitive dirty-workspace tasks.
+pub fn is_work_due_jittered(
+    st: &RollingWorkState,
+    id: &str,
+    cycle_id: usize,
+    now: u64,
+    code_changed: bool,
+    force_initial: bool,
+) -> bool {
+    let Some(it) = find_item(st, id) else {
+        return false;
+    };
+    if !it.enabled {
+        return false;
+    }
+    if force_initial || it.total_runs == 0 || it.last_summary.is_empty() {
+        return true;
+    }
+    if code_changed && st.auto_sync_ws && is_code_sensitive(id) {
+        return true;
+    }
+    let (base_cyc, base_sec) = if it.last_status == "DEMAND_PRUNED" {
+        (
+            it.cadence_cycles.max(1).saturating_mul(8),
+            it.cadence_secs.max(120).saturating_mul(4),
+        )
+    } else {
+        (it.cadence_cycles.max(1), it.cadence_secs)
+    };
+    let (eff_cyc, eff_sec) = crate::deep_cycle_opt::jittered_cadence(
+        id,
+        base_cyc,
+        base_sec,
+        it.epoch_gen,
+        it.last_run_cycle,
+    );
+    let cyc_due = cycle_id.saturating_sub(it.last_run_cycle) >= eff_cyc;
+    let sec_due = eff_sec > 0 && now.saturating_sub(it.last_run_ts) >= eff_sec;
+    cyc_due || sec_due
+}
+
+pub fn item_priority(st: &RollingWorkState, id: &str) -> u8 {
+    find_item(st, id).map(|it| it.priority).unwrap_or(5)
+}
+
 pub fn record_work_run(
     st: &mut RollingWorkState,
     id: &str,

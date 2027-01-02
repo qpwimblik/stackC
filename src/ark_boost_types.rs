@@ -244,7 +244,7 @@ pub fn parse_ark_ingame_prefs(ini_src: &str) -> ArkIngamePrefs {
             .parse::<f32>()
             .ok()
             .filter(|n| n.is_finite())
-            .map(|n| n.round().clamp(0.0, 3.0) as u32)
+            .map(|n| n.round().clamp(0.0, 4.0) as u32)
     };
     for raw in ini_src.strip_prefix('\u{feff}').unwrap_or(ini_src).lines() {
         let tr = raw.trim();
@@ -298,6 +298,9 @@ pub struct ArkSolveOpts {
     pub scale_step_delta: i32,
     pub physics_override: Option<ArkPhysicsTier>,
     pub async_physics_override: Option<ArkFeatureToggle>,
+    pub rt_mode: ArkRtMode,
+    pub tsr_turbo: bool,
+    pub auto_bandit: bool,
 }
 
 /// Closed-loop session telemetry persisted per GPU (`v=2`) to refine future solves automatically.
@@ -367,6 +370,55 @@ impl ArkLumenQuality {
             Self::Perf => Self::Balanced,
             Self::Balanced => Self::Cinematic,
             Self::Cinematic => Self::Auto,
+        }
+    }
+}
+
+/// Ray-tracing execution mode for UE 5.5 (`Software-PT`, `Hybrid-Culled Cross-Vendor DXR`, or `Native`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ArkRtMode {
+    #[default]
+    Auto,
+    SoftwarePt,
+    HybridHwRt,
+    NativeHwRt,
+}
+
+impl ArkRtMode {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "software-pt" | "sw-pt" | "swpt" | "replace" | "pseudo-pt" => Some(Self::SoftwarePt),
+            "hybrid" | "hybrid-hw" | "hybrid-rt" | "dxr-fast" => Some(Self::HybridHwRt),
+            "native" | "hw" | "hw-rt" | "full" => Some(Self::NativeHwRt),
+            _ => None,
+        }
+    }
+
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::SoftwarePt => "software-pt",
+            Self::HybridHwRt => "hybrid-hw",
+            Self::NativeHwRt => "native",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Auto => Self::SoftwarePt,
+            Self::SoftwarePt => Self::HybridHwRt,
+            Self::HybridHwRt => Self::NativeHwRt,
+            Self::NativeHwRt => Self::Auto,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::SoftwarePt => "Software-PT (HyperLumen)",
+            Self::HybridHwRt => "Hybrid-DXR (SurfaceCache)",
+            Self::NativeHwRt => "Native DXR HW-RT",
         }
     }
 }
@@ -913,6 +965,7 @@ pub struct ArkBoostPlan {
     pub tsr_sample_count: u32,
     pub tsr_rejection_samples: u32,
     pub tsr_flicker_period: u32,
+    pub tsr_flicker_max_luma: f32,
     // ASA-specific volumetric, Lumen, VSM & foliage tuning
     pub volumetric_clouds: bool,
     pub cloud_ray_steps: u32,
@@ -1014,6 +1067,16 @@ pub struct ArkBoostPlan {
     pub streaming_pool_mb: u32,
     pub streaming_temp_mb: u32,
     pub streaming_frames_update: u32,
+    pub fast_load: bool,
+    pub stream_async_time_limit_ms: f32,
+    pub stream_priority_extra_ms: f32,
+    pub stream_actors_update_ms: f32,
+    pub stream_unreg_comp_ms: f32,
+    pub d3d12_max_frame_latency: u32,
+    pub auto_bandit_delta: i32,
+    pub bandit_updates: u64,
+    pub bandit_arm_idx: usize,
+    pub bandit_lumen_shift: i8,
     pub vt_pool_scale: f32,
     pub vt_max_uploads: u32,
     pub max_anisotropy: u32,
@@ -1044,6 +1107,8 @@ pub struct ArkBoostPlan {
     pub chaos_cloth_parallel: bool,
     pub chaos_cloth_enabled: bool,
     pub chaos_cloth_min_batch: u32,
+    pub chaos_cloth_substeps: u32,
+    pub chaos_cloth_iters: u32,
     pub chaos_rban_enabled: bool,
     pub chaos_rban_substeps: u32,
     pub chaos_aabb_slice_sec: f32,
@@ -1136,6 +1201,18 @@ pub struct ArkBoostPlan {
     pub hw_rt_lighting_mode: u32,
     pub hw_rt_max_iterations: u32,
     pub hw_rt_pullback_bias: f32,
+    pub rt_mode: ArkRtMode,
+    pub software_pt_active: bool,
+    pub tsr_turbo: bool,
+    pub tsr_update_quality: u32,
+    pub tsr_rejection_aa_quality: u32,
+    pub tsr_tile_overscan: u32,
+    pub tsr_velocity_clamp_samples: u32,
+    pub hw_rt_skip_backface: bool,
+    pub hw_rt_far_field: bool,
+    pub hw_rt_sw_gather_hybrid: bool,
+    pub hw_rt_translucent_refract: bool,
+    pub vrs_conservative: bool,
     pub sss_checkerboard: bool,
     pub gtao_thickness_blend: f32,
     pub tsr_velocity_hole_filling: bool,
@@ -1222,7 +1299,7 @@ pub fn estimate_ark_gpu_tflops(
         ("3070 ti laptop", 18.0), ("3070 laptop", 16.0), ("3060 laptop", 10.9), ("3050 6gb laptop", 6.8), ("3050 laptop", 5.5),
         // NVIDIA Desktop / Workstation / TITAN / MX
         ("rtx pro 6000", 125.0), ("rtx pro 5000", 70.0), ("rtx pro 4500", 50.0), ("rtx pro 4000", 36.0),
-        ("rtx 6000 ada", 91.1), ("rtx 5000 ada", 65.3), ("rtx 4500 ada", 39.6), ("rtx 4000 ada", 26.7),
+        ("rtx 6000 ada", 91.1), ("rtx 5000 ada", 65.3), ("rtx 4500 ada", 39.6), ("rtx 4000 sff ada", 19.2), ("rtx 4000 ada", 26.7),
         ("rtx 2000 ada", 12.0),
         ("rtx a6000", 38.7), ("rtx a5500", 34.1), ("rtx a5000", 27.8), ("rtx a4500", 23.7),
         ("rtx a4000", 19.2), ("rtx a3000", 11.0), ("rtx a2000", 8.0), ("rtx a1000", 6.7),
@@ -1261,7 +1338,7 @@ pub fn estimate_ark_gpu_tflops(
         ("6800m", 13.5), ("rx 6850m", 14.4), ("6700m", 10.6), ("6600m", 8.5), ("rx 6550m", 5.8), ("5700m", 7.9), ("5600m", 6.4), ("5500m", 4.6),
         ("9070 xt", 48.0), ("9070 gre", 34.0), ("9070", 36.0), ("9060 xt", 25.6), ("9060", 20.0),
         ("7900 xtx", 61.4), ("7900 xt", 51.5), ("7900 gre", 46.0), ("7800 xt", 37.3),
-        ("7700 xt", 35.2), ("7600 xt", 22.6), ("7600", 21.7),
+        ("7700 xt", 26.0), ("7600 xt", 22.6), ("7600", 21.7),
         ("6950 xt", 23.6), ("6900 xt", 23.0), ("6800 xt", 20.7), ("6800", 16.2),
         ("6750 xt", 13.3), ("6700 xt", 13.2), ("6700", 11.4), ("6650 xt", 10.8), ("6600 xt", 10.6),
         ("6600", 8.9), ("6500 xt", 5.8), ("6400", 3.6),
@@ -1283,8 +1360,11 @@ pub fn estimate_ark_gpu_tflops(
         ("a550m", 8.2), ("a380", 4.2), ("a370m", 4.2), ("a310", 3.1),
         ("140v", 4.0), ("130v", 3.2), ("120v", 2.8), ("140t", 4.4), ("130t", 3.4), ("120t", 2.8),
         ("arc graphics", 4.3), ("arc(tm) graphics", 4.3),
-        ("iris(r) xe", 1.9), ("iris xe", 1.9), ("iris plus", 1.1),
-        ("uhd 770", 0.8), ("uhd 750", 0.8), ("uhd 730", 0.6), ("uhd 630", 0.45), ("uhd", 0.55),
+        ("iris(r) xe", 1.9), ("iris xe", 1.9), ("iris(r) plus", 1.1), ("iris plus", 1.1),
+        ("uhd graphics 770", 0.8), ("uhd 770", 0.8),
+        ("uhd graphics 750", 0.8), ("uhd 750", 0.8),
+        ("uhd graphics 730", 0.6), ("uhd 730", 0.6),
+        ("uhd graphics 630", 0.45), ("uhd 630", 0.45), ("uhd", 0.55),
         ("hd graphics", 0.45),
         ("intel(r) graphics", 1.2), ("intel graphics", 1.2),
     ];

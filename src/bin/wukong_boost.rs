@@ -13,7 +13,7 @@ use stackc::wukong_boost_core::{
     self_test_wukong_boost, set_windows_dx_flip_vrr_prefs, set_windows_high_perf_gpu_pref,
     simulate_wukong_whatif_matrix, solve_wukong_boost_plan_opts, WbChapterScene, WbFeatureToggle,
     WbFrameGenMode, WbFullRtLevel, WbGameplayProfile, WbLumenQuality, WbPhysicsTier,
-    WbQualityBias, WbSolveOpts, WukongBoostMode, WukongUpscaler, WUKONG_BOOST_VERSION,
+    WbQualityBias, WbRtMode, WbSolveOpts, WukongBoostMode, WukongUpscaler, WUKONG_BOOST_VERSION,
 };
 use stackc::wukong_boost_gui::{run_wukong_boost_gui_opts, WbGuiInitOpts};
 use stackc::wukong_boost_opt::{
@@ -29,13 +29,13 @@ use stackc::wukong_boost_runtime::{
     export_wb_wof_compression_script, export_wukong_defender_script, format_wukong_storage_audit,
     is_wukong_running, launch_wukong_boosted_parallel_opts, prewarm_wukong_caches,
     resolve_wukong_saves_dir, restore_wukong_saves_pzr1, run_wb_data_preflight,
-    scan_wb_storage_entropy, stop_other_wukong_boost_instances, watch_wukong_session_for_plan,
+    scan_wb_storage_entropy, stop_other_wukong_boost_instances, watch_wukong_session_with_etw,
 };
 
 fn wb_parse_opt<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
     const VALUE_FLAGS: &[&str] = &[
         "--gpu", "--display", "--config-dir", "--game-dir", "--mode", "--upscaler",
-        "--profile", "--chapter", "--bias", "--lumen", "--physics", "--fg", "--rt",
+        "--profile", "--chapter", "--bias", "--lumen", "--physics", "--fg", "--rt", "--rt-mode",
         "--fog", "--hair", "--cloth", "--async-physics", "--preset",
         "--budget-mb", "--ticks", "--interval-ms", "--out", "--archive", "--dest",
     ];
@@ -50,7 +50,7 @@ fn wb_parse_opt<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
             continue;
         }
         if a == flag {
-            found = args.get(i + 1).map(String::as_str).filter(|v| !v.starts_with("--"));
+            found = args.get(i + 1).map(String::as_str).filter(|v| !v.starts_with('-') && !v.trim().is_empty());
             i += 2;
             continue;
         }
@@ -73,7 +73,7 @@ fn wb_parse_u64_opt(args: &[String], flag: &str) -> Result<Option<u64>, String> 
 fn wb_collect_positional<'a>(args: &'a [String]) -> Vec<&'a str> {
     const VALUE_FLAGS: &[&str] = &[
         "--gpu", "--display", "--config-dir", "--game-dir", "--mode", "--upscaler",
-        "--profile", "--chapter", "--bias", "--lumen", "--physics", "--fg", "--rt",
+        "--profile", "--chapter", "--bias", "--lumen", "--physics", "--fg", "--rt", "--rt-mode",
         "--fog", "--hair", "--cloth", "--async-physics", "--preset",
         "--budget-mb", "--ticks", "--interval-ms", "--out", "--archive", "--dest",
     ];
@@ -101,7 +101,7 @@ fn wb_collect_positional<'a>(args: &'a [String]) -> Vec<&'a str> {
 fn wb_validate_cli_args(args: &[String]) -> Result<(), String> {
     const VALUE_FLAGS: &[&str] = &[
         "--gpu", "--display", "--config-dir", "--game-dir", "--mode", "--upscaler",
-        "--profile", "--chapter", "--bias", "--lumen", "--physics", "--fg", "--rt",
+        "--profile", "--chapter", "--bias", "--lumen", "--physics", "--fg", "--rt", "--rt-mode",
         "--fog", "--hair", "--cloth", "--async-physics", "--preset",
         "--budget-mb", "--ticks", "--interval-ms", "--out", "--archive", "--dest",
     ];
@@ -109,7 +109,7 @@ fn wb_validate_cli_args(args: &[String]) -> Result<(), String> {
         "--gui", "--version", "-V", "--help", "-h", "--from-installer", "--stop-gui",
         "--pause", "--quiet", "--force", "--apply", "--bench", "--sustained",
         "--keep-all-on", "--respect-ingame", "--fast-load", "--no-prewarm", "--wait-stage2",
-        "--set", "--clear", "--verify",
+        "--set", "--clear", "--verify", "--tsr-turbo", "--auto-bandit", "--etw", "--overlay",
     ];
     let mut i = 0usize;
     while i < args.len() {
@@ -118,11 +118,15 @@ fn wb_validate_cli_args(args: &[String]) -> Result<(), String> {
         if BOOL_FLAGS.contains(&a) { i += 1; continue; }
         let (flag, val) = if let Some((k, v)) = a.split_once('=') {
             if !VALUE_FLAGS.contains(&k) { return Err(format!("Unknown option: '{k}'")); }
+            if v.trim().is_empty() { return Err(format!("Option '{k}' requires a value")); }
             (k, v)
         } else if VALUE_FLAGS.contains(&a) {
             let Some(next) = args.get(i + 1) else {
                 return Err(format!("Option '{a}' requires a value"));
             };
+            if next.starts_with('-') || next.trim().is_empty() {
+                return Err(format!("Option '{a}' requires a value (got flag '{next}')"));
+            }
             i += 1;
             (a, next.as_str())
         } else {
@@ -139,6 +143,7 @@ fn wb_validate_cli_args(args: &[String]) -> Result<(), String> {
             "--physics" => WbPhysicsTier::parse(&vl).is_some(),
             "--fg" => WbFrameGenMode::parse(&vl).is_some(),
             "--rt" => WbFullRtLevel::parse(&vl).is_some(),
+            "--rt-mode" => WbRtMode::parse(&vl).is_some(),
             "--fog" | "--hair" | "--cloth" | "--async-physics" => WbFeatureToggle::parse(&vl).is_some(),
             "--preset" => matches!(vl.as_str(), "boss" | "balanced" | "snow_ch3" | "snow" | "chapter_cave" | "cave" | "scenic" | "physics_combat" | "physics" | "physics_ch2_sand" | "physics_ch3_snow" | "physics_ch5_fire" | "physics_boss_parry" | "render_lumen_cinematic" | "render_boss_clarity" | "render_lumen" | "render_clarity" | "all"),
             "--config-dir" | "--game-dir" | "--out" | "--archive" | "--dest" => !val.trim().is_empty(),
@@ -155,6 +160,7 @@ fn wb_validate_cli_args(args: &[String]) -> Result<(), String> {
                 "--physics" => "compact|balanced|high",
                 "--fg" => "auto|off|dlss-g|fsr3|dual",
                 "--rt" => "off|low|medium|high",
+                "--rt-mode" => "auto|software-pt|native",
                 "--fog" | "--hair" | "--cloth" | "--async-physics" => "auto|on|off",
                 "--preset" => "boss|balanced|snow_ch3|chapter_cave|scenic|physics_combat|physics_ch2_sand|physics_ch3_snow|physics_ch5_fire|physics_boss_parry|render_lumen_cinematic|render_boss_clarity|all",
                 _ => "valid value",
@@ -200,7 +206,8 @@ fn wb_print_help() {
            wukong_boost wof-script                                 Export reversible NTFS WOF compression script\n\
            wukong_boost hygiene-script                             Export reversible Memory/ASPM/MMCSS script\n\
            wukong_boost prewarm [--budget-mb=N]                    RAM-aware storage-QD cache pre-warmer\n\
-           wukong_boost watch [--ticks=N] [--interval-ms=M]        CPU Sets + EcoQoS + PDH GPU3D telemetry\n\
+           wukong_boost watch [--ticks=N] [--interval-ms=M] [--etw]  CPU Sets + EcoQoS + PDH GPU3D telemetry\n\
+           wukong_boost fg-companion [--ticks=N] [--verify] [--overlay]  TSR-mode Dual-GPU/Async FG + Compute-RT check\n\
            wukong_boost launch [--no-prewarm] [--wait-stage2]      2-stage parallel pre-warm & launch Wukong\n\
            wukong_boost storage-audit                              Read-only Saved/Logs/PSO & entropy audit\n\
            wukong_boost defender-script                            Export reversible Defender exclusion script\n\
@@ -208,6 +215,7 @@ fn wb_print_help() {
            Options: --profile=standard|boss-rush|scenic|path-tracing  --chapter=auto|ch1..ch6\n\
                     --bias=balanced|quality|perf  --lumen=auto|perf|balanced|quality|ultra\n\
                     --physics=compact|balanced|high  --fg=auto|off|dlss-g|fsr3|dual  --rt=off|low|medium|high\n\
+                    --rt-mode=auto|software-pt|native  --tsr-turbo  --auto-bandit\n\
                     --fog=auto|on|off  --hair=auto|on|off  --cloth=auto|on|off  --async-physics=auto|on|off\n\
                     --fast-load  --keep-all-on  --respect-ingame  --config-dir=<p>  --game-dir=<p>\n\
            wukong_boost --stop-gui | --version | --help"
@@ -280,13 +288,16 @@ fn main() -> ExitCode {
     let physics_override = wb_parse_opt(&args, "--physics").and_then(WbPhysicsTier::parse);
     let frame_gen = wb_parse_opt(&args, "--fg").and_then(WbFrameGenMode::parse).unwrap_or_default();
     let full_rt_override = wb_parse_opt(&args, "--rt").and_then(WbFullRtLevel::parse);
+    let rt_mode = wb_parse_opt(&args, "--rt-mode").and_then(WbRtMode::parse).unwrap_or_default();
+    let tsr_turbo = args.iter().any(|a| a == "--tsr-turbo");
+    let auto_bandit = args.iter().any(|a| a == "--auto-bandit");
     let fog_toggle = wb_parse_opt(&args, "--fog").and_then(WbFeatureToggle::parse).unwrap_or_default();
     let hair_toggle = wb_parse_opt(&args, "--hair").and_then(WbFeatureToggle::parse).unwrap_or_default();
     let cloth_toggle = wb_parse_opt(&args, "--cloth").and_then(WbFeatureToggle::parse).unwrap_or_default();
     let async_physics = wb_parse_opt(&args, "--async-physics").and_then(WbFeatureToggle::parse).unwrap_or_default();
     let opts = WbSolveOpts {
         mode, upscaler, upscaler_explicit, profile, chapter, quality_bias, bias_explicit, lumen_quality,
-        physics_override, frame_gen, full_rt_override, fog_toggle, hair_toggle,
+        physics_override, frame_gen, full_rt_override, rt_mode, tsr_turbo, auto_bandit, fog_toggle, hair_toggle,
         cloth_toggle, async_physics, fast_load, keep_all_on, respect_ingame,
         scale_step_delta: 0, fixed_scale_override: None,
     };
@@ -299,8 +310,17 @@ fn main() -> ExitCode {
     } else {
         pos.first().copied().unwrap_or("--gui")
     };
-    if !matches!(cmd, "--help" | "-h" | "--version" | "-V" | "export-report") && pos.len() > 1 {
-        eprintln!("WUKONG_BOOST_ARG_ERR|Unexpected extra argument: '{}'", pos[1]);
+    let max_pos = match cmd {
+        "export-report" => 2,
+        "--help" | "-h" | "--version" | "-V" => usize::MAX,
+        _ => 1,
+    };
+    if pos.len() > max_pos {
+        eprintln!("WUKONG_BOOST_ARG_ERR|Unexpected extra argument: '{}'", pos[max_pos]);
+        return ExitCode::FAILURE;
+    }
+    if args.iter().any(|x| x == "--set") && args.iter().any(|x| x == "--clear") {
+        eprintln!("WUKONG_BOOST_ARG_ERR|Cannot combine --set and --clear");
         return ExitCode::FAILURE;
     }
 
@@ -470,7 +490,16 @@ fn main() -> ExitCode {
                 let a = probe(gpu_idx, disp_idx, run_bench);
                 let p = solve_wukong_boost_plan_opts(&a, &opts);
                 match apply_wukong_boost_to_dir(&a.config_dir, &p) {
-                    Ok(r) => { println!("WUKONG_BOOST_APPLY_OK|tier={}|mode={}|cvars={}|ro_cleared={}|dir={}", p.tier.code(), p.mode.label(), r.settings_written, r.readonly_cleared, r.config_dir); print!("{}", format_wukong_plan(&p)); ExitCode::SUCCESS }
+                    Ok(r) => {
+                        if p.bandit_updates > 0 || p.auto_bandit_delta != 0 || opts.auto_bandit {
+                            stackc::ue5_boost_stoch::set_ue5_bandit_applied_arm("wukong", p.bandit_arm_idx, p.bandit_lumen_shift);
+                        } else if stackc::ue5_boost_stoch::Ue5SessionBandit::load_for_game("wukong").updates > 0 {
+                            stackc::ue5_boost_stoch::set_ue5_bandit_applied_arm("wukong", 2, 0);
+                        }
+                        println!("WUKONG_BOOST_APPLY_OK|tier={}|mode={}|cvars={}|ro_cleared={}|dir={}", p.tier.code(), p.mode.label(), r.settings_written, r.readonly_cleared, r.config_dir);
+                        print!("{}", format_wukong_plan(&p));
+                        ExitCode::SUCCESS
+                    }
                     Err(e) => { eprintln!("WUKONG_BOOST_APPLY_ERR|{e}"); ExitCode::FAILURE }
                 }
             }
@@ -583,8 +612,14 @@ fn main() -> ExitCode {
                 .or_else(|| pos.get(1).copied())
                 .map(PathBuf::from)
                 .unwrap_or_else(|| default_wukong_boost_data_dir().join("wukong_boost_diag_scrubbed.txt"));
-            if let Some(par) = out_path.parent() { let _ = fs::create_dir_all(par); }
-            match fs::write(&out_path, &rep) { Ok(()) => { println!("WUKONG_REPORT_OK|path={}|bytes={}", out_path.display(), rep.len()); ExitCode::SUCCESS } Err(e) => { eprintln!("WUKONG_REPORT_ERR|{e}"); ExitCode::FAILURE } }
+            if let Ok(meta) = fs::symlink_metadata(&out_path) {
+                if meta.file_type().is_symlink() || meta.is_dir() {
+                    eprintln!("WUKONG_REPORT_ERR|Output path cannot be a symlink or directory: {}", out_path.display());
+                    return ExitCode::FAILURE;
+                }
+            }
+            if let Some(par) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) { let _ = fs::create_dir_all(par); }
+            match stackc::deep_io::write_atomic_str(&out_path, &rep) { Ok(()) => { println!("WUKONG_REPORT_OK|path={}|bytes={}", out_path.display(), rep.len()); ExitCode::SUCCESS } Err(e) => { eprintln!("WUKONG_REPORT_ERR|{e}"); ExitCode::FAILURE } }
         }
         "prewarm" => {
             let a = probe(gpu_idx, disp_idx, false);
@@ -597,8 +632,31 @@ fn main() -> ExitCode {
         "watch" => {
             let a = probe(gpu_idx, disp_idx, false);
             let p = solve_wukong_boost_plan_opts(&a, &opts);
-            print!("{}", watch_wukong_session_for_plan(&a, &p, ticks_opt.unwrap_or(4), interval_ms_opt.unwrap_or(1000)));
+            let use_etw = args.iter().any(|x| x == "--etw");
+            print!("{}", watch_wukong_session_with_etw(&a, &p, ticks_opt.unwrap_or(4), interval_ms_opt.unwrap_or(1000), use_etw));
             ExitCode::SUCCESS
+        }
+        "fg-companion" => {
+            let a = probe(gpu_idx, disp_idx, false);
+            let p = solve_wukong_boost_plan_opts(&a, &opts);
+            let verify_only = args.iter().any(|x| x == "--verify");
+            let present_overlay = args.iter().any(|x| x == "--overlay");
+            let rep = stackc::ue5_fg_companion::run_ue5_fg_companion_session(
+                &stackc::ue5_fg_companion::Ue5FgCompanionConfig {
+                    game_name: "wukong".to_string(),
+                    target_exe: "b1-win64-shipping.exe".to_string(),
+                    base_fps: p.est_base_fps,
+                    display_hz: p.display_hz.round() as u32,
+                    primary_gpu: a.gpu_name.clone(),
+                    secondary_gpu: a.secondary_gpu_name.clone(),
+                    ticks: ticks_opt.unwrap_or(6),
+                    interval_ms: interval_ms_opt.unwrap_or(33),
+                    verify_only,
+                    present_overlay,
+                },
+            );
+            print!("{}", rep.summary);
+            if rep.ok { ExitCode::SUCCESS } else { ExitCode::FAILURE }
         }
         "launch" => match launch_wukong_boosted_parallel_opts(&probe(gpu_idx, disp_idx, false), mode, no_prewarm, wait_stage2, budget_mb_opt) {
             Ok(s) => { println!("{s}"); ExitCode::SUCCESS }

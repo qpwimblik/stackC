@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
+use stackc::deep_entropy_stream::DeepEntropyStream;
 use stackc::deep_lm4_cuda::{
     gpu_baltrit_slab_dual_gemv_f32, probe_lm4_gpu_status, GpuBalTritSlab,
 };
@@ -1844,7 +1845,8 @@ pub fn rwkv7_native_continue_chat_from_state(
         cfg.dry_multiplier = 0.0;
     }
     let answer_banned = collect_think_banned_tokens(&eng.tokenizer);
-    let mut sampler = Rwkv7CoherentSampler::new(&eng.tokenizer.vocab, cfg);
+    let mut sampler = Rwkv7CoherentSampler::new(&eng.tokenizer.vocab, cfg)
+        .with_entropy_stream(DeepEntropyStream::from_hw_lhl("rwkv7_cont"));
     let seed_tail = &prior_toks[prior_toks.len().saturating_sub(256)..];
     sampler.seed_generated_history(seed_tail);
     let avoid_hyphen = !prefix_text.contains("```") && !prefix_text.contains("fn ");
@@ -1947,7 +1949,8 @@ pub fn rwkv7_native_latent_chat_generate_rich(
     // Pure `User: <msg>\n\nAssistant:` entry (no premature `</think>\n\n` end-of-turn stop).
     let direct_state = clean_state.clone();
 
-    let decode_coherent = |first_logits: &[f32], fallback_tok0: u32, lim_in: usize, base_temp: f32, branch_id: u64, det: &mut ChatStopDetector| -> (u64, f32, u32) {
+    let mut bon_master = DeepEntropyStream::from_hw_lhl("rwkv7_chat_bon");
+    let decode_coherent = |first_logits: &[f32], fallback_tok0: u32, lim_in: usize, base_temp: f32, branch_id: u64, forced_first: Option<u32>, branch_stream: DeepEntropyStream, det: &mut ChatStopDetector| -> (u64, f32, u32) {
         let mut cfg = CoherentSamplerConfig::default();
         cfg.base_temp = base_temp;
         if eff_pen <= 0.01 {
@@ -1955,10 +1958,17 @@ pub fn rwkv7_native_latent_chat_generate_rich(
             cfg.alpha_frequency = 0.0;
             cfg.dry_multiplier = 0.0;
         }
-        let mut sampler = Rwkv7CoherentSampler::new(&eng.tokenizer.vocab, cfg);
+        let mut sampler = Rwkv7CoherentSampler::new(&eng.tokenizer.vocab, cfg)
+            .with_entropy_stream(branch_stream);
         sampler.seed_prompt_tail(&p_u32);
         let b_seed = seed_root ^ branch_id.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        let mut cur = sampler.sample_next(first_logits, &answer_banned, avoid_hyphen, b_seed);
+        let mut cur = match forced_first {
+            Some(tok) if tok != 0 && !answer_banned.contains(&tok) => {
+                sampler.seed_generated_history(&[tok]);
+                tok
+            }
+            _ => sampler.sample_next(first_logits, &answer_banned, avoid_hyphen, b_seed),
+        };
         if cur == 0 || answer_banned.contains(&cur) {
             cur = fallback_tok0;
         }
@@ -1991,7 +2001,10 @@ pub fn rwkv7_native_latent_chat_generate_rich(
         if !g.import_state_bytes(&direct_state) { return None; }
         let t0 = Instant::now();
         let mut det = ChatStopDetector::new();
-        let (total_toks, mlp, dry) = decode_coherent(&clean_logits, clean_tok0, max_lim, 0.55, 0, &mut det);
+        let mut s_seed = [0u8; 32];
+        bon_master.fill_bytes(&mut s_seed);
+        let b_stream = DeepEntropyStream::from_seed_bytes(s_seed, "rwkv7_direct", false);
+        let (total_toks, mlp, dry) = decode_coherent(&clean_logits, clean_tok0, max_lim, 0.55, 0, None, b_stream, &mut det);
         let secs = t0.elapsed().as_secs_f64();
         return Some(Rwkv7LatentChatOutcome {
             candidates: vec![det.finalize_text()],
@@ -2077,9 +2090,26 @@ pub fn rwkv7_native_latent_chat_generate_rich(
             None => (direct_state.as_slice(), clean_tok0, clean_logits.as_slice(), h_prompt.as_slice()),
         };
 
+        let mut g_cfg = CoherentSamplerConfig::default();
+        g_cfg.base_temp = 0.72;
+        if eff_pen <= 0.01 {
+            g_cfg.alpha_presence = 0.0;
+            g_cfg.alpha_frequency = 0.0;
+            g_cfg.dry_multiplier = 0.0;
+        }
+        let g_sampler = Rwkv7CoherentSampler::new(&eng.tokenizer.vocab, g_cfg);
+        let gumbel_openings =
+            g_sampler.sample_gumbel_top_k(primary_logits, &answer_banned, avoid_hyphen, bn, &mut bon_master);
+        let mut mk_branch_stream = |idx: usize| {
+            let mut bs = [0u8; 32];
+            bon_master.fill_bytes(&mut bs);
+            DeepEntropyStream::from_seed_bytes(bs, &format!("rwkv7_b{}", idx), false)
+        };
+
         // Branch 0: balanced on-manifold decode
         if g.import_state_bytes(primary_st) {
-            let (tk, mlp, dr) = decode_coherent(primary_logits, primary_t0, max_lim, 0.55, 0, &mut dets[0]);
+            let ff0 = gumbel_openings.first().map(|x| x.0);
+            let (tk, mlp, dr) = decode_coherent(primary_logits, primary_t0, max_lim, 0.55, 0, ff0, mk_branch_stream(0), &mut dets[0]);
             total_toks += tk;
             branch_mlps.push(mlp);
             branch_drys.push(dr);
@@ -2089,9 +2119,10 @@ pub fn rwkv7_native_latent_chat_generate_rich(
         }
         branch_hs.push(primary_h.to_vec());
 
-        // Branch 1: diverse on-manifold decode
+        // Branch 1: diverse on-manifold decode (distinct Gumbel-Top-K opening!)
         if g.import_state_bytes(primary_st) {
-            let (tk, mlp, dr) = decode_coherent(primary_logits, primary_t0, max_lim, 0.72, 1, &mut dets[1]);
+            let ff1 = gumbel_openings.get(1).map(|x| x.0);
+            let (tk, mlp, dr) = decode_coherent(primary_logits, primary_t0, max_lim, 0.72, 1, ff1, mk_branch_stream(1), &mut dets[1]);
             total_toks += tk;
             branch_mlps.push(mlp);
             branch_drys.push(dr);
@@ -2104,7 +2135,12 @@ pub fn rwkv7_native_latent_chat_generate_rich(
         // Branch 2: conservative high-precision direct anchor
         if bn >= 3 {
             if g.import_state_bytes(&direct_state) {
-                let (tk, mlp, dr) = decode_coherent(&clean_logits, clean_tok0, max_lim, 0.35, 2, &mut dets[2]);
+                let ff2 = if think_closed_state.is_none() {
+                    gumbel_openings.get(2).map(|x| x.0)
+                } else {
+                    None
+                };
+                let (tk, mlp, dr) = decode_coherent(&clean_logits, clean_tok0, max_lim, 0.35, 2, ff2, mk_branch_stream(2), &mut dets[2]);
                 total_toks += tk;
                 branch_mlps.push(mlp);
                 branch_drys.push(dr);
@@ -2139,13 +2175,19 @@ pub fn rwkv7_native_latent_chat_generate_rich(
         None => (direct_state.as_slice(), clean_tok0, clean_logits.as_slice(), h_prompt.clone()),
     };
     if !g.import_state_bytes(s_st) { return None; }
-    let (tk, mut final_mlp, mut final_dry) = decode_coherent(s_logits, s_t0, max_lim, 0.55, 0, &mut det);
+    let mut s_seed = [0u8; 32];
+    bon_master.fill_bytes(&mut s_seed);
+    let s_stream = DeepEntropyStream::from_seed_bytes(s_seed, "rwkv7_single", false);
+    let (tk, mut final_mlp, mut final_dry) = decode_coherent(s_logits, s_t0, max_lim, 0.55, 0, None, s_stream, &mut det);
     total_toks += tk;
     let mut final_text = det.finalize_text();
     if final_text.trim().is_empty() || final_text.chars().filter(|c| c.is_alphanumeric()).count() < 2 {
         if g.import_state_bytes(&direct_state) {
             let mut det_fb = ChatStopDetector::new();
-            let (tk_fb, mlp_fb, dry_fb) = decode_coherent(&clean_logits, clean_tok0, max_lim, 0.35, 3, &mut det_fb);
+            let mut fb_seed = [0u8; 32];
+            bon_master.fill_bytes(&mut fb_seed);
+            let fb_stream = DeepEntropyStream::from_seed_bytes(fb_seed, "rwkv7_single_fb", false);
+            let (tk_fb, mlp_fb, dry_fb) = decode_coherent(&clean_logits, clean_tok0, max_lim, 0.35, 3, None, fb_stream, &mut det_fb);
             total_toks += tk_fb;
             final_text = det_fb.finalize_text();
             final_h = h_prompt;

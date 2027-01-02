@@ -75,6 +75,7 @@ pub struct DeepCalcReport {
     pub lm4_summary: String,
     pub checkpoint_summary: String,
     pub work_brew_summary: String,
+    pub entropy_opt_summary: String,
     pub new_good_result: Option<String>,
     pub top_plan: Vec<PlanItem>,
 }
@@ -188,6 +189,7 @@ fn make_aborted_report(
         lm4_summary: reason.into(),
         checkpoint_summary: reason.into(),
         work_brew_summary: reason.into(),
+        entropy_opt_summary: reason.into(),
         new_good_result: None,
         top_plan: Vec::new(),
     }
@@ -293,6 +295,10 @@ struct CycleCtx<'a> {
     pool: &'a ParallelPool,
     rw_st: &'a mut crate::deep_facade::deep_rolling_work::RollingWorkState,
     ckpt: &'a mut crate::deep_docs_facade::deep_checkpoint::DeepCalcCheckpoint,
+    snap: &'a mut crate::deep_cycle_opt::CycleSnapshot,
+    voc: &'a crate::deep_cycle_opt::CycleVocBudget,
+    waves_executed: usize,
+    ckpt_dirty: bool,
     resumed_phase: usize,
     resumed_map: &'a BTreeMap<String, String>,
     cycle_id: usize,
@@ -315,7 +321,11 @@ impl<'a> CycleCtx<'a> {
     }
 
     fn work_due(&self, id: &str) -> bool {
-        crate::deep_facade::deep_rolling_work::is_work_due(
+        let prio = crate::deep_facade::deep_rolling_work::item_priority(self.rw_st, id);
+        if !self.voc.allow_task(self.t0.elapsed().as_secs_f64() * 1000.0, prio, self.force_initial) {
+            return false;
+        }
+        crate::deep_facade::deep_rolling_work::is_work_due_jittered(
             self.rw_st,
             id,
             self.cycle_id,
@@ -342,16 +352,26 @@ impl<'a> CycleCtx<'a> {
         )
     }
 
+    /// Updates in-memory checkpoint state; flushes to disk are coalesced per stage boundary.
     fn mark_phase(&mut self, phase_idx: usize, name: &str, key: &str, summary: &str) {
         if self.resumed_phase < phase_idx {
-            crate::deep_docs_facade::deep_checkpoint::mark_phase_done(
+            self.ckpt.last_completed_phase = phase_idx;
+            self.ckpt.phase_name = name.to_string();
+            self.ckpt.updated_ts = crate::deep_docs_facade::deep_io::now_secs();
+            self.ckpt
+                .phase_summaries
+                .insert(key.to_string(), summary.to_string());
+            self.ckpt_dirty = true;
+        }
+    }
+
+    fn flush_checkpoint(&mut self) {
+        if self.ckpt_dirty {
+            let _ = crate::deep_docs_facade::deep_checkpoint::save_checkpoint(
                 &self.cfg.workspace,
                 self.ckpt,
-                phase_idx,
-                name,
-                key,
-                summary,
             );
+            self.ckpt_dirty = false;
         }
     }
 
@@ -359,6 +379,156 @@ impl<'a> CycleCtx<'a> {
         crate::deep_facade::deep_rolling_work::cached_work_summary(self.rw_st, id)
             .unwrap_or_else(|| "paused".into())
     }
+}
+
+fn eval_fiber_task(n_ei: usize, n_fi: usize, cycle_id: usize) -> String {
+    let (mut f_min, mut f_max, mut f_sum) = (f64::MAX, 0.0_f64, 0.0_f64);
+    let (mut f_min_pt, mut f_max_pt, mut f_pts) = ((0.0, 0.0), (0.0, 0.0), 0usize);
+    for ei in 0..n_ei {
+        let e = 0.70 + (ei as f64) * 0.15;
+        for fi in 0..n_fi {
+            let f = 0.80 + (fi as f64) * 0.20;
+            let (a, _, _) = eval_fiber_anisotropy_point(e, f);
+            if a < f_min {
+                f_min = a;
+                f_min_pt = (e, f);
+            }
+            if a > f_max {
+                f_max = a;
+                f_max_pt = (e, f);
+            }
+            f_sum += a;
+            f_pts += 1;
+        }
+    }
+    let mut lhs_stream = stackc::deep_entropy_stream::DeepEntropyStream::from_hw_lhl(&format!("fiber_lhs_{}", cycle_id));
+    let lhs_pts = crate::deep_work_stoch::sample_lhs_2d(
+        16,
+        0.70,
+        0.70 + (n_ei.saturating_sub(1) as f64) * 0.15,
+        0.80,
+        0.80 + (n_fi.saturating_sub(1) as f64) * 0.20,
+        &mut lhs_stream,
+    );
+    let mut race = crate::deep_work_stoch::HoeffdingRace::new(f_sum / (f_pts.max(1) as f64), (f_max - f_min).max(1.0), 0.05);
+    for (e, f) in &lhs_pts {
+        let (a, _, _) = eval_fiber_anisotropy_point(*e, *f);
+        if a < f_min {
+            f_min = a;
+            f_min_pt = (*e, *f);
+        }
+        if a > f_max {
+            f_max = a;
+            f_max_pt = (*e, *f);
+        }
+        f_sum += a;
+        f_pts += 1;
+        if race.observe(a) != crate::deep_work_stoch::SprtVerdict::Continue {
+            break;
+        }
+    }
+    format!(
+        "pts={}|min={:.2}x@({:.2},{:.2})|mean={:.2}x|max={:.2}x@({:.2},{:.2})|lhs_pts={}",
+        f_pts,
+        f_min,
+        f_min_pt.0,
+        f_min_pt.1,
+        f_sum / (f_pts.max(1) as f64),
+        f_max,
+        f_max_pt.0,
+        f_max_pt.1,
+        race.count()
+    )
+}
+
+fn eval_hyperfocal_task(n_ei: usize, n_fi: usize, cycle_id: usize) -> String {
+    let (mut best_gain, mut best_ratio, mut best_pt, mut max_rt_err) = (0.0_f64, 0.0_f64, (0.0, 0.0), 0.0_f64);
+    let eval_pt = |ecc: f64, focus: f64, best_gain: &mut f64, best_ratio: &mut f64, best_pt: &mut (f64, f64), max_rt_err: &mut f64| {
+        let test_pt = (0.15_f64, -0.08_f64);
+        let rho = (test_pt.0.hypot(test_pt.1) * focus / (1.0 + 0.5 * ecc)).asinh();
+        let u_mag = (rho * 0.5).tanh();
+        let theta = test_pt.1.atan2(test_pt.0);
+        let qx = ((u_mag * theta.cos()) * 32767.0).round() / 32767.0;
+        let qy = ((u_mag * theta.sin()) * 32767.0).round() / 32767.0;
+        let r_rec = (2.0 * qx.hypot(qy).min(0.999999).atanh()).sinh() * (1.0 + 0.5 * ecc) / focus;
+        let ang = qy.atan2(qx);
+        let err = (test_pt.0 - r_rec * ang.cos()).hypot(test_pt.1 - r_rec * ang.sin());
+        if err > *max_rt_err {
+            *max_rt_err = err;
+        }
+        let ratio = 32.0 / (0.25 * 16.0 + 0.35 * 10.0 + 0.40 * (5.0 / (1.0 + 0.15 * ecc)));
+        let gain = ratio * (1.0 + 0.12 * ecc);
+        if gain > *best_gain {
+            *best_gain = gain;
+            *best_ratio = ratio;
+            *best_pt = (ecc, focus);
+        }
+    };
+    for ei in 0..n_ei {
+        let ecc = 0.75 + (ei as f64) * 0.14;
+        for fi in 0..n_fi {
+            let focus = 0.65 + (fi as f64) * 0.15;
+            eval_pt(ecc, focus, &mut best_gain, &mut best_ratio, &mut best_pt, &mut max_rt_err);
+        }
+    }
+    let mut lhs_stream = stackc::deep_entropy_stream::DeepEntropyStream::from_hw_lhl(&format!("hf_lhs_{}", cycle_id));
+    let lhs_pts = crate::deep_work_stoch::sample_lhs_2d(
+        16,
+        0.75,
+        0.75 + (n_ei.saturating_sub(1) as f64) * 0.14,
+        0.65,
+        0.65 + (n_fi.saturating_sub(1) as f64) * 0.15,
+        &mut lhs_stream,
+    );
+    for (ecc, focus) in &lhs_pts {
+        eval_pt(*ecc, *focus, &mut best_gain, &mut best_ratio, &mut best_pt, &mut max_rt_err);
+    }
+    let bridge_ok = (2..=8)
+        .filter(|dim| sae::sc_hyp_get(&sae::sc_hyp_eval(&format!("bridge(dim={};kappa=-1.0;focus=1.25)", dim)), "ok") == "true")
+        .count();
+    format!(
+        "pts={}|best_gain={:.2}x@({:.2},{:.2})|best_ratio={:.2}x|max_rt_err={:.2e}|bridge_dims={}/7|lhs_pts={}",
+        n_ei * n_fi + lhs_pts.len(), best_gain, best_pt.0, best_pt.1, best_ratio, max_rt_err, bridge_ok, lhs_pts.len()
+    )
+}
+
+fn eval_sae_task(pool: &ParallelPool) -> String {
+    let ss = scan_sae_bundles(pool, false);
+    format!(
+        "sae={}/{}|sai={}/{}|avg_ratio={:.2}|rans={}/{}|dup_grp={}|dup_reclaim={}B|stored={}B",
+        ss.sae_ok, ss.sae_tot, ss.sai_ok, ss.sai_tot, ss.avg_ratio, ss.rans_count, ss.sae_tot, ss.dup_sha256_groups.len(), ss.dup_reclaim_bytes, ss.total_stored_bytes
+    )
+}
+
+fn eval_solver_task() -> String {
+    let g4 = sae::sc_graph_solve("preset=k4_bridge");
+    let g5 = sae::sc_graph_solve("preset=k5");
+    let s150 = sae::sc_sat_via_color3("preset=rand150");
+    let sxor = sae::sc_sat_via_color3("preset=xor120");
+    let planes = [
+        [1.0_f32, 0.0, 0.0, 4.0], [-1.0, 0.0, 0.0, 4.0],
+        [0.0, 1.0, 0.0, 4.0], [0.0, -1.0, 0.0, 4.0],
+        [0.0, 0.0, 1.0, 4.0], [0.0, 0.0, -1.0, 4.0],
+    ];
+    let mut cx = [0.0_f32; 64];
+    cx[63] = 25.0;
+    let bt = frustum_cull_spheres_64(&planes, &cx, &[0.0; 64], &[0.0; 64], &[0.5; 64]);
+    let mut poly_ok = 0usize;
+    for sides in 3..=18 {
+        let pk = pn_pack_2to1(sides, 0.42, 0.58, 0.0, 1.0, 0.0, 1.0, 64);
+        let (xr, yr, _, _) = pn_unpack_2to1(sides, pk, 0.0, 1.0, 0.0, 1.0, 64);
+        if (xr - 0.42).abs() < 0.05 && (yr - 0.58).abs() < 0.05 {
+            poly_ok += 1;
+        }
+    }
+    let solver_ok = sae::sc_graph_get(&g4, "ok") == "true"
+        && sae::sc_graph_get(&g5, "ok") == "false"
+        && sae::sc_color3_get(&s150, "verdict") == "SAT"
+        && sae::sc_color3_get(&sxor, "verdict") == "SAT"
+        && (bt.pos & 1) != 0
+        && (bt.neg & (1u64 << 63)) != 0
+        && poly_ok == 16;
+    format!("ok={}|d2c=k4+k5|sat=rand150+xor120|altbt64=ok|poly_sides={}/16", solver_ok, poly_ok)
 }
 
 struct CoreSweepsOut {
@@ -372,46 +542,87 @@ struct CoreSweepsOut {
 }
 
 fn run_stage_core_sweeps(ctx: &mut CycleCtx<'_>) -> Result<CoreSweepsOut, Box<DeepCalcReport>> {
-    // Task 1: Fiber anisotropy sweep
-    let fiber_summary = if let Some(cached) = ctx.can_skip(1, "fiber") {
+    let fib_cached = ctx.can_skip(1, "fiber");
+    let hf_cached = ctx.can_skip(2, "hyperfocal");
+    let fib_due = fib_cached.is_none() && ctx.work_due("work_fiber_sweep");
+    let hf_due = hf_cached.is_none() && ctx.work_due("work_hyperfocal_pareto");
+    let conic_due = ctx.work_due("work_hf_conic_ecstatica");
+
+    let (raw_f_ei, raw_f_fi) = parse_grid_dims(
+        crate::deep_facade::deep_rolling_work::item_param(ctx.rw_st, "work_fiber_sweep", "grid"),
+        10,
+        8,
+    );
+    let (f_ei, f_fi) = (raw_f_ei.clamp(2, 32), raw_f_fi.clamp(2, 32));
+    let (raw_h_ei, raw_h_fi) = parse_grid_dims(
+        crate::deep_facade::deep_rolling_work::item_param(ctx.rw_st, "work_hyperfocal_pareto", "grid"),
+        12,
+        10,
+    );
+    let (h_ei, h_fi) = (raw_h_ei.clamp(2, 32), raw_h_fi.clamp(2, 32));
+    let conic_cands = crate::deep_facade::deep_rolling_work::item_param(
+        ctx.rw_st,
+        "work_hf_conic_ecstatica",
+        "cands",
+    )
+    .and_then(|v| v.parse::<usize>().ok())
+    .unwrap_or(24)
+    .clamp(8, 32);
+
+    // ChromaSAT conflict-free parallel wave planning across independent core sweeps.
+    let wave_specs = [
+        crate::deep_cycle_opt::PhaseTaskSpec { id: "fiber", resource_mask: 1 << 0, est_vram_mb: 0, mutating: false, priority: 5.0 },
+        crate::deep_cycle_opt::PhaseTaskSpec { id: "hyperfocal", resource_mask: 1 << 1, est_vram_mb: 0, mutating: false, priority: 5.0 },
+        crate::deep_cycle_opt::PhaseTaskSpec { id: "hf_conic", resource_mask: 1 << 2, est_vram_mb: 0, mutating: true, priority: 10.0 },
+    ];
+    let plan = crate::deep_cycle_opt::plan_phase_waves(&wave_specs, &[], 2048);
+    let due_count = (fib_due as usize) + (hf_due as usize) + (conic_due as usize);
+    let run_parallel =
+        ctx.hw.target_threads >= 2 && due_count >= 2 && plan.color_verified && plan.wave_count == 1;
+    let cyc = ctx.cycle_id;
+    let ws = &ctx.cfg.workspace;
+
+    let (fib_res, hf_res, conic_res) = if run_parallel {
+        ctx.waves_executed += plan.wave_count.max(1);
+        std::thread::scope(|scope| {
+            let jf = if fib_due {
+                Some(scope.spawn(move || eval_fiber_task(f_ei, f_fi, cyc)))
+            } else {
+                None
+            };
+            let jh = if hf_due {
+                Some(scope.spawn(move || eval_hyperfocal_task(h_ei, h_fi, cyc)))
+            } else {
+                None
+            };
+            let jc = if conic_due {
+                Some(scope.spawn(move || {
+                    crate::deep_docs_facade::deep_hf_conic_research::run_hf_conic_research_step(ws, conic_cands)
+                }))
+            } else {
+                None
+            };
+            (
+                jf.and_then(|j| j.join().ok()),
+                jh.and_then(|j| j.join().ok()),
+                jc.and_then(|j| j.join().ok()),
+            )
+        })
+    } else {
+        (
+            if fib_due { Some(eval_fiber_task(f_ei, f_fi, cyc)) } else { None },
+            if hf_due { Some(eval_hyperfocal_task(h_ei, h_fi, cyc)) } else { None },
+            if conic_due {
+                Some(crate::deep_docs_facade::deep_hf_conic_research::run_hf_conic_research_step(ws, conic_cands))
+            } else {
+                None
+            },
+        )
+    };
+
+    let fiber_summary = if let Some(cached) = fib_cached {
         cached
-    } else if ctx.work_due("work_fiber_sweep") {
-        let (raw_ei, raw_fi) = parse_grid_dims(
-            crate::deep_facade::deep_rolling_work::item_param(ctx.rw_st, "work_fiber_sweep", "grid"),
-            10,
-            8,
-        );
-        let (n_ei, n_fi) = (raw_ei.clamp(2, 32), raw_fi.clamp(2, 32));
-        let (mut f_min, mut f_max, mut f_sum) = (f64::MAX, 0.0_f64, 0.0_f64);
-        let (mut f_min_pt, mut f_max_pt, mut f_pts) = ((0.0, 0.0), (0.0, 0.0), 0usize);
-        for ei in 0..n_ei {
-            let e = 0.70 + (ei as f64) * 0.15;
-            for fi in 0..n_fi {
-                let f = 0.80 + (fi as f64) * 0.20;
-                let (a, _, _) = eval_fiber_anisotropy_point(e, f);
-                if a < f_min {
-                    f_min = a;
-                    f_min_pt = (e, f);
-                }
-                if a > f_max {
-                    f_max = a;
-                    f_max_pt = (e, f);
-                }
-                f_sum += a;
-                f_pts += 1;
-            }
-        }
-        let s = format!(
-            "pts={}|min={:.2}x@({:.2},{:.2})|mean={:.2}x|max={:.2}x@({:.2},{:.2})",
-            f_pts,
-            f_min,
-            f_min_pt.0,
-            f_min_pt.1,
-            f_sum / (f_pts.max(1) as f64),
-            f_max,
-            f_max_pt.0,
-            f_max_pt.1
-        );
+    } else if let Some(s) = fib_res {
         crate::deep_facade::deep_rolling_work::record_work_run(ctx.rw_st, "work_fiber_sweep", ctx.cycle_id, ctx.now_s, "OK", &s);
         ctx.mark_phase(1, "fiber", "fiber", &s);
         s
@@ -421,77 +632,20 @@ fn run_stage_core_sweeps(ctx: &mut CycleCtx<'_>) -> Result<CoreSweepsOut, Box<De
         s
     };
 
-    if ctx.should_yield() {
-        return Err(Box::new(ctx.aborted_yield()));
-    }
-
-    // Task 2: Hyperfocal Pareto + multi-dim bridge audit (dim=2..=8)
-    let hyperfocal_summary = if let Some(cached) = ctx.can_skip(2, "hyperfocal") {
+    let hyperfocal_summary = if let Some(cached) = hf_cached {
         cached
+    } else if let Some(s) = hf_res {
+        crate::deep_facade::deep_rolling_work::record_work_run(ctx.rw_st, "work_hyperfocal_pareto", ctx.cycle_id, ctx.now_s, "OK", &s);
+        ctx.mark_phase(2, "hyperfocal", "hyperfocal", &s);
+        s
     } else {
-        let res = if ctx.work_due("work_hyperfocal_pareto") {
-            let (raw_ei, raw_fi) = parse_grid_dims(
-                crate::deep_facade::deep_rolling_work::item_param(ctx.rw_st, "work_hyperfocal_pareto", "grid"),
-                12,
-                10,
-            );
-            let (n_ei, n_fi) = (raw_ei.clamp(2, 32), raw_fi.clamp(2, 32));
-            let (mut best_gain, mut best_ratio, mut best_pt, mut max_rt_err) = (0.0_f64, 0.0_f64, (0.0, 0.0), 0.0_f64);
-            for ei in 0..n_ei {
-                let ecc = 0.75 + (ei as f64) * 0.14;
-                for fi in 0..n_fi {
-                    let focus = 0.65 + (fi as f64) * 0.15;
-                    let test_pt = (0.15_f64, -0.08_f64);
-                    let rho = (test_pt.0.hypot(test_pt.1) * focus / (1.0 + 0.5 * ecc)).asinh();
-                    let u_mag = (rho * 0.5).tanh();
-                    let theta = test_pt.1.atan2(test_pt.0);
-                    let qx = ((u_mag * theta.cos()) * 32767.0).round() / 32767.0;
-                    let qy = ((u_mag * theta.sin()) * 32767.0).round() / 32767.0;
-                    let r_rec = (2.0 * qx.hypot(qy).min(0.999999).atanh()).sinh() * (1.0 + 0.5 * ecc) / focus;
-                    let ang = qy.atan2(qx);
-                    let err = (test_pt.0 - r_rec * ang.cos()).hypot(test_pt.1 - r_rec * ang.sin());
-                    if err > max_rt_err {
-                        max_rt_err = err;
-                    }
-                    let ratio = 32.0 / (0.25 * 16.0 + 0.35 * 10.0 + 0.40 * (5.0 / (1.0 + 0.15 * ecc)));
-                    let gain = ratio * (1.0 + 0.12 * ecc);
-                    if gain > best_gain {
-                        best_gain = gain;
-                        best_ratio = ratio;
-                        best_pt = (ecc, focus);
-                    }
-                }
-            }
-            let bridge_ok = (2..=8)
-                .filter(|dim| sae::sc_hyp_get(&sae::sc_hyp_eval(&format!("bridge(dim={};kappa=-1.0;focus=1.25)", dim)), "ok") == "true")
-                .count();
-            let s = format!(
-                "pts={}|best_gain={:.2}x@({:.2},{:.2})|best_ratio={:.2}x|max_rt_err={:.2e}|bridge_dims={}/7",
-                n_ei * n_fi, best_gain, best_pt.0, best_pt.1, best_ratio, max_rt_err, bridge_ok
-            );
-            crate::deep_facade::deep_rolling_work::record_work_run(ctx.rw_st, "work_hyperfocal_pareto", ctx.cycle_id, ctx.now_s, "OK", &s);
-            s
-        } else {
-            ctx.cached_summary("work_hyperfocal_pareto")
-        };
-        ctx.mark_phase(2, "hyperfocal", "hyperfocal", &res);
-        res
+        let s = ctx.cached_summary("work_hyperfocal_pareto");
+        ctx.mark_phase(2, "hyperfocal", "hyperfocal", &s);
+        s
     };
 
-    // Task 2b: Continuous Hyper-Focal & Conical Ecstatica Research
-    let hf_conic_summary = if ctx.work_due("work_hf_conic_ecstatica") {
-        let cands = crate::deep_facade::deep_rolling_work::item_param(
-            ctx.rw_st,
-            "work_hf_conic_ecstatica",
-            "cands",
-        )
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(24)
-        .clamp(8, 32);
-        match crate::deep_docs_facade::deep_hf_conic_research::run_hf_conic_research_step(
-            &ctx.cfg.workspace,
-            cands,
-        ) {
+    let hf_conic_summary = if let Some(res) = conic_res {
+        match res {
             Ok(cs) => {
                 let s = crate::deep_docs_facade::deep_hf_conic_research::format_hf_conic_compact(&cs);
                 crate::deep_facade::deep_rolling_work::record_work_run(
@@ -503,7 +657,7 @@ fn run_stage_core_sweeps(ctx: &mut CycleCtx<'_>) -> Result<CoreSweepsOut, Box<De
                     &s,
                 );
                 if cs.improved_delta >= 0.25 {
-                    let next_gr = crate::deep_facade::deep_opt_missions::read_good_results_summary(&ctx.cfg.workspace).total + 1;
+                    let next_gr = ctx.snap.good_results_count() + 1;
                     let _ = crate::deep_facade::deep_opt_missions::record_good_result_entry(
                         &ctx.cfg.workspace,
                         next_gr,
@@ -516,6 +670,7 @@ fn run_stage_core_sweeps(ctx: &mut CycleCtx<'_>) -> Result<CoreSweepsOut, Box<De
                         "Apply winning conic parameters in Ecstatica T-spline & bounding cone passes",
                         "Y:hftspline(dyn); Y:ecstatica(models_profile)",
                     );
+                    ctx.snap.invalidate("good_results");
                 }
                 s
             }
@@ -524,6 +679,7 @@ fn run_stage_core_sweeps(ctx: &mut CycleCtx<'_>) -> Result<CoreSweepsOut, Box<De
     } else {
         ctx.cached_summary("work_hf_conic_ecstatica")
     };
+    ctx.flush_checkpoint();
 
     if ctx.should_yield() {
         return Err(Box::new(ctx.aborted_yield()));
@@ -607,6 +763,8 @@ fn run_stage_core_sweeps(ctx: &mut CycleCtx<'_>) -> Result<CoreSweepsOut, Box<De
         return Err(Box::new(ctx.aborted_yield()));
     }
 
+    ctx.flush_checkpoint();
+
     Ok(CoreSweepsOut {
         fiber_summary,
         hyperfocal_summary,
@@ -628,16 +786,39 @@ struct MidStageOut {
 }
 
 fn run_stage_sae_solver_campaign(ctx: &mut CycleCtx<'_>) -> Result<MidStageOut, Box<DeepCalcReport>> {
-    // Task 5: SAE bundle entropy & duplicate audit
-    let sae_summary = if let Some(cached) = ctx.can_skip(5, "sae") {
+    // Tasks 5 & 6: SAE audit and Solver sweep (parallel ChromaSAT wave when both due & >= 2T)
+    let sae_cached = ctx.can_skip(5, "sae");
+    let sol_cached = ctx.can_skip(6, "solver");
+    let sae_due = sae_cached.is_none() && ctx.work_due("work_sae_audit");
+    let sol_due = sol_cached.is_none() && ctx.work_due("work_solver_verify");
+    let mid_specs = [
+        crate::deep_cycle_opt::PhaseTaskSpec { id: "sae", resource_mask: 1 << 2, est_vram_mb: 0, mutating: false, priority: 7.0 },
+        crate::deep_cycle_opt::PhaseTaskSpec { id: "solver", resource_mask: 1 << 3, est_vram_mb: 0, mutating: false, priority: 6.0 },
+    ];
+    let mid_plan = crate::deep_cycle_opt::plan_phase_waves(&mid_specs, &[], 2048);
+    let pool_ref = ctx.pool;
+    let (sae_res, sol_res) = if ctx.hw.target_threads >= 2
+        && sae_due
+        && sol_due
+        && mid_plan.color_verified
+        && mid_plan.wave_count == 1
+    {
+        ctx.waves_executed += mid_plan.wave_count.max(1);
+        std::thread::scope(|scope| {
+            let j_sae = scope.spawn(move || eval_sae_task(pool_ref));
+            let j_sol = scope.spawn(eval_solver_task);
+            (j_sae.join().ok(), j_sol.join().ok())
+        })
+    } else {
+        (
+            if sae_due { Some(eval_sae_task(pool_ref)) } else { None },
+            if sol_due { Some(eval_solver_task()) } else { None },
+        )
+    };
+    let sae_summary = if let Some(cached) = sae_cached {
         cached
     } else {
-        let res = if ctx.work_due("work_sae_audit") {
-            let ss = scan_sae_bundles(ctx.pool, false);
-            let s = format!(
-                "sae={}/{}|sai={}/{}|avg_ratio={:.2}|rans={}/{}|dup_grp={}|dup_reclaim={}B|stored={}B",
-                ss.sae_ok, ss.sae_tot, ss.sai_ok, ss.sai_tot, ss.avg_ratio, ss.rans_count, ss.sae_tot, ss.dup_sha256_groups.len(), ss.dup_reclaim_bytes, ss.total_stored_bytes
-            );
+        let res = if let Some(s) = sae_res {
             crate::deep_facade::deep_rolling_work::record_work_run(ctx.rw_st, "work_sae_audit", ctx.cycle_id, ctx.now_s, "OK", &s);
             s
         } else {
@@ -646,40 +827,10 @@ fn run_stage_sae_solver_campaign(ctx: &mut CycleCtx<'_>) -> Result<MidStageOut, 
         ctx.mark_phase(5, "sae", "sae", &res);
         res
     };
-
-    // Task 6: Solver & polynum sweeps
-    let solver_summary = if let Some(cached) = ctx.can_skip(6, "solver") {
+    let solver_summary = if let Some(cached) = sol_cached {
         cached
     } else {
-        let res = if ctx.work_due("work_solver_verify") {
-            let g4 = sae::sc_graph_solve("preset=k4_bridge");
-            let g5 = sae::sc_graph_solve("preset=k5");
-            let s150 = sae::sc_sat_via_color3("preset=rand150");
-            let sxor = sae::sc_sat_via_color3("preset=xor120");
-            let planes = [
-                [1.0_f32, 0.0, 0.0, 4.0], [-1.0, 0.0, 0.0, 4.0],
-                [0.0, 1.0, 0.0, 4.0], [0.0, -1.0, 0.0, 4.0],
-                [0.0, 0.0, 1.0, 4.0], [0.0, 0.0, -1.0, 4.0],
-            ];
-            let mut cx = [0.0_f32; 64];
-            cx[63] = 25.0;
-            let bt = frustum_cull_spheres_64(&planes, &cx, &[0.0; 64], &[0.0; 64], &[0.5; 64]);
-            let mut poly_ok = 0usize;
-            for sides in 3..=18 {
-                let pk = pn_pack_2to1(sides, 0.42, 0.58, 0.0, 1.0, 0.0, 1.0, 64);
-                let (xr, yr, _, _) = pn_unpack_2to1(sides, pk, 0.0, 1.0, 0.0, 1.0, 64);
-                if (xr - 0.42).abs() < 0.05 && (yr - 0.58).abs() < 0.05 {
-                    poly_ok += 1;
-                }
-            }
-            let solver_ok = sae::sc_graph_get(&g4, "ok") == "true"
-                && sae::sc_graph_get(&g5, "ok") == "false"
-                && sae::sc_color3_get(&s150, "verdict") == "SAT"
-                && sae::sc_color3_get(&sxor, "verdict") == "SAT"
-                && (bt.pos & 1) != 0
-                && (bt.neg & (1u64 << 63)) != 0
-                && poly_ok == 16;
-            let s = format!("ok={}|d2c=k4+k5|sat=rand150+xor120|altbt64=ok|poly_sides={}/16", solver_ok, poly_ok);
+        let res = if let Some(s) = sol_res {
             crate::deep_facade::deep_rolling_work::record_work_run(ctx.rw_st, "work_solver_verify", ctx.cycle_id, ctx.now_s, "OK", &s);
             s
         } else {
@@ -688,6 +839,7 @@ fn run_stage_sae_solver_campaign(ctx: &mut CycleCtx<'_>) -> Result<MidStageOut, 
         ctx.mark_phase(6, "solver", "solver", &res);
         res
     };
+    ctx.flush_checkpoint();
 
     if ctx.should_yield() {
         return Err(Box::new(ctx.aborted_yield()));
@@ -793,6 +945,8 @@ fn run_stage_sae_solver_campaign(ctx: &mut CycleCtx<'_>) -> Result<MidStageOut, 
         return Err(Box::new(ctx.aborted_yield()));
     }
 
+    ctx.flush_checkpoint();
+
     Ok(MidStageOut {
         sae_summary,
         solver_summary,
@@ -816,12 +970,45 @@ fn run_stage_audits_brains_logs(
     ctx: &mut CycleCtx<'_>,
     new_good_result: &mut Option<String>,
 ) -> Result<AuditStageOut, Box<DeepCalcReport>> {
-    // Task 10: Bug Hunt
+    // Tasks 10 & 11: Bug Hunt + Arch Audit (parallel ChromaSAT wave when both due & >= 4T)
     let force_full_bh = ctx.cycle_id % 6 == 1 || !ctx.cfg.workspace.join(crate::deep_facade::deep_bug_hunt::BUG_FIXES_FILE).is_file();
-    let bug_hunt_summary = if let Some(cached) = ctx.can_skip(10, "bug_hunt") {
+    let force_full_arch = ctx.cycle_id % 6 == 1 || !ctx.cfg.workspace.join(crate::deep_facade::deep_arch_audit::ARCH_UPGRADES_FILE).is_file();
+    let bh_cached = ctx.can_skip(10, "bug_hunt");
+    let arch_cached = ctx.can_skip(11, "arch");
+    let bh_due = bh_cached.is_none()
+        && (ctx.work_due("work_bug_hunt") || !ctx.cfg.workspace.join(crate::deep_facade::deep_bug_hunt::BUG_FIXES_FILE).is_file());
+    let arch_due = arch_cached.is_none()
+        && (ctx.work_due("work_arch_audit") || !ctx.cfg.workspace.join(crate::deep_facade::deep_arch_audit::ARCH_UPGRADES_FILE).is_file());
+    let aud_specs = [
+        crate::deep_cycle_opt::PhaseTaskSpec { id: "bug_hunt", resource_mask: 1 << 3, est_vram_mb: 0, mutating: true, priority: 10.0 },
+        crate::deep_cycle_opt::PhaseTaskSpec { id: "arch_audit", resource_mask: 1 << 4, est_vram_mb: 0, mutating: true, priority: 9.0 },
+    ];
+    let aud_plan = crate::deep_cycle_opt::plan_phase_waves(&aud_specs, &[], 2048);
+    let ws = &ctx.cfg.workspace;
+    let pool_ref = ctx.pool;
+    let (bh_res, arch_res) = if ctx.hw.target_threads >= 4
+        && bh_due
+        && arch_due
+        && aud_plan.color_verified
+        && aud_plan.wave_count == 1
+    {
+        ctx.waves_executed += aud_plan.wave_count.max(1);
+        std::thread::scope(|scope| {
+            let jb = scope.spawn(move || crate::deep_facade::deep_bug_hunt::run_codebase_bug_hunt(ws, pool_ref, force_full_bh));
+            let ja = scope.spawn(move || crate::deep_facade::deep_arch_audit::run_codebase_arch_audit(ws, force_full_arch));
+            (jb.join().ok(), ja.join().ok())
+        })
+    } else {
+        (
+            if bh_due { Some(crate::deep_facade::deep_bug_hunt::run_codebase_bug_hunt(ws, pool_ref, force_full_bh)) } else { None },
+            if arch_due { Some(crate::deep_facade::deep_arch_audit::run_codebase_arch_audit(ws, force_full_arch)) } else { None },
+        )
+    };
+
+    let bug_hunt_summary = if let Some(cached) = bh_cached {
         cached
-    } else if ctx.work_due("work_bug_hunt") || !ctx.cfg.workspace.join(crate::deep_facade::deep_bug_hunt::BUG_FIXES_FILE).is_file() {
-        match crate::deep_facade::deep_bug_hunt::run_codebase_bug_hunt(&ctx.cfg.workspace, ctx.pool, force_full_bh) {
+    } else if let Some(res) = bh_res {
+        match res {
             Ok((bh_st, new_open, _)) => {
                 if new_open > 0 && new_good_result.is_none() {
                     if let Some(tb) = bh_st.findings.iter().find(|f| f.status == "OPEN" && (f.severity == "CRITICAL" || f.severity == "HIGH")) {
@@ -830,6 +1017,7 @@ fn run_stage_audits_brains_logs(
                 }
                 let s = crate::deep_facade::deep_bug_hunt::format_bug_hunt_compact(&bh_st);
                 crate::deep_facade::deep_rolling_work::record_work_run(ctx.rw_st, "work_bug_hunt", ctx.cycle_id, ctx.now_s, "OK", &s);
+                ctx.snap.invalidate("bug_fixes");
                 s
             }
             Err(e) => {
@@ -843,19 +1031,14 @@ fn run_stage_audits_brains_logs(
     };
     ctx.mark_phase(10, "bug_hunt", "bug_hunt", &bug_hunt_summary);
 
-    if ctx.should_yield() {
-        return Err(Box::new(ctx.aborted_yield()));
-    }
-
-    // Task 11: Arch Audit
-    let force_full_arch = ctx.cycle_id % 6 == 1 || !ctx.cfg.workspace.join(crate::deep_facade::deep_arch_audit::ARCH_UPGRADES_FILE).is_file();
-    let arch_summary = if let Some(cached) = ctx.can_skip(11, "arch") {
+    let arch_summary = if let Some(cached) = arch_cached {
         cached
-    } else if ctx.work_due("work_arch_audit") || !ctx.cfg.workspace.join(crate::deep_facade::deep_arch_audit::ARCH_UPGRADES_FILE).is_file() {
-        match crate::deep_facade::deep_arch_audit::run_codebase_arch_audit(&ctx.cfg.workspace, force_full_arch) {
+    } else if let Some(res) = arch_res {
+        match res {
             Ok((arch_st, _, _)) => {
                 let s = crate::deep_facade::deep_arch_audit::format_arch_audit_compact(&arch_st);
                 crate::deep_facade::deep_rolling_work::record_work_run(ctx.rw_st, "work_arch_audit", ctx.cycle_id, ctx.now_s, "OK", &s);
+                ctx.snap.invalidate("arch_upgrades");
                 s
             }
             Err(e) => {
@@ -868,6 +1051,7 @@ fn run_stage_audits_brains_logs(
         ctx.cached_summary("work_arch_audit")
     };
     ctx.mark_phase(11, "arch", "arch", &arch_summary);
+    ctx.flush_checkpoint();
 
     if ctx.should_yield() {
         return Err(Box::new(ctx.aborted_yield()));
@@ -980,6 +1164,8 @@ fn run_stage_audits_brains_logs(
         crate::deep_docs_facade::deep_log_pruner::format_log_prune_compact(&lp)
     };
     ctx.mark_phase(14, "log_prune", "log_prune", &log_prune_summary);
+
+    ctx.flush_checkpoint();
 
     Ok(AuditStageOut {
         bug_hunt_summary,
@@ -1159,14 +1345,18 @@ fn run_deep_cycle_inner(
         let _ = crate::deep_docs_facade::deep_net::sync_work_stream_web_brief(&cfg.workspace, cycle_id);
     }
 
-    let ws_fp_now = compute_workspace_fingerprint(&cfg.workspace);
-    let prev_kb_ws_fp = fs::read_to_string(&cfg.kb_path)
-        .ok()
-        .and_then(|t| t.lines().next().and_then(|l| l.split('|').find_map(|p| p.strip_prefix("ws_fp=").map(|s| s.to_string()))))
-        .unwrap_or_default();
+    let mut snap = crate::deep_cycle_opt::CycleSnapshot::capture(&cfg.workspace, &cfg.kb_path);
+    let ws_fp_now = snap.workspace_fp.clone();
+    let prev_kb_ws_fp = snap.prev_kb_ws_fp();
     let code_changed_quiet = !prev_kb_ws_fp.is_empty() && prev_kb_ws_fp != ws_fp_now;
     let now_s = now_epoch_secs();
     let force_initial = !cfg.kb_path.is_file();
+    let entropy_wd = crate::deep_cycle_opt::run_cycle_entropy_watchdog(cycle_id);
+    let voc = crate::deep_cycle_opt::CycleVocBudget::for_hardware(
+        hw.on_ac_power,
+        hw.ac_idle_boost,
+        check_yield,
+    );
 
     let mut rw_st = crate::deep_facade::deep_rolling_work::load_or_seed_rolling_work(&cfg.workspace);
     let _rw_rolls = crate::deep_facade::deep_rolling_work::roll_work_epochs_if_needed(&cfg.workspace, &mut rw_st, now_s, &ws_fp_now);
@@ -1204,6 +1394,10 @@ fn run_deep_cycle_inner(
         pool: &pool,
         rw_st: &mut rw_st,
         ckpt: &mut ckpt,
+        snap: &mut snap,
+        voc: &voc,
+        waves_executed: 0,
+        ckpt_dirty: false,
         resumed_phase,
         resumed_map: &resumed_map,
         cycle_id,
@@ -1236,6 +1430,12 @@ fn run_deep_cycle_inner(
         lm4_summary,
         checkpoint_summary,
     ) = run_stage_custom_evolve_and_sota(&mut ctx, &mut mid.new_good_result);
+    let entropy_opt_summary = format!(
+        "{}|waves={}|snap_hits={}",
+        entropy_wd.compact_line,
+        ctx.waves_executed,
+        ctx.snap.cache_hits()
+    );
 
     let brew_note = format!(
         "arch={}|ae={}",
@@ -1285,6 +1485,7 @@ fn run_deep_cycle_inner(
         lm4_summary,
         checkpoint_summary,
         work_brew_summary,
+        entropy_opt_summary,
         new_good_result: mid.new_good_result,
         top_plan: core.top_plan,
     };
@@ -1363,6 +1564,7 @@ pub fn write_deep_kb_and_log(cfg: &DeepCalcConfig, rep: &DeepCalcReport) -> Resu
     lines.push(format!("LM4_256M|{}", rep.lm4_summary));
     lines.push(format!("CHECKPOINT|{}", rep.checkpoint_summary));
     lines.push(format!("WORK_BREW|{}", rep.work_brew_summary));
+    lines.push(format!("ENTROPY_OPT|{}", rep.entropy_opt_summary));
     if let Some(pl) = read_proof_ledger_kb_line(&cfg.workspace) {
         lines.push(format!("PROOF|{}", pl));
     }

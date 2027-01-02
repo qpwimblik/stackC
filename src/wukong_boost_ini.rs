@@ -37,13 +37,55 @@ pub fn wb_read_ini_lossy(path: &Path) -> Result<String, String> {
         return Ok(String::from_utf8_lossy(&bytes[3..]).into_owned());
     }
     if bytes.len() >= 4 && bytes.len() % 2 == 0 {
+        let half = bytes.len() / 2;
         let zero_odd = bytes.iter().skip(1).step_by(2).filter(|&&b| b == 0).count();
-        if zero_odd * 100 > (bytes.len() / 2) * 35 {
+        let zero_even = bytes.iter().step_by(2).filter(|&&b| b == 0).count();
+        if zero_odd * 100 > half * 35 && zero_odd > zero_even * 2 {
             let u16s: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+            return Ok(String::from_utf16_lossy(&u16s));
+        }
+        if zero_even * 100 > half * 35 && zero_even > zero_odd * 2 {
+            let u16s: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
             return Ok(String::from_utf16_lossy(&u16s));
         }
     }
     Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn parse_ini_section_header(tr: &str) -> Option<&str> {
+    if !tr.starts_with('[') {
+        return None;
+    }
+    let close = tr.find(']')?;
+    let tail = tr[close + 1..].trim();
+    if tail.is_empty() || tail.starts_with(';') || tail.starts_with('#') {
+        Some(&tr[..=close])
+    } else {
+        None
+    }
+}
+
+fn last_key_val_in_section<'a>(text: &'a str, target_sec: &str, target_key: &str) -> Option<&'a str> {
+    let mut in_sec = false;
+    let mut last: Option<&'a str> = None;
+    for raw in text.lines() {
+        let tr = raw.trim();
+        if tr.is_empty() || tr.starts_with(';') || tr.starts_with('#') {
+            continue;
+        }
+        if let Some(hdr) = parse_ini_section_header(tr) {
+            in_sec = hdr.eq_ignore_ascii_case(target_sec);
+            continue;
+        }
+        if in_sec {
+            if let Some((k, v)) = tr.split_once('=') {
+                if k.trim().eq_ignore_ascii_case(target_key) {
+                    last = Some(v.trim());
+                }
+            }
+        }
+    }
+    last
 }
 const MANAGED_BEGIN: &str = "; >>> wukong_boost managed >>>";
 const MANAGED_END: &str = "; <<< wukong_boost managed <<<";
@@ -72,6 +114,7 @@ pub const FORBIDDEN_UE5_SYSTEM_SETTINGS_KEYS: &[&str] = &[
     "D3D12.PSO.DiskCache",
     "p.AsyncSceneEnabled",
     "r.LumenScene.Lighting.UpdateFactor",
+    "r.Water.SingleLayer.ShadersSupportVSMFiltering",
 ];
 
 #[derive(Clone, Debug, Default)]
@@ -101,10 +144,9 @@ pub fn build_wukong_engine_cvars(p: &WukongBoostPlan) -> Vec<(&'static str, Stri
         ("r.GTSyncType", "1".to_string()),
         ("r.D3D12.AllowAsyncCompute", async_val.to_string()),
         ("r.D3D12.UseAllowTearing", "1".to_string()),
-        ("r.D3D12.EnablePSOCache", "1".to_string()),
+        ("D3D12.MaximumFrameLatency", p.d3d12_max_frame_latency.to_string()),
         ("D3D12.PSO.DriverOptimizedDiskCache", "1".to_string()),
         ("D3D12.ZeroBufferSizeInMB", "4".to_string()),
-        ("r.PSO.Precompile", "1".to_string()),
         ("r.PSOPrecaching", "1".to_string()),
         ("r.PSOPrecache.Components", "1".to_string()),
         ("r.PSOPrecache.GlobalShaders", "1".to_string()),
@@ -117,10 +159,11 @@ pub fn build_wukong_engine_cvars(p: &WukongBoostPlan) -> Vec<(&'static str, Stri
         ("r.PSOPrecache.KeepInMemoryComputeMaxNum", p.pso_keep_compute_max.to_string()),
         ("r.CreateShadersOnLoad", "1".to_string()),
         ("r.ShaderPipelineCache.Enabled", "1".to_string()),
-        ("r.ShaderPipelineCache.BatchTime", "3.0".to_string()),
-        ("r.ShaderPipelineCache.PrecompileBatchTime", "5.0".to_string()),
+        ("r.ShaderPipelineCache.BatchTime", if p.fast_load { "24.0" } else { "16.0" }.to_string()),
+        ("r.ShaderPipelineCache.BatchSize", "50".to_string()),
+        ("r.ShaderPipelineCache.PrecompileBatchTime", if p.fast_load { "24.0" } else { "16.0" }.to_string()),
         ("r.RDG.TransientAllocator", "1".to_string()),
-        ("r.RDG.AsyncComputeBudget", if p.async_compute { "2" } else { "0" }.to_string()),
+        ("r.RDG.AsyncCompute", async_val.to_string()),
         ("r.RDG.CullPasses", if p.rdg_cull_merge_parallel { "1" } else { "0" }.to_string()),
         ("r.RDG.MergeRenderPasses", if p.rdg_cull_merge_parallel { "1" } else { "0" }.to_string()),
         ("r.RDG.ParallelSetup", if p.rdg_cull_merge_parallel { "1" } else { "0" }.to_string()),
@@ -136,6 +179,8 @@ pub fn build_wukong_engine_cvars(p: &WukongBoostPlan) -> Vec<(&'static str, Stri
         ("r.Streaming.FramesForFullUpdate", "5".to_string()),
         ("r.Streaming.AmortizeCPUToGPUCopy", if p.stream_amortize_copy { "1" } else { "0" }.to_string()),
         ("r.Streaming.MaxNumTexturesToStreamPerFrame", p.stream_max_tex_per_frame.to_string()),
+        ("r.Streaming.NumStaticComponentsProcessedPerFrame", p.stream_static_comp_per_frame.to_string()),
+        ("r.Streaming.UseBackgroundThreadPool", "1".to_string()),
         ("r.Streaming.HiddenPrimitiveScale", format!("{:.2}", p.stream_hidden_prim_scale)),
         ("r.Streaming.FullyLoadUsedTextures", "0".to_string()),
         ("r.Nanite.Streaming.StreamingPoolSize", p.nanite_pool_mb.to_string()),
@@ -147,6 +192,7 @@ pub fn build_wukong_engine_cvars(p: &WukongBoostPlan) -> Vec<(&'static str, Stri
         ("r.VRS.Enable", if p.vrs_contrast_adaptive { "1" } else { "0" }.to_string()),
         ("r.VRS.EnableImage", if p.vrs_contrast_adaptive { "1" } else { "0" }.to_string()),
         ("r.VRS.ContrastAdaptiveShading", if p.vrs_contrast_adaptive { "1" } else { "0" }.to_string()),
+        ("r.VRS.ContrastAdaptiveShading.Conservative", if p.vrs_contrast_adaptive && p.vrs_conservative { "1" } else { "0" }.to_string()),
         ("r.VT.PoolSizeScale", format!("{:.2}", p.vt_pool_scale)),
         ("r.VT.MaxUploadsPerFrame", p.vt_max_uploads.to_string()),
         ("r.VT.MaxTilesProducedPerFrame", p.vt_max_tiles_per_frame.to_string()),
@@ -157,15 +203,20 @@ pub fn build_wukong_engine_cvars(p: &WukongBoostPlan) -> Vec<(&'static str, Stri
         ("r.MaxAnisotropy", p.max_anisotropy.to_string()),
         ("s.AsyncLoadingThreadEnabled", "1".to_string()),
         ("s.EventDrivenLoaderEnabled", "1".to_string()),
-        ("s.AsyncLoadingTimeLimit", "10.0".to_string()),
-        ("s.PriorityAsyncLoadingExtraTime", "20.0".to_string()),
-        ("s.LevelStreamingActorsUpdateTimeLimit", "10.0".to_string()),
+        ("s.AsyncLoadingTimeLimit", format!("{:.1}", p.stream_async_time_limit_ms)),
+        ("s.PriorityAsyncLoadingExtraTime", format!("{:.1}", p.stream_priority_extra_ms)),
+        ("s.LevelStreamingActorsUpdateTimeLimit", format!("{:.1}", p.stream_actors_update_ms)),
+        ("s.UnregisterComponentsTimeLimit", format!("{:.1}", p.stream_unreg_comp_ms)),
         ("s.LevelStreamingComponentsRegistrationGranularity", p.level_stream_reg_granularity.to_string()),
         ("s.LevelStreamingComponentsUnregistrationGranularity", p.level_stream_unreg_granularity.to_string()),
         ("s.ContinuouslyIncrementalGCWhileLevelsPendingPurge", if p.cont_inc_gc_pending_purge { "1" } else { "0" }.to_string()),
+        ("gc.FlushStreamingOnGC", "0".to_string()),
+        ("gc.AllowParallelGC", "1".to_string()),
+        ("gc.MinDesiredObjectsPerSubTask", "128".to_string()),
         ("gc.TimeBetweenPurgingPendingKillObjects", "30".to_string()),
         ("gc.MultithreadedDestructionEnabled", "1".to_string()),
         ("gc.IncrementalBeginDestroyEnabled", "1".to_string()),
+        ("gc.IncrementalBeginDestroyTimeLimit", "0.002".to_string()),
         ("gc.CreateGCClusters", if p.gc_clustering { "1" } else { "0" }.to_string()),
         ("gc.ActorClusteringEnabled", if p.gc_clustering { "1" } else { "0" }.to_string()),
         ("gc.BlueprintClusteringEnabled", if p.gc_clustering { "1" } else { "0" }.to_string()),
@@ -173,6 +224,8 @@ pub fn build_wukong_engine_cvars(p: &WukongBoostPlan) -> Vec<(&'static str, Stri
         ("au.DisableParallelSourceProcessing", "0".to_string()),
         ("au.MaxChannels", p.audio_max_channels.to_string()),
         ("r.RHICmdBypass", "0".to_string()),
+        ("r.RHICmdUseParallelAlgorithms", "1".to_string()),
+        ("r.RHICmdBufferWriteLocks", "1".to_string()),
         ("r.ParallelBasePass", "1".to_string()),
         ("r.ParallelShadows", "1".to_string()),
         ("r.ParallelShadowsNonWholeScene", "1".to_string()),
@@ -187,17 +240,15 @@ pub fn build_wukong_engine_cvars(p: &WukongBoostPlan) -> Vec<(&'static str, Stri
         ("r.TemporalAA.Upsampling", "1".to_string()),
         ("r.TSR.History.ScreenPercentage", p.tsr_history_pct.to_string()),
         ("r.TSR.History.R11G11B10", r11.to_string()),
-        ("r.TSR.History.UpdateQuality", "3".to_string()),
+        ("r.TSR.History.UpdateQuality", p.tsr_update_quality.to_string()),
         ("r.TSR.History.SampleCount", p.tsr_sample_count.to_string()),
-        ("r.TSR.History.RejectionBias", "0.0".to_string()),
         ("r.TSR.ShadingRejection.Flickering", "1".to_string()),
         ("r.TSR.ShadingRejection.Flickering.Period", p.tsr_flicker_period.to_string()),
-        ("r.TSR.ShadingRejection.Flickering.MaxLuminance", "4.0".to_string()),
         ("r.TSR.ShadingRejection.Flickering.AdjustToFrameRate", "1".to_string()),
-        ("r.TSR.ShadingRejection.TileOverscan", "3".to_string()),
-        ("r.TSR.ShadingRejection.SampleCount", "2".to_string()),
-        ("r.TSR.RejectionAntiAliasingQuality", "2".to_string()),
-        ("r.TSR.Velocity.WeightClampingSampleCount", "4".to_string()),
+        ("r.TSR.ShadingRejection.TileOverscan", p.tsr_tile_overscan.to_string()),
+        ("r.TSR.ShadingRejection.SampleCount", p.tsr_rejection_samples.to_string()),
+        ("r.TSR.RejectionAntiAliasingQuality", p.tsr_rejection_aa_quality.to_string()),
+        ("r.TSR.Velocity.WeightClampingSampleCount", p.tsr_velocity_clamp_samples.to_string()),
         ("r.TSR.Velocity.Extrapolation", "1".to_string()),
         ("r.TSR.Resurrection", "1".to_string()),
         ("r.TSR.Translucency.EnableResurrection", "1".to_string()),
@@ -208,6 +259,7 @@ pub fn build_wukong_engine_cvars(p: &WukongBoostPlan) -> Vec<(&'static str, Stri
         ("r.DynamicRes.FrameTimeBudget", format!("{:.2}", p.dyn_res_budget_ms)),
         ("r.Lumen.ScreenProbeGather.ScreenTraces", "1".to_string()),
         ("r.Lumen.ScreenProbeGather.SpatialFilterProbes", "1".to_string()),
+        ("r.Lumen.ScreenProbeGather.MaxRoughnessToEvaluateRoughSpecular", format!("{:.2}", p.lumen_rough_spec_max_rough)),
         ("r.Lumen.ScreenProbeGather.TracingOctahedronResolution", p.lumen_trace_oct_res.to_string()),
         ("r.Lumen.ScreenProbeGather.AdaptiveProbeAllocationFraction", format!("{:.2}", p.lumen_adaptive_probe_frac)),
         ("r.Lumen.ScreenProbeGather.StochasticInterpolation", if p.lumen_stochastic_interp { "1" } else { "0" }.to_string()),
@@ -253,8 +305,7 @@ pub fn build_wukong_engine_cvars(p: &WukongBoostPlan) -> Vec<(&'static str, Stri
         ("r.Shadow.Virtual.MaxPhysicalPages", p.vsm_physical_pages.to_string()),
         ("r.Shadow.Virtual.Cache.StaticSeparate", "1".to_string()),
         ("r.Shadow.Virtual.Cache.InvalidateUseHZB", if p.vsm_invalidate_use_hzb { "1" } else { "0" }.to_string()),
-        ("r.Shadow.Virtual.Cache.MaxLightAge", p.vsm_max_light_age.to_string()),
-        ("r.Shadow.Virtual.Cache.MaxPagesToEvict", p.vsm_max_pages_evict.to_string()),
+        ("r.Shadow.Virtual.Cache.MaxLightAgeSinceLastRequest", p.vsm_max_light_age.to_string()),
         ("r.Shadow.Virtual.NonNanite.IncludeInCoarsePages", "0".to_string()),
         ("r.Shadow.Virtual.MarkCoarsePagesDirectional", if p.vsm_mark_coarse_pages { "1" } else { "0" }.to_string()),
         ("r.Shadow.Virtual.MarkCoarsePagesLocal", if p.vsm_mark_coarse_pages { "1" } else { "0" }.to_string()),
@@ -266,6 +317,7 @@ pub fn build_wukong_engine_cvars(p: &WukongBoostPlan) -> Vec<(&'static str, Stri
         ("r.Shadow.Virtual.SMRT.SamplesPerRayLocal", "2".to_string()),
         ("r.Shadow.Virtual.SMRT.AdaptiveRayCount", if p.vsm_smrt_adaptive { "1" } else { "0" }.to_string()),
         ("r.Shadow.Virtual.SMRT.TexelDitherScaleDirectional", format!("{:.1}", p.vsm_smrt_dither_scale)),
+        ("r.Shadow.Virtual.SMRT.TexelDitherScaleLocal", "1.0".to_string()),
         ("r.WPO.DisableDistance", p.foliage_wpo_disable_dist.to_string()),
         ("foliage.LODDistanceScale", format!("{:.2}", p.foliage_lod_scale)),
         ("foliage.MinimumScreenSize", format!("{:.3}", p.foliage_min_screen_size)),
@@ -281,9 +333,6 @@ pub fn build_wukong_engine_cvars(p: &WukongBoostPlan) -> Vec<(&'static str, Stri
         ("r.HairStrands.SkyLighting.SampleCount", p.hair_sky_samples.to_string()),
         ("r.HairStrands.DeepShadow.SuperSampling", "0".to_string()),
         ("r.HairStrands.Simulation", if p.hair_strands_enabled { "1" } else { "0" }.to_string()),
-        ("r.HairStrands.Solver.SubSteps", p.hair_sim_substeps.to_string()),
-        ("r.HairStrands.Solver.IterationCount", p.hair_sim_iters.to_string()),
-        ("r.HairStrands.Solver.Collision", if p.hair_strands_enabled { "1" } else { "0" }.to_string()),
         ("r.HairStrands.Cluster.Culling", "1".to_string()),
         ("r.HairStrands.Interpolation.UseSingleGuide", if p.hair_use_single_guide { "1" } else { "0" }.to_string()),
         ("r.ContactShadows", "1".to_string()),
@@ -301,7 +350,10 @@ pub fn build_wukong_engine_cvars(p: &WukongBoostPlan) -> Vec<(&'static str, Stri
         ("r.MotionBlurQuality", p.motion_blur_quality.to_string()),
         ("r.SceneColorFringeQuality", "0".to_string()),
         ("r.LensFlareQuality", "0".to_string()),
-        ("r.Tonemapper.GrainQuantization", "0".to_string()),
+        ("r.Tonemapper.GrainQuantization", "1".to_string()),
+        ("r.FilmGrain", "0".to_string()),
+        ("r.EyeAdaptation.ExponentialTransitionDistance", "1.5".to_string()),
+        ("r.AmbientOcclusionRadiusScale", "0.85".to_string()),
         ("r.Tonemapper.Sharpen", format!("{:.2}", p.tonemap_sharpen)),
         ("fx.Niagara.AllowComputeShaders", "1".to_string()),
         ("fx.Niagara.Scalability.GlobalBudgetCulling", "1".to_string()),
@@ -316,9 +368,7 @@ pub fn build_wukong_engine_cvars(p: &WukongBoostPlan) -> Vec<(&'static str, Stri
         ("p.Chaos.Collision.GenericMidPhase.Memo", "1".to_string()),
         ("p.Chaos.BroadPhase.MidPhaseRedistributionEnabled", "1".to_string()),
         ("p.Chaos.Collision.ConstraintPoolWarmItems", p.chaos_constraint_pool_warm.to_string()),
-        ("p.Chaos.EnableAsyncInitBody", "1".to_string()),
         ("p.Chaos.Solver.Sleep.Enabled", "1".to_string()),
-        ("p.Chaos.Solver.Sleep.WakeOnMovingOnly", "1".to_string()),
         ("p.Chaos.Solver.UseISPC", "1".to_string()),
         ("p.Chaos.Joint.UseISPC", "1".to_string()),
         ("p.Chaos.Solver.Joint.UseSimd", "1".to_string()),
@@ -357,29 +407,24 @@ pub fn build_wukong_engine_cvars(p: &WukongBoostPlan) -> Vec<(&'static str, Stri
         ("s.IoDispatcherCanDecompressOnStarvation", if p.io_disp_decomp_on_starvation { "1" } else { "0" }.to_string()),
         ("s.IoDispatcherSortRequestsByOffset", if p.io_disp_sort_by_offset { "1" } else { "0" }.to_string()),
         ("s.ForceGCAfterLevelStreamedOut", if p.force_gc_after_stream_out { "1" } else { "0" }.to_string()),
-        ("r.Streaming.OverlapAssetAndLevelStreaming", if p.overlap_level_streaming { "1" } else { "0" }.to_string()),
         ("r.ShaderPipelineCache.LazyLoadShadersWhenPSOCacheIsPresent", "1".to_string()),
         // v3.1.0 Waste-free rendering, anti-stutter & D3D12 residency
         ("r.RenderTargetPoolMin", p.rt_pool_min_mb.to_string()),
         ("r.RenderTargetPool.AllowMultipleAliasing", if p.rt_pool_multi_alias { "1" } else { "0" }.to_string()),
         ("r.SkyLight.RealTimeReflectionCapture.TimeSlice", if p.skylight_capture_timeslice { "1" } else { "0" }.to_string()),
-        ("r.Shadow.Virtual.UseReceiverMask", if p.vsm_use_receiver_mask { "1" } else { "0" }.to_string()),
         ("r.Shadow.Virtual.OnePassProjection", if p.vsm_one_pass_proj { "1" } else { "0" }.to_string()),
         ("r.VolumetricFog.ConservativeDepth", if p.fog_conservative_depth { "1" } else { "0" }.to_string()),
         ("r.MeshDrawCommands.ParallelPassSetup", if p.parallel_prepass_post { "1" } else { "0" }.to_string()),
         ("r.ParallelPrePass", if p.parallel_prepass_post { "1" } else { "0" }.to_string()),
-        ("r.ParallelPostProcessing", if p.parallel_prepass_post { "1" } else { "0" }.to_string()),
         ("D3D12.ResidencyManagement", if p.d3d12_residency_mgmt { "1" } else { "0" }.to_string()),
         ("D3D12.AdjustTexturePoolSizeBasedOnBudget", if p.d3d12_residency_mgmt { "1" } else { "0" }.to_string()),
         ("D3D12.TexturePoolOnlyAccountStreamableTexture", if p.d3d12_residency_mgmt { "1" } else { "0" }.to_string()),
         ("r.AllowMultiThreadedShaderCreation", "1".to_string()),
-        ("r.RHITransientResourceAllocator", "1".to_string()),
         // v3.2.0 Harmonic Chaos Physics, Deep Cloth/CCD/Destruction & Niagara spike guards
         ("p.Chaos.Solver.Iterations.Position", p.chaos_solver_iterations.to_string()),
         ("p.Chaos.Solver.Iterations.Velocity", p.chaos_pushout_iterations.to_string()),
         ("p.Chaos.Solver.Iterations.Projection", p.chaos_projection_iterations.to_string()),
         ("p.Chaos.Solver.Collision.SolverType", "1".to_string()),
-        ("p.Chaos.Solver.CollisionScratchUninitialized", "1".to_string()),
         ("p.Chaos.Collision.CCD.UseTightBoundingBox", if p.chaos_ccd_tight_bbox { "1" } else { "0" }.to_string()),
         ("p.EnableFastOverlapCheck", "1".to_string()),
         ("p.Chaos.MaxNumWorkers", p.chaos_worker_threads.to_string()),
@@ -390,24 +435,17 @@ pub fn build_wukong_engine_cvars(p: &WukongBoostPlan) -> Vec<(&'static str, Stri
         ("p.Chaos.DebugDraw.Enabled", "0".to_string()),
         ("p.aabbtree.DynamicTreeLeafEnlargePercent", "0.10".to_string()),
         ("p.aabbtree.DynamicTreeBoundingBoxPadding", "5.0".to_string()),
-        ("p.ChaosCloth.Solver.UseLegacyWind", "0".to_string()),
-        ("p.ChaosCloth.EnableTethers", if p.chaos_cloth_tethers { "1" } else { "0" }.to_string()),
-        // v3.3.0 Deep Retail UE 5.0/5.1 Cloth, Rigid-Body, RBAN, Niagara SDF, Water & VSM WPO
-        ("p.ChaosCloth.Solver.NumSubsteps", p.chaos_cloth_substeps.to_string()),
-        ("p.ChaosCloth.Solver.MaxNumIterations", p.chaos_cloth_iters.to_string()),
-        ("p.Chaos.Solver.Collision.AllowManifoldReuse", "1".to_string()),
-        ("p.Chaos.Solver.Collision.UseShockPropagation", "1".to_string()),
-        ("p.Chaos.Joint.UseLinearSolver", "1".to_string()),
+        ("p.Chaos.Solver.Collision.UseIncrementalManifolds", "1".to_string()),
+        ("p.Chaos.Solver.Joint.ShockPropagation", "1".to_string()),
+        ("p.Chaos.Solver.Joint.UseLinearSolver", "1".to_string()),
         ("p.Chaos.Solver.Deterministic", "0".to_string()),
-        ("p.RigidBodyNode.Space", "1".to_string()),
-        ("a.ForceParallelAnimUpdate", "1".to_string()),
         ("fx.Niagara.AsyncGpuTrace.GlobalSdfEnabled", if p.niagara_global_sdf_trace { "1" } else { "0" }.to_string()),
-        ("fx.Niagara.AllowAsyncTick", "1".to_string()),
+        ("FX.AllowAsyncTick", "1".to_string()),
         ("fx.Niagara.SystemSimulation.BatchGPUTickSubmit", "1".to_string()),
         ("fx.Niagara.DebugDraw.Enabled", "0".to_string()),
         ("r.Water.SingleLayer.DepthPrepass", "1".to_string()),
         ("r.Water.SingleLayer.RefractionDownsampleFactor", p.water_refract_ds.to_string()),
-        ("r.Water.SingleLayer.ShadersSupportVSMFiltering", if p.water_vsm_filter { "1" } else { "0" }.to_string()),
+        ("r.Water.SingleLayer.VSMFiltering", if p.water_vsm_filter { "1" } else { "0" }.to_string()),
         ("r.Shadow.Virtual.Clipmap.WPODisableDistance", "1".to_string()),
         ("r.Shadow.Virtual.Clipmap.WPODisableDistance.LodBias", p.vsm_wpo_lod_bias.to_string()),
         ("fx.Niagara.Scalability.TotalConcurrentEmitterBudget", format!("{:.1}", p.niagara_emitter_budget)),
@@ -424,15 +462,12 @@ pub fn build_wukong_engine_cvars(p: &WukongBoostPlan) -> Vec<(&'static str, Stri
         ("r.Lumen.Reflections.ScreenSpaceReconstruction.RoughnessScale", format!("{:.2}", p.lumen_refl_ss_rough_scale)),
         ("r.Lumen.TranslucencyReflections.FrontLayer.Allow", if p.lumen_trans_front_refl { "1" } else { "0" }.to_string()),
         ("r.Lumen.TranslucencyVolume.TraceFromVolume", "1".to_string()),
-        ("r.LumenScene.DirectLighting.UpdateFactor", p.lumen_direct_lighting_update.to_string()),
         ("r.LumenScene.FarField", if p.lumen_far_field { "1" } else { "0" }.to_string()),
         ("r.LumenScene.Heightfield.MaxTracingSteps", p.lumen_heightfield_steps.to_string()),
         ("r.LumenScene.SurfaceCache.CardCaptureFactor", format!("{:.2}", p.lumen_card_capture_factor)),
         ("r.LumenScene.SurfaceCache.CardTexelDensityScale", format!("{:.2}", p.lumen_card_texel_density)),
-        ("r.TSR.ThinGeometryDetection", "1".to_string()),
-        ("r.TSR.Velocity.HoleFilling", "1".to_string()),
+        ("r.TSR.Velocity.HoleFill", "1".to_string()),
         ("r.TSR.ShadingRejection.ExposureOffset", format!("{:.2}", p.tsr_exposure_offset)),
-        ("r.TSR.History.SeparateTranslucency", if p.tsr_separate_translucency { "1" } else { "0" }.to_string()),
         ("r.Upscale.Quality", p.upscale_quality.to_string()),
         ("r.Nanite.VSMInvalidateOnLODDelta", "0".to_string()),
         ("r.Shadow.Virtual.SMRT.MaxRayAngleFromLight", format!("{:.3}", p.vsm_smrt_max_ray_angle)),
@@ -446,6 +481,8 @@ pub fn build_wukong_engine_cvars(p: &WukongBoostPlan) -> Vec<(&'static str, Stri
         ("r.VolumetricCloud.ShadowMap.SpatialFiltering", "1".to_string()),
         ("r.VolumetricCloud.SkyAO.Filtering", "1".to_string()),
         ("r.SkyAtmosphere.FastSkyLUT", "1".to_string()),
+        ("r.SkyAtmosphere.TransmittanceLUT.UseSmallFormat", if p.sky_transmittance_small_fmt { "1" } else { "0" }.to_string()),
+        ("r.TranslucencyLightingVolumeDim", p.translucency_vol_dim.to_string()),
         ("r.SkyAtmosphere.AerialPerspectiveLUT.FastApplyOnOpaque", "1".to_string()),
         ("r.SkyAtmosphere.AerialPerspectiveLUT.Width", p.sky_aerial_lut_width.to_string()),
         ("r.SkyAtmosphere.SampleCountMax", format!("{:.1}", p.sky_sample_count_max)),
@@ -459,7 +496,7 @@ pub fn build_wukong_engine_cvars(p: &WukongBoostPlan) -> Vec<(&'static str, Stri
         ("r.LandscapeLODDistributionScale", format!("{:.2}", p.landscape_lod_dist_scale)),
         ("r.LightMaxDrawDistanceScale", format!("{:.2}", p.light_max_draw_dist_scale)),
         ("r.pso.EnableAsyncCacheConsolidation", "1".to_string()),
-        ("s.AsyncLoadingUseFullTimeLimit", "1".to_string()),
+        ("s.AsyncLoadingUseFullTimeLimit", if p.fast_load { "1" } else { "0" }.to_string()),
     ];
     if p.hdr10_mode {
         kvs.push(("r.AllowHDR", "1".to_string()));
@@ -471,9 +508,14 @@ pub fn build_wukong_engine_cvars(p: &WukongBoostPlan) -> Vec<(&'static str, Stri
     if p.chaos_async_physics {
         kvs.push(("p.AsyncInterpolationMultiplier", "2.0".to_string()));
     }
+    if p.software_pt_active {
+        kvs.push(("r.LumenScene.Radiosity", "1".to_string()));
+        kvs.push(("r.LumenScene.Radiosity.Temporal", "1".to_string()));
+    }
     if p.use_reflex && p.vendor == GpuVendor::Nvidia {
         let rm = if p.reflex_mode == 1 { "1" } else { "2" };
-        kvs.push(("r.Streamline.Reflex.Mode", rm.to_string()));
+        kvs.push(("t.Streamline.Reflex.Enable", "1".to_string()));
+        kvs.push(("t.Streamline.Reflex.Mode", rm.to_string()));
     }
     kvs
 }
@@ -496,10 +538,44 @@ fn is_forbidden_or_conflicting_key(key: &str, plan: &WukongBoostPlan) -> bool {
                 | "p.chaos.gc.maxactiveclusters"
                 | "p.chaos.solver.asyncinterpolationmultiplier"
                 | "p.chaos.startvdrecording"
+                | "a.forceparallelanimupdate"
+                | "r.texturestreaming.usebackgroundthreadpool"
+                | "r.tsr.velocity.holefilling"
+                | "r.tsr.shadingrejection.flickering.maxluminance"
+                | "r.lumen.screenprobegather.screentraces.hzbtraversal.fullresdepth"
+                | "p.chaoscloth.enabletethers"
+                | "p.chaoscloth.solver.uselegacywind"
+                | "p.chaoscloth.solver.numsubsteps"
+                | "p.chaoscloth.solver.maxnumiterations"
+                | "p.chaos.solver.collision.allowmanifoldreuse"
+                | "p.chaos.solver.collision.useshockpropagation"
+                | "p.chaos.joint.uselinearsolver"
+                | "p.rigidbodynode.space"
+                | "fx.niagara.allowasynctick"
+                | "r.streamline.reflex.mode"
+                | "r.d3d12.enablepsocache"
+                | "r.pso.precompile"
+                | "r.rdg.asynccomputebudget"
+                | "r.tsr.history.rejectionbias"
+                | "r.rhitransientresourceallocator"
+                | "r.parallelpostprocessing"
+                | "r.streaming.overlapassetandlevelstreaming"
+                | "r.shadow.virtual.cache.maxlightage"
+                | "r.shadow.virtual.cache.maxpagestoevict"
+                | "r.shadow.virtual.usereceivermask"
+                | "r.tsr.thingeometrydetection"
+                | "r.tsr.history.separatetranslucency"
+                | "p.chaos.solver.collisionscratchuninitialized"
+                | "p.chaos.enableasyncinitbody"
+                | "p.chaos.solver.sleep.wakeonmovingonly"
+                | "r.hairstrands.solver.substeps"
+                | "r.hairstrands.solver.iterationcount"
+                | "r.hairstrands.solver.collision"
+                | "r.water.singlelayer.shaderssupportvsmfiltering"
         )
         || kl == "r.volumetriccloud.rendertarget.mode"
         || (!plan.hdr10_mode && (kl == "r.allowhdr" || kl.starts_with("r.hdr.")))
-        || (!plan.use_reflex && kl == "r.streamline.reflex.mode")
+        || (!plan.use_reflex && kl.starts_with("t.streamline.reflex."))
         || (!plan.chaos_async_physics && kl == "p.asyncinterpolationmultiplier")
 }
 
@@ -636,24 +712,18 @@ pub fn build_wb_all_tier_scalability_ini(p: &WukongBoostPlan) -> String {
         add("r.TemporalAA.Upsampling=1");
         add(&format!("r.TSR.History.ScreenPercentage={}", p.tsr_history_pct));
         add(&format!("r.TSR.History.R11G11B10={r11}"));
-        add("r.TSR.History.UpdateQuality=3");
-        add("r.TSR.History.RejectionBias=0.0");
-        add(&format!("r.ViewTextureMipBias.Offset={:.3}", p.view_mip_bias_offset));
-        add("r.ViewTextureMipBias.Quantization=1024");
+        add(&format!("r.TSR.History.UpdateQuality={}", p.tsr_update_quality));
         add(&format!("r.TSR.History.SampleCount={}", p.tsr_sample_count));
-        add(&format!("r.TSR.History.SeparateTranslucency={}", if p.tsr_separate_translucency { 1 } else { 0 }));
         add("r.TSR.ShadingRejection.Flickering=1");
         add(&format!("r.TSR.ShadingRejection.Flickering.Period={}", p.tsr_flicker_period));
-        add("r.TSR.ShadingRejection.Flickering.MaxLuminance=4.0");
         add("r.TSR.ShadingRejection.Flickering.AdjustToFrameRate=1");
         add(&format!("r.TSR.ShadingRejection.ExposureOffset={:.2}", p.tsr_exposure_offset));
-        add("r.TSR.ShadingRejection.TileOverscan=3");
-        add("r.TSR.ShadingRejection.SampleCount=2");
-        add("r.TSR.RejectionAntiAliasingQuality=2");
-        add("r.TSR.Velocity.WeightClampingSampleCount=4");
+        add(&format!("r.TSR.ShadingRejection.TileOverscan={}", p.tsr_tile_overscan));
+        add(&format!("r.TSR.ShadingRejection.SampleCount={}", p.tsr_rejection_samples));
+        add(&format!("r.TSR.RejectionAntiAliasingQuality={}", p.tsr_rejection_aa_quality));
+        add(&format!("r.TSR.Velocity.WeightClampingSampleCount={}", p.tsr_velocity_clamp_samples));
         add("r.TSR.Velocity.Extrapolation=1");
-        add("r.TSR.Velocity.HoleFilling=1");
-        add("r.TSR.ThinGeometryDetection=1");
+        add("r.TSR.Velocity.HoleFill=1");
         add("r.TSR.Resurrection=1");
         add("r.TSR.Translucency.EnableResurrection=1");
         add(&format!("r.Upscale.Quality={}", p.upscale_quality));
@@ -705,8 +775,7 @@ pub fn build_wb_all_tier_scalability_ini(p: &WukongBoostPlan) -> String {
         add("r.Shadow.Virtual.NonNanite.IncludeInCoarsePages=0");
         add("r.Shadow.Virtual.ResolutionLodBiasLocal=0.5");
         add("r.Nanite.VSMInvalidateOnLODDelta=0");
-        add("r.Shadow.Virtual.UseReceiverMask=1");
-        add("r.Shadow.Virtual.SMRT.AdaptiveRayCount=1");
+        add(&format!("r.Shadow.Virtual.SMRT.AdaptiveRayCount={}", u8::from(p.vsm_smrt_adaptive)));
         add(&format!("r.Shadow.Virtual.SMRT.MaxRayAngleFromLight={:.3}", p.vsm_smrt_max_ray_angle));
         add(&format!("r.Shadow.Virtual.SMRT.RayCountDirectional={}", p.vsm_smrt_rays));
         add("r.Shadow.Virtual.SMRT.SamplesPerRayLocal=2");
@@ -716,6 +785,7 @@ pub fn build_wb_all_tier_scalability_ini(p: &WukongBoostPlan) -> String {
     }
     for (suffix, fog_add, z_div) in [("@0", 16, 2), ("@1", 8, 2), ("@2", 4, 1), ("@3", 0, 1), ("@Cine", 0, 1)] {
         add(&format!("[EffectsQuality{suffix}]"));
+        add(&format!("r.VolumetricFog={}", u8::from(p.volumetric_fog)));
         add(&format!("r.VolumetricFog.GridPixelSize={}", (p.fog_grid_px + fog_add).min(48)));
         add(&format!("r.VolumetricFog.GridSizeZ={}", (p.fog_grid_z / z_div).max(24)));
         add("r.VolumetricFog.TemporalReprojection=1");
@@ -727,22 +797,20 @@ pub fn build_wb_all_tier_scalability_ini(p: &WukongBoostPlan) -> String {
         add("r.Water.SingleLayer.TiledComposite=1");
         add("r.SSS.HalfRes=1");
         add("r.SSS.Checkerboard=2");
-        add("r.TranslucencyLightingVolumeDim=48");
+        add(&format!("r.TranslucencyLightingVolumeDim={}", p.translucency_vol_dim));
         add("fx.Niagara.AllowComputeShaders=1");
         add("fx.Niagara.ForceAutoPooling=1");
         add(&format!("fx.Niagara.Scalability.TotalConcurrentEmitterBudget={:.1}", p.niagara_emitter_budget));
         add("");
     }
-    let cine_fol = format!("{:.2}", p.foliage_lod_scale);
-    for (suffix, lod_scale) in [("@0", "0.75"), ("@1", "0.85"), ("@2", "0.95"), ("@3", "1.05"), ("@Cine", cine_fol.as_str())] {
+    for (suffix, fol_mul) in [("@0", 0.70f32), ("@1", 0.80), ("@2", 0.90), ("@3", 0.95), ("@Cine", 1.00)] {
         add(&format!("[FoliageQuality{suffix}]"));
-        add(&format!("foliage.LODDistanceScale={lod_scale}"));
+        add(&format!("foliage.LODDistanceScale={:.2}", (p.foliage_lod_scale * fol_mul).clamp(0.45, 1.25)));
         add(&format!("r.WPO.DisableDistance={}", p.foliage_wpo_disable_dist));
+        add(&format!("r.HairStrands.Enable={}", u8::from(p.hair_strands_enabled)));
         add(&format!("r.HairStrands.LODMode={}", p.hair_lod_mode));
         add(&format!("r.HairStrands.Visibility.MSAA.SamplePerPixel={}", p.hair_msaa_spp));
         add(&format!("r.HairStrands.SkyLighting.SampleCount={}", p.hair_sky_samples));
-        add(&format!("r.HairStrands.Solver.SubSteps={}", p.hair_sim_substeps));
-        add(&format!("r.HairStrands.Solver.IterationCount={}", p.hair_sim_iters));
         add("r.HairStrands.DeepShadow.SuperSampling=0");
         add("");
     }
@@ -755,26 +823,26 @@ pub fn build_wb_all_tier_scalability_ini(p: &WukongBoostPlan) -> String {
         add(&format!("r.MaxAnisotropy={}", p.max_anisotropy));
         add("");
     }
-    let cine_mesh_lod = if p.tier <= WukongGpuTier::Tier1Budget2Tflop {
-        "1.15"
+    let cine_mesh_lod: f32 = if p.tier <= WukongGpuTier::Tier1Budget2Tflop {
+        1.15
     } else if p.tier == WukongGpuTier::Tier2Mainstream6Gb {
-        "1.00"
+        1.00
     } else {
-        "0.85"
+        0.85
     };
-    for (suffix, edge_add, mesh_lod) in [
-        ("@0", 1.0f32, "1.35"),
-        ("@1", 0.75, "1.20"),
-        ("@2", 0.35, "1.05"),
-        ("@3", 0.15, "1.00"),
-        ("@Cine", 0.0, cine_mesh_lod),
+    for (suffix, edge_add, lod_add) in [
+        ("@0", 1.0f32, 0.35f32),
+        ("@1", 0.75, 0.25),
+        ("@2", 0.35, 0.15),
+        ("@3", 0.15, 0.05),
+        ("@Cine", 0.0, 0.0),
     ] {
         add(&format!("[ViewDistanceQuality{suffix}]"));
         add(&format!("r.Nanite.MaxPixelsPerEdge={:.2}", (p.nanite_max_px_per_edge + edge_add).min(3.5)));
         add(&format!("r.ViewDistanceScale={:.2}", p.view_distance_scale));
         add(&format!("r.HLOD.DistanceScale={:.2}", p.hlod_distance_scale));
         add(&format!("r.SkeletalMeshLODBias={}", p.skeletal_mesh_lod_bias));
-        add(&format!("r.StaticMeshLODDistanceScale={mesh_lod}"));
+        add(&format!("r.StaticMeshLODDistanceScale={:.2}", cine_mesh_lod + lod_add));
         add("");
     }
     for suffix in tiers {
@@ -784,7 +852,8 @@ pub fn build_wb_all_tier_scalability_ini(p: &WukongBoostPlan) -> String {
         add(&format!("r.MotionBlurQuality={}", p.motion_blur_quality));
         add("r.SceneColorFringeQuality=0");
         add("r.LensFlareQuality=0");
-        add("r.Tonemapper.GrainQuantization=0");
+        add("r.Tonemapper.GrainQuantization=1");
+        add("r.FilmGrain=0");
         add(&format!("r.Tonemapper.Sharpen={:.2}", p.tonemap_sharpen));
         add("");
         add(&format!("[ShadingQuality{suffix}]"));
@@ -1026,9 +1095,9 @@ pub fn patch_wukong_game_user_settings(src: &str, plan: &WukongBoostPlan) -> Str
 
     for raw in norm.lines() {
         let tr = raw.trim();
-        if tr.starts_with('[') && tr.ends_with(']') {
+        if let Some(hdr) = parse_ini_section_header(tr) {
             flush(&section, &mut out, &mut w_gs, &mut w_scal, &mut w_rt, &mut w_pool, &mut w_ui);
-            section = tr.to_string();
+            section = hdr.to_string();
             if section.eq_ignore_ascii_case(SEC_GS) { saw_gs = true; }
             else if section.eq_ignore_ascii_case(SEC_SCAL) { saw_scal = true; }
             else if section.eq_ignore_ascii_case(SEC_RT) { saw_rt = true; }
@@ -1039,8 +1108,10 @@ pub fn patch_wukong_game_user_settings(src: &str, plan: &WukongBoostPlan) -> Str
         if section.eq_ignore_ascii_case(SEC_GS)
             && tr.split_once('=').is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case("UISettingData"))
         {
-            out.push(wb_patch_ui_setting_data(tr, &ui_updates));
-            w_ui = true;
+            if !w_ui {
+                out.push(wb_patch_ui_setting_data(tr, &ui_updates));
+                w_ui = true;
+            }
             continue;
         }
         if let Some((k, _)) = tr.split_once('=') {
@@ -1107,7 +1178,11 @@ pub fn apply_wukong_boost_to_dir(cfg_dir: &Path, plan: &WukongBoostPlan) -> Resu
     let scl_p = cfg_dir.join("Scalability.ini");
 
     let mut ro_cleared = 0usize;
+    let mut created_markers: Vec<PathBuf> = Vec::new();
     for p in [&eng_p, &gus_p, &scl_p] {
+        if !p.exists() {
+            created_markers.push(PathBuf::from(format!("{}.pre_wukong_boost.created", p.display())));
+        }
         if clear_readonly_if_needed(p) { ro_cleared += 1; }
     }
     let eng_bak = wb_backup_ini_once(&eng_p, true)?;
@@ -1121,6 +1196,9 @@ pub fn apply_wukong_boost_to_dir(cfg_dir: &Path, plan: &WukongBoostPlan) -> Resu
     write_atomic_str(&eng_p, &eng_patched)?;
     write_atomic_str(&gus_p, &patch_wukong_game_user_settings(&gus_src, plan))?;
     write_atomic_str(&scl_p, &build_wb_all_tier_scalability_ini(plan))?;
+    for m in created_markers {
+        let _ = write_atomic_str(&m, "1\r\n");
+    }
 
     Ok(WukongApplyReport {
         config_dir: cfg_dir.display().to_string(),
@@ -1201,27 +1279,47 @@ pub fn audit_wukong_boost_drift(cfg_dir: &Path, plan: &WukongBoostPlan) -> Wukon
         if !t.contains(MANAGED_BEGIN) { reasons.push("engine_managed_block_missing".to_string()); }
         if !t.contains(MANAGED_END) { reasons.push("engine_managed_end_missing".to_string()); }
         if !t.contains(PHYS_MANAGED_BEGIN) { reasons.push("engine_physics_block_missing".to_string()); }
-        let exp_pool_e = format!("r.Streaming.PoolSize={}", plan.streaming_pool_mb);
-        if !has_active_line(&t, &exp_pool_e) { reasons.push("engine_pool_drifted".to_string()); }
-        let exp_dres = format!("r.DynamicRes.OperationMode={}", if plan.dynamic_res_enabled { "2" } else { "0" });
-        if !has_active_line(&t, &exp_dres) { reasons.push("engine_dynres_drifted".to_string()); }
-        let exp_async = format!("bTickPhysicsAsync={}", if plan.chaos_async_physics { "True" } else { "False" });
-        if !has_active_line(&t, &exp_async) { reasons.push("engine_physics_drifted".to_string()); }
+        if !t.contains(PHYS_MANAGED_END) { reasons.push("engine_physics_end_missing".to_string()); }
+        if last_key_val_in_section(&t, "[SystemSettings]", "r.Streaming.PoolSize").and_then(|v| v.parse::<u32>().ok()) != Some(plan.streaming_pool_mb) {
+            reasons.push("engine_pool_drifted".to_string());
+        }
+        let exp_dres = if plan.dynamic_res_enabled { "2" } else { "0" };
+        if last_key_val_in_section(&t, "[SystemSettings]", "r.DynamicRes.OperationMode") != Some(exp_dres) {
+            reasons.push("engine_dynres_drifted".to_string());
+        }
+        let exp_async = if plan.chaos_async_physics { "true" } else { "false" };
+        if !last_key_val_in_section(&t, "[/Script/Engine.PhysicsSettings]", "bTickPhysicsAsync")
+            .is_some_and(|v| v.eq_ignore_ascii_case(exp_async))
+        {
+            reasons.push("engine_physics_drifted".to_string());
+        }
+        if last_key_val_in_section(&t, "[SystemSettings]", "r.TSR.History.UpdateQuality").and_then(|v| v.parse::<u32>().ok()) != Some(plan.tsr_update_quality) {
+            reasons.push("engine_tsr_quality_drifted".to_string());
+        }
+        if !last_key_val_in_section(&t, "[SystemSettings]", "s.AsyncLoadingTimeLimit")
+            .and_then(|v| v.parse::<f32>().ok())
+            .is_some_and(|f| (f - plan.stream_async_time_limit_ms).abs() < 0.15)
+        {
+            reasons.push("engine_async_load_drifted".to_string());
+        }
+        if last_key_val_in_section(&t, "[SystemSettings]", "D3D12.MaximumFrameLatency").and_then(|v| v.parse::<u32>().ok()) != Some(plan.d3d12_max_frame_latency) {
+            reasons.push("engine_max_latency_drifted".to_string());
+        }
         let mut in_sys = false;
         let mut in_cv = false;
         for raw in t.lines() {
             let tr = raw.trim();
             if tr.is_empty() || tr.starts_with(';') || tr.starts_with('#') { continue; }
-            if tr.starts_with('[') && tr.ends_with(']') {
-                in_sys = tr.eq_ignore_ascii_case("[SystemSettings]");
-                in_cv = tr.eq_ignore_ascii_case("[ConsoleVariables]");
+            if let Some(hdr) = parse_ini_section_header(tr) {
+                in_sys = hdr.eq_ignore_ascii_case("[SystemSettings]");
+                in_cv = hdr.eq_ignore_ascii_case("[ConsoleVariables]");
                 continue;
             }
             if in_sys || in_cv {
                 if let Some((k, _)) = tr.split_once('=') {
                     let kt = k.trim();
-                    if let Some(bad) = FORBIDDEN_UE5_SYSTEM_SETTINGS_KEYS.iter().find(|f| f.eq_ignore_ascii_case(kt)) {
-                        reasons.push(format!("forbidden_key:{bad}"));
+                    if is_forbidden_or_conflicting_key(kt, plan) {
+                        reasons.push(format!("forbidden_key:{kt}"));
                     }
                 }
             }
@@ -1231,46 +1329,64 @@ pub fn audit_wukong_boost_drift(cfg_dir: &Path, plan: &WukongBoostPlan) -> Wukon
     if gus_p.is_file() {
         files += 1;
         let t = wb_read_ini_lossy(&gus_p).unwrap_or_default();
-        let ui_line = t.lines()
-            .map(str::trim)
-            .find(|l| {
-                !l.starts_with(';')
-                    && !l.starts_with('#')
-                    && l.split_once('=').is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case("UISettingData"))
-            })
-            .unwrap_or("");
-        if !has_active_line(&t, "sg.AntiAliasingQuality=0") { reasons.push("aa_low_not_set".to_string()); }
+        const SEC_GS: &str = "[/Script/GSGameSettings.GSGameUserSettings]";
+        let mut in_gs = false;
+        let mut ui_line = "";
+        for raw in t.lines() {
+            let tr = raw.trim();
+            if tr.is_empty() || tr.starts_with(';') || tr.starts_with('#') { continue; }
+            if let Some(hdr) = parse_ini_section_header(tr) {
+                in_gs = hdr.eq_ignore_ascii_case(SEC_GS);
+                continue;
+            }
+            if in_gs && tr.split_once('=').is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case("UISettingData")) {
+                ui_line = tr;
+            }
+        }
+        if last_key_val_in_section(&t, "[ScalabilityGroups]", "sg.AntiAliasingQuality") != Some("0") { reasons.push("aa_low_not_set".to_string()); }
         if wb_lookup_ui_setting(ui_line, "AntiAliasing").as_deref() != Some("1") { reasons.push("ui_aa_low_not_set".to_string()); }
         let exp_up = plan.upscaler.code().to_string();
         if wb_lookup_ui_setting(ui_line, "SuperResolutionSampling").as_deref() != Some(exp_up.as_str()) { reasons.push("upscaler_drifted".to_string()); }
         let rt_c = plan.full_rt_level.code();
         let exp_rtx = if rt_c == 0 { "0" } else { "1" };
         let exp_rtx_lvl = rt_c.max(1).to_string();
-        let exp_rt_en = if plan.full_rt_level == WbFullRtLevel::Off {
-            "r.RayTracing.EnableInGame=False"
-        } else {
-            "r.RayTracing.EnableInGame=True"
-        };
+        let exp_rt_en = if plan.full_rt_level == WbFullRtLevel::Off { "false" } else { "true" };
         if wb_lookup_ui_setting(ui_line, "Rtx").as_deref() != Some(exp_rtx)
             || (rt_c > 0 && wb_lookup_ui_setting(ui_line, "RtxLevel").as_deref() != Some(exp_rtx_lvl.as_str()))
-            || !has_active_line(&t, exp_rt_en)
+            || !last_key_val_in_section(&t, "[RayTracing]", "r.RayTracing.EnableInGame")
+                .is_some_and(|v| v.eq_ignore_ascii_case(exp_rt_en))
         {
             reasons.push("rt_setting_drifted".to_string());
         }
-        let exp_pool = format!("GSStreamingPoolSize={}", plan.streaming_pool_mb);
-        if !has_active_line(&t, &exp_pool) { reasons.push("streaming_pool_drifted".to_string()); }
+        if last_key_val_in_section(&t, "[GSRenderSetting]", "GSStreamingPoolSize").and_then(|v| v.parse::<u32>().ok()) != Some(plan.streaming_pool_mb) {
+            reasons.push("streaming_pool_drifted".to_string());
+        }
+        if !last_key_val_in_section(&t, "[ScalabilityGroups]", "sg.ResolutionQuality")
+            .and_then(|v| v.parse::<f32>().ok())
+            .is_some_and(|f| (f - plan.scale_pct as f32).abs() < 0.5)
+        {
+            reasons.push("resolution_quality_drifted".to_string());
+        }
+        let exp_hdr = if plan.hdr10_mode { "true" } else { "false" };
+        if !last_key_val_in_section(&t, SEC_GS, "bUseHDRDisplayOutput")
+            .is_some_and(|v| v.eq_ignore_ascii_case(exp_hdr))
+        {
+            reasons.push("hdr_output_drifted".to_string());
+        }
     } else { reasons.push("gus_ini_missing".to_string()); }
 
     if scl_p.is_file() {
         files += 1;
         let t = wb_read_ini_lossy(&scl_p).unwrap_or_default();
-        let expected_atlas = format!("r.LumenScene.SurfaceCache.AtlasSize={}", plan.lumen_atlas_px);
-        let expected_ds = format!("r.Lumen.ScreenProbeGather.DownsampleFactor={}", plan.lumen_probe_ds);
+        let cine_atlas = last_key_val_in_section(&t, "[GlobalIlluminationQuality@Cine]", "r.LumenScene.SurfaceCache.AtlasSize")
+            .and_then(|v| v.parse::<u32>().ok());
+        let cine_ds = last_key_val_in_section(&t, "[GlobalIlluminationQuality@Cine]", "r.Lumen.ScreenProbeGather.DownsampleFactor")
+            .and_then(|v| v.parse::<u32>().ok());
+        let gi_cine_ok = cine_atlas == Some(plan.lumen_atlas_px) && cine_ds == Some(plan.lumen_probe_ds);
         if !has_active_line(&t, "[EffectsQuality@0]")
             || !has_active_line(&t, "[ViewDistanceQuality@Cine]")
-            || !has_active_line(&t, &expected_atlas)
-            || !has_active_line(&t, &expected_ds)
-            || !has_active_line(&t, "r.Lumen.ScreenProbeGather.SpatialFilterProbes=1")
+            || !gi_cine_ok
+            || last_key_val_in_section(&t, "[GlobalIlluminationQuality@Cine]", "r.Lumen.ScreenProbeGather.SpatialFilterProbes") != Some("1")
         {
             reasons.push("scalability_drifted".to_string());
         }
@@ -1398,7 +1514,7 @@ pub fn format_wukong_live_console_presets(plan: &WukongBoostPlan, preset: Option
         ("boss", "Boss-Rush (low latency)", vec![
             ("r.VolumetricFog.GridPixelSize", plan.fog_grid_px.max(16).to_string()),
             ("r.Shadow.Virtual.SMRT.RayCountDirectional", plan.vsm_smrt_rays.min(2).to_string()),
-            ("r.Shadow.Virtual.Cache.MaxLightAge", "2".into()),
+            ("r.Shadow.Virtual.Cache.MaxLightAgeSinceLastRequest", "2".into()),
             ("r.Lumen.Reflections.DownsampleFactor", "2".into()),
             ("fx.Niagara.Scalability.TotalConcurrentEmitterBudget", "2.5".into()),
         ]),
@@ -1407,13 +1523,11 @@ pub fn format_wukong_live_console_presets(plan: &WukongBoostPlan, preset: Option
             ("r.VolumetricFog.ConservativeDepth", "1".into()),
             ("r.Lumen.ScreenProbeGather.DownsampleFactor", plan.lumen_probe_ds.to_string()),
             ("r.LumenScene.Radiosity.UpdateFactor", plan.lumen_radiosity_update.to_string()),
-            ("r.Shadow.Virtual.UseReceiverMask", "1".into()),
         ]),
         ("snow_ch3", "Chapter 3 Snow/Fog", vec![
             ("r.VolumetricFog.ConservativeDepth", "1".into()),
             ("r.VolumetricFog.GridPixelSize", plan.fog_grid_px.max(16).to_string()),
             ("r.Lumen.TranslucencyVolume.GridPixelSize", "64".into()),
-            ("r.Shadow.Virtual.UseReceiverMask", "1".into()),
             ("r.HairStrands.LODMode", plan.hair_lod_mode.to_string()),
         ]),
         ("chapter_cave", "Chapter 4 Webbed Hollow (Cave)", vec![
@@ -1431,23 +1545,16 @@ pub fn format_wukong_live_console_presets(plan: &WukongBoostPlan, preset: Option
         ("physics_combat", "Physics_Combat (cape/particles)", vec![
             ("p.Chaos.Solver.Sleep.PartialIslandSleep", "1".into()),
             ("p.Chaos.Clustering.PerAdvanceBreaksAllowed", plan.chaos_per_advance_breaks.min(12).to_string()),
-            ("p.ChaosCloth.EnableTethers", "1".into()),
-            ("r.HairStrands.Solver.SubSteps", "1".into()),
             ("fx.Niagara.Scalability.TotalConcurrentEmitterBudget", plan.niagara_emitter_budget.min(3.0).to_string()),
             ("fx.MaxNiagaraGPUParticlesSpawnPerFrame", "100000".into()),
         ]),
         ("physics_ch2_sand", "Ch2 Yellow Wind Sand Physics", vec![
-            ("p.ChaosCloth.Solver.NumSubsteps", "2".into()),
-            ("p.ChaosCloth.Solver.UseLegacyWind", "0".into()),
             ("p.Chaos.Clustering.PerAdvanceBreaksAllowed", "12".into()),
-            ("fx.Niagara.AllowAsyncTick", "1".into()),
+            ("FX.AllowAsyncTick", "1".into()),
             ("fx.Niagara.Scalability.TotalConcurrentEmitterBudget", "3.0".into()),
         ]),
         ("physics_ch3_snow", "Ch3 New West Snow/Fur Physics", vec![
-            ("r.HairStrands.Solver.SubSteps", "2".into()),
-            ("r.HairStrands.Solver.IterationCount", "2".into()),
             ("r.HairStrands.Cluster.Culling", "1".into()),
-            ("p.ChaosCloth.EnableTethers", "1".into()),
             ("p.Chaos.Solver.Sleep.PartialIslandSleep", "1".into()),
         ]),
         ("physics_ch5_fire", "Ch5 Flaming Mountains Fire/Debris Physics", vec![
@@ -1458,12 +1565,9 @@ pub fn format_wukong_live_console_presets(plan: &WukongBoostPlan, preset: Option
             ("fx.Niagara.Scalability.TotalConcurrentEmitterBudget", "2.5".into()),
         ]),
         ("physics_boss_parry", "Boss Parry & Low-Jitter Cloth/Combat", vec![
-            ("p.ChaosCloth.Solver.NumSubsteps", "2".into()),
-            ("p.ChaosCloth.Solver.MaxNumIterations", "3".into()),
-            ("p.ChaosCloth.EnableTethers", "1".into()),
-            ("p.Chaos.Solver.Collision.UseShockPropagation", "1".into()),
+            ("p.Chaos.Solver.Joint.ShockPropagation", "1".into()),
+            ("p.Chaos.Solver.Collision.UseIncrementalManifolds", "1".into()),
             ("p.Chaos.Collision.CCD.UseTightBoundingBox", "1".into()),
-            ("p.RigidBodyNode.Space", "1".into()),
         ]),
         ("render_lumen_cinematic", "Lumen Cinematic Quality (SW-Safe)", vec![
             ("r.Lumen.ScreenProbeGather.ShortRangeAO.MaxMultibounceAlbedo", "0.85".into()),
@@ -1475,8 +1579,7 @@ pub fn format_wukong_live_console_presets(plan: &WukongBoostPlan, preset: Option
             ("r.Nanite.VSMInvalidateOnLODDelta", "0".into()),
         ]),
         ("render_boss_clarity", "Boss Clarity & Zero-Waste Frame Pacing", vec![
-            ("r.TSR.ThinGeometryDetection", "1".into()),
-            ("r.TSR.Velocity.HoleFilling", "1".into()),
+            ("r.TSR.Velocity.HoleFill", "1".into()),
             ("r.VolumetricCloud.EmptySpaceSkipping", "1".into()),
             ("r.Lumen.Reflections.MaxRoughnessToTraceForFoliage", "0.00".into()),
             ("r.VolumetricFog.Jitter", "1".into()),
@@ -1536,13 +1639,22 @@ pub fn restore_wukong_configs(cfg_dir: &Path) -> Result<String, String> {
     for name in ["Engine.ini", "GameUserSettings.ini", "Scalability.ini"] {
         let p = cfg_dir.join(name);
         let bak = PathBuf::from(format!("{}.pre_wukong_boost.bak", p.display()));
+        let created_mk = PathBuf::from(format!("{}.pre_wukong_boost.created", p.display()));
         if bak.is_file() {
             let _ = clear_readonly_if_needed(&p);
             let _ = clear_readonly_if_needed(&bak);
             let raw = fs::read(&bak).map_err(|e| format!("read bak {name}: {e}"))?;
             write_atomic_bytes(&p, &raw).map_err(|e| format!("restore {name}: {e}"))?;
             let _ = fs::remove_file(&bak);
+            let _ = fs::remove_file(&created_mk);
             restored += 1;
+        } else if created_mk.is_file() {
+            if p.is_file() {
+                let _ = clear_readonly_if_needed(&p);
+                fs::remove_file(&p).map_err(|e| format!("remove {name}: {e}"))?;
+                removed += 1;
+            }
+            let _ = fs::remove_file(&created_mk);
         } else if name == "Scalability.ini" && p.is_file() {
             let txt = wb_read_ini_lossy(&p).unwrap_or_default();
             if txt.contains(MANAGED_BEGIN) {
@@ -1852,14 +1964,13 @@ mod tests {
         assert!(!eng_sync.contains("p.AsyncInterpolationMultiplier="));
 
         for req in [
-            "r.HairStrands.Simulation=", "r.HairStrands.Solver.SubSteps=", "r.HairStrands.Solver.IterationCount=",
-            "r.HairStrands.Solver.Collision=", "r.HairStrands.Cluster.Culling=1", "r.HairStrands.Interpolation.UseSingleGuide=",
-            "p.Chaos.Solver.Collision.SolverType=1", "p.Chaos.Solver.CollisionScratchUninitialized=1",
+            "r.HairStrands.Simulation=", "r.HairStrands.Cluster.Culling=1",
+            "r.HairStrands.Interpolation.UseSingleGuide=",
+            "p.Chaos.Solver.Collision.SolverType=1",
             "p.Chaos.Collision.CCD.UseTightBoundingBox=1", "p.EnableFastOverlapCheck=1",
             "p.Chaos.Clustering.BreakOnlyStrained=1", "p.Chaos.GC.EnableRootProxyComponents=1",
             "p.Chaos.DebugDraw.Enabled=0", "p.aabbtree.DynamicTreeLeafEnlargePercent=0.10",
-            "p.aabbtree.DynamicTreeBoundingBoxPadding=5.0", "p.ChaosCloth.Solver.UseLegacyWind=0",
-            "p.ChaosCloth.EnableTethers=1",
+            "p.aabbtree.DynamicTreeBoundingBoxPadding=5.0",
         ] {
             assert!(eng_async.contains(req), "missing {req}");
         }
@@ -1867,7 +1978,7 @@ mod tests {
             assert!(!eng_async.contains(&format!("{bad}=")), "forbidden {bad}");
         }
         let combat = format_wukong_live_console_presets(&p_async, Some("physics_combat"));
-        assert!(combat.contains("p.ChaosCloth.EnableTethers 1") && combat.contains("r.HairStrands.Solver.SubSteps 1"));
+        assert!(combat.contains("p.Chaos.Solver.Sleep.PartialIslandSleep 1") && !combat.contains("HairStrands.Solver.SubSteps"));
     }
 
     #[test]
@@ -1904,14 +2015,15 @@ mod tests {
             assert!(!eng.contains(stale), "stale Chaos key leaked: {stale}");
         }
         for req in [
-            "p.ChaosCloth.Solver.NumSubsteps=3", "p.ChaosCloth.Solver.MaxNumIterations=4",
-            "p.Chaos.Solver.Collision.AllowManifoldReuse=1", "p.Chaos.Solver.Collision.UseShockPropagation=1",
-            "p.Chaos.Joint.UseLinearSolver=1", "p.Chaos.Solver.Deterministic=0",
-            "p.RigidBodyNode.Space=1", "a.ForceParallelAnimUpdate=1",
-            "fx.Niagara.AsyncGpuTrace.GlobalSdfEnabled=1", "fx.Niagara.AllowAsyncTick=1",
+            "p.Chaos.Solver.Collision.UseIncrementalManifolds=1",
+            "p.Chaos.Solver.Joint.ShockPropagation=1",
+            "p.Chaos.Solver.Joint.UseLinearSolver=1",
+            "p.Chaos.Solver.Deterministic=0",
+            "fx.Niagara.AsyncGpuTrace.GlobalSdfEnabled=1",
+            "FX.AllowAsyncTick=1",
             "fx.Niagara.SystemSimulation.BatchGPUTickSubmit=1", "fx.Niagara.DebugDraw.Enabled=0",
             "r.Water.SingleLayer.DepthPrepass=1", "r.Water.SingleLayer.RefractionDownsampleFactor=1",
-            "r.Water.SingleLayer.ShadersSupportVSMFiltering=1",
+            "r.Water.SingleLayer.VSMFiltering=1",
             "r.Shadow.Virtual.Clipmap.WPODisableDistance=1", "r.Shadow.Virtual.Clipmap.WPODisableDistance.LodBias=2",
         ] {
             assert!(eng.contains(req), "missing {req}");
@@ -1920,7 +2032,7 @@ mod tests {
             assert!(!eng.contains(&format!("{bad}=")), "forbidden {bad}");
         }
         let sca = build_wb_all_tier_scalability_ini(&p);
-        assert!(sca.contains("r.HairStrands.Solver.SubSteps=3") && sca.contains("r.HairStrands.Solver.IterationCount=4"));
+        assert!(!sca.contains("r.HairStrands.Solver.SubSteps=") && !sca.contains("r.HairStrands.Solver.IterationCount="));
         assert!(sca.contains("r.WPO.DisableDistance=") && sca.contains("fx.Niagara.ForceAutoPooling=1"));
         assert!(sca.contains("fx.Niagara.Scalability.TotalConcurrentEmitterBudget="));
         for pr in ["physics_ch2_sand", "physics_ch3_snow", "physics_ch5_fire", "physics_boss_parry"] {
@@ -1967,10 +2079,8 @@ mod tests {
             "r.LumenScene.DirectLighting.UpdateFactor=",
             "r.LumenScene.FarField=",
             "r.LumenScene.SurfaceCache.CardCaptureFactor=",
-            "r.TSR.ThinGeometryDetection=1",
-            "r.TSR.Velocity.HoleFilling=1",
+            "r.TSR.Velocity.HoleFill=1",
             "r.TSR.ShadingRejection.ExposureOffset=",
-            "r.TSR.History.SeparateTranslucency=",
             "r.Upscale.Quality=",
             "r.Nanite.VSMInvalidateOnLODDelta=0",
             "r.VolumetricCloud.EmptySpaceSkipping=1",
@@ -1979,7 +2089,7 @@ mod tests {
             "r.VolumetricFog.Jitter=1",
             "r.Water.SingleLayer.TiledComposite=1",
             "r.pso.EnableAsyncCacheConsolidation=1",
-            "s.AsyncLoadingUseFullTimeLimit=1",
+            "s.AsyncLoadingUseFullTimeLimit=0",
         ] {
             assert!(eng.contains(req), "missing {req}");
         }
@@ -2111,7 +2221,7 @@ mod tests {
 
         // 3. Scalability.ini uses proper UE5 LOD polarity.
         let scl = build_wb_all_tier_scalability_ini(&p_hdr);
-        assert!(scl.contains("r.StaticMeshLODDistanceScale=1.35"));
+        assert!(scl.contains("r.StaticMeshLODDistanceScale=1.20") && scl.contains("r.StaticMeshLODDistanceScale=0.85"));
         assert!(scl.contains(&format!("foliage.LODDistanceScale={:.2}", p_hdr.foliage_lod_scale)));
 
         // 4. Whitespace-agnostic UISettingData drift check passes on compact tuples.
@@ -2154,5 +2264,77 @@ mod tests {
             "r.LumenScene.Radiosity.UpdateFactor={}",
             p.lumen_radiosity_update
         )));
+    }
+
+    #[test]
+    fn v361_smoothness_gc_banding_fix_and_fast_load_limits() {
+        let a = crate::wukong_boost_core::WukongHostAudit {
+            gpu_name: "NVIDIA GeForce RTX 4060 Laptop GPU".to_string(),
+            gpu_vendor: GpuVendor::Nvidia,
+            vram_mb: 8_192,
+            display_w: 1920,
+            display_h: 1080,
+            display_hz: 144.0,
+            tier: WukongGpuTier::Tier2Mainstream6Gb,
+            async_compute_safe: true,
+            ..Default::default()
+        };
+        let p_play = crate::wukong_boost_core::solve_wukong_boost_plan_opts(
+            &a,
+            &crate::wukong_boost_core::WbSolveOpts::default(),
+        );
+        let p_fast = crate::wukong_boost_core::solve_wukong_boost_plan_opts(
+            &a,
+            &crate::wukong_boost_core::WbSolveOpts { fast_load: true, ..Default::default() },
+        );
+        // Gameplay streaming budgets stay tight (<= 4.5 ms async), --fast-load unlocks 10/20 ms burst
+        assert!(p_play.stream_async_time_limit_ms <= 4.5 && p_play.stream_async_time_limit_ms >= 1.5);
+        assert!((p_fast.stream_async_time_limit_ms - 10.0).abs() < 0.01);
+        assert!(p_play.dyn_res_budget_ms >= 8.0);
+        // Tier 1 aniso upgraded to 16
+        let p_t1 = test_plan(GpuVendor::Amd, 2.2, 4_096, WukongUpscaler::Tsr);
+        assert_eq!(p_t1.max_anisotropy, 16);
+
+        let eng = patch_wukong_engine_ini("", &p_play);
+        for req in [
+            "gc.FlushStreamingOnGC=0",
+            "gc.AllowParallelGC=1",
+            "gc.MinDesiredObjectsPerSubTask=128",
+            "gc.IncrementalBeginDestroyTimeLimit=0.002",
+            "D3D12.MaximumFrameLatency=",
+            "r.Tonemapper.GrainQuantization=1",
+            "r.FilmGrain=0",
+            "r.EyeAdaptation.ExponentialTransitionDistance=1.5",
+            "r.AmbientOcclusionRadiusScale=0.85",
+            "r.Shadow.Virtual.SMRT.TexelDitherScaleLocal=1.0",
+            "s.UnregisterComponentsTimeLimit=",
+        ] {
+            assert!(eng.contains(req), "missing {req}");
+        }
+        assert!(!eng.contains("r.Tonemapper.GrainQuantization=0"));
+        assert_eq!(eng.matches("r.LumenScene.DirectLighting.UpdateFactor=").count(), 1);
+        let scl = build_wb_all_tier_scalability_ini(&p_play);
+        assert!(scl.contains("r.Tonemapper.GrainQuantization=1") && scl.contains("r.FilmGrain=0"));
+        assert!(!scl.contains("r.Tonemapper.GrainQuantization=0"));
+    }
+
+    #[test]
+    fn pass2_wukong_reflex_ns_vsm_water_and_spaced_uisettingdata() {
+        let p = test_plan(GpuVendor::Nvidia, 48.7, 16_384, WukongUpscaler::Dlss);
+        let eng = patch_wukong_engine_ini("", &p);
+        assert!(eng.contains("t.Streamline.Reflex.Mode="), "missing t.Streamline.Reflex.Mode:\n{eng}");
+        assert!(eng.contains("r.Water.SingleLayer.VSMFiltering="), "missing r.Water.SingleLayer.VSMFiltering:\n{eng}");
+        assert!(!eng.contains("r.Water.SingleLayer.ShadersSupportVSMFiltering="));
+        let dir = std::env::temp_dir().join(format!("wb_pass2_spaced_ui_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        fs::write(
+            dir.join("GameUserSettings.ini"),
+            "[/Script/GSGameSettings.GSGameUserSettings]\r\nFrameRateLimit = 90.0\r\nUISettingData = ((\"Rtx\",\"1\"),(\"RtxLevel\",\"2\"))\r\n",
+        ).expect("write");
+        let prefs = crate::wukong_boost_core::load_wb_ingame_prefs(&dir);
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(prefs.fps_limit, 90);
+        assert!(prefs.rtx_present && prefs.rtx_level == 2);
     }
 }

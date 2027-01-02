@@ -12,12 +12,12 @@
 //! Pure Rust `std` + Win32 FFI. Zero external crates, zero `.unwrap()` outside tests.
 
 use std::collections::HashMap;
-use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use stackc::altbt_swar::BalTrit64;
 use stackc::ide_win32::to_wide;
+use crate::hyperwin_data_stoch::{BloomDupPreScreener, stratified_content_fingerprint};
 
 #[derive(Clone, Debug, Default)]
 pub struct FsMemOptAudit {
@@ -415,27 +415,7 @@ pub fn evaluate_standby_preserving_mem_plan(audit: &FsMemOptAudit) -> StandbyMem
     }
 }
 
-fn fnv1a_head_tail_hash(path: &Path, size: u64) -> Option<u64> {
-    let mut f = File::open(path).ok()?;
-    let mut buf = [0u8; 4096];
-    let n1 = f.read(&mut buf).ok()?;
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ size;
-    for &b in &buf[..n1] {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x1000_0000_01b3);
-    }
-    if size > 4096 {
-        let _ = f.seek(SeekFrom::Start(size - 4096));
-        let n2 = f.read(&mut buf).ok()?;
-        for &b in &buf[..n2] {
-            h ^= b as u64;
-            h = h.wrapping_mul(0x1000_0000_01b3);
-        }
-    }
-    Some(h)
-}
-
-/// Bounded read-only duplicate file scanner (size pre-filter + head/tail FNV-64 hash; never deletes files).
+/// Bounded read-only duplicate file scanner (Bloom size pre-screener + head/mid/tail FNV-64; never deletes files).
 pub fn scan_safe_user_duplicates(root: &Path, max_files: usize) -> DuplicateScanReport {
     let mut rep = DuplicateScanReport::default();
     if !root.is_dir() {
@@ -443,7 +423,7 @@ pub fn scan_safe_user_duplicates(root: &Path, max_files: usize) -> DuplicateScan
     }
     let cap = max_files.clamp(16, 2000);
     let mut stack = vec![root.to_path_buf()];
-    let mut by_size: HashMap<u64, Vec<PathBuf>> = HashMap::new();
+    let mut screener = BloomDupPreScreener::new();
 
     while let Some(dir) = stack.pop() {
         let Ok(entries) = fs::read_dir(&dir) else { continue };
@@ -469,19 +449,19 @@ pub fn scan_safe_user_duplicates(root: &Path, max_files: usize) -> DuplicateScan
                 rep.scanned_files += 1;
                 let sz = meta.len();
                 if sz >= 65_536 {
-                    by_size.entry(sz).or_default().push(p);
+                    screener.push(sz, p);
                 }
             }
         }
     }
 
-    for (sz, paths) in by_size {
+    for (sz, paths) in screener.into_collision_groups() {
         if paths.len() < 2 {
             continue;
         }
         let mut by_hash: HashMap<u64, Vec<PathBuf>> = HashMap::new();
         for p in paths {
-            if let Some(h) = fnv1a_head_tail_hash(&p, sz) {
+            if let Some(h) = stratified_content_fingerprint(&p, sz) {
                 by_hash.entry(h).or_default().push(p);
             }
         }

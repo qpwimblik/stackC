@@ -12,6 +12,8 @@
 //!
 //! Pure Rust `std` leaf (`fan_out = 0`, `cycles = 0`, zero `unsafe`, zero `.unwrap()` outside tests).
 
+use stackc::deep_entropy_stream::{DeepEntropyStream, EntropyReceipt};
+
 const TOP_CAND_K: usize = 64;
 
 const GLUE_WORDS: &[&str] = &[
@@ -129,6 +131,15 @@ pub struct Rwkv7CoherentSampler {
     logprob_sum: f64,
     dry_hits: u32,
     tokens_sampled: u32,
+    entropy_stream: Option<DeepEntropyStream>,
+}
+
+struct ShapedNucleus {
+    raw_best_lv: f32,
+    top: Vec<(f32, usize)>,
+    kept: Vec<(usize, f32)>,
+    dry_hit: bool,
+    eff_temp: f32,
 }
 
 impl Rwkv7CoherentSampler {
@@ -157,7 +168,24 @@ impl Rwkv7CoherentSampler {
             logprob_sum: 0.0,
             dry_hits: 0,
             tokens_sampled: 0,
+            entropy_stream: None,
         }
+    }
+
+    /// Attaches a replayable `DeepEntropyStream` to drive nucleus sampling.
+    pub fn with_entropy_stream(mut self, stream: DeepEntropyStream) -> Self {
+        self.entropy_stream = Some(stream);
+        self
+    }
+
+    /// Attaches a fresh hardware-LHL `DeepEntropyStream` for `domain`.
+    pub fn attach_lhl_stream(&mut self, domain: &str) {
+        self.entropy_stream = Some(DeepEntropyStream::from_hw_lhl(domain));
+    }
+
+    /// Returns the cryptographic replay receipt when a `DeepEntropyStream` is attached.
+    pub fn entropy_receipt(&self) -> Option<EntropyReceipt> {
+        self.entropy_stream.as_ref().map(DeepEntropyStream::receipt)
     }
 
     /// Records the trailing prompt tokens (up to 96) ONLY for 4+-token verbatim echo detection.
@@ -215,7 +243,7 @@ impl Rwkv7CoherentSampler {
             }
         };
 
-        if self.cfg.dry_multiplier > 0.0 && n >= min_m + 1 {
+        if self.cfg.dry_multiplier > 0.0 && n > min_m {
             let max_m = self.cfg.dry_max_match.max(min_m).min(n - 1);
             let last_tok = self.history[n - 1];
             let mut pos = n - 1;
@@ -303,23 +331,21 @@ impl Rwkv7CoherentSampler {
             .collect()
     }
 
-    /// Samples the next token ID from full exact raw logits and updates state & telemetry.
-    pub fn sample_next(
-        &mut self,
+    /// Computes the penalty-shaped top-64 candidates, entropy-adaptive nucleus, and DRY hit flag.
+    fn compute_shaped_nucleus(
+        &self,
         raw_logits: &[f32],
         banned: &[u32],
         avoid_hyphen: bool,
-        step_seed: u64,
-    ) -> u32 {
+    ) -> Option<ShapedNucleus> {
         let lim = raw_logits.len().min(self.occ.len());
         if lim <= 1 {
-            return 0;
+            return None;
         }
         let dry_pens = self.collect_dry_penalties();
         let block_colon_spam = self.recent_colon_count() >= 2;
         let line_open_block = self.collect_repeated_line_openers();
 
-        // Find raw top-1 for DRY telemetry & compute top-64 adjusted logits.
         let mut raw_best_id = 0usize;
         let mut raw_best_lv = f32::NEG_INFINITY;
         let mut top: Vec<(f32, usize)> = Vec::with_capacity(TOP_CAND_K);
@@ -329,8 +355,7 @@ impl Rwkv7CoherentSampler {
             && self.cfg.alpha_frequency >= 0.0
             && self.cfg.dry_multiplier >= 0.0;
 
-        for tid in 1..lim {
-            let raw = raw_logits[tid];
+        for (tid, &raw) in raw_logits.iter().enumerate().take(lim).skip(1) {
             if !raw.is_finite() {
                 continue;
             }
@@ -338,7 +363,6 @@ impl Rwkv7CoherentSampler {
                 raw_best_lv = raw;
                 raw_best_id = tid;
             }
-            // All penalties are non-negative subtractions (`adj <= raw`), so skip 99%+ of vocab.
             if can_prunes_nonneg && top.len() == TOP_CAND_K && raw <= floor_v {
                 continue;
             }
@@ -386,15 +410,12 @@ impl Rwkv7CoherentSampler {
                 floor_i = ni;
             }
         }
-        if dry_pens.iter().any(|(t, _)| *t == raw_best_id) {
-            self.dry_hits = self.dry_hits.saturating_add(1);
-        }
+        let dry_hit = dry_pens.iter().any(|(t, _)| *t == raw_best_id);
         if top.is_empty() {
-            return 0;
+            return None;
         }
         top.sort_by(|a, b| b.0.total_cmp(&a.0));
 
-        // Base softmax over top-64 to compute exact Shannon entropy `H`.
         let max_adj = top[0].0;
         let mut base_sum = 0.0_f32;
         let mut probs: Vec<f32> = Vec::with_capacity(top.len());
@@ -412,7 +433,6 @@ impl Rwkv7CoherentSampler {
             }
         }
 
-        // Smooth entropy-adaptive temperature, Min-P, and Top-P nucleus thresholds.
         let (eff_temp, eff_min_p, eff_top_p) = if self.cfg.base_temp <= 0.05 {
             (0.0, self.cfg.min_p, self.cfg.top_p)
         } else if entropy < 0.70 {
@@ -427,8 +447,8 @@ impl Rwkv7CoherentSampler {
             (self.cfg.base_temp, self.cfg.min_p, self.cfg.top_p)
         };
 
-        let chosen = if eff_temp <= 0.05 {
-            top[0].1
+        let kept = if eff_temp <= 0.05 {
+            vec![(top[0].1, 1.0_f32)]
         } else {
             let inv_t = 1.0 / eff_temp;
             let mut t_weights: Vec<(usize, f32)> = Vec::with_capacity(top.len());
@@ -444,20 +464,97 @@ impl Rwkv7CoherentSampler {
             }
             let p_max = t_weights[0].1;
             let min_thresh = p_max * eff_min_p.clamp(0.0, 0.5);
-            let mut kept: Vec<(usize, f32)> = Vec::with_capacity(t_weights.len());
+            let mut out_kept: Vec<(usize, f32)> = Vec::with_capacity(t_weights.len());
             let mut cum = 0.0_f32;
             for (idx, (tid, p)) in t_weights.into_iter().enumerate() {
                 if idx > 0 && p < min_thresh {
                     break;
                 }
-                kept.push((tid, p));
+                out_kept.push((tid, p));
                 cum += p;
                 if cum >= eff_top_p.clamp(0.2, 1.0) {
                     break;
                 }
             }
+            out_kept
+        };
+        Some(ShapedNucleus {
+            raw_best_lv,
+            top,
+            kept,
+            dry_hit,
+            eff_temp,
+        })
+    }
+
+    /// Samples up to `k` distinct tokens from the shaped nucleus without replacement using
+    /// i.i.d. Gumbel-Top-K perturbations from `stream` (maximizing Best-of-N branch diversity).
+    pub fn sample_gumbel_top_k(
+        &self,
+        raw_logits: &[f32],
+        banned: &[u32],
+        avoid_hyphen: bool,
+        k: usize,
+        stream: &mut DeepEntropyStream,
+    ) -> Vec<(u32, f32)> {
+        if k == 0 {
+            return Vec::new();
+        }
+        let Some(nuc) = self.compute_shaped_nucleus(raw_logits, banned, avoid_hyphen) else {
+            return Vec::new();
+        };
+        let kept = nuc.kept;
+        if kept.is_empty() {
+            return Vec::new();
+        }
+        let mut perturbed: Vec<(f64, u32, f32)> = Vec::with_capacity(kept.len());
+        let kept_sum: f32 = kept.iter().map(|x| x.1).sum();
+        let inv_s = 1.0 / kept_sum.max(1e-8);
+        for &(tid, raw_p) in &kept {
+            let p = (raw_p * inv_s).clamp(1e-9, 1.0);
+            let u = stream.next_f64_open().clamp(1e-12, 1.0 - 1e-12);
+            let gumbel = -(-u.ln()).ln();
+            perturbed.push(((p as f64).ln() + gumbel, tid as u32, p));
+        }
+        perturbed.sort_by(|a, b| b.0.total_cmp(&a.0));
+        perturbed
+            .into_iter()
+            .take(k.min(kept.len()))
+            .map(|(_, tid, p)| (tid, p))
+            .collect()
+    }
+
+    /// Samples the next token ID from full exact raw logits and updates state & telemetry.
+    pub fn sample_next(
+        &mut self,
+        raw_logits: &[f32],
+        banned: &[u32],
+        avoid_hyphen: bool,
+        step_seed: u64,
+    ) -> u32 {
+        let Some(ShapedNucleus {
+            raw_best_lv,
+            top,
+            kept,
+            dry_hit,
+            eff_temp,
+        }) = self.compute_shaped_nucleus(raw_logits, banned, avoid_hyphen)
+        else {
+            return 0;
+        };
+        if dry_hit {
+            self.dry_hits = self.dry_hits.saturating_add(1);
+        }
+
+        let chosen = if eff_temp <= 0.05 || kept.len() == 1 {
+            kept[0].0
+        } else {
             let kept_sum: f32 = kept.iter().map(|x| x.1).sum();
-            let r = sampler_rand01(step_seed) * kept_sum.max(1e-8);
+            let u01 = match self.entropy_stream.as_mut() {
+                Some(s) => s.next_f64_unit() as f32,
+                None => sampler_rand01(step_seed),
+            };
+            let r = u01 * kept_sum.max(1e-8);
             let mut acc = 0.0_f32;
             let mut pick = kept[0].0;
             for &(tid, p) in &kept {
@@ -691,5 +788,62 @@ mod tests {
         for seed in 0..8 {
             assert_eq!(s.sample_next(&logits, &[], true, seed), 7);
         }
+    }
+
+    #[test]
+    fn entropy_stream_replay_is_bit_exact() {
+        let vocab = mk_vocab();
+        let cfg = CoherentSamplerConfig {
+            base_temp: 0.85,
+            min_p: 0.01,
+            top_p: 0.99,
+            alpha_presence: 0.1,
+            alpha_frequency: 0.1,
+            dry_multiplier: 0.0,
+            ..Default::default()
+        };
+        let mut logits = vec![0.0_f32; vocab.len()];
+        for (i, slot) in logits.iter_mut().enumerate().skip(1) {
+            *slot = 1.0 + (i as f32) * 0.1;
+        }
+        let s_master = DeepEntropyStream::from_seed_bytes([0xAB; 32], "rwkv7_replay_t", false);
+        let seed_hex = s_master.receipt().seed_hex.clone();
+        let mut s1 = Rwkv7CoherentSampler::new(&vocab, cfg).with_entropy_stream(s_master);
+        let mut s2 = Rwkv7CoherentSampler::new(&vocab, cfg)
+            .with_entropy_stream(DeepEntropyStream::from_seed_hex(&seed_hex, "rwkv7_replay_t").unwrap());
+
+        let seq1: Vec<u32> = (0..12).map(|i| s1.sample_next(&logits, &[0], false, i)).collect();
+        let seq2: Vec<u32> = (0..12).map(|i| s2.sample_next(&logits, &[0], false, i + 99)).collect();
+        assert_eq!(seq1, seq2);
+        assert!(s1.entropy_receipt().is_some());
+    }
+
+    #[test]
+    fn gumbel_top_k_returns_distinct_valid_tokens() {
+        let vocab = mk_vocab();
+        let cfg = CoherentSamplerConfig {
+            base_temp: 0.90,
+            min_p: 0.01,
+            top_p: 0.99,
+            alpha_presence: 0.0,
+            alpha_frequency: 0.0,
+            dry_multiplier: 0.0,
+            ..Default::default()
+        };
+        let s = Rwkv7CoherentSampler::new(&vocab, cfg);
+        let mut logits = vec![0.5_f32; vocab.len()];
+        logits[4] = 2.4;
+        logits[5] = 2.2;
+        logits[6] = 2.0;
+        logits[7] = 1.9;
+        let mut stream = DeepEntropyStream::from_seed_bytes([0xCD; 32], "gumbel_t", false);
+        let picks = s.sample_gumbel_top_k(&logits, &[0, 4], false, 3, &mut stream);
+        assert_eq!(picks.len(), 3);
+        let mut ids: Vec<u32> = picks.iter().map(|&(id, _)| id).collect();
+        assert!(!ids.contains(&0));
+        assert!(!ids.contains(&4));
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), 3, "Gumbel-Top-K must return strictly distinct token IDs");
     }
 }

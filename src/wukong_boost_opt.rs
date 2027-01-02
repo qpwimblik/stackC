@@ -5,8 +5,8 @@
 //!
 //! Zero external crates, zero `.unwrap()`/`.expect()` outside `#[cfg(test)]`,
 //! `OnceLock`-cached System32 DLL handles + `// SAFETY:` invariants.
-//! `fan_out = 4`: `crate::hyper_unreal_path`, `crate::wukong_boost_core`,
-//! `crate::wukong_boost_ini`, `crate::wukong_boost_phys`.
+//! `fan_out = 6`: `crate::deep_entropy_stream`, `crate::hyper_unreal_path`,
+//! `crate::ue5_boost_stoch`, `crate::wukong_boost_core`, `crate::wukong_boost_ini`, `crate::wukong_boost_phys`.
 
 use std::fmt::Write as _;
 use std::fs;
@@ -642,13 +642,62 @@ mod win_opt {
         let xpbd = suite.xpbd;
         let swe = suite.swe;
         let snow = suite.snow_foliage;
-        let (morton_contacts, morton_recall_exact, morton_ms) = super::verify_wb_morton23_broadphase_recall();
-        let (ccd_hit_ok, ccd_t, clock_ok, clock_drift_ms) = super::verify_wb_swept_ccd_and_clock();
-        let (pga_study_err, pga_norm_err) = super::verify_wb_pga3d_motor_chain();
-        let (gyro_se, gyro_ne, pga_gyro_energy_ok, pga_sclerp_ok) = super::verify_wb_pga3d_gyro_and_sclerp();
-        let (multigrid_ok, multigrid_div_before, multigrid_div_after, narrow_air_skip_pct, fiber_aniso_max) = super::verify_wb_sparse_multigrid_and_fiber();
-        let (sleep_tube_ok, xpbd_sleep_pct, tube_contact_dist) = super::verify_wb_baltrit_sleep_and_tube_contact();
-        let (plucker_simd_ok, plucker_parry_dist, simd8_max_err) = super::verify_wb_plucker_parry_and_simd8();
+        let (wave_ok, wave_count, _) = crate::ue5_boost_stoch::plan_ue5_preflight_waves(&[
+            "morton23", "swept_ccd", "pga3d", "gyro", "multigrid", "sleep_tube", "plucker_simd8", "egraph", "stoch_xpbd_lhs",
+        ]);
+        let (
+            (morton_contacts, morton_recall_exact, morton_ms),
+            (ccd_hit_ok, ccd_t, clock_ok, clock_drift_ms),
+            (pga_study_err, pga_norm_err),
+            (gyro_se, gyro_ne, pga_gyro_energy_ok, pga_sclerp_ok),
+            (multigrid_ok, multigrid_div_before, multigrid_div_after, narrow_air_skip_pct, fiber_aniso_max),
+            (sleep_tube_ok, xpbd_sleep_pct, tube_contact_dist),
+            (plucker_simd_ok, plucker_parry_dist, simd8_max_err),
+            eg,
+            stoch,
+        ) = if wave_ok && wave_count == 1 {
+            std::thread::scope(|sc| {
+                let hm = sc.spawn(super::verify_wb_morton23_broadphase_recall);
+                let hc = sc.spawn(super::verify_wb_swept_ccd_and_clock);
+                let hp = sc.spawn(super::verify_wb_pga3d_motor_chain);
+                let hg = sc.spawn(super::verify_wb_pga3d_gyro_and_sclerp);
+                let hmg = sc.spawn(super::verify_wb_sparse_multigrid_and_fiber);
+                let hsl = sc.spawn(super::verify_wb_baltrit_sleep_and_tube_contact);
+                let hpl = sc.spawn(super::verify_wb_plucker_parry_and_simd8);
+                let heg = sc.spawn(super::verify_hyperpath_egraph_kernels);
+                let hst = sc.spawn(|| {
+                    let mut st = crate::deep_entropy_stream::DeepEntropyStream::from_hw_lhl("wb_comb_lhs");
+                    crate::ue5_boost_stoch::verify_xpbd_stochastic_and_lhs_stress(&mut st)
+                });
+                (
+                    hm.join().unwrap_or_else(|_| super::verify_wb_morton23_broadphase_recall()),
+                    hc.join().unwrap_or_else(|_| super::verify_wb_swept_ccd_and_clock()),
+                    hp.join().unwrap_or_else(|_| super::verify_wb_pga3d_motor_chain()),
+                    hg.join().unwrap_or_else(|_| super::verify_wb_pga3d_gyro_and_sclerp()),
+                    hmg.join().unwrap_or_else(|_| super::verify_wb_sparse_multigrid_and_fiber()),
+                    hsl.join().unwrap_or_else(|_| super::verify_wb_baltrit_sleep_and_tube_contact()),
+                    hpl.join().unwrap_or_else(|_| super::verify_wb_plucker_parry_and_simd8()),
+                    heg.join().unwrap_or_else(|_| super::verify_hyperpath_egraph_kernels()),
+                    hst.join().unwrap_or_else(|_| {
+                        let mut st = crate::deep_entropy_stream::DeepEntropyStream::from_hw_lhl("wb_comb_lhs_fb");
+                        crate::ue5_boost_stoch::verify_xpbd_stochastic_and_lhs_stress(&mut st)
+                    }),
+                )
+            })
+        } else {
+            let mut st = crate::deep_entropy_stream::DeepEntropyStream::from_hw_lhl("wb_comb_lhs");
+            (
+                super::verify_wb_morton23_broadphase_recall(),
+                super::verify_wb_swept_ccd_and_clock(),
+                super::verify_wb_pga3d_motor_chain(),
+                super::verify_wb_pga3d_gyro_and_sclerp(),
+                super::verify_wb_sparse_multigrid_and_fiber(),
+                super::verify_wb_baltrit_sleep_and_tube_contact(),
+                super::verify_wb_plucker_parry_and_simd8(),
+                super::verify_hyperpath_egraph_kernels(),
+                crate::ue5_boost_stoch::verify_xpbd_stochastic_and_lhs_stress(&mut st),
+            )
+        };
         let is_nvidia = audit.gpu_vendor == GpuVendor::Nvidia
             || audit.all_gpus.iter().any(|g| g.vendor == GpuVendor::Nvidia);
         let (cuda_probed, cuda_ok, cuda_substep_ms, cuda_bp_recall_pct, cuda_sparse_fluid_ms) = super::verify_wb_cuda_xpbd_probe(is_nvidia);
@@ -656,12 +705,11 @@ mod win_opt {
         let avx2_fma = std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma");
         #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
         let avx2_fma = false;
-        let eg = super::verify_hyperpath_egraph_kernels();
         let egraph_ok = eg.kernels_checked > 0 && eg.kernels_certified == eg.kernels_checked;
         let phys_ok = xpbd.ok && swe.ok && snow.ok && morton_recall_exact && ccd_hit_ok && clock_ok
             && pga_study_err < 1e-5 && pga_norm_err < 1e-5 && gyro_se < 1e-5 && gyro_ne < 1e-5
             && pga_gyro_energy_ok && pga_sclerp_ok
-            && multigrid_ok && sleep_tube_ok && plucker_simd_ok;
+            && multigrid_ok && sleep_tube_ok && plucker_simd_ok && stoch.ok;
         let all_ok = optiflow.ok && lumen.ok && phys_ok && egraph_ok;
         let mut s = String::new();
         let _ = writeln!(s, "=== WukongBoost v{} — Shared-Device OptiFlow + HyperLumen + Physics + E-Graph Pre-Flight ===", crate::wukong_boost_core::WUKONG_BOOST_VERSION);
@@ -676,6 +724,12 @@ mod win_opt {
         let _ = writeln!(s, "Multigrid/Fib : ok={multigrid_ok} | div={multigrid_div_before:.3}->{multigrid_div_after:.3} | air_skip={narrow_air_skip_pct:.1}% | aniso={fiber_aniso_max:.1}x");
         let _ = writeln!(s, "Sleep/Tube    : ok={sleep_tube_ok} | sleep={xpbd_sleep_pct:.1}% | tube_dist={tube_contact_dist:.3}");
         let _ = writeln!(s, "Plucker/SIMD8 : ok={plucker_simd_ok} | parry_dist={plucker_parry_dist:.3} | simd_err={simd8_max_err:.2e}");
+        let _ = writeln!(
+            s,
+            "StochXPBD/LHS : ok={} | lhs_cases={} | res={:.4}->{:.4} | zcbf_bounded={} | wave_parallel={}",
+            stoch.ok, stoch.lhs_cases, stoch.residual_before, stoch.residual_after_stoch,
+            stoch.zcbf_all_bounded, wave_ok && wave_count == 1
+        );
         let _ = writeln!(s, "E-Graph Kernels: ok={egraph_ok} | certified={}/{} | avg_alu_saved={:.1}%", eg.kernels_certified, eg.kernels_checked, eg.avg_saved_pct);
         let _ = writeln!(s, "CUDA Probe    : probed={cuda_probed} | ok={cuda_ok} | substep={cuda_substep_ms:.3}ms | bp_recall={cuda_bp_recall_pct:.1}% | sparse_fluid={cuda_sparse_fluid_ms:.3}ms | avx2_fma={avx2_fma} | all_ok={all_ok}");
         let physics = super::WbPhysicsPreflightReport {
@@ -732,6 +786,7 @@ mod win_opt {
             #[repr(C)]
             struct NvDrsApplication {
                 version: u32, is_predefined: u32, app_name: [u16; 2048], friendly_name: [u16; 2048], launcher: [u16; 2048],
+                file_in_folder: [u16; 2048], flags: u32, command_line: [u16; 2048],
             }
             #[repr(C)]
             struct NvDrsSetting {
@@ -773,14 +828,16 @@ mod win_opt {
                 if prof.is_null() {
                     let mut app_cands: Vec<String> = Vec::new();
                     if let Some(exe) = &audit.game_exe {
-                        app_cands.push(exe.display().to_string().replace('/', "\\"));
+                        app_cands.push(crate::wukong_boost_hw::wb_normalize_win32_path(exe));
                     }
                     app_cands.push("b1-win64-shipping.exe".to_string());
+                    app_cands.push("b1.exe".to_string());
                     for cand in app_cands {
                         let exe_w = to_w2048(&cand);
                         let mut app = Box::new(NvDrsApplication {
-                            version: (std::mem::size_of::<NvDrsApplication>() as u32) | (1u32 << 16),
+                            version: (std::mem::size_of::<NvDrsApplication>() as u32) | (4u32 << 16),
                             is_predefined: 0, app_name: [0u16; 2048], friendly_name: [0u16; 2048], launcher: [0u16; 2048],
+                            file_in_folder: [0u16; 2048], flags: 0, command_line: [0u16; 2048],
                         });
                         if f_fa(sess, exe_w.as_ptr(), &mut prof, app.as_mut()) == 0 && !prof.is_null() {
                             matched = cand;
@@ -810,18 +867,25 @@ mod win_opt {
                             first_err = Some((sid, rc));
                         }
                     }
+                    // Best-effort Shader Disk Cache Size = 16 GB (16384 MB) via NVAPI DRS PS_SHADERDISKCACHE_MAX_SIZE_ID (0x00AC8497).
+                    let mut csz_st = mk(0x00AC_8497u32, 16_384u32);
+                    let cache_sz_tag = if f_ss(sess, prof, csz_st.as_mut()) == 0 {
+                        "16GB"
+                    } else {
+                        "global"
+                    };
                     if ok_n == 0 {
                         let err_s = first_err.map(|(s, r)| format!("|err=0x{s:08X}:{r}")).unwrap_or_default();
-                        format!("NV_DRS_ERR|profile={matched}|applied=0/{total}|saved=false{err_s}")
+                        format!("NV_DRS_ERR|profile={matched}|applied=0/{total}|saved=false|cache_sz={cache_sz_tag}{err_s}")
                     } else {
                         let sv = f_sv(sess);
                         if sv != 0 {
-                            format!("NV_DRS_ERR|profile={matched}|applied={ok_n}/{total}|saved=false|rc={sv}")
+                            format!("NV_DRS_ERR|profile={matched}|applied={ok_n}/{total}|saved=false|rc={sv}|cache_sz={cache_sz_tag}")
                         } else if (ok_n as usize) < total {
                             let err_s = first_err.map(|(s, r)| format!("|err=0x{s:08X}:{r}")).unwrap_or_default();
-                            format!("NV_DRS_PARTIAL|profile={matched}|applied={ok_n}/{total}|saved=true|rc=0{err_s}")
+                            format!("NV_DRS_PARTIAL|profile={matched}|applied={ok_n}/{total}|saved=true|rc=0|cache_sz={cache_sz_tag}{err_s}")
                         } else {
-                            format!("NV_DRS_OK|profile={matched}|applied={ok_n}/{total}|saved=true|rc=0")
+                            format!("NV_DRS_OK|profile={matched}|applied={ok_n}/{total}|saved=true|rc=0|cache_sz={cache_sz_tag}")
                         }
                     }
                 } else { "NV_DRS_SKIPPED|wukong_profile_not_found".to_string() }
@@ -924,7 +988,24 @@ pub fn run_wukong_doctor(audit: &WukongHostAudit, plan: &WukongBoostPlan) -> Str
     let _ = writeln!(s, " [10] PSO Cache Size:  {:.1} MB {}", pso_mb, if pso_mb > 4096.0 { "(WARN: bloated, consider repair-cache)" } else { "(OK)" });
     let _ = writeln!(s, " [11] Storage/Load:    {} QD={} ({:.1} GB free, seq={}, rnd={}, UTOC={}@{}KB)", audit.storage_kind.label(), audit.storage_qd.max(1), audit.storage_free_gb, audit.measured_disk_mb_s.map(|v| format!("{v:.0}MB/s")).unwrap_or_else(|| "none".into()), audit.measured_disk_rand_mb_s.map(|v| format!("{v:.0}MB/s")).unwrap_or_else(|| "none".into()), audit.utoc_meta.utoc_count, audit.utoc_meta.block_kb.max(64));
     let _ = writeln!(s, " [12] b1.log Health:   {}", if audit.log_diag.gpu_hang_detected { "WARN (GPU hang detected -> self-healed)" } else if audit.log_diag.vram_oom_detected { "WARN (VRAM OOM detected -> tightened)" } else if audit.log_diag.log_found { "OK" } else { "INFO (no log yet)" });
-    let _ = writeln!(s, " [13] Flip/VRR/VRS2:   DXFlip/VRR={} | VRS2={} | FG={} | SecondaryGPU={}", audit.dx_flip_vrr_pref_set, audit.vrs_tier2_safe, plan.frame_gen.label(), audit.secondary_gpu_name.as_deref().unwrap_or("none"));
+    let mut vrr_mpo_note = String::new();
+    if audit.display_hz >= 100.0 && audit.session_calib.as_ref().is_some_and(|c| c.p01_low_fps > 1.0 && c.p01_low_fps < 48.0) {
+        vrr_mpo_note.push_str(" | WARN: LFC_FLICKER(1%L<48Hz on >=100Hz)");
+    }
+    if audit.all_displays.len() >= 2 {
+        let mut min_hz = f64::MAX;
+        let mut max_hz = 0.0f64;
+        for d in &audit.all_displays {
+            if d.exact_hz > 1.0 {
+                min_hz = min_hz.min(d.exact_hz);
+                max_hz = max_hz.max(d.exact_hz);
+            }
+        }
+        if max_hz - min_hz >= 15.0 {
+            let _ = write!(vrr_mpo_note, " | INFO: MixedHzMPO({min_hz:.0}/{max_hz:.0}Hz)");
+        }
+    }
+    let _ = writeln!(s, " [13] Flip/VRR/VRS2:   DXFlip/VRR={} | VRS2={} | FG={} | SecondaryGPU={}{vrr_mpo_note}", audit.dx_flip_vrr_pref_set, audit.vrs_tier2_safe, plan.frame_gen.label(), audit.secondary_gpu_name.as_deref().unwrap_or("none"));
     let _ = writeln!(s, " [14] Physics/Saves:   {} Async={} FG-Harmonic={}Hz ({}x{:.4}s) Cloth={}x{} Clusters={} HairSim={}x{} Workers={} | {}", plan.physics_tier.label(), plan.chaos_async_physics, plan.phys_harmonic_hz, plan.phys_substeps, plan.phys_max_substep_dt, plan.chaos_cloth_substeps, plan.chaos_cloth_iters, plan.chaos_max_active_clusters, plan.hair_sim_substeps, plan.hair_sim_iters, plan.chaos_worker_threads, plan.phys_offload_backend);
     let _ = writeln!(s, " [15] E-Graph/Pareto:  {}/{} certified (avg_alu_saved={:.1}%) | Thermal={:.2}x | Front={} | DynRes={}", eg.kernels_certified, eg.kernels_checked, eg.avg_saved_pct, plan.thermal_scale, plan.pareto_frontier_size, if plan.dynamic_res_enabled { "ON" } else { "OFF" });
     s
@@ -1015,12 +1096,14 @@ pub fn export_wukong_devkit_hyperpath_plugin(out_dir: &Path) -> Result<(PathBuf,
          float WbFastSaturateFma(float a, float b, float c) {{ return saturate(mad(a, b, c)); }}\r\n",
         eg.kernels_certified, eg.kernels_checked, eg.avg_saved_pct
     );
+    let mut stbn_stream = crate::deep_entropy_stream::DeepEntropyStream::from_hw_lhl("wb_stbn_export");
+    let stbn_inc = crate::ue5_boost_stoch::generate_stbn_hlsl_include(&mut stbn_stream);
     let files: Vec<(PathBuf, String)> = vec![
         (mod_root.join("WukongHyperPathMod.uplugin"), uplugin),
         (mod_root.join("README.txt"), readme),
         (src_pub.parent().unwrap_or(&mod_root).join("WukongHyperPathMod.Build.cs"), build_cs.to_string()),
         (src_priv.join("WukongHyperPathModModule.cpp"), module_cpp.to_string()),
-        (shaders_priv.join("HyperUnrealPath.ush"), format!("{eg_helpers}{HYPER_UNREAL_PATH_USH}")),
+        (shaders_priv.join("HyperUnrealPath.ush"), format!("{stbn_inc}{eg_helpers}{HYPER_UNREAL_PATH_USH}")),
         (shaders_priv.join("HyperUnrealOptiFlowPyramid.usf"), HYPER_UNREAL_OPTIFLOW_PYRAMID_USF.replace("/Plugin/HyperUnrealBoost/", "/Plugin/WukongHyperPathMod/")),
         (shaders_priv.join("HyperUnrealTSR6.usf"), HYPER_UNREAL_TSR6_USF.replace("/Plugin/HyperUnrealBoost/", "/Plugin/WukongHyperPathMod/")),
         (shaders_priv.join("HyperWukongLumenZonalDenoiser.usf"), HYPER_WUKONG_LUMEN_ZONAL_DENOISER_USF.to_string()),
@@ -1253,6 +1336,81 @@ mod tests {
         let pre = run_wukong_combined_preflight(&a, &p);
         assert!(pre.egraph_ok && pre.egraph_checked > 0 && pre.egraph_certified == pre.egraph_checked);
         assert!(pre.summary.contains("E-Graph Kernels: ok=true"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wukong_doctor_lfc_mpo_and_cross_pollinated_cvars() {
+        use crate::wukong_boost_core::{
+            solve_wukong_boost_plan_opts, WbChapterScene, WbSessionCalib, WbSolveOpts,
+        };
+        use crate::wukong_boost_hw::WbDisplayOutputInfo;
+        let dir = std::env::temp_dir().join(format!("wb_lfc_mpo_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let a = WukongHostAudit {
+            config_dir: dir.clone(),
+            ram_mb: 16384,
+            display_w: 1920,
+            display_h: 1080,
+            display_hz: 120.0,
+            hdr10_active: true,
+            all_displays: vec![
+                WbDisplayOutputInfo { index: 0, width: 1920, height: 1080, exact_hz: 120.0, ..Default::default() },
+                WbDisplayOutputInfo { index: 1, width: 1920, height: 1080, exact_hz: 60.0, ..Default::default() },
+            ],
+            session_calib: Some(WbSessionCalib {
+                avg_fps: 60.0,
+                p01_low_fps: 38.0,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let p = solve_wukong_boost_plan_opts(
+            &a,
+            &WbSolveOpts {
+                chapter: WbChapterScene::Ch4WebbedHollow,
+                tsr_turbo: true,
+                ..Default::default()
+            },
+        );
+        let d = run_wukong_doctor(&a, &p);
+        assert!(d.contains("15-Signal System Doctor"));
+        assert!(d.contains("[13] Flip/VRR/VRS2:"));
+        assert!(d.contains("LFC_FLICKER"), "doctor missing LFC_FLICKER: {d}");
+        assert!(d.contains("MixedHzMPO(60/120Hz)"), "doctor missing MixedHzMPO: {d}");
+        assert!(p.tonemap_sharpen <= 0.25 && p.tonemap_sharpen > 0.0, "sharpen={}", p.tonemap_sharpen);
+        assert!((p.tsr_flicker_max_luma - 2.5).abs() < 0.01);
+
+        let eng = crate::wukong_boost_ini::patch_wukong_engine_ini("", &p);
+        for req in [
+            "r.RHICmdUseParallelAlgorithms=1",
+            "r.RHICmdBufferWriteLocks=1",
+            "r.Streaming.UseBackgroundThreadPool=1",
+            "r.ShaderPipelineCache.BatchSize=50",
+            "r.Streaming.NumStaticComponentsProcessedPerFrame=",
+            "r.SkyAtmosphere.TransmittanceLUT.UseSmallFormat=",
+            "r.Lumen.ScreenProbeGather.MaxRoughnessToEvaluateRoughSpecular=",
+            "r.TranslucencyLightingVolumeDim=",
+        ] {
+            assert!(eng.contains(req), "missing Wukong CVar {req}");
+        }
+        assert!(!eng.contains("r.Lumen.ScreenProbeGather.ScreenTraces.HZBTraversal.FullResDepth="));
+        assert!(!eng.contains("r.TSR.ShadingRejection.Flickering.MaxLuminance="));
+        let scl = crate::wukong_boost_ini::build_wb_all_tier_scalability_ini(&p);
+        assert!(scl.contains(&format!("r.TranslucencyLightingVolumeDim={}", p.translucency_vol_dim)));
+        assert!(!scl.contains("r.TSR.ShadingRejection.Flickering.MaxLuminance="));
+
+        let p_sw = crate::wukong_boost_core::solve_wukong_boost_plan_opts(
+            &a,
+            &WbSolveOpts {
+                rt_mode: crate::wukong_boost_core::WbRtMode::SoftwarePt,
+                ..Default::default()
+            },
+        );
+        assert!(p_sw.lumen_radiosity_update >= 16, "rad_upd={}", p_sw.lumen_radiosity_update);
+        assert!(p_sw.lumen_card_capture_factor >= 32.0, "cap_fac={}", p_sw.lumen_card_capture_factor);
+        assert!(p_sw.lumen_card_texel_density >= 60.0, "tex_dens={}", p_sw.lumen_card_texel_density);
         let _ = fs::remove_dir_all(&dir);
     }
 }

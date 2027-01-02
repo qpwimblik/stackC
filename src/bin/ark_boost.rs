@@ -12,7 +12,7 @@ use stackc::ark_boost_core::{
     run_ark_roofline_bench_sustained, set_windows_dx_flip_vrr_prefs,
     set_windows_high_perf_gpu_pref, simulate_ark_whatif_matrix, solve_ark_boost_plan_opts,
     ArkBoostMode, ArkFeatureToggle, ArkFrameGenMode, ArkGameplayProfile, ArkLumenQuality,
-    ArkPhysicsTier, ArkPolicyMode, ArkQualityBias, ArkSolveOpts, ArkUpscaler, ARK_BOOST_VERSION,
+    ArkPhysicsTier, ArkPolicyMode, ArkQualityBias, ArkRtMode, ArkSolveOpts, ArkUpscaler, ARK_BOOST_VERSION,
 };
 use stackc::ark_boost_gui::{
     run_ark_boost_gui_with_opts, stop_other_ark_boost_instances, ArkGuiInitOpts,
@@ -22,7 +22,7 @@ use stackc::ark_boost_runtime::{
     export_ark_defender_script, format_ark_live_console_presets, guard_ark_boost_config,
     is_ark_running, launch_ark_boosted_opts, launch_ark_boosted_parallel, preview_ark_ini_diff,
     prewarm_ark_caches_for_map, restore_ark_configs, run_ark_load_bench, run_ark_self_test,
-    watch_ark_session,
+    watch_ark_session_with_etw,
 };
 use stackc::ark_boost_opt::{
     backup_ark_saves_pzr1, export_ark_devkit_hyperpath_plugin, export_ark_sys_hygiene_script,
@@ -36,7 +36,7 @@ fn parse_opt<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
         "--gpu", "--display", "--config-dir", "--game-dir", "--mode",
         "--policy", "--upscaler", "--lumen", "--fg", "--clouds", "--fog",
         "--interactions", "--bias", "--preset", "--profile", "--budget-mb", "--ticks", "--interval-ms", "--map",
-        "--physics", "--async-physics",
+        "--physics", "--async-physics", "--rt-mode",
     ];
     let eq = format!("{flag}=");
     let mut found: Option<&'a str> = None;
@@ -50,7 +50,7 @@ fn parse_opt<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
         }
         if a == flag {
             if let Some(v) = args.get(i + 1) {
-                if !v.starts_with("--") {
+                if !v.starts_with('-') {
                     found = Some(v.as_str());
                 }
                 i += 2;
@@ -118,6 +118,7 @@ fn validate_enum_flag(flag: &str, raw: &str) -> Result<(), String> {
             val.as_str(),
             "auto" | "compact" | "compactuma" | "uma" | "low" | "balanced" | "balancedparallel" | "mid" | "flagship" | "flagshiphighrate" | "high" | "ultra"
         ),
+        "--rt-mode" => ArkRtMode::parse(&val).is_some(),
         "--bias" => matches!(
             val.as_str(),
             "balanced" | "bal" | "quality" | "q" | "visual" | "clarity" | "perf" | "performance" | "fps" | "speed"
@@ -145,6 +146,7 @@ fn validate_enum_flag(flag: &str, raw: &str) -> Result<(), String> {
             "--fg" => " (expected auto|off|2x|engine)",
             "--clouds" | "--fog" | "--interactions" | "--async-physics" => " (expected auto|on|off)",
             "--physics" => " (expected auto|compact|balanced|flagship)",
+            "--rt-mode" => " (expected auto|software-pt|hybrid-hw|native)",
             "--bias" => " (expected balanced|quality|perf)",
             "--preset" => " (expected combat|physics_combat|balanced|cave|scenic|all)",
             "--profile" => " (expected standard|pvp|pve-scenic|boss-raid|modded-heavy)",
@@ -158,13 +160,13 @@ fn validate_cli_args(args: &[String]) -> Result<(), String> {
     const BOOL_FLAGS: &[&str] = &[
         "--force", "--apply", "--export-wof", "--bench", "--no-splash", "--fast-load",
         "--parallel-prewarm", "--keep-all-on", "--respect-ingame", "--sustained", "--set", "--clear",
-        "--gui", "--stop-gui", "--version", "-V", "--help", "-h",
+        "--gui", "--stop-gui", "--version", "-V", "--help", "-h", "--tsr-turbo", "--auto-bandit", "--verify", "--etw", "--overlay",
     ];
     const VALUE_FLAGS: &[&str] = &[
         "--gpu", "--display", "--config-dir", "--game-dir", "--mode",
         "--policy", "--upscaler", "--lumen", "--fg", "--clouds", "--fog",
         "--interactions", "--bias", "--preset", "--profile", "--budget-mb", "--ticks", "--interval-ms", "--map",
-        "--physics", "--async-physics",
+        "--physics", "--async-physics", "--rt-mode",
     ];
 
     let mut i = 0usize;
@@ -172,7 +174,7 @@ fn validate_cli_args(args: &[String]) -> Result<(), String> {
         let a = args[i].as_str();
         if let Some((flag, val)) = a.split_once('=') {
             if VALUE_FLAGS.contains(&flag) {
-                if val.is_empty() {
+                if val.trim().is_empty() {
                     return Err(format!("Missing value for {flag}"));
                 }
                 validate_enum_flag(flag, val)?;
@@ -189,7 +191,7 @@ fn validate_cli_args(args: &[String]) -> Result<(), String> {
             let Some(next) = args.get(i + 1) else {
                 return Err(format!("Missing value for {a}"));
             };
-            if next.starts_with("--") {
+            if next.starts_with('-') || next.trim().is_empty() {
                 return Err(format!("Missing value for {a}"));
             }
             validate_enum_flag(a, next)?;
@@ -216,7 +218,7 @@ fn collect_positional(args: &[String]) -> Vec<&str> {
         "--gpu", "--display", "--config-dir", "--game-dir", "--mode",
         "--policy", "--upscaler", "--lumen", "--fg", "--clouds", "--fog",
         "--interactions", "--bias", "--preset", "--profile", "--budget-mb", "--ticks", "--interval-ms", "--map",
-        "--physics", "--async-physics",
+        "--physics", "--async-physics", "--rt-mode",
     ];
     let mut out = Vec::new();
     let mut i = 0usize;
@@ -267,7 +269,8 @@ fn print_help() {
            ark_boost prewarm [--budget-mb=N] [--map=NAME]       Batched QD/LCN + CurseForge pre-warm\n\
            ark_boost load-bench                                 Physical unbuffered + prefetch + cache bench\n\
            ark_boost load-profile                               .utoc/CurseForge/Cache/log load diagnostics\n\
-           ark_boost watch [--ticks=N] [--interval-ms=M]        I/O-aware governor + load-burst profiler\n\
+           ark_boost watch [--ticks=N] [--interval-ms=M] [--etw]  I/O-aware governor + load-burst profiler\n\
+           ark_boost fg-companion [--ticks=N] [--verify] [--overlay]  TSR-mode Dual-GPU/Async FG + Compute-RT check\n\
            ark_boost launch [--mode=...] [--map=NAME] [--no-splash] [--parallel-prewarm]\n\
            ark_boost export-report [out.txt]                    Save scrubbed diagnostic report\n\
            ark_boost gpu-pref [--set|--clear]                   Pin/clear Windows High-Perf dGPU\n\
@@ -281,7 +284,8 @@ fn print_help() {
                 --fg=auto|off|2x|engine  --keep-all-on  --respect-ingame  --clouds=auto|on|off\n\
                 --fog=auto|on|off  --interactions=auto|on|off  --bias=balanced|quality|perf\n\
                 --profile=standard|pvp|pve-scenic|boss-raid|modded-heavy  --fast-load  --game-dir=<p>\n\
-                --physics=auto|compact|balanced|flagship  --async-physics=auto|on|off"
+                --physics=auto|compact|balanced|flagship  --async-physics=auto|on|off\n\
+                --rt-mode=auto|software-pt|hybrid-hw|native  --tsr-turbo  --auto-bandit"
     );
 }
 
@@ -321,12 +325,12 @@ fn main() -> ExitCode {
         Ok(v) => v,
         Err(e) => { eprintln!("ARK_BOOST_ARG_ERR|{e}"); return ExitCode::FAILURE; }
     };
-    let ticks = match parse_u64_opt(&args, "--ticks") {
-        Ok(v) => v.map(|n| n as usize).unwrap_or(1),
+    let ticks_opt = match parse_u64_opt(&args, "--ticks") {
+        Ok(v) => v.map(|n| n as usize),
         Err(e) => { eprintln!("ARK_BOOST_ARG_ERR|{e}"); return ExitCode::FAILURE; }
     };
-    let interval_ms = match parse_u64_opt(&args, "--interval-ms") {
-        Ok(v) => v.unwrap_or(2_000),
+    let interval_ms_opt = match parse_u64_opt(&args, "--interval-ms") {
+        Ok(v) => v,
         Err(e) => { eprintln!("ARK_BOOST_ARG_ERR|{e}"); return ExitCode::FAILURE; }
     };
     let mode = parse_opt(&args, "--mode").map(ArkBoostMode::from_str).unwrap_or(ArkBoostMode::Auto);
@@ -341,6 +345,9 @@ fn main() -> ExitCode {
     let interactions = parse_opt(&args, "--interactions").map(ArkFeatureToggle::parse).unwrap_or(ArkFeatureToggle::Auto);
     let physics_override = parse_opt(&args, "--physics").and_then(ArkPhysicsTier::parse);
     let async_physics_override = parse_opt(&args, "--async-physics").map(ArkFeatureToggle::parse);
+    let rt_mode = parse_opt(&args, "--rt-mode").and_then(ArkRtMode::parse).unwrap_or_default();
+    let tsr_turbo = args.iter().any(|a| a == "--tsr-turbo");
+    let auto_bandit = args.iter().any(|a| a == "--auto-bandit");
     let raw_bias = parse_opt(&args, "--bias");
     let bias_explicit = raw_bias.is_some();
     let quality_bias = raw_bias.map(ArkQualityBias::parse).unwrap_or(ArkQualityBias::Balanced);
@@ -350,6 +357,16 @@ fn main() -> ExitCode {
 
     let pos = collect_positional(&args);
     let cmd = pos.first().copied().unwrap_or("--gui");
+    let max_pos = match cmd {
+        "scan-storage" | "export-devkit" | "export-report" => 2,
+        "backup-saves" | "restore-saves" => 3,
+        "--help" | "-h" | "--version" | "-V" => usize::MAX,
+        _ => 1,
+    };
+    if pos.len() > max_pos {
+        eprintln!("ARK_BOOST_ARG_ERR|Unexpected extra argument: '{}'", pos[max_pos]);
+        return ExitCode::FAILURE;
+    }
     match cmd {
         "--version" | "-V" => {
             println!("ArkBoost {ARK_BOOST_VERSION}");
@@ -385,6 +402,9 @@ fn main() -> ExitCode {
             map_hint: map_hint.map(str::to_string),
             physics_override,
             async_physics_override,
+            rt_mode,
+            tsr_turbo,
+            auto_bandit,
             bias_explicit,
         }) {
             Ok(()) => ExitCode::SUCCESS,
@@ -433,6 +453,9 @@ fn main() -> ExitCode {
                 scale_step_delta: 0,
                 physics_override,
                 async_physics_override,
+                rt_mode,
+                tsr_turbo,
+                auto_bandit,
             };
             let mut plan = solve_ark_boost_plan_opts(&a, &solve_opts);
             apply_ark_fast_load_override(&mut plan, fast_load);
@@ -594,6 +617,11 @@ fn main() -> ExitCode {
                 }
                 "apply" => match apply_ark_boost_to_dir(&a.config_dir, &plan, force) {
                     Ok(rep) => {
+                        if plan.bandit_updates > 0 || plan.auto_bandit_delta != 0 || auto_bandit {
+                            stackc::ue5_boost_stoch::set_ue5_bandit_applied_arm("ark", plan.bandit_arm_idx, plan.bandit_lumen_shift);
+                        } else if stackc::ue5_boost_stoch::Ue5SessionBandit::load_for_game("ark").updates > 0 {
+                            stackc::ue5_boost_stoch::set_ue5_bandit_applied_arm("ark", 2, 0);
+                        }
                         println!(
                             "APPLY_OK|dir={}|settings={}|ro_cleared={}|backups=(E:{},G:{},S:{})",
                             rep.config_dir, rep.settings_written, rep.readonly_cleared,
@@ -625,6 +653,10 @@ fn main() -> ExitCode {
                 }
                 "load-bench" => {
                     let lb = run_ark_load_bench(&a);
+                    if lb.seq_read_mb_s <= 0.0 {
+                        eprintln!("LOAD_BENCH_ERR|storage={}|note=benchmark_failed", lb.storage_kind);
+                        return ExitCode::FAILURE;
+                    }
                     println!(
                         "LOAD_BENCH_OK|storage={}|qd={}|fixture_mb={}|phys_ok={}|phys_seq_mb_s={:.1}|phys_rand_mb_s={:.1}|rec_qd={}|rec_io_kb={}|prefetch_mb_s={:.1}|api_hit={}|seq_mb_s={:.1}|rand_mb_s={:.1}|ms={:.1}",
                         lb.storage_kind, lb.storage_qd, lb.fixture_mb,
@@ -640,8 +672,29 @@ fn main() -> ExitCode {
                     ExitCode::SUCCESS
                 }
                 "watch" => {
-                    print!("{}", watch_ark_session(&a, ticks, interval_ms));
+                    let use_etw = args.iter().any(|x| x == "--etw");
+                    print!("{}", watch_ark_session_with_etw(&a, ticks_opt.unwrap_or(4), interval_ms_opt.unwrap_or(2_000), use_etw));
                     ExitCode::SUCCESS
+                }
+                "fg-companion" => {
+                    let verify_only = args.iter().any(|x| x == "--verify");
+                    let present_overlay = args.iter().any(|x| x == "--overlay");
+                    let rep = stackc::ue5_fg_companion::run_ue5_fg_companion_session(
+                        &stackc::ue5_fg_companion::Ue5FgCompanionConfig {
+                            game_name: "ark".to_string(),
+                            target_exe: "arkascended.exe".to_string(),
+                            base_fps: plan.est_base_fps,
+                            display_hz: plan.display_hz.round() as u32,
+                            primary_gpu: a.gpu_name.clone(),
+                            secondary_gpu: a.secondary_gpu_name.clone(),
+                            ticks: ticks_opt.unwrap_or(6),
+                            interval_ms: interval_ms_opt.unwrap_or(33),
+                            verify_only,
+                            present_overlay,
+                        },
+                    );
+                    print!("{}", rep.summary);
+                    if rep.ok { ExitCode::SUCCESS } else { ExitCode::FAILURE }
                 }
                 "launch" => {
                     let res = if parallel_prewarm {

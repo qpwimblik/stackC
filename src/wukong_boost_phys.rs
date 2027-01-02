@@ -12,8 +12,8 @@
 //! 10. Optional Non-Fatal Persistent CUDA Graph XPBD + Broadphase + Sparse Fluid Probe (NVIDIA only)
 //!
 //! Zero external crates, zero `.unwrap()`/`.expect()` outside `#[cfg(test)]`, zero DLL injection.
-//! `fan_out = 4`: `crate::hf_pga3d`, `crate::hf_physics_nextgen`,
-//! `crate::hf_physics_xpbd`, `crate::wukong_boost_core`.
+//! `fan_out = 6`: `crate::deep_entropy_stream`, `crate::hf_pga3d`, `crate::hf_physics_nextgen`,
+//! `crate::hf_physics_xpbd`, `crate::ue5_boost_stoch`, `crate::wukong_boost_core`.
 
 use std::fmt::Write as _;
 use std::time::Instant;
@@ -1128,13 +1128,58 @@ pub fn run_wukong_physics_preflight(audit: &WukongHostAudit) -> WbPhysicsPreflig
         let suite = win_wb_phys::verify_suite_sm5(audit.selected_gpu_idx, &audit.gpu_name);
         xpbd = suite.xpbd; swe = suite.swe; snow = suite.snow_foliage;
     }
-    let (morton_contacts, morton_recall_exact, morton_ms) = verify_wb_morton23_broadphase_recall();
-    let (ccd_hit_ok, ccd_t, clock_ok, clock_drift_ms) = verify_wb_swept_ccd_and_clock();
-    let (pga_study_err, pga_norm_err) = verify_wb_pga3d_motor_chain();
-    let (gyro_se, gyro_ne, pga_gyro_energy_ok, pga_sclerp_ok) = verify_wb_pga3d_gyro_and_sclerp();
-    let (multigrid_ok, multigrid_div_before, multigrid_div_after, narrow_air_skip_pct, fiber_aniso_max) = verify_wb_sparse_multigrid_and_fiber();
-    let (sleep_tube_ok, xpbd_sleep_pct, tube_contact_dist) = verify_wb_baltrit_sleep_and_tube_contact();
-    let (plucker_simd_ok, plucker_parry_dist, simd8_max_err) = verify_wb_plucker_parry_and_simd8();
+    let (wave_ok, wave_count, _) = crate::ue5_boost_stoch::plan_ue5_preflight_waves(&[
+        "morton23", "swept_ccd", "pga3d", "gyro", "multigrid", "sleep_tube", "plucker_simd8", "stoch_xpbd_lhs",
+    ]);
+    let (
+        (morton_contacts, morton_recall_exact, morton_ms),
+        (ccd_hit_ok, ccd_t, clock_ok, clock_drift_ms),
+        (pga_study_err, pga_norm_err),
+        (gyro_se, gyro_ne, pga_gyro_energy_ok, pga_sclerp_ok),
+        (multigrid_ok, multigrid_div_before, multigrid_div_after, narrow_air_skip_pct, fiber_aniso_max),
+        (sleep_tube_ok, xpbd_sleep_pct, tube_contact_dist),
+        (plucker_simd_ok, plucker_parry_dist, simd8_max_err),
+        stoch,
+    ) = if wave_ok && wave_count == 1 {
+        std::thread::scope(|sc| {
+            let h_m = sc.spawn(verify_wb_morton23_broadphase_recall);
+            let h_c = sc.spawn(verify_wb_swept_ccd_and_clock);
+            let h_p = sc.spawn(verify_wb_pga3d_motor_chain);
+            let h_g = sc.spawn(verify_wb_pga3d_gyro_and_sclerp);
+            let h_mg = sc.spawn(verify_wb_sparse_multigrid_and_fiber);
+            let h_sl = sc.spawn(verify_wb_baltrit_sleep_and_tube_contact);
+            let h_pl = sc.spawn(verify_wb_plucker_parry_and_simd8);
+            let h_st = sc.spawn(|| {
+                let mut st = crate::deep_entropy_stream::DeepEntropyStream::from_hw_lhl("wb_phys_lhs");
+                crate::ue5_boost_stoch::verify_xpbd_stochastic_and_lhs_stress(&mut st)
+            });
+            (
+                h_m.join().unwrap_or_else(|_| verify_wb_morton23_broadphase_recall()),
+                h_c.join().unwrap_or_else(|_| verify_wb_swept_ccd_and_clock()),
+                h_p.join().unwrap_or_else(|_| verify_wb_pga3d_motor_chain()),
+                h_g.join().unwrap_or_else(|_| verify_wb_pga3d_gyro_and_sclerp()),
+                h_mg.join().unwrap_or_else(|_| verify_wb_sparse_multigrid_and_fiber()),
+                h_sl.join().unwrap_or_else(|_| verify_wb_baltrit_sleep_and_tube_contact()),
+                h_pl.join().unwrap_or_else(|_| verify_wb_plucker_parry_and_simd8()),
+                h_st.join().unwrap_or_else(|_| {
+                    let mut st = crate::deep_entropy_stream::DeepEntropyStream::from_hw_lhl("wb_phys_lhs_fb");
+                    crate::ue5_boost_stoch::verify_xpbd_stochastic_and_lhs_stress(&mut st)
+                }),
+            )
+        })
+    } else {
+        let mut st = crate::deep_entropy_stream::DeepEntropyStream::from_hw_lhl("wb_phys_lhs");
+        (
+            verify_wb_morton23_broadphase_recall(),
+            verify_wb_swept_ccd_and_clock(),
+            verify_wb_pga3d_motor_chain(),
+            verify_wb_pga3d_gyro_and_sclerp(),
+            verify_wb_sparse_multigrid_and_fiber(),
+            verify_wb_baltrit_sleep_and_tube_contact(),
+            verify_wb_plucker_parry_and_simd8(),
+            crate::ue5_boost_stoch::verify_xpbd_stochastic_and_lhs_stress(&mut st),
+        )
+    };
     let is_nvidia = audit.gpu_vendor == GpuVendor::Nvidia
         || audit.all_gpus.iter().any(|g| g.vendor == GpuVendor::Nvidia);
     let (cuda_probed, cuda_ok, cuda_substep_ms, cuda_bp_recall_pct, cuda_sparse_fluid_ms) = verify_wb_cuda_xpbd_probe(is_nvidia);
@@ -1144,7 +1189,7 @@ pub fn run_wukong_physics_preflight(audit: &WukongHostAudit) -> WbPhysicsPreflig
     let avx2_fma = false;
     let pga_ok = pga_study_err < 1e-5 && pga_norm_err < 1e-5 && gyro_se < 1e-5 && gyro_ne < 1e-5 && pga_gyro_energy_ok && pga_sclerp_ok;
     let gpu_ok = if cfg!(windows) { xpbd.ok && swe.ok && snow.ok } else { true };
-    let all_ok = gpu_ok && morton_recall_exact && ccd_hit_ok && clock_ok && pga_ok && multigrid_ok && sleep_tube_ok && plucker_simd_ok;
+    let all_ok = gpu_ok && morton_recall_exact && ccd_hit_ok && clock_ok && pga_ok && multigrid_ok && sleep_tube_ok && plucker_simd_ok && stoch.ok;
 
     let mut s = String::new();
     let _ = writeln!(s, "=== WukongBoost v{WUKONG_BOOST_VERSION} â€” Cross-Vendor 64-Bit Physics Pre-Flight ===");
@@ -1164,6 +1209,12 @@ pub fn run_wukong_physics_preflight(audit: &WukongHostAudit) -> WbPhysicsPreflig
     let _ = writeln!(s, "Sparse Multigrid     : ok={multigrid_ok} | div={multigrid_div_before:.3}->{multigrid_div_after:.3} | air_skip={narrow_air_skip_pct:.1}% | fiber_aniso={fiber_aniso_max:.1}x");
     let _ = writeln!(s, "BalTrit Sleep/Tube   : ok={sleep_tube_ok} | sleep={xpbd_sleep_pct:.1}% | tube_dist={tube_contact_dist:.3}");
     let _ = writeln!(s, "Plucker Parry/SIMD8  : ok={plucker_simd_ok} | parry_dist={plucker_parry_dist:.3} | simd_err={simd8_max_err:.2e}");
+    let _ = writeln!(
+        s,
+        "StochXPBD/LHS        : ok={} | lhs_cases={} | res={:.4}->{:.4} | zcbf_bounded={} | wave_parallel={} | {:.2} ms",
+        stoch.ok, stoch.lhs_cases, stoch.residual_before, stoch.residual_after_stoch,
+        stoch.zcbf_all_bounded, wave_ok && wave_count == 1, stoch.elapsed_ms
+    );
     let _ = writeln!(s, "CUDA XPBD Probe      : probed={cuda_probed} | ok={cuda_ok} | substep={cuda_substep_ms:.3}ms | bp_recall={cuda_bp_recall_pct:.1}% | sparse_fluid={cuda_sparse_fluid_ms:.3}ms (non-fatal)");
     let _ = writeln!(s, "CPU SIMD             : avx2_fma={avx2_fma} | all_ok={all_ok}");
     WbPhysicsPreflightReport {
@@ -1185,6 +1236,14 @@ pub const HYPER_WUKONG_XPBD_PHYSICS_H: &str = r#"// WukongHyperPathMod v3.1.0 â€
 #include "CoreMinimal.h"
 
 struct FWbXpbdEdge { uint32 I; uint32 J; float RestLen; float Compliance; };
+
+FORCEINLINE uint32 HyperXpbdPermutedColorIdx(uint32 Step, uint32 BatchIdx, uint32 NumBatches, uint32 LhlSeed)
+{
+    if (NumBatches <= 1u) return 0u;
+    const uint32 H = (Step * 0x9E3779B9u) ^ LhlSeed;
+    const uint32 Idx = ((Step & 1u) != 0u) ? (NumBatches - 1u - BatchIdx) : BatchIdx;
+    return (Idx + (H % NumBatches)) % NumBatches;
+}
 
 FORCEINLINE void WbXpbdProjectEdge(
     TArrayView<FVector3f> Pos, TArrayView<const float> InvMass,

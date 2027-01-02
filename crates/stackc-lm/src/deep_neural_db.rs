@@ -20,10 +20,12 @@ use stackc::altbt_swar::BalTrit64;
 use crate::deep_aisat_encoder::{
     aisat_encode_knowledge_packet, aisat_train_from_neural_packets, AISAT_STATE_DIM,
 };
+use stackc::deep_entropy_stream::DeepEntropyStream;
 use stackc::deep_io::{
     backup_sibling_path, now_secs, read_text_lossy, sanitize_field, splitmix64,
     write_durable_with_backup,
 };
+use crate::deep_mem_lsh::{BalTritLshIndex, FastBloomFilter};
 use crate::deep_net::{unified_fetch_coding_knowledge, unified_fetch_oeis_snippet};
 use stackc::hyperfocal::hf_asinh_fast_f32;
 use stackc::ptz_codecs::{
@@ -58,6 +60,8 @@ struct NdbSoaSnapshot {
     sigs: Vec<BalTrit64>,
     glomes: Vec<[i8; AISAT_STATE_DIM]>,
     entries: Vec<NeuralDbEntry>,
+    lsh: BalTritLshIndex,
+    id_bloom: FastBloomFilter,
 }
 
 #[derive(Default)]
@@ -979,11 +983,18 @@ pub fn ndb_compact_to_budget(ws: &Path, st: &mut NeuralDbState, max_bytes: u64) 
         .filter(|(_, e)| (e.flags & NDB_FLAG_ANCHOR) == 0)
         .map(|(i, _)| i)
         .collect();
-    order.sort_by(|&a, &b| {
-        ndb_entry_fitness(&st.entries[a])
-            .total_cmp(&ndb_entry_fitness(&st.entries[b]))
-            .then_with(|| st.entries[a].created_ts.cmp(&st.entries[b].created_ts))
-    });
+    // Weighted A-Res eviction so rare high-fitness entries survive across background pruning waves.
+    let mut ares = DeepEntropyStream::from_hw_lhl("ndb_ares_evict");
+    let mut ares_scored: Vec<(f64, usize)> = order
+        .iter()
+        .map(|&i| {
+            let w = (ndb_entry_fitness(&st.entries[i]) as f64).max(0.05);
+            let u = ares.next_f64_open().clamp(1e-15, 1.0 - 1e-15);
+            (u.ln() / w, i)
+        })
+        .collect();
+    ares_scored.sort_by(|a, b| a.0.total_cmp(&b.0));
+    order = ares_scored.into_iter().map(|(_, i)| i).collect();
     let mut projected = cur_bytes.max(idx_est);
     let mut drop_mask = vec![false; st.entries.len()];
     let mut evicted = 0usize;
@@ -1245,10 +1256,17 @@ fn ndb_load_cached_soa(ws: &Path) -> Arc<NdbSoaSnapshot> {
     let st = ndb_load_or_init(ws);
     let sigs: Vec<BalTrit64> = st.entries.iter().map(|e| e.trit_sig).collect();
     let glomes: Vec<[i8; AISAT_STATE_DIM]> = st.entries.iter().map(|e| e.glome_q8).collect();
+    let lsh = BalTritLshIndex::build(&sigs);
+    let mut id_bloom = FastBloomFilter::new_kib(16);
+    for e in &st.entries {
+        id_bloom.insert_u64(e.id);
+    }
     let snap = Arc::new(NdbSoaSnapshot {
         sigs,
         glomes,
         entries: st.entries,
+        lsh,
+        id_bloom,
     });
     if g.index_key != key {
         g.bodies.clear();
@@ -1291,6 +1309,11 @@ fn ndb_read_pack_cached(ws: &Path, e: &NeuralDbEntry) -> Option<String> {
     Some(txt)
 }
 
+/// Fast L1/L2-resident Bloom membership pre-check against the cached NeuralDB index.
+pub fn ndb_may_contain_id(ws: &Path, id: u64) -> bool {
+    ndb_load_cached_soa(ws).id_bloom.contains_u64(id)
+}
+
 /// 2-stage hot-cached neural retrieval (`BalTrit64` POPCNT + `i8[64]` `S^3` dot -> LRU best-of-3 decode).
 pub fn ndb_retrieve_neural(
     ws: &Path,
@@ -1317,19 +1340,35 @@ pub fn ndb_retrieve_neural(
         .take(12)
         .collect();
 
-    let mut stage1: Vec<(usize, f32)> = Vec::with_capacity(entries.len());
-    for i in 0..entries.len() {
-        let e = &entries[i];
-        if let Some(cf) = cat_filter {
-            if e.category != (cf as u8) {
-                continue;
+    let mut stage1: Vec<(usize, f32)> = Vec::new();
+    let score_slice = |indices: &[usize], out: &mut Vec<(usize, f32)>| {
+        for &i in indices {
+            let e = &entries[i];
+            if let Some(cf) = cat_filter {
+                if e.category != (cf as u8) {
+                    continue;
+                }
             }
+            let trit_c = sigs[i].cosine_f32(enc.trit_sig);
+            let glome_c = ndb_glome_cos_q8(&glomes[i], &enc.glome_q8);
+            let fit = ndb_entry_fitness(e);
+            let s = 0.42 * trit_c + 0.43 * glome_c + 0.15 * fit;
+            out.push((i, s));
         }
-        let trit_c = sigs[i].cosine_f32(enc.trit_sig);
-        let glome_c = ndb_glome_cos_q8(&glomes[i], &enc.glome_q8);
-        let fit = ndb_entry_fitness(e);
-        let s = 0.42 * trit_c + 0.43 * glome_c + 0.15 * fit;
-        stage1.push((i, s));
+    };
+    if entries.len() > 128 {
+        let lsh_cands = snap
+            .lsh
+            .query_candidates(enc.trit_sig, (top_k * 12).max(48), (top_k * 32).max(128));
+        score_slice(&lsh_cands, &mut stage1);
+        if stage1.len() < top_k {
+            stage1.clear();
+            let all: Vec<usize> = (0..entries.len()).collect();
+            score_slice(&all, &mut stage1);
+        }
+    } else {
+        let all: Vec<usize> = (0..entries.len()).collect();
+        score_slice(&all, &mut stage1);
     }
     stage1.sort_by(|a, b| b.1.total_cmp(&a.1));
     let mut hits = Vec::with_capacity(top_k);
@@ -1762,6 +1801,9 @@ mod tests {
         let a1 = ndb_load_cached_soa(&dir);
         let a2 = ndb_load_cached_soa(&dir);
         assert!(Arc::ptr_eq(&a1, &a2));
+        let known_id = a1.entries[0].id;
+        assert!(ndb_may_contain_id(&dir, known_id));
+        assert!(!ndb_may_contain_id(&dir, 0xDEAD_BEEF_CAFE_BABEu64));
 
         // Repack optimal works cleanly without dropping records
         let mut st_rep = ndb_load_or_init(&dir);

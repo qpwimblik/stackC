@@ -15,6 +15,7 @@ use std::time::{Instant, UNIX_EPOCH};
 
 pub use stackc::altbt_swar::{baltrit64_text_signature, BalTrit64};
 use stackc::deep_io::{read_text_lossy, read_text_with_backup, sanitize_field};
+use crate::deep_mem_lsh::{BalTritLshIndex, CountMinSketch4x256, HyperLogLog64};
 use stackc::ptz_codecs::{ptz_crans_decode, ptz_lz2_decode, ptz_o1rans_decode};
 pub use crate::deep_neural_notes::{
     dispatch_neural_notes_cli, distill_neural_notes_from_workspace, format_neural_notes_block,
@@ -55,6 +56,35 @@ struct RagIndexSnapshot {
     /// L1d-resident contiguous `BalTrit64` SoA signatures (1,495 x 16 B = 23.9 KB).
     sigs: Vec<BalTrit64>,
     entries: Vec<RagIndexEntry>,
+    lsh: BalTritLshIndex,
+}
+
+static RAG_QUERY_SKETCH: OnceLock<Mutex<(CountMinSketch4x256, HyperLogLog64)>> = OnceLock::new();
+
+fn record_rag_query_sketch(query: &str) {
+    let mut h = 0xcbf2_9ce4_8422_2325_u64;
+    for b in query.trim().to_ascii_lowercase().bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    let mu = RAG_QUERY_SKETCH.get_or_init(|| Mutex::new((CountMinSketch4x256::new(), HyperLogLog64::new())));
+    let mut g = match mu.lock() {
+        Ok(guard) => guard,
+        Err(p) => p.into_inner(),
+    };
+    g.0.increment(h);
+    g.1.add(h);
+}
+
+/// Returns `(total_queries_recorded, estimated_unique_queries)` from L1 Count-Min + HyperLogLog sketches.
+pub fn rag_query_sketch_stats() -> (u64, f64) {
+    let total = RAG_QUERIES.load(Ordering::Relaxed);
+    let mu = RAG_QUERY_SKETCH.get_or_init(|| Mutex::new((CountMinSketch4x256::new(), HyperLogLog64::new())));
+    let g = match mu.lock() {
+        Ok(guard) => guard,
+        Err(p) => p.into_inner(),
+    };
+    (total, g.1.estimate_cardinality())
 }
 
 #[derive(Default)]
@@ -249,9 +279,11 @@ fn load_cached_index_soa(ws: &Path, count_hit: bool) -> Arc<RagIndexSnapshot> {
         None => Vec::new(),
     };
     let sigs: Vec<BalTrit64> = parsed.iter().map(|e| e.trit_sig).collect();
+    let lsh = BalTritLshIndex::build(&sigs);
     let snap = Arc::new(RagIndexSnapshot {
         sigs,
         entries: parsed,
+        lsh,
     });
     if guard.manifest_key != key {
         guard.bodies.clear();
@@ -631,7 +663,9 @@ pub fn retrieve_vault_rag_baltrit64(
     }
     let want_k = top_k.min(8);
     let t0 = Instant::now();
-    let q_sig = baltrit64_text_signature(&normalize_volatile_corpus_text(query));
+    let norm_q = normalize_volatile_corpus_text(query);
+    record_rag_query_sketch(&norm_q);
+    let q_sig = baltrit64_text_signature(&norm_q);
     if q_sig.active_count() == 0 {
         return Vec::new();
     }
@@ -644,28 +678,45 @@ pub fn retrieve_vault_rag_baltrit64(
     let n_total = entries.len();
     let mut stage1: Vec<(usize, f32, f32)> = Vec::new();
     let mut relaxed: Vec<(usize, f32, f32)> = Vec::new();
-    // Stage-1 linear scan strictly over L1d-resident contiguous BalTrit64 SoA signatures.
-    for (idx, &sig) in sigs.iter().enumerate() {
-        if sig.active_count() == 0 {
-            continue;
+    let score_idxs = |idxs: &[usize], stage1: &mut Vec<(usize, f32, f32)>, relaxed: &mut Vec<(usize, f32, f32)>| {
+        for &idx in idxs {
+            let sig = sigs[idx];
+            if sig.active_count() == 0 {
+                continue;
+            }
+            let cos = q_sig.cosine_f32(sig);
+            if cos <= 0.0 {
+                continue;
+            }
+            let sh = &entries[idx];
+            let dom_boost = if domain_opt == Some(sh.domain.as_str()) {
+                0.10_f32
+            } else {
+                0.0
+            };
+            let anc_boost = if sh.anchor { 0.06_f32 } else { 0.0 };
+            let s1 = 0.74 * cos + 0.12 * sh.quality + dom_boost + anc_boost;
+            if cos >= 0.08 {
+                stage1.push((idx, s1, cos));
+            } else {
+                relaxed.push((idx, s1, cos));
+            }
         }
-        let cos = q_sig.cosine_f32(sig);
-        if cos <= 0.0 {
-            continue;
+    };
+    if n_total > 128 {
+        let lsh_cands = snap
+            .lsh
+            .query_candidates(q_sig, (want_k * 8).max(32), (want_k * 24).max(96));
+        score_idxs(&lsh_cands, &mut stage1, &mut relaxed);
+        if stage1.len() + relaxed.len() < want_k {
+            stage1.clear();
+            relaxed.clear();
+            let all: Vec<usize> = (0..n_total).collect();
+            score_idxs(&all, &mut stage1, &mut relaxed);
         }
-        let sh = &entries[idx];
-        let dom_boost = if domain_opt == Some(sh.domain.as_str()) {
-            0.10_f32
-        } else {
-            0.0
-        };
-        let anc_boost = if sh.anchor { 0.06_f32 } else { 0.0 };
-        let s1 = 0.74 * cos + 0.12 * sh.quality + dom_boost + anc_boost;
-        if cos >= 0.08 {
-            stage1.push((idx, s1, cos));
-        } else {
-            relaxed.push((idx, s1, cos));
-        }
+    } else {
+        let all: Vec<usize> = (0..n_total).collect();
+        score_idxs(&all, &mut stage1, &mut relaxed);
     }
     if stage1.len() < want_k {
         stage1.extend(relaxed);

@@ -1,7 +1,8 @@
 //! ArkBoost v2.13.0 — Runtime Win32 Governance, Atomic Apply/Restore, NVAPI DRS,
 //! Batched Active-Map Pre-Warmer, Overlapped Launch & Load-Burst Profiler.
 //!
-//! `fan_out = 4`: `crate::ark_boost_core`, `crate::ark_boost_ini`, `crate::ark_boost_winrt`, `crate::deep_hw`.
+//! `fan_out = 6`: `crate::ark_boost_core`, `crate::ark_boost_ini`, `crate::ark_boost_winrt`,
+//! `crate::deep_entropy_stream`, `crate::deep_hw`, `crate::ue5_boost_stoch`.
 
 use std::collections::HashSet;
 use std::fmt::Write as _;
@@ -200,7 +201,6 @@ pub fn audit_ark_boost_drift(cfg_dir: &Path, plan: &ArkBoostPlan) -> ArkDriftRep
                     ("[SystemSettings]", format!("r.VRS.ContrastAdaptiveShading={}", if plan.vrs_contrast_adaptive { 1 } else { 0 })),
                     ("[SystemSettings]", format!("r.GTAO.Downsample={}", plan.gtao_downsample)),
                     ("[SystemSettings]", format!("p.Chaos.Solver.Collision.UseManifolds={}", u8::from(plan.chaos_use_manifolds))),
-                    ("[SystemSettings]", format!("p.Chaos.Solver.Iterations.Position={}", plan.chaos_solver_iterations)),
                     ("[SystemSettings]", format!("p.Chaos.MaxNumWorkers={}", plan.chaos_worker_threads)),
                     ("[SystemSettings]", format!("fx.Niagara.Scalability.TotalConcurrentEmitterBudget={:.1}", plan.niagara_concurrent_emitter_budget)),
                     ("[SystemSettings]", format!("gc.CreateGCClusters={}", if plan.gc_clustering { 1 } else { 0 })),
@@ -210,7 +210,6 @@ pub fn audit_ark_boost_drift(cfg_dir: &Path, plan: &ArkBoostPlan) -> ArkDriftRep
                     ("[SystemSettings]", format!("s.IoDispatcherCacheSizeMB={}", plan.io_disp_cache_mb)),
                     ("[SystemSettings]", format!("s.IoDispatcherCanDecompressOnStarvation={}", u8::from(plan.io_disp_decomp_on_starvation))),
                     ("[SystemSettings]", format!("s.ForceGCAfterLevelStreamedOut={}", if plan.force_gc_after_stream_out { 1 } else { 0 })),
-                    ("[SystemSettings]", format!("r.Shadow.Virtual.UseReceiverMask={}", u8::from(plan.vsm_use_receiver_mask))),
                     ("[SystemSettings]", format!("r.Shadow.Virtual.OnePassProjection={}", u8::from(plan.vsm_one_pass_proj))),
                     ("[SystemSettings]", format!("r.VolumetricFog.ConservativeDepth={}", u8::from(plan.fog_conservative_depth))),
                     ("[SystemSettings]", format!("r.MeshDrawCommands.ParallelPassSetup={}", u8::from(plan.parallel_prepass_post))),
@@ -222,12 +221,26 @@ pub fn audit_ark_boost_drift(cfg_dir: &Path, plan: &ArkBoostPlan) -> ArkDriftRep
                     ("[SystemSettings]", format!("r.SkyLight.RealTimeReflectionCapture.TimeSlice={}", u8::from(plan.skylight_capture_timeslice))),
                     ("[SystemSettings]", format!("wp.Runtime.BlockOnSlowStreaming={}", u8::from(plan.wp_block_on_slow_streaming))),
                     ("[SystemSettings]", format!("D3D12.ResidencyManagement={}", u8::from(plan.d3d12_residency_budget_mgmt))),
-                    ("[SystemSettings]", format!("r.TSR.Velocity.HoleFilling={}", u8::from(plan.tsr_velocity_hole_filling))),
+                    ("[SystemSettings]", format!("r.TSR.Velocity.HoleFill={}", u8::from(plan.tsr_velocity_hole_filling))),
+                    ("[SystemSettings]", format!("r.TSR.History.UpdateQuality={}", plan.tsr_update_quality)),
+                    ("[SystemSettings]", format!("r.Tonemapper.Sharpen={:.2}", plan.tonemap_sharpen)),
+                    ("[SystemSettings]", format!("D3D12.MaximumFrameLatency={}", plan.d3d12_max_frame_latency)),
+                    ("[SystemSettings]", format!("r.ShaderPipelineCache.BatchTime={}", if plan.fast_load { "24.0" } else { "16.0" })),
+                    ("[SystemSettings]", format!("r.ShaderPipelineCache.PrecompileBatchTime={}", if plan.fast_load { "24.0" } else { "16.0" })),
+                    ("[SystemSettings]", format!("s.AsyncLoadingUseFullTimeLimit={}", u8::from(plan.fast_load))),
+                    ("[SystemSettings]", format!("s.AsyncLoadingTimeLimit={:.1}", plan.stream_async_time_limit_ms)),
+                    ("[SystemSettings]", format!("s.LevelStreamingActorsUpdateTimeLimit={:.1}", plan.stream_actors_update_ms)),
                 ] {
                     if !has_exact_ini_line_in_section(&txt, sec, &expect) {
                         rep.drifted = true;
                         rep.reasons.push(format!("Engine.ini drift ({sec}): expected {expect}"));
                     }
+                }
+                if plan.lumen_hw_raytracing
+                    && !has_exact_ini_line_in_section(&txt, "[SystemSettings]", "r.Lumen.HardwareRayTracing=1")
+                {
+                    rep.drifted = true;
+                    rep.reasons.push("Engine.ini drift ([SystemSettings]): expected r.Lumen.HardwareRayTracing=1".into());
                 }
                 if has_active_ini_key_ci(&txt, "r.lumenscene.lighting.updatefactor")
                     || has_active_ini_prefix(&txt, "r.lumenscene.lighting.updatefactor=")
@@ -533,7 +546,7 @@ pub fn apply_ark_nvapi_drs_isolated(audit: &ArkHostAudit, plan: &ArkBoostPlan) -
     }
     const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
     static NVMOD: OnceLock<isize> = OnceLock::new();
-    static NV_INIT_OK: OnceLock<bool> = OnceLock::new();
+    static NV_INIT_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     static NV_INIT_LOCK: Mutex<()> = Mutex::new(());
     let _nv_guard = NV_INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: cached process-lifetime handle to System32 `nvapi64.dll`.
@@ -578,6 +591,9 @@ pub fn apply_ark_nvapi_drs_isolated(audit: &ArkHostAudit, plan: &ArkBoostPlan) -
             app_name: [u16; 2048],
             friendly_name: [u16; 2048],
             launcher: [u16; 2048],
+            file_in_folder: [u16; 2048],
+            flags: u32,
+            command_line: [u16; 2048],
         }
         #[repr(C)]
         struct NvDrsSetting {
@@ -614,8 +630,11 @@ pub fn apply_ark_nvapi_drs_isolated(audit: &ArkHostAudit, plan: &ArkBoostPlan) -
             b
         };
 
-        if !*NV_INIT_OK.get_or_init(|| f_init() == 0) {
-            return "NV_DRS_ERR|init_failed".to_string();
+        if !NV_INIT_OK.load(Ordering::Acquire) {
+            if f_init() != 0 {
+                return "NV_DRS_ERR|init_failed".to_string();
+            }
+            NV_INIT_OK.store(true, Ordering::Release);
         }
         let mut sess: *mut c_void = null_mut();
         if f_cs(&mut sess) != 0 || sess.is_null() {
@@ -632,17 +651,27 @@ pub fn apply_ark_nvapi_drs_isolated(audit: &ArkHostAudit, plan: &ArkBoostPlan) -
                 }
             }
             if prof.is_null() {
-                let exe_str = audit.game_exe.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| "ArkAscended.exe".to_string());
-                let exe_w = to_w2048(&exe_str);
-                let mut app = Box::new(NvDrsApplication {
-                    version: (std::mem::size_of::<NvDrsApplication>() as u32) | (1u32 << 16),
-                    is_predefined: 0,
-                    app_name: [0u16; 2048],
-                    friendly_name: [0u16; 2048],
-                    launcher: [0u16; 2048],
-                });
-                if f_fa(sess, exe_w.as_ptr(), &mut prof, app.as_mut()) == 0 && !prof.is_null() {
-                    matched = "ArkAscended.exe";
+                let mut app_cands: Vec<String> = Vec::new();
+                if let Some(exe) = &audit.game_exe {
+                    app_cands.push(crate::wukong_boost_hw::wb_normalize_win32_path(exe));
+                }
+                app_cands.push("ArkAscended.exe".to_string());
+                for cand in app_cands {
+                    let exe_w = to_w2048(&cand);
+                    let mut app = Box::new(NvDrsApplication {
+                        version: (std::mem::size_of::<NvDrsApplication>() as u32) | (4u32 << 16),
+                        is_predefined: 0,
+                        app_name: [0u16; 2048],
+                        friendly_name: [0u16; 2048],
+                        launcher: [0u16; 2048],
+                        file_in_folder: [0u16; 2048],
+                        flags: 0,
+                        command_line: [0u16; 2048],
+                    });
+                    if f_fa(sess, exe_w.as_ptr(), &mut prof, app.as_mut()) == 0 && !prof.is_null() {
+                        matched = "ArkAscended.exe";
+                        break;
+                    }
                 }
             }
             if !prof.is_null() {
@@ -667,13 +696,19 @@ pub fn apply_ark_nvapi_drs_isolated(audit: &ArkHostAudit, plan: &ArkBoostPlan) -
                 } else {
                     "global"
                 };
+                let mut csz_st = mk(0x00AC_8497, 16_384); // PS_SHADERDISKCACHE_MAX_SIZE_ID = 16 GB
+                let cache_sz_tag = if f_ss(sess, prof, csz_st.as_mut()) == 0 {
+                    "16GB"
+                } else {
+                    "global"
+                };
                 let sv = if ok_n == 0 { -1 } else { f_sv(sess) };
                 if ok_n == 0 {
-                    format!("NV_DRS_WARN|profile={matched}|applied=0/{total}|saved=false|shader_cache={sc_tag}")
+                    format!("NV_DRS_WARN|profile={matched}|applied=0/{total}|saved=false|shader_cache={sc_tag}|cache_sz={cache_sz_tag}")
                 } else if sv == 0 {
-                    format!("NV_DRS_OK|profile={matched}|applied={ok_n}/{total}|saved=true|rc=0|shader_cache={sc_tag}")
+                    format!("NV_DRS_OK|profile={matched}|applied={ok_n}/{total}|saved=true|rc=0|shader_cache={sc_tag}|cache_sz={cache_sz_tag}")
                 } else {
-                    format!("NV_DRS_WARN|profile={matched}|applied={ok_n}/{total}|saved=false|rc={sv}|shader_cache={sc_tag}")
+                    format!("NV_DRS_WARN|profile={matched}|applied={ok_n}/{total}|saved=false|rc={sv}|shader_cache={sc_tag}|cache_sz={cache_sz_tag}")
                 }
             } else {
                 "NV_DRS_SKIPPED|ark_profile_not_found".to_string()
@@ -970,6 +1005,16 @@ pub fn prewarm_ark_caches_for_map(
         collect_cache_files(dir, &mut files, 0);
     }
     files.sort_by_key(|f| std::cmp::Reverse(f.1));
+    if files.len() > 2 {
+        let mut pw_rng = crate::deep_entropy_stream::DeepEntropyStream::from_hw_lhl("ark_prewarm_ares");
+        // Keep the largest top shader caches strictly first; A-Res diversify only the tail.
+        let keep_head = 2usize;
+        crate::ue5_boost_stoch::PrewarmPriorityBandit::boost_same_tier_order(
+            &mut files[keep_head..],
+            |(_, sz)| ((*sz as f64) / (1024.0 * 1024.0)).clamp(0.1, 32.0),
+            &mut pw_rng,
+        );
+    }
     files_found += files.len();
     for (p, sz) in files {
         push_file(p, sz, 64 * 1024 * 1024);
@@ -1344,7 +1389,35 @@ pub(crate) fn classify_govern_phase(applied: usize, denied: usize, any_burst: bo
     }
 }
 
+pub(crate) fn estimate_ark_live_vram(
+    audit: &ArkHostAudit,
+    budget_mb: u64,
+    raw_usage_mb: u64,
+    avail_ram_mb: u64,
+) -> (u64, u64, f64) {
+    if !audit.is_integrated && audit.vram_mb > 0 && budget_mb > 0 {
+        let used = audit.vram_mb.saturating_sub(budget_mb).max(raw_usage_mb).min(audit.vram_mb);
+        let pct = ((used as f64 * 100.0) / audit.vram_mb as f64).clamp(0.0, 100.0);
+        (used, audit.vram_mb, pct)
+    } else if audit.is_integrated && raw_usage_mb == 0 && audit.ram_mb > 0 && avail_ram_mb > 0 {
+        let used = audit.ram_mb.saturating_sub(avail_ram_mb);
+        let pct = ((used as f64 * 100.0) / audit.ram_mb as f64).clamp(0.0, 100.0);
+        (used, audit.ram_mb, pct)
+    } else {
+        let pct = if budget_mb > 0 {
+            ((raw_usage_mb as f64 * 100.0) / budget_mb as f64).clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        (raw_usage_mb, budget_mb, pct)
+    }
+}
+
 pub fn govern_ark_once(audit: &ArkHostAudit) -> String {
+    govern_ark_once_inner(audit, true)
+}
+
+fn govern_ark_once_inner(audit: &ArkHostAudit, credit_bandit: bool) -> String {
     let pids = crate::ark_boost_winrt::find_ark_pids();
     if pids.is_empty() {
         return "GOVERN|state=not_running|pids=0".into();
@@ -1358,22 +1431,39 @@ pub fn govern_ark_once(audit: &ArkHostAudit) -> String {
         audit.sys_env.processor_groups,
         logical,
     );
-    let (budget_mb, usage_mb) = query_live_vram_pressure(audit.selected_gpu_idx);
+    let (_, avail_ram_mb, _) = sample_memory_stats();
+    let (raw_budget_mb, raw_usage_mb) = query_live_vram_pressure(audit.selected_gpu_idx);
+    let (usage_mb, budget_mb, vram_pct) = estimate_ark_live_vram(audit, raw_budget_mb, raw_usage_mb, avail_ram_mb);
     static PREV_VRAM_MB: AtomicU64 = AtomicU64::new(0);
     static PREV_VRAM_GPU: AtomicU64 = AtomicU64::new(u64::MAX);
     let prev_gpu = PREV_VRAM_GPU.swap(audit.selected_gpu_idx as u64, Ordering::Relaxed);
     let prev_mb = PREV_VRAM_MB.swap(usage_mb, Ordering::Relaxed);
-    let vram_delta_mb: i64 = if prev_gpu != audit.selected_gpu_idx as u64 || prev_mb == 0 {
+    let gpu_changed = prev_gpu != audit.selected_gpu_idx as u64;
+    let vram_delta_mb: i64 = if gpu_changed || prev_mb == 0 {
         0
     } else {
         usage_mb as i64 - prev_mb as i64
     };
-    let vram_pct = if budget_mb > 0 { (usage_mb as f64 * 100.0) / budget_mb as f64 } else { 0.0 };
+    static ARK_VRAM_PF: Mutex<Option<crate::ue5_boost_stoch::Ue5ThermalVramParticleFilter>> = Mutex::new(None);
+    let (vram_pred_p95, vram_spill_pred) = if budget_mb > 0 {
+        let mut pf_rng = crate::deep_entropy_stream::DeepEntropyStream::from_hw_lhl("ark_vram_pf");
+        if let Ok(mut guard) = ARK_VRAM_PF.lock() {
+            if gpu_changed {
+                *guard = None;
+            }
+            let pf = guard.get_or_insert_with(|| crate::ue5_boost_stoch::Ue5ThermalVramParticleFilter::new(vram_pct));
+            let (_, p95, sp) = pf.update(vram_pct, &mut pf_rng);
+            (p95, sp)
+        } else {
+            (vram_pct, false)
+        }
+    } else {
+        (0.0, false)
+    };
     let vram_warn = budget_mb > 0 && vram_pct >= 90.0;
     let vram_spill_risk = budget_mb > 0 && (vram_pct >= 92.0 || (vram_pct >= 88.0 && vram_delta_mb > 64));
     let (live_on_batt, _live_batt_pct) = probe_live_battery_state();
     let power_state = if live_on_batt { "battery" } else { "ac" };
-    let (_, avail_ram_mb, _) = sample_memory_stats();
     let ram_warn = avail_ram_mb > 0 && avail_ram_mb < 2_048;
     let (fps_est, gpu3d_pct) = crate::ark_boost_winrt::sample_live_dwm_fps_and_gpu3d(&pids);
     let bottleneck = if fps_est >= 12.0 && gpu3d_pct > 1.0 && gpu3d_pct < 82.0 {
@@ -1428,7 +1518,11 @@ pub fn govern_ark_once(audit: &ArkHostAudit) -> String {
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
     let base_fps_cap = audit.display_hz.clamp(30.0, 360.0) as f32;
-    let fps_calib_ok = fps_est >= 12.0 && !any_burst && gpu3d_pct >= 85.0 && fps_est < base_fps_cap * 0.95;
+    let fps_calib_ok = fps_est >= 20.0
+        && !any_burst
+        && gpu3d_pct >= 85.0
+        && (fps_est - base_fps_cap).abs() >= 1.5
+        && fps_est < base_fps_cap * 0.95;
     if (budget_mb > 0 && vram_pct >= 10.0) || fps_calib_ok {
         let pct_i = (vram_pct * 10.0).round() as u64;
         let prev_peak = LAST_CAL_PEAK.load(Ordering::Relaxed);
@@ -1482,18 +1576,40 @@ pub fn govern_ark_once(audit: &ArkHostAudit) -> String {
             if vram_spill_risk || pct_i > prev_peak.saturating_add(50) || time_due || factor_delta {
                 LAST_CAL_SAVE_MS.store(now_ms, Ordering::Relaxed);
                 let _ = save_ark_session_calib(&cal);
+                if credit_bandit && fps_calib_ok && time_due {
+                    let feat8 = crate::ue5_boost_stoch::ue5_bandit_feat8(
+                        vram_pct,
+                        gpu3d_pct as f64,
+                        cal.avg_fps as f64,
+                        cal.p01_low_fps as f64,
+                        base_fps_cap as f64,
+                        cal.spill_events,
+                        audit.is_integrated,
+                        (audit.ram_mb as f64) / 1024.0,
+                    );
+                    let reward = 0.50 * (cal.p01_low_fps as f64 / base_fps_cap as f64).clamp(0.0, 1.0)
+                        + 0.35 * (cal.avg_fps as f64 / base_fps_cap as f64).clamp(0.0, 1.0)
+                        + 0.15 * if vram_spill_risk { 0.0 } else { 1.0 };
+                    let rollback = vram_spill_risk || reward < 0.38;
+                    crate::ue5_boost_stoch::record_ue5_session_bandit_active_arm("ark", &feat8, reward, rollback);
+                }
             }
         }
     }
     let phase = classify_govern_phase(applied, denied, any_burst);
     format!(
-        "GOVERN|state={phase}|pids={}|applied={applied}|access_denied={denied}|io_mb_s={max_io_mb_s:.1}|sched={sched_tag}|affinity={:?}|vram={usage_mb}/{budget_mb}MB|vram_pct={vram_pct:.1}%|vram_warn={vram_warn}|vram_delta={vram_delta_mb:+}MB|spill_risk={vram_spill_risk}|avail_ram_mb={avail_ram_mb}|ram_warn={ram_warn}|power={power_state}|fps_est={fps_est:.1}|gpu3d={gpu3d_pct:.0}%|bottleneck={bottleneck}",
+        "GOVERN|state={phase}|pids={}|applied={applied}|access_denied={denied}|io_mb_s={max_io_mb_s:.1}|sched={sched_tag}|affinity={:?}|vram={usage_mb}/{budget_mb}MB|vram_pct={vram_pct:.1}%|vram_warn={vram_warn}|vram_p95={vram_pred_p95:.1}%|spill_pred={vram_spill_pred}|vram_delta={vram_delta_mb:+}MB|spill_risk={vram_spill_risk}|avail_ram_mb={avail_ram_mb}|ram_warn={ram_warn}|power={power_state}|fps_est={fps_est:.1}|gpu3d={gpu3d_pct:.0}%|bottleneck={bottleneck}",
         pids.len(),
         if phase.contains("loading_burst") || phase == "battleye_protected" { None } else { aff }
     )
 }
 
-pub fn watch_ark_session(audit: &ArkHostAudit, ticks: usize, interval_ms: u64) -> String {
+pub fn watch_ark_session_with_etw(
+    audit: &ArkHostAudit,
+    ticks: usize,
+    interval_ms: u64,
+    use_etw: bool,
+) -> String {
     WATCH_STOP.store(false, Ordering::Relaxed);
     #[cfg(windows)]
     struct ArkCtrlGuard;
@@ -1513,7 +1629,16 @@ pub fn watch_ark_session(audit: &ArkHostAudit, ticks: usize, interval_ms: u64) -
         unsafe { let _ = SetConsoleCtrlHandler(Some(ark_ctrl_handler), 1); }
         ArkCtrlGuard
     };
-    let _timer = crate::ark_boost_winrt::RaiiTimer1ms::acquire();
+    let _pacer = crate::ue5_boost_stoch::RaiiPrecisionPacer::acquire();
+    let etw_probe = crate::ue5_boost_stoch::EtwPresentProbe::start("ark", use_etw);
+    let mut ft_pacer = crate::ue5_boost_stoch::Ue5FrametimePacer::new();
+    let mut early_fps_sum = 0.0f64;
+    let mut early_fps_n = 0u32;
+    let mut late_fps_window: std::collections::VecDeque<f64> = std::collections::VecDeque::with_capacity(4);
+    let mut gpu_sum = 0.0f64;
+    let mut gpu_n = 0u64;
+    let mut thermal_drift_warned = false;
+    let watch_started = Instant::now();
     let max_ticks = ticks.max(1);
     let iv = Duration::from_millis(interval_ms.clamp(250, 10_000));
     let mut log = String::new();
@@ -1521,12 +1646,64 @@ pub fn watch_ark_session(audit: &ArkHostAudit, ticks: usize, interval_ms: u64) -
     let mut burst_start: Option<Instant> = None;
     let mut peak_io = 0.0f64;
     let mut calm_ticks = 0usize;
+    let mut any_spill = false;
     for t in 1..=max_ticks {
         if WATCH_STOP.load(Ordering::Relaxed) {
             let _ = writeln!(log, "WATCH_STOPPED|tick={t}/{max_ticks}");
             break;
         }
-        let line = govern_ark_once(audit);
+        let mut line = govern_ark_once_inner(audit, false);
+        if line.contains("spill_risk=true") || line.contains("vram_warn=true") {
+            any_spill = true;
+        }
+        let fps_val = line
+            .split('|')
+            .find_map(|tok| tok.strip_prefix("fps_est="))
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(0.0);
+        let gpu_val = line
+            .split('|')
+            .find_map(|tok| tok.strip_prefix("gpu3d="))
+            .and_then(|s| s.trim_end_matches('%').parse::<f64>().ok())
+            .unwrap_or(0.0);
+        if gpu_val > 0.0 && !line.contains("loading_burst") {
+            gpu_sum += gpu_val;
+            gpu_n += 1;
+        }
+        if gpu_val >= 80.0 && fps_val >= 10.0 && !line.contains("loading_burst") {
+            if early_fps_n < 3 {
+                early_fps_sum += fps_val;
+                early_fps_n += 1;
+            } else {
+                if late_fps_window.len() == 4 {
+                    late_fps_window.pop_front();
+                }
+                late_fps_window.push_back(fps_val);
+                let early_avg = early_fps_sum / early_fps_n as f64;
+                if !thermal_drift_warned
+                    && watch_started.elapsed() >= Duration::from_secs(45)
+                    && late_fps_window.len() >= 4
+                {
+                    let late_avg = late_fps_window.iter().sum::<f64>() / late_fps_window.len() as f64;
+                    if late_avg < early_avg * 0.90 {
+                        thermal_drift_warned = true;
+                        let _ = write!(line, "|THERMAL_DRIFT_WARN({early_avg:.1}->{late_avg:.1})");
+                    }
+                }
+            }
+        }
+        let _ = write!(line, "|etw={}", etw_probe.status());
+        let st = ft_pacer.stats();
+        if st.samples >= 5 {
+            let _ = write!(
+                line,
+                "|p01={:.1}|p001={:.1}|max_ms={:.1}|stutter={:.1}%|timer_us={}|mmcss={}",
+                st.p01_low_fps, st.p001_low_fps, st.max_ms, st.stutter_pct,
+                _pacer.resolution_us(), _pacer.mmcss_active()
+            );
+        } else {
+            let _ = write!(line, "|timer_us={}|mmcss={}", _pacer.resolution_us(), _pacer.mmcss_active());
+        }
         let _ = writeln!(log, "tick={t}/{max_ticks}|{line}");
         let io_val = line
             .split('|')
@@ -1559,10 +1736,44 @@ pub fn watch_ark_session(audit: &ArkHostAudit, ticks: usize, interval_ms: u64) -
             }
         }
         if t < max_ticks {
-            std::thread::sleep(iv);
+            let pids = crate::ark_boost_winrt::find_ark_pids();
+            let mut rem = iv;
+            let step = Duration::from_millis(100);
+            while !rem.is_zero() && !WATCH_STOP.load(Ordering::Relaxed) {
+                let sl = rem.min(step);
+                std::thread::sleep(sl);
+                rem = rem.saturating_sub(sl);
+                if !pids.is_empty() && !is_burst {
+                    if let Some((df, dt)) = crate::ark_boost_winrt::sample_live_dwm_burst(&pids) {
+                        ft_pacer.push_dwm_burst(df, dt);
+                    }
+                }
+            }
         }
     }
+    let final_st = ft_pacer.stats();
+    let mean_gpu3d = if gpu_n > 0 { gpu_sum / gpu_n as f64 } else { 0.0 };
+    let gpu_bound = mean_gpu3d >= 80.0;
+    let hz_ref = audit.display_hz.clamp(30.0, 360.0);
+    let dwm_bypass = final_st.avg_fps < 20.0 || (final_st.avg_fps - hz_ref as f32).abs() < 1.5;
+    if final_st.samples >= 10 && gpu_bound && !dwm_bypass {
+        let (_, avail_ram_mb, _) = sample_memory_stats();
+        let (b_mb, u_mb) = query_live_vram_pressure(audit.selected_gpu_idx);
+        let (_, _, v_pct) = estimate_ark_live_vram(audit, b_mb, u_mb, avail_ram_mb);
+        let feat8 = crate::ue5_boost_stoch::ue5_bandit_feat8(
+            v_pct, mean_gpu3d, final_st.avg_fps as f64, final_st.p01_low_fps as f64,
+            hz_ref, u32::from(any_spill), audit.is_integrated, (audit.ram_mb as f64) / 1024.0,
+        );
+        let reward = final_st.smoothness_reward(hz_ref, any_spill);
+        let rollback = any_spill || reward < 0.38;
+        crate::ue5_boost_stoch::record_ue5_session_bandit_active_arm("ark", &feat8, reward, rollback);
+    }
+    drop(etw_probe);
     log
+}
+
+pub fn watch_ark_session(audit: &ArkHostAudit, ticks: usize, interval_ms: u64) -> String {
+    watch_ark_session_with_etw(audit, ticks, interval_ms, false)
 }
 
 fn is_safe_steam_launch_uri(uri: &str) -> bool {
@@ -1852,9 +2063,14 @@ pub fn launch_ark_boosted(audit: &ArkHostAudit, plan: &ArkBoostPlan) -> Result<S
 }
 
 fn ps_single_quote_safe(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
+    let stripped = s
+        .strip_prefix(r"\\?\UNC\")
+        .map(|r| format!(r"\\{r}"))
+        .or_else(|| s.strip_prefix(r"\\?\").map(|r| r.to_string()))
+        .unwrap_or_else(|| s.to_string());
+    let mut out = String::with_capacity(stripped.len() + 2);
     out.push('\'');
-    for ch in s.chars() {
+    for ch in stripped.chars() {
         match ch {
             '\r' | '\n' | '\0' => {}
             '\'' => out.push_str("''"),
@@ -1924,14 +2140,17 @@ pub fn export_ark_defender_script(out_dir: &Path, audit: &ArkHostAudit) -> Resul
         lines.push(format!("  {}", ps_single_quote_safe(&pb.to_string_lossy())));
     }
     lines.push(")".to_string());
+    lines.push("if (-not (Get-Command Add-MpPreference -ErrorAction SilentlyContinue)) { Write-Error 'Microsoft Defender PowerShell module is unavailable on this system.'; exit 1 }".to_string());
     lines.push("if ($Revert) {".to_string());
-    lines.push("  foreach ($ep in $paths) { Remove-MpPreference -ExclusionPath $ep -ErrorAction SilentlyContinue }".to_string());
-    lines.push("  Remove-MpPreference -ExclusionProcess 'ArkAscended.exe' -ErrorAction SilentlyContinue".to_string());
-    lines.push("  Write-Output 'DEFENDER_REVERT_DONE'".to_string());
+    lines.push("  $warn = 0".to_string());
+    lines.push("  foreach ($ep in $paths) { try { Remove-MpPreference -ExclusionPath $ep -ErrorAction Stop } catch { $warn++ } }".to_string());
+    lines.push("  try { Remove-MpPreference -ExclusionProcess 'ArkAscended.exe' -ErrorAction Stop } catch { $warn++ }".to_string());
+    lines.push("  Write-Output \"DEFENDER_REVERT_DONE|warn=$warn\"".to_string());
     lines.push("} else {".to_string());
-    lines.push("  foreach ($ep in $paths) { Add-MpPreference -ExclusionPath $ep }".to_string());
-    lines.push("  Add-MpPreference -ExclusionProcess 'ArkAscended.exe'".to_string());
-    lines.push("  Write-Output 'DEFENDER_APPLY_DONE'".to_string());
+    lines.push("  $warn = 0".to_string());
+    lines.push("  foreach ($ep in $paths) { try { Add-MpPreference -ExclusionPath $ep -ErrorAction Stop } catch { Write-Warning \"Failed to exclude $ep : $_\"; $warn++ } }".to_string());
+    lines.push("  try { Add-MpPreference -ExclusionProcess 'ArkAscended.exe' -ErrorAction Stop } catch { Write-Warning \"Failed to exclude ArkAscended.exe : $_\"; $warn++ }".to_string());
+    lines.push("  Write-Output \"DEFENDER_APPLY_DONE|warn=$warn\"".to_string());
     lines.push("}".to_string());
     let body = lines.join("\r\n") + "\r\n";
     write_atomic_str(&p, &body)?;
@@ -2001,7 +2220,7 @@ pub fn run_ark_self_test() -> Result<String, String> {
         if !sp.maxsat_ok {
             return Err(format!("Canonical profile #{idx} ({}) failed MaxSAT", sa.gpu_name));
         }
-        if !sp.phys_harmonic_hz.is_multiple_of(sp.fps_cap) {
+        if !(sp.phys_harmonic_hz.is_multiple_of(sp.fps_cap) || sp.fps_cap.is_multiple_of(sp.phys_harmonic_hz)) {
             return Err(format!("Canonical profile #{idx} physics cadence not harmonic"));
         }
         if !eng.contains("p.Chaos.Solver.Collision.UseManifolds=1")
@@ -2354,7 +2573,7 @@ mod tests {
         assert!(!eng_nv.contains("r.Streamline.Reflex.Mode="));
         assert!(!eng_nv.contains("r.TSR.History.GrandReprojection="));
         assert!(!eng_nv.contains("r.TSR.ThinGeometryDetection.ShadingRate="));
-        assert!(eng_nv.contains("r.TSR.ThinGeometryDetection=1"));
+        assert!(!eng_nv.contains("r.TSR.ThinGeometryDetection="));
         assert!(eng_nv.contains("r.Tonemapper.GrainQuantization=1"));
         let pos_sr_nv = eng_nv.find("r.Lumen.ScreenProbeGather.ShortRangeAO=1").expect("ShortRangeAO=1");
         let pos_ssao_nv = eng_nv.find("r.Lumen.DiffuseIndirect.SSAO=0").expect("SSAO=0");
@@ -2376,7 +2595,7 @@ mod tests {
         assert!(pos_sr_amd < pos_ssao_amd);
 
         let sca = build_ark_scalability_ini(&p_amd);
-        assert!(sca.contains("r.TSR.ThinGeometryDetection=1"));
+        assert!(!sca.contains("r.TSR.ThinGeometryDetection="));
         assert!(!sca.contains("ShadingRate"));
     }
 
@@ -2455,7 +2674,10 @@ mod tests {
         assert!(eng.contains("r.pso.EnableAsyncCacheConsolidation=1"));
         assert!(eng.contains(&format!("s.IoDispatcherBufferMemoryMB={}", p.io_disp_buffer_mb)));
         assert!(eng.contains(&format!("s.IoDispatcherCacheSizeMB={}", p.io_disp_cache_mb)));
-        assert!(eng.contains("s.AsyncLoadingUseFullTimeLimit=1"));
+        assert!(eng.contains("s.AsyncLoadingUseFullTimeLimit=0"));
+        let mut p_fl = p.clone();
+        p_fl.fast_load = true;
+        assert!(patch_ark_engine_ini("", &p_fl).contains("s.AsyncLoadingUseFullTimeLimit=1"));
 
         // Live available-RAM budget capping
         assert_eq!(recommended_ark_prewarm_budget_mb_live(65_536, 3_072, None), 1_024);
@@ -2724,12 +2946,11 @@ mod tests {
         let p = solve_ark_boost_plan_for(&a, ArkBoostMode::BalancedApuMid, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Tsr);
         let eng = patch_ark_engine_ini("", &p);
         for req in [
-            "r.VolumetricCloud.RenderTarget.Mode=",
+            "r.VolumetricRenderTarget.Mode=",
             "r.VolumetricCloud.EmptySpaceSkipping=1",
             "r.VolumetricCloud.StepSizeOnZeroConservativeDensity=",
             "r.VolumetricFog.ConservativeDepth=1",
             "r.VolumetricFog.InjectShadowedLightsSeparately=0",
-            "r.Shadow.Virtual.UseReceiverMask=1",
             "r.Shadow.Virtual.OnePassProjection=1",
             "r.Shadow.Virtual.SMRT.AdaptiveRayCount=1",
             "r.Shadow.Virtual.Cache.InvalidateUseHZB=1",
@@ -2819,19 +3040,18 @@ mod tests {
             "r.RenderTargetPool.AllowMultipleAliasing",
             "r.Nanite.VSMInvalidateOnLODDelta",
             "r.ParallelPrePass",
-            "r.ParallelPostProcessing",
             "r.ShaderPipelineCache.LazyLoadShadersWhenPSOCacheIsPresent",
             "r.Lumen.ScreenProbeGather.ScreenTraces.HZBTraversal.FullResDepth",
             "r.Lumen.ScreenProbeGather.Temporal.MaxFastUpdateModeAmount",
             "r.LumenScene.FarField",
             "r.LumenScene.SurfaceCache.CardTexelDensityScale",
             "r.Water.SingleLayer.RefractionDownsampleFactor",
-            "r.Water.SingleLayer.ShadersSupportVSMFiltering",
+            "r.Water.SingleLayer.VSMFiltering",
             "r.SkyAtmosphere.SampleCountMax",
             "r.SkyAtmosphere.AerialPerspectiveLUT.Width",
             "r.VolumetricCloud.SampleMinCount",
             "r.VolumetricCloud.DistanceToSampleMaxCount",
-            "r.Shadow.Virtual.Cache.MaxLightAge",
+            "r.Shadow.Virtual.Cache.MaxLightAgeSinceLastRequest",
             "r.Shadow.RadiusThreshold",
             "r.LightMaxDrawDistanceScale",
             "r.TSR.ShadingRejection.ExposureOffset",
@@ -2871,11 +3091,13 @@ mod tests {
             for w in vals.windows(2) {
                 assert!(w[0] <= w[1], "non-monotonic {grp}.{key}: {vals:?}");
             }
-            assert!(vals[0] < vals[1] && vals[1] < vals[2] && vals[2] < vals[3], "not strictly graded @0..@3 for {grp}.{key}: {vals:?}");
-            assert!(vals[4] <= ceiling, "@Cine exceeded ceiling {ceiling} for {grp}.{key}: {vals:?}");
             if key == "r.LumenScene.SurfaceCache.AtlasSize" {
-                assert!(vals.iter().all(|&v| v % 128 == 0), "AtlasSize not 128px aligned: {vals:?}");
-            } else if key == "r.Shadow.Virtual.MaxPhysicalPages" {
+                assert!(vals.iter().all(|&v| v.is_power_of_two()), "AtlasSize not Po2: {vals:?}");
+            } else {
+                assert!(vals[0] < vals[1] && vals[1] < vals[2] && vals[2] < vals[3], "not strictly graded @0..@3 for {grp}.{key}: {vals:?}");
+            }
+            assert!(vals[4] <= ceiling, "@Cine exceeded ceiling {ceiling} for {grp}.{key}: {vals:?}");
+            if key == "r.Shadow.Virtual.MaxPhysicalPages" {
                 assert!(vals.iter().all(|&v| v % 64 == 0), "MaxPhysicalPages not 64-page aligned: {vals:?}");
             }
         }
@@ -2908,7 +3130,6 @@ mod tests {
             "r.RDG.ParallelExecute",
             "D3D12.CommandListBatchingMode",
             "D3D12.AllowDiscardResources",
-            "r.RHITransientResourceAllocator",
             "r.AllowMultiThreadedShaderCreation",
             "r.Nanite.Streaming.AsyncCompute",
             "r.Lumen.Reflections.ScreenSpaceReconstruction",
@@ -2919,12 +3140,10 @@ mod tests {
             "r.VolumetricCloud.ShadowMap.SpatialFiltering",
             "r.VolumetricCloud.HighQualityAerialPerspective",
             "r.Shadow.Virtual.SMRT.MaxRayAngleFromLight",
-            "r.Shadow.Virtual.Cache.MaxPagesToEvict",
             "r.LandscapeLODDistributionScale",
             "foliage.MinimumScreenSize",
             "r.Grass.MaxAsyncTasks",
             "fx.MaxNiagaraGPUParticlesSpawnPerFrame",
-            "r.TSR.History.SeparateTranslucency",
             "r.Upscale.Quality",
         ] {
             assert!(cvars.iter().any(|(k, _)| *k == key), "missing v2.11.0 CVar {key}");
@@ -2988,7 +3207,6 @@ mod tests {
         for key in [
             "r.SkyLight.RealTimeReflectionCapture.TimeSlice",
             "wp.Runtime.BlockOnSlowStreaming",
-            "r.Streaming.OverlapAssetAndLevelStreaming",
             "D3D12.ResidencyManagement",
             "D3D12.AdjustTexturePoolSizeBasedOnBudget",
             "D3D12.TexturePoolOnlyAccountStreamableTexture",
@@ -2998,7 +3216,7 @@ mod tests {
             "r.Shadow.Virtual.MarkCoarsePagesLocal",
             "r.SSS.Checkerboard",
             "r.GTAO.ThicknessBlend",
-            "r.TSR.Velocity.HoleFilling",
+            "r.TSR.Velocity.HoleFill",
             "r.OcclusionCullParallelPrimFetch",
             "r.MeshDrawCommands.UseCachedMeshDrawCommands",
             "r.Bloom.AsyncCompute",
@@ -3013,7 +3231,7 @@ mod tests {
         // Scalability parity
         let sca = build_ark_scalability_ini(&p);
         for needle in [
-            "r.TSR.Velocity.HoleFilling=1",
+            "r.TSR.Velocity.HoleFill=1",
             "r.Lumen.Reflections.ScreenSpaceReconstruction=",
             "r.Shadow.Virtual.ResolutionLodBiasDirectionalMoving=",
             "r.SkyLight.RealTimeReflectionCapture.TimeSlice=1",
@@ -3151,5 +3369,32 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         assert!(after.contains("CustomKey=42"), "user line lost:\n{after}");
         assert!(!after.contains("r.SomeManagedKey=1"), "unclosed managed line survived:\n{after}");
+    }
+
+    #[test]
+    fn pass2_live_vram_pct_and_8k_scalability_atlas() {
+        let a = ArkHostAudit {
+            gpu_name: "NVIDIA GeForce RTX 5090".into(),
+            gpu_vendor: GpuVendor::Nvidia,
+            vram_mb: 32_768,
+            live_vram_budget_mb: 31_000,
+            measured_bw_gbs: Some(1_792.0),
+            ram_mb: 65_536,
+            is_integrated: false,
+            est_tflops: 104.0,
+            tier: crate::ark_boost_core::ArkGpuTier::Tier5Flagship35Tf,
+            display_w: 3840,
+            display_h: 2160,
+            display_hz: 144.0,
+            ..ArkHostAudit::default()
+        };
+        let (_, _, pct0) = estimate_ark_live_vram(&a, 16_384, 0, 32_768);
+        assert!((pct0 - 50.0).abs() < 0.1, "expected 50.0% VRAM usage (raw=0), got {pct0}");
+        let (_, _, pct64) = estimate_ark_live_vram(&a, 16_384, 64, 32_768);
+        assert!((pct64 - 50.0).abs() < 0.1, "expected 50.0% VRAM usage (raw=64), got {pct64}");
+
+        let p = solve_ark_boost_plan_for(&a, ArkBoostMode::BeyondEpic35Tf, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Tsr);
+        let sca = build_ark_scalability_ini(&p);
+        assert!(sca.contains("r.LumenScene.SurfaceCache.AtlasSize=8192"), "8K atlas missing:\n{sca}");
     }
 }

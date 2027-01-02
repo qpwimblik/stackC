@@ -1,6 +1,7 @@
 //! ArkBoost v2.13.0 — Coupled Weighted MaxSAT Solver & Plan Synthesis.
 //!
-//! `fan_out = 3`: `crate::ark_boost_probe`, `crate::ark_boost_types`, `crate::sat_maxsat_ext`.
+//! `fan_out = 5`: `crate::ark_boost_probe`, `crate::ark_boost_types`,
+//! `crate::deep_entropy_stream`, `crate::sat_maxsat_ext`, `crate::ue5_boost_stoch`.
 
 use crate::ark_boost_probe::{detect_active_ark_map_hint, load_ark_ingame_prefs};
 use crate::ark_boost_types::*;
@@ -242,6 +243,15 @@ pub fn solve_ark_boost_plan_opts(audit: &ArkHostAudit, opts: &ArkSolveOpts) -> A
             host_fps_calib = Some(cal.fps_calib_factor);
             calib_applied = true;
         }
+        // Wasserstein-DRO worst-case 1%-low VRAM safety margin (deterministic seed; only active with session_calib).
+        let p01_ratio = (cal.p01_low_fps / cal.avg_fps.max(1.0)).clamp(0.3, 1.0) as f64;
+        let vram_m = (1.0 - (cal.peak_vram_pct as f64 / 100.0)).clamp(0.0, 1.0);
+        let mut dro_rng = crate::deep_entropy_stream::DeepEntropyStream::from_seed_bytes([0xA5; 32], "ark_dro", false);
+        let dro = crate::ue5_boost_stoch::eval_ue5_dro_profile(0.70, 0.65, vram_m, cal.spill_events, p01_ratio, &mut dro_rng);
+        if dro.spill_risk_prob >= 0.35 {
+            usable_vram_mb = ((usable_vram_mb as f64) * 0.96).round().max(1_280.0) as u64;
+            calib_applied = true;
+        }
     }
 
     // Resolve user in-game preferences & feature locks
@@ -337,7 +347,7 @@ pub fn solve_ark_boost_plan_opts(audit: &ArkHostAudit, opts: &ArkSolveOpts) -> A
             40, 58, 36, 32, 96, 1024, 2, 0.30,
             14, 14, 768, 2, false, 20, false,
             false, 20, 48, 2.25, 256, 32,
-            0.65, 2, 8, true, false, 2200, 0.75,
+            0.65, 2, 16, true, false, 2200, 0.75,
             false, false,
         ),
         ArkGpuTier::Tier2ApuMid6Gb => (
@@ -421,6 +431,7 @@ pub fn solve_ark_boost_plan_opts(audit: &ArkHostAudit, opts: &ArkSolveOpts) -> A
             sp_grass_size = 0.65;
         }
     } else if policy == ArkPolicyMode::SinglePlayerMax && tier <= ArkGpuTier::Tier1Budget2Tflop {
+        vol_fog = false;
         sp_disable_base_fog = true;
         sp_grass_density = 0.55;
         sp_grass_size = 0.75;
@@ -524,12 +535,10 @@ pub fn solve_ark_boost_plan_opts(audit: &ArkHostAudit, opts: &ArkSolveOpts) -> A
                     .find(|g| g.index == si)
                     .map(|g| estimate_ark_gpu_tflops(&g.name, g.vendor, g.dedicated_vram_mb, g.shared_ram_mb, g.is_integrated))
                     .unwrap_or(1.0);
-                let high_res_flagship_ofa = tier >= ArkGpuTier::Tier4Enthusiast16Gb
-                    && audit.gpu_vendor == GpuVendor::Nvidia
+                let prefer_ofa = audit.gpu_vendor == GpuVendor::Nvidia
                     && audit.nvof_silicon_available
-                    && (audit.display_w as u64 * audit.display_h as u64) > 2_500_000
                     && sec_tf < 3.0;
-                if high_res_flagship_ofa && disp_hz >= 100.0 {
+                if prefer_ofa && disp_hz >= 100.0 {
                     (ArkOptiFlowBackend::NvidiaOfaSilicon, 2u32, audit.selected_gpu_idx, audit.gpu_name.clone())
                 } else if disp_hz >= 100.0 || tier <= ArkGpuTier::Tier1Budget2Tflop {
                     (ArkOptiFlowBackend::DualGpuOffloadSm5, 2u32, si, sn.clone())
@@ -582,7 +591,7 @@ pub fn solve_ark_boost_plan_opts(audit: &ArkHostAudit, opts: &ArkSolveOpts) -> A
         } else {
             3_072
         };
-        (usable_vram_mb / 3).clamp(512, max_uma_pool) as u32
+        (usable_vram_mb / 3).clamp(if usable_vram_mb <= 2_048 { 256 } else { 512 }, max_uma_pool) as u32
     } else if is_flagship_35tf {
         let pool_basis = usable_vram_mb.min(base_vram_mb);
         let max_flagship_pool = if base_vram_mb >= 20_000 {
@@ -596,8 +605,11 @@ pub fn solve_ark_boost_plan_opts(audit: &ArkHostAudit, opts: &ArkSolveOpts) -> A
     } else {
         let pool_basis = usable_vram_mb.min(base_vram_mb);
         let max_pool = if base_vram_mb >= 15_000 { 6_144 } else { 4_096 };
-        ((pool_basis as f32 * 0.34).round() as u32).clamp(512, max_pool)
+        ((pool_basis as f32 * 0.34).round() as u32).clamp(if usable_vram_mb <= 2_048 { 256 } else { 512 }, max_pool)
     };
+    if usable_vram_mb <= 2_048 {
+        nanite_pool = nanite_pool.min(128);
+    }
     let mut flagship_vram_clamped = false;
     if is_flagship_35tf && (is_uma || usable_vram_mb < 8_000) {
         // Guard against OOM when BeyondEpic35Tf is manually forced on low-VRAM / iGPU hosts
@@ -643,12 +655,17 @@ pub fn solve_ark_boost_plan_opts(audit: &ArkHostAudit, opts: &ArkSolveOpts) -> A
         ArkPhysicsTier::FlagshipHighRate => 180,
     };
     let base_fps = final_cap.max(12);
-    let mut harm_mult = target_phys_hz.div_ceil(base_fps).clamp(1, 4);
-    while harm_mult > 1 && base_fps.saturating_mul(harm_mult) > 240 {
-        harm_mult -= 1;
-    }
-    let phys_harmonic_hz = base_fps.saturating_mul(harm_mult);
-    let phys_max_substep_dt = (1.0 / phys_harmonic_hz.max(60) as f32).clamp(0.004_167, 0.016_667);
+    let phys_harmonic_hz = if base_fps > 240 {
+        let div = base_fps.div_ceil(240);
+        (base_fps / div).clamp(60, 240)
+    } else {
+        let mut harm_mult = target_phys_hz.div_ceil(base_fps).clamp(1, 4);
+        while harm_mult > 1 && base_fps.saturating_mul(harm_mult) > 240 {
+            harm_mult -= 1;
+        }
+        base_fps.saturating_mul(harm_mult)
+    };
+    let phys_max_substep_dt = (1.0 / phys_harmonic_hz.clamp(30, 240) as f32).clamp(1.0 / 240.0, 1.0 / 30.0);
     let phys_max_delta_time = 0.050_000f32;
     // Guarantee `MaxSubsteps * MaxSubstepDeltaTime >= MaxPhysicsDeltaTime` (zero slow-motion on hitches).
     let phys_substeps = ((phys_max_delta_time / phys_max_substep_dt).ceil() as u32).clamp(2, 12);
@@ -1031,7 +1048,12 @@ pub fn solve_ark_boost_plan_opts(audit: &ArkHostAudit, opts: &ArkSolveOpts) -> A
         })
         + if !lumen_trans_front_layer { 0.02 } else { 0.0 }
     };
-    let budget_ms = (1000.0 / final_cap.max(24) as f32).clamp(1.85, 41.67);
+    let budget_ms = ((1000.0 / final_cap.max(24) as f32) * 0.88).clamp(1.85, 38.0);
+    let frame_ms = (1000.0 / final_cap.max(30) as f32).clamp(6.94, 33.33);
+    let stream_async_time_limit_ms = (frame_ms * 0.18).clamp(1.5, 4.5);
+    let stream_priority_extra_ms = (frame_ms * 0.30).clamp(2.5, 8.0);
+    let stream_actors_update_ms = (frame_ms * 0.16).clamp(1.5, 4.0);
+    let stream_unreg_comp_ms = (frame_ms * 0.12).clamp(1.0, 3.0);
 
     // CPU-bound ceiling model (logical cores, V-Cache X3D, Hybrid P/E, Chaos tier, mega-base save density)
     let est_cpu_fps_cap = {
@@ -1268,22 +1290,39 @@ pub fn solve_ark_boost_plan_opts(audit: &ArkHostAudit, opts: &ArkSolveOpts) -> A
     } else {
         1.0
     };
-    let hw_rt_pre_ok = flagship_full
-        && base_vram_mb >= 16_000
-        && !log_gpu_hang_heal
+    let software_pt_active = opts.rt_mode == ArkRtMode::SoftwarePt
         && opts.lumen_quality != ArkLumenQuality::Perf
-        && eff_bias != ArkQualityBias::Performance
-        && opts.profile != ArkGameplayProfile::Pvp
-        && vrs_tier2_ok
-        && ((audit.gpu_vendor == GpuVendor::Nvidia
-            && audit.gpu_name.to_ascii_lowercase().contains("rtx")
-            && eff_tf >= 40.0)
-            || (audit.gpu_vendor != GpuVendor::Nvidia && eff_tf >= 50.0));
-    let hw_rt_pre_vram: u64 = if hw_rt_pre_ok { 520 } else { 0 };
+        && lumen_gi_method != 0;
+    let hw_rt_pre_ok = if lumen_gi_method == 0 {
+        false
+    } else {
+        match opts.rt_mode {
+            ArkRtMode::SoftwarePt => false,
+            ArkRtMode::HybridHwRt => !is_uma && usable_vram_mb >= 7_500 && !log_gpu_hang_heal && vrs_tier2_ok,
+            ArkRtMode::NativeHwRt => !is_uma && usable_vram_mb >= 10_000 && !log_gpu_hang_heal && vrs_tier2_ok,
+            ArkRtMode::Auto => flagship_full
+                && base_vram_mb >= 16_000
+                && !log_gpu_hang_heal
+                && opts.lumen_quality != ArkLumenQuality::Perf
+                && eff_bias != ArkQualityBias::Performance
+                && opts.profile != ArkGameplayProfile::Pvp
+                && vrs_tier2_ok
+                && ((audit.gpu_vendor == GpuVendor::Nvidia
+                    && audit.gpu_name.to_ascii_lowercase().contains("rtx")
+                    && eff_tf >= 40.0)
+                    || (audit.gpu_vendor != GpuVendor::Nvidia && eff_tf >= 50.0)),
+        }
+    };
+    let hw_rt_pre_vram: u64 = if hw_rt_pre_ok {
+        if opts.rt_mode == ArkRtMode::HybridHwRt { 320 } else { 520 }
+    } else {
+        0
+    };
     let hit_lighting_clears_cap = (eff_tf * 8.2 * opt_relief * fg_base_pre_mul * 0.68
         / ((85.0_f32 / 56.0).powf(1.85) * px_ratio))
         >= (final_cap as f32);
     let hw_rt_hit_lighting_ok = hw_rt_pre_ok
+        && opts.rt_mode != ArkRtMode::HybridHwRt
         && base_vram_mb >= 20_000
         && eff_tf >= 70.0
         && (mode == ArkBoostMode::BeyondEpic35Tf
@@ -1293,12 +1332,16 @@ pub fn solve_ark_boost_plan_opts(audit: &ArkHostAudit, opts: &ArkSolveOpts) -> A
     let hw_rt_pre_mode: u32 = if hw_rt_hit_lighting_ok { 2 } else { 0 };
     let hw_rt_pre_mul: f32 = if !hw_rt_pre_ok {
         1.0
+    } else if opts.rt_mode == ArkRtMode::HybridHwRt {
+        0.90
     } else if hw_rt_pre_mode == 2 {
         0.68
     } else {
         0.82
     };
-    let pre_fps_mul = opt_relief * fg_base_pre_mul * hw_rt_pre_mul;
+    let tsr_turbo_eff = opts.tsr_turbo && upscaler == ArkUpscaler::Tsr;
+    let turbo_fps_pre_mul: f32 = if tsr_turbo_eff { 1.14 } else { 1.0 };
+    let pre_fps_mul = opt_relief * fg_base_pre_mul * hw_rt_pre_mul * turbo_fps_pre_mul;
     let pre_vram_overhead = fg_vram_pre_mb + hw_rt_pre_vram;
 
     // Continuous Roofline dynamic headroom unlock (ONLY in Auto mode so explicit tier presets keep ceilings!)
@@ -1433,7 +1476,7 @@ pub fn solve_ark_boost_plan_opts(audit: &ArkHostAudit, opts: &ArkSolveOpts) -> A
     );
     let pref_clouds = if clouds_lock == ArkFeatureToggle::On {
         if (is_flagship_35tf && !flagship_vram_clamped && cont_tf_norm >= 1.8)
-            || (opts.quality_bias == ArkQualityBias::Quality && tier >= ArkGpuTier::Tier4Enthusiast16Gb)
+            || (eff_bias == ArkQualityBias::Quality && tier >= ArkGpuTier::Tier4Enthusiast16Gb)
         {
             2
         } else {
@@ -1457,7 +1500,7 @@ pub fn solve_ark_boost_plan_opts(audit: &ArkHostAudit, opts: &ArkSolveOpts) -> A
     );
     let pref_fog = if fog_lock == ArkFeatureToggle::On {
         if (is_flagship_35tf && !flagship_vram_clamped && bw_norm >= 1.2)
-            || (opts.quality_bias == ArkQualityBias::Quality && tier >= ArkGpuTier::Tier4Enthusiast16Gb)
+            || (eff_bias == ArkQualityBias::Quality && tier >= ArkGpuTier::Tier4Enthusiast16Gb)
         {
             2
         } else {
@@ -1581,7 +1624,7 @@ pub fn solve_ark_boost_plan_opts(audit: &ArkHostAudit, opts: &ArkSolveOpts) -> A
             if sat.model[34 + i] > 0 { post_sel = i; }
         }
     }
-    let use_fp16 = tsr_sel >= 1;
+    let mut use_fp16 = tsr_sel >= 1;
 
     // Apply coupled subsystem decisions for user-locked features
     vol_clouds = match clouds_lock {
@@ -1670,51 +1713,6 @@ pub fn solve_ark_boost_plan_opts(audit: &ArkHostAudit, opts: &ArkSolveOpts) -> A
         };
     let water_depth_prepass = true;
 
-    let mut scale_pct = scales[scale_idx];
-    if scale_pct < min_s {
-        let min_vram = ark_estimate_vram_mb(
-            tier, disp_w, disp_h, min_s, stream_pool, nanite_pool, vsm_pages, atlas_px,
-            use_fp16, vol_clouds, vol_fog, lumen_global_sdf_res, lumen_card_max_res, lumen_gi_method,
-        );
-        if min_vram <= usable_vram_mb {
-            scale_pct = min_s;
-        } else {
-            min_s = min_s.min(scale_pct);
-        }
-    } else if scale_pct > max_s {
-        scale_pct = max_s;
-    }
-    if opts.scale_step_delta != 0 {
-        let target = ((scale_pct as i32) + opts.scale_step_delta).clamp(35, 100) as u32;
-        scale_pct = target;
-        min_s = min_s.min(scale_pct);
-        max_s = max_s.max(scale_pct);
-    }
-    if is_vendor_upscaler && !matches!(scale_pct, 50 | 58 | 67 | 77 | 100) {
-        let presets: [u32; 5] = [50, 58, 67, 77, 100];
-        if let Some(&best_p) = presets
-            .iter()
-            .filter(|&&p| p >= min_s && p <= max_s)
-            .min_by_key(|&&p| p.abs_diff(scale_pct))
-        {
-            let p_vram = ark_estimate_vram_mb(
-                tier, disp_w, disp_h, best_p, stream_pool, nanite_pool, vsm_pages, atlas_px,
-                use_fp16, vol_clouds, vol_fog, lumen_global_sdf_res, lumen_card_max_res, lumen_gi_method,
-            )
-            .saturating_sub(if vol_clouds && cloud_rt_mode == 0 { 92 } else { 0 })
-            .saturating_sub(if vol_fog && fog_px >= 24 { 40 } else { 0 });
-            if p_vram <= usable_vram_mb || best_p < scale_pct {
-                scale_pct = best_p;
-            }
-        }
-    }
-    // Upgrade cloud steps / VSM pool in Auto mode when coupled MaxSAT chose higher tiers & VRAM fits
-    if mode == ArkBoostMode::Auto && clouds_sel == 2 && vol_clouds && usable_vram_mb >= 4_000 {
-        cloud_steps = cloud_steps.max(36);
-    }
-    if mode == ArkBoostMode::Auto && vsm_sel == 2 && tier >= ArkGpuTier::Tier2ApuMid6Gb && usable_vram_mb >= 4_200 {
-        vsm_pages = vsm_pages.max(2048);
-    }
     // Recompute effective FPS & VRAM directly from the actual solved 9-group subsystem vector
     let d_lumen = lumen_sel as f32 - biome_lumen_pref as f32;
     let d_clouds = clouds_sel as f32 - pref_clouds as f32;
@@ -1740,6 +1738,54 @@ pub fn solve_ark_boost_plan_opts(audit: &ArkHostAudit, opts: &ArkSolveOpts) -> A
         + d_interact * 14.0
         + d_post * 20.0)
         .round() as i64;
+    let mut scale_pct = scales[scale_idx];
+    if scale_pct < min_s {
+        let min_vram = ((ark_estimate_vram_mb(
+            tier, disp_w, disp_h, min_s, stream_pool, nanite_pool, vsm_pages, atlas_px,
+            use_fp16, vol_clouds, vol_fog, lumen_global_sdf_res, lumen_card_max_res, lumen_gi_method,
+        ) + fg_vram_pre_mb + hw_rt_pre_vram) as i64 + solved_sub_vram_delta)
+            .max(512) as u64;
+        if min_vram <= usable_vram_mb {
+            scale_pct = min_s;
+        } else {
+            min_s = min_s.min(scale_pct);
+        }
+    } else if scale_pct > max_s {
+        scale_pct = max_s;
+    }
+    if opts.scale_step_delta != 0 {
+        let target = ((scale_pct as i32) + opts.scale_step_delta).clamp(35, 100) as u32;
+        scale_pct = target;
+        min_s = min_s.min(scale_pct);
+        max_s = max_s.max(scale_pct);
+    }
+    if opts.scale_step_delta == 0 && is_vendor_upscaler && !matches!(scale_pct, 50 | 58 | 67 | 77 | 100) {
+        let presets: [u32; 5] = [50, 58, 67, 77, 100];
+        if let Some(&best_p) = presets
+            .iter()
+            .filter(|&&p| p >= min_s && p <= max_s)
+            .min_by_key(|&&p| p.abs_diff(scale_pct))
+        {
+            let p_vram = ((ark_estimate_vram_mb(
+                tier, disp_w, disp_h, best_p, stream_pool, nanite_pool, vsm_pages, atlas_px,
+                use_fp16, vol_clouds, vol_fog, lumen_global_sdf_res, lumen_card_max_res, lumen_gi_method,
+            ) + fg_vram_pre_mb + hw_rt_pre_vram) as i64 + solved_sub_vram_delta)
+            .max(512) as u64;
+            let p_vram = p_vram
+            .saturating_sub(if vol_clouds && cloud_rt_mode == 0 { 92 } else { 0 })
+            .saturating_sub(if vol_fog && fog_px >= 24 { 40 } else { 0 });
+            if p_vram <= usable_vram_mb || best_p < scale_pct {
+                scale_pct = best_p;
+            }
+        }
+    }
+    // Upgrade cloud steps / VSM pool in Auto mode when coupled MaxSAT chose higher tiers & VRAM fits
+    if mode == ArkBoostMode::Auto && clouds_sel == 2 && vol_clouds && usable_vram_mb >= 4_000 {
+        cloud_steps = cloud_steps.max(36);
+    }
+    if mode == ArkBoostMode::Auto && vsm_sel == 2 && tier >= ArkGpuTier::Tier2ApuMid6Gb && usable_vram_mb >= 4_200 {
+        vsm_pages = vsm_pages.max(2048);
+    }
     let mut lumen_hw_raytracing = hw_rt_pre_ok;
     let fg_vram_mb = fg_vram_pre_mb;
     let fg_base_mul = fg_base_pre_mul;
@@ -1767,32 +1813,40 @@ pub fn solve_ark_boost_plan_opts(audit: &ArkHostAudit, opts: &ArkSolveOpts) -> A
             + fg_vram_mb as i64 - (wf_vram_save as i64))
             .max(512) as u64;
     }
-    let hw_rt_vram_mb: u64 = if lumen_hw_raytracing { 520 } else { 0 };
+    let hw_rt_vram_mb: u64 = if lumen_hw_raytracing {
+        if opts.rt_mode == ArkRtMode::HybridHwRt { 320 } else { 520 }
+    } else {
+        0
+    };
     let mut est_vram_mb = base_vram_est + hw_rt_vram_mb;
     if lumen_hw_raytracing && est_vram_mb > usable_vram_mb {
         lumen_hw_raytracing = false;
         est_vram_mb = base_vram_est;
     }
-    if est_vram_mb > usable_vram_mb && stream_pool > 512 {
+    let min_pool = if usable_vram_mb <= 2_048 { 256u32 } else { 512u32 };
+    if est_vram_mb > usable_vram_mb && stream_pool > min_pool {
         let over = est_vram_mb - usable_vram_mb;
         let pct_trim = ((stream_pool as u64) * 15 / 100) as u32;
-        let trim = (over as u32).max(pct_trim).min(stream_pool - 512);
+        let trim = (over as u32).max(pct_trim).min(stream_pool - min_pool);
         stream_pool -= trim;
         est_vram_mb = est_vram_mb.saturating_sub(trim as u64);
     }
-    let hw_rt_lighting_mode = if lumen_hw_raytracing && hw_rt_hit_lighting_ok {
+    let hw_rt_lighting_mode = if lumen_hw_raytracing && hw_rt_hit_lighting_ok && opts.rt_mode != ArkRtMode::HybridHwRt {
         2u32
     } else {
         0u32
     };
     let hw_rt_fps_mul: f32 = if !lumen_hw_raytracing {
         1.0
+    } else if opts.rt_mode == ArkRtMode::HybridHwRt {
+        0.90
     } else if hw_rt_lighting_mode == 2 {
         0.68
     } else {
         0.82
     };
-    let mut est_base_fps = (eff_tf * 8.2 * eff_relief * hw_rt_fps_mul * fg_base_mul
+    let turbo_fps_mul: f32 = if tsr_turbo_eff { 1.14 } else { 1.0 };
+    let mut est_base_fps = (eff_tf * 8.2 * eff_relief * hw_rt_fps_mul * fg_base_mul * turbo_fps_mul
         / ((scale_pct as f32 / 56.0).powf(1.85) * px_ratio))
         .clamp(10.0, 540.0);
 
@@ -1814,7 +1868,7 @@ pub fn solve_ark_boost_plan_opts(audit: &ArkHostAudit, opts: &ArkSolveOpts) -> A
             if is_vendor_upscaler && !matches!(cand_s, 50 | 58 | 67 | 77 | 100) {
                 continue;
             }
-            let c_fps = (eff_tf * 8.2 * eff_relief * hw_rt_fps_mul * fg_base_mul
+            let c_fps = (eff_tf * 8.2 * eff_relief * hw_rt_fps_mul * fg_base_mul * turbo_fps_mul
                 / ((cand_s as f32 / 56.0).powf(1.85) * px_ratio))
                 .clamp(10.0, 540.0);
             let c_vram_raw = ark_estimate_vram_mb(
@@ -1823,7 +1877,7 @@ pub fn solve_ark_boost_plan_opts(audit: &ArkHostAudit, opts: &ArkSolveOpts) -> A
             );
             let c_vram = ((c_vram_raw as i64) + solved_sub_vram_delta + parity_vram_mb
                 + fg_vram_mb as i64
-                + if lumen_hw_raytracing { 520 } else { 0 }
+                + hw_rt_vram_mb as i64
                 - (wf_vram_save as i64))
                 .max(512) as u64;
             if c_fps >= est_cpu_fps_cap * 1.08 && c_vram <= usable_vram_mb {
@@ -1842,6 +1896,7 @@ pub fn solve_ark_boost_plan_opts(audit: &ArkHostAudit, opts: &ArkSolveOpts) -> A
             || (disp_px <= 3_700_000 && usable_vram_mb >= 7_000)
             || usable_vram_mb >= 14_000;
         if !is_uma
+            && !tsr_turbo_eff
             && allow_fp16
             && tsr_200_ok
             && upscaler == ArkUpscaler::Tsr
@@ -1853,8 +1908,86 @@ pub fn solve_ark_boost_plan_opts(audit: &ArkHostAudit, opts: &ArkSolveOpts) -> A
             cpu_bound_reinvested = true;
         }
     }
+    let mut auto_bandit_delta = 0i32;
+    let mut bandit_updates = 0u64;
+    let mut bandit_arm_idx = 2usize;
+    let mut bandit_lumen_shift = 0i8;
+    let mut bandit_note = String::new();
+    if opts.auto_bandit && opts.scale_step_delta == 0 {
+        let bandit = crate::ue5_boost_stoch::Ue5SessionBandit::load_for_game("ark");
+        bandit_updates = bandit.updates;
+        bandit_arm_idx = bandit.last_applied_arm.min(4);
+        if bandit.updates >= 3 {
+            let (v_pct, g_pct, avg_f, p01_f, spills) = if let Some(cal) = &audit.session_calib {
+                (cal.peak_vram_pct as f64, cal.gpu_util_pct as f64, cal.avg_fps as f64, cal.p01_low_fps as f64, cal.spill_events)
+            } else {
+                (65.0, 85.0, est_base_fps as f64, (est_base_fps * 0.85) as f64, 0)
+            };
+            let feat8 = crate::ue5_boost_stoch::ue5_bandit_feat8(
+                v_pct, g_pct, avg_f, p01_f, disp_hz.clamp(30.0, 360.0),
+                spills, is_uma, (audit.ram_mb as f64) / 1024.0,
+            );
+            let mut b_rng = crate::deep_entropy_stream::DeepEntropyStream::from_hw_lhl("ark_auto_bandit");
+            let (mut cand_sc, mut delta, picked_arm, l_shift) = crate::ue5_boost_stoch::apply_ue5_bandit_tuning(
+                &bandit, &feat8, scale_pct, min_s, max_s, &mut b_rng,
+            );
+            if delta != 0 && is_vendor_upscaler && !matches!(cand_sc, 50 | 58 | 67 | 77 | 100) {
+                let presets: [u32; 5] = [50, 58, 67, 77, 100];
+                if let Some(&snapped) = presets
+                    .iter()
+                    .filter(|&&p| p >= min_s && p <= max_s)
+                    .min_by_key(|&&p| p.abs_diff(cand_sc))
+                {
+                    cand_sc = snapped;
+                    delta = cand_sc as i32 - scale_pct as i32;
+                }
+            }
+            if delta != 0 {
+                let c_vram_raw = ark_estimate_vram_mb(
+                    tier, disp_w, disp_h, cand_sc, stream_pool, nanite_pool, vsm_pages, atlas_px,
+                    use_fp16, vol_clouds, vol_fog, lumen_global_sdf_res, lumen_card_max_res, lumen_gi_method,
+                );
+                let c_vram = ((c_vram_raw as i64) + solved_sub_vram_delta + parity_vram_mb
+                    + fg_vram_mb as i64
+                    + hw_rt_vram_mb as i64
+                    - (wf_vram_save as i64))
+                    .max(512) as u64;
+                if c_vram <= usable_vram_mb || cand_sc < scale_pct {
+                    scale_pct = cand_sc;
+                    auto_bandit_delta = delta;
+                    bandit_arm_idx = picked_arm;
+                    bandit_lumen_shift = l_shift;
+                    est_base_fps = (eff_tf * 8.2 * eff_relief * hw_rt_fps_mul * fg_base_mul * turbo_fps_mul
+                        / ((scale_pct as f32 / 56.0).powf(1.85) * px_ratio))
+                        .clamp(10.0, 540.0);
+                    est_vram_mb = c_vram;
+                    bandit_note = format!(" | AutoBandit({delta:+}%, arm={bandit_arm_idx}, n={bandit_updates})");
+                } else {
+                    bandit_arm_idx = 2;
+                }
+            } else {
+                bandit_arm_idx = picked_arm;
+                bandit_lumen_shift = l_shift;
+                if bandit.rollback_recommended {
+                    bandit_note = format!(" | AutoBandit(rollback arm={bandit_arm_idx}, n={bandit_updates})");
+                }
+            }
+        }
+    }
     let cpu_bound_likely = est_base_fps >= est_cpu_fps_cap * 0.92
         && est_cpu_fps_cap < (final_cap as f32) * 1.15;
+    let d3d12_max_frame_latency = if cpu_bound_likely
+        || cpu_bound_reinvested
+        || hdr4k30
+        || optiflow_backend != ArkOptiFlowBackend::Off
+        || !(audit.gpu_vendor == GpuVendor::Nvidia && !zero_gpu)
+        || tier <= ArkGpuTier::Tier1Budget2Tflop
+        || is_uma
+    {
+        2u32
+    } else {
+        1u32
+    };
     let internal_w = (((disp_w as f32 * scale_pct as f32) / 100.0).round() as u32).max(480);
     let internal_h = (((disp_h as f32 * scale_pct as f32) / 100.0).round() as u32).max(270);
 
@@ -1893,7 +2026,10 @@ pub fn solve_ark_boost_plan_opts(audit: &ArkHostAudit, opts: &ArkSolveOpts) -> A
         + if nanite_edge >= 2.0 { 0.12 } else { 0.0 }
         + lumen_opt_delta.max(0.0))
         .max(1.0);
-    let est_stock_fps = (est_base_fps / stock_load_mul).clamp(4.0, 540.0);
+    let est_stock_base_fps = (eff_tf * 8.2 * eff_relief * fg_base_mul
+        / ((scale_pct as f32 / 56.0).powf(1.85) * px_ratio))
+        .clamp(10.0, 540.0);
+    let est_stock_fps = (est_stock_base_fps / stock_load_mul).clamp(4.0, 540.0);
     let est_stock_vram_mb = ark_estimate_vram_mb(
         ArkGpuTier::Tier4Enthusiast16Gb, disp_w, disp_h, scale_pct,
         stream_pool.max(2_048) + 768, 768, 4096, 4096, true, true, true, 252, 256, 1,
@@ -1939,7 +2075,7 @@ pub fn solve_ark_boost_plan_opts(audit: &ArkHostAudit, opts: &ArkSolveOpts) -> A
             {
                 continue;
             }
-            let c_fps = (eff_tf * 8.2 * st_relief * hw_rt_fps_mul * fg_base_mul
+            let c_fps = (eff_tf * 8.2 * st_relief * hw_rt_fps_mul * fg_base_mul * turbo_fps_mul
                 / ((sc as f32 / 56.0).powf(1.85) * px_ratio))
                 .clamp(10.0, 540.0);
             let c_vram_raw = ark_estimate_vram_mb(
@@ -1947,7 +2083,7 @@ pub fn solve_ark_boost_plan_opts(audit: &ArkHostAudit, opts: &ArkSolveOpts) -> A
                 use_fp16, st_cl, st_fg, lumen_global_sdf_res, lumen_card_max_res, lumen_gi_method,
             );
             let c_vram = ((c_vram_raw as i64) + st_vram_delta + fg_vram_mb as i64
-                + if lumen_hw_raytracing { 520 } else { 0 } - (st_wf_save as i64))
+                + hw_rt_vram_mb as i64 - (st_wf_save as i64))
                 .max(512) as u64;
             if c_vram <= usable_vram_mb || sc == scale_pct {
                 let mut pt = pt_for(sc, c_vram, c_fps);
@@ -1996,21 +2132,66 @@ pub fn solve_ark_boost_plan_opts(audit: &ArkHostAudit, opts: &ArkSolveOpts) -> A
     }
     if opts.respect_ingame {
         if let Some(ip) = &loaded_prefs {
-            if let Some(v) = ip.sg_texture { sg_texture = sg_texture.max(v); }
-            if let Some(v) = ip.sg_view_distance { sg_view_distance = sg_view_distance.max(v); }
-            if let Some(v) = ip.sg_foliage { sg_foliage = sg_foliage.max(v); }
-            if let Some(v) = ip.sg_gi { sg_gi = sg_gi.max(v); }
-            if let Some(v) = ip.sg_shadow { sg_shadow = sg_shadow.max(v); }
-            if let Some(v) = ip.sg_reflection { sg_reflection = sg_reflection.max(v); }
-            if let Some(v) = ip.sg_effects { sg_effects = sg_effects.max(v); }
-            if let Some(v) = ip.sg_postprocess { sg_postprocess = sg_postprocess.max(v); }
-            if let Some(v) = ip.sg_shading { sg_shading = sg_shading.max(v); }
-            if let Some(v) = ip.sg_aa { sg_aa = sg_aa.max(v); }
+            let merge_sg = |cur: u32, v: u32| if opts.keep_all_on { cur.max(v) } else { v.min(4) };
+            if let Some(v) = ip.sg_texture { sg_texture = merge_sg(sg_texture, v); }
+            if let Some(v) = ip.sg_view_distance { sg_view_distance = merge_sg(sg_view_distance, v); }
+            if let Some(v) = ip.sg_foliage { sg_foliage = merge_sg(sg_foliage, v); }
+            if let Some(v) = ip.sg_gi { sg_gi = merge_sg(sg_gi, v); }
+            if let Some(v) = ip.sg_shadow { sg_shadow = merge_sg(sg_shadow, v); }
+            if let Some(v) = ip.sg_reflection { sg_reflection = merge_sg(sg_reflection, v); }
+            if let Some(v) = ip.sg_effects { sg_effects = merge_sg(sg_effects, v); }
+            if let Some(v) = ip.sg_postprocess { sg_postprocess = merge_sg(sg_postprocess, v); }
+            if let Some(v) = ip.sg_shading { sg_shading = merge_sg(sg_shading, v); }
+            if let Some(v) = ip.sg_aa { sg_aa = merge_sg(sg_aa, v); }
         }
     }
 
-    let tsr_history_pct = if tsr_sel >= 2 || tsr_history_pct_bonus { 200 } else { 100 };
-    let tsr_rejection_samples = if flagship_full { 3 } else { 2 };
+    if software_pt_active {
+        lumen_trace_mesh_sdfs = true;
+        lumen_mesh_sdf_dist_cm = lumen_mesh_sdf_dist_cm.max(240.0);
+        lumen_srao_bent_normal = !lumen_diffuse_ssao_pre;
+        lumen_trans_front_layer = true;
+        lumen_refl_foliage_max_rough = 0.0;
+        lumen_radiosity_update = (lumen_radiosity_update / 2).max(16);
+    }
+    let hw_rt_skip_backface = opts.rt_mode == ArkRtMode::HybridHwRt;
+    let hw_rt_far_field = opts.rt_mode != ArkRtMode::HybridHwRt && flagship_full;
+    let hw_rt_sw_gather_hybrid = opts.rt_mode == ArkRtMode::HybridHwRt;
+    let hw_rt_translucent_refract = opts.rt_mode == ArkRtMode::NativeHwRt && flagship_full;
+    if opts.rt_mode == ArkRtMode::HybridHwRt {
+        lumen_refl_foliage_max_rough = 0.0;
+    }
+    let hdr10_mode = hdr4k30 || audit.hdr10_active;
+    let (tsr_history_pct, tsr_sample_count, tsr_rejection_samples, tsr_update_quality, tsr_rejection_aa_quality, tsr_tile_overscan, tsr_velocity_clamp_samples, vrs_conservative) =
+        if tsr_turbo_eff {
+            if !hdr10_mode {
+                use_fp16 = false;
+            }
+            lumen_refl_foliage_max_rough = 0.0;
+            lumen_srao_downsample = 2;
+            if !lumen_srao_bent_normal {
+                lumen_irradiance_format = 1;
+            }
+            probe_ds = probe_ds.max(32);
+            (100u32, 8u32, 1u32, 2u32, 1u32, 2u32, 2u32, false)
+        } else {
+            let h_pct = if tsr_sel >= 2 || tsr_history_pct_bonus { 200 } else { 100 };
+            let r_smp = if flagship_full { 3 } else { 2 };
+            let s_cnt = if is_max_fps_1tf { 8 } else if tier >= ArkGpuTier::Tier3UpperMid10Gb { 32 } else { 16 };
+            (h_pct, s_cnt, r_smp, 3u32, 2u32, 3u32, 4u32, true)
+        };
+    if lumen_quality == ArkLumenQuality::Auto {
+        if bandit_lumen_shift < 0 {
+            probe_ds = (probe_ds * 2).min(32);
+        } else if bandit_lumen_shift > 0 && !tsr_turbo_eff {
+            probe_ds = (probe_ds / 2).max(probe_ds.min(16));
+        }
+    }
+    let (chaos_cloth_substeps, chaos_cloth_iters) = match physics_tier {
+        ArkPhysicsTier::CompactUma => (1u32, 2u32),
+        ArkPhysicsTier::BalancedParallel => (2u32, 3u32),
+        ArkPhysicsTier::FlagshipHighRate => (3u32, 4u32),
+    };
     let lumen_radiance_probe_res = if flagship_full { 32 } else { 16 };
     let lumen_card_refresh = if flagship_full { 0.25 } else { 0.125 };
     let vsm_lod_bias_local = if flagship_full { -0.50 } else if tier == ArkGpuTier::Tier4Enthusiast16Gb { 0.0 } else { 0.50 };
@@ -2024,18 +2205,29 @@ pub fn solve_ark_boost_plan_opts(audit: &ArkHostAudit, opts: &ArkSolveOpts) -> A
     // Cross-Setting Invariant #4: keep OneFrameThreadLag enabled (WukongBoost v3.6.0 parity — eliminates 20-35% CPU stall)
     let one_frame_thread_lag = true;
     let use_vsync = hdr4k30;
-    let hdr10_mode = hdr4k30 || audit.hdr10_active;
-    // Cross-Setting Invariant #3: cap tonemap sharpen under HDR10 to avoid bright specular halos
-    let raw_sharpen: f32 = if scale_pct <= 56 { 0.45 } else { 0.0 };
+    let tsr_flicker_max_luma = if map_biome == ArkMapBiome::AberrationCave || hdr10_mode {
+        2.5f32
+    } else {
+        4.0f32
+    };
+    // Cross-Setting Invariant #3: cap tonemap sharpen under HDR10 to avoid bright specular halos;
+    // compensate +0.10 sharpness when Turbo-TSR softens temporal history.
+    let base_sharpen: f32 = if scale_pct <= 56 { 0.45 } else { 0.0 };
+    let raw_sharpen: f32 = if tsr_turbo_eff && scale_pct <= 56 {
+        0.55
+    } else if tsr_turbo_eff {
+        0.10
+    } else {
+        base_sharpen
+    };
     let tonemap_sharpen = if hdr10_mode { raw_sharpen.min(0.25) } else { raw_sharpen };
-    let skeletal_mesh_lod_bias = if tier <= ArkGpuTier::Tier1Budget2Tflop { 1u32 } else { 0u32 };
-    let mut bloom_quality = if tier <= ArkGpuTier::Tier1Budget2Tflop { 1u32 } else if flagship_full { 4u32 } else { 2u32 };
-    let translucency_vol_dim = if tier <= ArkGpuTier::Tier1Budget2Tflop { 32u32 } else if flagship_full { 64u32 } else { 48u32 };
+    let skeletal_mesh_lod_bias = if tier <= ArkGpuTier::Tier1Budget2Tflop || flagship_vram_clamped { 1u32 } else { 0u32 };
+    let mut bloom_quality = if tier <= ArkGpuTier::Tier1Budget2Tflop || flagship_vram_clamped { 1u32 } else if flagship_full { 4u32 } else { 2u32 };
+    let translucency_vol_dim = if tier <= ArkGpuTier::Tier1Budget2Tflop || flagship_vram_clamped { 32u32 } else if flagship_full { 64u32 } else { 48u32 };
     let gtao_downsample = if flagship_full { 0 } else { 1 };
     let sss_half_res = !flagship_full;
-    let mut water_single_layer_refl = tier >= ArkGpuTier::Tier2ApuMid6Gb
-        || (opts.keep_all_on && !is_uma);
-    if opts.keep_all_on || opts.profile == ArkGameplayProfile::PveScenic {
+    let mut water_single_layer_refl = tier >= ArkGpuTier::Tier2ApuMid6Gb;
+    if opts.keep_all_on || opts.profile == ArkGameplayProfile::PveScenic || software_pt_active {
         water_single_layer_refl = true;
     }
     let mut view_distance_scale = if flagship_full { 1.25f32 } else { 1.0f32 };
@@ -2136,6 +2328,9 @@ pub fn solve_ark_boost_plan_opts(audit: &ArkHostAudit, opts: &ArkSolveOpts) -> A
             }
         }
     }
+    if opts.rt_mode == ArkRtMode::HybridHwRt {
+        lumen_far_field = false;
+    }
     let mut water_refract_ds = if tier <= ArkGpuTier::Tier2ApuMid6Gb
         || map_biome == ArkMapBiome::DesertExpanse
     {
@@ -2147,13 +2342,13 @@ pub fn solve_ark_boost_plan_opts(audit: &ArkHostAudit, opts: &ArkSolveOpts) -> A
     let sky_sample_max = if tier <= ArkGpuTier::Tier1Budget2Tflop
         || map_biome == ArkMapBiome::AberrationCave
     {
-        32u32
+        16u32
     } else if flagship_full
         || (map_biome == ArkMapBiome::DesertExpanse && tier >= ArkGpuTier::Tier3UpperMid10Gb)
     {
-        128u32
+        48u32
     } else {
-        64u32
+        24u32
     };
     let sky_aerial_lut_w = if tier <= ArkGpuTier::Tier1Budget2Tflop { 16u32 } else { 32u32 };
     let cloud_sample_min = 2u32;
@@ -2219,34 +2414,35 @@ pub fn solve_ark_boost_plan_opts(audit: &ArkHostAudit, opts: &ArkSolveOpts) -> A
     } else {
         1.00f32
     };
-    let lumen_card_capture_factor = if tier <= ArkGpuTier::Tier1Budget2Tflop {
-        0.50f32
+    let lumen_card_capture_factor = if tier <= ArkGpuTier::Tier1Budget2Tflop || flagship_vram_clamped {
+        128.0f32
     } else if tier <= ArkGpuTier::Tier3UpperMid10Gb {
-        0.75f32
+        64.0f32
     } else {
-        1.00f32
+        32.0f32
     };
     let lumen_rad_cache_extent_cm = if map_biome == ArkMapBiome::AberrationCave
         || tier <= ArkGpuTier::Tier1Budget2Tflop
+        || flagship_vram_clamped
     {
-        12_000u32
+        2_000u32
     } else if tier >= ArkGpuTier::Tier4Enthusiast16Gb
         || (map_biome == ArkMapBiome::DesertExpanse && tier >= ArkGpuTier::Tier3UpperMid10Gb)
     {
-        35_000u32
+        3_500u32
     } else {
-        20_000u32
+        2_500u32
     };
     let water_tiled_composite = true;
     let cloud_shadow_spatial_filter = true;
     let cloud_hq_aerial = flagship_full
         || (tier >= ArkGpuTier::Tier3UpperMid10Gb && map_biome == ArkMapBiome::DesertExpanse);
-    let vsm_max_ray_angle_deg = if tier <= ArkGpuTier::Tier1Budget2Tflop {
-        0.08f32
-    } else if tier <= ArkGpuTier::Tier3UpperMid10Gb {
-        0.05f32
-    } else {
+    let vsm_max_ray_angle_deg = if tier <= ArkGpuTier::Tier1Budget2Tflop || flagship_vram_clamped {
         0.03f32
+    } else if tier <= ArkGpuTier::Tier3UpperMid10Gb {
+        0.04f32
+    } else {
+        0.05f32
     };
     let vsm_max_pages_evict = if tier <= ArkGpuTier::Tier2ApuMid6Gb { 16u32 } else { 32u32 };
     let landscape_lod_dist_scale = if tier <= ArkGpuTier::Tier1Budget2Tflop {
@@ -2296,7 +2492,11 @@ pub fn solve_ark_boost_plan_opts(audit: &ArkHostAudit, opts: &ArkSolveOpts) -> A
     let vsm_lod_bias_dir_moving = vsm_lod_bias_dir + vsm_lod_add;
     let vsm_lod_bias_local_moving = vsm_lod_bias_local + vsm_lod_add;
     let vsm_mark_coarse_pages = true;
-    let hw_rt_max_iterations = if base_vram_mb >= 20_000 { 8_192u32 } else { 4_096u32 };
+    let hw_rt_max_iterations = if base_vram_mb >= 20_000 && opts.rt_mode != ArkRtMode::HybridHwRt {
+        8_192u32
+    } else {
+        4_096u32
+    };
     let hw_rt_pullback_bias = 8.0f32;
     let sss_checkerboard = !flagship_full;
     let gtao_thickness_blend = 0.50f32;
@@ -2380,6 +2580,9 @@ pub fn solve_ark_boost_plan_opts(audit: &ArkHostAudit, opts: &ArkSolveOpts) -> A
     }
     if opts.profile != ArkGameplayProfile::Standard {
         note.push_str(&format!(" | Profile={}", opts.profile.label()));
+    }
+    if !bandit_note.is_empty() {
+        note.push_str(&bandit_note);
     }
 
     let storage_kind = audit.storage_kind;
@@ -2561,9 +2764,10 @@ pub fn solve_ark_boost_plan_opts(audit: &ArkHostAudit, opts: &ArkSolveOpts) -> A
         view_mip_bias_offset,
         tsr_history_pct,
         tsr_r11g11b10: !use_fp16,
-        tsr_sample_count: if is_max_fps_1tf { 8 } else if tier >= ArkGpuTier::Tier3UpperMid10Gb { 32 } else { 16 },
+        tsr_sample_count,
         tsr_rejection_samples,
         tsr_flicker_period,
+        tsr_flicker_max_luma,
         volumetric_clouds: vol_clouds,
         cloud_ray_steps: cloud_steps,
         cloud_shadow_map: cloud_shadow,
@@ -2660,6 +2864,16 @@ pub fn solve_ark_boost_plan_opts(audit: &ArkHostAudit, opts: &ArkSolveOpts) -> A
         streaming_pool_mb: stream_pool,
         streaming_temp_mb: stream_temp,
         streaming_frames_update,
+        fast_load: false,
+        stream_async_time_limit_ms,
+        stream_priority_extra_ms,
+        stream_actors_update_ms,
+        stream_unreg_comp_ms,
+        d3d12_max_frame_latency,
+        auto_bandit_delta,
+        bandit_updates,
+        bandit_arm_idx,
+        bandit_lumen_shift,
         vt_pool_scale: vt_scale,
         vt_max_uploads: vt_up,
         max_anisotropy: aniso,
@@ -2688,6 +2902,8 @@ pub fn solve_ark_boost_plan_opts(audit: &ArkHostAudit, opts: &ArkSolveOpts) -> A
         chaos_cloth_parallel,
         chaos_cloth_enabled,
         chaos_cloth_min_batch,
+        chaos_cloth_substeps,
+        chaos_cloth_iters,
         chaos_rban_enabled,
         chaos_rban_substeps,
         chaos_aabb_slice_sec,
@@ -2774,6 +2990,18 @@ pub fn solve_ark_boost_plan_opts(audit: &ArkHostAudit, opts: &ArkSolveOpts) -> A
         hw_rt_lighting_mode,
         hw_rt_max_iterations,
         hw_rt_pullback_bias,
+        rt_mode: opts.rt_mode,
+        software_pt_active,
+        tsr_turbo: tsr_turbo_eff,
+        tsr_update_quality,
+        tsr_rejection_aa_quality,
+        tsr_tile_overscan,
+        tsr_velocity_clamp_samples,
+        hw_rt_skip_backface,
+        hw_rt_far_field,
+        hw_rt_sw_gather_hybrid,
+        hw_rt_translucent_refract,
+        vrs_conservative,
         sss_checkerboard,
         gtao_thickness_blend,
         tsr_velocity_hole_filling,

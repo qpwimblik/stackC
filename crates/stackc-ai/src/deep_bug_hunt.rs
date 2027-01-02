@@ -1157,6 +1157,29 @@ fn run_runtime_invariant_probes(pool: &ParallelPool) -> Vec<RawFinding> {
         });
     }
 
+    // Phase 3: LHL differential fuzzing across stackC VM/optimizer, E-Graph certification, and SAT portfolio
+    let fz = crate::deep_fuzz_opt::run_lhl_differential_fuzz_suite(8, 8, 4);
+    for d in fz.discrepancies {
+        out.push(RawFinding {
+            category: "lhl_diff_fuzz".into(),
+            severity: "CRITICAL".into(),
+            file: "__runtime_invariants__".into(),
+            line: d.case_idx + 1,
+            sig: format!("fuzz_{}_{}", d.oracle, d.case_idx),
+            symptom: format!(
+                "{} [seed={}]: {}",
+                d.symptom,
+                d.seed_hex.get(..12).unwrap_or(d.seed_hex.as_str()),
+                d.snippet.chars().take(120).collect::<String>()
+            ),
+            fix_proposal: format!(
+                "Replay with DeepEntropyStream::from_seed_hex(\"{}\", \"deep_bug_hunt_fuzz\") to bisect {}",
+                d.seed_hex, d.oracle
+            ),
+            verify_oracle: "U:deep(bug_hunt)".into(),
+        });
+    }
+
     out
 }
 

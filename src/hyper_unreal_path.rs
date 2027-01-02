@@ -690,6 +690,90 @@ float HuPathRand01(inout uint state) {
     return (float)w * (1.0 / 4294967296.0);
 }
 
+// Fast Laine-Karras Owen permutation hash (SM5.0/SM6 warning-free).
+uint HuOwenScramble32(uint x, uint seed) {
+    x += seed;
+    x ^= x * 0x6C50B47Cu;
+    x ^= x * 0xB82F1E52u;
+    x ^= x * 0xC7AFE638u;
+    x ^= x * 0x8D22F6E6u;
+    return x;
+}
+
+// Owen-scrambled Sobol2D low-discrepancy sample in [0, 1)^2.
+float2 HuOwenSobol2D(uint sampleIdx, uint seed) {
+    uint x = reversebits(sampleIdx);
+    uint ox = HuOwenScramble32(x, seed ^ 0x9E3779B9u);
+    uint y = 0u;
+    uint v = 0x80000000u;
+    uint s = sampleIdx;
+    [unroll]
+    for (uint i = 0u; i < 16u; ++i) {
+        if ((s & 1u) != 0u) {
+            y ^= v;
+        }
+        s >>= 1u;
+        v ^= v >> 1u;
+    }
+    uint oy = HuOwenScramble32(y, seed ^ 0x85EBCA6Bu);
+    return float2((float)ox * (1.0 / 4294967296.0), (float)oy * (1.0 / 4294967296.0));
+}
+
+// Spatiotemporal R2 + golden-ratio Cranley-Patterson blue-noise hash in [0, 1).
+float HuStbnHash01(uint2 px, uint frameIdx, uint sampleIdx) {
+    float r2 = frac((float)(px.x & 63u) * 0.754877666f + (float)(px.y & 63u) * 0.569840291f);
+    float temporal = frac((float)((frameIdx + sampleIdx * 7u) & 63u) * 0.618033989f);
+    uint h = HuOwenScramble32((px.x & 63u) + ((px.y & 63u) << 6u), frameIdx * 0x27D4EB2Du ^ sampleIdx * 0x165667B1u);
+    float micro = (float)h * (1.0 / 4294967296.0) * 0.03125f;
+    return frac(r2 + temporal + micro);
+}
+
+// RGB triangular-PDF anti-banding dither in [-lsbScale, +lsbScale].
+float3 HuTpdfDither3(uint2 px, uint frameIdx, float lsbScale) {
+    float3 u1 = float3(
+        HuStbnHash01(px, frameIdx, 0u),
+        HuStbnHash01(px, frameIdx, 1u),
+        HuStbnHash01(px, frameIdx, 2u)
+    );
+    float3 u2 = float3(
+        HuStbnHash01(px + uint2(17u, 31u), frameIdx + 3u, 0u),
+        HuStbnHash01(px + uint2(17u, 31u), frameIdx + 3u, 1u),
+        HuStbnHash01(px + uint2(17u, 31u), frameIdx + 3u, 2u)
+    );
+    return (u1 + u2 - 1.0) * lsbScale;
+}
+
+// Blue-noise rotated polar PatchMatch optical-flow probe offset.
+float2 HuPatchMatchJitterOffset(uint2 px, uint frameIdx, uint iterIdx, float radiusPx) {
+    float2 u = HuOwenSobol2D(iterIdx + ((px.x + px.y * 13u) & 15u), frameIdx * 0x9E3779B9u);
+    float ang = (u.x + HuStbnHash01(px, frameIdx, iterIdx)) * (2.0 * HU_PATH_PI);
+    float r = sqrt(saturate(u.y)) * max(radiusPx, 0.0);
+    return float2(cos(ang), sin(ang)) * r;
+}
+
+HuReservoirGI HuReservoirUpdateStbn(
+    HuReservoirGI r,
+    float3 candHitPos,
+    float3 candHitN,
+    float3 candRadiance,
+    float targetPdf,
+    float sourcePdf,
+    uint2 px,
+    uint frameIdx,
+    uint sampleIdx
+) {
+    float w = targetPdf / max(sourcePdf, 1e-5);
+    r.WeightSum += max(w, 0.0);
+    r.SampleCount += 1u;
+    if (r.WeightSum > 1e-7 && HuStbnHash01(px, frameIdx, sampleIdx) * r.WeightSum < w) {
+        r.HitPos = candHitPos;
+        r.HitNormal = candHitN;
+        r.Radiance = candRadiance;
+        r.TargetPdf = max(targetPdf, 0.0);
+    }
+    return r;
+}
+
 float HuReservoirJacobian(float3 srcX, float3 dstX, float3 hitP, float3 hitN) {
     float3 dSrc = hitP - srcX;
     float3 dDst = hitP - dstX;
@@ -1398,6 +1482,169 @@ void HuHyperTsr6ResolveCS(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_Grou
     gTsrOutTex[dtid.xy] = float4(outRgb, 1.0);
 }
 #endif
+
+// ============================================================================
+// 6. Cross-Vendor Compute Path Tracing (Plucker/Morton-23 + VRRT + STBN ReSTIR)
+// ============================================================================
+
+uint HuExpandBits10(uint v) {
+    v = (v | (v << 16u)) & 0x030000FFu;
+    v = (v | (v <<  8u)) & 0x0300F00Fu;
+    v = (v | (v <<  4u)) & 0x030C30C3u;
+    v = (v | (v <<  2u)) & 0x09249249u;
+    return v;
+}
+
+// Octahedral Plucker ray coherence + 2-bit roughness tier Morton key (cross-vendor L2 locality).
+uint HuPluckerMortonRayKey(float3 ro, float3 rd, float roughness) {
+    float3 d = rd * rsqrt(max(dot(rd, rd), 1e-12));
+    float3 m = cross(ro, d);
+    float invL1 = rcp(max(abs(d.x) + abs(d.y) + abs(d.z), 1e-6));
+    float ox = d.x * invL1;
+    float oy = d.y * invL1;
+    if (d.z < 0.0) {
+        float nx = (1.0 - abs(oy)) * (ox >= 0.0 ? 1.0 : -1.0);
+        float ny = (1.0 - abs(ox)) * (oy >= 0.0 ? 1.0 : -1.0);
+        ox = nx;
+        oy = ny;
+    }
+    uint dx = (uint)clamp((ox * 0.5 + 0.5) * 255.0, 0.0, 255.0);
+    uint dy = (uint)clamp((oy * 0.5 + 0.5) * 255.0, 0.0, 255.0);
+    uint mx = (uint)clamp((m.x * 0.05 + 0.5) * 3.0, 0.0, 3.0);
+    uint my = (uint)clamp((m.y * 0.05 + 0.5) * 3.0, 0.0, 3.0);
+    uint tier = (uint)clamp(roughness * 3.0 + 0.5, 0.0, 3.0);
+    uint xKey = (dx << 2u) | mx;
+    uint yKey = (dy << 2u) | my;
+    uint mort = HuExpandBits10(xKey) | (HuExpandBits10(yKey) << 1u);
+    return (mort & 0x3FFFFFFFu) | (tier << 30u);
+}
+
+// Variable-Rate Ray Tracing gate skipping high-roughness foliage & flat alternating pixels.
+bool HuVrrtShouldTrace(uint2 px, uint frameIdx, float roughness, float maxRoughness, float foliageMask, float lumaGrad) {
+    if (foliageMask > 0.5 && roughness > 0.08) {
+        return false;
+    }
+    if (roughness > maxRoughness) {
+        return false;
+    }
+    if (lumaGrad < 0.015 && roughness > 0.35) {
+        return (((px.x + px.y + frameIdx) & 1u) == 0u);
+    }
+    return true;
+}
+
+#ifdef HU_HYPERPATH_DEFINE_CPT_CS
+#ifdef HU_UE_SHADER_PARAMS
+    uint2 gCptDims;
+    uint gCptFrameIdx;
+    float gCptMaxRoughness;
+    float3 gCptCamPos;
+    float gCptDitherLsb;
+    Texture2D<float4> gCptAlbedoRoughTex;
+    Texture2D<float4> gCptNormalFoliageTex;
+    Texture2D<float4> gCptPrevRadTex;
+    Texture2D<float2> gCptMotionPxTex;
+    RWTexture2D<float4> gCptOutRadTex;
+#else
+cbuffer HuCptParams : register(b0) {
+    uint2 gCptDims;
+    uint gCptFrameIdx;
+    float gCptMaxRoughness;
+    float3 gCptCamPos;
+    float gCptDitherLsb;
+};
+Texture2D<float4> gCptAlbedoRoughTex : register(t0);
+Texture2D<float4> gCptNormalFoliageTex : register(t1);
+Texture2D<float4> gCptPrevRadTex : register(t2);
+Texture2D<float2> gCptMotionPxTex : register(t3);
+RWTexture2D<float4> gCptOutRadTex : register(u0);
+#endif
+
+[numthreads(8, 8, 1)]
+void HuComputePathTraceCS(uint3 dtid : SV_DispatchThreadID) {
+    if (dtid.x >= gCptDims.x || dtid.y >= gCptDims.y) {
+        return;
+    }
+    int2 p = int2(dtid.xy);
+    float4 albR = gCptAlbedoRoughTex.Load(int3(p, 0));
+    float4 nrmF = gCptNormalFoliageTex.Load(int3(p, 0));
+    float3 N = nrmF.xyz * rsqrt(max(dot(nrmF.xyz, nrmF.xyz), 1e-12));
+    float roughness = clamp(albR.w, 0.04, 1.0);
+    float foliageMask = saturate(nrmF.w);
+
+    float2 mv = gCptMotionPxTex.Load(int3(p, 0));
+    int2 maxC = max(int2(gCptDims) - int2(1, 1), int2(0, 0));
+    int2 prevP = clamp(int2(floor(float2(p) + mv + 0.5)), int2(0, 0), maxC);
+    float4 prevRad = max(gCptPrevRadTex.Load(int3(prevP, 0)), 0.0);
+
+    float lumaGrad = abs(HuPathLuma(albR.rgb) - HuPathLuma(prevRad.rgb));
+    bool doTrace = HuVrrtShouldTrace(dtid.xy, gCptFrameIdx, roughness, max(gCptMaxRoughness, 0.15), foliageMask, lumaGrad);
+    float3 V = float3(0.0, 0.0, 1.0);
+    float3 outRad = prevRad.rgb;
+    float rayKeyNorm = 0.0;
+
+    if (doTrace) {
+        uint seed = dtid.x * 1973u + dtid.y * 9277u + gCptFrameIdx * 26699u + 1u;
+        float2 u = HuOwenSobol2D(gCptFrameIdx & 63u, seed);
+        float phi = u.x * (2.0 * HU_PATH_PI);
+        float cosT = sqrt(saturate(1.0 - u.y));
+        float sinT = sqrt(saturate(u.y));
+        float3 localDir = float3(cos(phi) * sinT, sin(phi) * sinT, cosT);
+        float3 upAxis = (abs(N.z) < 0.99) ? float3(0.0, 0.0, 1.0) : float3(1.0, 0.0, 0.0);
+        float3 T = cross(upAxis, N);
+        T = T * rsqrt(max(dot(T, T), 1e-12));
+        float3 B = cross(N, T);
+        float3 rd = T * localDir.x + B * localDir.y + N * localDir.z;
+
+        uint rKey = HuPluckerMortonRayKey(gCptCamPos, rd, roughness);
+        rayKeyNorm = (float)(rKey & 0x3FFu) * (1.0 / 1024.0);
+
+        float3 tubeN = float3(0.0, 1.0, 0.0);
+        float hitT = HuIntersectSweptTubeCapsule(
+            gCptCamPos, rd,
+            gCptCamPos + float3(-0.4, -0.5, 4.0),
+            gCptCamPos + float3(0.4, 0.5, 4.0),
+            0.35, 0.15, 0.01, 64.0, tubeN
+        );
+        float3 L = (hitT > 0.0) ? tubeN : rd;
+        float3 direct = HuKullaContyGgxMultiScatter(N, V, L, albR.rgb, roughness, 0.15);
+
+        Hu4dZonalBounceProbe pr;
+        pr.L0 = float3(0.0, 0.0, 0.0);
+        pr.Up = float3(0.0, 0.0, 0.0);
+        pr.Dn = float3(0.0, 0.0, 0.0);
+        pr.GlomeDir = N;
+        pr.GlomeW = 0.0;
+        pr = HuInject4dZonalBounce(pr, L, direct + prevRad.rgb * 0.35, 1.0);
+        float3 bounce = HuEval4dZonalBounce(pr, N);
+
+        HuReservoirGI rCur;
+        rCur.HitPos = gCptCamPos + rd * max(hitT, 1.0);
+        rCur.TargetPdf = 0.0;
+        rCur.HitNormal = L;
+        rCur.WeightSum = 0.0;
+        rCur.Radiance = float3(0.0, 0.0, 0.0);
+        rCur.SampleCount = 0u;
+        rCur = HuReservoirUpdateStbn(rCur, rCur.HitPos, L, direct + bounce, max(HuPathLuma(direct + bounce), 0.01), 0.25, dtid.xy, gCptFrameIdx, 0u);
+
+        HuReservoirGI rPrev;
+        rPrev.HitPos = gCptCamPos + N * 2.0;
+        rPrev.TargetPdf = max(HuPathLuma(prevRad.rgb), 0.01);
+        rPrev.HitNormal = N;
+        rPrev.WeightSum = rPrev.TargetPdf * 4.0;
+        rPrev.Radiance = prevRad.rgb;
+        rPrev.SampleCount = 4u;
+
+        uint rngMerge = seed ^ rKey;
+        float flowConf = saturate(1.0 - length(mv) * 0.05);
+        rCur = HuReservoirMerge(rCur, rPrev, gCptCamPos, gCptCamPos + float3(mv, 0.0) * 0.01, flowConf, 12u, rngMerge);
+        outRad = HuReservoirFinalize(rCur);
+    }
+
+    float3 dither = HuTpdfDither3(dtid.xy, gCptFrameIdx, max(gCptDitherLsb, 0.0));
+    gCptOutRadTex[p] = float4(max(outRad + dither, 0.0), saturate(prevRad.w * 0.5 + rayKeyNorm * 0.5));
+}
+#endif
 "#;
 
 /// Zero-dependency C++17/20 `HyperPath` header (`ReservoirGI`, `ZonalBounceProbe4D`, `BudgetGovernor`).
@@ -1675,6 +1922,13 @@ pub const HYPER_UNREAL_TSR6_USF: &str = r#"// HyperUnrealBoost v4.1.0 — RDG Co
 #include "/Engine/Public/Platform.ush"
 #define HU_UE_SHADER_PARAMS 1
 #define HU_HYPERPATH_DEFINE_TSR6_CS 1
+#include "/Plugin/HyperUnrealBoost/Private/HyperUnrealPath.ush"
+"#;
+
+pub const HYPER_UNREAL_COMPUTE_PT_USF: &str = r#"// HyperUnrealBoost v4.1.0 — RDG Compute Shader Entry for Cross-Vendor Compute Path Tracing
+#include "/Engine/Public/Platform.ush"
+#define HU_UE_SHADER_PARAMS 1
+#define HU_HYPERPATH_DEFINE_CPT_CS 1
 #include "/Plugin/HyperUnrealBoost/Private/HyperUnrealPath.ush"
 "#;
 
@@ -2073,13 +2327,17 @@ float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
     float fiber = HuMarschnerFiberLobe(tubeN, float3(0, 1, 0), V, L, 0.28, 0.06);
 
     uint rng = (uint)(pos.x) * 1973u + (uint)(pos.y) * 9277u + 1u;
+    uint2 px = uint2((uint)max(pos.x, 0.0), (uint)max(pos.y, 0.0));
+    float2 sob = HuOwenSobol2D(3u, rng);
+    float2 pmOff = HuPatchMatchJitterOffset(px, 1u, 2u, 2.5);
+    float3 dither = HuTpdfDither3(px, 1u, 0.001);
     HuReservoirGI rA;
     rA.HitPos = float3(0,0,0); rA.TargetPdf = 0; rA.HitNormal = float3(0,1,0); rA.WeightSum = 0; rA.Radiance = float3(0,0,0); rA.SampleCount = 0u;
     HuReservoirGI rB = rA;
-    rA = HuReservoirUpdate(rA, ro + rd * 2.0, tubeN, brdf + bounce, 0.5, 0.25, rng);
+    rA = HuReservoirUpdateStbn(rA, ro + rd * 2.0, tubeN, brdf + bounce, 0.5, 0.25, px, 1u, 0u);
     rB = HuReservoirUpdate(rB, ro + rd * 3.0, tubeN, sss + caust, 0.4, 0.25, rng);
     rA = HuReservoirMerge(rA, rB, ro, ro + float3(0.1, 0.0, 0.0), 0.9, 16u, rng);
-    float3 gi = HuReservoirFinalize(rA);
+    float3 gi = HuReservoirFinalize(rA) + dither + float3(sob.x, sob.y, pmOff.x) * 1e-4;
 
     float3 patch[9];
     [unroll] for (uint i = 0u; i < 9u; ++i) patch[i] = gi + 0.01 * (float)i;
@@ -2092,9 +2350,11 @@ float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
 "#;
         let pyr_src = "#define HU_HYPERPATH_DEFINE_PYRAMID_CS 1\n#include \"HyperUnrealPath.ush\"\n";
         let tsr6_src = "#define HU_HYPERPATH_DEFINE_TSR6_CS 1\n#include \"HyperUnrealPath.ush\"\n";
+        let cpt_src = "#define HU_HYPERPATH_DEFINE_CPT_CS 1\n#include \"HyperUnrealPath.ush\"\n";
         fs::write(dir.join("test_path_ps.hlsl"), ps_src).expect("write ps");
         fs::write(dir.join("test_pyr_cs.hlsl"), pyr_src).expect("write pyr");
         fs::write(dir.join("test_tsr6_cs.hlsl"), tsr6_src).expect("write tsr6");
+        fs::write(dir.join("test_cpt_cs.hlsl"), cpt_src).expect("write cpt");
 
         let targets = [
             ("ps_6_0", "main", "test_path_ps.hlsl", "path_ps.dxil"),
@@ -2102,6 +2362,7 @@ float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
             ("cs_6_0", "HuOptiFlowPyramidLevelCS", "test_pyr_cs.hlsl", "pyr.dxil"),
             ("cs_6_0", "HuDisentangledReflFlowCS", "test_pyr_cs.hlsl", "refl.dxil"),
             ("cs_6_0", "HuHyperTsr6ResolveCS", "test_tsr6_cs.hlsl", "tsr6.dxil"),
+            ("cs_6_0", "HuComputePathTraceCS", "test_cpt_cs.hlsl", "cpt.dxil"),
         ];
         for (prof, entry, src_name, out_name) in targets {
             let out = std::process::Command::new(&dxc)

@@ -12,13 +12,17 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Instant;
 
 use stackc::altbt_swar::BalTrit64;
+use stackc::deep_entropy_stream::DeepEntropyStream;
 use stackc::deep_lm4_cuda::probe_lm4_gpu_status;
 use stackc::deep_neuro_math::{
-    hf_smooth_route_score, swar21_pack_objectives, swar21_pareto_nondominated, RlsLinUcb,
+    hf_smooth_route_score, swar21_pack_objectives, swar21_pareto_nondominated, SqrtRlsLinUcb,
 };
+use crate::hyperwin_data_stoch::{sample_macroblock_lhs, TpdfDitherTile64};
+use crate::hyperwin_gov_opt::gov_thompson_score;
 use stackc::hf_vision::{extract_tile_seam_trit64, measure_snake_locality_gain, measure_tile_seam_ratio};
 use stackc::ptz_codecs::{ptz_apply_filter, ptz_crans_encode, PtzFilter};
 
@@ -435,10 +439,10 @@ pub fn analyze_panel_cadence(
     }
 }
 
-/// Closed-loop `RlsLinUcb<8>` + `C^2` smooth frame-pacing & swapchain queue controller.
+/// Closed-loop unconditionally SPD `SqrtRlsLinUcb<8>` + Thompson smooth frame-pacing controller.
 #[derive(Clone, Debug)]
 pub struct VideoFpsRlsController {
-    rls: RlsLinUcb<8>,
+    rls: SqrtRlsLinUcb<8>,
 }
 
 impl Default for VideoFpsRlsController {
@@ -450,7 +454,7 @@ impl Default for VideoFpsRlsController {
 impl VideoFpsRlsController {
     pub fn new() -> Self {
         Self {
-            rls: RlsLinUcb::new([0.3; 8], 0.0, 0.45, 0.96),
+            rls: SqrtRlsLinUcb::<8>::new([0.3; 8], 0.0, 0.45, 0.96),
         }
     }
 
@@ -481,14 +485,16 @@ impl VideoFpsRlsController {
             if cadence.cuda_nvrtc_ready { 1.0 } else { 0.0 },
         ];
         let reward = ((smooth as f64) - 0.6 * drop_norm).clamp(0.0, 1.0);
-        let _ = self.rls.update_sherman_morrison(&x, reward);
-        let (_, _, ucb) = self.rls.predict_with_ucb(&x, 0.25);
+        let _ = self.rls.update_bierman(&x, reward);
+        let mut s = DeepEntropyStream::from_hw_lhl("hw_vfps_rls");
+        let (_, ucb, ts) = gov_thompson_score(&self.rls, &x, 0.25, &mut s);
+        let rank_score = 0.75 * ucb + 0.25 * ts;
 
         let mut depth = cadence.recommended_swapchain_depth;
         let label = if ipc.dropped_frames > 0 || ipc.mistimed_frames >= 2 {
             depth = 3;
             "ZERO-DROP Q3 SHIELD".to_string()
-        } else if cadence.strategy_24p == CadenceStrategy::ExactIntegerHold && ucb >= 0.45 {
+        } else if cadence.strategy_24p == CadenceStrategy::ExactIntegerHold && rank_score >= 0.45 {
             if cadence.strategy_60p == CadenceStrategy::DisplayResampleTemporal {
                 format!("24P X{} + 60P RESAMPLE Q{}", cadence.current_hz / 24, depth)
             } else {
@@ -540,9 +546,10 @@ fn measure_baltrit_temporal_tile_skip(prev: &[u8], curr: &[u8], w: usize, h: usi
     if total_tiles == 0 {
         return (0.0, 1.0);
     }
-    let mut deltas = Vec::with_capacity(total_tiles);
-    for ty in 0..th {
-        for tx in 0..tw {
+    let mut deltas = Vec::with_capacity(total_tiles.min(256));
+    if total_tiles > 256 {
+        let mut s = DeepEntropyStream::from_hw_lhl("hw_mblock_lhs");
+        for (tx, ty) in sample_macroblock_lhs(tw, th, 192, &mut s) {
             let mut sum = 0.0f32;
             for py in 0..8 {
                 for px in 0..8 {
@@ -553,16 +560,53 @@ fn measure_baltrit_temporal_tile_skip(prev: &[u8], curr: &[u8], w: usize, h: usi
             }
             deltas.push(sum / 64.0);
         }
+    } else {
+        for ty in 0..th {
+            for tx in 0..tw {
+                let mut sum = 0.0f32;
+                for py in 0..8 {
+                    for px in 0..8 {
+                        let i = ((ty * 8 + py) * w + (tx * 8 + px)) * 4;
+                        let d = (curr[i] as f32 - prev[i] as f32) / 255.0;
+                        sum += d;
+                    }
+                }
+                deltas.push(sum / 64.0);
+            }
+        }
     }
+    let sampled_n = deltas.len().max(1);
     let mut skipped = 0usize;
     for chunk in deltas.chunks(64) {
         let trit = BalTrit64::from_f32_deadzone(chunk, 0.025);
         skipped += chunk.len().saturating_sub(trit.active_count() as usize);
     }
-    let skip_pct = ((skipped as f32) * 100.0) / (total_tiles as f32);
-    let skip_frac = (skipped as f32) / (total_tiles as f32);
+    let skip_pct = ((skipped as f32) * 100.0) / (sampled_n as f32);
+    let skip_frac = (skipped as f32) / (sampled_n as f32);
     let speedup = (1.0 / (1.0 - 0.70 * skip_frac).max(0.32)).clamp(1.0, 3.12);
     (skip_pct, speedup)
+}
+
+/// Quantizes a 10-bit HDR (`0..=1023`) plane to 8-bit `NV12` using a cached L1-resident TPDF blue-noise tile.
+pub fn quantize_hdr10_to_nv12_tpdf_dither(
+    src_u16: &[u16],
+    w: usize,
+    h: usize,
+    frame_idx: u64,
+) -> Vec<u8> {
+    static TILE: OnceLock<TpdfDitherTile64> = OnceLock::new();
+    let tile = TILE.get_or_init(|| {
+        let mut s = DeepEntropyStream::from_hw_lhl("hw_tpdf_dither");
+        TpdfDitherTile64::generate(&mut s)
+    });
+    let len = w.saturating_mul(h).min(src_u16.len());
+    let mut out = Vec::with_capacity(len);
+    for (idx, &val) in src_u16.iter().take(len).enumerate() {
+        let x = idx % w.max(1);
+        let y = idx / w.max(1);
+        out.push(tile.quantize_p010_to_u8_tpdf(val, x, y, frame_idx));
+    }
+    out
 }
 
 fn synthesize_upscaler_variant(base: &[u8], w: usize, h: usize, variant: usize) -> Vec<u8> {

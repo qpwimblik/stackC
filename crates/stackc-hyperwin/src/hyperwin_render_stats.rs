@@ -1193,7 +1193,7 @@ pub fn format_hyperwin_full_stats(
 mod tests {
     use super::*;
     use stackc::deep_hw::HardwareProfile;
-    use stackc::deep_neuro_math::RlsLinUcb;
+    use stackc::deep_neuro_math::SqrtRlsLinUcb;
     use crate::hyperwin_core::{plan_governor_tick, HyperWinConfig};
 
     #[test]
@@ -1254,7 +1254,7 @@ mod tests {
             priority_class: 0,
             paused_low_battery: false,
         };
-        let mut rls = RlsLinUcb::new([0.2; 8], 0.0, 0.5, 0.96);
+        let mut rls = SqrtRlsLinUcb::<8>::new([0.2; 8], 0.0, 0.5, 0.96);
         let rep = plan_governor_tick(hw, Vec::new(), &cfg, &mut rls);
         let mut hist = StatsHistoryRing::new();
         let t0 = Instant::now();

@@ -15,9 +15,11 @@ use std::time::{Instant, UNIX_EPOCH};
 
 use stackc::altbt_swar::BalTrit64;
 use crate::deep_aisat_encoder::{aisat_encode_knowledge_packet, AISAT_STATE_DIM};
+use stackc::deep_entropy_stream::DeepEntropyStream;
 use stackc::deep_io::{
     backup_sibling_path, now_secs, read_text_lossy, sanitize_field, write_durable_with_backup,
 };
+use crate::deep_mem_lsh::{weighted_ares_evict_idx, BalTritLshIndex};
 use stackc::ecstatica_engine::simd_dot_f32;
 use stackc::hyperfocal::hf_asinh_fast_f32;
 use stackc::ptz_codecs::{
@@ -39,6 +41,7 @@ struct EmHotSnapshot {
     #[allow(dead_code)]
     updated_ts: u64,
     engrams: Vec<ExtendedMindEngram>,
+    lsh: BalTritLshIndex,
 }
 
 #[derive(Default)]
@@ -321,12 +324,15 @@ fn em_load_cached_snapshot(ws: &Path) -> Arc<EmHotSnapshot> {
     }
     // Load outside the global mutex so concurrent readers are never stalled on disk I/O.
     let st = em_load_or_init(ws);
+    let sigs: Vec<BalTrit64> = st.engrams.iter().map(|e| e.trit_sig).collect();
+    let lsh = BalTritLshIndex::build(&sigs);
     let snap = Arc::new(EmHotSnapshot {
         version: st.version,
         consolidations: st.consolidations,
         recalls: st.recalls,
         updated_ts: st.updated_ts,
         engrams: st.engrams,
+        lsh,
     });
     let mut g = match mu.lock() {
         Ok(guard) => guard,
@@ -581,23 +587,28 @@ fn em_consolidate_into_state(
 
     let (codec, raw_len, payload) = em_encode_payload(&clipped);
     let mut total_payload: u64 = st.engrams.iter().map(|e| 116 + e.payload.len() as u64).sum();
+    let mut ares_stream = if st.engrams.len() >= EM_MAX_ENGRAMS
+        || total_payload + payload.len() as u64 > EM_SOFT_CAP_BYTES
+    {
+        Some(DeepEntropyStream::from_hw_lhl("em_ares_evict"))
+    } else {
+        None
+    };
     while !st.engrams.is_empty()
         && (st.engrams.len() >= EM_MAX_ENGRAMS || total_payload + payload.len() as u64 > EM_SOFT_CAP_BYTES)
     {
-        let ev_idx = st
+        let items: Vec<(f64, bool)> = st
             .engrams
             .iter()
-            .enumerate()
-            .filter(|(_, e)| (e.flags & EM_FLAG_ANCHOR) == 0)
-            .min_by(|a, b| a.1.salience.total_cmp(&b.1.salience).then_with(|| a.1.ts.cmp(&b.1.ts)))
-            .map(|(i, _)| i)
-            .or_else(|| {
-                st.engrams
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, e)| e.ts)
-                    .map(|(i, _)| i)
-            });
+            .map(|e| {
+                let w = (e.salience as f64).max(0.05) * (1.0 + 0.15 * ((e.hits as f64) + 1.0).ln());
+                (w, (e.flags & EM_FLAG_ANCHOR) != 0)
+            })
+            .collect();
+        let ev_idx = match ares_stream.as_mut() {
+            Some(stream) => weighted_ares_evict_idx(&items, stream),
+            None => None,
+        };
         let Some(ev_i) = ev_idx else { break; };
         let removed = st.engrams.remove(ev_i);
         total_payload = total_payload.saturating_sub(116 + removed.payload.len() as u64);
@@ -659,32 +670,50 @@ pub fn em_recall_consensus_only(
     let k = top_k.min(8);
     let mut top: [(usize, f32); 8] = [(0, f32::NEG_INFINITY); 8];
     let mut filled = 0usize;
-    for (i, e) in st.engrams.iter().enumerate() {
-        if let Some(d) = domain_opt {
-            if e.domain != d {
-                continue;
-            }
-        }
-        let tc = e.trit_sig.cosine_f32(enc.trit_sig);
-        let gc = em_cos_q8(&e.glome_q8, &enc.glome_q8);
-        let sc = 0.45 * tc + 0.45 * gc + (e.salience.min(4.0)) * 0.08;
-        if sc <= 0.05 {
-            continue;
-        }
-        if filled < k {
-            top[filled] = (i, sc);
-            filled += 1;
-        } else {
-            let mut min_pos = 0usize;
-            for j in 1..k {
-                if top[j].1 < top[min_pos].1 {
-                    min_pos = j;
+    let score_candidates = |indices: &[usize], top: &mut [(usize, f32); 8], filled: &mut usize| {
+        for &i in indices {
+            let e = &st.engrams[i];
+            if let Some(d) = domain_opt {
+                if e.domain != d {
+                    continue;
                 }
             }
-            if sc > top[min_pos].1 {
-                top[min_pos] = (i, sc);
+            let tc = e.trit_sig.cosine_f32(enc.trit_sig);
+            let gc = em_cos_q8(&e.glome_q8, &enc.glome_q8);
+            let sc = 0.45 * tc + 0.45 * gc + (e.salience.min(4.0)) * 0.08;
+            if sc <= 0.05 {
+                continue;
+            }
+            if *filled < k {
+                top[*filled] = (i, sc);
+                *filled += 1;
+            } else {
+                let mut min_pos = 0usize;
+                for j in 1..k {
+                    if top[j].1 < top[min_pos].1 {
+                        min_pos = j;
+                    }
+                }
+                if sc > top[min_pos].1 {
+                    top[min_pos] = (i, sc);
+                }
             }
         }
+    };
+    if st.engrams.len() > 128 {
+        let lsh_cands = st
+            .lsh
+            .query_candidates(enc.trit_sig, (k * 12).max(48), (k * 32).max(128));
+        score_candidates(&lsh_cands, &mut top, &mut filled);
+        if filled < k {
+            top = [(0, f32::NEG_INFINITY); 8];
+            filled = 0;
+            let all: Vec<usize> = (0..st.engrams.len()).collect();
+            score_candidates(&all, &mut top, &mut filled);
+        }
+    } else {
+        let all: Vec<usize> = (0..st.engrams.len()).collect();
+        score_candidates(&all, &mut top, &mut filled);
     }
     let mut w_sum = 0.0_f32;
     for &(i, sc) in &top[..filled] {
@@ -729,20 +758,37 @@ pub fn em_retrieve_associative(
         return empty;
     }
     let enc = aisat_encode_knowledge_packet(query, false);
-    let mut scored: Vec<(usize, f32)> = Vec::with_capacity(st.engrams.len());
-    for (i, e) in st.engrams.iter().enumerate() {
-        if let Some(d) = domain_opt {
-            if e.domain != d {
-                continue;
+    let mut scored: Vec<(usize, f32)> = Vec::new();
+    let score_slice = |indices: &[usize], out: &mut Vec<(usize, f32)>| {
+        for &i in indices {
+            let e = &st.engrams[i];
+            if let Some(d) = domain_opt {
+                if e.domain != d {
+                    continue;
+                }
+            }
+            let tc = e.trit_sig.cosine_f32(enc.trit_sig);
+            let gc = em_cos_q8(&e.glome_q8, &enc.glome_q8);
+            let sal = (e.salience.min(4.0)) * 0.08;
+            let sc = 0.45 * tc + 0.45 * gc + sal;
+            if sc > 0.05 {
+                out.push((i, sc));
             }
         }
-        let tc = e.trit_sig.cosine_f32(enc.trit_sig);
-        let gc = em_cos_q8(&e.glome_q8, &enc.glome_q8);
-        let sal = (e.salience.min(4.0)) * 0.08;
-        let sc = 0.45 * tc + 0.45 * gc + sal;
-        if sc > 0.05 {
-            scored.push((i, sc));
+    };
+    if st.engrams.len() > 128 {
+        let lsh_cands = st
+            .lsh
+            .query_candidates(enc.trit_sig, (top_k * 12).max(48), (top_k * 32).max(128));
+        score_slice(&lsh_cands, &mut scored);
+        if scored.len() < top_k {
+            scored.clear();
+            let all: Vec<usize> = (0..st.engrams.len()).collect();
+            score_slice(&all, &mut scored);
         }
+    } else {
+        let all: Vec<usize> = (0..st.engrams.len()).collect();
+        score_slice(&all, &mut scored);
     }
     scored.sort_by(|a, b| b.1.total_cmp(&a.1));
 

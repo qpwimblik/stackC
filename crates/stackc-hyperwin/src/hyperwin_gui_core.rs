@@ -9,7 +9,8 @@
 //! 5. `Cold .ptz & Hygiene` — Solid `.ptz` cold-folder archival + safe >24h `%TEMP%` scan & cleanup
 
 use stackc::deep_hw::probe_hardware_with_policy;
-use stackc::deep_neuro_math::RlsLinUcb;
+use stackc::deep_neuro_math::SqrtRlsLinUcb;
+use crate::hyperwin_gov_opt::{load_or_init_gov_rls, plan_boot_audit_waves, save_gov_rls};
 use crate::hyperwin_core::{
     apply_governor_plan, enumerate_system_processes, load_hyperwin_config, plan_governor_tick,
     scan_safe_temp_hygiene, GovernorProfile, GovernorTickReport, HyperWinConfig, HyperWinLocalIndex,
@@ -222,7 +223,8 @@ pub struct HyperWinGuiState {
     pub tab: HyperWinTab,
     pub report: GovernorTickReport,
     pub watchdog: SystemDriftWatchdog,
-    pub rls: RlsLinUcb<8>,
+    pub rls: SqrtRlsLinUcb<8>,
+    pub tick_counter: u64,
     pub local_index: HyperWinLocalIndex,
     pub search_query: String,
     pub search_focused: bool,
@@ -282,7 +284,7 @@ pub struct HyperWinGuiState {
 impl HyperWinGuiState {
     pub fn new(index_on_boot: bool) -> Self {
         let cfg = load_hyperwin_config();
-        let mut rls = RlsLinUcb::new([0.2; 8], 0.0, 0.5, 0.96);
+        let mut rls = load_or_init_gov_rls("core_proc", [0.2; 8], 0.0, 0.5, 0.96);
         let mut watchdog = SystemDriftWatchdog::new();
         let mut thermal_tracker = ThermalSlopeTracker::new();
         let hw = probe_hardware_with_policy(90, 95, 45, 72);
@@ -371,6 +373,7 @@ impl HyperWinGuiState {
             report,
             watchdog,
             rls,
+            tick_counter: 0,
             local_index,
             search_query: "ecstatica".to_string(),
             search_focused: false,
@@ -428,39 +431,67 @@ impl HyperWinGuiState {
         };
         st.refresh_rtx_vsr_state(Some(rtx_engine), true);
         if index_on_boot {
-            st.universal_opt = run_universal_opt_audit_and_bench(
-                st.display_audit.vrr_enabled,
-                st.display_audit.hags_enabled,
-                st.display_audit.windowed_opt_enabled,
-                st.video_sync.dwm.exact_hz,
-            );
-            st.creator_web = run_creator_web_opt_audit_and_bench(
-                st.report.hw.gpu.nvidia_vram_total_mb as u64,
-                st.report.hw.ram_total_mb as u64,
-            );
-            st.math_compiler = run_math_compiler_opt_audit_and_bench();
-            st.speech_suite = run_hyperspeech_audit_and_bench();
-            st.aaa_gaming = run_aaa_gaming_opt_audit_and_bench(
-                st.thermal_forecast.vram_used_mb,
-                st.report.hw.gpu.nvidia_vram_total_mb as u64,
-                st.display_audit.max_hz,
-                st.deep_gpu.gpu_util_pct.max(st.report.hw.gpu.nvidia_util_pct),
-                st.display_audit.hags_enabled,
-                st.display_audit.vrr_enabled,
-                false,
-            );
-            st.cam_encoder = run_cam_encoder_suite_audit_and_bench();
-            st.dev_fs_web = run_device_fs_web_suite_audit_and_bench();
+            let vrr_en = st.display_audit.vrr_enabled;
+            let hags_en = st.display_audit.hags_enabled;
+            let win_opt_en = st.display_audit.windowed_opt_enabled;
+            let exact_hz = st.video_sync.dwm.exact_hz;
+            let vram_tot = st.report.hw.gpu.nvidia_vram_total_mb as u64;
+            let ram_tot = st.report.hw.ram_total_mb as u64;
+            let vram_used = st.thermal_forecast.vram_used_mb;
+            let max_hz = st.display_audit.max_hz;
+            let gpu_util = st.deep_gpu.gpu_util_pct.max(st.report.hw.gpu.nvidia_util_pct);
+            let cur_hz = st.display_audit.current_hz;
+            let wgc_ok = st.ultra_fps.dxgi_dup.wgc_shared_ok;
+            let temp_c = st.deep_gpu.temp_c;
+            let vram_free = st.report.hw.gpu.nvidia_vram_total_mb.saturating_sub(vram_used) as u64;
+            let gw_jit = st.wifi.gateway_jitter_ms as f32;
+
+            let wave_plan = plan_boot_audit_waves(8);
+            if wave_plan.color_verified && wave_plan.wave_count == 1 {
+                let (uni, cr, mc, sp, aaa, cam, devfs) = std::thread::scope(|scope| {
+                    let j1 = scope.spawn(move || run_universal_opt_audit_and_bench(vrr_en, hags_en, win_opt_en, exact_hz));
+                    let j2 = scope.spawn(move || run_creator_web_opt_audit_and_bench(vram_tot, ram_tot));
+                    let j3 = scope.spawn(run_math_compiler_opt_audit_and_bench);
+                    let j4 = scope.spawn(run_hyperspeech_audit_and_bench);
+                    let j5 = scope.spawn(move || run_aaa_gaming_opt_audit_and_bench(vram_used, vram_tot, max_hz, gpu_util, hags_en, vrr_en, false));
+                    let j6 = scope.spawn(run_cam_encoder_suite_audit_and_bench);
+                    let j7 = scope.spawn(run_device_fs_web_suite_audit_and_bench);
+                    (
+                        j1.join().ok(),
+                        j2.join().ok(),
+                        j3.join().ok(),
+                        j4.join().ok(),
+                        j5.join().ok(),
+                        j6.join().ok(),
+                        j7.join().ok(),
+                    )
+                });
+                st.universal_opt = uni.unwrap_or_else(|| run_universal_opt_audit_and_bench(vrr_en, hags_en, win_opt_en, exact_hz));
+                st.creator_web = cr.unwrap_or_else(|| run_creator_web_opt_audit_and_bench(vram_tot, ram_tot));
+                st.math_compiler = mc.unwrap_or_else(run_math_compiler_opt_audit_and_bench);
+                st.speech_suite = sp.unwrap_or_else(run_hyperspeech_audit_and_bench);
+                st.aaa_gaming = aaa.unwrap_or_else(|| run_aaa_gaming_opt_audit_and_bench(vram_used, vram_tot, max_hz, gpu_util, hags_en, vrr_en, false));
+                st.cam_encoder = cam.unwrap_or_else(run_cam_encoder_suite_audit_and_bench);
+                st.dev_fs_web = devfs.unwrap_or_else(run_device_fs_web_suite_audit_and_bench);
+            } else {
+                st.universal_opt = run_universal_opt_audit_and_bench(vrr_en, hags_en, win_opt_en, exact_hz);
+                st.creator_web = run_creator_web_opt_audit_and_bench(vram_tot, ram_tot);
+                st.math_compiler = run_math_compiler_opt_audit_and_bench();
+                st.speech_suite = run_hyperspeech_audit_and_bench();
+                st.aaa_gaming = run_aaa_gaming_opt_audit_and_bench(vram_used, vram_tot, max_hz, gpu_util, hags_en, vrr_en, false);
+                st.cam_encoder = run_cam_encoder_suite_audit_and_bench();
+                st.dev_fs_web = run_device_fs_web_suite_audit_and_bench();
+            }
             st.stream4k60 = run_stream4k60_audit_and_bench(
-                st.display_audit.current_hz,
-                st.display_audit.vrr_enabled,
-                st.display_audit.hags_enabled,
-                st.ultra_fps.dxgi_dup.wgc_shared_ok,
-                st.deep_gpu.temp_c,
-                st.report.hw.gpu.nvidia_vram_total_mb.saturating_sub(st.thermal_forecast.vram_used_mb) as u64,
+                cur_hz,
+                vrr_en,
+                hags_en,
+                wgc_ok,
+                temp_c,
+                vram_free,
                 st.universal_opt.sys_opt.bar1_used_mb,
                 st.universal_opt.sys_opt.bar1_total_mb,
-                st.wifi.gateway_jitter_ms as f32,
+                gw_jit,
             );
         }
         st.run_search_now();
@@ -606,6 +637,10 @@ impl HyperWinGuiState {
         let (sim, conflicts, alert) = self.watchdog.observe(&hw, &procs);
         self.thermal_forecast = self.thermal_tracker.observe_thermal_vram(&hw);
         let mut rep = plan_governor_tick(hw, procs, &self.cfg, &mut self.rls);
+        self.tick_counter = self.tick_counter.saturating_add(1);
+        if self.tick_counter.is_multiple_of(16) {
+            let _ = save_gov_rls("core_proc", &self.rls);
+        }
         rep.drift_sim = sim;
         rep.drift_conflicts = conflicts;
         rep.leak_alert = alert;

@@ -18,9 +18,13 @@ use stackc::deep_io::{
 };
 use crate::deep_neural_quests::load_or_init_neural_quests;
 pub use stackc::deep_neuro_math::benchmark_neuro_decision_math;
+use stackc::deep_entropy_stream::DeepEntropyStream;
 use stackc::deep_neuro_math::{
     fraction_kv_all_clean, hf_conformal_warp_feat, swar21_pack_objectives,
-    swar21_pareto_nondominated, RlsLinUcb, TernaryDecisionHead,
+    swar21_pareto_nondominated, TernaryDecisionHead,
+};
+use crate::deep_work_stoch::{
+    pipe_adaptive_thresholds, pipe_sqrt_rls_update, pipe_thompson_calibrated_score,
 };
 use crate::deep_opt_missions::{load_or_seed_opt_missions, save_opt_missions};
 use crate::eccentricity_journal::load_or_seed_campaign;
@@ -813,12 +817,42 @@ fn rescore_and_rank_tasks(
     let mut has_healthy_candidate = false;
 
     let head = TernaryDecisionHead::new_default();
+    let mut ts_stream = DeepEntropyStream::from_hw_lhl("neural_pipe_ts");
+    let mut raw_admit_cnt = 0usize;
+    for t in &st.tasks {
+        if t.p_admit >= st.admit_threshold {
+            raw_admit_cnt += 1;
+        }
+    }
+    let prior_rate = if st.tasks.is_empty() {
+        0.30
+    } else {
+        (raw_admit_cnt as f64) / (st.tasks.len() as f64)
+    };
+    let (eff_admit_thr, eff_defer_thr) = if st.tasks.len() >= 12 {
+        pipe_adaptive_thresholds(
+            st.admit_threshold,
+            st.defer_threshold,
+            prior_rate,
+            st.tasks.len(),
+            &mut ts_stream,
+        )
+    } else {
+        (st.admit_threshold, st.defer_threshold)
+    };
     for t in &mut st.tasks {
         t.features = compute_task_features(t, &ws_fp, kb, quests, yields);
-        let p_lin = score_features(&st.weights, st.bias, &t.features);
+        let (p_lin, p_ts) = pipe_thompson_calibrated_score(
+            &st.weights,
+            st.bias,
+            st.lr.clamp(0.04, 0.25),
+            &t.features,
+            &mut ts_stream,
+        );
+        let p_base = 0.92 * p_lin + 0.08 * p_ts;
         let t_res = (head.eval_residual(&t.features) * 0.12).clamp(-0.04, 0.04);
-        t.p_admit = (p_lin + t_res).clamp(0.0, 1.0);
-        t.verdict = classify_pipe_verdict(t.p_admit, st.admit_threshold, st.defer_threshold, &t.status);
+        t.p_admit = (p_base + t_res).clamp(0.0, 1.0);
+        t.verdict = classify_pipe_verdict(t.p_admit, eff_admit_thr, eff_defer_thr, &t.status);
         if t.verdict == "ADMIT" {
             admit_cnt += 1;
         } else if t.verdict == "DEFER" {
@@ -1169,10 +1203,7 @@ fn apply_outcome_update_to_state(
     } else {
         (0.54, (st.lr * 0.15).clamp(0.01, 0.12))
     };
-    let mut rls = RlsLinUcb::<8>::new(st.weights, st.bias, init_d, 0.97);
-    let _ = rls.update_sherman_morrison(&f, target);
-    st.weights = rls.weights;
-    st.bias = rls.bias.clamp(-2.60, 2.5);
+    let _ = pipe_sqrt_rls_update(&mut st.weights, &mut st.bias, &f, target, init_d, 0.97, -2.60, 2.5);
     st.updates += 1;
 
     let t = &mut st.tasks[idx];
@@ -1563,10 +1594,16 @@ pub fn train_pipe_feedback(
         .ok_or_else(|| format!("unknown_pipe_task_id:{}", task_id))?;
 
     let f = st.tasks[idx].features;
-    let mut rls = RlsLinUcb::<8>::new(st.weights, st.bias, st.lr.clamp(0.04, 0.30), 0.97);
-    let (p_before, _) = rls.update_sherman_morrison(&f, target);
-    st.weights = rls.weights;
-    st.bias = rls.bias.clamp(-6.0, 6.0);
+    let (p_before, _) = pipe_sqrt_rls_update(
+        &mut st.weights,
+        &mut st.bias,
+        &f,
+        target,
+        st.lr.clamp(0.04, 0.30),
+        0.97,
+        -6.0,
+        6.0,
+    );
     st.updates += 1;
 
     if target >= 0.5 {
@@ -1650,10 +1687,7 @@ pub fn record_pipe_dispatch_outcome(
     } else {
         (0.54, (st.lr * 0.15).clamp(0.01, 0.12))
     };
-    let mut rls = RlsLinUcb::<8>::new(st.weights, st.bias, init_d, 0.97);
-    let _ = rls.update_sherman_morrison(&f, target);
-    st.weights = rls.weights;
-    st.bias = rls.bias.clamp(-2.60, 2.5);
+    let _ = pipe_sqrt_rls_update(&mut st.weights, &mut st.bias, &f, target, init_d, 0.97, -2.60, 2.5);
     st.updates += 1;
 
     let t = &mut st.tasks[idx];

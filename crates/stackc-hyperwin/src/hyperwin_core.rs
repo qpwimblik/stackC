@@ -15,14 +15,20 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use stackc::altbt_swar::{baltrit64_text_signature, BalTrit64};
+use stackc::deep_entropy_stream::DeepEntropyStream;
 use stackc::deep_hw::HardwareProfile;
 use stackc::deep_neuro_math::{
     hf_conformal_warp_feat, hf_glome_geodesic_sim, hf_glome_s3_lift_4x, hf_smooth_route_score,
-    swar21_pack_objectives, swar21_pareto_nondominated, verify_and_schedule_batch, RlsLinUcb,
+    swar21_pack_objectives, swar21_pareto_nondominated, verify_and_schedule_batch, SqrtRlsLinUcb,
     SymbolicBatchOp,
+};
+use crate::hyperwin_data_stoch::LocalLshAccelerator;
+use crate::hyperwin_gov_opt::{
+    gov_thompson_score, AppliedPolicyKey, JlCusumDriftEngine, ProcessPolicyDiffCache,
 };
 use stackc::ecstatica_core::ParallelPool;
 use stackc::ptz_archive::{ptz_compress_inputs_with_progress, PtzLevel};
@@ -758,13 +764,14 @@ pub fn compute_pe_masks(hw: &HardwareProfile) -> (usize, usize) {
     (p_mask, e_mask)
 }
 
-/// Core neuro-symbolic governor planner (`hf_smooth_route_score` + `SWAR21` Pareto + `RlsLinUcb<8>` + `HyperSAT`).
+/// Core neuro-symbolic governor planner (`hf_smooth_route_score` + `SWAR21` Pareto + SPD `SqrtRlsLinUcb<8>` + Thompson + `HyperSAT`).
 pub fn plan_governor_tick(
     hw: HardwareProfile,
     mut processes: Vec<ProcessSnapshot>,
     cfg: &HyperWinConfig,
-    rls: &mut RlsLinUcb<8>,
+    rls: &mut SqrtRlsLinUcb<8>,
 ) -> GovernorTickReport {
+    let mut gov_stream = DeepEntropyStream::from_hw_lhl("hw_gov_tick");
     let (p_mask, e_mask) = compute_pe_masks(&hw);
     let full_mask = p_mask | e_mask;
 
@@ -844,12 +851,12 @@ pub fn plan_governor_tick(
             0.0,
         ];
         if proc_item.is_foreground {
-            let _ = rls.update_sherman_morrison(&feat, 1.0);
+            let _ = rls.update_bierman(&feat, 1.0);
         } else if matches!(proc_item.class, ProcessClass::BackgroundNoise | ProcessClass::BrowserBackground) {
-            let _ = rls.update_sherman_morrison(&feat, 0.05);
+            let _ = rls.update_bierman(&feat, 0.05);
         }
-        let (_, _, ucb) = rls.predict_with_ucb(&feat, 0.35);
-        proc_item.interaction_ucb = ucb;
+        let (_prob, ucb, ts) = gov_thompson_score(rls, &feat, 0.35, &mut gov_stream);
+        proc_item.interaction_ucb = 0.75 * ucb + 0.25 * ts;
 
         if proc_item.class == ProcessClass::GameOrIde {
             has_game_or_ide = true;
@@ -1047,6 +1054,18 @@ pub fn plan_governor_tick(
     }
 }
 
+static GOV_POLICY_CACHE: OnceLock<Mutex<ProcessPolicyDiffCache>> = OnceLock::new();
+
+/// Clears the Win32 dirty-policy diff cache so the next tick re-applies all active policies.
+pub fn reset_governor_policy_cache() {
+    let mu = GOV_POLICY_CACHE.get_or_init(|| Mutex::new(ProcessPolicyDiffCache::new()));
+    let mut g = match mu.lock() {
+        Ok(guard) => guard,
+        Err(p) => p.into_inner(),
+    };
+    g.clear();
+}
+
 pub fn apply_governor_plan(report: &mut GovernorTickReport, apply_live: bool) {
     if !apply_live || report.profile == GovernorProfile::Observe {
         return;
@@ -1055,6 +1074,15 @@ pub fn apply_governor_plan(report: &mut GovernorTickReport, apply_live: bool) {
     {
         let mut applied = 0usize;
         let mut mem_applied = 0usize;
+        let mut p_stream = DeepEntropyStream::from_hw_lhl("hw_policy_audit");
+        let mu = GOV_POLICY_CACHE.get_or_init(|| Mutex::new(ProcessPolicyDiffCache::new()));
+        let mut cache = match mu.lock() {
+            Ok(guard) => guard,
+            Err(p) => p.into_inner(),
+        };
+        let live_pids: Vec<u32> = report.processes.iter().map(|p| p.pid).collect();
+        cache.prune_dead(&live_pids);
+
         for proc_item in &mut report.processes {
             if proc_item.class == ProcessClass::ProtectedOs
                 || (proc_item.class == ProcessClass::Standard && !proc_item.recommended_eco)
@@ -1062,6 +1090,24 @@ pub fn apply_governor_plan(report: &mut GovernorTickReport, apply_live: bool) {
                 continue;
             }
             let mp = if report.apply_mem_prio { proc_item.recommended_mem_prio } else { 0 };
+            let key = AppliedPolicyKey {
+                mask: proc_item.recommended_mask,
+                eco: proc_item.recommended_eco,
+                priority: proc_item.recommended_priority,
+                mem_prio: mp,
+            };
+            if !cache.should_apply(proc_item.pid, key, &mut p_stream) {
+                applied += 1;
+                if mp > 0 {
+                    mem_applied += 1;
+                }
+                proc_item.applied_note = if proc_item.recommended_eco {
+                    "cached:E+Eco".to_string()
+                } else {
+                    "cached:P+Boost".to_string()
+                };
+                continue;
+            }
             let (ok, mem_ok) = win32_gov::apply_process_policy(
                 proc_item.pid,
                 proc_item.recommended_mask,
@@ -1070,6 +1116,7 @@ pub fn apply_governor_plan(report: &mut GovernorTickReport, apply_live: bool) {
                 mp,
             );
             if ok {
+                cache.record_applied(proc_item.pid, key);
                 applied += 1;
                 if mem_ok {
                     mem_applied += 1;
@@ -1160,6 +1207,7 @@ pub struct SystemDriftWatchdog {
     baseline_trit: BalTrit64,
     samples: usize,
     rss_history: HashMap<u32, (String, u64, usize)>,
+    jl_cusum: JlCusumDriftEngine,
 }
 
 impl Default for SystemDriftWatchdog {
@@ -1175,11 +1223,17 @@ impl SystemDriftWatchdog {
             baseline_trit: BalTrit64::ZERO,
             samples: 0,
             rss_history: HashMap::new(),
+            jl_cusum: JlCusumDriftEngine::new(),
         }
     }
 
     pub fn observe(&mut self, hw: &HardwareProfile, procs: &[ProcessSnapshot]) -> (f32, u32, String) {
         let top_mb = procs.first().map(|p| p.ram_mb).unwrap_or(0) as f32;
+        let top3_mb: f32 = procs.iter().take(3).map(|p| p.ram_mb as f32).sum();
+        let fg_cnt = procs.iter().filter(|p| p.is_foreground).count() as f32;
+        let game_cnt = procs.iter().filter(|p| p.class == ProcessClass::GameOrIde).count() as f32;
+        let ai_cnt = procs.iter().filter(|p| p.class == ProcessClass::AiGpuWorkload).count() as f32;
+        let bg_cnt = procs.iter().filter(|p| matches!(p.class, ProcessClass::BackgroundNoise | ProcessClass::BrowserBackground)).count() as f32;
         let vram_used = hw.gpu.nvidia_vram_total_mb.saturating_sub(hw.gpu.nvidia_vram_free_mb) as f32;
         let p3 = [
             (hw.cpu_busy_pct as f32 / 100.0) - 0.35,
@@ -1187,17 +1241,25 @@ impl SystemDriftWatchdog {
             (hw.gpu.nvidia_temp_c as f32 / 90.0) - 0.45,
         ];
         let q = hf_glome_s3_lift_4x(&[p3, [0.0; 3], [0.0; 3], [0.0; 3]], 1.25)[0];
-        let mut feat64 = [0.0_f32; 64];
-        feat64[0] = p3[0];
-        feat64[1] = p3[1];
-        feat64[2] = p3[2];
-        feat64[3] = (vram_used / 6140.0) - 0.3;
-        feat64[4] = (top_mb / 4096.0) - 0.25;
-        feat64[5] = (procs.len() as f32 / 300.0) - 0.5;
-        for i in 6..64 {
-            feat64[i] = feat64[i % 6] * 0.85;
-        }
-        let sig = BalTrit64::from_f32_deadzone(&feat64, 0.08);
+        let feat16 = [
+            p3[0],
+            p3[1],
+            p3[2],
+            (vram_used / 6140.0) - 0.3,
+            (top_mb / 4096.0) - 0.25,
+            (procs.len() as f32 / 300.0) - 0.5,
+            if hw.on_ac_power { 0.5 } else { -0.5 },
+            (hw.gpu.nvidia_util_pct as f32 / 100.0) - 0.2,
+            (top3_mb / 8192.0) - 0.3,
+            fg_cnt * 0.2,
+            game_cnt * 0.5,
+            ai_cnt * 0.5,
+            (bg_cnt / 40.0) - 0.3,
+            (hw.battery_pct as f32 / 100.0) - 0.5,
+            (hw.ram_avail_mb as f32 / 16_384.0) - 0.4,
+            if hw.gpu.cuda_ready { 0.4 } else { -0.4 },
+        ];
+        let sig = self.jl_cusum.project_telemetry_baltrit64(&feat16);
         self.samples += 1;
 
         let (sim, conflicts) = if let Some(b_q) = self.baseline_s3 {
@@ -1230,9 +1292,16 @@ impl SystemDriftWatchdog {
             } else {
                 self.rss_history.insert(p.pid, (p.name.clone(), p.ram_mb, 0));
             }
+            if let Some((cname, cmb, _score)) = self.jl_cusum.observe_rss_cusum(p.pid, &p.name, p.ram_mb) {
+                if worst_leak.as_ref().map_or(true, |w| cmb > w.1) {
+                    worst_leak = Some((cname, cmb));
+                }
+            }
         }
+        let live_pids: Vec<u32> = procs.iter().map(|p| p.pid).collect();
+        self.jl_cusum.prune_pids(&live_pids);
         if self.rss_history.len() > 256 {
-            self.rss_history.retain(|pid, _| procs.iter().any(|p| p.pid == *pid));
+            self.rss_history.retain(|pid, _| live_pids.contains(pid));
         }
 
         let alert = if let Some((name, mb)) = worst_leak {
@@ -1263,18 +1332,19 @@ pub struct LocalSearchHit {
     pub score: f32,
 }
 
-/// Sub-millisecond `BalTrit64` 2-stage local desktop file index (< 2 MB RAM).
+/// Sub-millisecond `BalTrit64` LSH 2-stage local desktop file index (scales to 50,000+ files).
 #[derive(Clone, Debug, Default)]
 pub struct HyperWinLocalIndex {
     pub entries: Vec<LocalSearchEntry>,
+    pub lsh: LocalLshAccelerator,
     pub index_ms: f64,
 }
 
 impl HyperWinLocalIndex {
     pub fn build_from_roots(roots: &[String], max_files: usize) -> Self {
         let t0 = Instant::now();
-        let cap = max_files.clamp(32, 1600);
-        let mut entries = Vec::with_capacity(cap.min(512));
+        let cap = max_files.clamp(32, 50_000);
+        let mut entries = Vec::with_capacity(cap.min(1024));
         for root in roots {
             let p = Path::new(root);
             if p.is_dir() {
@@ -1284,8 +1354,11 @@ impl HyperWinLocalIndex {
                 break;
             }
         }
+        let sigs: Vec<BalTrit64> = entries.iter().map(|e| e.trit_sig).collect();
+        let lsh = LocalLshAccelerator::build(&sigs);
         Self {
             entries,
+            lsh,
             index_ms: t0.elapsed().as_secs_f64() * 1000.0,
         }
     }
@@ -1309,7 +1382,9 @@ impl HyperWinLocalIndex {
                 trit_sig,
             });
         }
-        Self { entries, index_ms: 0.0 }
+        let sigs: Vec<BalTrit64> = entries.iter().map(|e| e.trit_sig).collect();
+        let lsh = LocalLshAccelerator::build(&sigs);
+        Self { entries, lsh, index_ms: 0.0 }
     }
 
     pub fn query(&self, q: &str, top_k: usize) -> (Vec<LocalSearchHit>, f64) {
@@ -1325,24 +1400,41 @@ impl HyperWinLocalIndex {
             .filter(|t| t.len() >= 2)
             .collect();
 
-        let mut scored: Vec<(usize, f32)> = Vec::with_capacity(self.entries.len());
-        for (i, e) in self.entries.iter().enumerate() {
-            let cos = if q_sig.active_count() > 0 && e.trit_sig.active_count() > 0 {
-                q_sig.cosine_f32(e.trit_sig).max(0.0)
-            } else {
-                0.0
-            };
-            let lex = if terms.is_empty() {
-                0.0
-            } else {
-                let hits = terms.iter().filter(|t| e.lower_text.contains(t.as_str())).count();
-                (hits as f32) / (terms.len() as f32)
-            };
-            if cos >= 0.05 || lex > 0.0 {
-                let penalty = if lex == 0.0 { 0.45 } else { 1.0 };
-                let s = (0.45 * cos + 0.55 * lex) * penalty;
-                scored.push((i, s));
+        let mut scored: Vec<(usize, f32)> = Vec::new();
+        let score_slice = |indices: &[usize], out: &mut Vec<(usize, f32)>| {
+            for &i in indices {
+                let e = &self.entries[i];
+                let cos = if q_sig.active_count() > 0 && e.trit_sig.active_count() > 0 {
+                    q_sig.cosine_f32(e.trit_sig).max(0.0)
+                } else {
+                    0.0
+                };
+                let lex = if terms.is_empty() {
+                    0.0
+                } else {
+                    let hits = terms.iter().filter(|t| e.lower_text.contains(t.as_str())).count();
+                    (hits as f32) / (terms.len() as f32)
+                };
+                if cos >= 0.05 || lex > 0.0 {
+                    let penalty = if lex == 0.0 { 0.45 } else { 1.0 };
+                    let s = (0.45 * cos + 0.55 * lex) * penalty;
+                    out.push((i, s));
+                }
             }
+        };
+        if self.entries.len() > 128 && q_sig.active_count() > 0 {
+            let cands = self
+                .lsh
+                .query_candidates(q_sig, (top_k * 12).max(48), (top_k * 32).max(160));
+            score_slice(&cands, &mut scored);
+            if scored.len() < top_k {
+                scored.clear();
+                let all: Vec<usize> = (0..self.entries.len()).collect();
+                score_slice(&all, &mut scored);
+            }
+        } else {
+            let all: Vec<usize> = (0..self.entries.len()).collect();
+            score_slice(&all, &mut scored);
         }
         scored.sort_by(|a, b| b.1.total_cmp(&a.1));
         scored.truncate(top_k.max(1));
@@ -1602,7 +1694,7 @@ mod tests {
             },
         ];
 
-        let mut rls = RlsLinUcb::new([0.2; 8], 0.0, 0.5, 0.96);
+        let mut rls = SqrtRlsLinUcb::<8>::new([0.2; 8], 0.0, 0.5, 0.96);
         let rep = plan_governor_tick(hw, procs, &cfg, &mut rls);
         assert_eq!(rep.p_core_mask, 0x0FF);
         assert_eq!(rep.e_core_mask, 0xF00);
@@ -1653,7 +1745,7 @@ mod tests {
                 applied_note: String::new(),
             },
         ];
-        let mut rls = RlsLinUcb::new([0.2; 8], 0.0, 0.5, 0.96);
+        let mut rls = SqrtRlsLinUcb::<8>::new([0.2; 8], 0.0, 0.5, 0.96);
         let rep = plan_governor_tick(hw, procs, &cfg, &mut rls);
         assert!(rep.vram_contention, "expected HyperSAT contention flag");
         assert!(rep.hypersat_sat, "expected HyperSAT repair schedule to become SAT");
@@ -1762,7 +1854,7 @@ mod tests {
                 applied_note: String::new(),
             },
         ];
-        let mut rls = RlsLinUcb::new([0.2; 8], 0.0, 0.5, 0.96);
+        let mut rls = SqrtRlsLinUcb::<8>::new([0.2; 8], 0.0, 0.5, 0.96);
         let rep_web = plan_governor_tick(hw.clone(), procs_web, &cfg, &mut rls);
         assert!(!rep_web.has_active_game);
         assert_eq!(rep_web.processes[0].class, ProcessClass::BrowserActive);

@@ -30,7 +30,12 @@ use stackc::deep_io::{
     write_atomic_bytes,
 };
 use crate::deep_arch_audit::read_arch_audit_summary;
+use crate::deep_brains_opt::{
+    compute_pfsp_brain_budgets, possm_fuse_coordinator_state, possm_steer_specialist_states,
+    run_spsa_rademacher_escape, run_stochastic_puct_16,
+};
 use crate::deep_bug_hunt::read_bug_hunt_summary;
+use stackc::deep_entropy_stream::DeepEntropyStream;
 use stackc_lm::deep_neural_core::{
     baltrit64_sam_lite_step, format_trit64_hex, fuse_cross_tier_consensus, hf_glome_lift,
     hf_route_2d_page_local, hf_sha256_seed64, put_f32, put_f64, put_str, put_u32, put_u64,
@@ -1186,7 +1191,8 @@ fn simulate_action_transition(
     (next, r.clamp(-1.0, 1.0))
 }
 
-/// AlphaZero PUCT search over the 16 action branches using `Brain16M::infer_o1` at root and leaves.
+/// AlphaZero stochastic PUCT search over the 16 action branches using LHL Dirichlet root noise,
+/// uncached jittered rollouts, Welford uncertainty bonus, and policy-sampled 2-ply lookahead.
 pub fn run_puct_search(
     brain: &Brain16M,
     root_state: &[f32; BRAIN_STATE_DIM],
@@ -1195,78 +1201,38 @@ pub fn run_puct_search(
     explore_seed: u64,
 ) -> PuctResult {
     let root_out = brain.infer_o1(root_state);
-    let mut priors = root_out.pi;
-    // Slight Dirichlet-like deterministic exploration perturbation for AlphaZero self-play diversity
-    if explore_seed != 0 {
-        let mut p_sum = 0.0_f32;
-        for (a, p) in priors.iter_mut().enumerate() {
-            let noise = 0.5 + 0.5 * hash_signed_f32(explore_seed, a as u64, 0.5);
-            *p = 0.85 * *p + 0.15 * noise.max(0.01);
-            p_sum += *p;
+    let (mut stream, dir_alpha, dir_eps) = if explore_seed != 0 {
+        let mut seed_b = [0u8; 32];
+        for (i, chunk) in seed_b.chunks_exact_mut(8).enumerate() {
+            chunk.copy_from_slice(
+                &splitmix64(explore_seed.wrapping_add((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))).to_le_bytes(),
+            );
         }
-        let inv = 1.0 / p_sum.max(1e-6);
-        for p in &mut priors {
-            *p *= inv;
-        }
-    }
-
-    let mut n_vis = [0u32; BRAIN_ACTIONS];
-    let mut w_sum = [0.0_f32; BRAIN_ACTIONS];
-    let mut q_vals = [0.0_f32; BRAIN_ACTIONS];
-    let mut leaf_vals = [0.0_f32; BRAIN_ACTIONS];
-    let mut leaf_done = [false; BRAIN_ACTIONS];
-
-    let total_sims = sims.max(4);
-    for sim_i in 0..total_sims {
-        let sqrt_tot = ((sim_i + 1) as f32).sqrt();
-        let mut best_a = 0usize;
-        let mut best_ucb = f32::NEG_INFINITY;
-        for a in 0..BRAIN_ACTIONS {
-            let ucb = q_vals[a] + c_puct * priors[a] * sqrt_tot / (1.0 + (n_vis[a] as f32));
-            if ucb > best_ucb {
-                best_ucb = ucb;
-                best_a = a;
-            }
-        }
-        let v_leaf = if leaf_done[best_a] {
-            leaf_vals[best_a]
-        } else {
-            let (next_s, imm_r) = simulate_action_transition(root_state, brain.role, best_a);
-            let child_out = brain.infer_o1(&next_s);
-            let mut val = (0.45 * imm_r + 0.55 * child_out.value).clamp(-1.0, 1.0);
-            if total_sims >= 24 {
-                let (next_s2, imm_r2) = simulate_action_transition(&next_s, brain.role, child_out.top_action);
-                let gchild = brain.infer_o1(&next_s2);
-                let v2 = (0.40 * imm_r + 0.30 * imm_r2 + 0.30 * gchild.value).clamp(-1.0, 1.0);
-                val = 0.65 * val + 0.35 * v2;
-            }
-            leaf_vals[best_a] = val;
-            leaf_done[best_a] = true;
-            val
-        };
-        n_vis[best_a] += 1;
-        w_sum[best_a] += v_leaf;
-        q_vals[best_a] = w_sum[best_a] / (n_vis[best_a] as f32);
-    }
-
-    let mut pi = [0.0_f32; BRAIN_ACTIONS];
-    let mut best_action = 0usize;
-    let mut best_vis = 0u32;
-    let inv_tot = 1.0 / (total_sims as f32);
-    for a in 0..BRAIN_ACTIONS {
-        pi[a] = (n_vis[a] as f32) * inv_tot;
-        if n_vis[a] > best_vis || (n_vis[a] == best_vis && q_vals[a] > q_vals[best_action]) {
-            best_vis = n_vis[a];
-            best_action = a;
-        }
-    }
-
+        (DeepEntropyStream::from_seed_bytes(seed_b, "brains_puct", false), 0.35, 0.25_f32)
+    } else {
+        (DeepEntropyStream::from_hw_lhl("brains_puct_live"), 0.30, 0.22_f32)
+    };
+    let out = run_stochastic_puct_16(
+        root_state,
+        &root_out.pi,
+        root_out.value,
+        sims,
+        c_puct,
+        dir_alpha,
+        dir_eps,
+        &mut stream,
+        |s| {
+            let co = brain.infer_o1(s);
+            (co.pi, co.value, co.top_action)
+        },
+        |s, a| simulate_action_transition(s, brain.role, a),
+    );
     PuctResult {
-        pi,
-        best_action,
-        root_value: (0.4 * root_out.value + 0.6 * q_vals[best_action]).clamp(-1.0, 1.0),
-        q_values: q_vals,
-        sims: total_sims,
+        pi: out.pi,
+        best_action: out.best_action,
+        root_value: out.root_value,
+        q_values: out.q_values,
+        sims: out.sims,
     }
 }
 
@@ -1692,35 +1658,34 @@ impl BrainSystemState {
     }
 }
 
-/// Runs $O(1)$ cooperative 4-brain inference + AlphaZero PUCT search across the 4 Working Brains:
-/// 3 specialist brains feed 16-D message vectors + full 64-lane `BalTrit64::majority3` ternary
-/// consensus (plus conflict-triggered looped inference & deeper PUCT) into `brain_coordinator`.
-pub fn run_cooperative_inference(
+fn run_cooperative_inference_with_possm(
     working: &[Brain16M; 4],
     base_state: &[f32; BRAIN_STATE_DIM],
-) -> (Vec<BrainOutput>, Vec<PuctResult>, BalTrit64, f64) {
+) -> (
+    Vec<BrainOutput>,
+    Vec<PuctResult>,
+    BalTrit64,
+    f64,
+    stackc_lm::deep_sfb_jspace::PossmConsensusResult,
+) {
     let t0 = Instant::now();
-    let o0 = working[0].infer_o1(base_state);
-    let o1 = working[1].infer_o1(base_state);
-    let o2 = working[2].infer_o1(base_state);
+    let steered = possm_steer_specialist_states(base_state);
+    let o0 = working[0].infer_o1(&steered[0]);
+    let o1 = working[1].infer_o1(&steered[1]);
+    let o2 = working[2].infer_o1(&steered[2]);
 
     let consensus = BalTrit64::majority3(o0.trit_msg, o1.trit_msg, o2.trit_msg);
     let conflict_bits = (o0.trit_msg.sign_conflict_mask(o1.trit_msg)
         | o1.trit_msg.sign_conflict_mask(o2.trit_msg)
         | o0.trit_msg.sign_conflict_mask(o2.trit_msg))
     .count_ones();
-    let mut coord_state = *base_state;
-    // Fuse specialist messages + all 64 consensus trits (msg 0..16, policy 16..32, trunk 32..64)
-    for i in 0..BRAIN_MSG_DIM {
-        coord_state[16 + i] =
-            (0.82 * o0.msg[i] + 0.18 * (consensus.get(16 + i) as f32)).clamp(-1.0, 1.0);
-        coord_state[32 + i] =
-            (0.80 * o1.msg[i] + 0.20 * (consensus.get(32 + i) as f32)).clamp(-1.0, 1.0);
-        coord_state[48 + i] = (0.62 * o2.msg[i]
-            + 0.22 * (consensus.get(i) as f32)
-            + 0.16 * (consensus.get(48 + i) as f32))
-            .clamp(-1.0, 1.0);
-    }
+    let (coord_state, possm) = possm_fuse_coordinator_state(
+        base_state,
+        &[o0.msg, o1.msg, o2.msg],
+        &[o0.pi, o1.pi, o2.pi],
+        &[working[0].elo, working[1].elo, working[2].elo],
+        consensus,
+    );
     let o3 = if conflict_bits >= 8 {
         working[3].infer_looped_o1(&coord_state, 3)
     } else {
@@ -1730,12 +1695,23 @@ pub fn run_cooperative_inference(
 
     let spec_sims = if conflict_bits >= 8 { 24 } else { 16 };
     let coord_sims = if conflict_bits >= 8 { 28 } else { 20 };
-    let p0 = run_puct_search(&working[0], base_state, spec_sims, 1.35, 0);
-    let p1 = run_puct_search(&working[1], base_state, spec_sims, 1.35, 0);
-    let p2 = run_puct_search(&working[2], base_state, spec_sims, 1.35, 0);
+    let p0 = run_puct_search(&working[0], &steered[0], spec_sims, 1.35, 0);
+    let p1 = run_puct_search(&working[1], &steered[1], spec_sims, 1.35, 0);
+    let p2 = run_puct_search(&working[2], &steered[2], spec_sims, 1.35, 0);
     let p3 = run_puct_search(&working[3], &coord_state, coord_sims, 1.40, 0);
 
-    (vec![o0, o1, o2, o3], vec![p0, p1, p2, p3], consensus, infer_us)
+    (vec![o0, o1, o2, o3], vec![p0, p1, p2, p3], consensus, infer_us, possm)
+}
+
+/// Runs $O(1)$ cooperative 4-brain inference + stochastic AlphaZero PUCT search across the
+/// 4 Working Brains with `POSSM` prime-orthogonal specialist steering & resonance fusion.
+pub fn run_cooperative_inference(
+    working: &[Brain16M; 4],
+    base_state: &[f32; BRAIN_STATE_DIM],
+) -> (Vec<BrainOutput>, Vec<PuctResult>, BalTrit64, f64) {
+    let (outs, pucts, consensus, infer_us, _possm) =
+        run_cooperative_inference_with_possm(working, base_state);
+    (outs, pucts, consensus, infer_us)
 }
 
 fn serialize_brain(buf: &mut Vec<u8>, b: &Brain16M) {
@@ -1950,16 +1926,23 @@ pub struct BrainsCycleReport {
     pub demand_shifted: bool,
     pub arena_outcomes: Vec<ArenaOutcome>,
     pub directives: Vec<BrainDirective>,
+    pub possm_coherence: f32,
+    pub possm_crosstalk: f32,
+    pub spsa_escapes: usize,
+    pub seed_hex: String,
+    pub receipt_sha256: String,
 }
 
 pub fn format_brains_compact(rep: &BrainsCycleReport) -> String {
     let evolved_names: Vec<&str> = rep.evolved_roles.iter().map(|r| r.working_name()).collect();
     let now_s = if evolved_names.is_empty() { "none".to_string() } else { evolved_names.join(",") };
+    let s_pref = rep.seed_hex.get(..10).unwrap_or(rep.seed_hex.as_str());
     format!(
-        "brains=8x16.0MiB({:.1}MiB)|cycles={}|infer_o1={:.1}us|train={:.0}sps|work_play={}+{}|evolved={}|gens={}|elo={:.1}|conv_loss={:.3}|now=[{}]",
+        "brains=8x16.0MiB({:.1}MiB)|cycles={}|infer_o1={:.1}us|train={:.0}sps|work_play={}+{}|evolved={}|gens={}|elo={:.1}|conv_loss={:.3}|possm={:.2}|spsa={}|seed={}|now=[{}]",
         rep.total_bank_mb, rep.cycles_total, rep.infer_o1_us, rep.train_samples_per_sec,
         rep.work_samples_added, rep.play_samples_added, rep.evolutions_total,
-        rep.sum_working_gens, rep.avg_working_elo, rep.avg_convergent_loss, now_s
+        rep.sum_working_gens, rep.avg_working_elo, rep.avg_convergent_loss,
+        rep.possm_coherence, rep.spsa_escapes, s_pref, now_s
     )
 }
 
@@ -2079,16 +2062,26 @@ pub fn run_brains_cycle(
     }
     st.ws_fp = sig.ws_fp.clone();
 
-    let (outs, pucts, consensus, infer_us) = run_cooperative_inference(&st.working, &sig.base_state);
+    let (outs, pucts, consensus, infer_us, possm) =
+        run_cooperative_inference_with_possm(&st.working, &sig.base_state);
 
-    let seed = (st.cycles_total + 1)
-        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        ^ ((cycle_id as u64) + 17);
+    let mut cycle_stream = DeepEntropyStream::from_hw_lhl("brains_cycle");
+    let pfsp_metrics: [(f32, f32, f32, f32); 4] = std::array::from_fn(|i| {
+        (
+            st.working[i].elo,
+            st.working[i].glicko_rd,
+            st.working[i].last_win_rate,
+            st.working[i].last_loss,
+        )
+    });
+    let budgets = compute_pfsp_brain_budgets(&pfsp_metrics);
+    let seed = cycle_stream.next_u64() ^ ((cycle_id as u64) + 17);
 
     let fb = ClosedLoopFeedback::load(workspace);
     let mut total_sps = 0.0_f64;
     let mut work_added = 0usize;
     let mut play_added = 0usize;
+    let mut spsa_escapes = 0usize;
     let mut evolved_roles = Vec::new();
     let mut arena_outcomes = Vec::with_capacity(4);
 
@@ -2099,15 +2092,65 @@ pub fn run_brains_cycle(
             BrainRole::BugHunter => "bug_hunt",
             BrainRole::Coordinator => "msop",
         };
-        let emp_bias = fb.reward_bias_for(role_sub);
-        let train_batch = build_work_and_play_batch(role, &sig, &st.convergent[i], seed ^ ((i as u64) << 16), 24, 16, emp_bias);
+        let possm_credit_bias = (possm.agent_credits.get(i).copied().unwrap_or(0.5) - 0.4) * 0.15;
+        let emp_bias = fb.reward_bias_for(role_sub) + possm_credit_bias;
+        let w_cnt = budgets[i].work_samples;
+        let p_cnt = budgets[i].play_samples;
+        let train_batch = build_work_and_play_batch(role, &sig, &st.convergent[i], seed ^ ((i as u64) << 16), w_cnt, p_cnt, emp_bias);
         let eval_batch = build_work_and_play_batch(role, &sig, &st.working[i], seed ^ 0xCAFE_BABE ^ ((i as u64) << 16), 8, 8, emp_bias);
         let anchor_batch = build_work_and_play_batch(role, &sig, &st.working[i], 0xA1C0_4001 ^ ((i as u64) << 16), 8, 0, 0.0);
-        work_added += 24;
-        play_added += 16;
+        work_added += w_cnt;
+        play_added += p_cnt;
 
-        let m = st.convergent[i].train_batch_parallel(&train_batch, pool, 0.045, 0.0025);
+        let m = st.convergent[i].train_batch_parallel(&train_batch, pool, budgets[i].train_lr, 0.0025);
         total_sps += m.samples_per_sec;
+
+        if budgets[i].run_spsa_escape {
+            let cached_h: Vec<[f32; BRAIN_TRUNK_DIM]> = eval_batch
+                .iter()
+                .map(|s| st.convergent[i].forward_cached(&s.state).h)
+                .collect();
+            let spsa_out = run_spsa_rademacher_escape(
+                &mut st.convergent[i].w_pi,
+                &mut st.convergent[i].b_pi,
+                &mut st.convergent[i].w_v,
+                0.015,
+                0.025,
+                &mut cycle_stream,
+                |wpi, bpi, wv| {
+                    let mut loss_sum = 0.0_f64;
+                    for (h, s) in cached_h.iter().zip(eval_batch.iter()) {
+                        let mut logits = [0.0_f32; BRAIN_ACTIONS];
+                        let mut max_l = f32::NEG_INFINITY;
+                        for a in 0..BRAIN_ACTIONS {
+                            let l = simd_dot_f32(&wpi[a * BRAIN_TRUNK_DIM..(a + 1) * BRAIN_TRUNK_DIM], h) + bpi[a];
+                            logits[a] = l;
+                            if l > max_l { max_l = l; }
+                        }
+                        let mut esum = 0.0_f32;
+                        let mut exps = [0.0_f32; BRAIN_ACTIONS];
+                        for a in 0..BRAIN_ACTIONS {
+                            let e = (logits[a] - max_l).clamp(-20.0, 20.0).exp();
+                            exps[a] = e;
+                            esum += e;
+                        }
+                        let inv = 1.0 / esum.max(1e-8);
+                        let mut ce = 0.0_f32;
+                        for a in 0..BRAIN_ACTIONS {
+                            if s.target_pi[a] > 1e-6 {
+                                ce -= s.target_pi[a] * (exps[a] * inv).max(1e-6).ln();
+                            }
+                        }
+                        let val = simd_dot_f32(wv, h).tanh();
+                        loss_sum += (ce + 0.5 * (val - s.target_v).powi(2)) as f64;
+                    }
+                    (loss_sum / (cached_h.len().max(1) as f64)) as f32
+                },
+            );
+            if spsa_out.accepted {
+                spsa_escapes += 1;
+            }
+        }
 
         let arena = evaluate_arena_pair(&st.working[i], &st.convergent[i], &eval_batch);
         st.working[i].arena_games += arena.games as u64;
@@ -2126,7 +2169,7 @@ pub fn run_brains_cycle(
             let mut w_elo = st.working[i].elo;
             let mut w_rd = st.working[i].glicko_rd;
             update_glicko_uncapped(&mut c_elo, &mut c_rd, w_elo, w_rd, arena.win_rate, drift_f);
-            let bench_opp = (1500.0 + 950.0 * (1.0 - arena.loss_convergent.min(2.0) * 0.5) + 250.0 * drift_f).clamp(1500.0, 2900.0);
+            let bench_opp = (budgets[i].opp_bench_elo + 250.0 * drift_f).clamp(1500.0, 2900.0);
             update_glicko_uncapped(&mut w_elo, &mut w_rd, bench_opp, 90.0, arena.win_rate.clamp(0.45, 0.92), drift_f);
             st.convergent[i].elo = c_elo;
             st.convergent[i].glicko_rd = c_rd;
@@ -2134,10 +2177,14 @@ pub fn run_brains_cycle(
             st.working[i].glicko_rd = w_rd;
             st.evolutions_total += 1;
             evolved_roles.push(role);
+        } else {
+            st.working[i].glicko_rd = (st.working[i].glicko_rd * 1.03 + 1.5).min(350.0);
+            st.convergent[i].plasticity = (st.convergent[i].plasticity + 0.04).min(1.8);
         }
         rwkv7_baltrit_state_step(&mut st.working[i].rec_state, &sig.base_state, 0.25);
         arena_outcomes.push(arena);
     }
+    let cycle_rcpt = cycle_stream.receipt();
 
     let (cross_consensus, _cross_conflict) =
         fuse_cross_tier_consensus(consensus, fb.peer_cw_trit64, fb.context_trit64);
@@ -2194,6 +2241,11 @@ pub fn run_brains_cycle(
         demand_shifted,
         arena_outcomes,
         directives,
+        possm_coherence: possm.resonance_coherence,
+        possm_crosstalk: possm.max_crosstalk,
+        spsa_escapes,
+        seed_hex: cycle_rcpt.seed_hex,
+        receipt_sha256: cycle_rcpt.receipt_sha256,
     };
     write_brains_report(workspace, &st, &rep)?;
 
@@ -2390,5 +2442,35 @@ mod tests {
         assert!(rec.working[0].elo > 2900.0);
         assert!(rec.working[0].modified_slots.contains(&((3u32 << 12) | 77)));
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn phase2_brains_cycle_uses_possm_dirichlet_pfsp_and_spsa_without_collapse() {
+        let dir = std::env::temp_dir().join(format!("stackc_brains_p2_t_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let mut st = BrainSystemState::new("fp_p2".to_string());
+        st.working[0].elo = 2364.0;
+        st.working[0].last_win_rate = 0.50;
+        st.working[0].last_loss = 0.55;
+        st.working[1].elo = 2150.0;
+        st.working[1].last_win_rate = 0.38;
+        st.working[2].elo = 1831.0;
+        st.working[2].last_win_rate = 0.12;
+        st.working[2].last_loss = 1.35;
+        st.working[3].elo = 1833.0;
+        st.working[3].last_win_rate = 0.12;
+        st.working[3].last_loss = 1.38;
+        save_brain_system(&dir, &st).expect("save collapsed seed");
+
+        let pool = ParallelPool::new(Some(2));
+        let rep = super::run_brains_cycle(&dir, &pool, 1).expect("cycle ok");
+        assert_eq!(rep.seed_hex.len(), 64);
+        assert_eq!(rep.receipt_sha256.len(), 64);
+        assert!(rep.possm_crosstalk < 1e-3, "possm_crosstalk={}", rep.possm_crosstalk);
+        assert!(rep.work_samples_added > 96, "expected PFSP boost > 96, got {}", rep.work_samples_added);
+        let reloaded = load_or_init_brain_system(&dir);
+        assert_eq!(reloaded.cycles_total, 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

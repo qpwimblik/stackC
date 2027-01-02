@@ -4,8 +4,8 @@
 //! WOF Compression Script & Reversible OS Memory/ASPM/MMCSS Hygiene Script.
 //!
 //! Zero external crates, zero `.unwrap()`/`.expect()` outside `#[cfg(test)]`, zero DLL injection.
-//! `fan_out = 4`: `crate::deep_io`, `crate::ecstatica_core`,
-//! `crate::ptz_parallel_rans`, `crate::wukong_boost_core`.
+//! `fan_out = 6`: `crate::deep_entropy_stream`, `crate::deep_io`, `crate::ecstatica_core`,
+//! `crate::ptz_parallel_rans`, `crate::ue5_boost_stoch`, `crate::wukong_boost_core`.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -31,6 +31,7 @@ const CDC_MIN: usize = 32 * 1024;
 const CDC_NORMAL: usize = 128 * 1024;
 const CDC_MAX: usize = WBKZ2_CHUNK_BYTES;
 const MAX_WBKZ_UNIQUE_CHUNKS: usize = 262_144;
+const MAX_WBKZ_FILES: usize = 65_536;
 const MAX_WBKZ_MANIFEST_BYTES: usize = 64 * 1024 * 1024;
 const WBKZ2_LRU_CAP: usize = 64;
 
@@ -275,18 +276,67 @@ fn unique_tmp_path(target: &Path) -> PathBuf {
 
 #[cfg(windows)]
 fn to_win_long_path_wide(p: &Path) -> Vec<u16> {
-    use std::os::windows::ffi::OsStrExt as _;
-    let raw = p.display().to_string();
-    if raw.len() >= 240 && !raw.starts_with(r"\\?\") {
-        let prefixed = if let Some(rest) = raw.strip_prefix(r"\\") {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFullPathNameW(
+            lp_file_name: *const u16,
+            n_buffer_length: u32,
+            lp_buffer: *mut u16,
+            lp_file_part: *mut *mut u16,
+        ) -> u32;
+    }
+    let raw = p.to_string_lossy().replace('/', "\\");
+    let raw_w: Vec<u16> = raw.encode_utf16().chain(std::iter::once(0)).collect();
+    let abs = if raw.starts_with(r"\\?\") {
+        raw
+    } else {
+        let mut buf = vec![0u16; 1024];
+        // SAFETY: null-terminated UTF-16 input path and valid output buffer.
+        let need = unsafe { GetFullPathNameW(raw_w.as_ptr(), buf.len() as u32, buf.as_mut_ptr(), std::ptr::null_mut()) } as usize;
+        if need > 0 && need < buf.len() {
+            String::from_utf16_lossy(&buf[..need])
+        } else if need >= buf.len() && need <= 32_768 {
+            buf.resize(need + 2, 0);
+            let got = unsafe { GetFullPathNameW(raw_w.as_ptr(), buf.len() as u32, buf.as_mut_ptr(), std::ptr::null_mut()) } as usize;
+            if got > 0 && got < buf.len() {
+                String::from_utf16_lossy(&buf[..got])
+            } else {
+                raw
+            }
+        } else {
+            raw
+        }
+    };
+    let abs_u16_len = abs.encode_utf16().count();
+    let is_unc = abs.starts_with(r"\\") && !abs.starts_with(r"\\?\");
+    let is_drive_abs = {
+        let b = abs.as_bytes();
+        b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\'
+    };
+    if abs_u16_len >= 248 && !abs.starts_with(r"\\?\") && (is_unc || is_drive_abs) {
+        let prefixed = if let Some(rest) = abs.strip_prefix(r"\\") {
             format!(r"\\?\UNC\{rest}")
         } else {
-            format!(r"\\?\{raw}")
+            format!(r"\\?\{abs}")
         };
         prefixed.encode_utf16().chain(std::iter::once(0)).collect()
     } else {
-        p.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+        abs.encode_utf16().chain(std::iter::once(0)).collect()
     }
+}
+
+fn wb_remove_file_clear_ro(p: &Path) {
+    if let Ok(md) = fs::symlink_metadata(p) {
+        if md.file_type().is_file() {
+            let mut perms = md.permissions();
+            if perms.readonly() {
+                #[allow(clippy::permissions_set_readonly_false)]
+                perms.set_readonly(false);
+                let _ = fs::set_permissions(p, perms);
+            }
+        }
+    }
+    let _ = fs::remove_file(p);
 }
 
 fn atomic_commit_file(tmp: &Path, target: &Path) -> Result<(), String> {
@@ -551,7 +601,12 @@ pub fn backup_wukong_saves_pzr1(src_dir: &Path, out_archive: &Path) -> Result<Wb
     if let Some(par) = out_archive.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(par).map_err(|e| format!("mkdir {}: {e}", par.display()))?;
     }
-    let excl = out_archive.parent().and_then(|p| fs::canonicalize(p).ok()).zip(out_archive.file_name()).map(|(d, f)| d.join(f));
+    let excl = out_archive
+        .parent()
+        .map(|p| if p.as_os_str().is_empty() { Path::new(".") } else { p })
+        .and_then(|p| fs::canonicalize(p).ok())
+        .zip(out_archive.file_name())
+        .map(|(d, f)| d.join(f));
     let mut files: Vec<(String, PathBuf, u64)> = Vec::new();
     collect_wb_save_files(src_dir, src_dir, 0, excl.as_deref(), &mut files);
     if files.is_empty() {
@@ -572,6 +627,7 @@ pub fn backup_wukong_saves_pzr1(src_dir: &Path, out_archive: &Path) -> Result<Wb
 
     let pool = shared_wb_pool();
     let mut cur_off = 16u64;
+    let mut chunk_bloom = crate::ue5_boost_stoch::ChunkBloomFilter::new(20);
     let mut chunk_map: HashMap<[u8; 32], u32> = HashMap::new();
     let mut chunk_offsets: Vec<u64> = Vec::new();
     let mut pending: Vec<(u32, [u8; 32], Vec<u8>)> = Vec::with_capacity(32);
@@ -657,7 +713,12 @@ pub fn backup_wukong_saves_pzr1(src_dir: &Path, out_archive: &Path) -> Result<Wb
             flen = flen.saturating_add(chunk.len() as u64);
             total_raw = total_raw.saturating_add(chunk.len() as u64);
             let sha = wb_sha256(&chunk);
-            if let Some(&cid) = chunk_map.get(&sha) {
+            let existing_cid = if chunk_bloom.may_contain(&sha) {
+                chunk_map.get(&sha).copied()
+            } else {
+                None
+            };
+            if let Some(cid) = existing_cid {
                 dedup_chunks += 1;
                 cids.push(cid);
             } else {
@@ -665,6 +726,7 @@ pub fn backup_wukong_saves_pzr1(src_dir: &Path, out_archive: &Path) -> Result<Wb
                     return Err("WBKZ v2 chunk limit exceeded".to_string());
                 }
                 let cid = u32::try_from(chunk_map.len()).map_err(|_| "chunk id overflow".to_string())?;
+                chunk_bloom.insert(&sha);
                 chunk_map.insert(sha, cid);
                 cids.push(cid);
                 pending.push((cid, sha, chunk));
@@ -773,6 +835,9 @@ pub fn restore_wukong_saves_pzr1(archive_path: &Path, dest_dir: &Path) -> Result
     if pos + 4 > manifest.len() { return Err("Truncated file count".to_string()); }
     let n_files = u32::from_le_bytes([manifest[pos], manifest[pos + 1], manifest[pos + 2], manifest[pos + 3]]) as usize;
     pos += 4;
+    if n_files > MAX_WBKZ_FILES {
+        return Err("Too many files in WBKZ manifest".to_string());
+    }
     let mut files: Vec<(String, u64, Vec<u32>)> = Vec::with_capacity(n_files.min(4096));
     for _ in 0..n_files {
         if pos + 2 > manifest.len() { return Err("Truncated file path len".to_string()); }
@@ -874,8 +939,10 @@ pub fn restore_wukong_saves_pzr1(archive_path: &Path, dest_dir: &Path) -> Result
                     None => return Err("LRU internal error".to_string()),
                 }
             };
-            if total_bytes.saturating_add(got_flen).saturating_add(chunk_bytes.len() as u64) > MAX_WBKZ_RESTORE_BYTES {
-                return Err("WBKZ restore aborted: total expanded size exceeds 4 GiB safety cap".to_string());
+            if got_flen.saturating_add(chunk_bytes.len() as u64) > exp_flen
+                || total_bytes.saturating_add(got_flen).saturating_add(chunk_bytes.len() as u64) > MAX_WBKZ_RESTORE_BYTES
+            {
+                return Err("WBKZ restore aborted: expanded size exceeds expected length or 4 GiB safety cap".to_string());
             }
             fout.write_all(chunk_bytes).map_err(|e| format!("write restored chunk: {e}"))?;
             got_flen = got_flen.saturating_add(chunk_bytes.len() as u64);
@@ -896,7 +963,9 @@ pub fn restore_wukong_saves_pzr1(archive_path: &Path, dest_dir: &Path) -> Result
     let count = staged.len();
     for (guard, target) in staged {
         let bak_opt = if target.is_file() {
-            let bak = unique_tmp_path(&target).with_extension("wbk_prev");
+            let mut os = unique_tmp_path(&target).into_os_string();
+            os.push(".wbk_prev");
+            let bak = PathBuf::from(os);
             match fs::copy(&target, &bak) {
                 Ok(_) => Some(bak),
                 Err(e) => {
@@ -908,7 +977,7 @@ pub fn restore_wukong_saves_pzr1(archive_path: &Path, dest_dir: &Path) -> Result
             None
         };
         if let Err(e) = atomic_commit_file(guard.path(), &target) {
-            if let Some(ref b) = bak_opt { let _ = fs::remove_file(b); }
+            if let Some(ref b) = bak_opt { wb_remove_file_clear_ro(b); }
             commit_err = Some(e);
             break;
         }
@@ -920,13 +989,13 @@ pub fn restore_wukong_saves_pzr1(archive_path: &Path, dest_dir: &Path) -> Result
             if let Some(bak) = bak_opt {
                 let _ = atomic_commit_file(&bak, &target);
             } else {
-                let _ = fs::remove_file(&target);
+                wb_remove_file_clear_ro(&target);
             }
         }
         return Err(err);
     }
     for (_, bak_opt) in prev_baks {
-        if let Some(bak) = bak_opt { let _ = fs::remove_file(bak); }
+        if let Some(bak) = bak_opt { wb_remove_file_clear_ro(&bak); }
     }
     let mut hex = String::with_capacity(64);
     for b in m_sha_got { let _ = write!(hex, "{b:02x}"); }
@@ -952,6 +1021,7 @@ pub fn scan_wb_storage_entropy(root: &Path, max_files: usize) -> WbStorageEntrop
     if md_r.file_type().is_symlink() || !md_r.is_dir() { return rep; }
     let mut stack = vec![(root.to_path_buf(), 0usize)];
     let mut sample = vec![0u8; 65_536];
+    let mut stream = crate::deep_entropy_stream::DeepEntropyStream::from_hw_lhl("wb_entropy_scan");
     while let Some((dir, depth)) = stack.pop() {
         if rep.files_scanned >= max_files || depth > 5 { continue; }
         let Ok(rd) = fs::read_dir(&dir) else { continue };
@@ -975,6 +1045,20 @@ pub fn scan_wb_storage_entropy(root: &Path, max_files: usize) -> WbStorageEntrop
                     | "bik" | "webm" | "zip" | "7z" | "rar" | "zst" | "ptz"
             ) {
                 rep.skipped_files += 1;
+                continue;
+            }
+            if sz >= 256 * 1024 {
+                if let Some(scan) = crate::ue5_boost_stoch::stratified_ue5_file_entropy_scan(&p, &mut stream) {
+                    if !matches!(scan.class, EntropyClass::SkipAlreadyCompressed) {
+                        rep.xpress_files += 1;
+                        rep.xpress_mb += mb;
+                        if rep.xpress_paths.len() < 128 { rep.xpress_paths.push(p); }
+                    } else {
+                        rep.skipped_files += 1;
+                    }
+                } else {
+                    rep.skipped_files += 1;
+                }
                 continue;
             }
             if let Ok(mut f) = fs::File::open(&p) {
@@ -1059,11 +1143,16 @@ pub fn export_wb_wof_compression_script(out_dir: &Path, rep: &WbStorageEntropyRe
     lines.push("  if (-not (Test-Path -LiteralPath $f -PathType Leaf)) { $skipCount++; continue }".to_string());
     lines.push("  $rootPath = [IO.Path]::GetPathRoot($f)".to_string());
     lines.push("  try { if ([IO.DriveInfo]::new($rootPath).DriveFormat -ne 'NTFS') { $skipCount++; continue } } catch { $skipCount++; continue }".to_string());
-    lines.push("  $attr = (Get-Item -LiteralPath $f -Force).Attributes".to_string());
+    lines.push("  $it = Get-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue".to_string());
+    lines.push("  if (-not $it) { $skipCount++; continue }".to_string());
+    lines.push("  $attr = $it.Attributes".to_string());
     lines.push("  if ($Revert) {".to_string());
     lines.push("    if (($attr -band $revertSkip) -ne 0) { $skipCount++; continue }".to_string());
+    lines.push("    $wasRo = ($attr -band [IO.FileAttributes]::ReadOnly) -ne 0".to_string());
+    lines.push("    if ($wasRo) { $it.IsReadOnly = $false }".to_string());
     lines.push("    & compact.exe /u /exe $f | Out-Null".to_string());
     lines.push("    if ($LASTEXITCODE -eq 0) { $okCount++ } else { $failCount++ }".to_string());
+    lines.push("    if ($wasRo) { try { $it.IsReadOnly = $true } catch {} }".to_string());
     lines.push("  } else {".to_string());
     lines.push("    if (($attr -band $skipMask) -eq 0) { & compact.exe /c /exe:xpress8k $f | Out-Null; if ($LASTEXITCODE -eq 0) { $okCount++ } else { $failCount++ } } else { $skipCount++ }".to_string());
     lines.push("  }".to_string());
@@ -1083,6 +1172,7 @@ pub fn export_wb_sys_hygiene_script(out_dir: &Path, _audit: &WukongHostAudit, _p
         "\u{FEFF}param([switch]$Revert)\r\n\
          # WukongBoost v{WUKONG_BOOST_VERSION} - Reversible OS PCIe/MMCSS Hygiene Helper\r\n\
          $ErrorActionPreference = 'Continue'\r\n\
+         if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {{ Write-Error 'Run from 64-bit PowerShell.'; exit 1 }}\r\n\
          $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)\r\n\
          if (-not $isAdmin) {{ Write-Error 'Run this script in an elevated (Administrator) PowerShell window.'; exit 1 }}\r\n\
          $bakDir = Join-Path $env:WINDIR 'System32\\WukongBoostBak'\r\n\
@@ -1097,7 +1187,9 @@ pub fn export_wb_sys_hygiene_script(out_dir: &Path, _audit: &WukongHostAudit, _p
            $activeGuid = if ($activeLine -match '([0-9a-fA-F]{{8}}-[0-9a-fA-F]{{4}}-[0-9a-fA-F]{{4}}-[0-9a-fA-F]{{4}}-[0-9a-fA-F]{{12}})') {{ $matches[1] }} else {{ '' }}\r\n\
            Get-ChildItem -Path $bakDir -Filter 'prior_ac_aspm_*.txt' -File -ErrorAction SilentlyContinue | ForEach-Object {{\r\n\
              if (-not (Test-NoReparse $_.FullName)) {{ return }}\r\n\
-             $sp = ((Get-Content $_.FullName -Raw).Trim()) -split '=', 2\r\n\
+             $rawAspm = Get-Content $_.FullName -Raw\r\n\
+             $rawAspm = if ($null -eq $rawAspm) {{ '' }} else {{ $rawAspm.Trim() }}\r\n\
+             $sp = $rawAspm -split '=', 2\r\n\
              if ($sp.Count -eq 2 -and $sp[0] -match '^[0-9a-fA-F-]{{36}}$' -and $sp[1] -match '^[0-2]$') {{\r\n\
                powercfg /setacvalueindex $sp[0] 501a4d13-42af-4429-9fd1-a8218c268e20 ee12f906-d277-404b-b6da-e5fa1a576df5 $sp[1] | Out-Null\r\n\
                if ($LASTEXITCODE -eq 0) {{\r\n\
@@ -1123,7 +1215,8 @@ pub fn export_wb_sys_hygiene_script(out_dir: &Path, _audit: &WukongHostAudit, _p
              }}\r\n\
            }}\r\n\
            if ((Test-Path $mmBak) -and (Test-NoReparse $mmBak)) {{\r\n\
-             $prevMc = (Get-Content $mmBak -Raw).Trim()\r\n\
+             $rawMc = Get-Content $mmBak -Raw\r\n\
+             $prevMc = if ($null -eq $rawMc) {{ '' }} else {{ $rawMc.Trim() }}\r\n\
              try {{\r\n\
                if ($prevMc -eq 'False') {{ Disable-MMAgent -MemoryCompression -ErrorAction Stop | Out-Null }}\r\n\
                elseif ($prevMc -eq 'True') {{ Enable-MMAgent -MemoryCompression -ErrorAction Stop | Out-Null }}\r\n\
@@ -1404,5 +1497,26 @@ mod tests {
         let wof = fs::read_to_string(export_wb_wof_compression_script(&dir, &rep).expect("wof")).expect("read wof");
         assert!(wof.contains("truncated") && wof.contains(r"\\nas\games\test.bin"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn to_win_long_path_wide_normalizes_and_guards_prefix() {
+        let from_w = |w: Vec<u16>| {
+            let len = w.iter().position(|&c| c == 0).unwrap_or(w.len());
+            String::from_utf16_lossy(&w[..len])
+        };
+        let short_fwd = PathBuf::from("C:/Games/Wukong/b1.exe");
+        assert_eq!(from_w(to_win_long_path_wide(&short_fwd)), r"C:\Games\Wukong\b1.exe");
+
+        let long_rel = PathBuf::from(format!("rel/{}", "a".repeat(260)));
+        let long_rel_s = from_w(to_win_long_path_wide(&long_rel));
+        assert!(long_rel_s.starts_with(r"\\?\") && !long_rel_s.starts_with(r"\\?\rel") && !long_rel_s.contains('/'));
+
+        let long_abs = PathBuf::from(format!("C:/Games/{}/b1.exe", "d".repeat(260)));
+        assert!(from_w(to_win_long_path_wide(&long_abs)).starts_with(r"\\?\C:\Games\"));
+
+        let long_unc = PathBuf::from(format!(r"\\srv\share\{}\b1.exe", "u".repeat(260)));
+        assert!(from_w(to_win_long_path_wide(&long_unc)).starts_with(r"\\?\UNC\srv\share\"));
     }
 }

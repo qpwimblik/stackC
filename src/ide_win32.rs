@@ -372,6 +372,7 @@ extern "system" {
     pub fn GlobalAlloc(uFlags: u32, dwBytes: usize) -> HGLOBAL;
     pub fn GlobalLock(hMem: HGLOBAL) -> *mut c_void;
     pub fn GlobalUnlock(hMem: HGLOBAL) -> BOOL;
+    pub fn GlobalFree(hMem: HGLOBAL) -> HGLOBAL;
     pub fn AttachConsole(dwProcessId: u32) -> BOOL;
 }
 
@@ -387,6 +388,64 @@ pub const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
 
 pub fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Copies a UTF-8 string into the Windows clipboard as `CF_UNICODETEXT` (`13`).
+/// Sanitizes embedded NULs, allocates/copies before opening the clipboard, retries
+/// transiently locked clipboards, and frees global memory cleanly on any failure path.
+pub fn set_clipboard_utf16(hwnd: HWND, text: &str) -> bool {
+    const GMEM_MOVEABLE: u32 = 0x0002;
+    const CF_UNICODETEXT: u32 = 13;
+    let clean = if text.contains('\0') {
+        std::borrow::Cow::Owned(text.replace('\0', ""))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    };
+    let wide = to_wide(&clean);
+    let Some(byte_len) = wide.len().checked_mul(2) else {
+        return false;
+    };
+    // SAFETY: allocates & initializes HGLOBAL before opening clipboard; GlobalFree only if
+    // SetClipboardData does not take ownership.
+    unsafe {
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, byte_len);
+        if hmem.is_null() {
+            return false;
+        }
+        let dst = GlobalLock(hmem) as *mut u16;
+        if dst.is_null() {
+            let _ = GlobalFree(hmem);
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+        let _ = GlobalUnlock(hmem);
+
+        let mut opened = false;
+        for attempt in 0..8u32 {
+            if OpenClipboard(hwnd) != 0 {
+                opened = true;
+                break;
+            }
+            if attempt < 7 {
+                std::thread::sleep(std::time::Duration::from_millis(6));
+            }
+        }
+        if !opened {
+            let _ = GlobalFree(hmem);
+            return false;
+        }
+        if EmptyClipboard() == 0 {
+            let _ = GlobalFree(hmem);
+            let _ = CloseClipboard();
+            return false;
+        }
+        let ok = !SetClipboardData(CF_UNICODETEXT, hmem).is_null();
+        if !ok {
+            let _ = GlobalFree(hmem);
+        }
+        let _ = CloseClipboard();
+        ok
+    }
 }
 
 pub unsafe fn get_window_text(hwnd: HWND) -> String {
@@ -505,7 +564,7 @@ pub unsafe fn draw_rgba_framebuffer(
 }
 
 pub unsafe fn copy_to_clipboard(hwnd: HWND, text: &str) {
-    let _ = crate::daemon_common::copy_utf16_clipboard(hwnd as *mut c_void, text);
+    let _ = set_clipboard_utf16(hwnd, text);
 }
 
 pub unsafe fn open_file_dialog(hwnd: HWND, initial_dir: Option<&str>) -> Option<String> {

@@ -40,6 +40,24 @@ pub const FORBIDDEN_ASA_UE55_KEYS: &[&str] = &[
     "r.LumenScene.Lighting.UpdateFactor",
     "D3D12.PSO.DiskCache",
     "D3D12.PSO.DriverOptimizedDiskCache",
+    "r.Water.SingleLayer.ShadersSupportVSMFiltering",
+    "r.Lumen.HardwareRayTracing.FarField",
+    "r.Lumen.HardwareRayTracing.SkipBackFaceHits",
+    "r.D3D12.EnablePSOCache",
+    "r.PSO.Precompile",
+    "r.TSR.History.RejectionBias",
+    "r.RHITransientResourceAllocator",
+    "r.ParallelPostProcessing",
+    "r.Streaming.OverlapAssetAndLevelStreaming",
+    "r.Shadow.Virtual.Cache.MaxPagesToEvict",
+    "r.Shadow.Virtual.UseReceiverMask",
+    "r.TSR.ThinGeometryDetection",
+    "r.TSR.History.SeparateTranslucency",
+    "p.Chaos.Solver.CollisionScratchUninitialized",
+    "p.Chaos.EnableAsyncInitBody",
+    "p.Chaos.Solver.Sleep.WakeOnMovingOnly",
+    "r.RDG.AsyncComputeBudget",
+    "r.Shadow.Virtual.Cache.MaxLightAge",
 ];
 
 #[derive(Clone, Debug, Default)]
@@ -120,10 +138,9 @@ pub fn build_ark_engine_cvars(p: &ArkBoostPlan) -> Vec<(&'static str, String)> {
         ("r.GTSyncType", "1".to_string()),
         ("r.D3D12.AllowAsyncCompute", async_val.to_string()),
         ("r.D3D12.UseAllowTearing", "1".to_string()),
-        ("r.D3D12.EnablePSOCache", "1".to_string()),
+        ("D3D12.MaximumFrameLatency", p.d3d12_max_frame_latency.to_string()),
         ("r.D3D12.PSO.DriverOptimizedDiskCache", "1".to_string()),
         ("D3D12.ZeroBufferSizeInMB", "4".to_string()),
-        ("r.PSO.Precompile", "1".to_string()),
         ("r.PSOPrecaching", "1".to_string()),
         ("r.PSOPrecache.Components", "1".to_string()),
         ("r.PSOPrecache.GlobalShaders", "1".to_string()),
@@ -137,10 +154,11 @@ pub fn build_ark_engine_cvars(p: &ArkBoostPlan) -> Vec<(&'static str, String)> {
         ("r.pso.EnableAsyncCacheConsolidation", "1".to_string()),
         ("r.CreateShadersOnLoad", "1".to_string()),
         ("r.ShaderPipelineCache.Enabled", "1".to_string()),
-        ("r.ShaderPipelineCache.BatchTime", "3.0".to_string()),
-        ("r.ShaderPipelineCache.PrecompileBatchTime", "5.0".to_string()),
+        ("r.ShaderPipelineCache.BatchTime", if p.fast_load { "24.0" } else { "16.0" }.to_string()),
+        ("r.ShaderPipelineCache.BatchSize", "50".to_string()),
+        ("r.ShaderPipelineCache.PrecompileBatchTime", if p.fast_load { "24.0" } else { "16.0" }.to_string()),
         ("r.RDG.TransientAllocator", "1".to_string()),
-        ("r.RDG.AsyncComputeBudget", if p.async_compute { "2" } else { "0" }.to_string()),
+        ("r.RDG.AsyncCompute", if p.async_compute { "1" } else { "0" }.to_string()),
         // Memory & UMA crash-guard pools
         ("r.Streaming.LimitPoolSizeToVRAM", "1".to_string()),
         ("r.Streaming.UseFixedPoolSize", "1".to_string()),
@@ -152,6 +170,7 @@ pub fn build_ark_engine_cvars(p: &ArkBoostPlan) -> Vec<(&'static str, String)> {
         ("r.Streaming.AmortizeCPUToGPUCopy", if p.stream_amortize_copy { "1" } else { "0" }.to_string()),
         ("r.Streaming.MaxNumTexturesToStreamPerFrame", p.stream_max_tex_per_frame.to_string()),
         ("r.Streaming.NumStaticComponentsProcessedPerFrame", p.stream_static_comp_per_frame.to_string()),
+        ("r.Streaming.UseBackgroundThreadPool", "1".to_string()),
         ("r.Streaming.FullyLoadUsedTextures", "0".to_string()),
         ("r.Nanite.Streaming.StreamingPoolSize", p.nanite_pool_mb.to_string()),
         ("r.Nanite.Streaming.BandwidthLimit", format!("{:.1}", p.nanite_bw_limit_mb_s)),
@@ -162,6 +181,7 @@ pub fn build_ark_engine_cvars(p: &ArkBoostPlan) -> Vec<(&'static str, String)> {
         ("r.VRS.Enable", if p.vrs_contrast_adaptive { "1" } else { "0" }.to_string()),
         ("r.VRS.EnableImage", if p.vrs_contrast_adaptive { "1" } else { "0" }.to_string()),
         ("r.VRS.ContrastAdaptiveShading", if p.vrs_contrast_adaptive { "1" } else { "0" }.to_string()),
+        ("r.VRS.ContrastAdaptiveShading.Conservative", if p.vrs_contrast_adaptive && p.vrs_conservative { "1" } else { "0" }.to_string()),
         ("r.VT.PoolSizeScale", format!("{:.2}", p.vt_pool_scale)),
         ("r.VT.MaxUploadsPerFrame", p.vt_max_uploads.to_string()),
         ("r.VT.MaxTilesProducedPerFrame", p.vt_max_tiles_per_frame.to_string()),
@@ -176,11 +196,11 @@ pub fn build_ark_engine_cvars(p: &ArkBoostPlan) -> Vec<(&'static str, String)> {
         // Zero-stutter async loading, UE 5.5 IoDispatcher & incremental GC
         ("s.AsyncLoadingThreadEnabled", "1".to_string()),
         ("s.EventDrivenLoaderEnabled", "1".to_string()),
-        ("s.AsyncLoadingUseFullTimeLimit", "1".to_string()),
-        ("s.AsyncLoadingTimeLimit", "10.0".to_string()),
-        ("s.PriorityAsyncLoadingExtraTime", "20.0".to_string()),
-        ("s.LevelStreamingActorsUpdateTimeLimit", "10.0".to_string()),
-        ("s.UnregisterComponentsTimeLimit", "5.0".to_string()),
+        ("s.AsyncLoadingUseFullTimeLimit", if p.fast_load { "1" } else { "0" }.to_string()),
+        ("s.AsyncLoadingTimeLimit", format!("{:.1}", p.stream_async_time_limit_ms)),
+        ("s.PriorityAsyncLoadingExtraTime", format!("{:.1}", p.stream_priority_extra_ms)),
+        ("s.LevelStreamingActorsUpdateTimeLimit", format!("{:.1}", p.stream_actors_update_ms)),
+        ("s.UnregisterComponentsTimeLimit", format!("{:.1}", p.stream_unreg_comp_ms)),
         ("s.LevelStreamingComponentsRegistrationGranularity", p.level_stream_reg_granularity.to_string()),
         ("s.LevelStreamingComponentsUnregistrationGranularity", p.level_stream_unreg_granularity.to_string()),
         ("s.IoDispatcherBufferMemoryMB", p.io_disp_buffer_mb.to_string()),
@@ -191,9 +211,13 @@ pub fn build_ark_engine_cvars(p: &ArkBoostPlan) -> Vec<(&'static str, String)> {
         ("s.IoDispatcherSortRequestsByOffset", if p.io_disp_sort_by_offset { "1" } else { "0" }.to_string()),
         ("s.ForceGCAfterLevelStreamedOut", if p.force_gc_after_stream_out { "1" } else { "0" }.to_string()),
         ("s.ContinuouslyIncrementalGCWhileLevelsPendingPurge", if p.cont_inc_gc_pending_purge { "1" } else { "0" }.to_string()),
+        ("gc.FlushStreamingOnGC", "0".to_string()),
+        ("gc.AllowParallelGC", "1".to_string()),
+        ("gc.MinDesiredObjectsPerSubTask", "128".to_string()),
         ("gc.TimeBetweenPurgingPendingKillObjects", "30".to_string()),
         ("gc.MultithreadedDestructionEnabled", "1".to_string()),
         ("gc.IncrementalBeginDestroyEnabled", "1".to_string()),
+        ("gc.IncrementalBeginDestroyTimeLimit", "0.002".to_string()),
         ("gc.CreateGCClusters", if p.gc_clustering { "1" } else { "0" }.to_string()),
         ("gc.ActorClusteringEnabled", if p.gc_clustering { "1" } else { "0" }.to_string()),
         ("gc.BlueprintClusteringEnabled", if p.gc_clustering { "1" } else { "0" }.to_string()),
@@ -207,6 +231,8 @@ pub fn build_ark_engine_cvars(p: &ArkBoostPlan) -> Vec<(&'static str, String)> {
         ("net.UseAdaptiveNetUpdateFrequency", "1".to_string()),
         ("net.DormancyEnable", "1".to_string()),
         ("r.RHICmdBypass", "0".to_string()),
+        ("r.RHICmdUseParallelAlgorithms", "1".to_string()),
+        ("r.RHICmdBufferWriteLocks", "1".to_string()),
         ("r.ParallelBasePass", "1".to_string()),
         ("r.ParallelShadows", "1".to_string()),
         ("r.ParallelTranslucency", "1".to_string()),
@@ -217,19 +243,16 @@ pub fn build_ark_engine_cvars(p: &ArkBoostPlan) -> Vec<(&'static str, String)> {
         ("r.TemporalAA.Upsampling", "1".to_string()),
         ("r.TSR.History.ScreenPercentage", p.tsr_history_pct.to_string()),
         ("r.TSR.History.R11G11B10", r11.to_string()),
-        ("r.TSR.History.UpdateQuality", "3".to_string()),
+        ("r.TSR.History.UpdateQuality", p.tsr_update_quality.to_string()),
         ("r.TSR.History.SampleCount", p.tsr_sample_count.to_string()),
-        ("r.TSR.History.RejectionBias", "0.0".to_string()),
         ("r.TSR.ShadingRejection.Flickering", "1".to_string()),
         ("r.TSR.ShadingRejection.Flickering.Period", p.tsr_flicker_period.to_string()),
-        ("r.TSR.ShadingRejection.Flickering.MaxLuminance", "4.0".to_string()),
         ("r.TSR.ShadingRejection.Flickering.AdjustToFrameRate", "1".to_string()),
-        ("r.TSR.ShadingRejection.TileOverscan", "3".to_string()),
+        ("r.TSR.ShadingRejection.TileOverscan", p.tsr_tile_overscan.to_string()),
         ("r.TSR.ShadingRejection.SampleCount", p.tsr_rejection_samples.to_string()),
-        ("r.TSR.RejectionAntiAliasingQuality", "2".to_string()),
-        ("r.TSR.Velocity.WeightClampingSampleCount", "4".to_string()),
+        ("r.TSR.RejectionAntiAliasingQuality", p.tsr_rejection_aa_quality.to_string()),
+        ("r.TSR.Velocity.WeightClampingSampleCount", p.tsr_velocity_clamp_samples.to_string()),
         ("r.TSR.Velocity.Extrapolation", "1".to_string()),
-        ("r.TSR.ThinGeometryDetection", "1".to_string()),
         ("r.TSR.Resurrection", "1".to_string()),
         ("r.TSR.Translucency.EnableResurrection", "1".to_string()),
         ("r.TSR.AsyncCompute", tsr_async.to_string()),
@@ -241,7 +264,7 @@ pub fn build_ark_engine_cvars(p: &ArkBoostPlan) -> Vec<(&'static str, String)> {
         ("r.VolumetricCloud", if p.volumetric_clouds { "1" } else { "0" }.to_string()),
         ("r.VolumetricCloud.ViewRaySampleMaxCount", p.cloud_ray_steps.to_string()),
         ("r.VolumetricCloud.ShadowMap", if p.cloud_shadow_map { "1" } else { "0" }.to_string()),
-        ("r.VolumetricCloud.RenderTarget.Mode", p.cloud_rt_mode.to_string()),
+        ("r.VolumetricRenderTarget.Mode", p.cloud_rt_mode.to_string()),
         ("r.VolumetricCloud.EmptySpaceSkipping", "1".to_string()),
         ("r.VolumetricCloud.StepSizeOnZeroConservativeDensity", format!("{:.1}", p.cloud_empty_space_step)),
         ("r.VolumetricCloud.ReflectionRaySampleMaxCount", p.cloud_refl_ray_steps.to_string()),
@@ -324,7 +347,6 @@ fn push_ark_lumen_vsm_cvars(p: &ArkBoostPlan, async_val: &str, kvs: &mut Vec<(&'
         ("r.Shadow.Virtual.Cache.StaticSeparate", "1".to_string()),
         ("r.Shadow.Virtual.Cache.InvalidateUseHZB", if p.vsm_invalidate_use_hzb { "1" } else { "0" }.to_string()),
         ("r.Shadow.Virtual.NonNanite.IncludeInCoarsePages", "0".to_string()),
-        ("r.Shadow.Virtual.UseReceiverMask", if p.vsm_use_receiver_mask { "1" } else { "0" }.to_string()),
         ("r.Shadow.Virtual.OnePassProjection", if p.vsm_one_pass_proj { "1" } else { "0" }.to_string()),
         ("r.Shadow.Virtual.ResolutionLodBiasLocal", format!("{:.2}", p.vsm_lod_bias_local)),
         ("r.Shadow.Virtual.ResolutionLodBiasDirectional", format!("{:.2}", p.vsm_lod_bias_dir)),
@@ -332,6 +354,7 @@ fn push_ark_lumen_vsm_cvars(p: &ArkBoostPlan, async_val: &str, kvs: &mut Vec<(&'
         ("r.Shadow.Virtual.SMRT.SamplesPerRayLocal", p.vsm_samples_local.to_string()),
         ("r.Shadow.Virtual.SMRT.AdaptiveRayCount", if p.vsm_smrt_adaptive { "1" } else { "0" }.to_string()),
         ("r.Shadow.Virtual.SMRT.TexelDitherScaleDirectional", format!("{:.1}", p.vsm_smrt_dither_scale)),
+        ("r.Shadow.Virtual.SMRT.TexelDitherScaleLocal", "1.0".to_string()),
         // Foliage WPO, VSM WPO clipmap caching, CPU parallelism & post-processing hygiene
         ("r.WPO.DisableDistance", p.foliage_wpo_disable_dist.to_string()),
         ("r.Shadow.Virtual.Clipmap.WPODisableDistance", "1".to_string()),
@@ -355,8 +378,14 @@ fn push_ark_lumen_vsm_cvars(p: &ArkBoostPlan, async_val: &str, kvs: &mut Vec<(&'
         ("r.SceneColorFringeQuality", "0".to_string()),
         ("r.LensFlareQuality", "0".to_string()),
         ("r.Tonemapper.GrainQuantization", "1".to_string()),
+        ("r.FilmGrain", "0".to_string()),
+        ("r.EyeAdaptation.ExponentialTransitionDistance", "1.5".to_string()),
+        ("r.AmbientOcclusionRadiusScale", "0.85".to_string()),
         ("r.Tonemapper.Sharpen", format!("{:.2}", p.tonemap_sharpen)),
         ("fx.Niagara.AllowComputeShaders", "1".to_string()),
+        ("FX.AllowAsyncTick", "1".to_string()),
+        ("fx.Niagara.SystemSimulation.BatchGPUTickSubmit", "1".to_string()),
+        ("fx.Niagara.DebugDraw.Enabled", "0".to_string()),
         ("r.MeshDrawCommands.ParallelPassSetup", "1".to_string()),
         ("r.ParallelInitViews", "1".to_string()),
         ("r.ParallelShadowsNonWholeScene", "1".to_string()),
@@ -369,22 +398,18 @@ fn push_ark_chaos_and_policy_cvars(p: &ArkBoostPlan, kvs: &mut Vec<(&'static str
     kvs.extend([
         // BattlEye-safe client-side UE 5.5 Chaos Physics, RBAN, Cloth, AABBTree & parallel anim hygiene
         ("p.Chaos.Solver.Collision.UseManifolds", if p.chaos_use_manifolds { "1" } else { "0" }.to_string()),
+        ("p.Chaos.Solver.Collision.UseIncrementalManifolds", "1".to_string()),
+        ("p.Chaos.Solver.Joint.ShockPropagation", "1".to_string()),
+        ("p.Chaos.Solver.Joint.UseLinearSolver", "1".to_string()),
         ("p.Chaos.ImmPhys.Collision.UseManifolds", if p.chaos_use_manifolds { "1" } else { "0" }.to_string()),
         ("p.Chaos.Collision.ReuseMeshContactGenerator", "1".to_string()),
         ("p.Chaos.Collision.GenericMidPhase.Memo", "1".to_string()),
-        ("p.Chaos.Solver.CollisionScratchUninitialized", "1".to_string()),
         ("p.Chaos.BroadPhase.MidPhaseRedistributionEnabled", "1".to_string()),
         ("p.Chaos.Collision.CCD.UseTightBoundingBox", "1".to_string()),
         ("p.EnableFastOverlapCheck", "1".to_string()),
         ("p.Chaos.Collision.ConstraintPoolWarmItems", p.chaos_constraint_pool_warm.to_string()),
-        ("p.Chaos.EnableAsyncInitBody", "1".to_string()),
         ("p.Chaos.Solver.Sleep.Enabled", if p.chaos_sleep_enabled { "1" } else { "0" }.to_string()),
         ("p.Chaos.Solver.Sleep.PartialIslandSleep", if p.chaos_sleep_enabled { "1" } else { "0" }.to_string()),
-        ("p.Chaos.Solver.Sleep.WakeOnMovingOnly", if p.chaos_sleep_enabled { "1" } else { "0" }.to_string()),
-        ("p.Chaos.Solver.Iterations.Position", p.chaos_solver_iterations.to_string()),
-        ("p.Chaos.Solver.Iterations.Velocity", p.chaos_pushout_iterations.to_string()),
-        ("p.Chaos.Solver.Iterations.Projection", p.chaos_projection_iterations.to_string()),
-        ("p.Chaos.Solver.Collision.SolverType", "1".to_string()),
         ("p.Chaos.Solver.UseISPC", "1".to_string()),
         ("p.Chaos.Joint.UseISPC", "1".to_string()),
         ("p.Chaos.Solver.Joint.UseSimd", "1".to_string()),
@@ -415,19 +440,18 @@ fn push_ark_chaos_and_policy_cvars(p: &ArkBoostPlan, kvs: &mut Vec<(&'static str
         ("r.RenderTargetPool.AllowMultipleAliasing", if p.rt_pool_multi_alias { "1" } else { "0" }.to_string()),
         ("r.Nanite.VSMInvalidateOnLODDelta", if p.nanite_vsm_invalidate_lod { "1" } else { "0" }.to_string()),
         ("r.ParallelPrePass", if p.parallel_prepass_post { "1" } else { "0" }.to_string()),
-        ("r.ParallelPostProcessing", if p.parallel_prepass_post { "1" } else { "0" }.to_string()),
         ("r.ShaderPipelineCache.LazyLoadShadersWhenPSOCacheIsPresent", if p.lazy_load_shaders { "1" } else { "0" }.to_string()),
         ("r.Lumen.ScreenProbeGather.ScreenTraces.HZBTraversal.FullResDepth", if p.lumen_hzb_fullres_depth { "1" } else { "0" }.to_string()),
         ("r.Lumen.ScreenProbeGather.Temporal.MaxFastUpdateModeAmount", format!("{:.2}", p.lumen_fast_update_amount)),
         ("r.LumenScene.FarField", if p.lumen_far_field { "1" } else { "0" }.to_string()),
         ("r.LumenScene.SurfaceCache.CardTexelDensityScale", p.lumen_card_texel_density.to_string()),
         ("r.Water.SingleLayer.RefractionDownsampleFactor", p.water_refract_ds.to_string()),
-        ("r.Water.SingleLayer.ShadersSupportVSMFiltering", if p.water_vsm_filter { "1" } else { "0" }.to_string()),
+        ("r.Water.SingleLayer.VSMFiltering", if p.water_vsm_filter { "1" } else { "0" }.to_string()),
         ("r.SkyAtmosphere.SampleCountMax", p.sky_sample_max.to_string()),
         ("r.SkyAtmosphere.AerialPerspectiveLUT.Width", p.sky_aerial_lut_w.to_string()),
         ("r.VolumetricCloud.SampleMinCount", p.cloud_sample_min.to_string()),
         ("r.VolumetricCloud.DistanceToSampleMaxCount", format!("{:.1}", p.cloud_dist_max)),
-        ("r.Shadow.Virtual.Cache.MaxLightAge", p.vsm_max_light_age.to_string()),
+        ("r.Shadow.Virtual.Cache.MaxLightAgeSinceLastRequest", p.vsm_max_light_age.to_string()),
         ("r.Shadow.RadiusThreshold", format!("{:.3}", p.shadow_radius_thresh)),
         ("r.LightMaxDrawDistanceScale", format!("{:.2}", p.light_max_draw_dist)),
         ("r.TSR.ShadingRejection.ExposureOffset", format!("{:.1}", p.tsr_exposure_offset)),
@@ -438,7 +462,6 @@ fn push_ark_chaos_and_policy_cvars(p: &ArkBoostPlan, kvs: &mut Vec<(&'static str
         ("r.RDG.ParallelExecute", if p.rdg_cull_merge_parallel { "1" } else { "0" }.to_string()),
         ("D3D12.CommandListBatchingMode", if p.d3d12_cmd_batch_discard { "1" } else { "0" }.to_string()),
         ("D3D12.AllowDiscardResources", if p.d3d12_cmd_batch_discard { "1" } else { "0" }.to_string()),
-        ("r.RHITransientResourceAllocator", if p.rdg_cull_merge_parallel { "1" } else { "0" }.to_string()),
         ("r.AllowMultiThreadedShaderCreation", if p.parallel_prepass_post { "1" } else { "0" }.to_string()),
         ("r.Nanite.Streaming.AsyncCompute", if p.nanite_stream_async { "1" } else { "0" }.to_string()),
         ("r.Lumen.Reflections.ScreenSpaceReconstruction", if p.lumen_refl_ssr_reconstruct { "1" } else { "0" }.to_string()),
@@ -449,17 +472,14 @@ fn push_ark_chaos_and_policy_cvars(p: &ArkBoostPlan, kvs: &mut Vec<(&'static str
         ("r.VolumetricCloud.ShadowMap.SpatialFiltering", if p.cloud_shadow_spatial_filter { "1" } else { "0" }.to_string()),
         ("r.VolumetricCloud.HighQualityAerialPerspective", if p.cloud_hq_aerial { "1" } else { "0" }.to_string()),
         ("r.Shadow.Virtual.SMRT.MaxRayAngleFromLight", format!("{:.2}", p.vsm_max_ray_angle_deg)),
-        ("r.Shadow.Virtual.Cache.MaxPagesToEvict", p.vsm_max_pages_evict.to_string()),
         ("r.LandscapeLODDistributionScale", format!("{:.2}", p.landscape_lod_dist_scale)),
         ("foliage.MinimumScreenSize", format!("{:.3}", p.foliage_min_screen_size)),
         ("r.Grass.MaxAsyncTasks", p.grass_max_async_tasks.to_string()),
         ("fx.MaxNiagaraGPUParticlesSpawnPerFrame", p.niagara_max_gpu_spawn.to_string()),
-        ("r.TSR.History.SeparateTranslucency", if p.tsr_separate_translucency { "1" } else { "0" }.to_string()),
         ("r.Upscale.Quality", p.upscale_quality_level.to_string()),
         // v2.12.0 Anti-stutter, moving-shadow VSM, SSS/TSR/Niagara & DX12 residency
         ("r.SkyLight.RealTimeReflectionCapture.TimeSlice", if p.skylight_capture_timeslice { "1" } else { "0" }.to_string()),
         ("wp.Runtime.BlockOnSlowStreaming", if p.wp_block_on_slow_streaming { "1" } else { "0" }.to_string()),
-        ("r.Streaming.OverlapAssetAndLevelStreaming", if p.stream_overlap_asset_level { "1" } else { "0" }.to_string()),
         ("D3D12.ResidencyManagement", if p.d3d12_residency_budget_mgmt { "1" } else { "0" }.to_string()),
         ("D3D12.AdjustTexturePoolSizeBasedOnBudget", if p.d3d12_residency_budget_mgmt { "1" } else { "0" }.to_string()),
         ("D3D12.TexturePoolOnlyAccountStreamableTexture", if p.d3d12_residency_budget_mgmt { "1" } else { "0" }.to_string()),
@@ -469,7 +489,7 @@ fn push_ark_chaos_and_policy_cvars(p: &ArkBoostPlan, kvs: &mut Vec<(&'static str
         ("r.Shadow.Virtual.MarkCoarsePagesLocal", if p.vsm_mark_coarse_pages { "1" } else { "0" }.to_string()),
         ("r.SSS.Checkerboard", if p.sss_checkerboard { "1" } else { "0" }.to_string()),
         ("r.GTAO.ThicknessBlend", format!("{:.2}", p.gtao_thickness_blend)),
-        ("r.TSR.Velocity.HoleFilling", if p.tsr_velocity_hole_filling { "1" } else { "0" }.to_string()),
+        ("r.TSR.Velocity.HoleFill", if p.tsr_velocity_hole_filling { "1" } else { "0" }.to_string()),
         ("r.OcclusionCullParallelPrimFetch", if p.occlusion_parallel_prim_fetch { "1" } else { "0" }.to_string()),
         ("r.MeshDrawCommands.UseCachedMeshDrawCommands", if p.mesh_draw_use_cached { "1" } else { "0" }.to_string()),
         ("r.Bloom.AsyncCompute", if p.bloom_async_compute { "1" } else { "0" }.to_string()),
@@ -488,22 +508,38 @@ fn push_ark_chaos_and_policy_cvars(p: &ArkBoostPlan, kvs: &mut Vec<(&'static str
     if p.hdr10_mode {
         kvs.push(("r.AllowHDR", "1".to_string()));
         kvs.push(("r.HDR.EnableHDROutput", "1".to_string()));
-        kvs.push(("r.HDR.Display.OutputDevice", "3".to_string()));
+        kvs.push(("r.HDR.Display.OutputDevice", "5".to_string()));
         kvs.push(("r.HDR.Display.ColorGamut", "2".to_string()));
+        kvs.push(("r.HDR.UI.CompositeMode", "1".to_string()));
     }
     if p.use_reflex && p.vendor == GpuVendor::Nvidia {
         kvs.push(("t.Streamline.Reflex.Enable", "1".to_string()));
         kvs.push(("t.Streamline.Reflex.Mode", if p.reflex_boost { "2" } else { "1" }.to_string()));
+    }
+    if p.software_pt_active {
+        if !p.lumen_hw_raytracing {
+            kvs.push(("r.Lumen.HardwareRayTracing", "0".to_string()));
+        }
+        kvs.push(("r.LumenScene.Radiosity", "1".to_string()));
+        kvs.push(("r.LumenScene.Radiosity.Temporal", "1".to_string()));
     }
     if p.lumen_hw_raytracing {
         kvs.push(("r.Lumen.HardwareRayTracing", "1".to_string()));
         kvs.push(("r.Lumen.HardwareRayTracing.LightingMode", p.hw_rt_lighting_mode.to_string()));
         kvs.push(("r.Lumen.HardwareRayTracing.MaxIterations", p.hw_rt_max_iterations.to_string()));
         kvs.push(("r.Lumen.HardwareRayTracing.PullbackBias", format!("{:.1}", p.hw_rt_pullback_bias)));
+        kvs.push(("r.Lumen.HardwareRayTracing.AvoidSelfIntersections", if p.hw_rt_skip_backface { "3" } else { "1" }.to_string()));
+        kvs.push(("r.Lumen.ScreenProbeGather.HardwareRayTracing", if p.hw_rt_sw_gather_hybrid { "0" } else { "1" }.to_string()));
+        kvs.push(("r.Lumen.Reflections.HardwareRayTracing", "1".to_string()));
     }
 
     // Strict policy boundary: ONLY SinglePlayerMax emits aggressive visibility/GI culling & async physics CVars!
     if p.policy == ArkPolicyMode::SinglePlayerMax {
+        kvs.push(("p.Chaos.Solver.Deterministic", "0".to_string()));
+        kvs.push(("p.Chaos.Solver.Iterations.Position", p.chaos_solver_iterations.to_string()));
+        kvs.push(("p.Chaos.Solver.Iterations.Velocity", p.chaos_pushout_iterations.to_string()));
+        kvs.push(("p.Chaos.Solver.Iterations.Projection", p.chaos_projection_iterations.to_string()));
+        kvs.push(("p.Chaos.Solver.Collision.SolverType", "1".to_string()));
         if p.chaos_async_physics {
             kvs.push(("p.AsyncInterpolationMultiplier", "2.0".to_string()));
         }
@@ -544,12 +580,33 @@ fn is_forbidden_or_conflicting_key(key: &str, plan: &ArkBoostPlan) -> bool {
                 | "p.chaos.startvdrecording"
                 | "r.d3d12.gcommandlistbatching"
                 | "r.d3d12.allowdiscardresources"
+                | "a.forceparallelanimupdate"
+                | "r.texturestreaming.usebackgroundthreadpool"
+                | "r.tsr.velocity.holefilling"
+                | "r.tsr.shadingrejection.flickering.maxluminance"
+                | "r.volumetriccloud.rendertarget.mode"
+                | "p.chaos.joint.uselinearsolver"
+                | "fx.niagara.allowasynctick"
+                | "p.rigidbodynode.space"
+                | "p.chaos.solver.collision.allowmanifoldreuse"
+                | "p.chaos.solver.collision.useshockpropagation"
+                | "p.chaoscloth.enabletethers"
+                | "p.chaoscloth.solver.uselegacywind"
+                | "p.chaoscloth.solver.numsubsteps"
+                | "p.chaoscloth.solver.maxnumiterations"
+                | "r.lumen.hardwareraytracing.screenprobegather.softwareraytracingallow"
+                | "r.lumen.reflections.hardwareraytracing.translucent.refraction.enableforproject"
         )
+        || (!plan.hdr10_mode && (kl == "r.allowhdr" || kl.starts_with("r.hdr.")))
         || (!(plan.policy == ArkPolicyMode::SinglePlayerMax && plan.chaos_async_physics)
             && kl == "p.asyncinterpolationmultiplier")
+        || (plan.policy == ArkPolicyMode::MultiplayerSafe && kl == "p.chaos.solver.deterministic")
         || (!plan.lumen_hw_raytracing
-            && (kl == "r.lumen.hardwareraytracing"
-                || kl.starts_with("r.lumen.hardwareraytracing.")))
+            && (((!plan.software_pt_active) && kl == "r.lumen.hardwareraytracing")
+                || kl.starts_with("r.lumen.hardwareraytracing.")
+                || kl == "r.lumen.reflections.hardwareraytracing"
+                || kl.starts_with("r.lumen.reflections.hardwareraytracing.")
+                || kl == "r.lumen.screenprobegather.hardwareraytracing"))
         || (!plan.use_reflex
             && matches!(kl.as_str(), "t.streamline.reflex.enable" | "t.streamline.reflex.mode"))
         || (plan.policy == ArkPolicyMode::MultiplayerSafe
@@ -560,6 +617,10 @@ fn is_forbidden_or_conflicting_key(key: &str, plan: &ArkBoostPlan) -> bool {
                     | "grass.sizescale"
                     | "r.dynamicglobalilluminationmethod"
                     | "p.asyncinterpolationmultiplier"
+                    | "p.chaos.solver.iterations.position"
+                    | "p.chaos.solver.iterations.velocity"
+                    | "p.chaos.solver.iterations.projection"
+                    | "p.chaos.solver.collision.solvertype"
             ))
 }
 
@@ -707,7 +768,10 @@ pub fn patch_ark_engine_ini(src: &str, plan: &ArkBoostPlan) -> String {
             }) {
                 if last_sec.trim().eq_ignore_ascii_case("[ConsoleVariables]") {
                     if let Some((k, _)) = tr.split_once('=') {
-                        if is_forbidden_or_conflicting_key(k.trim(), plan) {
+                        let key = k.trim();
+                        if is_forbidden_or_conflicting_key(key, plan)
+                            || settings.iter().any(|(sk, _)| sk.eq_ignore_ascii_case(key))
+                        {
                             continue;
                         }
                     }
@@ -826,6 +890,7 @@ pub fn patch_ark_game_user_settings(src: &str, plan: &ArkBoostPlan) -> String {
         ("FoliageInteractionDistanceLimit", format!("{:.6}", plan.foliage_interact_dist_limit)),
         ("FoliageInteractionQuantityLimit", format!("{:.6}", plan.foliage_interact_qty_limit)),
         ("bUseVSync", if plan.use_vsync { "True" } else { "False" }.to_string()),
+        ("bUseHDRDisplayOutput", if plan.hdr10_mode { "True" } else { "False" }.to_string()),
     ];
     let has_fullscreen_mode = {
         let mut in_sh = false;
@@ -962,18 +1027,21 @@ pub fn build_ark_scalability_ini(p: &ArkBoostPlan) -> String {
         add("r.AntiAliasingMethod=4");
         add("r.TemporalAA.Upsampling=1");
         let graded_tsr_pct = ((p.tsr_history_pct as f32 * tsr_pct_mul).round() as u32)
-            .clamp(50, p.tsr_history_pct.max(50));
+            .clamp(100, p.tsr_history_pct.max(100));
         let graded_tsr_sc = (p.tsr_sample_count / tsr_sc_div).clamp(4, p.tsr_sample_count.max(4));
         add(&format!("r.TSR.History.ScreenPercentage={graded_tsr_pct}"));
         add(&format!("r.TSR.History.R11G11B10={r11}"));
-        add("r.TSR.History.UpdateQuality=3");
+        add(&format!("r.TSR.History.UpdateQuality={}", p.tsr_update_quality));
         add(&format!("r.ViewTextureMipBias.Offset={:.3}", p.view_mip_bias_offset));
         add(&format!("r.TSR.History.SampleCount={graded_tsr_sc}"));
         add("r.TSR.ShadingRejection.Flickering=1");
         add(&format!("r.TSR.ShadingRejection.Flickering.Period={}", p.tsr_flicker_period));
         add(&format!("r.TSR.ShadingRejection.ExposureOffset={:.1}", p.tsr_exposure_offset));
-        add("r.TSR.ThinGeometryDetection=1");
-        add(&format!("r.TSR.Velocity.HoleFilling={}", u8::from(p.tsr_velocity_hole_filling)));
+        add(&format!("r.TSR.ShadingRejection.TileOverscan={}", p.tsr_tile_overscan));
+        add(&format!("r.TSR.ShadingRejection.SampleCount={}", p.tsr_rejection_samples));
+        add(&format!("r.TSR.RejectionAntiAliasingQuality={}", p.tsr_rejection_aa_quality));
+        add(&format!("r.TSR.Velocity.WeightClampingSampleCount={}", p.tsr_velocity_clamp_samples));
+        add(&format!("r.TSR.Velocity.HoleFill={}", u8::from(p.tsr_velocity_hole_filling)));
         add("r.TSR.Resurrection=1");
         add(&format!("r.TSR.AsyncCompute={tsr_async}"));
         add("");
@@ -988,8 +1056,7 @@ pub fn build_ark_scalability_ini(p: &ArkBoostPlan) -> String {
         ("@3", 1u32, 100u32, 100u32, 100u32, 100u32, 0u32),
         ("@Cine", 1u32, 100u32, 100u32, 100u32, 100u32, 0u32),
     ] {
-        let g_atlas = ((((p.lumen_atlas_px as u64 * atlas_pct as u64) / 100) / 128) * 128)
-            .clamp(1024, p.lumen_atlas_px.max(1024) as u64) as u32;
+        let g_atlas = snap_po2((p.lumen_atlas_px as u64 * atlas_pct as u64 / 100) as u32, &[1024, 2048, 4096, 8192]);
         let g_budget = ((p.lumen_trace_budget as u64 * budget_pct as u64) / 100)
             .clamp(24, p.lumen_trace_budget.max(24) as u64) as u32;
         let g_oct = match suffix {
@@ -1059,16 +1126,14 @@ pub fn build_ark_scalability_ini(p: &ArkBoostPlan) -> String {
         add(&format!("r.Shadow.Virtual.MaxPhysicalPages={g_vsm_pages}"));
         add("r.Shadow.Virtual.Cache.StaticSeparate=1");
         add(&format!("r.Shadow.Virtual.Cache.InvalidateUseHZB={}", u8::from(p.vsm_invalidate_use_hzb)));
-        add(&format!("r.Shadow.Virtual.Cache.MaxLightAge={}", p.vsm_max_light_age));
+        add(&format!("r.Shadow.Virtual.Cache.MaxLightAgeSinceLastRequest={}", p.vsm_max_light_age));
         add(&format!("r.Shadow.RadiusThreshold={:.3}", p.shadow_radius_thresh));
-        add(&format!("r.Shadow.Virtual.UseReceiverMask={}", u8::from(p.vsm_use_receiver_mask)));
         add(&format!("r.Shadow.Virtual.OnePassProjection={}", u8::from(p.vsm_one_pass_proj)));
         add(&format!("r.Shadow.Virtual.ResolutionLodBiasLocal={:.2}", p.vsm_lod_bias_local));
         add(&format!("r.Shadow.Virtual.ResolutionLodBiasDirectional={:.2}", p.vsm_lod_bias_dir));
         add(&format!("r.Shadow.Virtual.ResolutionLodBiasLocalMoving={:.2}", p.vsm_lod_bias_local_moving));
         add(&format!("r.Shadow.Virtual.ResolutionLodBiasDirectionalMoving={:.2}", p.vsm_lod_bias_dir_moving));
         add(&format!("r.Shadow.Virtual.SMRT.MaxRayAngleFromLight={:.2}", p.vsm_max_ray_angle_deg));
-        add(&format!("r.Shadow.Virtual.Cache.MaxPagesToEvict={}", p.vsm_max_pages_evict));
         add(&format!("r.Shadow.Virtual.SMRT.RayCountDirectional={g_smrt}"));
         add(&format!("r.Shadow.Virtual.SMRT.AdaptiveRayCount={}", u8::from(p.vsm_smrt_adaptive)));
         add(&format!("r.Shadow.Virtual.SMRT.TexelDitherScaleDirectional={:.1}", p.vsm_smrt_dither_scale));
@@ -1096,7 +1161,7 @@ pub fn build_ark_scalability_ini(p: &ArkBoostPlan) -> String {
         add("");
         add(&format!("[EffectsQuality{suffix}]"));
         add(&format!("r.VolumetricCloud={}", u8::from(p.volumetric_clouds)));
-        add(&format!("r.VolumetricCloud.RenderTarget.Mode={}", p.cloud_rt_mode));
+        add(&format!("r.VolumetricRenderTarget.Mode={}", p.cloud_rt_mode));
         add("r.VolumetricCloud.EmptySpaceSkipping=1");
         add(&format!("r.VolumetricCloud.StepSizeOnZeroConservativeDensity={:.1}", p.cloud_empty_space_step));
         add(&format!("r.VolumetricCloud.SampleMinCount={}", p.cloud_sample_min));
@@ -1127,6 +1192,8 @@ pub fn build_ark_scalability_ini(p: &ArkBoostPlan) -> String {
         add(&format!("r.SSS.HalfRes={}", u8::from(p.sss_half_res)));
         add(&format!("r.SSS.Checkerboard={}", u8::from(p.sss_checkerboard)));
         add(&format!("r.GTAO.ThicknessBlend={:.2}", p.gtao_thickness_blend));
+        add("r.Tonemapper.GrainQuantization=1");
+        add("r.FilmGrain=0");
         add(&format!("r.Tonemapper.Sharpen={:.2}", p.tonemap_sharpen));
         add("");
         add(&format!("[ShadingQuality{suffix}]"));
@@ -1134,7 +1201,7 @@ pub fn build_ark_scalability_ini(p: &ArkBoostPlan) -> String {
         add(&format!("r.Water.SingleLayer.DepthPrepass={}", u8::from(p.water_depth_prepass)));
         add(&format!("r.Water.SingleLayer.TiledComposite={}", u8::from(p.water_tiled_composite)));
         add(&format!("r.Water.SingleLayer.RefractionDownsampleFactor={}", if suffix == "@0" { 2 } else { p.water_refract_ds }));
-        add(&format!("r.Water.SingleLayer.ShadersSupportVSMFiltering={}", u8::from(p.water_vsm_filter)));
+        add(&format!("r.Water.SingleLayer.VSMFiltering={}", u8::from(p.water_vsm_filter)));
         add(&format!("r.LightMaxDrawDistanceScale={:.2}", (p.light_max_draw_dist * vd_mul).clamp(0.5, 1.5)));
         add(&format!("r.SkyAtmosphere.AerialPerspectiveLUT.FastApplyOnOpaque={}", u8::from(p.sky_aerial_fast_opaque)));
         add("r.ContactShadows=1");
@@ -1267,7 +1334,7 @@ pub fn build_ark_live_console_presets(p: &ArkBoostPlan) -> Vec<(&'static str, St
         ("r.VolumetricCloud", "0".into()),
         ("r.VolumetricFog", "0".into()),
         ("r.Shadow.Virtual.SMRT.RayCountDirectional", "1".into()),
-        ("r.Shadow.Virtual.Cache.MaxLightAge", "2".into()),
+        ("r.Shadow.Virtual.Cache.MaxLightAgeSinceLastRequest", "2".into()),
         ("r.Lumen.Reflections.MaxRoughnessToTrace", "0.20".into()),
         ("r.Lumen.ScreenProbeGather.Temporal.MaxFastUpdateModeAmount", "0.85".into()),
         ("r.Water.SingleLayer.TiledComposite", "1".into()),
@@ -1276,11 +1343,10 @@ pub fn build_ark_live_console_presets(p: &ArkBoostPlan) -> Vec<(&'static str, St
     ];
     let balanced: Vec<(&str, String)> = vec![
         ("r.VolumetricCloud", u8::from(p.volumetric_clouds).to_string()),
-        ("r.VolumetricCloud.RenderTarget.Mode", p.cloud_rt_mode.to_string()),
+        ("r.VolumetricRenderTarget.Mode", p.cloud_rt_mode.to_string()),
         ("r.VolumetricFog", u8::from(p.volumetric_fog).to_string()),
         ("r.VolumetricFog.ConservativeDepth", "1".into()),
         ("r.Shadow.Virtual.SMRT.RayCountDirectional", p.vsm_smrt_rays.to_string()),
-        ("r.Shadow.Virtual.UseReceiverMask", "1".into()),
         ("r.Water.SingleLayer.TiledComposite", "1".into()),
         ("r.Lumen.Reflections.ScreenSpaceReconstruction", "1".into()),
         ("r.WPO.DisableDistance", p.foliage_wpo_disable_dist.to_string()),
@@ -1491,4 +1557,146 @@ pub fn preview_ark_ini_diff(cfg_dir: &Path, plan: &ArkBoostPlan) -> String {
         }
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ark_boost_core::{
+        apply_ark_fast_load_override, solve_ark_boost_plan_opts, ArkGpuTier, ArkRtMode,
+        ArkSolveOpts,
+    };
+
+    #[test]
+    fn ark_smoothness_scalability_tsr_sync_and_quality_fixes() {
+        let a = ArkHostAudit {
+            gpu_name: "NVIDIA GeForce RTX 4060 Laptop GPU".into(),
+            gpu_vendor: GpuVendor::Nvidia,
+            vram_mb: 8_192,
+            display_w: 1920,
+            display_h: 1080,
+            display_hz: 144.0,
+            tier: ArkGpuTier::Tier2ApuMid6Gb,
+            async_compute_safe: true,
+            ..Default::default()
+        };
+        let mut p = solve_ark_boost_plan_opts(
+            &a,
+            &ArkSolveOpts {
+                rt_mode: ArkRtMode::SoftwarePt,
+                tsr_turbo: true,
+                ..Default::default()
+            },
+        );
+        // Gameplay streaming budgets stay tight (<= 4.5 ms)
+        assert!(p.stream_async_time_limit_ms <= 4.5 && p.stream_async_time_limit_ms >= 1.5);
+        assert!(p.d3d12_max_frame_latency == 1 || p.d3d12_max_frame_latency == 2);
+        let eng = patch_ark_engine_ini("", &p);
+        for req in [
+            "gc.FlushStreamingOnGC=0",
+            "gc.AllowParallelGC=1",
+            "gc.MinDesiredObjectsPerSubTask=128",
+            "gc.IncrementalBeginDestroyTimeLimit=0.002",
+            "D3D12.MaximumFrameLatency=",
+            "r.FilmGrain=0",
+            "r.EyeAdaptation.ExponentialTransitionDistance=1.5",
+            "r.AmbientOcclusionRadiusScale=0.85",
+            "r.Shadow.Virtual.SMRT.TexelDitherScaleLocal=1.0",
+        ] {
+            assert!(eng.contains(req), "missing {req}");
+        }
+        // Scalability.ini MUST respect dynamic Turbo-TSR fields (no hardcoded UpdateQuality=3!)
+        let scl = build_ark_scalability_ini(&p);
+        assert!(scl.contains(&format!("r.TSR.History.UpdateQuality={}", p.tsr_update_quality)));
+        assert!(!scl.contains("r.TSR.History.UpdateQuality=3\r\n"));
+        assert!(scl.contains(&format!("r.TSR.ShadingRejection.TileOverscan={}", p.tsr_tile_overscan)));
+        assert!(scl.contains(&format!("r.TSR.ShadingRejection.SampleCount={}", p.tsr_rejection_samples)));
+        assert!(scl.contains(&format!("r.TSR.RejectionAntiAliasingQuality={}", p.tsr_rejection_aa_quality)));
+        assert!(scl.contains(&format!("r.TSR.Velocity.WeightClampingSampleCount={}", p.tsr_velocity_clamp_samples)));
+        assert!(scl.contains("r.Tonemapper.GrainQuantization=1") && scl.contains("r.FilmGrain=0"));
+
+        // --fast-load unlocks burst streaming caps
+        apply_ark_fast_load_override(&mut p, true);
+        assert!((p.stream_async_time_limit_ms - 10.0).abs() < 0.01);
+        assert!(p.fast_load);
+    }
+
+    #[test]
+    fn ark_cross_pollinated_cvars_cave_flicker_and_turbo_sharpen() {
+        use crate::ark_boost_core::{solve_ark_boost_plan_opts, ArkRtMode, ArkSolveOpts, ArkUpscaler};
+        let a = ArkHostAudit {
+            gpu_name: "NVIDIA GeForce RTX 4050 Laptop GPU".to_string(),
+            gpu_vendor: GpuVendor::Nvidia,
+            vram_mb: 6144,
+            ram_mb: 16384,
+            display_w: 1920,
+            display_h: 1080,
+            display_hz: 120.0,
+            hdr10_active: false,
+            est_tflops: 9.0,
+            ..Default::default()
+        };
+        let p = solve_ark_boost_plan_opts(
+            &a,
+            &ArkSolveOpts {
+                upscaler: ArkUpscaler::Tsr,
+                rt_mode: ArkRtMode::SoftwarePt,
+                tsr_turbo: true,
+                map_hint: Some("Aberration_WP".to_string()),
+                ..Default::default()
+            },
+        );
+        assert!((p.tsr_flicker_max_luma - 2.5).abs() < 0.01);
+        assert!(p.tonemap_sharpen > 0.0 && p.tonemap_sharpen <= 0.55, "sharpen={}", p.tonemap_sharpen);
+        assert!(p.lumen_radiosity_update >= 16, "rad_upd={}", p.lumen_radiosity_update);
+        assert!(p.lumen_card_capture_factor >= 32.0, "cap_fac={}", p.lumen_card_capture_factor);
+        assert!(p.lumen_card_texel_density >= 60, "tex_dens={}", p.lumen_card_texel_density);
+        assert!(p.lumen_rad_cache_extent_cm <= 4000, "extent={}", p.lumen_rad_cache_extent_cm);
+        let eng = patch_ark_engine_ini("", &p);
+        for req in [
+            "FX.AllowAsyncTick=1",
+            "fx.Niagara.SystemSimulation.BatchGPUTickSubmit=1",
+            "fx.Niagara.DebugDraw.Enabled=0",
+            "p.Chaos.Solver.Collision.UseIncrementalManifolds=1",
+            "p.Chaos.Solver.Joint.ShockPropagation=1",
+            "p.Chaos.Solver.Joint.UseLinearSolver=1",
+            "r.RHICmdUseParallelAlgorithms=1",
+            "r.RHICmdBufferWriteLocks=1",
+            "r.Streaming.UseBackgroundThreadPool=1",
+            "r.ShaderPipelineCache.BatchSize=50",
+            "r.TSR.Velocity.HoleFill=1",
+            "r.VolumetricRenderTarget.Mode=",
+        ] {
+            assert!(eng.contains(req), "missing ARK CVar {req}");
+        }
+        assert!(!eng.contains("p.Chaos.Solver.Deterministic="), "Deterministic must not be emitted in MP-safe mode");
+        assert!(!eng.contains("r.TSR.ShadingRejection.Flickering.MaxLuminance="));
+        let scl = build_ark_scalability_ini(&p);
+        assert!(!scl.contains("r.TSR.ShadingRejection.Flickering.MaxLuminance="));
+
+        // Verify all GUI live-preset rec_keys resolve to real console presets.
+        for rec_key in ["combat", "physics_combat", "scenic", "cave", "balanced"] {
+            let txt = format_ark_live_console_presets(&p, Some(rec_key));
+            assert!(!txt.contains("No preset matched"), "unmatched preset key {rec_key}: {txt}");
+        }
+
+        // Verify vsm_max_ray_angle_deg monotonicity (Tier1 <= Tier2 <= Tier4).
+        let mk_tier = |name: &str, vram: u64, tf: f32| ArkHostAudit {
+            gpu_name: name.to_string(),
+            gpu_vendor: GpuVendor::Nvidia,
+            vram_mb: vram,
+            live_vram_budget_mb: vram.saturating_sub(512),
+            ram_mb: 32_768,
+            est_tflops: tf,
+            display_w: 1920,
+            display_h: 1080,
+            display_hz: 120.0,
+            ..Default::default()
+        };
+        let p_t1 = solve_ark_boost_plan_opts(&mk_tier("NVIDIA GTX 1050", 2_048, 1.9), &ArkSolveOpts::default());
+        let p_t2 = solve_ark_boost_plan_opts(&mk_tier("NVIDIA RTX 4050", 6_144, 9.0), &ArkSolveOpts::default());
+        let p_t4 = solve_ark_boost_plan_opts(&mk_tier("NVIDIA RTX 4090", 24_576, 82.6), &ArkSolveOpts::default());
+        assert!(p_t1.vsm_max_ray_angle_deg <= p_t2.vsm_max_ray_angle_deg + 1e-6);
+        assert!(p_t2.vsm_max_ray_angle_deg <= p_t4.vsm_max_ray_angle_deg + 1e-6);
+    }
 }

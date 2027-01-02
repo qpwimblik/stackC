@@ -463,6 +463,31 @@ pub fn hsat_pf_solve_portfolio(
     }
 }
 
+/// Multi-core SAT portfolio seeded with LHL-randomized variable phase hints and VSIDS activity
+/// perturbations from `DeepEntropyStream` to break heavy-tailed CDCL stalls while preserving
+/// exact SAT/UNSAT soundness.
+pub fn hsat_pf_solve_portfolio_lhl(
+    n_vars: usize,
+    clauses: &[Vec<i32>],
+    preproc: bool,
+    max_conflicts: usize,
+    use_cuda_sls: bool,
+    stream: &mut crate::deep_entropy_stream::DeepEntropyStream,
+) -> PortfolioOutcome {
+    let target_phase: Vec<i8> = (0..n_vars)
+        .map(|_| if (stream.next_u64() & 1) == 0 { 0i8 } else { 1i8 })
+        .collect();
+    let act_boost: Vec<f64> = (0..n_vars)
+        .map(|_| 0.15 + 1.10 * stream.next_f64_unit())
+        .collect();
+    let priors = SatSolverPriors {
+        target_phase,
+        act_boost,
+        ..Default::default()
+    };
+    hsat_pf_solve_portfolio(n_vars, clauses, preproc, max_conflicts, Some(&priors), use_cuda_sls)
+}
+
 /// Runs the Stage 1–4 `C3:satbench_pro` verification & benchmark suite cleanly outside `sc_runs_solvers`.
 pub fn hsat_pf_satbench_pro_report() -> String {
     let mut items = Vec::new();
@@ -536,5 +561,40 @@ mod tests {
                 assert!(res.outcome.ok && res.outcome.verified == cnf.clauses.len());
             }
         }
+    }
+
+    #[test]
+    fn sat_portfolio_lhl_diversification_exact_on_sat_and_unsat() {
+        let mut s = crate::deep_entropy_stream::DeepEntropyStream::from_seed_bytes(
+            [0x4Cu8; 32],
+            "sat_lhl_test",
+            false,
+        );
+        let sat_cnf = parse_formula(&generate_preset("rand150"));
+        let r_sat = hsat_pf_solve_portfolio_lhl(
+            sat_cnf.num_vars,
+            &sat_cnf.clauses,
+            true,
+            50_000,
+            false,
+            &mut s,
+        );
+        assert_eq!(r_sat.outcome.verdict, "SAT");
+        assert!(r_sat.outcome.ok);
+        assert_eq!(
+            verify_clauses_model(&sat_cnf.clauses, &r_sat.outcome.model),
+            sat_cnf.clauses.len()
+        );
+
+        let unsat_cnf = parse_formula(&generate_preset("php6"));
+        let r_unsat = hsat_pf_solve_portfolio_lhl(
+            unsat_cnf.num_vars,
+            &unsat_cnf.clauses,
+            true,
+            50_000,
+            false,
+            &mut s,
+        );
+        assert_eq!(r_unsat.outcome.verdict, "UNSAT");
     }
 }

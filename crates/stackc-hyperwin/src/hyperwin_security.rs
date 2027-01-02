@@ -20,6 +20,7 @@ use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 
 use stackc::altbt_swar::baltrit64_text_signature;
+use stackc::deep_entropy_stream::DeepEntropyStream;
 use stackc::hypersat::solve_text;
 use stackc::netshield_boost_core::{
     audit_windows_net_posture, check_network_policies, format_ddos_report, format_policy_report,
@@ -27,6 +28,9 @@ use stackc::netshield_boost_core::{
 };
 use crate::hyperwin_core::{is_protected_os_process, ProcessClass, ProcessSnapshot};
 use crate::hyperwin_net_gpu::WifiNetTelemetry;
+use crate::hyperwin_sec_lhl::{
+    arm_or_verify_polymorphic_canaries, AuthenticodeTrustCache, TcpBeaconDetector,
+};
 pub use crate::hyperdroid_bridge::*;
 pub use crate::hyperwin_itsec::*;
 
@@ -1216,6 +1220,52 @@ pub fn audit_win11_security_posture() -> SecurityPostureReport {
     }
 }
 
+#[cfg(windows)]
+fn verify_authenticode_cached(exe_path: &str) -> BinaryTrustLevel {
+    static CACHE: OnceLock<Mutex<AuthenticodeTrustCache>> = OnceLock::new();
+    let (file_len, mtime_ns) = match fs::metadata(exe_path) {
+        Ok(m) => (
+            m.len(),
+            m.modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos()),
+        ),
+        Err(_) => (0, 0),
+    };
+    let mut stream = DeepEntropyStream::from_hw_lhl("hw_auth_toctou");
+    let mu = CACHE.get_or_init(|| Mutex::new(AuthenticodeTrustCache::new()));
+    if file_len > 0 {
+        let g = match mu.lock() {
+            Ok(guard) => guard,
+            Err(p) => p.into_inner(),
+        };
+        if let Some(code) = g.lookup(exe_path, file_len, mtime_ns, &mut stream) {
+            return match code {
+                1 => BinaryTrustLevel::SignedValid,
+                2 => BinaryTrustLevel::Unsigned,
+                3 => BinaryTrustLevel::InvalidOrUntrusted,
+                _ => BinaryTrustLevel::Unknown,
+            };
+        }
+    }
+    let trust = win32_sec::verify_authenticode_offline(exe_path);
+    if file_len > 0 {
+        let code = match trust {
+            BinaryTrustLevel::SignedValid => 1,
+            BinaryTrustLevel::Unsigned => 2,
+            BinaryTrustLevel::InvalidOrUntrusted => 3,
+            BinaryTrustLevel::Unknown => 0,
+        };
+        let mut g = match mu.lock() {
+            Ok(guard) => guard,
+            Err(p) => p.into_inner(),
+        };
+        g.insert(exe_path, file_len, mtime_ns, code);
+    }
+    trust
+}
+
 pub fn scan_process_security(
     procs: &[ProcessSnapshot],
     gpu_util_pct: u32,
@@ -1225,7 +1275,7 @@ pub fn scan_process_security(
     for p in procs {
         if let Some((sev, reason)) = detect_masquerade_or_dropper(&p.name, &p.exe_path) {
             #[cfg(windows)]
-            let trust = win32_sec::verify_authenticode_offline(&p.exe_path);
+            let trust = verify_authenticode_cached(&p.exe_path);
             #[cfg(not(windows))]
             let trust = BinaryTrustLevel::Unknown;
 
@@ -1257,7 +1307,7 @@ pub fn scan_process_security(
             && p.ram_mb >= 350
         {
             #[cfg(windows)]
-            let trust = win32_sec::verify_authenticode_offline(&p.exe_path);
+            let trust = verify_authenticode_cached(&p.exe_path);
             #[cfg(not(windows))]
             let trust = BinaryTrustLevel::Unknown;
             if trust != BinaryTrustLevel::SignedValid {
@@ -1503,13 +1553,14 @@ pub fn arm_or_check_canary_watch(arm_if_missing: bool) -> CanaryWatchReport {
     let p2 = dir.join("_hyperwin_guard_02.dat");
     let expected1 = b"HYPERWIN_CANARY_V21_INTEGRITY_SENTINEL_DOCUMENT_ZERO_MODIFY_0000111122223333";
     let expected2 = b"HW_GUARD_CANARY_02_BINARY_DECOY_INTEGRITY_BLOCK_99887766554433221100AABBCCDD";
+    let poly = arm_or_verify_polymorphic_canaries(&dir, arm_if_missing);
     if !p1.is_file() {
         if !arm_if_missing {
             return CanaryWatchReport {
-                armed: false,
-                intact: true,
+                armed: poly.armed,
+                intact: poly.intact,
                 entropy_bits: 0.0,
-                detail: "Canary unarmed (click ARM/CHECK CANARY to enable)".into(),
+                detail: format!("Canary unarmed ({})", poly.detail),
             };
         }
         if fs::create_dir_all(&dir).is_ok()
@@ -1519,9 +1570,9 @@ pub fn arm_or_check_canary_watch(arm_if_missing: bool) -> CanaryWatchReport {
             let ent = compute_byte_entropy(expected1);
             return CanaryWatchReport {
                 armed: true,
-                intact: true,
+                intact: poly.intact,
                 entropy_bits: ent,
-                detail: format!("ARMED OK (2 decoys, {:.2} bits entropy)", ent),
+                detail: format!("ARMED OK (2 static + {}, {:.2}b)", poly.detail, ent),
             };
         }
         return CanaryWatchReport {
@@ -1538,19 +1589,19 @@ pub fn arm_or_check_canary_watch(arm_if_missing: bool) -> CanaryWatchReport {
                 && fs::read(&p2)
                     .map(|b2| ct_eq_bytes(&b2, expected2))
                     .unwrap_or(false);
-            if ct_eq_bytes(&bytes, expected1) && p2_ok {
+            if ct_eq_bytes(&bytes, expected1) && p2_ok && poly.intact {
                 CanaryWatchReport {
                     armed: true,
                     intact: true,
                     entropy_bits: ent,
-                    detail: format!("INTACT (H={:.2}b, ct_eq verified)", ent),
+                    detail: format!("INTACT (H={:.2}b, ct_eq, {})", ent, poly.detail),
                 }
             } else {
                 CanaryWatchReport {
                     armed: true,
                     intact: false,
                     entropy_bits: ent,
-                    detail: format!("RANSOMWARE/TAMPER ALERT! Canary modified (H={:.2}b)", ent),
+                    detail: format!("RANSOMWARE/TAMPER ALERT! Canary modified (H={:.2}b, {})", ent, poly.detail),
                 }
             }
         }
@@ -1737,9 +1788,31 @@ pub fn run_full_security_shield_scan(
     let process_alerts = scan_process_security(procs, gpu_util_pct, user_idle_secs);
     let persistence = audit_persistence_diff();
     #[cfg(windows)]
-    let outbound_tcp = win32_sec::enumerate_external_tcp(procs);
+    let mut outbound_tcp = win32_sec::enumerate_external_tcp(procs);
     #[cfg(not(windows))]
-    let outbound_tcp = Vec::new();
+    let mut outbound_tcp: Vec<OutboundTcpConn> = Vec::new();
+    {
+        static BEACON_DET: OnceLock<Mutex<TcpBeaconDetector>> = OnceLock::new();
+        let now_s = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let mu = BEACON_DET.get_or_init(|| Mutex::new(TcpBeaconDetector::new()));
+        let mut det = match mu.lock() {
+            Ok(guard) => guard,
+            Err(p) => p.into_inner(),
+        };
+        for conn in &mut outbound_tcp {
+            if let Some(tag) = det.observe_flow(conn.pid, &conn.remote_ip, conn.remote_port, now_s) {
+                conn.suspicious = true;
+                if conn.reason.is_empty() {
+                    conn.reason = tag.to_string();
+                } else {
+                    conn.reason = format!("{}+{}", conn.reason, tag);
+                }
+            }
+        }
+    }
     let wifi_trust = evaluate_wifi_trust(wifi);
     let canary = arm_or_check_canary_watch(false);
     let netshield = probe_netshield_summary();

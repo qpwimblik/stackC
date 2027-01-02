@@ -102,16 +102,40 @@ pub fn run_ark_doctor(audit: &ArkHostAudit, plan: &ArkBoostPlan) -> Vec<ArkDocto
             plan.policy.label()
         ),
     });
-    // 7. Windows High-Perf GPU Preference + Cross-Vendor DX Flip/VRR
+    // 7. Windows High-Perf GPU Preference + Cross-Vendor DX Flip/VRR + LFC/MPO Diagnostics
+    let mut vrr_mpo_note = String::new();
+    let lfc_flicker = audit.display_hz >= 100.0
+        && audit
+            .session_calib
+            .as_ref()
+            .is_some_and(|c| c.p01_low_fps > 1.0 && c.p01_low_fps < 48.0);
+    if lfc_flicker {
+        vrr_mpo_note.push_str(" | WARN: LFC_FLICKER(1%L<48Hz on >=100Hz)");
+    }
+    if audit.all_displays.len() >= 2 {
+        let mut min_hz = f64::MAX;
+        let mut max_hz = 0.0f64;
+        for d in &audit.all_displays {
+            if d.exact_hz > 1.0 {
+                min_hz = min_hz.min(d.exact_hz);
+                max_hz = max_hz.max(d.exact_hz);
+            }
+        }
+        if max_hz - min_hz >= 15.0 {
+            let _ = write!(vrr_mpo_note, " | INFO: MixedHzMPO({min_hz:.0}/{max_hz:.0}Hz)");
+        }
+    }
     checks.push(ArkDoctorCheck {
         id: "07_GPU_PREFERENCE",
-        status: if (audit.is_integrated || audit.high_perf_gpu_pref_set) && audit.dx_flip_vrr_pref_set {
+        status: if lfc_flicker {
+            "WARN"
+        } else if (audit.is_integrated || audit.high_perf_gpu_pref_set) && audit.dx_flip_vrr_pref_set {
             "PASS"
         } else {
             "INFO"
         },
         detail: format!(
-            "high_perf={} | flip_vrr={}{}",
+            "high_perf={} | flip_vrr={}{}{vrr_mpo_note}",
             if audit.is_integrated { "iGPU" } else if audit.high_perf_gpu_pref_set { "on" } else { "off" },
             audit.dx_flip_vrr_pref_set,
             if !audit.dx_flip_vrr_pref_set { " (optional: ark_boost dx-prefs --set)" } else { "" }
@@ -400,7 +424,12 @@ pub fn format_ark_audit(a: &ArkHostAudit) -> String {
 /// Applies optional `--fast-load` override to shorten blocking PSO waits on loading screens.
 pub fn apply_ark_fast_load_override(plan: &mut ArkBoostPlan, fast_load: bool) {
     if fast_load {
+        plan.fast_load = true;
         plan.fast_load_priority_only = true;
+        plan.stream_async_time_limit_ms = 10.0;
+        plan.stream_priority_extra_ms = 20.0;
+        plan.stream_actors_update_ms = 10.0;
+        plan.stream_unreg_comp_ms = 5.0;
     }
 }
 
@@ -414,6 +443,7 @@ pub fn apply_ark_lumen_quality_override(
         ArkLumenQuality::Auto => return,
         ArkLumenQuality::Perf => {
             plan.lumen_hw_raytracing = false;
+            plan.software_pt_active = false;
             plan.hw_rt_lighting_mode = 0;
             plan.lumen_direct_lighting_update = 64;
             plan.lumen_radiosity_update = 128;
@@ -566,8 +596,15 @@ pub fn format_ark_plan(p: &ArkBoostPlan) -> String {
     let _ = writeln!(s, "=== ArkBoost v{ARK_BOOST_VERSION} — Solved Operating Point ===");
     let _ = writeln!(
         s,
-        "Mode/Policy: {} | {} | Upscaler={} | FG={}",
-        p.mode.label(), p.policy.label(), p.upscaler.label(), p.frame_gen_mode.label()
+        "Mode/Policy: {} | {} | Upscaler={} | FG={} | RtMode={} | TurboTSR={}",
+        p.mode.label(), p.policy.label(), p.upscaler.label(), p.frame_gen_mode.label(),
+        p.rt_mode.label(), if p.tsr_turbo { "ON" } else { "OFF" }
+    );
+    let _ = writeln!(
+        s,
+        "Smoothness : AsyncLim={:.1}ms | PrioExtra={:.1}ms | ActorsLim={:.1}ms | UnregLim={:.1}ms | D3D12Lat={} | AutoBandit={:+}% (n={})",
+        p.stream_async_time_limit_ms, p.stream_priority_extra_ms, p.stream_actors_update_ms,
+        p.stream_unreg_comp_ms, p.d3d12_max_frame_latency, p.auto_bandit_delta, p.bandit_updates
     );
     let _ = writeln!(
         s,
@@ -739,12 +776,7 @@ pub fn explain_ark_plan_costs(audit: &ArkHostAudit, base_opts: &ArkSolveOpts) ->
     for (lbl, vis_cost, o) in levers {
         let alt = solve_ark_boost_plan_opts(audit, &o);
         let alt_eff_fps = alt.est_base_fps.min(alt.est_cpu_fps_cap);
-        let d_fps = if lbl == "Chaos Physics -> Compact" {
-            let cap_d = alt.est_cpu_fps_cap - base.est_cpu_fps_cap;
-            if cap_d.abs() > 0.05 { cap_d } else { alt_eff_fps - base_eff_fps }
-        } else {
-            alt_eff_fps - base_eff_fps
-        };
+        let d_fps = alt_eff_fps - base_eff_fps;
         let d_ms = (1000.0 / alt_eff_fps.max(1.0)) - base_ms;
         let d_vram = alt.est_vram_mb as i64 - base.est_vram_mb as i64;
         let d_hv = alt.hv_gain_pct - base.hv_gain_pct;
@@ -903,9 +935,7 @@ pub(crate) fn scrub_windows_username_ci(input: &str, user: &str) -> String {
     while cur < input.len() {
         let mut matched = false;
         for (needle, repl) in &needles {
-            let nlen = needle.len();
-            if cur + nlen <= input.len()
-                && input[cur..].chars().take(needle.chars().count()).collect::<String>().to_lowercase() == *needle
+            if input[cur..].chars().take(needle.chars().count()).collect::<String>().to_lowercase() == *needle
             {
                 let end_byte = input[cur..]
                     .char_indices()
@@ -976,9 +1006,18 @@ pub fn format_ark_diagnostic_report(audit: &ArkHostAudit, plan: &ArkBoostPlan) -
                             .nth(plen)
                             .map(|(i, _)| idx + i)
                             .unwrap_or(raw.len());
-                        rebuilt.push_str("<USERPROFILE>");
-                        idx = end_b;
-                    } else if let Some(ch) = raw[idx..].chars().next() {
+                        let next_ok = raw[end_b..]
+                            .chars()
+                            .next()
+                            .map(|c| matches!(c, '\\' | '/' | ' ' | '\t' | '\r' | '\n' | '"' | '\'' | ';' | ',' | ':' | ')' | ']' | '|'))
+                            .unwrap_or(true);
+                        if next_ok {
+                            rebuilt.push_str("<USERPROFILE>");
+                            idx = end_b;
+                            continue;
+                        }
+                    }
+                    if let Some(ch) = raw[idx..].chars().next() {
                         rebuilt.push(ch);
                         idx += ch.len_utf8();
                     } else {
@@ -1000,5 +1039,39 @@ pub fn format_ark_diagnostic_report(audit: &ArkHostAudit, plan: &ArkBoostPlan) -
         }
     }
     raw
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ark_boost_core::{
+        solve_ark_boost_plan_opts, ArkSessionCalib, ArkSolveOpts, WbDisplayOutputInfo,
+    };
+
+    #[test]
+    fn ark_doctor_keeps_16_checks_and_flags_lfc_and_mixed_hz_mpo() {
+        let a = ArkHostAudit {
+            ram_mb: 16384,
+            display_w: 1920,
+            display_h: 1080,
+            display_hz: 144.0,
+            all_displays: vec![
+                WbDisplayOutputInfo { index: 0, width: 1920, height: 1080, exact_hz: 144.0, ..Default::default() },
+                WbDisplayOutputInfo { index: 1, width: 1920, height: 1080, exact_hz: 60.0, ..Default::default() },
+            ],
+            session_calib: Some(ArkSessionCalib {
+                avg_fps: 62.0,
+                p01_low_fps: 39.0,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let p = solve_ark_boost_plan_opts(&a, &ArkSolveOpts::default());
+        let checks = run_ark_doctor(&a, &p);
+        assert_eq!(checks.len(), 16);
+        assert_eq!(checks[6].id, "07_GPU_PREFERENCE");
+        assert!(checks[6].detail.contains("LFC_FLICKER"), "detail={}", checks[6].detail);
+        assert!(checks[6].detail.contains("MixedHzMPO(60/144Hz)"), "detail={}", checks[6].detail);
+    }
 }
 

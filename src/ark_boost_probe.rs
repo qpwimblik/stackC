@@ -146,28 +146,50 @@ pub fn inspect_ue5_utoc_file(path: &Path) -> Option<ArkUtocHeaderInfo> {
 
 pub(crate) fn dir_size_bytes_bounded(dir: &Path, depth: usize, files_seen: &mut usize, cap: usize) -> u64 {
     let mut budget = cap.saturating_sub(*files_seen);
-    let (bytes, cnt) = crate::deep_hw::dir_size_bytes_bounded(dir, depth, 3, &mut budget);
+    let (bytes, cnt) = crate::deep_hw::dir_size_bytes_bounded(dir, depth, 6, &mut budget);
     *files_seen = files_seen.saturating_add(cnt);
     bytes
 }
 
-fn json_key_is_false(obj_lo: &str, key: &str) -> bool {
-    let mut from = 0usize;
-    while let Some(rel) = obj_lo[from..].find(key) {
-        let pos = from + rel + key.len();
-        if let Some(cpos) = obj_lo[pos..].find(':') {
-            let between = &obj_lo[pos..pos + cpos];
-            if between.bytes().all(|b| b.is_ascii_whitespace()) {
-                let after = obj_lo[pos + cpos + 1..].trim_start();
-                if let Some(rest) = after.strip_prefix("false") {
-                    let next = rest.as_bytes().first().copied();
-                    if next.is_none_or(|b| b.is_ascii_whitespace() || b == b',' || b == b'}' || b == b']') {
-                        return true;
+fn json_depth1_key_is_false(obj_lo: &str, key: &str) -> bool {
+    let bytes = obj_lo.as_bytes();
+    let kbytes = key.as_bytes();
+    let mut d = 0i32;
+    let mut in_s = false;
+    let mut esc = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if esc { esc = false; i += 1; continue; }
+        if in_s {
+            if b == b'\\' { esc = true; }
+            else if b == b'"' { in_s = false; }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'{' => d += 1,
+            b'}' => d -= 1,
+            b'"' => {
+                if d == 1 && bytes[i..].starts_with(kbytes) {
+                    let after_k = i + kbytes.len();
+                    if let Some(cpos) = obj_lo[after_k..].find(':') {
+                        if obj_lo[after_k..after_k + cpos].bytes().all(|w| w.is_ascii_whitespace()) {
+                            let val = obj_lo[after_k + cpos + 1..].trim_start();
+                            if let Some(rest) = val.strip_prefix("false") {
+                                let next = rest.as_bytes().first().copied();
+                                if next.is_none_or(|c| c.is_ascii_whitespace() || c == b',' || c == b'}' || c == b']') {
+                                    return true;
+                                }
+                            }
+                        }
                     }
                 }
+                in_s = true;
             }
+            _ => {}
         }
-        from = pos;
+        i += 1;
     }
     false
 }
@@ -256,15 +278,53 @@ fn parse_curseforge_library_active_ids(text: &str) -> Vec<String> {
         }
         let obj = &text[start..end];
         let obj_lo = obj.to_ascii_lowercase();
-        let is_wrapper = obj_lo.contains('[') && !obj_lo.contains("\"modid\"");
+        let (has_top_level_array, has_top_level_id) = {
+            let bytes = obj_lo.as_bytes();
+            let mut d = 0i32;
+            let mut in_s = false;
+            let mut esc = false;
+            let mut found_arr = false;
+            let mut found_id = false;
+            let mut i = 0usize;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if esc { esc = false; i += 1; continue; }
+                if in_s {
+                    if b == b'\\' { esc = true; }
+                    else if b == b'"' { in_s = false; }
+                    i += 1;
+                    continue;
+                }
+                match b {
+                    b'"' => {
+                        if d == 1
+                            && (bytes[i..].starts_with(b"\"modid\"")
+                                || bytes[i..].starts_with(b"\"projectid\"")
+                                || bytes[i..].starts_with(b"\"id\""))
+                        {
+                            found_id = true;
+                        }
+                        in_s = true;
+                    }
+                    b'{' => d += 1,
+                    b'}' => d -= 1,
+                    b'[' if d == 1 => { found_arr = true; }
+                    _ => {}
+                }
+                i += 1;
+            }
+            (found_arr, found_id)
+        };
+        let is_wrapper = has_top_level_array && !has_top_level_id;
         if is_wrapper {
             pos = start + 1;
             continue;
         }
-        let inactive = json_key_is_false(&obj_lo, "\"isactive\"")
-            || json_key_is_false(&obj_lo, "\"enabled\"");
+        let inactive = json_depth1_key_is_false(&obj_lo, "\"isactive\"")
+            || json_depth1_key_is_false(&obj_lo, "\"enabled\"");
         if !inactive {
             let found = json_extract_digit_id(obj, &obj_lo, "\"modid\"")
+                .or_else(|| json_extract_digit_id(obj, &obj_lo, "\"projectid\""))
                 .or_else(|| json_extract_digit_id(obj, &obj_lo, "\"id\""));
             if let Some(digits) = found {
                 if !ids.contains(&digits) {
@@ -327,7 +387,9 @@ pub fn discover_ark_curseforge_mod_dirs(game_root: &Path) -> (Vec<PathBuf>, Vec<
                 || active_ids.iter().any(|id| {
                     name == id || name.strip_prefix(id.as_str()).is_some_and(|rest| rest.starts_with('_'))
                 });
-            total_bytes = total_bytes.saturating_add(dir_size_bytes_bounded(&p, 0, &mut files_seen, 4_096));
+            if is_active {
+                total_bytes = total_bytes.saturating_add(dir_size_bytes_bounded(&p, 0, &mut files_seen, 4_096));
+            }
             dirs.push((is_active, p));
         }
     }
@@ -1399,12 +1461,19 @@ pub fn discover_ark_storefront() -> Option<(WbStorefrontInstall, PathBuf)> {
             }
         }
         for xrel in [
+            "XboxGames\\ARK-Survival Ascended\\Content",
             "XboxGames\\ARK - Survival Ascended\\Content",
             "XboxGames\\ARK Survival Ascended\\Content",
         ] {
             if let Some(f) = check_ark_install(&drv.join(xrel), "Xbox/Game Pass (WinGDK)", "", true) {
-                let cfg = discover_wingdk_config_dir(true)
-                    .unwrap_or_else(|| f.root.join("ShooterGame\\Saved\\Config\\WinGDK"));
+                let fallback_cfg = f.root.join("ShooterGame\\Saved\\Config\\WinGDK");
+                let cfg = if fallback_cfg.is_dir() {
+                    fallback_cfg
+                } else {
+                    discover_wingdk_config_dir(false)
+                        .or_else(|| discover_wingdk_config_dir(true))
+                        .unwrap_or(fallback_cfg)
+                };
                 if let Some(hit) = consider(f, cfg) {
                     return Some(hit);
                 }
@@ -1415,12 +1484,19 @@ pub fn discover_ark_storefront() -> Option<(WbStorefrontInstall, PathBuf)> {
     if let Some(home) = std::env::var_os("USERPROFILE") {
         let hp = PathBuf::from(home);
         for xrel in [
+            "XboxGames\\ARK-Survival Ascended\\Content",
             "XboxGames\\ARK - Survival Ascended\\Content",
             "XboxGames\\ARK Survival Ascended\\Content",
         ] {
             if let Some(f) = check_ark_install(&hp.join(xrel), "Xbox/Game Pass (WinGDK)", "", true) {
-                let cfg = discover_wingdk_config_dir(true)
-                    .unwrap_or_else(|| f.root.join("ShooterGame\\Saved\\Config\\WinGDK"));
+                let fallback_cfg = f.root.join("ShooterGame\\Saved\\Config\\WinGDK");
+                let cfg = if fallback_cfg.is_dir() {
+                    fallback_cfg
+                } else {
+                    discover_wingdk_config_dir(false)
+                        .or_else(|| discover_wingdk_config_dir(true))
+                        .unwrap_or(fallback_cfg)
+                };
                 if let Some(hit) = consider(f, cfg) {
                     return Some(hit);
                 }
@@ -1637,6 +1713,15 @@ pub fn apply_ark_host_overrides(
             .unwrap_or(false);
     }
     if let Some(cd) = config_dir {
+        if game_dir.is_none() {
+            audit.game_root = None;
+            audit.game_exe = None;
+            audit.paks_dir = None;
+            audit.launch_uri.clear();
+            audit.storefront = "Custom Config";
+            audit.high_perf_gpu_pref_set = false;
+            audit.dx_flip_vrr_pref_set = false;
+        }
         audit.config_dir = cd.to_path_buf();
         audit.config_dir_exists = cd.is_dir();
     }
@@ -1676,6 +1761,7 @@ pub fn apply_ark_host_overrides(
         }
         audit.active_save_mb = probe_active_ark_save_mb(&audit.config_dir, audit.game_root.as_deref());
         audit.saved_cache_mb = probe_saved_cache_mb(&audit.config_dir, audit.game_root.as_deref());
+        audit.session_calib = load_ark_session_calib(&audit.gpu_name);
         merge_shooter_log_into_calib(
             &mut audit.session_calib,
             &audit.gpu_name,
@@ -1822,7 +1908,14 @@ pub fn probe_ark_host_with_options(
             || (sys_env.commit_free_mb > 0 && sys_env.commit_free_mb < 10_240));
 
     let (sf_name, uri, game_root, game_exe, paks_dir, cfg_dir) = match discover_ark_storefront() {
-        Some((f, c)) => (f.storefront, f.launch_uri, Some(f.root), f.exe, f.paks_dir, c),
+        Some((f, c)) => {
+            let root_opt = if f.exe.is_some() || f.paks_dir.is_some() || f.root != c {
+                Some(f.root)
+            } else {
+                None
+            };
+            (f.storefront, f.launch_uri, root_opt, f.exe, f.paks_dir, c)
+        }
         None => {
             let steam_base = read_steam_registry_path()
                 .unwrap_or_else(|| PathBuf::from("C:\\Program Files (x86)\\Steam"));
@@ -2013,6 +2106,18 @@ pub fn run_ark_roofline_bench_sustained(adapter_idx: u32) -> ArkRooflineBench {
         ok: true,
         cache_path,
         note,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_curseforge_library_active_ids;
+
+    #[test]
+    fn curseforge_library_active_ids_handles_nested_arrays() {
+        let sample = r#"{"data":[{"modId":111,"isActive":true,"tags":["a","b"]},{"modId":222,"isActive":false,"tags":["c"]},{"modId":333,"enabled":true,"files":[{"id":999}]},{"projectId":444,"enabled":true,"files":[{"enabled":false,"id":888}]},{"projectId":555,"enabled":false}]}"#;
+        let ids = parse_curseforge_library_active_ids(sample);
+        assert_eq!(ids, vec!["111".to_string(), "333".to_string(), "444".to_string()]);
     }
 }
 

@@ -23,7 +23,11 @@ use stackc::math_m14_facade::deep_egraph::{
 };
 use stackc::math_m14_facade::deep_egraph_opt::eg_verify_certified;
 use stackc_lm::deep_aisat_encoder::{aisat_check_arch_refactor_sat, aisat_encode_coding_cnf, aisat_record_dpo_preference};
+use stackc::deep_entropy_stream::DeepEntropyStream;
 use stackc::deep_io::{now_secs, read_text_lossy, read_text_with_backup, sanitize_field, write_durable_with_backup};
+use crate::deep_foundry_opt::{
+    load_cvt_archive, nf_puct_select_lhl, run_cvt_egraph_synthesis_rounds, CVT_NUM_NICHES,
+};
 use stackc_lm::deep_lm4_256m::advise_lm4_coding_o1;
 use stackc_lm::deep_rwkv7_train::{
     rwkv7_coding_best_of_n, rwkv_tr_load_vault, rwkv_tr_save_vault, rwkv_tr_verify_coding_output,
@@ -86,6 +90,9 @@ pub struct FoundrySummary {
     pub vault_admitted: usize,
     pub top_score: f32,
     pub compact_line: String,
+    pub cvt_elites: usize,
+    pub cvt_max_elites: usize,
+    pub cvt_hv3d: f64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -96,6 +103,10 @@ pub struct FoundryCycleReport {
     pub pruned_by_nogood: usize,
     pub vault_added: usize,
     pub summary: String,
+    pub cvt_new_elites: usize,
+    pub cvt_total_elites: usize,
+    pub cvt_hv3d: f64,
+    pub seed_hex: String,
 }
 
 #[derive(Clone, Copy)]
@@ -147,6 +158,7 @@ fn nf_glome_novelty_norm(raw_nov: f32) -> f32 {
     (0.55 * x + 0.45 * hf_asinh_fast_f32(x * 1.35)).clamp(0.0, 1.0)
 }
 
+#[cfg(test)]
 fn nf_puct_select(st: &FoundryState, lm4_priors: &[f32; NF_NUM_ARMS]) -> usize {
     let tot_n: u32 = st.puct_visits.iter().copied().sum();
     let sqrt_n = ((tot_n + 1) as f32).sqrt();
@@ -306,12 +318,12 @@ pub fn nf_save_state(ws: &Path, st: &mut FoundryState) -> Result<(), String> {
     write_durable_with_backup(&ws.join(NF_SUMMARY_FILE), sum_txt.as_bytes())
 }
 
-fn nf_summary_from_state(exists: bool, st: &FoundryState) -> FoundrySummary {
+fn nf_summary_from_state(exists: bool, st: &FoundryState, cvt_elites: usize, cvt_hv3d: f64) -> FoundrySummary {
     let top_score = st.elites.iter().map(|e| e.score).fold(0.0_f32, f32::max);
     let compact_line = format!(
-        "elites={}/{}|ver={}|cut={}|rnd={}|vad={}|top={:.2}",
-        st.elites.len(), NF_MAX_ELITES, st.verified_artifacts, st.nogood_prunes,
-        st.rounds_total, st.vault_admitted, top_score
+        "elites={}/{}|cvt={}/{}|hv3d={:.3}|ver={}|cut={}|rnd={}|vad={}|top={:.2}",
+        st.elites.len(), NF_MAX_ELITES, cvt_elites, CVT_NUM_NICHES, cvt_hv3d,
+        st.verified_artifacts, st.nogood_prunes, st.rounds_total, st.vault_admitted, top_score
     );
     FoundrySummary {
         exists,
@@ -323,21 +335,26 @@ fn nf_summary_from_state(exists: bool, st: &FoundryState) -> FoundrySummary {
         vault_admitted: st.vault_admitted,
         top_score,
         compact_line,
+        cvt_elites,
+        cvt_max_elites: CVT_NUM_NICHES,
+        cvt_hv3d,
     }
 }
 
 pub fn read_foundry_summary(ws: &Path) -> FoundrySummary {
     let exists = nf_ckpt_path(ws).is_file() || ws.join(NF_SUMMARY_FILE).is_file();
     let st = nf_load_state(ws);
-    nf_summary_from_state(exists, &st)
+    let cvt = load_cvt_archive(ws);
+    nf_summary_from_state(exists, &st, cvt.elites.len(), cvt.best_hv3d)
 }
 
 /// Runs `rounds` of PUCT/MCTS bisociation with `LM4` value priors, nogood pre-pruning,
-/// E-Graph / `stackC` VM / `AI-SAT` exact oracle verification, and causal memory feedback.
+/// E-Graph / `stackC` VM / `AI-SAT` exact oracle verification, LHL CVT-64 synthesis, and causal memory feedback.
 pub fn nf_run_foundry_cycle(ws: &Path, use_ai: bool, rounds: usize) -> FoundryCycleReport {
     let mut st = nf_load_state(ws);
     let mut cm = cm_load_store(ws);
     let mut rep = FoundryCycleReport::default();
+    let mut lhl_stream = DeepEntropyStream::from_hw_lhl("neuro_foundry");
     let ts = now_secs();
     let n_rounds = rounds.clamp(1, 20);
 
@@ -356,7 +373,7 @@ pub fn nf_run_foundry_cycle(ws: &Path, use_ai: bool, rounds: usize) -> FoundryCy
         .collect();
 
     for _ in 0..n_rounds {
-        let arm_i = nf_puct_select(&st, &lm4_priors);
+        let arm_i = nf_puct_select_lhl(&st.puct_visits, &st.puct_value_sum, &lm4_priors, &mut lhl_stream);
         let arm = BISOCIATION_ARMS[arm_i];
         st.rounds_total = st.rounds_total.saturating_add(1);
         st.puct_visits[arm_i] = st.puct_visits[arm_i].saturating_add(1);
@@ -521,13 +538,19 @@ pub fn nf_run_foundry_cycle(ws: &Path, use_ai: bool, rounds: usize) -> FoundryCy
     if rep.vault_added > 0 {
         let _ = rwkv_tr_save_vault(ws, &vault);
     }
+    let cvt_rep = run_cvt_egraph_synthesis_rounds(ws, (n_rounds / 2).max(2), &mut lhl_stream);
+    rep.cvt_new_elites = cvt_rep.new_cvt_elites;
+    rep.cvt_total_elites = cvt_rep.total_cvt_elites;
+    rep.cvt_hv3d = cvt_rep.best_hv3d;
+    rep.seed_hex = cvt_rep.seed_hex;
     let _ = cm_save_store(ws, &mut cm);
     let _ = nf_save_state(ws, &mut st);
     let _ = baltrit64_text_signature;
     rep.summary = format!(
-        "rounds={}|ver={}|new_elites={}|cut={}|+vault={}|elites={}/{}",
+        "rounds={}|ver={}|new_elites={}|cut={}|+vault={}|elites={}/{}|cvt={}/{}|hv3d={:.3}",
         rep.rounds_run, rep.verified_now, rep.new_elites, rep.pruned_by_nogood,
-        rep.vault_added, st.elites.len(), NF_MAX_ELITES
+        rep.vault_added, st.elites.len(), NF_MAX_ELITES,
+        rep.cvt_total_elites, CVT_NUM_NICHES, rep.cvt_hv3d
     );
     rep
 }
@@ -685,8 +708,12 @@ mod tests {
         let r = nf_run_foundry_cycle(&dir, false, 16);
         assert!(r.verified_now >= 14, "rep={}", r.summary);
         assert!(r.new_elites >= 12, "rep={}", r.summary);
+        assert!(r.cvt_total_elites > 0 && r.cvt_hv3d > 0.0, "cvt rep={}", r.summary);
+        assert_eq!(r.seed_hex.len(), 64);
+        assert_eq!(nf_puct_select(&FoundryState::default(), &[0.5; NF_NUM_ARMS]), 0);
         let sum = read_foundry_summary(&dir);
         assert!(sum.exists && sum.elite_count >= 12 && sum.verified_artifacts >= 14);
+        assert!(sum.cvt_elites > 0 && sum.cvt_max_elites == CVT_NUM_NICHES);
         let pr = nf_run_verified_patch_foundry(&dir);
         assert!(pr.verified >= 4, "patch_rep={}", pr.summary);
         let pr2 = nf_run_verified_patch_foundry(&dir);

@@ -3,8 +3,8 @@
 //! Reversible PSO/Shader Cache Repair & 1-Click ARK DevKit / UE 5.5 Mod Plugin Exporter.
 //!
 //! Zero external crates, zero `.unwrap()`/`.expect()` outside `#[cfg(test)]`, zero DLL injection.
-//! `fan_out = 4`: `crate::ark_boost_core`, `crate::ark_boost_data`,
-//! `crate::ark_boost_phys`, `crate::hyper_unreal_path`.
+//! `fan_out = 6`: `crate::ark_boost_core`, `crate::ark_boost_data`,
+//! `crate::ark_boost_phys`, `crate::deep_entropy_stream`, `crate::hyper_unreal_path`, `crate::ue5_boost_stoch`.
 
 use std::fmt::Write as _;
 use std::fs;
@@ -331,26 +331,28 @@ mod win_opt {
                 (com_vfn::<Dispatch>(ctx, 41))(ctx, 8, 8, 1);
                 (com_vfn::<CopyRes>(ctx, 47))(ctx, b_st, b_o);
                 let mut m = MappedSubres { p_data: null_mut(), row_pitch: 0, depth_pitch: 0 };
-                if (com_vfn::<MapRes>(ctx, 14))(ctx, b_st, 0, 1, 0, &mut m) >= 0 && !m.p_data.is_null() {
-                    let px = std::slice::from_raw_parts(m.p_data as *const [f32; 4], N);
-                    sample_m = px[8 * W + 16];
-                    let sample_occ = px[8 * W + 48];
-                    let sample_hud = px[48 * W + 16];
+                if (com_vfn::<MapRes>(ctx, 14))(ctx, b_st, 0, 1, 0, &mut m) >= 0 {
+                    if !m.p_data.is_null() {
+                        let px = std::slice::from_raw_parts(m.p_data as *const [f32; 4], N);
+                        sample_m = px[8 * W + 16];
+                        let sample_occ = px[8 * W + 48];
+                        let sample_hud = px[48 * W + 16];
+                        let occ_ok = sample_occ[0].is_finite()
+                            && sample_occ[1].is_finite()
+                            && sample_occ[2].is_finite()
+                            && sample_occ[0] >= 0.70
+                            && sample_occ[0] <= 0.96;
+                        motion_ok = sample_m[0].is_finite()
+                            && sample_m[1].is_finite()
+                            && sample_m[2].is_finite()
+                            && sample_m[0] > 0.35
+                            && sample_m[0] < 0.72
+                            && occ_ok;
+                        hud_lock_ok = (sample_hud[0] - 0.90).abs() < 1e-4
+                            && (sample_hud[1] - 0.85).abs() < 1e-4
+                            && (sample_hud[2] - 0.20).abs() < 1e-4;
+                    }
                     (com_vfn::<UnmapRes>(ctx, 15))(ctx, b_st, 0);
-                    let occ_ok = sample_occ[0].is_finite()
-                        && sample_occ[1].is_finite()
-                        && sample_occ[2].is_finite()
-                        && sample_occ[0] >= 0.70
-                        && sample_occ[0] <= 0.96;
-                    motion_ok = sample_m[0].is_finite()
-                        && sample_m[1].is_finite()
-                        && sample_m[2].is_finite()
-                        && sample_m[0] > 0.35
-                        && sample_m[0] < 0.72
-                        && occ_ok;
-                    hud_lock_ok = (sample_hud[0] - 0.90).abs() < 1e-4
-                        && (sample_hud[1] - 0.85).abs() < 1e-4
-                        && (sample_hud[2] - 0.20).abs() < 1e-4;
                 }
                 gpu_ms = tg0.elapsed().as_secs_f64() * 1000.0;
             }
@@ -436,8 +438,8 @@ mod win_opt {
             release_com(ad);
             release_com(fac);
             if hr_d < 0 || dev.is_null() || ctx.is_null() {
-                release_com(dev);
                 release_com(ctx);
+                release_com(dev);
                 return (
                     ArkOptiFlowVerify {
                         adapter_index: adapter_idx,
@@ -527,14 +529,45 @@ pub fn run_ark_preflight_all(audit: &ArkHostAudit) -> ArkCombinedPreflightReport
     }
     let xp_ok = xp_opt.as_ref().map(|x| x.ok).unwrap_or(!cfg!(windows));
     let lum_ok = lum_opt.as_ref().map(|l| l.ok).unwrap_or(!cfg!(windows));
-    let (contacts, recall_exact, morton_ms) = verify_morton23_broadphase_recall();
-    let (study_err, norm_err) = verify_pga3d_motor_chain();
+    let (wave_ok, wave_count, _) = crate::ue5_boost_stoch::plan_ue5_preflight_waves(&[
+        "morton23", "pga3d", "egraph", "data", "stoch_xpbd_lhs",
+    ]);
+    let ((contacts, recall_exact, morton_ms), (study_err, norm_err), eg, data, stoch) =
+        if wave_ok && wave_count == 1 {
+            std::thread::scope(|sc| {
+                let hm = sc.spawn(verify_morton23_broadphase_recall);
+                let hp = sc.spawn(verify_pga3d_motor_chain);
+                let he = sc.spawn(verify_hyperpath_egraph_cached);
+                let hd = sc.spawn(|| run_ark_data_preflight(audit));
+                let hs = sc.spawn(|| {
+                    let mut st = crate::deep_entropy_stream::DeepEntropyStream::from_hw_lhl("ark_all_lhs");
+                    crate::ue5_boost_stoch::verify_xpbd_stochastic_and_lhs_stress(&mut st)
+                });
+                (
+                    hm.join().unwrap_or_else(|_| verify_morton23_broadphase_recall()),
+                    hp.join().unwrap_or_else(|_| verify_pga3d_motor_chain()),
+                    he.join().unwrap_or_else(|_| verify_hyperpath_egraph_cached()),
+                    hd.join().unwrap_or_else(|_| run_ark_data_preflight(audit)),
+                    hs.join().unwrap_or_else(|_| {
+                        let mut st = crate::deep_entropy_stream::DeepEntropyStream::from_hw_lhl("ark_all_lhs_fb");
+                        crate::ue5_boost_stoch::verify_xpbd_stochastic_and_lhs_stress(&mut st)
+                    }),
+                )
+            })
+        } else {
+            let mut st = crate::deep_entropy_stream::DeepEntropyStream::from_hw_lhl("ark_all_lhs");
+            (
+                verify_morton23_broadphase_recall(),
+                verify_pga3d_motor_chain(),
+                verify_hyperpath_egraph_cached(),
+                run_ark_data_preflight(audit),
+                crate::ue5_boost_stoch::verify_xpbd_stochastic_and_lhs_stress(&mut st),
+            )
+        };
     let pga_ok = study_err < 1e-5 && norm_err < 1e-5;
-    let eg = verify_hyperpath_egraph_cached();
     let eg_ok = eg.kernels_certified == eg.kernels_checked;
-    let data = run_ark_data_preflight(audit);
     let of_ok = if cfg!(windows) { of_v.ok } else { true };
-    let all_ok = of_ok && xp_ok && lum_ok && recall_exact && pga_ok && eg_ok && data.all_ok;
+    let all_ok = of_ok && xp_ok && lum_ok && recall_exact && pga_ok && eg_ok && data.all_ok && stoch.ok;
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     let mut s = String::new();
@@ -565,6 +598,12 @@ pub fn run_ark_preflight_all(audit: &ArkHostAudit) -> ArkCombinedPreflightReport
     );
     let _ = writeln!(s, "Morton23 : contacts={contacts} | recall_exact={recall_exact} | {morton_ms:.2} ms");
     let _ = writeln!(s, "PGA3D    : study_err={study_err:.2e} | norm_err={norm_err:.2e} | ok={pga_ok}");
+    let _ = writeln!(
+        s,
+        "StochXPBD: ok={} | lhs_cases={} | res={:.4}->{:.4} | zcbf_bounded={} | wave_parallel={}",
+        stoch.ok, stoch.lhs_cases, stoch.residual_before, stoch.residual_after_stoch,
+        stoch.zcbf_all_bounded, wave_ok && wave_count == 1
+    );
     let _ = writeln!(
         s,
         "Data/IO  : BC7={:.2}x (ok={}) | PZR1={:.2}x (ok={}) | PTZ-LZ2={:.2}x (ok={}) | SHA256={}",
@@ -678,17 +717,28 @@ pub fn repair_ark_shader_cache(
     let mut truncated = false;
     if let Ok(meta) = fs::symlink_metadata(&cache_dir) {
         if !meta.file_type().is_symlink() && meta.is_dir() {
-            if let Ok(rd) = fs::read_dir(&cache_dir) {
-                for (seen_idx, ent) in rd.flatten().enumerate() {
+            let mut stack: Vec<(PathBuf, usize)> = vec![(cache_dir.clone(), 0)];
+            let mut seen_idx = 0usize;
+            while let Some((cur_dir, depth)) = stack.pop() {
+                if depth > 6 {
+                    continue;
+                }
+                let Ok(rd) = fs::read_dir(&cur_dir) else { continue };
+                for ent in rd.flatten() {
                     if seen_idx >= 4096 {
                         truncated = true;
+                        stack.clear();
                         break;
                     }
-                    if let Ok(ft) = ent.file_type() {
-                        if ft.is_symlink() || !ft.is_file() {
-                            continue;
-                        }
-                        let p = ent.path();
+                    let Ok(ft) = ent.file_type() else { continue };
+                    if ft.is_symlink() {
+                        continue;
+                    }
+                    let p = ent.path();
+                    if ft.is_dir() {
+                        stack.push((p, depth + 1));
+                    } else if ft.is_file() {
+                        seen_idx += 1;
                         let sz = ent.metadata().map(|m| m.len()).unwrap_or(0);
                         found.push((p, sz, true));
                         saved_cache_files += 1;
@@ -734,20 +784,53 @@ pub fn repair_ark_shader_cache(
         return Err("could not allocate unique cache backup directory".to_string());
     }
     let sc_bak = bak_dir.join("SavedCache");
+    let need_sc_bak = found.iter().any(|(_, _, in_sc)| *in_sc);
+    if need_sc_bak && !sc_bak.is_dir() {
+        if let Err(e) = fs::create_dir(&sc_bak) {
+            let _ = fs::remove_dir(&bak_dir);
+            return Err(format!("mkdir {}: {e}", sc_bak.display()));
+        }
+    }
     let mut moved_pairs: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(found.len());
     for (p, _, in_saved_cache) in found {
-        if let Some(name) = p.file_name() {
-            let dst = if in_saved_cache {
-                if !sc_bak.is_dir() {
-                    fs::create_dir(&sc_bak).map_err(|e| {
-                        let _ = fs::remove_dir(&bak_dir);
-                        format!("mkdir {}: {e}", sc_bak.display())
-                    })?;
-                }
-                sc_bak.join(name)
-            } else {
-                bak_dir.join(name)
+        let dst = if in_saved_cache {
+            let rel = p.strip_prefix(&cache_dir).ok();
+            let target = match rel {
+                Some(r) => sc_bak.join(r),
+                None => match p.file_name() {
+                    Some(n) => sc_bak.join(n),
+                    None => continue,
+                },
             };
+            if let Some(par) = target.parent() {
+                if !par.is_dir() {
+                    if let Err(e) = fs::create_dir_all(par) {
+                        let mut rolled_back = 0usize;
+                        for (orig, moved_dst) in moved_pairs.iter().rev() {
+                            if fs::rename(moved_dst, orig).is_ok() {
+                                rolled_back += 1;
+                            }
+                        }
+                        if rolled_back == moved_pairs.len() {
+                            let _ = fs::remove_dir(&sc_bak);
+                            let _ = fs::remove_dir(&bak_dir);
+                        }
+                        return Err(format!(
+                            "mkdir {}: {e} (rolled_back={rolled_back}/{}, backup={})",
+                            par.display(),
+                            moved_pairs.len(),
+                            bak_dir.display()
+                        ));
+                    }
+                }
+            }
+            target
+        } else if let Some(name) = p.file_name() {
+            bak_dir.join(name)
+        } else {
+            continue;
+        };
+        {
             if let Err(e) = fs::rename(&p, &dst) {
                 let mut rolled_back = 0usize;
                 for (orig, moved_dst) in moved_pairs.iter().rev() {
@@ -953,14 +1036,16 @@ fn verify_lumen_denoiser_sm5_on_device(
             (com_vfn::<Dispatch>(ctx, 41))(ctx, 1, 1, 1);
             (com_vfn::<CopyRes>(ctx, 47))(ctx, b_st, b_out);
             let mut m = MappedSubres { p_data: null_mut(), row_pitch: 0, depth_pitch: 0 };
-            if (com_vfn::<MapRes>(ctx, 14))(ctx, b_st, 0, 1, 0, &mut m) >= 0 && !m.p_data.is_null() {
+            if (com_vfn::<MapRes>(ctx, 14))(ctx, b_st, 0, 1, 0, &mut m) >= 0 {
                 gpu_ms = tg0.elapsed().as_secs_f64() * 1000.0;
-                let res = std::slice::from_raw_parts(m.p_data as *const [f32; 4], 16);
-                let cont_ok = res[..8].iter().all(|v| v[0].is_finite() && v[0] > 0.45 && v[0] < 1.20 && v[2] > 0.50);
-                let disc_ok = res[8..].iter().all(|v| v[0].is_finite() && (v[0] - 0.20).abs() < 0.05 && v[2].abs() < 1e-4);
+                if !m.p_data.is_null() {
+                    let res = std::slice::from_raw_parts(m.p_data as *const [f32; 4], 16);
+                    let cont_ok = res[..8].iter().all(|v| v[0].is_finite() && v[0] > 0.45 && v[0] < 1.20 && v[2].is_finite() && v[2] > 0.50);
+                    let disc_ok = res[8..].iter().all(|v| v[0].is_finite() && (v[0] - 0.20).abs() < 0.05 && v[2].abs() < 1e-4);
+                    energy_bounded = cont_ok;
+                    zcbf_disoccl_ok = disc_ok;
+                }
                 (com_vfn::<UnmapRes>(ctx, 15))(ctx, b_st, 0);
-                energy_bounded = cont_ok;
-                zcbf_disoccl_ok = disc_ok;
             }
         }
         let null_uavs: [*mut c_void; 2] = [null_mut(), null_mut()];
@@ -1307,27 +1392,35 @@ IMPLEMENT_MODULE(FArkHyperPathModModule, ArkHyperPathMod)
         "#include \"/Plugin/ArkHyperPathMod/Private/HyperUnrealPath.ush\"",
         &format!("{egraph_helpers}#include \"/Plugin/ArkHyperPathMod/Private/HyperUnrealPath.ush\""),
     );
-    let lumen_usf = HYPER_LUMEN_ZONAL_DENOISER_USF
-        .replace(
-            "float3 SafeNorm3(float3 v) {",
-            &format!("{egraph_helpers}float3 SafeNorm3(float3 v) {{"),
-        )
-        .replace(
-            "float3 cMin = max(mu - VarianceGamma * sigma, 0.0);",
-            "float3 cMin = max(float3(ArkEgraphFmaBlend(-VarianceGamma, sigma.x, mu.x), ArkEgraphFmaBlend(-VarianceGamma, sigma.y, mu.y), ArkEgraphFmaBlend(-VarianceGamma, sigma.z, mu.z)), 0.0);",
-        )
-        .replace(
-            "float3 cMax = mu + VarianceGamma * sigma;",
-            "float3 cMax = float3(ArkEgraphFmaBlend(VarianceGamma, sigma.x, mu.x), ArkEgraphFmaBlend(VarianceGamma, sigma.y, mu.y), ArkEgraphFmaBlend(VarianceGamma, sigma.z, mu.z));",
-        )
-        .replace(
-            "float depGate = saturate(1.0 - depthRel * 10.0);",
-            "float depGate = saturate(ArkEgraphFmaBlend(-10.0, depthRel, 1.0));",
-        );
+    let lumen_usf = format!(
+        "#define HU_UE_SHADER_PARAMS 1\r\n{}",
+        HYPER_LUMEN_ZONAL_DENOISER_USF
+            .replace(
+                "float3 SafeNorm3(float3 v) {",
+                &format!("{egraph_helpers}float3 SafeNorm3(float3 v) {{"),
+            )
+            .replace(
+                "float3 cMin = max(mu - VarianceGamma * sigma, 0.0);",
+                "float3 cMin = max(float3(ArkEgraphFmaBlend(-VarianceGamma, sigma.x, mu.x), ArkEgraphFmaBlend(-VarianceGamma, sigma.y, mu.y), ArkEgraphFmaBlend(-VarianceGamma, sigma.z, mu.z)), 0.0);",
+            )
+            .replace(
+                "float3 cMax = mu + VarianceGamma * sigma;",
+                "float3 cMax = float3(ArkEgraphFmaBlend(VarianceGamma, sigma.x, mu.x), ArkEgraphFmaBlend(VarianceGamma, sigma.y, mu.y), ArkEgraphFmaBlend(VarianceGamma, sigma.z, mu.z));",
+            )
+            .replace(
+                "float depGate = saturate(1.0 - depthRel * 10.0);",
+                "float depGate = saturate(ArkEgraphFmaBlend(-10.0, depthRel, 1.0));",
+            )
+    );
+
+    let mut stbn_stream = crate::deep_entropy_stream::DeepEntropyStream::from_hw_lhl("ark_stbn_export");
+    let stbn_inc = crate::ue5_boost_stoch::generate_stbn_hlsl_include(&mut stbn_stream);
+    let body_ush = HYPER_UNREAL_PATH_USH.replacen("#pragma once", "", 1);
+    let hyper_path_ush = format!("#pragma once\r\n{stbn_inc}{body_ush}");
 
     let files: &[(PathBuf, &str)] = &[
         (mod_root.join("ArkHyperPathMod.uplugin"), uplugin.as_str()),
-        (shaders_priv.join("HyperUnrealPath.ush"), HYPER_UNREAL_PATH_USH),
+        (shaders_priv.join("HyperUnrealPath.ush"), hyper_path_ush.as_str()),
         (shaders_priv.join("HyperUnrealOptiFlowPyramid.usf"), pyr_usf.as_str()),
         (shaders_priv.join("HyperUnrealTSR6.usf"), tsr6_usf.as_str()),
         (shaders_priv.join("HyperLumenZonalDenoiser.usf"), lumen_usf.as_str()),

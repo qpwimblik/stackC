@@ -23,7 +23,9 @@ use deep_sfb_jspace::{
     sfb_iwhp_invert_2560, sfb_iwhp_lift_2560, sfb_possm_orthogonal_steers,
     sfb_possm_resonance_fuse, sfb_symplectic_zcbf_step, SfbBarrierField,
 };
-use stackc::deep_io::{backup_sibling_path, now_secs, splitmix64, write_durable_with_backup};
+use stackc::deep_entropy_stream::DeepEntropyStream;
+use stackc::deep_io::{backup_sibling_path, now_secs, write_durable_with_backup};
+use crate::deep_mem_lsh::{init_rademacher_jl_matrix, weighted_ares_evict_idx};
 use crate::deep_lm4_256m::{
     encode_text_features, Lm4ClusterState, LM_OUT_CLASSES, LM_STATE_DIM,
 };
@@ -152,30 +154,28 @@ impl Default for SharedLatentBridge {
 impl SharedLatentBridge {
     pub fn new_seeded() -> Self {
         let mut cross_w = [[[0.0_f32; LT_DIM]; LT_DIM]; 4];
-        for b in 0..4usize {
+        let cross_scale = 0.02 * (LT_DIM as f32).sqrt();
+        for (b, mat_b) in cross_w.iter_mut().enumerate() {
+            let jl = init_rademacher_jl_matrix(
+                LT_DIM,
+                LT_DIM,
+                cross_scale,
+                &format!("slth_cross_{}", b),
+            );
             for r in 0..LT_DIM {
                 for c in 0..LT_DIM {
-                    let s = splitmix64(0x534C_5448 ^ ((b as u64) << 20) ^ ((r as u64) << 8) ^ (c as u64));
-                    cross_w[b][r][c] = (((s & 0xFFFF) as f32) / 32768.0 - 1.0) * 0.02;
+                    mat_b[r][c] = jl[r * LT_DIM + c];
                 }
             }
         }
-        let inv_rwkv = (1.0 / (RWKV_DIM as f32)).sqrt();
-        let mut w_down = vec![0.0_f32; LT_DIM * RWKV_DIM];
+        let w_down = init_rademacher_jl_matrix(LT_DIM, RWKV_DIM, 1.0, "slth_w_down");
         let mut w_up = vec![0.0_f32; RWKV_DIM * LT_DIM];
         for r in 0..LT_DIM {
             for c in 0..RWKV_DIM {
-                let s = splitmix64(0x5744_4F57_4E36_3400 ^ ((r as u64) << 16) ^ (c as u64));
-                let v = (((s & 0xFFFF) as f32) / 32768.0 - 1.0) * inv_rwkv;
-                w_down[r * RWKV_DIM + c] = v;
-                w_up[c * LT_DIM + r] = v;
+                w_up[c * LT_DIM + r] = w_down[r * RWKV_DIM + c];
             }
         }
-        let mut ponder_down = vec![0.0_f32; PONDER_RANK * RWKV_DIM];
-        for i in 0..ponder_down.len() {
-            let s = splitmix64(0x504F_4E44_5F44_4E00 ^ (i as u64));
-            ponder_down[i] = (((s & 0xFFFF) as f32) / 32768.0 - 1.0) * inv_rwkv * 0.5;
-        }
+        let ponder_down = init_rademacher_jl_matrix(PONDER_RANK, RWKV_DIM, 0.5, "slth_ponder_dn");
         Self {
             cross_w,
             critic_w: [0.0; LT_DIM],
@@ -339,7 +339,13 @@ impl SharedLatentBridge {
             ex.ts = now_secs();
         } else {
             if self.thoughts.len() >= MAX_STORED_THOUGHTS {
-                if let Some((idx, _)) = self.thoughts.iter().enumerate().min_by(|a, b| a.1.ts.cmp(&b.1.ts)) {
+                let mut ares = DeepEntropyStream::from_hw_lhl("lt_ares_evict");
+                let items: Vec<(f64, bool)> = self
+                    .thoughts
+                    .iter()
+                    .map(|t| ((t.quality as f64).max(0.1), false))
+                    .collect();
+                if let Some(idx) = weighted_ares_evict_idx(&items, &mut ares) {
                     self.thoughts.remove(idx);
                 }
             }

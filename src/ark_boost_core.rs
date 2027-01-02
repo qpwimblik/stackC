@@ -238,13 +238,19 @@ mod tests {
         a.secondary_gpu_name = Some("Intel(R) UHD Graphics".to_string());
         a.nvof_silicon_available = true;
         let p = solve_ark_boost_plan_full(&a, ArkBoostMode::Auto, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Tsr, ArkFrameGenMode::Auto);
-        assert_eq!(p.optiflow_backend, ArkOptiFlowBackend::DualGpuOffloadSm5);
-        assert_eq!(p.optiflow_adapter_idx, 1);
+        assert_eq!(p.optiflow_backend, ArkOptiFlowBackend::NvidiaOfaSilicon);
+        assert_eq!(p.optiflow_adapter_idx, 0);
         assert_eq!(p.fps_cap, 70);
         assert_eq!(p.optiflow_multiplier, 2);
         assert_eq!(p.presented_fps_target, 140);
         assert!(!p.lumen_diffuse_ssao);
         assert!(p.lumen_srao_bent_normal);
+
+        let mut a_no_ofa = a.clone();
+        a_no_ofa.nvof_silicon_available = false;
+        let p_dual = solve_ark_boost_plan_full(&a_no_ofa, ArkBoostMode::Auto, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Tsr, ArkFrameGenMode::Auto);
+        assert_eq!(p_dual.optiflow_backend, ArkOptiFlowBackend::DualGpuOffloadSm5);
+        assert_eq!(p_dual.optiflow_adapter_idx, 1);
 
         let igpu = synthetic_audit("Intel(R) UHD Graphics 770", GpuVendor::Intel, 128, 8192, 16384, true, 1920, 1080, 60.0);
         let pi = solve_ark_boost_plan_full(&igpu, ArkBoostMode::PerceivedEpic1Tflop, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Tsr, ArkFrameGenMode::Auto);
@@ -434,7 +440,7 @@ mod tests {
         assert_eq!(active, vec!["929110".to_string()]);
         assert_eq!(dirs.len(), 2);
         assert!(dirs[0].ends_with("929110"));
-        assert!(bytes >= 4096 + hdr.len() as u64);
+        assert_eq!(bytes, hdr.len() as u64);
 
         let diag = inspect_ark_shooter_log(&root.join("ShooterGame\\Saved"));
         assert!(diag.log_found);
@@ -1307,5 +1313,78 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         assert!(hint.as_deref().is_some_and(|h| h.to_ascii_lowercase().contains("aberration")), "hint={hint:?}");
         assert!(mb >= 0.24, "expected >=0.24 MB save size, got {mb}");
+    }
+
+    #[test]
+    fn rt_mode_software_pt_hybrid_dxr_and_tsr_turbo_verify() {
+        let r5090 = synthetic_audit("NVIDIA GeForce RTX 5090", GpuVendor::Nvidia, 32_768, 32_768, 65_536, false, 3840, 2160, 120.0);
+        let p_native = solve_ark_boost_plan_opts(&r5090, &ArkSolveOpts {
+            mode: ArkBoostMode::BeyondEpic35Tf,
+            rt_mode: ArkRtMode::NativeHwRt,
+            ..ArkSolveOpts::default()
+        });
+        assert!(p_native.lumen_hw_raytracing);
+        assert_eq!(p_native.hw_rt_lighting_mode, 2);
+
+        let p_hybrid = solve_ark_boost_plan_opts(&r5090, &ArkSolveOpts {
+            mode: ArkBoostMode::BeyondEpic35Tf,
+            rt_mode: ArkRtMode::HybridHwRt,
+            ..ArkSolveOpts::default()
+        });
+        assert!(p_hybrid.lumen_hw_raytracing);
+        assert_eq!(p_hybrid.hw_rt_lighting_mode, 0);
+        assert!(p_hybrid.hw_rt_max_iterations >= 2048);
+        assert!(p_hybrid.hw_rt_skip_backface && p_hybrid.hw_rt_sw_gather_hybrid && !p_hybrid.hw_rt_far_field && !p_hybrid.lumen_far_field);
+        // Compare ISO-resolution throughput (MaxSAT may reinvest freed RT headroom into higher scale_pct!).
+        let iso_tp = |p: &ArkBoostPlan| p.est_base_fps * (p.scale_pct as f32 / 56.0).powf(1.85);
+        assert!(iso_tp(&p_hybrid) > iso_tp(&p_native), "hybrid_iso={} ({}%) vs native_iso={} ({}%)", iso_tp(&p_hybrid), p_hybrid.scale_pct, iso_tp(&p_native), p_native.scale_pct);
+
+        let p_sw = solve_ark_boost_plan_opts(&r5090, &ArkSolveOpts {
+            mode: ArkBoostMode::BeyondEpic35Tf,
+            rt_mode: ArkRtMode::SoftwarePt,
+            ..ArkSolveOpts::default()
+        });
+        assert!(!p_sw.lumen_hw_raytracing && p_sw.software_pt_active);
+        assert!(iso_tp(&p_sw) > iso_tp(&p_hybrid), "sw_iso={} ({}%) vs hybrid_iso={} ({}%)", iso_tp(&p_sw), p_sw.scale_pct, iso_tp(&p_hybrid), p_hybrid.scale_pct);
+
+        let p_turbo = solve_ark_boost_plan_opts(&r5090, &ArkSolveOpts {
+            mode: ArkBoostMode::BeyondEpic35Tf,
+            rt_mode: ArkRtMode::SoftwarePt,
+            tsr_turbo: true,
+            ..ArkSolveOpts::default()
+        });
+        assert!(p_turbo.tsr_turbo && p_turbo.tsr_r11g11b10);
+        assert_eq!(p_turbo.tsr_update_quality, 2);
+        assert_eq!(p_turbo.tsr_sample_count, 8);
+        assert!(!p_turbo.vrs_conservative);
+        assert!(iso_tp(&p_turbo) > iso_tp(&p_sw), "turbo_iso={} ({}%) vs sw_iso={} ({}%)", iso_tp(&p_turbo), p_turbo.scale_pct, iso_tp(&p_sw), p_sw.scale_pct);
+
+        let cv_hyb = crate::ark_boost_ini::build_ark_engine_cvars(&p_hybrid);
+        assert!(cv_hyb.iter().any(|(k, v)| *k == "r.Lumen.HardwareRayTracing.AvoidSelfIntersections" && v == "3"));
+        assert!(cv_hyb.iter().any(|(k, v)| *k == "r.Lumen.ScreenProbeGather.HardwareRayTracing" && v == "0"));
+        assert!(cv_hyb.iter().any(|(k, v)| *k == "r.Lumen.Reflections.HardwareRayTracing" && v == "1"));
+        assert!(!cv_hyb.iter().any(|(k, _)| k.to_ascii_lowercase().starts_with("r.raytracing.")));
+
+        let cv_sw = crate::ark_boost_ini::build_ark_engine_cvars(&p_turbo);
+        assert!(cv_sw.iter().any(|(k, v)| *k == "r.LumenScene.Radiosity" && v == "1"));
+        assert!(cv_sw.iter().any(|(k, v)| *k == "r.TSR.History.UpdateQuality" && v == "2"));
+        assert!(cv_sw.iter().any(|(k, v)| *k == "r.VRS.ContrastAdaptiveShading.Conservative" && v == "0"));
+    }
+
+    #[test]
+    fn pass2_gpu_tables_540hz_phys_cap_and_hdr_gus() {
+        let uhd_tf = estimate_ark_gpu_tflops("Intel(R) UHD Graphics 770", GpuVendor::Intel, 0, 8_192, true);
+        assert!((uhd_tf - 0.8).abs() < 0.05, "unexpected UHD 770 TF: {uhd_tf}");
+        let sff_tf = estimate_ark_gpu_tflops("NVIDIA RTX 4000 SFF Ada Generation", GpuVendor::Nvidia, 20_480, 16_384, false);
+        assert!((sff_tf - 19.2).abs() < 0.1, "unexpected RTX 4000 SFF Ada TF: {sff_tf}");
+        let rx7700 = synthetic_audit("AMD Radeon RX 7700 XT", GpuVendor::Amd, 12_288, 16_384, 32_768, false, 2560, 1440, 165.0);
+        assert_eq!(rx7700.tier, ArkGpuTier::Tier3UpperMid10Gb);
+
+        let mut r540 = synthetic_audit("NVIDIA GeForce RTX 5090", GpuVendor::Nvidia, 32_768, 32_768, 65_536, false, 1920, 1080, 540.0);
+        r540.hdr10_active = true;
+        let p540 = solve_ark_boost_plan_for(&r540, ArkBoostMode::BeyondEpic35Tf, ArkPolicyMode::MultiplayerSafe, ArkUpscaler::Tsr);
+        assert!(p540.phys_harmonic_hz <= 240 && p540.phys_harmonic_hz >= 60, "phys_harmonic_hz={}", p540.phys_harmonic_hz);
+        let gus = crate::ark_boost_ini::patch_ark_game_user_settings("", &p540);
+        assert!(gus.contains("bUseHDRDisplayOutput=True"), "missing bUseHDRDisplayOutput=True:\n{gus}");
     }
 }

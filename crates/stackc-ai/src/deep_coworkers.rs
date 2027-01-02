@@ -33,7 +33,11 @@ use stackc_lm::deep_neural_core::{
     slerp_4d_glome_slice, ties_distill_slice, update_glicko_uncapped, write_compressed_bin_durable,
     ClosedLoopFeedback, NeuralBinCursor, TernaryTrunkShadow, MERGE_GRID_SPECS,
 };
+use stackc::deep_entropy_stream::DeepEntropyStream;
 use crate::deep_neural_pipe::enqueue_pipe_request;
+use crate::deep_work_stoch::{
+    cw_mix_dirichlet_priors, cw_possm_orthogonalize_pair, cw_rademacher_spsa_escape,
+};
 use stackc::ecstatica_engine::{simd_axpy_f32, simd_dot_f32, ParallelPool, SendSlicePtr};
 
 pub const COWORKERS_BIN_FILE: &str = "DEEP_CALC_COWORKERS32.bin";
@@ -1485,6 +1489,65 @@ fn evaluate_coworker_arena(
     (lw, lc, win_rate, beneficial)
 }
 
+fn run_puct_lookahead_lhl(
+    cw: &CoWorker32,
+    root: &[f32; CW_STATE_DIM],
+    demand: &[f32; 8],
+    sims: usize,
+    stream: &mut DeepEntropyStream,
+) -> (usize, f32, f32) {
+    let out = cw.cw_infer_o1(root);
+    let priors = cw_mix_dirichlet_priors(&out.pi, 0.20, stream);
+    let mut n_vis = [0u32; CW_ACTIONS];
+    let mut w_sum = [0.0_f32; CW_ACTIONS];
+    let mut q_vals = [0.0_f32; CW_ACTIONS];
+    let mut leaf_v = [0.0_f32; CW_ACTIONS];
+    let mut leaf_done = [false; CW_ACTIONS];
+    let total_sims = sims.max(4);
+    for sim_i in 0..total_sims {
+        let sq = ((sim_i + 1) as f32).sqrt();
+        let mut best_a = 0usize;
+        let mut best_ucb = f32::NEG_INFINITY;
+        for a in 0..CW_ACTIONS {
+            let ucb = q_vals[a] + 1.35 * priors[a] * sq / (1.0 + (n_vis[a] as f32));
+            if ucb > best_ucb {
+                best_ucb = ucb;
+                best_a = a;
+            }
+        }
+        let v = if leaf_done[best_a] {
+            leaf_v[best_a]
+        } else {
+            let (ns, r) = simulate_coworker_transition(root, cw.role, best_a, demand);
+            let lo = cw.cw_infer_o1(&ns);
+            let mut est = (0.62 * r + 0.38 * lo.value).clamp(-1.0, 1.0);
+            if total_sims >= 20 {
+                let (ns2, r2) = simulate_coworker_transition(&ns, cw.role, lo.top_action, demand);
+                let lo2 = cw.cw_infer_o1(&ns2);
+                let est2 = (0.42 * r + 0.30 * r2 + 0.28 * lo2.value).clamp(-1.0, 1.0);
+                est = 0.65 * est + 0.35 * est2;
+            }
+            leaf_v[best_a] = est;
+            leaf_done[best_a] = true;
+            est
+        };
+        n_vis[best_a] += 1;
+        w_sum[best_a] += v;
+        q_vals[best_a] = w_sum[best_a] / (n_vis[best_a] as f32);
+    }
+    let mut best_a = 0usize;
+    let mut max_n = 0u32;
+    for a in 0..CW_ACTIONS {
+        if n_vis[a] > max_n || (n_vis[a] == max_n && q_vals[a] > q_vals[best_a]) {
+            max_n = n_vis[a];
+            best_a = a;
+        }
+    }
+    let conf = (n_vis[best_a] as f32) / (total_sims as f32);
+    (best_a, conf.clamp(0.0, 1.0), q_vals[best_a])
+}
+
+#[allow(dead_code)]
 fn run_puct_lookahead(
     cw: &CoWorker32,
     root: &[f32; CW_STATE_DIM],
@@ -1912,6 +1975,7 @@ pub fn run_coworkers_cycle(
 ) -> Result<CoWorkerCycleReport, String> {
     let t0 = Instant::now();
     let mut store = load_store(ws);
+    let mut cw_stream = DeepEntropyStream::from_hw_lhl("coworkers_32b");
     let (prof, fb) = build_demand_profile(ws, &store.ema_demand);
     store.cycles_total += 1;
 
@@ -1969,6 +2033,9 @@ pub fn run_coworkers_cycle(
             evolved_roles.push(role);
             true
         } else {
+            if store.backend[idx].arena_games >= 32 {
+                cw_rademacher_spsa_escape(&mut cw_stream, &mut store.backend[idx].rec_state, 0.03);
+            }
             false
         };
         rwkv7_baltrit_state_step(&mut store.active[idx].rec_state, &prof.base_state, 0.25);
@@ -2013,12 +2080,13 @@ pub fn run_coworkers_cycle(
         coop_state1[32 + i] = (0.70 * prof.base_state[32 + i] + 0.30 * c_pol).clamp(-1.0, 1.0);
         coop_state1[48 + i] = (0.62 * prof.base_state[48 + i] + 0.24 * c_msg + 0.14 * o0_init.msg[i]).clamp(-1.0, 1.0);
     }
+    let _ = cw_possm_orthogonalize_pair(&mut coop_state0, &mut coop_state1, conflict_bits);
     let loop_depth = if conflict_bits >= 8 || prof.drift > 0.25 { 3 } else { 1 };
     let _o0_ref = store.active[0].cw_infer_looped_o1(&coop_state0, loop_depth);
     let _o1_ref = store.active[1].cw_infer_looped_o1(&coop_state1, loop_depth);
     let puct_sims = if conflict_bits >= 8 { 24 } else { 12 };
-    let (a0, c0, v0) = run_puct_lookahead(&store.active[0], &coop_state0, &prof.current, puct_sims);
-    let (a1, c1, v1) = run_puct_lookahead(&store.active[1], &coop_state1, &prof.current, puct_sims);
+    let (a0, c0, v0) = run_puct_lookahead_lhl(&store.active[0], &coop_state0, &prof.current, puct_sims, &mut cw_stream);
+    let (a1, c1, v1) = run_puct_lookahead_lhl(&store.active[1], &coop_state1, &prof.current, puct_sims, &mut cw_stream);
     let infer_o1_us = t_inf0.elapsed().as_secs_f64() * 1_000_000.0;
 
     let directives = vec![

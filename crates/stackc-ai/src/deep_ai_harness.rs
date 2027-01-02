@@ -10,7 +10,11 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use stackc::altbt_swar::{gray_enc, BalTrit64};
+use stackc::altbt_swar::BalTrit64;
+#[cfg(test)]
+use stackc::altbt_swar::gray_enc;
+use stackc::deep_entropy_stream::DeepEntropyStream;
+use crate::deep_evolve_opt::{load_or_init_evolve_opt, save_evolve_opt};
 use stackc_lm::deep_ai_router::{
     ask_sc_top_runs_ai, code_intuition_classify, format_neural_notes_block,
     plan_sc_top_runs_batch, run_sc_top_runs_ai_workflow,
@@ -23,8 +27,10 @@ use stackc_lm::deep_lm4_256m::{
     PartialMergeOutcome,
 };
 use stackc_lm::deep_lm_corpus::{curate_training_corpus, sample_training_batch, TrainingSample};
+#[cfg(test)]
 use stackc::deep_neuro_math::guan_gray_trit_step;
 use stackc::ecstatica_engine::ParallelPool;
+#[cfg(test)]
 use stackc::hyperfocal::hf_asinh_fast_f32;
 
 #[derive(Clone, Debug)]
@@ -40,6 +46,10 @@ pub struct SecondaryHarnessState {
     pub genome: [f64; 6], // [merge_alpha_bias, merge_sparsity_frac, rwkv_distill_budget, qwen_curate_ratio, prompt_enhance_weight, sc_mgmt_prune_thresh]
     pub dir_trit: BalTrit64,
     pub used_backup: bool,
+    pub no_promo_streak: usize,
+    pub best_hv3d: f64,
+    pub ipop_restarts: usize,
+    pub last_seed_hex: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -54,6 +64,11 @@ pub struct HarnessCycleReport {
     pub ckpt_bytes: u64,
     pub elapsed_ms: f64,
     pub compact_line: String,
+    pub hv3d: f64,
+    pub hv3d_delta: f64,
+    pub ipop_restarted: bool,
+    pub seed_hex: String,
+    pub receipt_sha256: String,
 }
 
 #[derive(Clone, Debug)]
@@ -90,6 +105,10 @@ pub fn default_harness_state() -> SecondaryHarnessState {
         genome: [0.42, 0.55, 0.72, 0.65, 0.85, 0.70],
         dir_trit: BalTrit64::ZERO,
         used_backup: false,
+        no_promo_streak: 0,
+        best_hv3d: 0.0,
+        ipop_restarts: 0,
+        last_seed_hex: String::new(),
     }
 }
 
@@ -133,6 +152,10 @@ pub fn load_or_seed_harness_state(ws: &Path) -> SecondaryHarnessState {
                         st.dir_trit = BalTrit64::new(tp, tn);
                     }
                 }
+                "streak" => st.no_promo_streak = v.parse().unwrap_or(0),
+                "hv3d" => st.best_hv3d = v.parse::<f64>().unwrap_or(0.0).clamp(0.0, 1.0),
+                "ipop" => st.ipop_restarts = v.parse().unwrap_or(0),
+                "seed" => st.last_seed_hex = v.trim().to_string(),
                 _ => {}
             }
         }
@@ -143,7 +166,7 @@ pub fn load_or_seed_harness_state(ws: &Path) -> SecondaryHarnessState {
 pub fn save_harness_state(ws: &Path, st: &mut SecondaryHarnessState) -> Result<(), String> {
     st.updated_ts = now_secs();
     let payload = format!(
-        "DCAIH1|ver={}|upd_ts={}|gen={}|mut={}|prom={}|fit={:.4}|pcalls={}|ponly={}|genome={:.4},{:.4},{:.4},{:.4},{:.4},{:.4}|dtrit={:x}:{:x}\n",
+        "DCAIH1|ver={}|upd_ts={}|gen={}|mut={}|prom={}|fit={:.4}|pcalls={}|ponly={}|genome={:.4},{:.4},{:.4},{:.4},{:.4},{:.4}|dtrit={:x}:{:x}|streak={}|hv3d={:.4}|ipop={}|seed={}\n",
         st.version,
         st.updated_ts,
         st.harness_gen,
@@ -160,10 +183,15 @@ pub fn save_harness_state(ws: &Path, st: &mut SecondaryHarnessState) -> Result<(
         st.genome[5],
         st.dir_trit.pos,
         st.dir_trit.neg,
+        st.no_promo_streak,
+        st.best_hv3d,
+        st.ipop_restarts,
+        sanitize_field(&st.last_seed_hex),
     );
     write_durable_with_backup(&harness_state_path(ws), payload.as_bytes())
 }
 
+#[cfg(test)]
 fn mutate_harness_genome(
     seed: &[f64; 6],
     step: usize,
@@ -266,13 +294,16 @@ fn score_harness_cycle(outcomes: &[PartialMergeOutcome], infer_us: f64, val_loss
 
 pub fn format_harness_compact(st: &SecondaryHarnessState) -> String {
     format!(
-        "gen={}|prom={}/{}|fit={:.2}|alpha={:.2}|sparsity={:.2}|pcalls={}|prompt_only={}",
+        "gen={}|prom={}/{}|fit={:.2}|alpha={:.2}|sparsity={:.2}|hv3d={:.3}|ipop={}|streak={}|pcalls={}|prompt_only={}",
         st.harness_gen,
         st.promotions,
         st.mutations_tried,
         st.best_fitness,
         st.genome[0],
         st.genome[1],
+        st.best_hv3d,
+        st.ipop_restarts,
+        st.no_promo_streak,
         st.prompt_calls_served,
         st.prompt_only_connect
     )
@@ -289,12 +320,11 @@ pub fn run_secondary_harness_step(
 ) -> Result<HarnessCycleReport, String> {
     let t0 = Instant::now();
     let mut h_st = load_or_seed_harness_state(ws);
-    let cand_genome = if h_st.mutations_tried == 0 {
-        h_st.genome
-    } else {
-        let stagnation = h_st.mutations_tried.saturating_sub(h_st.promotions);
-        mutate_harness_genome(&h_st.genome, h_st.mutations_tried, stagnation, h_st.dir_trit)
-    };
+    let mut opt_st = load_or_init_evolve_opt(ws);
+    opt_st.harness.no_promo_streak = h_st.no_promo_streak;
+    let mut stream = DeepEntropyStream::from_hw_lhl("ai_harness");
+    let (cand, bin, ipop_restarted) = opt_st.harness.propose_harness_genome(&h_st.genome, &mut stream);
+    let cand_genome = cand.genome;
     h_st.mutations_tried += 1;
 
     let mut alpha_bias = cand_genome[0] as f32;
@@ -321,17 +351,43 @@ pub fn run_secondary_harness_step(
     let acc_n = outcomes.iter().filter(|o| o.accepted).count();
     let rej_n = outcomes.len().saturating_sub(acc_n);
     let fitness = score_harness_cycle(&outcomes, lm_st.last_infer_us, lm_st.mean_val_loss);
+    let loss_norm = ((3.0 - (lm_st.mean_val_loss as f64)) / 2.5).clamp(0.0, 1.0);
+    let accept_ratio = (acc_n as f64) / (outcomes.len().max(1) as f64);
+    let anc_pen: f64 = outcomes
+        .iter()
+        .map(|o| ((o.anchor_after - o.anchor_before) as f64).max(0.0))
+        .sum();
+    let lat_norm = (250.0 / lm_st.last_infer_us.max(8.0)).clamp(0.2, 1.0);
+    let anchor_lat_robust = (lat_norm - anc_pen * 2.0).clamp(0.0, 1.0);
+    let rcpt = stream.receipt();
+    let fb = opt_st.harness.record_harness_outcome(
+        &cand,
+        bin,
+        acc_n,
+        rej_n,
+        fitness,
+        [loss_norm, accept_ratio, anchor_lat_robust],
+        &rcpt,
+    );
 
     let mut promoted = false;
-    let is_promo = h_st.best_fitness == 0.0 || fitness >= h_st.best_fitness;
+    let is_promo = h_st.best_fitness == 0.0 || fb.promoted || fitness >= h_st.best_fitness;
     h_st.dir_trit = update_dir_trit_momentum(h_st.dir_trit, &h_st.genome, &cand_genome, is_promo);
     if is_promo {
-        h_st.best_fitness = fitness;
+        h_st.best_fitness = h_st.best_fitness.max(fitness);
         h_st.genome = cand_genome;
         h_st.promotions += 1;
         h_st.harness_gen += 1;
+        h_st.no_promo_streak = 0;
+        opt_st.harness.no_promo_streak = 0;
         promoted = true;
+    } else {
+        h_st.no_promo_streak = opt_st.harness.no_promo_streak;
     }
+    h_st.best_hv3d = fb.hv3d;
+    h_st.ipop_restarts = opt_st.harness.ipop_restarts;
+    h_st.last_seed_hex = rcpt.seed_hex.clone();
+    save_evolve_opt(ws, &mut opt_st)?;
     save_harness_state(ws, &mut h_st)?;
 
     let h_compact = format_harness_compact(&h_st);
@@ -358,6 +414,11 @@ pub fn run_secondary_harness_step(
         ckpt_bytes,
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
         compact_line,
+        hv3d: fb.hv3d,
+        hv3d_delta: fb.hv3d_delta,
+        ipop_restarted,
+        seed_hex: rcpt.seed_hex,
+        receipt_sha256: rcpt.receipt_sha256,
     })
 }
 
@@ -527,5 +588,23 @@ mod tests {
         let d_plateau: f64 = explore.iter().zip(plateau.iter()).map(|(a, b)| (a - b).abs()).sum();
         assert!(d_explore > d_exploit, "expected stagnated explore {} > exploit {}", d_explore, d_exploit);
         assert!(d_plateau > 1e-4, "expected stagnation=10 plateau escape step, got {}", d_plateau);
+    }
+
+    #[test]
+    fn phase1_harness_tracks_consecutive_streak_hv3d_and_lhl_receipt() {
+        let dir = std::env::temp_dir().join(format!("stackc_harness_p1_t_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let pool = ParallelPool::new(Some(2));
+        let r1 = run_secondary_harness_step(&dir, false, false, &pool).expect("step 1");
+        let r2 = run_secondary_harness_step(&dir, false, false, &pool).expect("step 2");
+        assert_eq!(r1.seed_hex.len(), 64);
+        assert_eq!(r2.seed_hex.len(), 64);
+        assert_eq!(r2.receipt_sha256.len(), 64);
+        assert!(r2.hv3d > 0.0, "expected hv3d > 0, got {}", r2.hv3d);
+        assert!(crate::deep_evolve_opt::evolve_opt_state_path(&dir).is_file());
+        let h = load_or_seed_harness_state(&dir);
+        assert!(h.best_hv3d > 0.0);
+        assert_eq!(h.last_seed_hex, r2.seed_hex);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

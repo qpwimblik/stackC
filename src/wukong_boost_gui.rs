@@ -34,7 +34,7 @@ mod win_gui {
         set_windows_dx_flip_vrr_prefs, set_windows_high_perf_gpu_pref,
         simulate_wukong_whatif_matrix, solve_wukong_boost_plan_opts, WbChapterScene,
         WbFeatureToggle, WbFrameGenMode, WbFullRtLevel, WbGameplayProfile, WbLumenQuality,
-        WbPhysicsTier, WbQualityBias, WbSolveOpts, WukongBoostMode, WukongHostAudit,
+        WbPhysicsTier, WbQualityBias, WbRtMode, WbSolveOpts, WukongBoostMode, WukongHostAudit,
         WukongUpscaler, WUKONG_BOOST_VERSION,
     };
     use crate::wukong_boost_opt::{
@@ -134,12 +134,17 @@ mod win_gui {
     const ID_CLOTH: usize = 244;
     const ID_PHYS_BENCH: usize = 245;
     const ID_LIVE_CVARS: usize = 246;
+    // v3.6.1 smoothness, RT replacement & FG companion controls
+    const ID_RT_MODE: usize = 247;
+    const ID_TSR_TURBO: usize = 248;
+    const ID_AUTO_BANDIT: usize = 249;
+    const ID_FG_COMPANION: usize = 250;
 
     const ID_LOG: usize = 300;
     const ID_MODE_LBL: usize = 301;
 
-    /// Logical 96-DPI layout table (non-overlapping inside 920x736 window).
-    const WB_LAYOUT: &[(usize, i32, i32, i32, i32)] = &[
+    /// Logical 96-DPI layout table (non-overlapping inside 920x768 window).
+    pub(super) const WB_LAYOUT: &[(usize, i32, i32, i32, i32)] = &[
         (ID_MODE_LBL,     14,  10, 880, 20),
         (ID_MODE_AUTO,    14,  34, 140, 25),
         (ID_MODE_1TF,    162,  34, 140, 25),
@@ -193,6 +198,10 @@ mod win_gui {
         (ID_CLOTH,       186, 282, 150, 25),
         (ID_PHYS_BENCH,  344, 282, 268, 25),
         (ID_LIVE_CVARS,  620, 282, 274, 25),
+        (ID_RT_MODE,      14, 313, 214, 25),
+        (ID_TSR_TURBO,   236, 313, 160, 25),
+        (ID_AUTO_BANDIT, 404, 313, 174, 25),
+        (ID_FG_COMPANION,586, 313, 308, 25),
     ];
 
     #[repr(C)]
@@ -295,6 +304,9 @@ mod win_gui {
     static CUR_KEEP_ALL: AtomicBool = AtomicBool::new(false);
     static CUR_RESPECT_IG: AtomicBool = AtomicBool::new(false);
     static CUR_FAST_LOAD: AtomicBool = AtomicBool::new(false);
+    static CUR_RT_MODE: AtomicUsize = AtomicUsize::new(0);
+    static CUR_TSR_TURBO: AtomicBool = AtomicBool::new(false);
+    static CUR_AUTO_BANDIT: AtomicBool = AtomicBool::new(false);
     static CUR_FOG: AtomicUsize = AtomicUsize::new(0);
     static CUR_HAIR: AtomicUsize = AtomicUsize::new(0);
     static INIT_CFG_DIR: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
@@ -364,6 +376,12 @@ mod win_gui {
         }
     }
 
+    fn wb_rt_mode_from_idx(idx: usize) -> WbRtMode {
+        match idx % 3 { 1 => WbRtMode::SoftwarePt, 2 => WbRtMode::Native, _ => WbRtMode::Auto }
+    }
+    fn wb_rt_mode_to_idx(m: WbRtMode) -> usize {
+        match m { WbRtMode::Auto => 0, WbRtMode::SoftwarePt => 1, WbRtMode::Native => 2 }
+    }
     fn wb_toggle_from_idx(idx: usize) -> WbFeatureToggle {
         match idx % 3 { 1 => WbFeatureToggle::On, 2 => WbFeatureToggle::Off, _ => WbFeatureToggle::Auto }
     }
@@ -389,6 +407,9 @@ mod win_gui {
             physics_override: wb_physics_from_idx(CUR_PHYSICS.load(Ordering::Relaxed)),
             frame_gen: wb_fg_from_idx(CUR_FG.load(Ordering::Relaxed)),
             full_rt_override: wb_rt_from_idx(CUR_FULL_RT.load(Ordering::Relaxed)),
+            rt_mode: wb_rt_mode_from_idx(CUR_RT_MODE.load(Ordering::Relaxed)),
+            tsr_turbo: CUR_TSR_TURBO.load(Ordering::Relaxed),
+            auto_bandit: CUR_AUTO_BANDIT.load(Ordering::Relaxed),
             fog_toggle: wb_toggle_from_idx(CUR_FOG.load(Ordering::Relaxed)),
             hair_toggle: wb_toggle_from_idx(CUR_HAIR.load(Ordering::Relaxed)),
             cloth_toggle: wb_toggle_from_idx(CUR_CLOTH.load(Ordering::Relaxed)),
@@ -436,26 +457,32 @@ mod win_gui {
         capped.replace('\n', "\r\n")
     }
 
-    unsafe fn wb_set_log_sync(text: &str) {
-        TASK_GEN.fetch_add(1, Ordering::Relaxed);
+    unsafe fn wb_set_log_no_gen(text: &str) {
         let h = H_LOG.load(Ordering::Relaxed) as HWND;
         if !h.is_null() {
             SetWindowTextW(h, to_wide(&wb_sanitize_crlf(text)).as_ptr());
         }
     }
 
+    unsafe fn wb_set_log_sync(text: &str) {
+        TASK_GEN.fetch_add(1, Ordering::Relaxed);
+        wb_set_log_no_gen(text);
+    }
+
     unsafe fn wb_update_labels(hwnd: HWND, a: Option<&WukongHostAudit>) {
         let o = wb_cur_opts();
         let hlbl = H_MODE_LBL.load(Ordering::Relaxed) as HWND;
         if !hlbl.is_null() {
+            let tel_extra = a.and_then(|au| au.session_calib.as_ref()).map(|c| {
+                format!("  |  1%L: {:.0}", c.p01_low_fps)
+            }).unwrap_or_default();
             let s = format!(
-                "Mode: {}  |  Prof: {}  |  Bias: {}  |  Up: {}  |  AsyncPhys: {}  |  Cloth: {}  |  UE5.0/5.1 Safe",
+                "Mode: {}  |  RT: {}  |  Turbo: {}  |  Bandit: {}  |  Up: {}{tel_extra}",
                 o.mode.label(),
-                o.profile.label(),
-                if o.bias_explicit { o.quality_bias.label() } else { "Auto" },
+                match o.rt_mode { WbRtMode::Auto => "Auto", WbRtMode::SoftwarePt => "SW-PT", WbRtMode::Native => "Native" },
+                if o.tsr_turbo { "On" } else { "Off" },
+                if o.auto_bandit { "On" } else { "Off" },
                 if o.upscaler_explicit { o.upscaler.label() } else { "Auto" },
-                o.async_physics.label(),
-                o.cloth_toggle.label()
             );
             SetWindowTextW(hlbl, to_wide(&s).as_ptr());
         }
@@ -476,6 +503,9 @@ mod win_gui {
         set_btn(ID_FAST_LOAD, &format!("FastLoad: {}", if o.fast_load { "On" } else { "Off" }));
         set_btn(ID_ASYNC_PHYS, &format!("AsyncPhys: {}", o.async_physics.label()));
         set_btn(ID_CLOTH, &format!("Cloth: {}", o.cloth_toggle.label()));
+        set_btn(ID_RT_MODE, &format!("RTMode: {}", match o.rt_mode { WbRtMode::Auto => "Auto", WbRtMode::SoftwarePt => "SW-PT", WbRtMode::Native => "Native" }));
+        set_btn(ID_TSR_TURBO, &format!("TurboTSR: {}", if o.tsr_turbo { "On" } else { "Off" }));
+        set_btn(ID_AUTO_BANDIT, &format!("AutoBandit: {}", if o.auto_bandit { "On" } else { "Off" }));
         if let Some(au) = a {
             let sg = CUR_GPU_IDX.load(Ordering::Relaxed);
             let gl = if sg < 0 { "GPU: Auto".to_string() } else {
@@ -510,8 +540,8 @@ mod win_gui {
             if GetClientRect(hwnd, &mut cr) != 0 {
                 let cw = cr.right - cr.left;
                 let ch = cr.bottom - cr.top;
-                if cw > wb_sc(60, dpi) && ch > wb_sc(340, dpi) {
-                    MoveWindow(hlog, wb_sc(14, dpi), wb_sc(315, dpi), (cw - wb_sc(28, dpi)).max(wb_sc(80, dpi)), (ch - wb_sc(329, dpi)).max(wb_sc(60, dpi)), 1);
+                if cw > wb_sc(60, dpi) && ch > wb_sc(370, dpi) {
+                    MoveWindow(hlog, wb_sc(14, dpi), wb_sc(346, dpi), (cw - wb_sc(28, dpi)).max(wb_sc(80, dpi)), (ch - wb_sc(360, dpi)).max(wb_sc(60, dpi)), 1);
                 }
             }
         }
@@ -535,16 +565,21 @@ mod win_gui {
         if !h.is_null() { SetWindowTextW(h, to_wide(&format!("Working: {label}...")).as_ptr()); }
         let hwnd_val = hwnd as usize;
         let spawned = std::thread::Builder::new().name("wb-gui-worker".into()).spawn(move || {
-            struct BusyResetGuard;
+            struct BusyResetGuard(bool);
             impl Drop for BusyResetGuard {
-                fn drop(&mut self) { TASK_BUSY.store(false, Ordering::SeqCst); }
+                fn drop(&mut self) {
+                    if !self.0 {
+                        TASK_BUSY.store(false, Ordering::SeqCst);
+                    }
+                }
             }
-            let _busy_guard = BusyResetGuard;
+            let mut busy_guard = BusyResetGuard(false);
             let res = catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|_| ("Task panicked safely.".to_string(), None));
             *lock_rec(&TASK_RESULT) = Some((gen, res.0, res.1));
-            drop(_busy_guard);
-            if !IS_CLOSING.load(Ordering::Acquire) {
-                PostMessageW(hwnd_val as HWND, WM_WB_TASK_DONE, gen as WPARAM, 0);
+            if !IS_CLOSING.load(Ordering::Acquire)
+                && PostMessageW(hwnd_val as HWND, WM_WB_TASK_DONE, gen as WPARAM, 0) != 0
+            {
+                busy_guard.0 = true;
             }
         });
         match spawned {
@@ -680,12 +715,71 @@ mod win_gui {
                 wb_update_labels(hwnd, None);
                 wb_set_log_sync(&format_wukong_plan(&solve_wukong_boost_plan_opts(&a, &wb_cur_opts())));
             }
+            ID_RT_MODE => {
+                let next = (CUR_RT_MODE.load(Ordering::Relaxed) + 1) % 3;
+                CUR_RT_MODE.store(next, Ordering::Relaxed);
+                wb_update_labels(hwnd, None);
+                wb_set_log_sync(&format_wukong_plan(&solve_wukong_boost_plan_opts(&a, &wb_cur_opts())));
+            }
+            ID_TSR_TURBO => {
+                let prev = CUR_TSR_TURBO.load(Ordering::Relaxed);
+                CUR_TSR_TURBO.store(!prev, Ordering::Relaxed);
+                wb_update_labels(hwnd, None);
+                wb_set_log_sync(&format_wukong_plan(&solve_wukong_boost_plan_opts(&a, &wb_cur_opts())));
+            }
+            ID_AUTO_BANDIT => {
+                let prev = CUR_AUTO_BANDIT.load(Ordering::Relaxed);
+                CUR_AUTO_BANDIT.store(!prev, Ordering::Relaxed);
+                wb_update_labels(hwnd, None);
+                wb_set_log_sync(&format_wukong_plan(&solve_wukong_boost_plan_opts(&a, &wb_cur_opts())));
+            }
+            ID_FG_COMPANION => wb_spawn_task(hwnd, "TSR Companion FG & Compute-RT verify", move || {
+                let p = solve_wukong_boost_plan_opts(&a, &opts);
+                let live = is_wukong_running().is_some();
+                let rep = crate::ue5_fg_companion::run_ue5_fg_companion_session(
+                    &crate::ue5_fg_companion::Ue5FgCompanionConfig {
+                        game_name: "wukong".into(),
+                        target_exe: "b1-win64-shipping.exe".into(),
+                        base_fps: p.est_base_fps,
+                        display_hz: a.display_hz.round() as u32,
+                        primary_gpu: a.gpu_name.clone(),
+                        secondary_gpu: a.secondary_gpu_name.clone(),
+                        ticks: 6,
+                        interval_ms: if live { 16 } else { 0 },
+                        verify_only: !live,
+                        present_overlay: false,
+                    },
+                );
+                (rep.summary, None)
+            }),
             ID_PHYS_BENCH => wb_spawn_task(hwnd, "Full Physics Suite (XPBD/SWE/Snow/Multigrid/Sleep/Plucker)", move || {
                 (run_wukong_physics_preflight(&a).summary, None)
             }),
             ID_LIVE_CVARS => {
                 let p = solve_wukong_boost_plan_opts(&a, &opts);
-                wb_set_log_sync(&format_wukong_live_console_presets(&p, None));
+                let txt = format_wukong_live_console_presets(&p, None);
+                let rec_key = if opts.profile == WbGameplayProfile::BossRush {
+                    "boss"
+                } else if opts.profile == WbGameplayProfile::ChapterScenic {
+                    "scenic"
+                } else if opts.chapter == WbChapterScene::Ch4WebbedHollow {
+                    "chapter_cave"
+                } else {
+                    "balanced"
+                };
+                let rec_txt = format_wukong_live_console_presets(&p, Some(rec_key));
+                let clip_line = rec_txt
+                    .lines()
+                    .map(str::trim)
+                    .rfind(|l| !l.is_empty() && !l.starts_with('[') && !l.starts_with('='))
+                    .unwrap_or(txt.as_str());
+                let copied = crate::ide_win32::set_clipboard_utf16(hwnd as crate::ide_win32::HWND, clip_line);
+                let hdr = if copied {
+                    format!("Copied recommended `{rec_key}` strip to clipboard:\n{clip_line}\n\n")
+                } else {
+                    String::new()
+                };
+                wb_set_log_sync(&format!("{hdr}{txt}"));
             }
             ID_LOAD_PROFILE => wb_set_log_sync(&format_wukong_load_profile(&a, &solve_wukong_boost_plan_opts(&a, &opts))),
             ID_DATA_BENCH => wb_spawn_task(hwnd, "Data efficiency pre-flight (BC7/PZR1/LZ2/SHA-NI)", move || {
@@ -811,28 +905,35 @@ mod win_gui {
                 (format!("Exported reversible scripts:\n  WOF ({} candidates, {:.1} MB): {wof}\n  OS Hygiene: {hyg}", ent.xpress_files, ent.xpress_mb), None)
             }),
             ID_APPLY => {
-                if TASK_BUSY.load(Ordering::SeqCst) { wb_set_log_sync("Another task is currently running — please wait..."); return; }
+                if TASK_BUSY.load(Ordering::SeqCst) { wb_set_log_no_gen("Another task is currently running — please wait..."); return; }
                 if let Some(pid) = is_wukong_running() { wb_set_log_sync(&format!("LIVE-GAME GUARD: Wukong (PID {pid}) running. Close game first.")); return; }
                 let p = solve_wukong_boost_plan_opts(&a, &opts);
                 let msg = match apply_wukong_boost_to_dir(&a.config_dir, &p) {
-                    Ok(r) => format!("APPLY OK!\nDir: {}\nBackups: E={} G={} S={} | RO={} | CVars={}\n\n{}", r.config_dir, r.engine_backup, r.gus_backup, r.scalability_backup, r.readonly_cleared, r.settings_written, format_wukong_plan(&p)),
+                    Ok(r) => {
+                        if p.bandit_updates > 0 || p.auto_bandit_delta != 0 || opts.auto_bandit {
+                            crate::ue5_boost_stoch::set_ue5_bandit_applied_arm("wukong", p.bandit_arm_idx, p.bandit_lumen_shift);
+                        } else if crate::ue5_boost_stoch::Ue5SessionBandit::load_for_game("wukong").updates > 0 {
+                            crate::ue5_boost_stoch::set_ue5_bandit_applied_arm("wukong", 2, 0);
+                        }
+                        format!("APPLY OK!\nDir: {}\nBackups: E={} G={} S={} | RO={} | CVars={}\n\n{}", r.config_dir, r.engine_backup, r.gus_backup, r.scalability_backup, r.readonly_cleared, r.settings_written, format_wukong_plan(&p))
+                    }
                     Err(e) => format!("APPLY ERROR: {e}"),
                 };
                 wb_set_log_sync(&msg);
             }
             ID_GUARD => {
-                if TASK_BUSY.load(Ordering::SeqCst) { wb_set_log_sync("Another task is currently running — please wait..."); return; }
+                if TASK_BUSY.load(Ordering::SeqCst) { wb_set_log_no_gen("Another task is currently running — please wait..."); return; }
                 if let Some(pid) = is_wukong_running() { wb_set_log_sync(&format!("Wukong PID {pid} running — close game first.")); return; }
                 let p = solve_wukong_boost_plan_opts(&a, &opts);
                 wb_set_log_sync(&guard_wukong_boost_config(&a.config_dir, &p).map(|(d, rep)| format!("DRIFT GUARD: files={} drifted={} repaired={} reasons={}", d.files_present, d.drifted, rep, if d.reasons.is_empty() { "none".to_string() } else { d.reasons.join(",") })).unwrap_or_else(|e| format!("GUARD ERR: {e}")));
             }
             ID_RESTORE => {
-                if TASK_BUSY.load(Ordering::SeqCst) { wb_set_log_sync("Another task is currently running — please wait..."); return; }
+                if TASK_BUSY.load(Ordering::SeqCst) { wb_set_log_no_gen("Another task is currently running — please wait..."); return; }
                 if let Some(pid) = is_wukong_running() { wb_set_log_sync(&format!("LIVE-GAME GUARD: Wukong (PID {pid}) running. Close game first.")); return; }
                 wb_set_log_sync(&restore_wukong_configs(&a.config_dir).map(|s| format!("RESTORE OK: {s}")).unwrap_or_else(|e| format!("ERR: {e}")));
             }
             ID_DGPU => {
-                if TASK_BUSY.load(Ordering::SeqCst) { wb_set_log_sync("Another task is currently running — please wait..."); return; }
+                if TASK_BUSY.load(Ordering::SeqCst) { wb_set_log_no_gen("Another task is currently running — please wait..."); return; }
                 let msg = if let Some(exe) = &a.game_exe {
                     match set_windows_high_perf_gpu_pref(exe) {
                         Ok(()) => {
@@ -847,7 +948,7 @@ mod win_gui {
                 wb_set_log_sync(&msg);
             }
             ID_DX_PREFS => {
-                if TASK_BUSY.load(Ordering::SeqCst) { wb_set_log_sync("Another task is currently running — please wait..."); return; }
+                if TASK_BUSY.load(Ordering::SeqCst) { wb_set_log_no_gen("Another task is currently running — please wait..."); return; }
                 let msg = if let Some(exe) = &a.game_exe {
                     match set_windows_dx_flip_vrr_prefs(exe) {
                         Ok(()) => {
@@ -862,7 +963,7 @@ mod win_gui {
                 wb_set_log_sync(&msg);
             }
             ID_NV_DRS => {
-                if TASK_BUSY.load(Ordering::SeqCst) { wb_set_log_sync("Another task is currently running — please wait..."); return; }
+                if TASK_BUSY.load(Ordering::SeqCst) { wb_set_log_no_gen("Another task is currently running — please wait..."); return; }
                 wb_set_log_sync(&apply_wb_nvapi_drs_isolated(&a, &solve_wukong_boost_plan_opts(&a, &opts)));
             }
             ID_PREWARM => wb_spawn_task(hwnd, "Standby shader cache pre-warm", move || {
@@ -873,7 +974,7 @@ mod win_gui {
                 (launch_wukong_boosted_parallel(&a, opts.mode, false, false).unwrap_or_else(|e| format!("LAUNCH ERR: {e}")), None)
             }),
             ID_GOVERN => {
-                if TASK_BUSY.load(Ordering::SeqCst) { wb_set_log_sync("Another task is currently running — please wait..."); return; }
+                if TASK_BUSY.load(Ordering::SeqCst) { wb_set_log_no_gen("Another task is currently running — please wait..."); return; }
                 let now = std::time::Instant::now();
                 let (mut prev_bytes, dt_secs) = match *lock_rec(&GOV_PREV_IO) {
                     Some((b, t)) => (Some(b), now.duration_since(t).as_secs_f32().clamp(0.25, 60.0)),
@@ -887,15 +988,15 @@ mod win_gui {
                 (format_wukong_storage_audit(&audit_wukong_storage_efficiency(&a)), None)
             }),
             ID_CACHE_REP => {
-                if TASK_BUSY.load(Ordering::SeqCst) { wb_set_log_sync("Another task is currently running — please wait..."); return; }
+                if TASK_BUSY.load(Ordering::SeqCst) { wb_set_log_no_gen("Another task is currently running — please wait..."); return; }
                 wb_set_log_sync(&repair_wukong_shader_cache_guarded(&a, false, is_wukong_running().is_some()).unwrap_or_else(|e| format!("ERR: {e}")));
             }
             ID_DEFENDER => {
-                if TASK_BUSY.load(Ordering::SeqCst) { wb_set_log_sync("Another task is currently running — please wait..."); return; }
+                if TASK_BUSY.load(Ordering::SeqCst) { wb_set_log_no_gen("Another task is currently running — please wait..."); return; }
                 wb_set_log_sync(&export_wukong_defender_script(&default_wukong_boost_data_dir(), &a).map(|s| format!("Exported:\n{s}")).unwrap_or_else(|e| format!("ERR: {e}")));
             }
             ID_REPORT => {
-                if TASK_BUSY.load(Ordering::SeqCst) { wb_set_log_sync("Another task is currently running — please wait..."); return; }
+                if TASK_BUSY.load(Ordering::SeqCst) { wb_set_log_no_gen("Another task is currently running — please wait..."); return; }
                 let rep = format_scrubbed_diagnostic_report(&a, &solve_wukong_boost_plan_opts(&a, &opts));
                 let d = default_wukong_boost_data_dir();
                 let _ = std::fs::create_dir_all(&d);
@@ -931,12 +1032,13 @@ mod win_gui {
             WM_WB_TASK_DONE => {
                 let cur_gen = TASK_GEN.load(Ordering::Relaxed);
                 let got = lock_rec(&TASK_RESULT).take();
+                TASK_BUSY.store(false, Ordering::SeqCst);
                 if let Some((gen, text, new_audit)) = got {
-                    if let Some(au) = new_audit {
-                        *lock_rec(&AUDIT_CACHE) = Some(au.clone());
-                        wb_update_labels(hwnd, Some(&au));
-                    }
                     if gen == cur_gen {
+                        if let Some(au) = new_audit {
+                            *lock_rec(&AUDIT_CACHE) = Some(au.clone());
+                            wb_update_labels(hwnd, Some(&au));
+                        }
                         let h = H_LOG.load(Ordering::Relaxed) as HWND;
                         if !h.is_null() { SetWindowTextW(h, to_wide(&wb_sanitize_crlf(&text)).as_ptr()); }
                     }
@@ -948,8 +1050,8 @@ mod win_gui {
                 let h = ((lparam >> 16) & 0xFFFF) as i32;
                 let dpi = CUR_DPI.load(Ordering::Relaxed) as i32;
                 let log = H_LOG.load(Ordering::Relaxed) as HWND;
-                if !log.is_null() && w > wb_sc(60, dpi) && h > wb_sc(340, dpi) {
-                    MoveWindow(log, wb_sc(14, dpi), wb_sc(315, dpi), (w - wb_sc(28, dpi)).max(wb_sc(80, dpi)), (h - wb_sc(329, dpi)).max(wb_sc(60, dpi)), 1);
+                if !log.is_null() && w > wb_sc(60, dpi) && h > wb_sc(370, dpi) {
+                    MoveWindow(log, wb_sc(14, dpi), wb_sc(346, dpi), (w - wb_sc(28, dpi)).max(wb_sc(80, dpi)), (h - wb_sc(360, dpi)).max(wb_sc(60, dpi)), 1);
                 }
                 0
             }
@@ -957,7 +1059,7 @@ mod win_gui {
                 let mmi = lparam as *mut WbMinMaxInfo;
                 if !mmi.is_null() {
                     let dpi = CUR_DPI.load(Ordering::Relaxed) as i32;
-                    let (mw, mh) = wb_outer_for_client(wb_sc(908, dpi), wb_sc(440, dpi), dpi);
+                    let (mw, mh) = wb_outer_for_client(wb_sc(908, dpi), wb_sc(472, dpi), dpi);
                     (*mmi).pt_min_track_size = WbPoint { x: mw, y: mh };
                 }
                 0
@@ -968,10 +1070,10 @@ mod win_gui {
                 let pr = lparam as *const WbRect;
                 let sug = if !pr.is_null() { Some(*pr) } else { None };
                 let (wl, wt, ww, wh) = wb_monitor_work_area(hwnd, sug.as_ref());
-                raw_dpi = raw_dpi.min(((ww - 24) * 96 / 920).max(72)).min(((wh - 24) * 96 / 736).max(72));
+                raw_dpi = raw_dpi.min(((ww - 24) * 96 / 920).max(72)).min(((wh - 24) * 96 / 768).max(72));
                 let eff_dpi = raw_dpi.max(72);
                 CUR_DPI.store(eff_dpi as usize, Ordering::Relaxed);
-                let (win_w, win_h) = wb_outer_for_client(wb_sc(908, eff_dpi), wb_sc(700, eff_dpi), eff_dpi);
+                let (win_w, win_h) = wb_outer_for_client(wb_sc(908, eff_dpi), wb_sc(732, eff_dpi), eff_dpi);
                 let cw = win_w.min((ww - 12).max(400));
                 let ch = win_h.min((wh - 12).max(300));
                 let (base_x, base_y) = sug.map(|r| (r.left, r.top)).unwrap_or((wl, wt));
@@ -1013,6 +1115,9 @@ mod win_gui {
         CUR_KEEP_ALL.store(init.opts.keep_all_on, Ordering::Relaxed);
         CUR_RESPECT_IG.store(init.opts.respect_ingame, Ordering::Relaxed);
         CUR_FAST_LOAD.store(init.opts.fast_load, Ordering::Relaxed);
+        CUR_RT_MODE.store(wb_rt_mode_to_idx(init.opts.rt_mode), Ordering::Relaxed);
+        CUR_TSR_TURBO.store(init.opts.tsr_turbo, Ordering::Relaxed);
+        CUR_AUTO_BANDIT.store(init.opts.auto_bandit, Ordering::Relaxed);
         CUR_GPU_IDX.store(init.gpu_idx.map(|v| v as isize).unwrap_or(-1), Ordering::Relaxed);
         CUR_DISP_IDX.store(init.disp_idx.map(|v| v as isize).unwrap_or(-1), Ordering::Relaxed);
         *lock_rec(&AUDIT_CACHE) = None;
@@ -1050,7 +1155,7 @@ mod win_gui {
             RegisterClassExW(&wc);
             let hwnd = CreateWindowExW(
                 0, cls.as_ptr(), title.as_ptr(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-                CW_USEDEFAULT, CW_USEDEFAULT, 920, 736, null_mut(), null_mut(), inst, null_mut(),
+                CW_USEDEFAULT, CW_USEDEFAULT, 920, 768, null_mut(), null_mut(), inst, null_mut(),
             );
             if hwnd.is_null() {
                 if !hico.is_null() { DestroyIcon(hico); }
@@ -1061,9 +1166,9 @@ mod win_gui {
             H_MAIN.store(hwnd as usize, Ordering::Relaxed);
             let raw_dpi = wb_query_dpi(hwnd);
             let (wl, wt, ww, wh) = wb_monitor_work_area(hwnd, None);
-            let dpi = raw_dpi.min(((ww - 24) * 96 / 920).max(72)).min(((wh - 24) * 96 / 736).max(72));
+            let dpi = raw_dpi.min(((ww - 24) * 96 / 920).max(72)).min(((wh - 24) * 96 / 768).max(72));
             CUR_DPI.store(dpi as usize, Ordering::Relaxed);
-            let (ow, oh) = wb_outer_for_client(wb_sc(908, dpi), wb_sc(700, dpi), dpi);
+            let (ow, oh) = wb_outer_for_client(wb_sc(908, dpi), wb_sc(732, dpi), dpi);
             let win_w = ow.min((ww - 16).max(600));
             let win_h = oh.min((wh - 16).max(460));
             MoveWindow(hwnd, wl + ((ww - win_w) / 2).max(0), wt + ((wh - win_h) / 2).max(0), win_w, win_h, 0);
@@ -1099,6 +1204,8 @@ mod win_gui {
                 (ID_GPU_SEL, "GPU: Auto"), (ID_DISP_SEL, "Disp: Auto"),
                 (ID_ASYNC_PHYS, "AsyncPhys: Auto"), (ID_CLOTH, "Cloth: Auto"),
                 (ID_PHYS_BENCH, "Run Full Physics Suite"), (ID_LIVE_CVARS, "Live Console Physics Presets"),
+                (ID_RT_MODE, "RTMode: Auto"), (ID_TSR_TURBO, "TurboTSR: Off"),
+                (ID_AUTO_BANDIT, "AutoBandit: Off"), (ID_FG_COMPANION, "1-Click FG Companion (Verify/Live)"),
             ];
             for &(id, x, y, w, h) in WB_LAYOUT {
                 if id == ID_MODE_LBL { continue; }
@@ -1106,7 +1213,7 @@ mod win_gui {
                 let b = CreateWindowExW(0, btn_cls.as_ptr(), to_wide(txt).as_ptr(), WS_CHILD | WS_VISIBLE | WS_TABSTOP, wb_sc(x, dpi), wb_sc(y, dpi), wb_sc(w, dpi), wb_sc(h, dpi), hwnd, id as *mut c_void, inst, null_mut());
                 SendMessageW(b, WM_SETFONT, ui_font as usize, 1);
             }
-            let hlog = CreateWindowExW(0, edit_cls.as_ptr(), to_wide("").as_ptr(), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY, wb_sc(14, dpi), wb_sc(315, dpi), wb_sc(880, dpi), wb_sc(370, dpi), hwnd, ID_LOG as *mut c_void, inst, null_mut());
+            let hlog = CreateWindowExW(0, edit_cls.as_ptr(), to_wide("").as_ptr(), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY, wb_sc(14, dpi), wb_sc(346, dpi), wb_sc(880, dpi), wb_sc(370, dpi), hwnd, ID_LOG as *mut c_void, inst, null_mut());
             SendMessageW(hlog, WM_SETFONT, mono_font as usize, 1);
             SendMessageW(hlog, EM_SETLIMITTEXT, 512 * 1024, 0);
             H_LOG.store(hlog as usize, Ordering::Relaxed);
@@ -1114,8 +1221,8 @@ mod win_gui {
             if GetClientRect(hwnd, &mut cr) != 0 {
                 let cw = cr.right - cr.left;
                 let ch = cr.bottom - cr.top;
-                if cw > wb_sc(60, dpi) && ch > wb_sc(340, dpi) {
-                    MoveWindow(hlog, wb_sc(14, dpi), wb_sc(315, dpi), (cw - wb_sc(28, dpi)).max(wb_sc(80, dpi)), (ch - wb_sc(329, dpi)).max(wb_sc(60, dpi)), 0);
+                if cw > wb_sc(60, dpi) && ch > wb_sc(370, dpi) {
+                    MoveWindow(hlog, wb_sc(14, dpi), wb_sc(346, dpi), (cw - wb_sc(28, dpi)).max(wb_sc(80, dpi)), (ch - wb_sc(360, dpi)).max(wb_sc(60, dpi)), 0);
                 }
             }
 
@@ -1157,4 +1264,26 @@ pub fn run_wukong_boost_gui_opts(init: WbGuiInitOpts) -> i32 {
 
 pub fn run_wukong_boost_gui() -> i32 {
     run_wukong_boost_gui_opts(WbGuiInitOpts::default())
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::win_gui::WB_LAYOUT;
+
+    #[test]
+    fn wb_layout_fits_window_and_has_zero_overlaps() {
+        for &(id, x, y, w, h) in WB_LAYOUT {
+            assert!(x >= 14 && y >= 10 && w > 0 && h > 0, "bad rect id={id}");
+            assert!(x + w <= 894, "id={id} right={} > 894", x + w);
+            assert!(y + h <= 342, "id={id} bottom={} overlaps log area", y + h);
+        }
+        for i in 0..WB_LAYOUT.len() {
+            let (id1, x1, y1, w1, h1) = WB_LAYOUT[i];
+            for &(id2, x2, y2, w2, h2) in &WB_LAYOUT[i + 1..] {
+                let ox = x1 < x2 + w2 && x2 < x1 + w1;
+                let oy = y1 < y2 + h2 && y2 < y1 + h1;
+                assert!(!(ox && oy), "overlap between {id1} and {id2}");
+            }
+        }
+    }
 }

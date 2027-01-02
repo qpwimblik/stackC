@@ -14,7 +14,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use stackc::altbt_swar::{gray_enc, part1by1_64, ActBitPlanes64, BalTrit64, BalTrit64Matrix};
+use stackc::altbt_swar::{part1by1_64, ActBitPlanes64, BalTrit64, BalTrit64Matrix};
+use stackc::deep_entropy_stream::DeepEntropyStream;
 use stackc::deep_io::{
     append_progress_log_entry, backup_sibling_path, now_secs, push_quantized_f32_i8,
     read_quantized_f32_i8, sanitize_field, splitmix64, write_atomic_str,
@@ -24,6 +25,11 @@ use crate::deep_lm4_coding_opt::{
     lm4c_adaptive_lr, lm4c_adaptive_merge_grid, lm4c_advise_coding_support,
     lm4c_build_coding_training_batch, lm4c_decoupled_adamw_readout_step,
     lm4c_enrich_code_features_64, lm4c_run_joint_pareto_adamw_loop, CodingSupportAdvice, FlatU32Map,
+};
+use crate::deep_lm4_merge_opt::{
+    get_role_barriers_and_basis, lm4_zcbf_basin_hop_readout, load_lm4_merge_opt_into_cache,
+    record_role_merge_accepted, record_role_merge_rejected, rsvd_subspace_project_readout_delta,
+    save_lm4_merge_opt_from_cache, xray_audit_lm4_candidate, zcbf_project_readout_and_rec,
 };
 use stackc::deep_lm4_cuda::{
     gpu_baltrit64_gemv_w158a8_resident_bench, gpu_eval_merge_grid, gpu_hf_conformal_batch_infer,
@@ -144,6 +150,11 @@ pub struct PartialMergeOutcome {
     pub val_after: f32,
     pub anchor_before: f32,
     pub anchor_after: f32,
+    pub merge_mode: String,
+    pub xray_safe: bool,
+    pub xray_eff_rank: f32,
+    pub zcbf_deflections: u32,
+    pub seed_hex: String,
 }
 
 #[derive(Clone, Debug)]
@@ -1237,6 +1248,10 @@ fn try_geodesic_mode_connect_merge(
         let (v_after, a_acc) = cand.eval_encoded(val_feats);
         let (a_after, _) = cand.eval_encoded(anc_feats);
         if lm4_merge_gate_passes(val_before, acc_before, anc_before, v_after, a_acc, a_after) {
+            let xv = xray_audit_lm4_candidate(&main_m.readout, &cand.readout);
+            if !xv.safe {
+                continue;
+            }
             cand.val_loss = v_after;
             cand.anchor_loss = a_after;
             let joint_score = v_after + 0.85 * a_after;
@@ -1253,6 +1268,11 @@ fn try_geodesic_mode_connect_merge(
                         val_after: v_after,
                         anchor_before: anc_before,
                         anchor_after: a_after,
+                        merge_mode: "geodesic".to_string(),
+                        xray_safe: true,
+                        xray_eff_rank: xv.eff_rank_ratio,
+                        zcbf_deflections: 0,
+                        seed_hex: String::new(),
                     },
                     joint_score,
                 ));
@@ -1260,10 +1280,112 @@ fn try_geodesic_mode_connect_merge(
         }
     }
     if let Some((winning, out, _)) = best {
+        record_role_merge_accepted(main_m.role as usize, &main_m.readout, &winning.readout, "", 0, false);
         *main_m = winning;
         Some(out)
     } else {
         None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_rsvd_zcbf_subspace_merge(
+    main_m: &mut SparseLm256M,
+    train_m: &SparseLm256M,
+    val_feats: &[([f32; LM_STATE_DIM], usize)],
+    anc_feats: &[([f32; LM_STATE_DIM], usize)],
+    ranked_keys: &[u32],
+    slot_cmasks_sorted: &[(u32, [u64; 4])],
+    readout_cmasks: &[u64; LM_OUT_CLASSES],
+    val_before: f32,
+    acc_before: f32,
+    anc_before: f32,
+) -> (Option<PartialMergeOutcome>, String, bool) {
+    let mut stream = DeepEntropyStream::from_hw_lhl(&format!("lm4_merge:{}", main_m.role.id_main()));
+    let role_idx = main_m.role as usize;
+    let (barriers, accepted_basis) = get_role_barriers_and_basis(role_idx);
+    let delta_r4 = rsvd_subspace_project_readout_delta(&main_m.readout, &train_m.readout, 4, &accepted_basis, &mut stream);
+    let delta_r2 = rsvd_subspace_project_readout_delta(&main_m.readout, &train_m.readout, 2, &accepted_basis, &mut stream);
+    let rcpt = stream.receipt();
+
+    const SUB_CANDS: [(f32, f32, bool); 4] = [
+        (0.06, 0.35, false),
+        (0.14, 0.55, false),
+        (0.24, 0.70, false),
+        (0.04, 0.25, true),
+    ];
+    let mut best: Option<(SparseLm256M, PartialMergeOutcome, f32)> = None;
+    let mut xray_blocked = false;
+    for &(alpha, frac, use_r2) in &SUB_CANDS {
+        let top_k = (((ranked_keys.len() as f32) * frac).ceil() as usize).clamp(1, ranked_keys.len());
+        let mut cand = clone_with_partial_merge_precomp(
+            main_m,
+            train_m,
+            ranked_keys,
+            top_k,
+            alpha,
+            slot_cmasks_sorted,
+            readout_cmasks,
+        );
+        let d_ro = if use_r2 { &delta_r2 } else { &delta_r4 };
+        let (next_ro, next_rec, z_defs) = zcbf_project_readout_and_rec(
+            &main_m.readout,
+            d_ro,
+            &main_m.rec_state,
+            &train_m.rec_state,
+            alpha,
+            &barriers,
+        );
+        cand.readout = next_ro;
+        cand.rec_state = next_rec;
+        let (v_after, a_acc) = cand.eval_encoded(val_feats);
+        let (a_after, _) = cand.eval_encoded(anc_feats);
+        if lm4_merge_gate_passes(val_before, acc_before, anc_before, v_after, a_acc, a_after) {
+            let xv = xray_audit_lm4_candidate(&main_m.readout, &cand.readout);
+            if !xv.safe {
+                xray_blocked = true;
+                continue;
+            }
+            cand.val_loss = v_after;
+            cand.anchor_loss = a_after;
+            let joint_score = v_after + 0.85 * a_after;
+            if best.as_ref().map_or(true, |(_, _, b_joint)| joint_score < *b_joint) {
+                best = Some((
+                    cand,
+                    PartialMergeOutcome {
+                        role_name: main_m.role.id_main().to_string(),
+                        accepted: true,
+                        alpha,
+                        sparsity_frac: frac,
+                        slots_merged: top_k,
+                        val_before,
+                        val_after: v_after,
+                        anchor_before: anc_before,
+                        anchor_after: a_after,
+                        merge_mode: "rsvd_zcbf".to_string(),
+                        xray_safe: true,
+                        xray_eff_rank: xv.eff_rank_ratio,
+                        zcbf_deflections: z_defs,
+                        seed_hex: rcpt.seed_hex.clone(),
+                    },
+                    joint_score,
+                ));
+            }
+        }
+    }
+    if let Some((winning, out, _)) = best {
+        record_role_merge_accepted(
+            role_idx,
+            &main_m.readout,
+            &winning.readout,
+            &rcpt.seed_hex,
+            out.zcbf_deflections,
+            true,
+        );
+        *main_m = winning;
+        (Some(out), rcpt.seed_hex, false)
+    } else {
+        (None, rcpt.seed_hex, xray_blocked)
     }
 }
 
@@ -1581,7 +1703,8 @@ pub fn try_verified_partial_merge(
         (sparsity_bias * 1.30).clamp(0.38, 1.0),
     ];
 
-    let reject_out = |m: &mut SparseLm256M| -> PartialMergeOutcome {
+    let reject_out = |m: &mut SparseLm256M, seed_hex: String, xray_blk: bool| -> PartialMergeOutcome {
+        record_role_merge_rejected(m.role as usize, &m.readout, &train_m.readout, &seed_hex, xray_blk);
         m.val_loss = val_before;
         m.anchor_loss = anc_before;
         PartialMergeOutcome {
@@ -1594,6 +1717,11 @@ pub fn try_verified_partial_merge(
             val_after: val_before,
             anchor_before: anc_before,
             anchor_after: anc_before,
+            merge_mode: "rejected".to_string(),
+            xray_safe: !xray_blk,
+            xray_eff_rank: 0.0,
+            zcbf_deflections: 0,
+            seed_hex,
         }
     };
 
@@ -1626,23 +1754,41 @@ pub fn try_verified_partial_merge(
             );
             let (v_after, a_acc) = cand.eval_encoded(&val_feats);
             let (a_after, _) = cand.eval_encoded(&anc_feats);
+            let mut xray_blk = false;
             if lm4_merge_gate_passes(val_before, acc_before, anc_before, v_after, a_acc, a_after) {
-                cand.val_loss = v_after;
-                cand.anchor_loss = a_after;
-                *main_m = cand;
-                return PartialMergeOutcome {
-                    role_name: main_m.role.id_main().to_string(),
-                    accepted: true,
-                    alpha,
-                    sparsity_frac: frac,
-                    slots_merged: top_k,
-                    val_before,
-                    val_after: v_after,
-                    anchor_before: anc_before,
-                    anchor_after: a_after,
-                };
+                let xv = xray_audit_lm4_candidate(&main_m.readout, &cand.readout);
+                if xv.safe {
+                    cand.val_loss = v_after;
+                    cand.anchor_loss = a_after;
+                    record_role_merge_accepted(main_m.role as usize, &main_m.readout, &cand.readout, "", 0, false);
+                    *main_m = cand;
+                    return PartialMergeOutcome {
+                        role_name: main_m.role.id_main().to_string(),
+                        accepted: true,
+                        alpha,
+                        sparsity_frac: frac,
+                        slots_merged: top_k,
+                        val_before,
+                        val_after: v_after,
+                        anchor_before: anc_before,
+                        anchor_after: a_after,
+                        merge_mode: "linear".to_string(),
+                        xray_safe: true,
+                        xray_eff_rank: xv.eff_rank_ratio,
+                        zcbf_deflections: 0,
+                        seed_hex: String::new(),
+                    };
+                }
+                xray_blk = true;
             }
-            return reject_out(main_m);
+            let (sub_opt, sh, sub_xb) = try_rsvd_zcbf_subspace_merge(
+                main_m, train_m, &val_feats, &anc_feats, &ranked_keys,
+                &slot_cmasks_sorted, &readout_cmasks, val_before, acc_before, anc_before,
+            );
+            if let Some(sub_out) = sub_opt {
+                return sub_out;
+            }
+            return reject_out(main_m, sh, xray_blk || sub_xb);
         }
         GpuMergeGridEval::Evaluated { best: None, .. } => {
             if let Some(geo_out) = try_geodesic_mode_connect_merge(
@@ -1659,12 +1805,20 @@ pub fn try_verified_partial_merge(
             ) {
                 return geo_out;
             }
-            return reject_out(main_m);
+            let (sub_opt, sh, sub_xb) = try_rsvd_zcbf_subspace_merge(
+                main_m, train_m, &val_feats, &anc_feats, &ranked_keys,
+                &slot_cmasks_sorted, &readout_cmasks, val_before, acc_before, anc_before,
+            );
+            if let Some(sub_out) = sub_opt {
+                return sub_out;
+            }
+            return reject_out(main_m, sh, sub_xb);
         }
         GpuMergeGridEval::Unavailable => {}
     }
 
     let mut best: Option<(SparseLm256M, PartialMergeOutcome, f32)> = None;
+    let mut cpu_xray_blk = false;
     for &alpha in &alphas {
         for &frac in &fracs {
             let top_k = (((ranked_keys.len() as f32) * frac).ceil() as usize).clamp(1, ranked_keys.len());
@@ -1680,6 +1834,11 @@ pub fn try_verified_partial_merge(
             let (v_after, a_acc) = cand.eval_encoded(&val_feats);
             let (a_after, _) = cand.eval_encoded(&anc_feats);
             if lm4_merge_gate_passes(val_before, acc_before, anc_before, v_after, a_acc, a_after) {
+                let xv = xray_audit_lm4_candidate(&main_m.readout, &cand.readout);
+                if !xv.safe {
+                    cpu_xray_blk = true;
+                    continue;
+                }
                 cand.val_loss = v_after;
                 cand.anchor_loss = a_after;
                 let joint_score = v_after + 0.85 * a_after;
@@ -1699,6 +1858,11 @@ pub fn try_verified_partial_merge(
                             val_after: v_after,
                             anchor_before: anc_before,
                             anchor_after: a_after,
+                            merge_mode: "linear".to_string(),
+                            xray_safe: true,
+                            xray_eff_rank: xv.eff_rank_ratio,
+                            zcbf_deflections: 0,
+                            seed_hex: String::new(),
                         },
                         joint_score,
                     ));
@@ -1708,6 +1872,7 @@ pub fn try_verified_partial_merge(
     }
 
     if let Some((winning, out, _)) = best {
+        record_role_merge_accepted(main_m.role as usize, &main_m.readout, &winning.readout, "", 0, false);
         *main_m = winning;
         out
     } else if let Some(geo_out) = try_geodesic_mode_connect_merge(
@@ -1724,7 +1889,15 @@ pub fn try_verified_partial_merge(
     ) {
         geo_out
     } else {
-        reject_out(main_m)
+        let (sub_opt, sh, sub_xb) = try_rsvd_zcbf_subspace_merge(
+            main_m, train_m, &val_feats, &anc_feats, &ranked_keys,
+            &slot_cmasks_sorted, &readout_cmasks, val_before, acc_before, anc_before,
+        );
+        if let Some(sub_out) = sub_opt {
+            sub_out
+        } else {
+            reject_out(main_m, sh, cpu_xray_blk || sub_xb)
+        }
     }
 }
 
@@ -2033,6 +2206,8 @@ pub fn run_lm4_train_and_merge_step(
     steps_per_role: usize,
 ) -> Result<(Lm4ClusterState, Vec<PartialMergeOutcome>), String> {
     crate::deep_lm_tps::set_tps_workspace(ws);
+    load_lm4_merge_opt_into_cache(ws);
+    let mut hop_stream = DeepEntropyStream::from_hw_lhl("lm4_basin_hop");
     let mut st = load_or_seed_lm4(ws);
     let _ = pool;
     let mut outcomes = Vec::with_capacity(4);
@@ -2108,15 +2283,13 @@ pub fn run_lm4_train_and_merge_step(
             st.recent_merges_rej = st.recent_merges_rej.saturating_add(1);
             st.consec_rejects[r_idx] = st.consec_rejects[r_idx].saturating_add(1).min(32);
             if plan.basin_hop_enabled {
-                let gmask = gray_enc(1, (st.merge_gen + r_idx + 1) as i64) as u64;
-                for c in 0..LM_OUT_CLASSES {
-                    let sign = if ((c + st.merge_gen) & 1) == 0 { 1.0_f32 } else { -1.0_f32 };
-                    for j in 0..LM_STATE_DIM {
-                        if ((gmask >> (j & 15)) & 1) != 0 {
-                            st.trains[r_idx].readout[c][j] = (st.trains[r_idx].readout[c][j] + sign * 0.012).clamp(-6.0, 6.0);
-                        }
-                    }
-                }
+                let _ = lm4_zcbf_basin_hop_readout(
+                    r_idx,
+                    &st.mains[r_idx].readout,
+                    &mut st.trains[r_idx].readout,
+                    0.014,
+                    &mut hop_stream,
+                );
             } else {
                 pull_shadow(&mut st.trains[r_idx], &st.mains[r_idx], plan.reanchor_lerp, plan.reanchor_lerp * 0.75);
             }
@@ -2133,6 +2306,7 @@ pub fn run_lm4_train_and_merge_step(
     st.last_infer_us = t_inf.latency_us;
     st.mean_val_loss = st.mains.iter().map(|m| m.val_loss).sum::<f32>() / 4.0;
     st.mean_anchor_loss = st.mains.iter().map(|m| m.anchor_loss).sum::<f32>() / 4.0;
+    let _ = save_lm4_merge_opt_from_cache(ws);
     Ok((st, outcomes))
 }
 
@@ -2997,6 +3171,29 @@ mod tests {
         let _ = save_lm4_checkpoint(&dir, &st, "pass4_upd");
         let (_, r2) = super::infer_all_4_mains_o1(&dir, "test prompt");
         assert_eq!(r2.train_steps, 99);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phase2_rsvd_zcbf_xray_gates_collapse_and_persists_state() {
+        let dir = std::env::temp_dir().join(format!("stackc_lm4_p2_int_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::create_dir_all(&dir);
+        let pool = super::ParallelPool::new(Some(2));
+        let (_st, outcomes) = super::run_lm4_train_and_merge_step(&dir, &pool, 0.35, 0.60, 4)
+            .expect("step ok");
+        assert_eq!(outcomes.len(), 4);
+        assert!(crate::deep_lm4_merge_opt::lm4_merge_opt_state_path(&dir).is_file());
+
+        // Inject NaN corruption into shadow readout — X-Ray gate must reject it cleanly
+        let mut main_m = SparseLm256M::new(LmRole::QwenReason, false);
+        let mut bad_train = main_m.clone();
+        bad_train.readout[0][0] = f32::NAN;
+        let val = super::sample_validation_batch(&dir, "qwen_reason", 8);
+        let anc = super::sample_anchor_batch(&dir, "qwen_reason", 8);
+        let out_bad = try_verified_partial_merge(&mut main_m, &bad_train, &val, &anc, 0.4, 0.6);
+        assert!(!out_bad.accepted, "expected NaN shadow rejected");
+        assert!(main_m.readout[0][0].is_finite(), "main readout must stay finite");
         let _ = fs::remove_dir_all(&dir);
     }
 }

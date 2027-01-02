@@ -3,7 +3,8 @@
 //! Non-Dominated 3D Pareto Pruning & Coupled 36-Variable HyperSAT MaxSAT Operating-Point Solver.
 //!
 //! Zero external crates, zero hardcoded user paths, zero `.unwrap()`/`.expect()` outside `#[cfg(test)]`.
-//! `fan_out = 4`: `crate::deep_hw`, `crate::hyper_unreal_core`, `crate::sat_maxsat_ext`, `crate::wukong_boost_hw`.
+//! `fan_out = 6`: `crate::deep_entropy_stream`, `crate::deep_hw`, `crate::hyper_unreal_core`,
+//! `crate::sat_maxsat_ext`, `crate::ue5_boost_stoch`, `crate::wukong_boost_hw`.
 
 use std::fmt::Write as _;
 use std::fs;
@@ -225,6 +226,47 @@ impl WbFullRtLevel {
     }
 }
 
+/// Ray-tracing execution mode replacing NVIDIA RTXDI/NRD in TSR mode with cross-vendor Software-PT.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum WbRtMode {
+    #[default]
+    Auto,
+    SoftwarePt,
+    Native,
+}
+
+impl WbRtMode {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "software-pt" | "sw-pt" | "swpt" | "hyper-pt" | "replace" | "pseudo-pt" => Some(Self::SoftwarePt),
+            "native" | "nvidia" | "rtx" => Some(Self::Native),
+            _ => None,
+        }
+    }
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::SoftwarePt => "software-pt",
+            Self::Native => "native",
+        }
+    }
+    pub fn next(self) -> Self {
+        match self {
+            Self::Auto => Self::SoftwarePt,
+            Self::SoftwarePt => Self::Native,
+            Self::Native => Self::Auto,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::SoftwarePt => "Software-PT (HyperLumen)",
+            Self::Native => "Native RTX",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum WbStorageKind {
     Nvme,
@@ -362,6 +404,9 @@ pub struct WbSolveOpts {
     pub physics_override: Option<WbPhysicsTier>,
     pub frame_gen: WbFrameGenMode,
     pub full_rt_override: Option<WbFullRtLevel>,
+    pub rt_mode: WbRtMode,
+    pub tsr_turbo: bool,
+    pub auto_bandit: bool,
     pub fog_toggle: WbFeatureToggle,
     pub hair_toggle: WbFeatureToggle,
     pub cloth_toggle: WbFeatureToggle,
@@ -1142,6 +1187,15 @@ pub struct WukongBoostPlan {
     pub lumen_quality: WbLumenQuality,
     pub frame_gen: WbFrameGenMode,
     pub full_rt_level: WbFullRtLevel,
+    pub rt_mode: WbRtMode,
+    pub software_pt_active: bool,
+    pub tsr_turbo: bool,
+    pub tsr_update_quality: u32,
+    pub tsr_rejection_aa_quality: u32,
+    pub tsr_tile_overscan: u32,
+    pub tsr_rejection_samples: u32,
+    pub tsr_velocity_clamp_samples: u32,
+    pub vrs_conservative: bool,
     pub keep_all_on: bool,
     pub respect_ingame: bool,
     pub fast_load: bool,
@@ -1246,9 +1300,24 @@ pub struct WukongBoostPlan {
     pub nanite_stream_async: bool,
     pub streaming_pool_mb: u32,
     pub streaming_temp_mb: u32,
+    pub stream_async_time_limit_ms: f32,
+    pub stream_priority_extra_ms: f32,
+    pub stream_actors_update_ms: f32,
+    pub stream_unreg_comp_ms: f32,
+    pub d3d12_max_frame_latency: u32,
+    pub auto_bandit_delta: i32,
+    pub bandit_updates: u64,
+    pub bandit_arm_idx: usize,
+    pub bandit_lumen_shift: i8,
     pub stream_amortize_copy: bool,
     pub stream_max_tex_per_frame: u32,
+    pub stream_static_comp_per_frame: u32,
     pub stream_hidden_prim_scale: f32,
+    pub lumen_rough_spec_max_rough: f32,
+    pub lumen_hzb_fullres_depth: bool,
+    pub sky_transmittance_small_fmt: bool,
+    pub translucency_vol_dim: u32,
+    pub tsr_flicker_max_luma: f32,
     pub vt_pool_scale: f32,
     pub vt_max_uploads: u32,
     pub vt_max_tiles_per_frame: u32,
@@ -1400,7 +1469,7 @@ pub fn estimate_gpu_tflops(
         ("rtx a6000", 38.7), ("rtx a5000", 27.8), ("rtx a4000", 19.2), ("rtx a2000", 8.0),
         ("titan rtx", 16.3), ("titan v", 14.9), ("gv100", 14.8), ("titan xp", 12.1),
         ("titan x", 11.0), ("rtx pro 6000", 125.0), ("rtx pro 5000", 70.0), ("rtx pro 4500", 50.0), ("rtx pro 4000", 36.0),
-        ("rtx 6000 ada", 91.1), ("rtx 5000 ada", 65.3), ("rtx 4500 ada", 39.6), ("rtx 4000 ada", 26.7), ("rtx 2000 ada", 12.0),
+        ("rtx 6000 ada", 91.1), ("rtx 5000 ada", 65.3), ("rtx 4500 ada", 39.6), ("rtx 4000 sff ada", 19.2), ("rtx 4000 ada", 26.7), ("rtx 2000 ada", 12.0),
         ("quadro rtx 8000", 16.3), ("quadro rtx 6000", 16.3), ("quadro rtx 5000", 11.2), ("quadro rtx 4000", 7.1),
         ("2080 max-q", 7.5), ("2070 max-q", 5.8), ("2060 max-q", 5.2),
         ("2080 super", 11.2), ("2080 ti", 13.4), ("2080", 10.1),
@@ -1417,19 +1486,20 @@ pub fn estimate_gpu_tflops(
         // AMD RDNA 1-4 / Strix Halo / Krackan / Handheld Z1-Z2 / Vega / Polaris / PRO
         ("9070 xt", 48.0), ("9070 gre", 34.0), ("9070", 36.0), ("9060 xt", 25.6), ("9060", 20.0),
         ("w7900", 61.3), ("w7800", 45.2), ("w7700", 28.3), ("w7600", 19.5), ("w7500", 12.1),
+        ("7900m", 32.0), ("7700s", 22.0), ("7600m", 16.0), ("7600s", 16.0),
         ("7900 xtx", 61.4), ("7900 xt", 51.5), ("7900 gre", 46.0), ("7800 xt", 37.3),
         ("7700 xt", 35.2), ("7600 xt", 22.6), ("7600", 21.7),
+        ("6800m", 13.5), ("6700m", 9.0), ("6600m", 7.3),
         ("6950 xt", 23.6), ("6900 xt", 23.0), ("6800 xt", 20.7), ("6800", 16.2),
         ("6750 xt", 13.3), ("6700 xt", 13.2), ("6700", 11.4), ("6650 xt", 10.8), ("6600 xt", 10.6),
         ("6600", 8.9), ("6500 xt", 5.8), ("6400", 3.6),
         // RX 5500/5600/5700 MUST precede RX 550/560/570 substring checks
-        ("5700 xt", 9.8), ("5700m", 7.9), ("5700", 8.0), ("5600 xt", 7.2), ("5600m", 6.2), ("5500 xt", 5.2), ("5500m", 4.6),
-        ("radeon vii", 13.8), ("7900m", 32.0), ("7700s", 22.0), ("7600m", 16.0), ("7600s", 16.0), ("6800m", 13.5),
+        ("5700 xt", 9.8), ("5700m", 7.9), ("5700", 8.0), ("5600 xt", 7.2), ("5600m", 6.2), ("5600", 7.0), ("5500 xt", 5.2), ("5500m", 4.6), ("5500", 5.0),
+        ("radeon vii", 13.8),
         ("vega 64", 12.7), ("vega 56", 10.5),
         ("rx 590", 7.1), ("rx 580", 6.2), ("rx 570", 5.1), ("rx 560", 2.6), ("rx 550", 1.2),
         ("8060s", 14.0), ("8050s", 10.8), ("8040s", 8.6), ("8030s", 7.2), ("8020s", 5.6),
         ("z1 extreme", 4.3), ("z2 extreme", 4.8), ("z2 go", 2.9), ("z2", 4.8), ("z1", 1.4),
-        ("adreno x2", 5.5),
         ("890m", 5.2), ("880m", 4.1), ("860m", 3.1), ("840m", 1.5), ("820m", 0.8),
         ("780m", 4.1), ("760m", 2.8), ("740m", 1.4),
         ("680m", 3.4), ("660m", 1.5), ("610m", 0.6),
@@ -1444,11 +1514,14 @@ pub fn estimate_gpu_tflops(
         ("a550m", 8.2), ("a380", 4.2), ("a370m", 4.2), ("a310", 3.1),
         ("140v", 4.0), ("130v", 3.2), ("120v", 2.6), ("140t", 4.4), ("130t", 3.4), ("120t", 2.7),
         ("arc(tm) graphics", 4.3), ("arc graphics", 4.3),
-        ("iris(r) xe", 1.9), ("iris xe", 1.9), ("iris plus", 1.1),
-        ("uhd 770", 0.8), ("uhd 750", 0.8), ("uhd 730", 0.6), ("uhd 630", 0.45), ("uhd", 0.55),
+        ("iris(r) xe", 1.9), ("iris xe", 1.9), ("iris(r) plus", 1.1), ("iris plus", 1.1),
+        ("uhd graphics 770", 0.8), ("uhd 770", 0.8),
+        ("uhd graphics 750", 0.8), ("uhd 750", 0.8),
+        ("uhd graphics 730", 0.6), ("uhd 730", 0.6),
+        ("uhd graphics 630", 0.45), ("uhd 630", 0.45), ("uhd", 0.55),
     ];
     let other_table: &[(&str, f32)] = &[
-        ("adreno x1-85", 3.8), ("adreno x1-45", 1.7), ("x1-85", 3.8), ("x1-45", 1.7), ("adreno", 2.2),
+        ("adreno x2", 5.5), ("adreno x1-85", 3.8), ("adreno x1-45", 1.7), ("x1-85", 3.8), ("x1-45", 1.7), ("adreno", 2.2),
         ("warp", 0.4), ("basic render", 0.4),
     ];
     if matches!(vendor, GpuVendor::Nvidia | GpuVendor::Other) {
@@ -1466,7 +1539,7 @@ pub fn estimate_gpu_tflops(
     for &(pat, tf) in other_table {
         if n.contains(pat) { return tf; }
     }
-    if is_integrated || vram_mb <= 1024 {
+    if is_integrated || vram_mb <= 512 {
         if shared_ram_mb >= 12_000 { 1.6 } else { 1.0 }
     } else if vram_mb >= 16_000 {
         match vendor { GpuVendor::Nvidia => 34.0, GpuVendor::Amd => 30.0, _ => 14.0 }
@@ -1490,7 +1563,7 @@ pub fn estimate_wb_gpu_bw_gbs(eff_tflops: f32, vram_mb: u64, is_uma: bool) -> f3
 pub fn classify_gpu_tier(tflops: f32, vram_mb: u64, shared_ram_mb: u64, is_integrated: bool) -> WukongGpuTier {
     let tflops = if tflops.is_finite() { tflops.max(0.0) } else { 0.5 };
     // Windows WDDM already sets DXGI SharedSystemMemory = TotalSystemRAM / 2; apply 3/4 headroom (not /2 again).
-    let eff_mem = if is_integrated || vram_mb <= 1024 { ((shared_ram_mb * 3) / 4).max(vram_mb) } else { vram_mb };
+    let eff_mem = if is_integrated || vram_mb <= 512 { ((shared_ram_mb * 3) / 4).max(vram_mb) } else { vram_mb };
     if tflops < 1.75 || eff_mem < 2_800 { WukongGpuTier::Tier0Ultra1Tflop }
     else if tflops < 4.6 || eff_mem < 4_600 { WukongGpuTier::Tier1Budget2Tflop }
     else if tflops < 13.0 || eff_mem < 7_200 { WukongGpuTier::Tier2Mainstream6Gb }
@@ -1534,7 +1607,7 @@ pub fn supports_dlss_g(adapter_name: &str, vendor: GpuVendor, hags_enabled: Opti
     const PATS: &[&str] = &[
         "4050", "4060", "4070", "4080", "4090",
         "5050", "5060", "5070", "5080", "5090",
-        "6000 ada", "5000 ada", "4000 ada", "pro 6000", "blackwell",
+        "ada", "pro 6000", "pro 5000", "pro 4500", "pro 4000", "pro 2000", "blackwell",
     ];
     n.contains("rtx") && PATS.iter().any(|p| n.contains(p))
 }
@@ -1687,7 +1760,7 @@ pub fn probe_wb_storage_info(target_path: &Path) -> (WbStorageKind, f64) {
         };
         let root_str = format!("{dl}:\\");
         let mut dev_path = format!(r"\\.\{dl}:");
-        let mut vol_mp = [0u16; 260];
+        let mut vol_mp = [0u16; 1024];
         let mut vol_guid = [0u16; 64];
         let mut free_root = root_str.clone();
         let w_in = to_w(stripped);
@@ -1725,7 +1798,7 @@ pub fn probe_wb_storage_info(target_path: &Path) -> (WbStorageKind, f64) {
                     && ret >= 32
                 {
                     let bus_type = out[28];
-                    if matches!(bus_type, 17 | 18 | 19 | 20) {
+                    if matches!(bus_type, 17 | 18 | 19) {
                         kind = WbStorageKind::Nvme;
                     } else if bus_type == 12 || bus_type == 13 {
                         kind = WbStorageKind::Hdd; // SD / MMC cards
@@ -1973,16 +2046,9 @@ pub fn inspect_wb_b1_log(saved_dir: &Path) -> WbLogDiagnostic {
 
 /// Quote-aware lookup for a key inside Wukong's `UISettingData=(("Key", "Val"),...)` tuple map.
 fn extract_wb_ui_val(line: &str, target_key: &str) -> Option<String> {
-    let inner = line
-        .trim()
-        .strip_prefix("UISettingData=")
-        .or_else(|| line.trim().strip_prefix("uisettingdata="))
-        .or_else(|| {
-            let lo = line.trim().to_ascii_lowercase();
-            lo.starts_with("uisettingdata=").then(|| &line.trim()[14..])
-        })?
-        .strip_prefix('(')?
-        .strip_suffix(')')?;
+    let (k, v) = line.trim().split_once('=')?;
+    if !k.trim().eq_ignore_ascii_case("UISettingData") { return None; }
+    let inner = v.trim().strip_prefix('(')?.strip_suffix(')')?;
     let chars: Vec<char> = inner.chars().collect();
     let mut i = 0usize;
     let parse_q = |pos: &mut usize| -> Option<String> {
@@ -2035,24 +2101,19 @@ pub fn load_wb_ingame_prefs(cfg_dir: &Path) -> WbIngamePrefs {
     let p = cfg_dir.join("GameUserSettings.ini");
     let Ok(md) = fs::symlink_metadata(&p) else { return prefs };
     if md.file_type().is_symlink() || !md.is_file() || md.len() > 2 * 1024 * 1024 { return prefs; }
-    let Ok(raw) = fs::read(&p) else { return prefs };
-    let text = if raw.starts_with(&[0xFF, 0xFE]) {
-        let units: Vec<u16> = raw[2..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-        String::from_utf16_lossy(&units)
-    } else if raw.starts_with(&[0xFE, 0xFF]) {
-        let units: Vec<u16> = raw[2..].chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
-        String::from_utf16_lossy(&units)
-    } else if raw.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        String::from_utf8_lossy(&raw[3..]).into_owned()
-    } else if raw.len() >= 4 && raw[1] == 0 && raw[3] == 0 {
-        let units: Vec<u16> = raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-        String::from_utf16_lossy(&units)
-    } else {
-        String::from_utf8_lossy(&raw).into_owned()
-    };
+    let Ok(text) = crate::wukong_boost_ini::wb_read_ini_lossy(&p) else { return prefs };
     prefs.parsed = true;
+    let mut in_gs = false;
     for line in text.lines() {
         let tr = line.trim();
+        if tr.starts_with('[') {
+            let hdr = tr.split([';', '#']).next().unwrap_or(tr).trim();
+            if hdr.ends_with(']') {
+                in_gs = hdr.eq_ignore_ascii_case("[/Script/GSGameSettings.GSGameUserSettings]");
+                continue;
+            }
+        }
+        if !in_gs { continue; }
         if let Some((k, v)) = tr.split_once('=') {
             if k.trim().eq_ignore_ascii_case("FrameRateLimit") {
                 if let Ok(f) = v.trim().parse::<f64>() {
@@ -2062,7 +2123,7 @@ pub fn load_wb_ingame_prefs(cfg_dir: &Path) -> WbIngamePrefs {
                 }
             }
         }
-        if tr.to_ascii_lowercase().starts_with("uisettingdata=") {
+        if tr.split_once('=').is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case("UISettingData")) {
             let rtx_lvl_opt = extract_wb_ui_val(tr, "RtxLevel")
                 .and_then(|v| v.trim().parse::<u8>().ok())
                 .map(|n| n.clamp(1, 3));
@@ -2560,7 +2621,7 @@ fn solve_wukong_boost_plan_with_ingame(
         WukongBoostMode::Hdr4k30 => audit.tier,
     };
     let hdr4k30 = mode == WukongBoostMode::Hdr4k30;
-    let is_uma = audit.is_integrated || audit.vram_mb <= 1024 || is_known_uma_adapter_name(&audit.gpu_name);
+    let is_uma = audit.is_integrated || audit.vram_mb <= 512 || is_known_uma_adapter_name(&audit.gpu_name);
     let ram_mb = audit.ram_mb.max(4_096);
     let uma_total_mb = if audit.vram_mb >= 2_048 && ram_mb < 24_000 {
         ram_mb.saturating_add(audit.vram_mb)
@@ -2589,7 +2650,17 @@ fn solve_wukong_boost_plan_with_ingame(
         } else {
             0
         });
-    let usable_vram_mb = base_vram_mb.saturating_sub(reserve_mb).max(1_280);
+    let mut usable_vram_mb = base_vram_mb.saturating_sub(reserve_mb).max(1_280);
+    if let Some(cal) = &audit.session_calib {
+        let p01_ratio = (cal.p01_low_fps / cal.avg_fps.max(1.0)).clamp(0.3, 1.0) as f64;
+        let spills = u32::from(audit.log_diag.vram_oom_detected);
+        let vram_m = (usable_vram_mb as f64 / base_vram_mb.max(1) as f64).clamp(0.0, 1.0);
+        let mut dro_rng = crate::deep_entropy_stream::DeepEntropyStream::from_seed_bytes([0xA5; 32], "wb_dro", false);
+        let dro = crate::ue5_boost_stoch::eval_ue5_dro_profile(0.70, 0.65, vram_m, spills, p01_ratio, &mut dro_rng);
+        if dro.spill_risk_prob >= 0.35 {
+            usable_vram_mb = ((usable_vram_mb as f64) * 0.96).round().max(1_280.0) as u64;
+        }
+    }
     let async_compute = if matches!(mode, WukongBoostMode::Ultra1Tflop) || audit.log_diag.gpu_hang_detected {
         false
     } else {
@@ -2615,8 +2686,8 @@ fn solve_wukong_boost_plan_with_ingame(
     let (mut min_s, mut max_s, mut fps_cap, mut probe_ds, mut trace_b, mut atlas_px, mut refl_ds, mut refl_rough, mut p_acc, mut r_acc,
          mut vsm_pages, smrt_rays, mut fog_px, mut fog_z, _hair_lod, mut nanite_edge, nanite_pool, stream_temp,
          mut vt_scale, vt_up, aniso, zero_gpu, mut allow_fp16) = match tier {
-        WukongGpuTier::Tier0Ultra1Tflop => (33u32, 48u32, 30, 32, 72, 1024, 4, 0.28f32, 10, 12, 512, 2, 32, 32, 2, 2.50f32, 192, 24, 0.50f32, 2, 4, true, false),
-        WukongGpuTier::Tier1Budget2Tflop => (42, 58, 36, 32, 112, 1024, 2, 0.35f32, 10, 12, 1024, 2, 24, 48, 2, 2.00f32, 256, 32, 0.65f32, 2, 8, true, false),
+        WukongGpuTier::Tier0Ultra1Tflop => (33u32, 48u32, 30, 32, 72, 1024, 4, 0.28f32, 10, 12, 512, 2, 32, 32, 2, 2.50f32, 192, 24, 0.50f32, 2, 8, true, false),
+        WukongGpuTier::Tier1Budget2Tflop => (42, 58, 36, 32, 112, 1024, 2, 0.35f32, 10, 12, 1024, 2, 24, 48, 2, 2.00f32, 256, 32, 0.65f32, 2, 16, true, false),
         WukongGpuTier::Tier2Mainstream6Gb => (52, 67, 60, 16, 200, 2048, 2, 0.48f32, 12, 16, 1536, 4, 16, 64, 1, 1.50f32, 384, 64, 0.85f32, 4, 16, false, false),
         WukongGpuTier::Tier3UpperMid10Gb => (60, 77, 60, 16, 260, 4096, 2, 0.52f32, 14, 16, 2048, 4, 12, 64, 1, 1.25f32, 512, 96, 1.00f32, 6, 16, false, false),
         WukongGpuTier::Tier4Enthusiast16Gb => (67, 100, (audit.display_hz.round() as u32).clamp(60, 240), 16, 320, 4096, 1, 0.60f32, 16, 18, 4096, 4, 8, 128, 1, 1.00f32, 768, 128, 1.25f32, 8, 16, false, true),
@@ -2648,9 +2719,6 @@ fn solve_wukong_boost_plan_with_ingame(
     trace_b = ((trace_b as f32) * (0.88 + 0.30 * tf_norm)).round().clamp(56.0, 384.0) as u32;
     match rf_class {
         WbRooflineClass::BandwidthBound => {
-            atlas_px = (atlas_px / 2).max(1024);
-            vsm_pages = ((vsm_pages as f32 * 0.78).round() as u32).max(512);
-            fog_px = (fog_px + 4).min(48);
             vt_scale = (vt_scale * 0.85).max(0.45);
             allow_fp16 = false;
         }
@@ -2658,7 +2726,6 @@ fn solve_wukong_boost_plan_with_ingame(
             probe_ds = 32; // Strictly power-of-2 ({16, 32}) for UE5.0 Lumen
             trace_b = ((trace_b as f32 * 0.86).round() as u32).max(48);
             refl_rough = (refl_rough - 0.06).max(0.22);
-            nanite_edge = (nanite_edge + 0.25).min(3.0);
         }
         WbRooflineClass::Balanced => {}
     }
@@ -2684,7 +2751,7 @@ fn solve_wukong_boost_plan_with_ingame(
         }
         fps_cap = fps_cap.min((audit.display_hz.round() as u32).max(30));
     }
-    if audit.hdr10_active && matches!(tier, WukongGpuTier::Tier3UpperMid10Gb | WukongGpuTier::Tier4Enthusiast16Gb) {
+    if (audit.hdr10_active || hdr4k30) && matches!(tier, WukongGpuTier::Tier3UpperMid10Gb | WukongGpuTier::Tier4Enthusiast16Gb) {
         allow_fp16 = true;
     }
     if ingame.parsed && ingame.fps_limit >= 24 && mode == WukongBoostMode::Auto {
@@ -2695,8 +2762,11 @@ fn solve_wukong_boost_plan_with_ingame(
     let gpu_lc = audit.gpu_name.to_ascii_lowercase();
     let dxr11_capable = match audit.gpu_vendor {
         GpuVendor::Nvidia => gpu_lc.contains("rtx"),
-        GpuVendor::Amd => gpu_lc.contains("7900") || gpu_lc.contains("9070") || gpu_lc.contains("9060"),
-        GpuVendor::Intel => gpu_lc.contains("b580") || gpu_lc.contains("b570"),
+        GpuVendor::Amd => {
+            gpu_lc.contains("7900") || gpu_lc.contains("9070") || gpu_lc.contains("9060")
+                || (base_vram_mb >= 11_500 && (gpu_lc.contains("7800") || gpu_lc.contains("7700") || gpu_lc.contains("6800") || gpu_lc.contains("6900") || gpu_lc.contains("6950")))
+        }
+        GpuVendor::Intel => gpu_lc.contains("b580") || gpu_lc.contains("b570") || gpu_lc.contains("a770"),
         GpuVendor::Other => false,
     };
     let rtx_capable_strict = audit.gpu_vendor == GpuVendor::Nvidia
@@ -2708,7 +2778,11 @@ fn solve_wukong_boost_plan_with_ingame(
         && base_vram_mb >= 11_500
         && !is_uma
         && !audit.log_diag.gpu_hang_detected;
-    let mut full_rt_level = if let Some(ov) = opts.full_rt_override {
+    let mut software_pt_active = false;
+    let mut full_rt_level = if opts.rt_mode == WbRtMode::SoftwarePt {
+        software_pt_active = true;
+        WbFullRtLevel::Off
+    } else if let Some(ov) = opts.full_rt_override {
         if rtx_capable_explicit { ov } else { WbFullRtLevel::Off }
     } else if !rtx_capable_strict || eff_bias == WbQualityBias::Performance || opts.profile == WbGameplayProfile::BossRush {
         WbFullRtLevel::Off
@@ -2820,8 +2894,8 @@ fn solve_wukong_boost_plan_with_ingame(
             WukongGpuTier::Tier0Ultra1Tflop => 40,
             WukongGpuTier::Tier1Budget2Tflop => 50,
             WukongGpuTier::Tier2Mainstream6Gb => 72,
-            WukongGpuTier::Tier3UpperMid10Gb => if out_mp >= 6.0 { 75 } else { 100 },
-            WukongGpuTier::Tier4Enthusiast16Gb => if out_mp >= 6.0 { 90 } else { 120 },
+            WukongGpuTier::Tier3UpperMid10Gb => if out_mp >= 3.2 { 75 } else { 100 },
+            WukongGpuTier::Tier4Enthusiast16Gb => if out_mp >= 3.2 { 90 } else { 120 },
         };
         final_cap.min(tier_tgt)
     };
@@ -2843,12 +2917,23 @@ fn solve_wukong_boost_plan_with_ingame(
     } else {
         3u32
     };
-    let (lumen_lighting_update, lumen_radiosity_update): (u32, u32) = match tier {
+    let (lumen_lighting_update, mut lumen_radiosity_update): (u32, u32) = match tier {
         WukongGpuTier::Tier0Ultra1Tflop | WukongGpuTier::Tier1Budget2Tflop => (64, 128),
         WukongGpuTier::Tier2Mainstream6Gb | WukongGpuTier::Tier3UpperMid10Gb => (32, 64),
         WukongGpuTier::Tier4Enthusiast16Gb => (16, 32),
     };
-    let budget_ms = (1000.0 / base_render_target_fps.max(24) as f32).clamp(6.9, 41.67);
+    let budget_ms = ((1000.0 / base_render_target_fps.max(24) as f32) * 0.88).clamp(8.0, 38.0);
+    let frame_ms = (1000.0 / base_render_target_fps.max(30) as f32).clamp(6.94, 33.33);
+    let (stream_async_time_limit_ms, stream_priority_extra_ms, stream_actors_update_ms, stream_unreg_comp_ms) = if opts.fast_load {
+        (10.0f32, 20.0f32, 10.0f32, 5.0f32)
+    } else {
+        (
+            (frame_ms * 0.18).clamp(1.5, 4.5),
+            (frame_ms * 0.30).clamp(2.5, 8.0),
+            (frame_ms * 0.16).clamp(1.5, 4.0),
+            (frame_ms * 0.12).clamp(1.0, 3.0),
+        )
+    };
     let calib_mul = audit.session_calib.as_ref().map(|c| c.fps_calib_factor.clamp(0.55, 1.75)).unwrap_or(1.0);
     let _pre_phys_tier_est = opts.physics_override.unwrap_or(match tier {
         WukongGpuTier::Tier0Ultra1Tflop | WukongGpuTier::Tier1Budget2Tflop => WbPhysicsTier::CompactUma,
@@ -3038,10 +3123,12 @@ fn solve_wukong_boost_plan_with_ingame(
         WbQualityBias::Balanced => 1.08,
         WbQualityBias::Quality => 1.00,
     };
+    let tsr_turbo_eff = opts.tsr_turbo && upscaler == WukongUpscaler::Tsr;
+    let turbo_fps_mul: f32 = if tsr_turbo_eff { 1.14 } else { 1.0 };
     let fps_target_margin = (base_render_target_fps as f32 * fps_margin_mul).min(pre_cpu_chaos_fps_cap);
     for (idx, &sc) in SCALES.iter().enumerate() {
         let v = (idx + 1) as i32;
-        let raw_fps = (eff_tf * 9.5 * rt_fps_mul * fg_fps_mul * calib_mul * pre_sub_mul
+        let raw_fps = (eff_tf * 9.5 * rt_fps_mul * fg_fps_mul * calib_mul * pre_sub_mul * turbo_fps_mul
             / ((sc as f32 / 56.0).powf(1.85) * px_ratio))
             .clamp(8.0, 240.0)
             .min(pre_cpu_chaos_fps_cap);
@@ -3221,7 +3308,7 @@ fn solve_wukong_boost_plan_with_ingame(
         scale_pct = wb_snap_upscaler_scale(scale_pct, upscaler, min_s, max_s);
     }
 
-    let mut est_base_fps = (eff_tf * 9.5 * rt_fps_mul * fg_fps_mul * calib_mul * sub_fps_mul
+    let mut est_base_fps = (eff_tf * 9.5 * rt_fps_mul * fg_fps_mul * calib_mul * sub_fps_mul * turbo_fps_mul
         / ((scale_pct as f32 / 56.0).powf(1.85) * px_ratio))
         .clamp(8.0, 240.0)
         .min(cpu_chaos_fps_cap);
@@ -3232,7 +3319,7 @@ fn solve_wukong_boost_plan_with_ingame(
         && opts.fixed_scale_override.is_none()
         && opts.scale_step_delta == 0
         && eff_bias != WbQualityBias::Performance
-        && (eff_tf * 9.5 * rt_fps_mul * fg_fps_mul * calib_mul * sub_fps_mul
+        && (eff_tf * 9.5 * rt_fps_mul * fg_fps_mul * calib_mul * sub_fps_mul * turbo_fps_mul
             / ((scale_pct as f32 / 56.0).powf(1.85) * px_ratio)) > cpu_chaos_fps_cap * 1.12
     {
         if let Some(&higher) = SCALES.iter().find(|&&s| s > scale_pct && s <= max_s) {
@@ -3241,22 +3328,79 @@ fn solve_wukong_boost_plan_with_ingame(
             if v_hi.max(0) as u64 <= usable_vram_mb {
                 scale_pct = higher;
                 cpu_bound_reinvested = true;
-                est_base_fps = (eff_tf * 9.5 * rt_fps_mul * fg_fps_mul * calib_mul * sub_fps_mul
+                est_base_fps = (eff_tf * 9.5 * rt_fps_mul * fg_fps_mul * calib_mul * sub_fps_mul * turbo_fps_mul
                     / ((scale_pct as f32 / 56.0).powf(1.85) * px_ratio))
                     .clamp(8.0, 240.0)
                     .min(cpu_chaos_fps_cap);
             }
         }
     }
+    let mut auto_bandit_delta = 0i32;
+    let mut bandit_updates = 0u64;
+    let mut bandit_arm_idx = 2usize;
+    let mut bandit_lumen_shift = 0i8;
+    let mut bandit_note = String::new();
+    if opts.auto_bandit && opts.scale_step_delta == 0 && opts.fixed_scale_override.is_none() {
+        let bandit = crate::ue5_boost_stoch::Ue5SessionBandit::load_for_game("wukong");
+        bandit_updates = bandit.updates;
+        bandit_arm_idx = bandit.last_applied_arm.min(4);
+        if bandit.updates >= 3 {
+            let (v_pct, g_pct, avg_f, p01_f) = if let Some(cal) = &audit.session_calib {
+                let est_vp = if base_vram_mb > 0 && audit.live_vram_usage_mb > 0 {
+                    (audit.live_vram_usage_mb as f64 * 100.0) / base_vram_mb as f64
+                } else {
+                    65.0
+                };
+                (est_vp, cal.gpu_util_pct as f64, cal.avg_fps as f64, cal.p01_low_fps as f64)
+            } else {
+                (65.0, 85.0, est_base_fps as f64, (est_base_fps * 0.85) as f64)
+            };
+            let feat8 = crate::ue5_boost_stoch::ue5_bandit_feat8(
+                v_pct, g_pct, avg_f, p01_f, disp_hz.clamp(30.0, 360.0),
+                u32::from(audit.log_diag.vram_oom_detected), is_uma, (ram_mb as f64) / 1024.0,
+            );
+            let mut b_rng = crate::deep_entropy_stream::DeepEntropyStream::from_hw_lhl("wb_auto_bandit");
+            let (cand_sc, delta, picked_arm, l_shift) = crate::ue5_boost_stoch::apply_ue5_bandit_tuning(
+                &bandit, &feat8, scale_pct, min_s, max_s, &mut b_rng,
+            );
+            if delta != 0 {
+                let cand_vram = ((wb_estimate_vram_mb(tier, disp_w, disp_h, cand_sc, stream_pool, nanite_pool, vsm_pages, atlas_px, use_fp16)
+                    + fg_vram_mb + rt_vram_mb) as i64 + sub_vram_delta)
+                    .max(512) as u64;
+                if cand_vram <= usable_vram_mb || cand_sc < scale_pct {
+                    scale_pct = cand_sc;
+                    auto_bandit_delta = delta;
+                    bandit_arm_idx = picked_arm;
+                    bandit_lumen_shift = l_shift;
+                    est_base_fps = (eff_tf * 9.5 * rt_fps_mul * fg_fps_mul * calib_mul * sub_fps_mul * turbo_fps_mul
+                        / ((scale_pct as f32 / 56.0).powf(1.85) * px_ratio))
+                        .clamp(8.0, 240.0)
+                        .min(cpu_chaos_fps_cap);
+                    bandit_note = format!(" | AutoBandit({delta:+}%, arm={bandit_arm_idx}, n={bandit_updates})");
+                } else {
+                    bandit_arm_idx = 2;
+                }
+            } else {
+                bandit_arm_idx = picked_arm;
+                bandit_lumen_shift = l_shift;
+                if bandit.rollback_recommended {
+                    bandit_note = format!(" | AutoBandit(rollback arm={bandit_arm_idx}, n={bandit_updates})");
+                }
+            }
+        }
+    }
+    let use_reflex_early = audit.gpu_vendor == GpuVendor::Nvidia && !zero_gpu;
+    let d3d12_max_frame_latency = if cpu_bound_reinvested || fg_active || hdr4k30 || !use_reflex_early || tier <= WukongGpuTier::Tier1Budget2Tflop || is_uma {
+        2u32
+    } else {
+        1u32
+    };
     let dynamic_res_enabled = upscaler == WukongUpscaler::Tsr
         && scale_pct < 100
         && opts.scale_step_delta == 0
         && opts.fixed_scale_override.is_none()
         && !hdr4k30;
 
-    let est_vram_mb = ((wb_estimate_vram_mb(tier, disp_w, disp_h, scale_pct, stream_pool, nanite_pool, vsm_pages, atlas_px, use_fp16)
-        + fg_vram_mb + rt_vram_mb) as i64 + sub_vram_delta)
-        .max(512) as u64;
     let internal_w = (((disp_w as f32 * scale_pct as f32) / 100.0).round() as u32).max(480);
     let internal_h = (((disp_h as f32 * scale_pct as f32) / 100.0).round() as u32).max(270);
     // Gate mip bias by upscaler & native 100% (zero blur/double-sharpen)
@@ -3309,16 +3453,16 @@ fn solve_wukong_boost_plan_with_ingame(
     // Deep UE 5.0/5.1 Software Lumen, ShortRangeAO & Translucency
     let lumen_trace_oct_res = match lumen_lvl { 0 => 4, 1 => 8, _ => 8 };
     let lumen_adaptive_probe_frac = match lumen_lvl { 0 => 0.35, 1 => 0.50, _ => 0.75 };
-    let lumen_stochastic_interp = lumen_lvl <= 1;
+    let mut lumen_stochastic_interp = lumen_lvl <= 1;
     let lumen_jitter_width = if lumen_lvl == 0 { 1.0 } else { 0.5 };
     let lumen_temporal_dist_thresh = if lumen_lvl == 0 { 0.02 } else { 0.01 };
     let lumen_foliage_backface = true;
     let lumen_diffuse_ssao = tier == WukongGpuTier::Tier0Ultra1Tflop;
-    let lumen_srao_bent_normal = tier >= WukongGpuTier::Tier2Mainstream6Gb && lumen_lvl >= 1;
-    let lumen_srao_downsample = if lumen_lvl >= 2 { 1 } else { 2 };
+    let mut lumen_srao_bent_normal = !lumen_diffuse_ssao && tier >= WukongGpuTier::Tier2Mainstream6Gb && lumen_lvl >= 1;
+    let mut lumen_srao_downsample = if lumen_lvl >= 2 { 1 } else { 2 };
     let lumen_srao_temporal = true;
-    let lumen_trace_mesh_sdfs = tier >= WukongGpuTier::Tier2Mainstream6Gb && lumen_lvl >= 1;
-    let lumen_mesh_sdf_dist_cm = match lumen_lvl { 0 => 100.0, 1 => 200.0, _ => 300.0 };
+    let mut lumen_trace_mesh_sdfs = tier >= WukongGpuTier::Tier2Mainstream6Gb && lumen_lvl >= 1;
+    let mut lumen_mesh_sdf_dist_cm: f32 = match lumen_lvl { 0 => 100.0, 1 => 200.0, _ => 300.0 };
     let lumen_card_max_res = match lumen_lvl { 0 => 128, 1 => 256, _ => 512 };
     let lumen_surface_min_hits = if lumen_lvl == 0 { 4 } else { 2 };
     let lumen_mesh_cards_min_size = if lumen_lvl == 0 { 24 } else { 16 };
@@ -3357,8 +3501,41 @@ fn solve_wukong_boost_plan_with_ingame(
     let vt_feedback_factor = if is_uma || rf_class == WbRooflineClass::BandwidthBound { 32 } else { 16 };
     let audio_max_channels = if audit.logical_cores >= 8 { 64 } else { 32 };
     let vrs_contrast_adaptive = audit.vrs_tier2_safe && !zero_gpu;
+    let hdr10_mode = hdr4k30 || audit.hdr10_active;
+    let stream_static_comp_per_frame = if is_uma || tier <= WukongGpuTier::Tier1Budget2Tflop || is_hdd {
+        25u32
+    } else if tier >= WukongGpuTier::Tier4Enthusiast16Gb {
+        100u32
+    } else {
+        50u32
+    };
+    let lumen_rough_spec_max_rough = if is_uma || tier <= WukongGpuTier::Tier1Budget2Tflop {
+        0.40f32
+    } else if tier >= WukongGpuTier::Tier4Enthusiast16Gb {
+        0.80f32
+    } else {
+        0.60f32
+    };
+    let lumen_hzb_fullres_depth = tier >= WukongGpuTier::Tier4Enthusiast16Gb
+        && !is_uma
+        && opts.chapter != WbChapterScene::Ch4WebbedHollow;
+    let sky_transmittance_small_fmt = tier < WukongGpuTier::Tier4Enthusiast16Gb || is_uma;
+    let translucency_vol_dim = if tier <= WukongGpuTier::Tier1Budget2Tflop || is_uma {
+        32u32
+    } else if tier >= WukongGpuTier::Tier4Enthusiast16Gb {
+        64u32
+    } else {
+        48u32
+    };
+    let tsr_flicker_max_luma = if opts.chapter == WbChapterScene::Ch4WebbedHollow || hdr10_mode {
+        2.5f32
+    } else {
+        4.0f32
+    };
     let one_frame_thread_lag = true;
-    let tonemap_sharpen = if scale_pct < 100 && upscaler == WukongUpscaler::Tsr { 0.35 } else { 0.0 };
+    let raw_sharpen = if scale_pct < 100 && upscaler == WukongUpscaler::Tsr { 0.25f32 } else { 0.0f32 }
+        + if scale_pct < 100 && tsr_turbo_eff { 0.10f32 } else { 0.0f32 };
+    let tonemap_sharpen = if hdr10_mode { raw_sharpen.min(0.25) } else { raw_sharpen.min(0.35) };
 
     // Harmonic Chaos Physics (Cape/Fur/Destructibles) + Deep Cloth / RBAN / AABB
     let phys_harmonic_hz = match physics_tier {
@@ -3429,22 +3606,22 @@ fn solve_wukong_boost_plan_with_ingame(
 
     // v3.4.0/v3.5.0 Deep SW Lumen, TSR, Shadows, Volumetric Clouds/SkyAtmosphere, Water & LOD/Draw-Call
     // UE5 r.Lumen.ScreenProbeGather.IrradianceFormat: 0 = SH3 (higher quality), 1 = Octahedral (faster)
-    let lumen_irradiance_format = if (tier >= WukongGpuTier::Tier3UpperMid10Gb || opts.chapter == WbChapterScene::Ch4WebbedHollow) && lumen_lvl >= 1 { 0 } else { 1 };
+    let mut lumen_irradiance_format = if (tier >= WukongGpuTier::Tier3UpperMid10Gb || opts.chapter == WbChapterScene::Ch4WebbedHollow) && lumen_lvl >= 1 { 0 } else { 1 };
     let lumen_fast_update_amount = if matches!(opts.chapter, WbChapterScene::Ch4WebbedHollow | WbChapterScene::Ch5FlamingMountains) { 0.90 } else if lumen_lvl == 0 { 0.75 } else { 0.85 };
-    let lumen_srao_max_albedo = if tier >= WukongGpuTier::Tier3UpperMid10Gb { 0.85 } else if tier == WukongGpuTier::Tier2Mainstream6Gb { 0.78 } else { 0.68 };
+    let mut lumen_srao_max_albedo: f32 = if tier >= WukongGpuTier::Tier3UpperMid10Gb { 0.85 } else if tier == WukongGpuTier::Tier2Mainstream6Gb { 0.78 } else { 0.68 };
     let lumen_srao_foliage_strength = if matches!(opts.chapter, WbChapterScene::Ch1BlackWindForest | WbChapterScene::Ch6MountHuaguo) { 0.55 } else { 0.65 };
     let lumen_rc_clipmap_extent = match tier { WukongGpuTier::Tier0Ultra1Tflop | WukongGpuTier::Tier1Budget2Tflop => 2500.0, WukongGpuTier::Tier2Mainstream6Gb => 3200.0, _ => 4000.0 };
     let lumen_rc_grid_res = match tier { WukongGpuTier::Tier0Ultra1Tflop | WukongGpuTier::Tier1Budget2Tflop => 32, WukongGpuTier::Tier2Mainstream6Gb => 40, _ => 48 };
     let lumen_rc_keep_frames = match tier { WukongGpuTier::Tier0Ultra1Tflop | WukongGpuTier::Tier1Budget2Tflop => 16, WukongGpuTier::Tier2Mainstream6Gb => 12, _ => 8 };
-    let lumen_refl_foliage_max_rough = match lumen_lvl { 0 => 0.00, 1 => 0.15, _ => 0.25 };
+    let mut lumen_refl_foliage_max_rough = match lumen_lvl { 0 => 0.00, 1 => 0.15, _ => 0.25 };
     let lumen_refl_ss_recon = true;
     let lumen_refl_ss_rough_scale = match lumen_lvl { 0 => 0.60, 1 => 0.75, _ => 0.90 };
-    let lumen_trans_front_refl = tier >= WukongGpuTier::Tier2Mainstream6Gb && lumen_lvl >= 1;
+    let mut lumen_trans_front_refl = tier >= WukongGpuTier::Tier2Mainstream6Gb && lumen_lvl >= 1;
     let lumen_direct_lighting_update = lumen_lighting_update;
     let lumen_far_field = tier >= WukongGpuTier::Tier2Mainstream6Gb && lumen_lvl >= 1 && !is_uma;
     let lumen_heightfield_steps = match tier { WukongGpuTier::Tier0Ultra1Tflop | WukongGpuTier::Tier1Budget2Tflop => 16, WukongGpuTier::Tier2Mainstream6Gb => 24, _ => 32 };
-    let lumen_card_capture_factor = match lumen_lvl { 0 => 0.50, 1 => 0.75, _ => 1.00 };
-    let lumen_card_texel_density = match lumen_lvl { 0 => 0.75, 1 => 1.00, _ => 1.15 };
+    let lumen_card_capture_factor = match lumen_lvl { 0 => 128.0, 1 => 64.0, _ => 32.0 };
+    let lumen_card_texel_density = match lumen_lvl { 0 => 75.0, 1 => 100.0, _ => 115.0 };
     let tsr_separate_translucency = tier >= WukongGpuTier::Tier2Mainstream6Gb && !is_uma;
     let tsr_exposure_offset = if opts.chapter == WbChapterScene::Ch4WebbedHollow { -1.50 } else if lumen_lvl == 0 { -0.50 } else { -1.00 };
     let upscale_quality = if tier >= WukongGpuTier::Tier2Mainstream6Gb { 5 } else { 3 };
@@ -3458,7 +3635,42 @@ fn solve_wukong_boost_plan_with_ingame(
     let sky_aerial_lut_width = match tier { WukongGpuTier::Tier0Ultra1Tflop | WukongGpuTier::Tier1Budget2Tflop => 16, WukongGpuTier::Tier2Mainstream6Gb => 24, _ => 32 };
     let sky_sample_count_max = match tier { WukongGpuTier::Tier0Ultra1Tflop | WukongGpuTier::Tier1Budget2Tflop => 4.0, WukongGpuTier::Tier2Mainstream6Gb => 6.0, _ => 8.0 };
     let fog_inject_shadowed_sep = tier >= WukongGpuTier::Tier3UpperMid10Gb && fog_lvl >= 1;
-    let water_reflection = tier >= WukongGpuTier::Tier1Budget2Tflop;
+    let mut water_reflection = tier >= WukongGpuTier::Tier1Budget2Tflop;
+    if software_pt_active {
+        lumen_trace_mesh_sdfs = true;
+        lumen_mesh_sdf_dist_cm = lumen_mesh_sdf_dist_cm.max(300.0);
+        lumen_stochastic_interp = true;
+        lumen_srao_bent_normal = !lumen_diffuse_ssao;
+        lumen_srao_max_albedo = lumen_srao_max_albedo.max(0.78);
+        lumen_trans_front_refl = true;
+        water_reflection = true;
+        lumen_radiosity_update = (lumen_radiosity_update / 2).max(16);
+        lumen_refl_foliage_max_rough = 0.0;
+    }
+    let (tsr_update_quality, tsr_sample_count, tsr_rejection_aa_quality, tsr_tile_overscan, tsr_rejection_samples, tsr_velocity_clamp_samples, vrs_conservative) =
+        if tsr_turbo_eff {
+            if !(audit.hdr10_active || hdr4k30) {
+                use_fp16 = false;
+                use_fp16_200 = false;
+            }
+            lumen_refl_foliage_max_rough = 0.0;
+            lumen_srao_downsample = 2;
+            lumen_irradiance_format = 1;
+            probe_ds = probe_ds.max(32);
+            (2u32, 8u32, 1u32, 2u32, 1u32, 2u32, false)
+        } else {
+            (3u32, 16u32, 2u32, 3u32, 2u32, 4u32, true)
+        };
+    if opts.lumen_quality == WbLumenQuality::Auto && rf_class != WbRooflineClass::ComputeBound {
+        if bandit_lumen_shift < 0 {
+            probe_ds = (probe_ds * 2).min(32);
+        } else if bandit_lumen_shift > 0 && !tsr_turbo_eff {
+            probe_ds = (probe_ds / 2).max(probe_ds.min(16));
+        }
+    }
+    let est_vram_mb = ((wb_estimate_vram_mb(tier, disp_w, disp_h, scale_pct, stream_pool, nanite_pool, vsm_pages, atlas_px, use_fp16)
+        + fg_vram_mb + rt_vram_mb) as i64 + sub_vram_delta)
+        .max(512) as u64;
     let view_distance_scale = (match tier { WukongGpuTier::Tier0Ultra1Tflop => 0.75, WukongGpuTier::Tier1Budget2Tflop => 0.85, WukongGpuTier::Tier2Mainstream6Gb => 0.95, WukongGpuTier::Tier3UpperMid10Gb => 1.00, WukongGpuTier::Tier4Enthusiast16Gb => 1.05 } + if opts.chapter == WbChapterScene::Ch6MountHuaguo { 0.05 } else { 0.0f32 }).min(1.10);
     let hlod_distance_scale = match tier { WukongGpuTier::Tier0Ultra1Tflop => 0.80, WukongGpuTier::Tier1Budget2Tflop => 0.90, WukongGpuTier::Tier2Mainstream6Gb | WukongGpuTier::Tier3UpperMid10Gb => 1.00, WukongGpuTier::Tier4Enthusiast16Gb => 1.05 };
     let skeletal_mesh_lod_bias = if tier == WukongGpuTier::Tier0Ultra1Tflop { 1 } else { 0 };
@@ -3470,7 +3682,7 @@ fn solve_wukong_boost_plan_with_ingame(
     let mut candidates: Vec<(f64, f64, f64)> = Vec::with_capacity(49);
     for &sc in &SCALES {
         for &(c_mul, h_mul, v_off) in &[(0.82, 1.18, -220i64), (0.94, 1.06, -80), (1.0, 1.0, 0), (1.10, 0.88, 220)] {
-            let fps_p = (eff_tf * 9.5 * rt_fps_mul * fg_fps_mul * calib_mul * sub_fps_mul * h_mul
+            let fps_p = (eff_tf * 9.5 * rt_fps_mul * fg_fps_mul * calib_mul * sub_fps_mul * turbo_fps_mul * h_mul
                 / ((sc as f32 / 56.0).powf(1.85) * px_ratio))
                 .clamp(8.0, 240.0)
                 .min(cpu_chaos_fps_cap);
@@ -3507,7 +3719,7 @@ fn solve_wukong_boost_plan_with_ingame(
     let hv_gain_pct = if hv_stock > 1e-6 { ((hv_boost - hv_stock) / hv_stock) * 100.0 } else { 0.0 };
     let use_reflex = audit.gpu_vendor == GpuVendor::Nvidia && !zero_gpu;
     let reflex_mode: u8 = if !use_reflex { 0 } else if audit.sys_env.on_battery { 1 } else { 2 };
-    let note = if audit.log_diag.gpu_hang_detected {
+    let mut note = if audit.log_diag.gpu_hang_detected {
         "SELF-HEAL: b1.log GPU hang detected — async compute & Full RT disabled for stability"
     } else if audit.rebar_warning {
         "WARNING: Intel Arc Resizable BAR looks disabled — enable ReBAR in BIOS for major UE5 gains"
@@ -3522,24 +3734,30 @@ fn solve_wukong_boost_plan_with_ingame(
     } else {
         "Coupled 36-var MaxSAT Cinematic + AA Low (HyperTSR) + Deep SW Lumen + Harmonic Chaos"
     }.to_string();
+    if !bandit_note.is_empty() {
+        note.push_str(&bandit_note);
+    }
 
     let tsr_history_pct = if use_fp16_200 { 200 } else { 100 };
     let dyn_res_max_pct = if cpu_bound_reinvested { max_s.max(scale_pct) } else { max_s };
     WukongBoostPlan {
         mode, upscaler, profile: opts.profile, chapter: opts.chapter, quality_bias: eff_bias,
         lumen_quality: opts.lumen_quality, frame_gen, full_rt_level,
+        rt_mode: opts.rt_mode, software_pt_active, tsr_turbo: tsr_turbo_eff,
+        tsr_update_quality, tsr_rejection_aa_quality, tsr_tile_overscan,
+        tsr_rejection_samples, tsr_velocity_clamp_samples, vrs_conservative,
         keep_all_on: opts.keep_all_on, respect_ingame: opts.respect_ingame,
         fast_load: opts.fast_load, ultrawide_active, cpu_bound_reinvested,
         tier, vendor: audit.gpu_vendor, est_tflops: eff_tf,
         measured_bw_gbs: bw_gbs, roofline_class: rf_class, is_uma,
         effective_vram_mb: base_vram_mb, display_w: disp_w, display_h: disp_h,
-        display_hz: disp_hz, hdr10_mode: hdr4k30 || audit.hdr10_active,
+        display_hz: disp_hz, hdr10_mode,
         async_compute, use_reflex, reflex_mode, one_frame_thread_lag, tonemap_sharpen,
         vrs_contrast_adaptive, zero_gpu_companion: zero_gpu, scale_pct,
         dyn_res_min_pct: min_s, dyn_res_max_pct, dyn_res_budget_ms: budget_ms,
         fps_cap: final_cap, internal_w, internal_h, mip_lod_bias, view_mip_bias_offset,
         tsr_history_pct, tsr_r11g11b10: !use_fp16,
-        tsr_sample_count: 16, tsr_flicker_period, lumen_probe_ds: probe_ds, lumen_trace_budget: trace_b,
+        tsr_sample_count, tsr_flicker_period, lumen_probe_ds: probe_ds, lumen_trace_budget: trace_b,
         lumen_atlas_px: atlas_px, lumen_refl_ds: refl_ds, lumen_refl_max_rough: refl_rough,
         lumen_probe_accum: p_acc, lumen_refl_accum: r_acc, lumen_lighting_update, lumen_radiosity_update,
         lumen_trace_oct_res, lumen_adaptive_probe_frac, lumen_stochastic_interp,
@@ -3563,7 +3781,12 @@ fn solve_wukong_boost_plan_with_ingame(
         nanite_max_px_per_edge: nanite_edge, nanite_pool_mb: nanite_pool,
         nanite_bw_limit_mb_s, nanite_stream_async,
         streaming_pool_mb: stream_pool, streaming_temp_mb: stream_temp,
-        stream_amortize_copy, stream_max_tex_per_frame, stream_hidden_prim_scale,
+        stream_async_time_limit_ms, stream_priority_extra_ms,
+        stream_actors_update_ms, stream_unreg_comp_ms,
+        d3d12_max_frame_latency, auto_bandit_delta, bandit_updates, bandit_arm_idx, bandit_lumen_shift,
+        stream_amortize_copy, stream_max_tex_per_frame, stream_static_comp_per_frame, stream_hidden_prim_scale,
+        lumen_rough_spec_max_rough, lumen_hzb_fullres_depth, sky_transmittance_small_fmt,
+        translucency_vol_dim, tsr_flicker_max_luma,
         vt_pool_scale: vt_scale, vt_max_uploads: vt_up, vt_max_tiles_per_frame, vt_feedback_factor,
         max_anisotropy: aniso,
         rdg_cull_merge_parallel: true, d3d12_cmd_batch_discard: true,
@@ -3742,7 +3965,11 @@ pub fn format_wukong_plan(p: &WukongBoostPlan) -> String {
     let therm_s = if p.thermal_throttle_applied { format!(" | Thermal={:.2}x", p.thermal_scale) } else { String::new() };
     let _ = writeln!(s, "  Vendor Safe: AsyncCompute={} | VRS2={} | Reflex={} | ZeroGpu={} | MaxSAT={} (Front={}) | Roofline={} ({:.0} GB/s){therm_s}", p.async_compute, p.vrs_contrast_adaptive, p.use_reflex, p.zero_gpu_companion, p.maxsat_ok, p.pareto_frontier_size, p.roofline_class.label(), p.measured_bw_gbs);
     let _ = writeln!(s, "  Clouds/LOD:  Cloud={}..{} (RT={}) | SkyLUT={} | ViewDist={:.2} | HLOD={:.2} | LightDist={:.2} | MB={}", p.cloud_sample_min, p.cloud_view_max_samples, p.cloud_rt_mode, p.sky_aerial_lut_width, p.view_distance_scale, p.hlod_distance_scale, p.light_max_draw_dist_scale, p.motion_blur_quality);
-    let _ = writeln!(s, "  Scene/RT:    {} / {} | Bias={} | FullRT={} | FG={} | KeepAll={} | FastLoad={} | Reinvest={}", p.profile.label(), p.chapter.label(), p.quality_bias.label(), p.full_rt_level.label(), p.frame_gen.label(), p.keep_all_on, p.fast_load, p.cpu_bound_reinvested);
+    let _ = writeln!(s, "  Scene/RT:    {} / {} | Bias={} | FullRT={} | RtMode={} | TurboTSR={} | FG={} | KeepAll={} | FastLoad={} | Reinvest={}", p.profile.label(), p.chapter.label(), p.quality_bias.label(), p.full_rt_level.label(), p.rt_mode.label(), if p.tsr_turbo { "ON" } else { "OFF" }, p.frame_gen.label(), p.keep_all_on, p.fast_load, p.cpu_bound_reinvested);
+    let _ = writeln!(s, "  Smoothness:  AsyncLim={:.1}ms | PrioExtra={:.1}ms | ActorsLim={:.1}ms | UnregLim={:.1}ms | D3D12Lat={} | AutoBandit={:+}% (n={})", p.stream_async_time_limit_ms, p.stream_priority_extra_ms, p.stream_actors_update_ms, p.stream_unreg_comp_ms, p.d3d12_max_frame_latency, p.auto_bandit_delta, p.bandit_updates);
+    if p.upscaler == WukongUpscaler::Tsr && (p.software_pt_active || p.tsr_turbo) {
+        let _ = writeln!(s, "  TSR Tip:     Run `wukong_boost fg-companion` for cross-vendor 2x frame gen on TSR.");
+    }
     let _ = writeln!(s, "  Physics/IO:  {} {}Hz (Async={}, {}x{:.4}s) iter={}/{}/{} breaks={} clusters={} Cloth={}x{} HairSim={}x{} | IoBuf={}MB/{}KB Cache={}MB Dec={}", p.physics_tier.label(), p.phys_harmonic_hz, p.chaos_async_physics, p.phys_substeps, p.phys_max_substep_dt, p.chaos_solver_iterations, p.chaos_pushout_iterations, p.chaos_projection_iterations, p.chaos_per_advance_breaks, p.chaos_max_active_clusters, p.chaos_cloth_substeps, p.chaos_cloth_iters, p.hair_sim_substeps, p.hair_sim_iters, p.io_disp_buffer_mb, p.io_disp_buffer_kb, p.io_disp_cache_mb, p.io_disp_decomp_workers);
     let _ = writeln!(s, "  Quality/HV:  ViewMip={:.3} | FlickerPeriod={} | HairMSAA={} | HV={:.3} vs {:.3} (+{:.1}%)", p.view_mip_bias_offset, p.tsr_flicker_period, p.hair_msaa_spp, p.hv_boost, p.hv_stock, p.hv_gain_pct);
     let _ = writeln!(s, "  Est. Budget: ~{:.1} FPS base | ~{} MB VRAM | {}", p.est_base_fps, p.est_vram_mb, p.note);
@@ -4424,5 +4651,55 @@ mod tests {
         rtx_oom.log_diag.vram_oom_detected = true;
         let p_oom = solve_wukong_boost_plan_opts(&rtx_oom, &WbSolveOpts::default());
         assert!(p_oom.streaming_pool_mb < p_norm.streaming_pool_mb);
+    }
+
+    #[test]
+    fn software_pt_and_tsr_turbo_replace_nvidia_rt_and_boost_fps() {
+        let mut r5090 = mk_audit("NVIDIA GeForce RTX 5090", GpuVendor::Nvidia, 32_768, 32_768, false, 65_536);
+        r5090.display_w = 3840;
+        r5090.display_h = 2160;
+        r5090.display_hz = 120.0;
+        let p_native_rt = solve_wukong_boost_plan_opts(&r5090, &WbSolveOpts {
+            profile: WbGameplayProfile::PathTracing,
+            upscaler: WukongUpscaler::Tsr,
+            upscaler_explicit: true,
+            ..Default::default()
+        });
+        assert_eq!(p_native_rt.full_rt_level, WbFullRtLevel::High);
+
+        let p_sw_pt = solve_wukong_boost_plan_opts(&r5090, &WbSolveOpts {
+            profile: WbGameplayProfile::PathTracing,
+            upscaler: WukongUpscaler::Tsr,
+            upscaler_explicit: true,
+            rt_mode: WbRtMode::SoftwarePt,
+            ..Default::default()
+        });
+        assert_eq!(p_sw_pt.full_rt_level, WbFullRtLevel::Off);
+        assert!(p_sw_pt.software_pt_active);
+        assert!(p_sw_pt.lumen_trace_mesh_sdfs && p_sw_pt.lumen_srao_bent_normal);
+        let iso_tp = |p: &WukongBoostPlan| p.est_base_fps * (p.scale_pct as f32 / 56.0).powf(1.85);
+        assert!(iso_tp(&p_sw_pt) > iso_tp(&p_native_rt) * 1.35, "sw_pt_iso={} ({}%) vs native_rt_iso={} ({}%)", iso_tp(&p_sw_pt), p_sw_pt.scale_pct, iso_tp(&p_native_rt), p_native_rt.scale_pct);
+
+        let p_turbo = solve_wukong_boost_plan_opts(&r5090, &WbSolveOpts {
+            profile: WbGameplayProfile::PathTracing,
+            upscaler: WukongUpscaler::Tsr,
+            upscaler_explicit: true,
+            rt_mode: WbRtMode::SoftwarePt,
+            tsr_turbo: true,
+            ..Default::default()
+        });
+        assert!(p_turbo.tsr_turbo && p_turbo.tsr_r11g11b10);
+        assert_eq!(p_turbo.tsr_update_quality, 2);
+        assert_eq!(p_turbo.tsr_sample_count, 8);
+        assert!(!p_turbo.vrs_conservative);
+        assert!(iso_tp(&p_turbo) > iso_tp(&p_sw_pt), "turbo_iso={} ({}%) vs sw_pt_iso={} ({}%)", iso_tp(&p_turbo), p_turbo.scale_pct, iso_tp(&p_sw_pt), p_sw_pt.scale_pct);
+
+        let cvars = crate::wukong_boost_ini::build_wukong_engine_cvars(&p_turbo);
+        assert!(cvars.iter().any(|(k, v)| *k == "r.LumenScene.Radiosity" && v == "1"));
+        assert!(cvars.iter().any(|(k, v)| *k == "r.TSR.History.UpdateQuality" && v == "2"));
+        assert!(cvars.iter().any(|(k, v)| *k == "r.VRS.ContrastAdaptiveShading.Conservative" && v == "0"));
+        for f in crate::wukong_boost_ini::FORBIDDEN_UE5_SYSTEM_SETTINGS_KEYS {
+            assert!(!cvars.iter().any(|(k, _)| k.eq_ignore_ascii_case(f)), "forbidden key emitted: {f}");
+        }
     }
 }

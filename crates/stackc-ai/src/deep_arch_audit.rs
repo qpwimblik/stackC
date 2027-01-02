@@ -1329,6 +1329,68 @@ pub fn compute_affected_modules(workspace: &Path, changed_path: &str) -> (Vec<St
     (affected, filters)
 }
 
+#[derive(Clone, Debug)]
+pub struct ArchHealAssessment {
+    pub consistency: crate::deep_arch_heal::ArchConsistencyVerdict,
+    pub ranked_debt: Vec<crate::deep_arch_heal::RankedArchDebt>,
+    pub top_affected_modules: Vec<String>,
+    pub top_test_filters: Vec<String>,
+    pub seed_hex: String,
+}
+
+/// Runs closed-loop architectural self-heal triage: extracts `neural_xray_core` HyperSAT MUS
+/// invariant conflicts, ranks open debt via `SWAR21` Pareto + `SqrtRlsLinUcb<8>`, and computes
+/// reverse-dependent affected modules for targeted verification of the top debt item.
+pub fn run_arch_self_heal_assessment(workspace: &Path) -> ArchHealAssessment {
+    let st = load_arch_audit_state(workspace);
+    let high_hubs = st
+        .findings
+        .iter()
+        .filter(|f| f.status == "OPEN" && f.category == "arch_coupling_hub")
+        .count();
+    let consistency = crate::deep_arch_heal::audit_arch_invariants_mus(
+        st.arch_health,
+        st.cycles_detected,
+        st.open_p0,
+        st.monolith_files,
+        st.dup_fn_groups,
+        high_hubs,
+    );
+    let items: Vec<crate::deep_arch_heal::ArchDebtItem> = st
+        .findings
+        .iter()
+        .filter(|f| f.status == "OPEN")
+        .map(|f| crate::deep_arch_heal::ArchDebtItem {
+            id: f.id.clone(),
+            priority_rank: prio_rank(&f.priority),
+            impact_roi: f.impact_roi,
+            category_weight: match f.category.as_str() {
+                "arch_dep_cycle" => 1.0,
+                "arch_monolith_split" => 0.85,
+                "arch_hot_alloc" => 0.80,
+                "arch_dup_boilerplate" => 0.72,
+                _ => 0.55,
+            },
+            seen_count: f.seen_count,
+            target: f.target.clone(),
+        })
+        .collect();
+    let mut stream = stackc::deep_entropy_stream::DeepEntropyStream::from_hw_lhl("arch_self_heal");
+    let ranked_debt = crate::deep_arch_heal::rank_arch_debt_pareto(&items, &mut stream);
+    let (top_affected_modules, top_test_filters) = ranked_debt
+        .first()
+        .map(|top| compute_affected_modules(workspace, &top.target))
+        .unwrap_or_default();
+    let rcpt = stream.receipt();
+    ArchHealAssessment {
+        consistency,
+        ranked_debt,
+        top_affected_modules,
+        top_test_filters,
+        seed_hex: rcpt.seed_hex,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1371,5 +1433,65 @@ mod tests {
         let _ = std::fs::remove_file(&tmp);
         assert!(pf.is_some());
         assert!(pf.expect("pf").fn_count >= 1, "single-line #[cfg(test)] swallowed live_fn");
+    }
+
+    #[test]
+    fn phase3_arch_self_heal_assessment_ranks_debt_and_mus() {
+        let dir = std::env::temp_dir().join(format!("stackc_arch_p3_t_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let st = ArchAuditState {
+            version: 1,
+            updated_ts: now_secs(),
+            ws_fp: "fp".into(),
+            scans_total: 1,
+            files_scanned: 10,
+            arch_health: 20,
+            open_p0: 1,
+            open_p1: 1,
+            open_p2: 0,
+            upgraded_total: 0,
+            cycles_detected: 1,
+            dup_fn_groups: 25,
+            monolith_files: 6,
+            findings: vec![
+                ArchUpgrade {
+                    id: "u_p0".into(),
+                    status: "OPEN".into(),
+                    priority: "P0".into(),
+                    category: "arch_dep_cycle".into(),
+                    target: "src/foo.rs".into(),
+                    metric: "cycle_len=2".into(),
+                    impact_roi: 4.8,
+                    blueprint: "break cycle".into(),
+                    verify_oracle: "U:arch(graph)".into(),
+                    first_ts: 1,
+                    last_ts: 1,
+                    seen_count: 1,
+                },
+                ArchUpgrade {
+                    id: "u_p2".into(),
+                    status: "OPEN".into(),
+                    priority: "P2".into(),
+                    category: "arch_dup_boilerplate".into(),
+                    target: "src/bar.rs".into(),
+                    metric: "copies=2".into(),
+                    impact_roi: 2.2,
+                    blueprint: "dedup".into(),
+                    verify_oracle: "U:arch(dups)".into(),
+                    first_ts: 1,
+                    last_ts: 1,
+                    seen_count: 8,
+                },
+            ],
+            top_hubs: Vec::new(),
+        };
+        save_arch_audit_state(&dir, &st).expect("save");
+        let a = run_arch_self_heal_assessment(&dir);
+        assert!(!a.consistency.consistent);
+        assert!(!a.consistency.mus_clauses.is_empty());
+        assert_eq!(a.ranked_debt.first().map(|r| r.id.as_str()), Some("u_p0"));
+        assert_eq!(a.seed_hex.len(), 64);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

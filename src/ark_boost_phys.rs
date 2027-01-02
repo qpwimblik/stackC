@@ -6,8 +6,8 @@
 //! 4. 4 UE 5.5 / ARK DevKit `HyperPhysics` C++20 & SM5.0+ HLSL Headers/Shaders
 //!
 //! Zero external crates, zero `.unwrap()`/`.expect()` outside `#[cfg(test)]`, zero DLL injection.
-//! `fan_out = 4`: `crate::ark_boost_core`, `crate::bmp_shaders`,
-//! `crate::hf_physics_nextgen`, `crate::hf_pga3d`.
+//! `fan_out = 6`: `crate::ark_boost_core`, `crate::bmp_shaders`, `crate::deep_entropy_stream`,
+//! `crate::hf_physics_nextgen`, `crate::hf_pga3d`, `crate::ue5_boost_stoch`.
 
 use std::fmt::Write as _;
 use std::time::Instant;
@@ -743,13 +743,15 @@ pub fn run_ark_physics_preflight(audit: &ArkHostAudit) -> ArkPhysicsPreflightRep
     }
     let (morton_contacts, morton_recall_exact, morton_ms) = verify_morton23_broadphase_recall();
     let (pga_study_err, pga_norm_err) = verify_pga3d_motor_chain();
+    let mut stoch_stream = crate::deep_entropy_stream::DeepEntropyStream::from_hw_lhl("ark_phys_lhs");
+    let stoch = crate::ue5_boost_stoch::verify_xpbd_stochastic_and_lhs_stress(&mut stoch_stream);
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     let avx2_fma = std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma");
     #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
     let avx2_fma = false;
 
     let pga_ok = pga_study_err < 1e-5 && pga_norm_err < 1e-5;
-    let all_ok = (if cfg!(windows) { xpbd.ok } else { true }) && morton_recall_exact && pga_ok;
+    let all_ok = (if cfg!(windows) { xpbd.ok } else { true }) && morton_recall_exact && pga_ok && stoch.ok;
 
     let mut s = String::new();
     let _ = writeln!(s, "=== ArkBoost v{ARK_BOOST_VERSION} — Cross-Vendor 64-Bit Physics Pre-Flight ===");
@@ -771,6 +773,12 @@ pub fn run_ark_physics_preflight(audit: &ArkHostAudit) -> ArkPhysicsPreflightRep
     let _ = writeln!(
         s,
         "PGA3D Motor (100x)   : study_err={pga_study_err:.2e} | norm_err={pga_norm_err:.2e} | ok={pga_ok}"
+    );
+    let _ = writeln!(
+        s,
+        "StochXPBD/LHS        : ok={} | lhs_cases={} | res={:.4}->{:.4} | zcbf_bounded={} | {:.2} ms",
+        stoch.ok, stoch.lhs_cases, stoch.residual_before, stoch.residual_after_stoch,
+        stoch.zcbf_all_bounded, stoch.elapsed_ms
     );
     let _ = writeln!(
         s,
@@ -808,6 +816,14 @@ pub const HYPER_ARK_XPBD_PHYSICS_H: &str = r#"// ArkHyperPathMod v2.12.1 — Gra
 #endif
 
 namespace HyperPhysics {
+
+// Symmetrized Weyl/XOR-fold batch permutation per substep to eliminate directional sweep bias.
+inline uint32_t HyperXpbdPermutedColorIdx(uint32_t step, uint32_t batchIdx, uint32_t numBatches, uint32_t lhlSeed) {
+    if (numBatches <= 1u) return 0u;
+    const uint32_t h = (step * 0x9E3779B9u) ^ lhlSeed;
+    const uint32_t idx = ((step & 1u) != 0u) ? (numBatches - 1u - batchIdx) : batchIdx;
+    return (idx + (h % numBatches)) % numBatches;
+}
 
 struct FXpbdEdge {
     uint32_t I = 0;
